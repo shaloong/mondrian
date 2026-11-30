@@ -359,11 +359,18 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     )
                     .map_err(|error| reject(error.to_string()))?;
                     let limits = wgpu::Limits::default();
+                    let index_limit =
+                        limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+                    let index_limit = if *blend
+                        == mondrian_effects::particle_system::ParticleBlend::BrushReveal
+                    {
+                        index_limit
+                            .min(mondrian_effects::particle_system::PARTICLE_BRUSH_INDEX_BYTES)
+                    } else {
+                        index_limit
+                    };
                     let index = raster
-                        .tile_index(
-                            limits.max_storage_buffer_binding_size.min(limits.max_buffer_size),
-                            || Ok::<_, std::convert::Infallible>(()),
-                        )
+                        .tile_index(index_limit, || Ok::<_, std::convert::Infallible>(()))
                         .map_err(|error| reject(error.to_string()))?;
                     let layout =
                         crate::particle_system_gpu::ParticleGpuLayout::new(&raster, index, *blend);

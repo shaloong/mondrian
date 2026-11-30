@@ -1,6 +1,7 @@
 //! Float32 particle compositing on a birth-ordered, actual-grid tile index.
 
 use crate::{gpu_command::GpuCommandEncoder, spatial_pass_gpu::EffectSpatialGpuError};
+use bytemuck::Zeroable as _;
 use mondrian_effects::{
     particle_system::{ParticleBlend, ParticleRaster, ParticleTileIndex, PARTICLE_TILE_SIZE},
     EffectFrameExtent,
@@ -24,7 +25,7 @@ struct ParticleUniform {
     tile_cols: u32,
     tile_size: u32,
     blend: u32,
-    _padding: u32,
+    particle_count: u32,
 }
 
 #[derive(Debug, PartialEq)]
@@ -48,7 +49,12 @@ impl ParticleGpuLayout {
             .particles()
             .iter()
             .map(|p| ParticleRecord {
-                center_radius: [p.center[0], p.center[1], p.radius, 0.0],
+                center_radius: [
+                    p.center[0],
+                    p.center[1],
+                    p.radius,
+                    p.brush_hardness.unwrap_or(-1.0),
+                ],
                 orientation: [p.orientation[0], p.orientation[1], 0.0, 0.0],
                 color: p.color,
             })
@@ -70,13 +76,13 @@ impl ParticleGpuLayout {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.records.is_empty()
+        self.records.is_empty() && !self.blend.clears_unpainted()
     }
 
     fn storage_bytes(&self) -> [u64; 2] {
         [
-            std::mem::size_of_val(&*self.records) as u64,
-            std::mem::size_of_val(self.index.words()) as u64,
+            (self.records.len().max(1) * std::mem::size_of::<ParticleRecord>()) as u64,
+            (self.index.words().len().max(1) * std::mem::size_of::<u32>()) as u64,
         ]
     }
 
@@ -222,7 +228,7 @@ impl ParticleGpu {
             tile_cols: layout.index.columns(),
             tile_size: PARTICLE_TILE_SIZE,
             blend: layout.blend.gpu_code(),
-            _padding: 0,
+            particle_count: layout.records.len() as u32,
         };
         let upload = |label, contents, usage| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -236,14 +242,23 @@ impl ParticleGpu {
             bytemuck::bytes_of(&uniforms),
             wgpu::BufferUsages::UNIFORM,
         );
+        let placeholder = [ParticleRecord::zeroed()];
         let records = upload(
             "mondrian.particle-system.live",
-            bytemuck::cast_slice(&layout.records),
+            bytemuck::cast_slice(if layout.records.is_empty() {
+                &placeholder
+            } else {
+                &layout.records
+            }),
             wgpu::BufferUsages::STORAGE,
         );
         let index = upload(
             "mondrian.particle-system.tiles",
-            bytemuck::cast_slice(layout.index.words()),
+            bytemuck::cast_slice(if layout.index.words().is_empty() {
+                &[0]
+            } else {
+                layout.index.words()
+            }),
             wgpu::BufferUsages::STORAGE,
         );
         let input = source.create_view(&Default::default());

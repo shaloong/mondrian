@@ -28618,6 +28618,128 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spatial_chain_write_on_matches_float32_with_physical_brush_and_expiring_marks() {
+        use mondrian_core::{
+            Color, ImageSampling, Keyframe, PropertyHost, PropertyMutation, PropertyValue,
+            Rational, SampleAspectRatio, TimelineTime,
+        };
+        use mondrian_effects::{
+            apply_compiled_effect_graph_rgba_f32, instantiate_effect_node,
+            lower_effect_graph_to_gpu_pipeline, EffectFloatFrameView, EffectFrameExtent,
+            EffectType, EffectValueFormat, EffectWorkingPrecision, PreparedEffectProgram,
+        };
+
+        let context = crate::GpuContext::new_without_float32_filterable_for_test()
+            .await
+            .expect("actual GPU for Write-on");
+        let (width, height) = (63, 37);
+        let extent = EffectFrameExtent::new(width, height);
+        let space = WorkingColorSpace::LinearRec709;
+        let sampling = ImageSampling::new(
+            SampleAspectRatio::new(4, 3).unwrap(),
+            [Rational::new(1, 2), Rational::new(2, 3)],
+        )
+        .unwrap();
+        let pixels = (0..width * height)
+            .map(|i| {
+                if i % 11 == 5 {
+                    [0.0; 4]
+                } else {
+                    [(i % 17) as f32 * 0.1, -0.25, 0.44, 0.6]
+                }
+            })
+            .collect::<Vec<_>>();
+        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+            width,
+            height,
+            sampling,
+            alpha: ColorFrameAlpha::StraightCoverage,
+            color_space: space,
+            data: pixels.clone(),
+        });
+        let format = EffectValueFormat::new(
+            EffectWorkingPrecision::Float32,
+            EffectColorDomain::SceneLinearRgb,
+            ColorFrameAlpha::StraightCoverage,
+        );
+        let time = TimelineTime::ONE;
+        let kind = EffectType::WriteOn;
+        for (style, size, duration) in [
+            ("on_original", 9.0, 0.0),
+            ("on_transparent", 9.0, 0.5),
+            ("reveal_original", 9.0, 0.5),
+            ("on_transparent", 0.0, 0.0),
+        ] {
+            let mut effect = instantiate_effect_node(kind.clone()).unwrap();
+            for (name, value) in [
+                ("paint_style", PropertyValue::Enum(style.to_owned())),
+                ("size", PropertyValue::Float(size)),
+                ("duration", PropertyValue::Float(duration)),
+                ("spacing", PropertyValue::Float(0.25)),
+                (
+                    "color",
+                    PropertyValue::Color(Color { r: 1.4, g: -0.2, b: 0.5, a: 0.7 }),
+                ),
+            ] {
+                effect
+                    .apply_property_mutation(PropertyMutation::SetStaticValue {
+                        path: kind.property_path(name),
+                        value,
+                    })
+                    .unwrap();
+            }
+            for (at, position) in [(TimelineTime::ZERO, [10.0, 15.0]), (time, [82.0, 41.0])] {
+                effect
+                    .properties
+                    .set_keyframe(
+                        &kind.property_path("position"),
+                        Keyframe::linear(at, PropertyValue::Vec2(glam::Vec2::from_array(position))),
+                    )
+                    .unwrap();
+            }
+            let graph = PreparedEffectProgram::prepare(&[effect], &[], space)
+                .unwrap()
+                .evaluate(time)
+                .unwrap();
+            let lowering = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+            assert!(lowering.requires_image_sampling());
+            let pipeline = lowering.with_image_sampling(sampling);
+            let layers = [GpuCompositeSpatialLayer {
+                layer: spatial_test_layer(&frame),
+                spatial_plan: Some(&pipeline),
+            }];
+            let (actual, diagnostics) = readback_spatial_test_composite_with_diagnostics(
+                &context, &layers, width, height, space,
+            );
+            let expected = apply_compiled_effect_graph_rgba_f32(
+                EffectFloatFrameView::new(extent, format, sampling, &pixels),
+                &graph,
+                0,
+            )
+            .unwrap();
+            assert_eq!(diagnostics.spatial_effect_passes, 1);
+            assert_eq!(diagnostics.spatial_scratch_textures_peak, 0);
+            assert_eq!(diagnostics.cpu_fallback_composites, 0);
+            let earliest = 10 * width as usize + 5;
+            let latest = 27 * width as usize + 41;
+            if style == "on_original" {
+                assert_eq!(expected.pixels()[0], pixels[0]);
+                assert!(expected.pixels()[earliest][3] > pixels[earliest][3]);
+            } else {
+                assert_eq!(expected.pixels()[earliest], [0.0; 4]);
+                assert_eq!(expected.pixels()[0], [0.0; 4]);
+            }
+            assert_eq!(expected.pixels()[latest][3] > 0.0, size > 0.0);
+            if style == "reveal_original" {
+                assert_eq!(expected.pixels()[latest][..3], pixels[latest][..3]);
+            }
+            let error = max_spatial_float_error(expected.pixels(), &actual);
+            eprintln!("Write-on {style} size={size} duration={duration}, Float32 absolute error {error:.9e}");
+            assert!(error <= 1.0e-4);
+        }
+    }
+
+    #[tokio::test]
     async fn spatial_chain_particle_system_matches_float32_for_all_blends() {
         use mondrian_core::{
             Color, ImageSampling, PropertyHost, PropertyMutation, PropertyValue, Rational,

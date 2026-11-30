@@ -5,7 +5,7 @@ struct Controls {
     tile_cols: u32,
     tile_size: u32,
     blend: u32,
-    reserved: u32,
+    particle_count: u32,
 };
 
 struct Particle {
@@ -27,11 +27,17 @@ fn vs_main(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4<f32> {
 
 fn particle_coverage(p: Particle, center: vec2<f32>) -> f32 {
     let delta = (center - p.center_radius.xy) * controls.physical_per_sample;
+    let radius = p.center_radius.z;
+    let aa = controls.antialias_radius;
+    if p.center_radius.w >= 0.0 {
+        let distance = sqrt(delta.x * delta.x + delta.y * delta.y);
+        let softness = max(radius * (1.0 - p.center_radius.w), aa);
+        return clamp((radius + aa - distance) / (softness + aa), 0.0, 1.0)
+            * min(radius * radius / (aa * aa), 1.0);
+    }
     let x = p.orientation.x * delta.x + p.orientation.y * delta.y;
     let y = p.orientation.x * delta.y - p.orientation.y * delta.x;
     let sx = x * controls.ellipse_aspect;
-    let radius = p.center_radius.z;
-    let aa = controls.antialias_radius;
     let distance = sqrt(sx * sx + y * y) - radius * controls.ellipse_aspect;
     let weight = min(radius * radius * controls.ellipse_aspect / (aa * aa), 1.0);
     return clamp(0.5 - 0.5 * distance / aa, 0.0, 1.0) * weight;
@@ -66,12 +72,24 @@ fn paint(backdrop: vec4<f32>, color: vec3<f32>, alpha: f32) -> vec4<f32> {
 
 @fragment
 fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    if controls.particle_count == 0u { return vec4(0.0); }
     let pixel = vec2<u32>(position.xy);
     let center = vec2<f32>(pixel) + vec2(0.5);
     let tile = pixel / vec2(controls.tile_size);
     let slot = tile.y * controls.tile_cols + tile.x;
     var result = textureLoad(source, vec2<i32>(pixel), 0);
     let end = index[slot + 1u];
+    if controls.blend == 6u {
+        var coverage = 0.0;
+        for (var i = index[slot]; i < end; i += 1u) {
+            let p = particles[index[i]];
+            let alpha = particle_coverage(p, center) * p.color.a;
+            coverage = alpha + coverage * (1.0 - alpha);
+        }
+        if coverage <= 0.0 { return vec4(0.0); }
+        return vec4(result.rgb, result.a * coverage);
+    }
+    if controls.blend == 5u { result = vec4(0.0); }
     for (var i = index[slot]; i < end; i += 1u) {
         let p = particles[index[i]];
         result = paint(result, p.color.rgb, particle_coverage(p, center) * p.color.a);
