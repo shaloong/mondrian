@@ -397,6 +397,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "网格" => Some("parameter-group-grid"),
         "圆形与椭圆" => Some("parameter-group-circle-ellipse"),
         "蒙版路径描边" => Some("parameter-group-mask-path-stroke"),
+        "涂写" => Some("parameter-group-scribble"),
         "描边" => Some("parameter-group-stroke"),
         "填充" => Some("parameter-group-fill"),
         "单元格图案" => Some("parameter-group-cell-pattern"),

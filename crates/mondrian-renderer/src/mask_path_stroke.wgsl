@@ -64,7 +64,10 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = textureLoad(source, vec2<i32>(local), 0);
     let p = (vec2<f32>(local + stroke.pixel_origin) + vec2(0.5)) * stroke.pixel_scale;
     let alpha = coverage_at(p) * stroke.ink.a;
-    if alpha <= 0.0 { return pixel; }
+    if alpha <= 0.0 {
+        if stroke.control.z != 0u { return vec4(0.0); }
+        return pixel;
+    }
     switch stroke.control.x {
         case 2u: { return vec4(stroke.ink.rgb, alpha); }
         case 3u: { return vec4(pixel.rgb, pixel.a * alpha); }

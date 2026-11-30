@@ -27,7 +27,7 @@ pub(crate) fn check_limits(
     if limits.max_storage_buffers_per_shader_stage < 2
         || uniform_bytes > limits.max_uniform_buffer_binding_size
         || uniform_bytes > limits.max_buffer_size
-        || layout.gpu_storage_bytes().iter().any(|&bytes| bytes > binding_limit)
+        || geometry_binding_bytes(layout).into_iter().any(|bytes| bytes > binding_limit)
     {
         return Err(EffectSpatialGpuError::UnsupportedPass(
             "mask_path_stroke_storage",
@@ -41,9 +41,14 @@ pub(crate) fn payload_bytes(layout: &MaskPathStrokeLayout) -> u64 {
     if layout.is_empty() {
         0
     } else {
-        layout.gpu_storage_bytes().into_iter().sum::<u64>()
+        geometry_binding_bytes(layout).into_iter().sum::<u64>()
             + std::mem::size_of::<StrokeUniform>() as u64
     }
+}
+
+fn geometry_binding_bytes(layout: &MaskPathStrokeLayout) -> [u64; 2] {
+    let [primitives, nodes] = layout.gpu_storage_bytes();
+    [primitives.max(16), nodes.max(32)]
 }
 
 pub(crate) struct MaskPathStrokeGpu {
@@ -157,7 +162,12 @@ impl MaskPathStrokeGpu {
             profile: [grade.radius(), grade.solid(), grade.softness(), 0.0],
             pixel_scale: layout.pixel_scale(),
             pixel_origin: [roi.x(), roi.y()],
-            control: [control[0], layout.nodes().len() as u32, 0, 0],
+            control: [
+                control[0],
+                layout.nodes().len() as u32,
+                u32::from(layout.isolates_coverage()),
+                0,
+            ],
         };
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("mondrian.mask-path-stroke.uniform"),
@@ -228,7 +238,7 @@ fn upload_words<const N: usize>(
     let row_bytes = std::mem::size_of::<[u32; N]>();
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
-        size: (rows.len() * row_bytes) as u64,
+        size: (rows.len().max(1) * row_bytes) as u64,
         usage: wgpu::BufferUsages::STORAGE,
         mapped_at_creation: true,
     });

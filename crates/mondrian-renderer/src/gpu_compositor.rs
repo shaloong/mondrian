@@ -28257,7 +28257,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authored_clip_mask_path_stroke_matches_gpu_with_actual_sampling() {
+    async fn authored_clip_mask_path_stroke_and_scribble_match_gpu_with_actual_sampling() {
         use mondrian_core::{
             automation::PropertyMutation,
             mask_data::{MaskParticipation, MaskShapeInterpolation},
@@ -28332,29 +28332,86 @@ mod tests {
         );
         second.participation = MaskParticipation::EffectOnly;
 
-        for (style, all_masks, spacing, end) in [
-            (StrokePaintStyle::OnOriginal, false, 0.0, 96.0),
-            (StrokePaintStyle::OnTransparent, true, 67.0, 89.0),
-            (StrokePaintStyle::RevealOriginal, true, 0.0, 73.0),
+        for (kind, style, all_masks, spacing, end) in [
+            (
+                EffectType::MaskPathStroke,
+                StrokePaintStyle::OnOriginal,
+                false,
+                0.0,
+                96.0,
+            ),
+            (
+                EffectType::MaskPathStroke,
+                StrokePaintStyle::OnTransparent,
+                true,
+                67.0,
+                89.0,
+            ),
+            (
+                EffectType::MaskPathStroke,
+                StrokePaintStyle::RevealOriginal,
+                true,
+                0.0,
+                73.0,
+            ),
+            (
+                EffectType::Scribble,
+                StrokePaintStyle::OnOriginal,
+                false,
+                7.0,
+                96.0,
+            ),
+            (
+                EffectType::Scribble,
+                StrokePaintStyle::OnTransparent,
+                false,
+                7.0,
+                89.0,
+            ),
+            (
+                EffectType::Scribble,
+                StrokePaintStyle::RevealOriginal,
+                false,
+                7.0,
+                73.0,
+            ),
+            (
+                EffectType::Scribble,
+                StrokePaintStyle::OnTransparent,
+                false,
+                7.0,
+                0.0,
+            ),
         ] {
             let mut clip =
                 Clip::new(AssetId::new(), TimelineTime::ZERO, TimelineTime::ONE).unwrap();
             clip.masks.push(first.clone());
             clip.masks.push(second.clone());
-            let kind = EffectType::MaskPathStroke;
             let mut stroke = instantiate_effect_node(kind.clone()).unwrap();
             for (name, value) in [
                 ("path", PropertyValue::MaskReference(Some(first.id))),
-                ("all_masks", PropertyValue::Bool(all_masks)),
-                ("sequential_stroke", PropertyValue::Bool(true)),
-                ("brush_size", PropertyValue::Float(9.5)),
-                ("brush_hardness", PropertyValue::Float(0.62)),
                 ("opacity", PropertyValue::Float(0.71)),
                 ("start", PropertyValue::Float(8.0)),
                 ("end", PropertyValue::Float(end)),
                 ("spacing", PropertyValue::Float(spacing)),
                 ("paint_style", PropertyValue::Enum(style.key().to_owned())),
-            ] {
+            ]
+            .into_iter()
+            .chain(if kind == EffectType::MaskPathStroke {
+                [
+                    ("all_masks", PropertyValue::Bool(all_masks)),
+                    ("sequential_stroke", PropertyValue::Bool(true)),
+                    ("brush_size", PropertyValue::Float(9.5)),
+                    ("brush_hardness", PropertyValue::Float(0.62)),
+                ]
+            } else {
+                [
+                    ("width", PropertyValue::Float(3.5)),
+                    ("curvature", PropertyValue::Float(0.72)),
+                    ("spacing_variation", PropertyValue::Float(2.0)),
+                    ("angle", PropertyValue::Float(36.0)),
+                ]
+            }) {
                 stroke
                     .apply_property_mutation(PropertyMutation::SetStaticValue {
                         path: kind.property_path(name),
@@ -28395,11 +28452,19 @@ mod tests {
             assert_eq!(diagnostics.cpu_fallback_composites, 0);
             assert!(diagnostics.spatial_scratch_bytes_peak > 0);
             assert!(max_spatial_float_error(&pixels, expected.pixels()) > 0.01);
-            assert!(
-                max_spatial_float_error(cpu(ImageSampling::UNIT_SQUARE).pixels(), &actual) > 0.01
-            );
+            if kind == EffectType::Scribble && style != StrokePaintStyle::OnOriginal {
+                assert_eq!(expected.pixels()[1], [0.0; 4]);
+            }
+            if end > 0.0 {
+                assert!(
+                    max_spatial_float_error(cpu(ImageSampling::UNIT_SQUARE).pixels(), &actual)
+                        > 0.01
+                );
+            } else {
+                assert!(expected.pixels().iter().all(|&pixel| pixel == [0.0; 4]));
+            }
             let error = max_spatial_float_error(expected.pixels(), &actual);
-            eprintln!("authored mask-path Stroke {style:?}, Float32 absolute error {error:.9e}");
+            eprintln!("authored {kind:?} {style:?} end={end}, Float32 absolute error {error:.9e}");
             assert!(error <= 1.0e-4);
         }
     }
