@@ -301,6 +301,7 @@ pub enum EffectType {
     /// Paints a brush stroke along one or more authored clip mask paths.
     MaskPathStroke,
     Scribble,
+    WriteOn,
     /// Deterministic native particle emitter and analytic compositor.
     ParticleSystem,
     Stabilizer,
@@ -426,6 +427,7 @@ impl EffectType {
             Self::CircleEllipse => "builtin.circle_ellipse".to_string(),
             Self::MaskPathStroke => "builtin.mask_path_stroke".to_string(),
             Self::Scribble => "builtin.scribble".to_string(),
+            Self::WriteOn => "builtin.write_on".to_string(),
             Self::ParticleSystem => "builtin.particle_system".to_string(),
             Self::Stabilizer => "builtin.stabilizer".to_string(),
             Self::Stroke => "builtin.stroke".to_string(),
@@ -592,6 +594,7 @@ impl EffectType {
             "builtin.circle_ellipse" => Self::CircleEllipse,
             "builtin.mask_path_stroke" => Self::MaskPathStroke,
             "builtin.scribble" => Self::Scribble,
+            "builtin.write_on" => Self::WriteOn,
             "builtin.particle_system" => Self::ParticleSystem,
             "builtin.stabilizer" => Self::Stabilizer,
             "builtin.stroke" => Self::Stroke,
@@ -759,6 +762,7 @@ impl EffectType {
             Self::Stroke => "轮廓描边",
             Self::MaskPathStroke => "蒙版路径描边",
             Self::Scribble => "涂写",
+            Self::WriteOn => "书写",
             Self::ParticleSystem => "粒子系统",
             Self::Stabilizer => "画面稳定器",
             Self::Fill => "填充",
@@ -926,7 +930,11 @@ impl EffectType {
             Self::Colorama => vec!["颜色", "调色"],
             Self::Grid => vec!["生成器"],
             Self::CircleEllipse => vec!["生成器"],
-            Self::Stroke | Self::MaskPathStroke | Self::Scribble | Self::ParticleSystem => {
+            Self::Stroke
+            | Self::MaskPathStroke
+            | Self::Scribble
+            | Self::WriteOn
+            | Self::ParticleSystem => {
                 vec!["生成器"]
             }
             Self::Fill => vec!["生成器"],
@@ -1083,6 +1091,7 @@ impl EffectType {
             Self::CircleEllipse => "circle_ellipse".to_string(),
             Self::MaskPathStroke => "mask_path_stroke".to_string(),
             Self::Scribble => "scribble".to_string(),
+            Self::WriteOn => "write_on".to_string(),
             Self::ParticleSystem => "particle_system".to_string(),
             Self::Stabilizer => "stabilizer".to_string(),
             Self::Stroke => "stroke".to_string(),
@@ -1620,7 +1629,11 @@ impl crate::AuthoringFootprint for EffectType {
             Self::Colorama => Ok(()),
             Self::Grid => Ok(()),
             Self::CircleEllipse => Ok(()),
-            Self::Stroke | Self::MaskPathStroke | Self::Scribble | Self::ParticleSystem => Ok(()),
+            Self::Stroke
+            | Self::MaskPathStroke
+            | Self::Scribble
+            | Self::WriteOn
+            | Self::ParticleSystem => Ok(()),
             Self::Stabilizer => Ok(()),
             Self::Fill => Ok(()),
             Self::Magnify => Ok(()),

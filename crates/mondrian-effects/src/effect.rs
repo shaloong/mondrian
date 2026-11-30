@@ -4,6 +4,7 @@ pub(crate) mod denoise;
 mod scribble;
 mod stabilizer;
 pub(crate) mod timewarp;
+mod write_on;
 
 use crate::execution::{CustomEffectFloatRenderProcessor, CustomEffectRenderProcessor};
 use crate::extension_contract::{
@@ -4116,7 +4117,7 @@ impl EffectDefinition {
     }
 }
 
-fn builtin_effect_types() -> [EffectType; 160] {
+fn builtin_effect_types() -> [EffectType; 161] {
     [
         EffectType::BasicCorrection,
         EffectType::WhiteBalance,
@@ -4215,6 +4216,7 @@ fn builtin_effect_types() -> [EffectType; 160] {
         EffectType::Stroke,
         EffectType::MaskPathStroke,
         EffectType::Scribble,
+        EffectType::WriteOn,
         EffectType::Fill,
         EffectType::Magnify,
         EffectType::DustScratches,
@@ -9349,6 +9351,7 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
         EffectType::ParticleSystem => define_particle_properties(&mut properties, &effect_type),
         EffectType::Stabilizer => stabilizer::define_properties(&mut properties),
         EffectType::Scribble => scribble::define_properties(&mut properties),
+        EffectType::WriteOn => write_on::define_properties(&mut properties),
         EffectType::PosterizeTime => {
             define_builtin_property(
                 &mut properties,
@@ -18290,6 +18293,9 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::Scribble, "angle") => ParameterUnit::Degrees,
         (EffectType::Scribble, "width" | "spacing" | "spacing_variation") => ParameterUnit::Pixels,
         (EffectType::Scribble, "start" | "end") => ParameterUnit::Percent,
+        (EffectType::WriteOn, "position" | "size") => ParameterUnit::Pixels,
+        (EffectType::WriteOn, "duration" | "spacing") => ParameterUnit::TimelineTime,
+        (EffectType::WriteOn, "hardness" | "opacity") => ParameterUnit::Normalized,
         (EffectType::Scribble, "opacity" | "curvature" | "curvature_variation") => {
             ParameterUnit::Normalized
         }
@@ -19162,7 +19168,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             ..cpu_linear
         },
-        EffectType::ParticleSystem => EffectExecutionContract {
+        EffectType::ParticleSystem | EffectType::WriteOn => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             ..cpu_linear
         },
@@ -19647,6 +19653,9 @@ fn finite_kernel_roi_contract(radius: f32) -> EffectRoiPropagation {
 }
 
 fn builtin_graph_preparer_for(effect_type: &EffectType) -> Option<EffectGraphPreparer> {
+    if *effect_type == EffectType::WriteOn {
+        return Some(Arc::new(|effect, _, _| write_on::prepare(effect)));
+    }
     if *effect_type == EffectType::Stabilizer {
         return Some(Arc::new(|effect, _, _| stabilizer::prepare(effect)));
     }
@@ -29857,6 +29866,7 @@ fn builtin_display_name(effect_type: &EffectType) -> &'static str {
         EffectType::Stroke => "轮廓描边",
         EffectType::MaskPathStroke => "蒙版路径描边",
         EffectType::Scribble => "涂写",
+        EffectType::WriteOn => "书写",
         EffectType::Fill => "填充",
         EffectType::DustScratches => "蒙尘与划痕",
         EffectType::ChangeToColor => "定向改色",
@@ -31279,6 +31289,7 @@ mod tests {
             EffectType::Stroke,
             EffectType::MaskPathStroke,
             EffectType::Scribble,
+            EffectType::WriteOn,
             EffectType::Fill,
             EffectType::Magnify,
             EffectType::DustScratches,

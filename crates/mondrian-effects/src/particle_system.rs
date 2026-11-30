@@ -15,6 +15,8 @@ const MAX_LIFETIME: i128 = 30;
 const RATE_SCALE: i128 = 1_000_000;
 /// Ratio of the native ellipse's minor to major radius.
 pub const PARTICLE_ELLIPSE_ASPECT: f32 = 0.75;
+/// Maximum ordered tile index size for the brush modes.
+pub const PARTICLE_BRUSH_INDEX_BYTES: u64 = 16 * 1024 * 1024;
 
 pub(crate) const PARTICLE_GROUP: &str = "粒子系统";
 pub(crate) const PARTICLE_SHAPE_OPTIONS: &[(&str, &str)] = &[
@@ -370,6 +372,12 @@ pub enum ParticleBlend {
     Screen,
     /// Overlay the particle over the backdrop.
     Overlay,
+    /// Draw brush impressions over the source.
+    BrushOver,
+    /// Draw brush impressions over transparency.
+    BrushIsolate,
+    /// Multiply source coverage by the accumulated brush coverage.
+    BrushReveal,
 }
 
 impl ParticleBlend {
@@ -380,7 +388,15 @@ impl ParticleBlend {
             Self::Normal => 1,
             Self::Screen => 2,
             Self::Overlay => 3,
+            Self::BrushOver => 4,
+            Self::BrushIsolate => 5,
+            Self::BrushReveal => 6,
         }
+    }
+
+    /// Whether an empty layout still writes transparent pixels.
+    pub const fn clears_unpainted(self) -> bool {
+        matches!(self, Self::BrushIsolate | Self::BrushReveal)
     }
 }
 
@@ -468,6 +484,17 @@ pub struct Particle {
     pub orientation: [f32; 2],
     /// Straight working-space RGBA, frozen at birth.
     pub color: [f32; 4],
+    /// Circular brush profile and sample-pixel position for an authored impression.
+    pub brush: Option<BrushImpression>,
+}
+
+/// Payload carried only by authored circular marks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BrushImpression {
+    /// Position in unscaled source samples, measured from the raster edge.
+    pub position: [f32; 2],
+    /// Fraction of the radius occupied by the solid center.
+    pub hardness: f32,
 }
 
 impl Particle {
@@ -478,6 +505,11 @@ impl Particle {
         self.radius.to_bits().hash(state);
         self.orientation.map(f32::to_bits).hash(state);
         self.color.map(f32::to_bits).hash(state);
+        if let Some(brush) = self.brush {
+            "brush".hash(state);
+            brush.position.map(f32::to_bits).hash(state);
+            brush.hardness.to_bits().hash(state);
+        }
     }
 }
 
@@ -621,6 +653,7 @@ fn particle_at(
         radius: radius as f32,
         orientation: [cosine as f32, sine as f32],
         color,
+        brush: None,
     })
 }
 
@@ -648,6 +681,8 @@ pub struct RasterParticle {
     pub color: [f32; 4],
     /// Clipped conservative footprint, in complete-frame coordinates.
     pub bounds: EffectPixelRoi,
+    /// Circular brush hardness or `None` for an elliptical particle.
+    pub brush_hardness: Option<f32>,
 }
 
 /// The actual-grid geometry used for both clipped CPU draws and device indexing.
@@ -725,14 +760,29 @@ impl ParticleRaster {
             {
                 return Err(ParticleError::InvalidRaster);
             }
+            if p.brush.is_some_and(|brush| {
+                !brush.position.into_iter().all(f32::is_finite)
+                    || !(0.0..=0.95).contains(&brush.hardness)
+            }) {
+                return Err(ParticleError::InvalidRaster);
+            }
             if p.color[3] <= 0.0 || p.radius <= 0.0 {
                 continue;
             }
             let center = std::array::from_fn::<_, 2, _>(|i| {
-                f64::from(p.anchor[i]) * f64::from(limits[i]) + f64::from(p.offset[i]) / physical[i]
+                if let Some(brush) = p.brush {
+                    f64::from(brush.position[i]) * scale[i]
+                } else {
+                    f64::from(p.anchor[i]) * f64::from(limits[i])
+                        + f64::from(p.offset[i]) / physical[i]
+                }
             });
-            let support =
-                f64::from(p.radius) + f64::from(antialias_radius / PARTICLE_ELLIPSE_ASPECT);
+            let shape_aspect = if p.brush.is_some() {
+                1.0
+            } else {
+                PARTICLE_ELLIPSE_ASPECT
+            };
+            let support = f64::from(p.radius) + f64::from(antialias_radius / shape_aspect);
             let limits = std::array::from_fn::<_, 2, _>(|i| {
                 let r = support / physical[i];
                 let clip = |value: f64| value.clamp(0.0, f64::from(limits[i])) as u32;
@@ -751,6 +801,7 @@ impl ParticleRaster {
                     orientation: p.orientation,
                     color: p.color,
                     bounds,
+                    brush_hardness: p.brush.map(|brush| brush.hardness),
                 });
             }
         }
@@ -857,6 +908,15 @@ impl ParticleRaster {
         if pixels.is_empty() {
             return Ok(());
         }
+        if mode == ParticleBlend::BrushReveal && !self.particles.is_empty() {
+            return self.reveal_brush_region(pixels, roi, checkpoint);
+        }
+        if mode.clears_unpainted() {
+            for row in pixels.chunks_exact_mut(width) {
+                checkpoint().map_err(ControlledParticleError::Caller)?;
+                row.fill([0.0; 4]);
+            }
+        }
         for p in &self.particles {
             checkpoint().map_err(ControlledParticleError::Caller)?;
             let x0 = roi.x().max(p.bounds.x());
@@ -888,6 +948,14 @@ impl ParticleRaster {
     fn coverage(&self, particle: &RasterParticle, position: [f32; 2]) -> f32 {
         let dx = (position[0] - particle.center[0]) * self.physical_per_sample[0];
         let dy = (position[1] - particle.center[1]) * self.physical_per_sample[1];
+        if let Some(hardness) = particle.brush_hardness {
+            let radius = particle.radius;
+            let aa = self.antialias_radius;
+            let distance = (dx * dx + dy * dy).sqrt();
+            let softness = (radius * (1.0 - hardness)).max(aa);
+            return ((radius + aa - distance) / (softness + aa)).clamp(0.0, 1.0)
+                * (radius * radius / (aa * aa)).min(1.0);
+        }
         let [cosine, sine] = particle.orientation;
         let x = cosine * dx + sine * dy;
         let y = cosine * dy - sine * dx;
@@ -899,6 +967,43 @@ impl ParticleRaster {
             / (self.antialias_radius * self.antialias_radius))
             .min(1.0);
         (0.5 - 0.5 * distance / self.antialias_radius).clamp(0.0, 1.0) * weight
+    }
+
+    fn reveal_brush_region<E>(
+        &self,
+        pixels: &mut [[f32; 4]],
+        roi: EffectPixelRoi,
+        mut checkpoint: impl FnMut() -> Result<(), E>,
+    ) -> Result<(), ControlledParticleError<E>> {
+        let index = self.tile_index(PARTICLE_BRUSH_INDEX_BYTES, &mut checkpoint)?;
+        let width = roi.width() as usize;
+        for (line, row) in pixels.chunks_exact_mut(width).enumerate() {
+            let y = roi.y() + line as u32;
+            checkpoint().map_err(ControlledParticleError::Caller)?;
+            for (column, pixel) in row.iter_mut().enumerate() {
+                let x = roi.x() + column as u32;
+                let slot =
+                    ((y / PARTICLE_TILE_SIZE) * index.columns() + x / PARTICLE_TILE_SIZE) as usize;
+                let mut coverage = 0.0;
+                let candidates =
+                    &index.words()[index.words()[slot] as usize..index.words()[slot + 1] as usize];
+                for batch in candidates.chunks(4096) {
+                    checkpoint().map_err(ControlledParticleError::Caller)?;
+                    for &item in batch {
+                        let brush = &self.particles[item as usize];
+                        let alpha =
+                            self.coverage(brush, [x as f32 + 0.5, y as f32 + 0.5]) * brush.color[3];
+                        coverage = alpha + coverage * (1.0 - alpha);
+                    }
+                }
+                if coverage > 0.0 {
+                    pixel[3] *= coverage;
+                } else {
+                    *pixel = [0.0; 4];
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -921,9 +1026,14 @@ fn blend_particle(base: [f32; 4], color: [f32; 4], coverage: f32, mode: Particle
                 output_alpha,
             ];
         }
-        ParticleBlend::Normal => BlendMode::Normal,
+        ParticleBlend::Normal | ParticleBlend::BrushOver | ParticleBlend::BrushIsolate => {
+            BlendMode::Normal
+        }
         ParticleBlend::Screen => BlendMode::Screen,
         ParticleBlend::Overlay => BlendMode::Overlay,
+        ParticleBlend::BrushReveal => {
+            unreachable!("reveal accumulates the mask before compositing")
+        }
     };
     blend_rgba_f32_pixel(base, color, coverage, mode)
 }
