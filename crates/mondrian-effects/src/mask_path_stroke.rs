@@ -12,6 +12,9 @@ use glam::DVec2;
 use mondrian_core::{ExecutionCancellationToken, ImageSampling};
 use std::mem::{size_of, size_of_val};
 
+mod hatch;
+pub(crate) use hatch::{ScribbleHatch, SCRIBBLE_MIN_SIZE};
+
 /// Maximum number of resolved shapes, including empty ones.
 pub const MASK_PATH_STROKE_MAX_PATHS: usize = 1_024;
 /// Aggregate authored Bezier point limit, in addition to the per-mask limit.
@@ -44,6 +47,7 @@ pub const MASK_PATH_STROKE_MAX_RETAINED_BYTES: usize = size_of::<MaskPathStrokeL
 pub const MASK_PATH_STROKE_MAX_PREPARE_SCRATCH_BYTES: usize =
     2 * MASK_PATH_STROKE_MAX_FLATTENED_VERTICES * size_of::<Vertex>()
         + MASK_PATH_STROKE_MAX_PATHS * size_of::<FlatPath>();
+pub(crate) const SCRIBBLE_EXTRA_PREPARE_BYTES: usize = hatch::EXTRA_PREPARE_BYTES;
 
 const LEAF_PRIMITIVES: usize = 8;
 const CHECKPOINT_STRIDE: usize = 4_096;
@@ -239,6 +243,7 @@ pub struct MaskPathStrokeLayout {
     extent: EffectFrameExtent,
     pixel_scale: [f32; 2],
     grade: StrokeGrade,
+    isolate: bool,
     primitives: Vec<MaskPathStrokePrimitive>,
     nodes: Vec<MaskPathStrokeBvhNode>,
 }
@@ -270,6 +275,18 @@ impl MaskPathStrokeLayout {
         controls: MaskPathStrokeControls,
         checkpoint: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<Self, ControlledMaskPathStrokeError<E>> {
+        Self::prepare_with_hatch(shapes, extent, sampling, grade, controls, None, checkpoint)
+    }
+
+    pub(crate) fn prepare_with_hatch<E>(
+        shapes: &[MaskShape],
+        extent: EffectFrameExtent,
+        sampling: ImageSampling,
+        grade: StrokeGrade,
+        controls: MaskPathStrokeControls,
+        hatch: Option<ScribbleHatch>,
+        checkpoint: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Self, ControlledMaskPathStrokeError<E>> {
         let mut work = Work::new(checkpoint);
         work.check()?;
         let [sx, sy] = sampling.render_scale();
@@ -291,6 +308,7 @@ impl MaskPathStrokeLayout {
             extent,
             pixel_scale,
             grade,
+            isolate: hatch.is_some() && grade.paint_style() != crate::StrokePaintStyle::OnOriginal,
             primitives: Vec::new(),
             nodes: Vec::new(),
         };
@@ -303,7 +321,12 @@ impl MaskPathStrokeLayout {
         }
         checked_position(physical_extent)?;
         admit_shapes(shapes, &mut work)?;
-        layout.primitives = make_primitives(shapes, physical_extent, grade, controls, &mut work)?;
+        layout.primitives = match hatch {
+            Some(hatch) => {
+                hatch::make_primitives(shapes, physical_extent, controls, hatch, &mut work)?
+            }
+            None => make_primitives(shapes, physical_extent, grade, controls, &mut work)?,
+        };
         if !layout.primitives.is_empty() {
             let leaf_capacity =
                 (layout.primitives.len().next_power_of_two() / LEAF_PRIMITIVES).max(1);
@@ -341,7 +364,12 @@ impl MaskPathStrokeLayout {
 
     /// A passthrough layout requires no raster computation or GPU bindings.
     pub fn is_empty(&self) -> bool {
-        self.primitives.is_empty()
+        self.primitives.is_empty() && !self.isolate
+    }
+
+    /// Whether pixels outside the brush coverage are transparent.
+    pub const fn isolates_coverage(&self) -> bool {
+        self.isolate
     }
 
     /// Final capsules/dabs, reordered into consecutive index leaf ranges.
@@ -356,10 +384,7 @@ impl MaskPathStrokeLayout {
 
     /// Actual payload bytes (primitive buffer, node buffer) before device alignment.
     pub fn gpu_storage_bytes(&self) -> [u64; 2] {
-        [
-            size_of_val(self.primitives()) as u64,
-            size_of_val(self.nodes()) as u64,
-        ]
+        [size_of_val(self.primitives()), size_of_val(self.nodes())].map(|size| size as u64)
     }
 
     /// Logical heap capacity plus the layout value. No pixel or traversal heap is needed.
@@ -416,6 +441,13 @@ impl MaskPathStrokeLayout {
         if self.is_empty() || pixels.is_empty() {
             return Ok(());
         }
+        if self.primitives.is_empty() {
+            for row in pixels.chunks_exact_mut(region.width() as usize) {
+                work.check()?;
+                row.fill([0.0; 4]);
+            }
+            return Ok(());
+        }
         let mut pixels = pixels.iter_mut();
         for y in region.y()..y_end {
             for x in region.x()..x_end {
@@ -424,6 +456,8 @@ impl MaskPathStrokeLayout {
                 let pixel = pixels.next().expect("ROI pixel count checked");
                 if coverage > 0.0 {
                     *pixel = self.grade.blend(*pixel, coverage);
+                } else if self.isolate {
+                    *pixel = [0.0; 4];
                 }
             }
         }
@@ -467,7 +501,9 @@ impl MaskPathStrokeLayout {
     }
 }
 
-fn token_checkpoint(cancellation: &ExecutionCancellationToken) -> Result<(), MaskPathStrokeError> {
+pub(crate) fn token_checkpoint(
+    cancellation: &ExecutionCancellationToken,
+) -> Result<(), MaskPathStrokeError> {
     if cancellation.is_canceled() {
         Err(MaskPathStrokeError::Canceled)
     } else {
@@ -475,7 +511,7 @@ fn token_checkpoint(cancellation: &ExecutionCancellationToken) -> Result<(), Mas
     }
 }
 
-fn flatten_token_error(
+pub(crate) fn flatten_token_error(
     error: ControlledMaskPathStrokeError<MaskPathStrokeError>,
 ) -> MaskPathStrokeError {
     match error {

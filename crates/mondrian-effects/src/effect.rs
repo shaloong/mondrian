@@ -1,6 +1,7 @@
 //! 效果节点抽象
 
 pub(crate) mod denoise;
+mod scribble;
 mod stabilizer;
 pub(crate) mod timewarp;
 
@@ -4115,7 +4116,7 @@ impl EffectDefinition {
     }
 }
 
-fn builtin_effect_types() -> [EffectType; 159] {
+fn builtin_effect_types() -> [EffectType; 160] {
     [
         EffectType::BasicCorrection,
         EffectType::WhiteBalance,
@@ -4213,6 +4214,7 @@ fn builtin_effect_types() -> [EffectType; 159] {
         EffectType::CircleEllipse,
         EffectType::Stroke,
         EffectType::MaskPathStroke,
+        EffectType::Scribble,
         EffectType::Fill,
         EffectType::Magnify,
         EffectType::DustScratches,
@@ -9346,6 +9348,7 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
         EffectType::Timewarp => timewarp::define_properties(&mut properties),
         EffectType::ParticleSystem => define_particle_properties(&mut properties, &effect_type),
         EffectType::Stabilizer => stabilizer::define_properties(&mut properties),
+        EffectType::Scribble => scribble::define_properties(&mut properties),
         EffectType::PosterizeTime => {
             define_builtin_property(
                 &mut properties,
@@ -18284,6 +18287,12 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::Stabilizer, "smoothness" | "max_zoom" | "additional_zoom") => {
             ParameterUnit::Percent
         }
+        (EffectType::Scribble, "angle") => ParameterUnit::Degrees,
+        (EffectType::Scribble, "width" | "spacing" | "spacing_variation") => ParameterUnit::Pixels,
+        (EffectType::Scribble, "start" | "end") => ParameterUnit::Percent,
+        (EffectType::Scribble, "opacity" | "curvature" | "curvature_variation") => {
+            ParameterUnit::Normalized
+        }
         (EffectType::ParticleSystem, "emitter_size" | "size") => ParameterUnit::Pixels,
         (EffectType::ParticleSystem, "direction" | "spread" | "rotation" | "rotation_random") => {
             ParameterUnit::Degrees
@@ -19162,7 +19171,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
         },
-        EffectType::MaskPathStroke => EffectExecutionContract {
+        EffectType::MaskPathStroke | EffectType::Scribble => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             // Brush coverage depends on authored geometry, not neighboring source pixels.
             ..cpu_linear
@@ -24561,6 +24570,7 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
                 Ok(())
             }))
         }
+        EffectType::Scribble => Some(scribble::graph_builder()),
         EffectType::MaskPathStroke => {
             let [path, all_masks, sequential, color, size, hardness, opacity, start, end, spacing, paint_style] =
                 [
@@ -29846,6 +29856,7 @@ fn builtin_display_name(effect_type: &EffectType) -> &'static str {
         EffectType::CircleEllipse => "圆形与椭圆",
         EffectType::Stroke => "轮廓描边",
         EffectType::MaskPathStroke => "蒙版路径描边",
+        EffectType::Scribble => "涂写",
         EffectType::Fill => "填充",
         EffectType::DustScratches => "蒙尘与划痕",
         EffectType::ChangeToColor => "定向改色",
@@ -31267,6 +31278,7 @@ mod tests {
             EffectType::CircleEllipse,
             EffectType::Stroke,
             EffectType::MaskPathStroke,
+            EffectType::Scribble,
             EffectType::Fill,
             EffectType::Magnify,
             EffectType::DustScratches,

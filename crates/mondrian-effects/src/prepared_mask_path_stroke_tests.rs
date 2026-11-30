@@ -56,6 +56,159 @@ fn draws(graph: &CompiledEffectGraph) -> usize {
 }
 
 #[test]
+fn scribble_roundtrips_exact_mask_binding_and_seed_changes_graph_identity() {
+    let key = TimelineTime::new(1, 3).unwrap();
+    let mut selected = mask(0.1);
+    selected.set_shape_animation_enabled(true, TimelineTime::ZERO).unwrap();
+    selected
+        .write_shape(key, rectangle_shape(0.5), MaskShapeInterpolation::Hold)
+        .unwrap();
+    let mut scribble = instantiate_effect_node(EffectType::Scribble).unwrap();
+    assert_eq!(
+        draws(&prepare(&scribble, &[]).unwrap().evaluate(key).unwrap()),
+        0
+    );
+    set(
+        &mut scribble,
+        "path",
+        PropertyValue::MaskReference(Some(selected.id)),
+    );
+    let program = prepare(&scribble, std::slice::from_ref(&selected)).unwrap();
+    let resolved = program.evaluate(key).unwrap();
+    assert_eq!(draws(&resolved), 1);
+    assert_ne!(
+        resolved.identity(),
+        program.evaluate(TimelineTime::ZERO).unwrap().identity()
+    );
+    let clone: EffectNode =
+        serde_json::from_slice(&serde_json::to_vec(&scribble).unwrap()).unwrap();
+    assert_eq!(
+        resolved.identity(),
+        prepare(&clone, std::slice::from_ref(&selected))
+            .unwrap()
+            .evaluate(key)
+            .unwrap()
+            .identity()
+    );
+    set(&mut scribble, "seed", PropertyValue::Int(2));
+    assert_ne!(
+        resolved.identity(),
+        prepare(&scribble, std::slice::from_ref(&selected))
+            .unwrap()
+            .evaluate(key)
+            .unwrap()
+            .identity()
+    );
+    assert!(prepare(&scribble, &[]).is_err());
+    selected = MaskComponent::new(
+        "open".into(),
+        crate::MaskEvaluation {
+            shape: MaskShape::Path {
+                points: vec![mondrian_core::mask_data::BezierPoint::new(glam::Vec2::ZERO)],
+                closed: false,
+            },
+            ..Default::default()
+        },
+    );
+    set(
+        &mut scribble,
+        "path",
+        PropertyValue::MaskReference(Some(selected.id)),
+    );
+    assert!(
+        matches!(prepare(&scribble, &[selected]), Err(EffectGraphBuildError::InvalidAuthorState { reason, .. }) if reason.contains("closed"))
+    );
+}
+
+#[test]
+fn scribble_fills_both_concave_spans_and_leaves_the_gap_transparent() {
+    use crate::{
+        apply_compiled_effect_graph_rgba_f32, EffectColorDomain, EffectFloatFrameView,
+        EffectFrameExtent, EffectValueFormat, EffectWorkingPrecision,
+    };
+    use mondrian_core::{ColorFrameAlpha, ImageSampling};
+
+    let selected = MaskComponent::new(
+        "concave stencil".into(),
+        crate::MaskEvaluation {
+            shape: MaskShape::Path {
+                points: [
+                    (0.1, 0.1),
+                    (0.9, 0.1),
+                    (0.9, 0.9),
+                    (0.7, 0.9),
+                    (0.7, 0.3),
+                    (0.3, 0.3),
+                    (0.3, 0.9),
+                    (0.1, 0.9),
+                ]
+                .into_iter()
+                .map(|(x, y)| mondrian_core::mask_data::BezierPoint::new(glam::Vec2::new(x, y)))
+                .collect(),
+                closed: true,
+            },
+            ..Default::default()
+        },
+    );
+    let mut selected = selected;
+    selected.participation = MaskParticipation::EffectOnly;
+    let mut scribble = instantiate_effect_node(EffectType::Scribble).unwrap();
+    set(
+        &mut scribble,
+        "path",
+        PropertyValue::MaskReference(Some(selected.id)),
+    );
+    for control in [
+        "angle",
+        "curvature",
+        "curvature_variation",
+        "spacing_variation",
+    ] {
+        set(&mut scribble, control, PropertyValue::Float(0.0));
+    }
+    set(
+        &mut scribble,
+        "color",
+        PropertyValue::Color(mondrian_core::Color { r: 1.7, g: -0.12, b: 0.63, a: 0.5 }),
+    );
+    let source = vec![[0.27, 1.2, 0.0, 0.4]; 10000];
+    let format = EffectValueFormat::new(
+        EffectWorkingPrecision::Float32,
+        EffectColorDomain::SceneLinearRgb,
+        ColorFrameAlpha::StraightCoverage,
+    );
+    let render = |scribble: &EffectNode| {
+        let graph = prepare(scribble, std::slice::from_ref(&selected))
+            .unwrap()
+            .evaluate(TimelineTime::ZERO)
+            .unwrap();
+        apply_compiled_effect_graph_rgba_f32(
+            EffectFloatFrameView::new(
+                EffectFrameExtent::new(100, 100),
+                format,
+                ImageSampling::UNIT_SQUARE,
+                &source,
+            ),
+            &graph,
+            0,
+        )
+        .unwrap()
+    };
+    let output = render(&scribble);
+    for x in [20, 80] {
+        assert_eq!(output.pixels()[62 * 100 + x], [1.7, -0.12, 0.63, 0.5]);
+    }
+    assert_eq!(output.pixels()[62 * 100 + 50], [0.0; 4]);
+    assert!(
+        output.pixels()[65 * 100 + 89][3] > 0.2,
+        "neighboring strokes connect along the mask edge"
+    );
+    assert_eq!(output.pixels()[65 * 100 + 50], [0.0; 4]);
+    set(&mut scribble, "end", PropertyValue::Float(0.0));
+    assert!(render(&scribble).pixels().iter().all(|&pixel| pixel == [0.0; 4]));
+}
+
+#[test]
 fn mask_path_stroke_resolves_an_exact_hold_key_by_id_and_ignores_unrelated_masks() {
     let key = TimelineTime::new(1, 3).unwrap();
     let before = TimelineTime::new(1, 4).unwrap();

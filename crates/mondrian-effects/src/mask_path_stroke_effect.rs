@@ -10,8 +10,9 @@ use mondrian_core::{ExecutionCancellationToken, ImageSampling};
 use crate::{
     mask::MaskShape,
     mask_path_stroke::{
-        ControlledMaskPathStrokeError, MaskPathStrokeControls, MaskPathStrokeError,
-        MaskPathStrokeLayout,
+        flatten_token_error, token_checkpoint, ControlledMaskPathStrokeError,
+        MaskPathStrokeControls, MaskPathStrokeError, MaskPathStrokeLayout, ScribbleHatch,
+        SCRIBBLE_EXTRA_PREPARE_BYTES,
     },
     EffectFrameExtent, StrokeGrade,
 };
@@ -22,6 +23,7 @@ pub struct MaskPathStrokeGeometry {
     shapes: Arc<[MaskShape]>,
     grade: StrokeGrade,
     controls: MaskPathStrokeControls,
+    hatch: Option<ScribbleHatch>,
 }
 
 impl MaskPathStrokeGeometry {
@@ -30,7 +32,34 @@ impl MaskPathStrokeGeometry {
         grade: StrokeGrade,
         controls: MaskPathStrokeControls,
     ) -> Self {
-        Self { shapes: shapes.into(), grade, controls }
+        Self {
+            shapes: shapes.into(),
+            grade,
+            controls,
+            hatch: None,
+        }
+    }
+
+    pub(crate) fn scribble(
+        shape: MaskShape,
+        grade: StrokeGrade,
+        controls: MaskPathStrokeControls,
+        hatch: ScribbleHatch,
+    ) -> Self {
+        Self {
+            shapes: [shape].into(),
+            grade,
+            controls,
+            hatch: Some(hatch),
+        }
+    }
+
+    pub(crate) fn extra_prepare_bytes(&self) -> usize {
+        if self.hatch.is_some() {
+            SCRIBBLE_EXTRA_PREPARE_BYTES
+        } else {
+            0
+        }
     }
 
     /// Prepare analytic brush geometry on the actual input pixel grid.
@@ -40,14 +69,8 @@ impl MaskPathStrokeGeometry {
         sampling: ImageSampling,
         cancellation: &ExecutionCancellationToken,
     ) -> Result<MaskPathStrokeLayout, MaskPathStrokeError> {
-        MaskPathStrokeLayout::prepare(
-            &self.shapes,
-            extent,
-            sampling,
-            self.grade,
-            self.controls,
-            cancellation,
-        )
+        self.prepare_controlled(extent, sampling, &mut || token_checkpoint(cancellation))
+            .map_err(flatten_token_error)
     }
 
     pub(crate) fn prepare_controlled<E>(
@@ -56,17 +79,21 @@ impl MaskPathStrokeGeometry {
         sampling: ImageSampling,
         checkpoint: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<MaskPathStrokeLayout, ControlledMaskPathStrokeError<E>> {
-        MaskPathStrokeLayout::prepare_controlled(
+        MaskPathStrokeLayout::prepare_with_hatch(
             &self.shapes,
             extent,
             sampling,
             self.grade,
             self.controls,
+            self.hatch,
             checkpoint,
         )
     }
 
     pub(crate) fn is_identity(&self) -> bool {
+        if self.hatch.is_some() && self.grade.paint_style() != crate::StrokePaintStyle::OnOriginal {
+            return false;
+        }
         self.shapes.is_empty()
             || self.grade.is_identity()
             || self.controls.end_percent() <= self.controls.start_percent()
@@ -88,5 +115,9 @@ impl MaskPathStrokeGeometry {
         self.controls.start_percent().to_bits().hash(state);
         self.controls.end_percent().to_bits().hash(state);
         self.controls.spacing_percent().to_bits().hash(state);
+        if let Some(hatch) = self.hatch {
+            "scribble-hatch".hash(state);
+            hatch.hash_signature(state);
+        }
     }
 }

@@ -1386,11 +1386,13 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
         EffectRenderOp::ParticleSystem { particles, .. } => particles
             .len()
             .saturating_mul(std::mem::size_of::<crate::particle_system::RasterParticle>()),
-        EffectRenderOp::MaskPathStroke { .. } => {
+        EffectRenderOp::MaskPathStroke { geometry } => {
             use crate::mask_path_stroke::{
                 MASK_PATH_STROKE_MAX_PREPARE_SCRATCH_BYTES, MASK_PATH_STROKE_MAX_RETAINED_BYTES,
             };
-            MASK_PATH_STROKE_MAX_PREPARE_SCRATCH_BYTES + MASK_PATH_STROKE_MAX_RETAINED_BYTES
+            MASK_PATH_STROKE_MAX_PREPARE_SCRATCH_BYTES
+                + MASK_PATH_STROKE_MAX_RETAINED_BYTES
+                + geometry.extra_prepare_bytes()
         }
         EffectRenderOp::Smear { grade } | EffectRenderOp::Reshape { grade } => {
             grade.preparation_scratch_bytes(crate::EffectFrameExtent::new(width, height))

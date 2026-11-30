@@ -166,6 +166,15 @@ impl StrokeGrade {
         })
     }
 
+    /// Replace the normalized default ink with finite scene-linear ink.
+    pub(crate) fn with_finite_ink(mut self, color: [f32; 3]) -> Result<Self, StrokeError> {
+        if !color.into_iter().all(f32::is_finite) {
+            return Err(StrokeError::InvalidColor);
+        }
+        self.color = color;
+        Ok(self)
+    }
+
     /// Ink colour.
     #[must_use]
     pub const fn color(self) -> [f32; 3] {
