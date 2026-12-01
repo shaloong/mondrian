@@ -3971,6 +3971,7 @@ fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::AcesTransform { .. } => "aces_transform",
         crate::EffectRenderOp::LightSweep { .. } => "light_sweep",
         crate::EffectRenderOp::Shape { .. } => "shape",
+        crate::EffectRenderOp::SolidComposite { .. } => "solid_composite",
         crate::EffectRenderOp::Beam { .. } => "beam",
         crate::EffectRenderOp::Strobe { .. } => "strobe",
         crate::EffectRenderOp::Highlight { .. } => "highlight",

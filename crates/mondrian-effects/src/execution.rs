@@ -3355,6 +3355,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::AcesTransform { .. } => "aces_transform",
         EffectRenderOp::LightSweep { .. } => "light_sweep",
         EffectRenderOp::Shape { .. } => "shape",
+        EffectRenderOp::SolidComposite { .. } => "solid_composite",
         EffectRenderOp::Beam { .. } => "beam",
         EffectRenderOp::Strobe { .. } => "strobe",
         EffectRenderOp::Highlight { .. } => "highlight",

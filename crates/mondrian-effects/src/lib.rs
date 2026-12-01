@@ -270,6 +270,7 @@ pub mod selective_color;
 pub mod shape;
 pub mod shift_channels;
 pub mod smart_blur;
+pub mod solid_composite;
 pub mod stabilization;
 pub mod star_burst;
 pub(crate) mod straight_alpha;
@@ -840,6 +841,7 @@ pub use smart_blur::{
     SMART_BLUR_DEFAULT_RADIUS_PIXELS, SMART_BLUR_DEFAULT_THRESHOLD, SMART_BLUR_EDGE_GAIN,
     SMART_BLUR_MAX_THRESHOLD, SMART_BLUR_MIN_THRESHOLD,
 };
+pub use solid_composite::{solid_composite_frame_f32, SolidCompositeError, SolidCompositeGrade};
 pub use spherize::{
     spherize_frame_f32, SpherizeError, SpherizeGrade, SPHERIZE_MAX_RADIUS_PIXELS,
     SPHERIZE_MIN_RADIUS_PIXELS,

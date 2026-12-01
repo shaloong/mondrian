@@ -623,6 +623,12 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
+        EffectRenderOp::SolidComposite { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "solid_composite",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::Shape { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: "shape",
@@ -1622,6 +1628,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         | EffectRenderOp::MaskPathStroke { .. }
         | EffectRenderOp::ParticleSystem { .. }
         | EffectRenderOp::Shape { .. }
+        | EffectRenderOp::SolidComposite { .. }
         | EffectRenderOp::Beam { .. }
         | EffectRenderOp::Strobe { .. }
         | EffectRenderOp::Lut3D { .. } => 0,
@@ -3008,6 +3015,12 @@ fn apply_render_op_f32_region_impl<E>(
                 height as usize,
                 grade,
                 checkpoint,
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::SolidComposite { grade } => {
+            crate::solid_composite::apply_solid_composite_f32_controlled(
+                working, grade, checkpoint,
             )?;
             Ok(true)
         }

@@ -3023,6 +3023,7 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         EffectRenderOp::SpatialGrain { .. } => 157,
         EffectRenderOp::TemporalFrameResample { .. } => 158,
         EffectRenderOp::Shape { .. } => 154,
+        EffectRenderOp::SolidComposite { .. } => 161,
         EffectRenderOp::GrowBounds { .. } => 119,
         EffectRenderOp::Smear { .. } => 122,
         EffectRenderOp::Reshape { .. } => 123,
@@ -5641,6 +5642,7 @@ fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::PictureInPicture { .. }
             | crate::EffectRenderOp::InnerOuterKey { .. }
             | crate::EffectRenderOp::Shape { .. }
+            | crate::EffectRenderOp::SolidComposite { .. }
             | crate::EffectRenderOp::ChannelCombiner { .. }
             | crate::EffectRenderOp::SetMatte { .. }
             | crate::EffectRenderOp::Grid { .. }

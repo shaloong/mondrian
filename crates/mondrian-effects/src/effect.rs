@@ -1474,6 +1474,10 @@ pub enum EffectRenderOp {
         /// The nine authored controls.
         grade: crate::InnerOuterKeyGrade,
     },
+    /// Composite the input over a scene-linear solid.
+    SolidComposite {
+        grade: crate::SolidCompositeGrade,
+    },
     /// Shape: draws a rectangle, circle, ellipse, polygon, star or line with
     /// fill and stroke, composited against the source.
     Shape {
@@ -1998,6 +2002,9 @@ impl std::fmt::Debug for EffectRenderOp {
                 formatter.debug_struct("InnerOuterKey").field("grade", grade).finish()
             }
             Self::Shape { grade } => formatter.debug_struct("Shape").field("grade", grade).finish(),
+            Self::SolidComposite { grade } => {
+                formatter.debug_struct("SolidComposite").field("grade", grade).finish()
+            }
             Self::ChromaticAberrationRemoval { grade } => formatter
                 .debug_struct("ChromaticAberrationRemoval")
                 .field("grade", grade)
@@ -3271,6 +3278,10 @@ impl EffectRenderOp {
                 // pixels, so the grade hashes every one of them.
                 grade.hash_state(state);
             }
+            EffectRenderOp::SolidComposite { grade } => {
+                161u8.hash(state);
+                grade.hash_state(state);
+            }
             EffectRenderOp::Shape { grade } => {
                 154u8.hash(state);
                 // Every geometry, colour and boolean control changes the pixels,
@@ -3584,6 +3595,7 @@ impl EffectRenderOp {
             EffectRenderOp::PictureInPicture { .. } => 5,
             EffectRenderOp::InnerOuterKey { .. } => 4,
             EffectRenderOp::Shape { .. } => 1,
+            EffectRenderOp::SolidComposite { .. } => 1,
             EffectRenderOp::BilateralBlur { .. } => 12,
             EffectRenderOp::ChromaticAberrationRemoval { .. } => 3,
             EffectRenderOp::Basic3D { .. } | EffectRenderOp::CameraView { .. } => 5,
@@ -4118,7 +4130,7 @@ impl EffectDefinition {
     }
 }
 
-fn builtin_effect_types() -> [EffectType; 162] {
+fn builtin_effect_types() -> [EffectType; 163] {
     [
         EffectType::BasicCorrection,
         EffectType::WhiteBalance,
@@ -4281,6 +4293,7 @@ fn builtin_effect_types() -> [EffectType; 162] {
         EffectType::Beam,
         EffectType::InnerOuterKey,
         EffectType::Shape,
+        EffectType::SolidComposite,
         EffectType::Denoise,
     ]
 }
@@ -17162,6 +17175,54 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                 Some(1.0),
             );
         }
+        EffectType::SolidComposite => {
+            const GROUP: &str = "固态层合成";
+            for (key, label) in [
+                ("source_opacity", "源不透明度"),
+                ("opacity", "纯色不透明度"),
+            ] {
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    key,
+                    GROUP,
+                    label,
+                    PropertyValue::Float(100.0),
+                    Some(0.0),
+                    Some(100.0),
+                    Some(0.1),
+                );
+            }
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "color",
+                GROUP,
+                "纯色",
+                PropertyValue::Color(mondrian_core::Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }),
+                None,
+                None,
+                None,
+            );
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "blend_mode",
+                GROUP,
+                "混合模式",
+                "normal",
+                crate::solid_composite::MODES
+                    .iter()
+                    .map(|(key, label, _)| {
+                        ParameterEnumOption::new(
+                            *key,
+                            *label,
+                            format!("mondrian.effect.solid_composite.blend_mode.{key}"),
+                        )
+                    })
+                    .collect(),
+            );
+        }
         EffectType::Shape => {
             const GROUP: &str = "形状";
             // The fourteen authored values mirror the kernel: the outline and
@@ -18758,6 +18819,7 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::Shape, "size" | "corner_radius" | "stroke_width") => ParameterUnit::Pixels,
         (EffectType::Shape, "position") => ParameterUnit::Normalized,
         (EffectType::Shape, "fill_opacity" | "opacity") => ParameterUnit::Percent,
+        (EffectType::SolidComposite, "source_opacity" | "opacity") => ParameterUnit::Percent,
         (EffectType::Shape, "inner_ratio") => ParameterUnit::Unitless,
         (EffectType::Shape, "rotation") => ParameterUnit::Degrees,
         _ => ParameterUnit::Unitless,
@@ -19126,7 +19188,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             topology: EffectGraphTopology::LinearChain,
             ..cpu_linear
         },
-        EffectType::Shape => EffectExecutionContract {
+        EffectType::SolidComposite | EffectType::Shape => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             // The generator decides each output pixel from its own coordinates,
             // so the definition-level envelope stays pixel-local.
@@ -27769,6 +27831,37 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
                 Ok(())
             }))
         }
+        EffectType::SolidComposite => {
+            let source_id = builtin_parameter_id(effect_type, "source_opacity");
+            let opacity_id = builtin_parameter_id(effect_type, "opacity");
+            let color_id = builtin_parameter_id(effect_type, "color");
+            let mode_id = builtin_parameter_id(effect_type, "blend_mode");
+            Some(Arc::new(move |effect, context, graph| {
+                let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason,
+                };
+                let source_opacity = effect.evaluate_f32_parameter(&source_id, context.time, 100.0);
+                let opacity = effect.evaluate_f32_parameter(&opacity_id, context.time, 100.0);
+                let color = match effect.evaluate_parameter(&color_id, context.time) {
+                    Some(PropertyValue::Color(c)) => [c.r, c.g, c.b, c.a],
+                    None => [1.0; 4],
+                    Some(_) => {
+                        return Err(invalid("Solid Composite requires an RGBA color".into()))
+                    }
+                };
+                let mode = effect
+                    .evaluate_enum_parameter(&mode_id, context.time)
+                    .unwrap_or_else(|| "normal".into());
+                let grade = crate::SolidCompositeGrade::new(source_opacity, color, opacity, &mode)
+                    .map_err(|error| invalid(error.to_string()))?;
+                if !grade.is_identity() {
+                    graph.append_unary(EffectRenderOp::SolidComposite { grade });
+                }
+                Ok(())
+            }))
+        }
         EffectType::Shape => {
             let size_id = builtin_parameter_id(effect_type, "size");
             let position_id = builtin_parameter_id(effect_type, "position");
@@ -29938,6 +30031,7 @@ fn builtin_display_name(effect_type: &EffectType) -> &'static str {
         EffectType::InnerOuterKey => "内部/外部键",
         EffectType::KeyCleaner => "键控清理",
         EffectType::Shape => "形状",
+        EffectType::SolidComposite => "固态层合成",
         EffectType::Denoise => "降噪",
         EffectType::External(_) => "外部效果",
     }
@@ -31373,6 +31467,7 @@ mod tests {
             EffectType::Beam,
             EffectType::InnerOuterKey,
             EffectType::Shape,
+            EffectType::SolidComposite,
             EffectType::Denoise,
         ]
         .into_iter()

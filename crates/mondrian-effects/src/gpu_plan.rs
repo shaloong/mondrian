@@ -292,6 +292,10 @@ pub enum EffectGpuPointOp {
     Beam {
         grade: crate::BeamGrade,
     },
+    /// Composite the source over a generated solid.
+    SolidComposite {
+        grade: crate::SolidCompositeGrade,
+    },
     /// Shape: the six packed geometry, outline, mode and colour cells fill the
     /// point uniform, so the shader never rebuilds them.
     Shape {
@@ -1038,6 +1042,9 @@ pub(crate) fn lower_point_op(
         }
         EffectRenderOp::LightSweep { grade } => Ok(EffectGpuPointOp::LightSweep { grade: *grade }),
         EffectRenderOp::Shape { grade } => Ok(EffectGpuPointOp::Shape { grade: *grade }),
+        EffectRenderOp::SolidComposite { grade } => {
+            Ok(EffectGpuPointOp::SolidComposite { grade: *grade })
+        }
         EffectRenderOp::Beam { grade } => Ok(EffectGpuPointOp::Beam { grade: *grade }),
         EffectRenderOp::Strobe { grade } => Ok(EffectGpuPointOp::Strobe { grade: *grade }),
         EffectRenderOp::Grid { grade } => Ok(EffectGpuPointOp::Grid { grade: *grade }),
@@ -1197,6 +1204,7 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::AcesTransform { .. } => "aces_transform",
         EffectRenderOp::LightSweep { .. } => "light_sweep",
         EffectRenderOp::Shape { .. } => "shape",
+        EffectRenderOp::SolidComposite { .. } => "solid_composite",
         EffectRenderOp::Beam { .. } => "beam",
         EffectRenderOp::Strobe { .. } => "strobe",
         EffectRenderOp::Highlight { .. } => "highlight",
