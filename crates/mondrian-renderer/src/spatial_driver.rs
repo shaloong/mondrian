@@ -361,9 +361,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     let limits = wgpu::Limits::default();
                     let index_limit =
                         limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
-                    let index_limit = if *blend
-                        == mondrian_effects::particle_system::ParticleBlend::BrushReveal
-                    {
+                    let index_limit = if blend.uses_tiled_cpu() {
                         index_limit
                             .min(mondrian_effects::particle_system::PARTICLE_BRUSH_INDEX_BYTES)
                     } else {

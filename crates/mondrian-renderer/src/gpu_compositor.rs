@@ -28740,6 +28740,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spatial_chain_radio_waves_matches_float32_for_analytic_outlines() {
+        use mondrian_core::{
+            Color, ImageSampling, PropertyHost, PropertyMutation, PropertyValue, Rational,
+            SampleAspectRatio, TimelineTime,
+        };
+        use mondrian_effects::{
+            apply_compiled_effect_graph_rgba_f32, instantiate_effect_node,
+            lower_effect_graph_to_gpu_pipeline, EffectFloatFrameView, EffectFrameExtent,
+            EffectType, EffectValueFormat, EffectWorkingPrecision, PreparedEffectProgram,
+        };
+
+        let gpu = crate::GpuContext::new_without_float32_filterable_for_test()
+            .await
+            .expect("actual GPU for Radio Waves");
+        let (width, height) = (67, 43);
+        let extent = EffectFrameExtent::new(width, height);
+        let space = WorkingColorSpace::LinearRec709;
+        let sampling = ImageSampling::new(
+            SampleAspectRatio::new(4, 3).unwrap(),
+            [Rational::new(1, 2), Rational::new(2, 3)],
+        )
+        .unwrap();
+        let pixels = vec![[0.0; 4]; (width * height) as usize];
+        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+            width,
+            height,
+            sampling,
+            alpha: ColorFrameAlpha::StraightCoverage,
+            color_space: space,
+            data: pixels.clone(),
+        });
+        let format = EffectValueFormat::new(
+            EffectWorkingPrecision::Float32,
+            EffectColorDomain::SceneLinearRgb,
+            ColorFrameAlpha::StraightCoverage,
+        );
+        let kind = EffectType::RadioWaves;
+        let mut previous_coverage = None;
+        for (shape, rate, depth) in [
+            ("circle", 1.0, -0.5),
+            ("polygon", 1.0, -0.5),
+            ("star", 1.0, -0.55),
+            ("star", 1.0, 0.4),
+            ("circle", 0.0, -0.5),
+        ] {
+            let mut effect = instantiate_effect_node(kind.clone()).unwrap();
+            for (name, value) in [
+                ("shape", PropertyValue::Enum(shape.to_owned())),
+                ("position", PropertyValue::Vec2(glam::Vec2::new(65.0, 31.5))),
+                ("frequency", PropertyValue::Float(rate)),
+                ("sides", PropertyValue::Float(5.0)),
+                ("star_depth", PropertyValue::Float(depth)),
+                ("expansion", PropertyValue::Float(40.0)),
+                ("orientation", PropertyValue::Float(27.0)),
+                ("spin", PropertyValue::Float(11.0)),
+                ("start_width", PropertyValue::Float(3.5)),
+                ("end_width", PropertyValue::Float(5.0)),
+                (
+                    "color",
+                    PropertyValue::Color(Color { r: 1.7, g: -0.2, b: 0.32, a: 0.8 }),
+                ),
+            ] {
+                effect
+                    .apply_property_mutation(PropertyMutation::SetStaticValue {
+                        path: kind.property_path(name),
+                        value,
+                    })
+                    .unwrap();
+            }
+            let graph = PreparedEffectProgram::prepare(&[effect], &[], space)
+                .unwrap()
+                .evaluate(TimelineTime::new(7, 4).unwrap())
+                .unwrap();
+            let lowering = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+            assert!(lowering.requires_image_sampling());
+            let pipeline = lowering.with_image_sampling(sampling);
+            let layers = [GpuCompositeSpatialLayer {
+                layer: spatial_test_layer(&frame),
+                spatial_plan: Some(&pipeline),
+            }];
+            let (actual, diagnostics) = readback_spatial_test_composite_with_diagnostics(
+                &gpu, &layers, width, height, space,
+            );
+            let expected = apply_compiled_effect_graph_rgba_f32(
+                EffectFloatFrameView::new(extent, format, sampling, &pixels),
+                &graph,
+                0,
+            )
+            .unwrap();
+            assert_eq!(diagnostics.spatial_effect_passes, 1);
+            assert_eq!(diagnostics.spatial_scratch_textures_peak, 0);
+            assert_eq!(diagnostics.cpu_fallback_composites, 0);
+            let coverage = expected.pixels().iter().map(|pixel| pixel[3]).collect::<Vec<_>>();
+            assert_eq!(coverage[21 * width as usize + 32], 0.0);
+            assert_eq!(coverage.iter().any(|&alpha| alpha > 0.25), rate > 0.0);
+            if let Some(previous) = previous_coverage.replace(coverage) {
+                assert!(previous
+                    .iter()
+                    .zip(previous_coverage.as_ref().unwrap())
+                    .any(|(a, b)| (a - b).abs() > 0.25));
+            }
+            let error = max_spatial_float_error(expected.pixels(), &actual);
+            eprintln!(
+                "Radio Waves {shape} rate={rate} depth={depth}, Float32 absolute error {error:.9e}"
+            );
+            assert!(error <= 1.0e-4);
+        }
+    }
+
+    #[tokio::test]
     async fn spatial_chain_particle_system_matches_float32_for_all_blends() {
         use mondrian_core::{
             Color, ImageSampling, PropertyHost, PropertyMutation, PropertyValue, Rational,

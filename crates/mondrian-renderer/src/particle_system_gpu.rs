@@ -53,9 +53,17 @@ impl ParticleGpuLayout {
                     p.center[0],
                     p.center[1],
                     p.radius,
-                    p.brush_hardness.unwrap_or(-1.0),
+                    p.wave.map_or_else(
+                        || p.brush_hardness.unwrap_or(-1.0),
+                        |wave| -2.0 - wave.half_width,
+                    ),
                 ],
-                orientation: [p.orientation[0], p.orientation[1], 0.0, 0.0],
+                orientation: [
+                    p.orientation[0],
+                    p.orientation[1],
+                    p.wave.map_or(0.0, |wave| wave.half_angle),
+                    p.wave.map_or(0.0, |wave| wave.edge_ratio),
+                ],
                 color: p.color,
             })
             .collect();
@@ -98,10 +106,13 @@ impl ParticleGpuLayout {
     pub(crate) fn coverage_work(&self) -> (u64, u64) {
         let offsets = self.index.words().first().copied().unwrap_or(0);
         let entries = self.index.words().len() as u64 - u64::from(offsets);
-        (
-            entries * u64::from(PARTICLE_TILE_SIZE).pow(2),
-            self.cpu_coverage_pixels,
-        )
+        let device_tests = entries * u64::from(PARTICLE_TILE_SIZE).pow(2);
+        let cpu_tests = if self.blend == ParticleBlend::WaveIsolate {
+            device_tests
+        } else {
+            self.cpu_coverage_pixels
+        };
+        (device_tests, cpu_tests)
     }
 
     pub(crate) fn check_limits(&self, limits: &wgpu::Limits) -> Result<(), EffectSpatialGpuError> {
