@@ -391,6 +391,7 @@ impl WriteOn {
                     orientation: [1.0, 0.0],
                     color: ink,
                     brush: Some(BrushImpression { position: position.to_array(), hardness }),
+                    wave: None,
                 });
             }
         }

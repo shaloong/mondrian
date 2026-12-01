@@ -378,6 +378,8 @@ pub enum ParticleBlend {
     BrushIsolate,
     /// Multiply source coverage by the accumulated brush coverage.
     BrushReveal,
+    /// Draw wave outlines in birth order over transparency.
+    WaveIsolate,
 }
 
 impl ParticleBlend {
@@ -391,12 +393,21 @@ impl ParticleBlend {
             Self::BrushOver => 4,
             Self::BrushIsolate => 5,
             Self::BrushReveal => 6,
+            Self::WaveIsolate => 7,
         }
     }
 
     /// Whether an empty layout still writes transparent pixels.
     pub const fn clears_unpainted(self) -> bool {
-        matches!(self, Self::BrushIsolate | Self::BrushReveal)
+        matches!(
+            self,
+            Self::BrushIsolate | Self::BrushReveal | Self::WaveIsolate
+        )
+    }
+
+    /// Whether CPU execution also needs the tile index.
+    pub const fn uses_tiled_cpu(self) -> bool {
+        matches!(self, Self::BrushReveal | Self::WaveIsolate)
     }
 }
 
@@ -486,6 +497,56 @@ pub struct Particle {
     pub color: [f32; 4],
     /// Circular brush profile and sample-pixel position for an authored impression.
     pub brush: Option<BrushImpression>,
+    /// Physical outline and sample-pixel emitter position for a radio wave.
+    pub wave: Option<WaveOutline>,
+}
+
+/// One symmetric wave contour frozen for the current render time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WaveOutline {
+    /// Emitter in unscaled source samples from the raster edge.
+    pub position: [f32; 2],
+    /// Half of one symmetry sector, or zero for a circle.
+    pub half_angle: f32,
+    /// Radius at the half-sector boundary, relative to the wave radius.
+    pub edge_ratio: f32,
+    /// Half of the physical stroke width.
+    pub half_width: f32,
+}
+
+impl WaveOutline {
+    fn edge(self, radius: f32) -> [f32; 2] {
+        let (sine, cosine) = self.half_angle.sin_cos();
+        [
+            radius * self.edge_ratio * cosine,
+            radius * self.edge_ratio * sine,
+        ]
+    }
+
+    fn distance(self, radius: f32, x: f32, y: f32) -> f32 {
+        if self.half_angle == 0.0 {
+            return ((x * x + y * y).sqrt() - radius).abs();
+        }
+        let period = 2.0 * self.half_angle;
+        let sector = (y.atan2(x) / period).round() * period;
+        let (sine, cosine) = sector.sin_cos();
+        self.segment_distance(
+            radius,
+            [cosine * x + sine * y, (cosine * y - sine * x).abs()],
+        )
+    }
+
+    fn segment_distance(self, radius: f32, point: [f32; 2]) -> f32 {
+        let [end_x, end_y] = self.edge(radius);
+        let edge_x = end_x - radius;
+        let delta_x = point[0] - radius;
+        let length_squared = edge_x * edge_x + end_y * end_y;
+        let ratio = ((delta_x * edge_x + point[1] * end_y) / length_squared.max(f32::MIN_POSITIVE))
+            .clamp(0.0, 1.0);
+        let dx = delta_x - edge_x * ratio;
+        let dy = point[1] - end_y * ratio;
+        (dx * dx + dy * dy).sqrt()
+    }
 }
 
 /// Payload carried only by authored circular marks.
@@ -509,6 +570,13 @@ impl Particle {
             "brush".hash(state);
             brush.position.map(f32::to_bits).hash(state);
             brush.hardness.to_bits().hash(state);
+        }
+        if let Some(wave) = self.wave {
+            "wave".hash(state);
+            wave.position.map(f32::to_bits).hash(state);
+            wave.half_angle.to_bits().hash(state);
+            wave.edge_ratio.to_bits().hash(state);
+            wave.half_width.to_bits().hash(state);
         }
     }
 }
@@ -654,6 +722,7 @@ fn particle_at(
         orientation: [cosine as f32, sine as f32],
         color,
         brush: None,
+        wave: None,
     })
 }
 
@@ -683,6 +752,9 @@ pub struct RasterParticle {
     pub bounds: EffectPixelRoi,
     /// Circular brush hardness or `None` for an elliptical particle.
     pub brush_hardness: Option<f32>,
+    /// Physical outline geometry when this record is a wave.
+    pub wave: Option<WaveOutline>,
+    wave_band: [f32; 2],
 }
 
 /// The actual-grid geometry used for both clipped CPU draws and device indexing.
@@ -766,11 +838,23 @@ impl ParticleRaster {
             }) {
                 return Err(ParticleError::InvalidRaster);
             }
-            if p.color[3] <= 0.0 || p.radius <= 0.0 {
+            if p.wave.is_some_and(|wave| {
+                p.brush.is_some()
+                    || p.radius < 0.0
+                    || !wave.position.into_iter().all(f32::is_finite)
+                    || !(0.0..=std::f32::consts::FRAC_PI_3).contains(&wave.half_angle)
+                    || !(0.0..=11.0).contains(&wave.edge_ratio)
+                    || !(0.5..=50.0).contains(&wave.half_width)
+            }) {
+                return Err(ParticleError::InvalidRaster);
+            }
+            if p.color[3] <= 0.0 || (p.wave.is_none() && p.radius <= 0.0) {
                 continue;
             }
             let center = std::array::from_fn::<_, 2, _>(|i| {
-                if let Some(brush) = p.brush {
+                if let Some(wave) = p.wave {
+                    f64::from(wave.position[i]) * scale[i] + f64::from(p.offset[i]) / physical[i]
+                } else if let Some(brush) = p.brush {
                     f64::from(brush.position[i]) * scale[i]
                 } else {
                     f64::from(p.anchor[i]) * f64::from(limits[i])
@@ -782,7 +866,21 @@ impl ParticleRaster {
             } else {
                 PARTICLE_ELLIPSE_ASPECT
             };
-            let support = f64::from(p.radius) + f64::from(antialias_radius / shape_aspect);
+            let wave_band = p.wave.map_or([0.0; 2], |wave| {
+                let inner = if wave.half_angle == 0.0 {
+                    p.radius
+                } else {
+                    wave.segment_distance(p.radius, [0.0; 2])
+                };
+                let outer = p.radius * wave.edge_ratio.max(1.0);
+                let padding = wave.half_width + antialias_radius + outer * 8.0 * f32::EPSILON;
+                [(inner - padding).max(0.0), outer + padding]
+            });
+            let support = if p.wave.is_some() {
+                f64::from(wave_band[1])
+            } else {
+                f64::from(p.radius) + f64::from(antialias_radius / shape_aspect)
+            };
             let limits = std::array::from_fn::<_, 2, _>(|i| {
                 let r = support / physical[i];
                 let clip = |value: f64| value.clamp(0.0, f64::from(limits[i])) as u32;
@@ -802,6 +900,8 @@ impl ParticleRaster {
                     color: p.color,
                     bounds,
                     brush_hardness: p.brush.map(|brush| brush.hardness),
+                    wave: p.wave,
+                    wave_band,
                 });
             }
         }
@@ -834,17 +934,45 @@ impl ParticleRaster {
             (left..right, top..bottom)
         };
         let mut capacity = u64::from(header);
+        let mut visited = 0_u64;
+        let intersects = |p: &RasterParticle, x: u32, y: u32| {
+            if p.wave.is_none() {
+                return true;
+            }
+            let mut near_squared = 0.0;
+            let mut far_squared = 0.0;
+            for (axis, tile) in [x, y].into_iter().enumerate() {
+                let start = (tile * PARTICLE_TILE_SIZE) as f32 - p.center[axis];
+                let end = start + PARTICLE_TILE_SIZE as f32;
+                let physical = self.physical_per_sample[axis];
+                let near = start.max(-end).max(0.0) * physical;
+                let far = start.abs().max(end.abs()) * physical;
+                near_squared += near * near;
+                far_squared += far * far;
+            }
+            near_squared <= p.wave_band[1].powi(2) && far_squared >= p.wave_band[0].powi(2)
+        };
         let mut offsets = vec![0_u32; header as usize];
         for p in &self.particles {
             checkpoint().map_err(ControlledParticleError::Caller)?;
             let (xs, ys) = tile_span(p.bounds);
-            capacity += (xs.len() as u64) * (ys.len() as u64);
-            if capacity > max_words {
+            let tiles_in_bounds = xs.len() as u64 * ys.len() as u64;
+            if p.wave.is_none() && tiles_in_bounds > max_words - capacity {
+                return Err(ParticleError::IndexBudget.into());
+            }
+            visited = visited.saturating_add(tiles_in_bounds);
+            if visited > max_words * 16 {
                 return Err(ParticleError::IndexBudget.into());
             }
             for y in ys {
                 for x in xs.clone() {
-                    offsets[(y * columns + x) as usize + 1] += 1;
+                    if intersects(p, x, y) {
+                        capacity += 1;
+                        if capacity > max_words {
+                            return Err(ParticleError::IndexBudget.into());
+                        }
+                        offsets[(y * columns + x) as usize + 1] += 1;
+                    }
                 }
             }
         }
@@ -860,6 +988,9 @@ impl ParticleRaster {
             let (xs, ys) = tile_span(p.bounds);
             for y in ys {
                 for x in xs.clone() {
+                    if !intersects(p, x, y) {
+                        continue;
+                    }
                     let cursor = &mut offsets[(y * columns + x) as usize];
                     words[*cursor as usize] = index as u32;
                     *cursor += 1;
@@ -908,8 +1039,8 @@ impl ParticleRaster {
         if pixels.is_empty() {
             return Ok(());
         }
-        if mode == ParticleBlend::BrushReveal && !self.particles.is_empty() {
-            return self.reveal_brush_region(pixels, roi, checkpoint);
+        if mode.uses_tiled_cpu() && !self.particles.is_empty() {
+            return self.apply_tiled_region(pixels, roi, mode, checkpoint);
         }
         if mode.clears_unpainted() {
             for row in pixels.chunks_exact_mut(width) {
@@ -959,6 +1090,11 @@ impl ParticleRaster {
         let [cosine, sine] = particle.orientation;
         let x = cosine * dx + sine * dy;
         let y = cosine * dy - sine * dx;
+        if let Some(wave) = particle.wave {
+            let distance = wave.distance(particle.radius, x, y);
+            let aa = self.antialias_radius;
+            return ((wave.half_width + aa - distance) / (2.0 * aa)).clamp(0.0, 1.0);
+        }
         let scaled_x = x * PARTICLE_ELLIPSE_ASPECT;
         let distance =
             (scaled_x * scaled_x + y * y).sqrt() - particle.radius * PARTICLE_ELLIPSE_ASPECT;
@@ -969,10 +1105,11 @@ impl ParticleRaster {
         (0.5 - 0.5 * distance / self.antialias_radius).clamp(0.0, 1.0) * weight
     }
 
-    fn reveal_brush_region<E>(
+    fn apply_tiled_region<E>(
         &self,
         pixels: &mut [[f32; 4]],
         roi: EffectPixelRoi,
+        mode: ParticleBlend,
         mut checkpoint: impl FnMut() -> Result<(), E>,
     ) -> Result<(), ControlledParticleError<E>> {
         let index = self.tile_index(PARTICLE_BRUSH_INDEX_BYTES, &mut checkpoint)?;
@@ -985,18 +1122,25 @@ impl ParticleRaster {
                 let slot =
                     ((y / PARTICLE_TILE_SIZE) * index.columns() + x / PARTICLE_TILE_SIZE) as usize;
                 let mut coverage = 0.0;
+                let mut painted = [0.0; 4];
                 let candidates =
                     &index.words()[index.words()[slot] as usize..index.words()[slot + 1] as usize];
                 for batch in candidates.chunks(4096) {
                     checkpoint().map_err(ControlledParticleError::Caller)?;
                     for &item in batch {
-                        let brush = &self.particles[item as usize];
-                        let alpha =
-                            self.coverage(brush, [x as f32 + 0.5, y as f32 + 0.5]) * brush.color[3];
-                        coverage = alpha + coverage * (1.0 - alpha);
+                        let particle = &self.particles[item as usize];
+                        let alpha = self.coverage(particle, [x as f32 + 0.5, y as f32 + 0.5]);
+                        if mode == ParticleBlend::BrushReveal {
+                            let alpha = alpha * particle.color[3];
+                            coverage = alpha + coverage * (1.0 - alpha);
+                        } else if alpha > 0.0 {
+                            painted = blend_particle(painted, particle.color, alpha, mode);
+                        }
                     }
                 }
-                if coverage > 0.0 {
+                if mode == ParticleBlend::WaveIsolate {
+                    *pixel = painted;
+                } else if coverage > 0.0 {
                     pixel[3] *= coverage;
                 } else {
                     *pixel = [0.0; 4];
@@ -1026,9 +1170,10 @@ fn blend_particle(base: [f32; 4], color: [f32; 4], coverage: f32, mode: Particle
                 output_alpha,
             ];
         }
-        ParticleBlend::Normal | ParticleBlend::BrushOver | ParticleBlend::BrushIsolate => {
-            BlendMode::Normal
-        }
+        ParticleBlend::Normal
+        | ParticleBlend::BrushOver
+        | ParticleBlend::BrushIsolate
+        | ParticleBlend::WaveIsolate => BlendMode::Normal,
         ParticleBlend::Screen => BlendMode::Screen,
         ParticleBlend::Overlay => BlendMode::Overlay,
         ParticleBlend::BrushReveal => {
@@ -1042,6 +1187,57 @@ fn blend_particle(base: [f32; 4], color: [f32; 4], coverage: f32, mode: Particle
 mod tests {
     use super::*;
     use mondrian_core::{Rational, SampleAspectRatio};
+
+    #[test]
+    fn radio_waves_tile_culling_keeps_every_covered_pixel_and_rejects_the_ring_interior() {
+        let extent = EffectFrameExtent::new(192, 160);
+        let sampling = ImageSampling::new(
+            SampleAspectRatio::new(4, 3).unwrap(),
+            [Rational::new(1, 1), Rational::new(1, 2)],
+        )
+        .unwrap();
+        let outlines = [(0.0, 1.0), (std::f32::consts::PI / 5.0, 0.4)];
+        for (half_angle, edge_ratio) in outlines {
+            let wave = Particle {
+                birth: TimelineTime::ZERO,
+                anchor: [0.0; 2],
+                offset: [0.0; 2],
+                radius: 115.0,
+                orientation: [0.8, 0.6],
+                color: [0.3, 0.5, 1.7, 0.8],
+                brush: None,
+                wave: Some(WaveOutline {
+                    position: [96.0, 160.0],
+                    half_angle,
+                    edge_ratio,
+                    half_width: 1.3,
+                }),
+            };
+            let raster = ParticleRaster::prepare(&[wave], extent, sampling).unwrap();
+            let roi = EffectPixelRoi::new(11, 9, 167, 137);
+            let mut covered = vec![[0.2, 0.1, 0.4, 1.0]; (roi.width() * roi.height()) as usize];
+            raster
+                .apply_region_f32(&mut covered, roi, ParticleBlend::WaveIsolate, || {
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+            let mut positive = 0;
+            for y in 0..roi.height() {
+                for x in 0..roi.width() {
+                    let center = [(roi.x() + x) as f32 + 0.5, (roi.y() + y) as f32 + 0.5];
+                    let alpha = raster.coverage(&raster.particles()[0], center) * 0.8;
+                    let index = (y * roi.width() + x) as usize;
+                    assert_eq!(covered[index][3], alpha);
+                    positive += usize::from(alpha > 0.0);
+                }
+            }
+            assert!(positive > 200);
+            let tiled = raster.tile_index(PARTICLE_BRUSH_INDEX_BYTES, || Ok::<_, ()>(())).unwrap();
+            let center_tile =
+                (80 / PARTICLE_TILE_SIZE * tiled.columns() + 96 / PARTICLE_TILE_SIZE) as usize;
+            assert_eq!(tiled.words()[center_tile], tiled.words()[center_tile + 1]);
+        }
+    }
 
     fn time(numerator: i64, denominator: i64) -> TimelineTime {
         TimelineTime::new(numerator, denominator).unwrap()

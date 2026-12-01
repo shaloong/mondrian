@@ -307,6 +307,8 @@ pub enum EffectType {
     Stabilizer,
     /// Reduces calibrated image grain and optionally blends the original through a matte.
     Denoise,
+    /// Emits expanding analytic wave outlines from an authored point.
+    RadioWaves,
 }
 
 impl EffectType {
@@ -428,6 +430,7 @@ impl EffectType {
             Self::MaskPathStroke => "builtin.mask_path_stroke".to_string(),
             Self::Scribble => "builtin.scribble".to_string(),
             Self::WriteOn => "builtin.write_on".to_string(),
+            Self::RadioWaves => "builtin.radio_waves".to_string(),
             Self::ParticleSystem => "builtin.particle_system".to_string(),
             Self::Stabilizer => "builtin.stabilizer".to_string(),
             Self::Stroke => "builtin.stroke".to_string(),
@@ -595,6 +598,7 @@ impl EffectType {
             "builtin.mask_path_stroke" => Self::MaskPathStroke,
             "builtin.scribble" => Self::Scribble,
             "builtin.write_on" => Self::WriteOn,
+            "builtin.radio_waves" => Self::RadioWaves,
             "builtin.particle_system" => Self::ParticleSystem,
             "builtin.stabilizer" => Self::Stabilizer,
             "builtin.stroke" => Self::Stroke,
@@ -763,6 +767,7 @@ impl EffectType {
             Self::MaskPathStroke => "蒙版路径描边",
             Self::Scribble => "涂写",
             Self::WriteOn => "书写",
+            Self::RadioWaves => "无线电波",
             Self::ParticleSystem => "粒子系统",
             Self::Stabilizer => "画面稳定器",
             Self::Fill => "填充",
@@ -934,6 +939,7 @@ impl EffectType {
             | Self::MaskPathStroke
             | Self::Scribble
             | Self::WriteOn
+            | Self::RadioWaves
             | Self::ParticleSystem => {
                 vec!["生成器"]
             }
@@ -1092,6 +1098,7 @@ impl EffectType {
             Self::MaskPathStroke => "mask_path_stroke".to_string(),
             Self::Scribble => "scribble".to_string(),
             Self::WriteOn => "write_on".to_string(),
+            Self::RadioWaves => "radio_waves".to_string(),
             Self::ParticleSystem => "particle_system".to_string(),
             Self::Stabilizer => "stabilizer".to_string(),
             Self::Stroke => "stroke".to_string(),
@@ -1633,6 +1640,7 @@ impl crate::AuthoringFootprint for EffectType {
             | Self::MaskPathStroke
             | Self::Scribble
             | Self::WriteOn
+            | Self::RadioWaves
             | Self::ParticleSystem => Ok(()),
             Self::Stabilizer => Ok(()),
             Self::Fill => Ok(()),
