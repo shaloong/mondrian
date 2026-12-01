@@ -2403,6 +2403,7 @@ fn effects_author_coverage() -> bool {
         // Shape Add and Exclude can create coverage from an empty source. Run
         // the entire chain, including preceding colour operations, in that case.
         if (effect.header.x == 59u) { return true; }
+        if (effect.header.x == 60u && effect.color.a > 0.0) { return true; }
         // The fractal is a generator too: it authors coverage from the escape
         // field, so a transparent source pixel must not skip it.
         if (effect.header.x == 42u) { return true; }
@@ -4767,9 +4768,33 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
             pixel = beam_apply(pixel, position, effect);
         } else if (effect.header.x == 59u) {
             pixel = shape_apply(pixel, position, effect);
+        } else if (effect.header.x == 60u) {
+            pixel = solid_composite_apply(pixel, effect);
         }
     }
     return pixel;
+}
+
+fn solid_composite_apply(source: vec4<f32>, effect: EffectUniform) -> vec4<f32> {
+    let solid = effect.color;
+    let source_alpha = clamp(source.a * effect.params.x, 0.0, 1.0);
+    if (solid.a <= 0.0) { return vec4<f32>(source.rgb, source_alpha); }
+    if (source_alpha <= 0.0) { return solid; }
+
+    var overlap_color: vec3<f32>;
+    if (effect.header.y == 17u) {
+        overlap_color = solid.rgb + source.rgb;
+    } else {
+        overlap_color = blend_rgb(effect.header.y, solid.rgb, source.rgb);
+    }
+    let source_only = source_alpha * (1.0 - solid.a);
+    let solid_only = solid.a * (1.0 - source_alpha);
+    let overlap = source_alpha * solid.a;
+    let alpha = source_alpha + solid_only;
+    let rgb = source.rgb * (source_only / alpha)
+        + solid.rgb * (solid_only / alpha)
+        + overlap_color * (overlap / alpha);
+    return vec4<f32>(rgb, alpha);
 }
 "#,
     include_str!("channel_combiner.wgsl")
@@ -9993,6 +10018,15 @@ fn effect_uniforms_for_ops(
                     extra3,
                 }
             }
+            EffectGpuPointOp::SolidComposite { grade } => {
+                let (params, color, mode) = grade.gpu_controls();
+                GpuEffectUniform {
+                    header: [60, gpu_blend_mode_id(mode), 0, 0],
+                    params,
+                    color,
+                    ..GpuEffectUniform::zeroed()
+                }
+            }
             EffectGpuPointOp::Shape { grade } => {
                 // The shape geometry, composite, boolean tag and normalised
                 // centre fill the point uniform; the shader never re-derives
@@ -10359,6 +10393,7 @@ fn effect_plan_preserves_full_coverage(plan: Option<&CompiledEffectGpuPlan>) -> 
     plan.is_none_or(|plan| {
         plan.operations().iter().all(|operation| match operation {
             EffectGpuPointOp::Crop { .. } => false,
+            EffectGpuPointOp::SolidComposite { grade } => grade.preserves_opaque_input(),
             // Add over an opaque source stays opaque; the other boolean modes
             // may cut holes and must not establish an opaque canvas/fast path.
             EffectGpuPointOp::Shape { grade } => matches!(
@@ -15871,6 +15906,122 @@ mod tests {
             }
         }
         data
+    }
+
+    #[tokio::test]
+    async fn gpu_solid_composite_matches_cpu_for_every_host_mode() {
+        use mondrian_effects::{
+            compile_reference_render_graph, lower_effect_graph_to_gpu_plan,
+            solid_composite_frame_f32, EffectGraphBuilderState, EffectRenderOp,
+            SolidCompositeGrade,
+        };
+
+        let context = crate::GpuContext::new_without_float32_filterable_for_test()
+            .await
+            .expect("actual GPU for Solid Composite");
+        let compositor = GpuFrameCompositor::new(&context.device).unwrap();
+        let mut ids = GpuColorFrameIdAllocator::new(1).unwrap();
+        let space = WorkingColorSpace::LinearRec709;
+        let width = 4;
+        let height = 1;
+        let input = [
+            [0.8, -0.2, 1.4, 0.0],
+            [0.8, 0.3, 0.17, 0.4],
+            [1.6, -0.15, 0.35, 1.0],
+            [0.7, 0.12, 0.55, 0.000_015_259],
+        ];
+        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+            width,
+            height,
+            sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+            alpha: ColorFrameAlpha::StraightCoverage,
+            color_space: space,
+            data: input.to_vec(),
+        });
+        let cases = [
+            "normal",
+            "add",
+            "multiply",
+            "screen",
+            "overlay",
+            "soft_light",
+            "hard_light",
+            "color_dodge",
+            "color_burn",
+            "darken",
+            "lighten",
+            "difference",
+            "exclusion",
+            "hue",
+            "saturation",
+            "color",
+            "luminosity",
+        ]
+        .into_iter()
+        .map(|mode| (mode, 63.0, 67.0, [0.37, 0.64, 0.2, 0.82]))
+        .chain([
+            ("add", 100.0, 100.0, [1.25, 0.5, -0.45, 1.0]),
+            ("normal", 50.0, 0.0, [1.0; 4]),
+            ("normal", 0.0, 80.0, [0.2, 0.3, 0.4, 0.75]),
+        ]);
+        for (mode, source_opacity, opacity, color) in cases {
+            let grade = SolidCompositeGrade::new(source_opacity, color, opacity, mode).unwrap();
+            let mut builder = EffectGraphBuilderState::new();
+            builder.append_unary(EffectRenderOp::SolidComposite { grade });
+            let graph = compile_reference_render_graph(builder.finish()).unwrap();
+            let plan = lower_effect_graph_to_gpu_plan(&graph).unwrap();
+            assert_eq!(plan.operations().len(), 1);
+            let layer = GpuCompositeLayer {
+                effect_plan: Some(&plan),
+                ..spatial_test_layer(&frame)
+            };
+            let mut encoder =
+                context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("solid-composite-parity"),
+                });
+            let mut table = GpuColorFrameResourceTable::new();
+            let record = compositor
+                .record(
+                    &context.device,
+                    &context.queue,
+                    &mut encoder,
+                    &mut ids,
+                    &mut table,
+                    None,
+                    GpuCompositeRequest {
+                        width,
+                        height,
+                        working_color_space: space,
+                        layers: &[layer],
+                    },
+                )
+                .unwrap();
+            assert_eq!(record.diagnostics.execution.fused_point_operations, 1);
+            let actual = readback_composite_output(
+                &context,
+                encoder,
+                &mut table,
+                &record.output,
+                width,
+                height,
+            );
+            let mut expected = input;
+            assert!(solid_composite_frame_f32(
+                &mut expected,
+                width as usize,
+                height as usize,
+                &grade
+            ));
+            for pixel in &mut expected {
+                if pixel[3] == 0.0 {
+                    *pixel = [0.0; 4];
+                }
+            }
+            assert_eq!(actual[0][3] > 0.0, opacity > 0.0);
+            let error = max_spatial_float_error(&expected, &actual);
+            eprintln!("Solid Composite {mode} source={source_opacity} solid={opacity}: Float32 absolute error {error:.9e}");
+            assert!(error <= 1.0e-4);
+        }
     }
 
     #[tokio::test]
