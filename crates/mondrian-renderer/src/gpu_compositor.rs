@@ -2404,6 +2404,8 @@ fn effects_author_coverage() -> bool {
         // the entire chain, including preceding colour operations, in that case.
         if (effect.header.x == 59u) { return true; }
         if (effect.header.x == 60u && effect.color.a > 0.0) { return true; }
+        if (effect.header.x == 61u && effect.extra0.y != 0.0
+            && (u32(effect.extra0.w) & 1u) == 0u) { return true; }
         // The fractal is a generator too: it authors coverage from the escape
         // field, so a transparent source pixel must not skip it.
         if (effect.header.x == 42u) { return true; }
@@ -4770,6 +4772,9 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
             pixel = shape_apply(pixel, position, effect);
         } else if (effect.header.x == 60u) {
             pixel = solid_composite_apply(pixel, effect);
+        } else if (effect.header.x == 61u) {
+            let selected = calculations_extract(pixel, u32(effect.params.x), effect.extra0.y != 0.0);
+            pixel = calculations_restore_alpha(selected, pixel, u32(effect.extra0.w));
         }
     }
     return pixel;
@@ -4797,7 +4802,8 @@ fn solid_composite_apply(source: vec4<f32>, effect: EffectUniform) -> vec4<f32> 
     return vec4<f32>(rgb, alpha);
 }
 "#,
-    include_str!("channel_combiner.wgsl")
+    include_str!("channel_combiner.wgsl"),
+    include_str!("calculations_channels.wgsl")
 );
 
 // Exact Mix has its own module and a lazily owned pipeline. Ordinary Over
@@ -10027,6 +10033,15 @@ fn effect_uniforms_for_ops(
                     ..GpuEffectUniform::zeroed()
                 }
             }
+            EffectGpuPointOp::Calculations { grade } => {
+                let (params, extra0) = grade.gpu_controls();
+                GpuEffectUniform {
+                    header: [61, 0, 0, 0],
+                    params,
+                    extra0,
+                    ..GpuEffectUniform::zeroed()
+                }
+            }
             EffectGpuPointOp::Shape { grade } => {
                 // The shape geometry, composite, boolean tag and normalised
                 // centre fill the point uniform; the shader never re-derives
@@ -10394,6 +10409,7 @@ fn effect_plan_preserves_full_coverage(plan: Option<&CompiledEffectGpuPlan>) -> 
         plan.operations().iter().all(|operation| match operation {
             EffectGpuPointOp::Crop { .. } => false,
             EffectGpuPointOp::SolidComposite { grade } => grade.preserves_opaque_input(),
+            EffectGpuPointOp::Calculations { grade } => grade.unary_preserves_opaque_input(),
             // Add over an opaque source stays opaque; the other boolean modes
             // may cut holes and must not establish an opaque canvas/fast path.
             EffectGpuPointOp::Shape { grade } => matches!(
@@ -21966,6 +21982,87 @@ mod tests {
                     )
                 });
         assert_auxiliary_texture_cases(&context, AuxiliaryRole::Layer, cases);
+    }
+
+    #[tokio::test]
+    async fn spatial_chain_calculations_matches_float32_on_all_auxiliary_modes() {
+        use mondrian_effects::{
+            AuxiliaryRole, CalculationsChannel, CalculationsGrade, CalculationsMode,
+            CalculationsParameters, EffectRenderOp,
+        };
+        let gpu = crate::GpuContext::new_without_float32_filterable_for_test()
+            .await
+            .expect("actual GPU for Calculations");
+        let channels = [
+            CalculationsChannel::Rgba,
+            CalculationsChannel::Gray,
+            CalculationsChannel::Red,
+            CalculationsChannel::Green,
+            CalculationsChannel::Blue,
+            CalculationsChannel::Alpha,
+        ];
+        let cases = CalculationsMode::OPTIONS.iter().enumerate().map(|(i, &(_, _, mode))| {
+            eprintln!("Calculations mode {mode:?}");
+            let grade = CalculationsGrade::new(CalculationsParameters {
+                mode,
+                input_channel: channels[i % channels.len()],
+                second_channel: channels[(i / 3) % channels.len()],
+                second_opacity: 0.72,
+                invert_input: i % 3 == 1,
+                invert_second: i % 4 == 2,
+                stretch: i % 2 == 0,
+                preserve_transparency: i % 5 == 3,
+            })
+            .unwrap();
+            (
+                EffectRenderOp::Calculations { grade },
+                CalculationsGrade::SAMPLING,
+                mondrian_effects::IDENTITY_AFFINE,
+            )
+        });
+        assert_auxiliary_texture_cases(&gpu, AuxiliaryRole::Layer, cases);
+    }
+
+    #[tokio::test]
+    async fn gpu_calculations_primary_inversion_authors_coverage() {
+        use mondrian_effects::{
+            compile_reference_render_graph, lower_effect_graph_to_gpu_plan, CalculationsGrade,
+            CalculationsParameters, EffectGraphBuilderState, EffectRenderOp,
+        };
+        let gpu = crate::GpuContext::new_without_float32_filterable_for_test()
+            .await
+            .expect("actual GPU for Calculations");
+        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+            width: 2,
+            height: 1,
+            sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+            data: vec![[0.0; 4], [0.2, 0.4, 0.5, 1.0]],
+            alpha: ColorFrameAlpha::StraightCoverage,
+            color_space: WorkingColorSpace::LinearRec709,
+        });
+        let grade = CalculationsGrade::new(CalculationsParameters {
+            invert_input: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut graph = EffectGraphBuilderState::new();
+        graph.append_unary(EffectRenderOp::Calculations { grade });
+        let compiled = compile_reference_render_graph(graph.finish()).unwrap();
+        let plan = lower_effect_graph_to_gpu_plan(&compiled).unwrap();
+        assert!(!effect_plan_preserves_full_coverage(Some(&plan)));
+        let layer = GpuCompositeLayer {
+            effect_plan: Some(&plan),
+            ..spatial_test_layer(&frame)
+        };
+        let (pixels, diagnostics) = readback_test_composite_with_diagnostics(
+            &gpu,
+            &[layer],
+            2,
+            1,
+            WorkingColorSpace::LinearRec709,
+        );
+        assert_eq!(diagnostics.execution.fused_point_operations, 1);
+        assert_eq!(pixels, vec![[1.0; 4], [0.0; 4]]);
     }
 
     #[tokio::test]

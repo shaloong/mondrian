@@ -156,6 +156,7 @@ pub(crate) struct EffectSpatialGpu {
     difference_matte: wgpu::RenderPipeline,
     blend: wgpu::RenderPipeline,
     compound_arithmetic: wgpu::RenderPipeline,
+    calculations: wgpu::RenderPipeline,
     compound_blur: wgpu::RenderPipeline,
     texturize: wgpu::RenderPipeline,
     picture_in_picture: wgpu::RenderPipeline,
@@ -1884,6 +1885,8 @@ impl EffectSpatialGpu {
         );
         let compound_blur =
             auxiliary_pipeline("mondrian.effect-spatial.compound-blur", "fs_compound_blur");
+        let calculations =
+            auxiliary_pipeline("mondrian.effect-spatial.calculations", "fs_calculations");
         let texturize = auxiliary_pipeline("mondrian.effect-spatial.texturize", "fs_texturize");
         // Inner/outer key (KEY-03) writes the matte as a scalar plane and
         // ping-pongs it between two scratch textures; the matte draw reads the
@@ -2966,6 +2969,7 @@ impl EffectSpatialGpu {
             difference_matte,
             blend,
             compound_arithmetic,
+            calculations,
             compound_blur,
             texturize,
             picture_in_picture,
@@ -4577,6 +4581,54 @@ impl EffectSpatialGpu {
                 sampling,
             );
         }
+        if let EffectGpuSpatialPass::Calculations { grade, sampling, .. } = *pass {
+            if primary.width() == 0
+                || primary.height() == 0
+                || auxiliary.width() == 0
+                || auxiliary.height() == 0
+            {
+                return Err(EffectSpatialGpuError::EmptyFrame);
+            }
+            if (destination.width(), destination.height()) != (primary.width(), primary.height()) {
+                return Err(EffectSpatialGpuError::UnsupportedPass(
+                    "calculations_output_extent",
+                ));
+            }
+            if transform.iter().any(|component| !component.is_finite()) {
+                return Err(EffectSpatialGpuError::UnsupportedPass(
+                    "calculations_transform",
+                ));
+            }
+            let (mut params, extra) = grade.gpu_controls();
+            params[3] = f32::from(u8::from(sampling.filter == AuxiliaryFilter::Linear));
+            let [a, b, tx, c, d, ty] = transform;
+            let uniforms = SpatialPassUniform {
+                size: [
+                    primary.width() as f32,
+                    primary.height() as f32,
+                    f32::from(u8::from(
+                        sampling.out_of_bounds == AuxiliaryOutOfBounds::Transparent,
+                    )),
+                    f32::from(u8::from(
+                        sampling.mapping == AuxiliaryCoordinateMapping::FrameTransform,
+                    )),
+                ],
+                params,
+                extra,
+                aces: [a, b, tx, 0.0],
+                extra1: [c, d, ty, 0.0],
+            };
+            self.record_composite_pass(
+                device,
+                encoder,
+                &self.calculations,
+                &primary.create_view(&wgpu::TextureViewDescriptor::default()),
+                &auxiliary.create_view(&wgpu::TextureViewDescriptor::default()),
+                &destination.create_view(&wgpu::TextureViewDescriptor::default()),
+                &uniforms,
+            );
+            return Ok(destination.clone());
+        }
         if let EffectGpuSpatialPass::CompoundBlur { grade, sampling, .. } = *pass {
             return self.record_compound_blur(
                 device,
@@ -4941,7 +4993,8 @@ impl EffectSpatialGpu {
             // into the written texel, so the pool is `pass_count + 1` = two
             // textures. At UHD that is 2 x 132,710,400 = 265,420,800 B and at
             // DCI 4K 2 x 141,557,760 = 283,115,520 B.
-            | EffectGpuSpatialPass::Blend { .. } => Ok(1),
+            | EffectGpuSpatialPass::Blend { .. }
+            | EffectGpuSpatialPass::Calculations { .. } => Ok(1),
             // One draw folds the auxiliary sample, the fifteen operators, the
             // overflow rule and the channel mode into the written texel, so the
             // pool is `pass_count + 1` = two textures (design §6). The `scale`
@@ -5123,6 +5176,7 @@ impl EffectSpatialGpu {
             | EffectGpuSpatialPass::DifferenceMatte { .. }
             | EffectGpuSpatialPass::Blend { .. }
             | EffectGpuSpatialPass::CompoundArithmetic { .. }
+            | EffectGpuSpatialPass::Calculations { .. }
             | EffectGpuSpatialPass::CompoundBlur { .. }
             | EffectGpuSpatialPass::Texturize { .. }
             | EffectGpuSpatialPass::Glass { auxiliary: Some(_), .. } => {
@@ -12250,7 +12304,7 @@ fn spatial_composite_shader_source() -> String {
         "const AUX_PIXEL_CENTRE: f32 = {:?};\n\
          const AUX_FINITE_MAX_BITS: u32 = 0x{:08x}u;\n\
          const AUX_BILINEAR_TAPS: array<vec2<i32>, 4> = array<vec2<i32>, 4>({taps});\n\
-         {SPATIAL_COMPOSITE_SHADER}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+         {SPATIAL_COMPOSITE_SHADER}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         mondrian_effects::PIXEL_CENTRE,
         f32::MAX.to_bits(),
         include_str!("channel_combiner.wgsl"),
@@ -12262,6 +12316,8 @@ fn spatial_composite_shader_source() -> String {
         include_str!("texturize.wgsl"),
         include_str!("picture_in_picture.wgsl"),
         include_str!("key_inner_outer.wgsl"),
+        include_str!("calculations_channels.wgsl"),
+        include_str!("calculations.wgsl"),
     )
 }
 

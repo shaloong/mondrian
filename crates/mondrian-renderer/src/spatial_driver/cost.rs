@@ -479,7 +479,7 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         // One auxiliary sample, the fifteen-operator switch, the overflow and
         // channel branches and the premultiplied mix: the same single-draw
         // bound as the blend composite.
-        "compound_arithmetic" => 0.9,
+        "compound_arithmetic" | "calculations" => 0.9,
         // One bilinear map read, the luma dot product and 25 premultiplied
         // bilinear source taps: the disc sampling is the expensive half, so the
         // draw sits above the single-tap composites.
@@ -582,7 +582,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         // operator branches, the 8-bit quantization and the overflow rule cost
         // more per pixel than the five blend modes, even in the scalar CPU
         // kernel.
-        "compound_arithmetic" => 2.6,
+        "compound_arithmetic" | "calculations" => 2.6,
         // The map sample plus 25 bilinear premultiplied taps per pixel, and the
         // scalar kernel premultiplies the whole frame up front.
         "compound_blur" => 8.0,
