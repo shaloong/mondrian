@@ -7,6 +7,7 @@ mod scribble;
 mod set_channels;
 mod stabilizer;
 pub(crate) mod timewarp;
+mod vector_blur;
 mod write_on;
 
 use crate::execution::{CustomEffectFloatRenderProcessor, CustomEffectRenderProcessor};
@@ -1522,6 +1523,10 @@ pub enum EffectRenderOp {
         /// Scale, noise reduction, detail and coverage controls.
         grade: crate::DetailPreservingUpscaleGrade,
     },
+    /// Blur along a scalar map interpreted as heights or directions.
+    VectorBlur {
+        grade: crate::VectorBlurGrade,
+    },
     /// Refract through a source-local or independent bump map.
     Glass {
         grade: crate::GlassGrade,
@@ -2049,6 +2054,9 @@ impl std::fmt::Debug for EffectRenderOp {
             }
             Self::DetailPreservingUpscale { grade } => {
                 formatter.debug_struct("DetailPreservingUpscale").field("grade", grade).finish()
+            }
+            Self::VectorBlur { grade } => {
+                formatter.debug_struct("VectorBlur").field("grade", grade).finish()
             }
             Self::Glass { grade, lighting, projection } => formatter
                 .debug_struct("Glass")
@@ -3388,6 +3396,10 @@ impl EffectRenderOp {
                 123u8.hash(state);
                 grade.hash_state(state);
             }
+            EffectRenderOp::VectorBlur { grade } => {
+                164u8.hash(state);
+                grade.hash_state(state);
+            }
             EffectRenderOp::Glass { grade, lighting, projection } => {
                 124u8.hash(state);
                 grade.hash_state(state);
@@ -3562,6 +3574,7 @@ impl EffectRenderOp {
             EffectRenderOp::Smear { .. } | EffectRenderOp::Reshape { .. } => 48,
             EffectRenderOp::DetailPreservingUpscale { .. } => 32,
             EffectRenderOp::Glass { .. } => 24,
+            EffectRenderOp::VectorBlur { .. } => 32,
             EffectRenderOp::VideoCollage { .. } => 8,
             EffectRenderOp::DustScratches { .. } => 4,
             // Three passes, four when the chatter softening is enabled.
@@ -4156,7 +4169,7 @@ impl EffectDefinition {
     }
 }
 
-fn builtin_effect_types() -> [EffectType; 165] {
+fn builtin_effect_types() -> [EffectType; 166] {
     [
         EffectType::BasicCorrection,
         EffectType::WhiteBalance,
@@ -4315,6 +4328,7 @@ fn builtin_effect_types() -> [EffectType; 165] {
         EffectType::CompoundArithmetic,
         EffectType::Calculations,
         EffectType::SetChannels,
+        EffectType::VectorBlur,
         EffectType::CompoundBlur,
         EffectType::Texturize,
         EffectType::PictureInPicture,
@@ -4592,6 +4606,7 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
         EffectType::Denoise => denoise::define_properties(&mut properties, &effect_type),
         EffectType::Calculations => calculations::define_properties(&mut properties, &effect_type),
         EffectType::SetChannels => set_channels::define_properties(&mut properties, &effect_type),
+        EffectType::VectorBlur => vector_blur::define_properties(&mut properties, &effect_type),
         EffectType::BasicCorrection => {
             define_builtin_property(
                 &mut properties,
@@ -18713,6 +18728,8 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
             ParameterUnit::Pixels
         }
         (EffectType::Glass, "light_direction") => ParameterUnit::Degrees,
+        (EffectType::VectorBlur, "amount" | "map_softness") => ParameterUnit::Pixels,
+        (EffectType::VectorBlur, "angle_offset") => ParameterUnit::Degrees,
         (EffectType::VideoCollage, "spacing" | "border_width") => ParameterUnit::Pixels,
         (EffectType::VideoCollage, "roundness") => ParameterUnit::Percent,
         (EffectType::Glass, "light_position") => ParameterUnit::Normalized,
@@ -18895,6 +18912,7 @@ fn builtin_effect_definition(effect_type: EffectType) -> EffectDefinition {
                 | EffectType::CompoundArithmetic
                 | EffectType::Calculations
                 | EffectType::SetChannels
+                | EffectType::VectorBlur
                 | EffectType::CompoundBlur
                 | EffectType::Texturize
                 | EffectType::Denoise
@@ -19237,6 +19255,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         },
         EffectType::DifferenceMatte
         | EffectType::DisplacementMap
+        | EffectType::VectorBlur
         | EffectType::Glass
         | EffectType::VideoCollage => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
@@ -19864,6 +19883,7 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
         EffectType::Denoise => Some(Arc::new(denoise::build_graph)),
         EffectType::Calculations => Some(calculations::graph_builder(effect_type)),
         EffectType::SetChannels => Some(set_channels::graph_builder(effect_type)),
+        EffectType::VectorBlur => Some(vector_blur::graph_builder(effect_type)),
         EffectType::BasicCorrection => {
             let exposure_id = builtin_parameter_id(effect_type, "exposure");
             let contrast_id = builtin_parameter_id(effect_type, "contrast");
@@ -30064,6 +30084,7 @@ fn builtin_display_name(effect_type: &EffectType) -> &'static str {
         EffectType::CompoundArithmetic => "复合运算",
         EffectType::Calculations => "计算",
         EffectType::SetChannels => "设置通道",
+        EffectType::VectorBlur => "矢量模糊",
         EffectType::CompoundBlur => "复合模糊",
         EffectType::Texturize => "纹理化",
         EffectType::PictureInPicture => "画中画",
@@ -31502,6 +31523,7 @@ mod tests {
             EffectType::CompoundArithmetic,
             EffectType::Calculations,
             EffectType::SetChannels,
+            EffectType::VectorBlur,
             EffectType::CompoundBlur,
             EffectType::Texturize,
             EffectType::PictureInPicture,

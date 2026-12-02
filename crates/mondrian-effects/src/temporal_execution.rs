@@ -2758,7 +2758,15 @@ impl<'a> ScalarTemporalEvaluator<'a> {
                             );
                             let mut checkpoint =
                                 || processor_input_checkpoint(self.request, control);
-                            let applied = if output_matte
+                            let applied = if let crate::EffectRenderOp::VectorBlur { grade } = op {
+                                output = self.vector_blur(
+                                    output,
+                                    Some((raster, sampling)),
+                                    grade,
+                                    control,
+                                )?;
+                                true
+                            } else if output_matte
                                 && let crate::EffectRenderOp::SetMatte { grade } = op
                             {
                                 crate::set_matte::apply_set_matte_auxiliary_region_controlled(
@@ -2841,6 +2849,12 @@ impl<'a> ScalarTemporalEvaluator<'a> {
                                     );
                                 };
                                 self.temporal_grain(input, neighbors, grade, control)?
+                            }
+                            crate::EffectRenderOp::VectorBlur { grade } => {
+                                let input =
+                                    self.temporal_program.address_for_input(context, input)?;
+                                let pixels = self.take_value(input)?;
+                                self.vector_blur(pixels, None, grade, control)?
                             }
                             op => {
                                 let input =
@@ -3349,6 +3363,42 @@ impl<'a> ScalarTemporalEvaluator<'a> {
         self.auxiliary_provider
             .auxiliary_image(time, slot)
             .ok_or(EffectTemporalExecutionError::AuxiliaryFrameMissing { time, slot })
+    }
+
+    fn vector_blur(
+        &mut self,
+        pixels: Vec<[f32; 4]>,
+        auxiliary: Option<(crate::AuxiliaryFloatFrame<'_>, crate::AuxiliarySampling)>,
+        grade: crate::VectorBlurGrade,
+        control: &mut crate::EffectProcessorControl<'_>,
+    ) -> Result<Vec<[f32; 4]>, EffectTemporalExecutionError> {
+        if !self.raster_region.is_full_frame() {
+            return Err(EffectTemporalExecutionError::UnsupportedRenderOperation {
+                op: "vector_blur",
+            });
+        }
+        if grade.is_identity() {
+            return Ok(pixels);
+        }
+        let extent = self.request.frame_extent;
+        self.working.ensure_transient(
+            self.working
+                .frame_bytes
+                .saturating_add(crate::GlassHeightPlan::scratch_bytes(extent)),
+        )?;
+        let view = crate::EffectFloatFrameView::new(
+            extent,
+            crate::EffectValueFormat::new(
+                crate::EffectWorkingPrecision::Float32,
+                crate::EffectColorDomain::SceneLinearRgb,
+                mondrian_core::ColorFrameAlpha::StraightCoverage,
+            ),
+            self.request.sampling,
+            &pixels,
+        );
+        crate::vector_blur::blur_pixels(view, extent, auxiliary, grade, &mut || {
+            processor_input_checkpoint(self.request, control)
+        })
     }
 
     fn temporal_blend(
@@ -3986,6 +4036,7 @@ fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::Reshape { .. } => "reshape",
         crate::EffectRenderOp::DetailPreservingUpscale { .. } => "detail_preserving_upscale",
         crate::EffectRenderOp::Glass { .. } => "glass",
+        crate::EffectRenderOp::VectorBlur { .. } => "vector_blur",
         crate::EffectRenderOp::VideoCollage { .. } => "video_collage",
         crate::EffectRenderOp::LensDistortion { .. } => "lens_distortion",
         crate::EffectRenderOp::LensFlare { .. } => "lens_flare",

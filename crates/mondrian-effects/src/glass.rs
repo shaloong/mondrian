@@ -427,11 +427,19 @@ impl GlassHeightPlan {
     pub const MAX_PLANES: u32 = 3 + MAX_HEIGHT_REDUCTION.ilog2();
 
     pub fn new(grade: GlassGrade, extent: EffectFrameExtent, sampling: ImageSampling) -> Self {
+        Self::from_softness(grade.softness, extent, sampling)
+    }
+
+    pub(crate) fn from_softness(
+        softness: f32,
+        extent: EffectFrameExtent,
+        sampling: ImageSampling,
+    ) -> Self {
         let [x, y] = sampling.render_scale().map(|value| value.to_f64() as f32);
         let par = sampling.sample_aspect_ratio().to_f64() as f32;
         let radii = [
-            (grade.softness * x / par).min(extent.width() as f32),
-            (grade.softness * y).min(extent.height() as f32),
+            (softness * x / par).min(extent.width() as f32),
+            (softness * y).min(extent.height() as f32),
         ];
         let mut factor = 1;
         while radii[0].max(radii[1]) / factor as f32 > MAX_BLUR_RADIUS
@@ -631,33 +639,8 @@ fn apply_glass_controlled(
         bump.push(channel.height(sample));
     }
     let plan = controls.height;
-    let mut dimensions = [width, height];
-    let mut factor = 1;
-    while factor < plan.factor {
-        let [w, h] = dimensions;
-        let [next_w, next_h] = [w.div_ceil(2), h.div_ceil(2)];
-        let mut next = reserve::<f32>(next_w * next_h)?;
-        for y in 0..next_h {
-            checkpoint()?;
-            for x in 0..next_w {
-                let p = [x * 2, y * 2];
-                let end = [(p[0] + 1).min(w - 1), (p[1] + 1).min(h - 1)];
-                next.push(
-                    ((bump[p[1] * w + p[0]] + bump[p[1] * w + end[0]])
-                        + (bump[end[1] * w + p[0]] + bump[end[1] * w + end[0]]))
-                        * 0.25,
-                );
-            }
-        }
-        bump = next;
-        dimensions = [next_w, next_h];
-        factor *= 2;
-    }
-    for (axis, radius) in plan.radius.into_iter().enumerate() {
-        if radius > 0.0 {
-            bump = blur_height(&bump, dimensions, axis, radius, &mut checkpoint)?;
-        }
-    }
+    let (bump, dimensions) = filter_raster_height(bump, [width, height], plan, &mut checkpoint)?;
+    let factor = plan.factor;
 
     let mut output = reserve::<[f32; 4]>(primary.len())?;
     for y in 0..height {
@@ -718,13 +701,48 @@ fn reserve<T>(length: usize) -> Result<Vec<T>, EffectFloatFrameError> {
     Ok(values)
 }
 
-fn blur_height(
+pub(crate) fn filter_raster_height<E: From<EffectFloatFrameError>>(
+    mut bump: Vec<f32>,
+    mut dimensions: [usize; 2],
+    plan: GlassHeightPlan,
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<(Vec<f32>, [usize; 2]), E> {
+    let mut factor = 1;
+    while factor < plan.factor {
+        let [w, h] = dimensions;
+        let [next_w, next_h] = [w.div_ceil(2), h.div_ceil(2)];
+        let mut next = reserve::<f32>(next_w * next_h)?;
+        for y in 0..next_h {
+            checkpoint()?;
+            for x in 0..next_w {
+                let p = [x * 2, y * 2];
+                let end = [(p[0] + 1).min(w - 1), (p[1] + 1).min(h - 1)];
+                next.push(
+                    ((bump[p[1] * w + p[0]] + bump[p[1] * w + end[0]])
+                        + (bump[end[1] * w + p[0]] + bump[end[1] * w + end[0]]))
+                        * 0.25,
+                );
+            }
+        }
+        bump = next;
+        dimensions = [next_w, next_h];
+        factor *= 2;
+    }
+    for (axis, radius) in plan.radius.into_iter().enumerate() {
+        if radius > 0.0 {
+            bump = blur_height(&bump, dimensions, axis, radius, checkpoint)?;
+        }
+    }
+    Ok((bump, dimensions))
+}
+
+fn blur_height<E: From<EffectFloatFrameError>>(
     plane: &[f32],
     [width, height]: [usize; 2],
     axis: usize,
     radius: f32,
-    checkpoint: &mut impl FnMut() -> Result<(), EffectFloatExecutionError>,
-) -> Result<Vec<f32>, EffectFloatExecutionError> {
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<Vec<f32>, E> {
     let mut output = reserve::<f32>(plane.len())?;
     let bound = radius.ceil() as i32;
     let size = [width as i32, height as i32];
@@ -747,7 +765,7 @@ fn blur_height(
     Ok(output)
 }
 
-fn taps(size: [usize; 2], position: [f32; 2]) -> impl Iterator<Item = (usize, f32)> {
+pub(crate) fn taps(size: [usize; 2], position: [f32; 2]) -> impl Iterator<Item = (usize, f32)> {
     let p = std::array::from_fn::<_, 2, _>(|i| position[i].clamp(0.0, (size[i] - 1) as f32));
     let base = p.map(f32::floor);
     let [x, y] = [p[0] - base[0], p[1] - base[1]];
@@ -761,7 +779,7 @@ fn taps(size: [usize; 2], position: [f32; 2]) -> impl Iterator<Item = (usize, f3
         })
 }
 
-fn height_sample(plane: &[f32], size: [usize; 2], position: [f32; 2]) -> f32 {
+pub(crate) fn height_sample(plane: &[f32], size: [usize; 2], position: [f32; 2]) -> f32 {
     taps(size, position).fold(0.0, |total, (i, w)| total + plane[i] * w)
 }
 

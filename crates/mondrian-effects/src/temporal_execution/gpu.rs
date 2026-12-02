@@ -753,7 +753,7 @@ impl PreparedEffectTemporalExecution {
                             sampling,
                             output_matte,
                         } => {
-                            let pass = crate::gpu_pipeline::lower_auxiliary_spatial_pass(
+                            let mut pass = crate::gpu_pipeline::lower_auxiliary_spatial_pass(
                                 op,
                                 *role,
                                 *sampling,
@@ -766,6 +766,9 @@ impl PreparedEffectTemporalExecution {
                                     op: crate::gpu_plan::operation_name(op),
                                 },
                             )?;
+                            if let EffectGpuSpatialPass::VectorBlur { sampling, .. } = &mut pass {
+                                *sampling = Some(request.sampling());
+                            }
                             TemporalGpuStepOperation::Auxiliary {
                                 input: gpu_value(program, node_input(program, context, *input)?)?,
                                 auxiliary: gpu_value(

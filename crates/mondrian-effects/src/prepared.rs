@@ -616,11 +616,12 @@ fn specialize_builtin_definition(
             topology: EffectGraphTopology::GeneralDag,
             ..contract
         },
-        crate::EffectType::SetMatte | crate::EffectType::Glass => {
-            let parameter = if effect.effect_type == crate::EffectType::Glass {
-                "bump_map"
-            } else {
-                "matte_source"
+        crate::EffectType::SetMatte | crate::EffectType::Glass | crate::EffectType::VectorBlur => {
+            let parameter = match effect.effect_type {
+                crate::EffectType::SetMatte => "matte_source",
+                crate::EffectType::Glass => "bump_map",
+                crate::EffectType::VectorBlur => "vector_map",
+                _ => unreachable!("only single-map effects enter this branch"),
             };
             let source = effect.effect_type.parameter_id(parameter).expect("builtin visual source");
             let Some(retime) = effect

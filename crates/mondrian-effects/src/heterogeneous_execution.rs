@@ -2162,6 +2162,16 @@ pub enum PreparedHeterogeneousGpuDispatch {
         signal: EffectCompletionToken,
         pass: crate::EffectGpuSpatialPass,
     },
+    /// Blur the primary using a graph-local direction map.
+    VectorBlurMap {
+        node: EffectGraphNodeId,
+        input: EffectMaterializationId,
+        auxiliary: EffectMaterializationId,
+        output: EffectMaterializationId,
+        waits: Arc<[EffectCompletionToken]>,
+        signal: EffectCompletionToken,
+        pass: crate::EffectGpuSpatialPass,
+    },
     /// Combine two AlphaMask-domain materializations.
     MaskCombine {
         node: EffectGraphNodeId,
@@ -2221,6 +2231,7 @@ impl PreparedHeterogeneousGpuDispatch {
             | Self::SetMatte { output, .. }
             | Self::DisplacementMap { output, .. }
             | Self::GlassMap { output, .. }
+            | Self::VectorBlurMap { output, .. }
             | Self::MaskCombine { output, .. }
             | Self::MatteMix { output, .. }
             | Self::PreviewWindow { output, .. }
@@ -2244,6 +2255,7 @@ impl PreparedHeterogeneousGpuDispatch {
             | Self::SetMatte { waits, .. }
             | Self::DisplacementMap { waits, .. }
             | Self::GlassMap { waits, .. }
+            | Self::VectorBlurMap { waits, .. }
             | Self::MaskCombine { waits, .. }
             | Self::MatteMix { waits, .. }
             | Self::PreviewWindow { waits, .. }
@@ -2267,6 +2279,7 @@ impl PreparedHeterogeneousGpuDispatch {
             | Self::SetMatte { signal, .. }
             | Self::DisplacementMap { signal, .. }
             | Self::GlassMap { signal, .. }
+            | Self::VectorBlurMap { signal, .. }
             | Self::MaskCombine { signal, .. }
             | Self::MatteMix { signal, .. }
             | Self::PreviewWindow { signal, .. }
@@ -2289,6 +2302,7 @@ impl PreparedHeterogeneousGpuDispatch {
             | Self::SetMatte { node, .. }
             | Self::DisplacementMap { node, .. }
             | Self::GlassMap { node, .. }
+            | Self::VectorBlurMap { node, .. }
             | Self::MaskCombine { node, .. }
             | Self::MatteMix { node, .. }
             | Self::PreviewWindow { node, .. }
@@ -2321,7 +2335,8 @@ impl PreparedHeterogeneousGpuDispatch {
             | Self::ChannelCombinerLayer { input, auxiliary: mask, .. }
             | Self::SetMatte { input, auxiliary: mask, .. }
             | Self::DisplacementMap { input, auxiliary: mask, .. }
-            | Self::GlassMap { input, auxiliary: mask, .. } => {
+            | Self::GlassMap { input, auxiliary: mask, .. }
+            | Self::VectorBlurMap { input, auxiliary: mask, .. } => {
                 visit(*input)?;
                 visit(*mask)?;
             }
@@ -2569,6 +2584,9 @@ pub enum PreparedHeterogeneousEffectWorkError {
     /// A Glass node failed while producing its complete CPU materialization.
     #[error("heterogeneous Glass execution failed: {0:?}")]
     Glass(crate::EffectFloatExecutionError),
+    /// A Vector Blur node failed while producing its complete CPU materialization.
+    #[error("heterogeneous Vector Blur execution failed: {0:?}")]
+    VectorBlur(crate::EffectFloatExecutionError),
     /// The selected graph route is valid but outside the executable vertical slice.
     #[error(
         "effect heterogeneous route is not the supported CPU-F32 DAG to GPU-F32 DAG-suffix shape: {reason}"
@@ -2870,7 +2888,10 @@ fn hash_effect_operation_shape(
             ..
         }
         | EffectGraphNodeKind::AuxiliaryEffect {
-            op: op @ (EffectRenderOp::DisplacementMap { .. } | EffectRenderOp::Glass { .. }),
+            op:
+                op @ (EffectRenderOp::DisplacementMap { .. }
+                | EffectRenderOp::Glass { .. }
+                | EffectRenderOp::VectorBlur { .. }),
             role: crate::AuxiliaryRole::Map,
             sampling,
             output_matte,
@@ -3014,6 +3035,7 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         EffectRenderOp::CompoundArithmetic { .. } => 148,
         EffectRenderOp::Calculations { .. } => 162,
         EffectRenderOp::SetChannels { .. } => 163,
+        EffectRenderOp::VectorBlur { .. } => 164,
         EffectRenderOp::CompoundBlur { .. } => 149,
         EffectRenderOp::Texturize { .. } => 150,
         EffectRenderOp::PictureInPicture { .. } => 152,
@@ -3864,6 +3886,19 @@ fn execute_cpu_dag_prefix(
 
         let output = match node.kind {
             EffectGraphNodeKind::UnaryEffect {
+                op: EffectRenderOp::VectorBlur { grade }, ..
+            }
+            | EffectGraphNodeKind::DomainEffect {
+                op: EffectRenderOp::VectorBlur { grade }, ..
+            } => {
+                let primary = take_single_cpu_input(&mut inputs, dispatch.node)?;
+                let result = crate::vector_blur::execute_vector_blur_node(
+                    primary, extent, None, grade, control,
+                );
+                heterogeneous_processor_checkpoint(control, generation)?;
+                result.map_err(PreparedHeterogeneousEffectWorkError::VectorBlur)?
+            }
+            EffectGraphNodeKind::UnaryEffect {
                 op: EffectRenderOp::Glass { grade, lighting, projection },
                 ..
             } => {
@@ -4206,6 +4241,31 @@ fn execute_cpu_dag_prefix(
                     input.sampling(),
                     output,
                 )?
+            }
+            EffectGraphNodeKind::AuxiliaryEffect {
+                op: EffectRenderOp::VectorBlur { grade },
+                role: crate::AuxiliaryRole::Map,
+                sampling,
+                ..
+            } => {
+                let [primary, auxiliary]: [crate::EffectFloatFrame; 2] = inputs
+                    .try_into()
+                    .map_err(|_| PreparedHeterogeneousEffectWorkError::InvalidCpuPrefix {
+                        node: dispatch.node,
+                    })?;
+                let raster = crate::AuxiliaryFloatFrame::new(
+                    auxiliary.view(),
+                    crate::AuxiliaryPolicy::new(crate::AuxiliaryResolution::Authored),
+                );
+                let result = crate::vector_blur::execute_vector_blur_node(
+                    primary,
+                    extent,
+                    Some((raster, sampling)),
+                    grade,
+                    control,
+                );
+                heterogeneous_processor_checkpoint(control, generation)?;
+                result.map_err(PreparedHeterogeneousEffectWorkError::VectorBlur)?
             }
             EffectGraphNodeKind::AuxiliaryEffect {
                 op: EffectRenderOp::Glass { grade, lighting, projection },
@@ -5081,6 +5141,17 @@ fn prepare_gpu_suffix(
                                         pass,
                                     }
                                 }
+                                crate::EffectGpuSpatialPass::VectorBlur { .. } => {
+                                    PreparedHeterogeneousGpuDispatch::VectorBlurMap {
+                                        node: *node_id,
+                                        input: *input,
+                                        auxiliary: *auxiliary,
+                                        output: *output,
+                                        waits: Arc::clone(waits),
+                                        signal: *signal,
+                                        pass,
+                                    }
+                                }
                                 _ => return Err(
                                     PreparedHeterogeneousEffectWorkError::UnsupportedRouteShape {
                                         reason: "gpu_auxiliary_dispatch_kernel_unavailable",
@@ -5635,6 +5706,7 @@ fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::Reshape { .. }
             | crate::EffectRenderOp::DetailPreservingUpscale { .. }
             | crate::EffectRenderOp::Glass { .. }
+            | crate::EffectRenderOp::VectorBlur { .. }
             | crate::EffectRenderOp::DisplacementMap { .. }
             | crate::EffectRenderOp::DifferenceMatte { .. }
             | crate::EffectRenderOp::Blend { .. }

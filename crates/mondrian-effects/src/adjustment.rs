@@ -527,6 +527,7 @@ pub(crate) fn apply_render_op(
         | EffectRenderOp::ParticleSystem { .. }
         | EffectRenderOp::DetailPreservingUpscale { .. }
         | EffectRenderOp::VideoCollage { .. }
+        | EffectRenderOp::VectorBlur { .. }
         | EffectRenderOp::Glass { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: crate::execution::effect_render_op_name(op),
@@ -1398,7 +1399,7 @@ pub(crate) fn apply_render_op_f32(
 pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, height: u32) -> usize {
     match op {
         EffectRenderOp::BilateralBlur { grade } => grade.tile_scratch_bytes(width, height),
-        EffectRenderOp::Glass { .. } => {
+        EffectRenderOp::Glass { .. } | EffectRenderOp::VectorBlur { .. } => {
             crate::GlassHeightPlan::scratch_bytes(crate::EffectFrameExtent::new(width, height))
         }
         EffectRenderOp::ParticleSystem { particles, blend } => particles
@@ -1535,7 +1536,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::GrowBounds { .. } => 0,
         EffectRenderOp::Smear { .. } | EffectRenderOp::Reshape { .. } => 1,
         EffectRenderOp::DetailPreservingUpscale { .. } => 1,
-        EffectRenderOp::Glass { .. } => 1,
+        EffectRenderOp::Glass { .. } | EffectRenderOp::VectorBlur { .. } => 1,
         // The graph owns the disjoint output raster and charges it directly.
         EffectRenderOp::VideoCollage { .. } => 0,
         // One intermediate per pass plus the final destination: the design
@@ -2300,8 +2301,10 @@ fn apply_render_op_f32_region_impl<E>(
             )?;
             Ok(true)
         }
-        // Glass uses the complete graph's raster and auxiliary inputs.
-        EffectRenderOp::Glass { .. } | EffectRenderOp::VideoCollage { .. } => Ok(false),
+        // These operations use the complete graph's raster and auxiliary inputs.
+        EffectRenderOp::Glass { .. }
+        | EffectRenderOp::VectorBlur { .. }
+        | EffectRenderOp::VideoCollage { .. } => Ok(false),
         EffectRenderOp::GrowBounds { grade } => Ok(grade.output_outset() == [0, 0]),
         EffectRenderOp::DetailPreservingUpscale { grade } => {
             if !region.is_full_frame() {

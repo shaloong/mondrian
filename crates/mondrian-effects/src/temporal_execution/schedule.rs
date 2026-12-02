@@ -57,7 +57,7 @@ pub(super) fn temporal_scalar_required_bytes(
                             reason: "external input was not normalized in the time-expanded plan",
                         })
                     }
-                    EffectGraphNodeKind::AuxiliaryEffect { input, auxiliary, .. } => {
+                    EffectGraphNodeKind::AuxiliaryEffect { input, auxiliary, op, .. } => {
                         let input = temporal_program.address_for_input(context, *input)?;
                         let auxiliary = temporal_program.address_for_input(context, *auxiliary)?;
                         plan_take_value(input, &mut live, &mut remaining_uses, &mut working)?;
@@ -69,6 +69,13 @@ pub(super) fn temporal_scalar_required_bytes(
                             &mut working,
                             bytes,
                         )?;
+                        if matches!(op, crate::EffectRenderOp::VectorBlur { .. }) {
+                            let extent = demand.frame_extent();
+                            working
+                                .ensure_transient(frame_bytes.saturating_add(
+                                    crate::GlassHeightPlan::scratch_bytes(extent),
+                                ))?;
+                        }
                         working.release_bytes(bytes)?;
                     }
                     EffectGraphNodeKind::VideoCollage { input, sources, .. } => {

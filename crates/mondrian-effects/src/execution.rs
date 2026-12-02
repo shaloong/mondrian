@@ -1778,7 +1778,10 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
                 } else {
                     borrowed.expect("the sampled auxiliary raster is borrowed or owned")
                 };
-                if !matches!(op, EffectRenderOp::Glass { .. }) {
+                if !matches!(
+                    op,
+                    EffectRenderOp::Glass { .. } | EffectRenderOp::VectorBlur { .. }
+                ) {
                     source = crate::materialize_straight_coverage(
                         source,
                         crate::EffectAlphaConsumer::StraightCoverageOperation,
@@ -1811,6 +1814,14 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
                         source.format().with_domain(crate::EffectColorDomain::AlphaMask),
                     );
                     source
+                } else if let EffectRenderOp::VectorBlur { grade } = op {
+                    crate::vector_blur::execute_vector_blur_node(
+                        source,
+                        extent,
+                        Some((raster, *sampling)),
+                        *grade,
+                        control,
+                    )?
                 } else if let EffectRenderOp::Glass { grade, lighting, projection } = op {
                     crate::glass::execute_glass_node(
                         source,
@@ -2001,6 +2012,13 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
                 if let EffectRenderOp::DetailPreservingUpscale { grade } = op {
                     let output =
                         crate::apply_detail_preserving_upscale_controlled(source, *grade, control)?;
+                    outputs.insert(node.id, output);
+                    continue;
+                }
+                if let EffectRenderOp::VectorBlur { grade } = op {
+                    let output = crate::vector_blur::execute_vector_blur_node(
+                        source, extent, None, *grade, control,
+                    )?;
                     outputs.insert(node.id, output);
                     continue;
                 }
@@ -3370,6 +3388,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::Reshape { .. } => "reshape",
         EffectRenderOp::DetailPreservingUpscale { .. } => "detail_preserving_upscale",
         EffectRenderOp::Glass { .. } => "glass",
+        EffectRenderOp::VectorBlur { .. } => "vector_blur",
         EffectRenderOp::VideoCollage { .. } => "video_collage",
         EffectRenderOp::LensDistortion { .. } => "lens_distortion",
         EffectRenderOp::LensFlare { .. } => "lens_flare",

@@ -498,6 +498,13 @@ pub enum EffectGpuSpatialPass {
         /// Scale and reconstruction controls.
         grade: crate::DetailPreservingUpscaleGrade,
     },
+    /// Source-local blur along a scalar field, with an optional independent map.
+    VectorBlur {
+        grade: crate::VectorBlurGrade,
+        sampling: Option<mondrian_core::ImageSampling>,
+        auxiliary: Option<crate::AuxiliarySampling>,
+        external_slot: Option<u32>,
+    },
     /// Source-local Glass with an optional independently registered height map.
     Glass {
         grade: crate::GlassGrade,
@@ -551,7 +558,8 @@ impl EffectGpuSpatialPass {
             | Self::SetChannels { external_slot, .. }
             | Self::CompoundBlur { external_slot, .. }
             | Self::Texturize { external_slot, .. }
-            | Self::Glass { auxiliary: Some(_), external_slot, .. } => Some(external_slot),
+            | Self::Glass { auxiliary: Some(_), external_slot, .. }
+            | Self::VectorBlur { auxiliary: Some(_), external_slot, .. } => Some(external_slot),
             _ => None,
         }
     }
@@ -656,6 +664,7 @@ impl EffectGpuSpatialPass {
             Self::Reshape { .. } => "reshape",
             Self::DetailPreservingUpscale { .. } => "detail_preserving_upscale",
             Self::Glass { .. } => "glass",
+            Self::VectorBlur { .. } => "vector_blur",
             Self::VideoCollage { .. } => "video_collage",
         }
     }
@@ -784,6 +793,7 @@ impl EffectGpuSpatialPass {
             Self::DisplacementMap { .. }
             | Self::CompoundBlur { .. }
             | Self::Glass { .. }
+            | Self::VectorBlur { .. }
             | Self::VideoCollage { .. } => u32::MAX,
             // The differencing reads one map texel either side of the sample, so
             // the reach is bounded even though the tiled map wraps freely.
@@ -906,6 +916,7 @@ impl EffectGpuSpatialPass {
             Self::DisplacementMap { .. }
             | Self::CompoundBlur { .. }
             | Self::Glass { .. }
+            | Self::VectorBlur { .. }
             | Self::VideoCollage { .. } => u32::MAX,
             Self::Texturize { .. } => crate::texturize::TEXTURIZE_HALO_PIXELS,
             // The window resamples on both axes, so the stage always needs the
@@ -987,6 +998,14 @@ pub(crate) fn lower_auxiliary_spatial_pass(
             Some(EffectGpuSpatialPass::Texturize {
                 grade: *grade,
                 sampling,
+                auxiliary: Some(sampling),
+                external_slot,
+            })
+        }
+        (EffectRenderOp::VectorBlur { grade }, crate::AuxiliaryRole::Map) => {
+            Some(EffectGpuSpatialPass::VectorBlur {
+                grade: *grade,
+                sampling: None,
                 auxiliary: Some(sampling),
                 external_slot,
             })
@@ -1110,6 +1129,7 @@ impl CompiledEffectGpuPipeline {
                     pass: EffectGpuSpatialPass::Smear { .. }
                         | EffectGpuSpatialPass::Reshape { .. }
                         | EffectGpuSpatialPass::Glass { .. }
+                        | EffectGpuSpatialPass::VectorBlur { .. }
                         | EffectGpuSpatialPass::VideoCollage { .. }
                         | EffectGpuSpatialPass::MaskPathStroke { .. }
                         | EffectGpuSpatialPass::ParticleSystem { .. },
@@ -1129,6 +1149,7 @@ impl CompiledEffectGpuPipeline {
                     EffectGpuSpatialPass::Smear { sampling: value, .. }
                     | EffectGpuSpatialPass::Reshape { sampling: value, .. }
                     | EffectGpuSpatialPass::Glass { sampling: value, .. }
+                    | EffectGpuSpatialPass::VectorBlur { sampling: value, .. }
                     | EffectGpuSpatialPass::VideoCollage { sampling: value, .. }
                     | EffectGpuSpatialPass::MaskPathStroke { sampling: value, .. }
                     | EffectGpuSpatialPass::ParticleSystem { sampling: value, .. },
@@ -1648,6 +1669,12 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
         EffectRenderOp::DetailPreservingUpscale { grade } => {
             Some(EffectGpuSpatialPass::DetailPreservingUpscale { grade: *grade })
         }
+        EffectRenderOp::VectorBlur { grade } => Some(EffectGpuSpatialPass::VectorBlur {
+            grade: *grade,
+            sampling: None,
+            auxiliary: None,
+            external_slot: None,
+        }),
         EffectRenderOp::Glass { grade, lighting, projection } => {
             Some(EffectGpuSpatialPass::Glass {
                 grade: *grade,

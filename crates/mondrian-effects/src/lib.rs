@@ -26,6 +26,10 @@ pub use displacement_map::{
     DISPLACEMENT_MAP_MAX_PIXELS,
 };
 pub mod glass;
+pub mod vector_blur;
+pub use vector_blur::{
+    VectorBlurError, VectorBlurGpuControls, VectorBlurGrade, VectorBlurProperty, VectorBlurType,
+};
 pub mod grain_calibration;
 pub mod grain_spatial;
 pub mod grain_temporal;
