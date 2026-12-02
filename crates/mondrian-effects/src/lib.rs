@@ -5,6 +5,10 @@
 pub mod abstraction;
 pub mod adjustment;
 pub mod auxiliary;
+pub mod set_channels;
+pub use set_channels::{
+    set_channels_frame_f32, SetChannelsError, SetChannelsGrade, SetChannelsSource,
+};
 pub mod set_matte;
 pub use set_matte::{set_matte_frame_f32, SetMatteChannel, SetMatteGrade};
 mod auxiliary_preview;

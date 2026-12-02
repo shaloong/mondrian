@@ -695,6 +695,12 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
+        EffectRenderOp::SetChannels { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "set_channels",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::Calculations { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: "calculations",
@@ -1512,6 +1518,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         // frame is needed beyond the destination.
         EffectRenderOp::CompoundArithmetic { .. } => 0,
         EffectRenderOp::Calculations { .. } => 0,
+        EffectRenderOp::SetChannels { .. } => 0,
         // The kernel stages the whole source picture so the clamped disc taps
         // read an unmodified frame: exactly one frame of scratch.
         EffectRenderOp::CompoundBlur { .. } => 1,
@@ -2249,6 +2256,10 @@ fn apply_render_op_f32_region_impl<E>(
         // Compound arithmetic reads a second raster, so the unary dispatch
         // cannot lower it; the auxiliary path owns the kernel.
         EffectRenderOp::CompoundArithmetic { .. } => Ok(false),
+        EffectRenderOp::SetChannels { grade } => {
+            crate::set_channels::apply_set_channels_controlled(working, *grade, checkpoint)?;
+            Ok(true)
+        }
         EffectRenderOp::Calculations { grade } => {
             crate::calculations::apply_calculations_controlled(working, *grade, checkpoint)?;
             Ok(true)

@@ -3662,7 +3662,8 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         | EffectRenderOp::SetMatte { .. }
         | EffectRenderOp::Blend { .. }
         | EffectRenderOp::CompoundArithmetic { .. }
-        | EffectRenderOp::Calculations { .. } => EffectImplementationRequirements {
+        | EffectRenderOp::Calculations { .. }
+        | EffectRenderOp::SetChannels { .. } => EffectImplementationRequirements {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             // Both inputs are sampled at the same output coordinate, so the
             // pixel-local envelope stays exact.

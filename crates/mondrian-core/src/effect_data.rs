@@ -313,6 +313,8 @@ pub enum EffectType {
     SolidComposite,
     /// Extracts channels and mixes an optional second picture.
     Calculations,
+    /// Assigns output channels from independent visual sources.
+    SetChannels,
 }
 
 impl EffectType {
@@ -377,6 +379,7 @@ impl EffectType {
             Self::CompoundArithmetic => "builtin.compound_arithmetic".to_string(),
             Self::SolidComposite => "builtin.solid_composite".to_string(),
             Self::Calculations => "builtin.calculations".to_string(),
+            Self::SetChannels => "builtin.set_channels".to_string(),
             Self::CompoundBlur => "builtin.compound_blur".to_string(),
             Self::Texturize => "builtin.texturize".to_string(),
             Self::PictureInPicture => "builtin.picture_in_picture".to_string(),
@@ -547,6 +550,7 @@ impl EffectType {
             "builtin.compound_arithmetic" => Self::CompoundArithmetic,
             "builtin.solid_composite" => Self::SolidComposite,
             "builtin.calculations" => Self::Calculations,
+            "builtin.set_channels" => Self::SetChannels,
             "builtin.compound_blur" => Self::CompoundBlur,
             "builtin.texturize" => Self::Texturize,
             "builtin.picture_in_picture" => Self::PictureInPicture,
@@ -720,6 +724,7 @@ impl EffectType {
             Self::CompoundArithmetic => "复合运算",
             Self::SolidComposite => "固态层合成",
             Self::Calculations => "计算",
+            Self::SetChannels => "设置通道",
             Self::CompoundBlur => "复合模糊",
             Self::Texturize => "纹理化",
             Self::PictureInPicture => "画中画",
@@ -895,6 +900,7 @@ impl EffectType {
             Self::CompoundArithmetic => vec!["通道"],
             Self::SolidComposite => vec!["通道"],
             Self::Calculations => vec!["通道"],
+            Self::SetChannels => vec!["通道"],
             Self::CompoundBlur => vec!["模糊与锐化"],
             Self::Texturize => vec!["风格化"],
             Self::PictureInPicture => vec!["变换"],
@@ -1056,6 +1062,7 @@ impl EffectType {
             Self::CompoundArithmetic => "compound_arithmetic".to_string(),
             Self::SolidComposite => "solid_composite".to_string(),
             Self::Calculations => "calculations".to_string(),
+            Self::SetChannels => "set_channels".to_string(),
             Self::CompoundBlur => "compound_blur".to_string(),
             Self::Texturize => "texturize".to_string(),
             Self::PictureInPicture => "picture_in_picture".to_string(),
@@ -1600,6 +1607,7 @@ impl crate::AuthoringFootprint for EffectType {
             Self::CompoundArithmetic => Ok(()),
             Self::SolidComposite => Ok(()),
             Self::Calculations => Ok(()),
+            Self::SetChannels => Ok(()),
             Self::CompoundBlur => Ok(()),
             Self::Texturize => Ok(()),
             Self::PictureInPicture => Ok(()),

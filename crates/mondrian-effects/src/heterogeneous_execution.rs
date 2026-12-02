@@ -3013,6 +3013,7 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         EffectRenderOp::Blend { .. } => 147,
         EffectRenderOp::CompoundArithmetic { .. } => 148,
         EffectRenderOp::Calculations { .. } => 162,
+        EffectRenderOp::SetChannels { .. } => 163,
         EffectRenderOp::CompoundBlur { .. } => 149,
         EffectRenderOp::Texturize { .. } => 150,
         EffectRenderOp::PictureInPicture { .. } => 152,
@@ -5639,6 +5640,7 @@ fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::Blend { .. }
             | crate::EffectRenderOp::CompoundArithmetic { .. }
             | crate::EffectRenderOp::Calculations { .. }
+            | crate::EffectRenderOp::SetChannels { .. }
             | crate::EffectRenderOp::CompoundBlur { .. }
             | crate::EffectRenderOp::Texturize { .. }
             | crate::EffectRenderOp::PictureInPicture { .. }

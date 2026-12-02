@@ -300,6 +300,10 @@ pub enum EffectGpuPointOp {
     Calculations {
         grade: crate::CalculationsGrade,
     },
+    /// Assign locally authored channels in the fused point pass.
+    SetChannels {
+        grade: crate::SetChannelsGrade,
+    },
     /// Shape: the six packed geometry, outline, mode and colour cells fill the
     /// point uniform, so the shader never rebuilds them.
     Shape {
@@ -1049,6 +1053,9 @@ pub(crate) fn lower_point_op(
         EffectRenderOp::SolidComposite { grade } => {
             Ok(EffectGpuPointOp::SolidComposite { grade: *grade })
         }
+        EffectRenderOp::SetChannels { grade } => {
+            Ok(EffectGpuPointOp::SetChannels { grade: *grade })
+        }
         EffectRenderOp::Calculations { grade } => {
             Ok(EffectGpuPointOp::Calculations { grade: *grade })
         }
@@ -1275,6 +1282,7 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::Blend { .. } => "blend",
         EffectRenderOp::CompoundArithmetic { .. } => "compound_arithmetic",
         EffectRenderOp::Calculations { .. } => "calculations",
+        EffectRenderOp::SetChannels { .. } => "set_channels",
         EffectRenderOp::CompoundBlur { .. } => "compound_blur",
         EffectRenderOp::Texturize { .. } => "texturize",
         EffectRenderOp::PictureInPicture { .. } => "picture_in_picture",

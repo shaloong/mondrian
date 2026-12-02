@@ -665,7 +665,11 @@ fn luminance(rgb: [f32; 3], coefficients: [f32; 3]) -> f32 {
 }
 
 /// Sample one grade slot from a pixel.
-fn sample_slot(pixel: [f32; 4], slot: ChannelCombinerSlot, coefficients: [f32; 3]) -> f32 {
+pub(crate) fn sample_slot(
+    pixel: [f32; 4],
+    slot: ChannelCombinerSlot,
+    coefficients: [f32; 3],
+) -> f32 {
     match slot {
         ChannelCombinerSlot::Keep => 0.0,
         ChannelCombinerSlot::Channel(index) => pixel[usize::from(index)],

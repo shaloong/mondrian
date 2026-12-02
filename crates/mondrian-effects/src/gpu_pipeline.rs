@@ -425,6 +425,12 @@ pub enum EffectGpuSpatialPass {
         sampling: crate::AuxiliarySampling,
         external_slot: Option<u32>,
     },
+    /// Copy one channel from an independently sampled visual source.
+    SetChannels {
+        grade: crate::SetChannelsGrade,
+        sampling: crate::AuxiliarySampling,
+        external_slot: Option<u32>,
+    },
     /// Blur the frame with a separately sampled picture as the per-pixel radius.
     CompoundBlur {
         /// Authored layer slot, maximum radius, size mode and invert flag.
@@ -542,6 +548,7 @@ impl EffectGpuSpatialPass {
             | Self::Blend { external_slot, .. }
             | Self::CompoundArithmetic { external_slot, .. }
             | Self::Calculations { external_slot, .. }
+            | Self::SetChannels { external_slot, .. }
             | Self::CompoundBlur { external_slot, .. }
             | Self::Texturize { external_slot, .. }
             | Self::Glass { auxiliary: Some(_), external_slot, .. } => Some(external_slot),
@@ -637,6 +644,7 @@ impl EffectGpuSpatialPass {
             Self::Blend { .. } => "blend",
             Self::CompoundArithmetic { .. } => "compound_arithmetic",
             Self::Calculations { .. } => "calculations",
+            Self::SetChannels { .. } => "set_channels",
             Self::CompoundBlur { .. } => "compound_blur",
             Self::Texturize { .. } => "texturize",
             Self::PictureInPicture { .. } => "picture_in_picture",
@@ -768,6 +776,7 @@ impl EffectGpuSpatialPass {
             | Self::Blend { .. }
             | Self::CompoundArithmetic { .. } => 0,
             Self::Calculations { .. } => 0,
+            Self::SetChannels { .. } => 0,
             // The box average reads at most the rounded radius; the ceiling plus
             // one covers a fractional radius. Unlike the resampling passes this
             // reach is finite, so the plane can still be tiled.
@@ -889,6 +898,7 @@ impl EffectGpuSpatialPass {
             | Self::Blend { .. }
             | Self::CompoundArithmetic { .. } => 0,
             Self::Calculations { .. } => 0,
+            Self::SetChannels { .. } => 0,
             // The box average reads at most the rounded radius; the ceiling plus
             // one covers a fractional radius. Unlike the resampling passes this
             // reach is finite, so the plane can still be tiled.
@@ -958,6 +968,9 @@ pub(crate) fn lower_auxiliary_spatial_pass(
                 auxiliary: Some(sampling),
                 external_slot,
             })
+        }
+        (EffectRenderOp::SetChannels { grade }, crate::AuxiliaryRole::Layer) => {
+            Some(EffectGpuSpatialPass::SetChannels { grade: *grade, sampling, external_slot })
         }
         (EffectRenderOp::Calculations { grade }, crate::AuxiliaryRole::Layer) => {
             Some(EffectGpuSpatialPass::Calculations { grade: *grade, sampling, external_slot })
@@ -1662,6 +1675,7 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
         // slot to lower; the auxiliary path supplies one.
         EffectRenderOp::CompoundArithmetic { .. } => None,
         EffectRenderOp::Calculations { .. } => None,
+        EffectRenderOp::SetChannels { .. } => None,
         // Compound blur also reads a second raster, so a unary node has no slot
         // to lower; the auxiliary path supplies one.
         EffectRenderOp::CompoundBlur { .. } => None,
