@@ -3036,6 +3036,7 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         EffectRenderOp::Calculations { .. } => 162,
         EffectRenderOp::SetChannels { .. } => 163,
         EffectRenderOp::VectorBlur { .. } => 164,
+        EffectRenderOp::LightRays { .. } => 165,
         EffectRenderOp::CompoundBlur { .. } => 149,
         EffectRenderOp::Texturize { .. } => 150,
         EffectRenderOp::PictureInPicture { .. } => 152,
@@ -5707,6 +5708,7 @@ fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::DetailPreservingUpscale { .. }
             | crate::EffectRenderOp::Glass { .. }
             | crate::EffectRenderOp::VectorBlur { .. }
+            | crate::EffectRenderOp::LightRays { .. }
             | crate::EffectRenderOp::DisplacementMap { .. }
             | crate::EffectRenderOp::DifferenceMatte { .. }
             | crate::EffectRenderOp::Blend { .. }

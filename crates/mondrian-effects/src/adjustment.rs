@@ -528,6 +528,7 @@ pub(crate) fn apply_render_op(
         | EffectRenderOp::DetailPreservingUpscale { .. }
         | EffectRenderOp::VideoCollage { .. }
         | EffectRenderOp::VectorBlur { .. }
+        | EffectRenderOp::LightRays { .. }
         | EffectRenderOp::Glass { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: crate::execution::effect_render_op_name(op),
@@ -1399,6 +1400,9 @@ pub(crate) fn apply_render_op_f32(
 pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, height: u32) -> usize {
     match op {
         EffectRenderOp::BilateralBlur { grade } => grade.tile_scratch_bytes(width, height),
+        EffectRenderOp::LightRays { grade } => {
+            grade.scratch_bytes(crate::EffectFrameExtent::new(width, height))
+        }
         EffectRenderOp::Glass { .. } | EffectRenderOp::VectorBlur { .. } => {
             crate::GlassHeightPlan::scratch_bytes(crate::EffectFrameExtent::new(width, height))
         }
@@ -1537,6 +1541,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::Smear { .. } | EffectRenderOp::Reshape { .. } => 1,
         EffectRenderOp::DetailPreservingUpscale { .. } => 1,
         EffectRenderOp::Glass { .. } | EffectRenderOp::VectorBlur { .. } => 1,
+        EffectRenderOp::LightRays { .. } => 1,
         // The graph owns the disjoint output raster and charges it directly.
         EffectRenderOp::VideoCollage { .. } => 0,
         // One intermediate per pass plus the final destination: the design
@@ -1761,7 +1766,14 @@ impl EffectRasterRegion {
 pub(crate) enum ControlledRenderOpF32Error<E> {
     MaskPathStroke(crate::mask_path_stroke::MaskPathStrokeError),
     ParticleSystem(crate::particle_system::ParticleError),
+    Frame(crate::EffectFloatFrameError),
     Checkpoint(E),
+}
+
+impl<E> From<crate::EffectFloatFrameError> for ControlledRenderOpF32Error<E> {
+    fn from(error: crate::EffectFloatFrameError) -> Self {
+        Self::Frame(error)
+    }
 }
 
 impl<E> ControlledRenderOpF32Error<E> {
@@ -1769,10 +1781,14 @@ impl<E> ControlledRenderOpF32Error<E> {
         self,
         mask_path_stroke: impl FnOnce(crate::mask_path_stroke::MaskPathStrokeError) -> E,
         particle_system: impl FnOnce(crate::particle_system::ParticleError) -> E,
-    ) -> E {
+    ) -> E
+    where
+        E: From<crate::EffectFloatFrameError>,
+    {
         match self {
             Self::MaskPathStroke(error) => mask_path_stroke(error),
             Self::ParticleSystem(error) => particle_system(error),
+            Self::Frame(error) => error.into(),
             Self::Checkpoint(error) => error,
         }
     }
@@ -1855,6 +1871,25 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
                         ControlledRenderOpF32Error::Checkpoint(error)
                     }
                 })?;
+            Ok(true)
+        }
+        EffectRenderOp::LightRays { grade } => {
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
+            let view = crate::EffectFloatFrameView::new(
+                extent,
+                crate::EffectValueFormat::new(
+                    crate::EffectWorkingPrecision::Float32,
+                    crate::EffectColorDomain::SceneLinearRgb,
+                    mondrian_core::ColorFrameAlpha::StraightCoverage,
+                ),
+                sampling,
+                working,
+            );
+            *working = crate::light_rays::render_light_rays(view, **grade, &mut || {
+                checkpoint().map_err(ControlledRenderOpF32Error::Checkpoint)
+            })?;
             Ok(true)
         }
         _ => apply_render_op_f32_region_impl(working, region, sampling, op, frame_seed, checkpoint)
@@ -3142,6 +3177,7 @@ fn apply_render_op_f32_region_impl<E>(
         // distinguish a geometry error from an execution checkpoint.
         EffectRenderOp::MaskPathStroke { .. }
         | EffectRenderOp::ParticleSystem { .. }
+        | EffectRenderOp::LightRays { .. }
         | EffectRenderOp::Custom { .. } => Ok(false),
     }
 }

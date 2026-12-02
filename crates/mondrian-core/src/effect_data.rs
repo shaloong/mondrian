@@ -317,6 +317,8 @@ pub enum EffectType {
     SetChannels,
     /// Blurs along a direction field sampled from one picture channel.
     VectorBlur,
+    /// Project rays from bright regions, edges, or coverage.
+    LightRays,
 }
 
 impl EffectType {
@@ -383,6 +385,7 @@ impl EffectType {
             Self::Calculations => "builtin.calculations".to_string(),
             Self::SetChannels => "builtin.set_channels".to_string(),
             Self::VectorBlur => "builtin.vector_blur".to_string(),
+            Self::LightRays => "builtin.light_rays".to_string(),
             Self::CompoundBlur => "builtin.compound_blur".to_string(),
             Self::Texturize => "builtin.texturize".to_string(),
             Self::PictureInPicture => "builtin.picture_in_picture".to_string(),
@@ -555,6 +558,7 @@ impl EffectType {
             "builtin.calculations" => Self::Calculations,
             "builtin.set_channels" => Self::SetChannels,
             "builtin.vector_blur" => Self::VectorBlur,
+            "builtin.light_rays" => Self::LightRays,
             "builtin.compound_blur" => Self::CompoundBlur,
             "builtin.texturize" => Self::Texturize,
             "builtin.picture_in_picture" => Self::PictureInPicture,
@@ -730,6 +734,7 @@ impl EffectType {
             Self::Calculations => "计算",
             Self::SetChannels => "设置通道",
             Self::VectorBlur => "矢量模糊",
+            Self::LightRays => "射光",
             Self::CompoundBlur => "复合模糊",
             Self::Texturize => "纹理化",
             Self::PictureInPicture => "画中画",
@@ -907,6 +912,7 @@ impl EffectType {
             Self::Calculations => vec!["通道"],
             Self::SetChannels => vec!["通道"],
             Self::VectorBlur => vec!["模糊与锐化"],
+            Self::LightRays => vec!["光效"],
             Self::CompoundBlur => vec!["模糊与锐化"],
             Self::Texturize => vec!["风格化"],
             Self::PictureInPicture => vec!["变换"],
@@ -1070,6 +1076,7 @@ impl EffectType {
             Self::Calculations => "calculations".to_string(),
             Self::SetChannels => "set_channels".to_string(),
             Self::VectorBlur => "vector_blur".to_string(),
+            Self::LightRays => "light_rays".to_string(),
             Self::CompoundBlur => "compound_blur".to_string(),
             Self::Texturize => "texturize".to_string(),
             Self::PictureInPicture => "picture_in_picture".to_string(),
@@ -1616,6 +1623,7 @@ impl crate::AuthoringFootprint for EffectType {
             Self::Calculations => Ok(()),
             Self::SetChannels => Ok(()),
             Self::VectorBlur => Ok(()),
+            Self::LightRays => Ok(()),
             Self::CompoundBlur => Ok(()),
             Self::Texturize => Ok(()),
             Self::PictureInPicture => Ok(()),

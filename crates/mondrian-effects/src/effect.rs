@@ -2,6 +2,7 @@
 
 mod calculations;
 pub(crate) mod denoise;
+mod light_rays;
 mod radio_waves;
 mod scribble;
 mod set_channels;
@@ -1527,6 +1528,10 @@ pub enum EffectRenderOp {
     VectorBlur {
         grade: crate::VectorBlurGrade,
     },
+    /// Integrate light from an extracted, multiscale emitter on the current image.
+    LightRays {
+        grade: Arc<crate::LightRaysGrade>,
+    },
     /// Refract through a source-local or independent bump map.
     Glass {
         grade: crate::GlassGrade,
@@ -2057,6 +2062,9 @@ impl std::fmt::Debug for EffectRenderOp {
             }
             Self::VectorBlur { grade } => {
                 formatter.debug_struct("VectorBlur").field("grade", grade).finish()
+            }
+            Self::LightRays { grade } => {
+                formatter.debug_struct("LightRays").field("grade", grade).finish()
             }
             Self::Glass { grade, lighting, projection } => formatter
                 .debug_struct("Glass")
@@ -3400,6 +3408,10 @@ impl EffectRenderOp {
                 164u8.hash(state);
                 grade.hash_state(state);
             }
+            EffectRenderOp::LightRays { grade } => {
+                165u8.hash(state);
+                grade.hash_state(state);
+            }
             EffectRenderOp::Glass { grade, lighting, projection } => {
                 124u8.hash(state);
                 grade.hash_state(state);
@@ -3575,6 +3587,7 @@ impl EffectRenderOp {
             EffectRenderOp::DetailPreservingUpscale { .. } => 32,
             EffectRenderOp::Glass { .. } => 24,
             EffectRenderOp::VectorBlur { .. } => 32,
+            EffectRenderOp::LightRays { grade } => grade.estimated_cost(),
             EffectRenderOp::VideoCollage { .. } => 8,
             EffectRenderOp::DustScratches { .. } => 4,
             // Three passes, four when the chatter softening is enabled.
@@ -4169,7 +4182,7 @@ impl EffectDefinition {
     }
 }
 
-fn builtin_effect_types() -> [EffectType; 166] {
+fn builtin_effect_types() -> [EffectType; 167] {
     [
         EffectType::BasicCorrection,
         EffectType::WhiteBalance,
@@ -4329,6 +4342,7 @@ fn builtin_effect_types() -> [EffectType; 166] {
         EffectType::Calculations,
         EffectType::SetChannels,
         EffectType::VectorBlur,
+        EffectType::LightRays,
         EffectType::CompoundBlur,
         EffectType::Texturize,
         EffectType::PictureInPicture,
@@ -4607,6 +4621,7 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
         EffectType::Calculations => calculations::define_properties(&mut properties, &effect_type),
         EffectType::SetChannels => set_channels::define_properties(&mut properties, &effect_type),
         EffectType::VectorBlur => vector_blur::define_properties(&mut properties, &effect_type),
+        EffectType::LightRays => light_rays::define_properties(&mut properties, &effect_type),
         EffectType::BasicCorrection => {
             define_builtin_property(
                 &mut properties,
@@ -18730,6 +18745,8 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::Glass, "light_direction") => ParameterUnit::Degrees,
         (EffectType::VectorBlur, "amount" | "map_softness") => ParameterUnit::Pixels,
         (EffectType::VectorBlur, "angle_offset") => ParameterUnit::Degrees,
+        (EffectType::LightRays, "angle") => ParameterUnit::Degrees,
+        (EffectType::LightRays, "center") => ParameterUnit::Normalized,
         (EffectType::VideoCollage, "spacing" | "border_width") => ParameterUnit::Pixels,
         (EffectType::VideoCollage, "roundness") => ParameterUnit::Percent,
         (EffectType::Glass, "light_position") => ParameterUnit::Normalized,
@@ -19507,7 +19524,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             roi_propagation: EffectRoiPropagation::PixelLocal,
             ..cpu_linear
         },
-        EffectType::ZoomBlur => EffectExecutionContract {
+        EffectType::LightRays | EffectType::ZoomBlur => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             // Each output walks a ray away from the centre, so the furthest tap
             // can land anywhere up to the frame diagonal; an input tile cannot
@@ -19884,6 +19901,7 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
         EffectType::Calculations => Some(calculations::graph_builder(effect_type)),
         EffectType::SetChannels => Some(set_channels::graph_builder(effect_type)),
         EffectType::VectorBlur => Some(vector_blur::graph_builder(effect_type)),
+        EffectType::LightRays => Some(light_rays::graph_builder(effect_type)),
         EffectType::BasicCorrection => {
             let exposure_id = builtin_parameter_id(effect_type, "exposure");
             let contrast_id = builtin_parameter_id(effect_type, "contrast");
@@ -30085,6 +30103,7 @@ fn builtin_display_name(effect_type: &EffectType) -> &'static str {
         EffectType::Calculations => "计算",
         EffectType::SetChannels => "设置通道",
         EffectType::VectorBlur => "矢量模糊",
+        EffectType::LightRays => "射光",
         EffectType::CompoundBlur => "复合模糊",
         EffectType::Texturize => "纹理化",
         EffectType::PictureInPicture => "画中画",
@@ -31524,6 +31543,7 @@ mod tests {
             EffectType::Calculations,
             EffectType::SetChannels,
             EffectType::VectorBlur,
+            EffectType::LightRays,
             EffectType::CompoundBlur,
             EffectType::Texturize,
             EffectType::PictureInPicture,

@@ -520,6 +520,11 @@ pub enum EffectGpuSpatialPass {
         slots: Arc<[Option<u32>]>,
         sampling: Option<mondrian_core::ImageSampling>,
     },
+    /// Scene-linear light integration on an extracted emitter pyramid.
+    LightRays {
+        grade: Arc<crate::LightRaysGrade>,
+        sampling: Option<mondrian_core::ImageSampling>,
+    },
 }
 
 impl EffectGpuSpatialPass {
@@ -665,6 +670,7 @@ impl EffectGpuSpatialPass {
             Self::DetailPreservingUpscale { .. } => "detail_preserving_upscale",
             Self::Glass { .. } => "glass",
             Self::VectorBlur { .. } => "vector_blur",
+            Self::LightRays { .. } => "light_rays",
             Self::VideoCollage { .. } => "video_collage",
         }
     }
@@ -794,6 +800,7 @@ impl EffectGpuSpatialPass {
             | Self::CompoundBlur { .. }
             | Self::Glass { .. }
             | Self::VectorBlur { .. }
+            | Self::LightRays { .. }
             | Self::VideoCollage { .. } => u32::MAX,
             // The differencing reads one map texel either side of the sample, so
             // the reach is bounded even though the tiled map wraps freely.
@@ -917,6 +924,7 @@ impl EffectGpuSpatialPass {
             | Self::CompoundBlur { .. }
             | Self::Glass { .. }
             | Self::VectorBlur { .. }
+            | Self::LightRays { .. }
             | Self::VideoCollage { .. } => u32::MAX,
             Self::Texturize { .. } => crate::texturize::TEXTURIZE_HALO_PIXELS,
             // The window resamples on both axes, so the stage always needs the
@@ -1130,6 +1138,7 @@ impl CompiledEffectGpuPipeline {
                         | EffectGpuSpatialPass::Reshape { .. }
                         | EffectGpuSpatialPass::Glass { .. }
                         | EffectGpuSpatialPass::VectorBlur { .. }
+                        | EffectGpuSpatialPass::LightRays { .. }
                         | EffectGpuSpatialPass::VideoCollage { .. }
                         | EffectGpuSpatialPass::MaskPathStroke { .. }
                         | EffectGpuSpatialPass::ParticleSystem { .. },
@@ -1150,6 +1159,7 @@ impl CompiledEffectGpuPipeline {
                     | EffectGpuSpatialPass::Reshape { sampling: value, .. }
                     | EffectGpuSpatialPass::Glass { sampling: value, .. }
                     | EffectGpuSpatialPass::VectorBlur { sampling: value, .. }
+                    | EffectGpuSpatialPass::LightRays { sampling: value, .. }
                     | EffectGpuSpatialPass::VideoCollage { sampling: value, .. }
                     | EffectGpuSpatialPass::MaskPathStroke { sampling: value, .. }
                     | EffectGpuSpatialPass::ParticleSystem { sampling: value, .. },
@@ -1675,6 +1685,9 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
             auxiliary: None,
             external_slot: None,
         }),
+        EffectRenderOp::LightRays { grade } => {
+            Some(EffectGpuSpatialPass::LightRays { grade: Arc::clone(grade), sampling: None })
+        }
         EffectRenderOp::Glass { grade, lighting, projection } => {
             Some(EffectGpuSpatialPass::Glass {
                 grade: *grade,

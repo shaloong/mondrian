@@ -3389,6 +3389,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::DetailPreservingUpscale { .. } => "detail_preserving_upscale",
         EffectRenderOp::Glass { .. } => "glass",
         EffectRenderOp::VectorBlur { .. } => "vector_blur",
+        EffectRenderOp::LightRays { .. } => "light_rays",
         EffectRenderOp::VideoCollage { .. } => "video_collage",
         EffectRenderOp::LensDistortion { .. } => "lens_distortion",
         EffectRenderOp::LensFlare { .. } => "lens_flare",

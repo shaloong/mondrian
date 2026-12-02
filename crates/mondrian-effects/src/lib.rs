@@ -26,7 +26,16 @@ pub use displacement_map::{
     DISPLACEMENT_MAP_MAX_PIXELS,
 };
 pub mod glass;
+pub mod light_rays;
+mod light_rays_field;
+mod light_rays_trace;
 pub mod vector_blur;
+pub use light_rays::{
+    light_rays_frame_f32, LightRaysAppearance, LightRaysComposite, LightRaysError, LightRaysGrade,
+    LightRaysOutput, LightRaysParameters,
+};
+pub use light_rays_field::{LightRaysAlpha, LightRaysSource, LightRaysSourceControls};
+pub use light_rays_trace::{LightRaysDirection, LightRaysDropoff, LightRaysNoise, LightRaysTrace};
 pub use vector_blur::{
     VectorBlurError, VectorBlurGpuControls, VectorBlurGrade, VectorBlurProperty, VectorBlurType,
 };
