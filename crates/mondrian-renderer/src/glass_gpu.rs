@@ -36,36 +36,9 @@ impl GlassGpuPlan {
         let controls =
             grade.gpu_controls(sampling, primary, stage, lighting.as_deref(), *projection)?;
         let extent = stage.extent();
-        let area = |width, height| u64::from(width) * u64::from(height);
-        let mut size = [extent.width(), extent.height()];
-        let pixels = area(size[0], size[1]);
-        let mut draw_pixels = pixels.saturating_mul(2);
-        let mut height_pixels = pixels;
-        let mut draws = 2;
-        let mut factor = 1;
-        let height = controls.height_plan();
-        while factor < height.factor {
-            size = size.map(|axis| axis.div_ceil(2));
-            let pixels = area(size[0], size[1]);
-            height_pixels = height_pixels.saturating_add(pixels);
-            draw_pixels = draw_pixels.saturating_add(pixels);
-            draws += 1;
-            factor *= 2;
-        }
-        for radius in height.radius {
-            if radius > 0.0 {
-                let pixels = area(size[0], size[1]);
-                height_pixels = height_pixels.saturating_add(pixels);
-                draw_pixels = draw_pixels.saturating_add(pixels);
-                draws += 1;
-            }
-        }
         let light_bytes = light_buffer_bytes(controls.packed_lights().len());
-        let scratch_bytes = height_pixels
-            .saturating_mul(4)
-            .saturating_add(CONTROL_BYTES * u64::from(draws))
-            .saturating_add(light_bytes);
-        let working_bytes = pixels.saturating_mul(32).saturating_add(scratch_bytes);
+        let (draws, draw_pixels, working_bytes, scratch_bytes) =
+            scalar_chain_cost(controls.height_plan(), extent, light_bytes);
         Ok(Self {
             extent,
             controls,
@@ -109,12 +82,108 @@ fn light_buffer_bytes(count: usize) -> u64 {
     (count.max(1) as u64).saturating_mul(64)
 }
 
+fn scalar_chain_cost(
+    height: GlassHeightPlan,
+    extent: EffectFrameExtent,
+    storage_bytes: u64,
+) -> (u32, u64, u64, u64) {
+    let area = |width, height| u64::from(width) * u64::from(height);
+    let mut size = [extent.width(), extent.height()];
+    let pixels = area(size[0], size[1]);
+    let mut draw_pixels = pixels.saturating_mul(2);
+    let mut height_pixels = pixels;
+    let mut draws = 2;
+    let mut factor = 1;
+    while factor < height.factor {
+        size = size.map(|axis| axis.div_ceil(2));
+        let pixels = area(size[0], size[1]);
+        height_pixels = height_pixels.saturating_add(pixels);
+        draw_pixels = draw_pixels.saturating_add(pixels);
+        draws += 1;
+        factor *= 2;
+    }
+    for radius in height.radius {
+        if radius > 0.0 {
+            let pixels = area(size[0], size[1]);
+            height_pixels = height_pixels.saturating_add(pixels);
+            draw_pixels = draw_pixels.saturating_add(pixels);
+            draws += 1;
+        }
+    }
+    let scratch_bytes = height_pixels
+        .saturating_mul(4)
+        .saturating_add(CONTROL_BYTES * u64::from(draws))
+        .saturating_add(storage_bytes);
+    let working_bytes = pixels.saturating_mul(32).saturating_add(scratch_bytes);
+    (draws, draw_pixels, working_bytes, scratch_bytes)
+}
+
+pub(crate) struct VectorBlurGpuPlan {
+    extent: EffectFrameExtent,
+    height: GlassHeightPlan,
+    words: [[f32; 4]; 8],
+    pub(crate) draws: u32,
+    pub(crate) draw_pixels: u64,
+    pub(crate) working_bytes: u64,
+    pub(crate) scratch_bytes: u64,
+}
+
+impl VectorBlurGpuPlan {
+    pub(crate) fn new(
+        pass: &EffectGpuSpatialPass,
+        primary: EffectFrameExtent,
+        stage: EffectRasterBounds,
+    ) -> Result<Self, EffectSpatialGpuError> {
+        let EffectGpuSpatialPass::VectorBlur { grade, sampling, .. } = pass else {
+            return Err(EffectSpatialGpuError::UnsupportedPass(pass.name()));
+        };
+        let sampling = sampling.ok_or(EffectSpatialGpuError::MissingImageSampling)?;
+        let extent = stage.extent();
+        if extent.is_empty() || primary.is_empty() {
+            return Err(EffectSpatialGpuError::EmptyFrame);
+        }
+        let controls = grade.gpu_controls(sampling, extent);
+        let height = controls.height;
+        let words = grade.uniform_words(controls, primary, stage);
+        let (draws, draw_pixels, working_bytes, scratch_bytes) =
+            scalar_chain_cost(height, extent, 64);
+        Ok(Self {
+            extent,
+            height,
+            words,
+            draws,
+            draw_pixels,
+            working_bytes,
+            scratch_bytes,
+        })
+    }
+
+    pub(crate) fn fits(&self, limits: &wgpu::Limits) -> bool {
+        CONTROL_BYTES <= limits.max_uniform_buffer_binding_size
+            && self.extent.width() <= limits.max_texture_dimension_2d
+            && self.extent.height() <= limits.max_texture_dimension_2d
+    }
+}
+
+struct HeightChainDraw<'a> {
+    source: &'a wgpu::Texture,
+    destination: &'a wgpu::Texture,
+    auxiliary: Option<(&'a wgpu::Texture, [f32; 6], AuxiliarySampling)>,
+    height: GlassHeightPlan,
+    words: &'a [[f32; 4]; 8],
+    lights: &'a [[f32; 16]],
+    height_pipeline: &'a wgpu::RenderPipeline,
+    output_pipeline: &'a wgpu::RenderPipeline,
+}
+
 pub(crate) struct GlassGpu {
     bindings: wgpu::BindGroupLayout,
     height: wgpu::RenderPipeline,
     reduce: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
     shade: wgpu::RenderPipeline,
+    vector_blur_height: wgpu::RenderPipeline,
+    vector_blur: wgpu::RenderPipeline,
 }
 
 impl GlassGpu {
@@ -129,11 +198,13 @@ impl GlassGpu {
                     "const PIXEL_CENTRE: f32 = {:?};\n\
                  const GLASS_FINITE_MAX: f32 = {:e};\n\
                  const GLASS_MIN_POSITIVE: f32 = {:e};\n\
-                 const BILINEAR_TAPS = array<vec2<i32>, 4>({taps});\n{}",
+                 const BILINEAR_TAPS = array<vec2<i32>, 4>({taps});\n{}\n{}\n{}",
                     mondrian_effects::PIXEL_CENTRE,
                     f64::from(f32::MAX),
                     f64::from(f32::MIN_POSITIVE),
-                    include_str!("glass.wgsl")
+                    include_str!("glass.wgsl"),
+                    include_str!("channel_combiner.wgsl"),
+                    include_str!("vector_blur.wgsl"),
                 )
                 .into(),
             ),
@@ -204,7 +275,17 @@ impl GlassGpu {
         let reduce = pipeline("fs_reduce", HEIGHT_FORMAT);
         let blur = pipeline("fs_blur", HEIGHT_FORMAT);
         let shade = pipeline("fs_glass", OUTPUT_FORMAT);
-        Self { bindings, height, reduce, blur, shade }
+        let vector_blur_height = pipeline("fs_vector_blur_height", HEIGHT_FORMAT);
+        let vector_blur = pipeline("fs_vector_blur", OUTPUT_FORMAT);
+        Self {
+            bindings,
+            height,
+            reduce,
+            blur,
+            shade,
+            vector_blur_height,
+            vector_blur,
+        }
     }
 
     pub(crate) fn record(
@@ -229,15 +310,90 @@ impl GlassGpu {
         {
             return Err(EffectSpatialGpuError::UnsupportedPass("glass_working_set"));
         }
+        self.record_height_chain(
+            device,
+            encoder,
+            HeightChainDraw {
+                source,
+                destination,
+                auxiliary,
+                height: plan.controls.height_plan(),
+                words: plan.controls.uniform_words(),
+                lights: plan.controls.packed_lights(),
+                height_pipeline: &self.height,
+                output_pipeline: &self.shade,
+            },
+        );
+        Ok(())
+    }
+
+    pub(crate) fn record_vector_blur(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut dyn GpuCommandEncoder,
+        source: &wgpu::Texture,
+        destination: &wgpu::Texture,
+        auxiliary: Option<(&wgpu::Texture, [f32; 6], AuxiliarySampling)>,
+        plan: &VectorBlurGpuPlan,
+    ) -> Result<(), EffectSpatialGpuError> {
+        let expected = (plan.extent.width(), plan.extent.height());
+        if !plan.fits(&device.limits())
+            || plan.working_bytes > crate::spatial_driver::GPU_SPATIAL_SCRATCH_BUDGET_BYTES
+            || [source, destination].into_iter().any(|texture| {
+                texture.format() != OUTPUT_FORMAT || (texture.width(), texture.height()) != expected
+            })
+            || auxiliary.is_some_and(|(map, transform, _)| {
+                map.format() != OUTPUT_FORMAT || !transform.into_iter().all(f32::is_finite)
+            })
+        {
+            return Err(EffectSpatialGpuError::UnsupportedPass(
+                "vector_blur_working_set",
+            ));
+        }
+        self.record_height_chain(
+            device,
+            encoder,
+            HeightChainDraw {
+                source,
+                destination,
+                auxiliary,
+                height: plan.height,
+                words: &plan.words,
+                lights: &[],
+                height_pipeline: &self.vector_blur_height,
+                output_pipeline: &self.vector_blur,
+            },
+        );
+        Ok(())
+    }
+
+    fn record_height_chain(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut dyn GpuCommandEncoder,
+        draw: HeightChainDraw<'_>,
+    ) {
+        let HeightChainDraw {
+            source,
+            destination,
+            auxiliary,
+            height,
+            words,
+            lights,
+            height_pipeline,
+            output_pipeline,
+        } = draw;
+        let expected = (source.width(), source.height());
+        let light_count = lights.len();
         let dummy = [[0.0_f32; 16]];
-        let lights = if plan.controls.packed_lights().is_empty() {
+        let light_contents = if lights.is_empty() {
             dummy.as_slice()
         } else {
-            plan.controls.packed_lights()
+            lights
         };
         let lights = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some(LABEL),
-            contents: bytemuck::cast_slice(lights),
+            contents: bytemuck::cast_slice(light_contents),
             usage: wgpu::BufferUsages::STORAGE,
         });
         let (map, [a, b, tx, c, d, ty], sampling) = auxiliary.unwrap_or((
@@ -255,7 +411,7 @@ impl GlassGpu {
             0.0
         };
         let mut payload = [[0.0; 4]; 11];
-        payload[..8].copy_from_slice(plan.controls.uniform_words());
+        payload[..8].copy_from_slice(words);
         payload[8] = [a, b, tx, mapping];
         payload[9] = [
             c,
@@ -267,7 +423,7 @@ impl GlassGpu {
             0.0,
             0.0,
             f32::from(sampling.filter == AuxiliaryFilter::Linear),
-            plan.controls.packed_lights().len() as f32,
+            light_count as f32,
         ];
 
         let source = source.create_view(&wgpu::TextureViewDescriptor::default());
@@ -289,9 +445,8 @@ impl GlassGpu {
         };
         let mut size = [expected.0, expected.1];
         let mut plane = height_plane(device, size);
-        draw(encoder, &self.height, &source, &plane, &payload);
+        draw(encoder, height_pipeline, &source, &plane, &payload);
         let mut factor = 1;
-        let height = plan.controls.height_plan();
         while factor < height.factor {
             size = size.map(|axis| axis.div_ceil(2));
             let next = height_plane(device, size);
@@ -322,12 +477,11 @@ impl GlassGpu {
         }
         draw(
             encoder,
-            &self.shade,
+            output_pipeline,
             &plane.create_view(&wgpu::TextureViewDescriptor::default()),
             destination,
             &payload,
         );
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

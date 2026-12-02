@@ -1289,6 +1289,13 @@ fn record_gpu_suffix(
                         output,
                         pass,
                         ..
+                    }
+                    | PreparedHeterogeneousGpuDispatch::VectorBlurMap {
+                        input,
+                        auxiliary: mask,
+                        output,
+                        pass,
+                        ..
                     },
                 ) => {
                     let input_handle = handles.get(input).ok_or(
@@ -2171,6 +2178,7 @@ fn gpu_recording_device_demand(
             | PreparedHeterogeneousGpuDispatch::SetMatte { .. }
             | PreparedHeterogeneousGpuDispatch::DisplacementMap { .. }
             | PreparedHeterogeneousGpuDispatch::GlassMap { .. }
+            | PreparedHeterogeneousGpuDispatch::VectorBlurMap { .. }
             | PreparedHeterogeneousGpuDispatch::MaskCombine { .. }
             | PreparedHeterogeneousGpuDispatch::MatteMix { .. }
             | PreparedHeterogeneousGpuDispatch::PreviewWindow { .. }
@@ -2204,6 +2212,15 @@ fn gpu_recording_device_demand(
             };
             let (scratch, planes) =
                 crate::glass_gpu::GlassGpuPlan::recording_bound(plan.frame_extent(), light_count);
+            bytes = bytes.saturating_add(scratch);
+            materializations = materializations.saturating_add(planes);
+        }
+        if matches!(
+            dispatch,
+            PreparedHeterogeneousGpuDispatch::VectorBlurMap { .. }
+        ) {
+            let (scratch, planes) =
+                crate::glass_gpu::GlassGpuPlan::recording_bound(plan.frame_extent(), 0);
             bytes = bytes.saturating_add(scratch);
             materializations = materializations.saturating_add(planes);
         }
@@ -2657,6 +2674,15 @@ fn validate_gpu_suffix_schedule(
                     waits,
                     signal,
                     ..
+                }
+                | PreparedHeterogeneousGpuDispatch::VectorBlurMap {
+                    node,
+                    input,
+                    auxiliary: mask,
+                    output,
+                    waits,
+                    signal,
+                    ..
                 },
             ) => {
                 require_plan(
@@ -2694,6 +2720,7 @@ fn validate_gpu_suffix_schedule(
                             | PreparedHeterogeneousGpuDispatch::SetMatte { .. }
                             | PreparedHeterogeneousGpuDispatch::DisplacementMap { .. }
                             | PreparedHeterogeneousGpuDispatch::GlassMap { .. }
+                            | PreparedHeterogeneousGpuDispatch::VectorBlurMap { .. }
                     )
                 ) {
                     EffectColorDomain::SceneLinearRgb
@@ -4400,6 +4427,28 @@ mod tests {
                 projection: None,
             },
             mondrian_effects::AuxiliaryRole::Map,
+        );
+    }
+
+    #[tokio::test]
+    async fn real_wgpu_vector_blur_joins_two_graph_values() {
+        use mondrian_effects::{
+            AuxiliaryRole, VectorBlurGrade, VectorBlurProperty, VectorBlurType,
+        };
+        let grade = VectorBlurGrade::new(
+            VectorBlurType::DirectionFading,
+            8.0,
+            30.0,
+            1.0,
+            VectorBlurProperty::Red,
+            2.5,
+            WORKING_SPACE.luminance_coefficients(),
+        )
+        .unwrap();
+        assert_graph_local_auxiliary_parity(
+            GpuContext::new().await.expect("real GPU adapter for Vector Blur parity"),
+            EffectRenderOp::VectorBlur { grade },
+            AuxiliaryRole::Map,
         );
     }
 

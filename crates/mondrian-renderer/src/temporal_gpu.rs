@@ -525,6 +525,31 @@ fn temporal_spatial_chain(
         })
 }
 
+fn temporal_vector_blur_plan(
+    extent: EffectFrameExtent,
+    operation: &TemporalGpuStepOperation,
+) -> Result<Option<crate::glass_gpu::VectorBlurGpuPlan>, TemporalGpuExecutionError> {
+    let TemporalGpuStepOperation::Auxiliary {
+        pass: pass @ mondrian_effects::EffectGpuSpatialPass::VectorBlur { .. },
+        ..
+    } = operation
+    else {
+        return Ok(None);
+    };
+    crate::glass_gpu::VectorBlurGpuPlan::new(
+        pass,
+        extent,
+        mondrian_effects::EffectRasterBounds::from_extent(extent),
+    )
+    .map(Some)
+    .map_err(|error| {
+        TemporalGpuExecutionError::Composite(GpuCompositeError::SpatialChainFailed {
+            pass: pass.name(),
+            detail: error.to_string(),
+        })
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_temporal_schedule(
     gpu: &mut TemporalGpuDevice<'_>,
@@ -599,6 +624,17 @@ fn record_temporal_schedule(
             pooled_spatial_scratch = pooled_spatial_scratch.max(pooled_bytes);
             per_stage_spatial_scratch = per_stage_spatial_scratch
                 .saturating_add(chain.scratch_bytes.saturating_sub(pooled_bytes));
+        } else if let Some(plan) = temporal_vector_blur_plan(extent, step.operation())? {
+            if !plan.fits(&device.limits()) {
+                return Err(TemporalGpuExecutionError::Composite(
+                    GpuCompositeError::SpatialChainFailed {
+                        pass: "vector_blur",
+                        detail: "Vector Blur exceeds texture or uniform limits".into(),
+                    },
+                ));
+            }
+            per_stage_spatial_scratch =
+                per_stage_spatial_scratch.saturating_add(plan.scratch_bytes);
         } else {
             let private_textures = match step.operation() {
                 TemporalGpuStepOperation::Qualifier { qualifier, .. } => {
@@ -1129,6 +1165,8 @@ pub(crate) fn estimate_temporal_demand(
                     .saturating_mul(chain.scratch_extents as u64)
                     .saturating_add(chain.stages.len().saturating_sub(1) as u64),
             )
+        } else if let Some(plan) = temporal_vector_blur_plan(extent, step.operation())? {
+            (extent, plan.scratch_bytes, u64::from(plan.draws - 1))
         } else {
             let scratch = match step.operation() {
                 TemporalGpuStepOperation::Qualifier { qualifier, .. } => {
@@ -2179,6 +2217,109 @@ mod tests {
         let again = execution.plan_gpu_execution().expect("device schedule");
         assert_eq!(again.cache_identity(), schedule.cache_identity());
         execution
+    }
+
+    #[test]
+    fn device_temporal_vector_blur_keeps_both_frozen_map_samples() {
+        let context =
+            pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+                .expect("real GPU adapter for temporal Vector Blur parity");
+        let mut runtime = HeterogeneousGpuContinuationRuntime::new(
+            context,
+            GpuColorFrameWgpuResourcePoolOptions::default(),
+        )
+        .unwrap();
+        let extent = EffectFrameExtent::new(31, 17);
+        let map_extent = EffectFrameExtent::new(7, 3);
+        let now = TimelineTime::new(1, 2).unwrap();
+        let historical = TimelineTime::new(1, 4).unwrap();
+        let space = WorkingColorSpace::LinearRec709;
+        let kind = EffectType::VectorBlur;
+        let mut blur = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
+        for (name, value) in [
+            ("amount", PropertyValue::Float(9.0)),
+            ("map_softness", PropertyValue::Float(2.0)),
+            ("blur_type", PropertyValue::Enum("direction_fading".into())),
+            ("property", PropertyValue::Enum("alpha".into())),
+            (
+                "vector_map",
+                PropertyValue::VisualSource(VisualSourceReference::Asset {
+                    asset_id: AssetId::new(),
+                    retime: Default::default(),
+                }),
+            ),
+        ] {
+            blur.set_static_value_by_parameter(&kind.parameter_id(name).unwrap(), value)
+                .unwrap();
+        }
+        let mut echo = mondrian_effects::instantiate_effect_node(EffectType::Echo).unwrap();
+        for (name, value) in [
+            ("echo_time", PropertyValue::Float(-0.25)),
+            ("operator", PropertyValue::Enum("normal".into())),
+            ("starting_intensity", PropertyValue::Float(0.5)),
+        ] {
+            echo.set_static_value_by_parameter(
+                &EffectType::Echo.parameter_id(name).unwrap(),
+                value,
+            )
+            .unwrap();
+        }
+        let program = PreparedEffectProgram::prepare(&[blur, echo], &[], space).unwrap();
+        let request = EffectTemporalExecutionRequest::new(
+            1,
+            EffectExecutionContinuity::Discontinuous,
+            now,
+            extent,
+            ImageSampling::UNIT_SQUARE,
+            extent.full_frame_roi(),
+            ExecutionCancellationToken::new(),
+        );
+        let prepared = prepare_temporal_frame_execution(&program, &request, |_| Ok(1)).unwrap();
+        let schedule = prepared.plan_gpu_execution().unwrap();
+        assert_eq!(
+            schedule
+                .steps()
+                .iter()
+                .filter(|step| matches!(
+                    step.operation(),
+                    TemporalGpuStepOperation::Auxiliary {
+                        pass: mondrian_effects::EffectGpuSpatialPass::VectorBlur { .. },
+                        ..
+                    }
+                ))
+                .count(),
+            2
+        );
+        let frames = || GradientFrames { extent, historical, copies: 0 };
+        let maps = || GradientMatte { extent: map_extent, historical, copies: 0 };
+        let cpu = EffectExecutionSession::default()
+            .execute_prepared_temporal_f32_with_auxiliary(
+                &prepared,
+                &mut frames(),
+                &mut maps(),
+                &mut EffectProcessorControl::uncancelled(),
+            )
+            .unwrap();
+        let mut gpu_maps = maps();
+        let gpu = runtime
+            .execute_temporal_schedule(
+                &schedule,
+                &mut frames(),
+                &mut gpu_maps,
+                space,
+                Instant::now() + Duration::from_secs(120),
+                &ExecutionCancellationToken::new(),
+            )
+            .unwrap();
+        assert_eq!(gpu_maps.copies, 2);
+        assert_eq!(gpu.dispatches(), schedule.steps().len());
+        assert_eq!(gpu.readbacks(), 1);
+        let expected = cpu.tile().pixels();
+        let actual = gpu.output().tile().pixels();
+        assert_eq!(expected.len(), actual.len());
+        let error = max_channel_difference(expected, actual);
+        eprintln!("Temporal Vector Blur maximum Float32 error: {error:.9e}");
+        assert!(error <= PARITY_TOLERANCE);
     }
 
     #[test]

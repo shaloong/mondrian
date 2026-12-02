@@ -6651,6 +6651,7 @@ impl GpuFrameCompositor {
                     }
                     Some(
                         EffectGpuSpatialPass::Glass { .. }
+                        | EffectGpuSpatialPass::VectorBlur { .. }
                         | EffectGpuSpatialPass::VideoCollage { .. },
                     ) => true,
                     _ => false,
@@ -7005,16 +7006,20 @@ impl GpuFrameCompositor {
                                 pass: spatial_failure_pass(&error),
                                 detail: error.to_string(),
                             })?;
-                    } else if let EffectGpuSpatialPass::Glass { auxiliary, external_slot, .. } =
-                        pass
+                    } else if let EffectGpuSpatialPass::Glass { auxiliary, external_slot, .. }
+                    | EffectGpuSpatialPass::VectorBlur {
+                        auxiliary,
+                        external_slot,
+                        ..
+                    } = pass
                     {
                         let map = if let Some(sampling) = auxiliary {
                             let binding = auxiliary_rasters
                                 .iter()
                                 .find(|binding| Some(binding.slot) == *external_slot)
                                 .ok_or_else(|| GpuCompositeError::SpatialChainFailed {
-                                    pass: "glass_auxiliary",
-                                    detail: format!("Glass lost auxiliary slot {external_slot:?}"),
+                                    pass: pass.name(),
+                                    detail: format!("Missing auxiliary slot {external_slot:?}"),
                                 })?;
                             let resource = table
                                 .get(binding.frame)
@@ -7024,7 +7029,7 @@ impl GpuFrameCompositor {
                             None
                         };
                         self.spatial
-                            .record_glass(
+                            .record_scalar_map(
                                 device,
                                 encoder,
                                 pass,
@@ -7632,7 +7637,10 @@ impl GpuFrameCompositor {
                 alpha: crate::ColorFrameAlpha::StraightCoverage,
                 ..input.descriptor()
             };
-            for (frame, may_differ_in_extent) in [(input, false), (auxiliary, output_matte)] {
+            let independent_map = matches!(pass, EffectGpuSpatialPass::VectorBlur { .. });
+            for (frame, may_differ_in_extent) in
+                [(input, false), (auxiliary, output_matte || independent_map)]
+            {
                 let actual = frame.descriptor();
                 let expected = if may_differ_in_extent {
                     ColorFrameDescriptor {
@@ -7711,23 +7719,18 @@ impl GpuFrameCompositor {
             .iter()
             .map(|resource| resource.resource().texture.clone())
             .collect();
-        let result = if let EffectGpuSpatialPass::Glass {
-            grade,
-            lighting,
-            projection,
-            auxiliary: Some(policy),
-            ..
-        } = pass
+        let result = if let EffectGpuSpatialPass::Glass { auxiliary: Some(policy), .. }
+        | EffectGpuSpatialPass::VectorBlur { auxiliary: Some(policy), .. } = pass
         {
-            let pass = EffectGpuSpatialPass::Glass {
-                grade: *grade,
-                lighting: lighting.clone(),
-                projection: *projection,
-                sampling: Some(sampling),
-                auxiliary: Some(*policy),
-                external_slot: None,
-            };
-            self.spatial.record_glass(
+            let mut pass = pass.clone();
+            match &mut pass {
+                EffectGpuSpatialPass::Glass { sampling: bound, .. }
+                | EffectGpuSpatialPass::VectorBlur { sampling: bound, .. } => {
+                    *bound = Some(sampling);
+                }
+                _ => unreachable!("only scalar map passes enter this branch"),
+            }
+            self.spatial.record_scalar_map(
                 device,
                 encoder,
                 &pass,
@@ -22457,6 +22460,132 @@ mod tests {
     }
 
     #[test]
+    fn spatial_chain_vector_blur_matches_cpu_with_a_different_auxiliary_grid() {
+        use mondrian_effects::{
+            AuxiliaryCoordinateMapping, AuxiliaryFilter, AuxiliaryOutOfBounds, AuxiliaryRole,
+            AuxiliarySampling, EffectRenderOp, VectorBlurGrade, VectorBlurProperty, VectorBlurType,
+        };
+        let context =
+            pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+                .expect("real GPU adapter for Vector Blur parity");
+        let sampling = AuxiliarySampling::new(
+            AuxiliaryCoordinateMapping::FrameTransform,
+            AuxiliaryFilter::Linear,
+            AuxiliaryOutOfBounds::Clamp,
+        );
+        let transform = [0.9, 0.1, -0.05, 0.0, 1.0, 0.18];
+        let space = WorkingColorSpace::LinearRec709;
+        let cases = VectorBlurProperty::OPTIONS.into_iter().enumerate().map(
+            |(index, (property_key, _, property))| {
+                let (kind_key, _, kind) =
+                    VectorBlurType::OPTIONS[index % VectorBlurType::OPTIONS.len()];
+                let amount = if kind == VectorBlurType::DirectionFading {
+                    -12.0
+                } else {
+                    9.0
+                };
+                let softness = [0.0, 2.75, 15.0][index % 3];
+                let grade = VectorBlurGrade::new(
+                    kind,
+                    amount,
+                    27.0,
+                    1.0,
+                    property,
+                    softness,
+                    space.luminance_coefficients(),
+                )
+                .unwrap();
+                eprintln!("Vector Blur {kind_key}, property {property_key}, softness {softness}");
+                (EffectRenderOp::VectorBlur { grade }, sampling, transform)
+            },
+        );
+        assert_auxiliary_texture_cases(&context, AuxiliaryRole::Map, cases);
+    }
+
+    #[test]
+    fn spatial_chain_vector_blur_reduces_a_source_local_field_at_actual_sampling() {
+        use mondrian_core::{ImageSampling, Rational, SampleAspectRatio};
+        use mondrian_effects::{
+            apply_compiled_effect_graph_rgba_f32, compile_reference_render_graph,
+            lower_effect_graph_to_gpu_pipeline, EffectFloatFrameView, EffectGraphBuilderState,
+            EffectRenderOp, EffectValueFormat, EffectWorkingPrecision, VectorBlurGrade,
+            VectorBlurProperty, VectorBlurType,
+        };
+        let context =
+            pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+                .expect("real GPU adapter for Vector Blur parity");
+        let (width, height) = (97, 63);
+        let extent = EffectFrameExtent::new(width, height);
+        let color_space = WorkingColorSpace::LinearRec709;
+        let sampling = ImageSampling::new(
+            SampleAspectRatio::new(2, 1).unwrap(),
+            [Rational::new(1, 2), Rational::new(3, 4)],
+        )
+        .unwrap();
+        let pixels = spatial_test_pixels(width, height);
+        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+            sampling,
+            width,
+            height,
+            color_space,
+            alpha: ColorFrameAlpha::StraightCoverage,
+            data: pixels.clone(),
+        });
+        let grade = VectorBlurGrade::new(
+            VectorBlurType::DirectionCenter,
+            19.0,
+            30.0,
+            1.0,
+            VectorBlurProperty::Lightness,
+            500.0,
+            color_space.luminance_coefficients(),
+        )
+        .unwrap();
+        let mut builder = EffectGraphBuilderState::new();
+        builder.append_unary(EffectRenderOp::VectorBlur { grade });
+        let graph = compile_reference_render_graph(builder.finish()).unwrap();
+        let pipeline = lower_effect_graph_to_gpu_pipeline(&graph)
+            .unwrap()
+            .with_image_sampling(sampling);
+        let dci = crate::spatial_driver::gpu_spatial_chain_plan(&pipeline, 4096, 2160)
+            .expect("DCI 4K scalar pyramid fits the working texture budget");
+        assert_eq!(dci.scratch_texture_request(), 0);
+        assert!(dci.scratch_bytes < 106_168_320);
+        let reference = apply_compiled_effect_graph_rgba_f32(
+            EffectFloatFrameView::new(
+                extent,
+                EffectValueFormat::new(
+                    EffectWorkingPrecision::Float32,
+                    EffectColorDomain::SceneLinearRgb,
+                    ColorFrameAlpha::StraightCoverage,
+                ),
+                sampling,
+                &pixels,
+            ),
+            &graph,
+            0,
+        )
+        .unwrap();
+        assert_ne!(reference.pixels(), pixels);
+        let entries = [GpuCompositeSpatialLayer {
+            layer: spatial_test_layer(&frame),
+            spatial_plan: Some(&pipeline),
+        }];
+        let (actual, diagnostics) = readback_spatial_test_composite_with_diagnostics(
+            &context,
+            &entries,
+            width,
+            height,
+            color_space,
+        );
+        assert_eq!(diagnostics.spatial_effect_passes, 8);
+        assert_eq!(diagnostics.cpu_fallback_composites, 0);
+        let error = max_spatial_float_error(reference.pixels(), &actual);
+        eprintln!("Vector Blur local softness 500, Float32 absolute error {error:.9e}");
+        assert_spatial_chain_matches(reference.pixels(), &actual);
+    }
+
+    #[test]
     fn spatial_chain_glass_matches_cpu_with_a_different_auxiliary_grid() {
         use mondrian_effects::{
             AuxiliaryCoordinateMapping, AuxiliaryFilter, AuxiliaryOutOfBounds, AuxiliaryRole,
@@ -22866,7 +22995,11 @@ mod tests {
                 builder.append_external_input(9, format, EffectColorDomainContract::SCENE_LINEAR);
             let grows = matches!(op, mondrian_effects::EffectRenderOp::DisplacementMap { grade }
                 if grade.output_outset() != [0, 0]);
-            let glass = matches!(op, mondrian_effects::EffectRenderOp::Glass { .. });
+            let scalar_map = matches!(
+                op,
+                mondrian_effects::EffectRenderOp::Glass { .. }
+                    | mondrian_effects::EffectRenderOp::VectorBlur { .. }
+            );
             let output = builder.add_auxiliary_effect(builder.source(), aux, op, role, sampling);
             builder.set_current_output(output);
             if grows {
@@ -23006,7 +23139,7 @@ mod tests {
                 record.diagnostics.spatial_effect_passes,
                 u64::from(plan.spatial_passes)
             );
-            if !glass {
+            if !scalar_map {
                 assert_eq!(record.diagnostics.spatial_effect_passes, 1);
             }
             assert_eq!(record.diagnostics.spatial_point_stages, u64::from(grows));

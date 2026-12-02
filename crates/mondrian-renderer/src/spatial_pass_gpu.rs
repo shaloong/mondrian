@@ -4984,7 +4984,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::Smear { .. } | EffectGpuSpatialPass::Reshape { .. } => Ok(1),
             EffectGpuSpatialPass::MaskPathStroke { .. } | EffectGpuSpatialPass::ParticleSystem { .. } => Ok(0),
             EffectGpuSpatialPass::DetailPreservingUpscale { .. } => Ok(1),
-            EffectGpuSpatialPass::Glass { .. } => Ok(1),
+            EffectGpuSpatialPass::Glass { .. } | EffectGpuSpatialPass::VectorBlur { .. } => Ok(1),
             EffectGpuSpatialPass::VideoCollage { .. } => Ok(0),
             EffectGpuSpatialPass::BlankingFill { grade } => {
                 Ok(if grade.warps_top_layer() { 1 } else { 2 })
@@ -5152,11 +5152,12 @@ impl EffectSpatialGpu {
                 self.record_detail_preserving_upscale(device, encoder, source, output, *grade)?;
                 return Ok(output.clone());
             }
-            EffectGpuSpatialPass::Glass { auxiliary: None, .. } => {
+            EffectGpuSpatialPass::Glass { auxiliary: None, .. }
+            | EffectGpuSpatialPass::VectorBlur { auxiliary: None, .. } => {
                 let output = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
                 let primary =
                     mondrian_effects::EffectFrameExtent::new(source.width(), source.height());
-                self.record_glass(device, encoder, pass, source, output, None, primary)?;
+                self.record_scalar_map(device, encoder, pass, source, output, None, primary)?;
                 return Ok(output.clone());
             }
             EffectGpuSpatialPass::ParticleSystem { .. } => {
@@ -5199,7 +5200,8 @@ impl EffectSpatialGpu {
             | EffectGpuSpatialPass::SetChannels { .. }
             | EffectGpuSpatialPass::CompoundBlur { .. }
             | EffectGpuSpatialPass::Texturize { .. }
-            | EffectGpuSpatialPass::Glass { auxiliary: Some(_), .. } => {
+            | EffectGpuSpatialPass::Glass { auxiliary: Some(_), .. }
+            | EffectGpuSpatialPass::VectorBlur { auxiliary: Some(_), .. } => {
                 return Err(EffectSpatialGpuError::MissingAuxiliaryInput);
             }
             EffectGpuSpatialPass::FindEdges { grade } => {
@@ -6427,7 +6429,7 @@ impl EffectSpatialGpu {
             .record(device, encoder, pass, primary, output, resolve)
     }
 
-    pub(crate) fn record_glass(
+    pub(crate) fn record_scalar_map(
         &self,
         device: &wgpu::Device,
         encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
@@ -6444,15 +6446,18 @@ impl EffectSpatialGpu {
         let extent = mondrian_effects::EffectFrameExtent::new(source.width(), source.height());
         let bounds = mondrian_effects::EffectRasterBounds::centered_on(primary, extent)
             .ok_or(mondrian_effects::GlassError::Extent)?;
-        let plan = crate::glass_gpu::GlassGpuPlan::new(pass, primary, bounds)?;
-        self.glass.get_or_init(|| crate::glass_gpu::GlassGpu::new(device)).record(
-            device,
-            encoder,
-            source,
-            destination,
-            auxiliary,
-            &plan,
-        )
+        let gpu = || self.glass.get_or_init(|| crate::glass_gpu::GlassGpu::new(device));
+        match pass {
+            EffectGpuSpatialPass::Glass { .. } => {
+                let plan = crate::glass_gpu::GlassGpuPlan::new(pass, primary, bounds)?;
+                gpu().record(device, encoder, source, destination, auxiliary, &plan)
+            }
+            EffectGpuSpatialPass::VectorBlur { .. } => {
+                let plan = crate::glass_gpu::VectorBlurGpuPlan::new(pass, primary, bounds)?;
+                gpu().record_vector_blur(device, encoder, source, destination, auxiliary, &plan)
+            }
+            _ => Err(EffectSpatialGpuError::UnsupportedPass(pass.name())),
+        }
     }
 
     pub(crate) fn record_particle_system(
