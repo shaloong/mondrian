@@ -78,6 +78,7 @@ mod grain_color_match;
 pub use grain_color_match::GrainColorMatchMode;
 pub mod brightness_contrast;
 pub mod bulge;
+pub mod calculations;
 pub mod camera_view;
 pub mod cartoon;
 pub mod cell_pattern;
@@ -95,6 +96,10 @@ pub mod color_curves;
 pub mod color_emboss;
 pub mod color_offset;
 pub mod compound_arithmetic;
+pub use calculations::{
+    calculations_frame_f32, CalculationsChannel, CalculationsError, CalculationsGrade,
+    CalculationsMode, CalculationsParameters,
+};
 pub use compound_arithmetic::{
     apply_compound_arithmetic_controlled, apply_compound_arithmetic_f32, CompoundArithmeticError,
     CompoundArithmeticGrade, CompoundChannels, CompoundOperator, CompoundOverflow, CompoundStretch,

@@ -3418,6 +3418,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::DifferenceMatte { .. } => "difference_matte",
         EffectRenderOp::Blend { .. } => "blend",
         EffectRenderOp::CompoundArithmetic { .. } => "compound_arithmetic",
+        EffectRenderOp::Calculations { .. } => "calculations",
         EffectRenderOp::CompoundBlur { .. } => "compound_blur",
         EffectRenderOp::Texturize { .. } => "texturize",
         EffectRenderOp::PictureInPicture { .. } => "picture_in_picture",

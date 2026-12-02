@@ -1,5 +1,6 @@
 //! 效果节点抽象
 
+mod calculations;
 pub(crate) mod denoise;
 mod radio_waves;
 mod scribble;
@@ -1444,6 +1445,10 @@ pub enum EffectRenderOp {
         /// Authored layer slot, mode, mix with the original and size mode.
         grade: crate::BlendGrade,
     },
+    /// Extract channels and mix an optional second picture.
+    Calculations {
+        grade: crate::CalculationsGrade,
+    },
     /// Compound arithmetic: runs one of the fifteen documented operators on the
     /// frame and a second layer delivered on another layer.
     CompoundArithmetic {
@@ -1986,6 +1991,9 @@ impl std::fmt::Debug for EffectRenderOp {
                 formatter.debug_struct("DifferenceMatte").field("grade", grade).finish()
             }
             Self::Blend { grade } => formatter.debug_struct("Blend").field("grade", grade).finish(),
+            Self::Calculations { grade } => {
+                formatter.debug_struct("Calculations").field("grade", grade).finish()
+            }
             Self::CompoundArithmetic { grade } => {
                 formatter.debug_struct("CompoundArithmetic").field("grade", grade).finish()
             }
@@ -3239,6 +3247,10 @@ impl EffectRenderOp {
                 // every one of them.
                 grade.hash_state(state);
             }
+            EffectRenderOp::Calculations { grade } => {
+                162u8.hash(state);
+                grade.hash_state(state);
+            }
             EffectRenderOp::CompoundArithmetic { grade } => {
                 148u8.hash(state);
                 // The layer slot, the operator, the channel set, the overflow
@@ -3590,6 +3602,7 @@ impl EffectRenderOp {
             EffectRenderOp::DifferenceMatte { .. } => 3,
             EffectRenderOp::Blend { .. } => 1,
             EffectRenderOp::CompoundArithmetic { .. } => 1,
+            EffectRenderOp::Calculations { .. } => 1,
             EffectRenderOp::CompoundBlur { .. } => 5,
             EffectRenderOp::Texturize { .. } => 3,
             EffectRenderOp::PictureInPicture { .. } => 5,
@@ -4130,7 +4143,7 @@ impl EffectDefinition {
     }
 }
 
-fn builtin_effect_types() -> [EffectType; 163] {
+fn builtin_effect_types() -> [EffectType; 164] {
     [
         EffectType::BasicCorrection,
         EffectType::WhiteBalance,
@@ -4287,6 +4300,7 @@ fn builtin_effect_types() -> [EffectType; 163] {
         EffectType::DifferenceMatte,
         EffectType::Blend,
         EffectType::CompoundArithmetic,
+        EffectType::Calculations,
         EffectType::CompoundBlur,
         EffectType::Texturize,
         EffectType::PictureInPicture,
@@ -4562,6 +4576,7 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
 
     match &effect_type {
         EffectType::Denoise => denoise::define_properties(&mut properties, &effect_type),
+        EffectType::Calculations => calculations::define_properties(&mut properties, &effect_type),
         EffectType::BasicCorrection => {
             define_builtin_property(
                 &mut properties,
@@ -18793,6 +18808,7 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
             "layer" | "operator" | "channels" | "overflow" | "stretch",
         ) => ParameterUnit::Unitless,
         (EffectType::CompoundArithmetic, "blend_with_original") => ParameterUnit::Percent,
+        (EffectType::Calculations, "second_opacity") => ParameterUnit::Normalized,
         // The layer is a slot number, the size mode is a menu and the invert
         // flag is a toggle; the radius is measured in pixels.
         (EffectType::CompoundBlur, "blur_layer" | "size_mode" | "invert_blur") => {
@@ -18862,6 +18878,7 @@ fn builtin_effect_definition(effect_type: EffectType) -> EffectDefinition {
                 | EffectType::DifferenceMatte
                 | EffectType::Blend
                 | EffectType::CompoundArithmetic
+                | EffectType::Calculations
                 | EffectType::CompoundBlur
                 | EffectType::Texturize
                 | EffectType::Denoise
@@ -19142,7 +19159,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             // all read the current sample only, so the ROI stays pixel-local.
             ..cpu_linear
         },
-        EffectType::Blend => EffectExecutionContract {
+        EffectType::Blend | EffectType::Calculations => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             // Both inputs are sampled at the same output coordinate, so the
             // pixel-local ROI default stays exact.
@@ -19827,6 +19844,7 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
     match effect_type {
         EffectType::ParticleSystem => Some(crate::particle_system::graph_builder()),
         EffectType::Denoise => Some(Arc::new(denoise::build_graph)),
+        EffectType::Calculations => Some(calculations::graph_builder(effect_type)),
         EffectType::BasicCorrection => {
             let exposure_id = builtin_parameter_id(effect_type, "exposure");
             let contrast_id = builtin_parameter_id(effect_type, "contrast");
@@ -30025,6 +30043,7 @@ fn builtin_display_name(effect_type: &EffectType) -> &'static str {
         EffectType::DifferenceMatte => "差值遮罩",
         EffectType::Blend => "混合",
         EffectType::CompoundArithmetic => "复合运算",
+        EffectType::Calculations => "计算",
         EffectType::CompoundBlur => "复合模糊",
         EffectType::Texturize => "纹理化",
         EffectType::PictureInPicture => "画中画",
@@ -31461,6 +31480,7 @@ mod tests {
             EffectType::DifferenceMatte,
             EffectType::Blend,
             EffectType::CompoundArithmetic,
+            EffectType::Calculations,
             EffectType::CompoundBlur,
             EffectType::Texturize,
             EffectType::PictureInPicture,

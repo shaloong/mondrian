@@ -695,6 +695,12 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
+        EffectRenderOp::Calculations { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "calculations",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::CompoundArithmetic { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: "compound_arithmetic",
@@ -1505,6 +1511,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         // The compound kernel reads at most the second sample, so no scratch
         // frame is needed beyond the destination.
         EffectRenderOp::CompoundArithmetic { .. } => 0,
+        EffectRenderOp::Calculations { .. } => 0,
         // The kernel stages the whole source picture so the clamped disc taps
         // read an unmodified frame: exactly one frame of scratch.
         EffectRenderOp::CompoundBlur { .. } => 1,
@@ -2242,6 +2249,10 @@ fn apply_render_op_f32_region_impl<E>(
         // Compound arithmetic reads a second raster, so the unary dispatch
         // cannot lower it; the auxiliary path owns the kernel.
         EffectRenderOp::CompoundArithmetic { .. } => Ok(false),
+        EffectRenderOp::Calculations { grade } => {
+            crate::calculations::apply_calculations_controlled(working, *grade, checkpoint)?;
+            Ok(true)
+        }
         // Compound blur reads a second raster and samples the whole frame, so
         // the unary dispatch cannot lower it; the auxiliary path owns the kernel.
         EffectRenderOp::CompoundBlur { .. } => Ok(false),
@@ -4213,7 +4224,7 @@ pub(crate) fn blend_mode_channel(mode: BlendMode, base: f32, blend: f32) -> f32 
     }
 }
 
-fn lum(c: [f32; 3]) -> f32 {
+pub(crate) fn lum(c: [f32; 3]) -> f32 {
     0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]
 }
 
@@ -4245,11 +4256,11 @@ fn set_lum(c: [f32; 3], target_lum: f32) -> [f32; 3] {
     clip_color([c[0] + d, c[1] + d, c[2] + d])
 }
 
-fn sat(c: [f32; 3]) -> f32 {
+pub(crate) fn sat(c: [f32; 3]) -> f32 {
     c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
 }
 
-fn set_sat(c: [f32; 3], target_sat: f32) -> [f32; 3] {
+pub(crate) fn set_sat(c: [f32; 3], target_sat: f32) -> [f32; 3] {
     let mut result = c;
     let mut idx: [usize; 3] = [0, 1, 2];
     idx.sort_by(|&a, &b| c[a].partial_cmp(&c[b]).unwrap_or(std::cmp::Ordering::Equal));

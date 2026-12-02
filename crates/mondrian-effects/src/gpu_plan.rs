@@ -296,6 +296,10 @@ pub enum EffectGpuPointOp {
     SolidComposite {
         grade: crate::SolidCompositeGrade,
     },
+    /// Extract the primary channels without sampling an auxiliary raster.
+    Calculations {
+        grade: crate::CalculationsGrade,
+    },
     /// Shape: the six packed geometry, outline, mode and colour cells fill the
     /// point uniform, so the shader never rebuilds them.
     Shape {
@@ -1045,6 +1049,9 @@ pub(crate) fn lower_point_op(
         EffectRenderOp::SolidComposite { grade } => {
             Ok(EffectGpuPointOp::SolidComposite { grade: *grade })
         }
+        EffectRenderOp::Calculations { grade } => {
+            Ok(EffectGpuPointOp::Calculations { grade: *grade })
+        }
         EffectRenderOp::Beam { grade } => Ok(EffectGpuPointOp::Beam { grade: *grade }),
         EffectRenderOp::Strobe { grade } => Ok(EffectGpuPointOp::Strobe { grade: *grade }),
         EffectRenderOp::Grid { grade } => Ok(EffectGpuPointOp::Grid { grade: *grade }),
@@ -1267,6 +1274,7 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::DifferenceMatte { .. } => "difference_matte",
         EffectRenderOp::Blend { .. } => "blend",
         EffectRenderOp::CompoundArithmetic { .. } => "compound_arithmetic",
+        EffectRenderOp::Calculations { .. } => "calculations",
         EffectRenderOp::CompoundBlur { .. } => "compound_blur",
         EffectRenderOp::Texturize { .. } => "texturize",
         EffectRenderOp::PictureInPicture { .. } => "picture_in_picture",
