@@ -11916,17 +11916,22 @@ fn clip_blend_color(color: vec3<f32>) -> vec3<f32> {
     let minimum = min(color.r, min(color.g, color.b));
     let maximum = max(color.r, max(color.g, color.b));
     if (minimum < 0.0) {
-        let factor = luminance / (luminance - minimum);
-        return vec3<f32>(luminance) + (color - vec3<f32>(luminance)) * factor;
+        let span = luminance - minimum;
+        if (span <= 0.0) { return vec3<f32>(clamp(luminance, 0.0, 1.0)); }
+        return vec3<f32>(luminance) + (color - vec3<f32>(luminance)) * (luminance / span);
     }
     if (maximum > 1.0) {
-        let factor = (1.0 - luminance) / (maximum - luminance);
-        return vec3<f32>(luminance) + (color - vec3<f32>(luminance)) * factor;
+        let span = maximum - luminance;
+        if (span <= 0.0) { return vec3<f32>(clamp(luminance, 0.0, 1.0)); }
+        return vec3<f32>(luminance) + (color - vec3<f32>(luminance)) * ((1.0 - luminance) / span);
     }
     return color;
 }
 
 fn set_blend_lum(color: vec3<f32>, target_lum: f32) -> vec3<f32> {
+    if (color.r == color.g && color.g == color.b) {
+        return vec3<f32>(clamp(target_lum, 0.0, 1.0));
+    }
     return clip_blend_color(color + vec3<f32>(target_lum - blend_lum(color)));
 }
 
@@ -12785,17 +12790,22 @@ fn clip_blend_color(color: vec3<f32>) -> vec3<f32> {
     let minimum = min(color.r, min(color.g, color.b));
     let maximum = max(color.r, max(color.g, color.b));
     if (minimum < 0.0) {
-        let factor = luminance / (luminance - minimum);
-        return vec3<f32>(luminance) + (color - vec3<f32>(luminance)) * factor;
+        let span = luminance - minimum;
+        if (span <= 0.0) { return vec3<f32>(clamp(luminance, 0.0, 1.0)); }
+        return vec3<f32>(luminance) + (color - vec3<f32>(luminance)) * (luminance / span);
     }
     if (maximum > 1.0) {
-        let factor = (1.0 - luminance) / (maximum - luminance);
-        return vec3<f32>(luminance) + (color - vec3<f32>(luminance)) * factor;
+        let span = maximum - luminance;
+        if (span <= 0.0) { return vec3<f32>(clamp(luminance, 0.0, 1.0)); }
+        return vec3<f32>(luminance) + (color - vec3<f32>(luminance)) * ((1.0 - luminance) / span);
     }
     return color;
 }
 
 fn set_blend_lum(color: vec3<f32>, target_lum: f32) -> vec3<f32> {
+    if (color.r == color.g && color.g == color.b) {
+        return vec3<f32>(clamp(target_lum, 0.0, 1.0));
+    }
     return clip_blend_color(color + vec3<f32>(target_lum - blend_lum(color)));
 }
 
@@ -13415,17 +13425,22 @@ fn clip_blend_color(color: vec3<f32>) -> vec3<f32> {
     let minimum = min(color.r, min(color.g, color.b));
     let maximum = max(color.r, max(color.g, color.b));
     if (minimum < 0.0) {
-        let factor = luminance / (luminance - minimum);
-        return vec3<f32>(luminance) + (color - vec3<f32>(luminance)) * factor;
+        let span = luminance - minimum;
+        if (span <= 0.0) { return vec3<f32>(clamp(luminance, 0.0, 1.0)); }
+        return vec3<f32>(luminance) + (color - vec3<f32>(luminance)) * (luminance / span);
     }
     if (maximum > 1.0) {
-        let factor = (1.0 - luminance) / (maximum - luminance);
-        return vec3<f32>(luminance) + (color - vec3<f32>(luminance)) * factor;
+        let span = maximum - luminance;
+        if (span <= 0.0) { return vec3<f32>(clamp(luminance, 0.0, 1.0)); }
+        return vec3<f32>(luminance) + (color - vec3<f32>(luminance)) * ((1.0 - luminance) / span);
     }
     return color;
 }
 
 fn set_blend_lum(color: vec3<f32>, target_lum: f32) -> vec3<f32> {
+    if (color.r == color.g && color.g == color.b) {
+        return vec3<f32>(clamp(target_lum, 0.0, 1.0));
+    }
     return clip_blend_color(color + vec3<f32>(target_lum - blend_lum(color)));
 }
 

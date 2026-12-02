@@ -126,17 +126,22 @@ fn clip_blend_color(color: vec3<f32>) -> vec3<f32> {
     let minimum = min(color.r, min(color.g, color.b));
     let maximum = max(color.r, max(color.g, color.b));
     if (minimum < 0.0) {
-        let factor = luminance / (luminance - minimum);
-        return vec3<f32>(luminance) + (color - vec3<f32>(luminance)) * factor;
+        let span = luminance - minimum;
+        if (span <= 0.0) { return vec3<f32>(clamp(luminance, 0.0, 1.0)); }
+        return vec3<f32>(luminance) + (color - vec3<f32>(luminance)) * (luminance / span);
     }
     if (maximum > 1.0) {
-        let factor = (1.0 - luminance) / (maximum - luminance);
-        return vec3<f32>(luminance) + (color - vec3<f32>(luminance)) * factor;
+        let span = maximum - luminance;
+        if (span <= 0.0) { return vec3<f32>(clamp(luminance, 0.0, 1.0)); }
+        return vec3<f32>(luminance) + (color - vec3<f32>(luminance)) * ((1.0 - luminance) / span);
     }
     return color;
 }
 
 fn set_blend_lum(color: vec3<f32>, target_lum: f32) -> vec3<f32> {
+    if (color.r == color.g && color.g == color.b) {
+        return vec3<f32>(clamp(target_lum, 0.0, 1.0));
+    }
     return clip_blend_color(color + vec3<f32>(target_lum - blend_lum(color)));
 }
 
@@ -15938,13 +15943,15 @@ mod tests {
         let compositor = GpuFrameCompositor::new(&context.device).unwrap();
         let mut ids = GpuColorFrameIdAllocator::new(1).unwrap();
         let space = WorkingColorSpace::LinearRec709;
-        let width = 4;
+        let width = 5;
         let height = 1;
+        let neutral = 13.0 / 255.0;
         let input = [
             [0.8, -0.2, 1.4, 0.0],
             [0.8, 0.3, 0.17, 0.4],
             [1.6, -0.15, 0.35, 1.0],
             [0.7, 0.12, 0.55, 0.000_015_259],
+            [neutral, neutral, neutral, 1.0],
         ];
         let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
             width,
@@ -15979,6 +15986,8 @@ mod tests {
             ("add", 100.0, 100.0, [1.25, 0.5, -0.45, 1.0]),
             ("normal", 50.0, 0.0, [1.0; 4]),
             ("normal", 0.0, 80.0, [0.2, 0.3, 0.4, 0.75]),
+            ("color", 100.0, 100.0, [0.0, 0.0, 0.0, 1.0]),
+            ("color", 100.0, 100.0, [1.0; 4]),
         ]);
         for (mode, source_opacity, opacity, color) in cases {
             let grade = SolidCompositeGrade::new(source_opacity, color, opacity, mode).unwrap();
@@ -16034,6 +16043,9 @@ mod tests {
                 }
             }
             assert_eq!(actual[0][3] > 0.0, opacity > 0.0);
+            if mode == "color" && source_opacity == 100.0 {
+                assert_eq!(actual[4], color, "neutral source at black or white");
+            }
             let error = max_spatial_float_error(&expected, &actual);
             eprintln!("Solid Composite {mode} source={source_opacity} solid={opacity}: Float32 absolute error {error:.9e}");
             assert!(error <= 1.0e-4);
