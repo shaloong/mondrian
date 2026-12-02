@@ -2411,6 +2411,10 @@ fn effects_author_coverage() -> bool {
         if (effect.header.x == 60u && effect.color.a > 0.0) { return true; }
         if (effect.header.x == 61u && effect.extra0.y != 0.0
             && (u32(effect.extra0.w) & 1u) == 0u) { return true; }
+        // Standalone point stages must write hidden channels for subsequent
+        // spatial stages, which can replace alpha from a different source.
+        if (effect.header.x == 62u && (effect.header.y != 0u
+            || uniforms.source_kind == 3u || uniforms.source_kind == 4u)) { return true; }
         // The fractal is a generator too: it authors coverage from the escape
         // field, so a transparent source pixel must not skip it.
         if (effect.header.x == 42u) { return true; }
@@ -4780,6 +4784,8 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
         } else if (effect.header.x == 61u) {
             let selected = calculations_extract(pixel, u32(effect.params.x), effect.extra0.y != 0.0);
             pixel = calculations_restore_alpha(selected, pixel, u32(effect.extra0.w));
+        } else if (effect.header.x == 62u) {
+            pixel = set_channels_apply(pixel, pixel, u32(effect.params.x), effect.extra0.xyz);
         }
     }
     return pixel;
@@ -4808,7 +4814,8 @@ fn solid_composite_apply(source: vec4<f32>, effect: EffectUniform) -> vec4<f32> 
 }
 "#,
     include_str!("channel_combiner.wgsl"),
-    include_str!("calculations_channels.wgsl")
+    include_str!("calculations_channels.wgsl"),
+    include_str!("set_channels_slots.wgsl")
 );
 
 // Exact Mix has its own module and a lazily owned pipeline. Ordinary Over
@@ -10047,6 +10054,15 @@ fn effect_uniforms_for_ops(
                     ..GpuEffectUniform::zeroed()
                 }
             }
+            EffectGpuPointOp::SetChannels { grade } => {
+                let (params, extra0) = grade.gpu_controls();
+                GpuEffectUniform {
+                    header: [62, u32::from(grade.unary_authors_coverage()), 0, 0],
+                    params,
+                    extra0,
+                    ..GpuEffectUniform::zeroed()
+                }
+            }
             EffectGpuPointOp::Shape { grade } => {
                 // The shape geometry, composite, boolean tag and normalised
                 // centre fill the point uniform; the shader never re-derives
@@ -10415,6 +10431,7 @@ fn effect_plan_preserves_full_coverage(plan: Option<&CompiledEffectGpuPlan>) -> 
             EffectGpuPointOp::Crop { .. } => false,
             EffectGpuPointOp::SolidComposite { grade } => grade.preserves_opaque_input(),
             EffectGpuPointOp::Calculations { grade } => grade.unary_preserves_opaque_input(),
+            EffectGpuPointOp::SetChannels { grade } => grade.unary_preserves_opaque_input(),
             // Add over an opaque source stays opaque; the other boolean modes
             // may cut holes and must not establish an opaque canvas/fast path.
             EffectGpuPointOp::Shape { grade } => matches!(
@@ -21994,6 +22011,295 @@ mod tests {
                     )
                 });
         assert_auxiliary_texture_cases(&context, AuxiliaryRole::Layer, cases);
+    }
+
+    #[tokio::test]
+    async fn spatial_chain_set_channels_samples_four_independent_rasters() {
+        use mondrian_core::{
+            AssetId, ImageSampling, PropertyValue, TimelineTime, VisualSourceReference,
+        };
+        use mondrian_effects::{
+            instantiate_effect_node, lower_effect_graph_to_gpu_pipeline, AuxiliaryFloatFrame,
+            AuxiliaryFloatInput, EffectColorDomain, EffectExecutionSession, EffectFloatFrameView,
+            EffectFrameExtent, EffectProcessorControl, EffectType, EffectValueFormat,
+            EffectWorkingPrecision, PreparedEffectProgram,
+        };
+
+        let context = crate::GpuContext::new_without_float32_filterable_for_test()
+            .await
+            .expect("actual GPU for Set Channels");
+        let compositor = GpuFrameCompositor::new(&context.device).unwrap();
+        let mut ids = GpuColorFrameIdAllocator::new(1).unwrap();
+        let mut table = GpuColorFrameResourceTable::new();
+        let width = 5;
+        let height = 3;
+        let space = WorkingColorSpace::LinearRec709;
+        let sampling = ImageSampling::UNIT_SQUARE;
+        let format = EffectValueFormat::new(
+            EffectWorkingPrecision::Float32,
+            EffectColorDomain::SceneLinearRgb,
+            ColorFrameAlpha::StraightCoverage,
+        );
+        let make_frame = |width, height, data| {
+            CpuColorFrame::working(WorkingRgbaF32Frame {
+                width,
+                height,
+                color_space: space,
+                alpha: ColorFrameAlpha::StraightCoverage,
+                sampling,
+                data,
+            })
+        };
+        let source_pixels = vec![[0.01, 0.02, 0.03, 0.5]; (width * height) as usize];
+        let frame = make_frame(width, height, source_pixels.clone());
+        let specs = [
+            (3, 1, [0.2, 0.91, 0.11, 1.0]),
+            (5, 3, [0.12, 0.4, 0.92, 1.0]),
+            (1, 1, [0.93, 0.13, 0.6, 0.8]),
+            (5, 3, [0.14, 0.94, 0.24, 0.8]),
+        ];
+        let references = specs.map(|(width, height, rgba)| vec![rgba; (width * height) as usize]);
+        let policy = AuxiliaryPolicy::new(AuxiliaryResolution::Authored);
+
+        let kind = EffectType::SetChannels;
+        let mut effect = instantiate_effect_node(kind.clone()).unwrap();
+        effect
+            .set_static_value_by_parameter(
+                &kind.parameter_id("stretch").unwrap(),
+                PropertyValue::Bool(false),
+            )
+            .unwrap();
+        for name in ["red_source", "green_source", "blue_source", "alpha_source"] {
+            effect
+                .set_static_value_by_parameter(
+                    &kind.parameter_id(name).unwrap(),
+                    PropertyValue::VisualSource(VisualSourceReference::Asset {
+                        asset_id: AssetId::new(),
+                        retime: Default::default(),
+                    }),
+                )
+                .unwrap();
+        }
+
+        let graph = PreparedEffectProgram::prepare(&[effect], &[], space)
+            .unwrap()
+            .evaluate(TimelineTime::ZERO)
+            .unwrap();
+        assert_eq!(graph.auxiliary_inputs().len(), 4);
+        let plan = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+        assert_eq!(plan.stages().len(), 4);
+        let dci_plan =
+            gpu_spatial_chain_plan_with_auxiliary(&plan, 4096, 2160, &[0, 1, 2, 3]).unwrap();
+        assert_eq!(dci_plan.spatial_passes, 4);
+        assert_eq!(dci_plan.scratch_textures, 2);
+        assert_eq!(dci_plan.scratch_bytes, 283_115_520);
+        let mut handles = Vec::new();
+        let mut cpu_inputs = Vec::new();
+        for (i, ((width, height, _), pixels)) in specs.into_iter().zip(&references).enumerate() {
+            let color_frame = make_frame(width, height, pixels.clone());
+            let upload = GpuColorFrameUploadPlan::from_cpu_color_frame(
+                ids.allocate().unwrap(),
+                &color_frame,
+                product_gpu_working_texture_format(),
+                "set-channels-auxiliary",
+            )
+            .unwrap();
+            let uploaded = GpuColorFrameUploader::upload(&context.device, &context.queue, &upload);
+            handles.push(uploaded.handle().clone());
+            table.insert(uploaded).unwrap();
+            let slot = i as u32;
+            cpu_inputs.push(AuxiliaryFloatInput {
+                slot,
+                raster: AuxiliaryFloatFrame::new(
+                    EffectFloatFrameView::new(
+                        EffectFrameExtent::new(width, height),
+                        format,
+                        sampling,
+                        pixels,
+                    ),
+                    policy,
+                ),
+            });
+        }
+        let gpu_inputs = handles
+            .iter()
+            .enumerate()
+            .map(|(i, frame)| GpuSpatialAuxiliaryRaster {
+                slot: i as u32,
+                frame,
+                sampling,
+                transform: mondrian_effects::IDENTITY_AFFINE,
+                policy,
+            })
+            .collect::<Vec<_>>();
+        let cpu = EffectExecutionSession::default()
+            .apply_compiled_rgba_f32_with_auxiliary(
+                EffectFloatFrameView::new(
+                    EffectFrameExtent::new(width, height),
+                    format,
+                    sampling,
+                    &source_pixels,
+                ),
+                &graph,
+                0,
+                &cpu_inputs,
+                &mut EffectProcessorControl::uncancelled(),
+            )
+            .unwrap();
+        assert_eq!(cpu.pixels()[0], [0.0, 0.4, 0.0, 0.8]);
+        assert_eq!(cpu.pixels()[7], [0.2, 0.4, 0.6, 0.8]);
+
+        let layers = [GpuCompositeSpatialLayer {
+            layer: spatial_test_layer(&frame),
+            spatial_plan: Some(&plan),
+        }];
+        let mut encoder = context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("set-channels-four-raster-chain"),
+        });
+        let record = compositor
+            .record_with_auxiliary_spatial_effect_chains(
+                &context.device,
+                &context.queue,
+                &mut encoder,
+                &mut ids,
+                &mut table,
+                None,
+                GpuCompositeSpatialRequest {
+                    width,
+                    height,
+                    working_color_space: space,
+                    layers: &layers,
+                },
+                &[&gpu_inputs],
+            )
+            .unwrap();
+        assert_eq!(record.diagnostics.spatial_effect_passes, 4);
+        assert_eq!(record.diagnostics.cpu_fallback_composites, 0);
+        let pixels =
+            readback_composite_output(&context, encoder, &mut table, &record.output, width, height);
+        let error = max_spatial_float_error(cpu.pixels(), &pixels);
+        eprintln!(
+            "Set Channels four centered auxiliary rasters: Float32 absolute error {error:.9e}"
+        );
+        assert!(error <= 1.0e-4);
+
+        let mut effect = instantiate_effect_node(kind.clone()).unwrap();
+        for (key, option) in [("red_channel", "green"), ("green_channel", "red")] {
+            effect
+                .set_static_value_by_parameter(
+                    &kind.parameter_id(key).unwrap(),
+                    PropertyValue::Enum(option.into()),
+                )
+                .unwrap();
+        }
+        effect
+            .set_static_value_by_parameter(
+                &kind.parameter_id("alpha_source").unwrap(),
+                PropertyValue::VisualSource(VisualSourceReference::Asset {
+                    asset_id: AssetId::new(),
+                    retime: Default::default(),
+                }),
+            )
+            .unwrap();
+        let graph = PreparedEffectProgram::prepare(&[effect], &[], space)
+            .unwrap()
+            .evaluate(TimelineTime::ZERO)
+            .unwrap();
+        let plan = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+        let frame = make_frame(width, height, vec![[0.125, 0.25, 0.5, 0.0]; 15]);
+        let layers = [GpuCompositeSpatialLayer {
+            layer: spatial_test_layer(&frame),
+            spatial_plan: Some(&plan),
+        }];
+        let mut encoder = context.device.create_command_encoder(&Default::default());
+        let record = compositor
+            .record_with_auxiliary_spatial_effect_chains(
+                &context.device,
+                &context.queue,
+                &mut encoder,
+                &mut ids,
+                &mut table,
+                None,
+                GpuCompositeSpatialRequest {
+                    width,
+                    height,
+                    working_color_space: space,
+                    layers: &layers,
+                },
+                &[&[GpuSpatialAuxiliaryRaster { slot: 0, ..gpu_inputs[2] }]],
+            )
+            .unwrap();
+        assert_eq!(record.diagnostics.spatial_point_stages, 1);
+        assert_eq!(record.diagnostics.spatial_effect_passes, 1);
+        assert_eq!(record.diagnostics.cpu_fallback_composites, 0);
+        let pixels =
+            readback_composite_output(&context, encoder, &mut table, &record.output, width, height);
+        let error = max_spatial_float_error(&[[0.25, 0.125, 0.5, 0.8]; 15], &pixels);
+        eprintln!(
+            "Set Channels external alpha reveals reordered RGB: Float32 absolute error {error:.9e}"
+        );
+        assert!(error <= 1.0e-4);
+    }
+
+    #[tokio::test]
+    async fn gpu_set_channels_swaps_from_one_sample_and_can_set_or_clear_coverage() {
+        use mondrian_core::{ImageSampling, PropertyValue, TimelineTime};
+        use mondrian_effects::{
+            compile_clip_effect_graph, instantiate_effect_node, lower_effect_graph_to_gpu_plan,
+            EffectType,
+        };
+
+        let gpu = crate::GpuContext::new_without_float32_filterable_for_test()
+            .await
+            .expect("actual GPU for Set Channels");
+        let space = WorkingColorSpace::LinearRec709;
+        let kind = EffectType::SetChannels;
+        let mut effect = instantiate_effect_node(kind.clone()).unwrap();
+        for (key, option) in [("red_channel", "green"), ("green_channel", "red")] {
+            effect
+                .set_static_value_by_parameter(
+                    &kind.parameter_id(key).unwrap(),
+                    PropertyValue::Enum(option.into()),
+                )
+                .unwrap();
+        }
+        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+            width: 2,
+            height: 1,
+            color_space: space,
+            alpha: ColorFrameAlpha::StraightCoverage,
+            sampling: ImageSampling::UNIT_SQUARE,
+            data: vec![[0.125, 0.25, 0.5, 0.0], [0.25, 0.5, 0.125, 0.25]],
+        });
+        let alpha_channel = kind.parameter_id("alpha_channel").unwrap();
+        for (option, expected) in [
+            ("full", [[0.25, 0.125, 0.5, 1.0], [0.5, 0.25, 0.125, 1.0]]),
+            ("off", [[0.0; 4]; 2]),
+        ] {
+            effect
+                .set_static_value_by_parameter(&alpha_channel, PropertyValue::Enum(option.into()))
+                .unwrap();
+            let graph = compile_clip_effect_graph(
+                std::slice::from_ref(&effect),
+                &[],
+                TimelineTime::ZERO,
+                space,
+            )
+            .unwrap();
+            let plan = lower_effect_graph_to_gpu_plan(&graph).unwrap();
+            assert_eq!(
+                effect_plan_preserves_full_coverage(Some(&plan)),
+                option == "full"
+            );
+            let layer = GpuCompositeLayer {
+                effect_plan: Some(&plan),
+                ..spatial_test_layer(&frame)
+            };
+            let (output, diagnostics) =
+                readback_test_composite_with_diagnostics(&gpu, &[layer], 2, 1, space);
+            assert_eq!(diagnostics.execution.fused_point_operations, 1);
+            assert_eq!(output, expected, "{option}");
+        }
     }
 
     #[tokio::test]

@@ -446,6 +446,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "形状" => Some("parameter-group-shape"),
         "固态层合成" => Some("parameter-group-solid-composite"),
         "计算" => Some("parameter-group-calculations"),
+        "设置通道" => Some("parameter-group-set-channels"),
         "粒子系统" => Some("parameter-group-particle-system"),
         "降噪" => Some("parameter-group-denoise"),
         "降噪时序滤波" => Some("parameter-group-denoise-temporal"),
