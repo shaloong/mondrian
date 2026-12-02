@@ -4233,14 +4233,22 @@ fn clip_color(c: [f32; 3]) -> [f32; 3] {
     let n = c[0].min(c[1]).min(c[2]);
     let x = c[0].max(c[1]).max(c[2]);
     if n < 0.0 {
-        let t = l / (l - n);
+        let span = l - n;
+        if span <= 0.0 {
+            return [l.clamp(0.0, 1.0); 3];
+        }
+        let t = l / span;
         [
             (l + (c[0] - l) * t),
             (l + (c[1] - l) * t),
             (l + (c[2] - l) * t),
         ]
     } else if x > 1.0 {
-        let t = (1.0 - l) / (x - l);
+        let span = x - l;
+        if span <= 0.0 {
+            return [l.clamp(0.0, 1.0); 3];
+        }
+        let t = (1.0 - l) / span;
         [
             (l + (c[0] - l) * t),
             (l + (c[1] - l) * t),
@@ -4252,6 +4260,11 @@ fn clip_color(c: [f32; 3]) -> [f32; 3] {
 }
 
 fn set_lum(c: [f32; 3], target_lum: f32) -> [f32; 3] {
+    // A neutral color has no chroma to preserve. Shifting it arithmetically
+    // can round just outside the gamut, leaving a zero span for clipping.
+    if c[0] == c[1] && c[1] == c[2] {
+        return [target_lum.clamp(0.0, 1.0); 3];
+    }
     let d = target_lum - lum(c);
     clip_color([c[0] + d, c[1] + d, c[2] + d])
 }

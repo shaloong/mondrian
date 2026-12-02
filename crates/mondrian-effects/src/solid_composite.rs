@@ -199,6 +199,21 @@ mod tests {
     }
 
     #[test]
+    fn solid_composite_color_transfers_neutral_gray_to_black_and_white() {
+        let gray_ramp = std::array::from_fn::<_, 256, _>(|code| {
+            let gray = code as f32 / 255.0;
+            [gray, gray, gray, 1.0]
+        });
+        for luminance in [0.0, 1.0] {
+            let color = [luminance, luminance, luminance, 1.0];
+            let grade = SolidCompositeGrade::new(100.0, color, 100.0, "color").unwrap();
+            let mut pixels = gray_ramp;
+            assert!(solid_composite_frame_f32(&mut pixels, 256, 1, &grade));
+            assert_eq!(pixels, [color; 256]);
+        }
+    }
+
+    #[test]
     fn solid_composite_graph_admits_float32_and_elides_the_transparent_solid() {
         use crate::{
             instantiate_effect_node, lower_effect_graph_to_gpu_plan, EffectGpuPointOp, EffectType,
