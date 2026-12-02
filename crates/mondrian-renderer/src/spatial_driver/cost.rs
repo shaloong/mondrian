@@ -358,6 +358,7 @@ fn estimate_ns(
                     EffectGpuSpatialPass::DetailPreservingUpscale { .. }
                         | EffectGpuSpatialPass::Glass { .. }
                         | EffectGpuSpatialPass::VectorBlur { .. }
+                        | EffectGpuSpatialPass::LightRays { .. }
                         | EffectGpuSpatialPass::VideoCollage { .. }
                 ) {
                     *draw_pixels as f64
@@ -500,6 +501,11 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "detail_preserving_upscale" => 28.0,
         "glass" => 18.0,
         "vector_blur" => 28.0,
+        // Up to three 32-tap integrals, each sampling two emitter levels.
+        "light_rays" => match pass {
+            EffectGpuSpatialPass::LightRays { grade, .. } if grade.needs_mips() => 85.0,
+            _ => 1.5,
+        },
         "video_collage" => 2.0,
         "blanking_fill" => match pass {
             EffectGpuSpatialPass::BlankingFill { grade } if grade.warps_top_layer() => 1.4,
@@ -552,6 +558,10 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "detail_preserving_upscale" => 110.0,
         "glass" => 75.0,
         "vector_blur" => 115.0,
+        "light_rays" => match pass {
+            EffectGpuSpatialPass::LightRays { grade, .. } if grade.needs_mips() => 420.0,
+            _ => 4.0,
+        },
         "video_collage" => 12.0,
         "blanking_fill" => match pass {
             EffectGpuSpatialPass::BlankingFill { grade } if grade.warps_top_layer() => 3.0,

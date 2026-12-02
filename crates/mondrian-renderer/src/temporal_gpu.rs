@@ -2323,6 +2323,104 @@ mod tests {
     }
 
     #[test]
+    fn device_temporal_light_rays_renders_both_frozen_shimmer_phases() {
+        let context =
+            pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+                .expect("real GPU adapter for temporal Light Rays parity");
+        let mut runtime = HeterogeneousGpuContinuationRuntime::new(
+            context,
+            GpuColorFrameWgpuResourcePoolOptions::default(),
+        )
+        .unwrap();
+        let extent = EffectFrameExtent::new(19, 13);
+        let now = TimelineTime::new(1, 2).unwrap();
+        let historical = TimelineTime::new(1, 4).unwrap();
+        let space = WorkingColorSpace::LinearRec709;
+        let kind = EffectType::LightRays;
+        let mut rays = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
+        for (key, value) in [
+            ("threshold", PropertyValue::Float(0.0)),
+            ("direction", PropertyValue::Enum("directional".into())),
+            ("angle", PropertyValue::Float(0.0)),
+            ("length", PropertyValue::Float(0.45)),
+            ("shimmer_enabled", PropertyValue::Bool(true)),
+            ("shimmer_seethe", PropertyValue::Float(5.0)),
+        ] {
+            rays.set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
+                .unwrap();
+        }
+        let mut echo = mondrian_effects::instantiate_effect_node(EffectType::Echo).unwrap();
+        for (key, value) in [
+            ("echo_time", PropertyValue::Float(-0.25)),
+            ("operator", PropertyValue::Enum("normal".into())),
+            ("starting_intensity", PropertyValue::Float(0.5)),
+        ] {
+            echo.set_static_value_by_parameter(&EffectType::Echo.parameter_id(key).unwrap(), value)
+                .unwrap();
+        }
+        let program = PreparedEffectProgram::prepare(&[rays, echo], &[], space).unwrap();
+        let request = EffectTemporalExecutionRequest::new(
+            1,
+            EffectExecutionContinuity::Discontinuous,
+            now,
+            extent,
+            ImageSampling::UNIT_SQUARE,
+            extent.full_frame_roi(),
+            ExecutionCancellationToken::new(),
+        );
+        let prepared = prepare_temporal_frame_execution(&program, &request, |_| Ok(1)).unwrap();
+        let schedule = prepared.plan_gpu_execution().unwrap();
+        let phases = schedule
+            .steps()
+            .iter()
+            .filter_map(|step| {
+                let TemporalGpuStepOperation::Spatial { plan, .. } = step.operation() else {
+                    return None;
+                };
+                match plan.stages() {
+                    [mondrian_effects::EffectGpuStage::Spatial {
+                        pass:
+                            mondrian_effects::EffectGpuSpatialPass::LightRays {
+                                grade,
+                                sampling: Some(_),
+                            },
+                        ..
+                    }] => Some(grade.parameters().trace.shimmer.phase),
+                    _ => None,
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(phases.len(), 2);
+        assert!(phases.contains(&1.25) && phases.contains(&2.5));
+        let frames = || GradientFrames { extent, historical, copies: 0 };
+        let cpu = EffectExecutionSession::default()
+            .execute_prepared_temporal_f32(&prepared, &mut frames())
+            .unwrap();
+        let mut auxiliary = PreparedTemporalAuxiliarySet::prepare(
+            frames().source_identity(),
+            request.generation(),
+            [],
+        )
+        .unwrap();
+        let gpu = runtime
+            .execute_temporal_schedule(
+                &schedule,
+                &mut frames(),
+                &mut auxiliary,
+                space,
+                Instant::now() + Duration::from_secs(120),
+                request.cancellation(),
+            )
+            .unwrap();
+        assert_eq!(gpu.dispatches(), schedule.steps().len());
+        assert_eq!(gpu.uploads(), 2);
+        assert_eq!(gpu.readbacks(), 1);
+        let error = max_channel_difference(cpu.tile().pixels(), gpu.output().tile().pixels());
+        eprintln!("Temporal Light Rays maximum Float32 error: {error:.9e}");
+        assert!(error <= PARITY_TOLERANCE);
+    }
+
+    #[test]
     fn device_temporal_spatial_schedule_rejects_over_budget_prefix_before_upload() {
         let Ok(context) = pollster::block_on(crate::GpuContext::new()) else {
             eprintln!("skipping GPU temporal scratch test: no GPU adapter available");

@@ -7042,6 +7042,19 @@ impl GpuFrameCompositor {
                                 pass: spatial_failure_pass(&error),
                                 detail: error.to_string(),
                             })?;
+                    } else if matches!(pass, EffectGpuSpatialPass::LightRays { .. }) {
+                        self.spatial
+                            .record_light_rays(
+                                device,
+                                encoder,
+                                pass,
+                                &current_texture,
+                                &output.resource().texture,
+                            )
+                            .map_err(|error| GpuCompositeError::SpatialChainFailed {
+                                pass: pass.name(),
+                                detail: error.to_string(),
+                            })?;
                     } else if let EffectGpuSpatialPass::BilateralBlur { grade } = pass {
                         self.spatial
                             .record_bilateral(
@@ -22583,6 +22596,177 @@ mod tests {
         let error = max_spatial_float_error(reference.pixels(), &actual);
         eprintln!("Vector Blur local softness 500, Float32 absolute error {error:.9e}");
         assert_spatial_chain_matches(reference.pixels(), &actual);
+    }
+
+    #[test]
+    fn spatial_chain_light_rays_matches_authored_float32_on_odd_non_square_rasters() {
+        use mondrian_core::{
+            ImageSampling, PropertyValue, Rational, SampleAspectRatio, TimelineTime,
+        };
+        use mondrian_effects::{
+            apply_compiled_effect_graph_rgba_f32, compile_clip_effect_graph,
+            instantiate_effect_node, lower_effect_graph_to_gpu_pipeline, EffectFloatFrameView,
+            EffectType, EffectValueFormat, EffectWorkingPrecision,
+        };
+        let context =
+            pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+                .expect("real GPU adapter for Light Rays parity");
+        let (width, height) = (23, 17);
+        let extent = EffectFrameExtent::new(width, height);
+        let space = WorkingColorSpace::LinearRec709;
+        let sampling = ImageSampling::new(
+            SampleAspectRatio::new(2, 1).unwrap(),
+            [Rational::new(3, 4), Rational::new(1, 2)],
+        )
+        .unwrap();
+        let mut pixels = spatial_test_pixels(width, height);
+        for (index, pixel) in pixels.iter_mut().enumerate() {
+            let x = index as u32 % width;
+            let y = index as u32 / width;
+            if (7..=10).contains(&x) && (3..=13).contains(&y) {
+                *pixel = [4.0, 1.5 + x as f32 / 8.0, 0.5, 0.85];
+            } else if x.is_multiple_of(7) || (x > 11 && y > 8) {
+                *pixel = [0.0; 4];
+            } else {
+                pixel[3] = 0.68;
+            }
+        }
+        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+            sampling,
+            width,
+            height,
+            color_space: space,
+            alpha: ColorFrameAlpha::StraightCoverage,
+            data: pixels.clone(),
+        });
+        let format = EffectValueFormat::new(
+            EffectWorkingPrecision::Float32,
+            EffectColorDomain::SceneLinearRgb,
+            ColorFrameAlpha::StraightCoverage,
+        );
+        let cases = [
+            (
+                "final_image",
+                "mask_sources",
+                "bright_regions",
+                "radial",
+                "soft_window",
+                "add",
+                false,
+            ),
+            (
+                "rays_alone",
+                "as_source",
+                "bright_regions",
+                "directional",
+                "sliding_window",
+                "add",
+                false,
+            ),
+            (
+                "sources",
+                "usual",
+                "edges",
+                "radial",
+                "exponential",
+                "normal",
+                false,
+            ),
+            (
+                "final_image",
+                "mask_sources_and_output",
+                "edges",
+                "directional",
+                "exponential",
+                "screen",
+                true,
+            ),
+            (
+                "final_image",
+                "usual",
+                "bright_regions",
+                "radial",
+                "limited_exponential",
+                "normal",
+                true,
+            ),
+        ];
+        for (output, alpha, source, direction, dropoff, composite, noise) in cases {
+            let kind = EffectType::LightRays;
+            let mut node = instantiate_effect_node(kind.clone()).unwrap();
+            for (key, value) in [
+                ("output", PropertyValue::Enum(output.into())),
+                ("input_alpha", PropertyValue::Enum(alpha.into())),
+                ("source", PropertyValue::Enum(source.into())),
+                ("direction", PropertyValue::Enum(direction.into())),
+                ("dropoff", PropertyValue::Enum(dropoff.into())),
+                ("composite", PropertyValue::Enum(composite.into())),
+                (
+                    "length",
+                    PropertyValue::Float(if output == "sources" { 0.0 } else { 0.72 }),
+                ),
+                (
+                    "length_green",
+                    PropertyValue::Float(if noise { 0.6 } else { 1.0 }),
+                ),
+                (
+                    "length_blue",
+                    PropertyValue::Float(if noise { 1.35 } else { 1.0 }),
+                ),
+                ("angle", PropertyValue::Float(14.0)),
+                ("threshold", PropertyValue::Float(0.35)),
+                ("soften", PropertyValue::Float(0.09)),
+                ("gamma", PropertyValue::Float(1.25)),
+                ("recovery", PropertyValue::Float(0.25)),
+                ("shimmer_enabled", PropertyValue::Bool(noise)),
+                ("atmosphere_enabled", PropertyValue::Bool(noise)),
+            ] {
+                node.set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
+                    .unwrap();
+            }
+            let graph =
+                compile_clip_effect_graph(&[node], &[], TimelineTime::new(17, 8).unwrap(), space)
+                    .unwrap();
+            let pipeline = lower_effect_graph_to_gpu_pipeline(&graph)
+                .unwrap()
+                .with_image_sampling(sampling);
+            let layers = [GpuCompositeSpatialLayer {
+                layer: spatial_test_layer(&frame),
+                spatial_plan: Some(&pipeline),
+            }];
+            let (actual, diagnostics) = readback_spatial_test_composite_with_diagnostics(
+                &context, &layers, width, height, space,
+            );
+            let expected = apply_compiled_effect_graph_rgba_f32(
+                EffectFloatFrameView::new(extent, format, sampling, &pixels),
+                &graph,
+                0,
+            )
+            .unwrap();
+            assert_ne!(expected.pixels(), &pixels);
+            if alpha == "as_source" {
+                assert!(pixels
+                    .iter()
+                    .zip(expected.pixels())
+                    .any(|(input, ray)| { input[3] == 0.0 && ray[3] > 0.01 }));
+            }
+            assert_eq!(
+                diagnostics.spatial_effect_passes,
+                if output == "sources" { 2 } else { 6 }
+            );
+            assert_eq!(diagnostics.spatial_scratch_textures_peak, 0);
+            assert_eq!(diagnostics.cpu_fallback_composites, 0);
+            let error = max_spatial_float_error(expected.pixels(), &actual);
+            eprintln!("Light Rays {output}/{alpha}/{source}/{dropoff}/{composite}: Float32 absolute error {error:.9e}");
+            assert_spatial_chain_matches(expected.pixels(), &actual);
+            if output == "rays_alone" {
+                let dci =
+                    crate::spatial_driver::gpu_spatial_chain_plan(&pipeline, 4096, 2160).unwrap();
+                assert_eq!(dci.spatial_passes, 14);
+                assert_eq!(dci.scratch_texture_request(), 0);
+                assert!(dci.scratch_bytes < 188_744_000);
+            }
+        }
     }
 
     #[test]

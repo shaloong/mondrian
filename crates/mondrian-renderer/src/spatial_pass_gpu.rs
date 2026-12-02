@@ -63,6 +63,7 @@ pub(crate) struct EffectSpatialGpu {
     detail_preserving_upscale:
         std::sync::OnceLock<crate::detail_preserving_upscale_gpu::DetailPreservingUpscaleGpu>,
     glass: std::sync::OnceLock<crate::glass_gpu::GlassGpu>,
+    light_rays: std::sync::OnceLock<crate::light_rays_gpu::LightRaysGpu>,
     video_collage: std::sync::OnceLock<crate::video_collage_gpu::VideoCollageGpu>,
     box_blur: wgpu::RenderPipeline,
     find_edges: wgpu::RenderPipeline,
@@ -2956,6 +2957,7 @@ impl EffectSpatialGpu {
             particle_system: std::sync::OnceLock::new(),
             detail_preserving_upscale: std::sync::OnceLock::new(),
             glass: std::sync::OnceLock::new(),
+            light_rays: std::sync::OnceLock::new(),
             video_collage: std::sync::OnceLock::new(),
             minimax,
             channel_blur,
@@ -4985,6 +4987,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::MaskPathStroke { .. } | EffectGpuSpatialPass::ParticleSystem { .. } => Ok(0),
             EffectGpuSpatialPass::DetailPreservingUpscale { .. } => Ok(1),
             EffectGpuSpatialPass::Glass { .. } | EffectGpuSpatialPass::VectorBlur { .. } => Ok(1),
+            EffectGpuSpatialPass::LightRays { .. } => Ok(0),
             EffectGpuSpatialPass::VideoCollage { .. } => Ok(0),
             EffectGpuSpatialPass::BlankingFill { grade } => {
                 Ok(if grade.warps_top_layer() { 1 } else { 2 })
@@ -5158,6 +5161,11 @@ impl EffectSpatialGpu {
                 let primary =
                     mondrian_effects::EffectFrameExtent::new(source.width(), source.height());
                 self.record_scalar_map(device, encoder, pass, source, output, None, primary)?;
+                return Ok(output.clone());
+            }
+            EffectGpuSpatialPass::LightRays { .. } => {
+                let output = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                self.record_light_rays(device, encoder, pass, source, output)?;
                 return Ok(output.clone());
             }
             EffectGpuSpatialPass::ParticleSystem { .. } => {
@@ -6427,6 +6435,21 @@ impl EffectSpatialGpu {
         self.video_collage
             .get_or_init(|| crate::video_collage_gpu::VideoCollageGpu::new(device))
             .record(device, encoder, pass, primary, output, resolve)
+    }
+
+    pub(crate) fn record_light_rays(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
+        pass: &EffectGpuSpatialPass,
+        source: &wgpu::Texture,
+        destination: &wgpu::Texture,
+    ) -> Result<(), EffectSpatialGpuError> {
+        let extent = mondrian_effects::EffectFrameExtent::new(source.width(), source.height());
+        let plan = crate::light_rays_gpu::LightRaysGpuPlan::from_pass(pass, extent)?;
+        self.light_rays
+            .get_or_init(|| crate::light_rays_gpu::LightRaysGpu::new(device))
+            .record(device, encoder, source, destination, &plan)
     }
 
     pub(crate) fn record_scalar_map(
