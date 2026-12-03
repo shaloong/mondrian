@@ -270,7 +270,7 @@ fn source_corner(index: usize, source: [f32; 2]) -> [f32; 2] {
     }
 }
 
-fn transformed_point(
+pub(super) fn transformed_point(
     transform: ViewerClipTransform,
     canvas: Rect,
     source: [f32; 2],
@@ -286,6 +286,30 @@ fn transformed_point(
         canvas.x + sequence_x * canvas.width / source[0],
         canvas.y + sequence_y * canvas.height / source[1],
     )
+}
+
+/// Convert Viewer coordinates back to the selected Clip before its transform.
+pub(super) fn clip_local_point(
+    transform: ViewerClipTransform,
+    canvas: Rect,
+    source: [f32; 2],
+    pointer: Point,
+) -> Option<[f32; 2]> {
+    if !valid_geometry(transform, canvas, source)
+        || transform.scale.into_iter().any(|scale| scale == 0.0)
+    {
+        return None;
+    }
+    let [x, y] = [
+        (pointer.x - canvas.x) * source[0] / canvas.width - transform.position[0],
+        (pointer.y - canvas.y) * source[1] / canvas.height - transform.position[1],
+    ];
+    let (sin, cos) = transform.rotation_degrees.to_radians().sin_cos();
+    let local = [
+        (x * cos + y * sin) / transform.scale[0] + transform.anchor[0],
+        (-x * sin + y * cos) / transform.scale[1] + transform.anchor[1],
+    ];
+    local.into_iter().all(f32::is_finite).then_some(local)
 }
 
 fn corners(transform: ViewerClipTransform, canvas: Rect, source: [f32; 2]) -> [Point; 4] {

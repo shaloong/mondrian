@@ -112,6 +112,8 @@ pub struct GpuSpatialChainPlan {
         HashMap<usize, std::sync::Arc<mondrian_effects::mask_path_stroke::MaskPathStrokeLayout>>,
     pub(crate) particle_systems:
         HashMap<usize, std::sync::Arc<crate::particle_system_gpu::ParticleGpuLayout>>,
+    pub(crate) paint_packets:
+        HashMap<usize, std::sync::Arc<mondrian_effects::paint::PaintGpuPacket>>,
     /// Final raster dimensions and pixel origin relative to the input layer.
     pub output_bounds: EffectRasterBounds,
 }
@@ -219,6 +221,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
     let mut stages = Vec::with_capacity(pipeline.stages().len());
     let mut mask_path_strokes = HashMap::new();
     let mut particle_systems = HashMap::new();
+    let mut paint_packets = HashMap::new();
     let mut spatial_passes = 0_u32;
     let mut point_stages = 0_u32;
     let mut largest_pass_count = 0_u32;
@@ -378,6 +381,40 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     direct_working_bytes = direct_working_bytes
                         .saturating_add(texture_bytes.saturating_mul(2).saturating_add(payload));
                     direct_scratch_bytes = direct_scratch_bytes.saturating_add(payload);
+                    0
+                } else if let EffectGpuSpatialPass::Paint { grade, sampling } = pass {
+                    let sampling =
+                        sampling.ok_or_else(|| GpuSpatialChainBlocker::UnsupportedPass {
+                            pass: pass.name(),
+                            detail: "Paint requires image sampling".into(),
+                        })?;
+                    let packet = grade
+                        .gpu_packet(primary_extent, output_bounds, sampling)
+                        .map_err(|error| GpuSpatialChainBlocker::UnsupportedPass {
+                            pass: pass.name(),
+                            detail: error.to_string(),
+                        })?;
+                    if packet.is_empty() {
+                        minimum_draw_passes = 0;
+                    } else {
+                        if !crate::paint_gpu::PaintGpu::packet_fits(
+                            &packet,
+                            &wgpu::Limits::default(),
+                        ) {
+                            return Err(GpuSpatialChainBlocker::UnsupportedPass {
+                                pass: pass.name(),
+                                detail: "Paint exceeds device storage limits".into(),
+                            });
+                        }
+                        let raster_bytes = u64::from(output.width())
+                            .saturating_mul(u64::from(output.height()))
+                            .saturating_mul(GPU_SPATIAL_BYTES_PER_PIXEL);
+                        let data = packet.upload_bytes();
+                        direct_working_bytes = direct_working_bytes
+                            .saturating_add(raster_bytes.saturating_mul(2).saturating_add(data));
+                        direct_scratch_bytes = direct_scratch_bytes.saturating_add(data);
+                    }
+                    paint_packets.insert(stages.len(), std::sync::Arc::new(packet));
                     0
                 } else if let EffectGpuSpatialPass::AdvancedLightning { grade, sampling } = pass {
                     if sampling.is_none() {
@@ -600,7 +637,8 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
     let scratch_textures = if largest_pass_count == 0
         && (direct_working_bytes > 0
             || !mask_path_strokes.is_empty()
-            || !particle_systems.is_empty())
+            || !particle_systems.is_empty()
+            || !paint_packets.is_empty())
     {
         0
     } else {
@@ -633,6 +671,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
         scratch_extents: scratch_extents.len(),
         mask_path_strokes,
         particle_systems,
+        paint_packets,
         output_bounds,
     })
 }

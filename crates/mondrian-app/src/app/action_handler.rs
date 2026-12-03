@@ -77,6 +77,10 @@ impl AppState {
             return self.dispatch_parameter_gesture(gesture);
         }
 
+        if let Some(stroke) = super::paint_authoring::PaintStrokeAction::decode(&action)? {
+            return self.commit_paint_stroke(stroke);
+        }
+
         if let Some(product_action) = ProductAction::decode_external(&action).map_err(|error| {
             let step_id = error.dispatch_step_id();
             MondrianError::WorkflowStepFailed { step_id, reason: error.to_string() }

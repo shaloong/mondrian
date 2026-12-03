@@ -272,6 +272,7 @@ pub use project_packaging::{
     PortableDependencyIssue, PortablePackageFile, PortablePackageManifest,
 };
 pub(crate) mod clip_stabilization;
+pub(crate) mod paint_authoring;
 pub(crate) mod parameter_gesture;
 mod project_persistence;
 mod project_recovery;

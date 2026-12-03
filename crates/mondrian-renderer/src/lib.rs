@@ -32,6 +32,7 @@ mod light_rays_gpu;
 mod lighting_effects_gpu;
 mod mask_deformation_gpu;
 mod mask_path_stroke_gpu;
+mod paint_gpu;
 mod particle_system_gpu;
 pub mod spatial_driver;
 mod spatial_pass_gpu;

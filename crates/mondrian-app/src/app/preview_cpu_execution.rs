@@ -209,6 +209,12 @@ fn timeline_composite_is_blocked(error: &TimelineCompositeError) -> bool {
             mondrian_effects::particle_system::ParticleError::InvalidRaster
             | mondrian_effects::particle_system::ParticleError::Allocation => false,
         },
+        TimelineCompositeError::FloatEffect { reason: EffectFloatExecutionError::Paint(error) } => {
+            !matches!(
+                error,
+                mondrian_effects::paint::PaintRasterError::InvalidFrame
+            )
+        }
         TimelineCompositeError::FloatEffect {
             reason:
                 EffectFloatExecutionError::FrameContract(

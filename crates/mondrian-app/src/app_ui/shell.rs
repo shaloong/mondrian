@@ -75,9 +75,9 @@ use crate::app_ui::modal::ShellModal;
 use crate::app_ui::new_project_dialog::{default_project_file_name, AppUiNewProjectDraft};
 use crate::app_ui::notifications::NotificationOverlay;
 use crate::app_ui::panels::{
-    build_dock_tree_for_preset, build_dock_tree_from_layout, configure_viewer_power_window,
-    AppUiPanelModels, AssetThumbnailSource, ScopesPanelModel, ViewerPanelModel,
-    ViewerPreviewSource,
+    build_dock_tree_for_preset, build_dock_tree_from_layout, configure_viewer_paint,
+    configure_viewer_power_window, AppUiPanelModels, AssetThumbnailSource, ScopesPanelModel,
+    ViewerPanelModel, ViewerPreviewSource,
 };
 use crate::app_ui::pending_close_dialog::PendingCloseDialogAction;
 use crate::app_ui::preferences_dialog::{AppUiPreferencesModel, PreferencesDialogTab};
@@ -2090,9 +2090,15 @@ impl AppUiAppRoot {
             self.models.scopes.signal_color_space,
         );
         let mask_projection_changed = self.models.viewer.power_window != viewer.power_window;
+        let paint_projection_changed = self.models.viewer.paint != viewer.paint;
         self.models.viewer = viewer;
         self.models.timeline.playhead_frame = frame;
-        update_viewer_widgets(&mut self.dock, &self.models.viewer, mask_projection_changed);
+        update_viewer_widgets(
+            &mut self.dock,
+            &self.models.viewer,
+            mask_projection_changed,
+            paint_projection_changed,
+        );
         update_scopes_widgets(&mut self.dock, &self.models.scopes);
         update_timeline_playhead_widgets(&mut self.dock, frame);
         preview_waiting
@@ -2104,7 +2110,7 @@ impl AppUiAppRoot {
         self.models
             .viewer
             .mark_presentation_pending_after_transport_intent(state, Some(&self.localizer));
-        update_viewer_widgets(&mut self.dock, &self.models.viewer, false);
+        update_viewer_widgets(&mut self.dock, &self.models.viewer, false, false);
     }
 
     /// Return the payload-free Viewer lifecycle meaning used by playback.
@@ -2991,10 +2997,14 @@ fn update_viewer_widgets(
     widget: &mut dyn Widget,
     model: &ViewerPanelModel,
     mask_projection_changed: bool,
+    paint_projection_changed: bool,
 ) -> bool {
     if let Some(viewer) = widget.as_any_mut().and_then(|any| any.downcast_mut::<ViewerSurface>()) {
         if mask_projection_changed {
             configure_viewer_power_window(viewer, model.power_window.as_ref());
+        }
+        if paint_projection_changed {
+            configure_viewer_paint(viewer, model.paint);
         }
         viewer.set_playback_frame_content_state(
             model.status.clone(),
@@ -3012,7 +3022,12 @@ fn update_viewer_widgets(
     let mut updated = false;
     for index in 0..widget.child_count() {
         if let Some(child) = widget.child_mut(index) {
-            updated |= update_viewer_widgets(child, model, mask_projection_changed);
+            updated |= update_viewer_widgets(
+                child,
+                model,
+                mask_projection_changed,
+                paint_projection_changed,
+            );
         }
     }
     updated

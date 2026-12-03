@@ -5,12 +5,14 @@
 //! decoding/rendering and pass already-renderable frame references across this
 //! domain-light boundary.
 
+mod brush_input;
 mod clip_transform;
 mod mask_selection;
 mod model;
 mod paint;
 mod power_window;
 
+use brush_input::BrushInput;
 use clip_transform::ClipTransformEditor;
 pub use clip_transform::{ViewerClipTransform, ViewerClipTransformEdit};
 pub use mask_selection::ViewerMaskSelectionMode;
@@ -318,6 +320,7 @@ pub type ViewerPowerWindowAction = dyn Fn(ViewerPowerWindowShape) -> Action;
 
 /// Maps one completed Clip transform gesture to an App authoring action.
 pub type ViewerClipTransformAction = dyn Fn(ViewerClipTransformEdit) -> Action;
+pub type ViewerPaintStrokeAction = dyn Fn(Vec<[f32; 2]>) -> Action;
 
 /// One selectable viewer zoom mode.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -385,9 +388,11 @@ pub struct ViewerSurface {
     on_preview_quality: Option<Box<ViewerPreviewQualityAction>>,
     power_window_editor: Option<PowerWindowEditor>,
     on_power_window_edit: Option<Box<ViewerPowerWindowAction>>,
-    release_replaced_power_window_capture: bool,
+    release_replaced_capture: bool,
     clip_transform_editor: Option<ClipTransformEditor>,
     on_clip_transform_edit: Option<Box<ViewerClipTransformAction>>,
+    brush_input: Option<BrushInput>,
+    on_paint_stroke: Option<Box<ViewerPaintStrokeAction>>,
     overlay_viewport: Cell<Option<Rect>>,
     control_icons: Vec<(ViewerControl, VectorIcon)>,
     play_pause_icon: Option<VectorIcon>,
@@ -438,9 +443,11 @@ impl ViewerSurface {
             on_preview_quality: None,
             power_window_editor: None,
             on_power_window_edit: None,
-            release_replaced_power_window_capture: false,
+            release_replaced_capture: false,
             clip_transform_editor: None,
             on_clip_transform_edit: None,
+            brush_input: None,
+            on_paint_stroke: None,
             overlay_viewport: Cell::new(None),
             control_icons: Vec::new(),
             play_pause_icon: None,
@@ -636,7 +643,7 @@ impl ViewerSurface {
         &mut self,
         window: Option<(ViewerPowerWindow, Box<ViewerPowerWindowAction>)>,
     ) {
-        self.release_replaced_power_window_capture |=
+        self.release_replaced_capture |=
             self.power_window_editor.as_ref().is_some_and(PowerWindowEditor::is_dragging);
         (self.power_window_editor, self.on_power_window_edit) = window
             .map_or((None, None), |(overlay, action)| {
@@ -698,6 +705,21 @@ impl ViewerSurface {
     ) -> Self {
         self.on_clip_transform_edit = Some(Box::new(action));
         self
+    }
+
+    /// Replace the selected Paint projection, discarding any gesture for the previous target.
+    pub fn replace_paint_projection(
+        &mut self,
+        projection: Option<(ViewerClipTransform, Box<ViewerPaintStrokeAction>)>,
+    ) {
+        self.release_replaced_capture |=
+            self.brush_input.as_ref().is_some_and(BrushInput::is_drawing);
+        self.brush_input = None;
+        self.on_paint_stroke = None;
+        if let Some((transform, action)) = projection {
+            self.brush_input = Some(BrushInput::new(transform));
+            self.on_paint_stroke = Some(action);
+        }
     }
 
     /// Set a vector icon used to paint one transport control.
@@ -958,6 +980,7 @@ impl ViewerSurface {
             self.power_window_editor.as_mut().is_some_and(PowerWindowEditor::cancel);
         let transform_changed =
             self.clip_transform_editor.as_mut().is_some_and(ClipTransformEditor::cancel);
+        let paint_changed = self.brush_input.as_mut().is_some_and(BrushInput::cancel);
         self.hovered_control = None;
         self.pressed_control = None;
         self.hovered_zoom = false;
@@ -970,11 +993,12 @@ impl ViewerSurface {
         self.pressed_dropdown_index = None;
         self.focused = false;
         self.focus_visible = false;
-        changed || power_window_changed || transform_changed
+        changed || power_window_changed || transform_changed || paint_changed
     }
 
     fn cancel_pointer_interaction(&mut self, ctx: &mut EventContext) {
         if self.power_window_editor.as_ref().is_some_and(PowerWindowEditor::is_dragging)
+            || self.brush_input.as_ref().is_some_and(BrushInput::is_drawing)
             || self
                 .clip_transform_editor
                 .as_ref()
@@ -1003,7 +1027,7 @@ impl Widget for ViewerSurface {
     }
 
     fn event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
-        if std::mem::take(&mut self.release_replaced_power_window_capture) {
+        if std::mem::take(&mut self.release_replaced_capture) {
             ctx.release_pointer_capture(self.id);
         }
         if !self.enabled {
@@ -1014,6 +1038,16 @@ impl Widget for ViewerSurface {
         match event {
             UiEvent::MouseMove { position, .. } => {
                 let canvas = self.canvas_rect();
+                if let Some(paint) = self.brush_input.as_mut().filter(|paint| paint.is_drawing()) {
+                    if paint.extend(
+                        canvas,
+                        [self.source_width as f32, self.source_height as f32],
+                        *position,
+                    ) {
+                        ctx.request_repaint();
+                    }
+                    return EventResult::Handled;
+                }
                 if let Some(editor) = self.power_window_editor.as_mut()
                     && (editor.is_dragging() || canvas.contains(*position))
                     && editor.pointer_move(canvas, *position)
@@ -1097,6 +1131,17 @@ impl Widget for ViewerSurface {
                 }
                 self.focus_from_pointer(ctx);
                 let canvas = self.canvas_rect();
+                if let Some(paint) = self.brush_input.as_mut()
+                    && paint.begin(
+                        canvas,
+                        [self.source_width as f32, self.source_height as f32],
+                        *position,
+                    )
+                {
+                    ctx.request_pointer_capture(self.id);
+                    ctx.request_repaint();
+                    return EventResult::Handled;
+                }
                 if modifiers.alt
                     && self.on_power_window_edit.is_some()
                     && let Some(shape) = self
@@ -1181,6 +1226,19 @@ impl Widget for ViewerSurface {
             }
             UiEvent::MouseUp { position, button: MouseButton::Left, .. } => {
                 let canvas = self.canvas_rect();
+                if let Some(paint) = self.brush_input.as_mut().filter(|paint| paint.is_drawing()) {
+                    let path = paint.finish(
+                        canvas,
+                        [self.source_width as f32, self.source_height as f32],
+                        *position,
+                    );
+                    ctx.release_pointer_capture(self.id);
+                    if let (Some(path), Some(action)) = (path, self.on_paint_stroke.as_ref()) {
+                        (ctx.dispatch)(action(path));
+                    }
+                    ctx.request_repaint();
+                    return EventResult::Handled;
+                }
                 if self.power_window_editor.as_ref().is_some_and(PowerWindowEditor::is_dragging) {
                     let committed = self
                         .power_window_editor
@@ -1464,8 +1522,17 @@ impl Widget for ViewerSurface {
         if let Some(editor) = &self.power_window_editor {
             editor.paint(ctx, canvas);
         }
-        if let Some(editor) = &self.clip_transform_editor {
+        if let Some(editor) = &self.clip_transform_editor
+            && self.brush_input.is_none()
+        {
             editor.paint(
+                ctx,
+                canvas,
+                [self.source_width as f32, self.source_height as f32],
+            );
+        }
+        if let Some(paint) = &self.brush_input {
+            paint.paint(
                 ctx,
                 canvas,
                 [self.source_width as f32, self.source_height as f32],

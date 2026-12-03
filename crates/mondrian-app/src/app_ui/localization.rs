@@ -300,6 +300,8 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "景深模糊" => Some("parameter-group-camera-lens-blur-boundary"),
         "高级闪电" => Some("parameter-group-advanced-lightning"),
         "光照环境" => Some("parameter-group-lighting-effects-surface"),
+        "绘画笔刷" => Some("parameter-group-paint-brush"),
+        "绘画笔触" => Some("parameter-group-paint-stroke"),
         "光照凹凸图" => Some("parameter-group-lighting-effects-bump"),
         "光照 1" => Some("parameter-group-lighting-effects-light-1"),
         "光照 2" => Some("parameter-group-lighting-effects-light-2"),

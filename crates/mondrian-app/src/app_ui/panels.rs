@@ -1038,6 +1038,13 @@ pub struct ViewerPanelModel {
     pub power_window: Option<ViewerPowerWindowModel>,
     /// Selected visible Clip transform projected at the current author time.
     pub clip_transform: Option<ViewerClipTransformModel>,
+    pub(super) paint: Option<ViewerPaintModel>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ViewerPaintModel {
+    capture: crate::app::paint_authoring::PaintCapture,
+    overlay: ViewerClipTransform,
 }
 
 /// App-owned identity plus domain-light Viewer geometry for one Power Window.
@@ -1303,6 +1310,24 @@ impl ViewerPanelModel {
             } else {
                 (status, status_tone, None)
             };
+        let paint = viewer_paint_model(state, sequence);
+        let status_detail = status_detail.or_else(|| {
+            paint.map(|model| {
+                if model.capture.needs_out_point() {
+                    viewer_text(
+                        localizer,
+                        "viewer-paint-custom-range-hint",
+                        "将序列出点设在当前帧之后，以指定笔触的结束位置。",
+                    )
+                } else {
+                    viewer_text(
+                        localizer,
+                        "viewer-paint-hint",
+                        "在 Viewer 的片段图像上绘制，松开鼠标提交笔触。",
+                    )
+                }
+            })
+        });
         Self {
             title: sequence.name.clone(),
             status,
@@ -1353,6 +1378,7 @@ impl ViewerPanelModel {
                 .and_then(ViewerPreviewSource::viewer_color_pipeline_status),
             power_window: viewer_power_window_model(state, sequence),
             clip_transform: viewer_clip_transform_model(state, sequence),
+            paint,
         }
     }
 
@@ -1395,6 +1421,7 @@ impl ViewerPanelModel {
             color_pipeline_status: None,
             power_window: None,
             clip_transform: None,
+            paint: None,
         }
     }
 }
@@ -1522,6 +1549,15 @@ fn viewer_auxiliary_detail(
         }),
     );
     Some(localizer.format("viewer-auxiliary-detail", Some(&args)))
+}
+
+fn viewer_paint_model(state: &AppState, sequence: &Sequence) -> Option<ViewerPaintModel> {
+    let capture = state.selected_paint_capture()?;
+    let transform = viewer_clip_transform_model(state, sequence)?;
+    if capture.clip != transform.clip_id || !transform.overlay.editable {
+        return None;
+    }
+    Some(ViewerPaintModel { capture, overlay: transform.overlay })
 }
 
 fn viewer_clip_transform_model(
@@ -4122,6 +4158,15 @@ pub(super) fn configure_viewer_power_window(
     }
 }
 
+pub(super) fn configure_viewer_paint(surface: &mut ViewerSurface, model: Option<ViewerPaintModel>) {
+    surface.replace_paint_projection(model.map(|model| {
+        let capture = model.capture;
+        let action: Box<mondrian_ui_widgets::ViewerPaintStrokeAction> =
+            Box::new(move |path| capture.action(path));
+        (model.overlay, action)
+    }));
+}
+
 fn viewer_panel(model: &ViewerPanelModel) -> ViewerSurface {
     let mut surface = ViewerSurface::new(model.title.clone(), model.width, model.height)
         .with_status(model.status.clone())
@@ -4161,6 +4206,7 @@ fn viewer_panel(model: &ViewerPanelModel) -> ViewerSurface {
     };
     let mut surface = surface;
     configure_viewer_power_window(&mut surface, model.power_window.as_ref());
+    configure_viewer_paint(&mut surface, model.paint);
     if let Some(transform) = model.clip_transform.clone() {
         surface
             .with_clip_transform(transform.overlay)

@@ -19433,6 +19433,12 @@ mod tests {
         export_spatial_effect_matches_cpu(mondrian_effects::EffectType::Glass);
     }
 
+    #[test]
+    #[ignore = "real GPU Export Paint qualification; run independently"]
+    fn export_native_paint_replays_frozen_strokes_and_matches_cpu() {
+        export_spatial_effect_matches_cpu(mondrian_effects::EffectType::Paint);
+    }
+
     fn export_spatial_effect_matches_cpu(kind: mondrian_effects::EffectType) {
         use mondrian_core::mask_data::MaskParticipation;
         use mondrian_core::{
@@ -19513,6 +19519,27 @@ mod tests {
                 ("softness", PropertyValue::Float(2.75)),
                 ("displacement", PropertyValue::Float(22.0)),
             ]
+        } else if kind == EffectType::Paint {
+            use mondrian_effects::paint::{
+                PaintOptions, PaintStroke, PaintStrokes, StrokeDuration,
+            };
+
+            let mut strokes = PaintStrokes::default();
+            strokes
+                .append(PaintStroke {
+                    id: 1,
+                    begin: TimelineTime::ZERO,
+                    duration: StrokeDuration::SingleFrame(tt(1, time_base)),
+                    options: PaintOptions {
+                        diameter: 7.0,
+                        color: [0.05, 0.12, 1.7, 1.0],
+                        ..PaintOptions::default()
+                    },
+                    normalized_path: vec![[0.16, 0.4], [0.55, 0.53], [0.82, 0.64]],
+                })
+                .unwrap();
+            strokes.store_in_params(&mut effect.params).unwrap();
+            Vec::new()
         } else {
             let source = clip.add_mask_component(mask(0.27, 0.46));
             let boundary = clip.add_mask_component(mask(0.05, 0.9));
@@ -19612,6 +19639,9 @@ mod tests {
         assert_eq!(cpu.len(), (raster.width * raster.height * 4) as usize);
         assert_eq!(gpu.len(), cpu.len());
         assert!(cpu.chunks_exact(4).any(|pixel| pixel[0] > 0 && pixel[3] == 255));
+        if kind == EffectType::Paint {
+            assert!(cpu.chunks_exact(4).any(|pixel| pixel[2] > pixel[0].saturating_add(80)));
+        }
         let max_error = cpu.iter().zip(&gpu).map(|(cpu, gpu)| cpu.abs_diff(*gpu)).max().unwrap();
         eprintln!(
             "{} production Export maximum error: {max_error} RGBA8 steps",

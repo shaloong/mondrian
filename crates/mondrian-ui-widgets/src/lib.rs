@@ -110,6 +110,7 @@ pub use viewer_surface::{
     ViewerClipTransformEdit, ViewerComparisonLayout, ViewerComparisonReference, ViewerControl,
     ViewerControlAction, ViewerExternalTextureFrame, ViewerExternalTexturePresentation,
     ViewerFrameContent, ViewerFrameImage, ViewerMaskOverlayStyle, ViewerMaskSelectionMode,
-    ViewerPowerWindow, ViewerPowerWindowAction, ViewerPowerWindowBezierPoint,
-    ViewerPowerWindowShape, ViewerPresentationGeometry, ViewerStatusTone, ViewerSurface,
+    ViewerPaintStrokeAction, ViewerPowerWindow, ViewerPowerWindowAction,
+    ViewerPowerWindowBezierPoint, ViewerPowerWindowShape, ViewerPresentationGeometry,
+    ViewerStatusTone, ViewerSurface,
 };

@@ -2286,6 +2286,81 @@ mod heterogeneous_tests {
     }
 
     #[test]
+    fn paint_preview_admits_only_the_frozen_stroke_at_its_exact_frame() {
+        use mondrian_core::{ImageSampling, Rational, SampleAspectRatio};
+        use mondrian_effects::{
+            paint::{PaintOptions, PaintStroke, PaintStrokes, StrokeDuration},
+            EffectGpuSpatialPass, EffectGpuStage,
+        };
+
+        let mut effect = mondrian_effects::instantiate_effect_node(EffectType::Paint).unwrap();
+        let end = TimelineTime::new(1, 25).unwrap();
+        let mut strokes = PaintStrokes::default();
+        strokes
+            .append(PaintStroke {
+                id: 1,
+                begin: TimelineTime::ZERO,
+                duration: StrokeDuration::SingleFrame(end),
+                options: PaintOptions::default(),
+                normalized_path: vec![[0.12, 0.2], [0.65, 0.71]],
+            })
+            .unwrap();
+        strokes.store_in_params(&mut effect.params).unwrap();
+        let program = PreparedEffectProgram::prepare(&[effect], &[], WORKING_SPACE).unwrap();
+        let extent = EffectFrameExtent::new(37, 23);
+        let sampling = ImageSampling::new(
+            SampleAspectRatio::new(4, 3).unwrap(),
+            [Rational::new(1, 2), Rational::new(2, 3)],
+        )
+        .unwrap();
+        let mut scratch = TimelineCompositeScratch::default();
+        scratch.set_spatial_chain_preference(mondrian_renderer::SpatialChainPreference::ForceGpu);
+        let layers = |time, scratch: &mut TimelineCompositeScratch| {
+            prepare_gpu_composite_layers_with_heterogeneous_effects(
+                &[ordinary_solid(program.evaluate(time).unwrap(), 31)],
+                WORKING_SPACE,
+                sampling,
+                scratch,
+                cpu_grant(),
+                &[],
+                extent,
+            )
+            .unwrap()
+        };
+        let PreparedPreviewViewerGpuLayers::Ordinary { layers: painted } =
+            layers(TimelineTime::ZERO, &mut scratch)
+        else {
+            panic!("Paint requires an ordinary spatial plan")
+        };
+        let ViewerGpuSourceLayer::SolidColor { spatial_plan: Some(plan), .. } =
+            source_layer(&painted)
+        else {
+            panic!("the authored Paint stage must be retained")
+        };
+        assert!(matches!(plan.pipeline.stages(), [EffectGpuStage::Spatial {
+            pass: EffectGpuSpatialPass::Paint { sampling: Some(bound), .. }, ..
+        }] if *bound == sampling));
+        let admitted = gpu_spatial_chain_plan_with_auxiliary(
+            &plan.pipeline,
+            extent.width(),
+            extent.height(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(admitted.spatial_passes, 1);
+        assert_eq!(admitted.output_bounds.extent(), extent);
+
+        let PreparedPreviewViewerGpuLayers::Ordinary { layers: clear } = layers(end, &mut scratch)
+        else {
+            panic!("the expired stroke leaves an ordinary layer")
+        };
+        assert!(matches!(
+            source_layer(&clear),
+            ViewerGpuSourceLayer::SolidColor { spatial_plan: None, .. }
+        ));
+    }
+
+    #[test]
     fn a_spatial_layer_with_a_cpu_only_node_stays_whole_on_the_cpu() {
         let mut twirl = EffectNode::with_defaults(EffectType::Twirl);
         twirl

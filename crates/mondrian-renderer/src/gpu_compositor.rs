@@ -6927,8 +6927,10 @@ impl GpuFrameCompositor {
                     }
                     let mask_path_stroke = chain.mask_path_strokes.get(&stage_index);
                     let particle_system = chain.particle_systems.get(&stage_index);
+                    let paint_packet = chain.paint_packets.get(&stage_index);
                     if mask_path_stroke.is_some_and(|layout| layout.is_empty())
                         || particle_system.is_some_and(|layout| layout.is_empty())
+                        || paint_packet.is_some_and(|packet| packet.is_empty())
                     {
                         continue;
                     }
@@ -6942,7 +6944,20 @@ impl GpuFrameCompositor {
                         "gpu-spatial-pass",
                         resource_pool,
                     )?;
-                    if let Some(layout) = particle_system {
+                    if let Some(packet) = paint_packet {
+                        self.spatial
+                            .record_paint(
+                                device,
+                                encoder,
+                                &current_texture,
+                                &output.resource().texture,
+                                packet,
+                            )
+                            .map_err(|error| GpuCompositeError::SpatialChainFailed {
+                                pass: pass.name(),
+                                detail: error.to_string(),
+                            })?;
+                    } else if let Some(layout) = particle_system {
                         self.spatial
                             .record_particle_system(
                                 device,
@@ -22997,6 +23012,94 @@ mod tests {
             })
         });
         assert_auxiliary_texture_cases(&context, AuxiliaryRole::Map, cases);
+    }
+
+    #[test]
+    fn spatial_chain_native_paint_preserves_order_and_authors_transparent_coverage() {
+        use mondrian_core::{ImageSampling, TimelineTime};
+        use mondrian_effects::{
+            apply_compiled_effect_graph_rgba_f32, compile_clip_effect_graph,
+            instantiate_effect_node, lower_effect_graph_to_gpu_pipeline,
+            paint::{PaintOptions, PaintStroke, PaintStrokes, PaintToolKind, StrokeDuration},
+            EffectFloatFrameView, EffectType, EffectValueFormat, EffectWorkingPrecision,
+        };
+        let context =
+            pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+                .expect("real GPU adapter for native Paint");
+        let extent = EffectFrameExtent::new(37, 19);
+        let [width, height] = [extent.width(), extent.height()];
+        let space = WorkingColorSpace::LinearRec709;
+        let sampling = ImageSampling::UNIT_SQUARE;
+        let input = vec![[0.0; 4]; (width * height) as usize];
+        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+            width,
+            height,
+            sampling,
+            color_space: space,
+            alpha: ColorFrameAlpha::StraightCoverage,
+            data: input.clone(),
+        });
+        let mut author = instantiate_effect_node(EffectType::Paint).unwrap();
+        let mut strokes = PaintStrokes::default();
+        for (index, tool) in [
+            PaintToolKind::Brush,
+            PaintToolKind::Eraser,
+            PaintToolKind::Smudge,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            strokes
+                .append(PaintStroke {
+                    id: index as u32 + 1,
+                    begin: TimelineTime::ZERO,
+                    duration: StrokeDuration::UntilClipEnd,
+                    options: PaintOptions {
+                        tool,
+                        diameter: if index == 0 { 12.0 } else { 3.0 },
+                        color: [1.6, 0.2, 0.8, 1.0],
+                        ..Default::default()
+                    },
+                    normalized_path: if index == 0 {
+                        vec![[0.2, 0.5], [0.7, 0.5]]
+                    } else {
+                        vec![[0.5, 0.3], [0.5, 0.8]]
+                    },
+                })
+                .unwrap();
+        }
+        strokes.store_in_params(&mut author.params).unwrap();
+        let graph = compile_clip_effect_graph(&[author], &[], TimelineTime::ZERO, space).unwrap();
+        let pipeline = lower_effect_graph_to_gpu_pipeline(&graph)
+            .unwrap()
+            .with_image_sampling(sampling);
+        let format = EffectValueFormat::new(
+            EffectWorkingPrecision::Float32,
+            EffectColorDomain::SceneLinearRgb,
+            ColorFrameAlpha::StraightCoverage,
+        );
+        let cpu = apply_compiled_effect_graph_rgba_f32(
+            EffectFloatFrameView::new(extent, format, sampling, &input),
+            &graph,
+            0,
+        )
+        .unwrap();
+        assert!(cpu.pixels().iter().any(|pixel| pixel[0] > 1.1 && pixel[3] > 0.5));
+        let (actual, diagnostics) = readback_spatial_test_composite_with_diagnostics(
+            &context,
+            &[GpuCompositeSpatialLayer {
+                layer: spatial_test_layer(&frame),
+                spatial_plan: Some(&pipeline),
+            }],
+            width,
+            height,
+            space,
+        );
+        assert_eq!(diagnostics.spatial_effect_passes, 1);
+        assert_eq!(diagnostics.cpu_fallback_composites, 0);
+        let error = max_spatial_float_error(cpu.pixels(), &actual);
+        eprintln!("Native Paint over transparent primary maximum Float32 error {error:.9e}");
+        assert_spatial_chain_matches(cpu.pixels(), &actual);
     }
 
     #[test]
