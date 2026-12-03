@@ -2470,6 +2470,112 @@ mod tests {
     }
 
     #[test]
+    fn device_temporal_lighting_effects_keeps_both_frozen_bump_maps() {
+        let context =
+            pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+                .expect("real GPU adapter for temporal Lighting Effects parity");
+        let mut runtime = HeterogeneousGpuContinuationRuntime::new(
+            context,
+            GpuColorFrameWgpuResourcePoolOptions::default(),
+        )
+        .unwrap();
+        let extent = EffectFrameExtent::new(31, 17);
+        let map_extent = EffectFrameExtent::new(7, 3);
+        let now = TimelineTime::new(1, 2).unwrap();
+        let historical = TimelineTime::new(1, 4).unwrap();
+        let space = WorkingColorSpace::LinearRec709;
+        let kind = EffectType::LightingEffects;
+        let mut lighting = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
+        for (name, value) in [
+            ("light_1_enabled", PropertyValue::Bool(true)),
+            ("light_1_type", PropertyValue::Enum("directional".into())),
+            ("light_2_enabled", PropertyValue::Bool(true)),
+            ("light_2_type", PropertyValue::Enum("omni".into())),
+            ("bump_height", PropertyValue::Float(90.0)),
+            ("bump_channel", PropertyValue::Enum("alpha".into())),
+            (
+                "bump_layer",
+                PropertyValue::VisualSource(VisualSourceReference::Asset {
+                    asset_id: AssetId::new(),
+                    retime: Default::default(),
+                }),
+            ),
+        ] {
+            lighting
+                .set_static_value_by_parameter(&kind.parameter_id(name).unwrap(), value)
+                .unwrap();
+        }
+        let mut echo = mondrian_effects::instantiate_effect_node(EffectType::Echo).unwrap();
+        for (name, value) in [
+            ("echo_time", PropertyValue::Float(-0.25)),
+            ("operator", PropertyValue::Enum("normal".into())),
+            ("starting_intensity", PropertyValue::Float(0.5)),
+        ] {
+            echo.set_static_value_by_parameter(
+                &EffectType::Echo.parameter_id(name).unwrap(),
+                value,
+            )
+            .unwrap();
+        }
+        let program = PreparedEffectProgram::prepare(&[lighting, echo], &[], space).unwrap();
+        let request = EffectTemporalExecutionRequest::new(
+            1,
+            EffectExecutionContinuity::Discontinuous,
+            now,
+            extent,
+            ImageSampling::UNIT_SQUARE,
+            extent.full_frame_roi(),
+            ExecutionCancellationToken::new(),
+        );
+        let prepared = prepare_temporal_frame_execution(&program, &request, |_| Ok(1)).unwrap();
+        let schedule = prepared.plan_gpu_execution().unwrap();
+        assert_eq!(
+            schedule
+                .steps()
+                .iter()
+                .filter(|step| matches!(
+                    step.operation(),
+                    TemporalGpuStepOperation::Auxiliary {
+                        pass: mondrian_effects::EffectGpuSpatialPass::LightingEffects { .. },
+                        ..
+                    }
+                ))
+                .count(),
+            2
+        );
+        let frames = || GradientFrames { extent, historical, copies: 0 };
+        let maps = || GradientMatte { extent: map_extent, historical, copies: 0 };
+        let cpu = EffectExecutionSession::default()
+            .execute_prepared_temporal_f32_with_auxiliary(
+                &prepared,
+                &mut frames(),
+                &mut maps(),
+                &mut EffectProcessorControl::uncancelled(),
+            )
+            .unwrap();
+        let mut gpu_maps = maps();
+        let gpu = runtime
+            .execute_temporal_schedule(
+                &schedule,
+                &mut frames(),
+                &mut gpu_maps,
+                space,
+                Instant::now() + Duration::from_secs(120),
+                &ExecutionCancellationToken::new(),
+            )
+            .unwrap();
+        assert_eq!(gpu_maps.copies, 2);
+        assert_eq!(gpu.dispatches(), schedule.steps().len());
+        assert_eq!(gpu.readbacks(), 1);
+        let expected = cpu.tile().pixels();
+        let actual = gpu.output().tile().pixels();
+        assert_eq!(expected.len(), actual.len());
+        let error = max_channel_difference(expected, actual);
+        eprintln!("Temporal Lighting Effects maximum Float32 error: {error:.9e}");
+        assert!(error <= PARITY_TOLERANCE);
+    }
+
+    #[test]
     fn device_temporal_advanced_lightning_keeps_both_conductivity_keys() {
         use mondrian_core::automation::{InterpolationType, Keyframe};
 

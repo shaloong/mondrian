@@ -29,6 +29,7 @@ pub mod display_calibration;
 mod display_matte;
 mod glass_gpu;
 mod light_rays_gpu;
+mod lighting_effects_gpu;
 mod mask_deformation_gpu;
 mod mask_path_stroke_gpu;
 mod particle_system_gpu;

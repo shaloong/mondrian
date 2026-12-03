@@ -1303,6 +1303,13 @@ fn record_gpu_suffix(
                         output,
                         pass,
                         ..
+                    }
+                    | PreparedHeterogeneousGpuDispatch::LightingEffectsMap {
+                        input,
+                        auxiliary: mask,
+                        output,
+                        pass,
+                        ..
                     },
                 ) => {
                     let input_handle = handles.get(input).ok_or(
@@ -2188,6 +2195,7 @@ fn gpu_recording_device_demand(
             | PreparedHeterogeneousGpuDispatch::GlassMap { .. }
             | PreparedHeterogeneousGpuDispatch::VectorBlurMap { .. }
             | PreparedHeterogeneousGpuDispatch::CameraLensBlurMap { .. }
+            | PreparedHeterogeneousGpuDispatch::LightingEffectsMap { .. }
             | PreparedHeterogeneousGpuDispatch::MaskCombine { .. }
             | PreparedHeterogeneousGpuDispatch::MatteMix { .. }
             | PreparedHeterogeneousGpuDispatch::PreviewWindow { .. }
@@ -2719,6 +2727,15 @@ fn validate_gpu_suffix_schedule(
                     waits,
                     signal,
                     ..
+                }
+                | PreparedHeterogeneousGpuDispatch::LightingEffectsMap {
+                    node,
+                    input,
+                    auxiliary: mask,
+                    output,
+                    waits,
+                    signal,
+                    ..
                 },
             ) => {
                 require_plan(
@@ -2758,6 +2775,7 @@ fn validate_gpu_suffix_schedule(
                             | PreparedHeterogeneousGpuDispatch::GlassMap { .. }
                             | PreparedHeterogeneousGpuDispatch::VectorBlurMap { .. }
                             | PreparedHeterogeneousGpuDispatch::CameraLensBlurMap { .. }
+                            | PreparedHeterogeneousGpuDispatch::LightingEffectsMap { .. }
                     )
                 ) {
                     EffectColorDomain::SceneLinearRgb
@@ -4502,6 +4520,26 @@ mod tests {
         assert_graph_local_auxiliary_parity(
             GpuContext::new().await.expect("real GPU adapter for Camera Lens Blur parity"),
             EffectRenderOp::CameraLensBlur { grade: Arc::new(grade) },
+            AuxiliaryRole::Map,
+        );
+    }
+
+    #[tokio::test]
+    async fn real_wgpu_lighting_effects_joins_two_graph_values() {
+        use mondrian_effects::lighting_effects::{
+            BumpChannel, LightType, LightingGrade, LightingParameters,
+        };
+        use mondrian_effects::AuxiliaryRole;
+
+        let mut parameters = LightingParameters::default();
+        parameters.lights[0].enabled = true;
+        parameters.lights[0].kind = LightType::Directional;
+        parameters.surface.bump_height = -43.0;
+        parameters.bump_channel = BumpChannel::Blue;
+        let grade = LightingGrade::new(parameters).unwrap();
+        assert_graph_local_auxiliary_parity(
+            GpuContext::new().await.expect("real GPU adapter for Lighting Effects parity"),
+            EffectRenderOp::LightingEffects { grade: Arc::new(grade) },
             AuxiliaryRole::Map,
         );
     }

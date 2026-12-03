@@ -364,6 +364,21 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     direct_working_bytes = direct_working_bytes.saturating_add(plan.working_bytes);
                     direct_scratch_bytes = direct_scratch_bytes.saturating_add(plan.scratch_bytes);
                     0
+                } else if let EffectGpuSpatialPass::LightingEffects { sampling, .. } = pass {
+                    if sampling.is_none() {
+                        return Err(GpuSpatialChainBlocker::UnsupportedPass {
+                            pass: pass.name(),
+                            detail: "Lighting Effects requires image sampling".into(),
+                        });
+                    }
+                    let payload = crate::lighting_effects_gpu::LIGHTING_CONTROL_BYTES;
+                    let texture_bytes = u64::from(output.width())
+                        .saturating_mul(u64::from(output.height()))
+                        .saturating_mul(GPU_SPATIAL_BYTES_PER_PIXEL);
+                    direct_working_bytes = direct_working_bytes
+                        .saturating_add(texture_bytes.saturating_mul(2).saturating_add(payload));
+                    direct_scratch_bytes = direct_scratch_bytes.saturating_add(payload);
+                    0
                 } else if let EffectGpuSpatialPass::AdvancedLightning { grade, sampling } = pass {
                     if sampling.is_none() {
                         return Err(GpuSpatialChainBlocker::UnsupportedPass {

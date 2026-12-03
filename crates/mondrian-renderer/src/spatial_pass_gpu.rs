@@ -65,6 +65,7 @@ pub(crate) struct EffectSpatialGpu {
     glass: std::sync::OnceLock<crate::glass_gpu::GlassGpu>,
     light_rays: std::sync::OnceLock<crate::light_rays_gpu::LightRaysGpu>,
     camera_lens_blur: std::sync::OnceLock<crate::camera_lens_blur_gpu::CameraLensBlurGpu>,
+    lighting_effects: std::sync::OnceLock<crate::lighting_effects_gpu::LightingEffectsGpu>,
     advanced_lightning: std::sync::OnceLock<crate::advanced_lightning_gpu::AdvancedLightningGpu>,
     video_collage: std::sync::OnceLock<crate::video_collage_gpu::VideoCollageGpu>,
     box_blur: wgpu::RenderPipeline,
@@ -2961,6 +2962,7 @@ impl EffectSpatialGpu {
             glass: std::sync::OnceLock::new(),
             light_rays: std::sync::OnceLock::new(),
             camera_lens_blur: std::sync::OnceLock::new(),
+            lighting_effects: std::sync::OnceLock::new(),
             advanced_lightning: std::sync::OnceLock::new(),
             video_collage: std::sync::OnceLock::new(),
             minimax,
@@ -4993,6 +4995,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::Glass { .. } | EffectGpuSpatialPass::VectorBlur { .. } => Ok(1),
             EffectGpuSpatialPass::LightRays { .. } => Ok(0),
             EffectGpuSpatialPass::CameraLensBlur { .. } => Ok(0),
+            EffectGpuSpatialPass::LightingEffects { .. } => Ok(0),
             EffectGpuSpatialPass::AdvancedLightning { .. } => Ok(0),
             EffectGpuSpatialPass::VideoCollage { .. } => Ok(0),
             EffectGpuSpatialPass::BlankingFill { grade } => {
@@ -5199,6 +5202,24 @@ impl EffectSpatialGpu {
                 )?;
                 return Ok(output.clone());
             }
+            EffectGpuSpatialPass::LightingEffects { auxiliary: None, .. } => {
+                let output = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                self.record_lighting_effects(
+                    device,
+                    encoder,
+                    pass,
+                    crate::lighting_effects_gpu::LightingInputs {
+                        source,
+                        destination: output,
+                        primary_extent: mondrian_effects::EffectFrameExtent::new(
+                            source.width(),
+                            source.height(),
+                        ),
+                        bump: None,
+                    },
+                )?;
+                return Ok(output.clone());
+            }
             EffectGpuSpatialPass::ParticleSystem { .. } => {
                 return Err(EffectSpatialGpuError::UnsupportedPass(
                     "particle_system_direct_output",
@@ -5241,7 +5262,8 @@ impl EffectSpatialGpu {
             | EffectGpuSpatialPass::Texturize { .. }
             | EffectGpuSpatialPass::Glass { auxiliary: Some(_), .. }
             | EffectGpuSpatialPass::VectorBlur { auxiliary: Some(_), .. }
-            | EffectGpuSpatialPass::CameraLensBlur { auxiliary: Some(_), .. } => {
+            | EffectGpuSpatialPass::CameraLensBlur { auxiliary: Some(_), .. }
+            | EffectGpuSpatialPass::LightingEffects { auxiliary: Some(_), .. } => {
                 return Err(EffectSpatialGpuError::MissingAuxiliaryInput);
             }
             EffectGpuSpatialPass::FindEdges { grade } => {
@@ -6478,6 +6500,18 @@ impl EffectSpatialGpu {
     ) -> Result<(), EffectSpatialGpuError> {
         self.camera_lens_blur
             .get_or_init(|| crate::camera_lens_blur_gpu::CameraLensBlurGpu::new(device))
+            .record(device, encoder, pass, inputs)
+    }
+
+    pub(crate) fn record_lighting_effects(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
+        pass: &EffectGpuSpatialPass,
+        inputs: crate::lighting_effects_gpu::LightingInputs<'_>,
+    ) -> Result<(), EffectSpatialGpuError> {
+        self.lighting_effects
+            .get_or_init(|| crate::lighting_effects_gpu::LightingEffectsGpu::new(device))
             .record(device, encoder, pass, inputs)
     }
 

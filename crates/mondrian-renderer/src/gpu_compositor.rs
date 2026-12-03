@@ -7079,6 +7079,43 @@ impl GpuFrameCompositor {
                                 pass: pass.name(),
                                 detail: error.to_string(),
                             })?;
+                    } else if let EffectGpuSpatialPass::LightingEffects {
+                        auxiliary,
+                        external_slot,
+                        ..
+                    } = pass
+                    {
+                        let bump = if auxiliary.is_some() {
+                            let binding = auxiliary_rasters
+                                .iter()
+                                .find(|binding| Some(binding.slot) == *external_slot)
+                                .ok_or_else(|| GpuCompositeError::SpatialChainFailed {
+                                    pass: pass.name(),
+                                    detail: format!("Missing bump map slot {external_slot:?}"),
+                                })?;
+                            let resource = table
+                                .get(binding.frame)
+                                .map_err(GpuCompositeError::ResourceTable)?;
+                            Some((&resource.resource().texture, binding.transform))
+                        } else {
+                            None
+                        };
+                        self.spatial
+                            .record_lighting_effects(
+                                device,
+                                encoder,
+                                pass,
+                                crate::lighting_effects_gpu::LightingInputs {
+                                    source: &current_texture,
+                                    destination: &output.resource().texture,
+                                    primary_extent,
+                                    bump,
+                                },
+                            )
+                            .map_err(|error| GpuCompositeError::SpatialChainFailed {
+                                pass: pass.name(),
+                                detail: error.to_string(),
+                            })?;
                     } else if matches!(pass, EffectGpuSpatialPass::AdvancedLightning { .. }) {
                         self.spatial
                             .record_advanced_lightning(
@@ -7706,6 +7743,7 @@ impl GpuFrameCompositor {
                 pass,
                 EffectGpuSpatialPass::VectorBlur { .. }
                     | EffectGpuSpatialPass::CameraLensBlur { .. }
+                    | EffectGpuSpatialPass::LightingEffects { .. }
             );
             for (frame, may_differ_in_extent) in
                 [(input, false), (auxiliary, output_matte || independent_map)]
@@ -7804,6 +7842,24 @@ impl GpuFrameCompositor {
                     destination,
                     primary_extent: EffectFrameExtent::new(source.width(), source.height()),
                     auxiliary: Some((map, auxiliary_sampling, mondrian_effects::IDENTITY_AFFINE)),
+                },
+            )
+        } else if let EffectGpuSpatialPass::LightingEffects { grade, auxiliary, .. } = pass {
+            let bound = EffectGpuSpatialPass::LightingEffects {
+                grade: std::sync::Arc::clone(grade),
+                sampling: Some(sampling),
+                auxiliary: *auxiliary,
+                external_slot: None,
+            };
+            self.spatial.record_lighting_effects(
+                device,
+                encoder,
+                &bound,
+                crate::lighting_effects_gpu::LightingInputs {
+                    source,
+                    destination,
+                    primary_extent: EffectFrameExtent::new(source.width(), source.height()),
+                    bump: Some((map, mondrian_effects::IDENTITY_AFFINE)),
                 },
             )
         } else if let EffectGpuSpatialPass::Glass { auxiliary: Some(policy), .. }
@@ -22944,6 +23000,151 @@ mod tests {
     }
 
     #[test]
+    fn spatial_chain_lighting_effects_uses_physical_sampling_without_a_bump_map() {
+        use mondrian_core::{
+            ImageSampling, PropertyValue, Rational, SampleAspectRatio, TimelineTime,
+        };
+        use mondrian_effects::{
+            apply_compiled_effect_graph_rgba_f32, compile_clip_effect_graph,
+            instantiate_effect_node, lower_effect_graph_to_gpu_pipeline, EffectFloatFrameView,
+            EffectType, EffectValueFormat, EffectWorkingPrecision,
+        };
+        let context =
+            pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+                .expect("real GPU adapter for Lighting Effects parity");
+        let extent = EffectFrameExtent::new(23, 17);
+        let [width, height] = [extent.width(), extent.height()];
+        let space = WorkingColorSpace::LinearRec709;
+        let sampling = ImageSampling::new(
+            SampleAspectRatio::new(2, 1).unwrap(),
+            [Rational::new(3, 4), Rational::new(1, 2)],
+        )
+        .unwrap();
+        let mut pixels = spatial_test_pixels(width, height);
+        pixels[10 * width as usize + 9] = [4.5, 2.0, 0.25, 1.0];
+        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+            width,
+            height,
+            sampling,
+            color_space: space,
+            alpha: ColorFrameAlpha::StraightCoverage,
+            data: pixels.clone(),
+        });
+        let kind = EffectType::LightingEffects;
+        let mut effect = instantiate_effect_node(kind.clone()).unwrap();
+        for (key, value) in [
+            ("light_1_enabled", PropertyValue::Bool(true)),
+            ("light_1_type", PropertyValue::Enum("directional".into())),
+            ("light_1_angle", PropertyValue::Float(37.0)),
+            ("light_2_enabled", PropertyValue::Bool(true)),
+            ("light_2_type", PropertyValue::Enum("spotlight".into())),
+            ("exposure", PropertyValue::Float(12.0)),
+        ] {
+            effect
+                .set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
+                .unwrap();
+        }
+        let graph = compile_clip_effect_graph(&[effect], &[], TimelineTime::ZERO, space).unwrap();
+        let pipeline = lower_effect_graph_to_gpu_pipeline(&graph)
+            .unwrap()
+            .with_image_sampling(sampling);
+        let dci = crate::spatial_driver::gpu_spatial_chain_plan(&pipeline, 4096, 2160).unwrap();
+        assert_eq!(dci.spatial_passes, 1);
+        assert_eq!(dci.scratch_texture_request(), 0);
+        assert_eq!(
+            dci.scratch_bytes,
+            crate::lighting_effects_gpu::LIGHTING_CONTROL_BYTES
+        );
+        let format = EffectValueFormat::new(
+            EffectWorkingPrecision::Float32,
+            EffectColorDomain::SceneLinearRgb,
+            ColorFrameAlpha::StraightCoverage,
+        );
+        let reference = apply_compiled_effect_graph_rgba_f32(
+            EffectFloatFrameView::new(extent, format, sampling, &pixels),
+            &graph,
+            0,
+        )
+        .unwrap();
+        assert!(max_spatial_float_error(reference.pixels(), &pixels) > 0.25);
+        let (actual, diagnostics) = readback_spatial_test_composite_with_diagnostics(
+            &context,
+            &[GpuCompositeSpatialLayer {
+                layer: spatial_test_layer(&frame),
+                spatial_plan: Some(&pipeline),
+            }],
+            width,
+            height,
+            space,
+        );
+        assert_eq!(diagnostics.spatial_effect_passes, 1);
+        assert_eq!(diagnostics.cpu_fallback_composites, 0);
+        let error = max_spatial_float_error(reference.pixels(), &actual);
+        eprintln!("Lighting Effects non-square, Float32 absolute error {error:.9e}");
+        assert_spatial_chain_matches(reference.pixels(), &actual);
+    }
+
+    #[test]
+    fn spatial_chain_lighting_effects_relights_an_independently_sized_bump_map() {
+        use mondrian_effects::lighting_effects::{
+            BumpChannel, LightType, LightingGrade, LightingParameters,
+        };
+        use mondrian_effects::{
+            AuxiliaryFilter, AuxiliaryOutOfBounds, AuxiliaryRole, AuxiliarySampling, EffectRenderOp,
+        };
+
+        let context =
+            pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+                .expect("real GPU adapter for Lighting Effects parity");
+        let mut parameters = LightingParameters::default();
+        parameters.surface.bump_height = -43.0;
+        parameters.surface.exposure = 8.0;
+        parameters.surface.gloss = 20.0;
+        for (index, light) in parameters.lights.iter_mut().enumerate() {
+            light.enabled = true;
+            light.kind = [
+                LightType::Directional,
+                LightType::Omni,
+                LightType::Spotlight,
+            ][index % 3];
+            light.angle_degrees += 24.0 * index as f32;
+            light.intensity = 12.0 * (index + 1) as f32;
+        }
+        let cases = [
+            BumpChannel::Red,
+            BumpChannel::Green,
+            BumpChannel::Blue,
+            BumpChannel::Alpha,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, channel)| {
+            parameters.bump_channel = channel;
+            let grade = LightingGrade::new(parameters).unwrap();
+            let policy = AuxiliarySampling {
+                filter: if index.is_multiple_of(2) {
+                    AuxiliaryFilter::Linear
+                } else {
+                    AuxiliaryFilter::Nearest
+                },
+                out_of_bounds: if index < 2 {
+                    AuxiliaryOutOfBounds::Clamp
+                } else {
+                    AuxiliaryOutOfBounds::Transparent
+                },
+                ..AuxiliarySampling::FRAME_TRANSFORM_LINEAR_CLAMP
+            };
+            eprintln!("Lighting Effects bump {channel:?} {policy:?}");
+            (
+                EffectRenderOp::LightingEffects { grade: std::sync::Arc::new(grade) },
+                policy,
+                [0.83, 0.12, 0.08, -0.07, 0.89, 0.05],
+            )
+        });
+        assert_auxiliary_texture_cases(&context, AuxiliaryRole::Map, cases);
+    }
+
+    #[test]
     fn spatial_chain_light_rays_matches_authored_float32_on_odd_non_square_rasters() {
         use mondrian_core::{
             ImageSampling, PropertyValue, Rational, SampleAspectRatio, TimelineTime,
@@ -23529,6 +23730,7 @@ mod tests {
                 mondrian_effects::EffectRenderOp::Glass { .. }
                     | mondrian_effects::EffectRenderOp::VectorBlur { .. }
                     | mondrian_effects::EffectRenderOp::CameraLensBlur { .. }
+                    | mondrian_effects::EffectRenderOp::LightingEffects { .. }
             );
             let output = builder.add_auxiliary_effect(builder.source(), aux, op, role, sampling);
             builder.set_current_output(output);
