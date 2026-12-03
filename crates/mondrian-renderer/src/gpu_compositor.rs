@@ -7042,6 +7042,43 @@ impl GpuFrameCompositor {
                                 pass: spatial_failure_pass(&error),
                                 detail: error.to_string(),
                             })?;
+                    } else if let EffectGpuSpatialPass::CameraLensBlur {
+                        auxiliary,
+                        external_slot,
+                        ..
+                    } = pass
+                    {
+                        let map = if auxiliary.is_some() {
+                            let binding = auxiliary_rasters
+                                .iter()
+                                .find(|binding| Some(binding.slot) == *external_slot)
+                                .ok_or_else(|| GpuCompositeError::SpatialChainFailed {
+                                    pass: pass.name(),
+                                    detail: format!("Missing focus map slot {external_slot:?}"),
+                                })?;
+                            let map = table
+                                .get(binding.frame)
+                                .map_err(GpuCompositeError::ResourceTable)?;
+                            Some((&map.resource().texture, binding.sampling, binding.transform))
+                        } else {
+                            None
+                        };
+                        self.spatial
+                            .record_camera_lens_blur(
+                                device,
+                                encoder,
+                                pass,
+                                crate::camera_lens_blur_gpu::LensBlurInputs {
+                                    source: &current_texture,
+                                    destination: &output.resource().texture,
+                                    primary_extent,
+                                    auxiliary: map,
+                                },
+                            )
+                            .map_err(|error| GpuCompositeError::SpatialChainFailed {
+                                pass: pass.name(),
+                                detail: error.to_string(),
+                            })?;
                     } else if matches!(pass, EffectGpuSpatialPass::LightRays { .. }) {
                         self.spatial
                             .record_light_rays(
@@ -7628,6 +7665,7 @@ impl GpuFrameCompositor {
         pass: &EffectGpuSpatialPass,
         working_color_space: mondrian_core::WorkingColorSpace,
         sampling: mondrian_core::ImageSampling,
+        auxiliary_sampling: mondrian_core::ImageSampling,
     ) -> Result<GpuColorFrameHandle, GpuCompositeError> {
         if pass.auxiliary_slot() != Some(None) {
             return Err(GpuCompositeError::SpatialChainFailed {
@@ -7650,7 +7688,11 @@ impl GpuFrameCompositor {
                 alpha: crate::ColorFrameAlpha::StraightCoverage,
                 ..input.descriptor()
             };
-            let independent_map = matches!(pass, EffectGpuSpatialPass::VectorBlur { .. });
+            let independent_map = matches!(
+                pass,
+                EffectGpuSpatialPass::VectorBlur { .. }
+                    | EffectGpuSpatialPass::CameraLensBlur { .. }
+            );
             for (frame, may_differ_in_extent) in
                 [(input, false), (auxiliary, output_matte || independent_map)]
             {
@@ -7732,7 +7774,25 @@ impl GpuFrameCompositor {
             .iter()
             .map(|resource| resource.resource().texture.clone())
             .collect();
-        let result = if let EffectGpuSpatialPass::Glass { auxiliary: Some(policy), .. }
+        let result = if let EffectGpuSpatialPass::CameraLensBlur { grade, auxiliary, .. } = pass {
+            let bound = EffectGpuSpatialPass::CameraLensBlur {
+                grade: std::sync::Arc::clone(grade),
+                sampling: Some(sampling),
+                auxiliary: *auxiliary,
+                external_slot: None,
+            };
+            self.spatial.record_camera_lens_blur(
+                device,
+                encoder,
+                &bound,
+                crate::camera_lens_blur_gpu::LensBlurInputs {
+                    source,
+                    destination,
+                    primary_extent: EffectFrameExtent::new(source.width(), source.height()),
+                    auxiliary: Some((map, auxiliary_sampling, mondrian_effects::IDENTITY_AFFINE)),
+                },
+            )
+        } else if let EffectGpuSpatialPass::Glass { auxiliary: Some(policy), .. }
         | EffectGpuSpatialPass::VectorBlur { auxiliary: Some(policy), .. } = pass
         {
             let mut pass = pass.clone();
@@ -22599,6 +22659,155 @@ mod tests {
     }
 
     #[test]
+    fn spatial_chain_camera_lens_blur_uses_actual_non_square_sampling_without_a_map() {
+        use mondrian_core::{
+            ImageSampling, PropertyValue, Rational, SampleAspectRatio, TimelineTime,
+        };
+        use mondrian_effects::{
+            apply_compiled_effect_graph_rgba_f32, compile_clip_effect_graph,
+            instantiate_effect_node, lower_effect_graph_to_gpu_pipeline, EffectFloatFrameView,
+            EffectType, EffectValueFormat, EffectWorkingPrecision,
+        };
+        let context =
+            pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+                .expect("real GPU adapter for Camera Lens Blur parity");
+        let extent = EffectFrameExtent::new(23, 17);
+        let [width, height] = [extent.width(), extent.height()];
+        let space = WorkingColorSpace::LinearRec709;
+        let sampling = ImageSampling::new(
+            SampleAspectRatio::new(2, 1).unwrap(),
+            [Rational::new(3, 4), Rational::new(1, 2)],
+        )
+        .unwrap();
+        let mut pixels = spatial_test_pixels(width, height);
+        pixels[10 * width as usize + 9] = [4.5, 2.0, 0.25, 1.0];
+        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+            width,
+            height,
+            sampling,
+            color_space: space,
+            alpha: ColorFrameAlpha::StraightCoverage,
+            data: pixels.clone(),
+        });
+        let kind = EffectType::CameraLensBlur;
+        let mut effect = instantiate_effect_node(kind.clone()).unwrap();
+        for (key, value) in [
+            ("radius", PropertyValue::Float(14.0)),
+            ("shape", PropertyValue::Enum("triangle".into())),
+            ("diffraction_fringe", PropertyValue::Float(240.0)),
+            ("aspect_ratio", PropertyValue::Float(3.0)),
+            ("rotation", PropertyValue::Float(37.0)),
+            ("gain", PropertyValue::Float(45.0)),
+        ] {
+            effect
+                .set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
+                .unwrap();
+        }
+        let graph = compile_clip_effect_graph(&[effect], &[], TimelineTime::ZERO, space).unwrap();
+        let pipeline = lower_effect_graph_to_gpu_pipeline(&graph)
+            .unwrap()
+            .with_image_sampling(sampling);
+        let dci = crate::spatial_driver::gpu_spatial_chain_plan(&pipeline, 4096, 2160).unwrap();
+        assert_eq!(dci.spatial_passes, 14);
+        assert_eq!(dci.scratch_texture_request(), 0);
+        assert!(dci.scratch_bytes < 188_744_000);
+        let format = EffectValueFormat::new(
+            EffectWorkingPrecision::Float32,
+            EffectColorDomain::SceneLinearRgb,
+            ColorFrameAlpha::StraightCoverage,
+        );
+        let reference = apply_compiled_effect_graph_rgba_f32(
+            EffectFloatFrameView::new(extent, format, sampling, &pixels),
+            &graph,
+            0,
+        )
+        .unwrap();
+        assert!(max_spatial_float_error(reference.pixels(), &pixels) > 0.25);
+        let (actual, diagnostics) = readback_spatial_test_composite_with_diagnostics(
+            &context,
+            &[GpuCompositeSpatialLayer {
+                layer: spatial_test_layer(&frame),
+                spatial_plan: Some(&pipeline),
+            }],
+            width,
+            height,
+            space,
+        );
+        assert_eq!(diagnostics.spatial_effect_passes, 6);
+        assert_eq!(diagnostics.cpu_fallback_composites, 0);
+        let error = max_spatial_float_error(reference.pixels(), &actual);
+        eprintln!("Camera Lens Blur non-square, Float32 absolute error {error:.9e}");
+        assert_spatial_chain_matches(reference.pixels(), &actual);
+    }
+
+    #[test]
+    fn spatial_chain_camera_lens_blur_matches_all_focus_map_channels() {
+        use mondrian_effects::{
+            AuxiliaryFilter, AuxiliaryRole, CameraLensBlurGrade, CameraLensBlurParameters,
+            EffectRenderOp, LensMapChannel, LensMapPlacement,
+        };
+        let context =
+            pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+                .expect("real GPU adapter for Camera Lens Blur parity");
+        let cases = [
+            LensMapChannel::Luminance,
+            LensMapChannel::Red,
+            LensMapChannel::Green,
+            LensMapChannel::Blue,
+            LensMapChannel::Alpha,
+        ]
+        .into_iter()
+        .enumerate()
+        .flat_map(|(index, map_channel)| {
+            let grade = CameraLensBlurGrade::new(CameraLensBlurParameters {
+                radius: 6.0,
+                blades: 3 + index as u8,
+                roundness: 0.23,
+                aspect: 1.6,
+                rotation: 24.0,
+                fringe: if index == 3 { 500.0 } else { 175.0 },
+                focus: 0.2,
+                map_channel,
+                map_placement: if index.is_multiple_of(2) {
+                    LensMapPlacement::StretchToFit
+                } else {
+                    LensMapPlacement::CenterMap
+                },
+                invert: index == 4,
+                repeat_edges: index.is_multiple_of(2),
+                linear: !index.is_multiple_of(2),
+                gain: 0.32,
+                threshold: 0.24,
+                saturation: 0.38,
+                luminance: WorkingColorSpace::LinearRec709.luminance_coefficients(),
+            })
+            .unwrap();
+            let sampling = grade.auxiliary_sampling();
+            let grade = std::sync::Arc::new(grade);
+            [
+                sampling,
+                mondrian_effects::AuxiliarySampling {
+                    filter: AuxiliaryFilter::Nearest,
+                    ..sampling
+                },
+            ]
+            .into_iter()
+            .map(move |sampling| {
+                eprintln!(
+                    "Camera Lens Blur focus map {map_channel:?} {:?}",
+                    sampling.filter
+                );
+                (
+                    EffectRenderOp::CameraLensBlur { grade: std::sync::Arc::clone(&grade) },
+                    sampling,
+                    [0.83, 0.12, 0.08, -0.07, 0.89, 0.05],
+                )
+            })
+        });
+        assert_auxiliary_texture_cases(&context, AuxiliaryRole::Map, cases);
+    }
+
+    #[test]
     fn spatial_chain_light_rays_matches_authored_float32_on_odd_non_square_rasters() {
         use mondrian_core::{
             ImageSampling, PropertyValue, Rational, SampleAspectRatio, TimelineTime,
@@ -23183,6 +23392,7 @@ mod tests {
                 op,
                 mondrian_effects::EffectRenderOp::Glass { .. }
                     | mondrian_effects::EffectRenderOp::VectorBlur { .. }
+                    | mondrian_effects::EffectRenderOp::CameraLensBlur { .. }
             );
             let output = builder.add_auxiliary_effect(builder.source(), aux, op, role, sampling);
             builder.set_current_output(output);

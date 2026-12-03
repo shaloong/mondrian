@@ -1296,6 +1296,13 @@ fn record_gpu_suffix(
                         output,
                         pass,
                         ..
+                    }
+                    | PreparedHeterogeneousGpuDispatch::CameraLensBlurMap {
+                        input,
+                        auxiliary: mask,
+                        output,
+                        pass,
+                        ..
                     },
                 ) => {
                     let input_handle = handles.get(input).ok_or(
@@ -1318,6 +1325,7 @@ fn record_gpu_suffix(
                         mask_handle,
                         pass,
                         working_color_space,
+                        sampling,
                         sampling,
                     )?;
                     if handles.insert(*output, output_handle).is_some() {
@@ -2179,6 +2187,7 @@ fn gpu_recording_device_demand(
             | PreparedHeterogeneousGpuDispatch::DisplacementMap { .. }
             | PreparedHeterogeneousGpuDispatch::GlassMap { .. }
             | PreparedHeterogeneousGpuDispatch::VectorBlurMap { .. }
+            | PreparedHeterogeneousGpuDispatch::CameraLensBlurMap { .. }
             | PreparedHeterogeneousGpuDispatch::MaskCombine { .. }
             | PreparedHeterogeneousGpuDispatch::MatteMix { .. }
             | PreparedHeterogeneousGpuDispatch::PreviewWindow { .. }
@@ -2223,6 +2232,24 @@ fn gpu_recording_device_demand(
                 crate::glass_gpu::GlassGpuPlan::recording_bound(plan.frame_extent(), 0);
             bytes = bytes.saturating_add(scratch);
             materializations = materializations.saturating_add(planes);
+        }
+        if let PreparedHeterogeneousGpuDispatch::CameraLensBlurMap { pass, .. } = dispatch {
+            let mondrian_effects::EffectGpuSpatialPass::CameraLensBlur { grade, .. } = pass else {
+                return Err(HeterogeneousGpuContinuationError::InvalidPlan {
+                    reason: "gpu_camera_lens_blur_dispatch_pass_mismatch",
+                });
+            };
+            let budget = crate::camera_lens_blur_gpu::LensBlurGpuBudget::for_grade(
+                **grade,
+                plan.frame_extent(),
+                &wgpu::Limits::default(),
+            )
+            .map_err(|error| GpuCompositeError::SpatialChainFailed {
+                pass: pass.name(),
+                detail: error.to_string(),
+            })?;
+            bytes = bytes.saturating_add(budget.scratch_bytes);
+            materializations = materializations.saturating_add(1);
         }
     }
     Ok(GpuRecordingDeviceDemand { bytes, materializations })
@@ -2683,6 +2710,15 @@ fn validate_gpu_suffix_schedule(
                     waits,
                     signal,
                     ..
+                }
+                | PreparedHeterogeneousGpuDispatch::CameraLensBlurMap {
+                    node,
+                    input,
+                    auxiliary: mask,
+                    output,
+                    waits,
+                    signal,
+                    ..
                 },
             ) => {
                 require_plan(
@@ -2721,6 +2757,7 @@ fn validate_gpu_suffix_schedule(
                             | PreparedHeterogeneousGpuDispatch::DisplacementMap { .. }
                             | PreparedHeterogeneousGpuDispatch::GlassMap { .. }
                             | PreparedHeterogeneousGpuDispatch::VectorBlurMap { .. }
+                            | PreparedHeterogeneousGpuDispatch::CameraLensBlurMap { .. }
                     )
                 ) {
                     EffectColorDomain::SceneLinearRgb
@@ -4452,6 +4489,23 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn real_wgpu_camera_lens_blur_joins_two_graph_values() {
+        use mondrian_effects::{AuxiliaryRole, CameraLensBlurGrade, CameraLensBlurParameters};
+        let grade = CameraLensBlurGrade::new(CameraLensBlurParameters {
+            radius: 9.0,
+            rotation: 28.0,
+            fringe: 125.0,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_graph_local_auxiliary_parity(
+            GpuContext::new().await.expect("real GPU adapter for Camera Lens Blur parity"),
+            EffectRenderOp::CameraLensBlur { grade: Arc::new(grade) },
+            AuxiliaryRole::Map,
+        );
+    }
+
     fn assert_graph_local_auxiliary_parity(
         context: Arc<GpuContext>,
         operation: EffectRenderOp,
@@ -4463,6 +4517,7 @@ mod tests {
             builder.add_unary_from(source, EffectRenderOp::GaussianBlur { radius: 1.0 });
         let sampling = match &operation {
             EffectRenderOp::SetMatte { grade } => grade.sampling(),
+            EffectRenderOp::CameraLensBlur { grade } => grade.auxiliary_sampling(),
             _ => role.default_sampling(),
         };
         let output = builder.add_auxiliary_effect(source, auxiliary, operation, role, sampling);

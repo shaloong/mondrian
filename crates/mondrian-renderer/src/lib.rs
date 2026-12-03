@@ -9,6 +9,7 @@
 //! - `ViewerGpuExecutionRuntime`：有界 Viewer GPU 执行
 
 mod bilateral_gpu;
+mod camera_lens_blur_gpu;
 pub mod color;
 pub mod color_accuracy;
 pub mod color_frame;

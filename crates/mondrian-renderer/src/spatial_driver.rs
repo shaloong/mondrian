@@ -347,6 +347,23 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     direct_working_bytes = direct_working_bytes.saturating_add(plan.working_bytes);
                     direct_scratch_bytes = direct_scratch_bytes.saturating_add(plan.scratch_bytes);
                     0
+                } else if matches!(pass, EffectGpuSpatialPass::CameraLensBlur { .. }) {
+                    let plan = crate::camera_lens_blur_gpu::LensBlurGpuBudget::new(
+                        pass,
+                        output,
+                        &wgpu::Limits::default(),
+                    )
+                    .map_err(|error| {
+                        GpuSpatialChainBlocker::UnsupportedPass {
+                            pass: pass.name(),
+                            detail: error.to_string(),
+                        }
+                    })?;
+                    minimum_draw_passes = plan.mips + 1;
+                    exact_draw_pixels = Some(plan.draw_pixels);
+                    direct_working_bytes = direct_working_bytes.saturating_add(plan.working_bytes);
+                    direct_scratch_bytes = direct_scratch_bytes.saturating_add(plan.scratch_bytes);
+                    0
                 } else if matches!(pass, EffectGpuSpatialPass::LightRays { .. }) {
                     let plan = crate::light_rays_gpu::LightRaysGpuPlan::from_pass(pass, output)
                         .map_err(|error| GpuSpatialChainBlocker::UnsupportedPass {
