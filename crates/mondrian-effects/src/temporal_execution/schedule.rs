@@ -69,12 +69,19 @@ pub(super) fn temporal_scalar_required_bytes(
                             &mut working,
                             bytes,
                         )?;
-                        if matches!(op, crate::EffectRenderOp::VectorBlur { .. }) {
-                            let extent = demand.frame_extent();
-                            working
-                                .ensure_transient(frame_bytes.saturating_add(
-                                    crate::GlassHeightPlan::scratch_bytes(extent),
+                        match op {
+                            crate::EffectRenderOp::VectorBlur { .. } => {
+                                working.ensure_transient(frame_bytes.saturating_add(
+                                    crate::GlassHeightPlan::scratch_bytes(demand.frame_extent()),
                                 ))?;
+                            }
+                            crate::EffectRenderOp::CameraLensBlur { grade } => {
+                                working
+                                    .ensure_transient(frame_bytes.saturating_add(
+                                        grade.scratch_bytes(demand.frame_extent()),
+                                    ))?;
+                            }
+                            _ => {}
                         }
                         working.release_bytes(bytes)?;
                     }

@@ -1,6 +1,7 @@
 //! Projected source extraction and area-average pyramid for Light Rays.
 
-use crate::{EffectFloatFrameError, EffectFloatFrameView, PIXEL_CENTRE};
+use crate::rgba_mips::{MipEdge, RgbaMipPyramid};
+use crate::{EffectFloatFrameError, EffectFloatFrameView};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
@@ -109,9 +110,7 @@ fn above_threshold(input: f32, threshold: f32) -> f32 {
 }
 
 #[derive(Debug)]
-pub struct LightRaysSourcePyramid {
-    levels: Vec<([usize; 2], Vec<[f32; 4]>)>,
-}
+pub struct LightRaysSourcePyramid(RgbaMipPyramid);
 
 impl LightRaysSourcePyramid {
     pub fn prepare<E: From<EffectFloatFrameError>>(
@@ -121,105 +120,22 @@ impl LightRaysSourcePyramid {
         level_count: u32,
         checkpoint: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<Self, E> {
-        let mut size = [
-            input.extent().width() as usize,
-            input.extent().height() as usize,
-        ];
-        let mut base = reserve(input.pixels().len())?;
-        for y in 0..size[1] {
-            checkpoint()?;
-            for x in 0..size[0] {
-                base.push(controls.pixel(input, [x, y], physical_step));
-            }
-        }
-        let mut levels = Vec::new();
-        levels.try_reserve_exact(level_count as usize).map_err(|_| {
-            EffectFloatFrameError::AllocationUnavailable {
-                required_bytes: level_count as usize
-                    * std::mem::size_of::<([usize; 2], Vec<[f32; 4]>)>(),
-            }
-        })?;
-        levels.push((size, base));
-        for _ in 1..level_count {
-            let next = size.map(|axis| (axis / 2).max(1));
-            let previous = &levels.last().expect("the full-size emitter exists").1;
-            let mut down = reserve(next[0] * next[1])?;
-            for y in 0..next[1] {
-                checkpoint()?;
-                for x in 0..next[0] {
-                    down.push(area_average(previous, size, next, [x, y]));
-                }
-            }
-            levels.push((next, down));
-            size = next;
-        }
-        Ok(Self { levels })
+        RgbaMipPyramid::prepare(
+            input.extent(),
+            level_count,
+            |pixel| controls.pixel(input, pixel, physical_step),
+            checkpoint,
+        )
+        .map(Self)
     }
 
     pub fn emission(&self) -> &[[f32; 4]] {
-        &self.levels[0].1
+        self.0.base()
     }
 
     pub fn sample(&self, uv: [f32; 2], lod: f32) -> [f32; 4] {
-        if uv.into_iter().any(|v| !(0.0..=1.0).contains(&v)) {
-            return [0.0; 4];
-        }
-        let level = lod.clamp(0.0, (self.levels.len() - 1) as f32);
-        let index = level.floor() as usize;
-        let (size, pixels) = &self.levels[index];
-        let lower = sample_level(pixels, *size, uv);
-        let blend = level - index as f32;
-        if blend == 0.0 {
-            return lower;
-        }
-        let (size, pixels) = &self.levels[index + 1];
-        let upper = sample_level(pixels, *size, uv);
-        std::array::from_fn(|c| lower[c] * (1.0 - blend) + upper[c] * blend)
+        self.0.sample(uv, lod, MipEdge::TransparentOutside)
     }
-}
-
-fn area_average(
-    source: &[[f32; 4]],
-    input: [usize; 2],
-    output: [usize; 2],
-    pixel: [usize; 2],
-) -> [f32; 4] {
-    let step = std::array::from_fn::<_, 2, _>(|axis| input[axis] as f32 / output[axis] as f32);
-    let start = std::array::from_fn::<_, 2, _>(|axis| pixel[axis] as f32 * step[axis]);
-    let end = std::array::from_fn::<_, 2, _>(|axis| (pixel[axis] + 1) as f32 * step[axis]);
-    let mut result = [0.0; 4];
-    for y in (start[1].floor() as usize)..(end[1].ceil() as usize).min(input[1]) {
-        let dy = end[1].min(y as f32 + 1.0) - start[1].max(y as f32);
-        for x in (start[0].floor() as usize)..(end[0].ceil() as usize).min(input[0]) {
-            let dx = end[0].min(x as f32 + 1.0) - start[0].max(x as f32);
-            let weight = (dx / step[0]) * (dy / step[1]);
-            for (channel, value) in result.iter_mut().zip(source[y * input[0] + x]) {
-                *channel += value * weight;
-            }
-        }
-    }
-    result
-}
-
-fn sample_level(pixels: &[[f32; 4]], size: [usize; 2], uv: [f32; 2]) -> [f32; 4] {
-    let position =
-        std::array::from_fn::<_, 2, _>(|axis| uv[axis] * size[axis] as f32 - PIXEL_CENTRE);
-    let mut out = [0.0; 4];
-    for (index, weight) in crate::glass::taps(size, position) {
-        for (component, value) in out.iter_mut().zip(pixels[index]) {
-            *component += value * weight;
-        }
-    }
-    out
-}
-
-fn reserve(length: usize) -> Result<Vec<[f32; 4]>, EffectFloatFrameError> {
-    let required_bytes = length.checked_mul(16).ok_or(EffectFloatFrameError::ExtentOverflow)?;
-    let mut pixels = Vec::new();
-    pixels
-        .try_reserve_exact(length)
-        .map_err(|_| EffectFloatFrameError::AllocationUnavailable { required_bytes })?;
-    Ok(pixels)
 }
 
 #[cfg(test)]
@@ -254,14 +170,19 @@ mod tests {
 
     #[test]
     fn light_rays_odd_mip_does_not_drop_the_last_column() {
-        let mut pixels = [[0.0; 4]; 5];
-        pixels[4] = [1.0; 4];
-        let left = area_average(&pixels, [5, 1], [2, 1], [0, 0]);
-        let right = area_average(&pixels, [5, 1], [2, 1], [1, 0]);
-        assert_eq!(left, [0.0; 4]);
-        assert_eq!(right, [0.4; 4]);
+        let pyramid = RgbaMipPyramid::prepare(
+            EffectFrameExtent::new(5, 1),
+            3,
+            |[x, _]| [if x == 4 { 1.0 } else { 0.0 }; 4],
+            &mut || Ok::<_, EffectFloatFrameError>(()),
+        )
+        .unwrap();
         assert_eq!(
-            area_average(&[left, right], [2, 1], [1, 1], [0, 0]),
+            pyramid.sample([0.75, 0.5], 1.0, MipEdge::TransparentOutside),
+            [0.4; 4]
+        );
+        assert_eq!(
+            pyramid.sample([0.5; 2], 2.0, MipEdge::TransparentOutside),
             [0.2; 4]
         );
     }

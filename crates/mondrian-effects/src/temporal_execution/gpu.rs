@@ -766,7 +766,9 @@ impl PreparedEffectTemporalExecution {
                                     op: crate::gpu_plan::operation_name(op),
                                 },
                             )?;
-                            if let EffectGpuSpatialPass::VectorBlur { sampling, .. } = &mut pass {
+                            if let EffectGpuSpatialPass::VectorBlur { sampling, .. }
+                            | EffectGpuSpatialPass::CameraLensBlur { sampling, .. } = &mut pass
+                            {
                                 *sampling = Some(request.sampling());
                             }
                             TemporalGpuStepOperation::Auxiliary {

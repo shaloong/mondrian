@@ -25,8 +25,14 @@ pub use displacement_map::{
     DisplacementMapChannel, DisplacementMapError, DisplacementMapGrade,
     DISPLACEMENT_MAP_MAX_PIXELS,
 };
+pub mod camera_lens_blur;
 pub mod glass;
 pub mod light_rays;
+mod rgba_mips;
+pub use camera_lens_blur::{
+    camera_lens_blur_frame_f32, CameraLensBlurError, CameraLensBlurGrade, CameraLensBlurParameters,
+    LensMapChannel, LensMapPlacement,
+};
 mod light_rays_field;
 mod light_rays_trace;
 pub mod vector_blur;

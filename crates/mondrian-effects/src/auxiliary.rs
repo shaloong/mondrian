@@ -389,6 +389,7 @@ pub const fn render_op_auxiliary_scratch_frames(op: &EffectRenderOp) -> usize {
             | EffectRenderOp::CompoundArithmetic { .. }
             | EffectRenderOp::Glass { .. }
             | EffectRenderOp::VectorBlur { .. }
+            | EffectRenderOp::CameraLensBlur { .. }
     ) {
         // These kernels own their whole working set and are charged by
         // `render_op_f32_scratch_frames`, so no extra auxiliary frame is added.
@@ -418,6 +419,7 @@ pub(crate) fn supports_auxiliary_f32(op: &EffectRenderOp) -> bool {
             | EffectRenderOp::SetMatte { .. }
             | EffectRenderOp::Glass { .. }
             | EffectRenderOp::VectorBlur { .. }
+            | EffectRenderOp::CameraLensBlur { .. }
     )
 }
 

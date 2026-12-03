@@ -1780,7 +1780,9 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
                 };
                 if !matches!(
                     op,
-                    EffectRenderOp::Glass { .. } | EffectRenderOp::VectorBlur { .. }
+                    EffectRenderOp::Glass { .. }
+                        | EffectRenderOp::VectorBlur { .. }
+                        | EffectRenderOp::CameraLensBlur { .. }
                 ) {
                     source = crate::materialize_straight_coverage(
                         source,
@@ -1820,6 +1822,14 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
                         extent,
                         Some((raster, *sampling)),
                         *grade,
+                        control,
+                    )?
+                } else if let EffectRenderOp::CameraLensBlur { grade } = op {
+                    crate::camera_lens_blur::execute_lens_blur_node(
+                        source,
+                        extent,
+                        Some((raster, *sampling)),
+                        **grade,
                         control,
                     )?
                 } else if let EffectRenderOp::Glass { grade, lighting, projection } = op {
@@ -2018,6 +2028,13 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
                 if let EffectRenderOp::VectorBlur { grade } = op {
                     let output = crate::vector_blur::execute_vector_blur_node(
                         source, extent, None, *grade, control,
+                    )?;
+                    outputs.insert(node.id, output);
+                    continue;
+                }
+                if let EffectRenderOp::CameraLensBlur { grade } = op {
+                    let output = crate::camera_lens_blur::execute_lens_blur_node(
+                        source, extent, None, **grade, control,
                     )?;
                     outputs.insert(node.id, output);
                     continue;
@@ -3390,6 +3407,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::Glass { .. } => "glass",
         EffectRenderOp::VectorBlur { .. } => "vector_blur",
         EffectRenderOp::LightRays { .. } => "light_rays",
+        EffectRenderOp::CameraLensBlur { .. } => "camera_lens_blur",
         EffectRenderOp::VideoCollage { .. } => "video_collage",
         EffectRenderOp::LensDistortion { .. } => "lens_distortion",
         EffectRenderOp::LensFlare { .. } => "lens_flare",

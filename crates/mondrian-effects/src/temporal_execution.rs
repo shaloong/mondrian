@@ -2766,6 +2766,14 @@ impl<'a> ScalarTemporalEvaluator<'a> {
                                     control,
                                 )?;
                                 true
+                            } else if let crate::EffectRenderOp::CameraLensBlur { grade } = &op {
+                                output = self.camera_lens_blur(
+                                    output,
+                                    Some((raster, sampling)),
+                                    **grade,
+                                    control,
+                                )?;
+                                true
                             } else if output_matte
                                 && let crate::EffectRenderOp::SetMatte { grade } = op
                             {
@@ -2855,6 +2863,12 @@ impl<'a> ScalarTemporalEvaluator<'a> {
                                     self.temporal_program.address_for_input(context, input)?;
                                 let pixels = self.take_value(input)?;
                                 self.vector_blur(pixels, None, grade, control)?
+                            }
+                            crate::EffectRenderOp::CameraLensBlur { grade } => {
+                                let input =
+                                    self.temporal_program.address_for_input(context, input)?;
+                                let pixels = self.take_value(input)?;
+                                self.camera_lens_blur(pixels, None, *grade, control)?
                             }
                             op => {
                                 let input =
@@ -3399,6 +3413,45 @@ impl<'a> ScalarTemporalEvaluator<'a> {
         crate::vector_blur::blur_pixels(view, extent, auxiliary, grade, &mut || {
             processor_input_checkpoint(self.request, control)
         })
+    }
+
+    fn camera_lens_blur(
+        &mut self,
+        pixels: Vec<[f32; 4]>,
+        auxiliary: Option<(crate::AuxiliaryFloatFrame<'_>, crate::AuxiliarySampling)>,
+        grade: crate::CameraLensBlurGrade,
+        control: &mut crate::EffectProcessorControl<'_>,
+    ) -> Result<Vec<[f32; 4]>, EffectTemporalExecutionError> {
+        if !self.raster_region.is_full_frame() {
+            return Err(EffectTemporalExecutionError::UnsupportedRenderOperation {
+                op: "camera_lens_blur",
+            });
+        }
+        if grade.is_identity() {
+            return Ok(pixels);
+        }
+        let extent = self.request.frame_extent;
+        self.working.ensure_transient(
+            self.working.frame_bytes.saturating_add(grade.scratch_bytes(extent)),
+        )?;
+        let view = crate::EffectFloatFrameView::new(
+            extent,
+            crate::EffectValueFormat::new(
+                crate::EffectWorkingPrecision::Float32,
+                crate::EffectColorDomain::SceneLinearRgb,
+                mondrian_core::ColorFrameAlpha::StraightCoverage,
+            ),
+            self.request.sampling,
+            &pixels,
+        );
+        crate::camera_lens_blur::lens_blur_pixels(
+            view,
+            extent,
+            crate::EffectRasterBounds::from_extent(extent),
+            auxiliary,
+            grade,
+            &mut || processor_input_checkpoint(self.request, control),
+        )
     }
 
     fn temporal_blend(
@@ -4038,6 +4091,7 @@ fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::Glass { .. } => "glass",
         crate::EffectRenderOp::VectorBlur { .. } => "vector_blur",
         crate::EffectRenderOp::LightRays { .. } => "light_rays",
+        crate::EffectRenderOp::CameraLensBlur { .. } => "camera_lens_blur",
         crate::EffectRenderOp::VideoCollage { .. } => "video_collage",
         crate::EffectRenderOp::LensDistortion { .. } => "lens_distortion",
         crate::EffectRenderOp::LensFlare { .. } => "lens_flare",

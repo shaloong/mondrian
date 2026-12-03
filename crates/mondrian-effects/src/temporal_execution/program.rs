@@ -281,6 +281,7 @@ impl TemporalProgramBuilder<'_> {
                             | crate::EffectRenderOp::ChannelCombiner { .. }
                             | crate::EffectRenderOp::Fill { .. }
                             | crate::EffectRenderOp::VectorBlur { .. }
+                            | crate::EffectRenderOp::CameraLensBlur { .. }
                     )
                 {
                     return Err(EffectTemporalExecutionError::UnsupportedGraphNode {

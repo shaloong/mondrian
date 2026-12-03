@@ -1,6 +1,7 @@
 //! 效果节点抽象
 
 mod calculations;
+mod camera_lens_blur;
 pub(crate) mod denoise;
 mod light_rays;
 mod radio_waves;
@@ -1532,6 +1533,10 @@ pub enum EffectRenderOp {
     LightRays {
         grade: Arc<crate::LightRaysGrade>,
     },
+    /// Integrate a shaped lens aperture with an optional focus-distance raster.
+    CameraLensBlur {
+        grade: Arc<crate::CameraLensBlurGrade>,
+    },
     /// Refract through a source-local or independent bump map.
     Glass {
         grade: crate::GlassGrade,
@@ -2065,6 +2070,9 @@ impl std::fmt::Debug for EffectRenderOp {
             }
             Self::LightRays { grade } => {
                 formatter.debug_struct("LightRays").field("grade", grade).finish()
+            }
+            Self::CameraLensBlur { grade } => {
+                formatter.debug_struct("CameraLensBlur").field("grade", grade).finish()
             }
             Self::Glass { grade, lighting, projection } => formatter
                 .debug_struct("Glass")
@@ -3412,6 +3420,10 @@ impl EffectRenderOp {
                 165u8.hash(state);
                 grade.hash_state(state);
             }
+            EffectRenderOp::CameraLensBlur { grade } => {
+                166u8.hash(state);
+                grade.hash_state(state);
+            }
             EffectRenderOp::Glass { grade, lighting, projection } => {
                 124u8.hash(state);
                 grade.hash_state(state);
@@ -3588,6 +3600,7 @@ impl EffectRenderOp {
             EffectRenderOp::Glass { .. } => 24,
             EffectRenderOp::VectorBlur { .. } => 32,
             EffectRenderOp::LightRays { grade } => grade.estimated_cost(),
+            EffectRenderOp::CameraLensBlur { .. } => 192,
             EffectRenderOp::VideoCollage { .. } => 8,
             EffectRenderOp::DustScratches { .. } => 4,
             // Three passes, four when the chatter softening is enabled.
@@ -4182,7 +4195,7 @@ impl EffectDefinition {
     }
 }
 
-fn builtin_effect_types() -> [EffectType; 167] {
+fn builtin_effect_types() -> [EffectType; 168] {
     [
         EffectType::BasicCorrection,
         EffectType::WhiteBalance,
@@ -4343,6 +4356,7 @@ fn builtin_effect_types() -> [EffectType; 167] {
         EffectType::SetChannels,
         EffectType::VectorBlur,
         EffectType::LightRays,
+        EffectType::CameraLensBlur,
         EffectType::CompoundBlur,
         EffectType::Texturize,
         EffectType::PictureInPicture,
@@ -4622,6 +4636,9 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
         EffectType::SetChannels => set_channels::define_properties(&mut properties, &effect_type),
         EffectType::VectorBlur => vector_blur::define_properties(&mut properties, &effect_type),
         EffectType::LightRays => light_rays::define_properties(&mut properties, &effect_type),
+        EffectType::CameraLensBlur => {
+            camera_lens_blur::define_properties(&mut properties, &effect_type)
+        }
         EffectType::BasicCorrection => {
             define_builtin_property(
                 &mut properties,
@@ -18747,6 +18764,10 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::VectorBlur, "angle_offset") => ParameterUnit::Degrees,
         (EffectType::LightRays, "angle") => ParameterUnit::Degrees,
         (EffectType::LightRays, "center") => ParameterUnit::Normalized,
+        (EffectType::CameraLensBlur, "radius") => ParameterUnit::Pixels,
+        (EffectType::CameraLensBlur, "rotation") => ParameterUnit::Degrees,
+        (EffectType::CameraLensBlur, "roundness" | "saturation" | "gain") => ParameterUnit::Percent,
+        (EffectType::CameraLensBlur, "focal_distance" | "threshold") => ParameterUnit::Normalized,
         (EffectType::VideoCollage, "spacing" | "border_width") => ParameterUnit::Pixels,
         (EffectType::VideoCollage, "roundness") => ParameterUnit::Percent,
         (EffectType::Glass, "light_position") => ParameterUnit::Normalized,
@@ -18930,6 +18951,7 @@ fn builtin_effect_definition(effect_type: EffectType) -> EffectDefinition {
                 | EffectType::Calculations
                 | EffectType::SetChannels
                 | EffectType::VectorBlur
+                | EffectType::CameraLensBlur
                 | EffectType::CompoundBlur
                 | EffectType::Texturize
                 | EffectType::Denoise
@@ -19273,6 +19295,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         EffectType::DifferenceMatte
         | EffectType::DisplacementMap
         | EffectType::VectorBlur
+        | EffectType::CameraLensBlur
         | EffectType::Glass
         | EffectType::VideoCollage => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
@@ -19902,6 +19925,7 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
         EffectType::SetChannels => Some(set_channels::graph_builder(effect_type)),
         EffectType::VectorBlur => Some(vector_blur::graph_builder(effect_type)),
         EffectType::LightRays => Some(light_rays::graph_builder(effect_type)),
+        EffectType::CameraLensBlur => Some(camera_lens_blur::graph_builder(effect_type)),
         EffectType::BasicCorrection => {
             let exposure_id = builtin_parameter_id(effect_type, "exposure");
             let contrast_id = builtin_parameter_id(effect_type, "contrast");
@@ -30104,6 +30128,7 @@ fn builtin_display_name(effect_type: &EffectType) -> &'static str {
         EffectType::SetChannels => "设置通道",
         EffectType::VectorBlur => "矢量模糊",
         EffectType::LightRays => "射光",
+        EffectType::CameraLensBlur => "景深模糊",
         EffectType::CompoundBlur => "复合模糊",
         EffectType::Texturize => "纹理化",
         EffectType::PictureInPicture => "画中画",
@@ -31544,6 +31569,7 @@ mod tests {
             EffectType::SetChannels,
             EffectType::VectorBlur,
             EffectType::LightRays,
+            EffectType::CameraLensBlur,
             EffectType::CompoundBlur,
             EffectType::Texturize,
             EffectType::PictureInPicture,

@@ -529,6 +529,7 @@ pub(crate) fn apply_render_op(
         | EffectRenderOp::VideoCollage { .. }
         | EffectRenderOp::VectorBlur { .. }
         | EffectRenderOp::LightRays { .. }
+        | EffectRenderOp::CameraLensBlur { .. }
         | EffectRenderOp::Glass { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: crate::execution::effect_render_op_name(op),
@@ -1403,6 +1404,9 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
         EffectRenderOp::LightRays { grade } => {
             grade.scratch_bytes(crate::EffectFrameExtent::new(width, height))
         }
+        EffectRenderOp::CameraLensBlur { grade } => {
+            grade.scratch_bytes(crate::EffectFrameExtent::new(width, height))
+        }
         EffectRenderOp::Glass { .. } | EffectRenderOp::VectorBlur { .. } => {
             crate::GlassHeightPlan::scratch_bytes(crate::EffectFrameExtent::new(width, height))
         }
@@ -1542,6 +1546,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::DetailPreservingUpscale { .. } => 1,
         EffectRenderOp::Glass { .. } | EffectRenderOp::VectorBlur { .. } => 1,
         EffectRenderOp::LightRays { .. } => 1,
+        EffectRenderOp::CameraLensBlur { .. } => 1,
         // The graph owns the disjoint output raster and charges it directly.
         EffectRenderOp::VideoCollage { .. } => 0,
         // One intermediate per pass plus the final destination: the design
@@ -2339,6 +2344,7 @@ fn apply_render_op_f32_region_impl<E>(
         // These operations use the complete graph's raster and auxiliary inputs.
         EffectRenderOp::Glass { .. }
         | EffectRenderOp::VectorBlur { .. }
+        | EffectRenderOp::CameraLensBlur { .. }
         | EffectRenderOp::VideoCollage { .. } => Ok(false),
         EffectRenderOp::GrowBounds { grade } => Ok(grade.output_outset() == [0, 0]),
         EffectRenderOp::DetailPreservingUpscale { grade } => {

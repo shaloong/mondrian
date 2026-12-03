@@ -1235,6 +1235,7 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::Glass { .. } => "glass",
         EffectRenderOp::VectorBlur { .. } => "vector_blur",
         EffectRenderOp::LightRays { .. } => "light_rays",
+        EffectRenderOp::CameraLensBlur { .. } => "camera_lens_blur",
         EffectRenderOp::VideoCollage { .. } => "video_collage",
         EffectRenderOp::LensDistortion { .. } => "lens_distortion",
         EffectRenderOp::LensFlare { .. } => "lens_flare",
