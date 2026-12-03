@@ -2626,6 +2626,9 @@ pub enum PreparedHeterogeneousEffectWorkError {
     /// An Advanced Lightning node could not materialize its Float32 output.
     #[error("heterogeneous Advanced Lightning execution failed: {0:?}")]
     AdvancedLightning(crate::EffectFloatExecutionError),
+    /// The Paint node could not produce a full Float32 raster.
+    #[error("heterogeneous Paint execution failed: {0:?}")]
+    Paint(crate::EffectFloatExecutionError),
     /// The selected graph route is valid but outside the executable vertical slice.
     #[error(
         "effect heterogeneous route is not the supported CPU-F32 DAG to GPU-F32 DAG-suffix shape: {reason}"
@@ -3081,6 +3084,7 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         EffectRenderOp::CameraLensBlur { .. } => 166,
         EffectRenderOp::AdvancedLightning { .. } => 167,
         EffectRenderOp::LightingEffects { .. } => 168,
+        EffectRenderOp::Paint { .. } => 169,
         EffectRenderOp::CompoundBlur { .. } => 149,
         EffectRenderOp::Texturize { .. } => 150,
         EffectRenderOp::PictureInPicture { .. } => 152,
@@ -3944,6 +3948,13 @@ fn execute_cpu_dag_prefix(
                 );
                 heterogeneous_processor_checkpoint(control, generation)?;
                 result.map_err(PreparedHeterogeneousEffectWorkError::AdvancedLightning)?
+            }
+            EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::Paint { grade }, .. }
+            | EffectGraphNodeKind::DomainEffect { op: EffectRenderOp::Paint { grade }, .. } => {
+                let primary = take_single_cpu_input(&mut inputs, dispatch.node)?;
+                let result = crate::paint::execute_paint_node(primary, extent, &grade, control);
+                heterogeneous_processor_checkpoint(control, generation)?;
+                result.map_err(PreparedHeterogeneousEffectWorkError::Paint)?
             }
             EffectGraphNodeKind::UnaryEffect {
                 op: EffectRenderOp::CameraLensBlur { grade },
@@ -5872,6 +5883,7 @@ fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::LightRays { .. }
             | crate::EffectRenderOp::CameraLensBlur { .. }
             | crate::EffectRenderOp::AdvancedLightning { .. }
+            | crate::EffectRenderOp::Paint { .. }
             | crate::EffectRenderOp::LightingEffects { .. }
             | crate::EffectRenderOp::DisplacementMap { .. }
             | crate::EffectRenderOp::DifferenceMatte { .. }

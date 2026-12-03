@@ -6,6 +6,7 @@ mod camera_lens_blur;
 pub(crate) mod denoise;
 mod light_rays;
 mod lighting_effects;
+mod paint;
 mod radio_waves;
 mod scribble;
 mod set_channels;
@@ -1547,6 +1548,10 @@ pub enum EffectRenderOp {
     LightingEffects {
         grade: Arc<crate::lighting_effects::LightingGrade>,
     },
+    /// Apply a time-frozen set of native Paint strokes.
+    Paint {
+        grade: Arc<crate::paint::PaintFrame>,
+    },
     /// Refract through a source-local or independent bump map.
     Glass {
         grade: crate::GlassGrade,
@@ -2090,6 +2095,7 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::LightingEffects { grade } => {
                 formatter.debug_struct("LightingEffects").field("grade", grade).finish()
             }
+            Self::Paint { grade } => formatter.debug_struct("Paint").field("grade", grade).finish(),
             Self::Glass { grade, lighting, projection } => formatter
                 .debug_struct("Glass")
                 .field("grade", grade)
@@ -3448,6 +3454,10 @@ impl EffectRenderOp {
                 168u8.hash(state);
                 grade.hash_state(state);
             }
+            EffectRenderOp::Paint { grade } => {
+                169u8.hash(state);
+                grade.hash(state);
+            }
             EffectRenderOp::Glass { grade, lighting, projection } => {
                 124u8.hash(state);
                 grade.hash_state(state);
@@ -3627,6 +3637,7 @@ impl EffectRenderOp {
             EffectRenderOp::CameraLensBlur { .. } => 192,
             EffectRenderOp::AdvancedLightning { grade } => grade.estimated_cost(),
             EffectRenderOp::LightingEffects { .. } => 35,
+            EffectRenderOp::Paint { grade } => grade.estimated_cost(),
             EffectRenderOp::VideoCollage { .. } => 8,
             EffectRenderOp::DustScratches { .. } => 4,
             // Three passes, four when the chatter softening is enabled.
@@ -4221,7 +4232,7 @@ impl EffectDefinition {
     }
 }
 
-fn builtin_effect_types() -> [EffectType; 170] {
+fn builtin_effect_types() -> [EffectType; 171] {
     [
         EffectType::BasicCorrection,
         EffectType::WhiteBalance,
@@ -4385,6 +4396,7 @@ fn builtin_effect_types() -> [EffectType; 170] {
         EffectType::CameraLensBlur,
         EffectType::AdvancedLightning,
         EffectType::LightingEffects,
+        EffectType::Paint,
         EffectType::CompoundBlur,
         EffectType::Texturize,
         EffectType::PictureInPicture,
@@ -4670,6 +4682,7 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
         EffectType::LightingEffects => {
             lighting_effects::define_properties(&mut properties, &effect_type)
         }
+        EffectType::Paint => paint::define_properties(&mut properties, &effect_type),
         EffectType::CameraLensBlur => {
             camera_lens_blur::define_properties(&mut properties, &effect_type)
         }
@@ -18803,6 +18816,7 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::CameraLensBlur, "roundness" | "saturation" | "gain") => ParameterUnit::Percent,
         (EffectType::CameraLensBlur, "focal_distance" | "threshold") => ParameterUnit::Normalized,
         (EffectType::LightingEffects, key) => lighting_effects::parameter_unit(key),
+        (EffectType::Paint, key) => paint::parameter_unit(key),
         (EffectType::AdvancedLightning, "origin" | "context" | "forking" | "decay_main_core") => {
             ParameterUnit::Normalized
         }
@@ -19610,9 +19624,9 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
         },
-        EffectType::AdvancedLightning => EffectExecutionContract {
+        EffectType::Paint | EffectType::AdvancedLightning => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
-            // All output pixels share the bolt grown from the current Alpha raster.
+            // Paint samples its input for retouching. Lightning can grow from its Alpha.
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
         },
@@ -19988,6 +20002,7 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
         EffectType::CameraLensBlur => Some(camera_lens_blur::graph_builder(effect_type)),
         EffectType::AdvancedLightning => Some(advanced_lightning::graph_builder(effect_type)),
         EffectType::LightingEffects => Some(lighting_effects::graph_builder(effect_type)),
+        EffectType::Paint => Some(paint::graph_builder()),
         EffectType::BasicCorrection => {
             let exposure_id = builtin_parameter_id(effect_type, "exposure");
             let contrast_id = builtin_parameter_id(effect_type, "contrast");
@@ -30193,6 +30208,7 @@ fn builtin_display_name(effect_type: &EffectType) -> &'static str {
         EffectType::CameraLensBlur => "景深模糊",
         EffectType::AdvancedLightning => "高级闪电",
         EffectType::LightingEffects => "光照效果",
+        EffectType::Paint => "绘画",
         EffectType::CompoundBlur => "复合模糊",
         EffectType::Texturize => "纹理化",
         EffectType::PictureInPicture => "画中画",
@@ -31636,6 +31652,7 @@ mod tests {
             EffectType::CameraLensBlur,
             EffectType::AdvancedLightning,
             EffectType::LightingEffects,
+            EffectType::Paint,
             EffectType::CompoundBlur,
             EffectType::Texturize,
             EffectType::PictureInPicture,

@@ -325,6 +325,8 @@ pub enum EffectType {
     AdvancedLightning,
     /// Relight the layer with five analytic lights and an optional bump map.
     LightingEffects,
+    /// Replays timed brush strokes authored on a visual Clip.
+    Paint,
 }
 
 impl EffectType {
@@ -395,6 +397,7 @@ impl EffectType {
             Self::CameraLensBlur => "builtin.camera_lens_blur".to_string(),
             Self::AdvancedLightning => "builtin.advanced_lightning".to_string(),
             Self::LightingEffects => "builtin.lighting_effects".to_string(),
+            Self::Paint => "builtin.paint".to_string(),
             Self::CompoundBlur => "builtin.compound_blur".to_string(),
             Self::Texturize => "builtin.texturize".to_string(),
             Self::PictureInPicture => "builtin.picture_in_picture".to_string(),
@@ -571,6 +574,7 @@ impl EffectType {
             "builtin.camera_lens_blur" => Self::CameraLensBlur,
             "builtin.advanced_lightning" => Self::AdvancedLightning,
             "builtin.lighting_effects" => Self::LightingEffects,
+            "builtin.paint" => Self::Paint,
             "builtin.compound_blur" => Self::CompoundBlur,
             "builtin.texturize" => Self::Texturize,
             "builtin.picture_in_picture" => Self::PictureInPicture,
@@ -750,6 +754,7 @@ impl EffectType {
             Self::CameraLensBlur => "景深模糊",
             Self::AdvancedLightning => "高级闪电",
             Self::LightingEffects => "光照效果",
+            Self::Paint => "绘画",
             Self::CompoundBlur => "复合模糊",
             Self::Texturize => "纹理化",
             Self::PictureInPicture => "画中画",
@@ -931,6 +936,7 @@ impl EffectType {
             Self::CameraLensBlur => vec!["模糊与锐化"],
             Self::AdvancedLightning => vec!["光效"],
             Self::LightingEffects => vec!["光效"],
+            Self::Paint => vec!["风格化"],
             Self::CompoundBlur => vec!["模糊与锐化"],
             Self::Texturize => vec!["风格化"],
             Self::PictureInPicture => vec!["变换"],
@@ -1098,6 +1104,7 @@ impl EffectType {
             Self::CameraLensBlur => "camera_lens_blur".to_string(),
             Self::AdvancedLightning => "advanced_lightning".to_string(),
             Self::LightingEffects => "lighting_effects".to_string(),
+            Self::Paint => "paint".to_string(),
             Self::CompoundBlur => "compound_blur".to_string(),
             Self::Texturize => "texturize".to_string(),
             Self::PictureInPicture => "picture_in_picture".to_string(),
@@ -1648,6 +1655,7 @@ impl crate::AuthoringFootprint for EffectType {
             Self::CameraLensBlur => Ok(()),
             Self::AdvancedLightning => Ok(()),
             Self::LightingEffects => Ok(()),
+            Self::Paint => Ok(()),
             Self::CompoundBlur => Ok(()),
             Self::Texturize => Ok(()),
             Self::PictureInPicture => Ok(()),

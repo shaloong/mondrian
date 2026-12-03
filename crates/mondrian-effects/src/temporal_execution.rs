@@ -1185,6 +1185,9 @@ pub enum EffectTemporalExecutionError {
     /// Particle layout preparation or application failed.
     #[error(transparent)]
     ParticleSystem(crate::particle_system::ParticleError),
+    /// Paint geometry or tiled coverage could not be materialized.
+    #[error("temporal Paint raster failed: {0:?}")]
+    Paint(#[from] crate::paint::PaintRasterError),
     /// Video Collage needs the complete source grid and one address per cell.
     #[error(transparent)]
     VideoCollage(#[from] crate::VideoCollageError),
@@ -2884,6 +2887,31 @@ impl<'a> ScalarTemporalEvaluator<'a> {
                                 let pixels = self.take_value(input)?;
                                 self.lighting_effects(pixels, None, *grade, control)?
                             }
+                            crate::EffectRenderOp::Paint { grade } => {
+                                let input =
+                                    self.temporal_program.address_for_input(context, input)?;
+                                let pixels = self.take_value(input)?;
+                                if !self.raster_region.is_full_frame() {
+                                    return Err(
+                                        EffectTemporalExecutionError::UnsupportedRenderOperation {
+                                            op: "paint",
+                                        },
+                                    );
+                                }
+                                let extent = self.request.frame_extent;
+                                self.working.ensure_transient(
+                                    self.working.frame_bytes.saturating_mul(2).saturating_add(
+                                        grade.scratch_bytes(extent.width(), extent.height()),
+                                    ),
+                                )?;
+                                grade.render_cpu(
+                                    &pixels,
+                                    extent,
+                                    crate::EffectRasterBounds::from_extent(extent),
+                                    self.request.sampling,
+                                    &mut || processor_input_checkpoint(self.request, control),
+                                )?
+                            }
                             op => {
                                 let input =
                                     self.temporal_program.address_for_input(context, input)?;
@@ -4144,6 +4172,7 @@ fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::LightRays { .. } => "light_rays",
         crate::EffectRenderOp::CameraLensBlur { .. } => "camera_lens_blur",
         crate::EffectRenderOp::AdvancedLightning { .. } => "advanced_lightning",
+        crate::EffectRenderOp::Paint { .. } => "paint",
         crate::EffectRenderOp::LightingEffects { .. } => "lighting_effects",
         crate::EffectRenderOp::VideoCollage { .. } => "video_collage",
         crate::EffectRenderOp::LensDistortion { .. } => "lens_distortion",

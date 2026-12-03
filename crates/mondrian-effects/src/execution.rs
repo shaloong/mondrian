@@ -258,6 +258,8 @@ pub enum EffectFloatExecutionError {
     MaskPathStroke(crate::mask_path_stroke::MaskPathStrokeError),
     /// Particle layout preparation or application failed.
     ParticleSystem(crate::particle_system::ParticleError),
+    /// The full-frame Paint pass could not prepare its brush layout.
+    Paint(crate::paint::PaintRasterError),
     /// A Video Collage source or cell geometry violates the compiled plan.
     VideoCollage(crate::VideoCollageError),
     /// The graph contains a node shape or render op that cannot execute in float.
@@ -290,6 +292,12 @@ impl From<crate::EffectFloatFrameError> for EffectFloatExecutionError {
 impl From<crate::VideoCollageError> for EffectFloatExecutionError {
     fn from(error: crate::VideoCollageError) -> Self {
         Self::VideoCollage(error)
+    }
+}
+
+impl From<crate::paint::PaintRasterError> for EffectFloatExecutionError {
+    fn from(error: crate::paint::PaintRasterError) -> Self {
+        Self::Paint(error)
     }
 }
 
@@ -2055,6 +2063,11 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
                     outputs.insert(node.id, output);
                     continue;
                 }
+                if let EffectRenderOp::Paint { grade } = op {
+                    let output = crate::paint::execute_paint_node(source, extent, grade, control)?;
+                    outputs.insert(node.id, output);
+                    continue;
+                }
                 if let EffectRenderOp::LightingEffects { grade } = op {
                     let output = crate::lighting_effects::apply_lighting_effects_controlled(
                         source, extent, None, **grade, control,
@@ -3432,6 +3445,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::LightRays { .. } => "light_rays",
         EffectRenderOp::CameraLensBlur { .. } => "camera_lens_blur",
         EffectRenderOp::AdvancedLightning { .. } => "advanced_lightning",
+        EffectRenderOp::Paint { .. } => "paint",
         EffectRenderOp::LightingEffects { .. } => "lighting_effects",
         EffectRenderOp::VideoCollage { .. } => "video_collage",
         EffectRenderOp::LensDistortion { .. } => "lens_distortion",

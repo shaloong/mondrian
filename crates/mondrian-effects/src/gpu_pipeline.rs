@@ -544,6 +544,11 @@ pub enum EffectGpuSpatialPass {
         auxiliary: Option<crate::AuxiliarySampling>,
         external_slot: Option<u32>,
     },
+    /// Draw the stable author-order sequence of Paint strokes.
+    Paint {
+        grade: Arc<crate::paint::PaintFrame>,
+        sampling: Option<mondrian_core::ImageSampling>,
+    },
 }
 
 impl EffectGpuSpatialPass {
@@ -696,6 +701,7 @@ impl EffectGpuSpatialPass {
             Self::LightRays { .. } => "light_rays",
             Self::CameraLensBlur { .. } => "camera_lens_blur",
             Self::AdvancedLightning { .. } => "advanced_lightning",
+            Self::Paint { .. } => "paint",
             Self::LightingEffects { .. } => "lighting_effects",
             Self::VideoCollage { .. } => "video_collage",
         }
@@ -829,6 +835,7 @@ impl EffectGpuSpatialPass {
             | Self::LightRays { .. }
             | Self::CameraLensBlur { .. }
             | Self::AdvancedLightning { .. }
+            | Self::Paint { .. }
             | Self::LightingEffects { .. }
             | Self::VideoCollage { .. } => u32::MAX,
             // The differencing reads one map texel either side of the sample, so
@@ -956,6 +963,7 @@ impl EffectGpuSpatialPass {
             | Self::LightRays { .. }
             | Self::CameraLensBlur { .. }
             | Self::AdvancedLightning { .. }
+            | Self::Paint { .. }
             | Self::LightingEffects { .. }
             | Self::VideoCollage { .. } => u32::MAX,
             Self::Texturize { .. } => crate::texturize::TEXTURIZE_HALO_PIXELS,
@@ -1189,6 +1197,7 @@ impl CompiledEffectGpuPipeline {
                         | EffectGpuSpatialPass::LightRays { .. }
                         | EffectGpuSpatialPass::CameraLensBlur { .. }
                         | EffectGpuSpatialPass::AdvancedLightning { .. }
+                        | EffectGpuSpatialPass::Paint { .. }
                         | EffectGpuSpatialPass::LightingEffects { .. }
                         | EffectGpuSpatialPass::VideoCollage { .. }
                         | EffectGpuSpatialPass::MaskPathStroke { .. }
@@ -1213,6 +1222,7 @@ impl CompiledEffectGpuPipeline {
                     | EffectGpuSpatialPass::LightRays { sampling: value, .. }
                     | EffectGpuSpatialPass::CameraLensBlur { sampling: value, .. }
                     | EffectGpuSpatialPass::AdvancedLightning { sampling: value, .. }
+                    | EffectGpuSpatialPass::Paint { sampling: value, .. }
                     | EffectGpuSpatialPass::LightingEffects { sampling: value, .. }
                     | EffectGpuSpatialPass::VideoCollage { sampling: value, .. }
                     | EffectGpuSpatialPass::MaskPathStroke { sampling: value, .. }
@@ -1747,6 +1757,9 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
                 grade: Arc::clone(grade),
                 sampling: None,
             })
+        }
+        EffectRenderOp::Paint { grade } => {
+            Some(EffectGpuSpatialPass::Paint { grade: Arc::clone(grade), sampling: None })
         }
         EffectRenderOp::CameraLensBlur { grade } => Some(EffectGpuSpatialPass::CameraLensBlur {
             grade: Arc::clone(grade),
