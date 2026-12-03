@@ -321,6 +321,8 @@ pub enum EffectType {
     LightRays,
     /// Defocus using a shaped iris and an optional focus map.
     CameraLensBlur,
+    /// Generate a branching bolt with optional current-frame Alpha resistance.
+    AdvancedLightning,
 }
 
 impl EffectType {
@@ -389,6 +391,7 @@ impl EffectType {
             Self::VectorBlur => "builtin.vector_blur".to_string(),
             Self::LightRays => "builtin.light_rays".to_string(),
             Self::CameraLensBlur => "builtin.camera_lens_blur".to_string(),
+            Self::AdvancedLightning => "builtin.advanced_lightning".to_string(),
             Self::CompoundBlur => "builtin.compound_blur".to_string(),
             Self::Texturize => "builtin.texturize".to_string(),
             Self::PictureInPicture => "builtin.picture_in_picture".to_string(),
@@ -563,6 +566,7 @@ impl EffectType {
             "builtin.vector_blur" => Self::VectorBlur,
             "builtin.light_rays" => Self::LightRays,
             "builtin.camera_lens_blur" => Self::CameraLensBlur,
+            "builtin.advanced_lightning" => Self::AdvancedLightning,
             "builtin.compound_blur" => Self::CompoundBlur,
             "builtin.texturize" => Self::Texturize,
             "builtin.picture_in_picture" => Self::PictureInPicture,
@@ -740,6 +744,7 @@ impl EffectType {
             Self::VectorBlur => "矢量模糊",
             Self::LightRays => "射光",
             Self::CameraLensBlur => "景深模糊",
+            Self::AdvancedLightning => "高级闪电",
             Self::CompoundBlur => "复合模糊",
             Self::Texturize => "纹理化",
             Self::PictureInPicture => "画中画",
@@ -919,6 +924,7 @@ impl EffectType {
             Self::VectorBlur => vec!["模糊与锐化"],
             Self::LightRays => vec!["光效"],
             Self::CameraLensBlur => vec!["模糊与锐化"],
+            Self::AdvancedLightning => vec!["光效"],
             Self::CompoundBlur => vec!["模糊与锐化"],
             Self::Texturize => vec!["风格化"],
             Self::PictureInPicture => vec!["变换"],
@@ -1084,6 +1090,7 @@ impl EffectType {
             Self::VectorBlur => "vector_blur".to_string(),
             Self::LightRays => "light_rays".to_string(),
             Self::CameraLensBlur => "camera_lens_blur".to_string(),
+            Self::AdvancedLightning => "advanced_lightning".to_string(),
             Self::CompoundBlur => "compound_blur".to_string(),
             Self::Texturize => "texturize".to_string(),
             Self::PictureInPicture => "picture_in_picture".to_string(),
@@ -1632,6 +1639,7 @@ impl crate::AuthoringFootprint for EffectType {
             Self::VectorBlur => Ok(()),
             Self::LightRays => Ok(()),
             Self::CameraLensBlur => Ok(()),
+            Self::AdvancedLightning => Ok(()),
             Self::CompoundBlur => Ok(()),
             Self::Texturize => Ok(()),
             Self::PictureInPicture => Ok(()),

@@ -1,5 +1,6 @@
 //! 效果节点抽象
 
+mod advanced_lightning;
 mod calculations;
 mod camera_lens_blur;
 pub(crate) mod denoise;
@@ -1537,6 +1538,10 @@ pub enum EffectRenderOp {
     CameraLensBlur {
         grade: Arc<crate::CameraLensBlurGrade>,
     },
+    /// Branching light over the current raster's Alpha obstacle field.
+    AdvancedLightning {
+        grade: Arc<crate::advanced_lightning::AdvancedLightningGrade>,
+    },
     /// Refract through a source-local or independent bump map.
     Glass {
         grade: crate::GlassGrade,
@@ -2073,6 +2078,9 @@ impl std::fmt::Debug for EffectRenderOp {
             }
             Self::CameraLensBlur { grade } => {
                 formatter.debug_struct("CameraLensBlur").field("grade", grade).finish()
+            }
+            Self::AdvancedLightning { grade } => {
+                formatter.debug_struct("AdvancedLightning").field("grade", grade).finish()
             }
             Self::Glass { grade, lighting, projection } => formatter
                 .debug_struct("Glass")
@@ -3424,6 +3432,10 @@ impl EffectRenderOp {
                 166u8.hash(state);
                 grade.hash_state(state);
             }
+            EffectRenderOp::AdvancedLightning { grade } => {
+                167u8.hash(state);
+                grade.hash_state(state);
+            }
             EffectRenderOp::Glass { grade, lighting, projection } => {
                 124u8.hash(state);
                 grade.hash_state(state);
@@ -3601,6 +3613,7 @@ impl EffectRenderOp {
             EffectRenderOp::VectorBlur { .. } => 32,
             EffectRenderOp::LightRays { grade } => grade.estimated_cost(),
             EffectRenderOp::CameraLensBlur { .. } => 192,
+            EffectRenderOp::AdvancedLightning { grade } => grade.estimated_cost(),
             EffectRenderOp::VideoCollage { .. } => 8,
             EffectRenderOp::DustScratches { .. } => 4,
             // Three passes, four when the chatter softening is enabled.
@@ -4195,7 +4208,7 @@ impl EffectDefinition {
     }
 }
 
-fn builtin_effect_types() -> [EffectType; 168] {
+fn builtin_effect_types() -> [EffectType; 169] {
     [
         EffectType::BasicCorrection,
         EffectType::WhiteBalance,
@@ -4357,6 +4370,7 @@ fn builtin_effect_types() -> [EffectType; 168] {
         EffectType::VectorBlur,
         EffectType::LightRays,
         EffectType::CameraLensBlur,
+        EffectType::AdvancedLightning,
         EffectType::CompoundBlur,
         EffectType::Texturize,
         EffectType::PictureInPicture,
@@ -4636,6 +4650,9 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
         EffectType::SetChannels => set_channels::define_properties(&mut properties, &effect_type),
         EffectType::VectorBlur => vector_blur::define_properties(&mut properties, &effect_type),
         EffectType::LightRays => light_rays::define_properties(&mut properties, &effect_type),
+        EffectType::AdvancedLightning => {
+            advanced_lightning::define_properties(&mut properties, &effect_type)
+        }
         EffectType::CameraLensBlur => {
             camera_lens_blur::define_properties(&mut properties, &effect_type)
         }
@@ -18768,6 +18785,23 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::CameraLensBlur, "rotation") => ParameterUnit::Degrees,
         (EffectType::CameraLensBlur, "roundness" | "saturation" | "gain") => ParameterUnit::Percent,
         (EffectType::CameraLensBlur, "focal_distance" | "threshold") => ParameterUnit::Normalized,
+        (EffectType::AdvancedLightning, "origin" | "context" | "forking" | "decay_main_core") => {
+            ParameterUnit::Normalized
+        }
+        (
+            EffectType::AdvancedLightning,
+            "core_radius" | "glow_radius" | "minimum_fork_distance",
+        ) => ParameterUnit::Pixels,
+        (
+            EffectType::AdvancedLightning,
+            "core_opacity"
+            | "glow_opacity"
+            | "alpha_obstacle"
+            | "termination_threshold"
+            | "core_drain"
+            | "fork_strength"
+            | "fork_variation",
+        ) => ParameterUnit::Percent,
         (EffectType::VideoCollage, "spacing" | "border_width") => ParameterUnit::Pixels,
         (EffectType::VideoCollage, "roundness") => ParameterUnit::Percent,
         (EffectType::Glass, "light_position") => ParameterUnit::Normalized,
@@ -19556,6 +19590,12 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
         },
+        EffectType::AdvancedLightning => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // All output pixels share the bolt grown from the current Alpha raster.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
         EffectType::PageTurn => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             // Every output can sample the folded half of the frame, the lifted
@@ -19926,6 +19966,7 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
         EffectType::VectorBlur => Some(vector_blur::graph_builder(effect_type)),
         EffectType::LightRays => Some(light_rays::graph_builder(effect_type)),
         EffectType::CameraLensBlur => Some(camera_lens_blur::graph_builder(effect_type)),
+        EffectType::AdvancedLightning => Some(advanced_lightning::graph_builder(effect_type)),
         EffectType::BasicCorrection => {
             let exposure_id = builtin_parameter_id(effect_type, "exposure");
             let contrast_id = builtin_parameter_id(effect_type, "contrast");
@@ -30129,6 +30170,7 @@ fn builtin_display_name(effect_type: &EffectType) -> &'static str {
         EffectType::VectorBlur => "矢量模糊",
         EffectType::LightRays => "射光",
         EffectType::CameraLensBlur => "景深模糊",
+        EffectType::AdvancedLightning => "高级闪电",
         EffectType::CompoundBlur => "复合模糊",
         EffectType::Texturize => "纹理化",
         EffectType::PictureInPicture => "画中画",
@@ -31570,6 +31612,7 @@ mod tests {
             EffectType::VectorBlur,
             EffectType::LightRays,
             EffectType::CameraLensBlur,
+            EffectType::AdvancedLightning,
             EffectType::CompoundBlur,
             EffectType::Texturize,
             EffectType::PictureInPicture,

@@ -525,6 +525,11 @@ pub enum EffectGpuSpatialPass {
         grade: Arc<crate::LightRaysGrade>,
         sampling: Option<mondrian_core::ImageSampling>,
     },
+    /// Build a bounded bolt from the current Alpha raster and draw its light field.
+    AdvancedLightning {
+        grade: Arc<crate::advanced_lightning::AdvancedLightningGrade>,
+        sampling: Option<mondrian_core::ImageSampling>,
+    },
     /// Shaped lens gather over associated-color mips with an optional focus map.
     CameraLensBlur {
         grade: Arc<crate::CameraLensBlurGrade>,
@@ -680,6 +685,7 @@ impl EffectGpuSpatialPass {
             Self::VectorBlur { .. } => "vector_blur",
             Self::LightRays { .. } => "light_rays",
             Self::CameraLensBlur { .. } => "camera_lens_blur",
+            Self::AdvancedLightning { .. } => "advanced_lightning",
             Self::VideoCollage { .. } => "video_collage",
         }
     }
@@ -811,6 +817,7 @@ impl EffectGpuSpatialPass {
             | Self::VectorBlur { .. }
             | Self::LightRays { .. }
             | Self::CameraLensBlur { .. }
+            | Self::AdvancedLightning { .. }
             | Self::VideoCollage { .. } => u32::MAX,
             // The differencing reads one map texel either side of the sample, so
             // the reach is bounded even though the tiled map wraps freely.
@@ -936,6 +943,7 @@ impl EffectGpuSpatialPass {
             | Self::VectorBlur { .. }
             | Self::LightRays { .. }
             | Self::CameraLensBlur { .. }
+            | Self::AdvancedLightning { .. }
             | Self::VideoCollage { .. } => u32::MAX,
             Self::Texturize { .. } => crate::texturize::TEXTURIZE_HALO_PIXELS,
             // The window resamples on both axes, so the stage always needs the
@@ -1159,6 +1167,7 @@ impl CompiledEffectGpuPipeline {
                         | EffectGpuSpatialPass::VectorBlur { .. }
                         | EffectGpuSpatialPass::LightRays { .. }
                         | EffectGpuSpatialPass::CameraLensBlur { .. }
+                        | EffectGpuSpatialPass::AdvancedLightning { .. }
                         | EffectGpuSpatialPass::VideoCollage { .. }
                         | EffectGpuSpatialPass::MaskPathStroke { .. }
                         | EffectGpuSpatialPass::ParticleSystem { .. },
@@ -1181,6 +1190,7 @@ impl CompiledEffectGpuPipeline {
                     | EffectGpuSpatialPass::VectorBlur { sampling: value, .. }
                     | EffectGpuSpatialPass::LightRays { sampling: value, .. }
                     | EffectGpuSpatialPass::CameraLensBlur { sampling: value, .. }
+                    | EffectGpuSpatialPass::AdvancedLightning { sampling: value, .. }
                     | EffectGpuSpatialPass::VideoCollage { sampling: value, .. }
                     | EffectGpuSpatialPass::MaskPathStroke { sampling: value, .. }
                     | EffectGpuSpatialPass::ParticleSystem { sampling: value, .. },
@@ -1708,6 +1718,12 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
         }),
         EffectRenderOp::LightRays { grade } => {
             Some(EffectGpuSpatialPass::LightRays { grade: Arc::clone(grade), sampling: None })
+        }
+        EffectRenderOp::AdvancedLightning { grade } => {
+            Some(EffectGpuSpatialPass::AdvancedLightning {
+                grade: Arc::clone(grade),
+                sampling: None,
+            })
         }
         EffectRenderOp::CameraLensBlur { grade } => Some(EffectGpuSpatialPass::CameraLensBlur {
             grade: Arc::clone(grade),

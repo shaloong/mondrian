@@ -25,6 +25,7 @@ pub use displacement_map::{
     DisplacementMapChannel, DisplacementMapError, DisplacementMapGrade,
     DISPLACEMENT_MAP_MAX_PIXELS,
 };
+pub mod advanced_lightning;
 pub mod camera_lens_blur;
 pub mod glass;
 pub mod light_rays;

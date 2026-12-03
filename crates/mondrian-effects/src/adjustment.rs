@@ -530,6 +530,7 @@ pub(crate) fn apply_render_op(
         | EffectRenderOp::VectorBlur { .. }
         | EffectRenderOp::LightRays { .. }
         | EffectRenderOp::CameraLensBlur { .. }
+        | EffectRenderOp::AdvancedLightning { .. }
         | EffectRenderOp::Glass { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: crate::execution::effect_render_op_name(op),
@@ -1407,6 +1408,9 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
         EffectRenderOp::CameraLensBlur { grade } => {
             grade.scratch_bytes(crate::EffectFrameExtent::new(width, height))
         }
+        EffectRenderOp::AdvancedLightning { grade } if grade.has_emission() => {
+            crate::advanced_lightning::LIGHTNING_CPU_GEOMETRY_BYTES
+        }
         EffectRenderOp::Glass { .. } | EffectRenderOp::VectorBlur { .. } => {
             crate::GlassHeightPlan::scratch_bytes(crate::EffectFrameExtent::new(width, height))
         }
@@ -1547,6 +1551,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::Glass { .. } | EffectRenderOp::VectorBlur { .. } => 1,
         EffectRenderOp::LightRays { .. } => 1,
         EffectRenderOp::CameraLensBlur { .. } => 1,
+        EffectRenderOp::AdvancedLightning { .. } => 1,
         // The graph owns the disjoint output raster and charges it directly.
         EffectRenderOp::VideoCollage { .. } => 0,
         // One intermediate per pass plus the final destination: the design
@@ -1895,6 +1900,29 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
             *working = crate::light_rays::render_light_rays(view, **grade, &mut || {
                 checkpoint().map_err(ControlledRenderOpF32Error::Checkpoint)
             })?;
+            Ok(true)
+        }
+        EffectRenderOp::AdvancedLightning { grade } => {
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
+            let view = crate::EffectFloatFrameView::new(
+                extent,
+                crate::EffectValueFormat::new(
+                    crate::EffectWorkingPrecision::Float32,
+                    crate::EffectColorDomain::SceneLinearRgb,
+                    mondrian_core::ColorFrameAlpha::StraightCoverage,
+                ),
+                sampling,
+                working,
+            );
+            *working = crate::advanced_lightning::lightning_pixels(
+                view,
+                extent,
+                crate::EffectRasterBounds::from_extent(extent),
+                **grade,
+                &mut || checkpoint().map_err(ControlledRenderOpF32Error::Checkpoint),
+            )?;
             Ok(true)
         }
         _ => apply_render_op_f32_region_impl(working, region, sampling, op, frame_seed, checkpoint)
@@ -3184,6 +3212,7 @@ fn apply_render_op_f32_region_impl<E>(
         EffectRenderOp::MaskPathStroke { .. }
         | EffectRenderOp::ParticleSystem { .. }
         | EffectRenderOp::LightRays { .. }
+        | EffectRenderOp::AdvancedLightning { .. }
         | EffectRenderOp::Custom { .. } => Ok(false),
     }
 }

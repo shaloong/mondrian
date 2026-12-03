@@ -2039,6 +2039,13 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
                     outputs.insert(node.id, output);
                     continue;
                 }
+                if let EffectRenderOp::AdvancedLightning { grade } = op {
+                    let output = crate::advanced_lightning::apply_advanced_lightning_controlled(
+                        source, extent, **grade, control,
+                    )?;
+                    outputs.insert(node.id, output);
+                    continue;
+                }
                 if let EffectRenderOp::Glass { grade, lighting, projection } = op {
                     let output = crate::glass::execute_glass_node(
                         source,
@@ -3408,6 +3415,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::VectorBlur { .. } => "vector_blur",
         EffectRenderOp::LightRays { .. } => "light_rays",
         EffectRenderOp::CameraLensBlur { .. } => "camera_lens_blur",
+        EffectRenderOp::AdvancedLightning { .. } => "advanced_lightning",
         EffectRenderOp::VideoCollage { .. } => "video_collage",
         EffectRenderOp::LensDistortion { .. } => "lens_distortion",
         EffectRenderOp::LensFlare { .. } => "lens_flare",
