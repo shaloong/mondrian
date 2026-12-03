@@ -364,6 +364,28 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     direct_working_bytes = direct_working_bytes.saturating_add(plan.working_bytes);
                     direct_scratch_bytes = direct_scratch_bytes.saturating_add(plan.scratch_bytes);
                     0
+                } else if let EffectGpuSpatialPass::AdvancedLightning { grade, sampling } = pass {
+                    if sampling.is_none() {
+                        return Err(GpuSpatialChainBlocker::UnsupportedPass {
+                            pass: pass.name(),
+                            detail: "actual source image sampling was not bound".into(),
+                        });
+                    }
+                    let geometry = crate::advanced_lightning_gpu::geometry_bytes(
+                        **grade,
+                        &wgpu::Limits::default(),
+                    )
+                    .map_err(|error| {
+                        GpuSpatialChainBlocker::UnsupportedPass {
+                            pass: pass.name(),
+                            detail: error.to_string(),
+                        }
+                    })?;
+                    let raster_bytes = u64::from(output.width()) * u64::from(output.height()) * 16;
+                    direct_working_bytes = direct_working_bytes
+                        .saturating_add(raster_bytes.saturating_mul(2).saturating_add(geometry));
+                    direct_scratch_bytes = direct_scratch_bytes.saturating_add(geometry);
+                    0
                 } else if matches!(pass, EffectGpuSpatialPass::LightRays { .. }) {
                     let plan = crate::light_rays_gpu::LightRaysGpuPlan::from_pass(pass, output)
                         .map_err(|error| GpuSpatialChainBlocker::UnsupportedPass {

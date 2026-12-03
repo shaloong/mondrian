@@ -503,6 +503,7 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "glass" => 18.0,
         "vector_blur" => 28.0,
         "camera_lens_blur" => 120.0,
+        "advanced_lightning" => 18.0,
         // Up to three 32-tap integrals, each sampling two emitter levels.
         "light_rays" => match pass {
             EffectGpuSpatialPass::LightRays { grade, .. } if grade.needs_mips() => 85.0,
@@ -561,6 +562,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "glass" => 75.0,
         "vector_blur" => 115.0,
         "camera_lens_blur" => 600.0,
+        "advanced_lightning" => 130.0,
         "light_rays" => match pass {
             EffectGpuSpatialPass::LightRays { grade, .. } if grade.needs_mips() => 420.0,
             _ => 4.0,

@@ -2470,6 +2470,119 @@ mod tests {
     }
 
     #[test]
+    fn device_temporal_advanced_lightning_keeps_both_conductivity_keys() {
+        use mondrian_core::automation::{InterpolationType, Keyframe};
+
+        let context =
+            pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+                .expect("real GPU adapter for temporal Advanced Lightning parity");
+        let mut runtime = HeterogeneousGpuContinuationRuntime::new(
+            context,
+            GpuColorFrameWgpuResourcePoolOptions::default(),
+        )
+        .unwrap();
+        let extent = EffectFrameExtent::new(47, 31);
+        let now = TimelineTime::new(1, 2).unwrap();
+        let historical = TimelineTime::new(1, 4).unwrap();
+        let kind = EffectType::AdvancedLightning;
+        let mut lightning = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
+        for (key, value) in [
+            ("mode", PropertyValue::Enum("strike".into())),
+            ("glow_radius", PropertyValue::Float(7.0)),
+            ("composite_on_original", PropertyValue::Bool(true)),
+        ] {
+            lightning
+                .set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
+                .unwrap();
+        }
+        let path = kind.property_path("conductivity_state");
+        for (time, seed) in [(historical, 7), (now, 21)] {
+            lightning
+                .properties
+                .set_keyframe(
+                    &path,
+                    Keyframe::from_preset(time, PropertyValue::Int(seed), InterpolationType::Hold),
+                )
+                .unwrap();
+            assert_eq!(
+                lightning.evaluate_property(&path, time),
+                Some(PropertyValue::Int(seed))
+            );
+        }
+        let echo_kind = EffectType::Echo;
+        let mut echo = mondrian_effects::instantiate_effect_node(echo_kind.clone()).unwrap();
+        for (key, value) in [
+            ("echo_time", PropertyValue::Float(-0.25)),
+            ("operator", PropertyValue::Enum("normal".into())),
+            ("starting_intensity", PropertyValue::Float(0.5)),
+        ] {
+            echo.set_static_value_by_parameter(&echo_kind.parameter_id(key).unwrap(), value)
+                .unwrap();
+        }
+        let space = WorkingColorSpace::LinearRec709;
+        let program = PreparedEffectProgram::prepare(&[lightning, echo], &[], space).unwrap();
+        let request = EffectTemporalExecutionRequest::new(
+            1,
+            EffectExecutionContinuity::Discontinuous,
+            now,
+            extent,
+            ImageSampling::UNIT_SQUARE,
+            extent.full_frame_roi(),
+            ExecutionCancellationToken::new(),
+        );
+        let prepared = prepare_temporal_frame_execution(&program, &request, |_| Ok(1)).unwrap();
+        let schedule = prepared.plan_gpu_execution().unwrap();
+        let grades = schedule
+            .steps()
+            .iter()
+            .filter_map(|step| {
+                let TemporalGpuStepOperation::Spatial { plan, .. } = step.operation() else {
+                    return None;
+                };
+                match plan.stages() {
+                    [mondrian_effects::EffectGpuStage::Spatial {
+                        pass:
+                            mondrian_effects::EffectGpuSpatialPass::AdvancedLightning {
+                                grade,
+                                sampling: Some(_),
+                            },
+                        ..
+                    }] => Some(**grade),
+                    _ => None,
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(grades.len(), 2);
+        assert_ne!(grades[0], grades[1]);
+        let frames = || GradientFrames { extent, historical, copies: 0 };
+        let cpu = EffectExecutionSession::default()
+            .execute_prepared_temporal_f32(&prepared, &mut frames())
+            .unwrap();
+        let mut auxiliary = PreparedTemporalAuxiliarySet::prepare(
+            frames().source_identity(),
+            request.generation(),
+            [],
+        )
+        .unwrap();
+        let gpu = runtime
+            .execute_temporal_schedule(
+                &schedule,
+                &mut frames(),
+                &mut auxiliary,
+                space,
+                Instant::now() + Duration::from_secs(120),
+                request.cancellation(),
+            )
+            .unwrap();
+        assert_eq!(gpu.dispatches(), schedule.steps().len());
+        assert_eq!(gpu.uploads(), 2);
+        assert_eq!(gpu.readbacks(), 1);
+        let error = max_channel_difference(cpu.tile().pixels(), gpu.output().tile().pixels());
+        eprintln!("Temporal Advanced Lightning maximum Float32 error: {error:.9e}");
+        assert!(error <= 1.0e-4);
+    }
+
+    #[test]
     fn device_temporal_light_rays_renders_both_frozen_shimmer_phases() {
         let context =
             pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())

@@ -7079,6 +7079,20 @@ impl GpuFrameCompositor {
                                 pass: pass.name(),
                                 detail: error.to_string(),
                             })?;
+                    } else if matches!(pass, EffectGpuSpatialPass::AdvancedLightning { .. }) {
+                        self.spatial
+                            .record_advanced_lightning(
+                                device,
+                                encoder,
+                                pass,
+                                &current_texture,
+                                &output.resource().texture,
+                                primary_extent,
+                            )
+                            .map_err(|error| GpuCompositeError::SpatialChainFailed {
+                                pass: pass.name(),
+                                detail: error.to_string(),
+                            })?;
                     } else if matches!(pass, EffectGpuSpatialPass::LightRays { .. }) {
                         self.spatial
                             .record_light_rays(
@@ -22656,6 +22670,128 @@ mod tests {
         let error = max_spatial_float_error(reference.pixels(), &actual);
         eprintln!("Vector Blur local softness 500, Float32 absolute error {error:.9e}");
         assert_spatial_chain_matches(reference.pixels(), &actual);
+    }
+
+    #[test]
+    fn spatial_chain_advanced_lightning_matches_f32_after_grow_bounds() {
+        use mondrian_core::{ImageSampling, Rational, SampleAspectRatio};
+        use mondrian_effects::{
+            advanced_lightning::{
+                AdvancedLightningGrade, AdvancedLightningParameters, Fractal, Mode,
+            },
+            apply_compiled_effect_graph_rgba_f32, compile_reference_render_graph,
+            lower_effect_graph_to_gpu_pipeline, EffectFloatFrameView, EffectGraphBuilderState,
+            EffectRenderOp, EffectValueFormat, EffectWorkingPrecision, GrowBoundsGrade,
+        };
+        let context =
+            pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+                .expect("real DX12 adapter for Advanced Lightning parity");
+        let extent = EffectFrameExtent::new(61, 37);
+        let [width, height] = [extent.width(), extent.height()];
+        let space = WorkingColorSpace::LinearRec709;
+        let sampling = ImageSampling::new(
+            SampleAspectRatio::new(5, 4).unwrap(),
+            [Rational::new(1, 1), Rational::new(2, 3)],
+        )
+        .unwrap();
+        let pixels: Vec<[f32; 4]> = (0..height)
+            .flat_map(|y| {
+                (0..width).map(move |x| {
+                    let alpha = if (27..=34).contains(&x) || y <= 9 {
+                        1.0
+                    } else {
+                        (x + y).rem_euclid(11) as f32 / 22.0
+                    };
+                    [x as f32 * 0.04, y as f32 * 0.04, -0.15, alpha]
+                })
+            })
+            .collect();
+        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+            width,
+            height,
+            sampling,
+            color_space: space,
+            alpha: ColorFrameAlpha::StraightCoverage,
+            data: pixels.clone(),
+        });
+        let format = EffectValueFormat::new(
+            EffectWorkingPrecision::Float32,
+            mondrian_effects::EffectColorDomain::SceneLinearRgb,
+            ColorFrameAlpha::StraightCoverage,
+        );
+        let input = EffectFloatFrameView::new(extent, format, sampling, &pixels);
+        let mut unobstructed_coverage = None;
+        for (alpha_obstacle, main_core_collision_only, composite_on_original) in [
+            (0.0, false, false),
+            (92.1, false, false),
+            (-95.0, true, false),
+            (55.0, false, true),
+        ] {
+            let grade = AdvancedLightningGrade::new(AdvancedLightningParameters {
+                mode: Mode::Strike,
+                fractal: Fractal::Spline,
+                origin: [0.1, 0.48],
+                context: [0.92, 0.51],
+                conductivity_state: 11,
+                core_radius: 1.8,
+                glow_radius: 4.0,
+                core_color: [2.1, 0.8, 0.1, 0.9],
+                glow_color: [0.2, 1.5, 2.7, 0.75],
+                turbulence: 0.65,
+                minimum_fork_distance: 8.0,
+                fork_density: 1.0,
+                alpha_obstacle,
+                stop_percent: 24.0,
+                main_core_collision_only,
+                composite_on_original,
+                ..Default::default()
+            })
+            .unwrap();
+            let mut builder = EffectGraphBuilderState::new();
+            builder.append_unary(EffectRenderOp::GrowBounds {
+                grade: GrowBoundsGrade::new(2.0).unwrap(),
+            });
+            builder.append_unary(EffectRenderOp::AdvancedLightning {
+                grade: std::sync::Arc::new(grade),
+            });
+            let graph = compile_reference_render_graph(builder.finish()).unwrap();
+            let pipeline = lower_effect_graph_to_gpu_pipeline(&graph)
+                .unwrap()
+                .with_image_sampling(sampling);
+            let bounds = graph.output_raster_bounds(extent).unwrap();
+            let reference = apply_compiled_effect_graph_rgba_f32(input, &graph, 0).unwrap();
+            assert_eq!(reference.extent(), bounds.extent());
+            let mut layer = spatial_test_layer(&frame);
+            let [x, y] = bounds.origin();
+            layer.transform[2] = -x as f32;
+            layer.transform[5] = -y as f32;
+            let (actual, diagnostics) = readback_spatial_test_composite_with_diagnostics(
+                &context,
+                &[GpuCompositeSpatialLayer { layer, spatial_plan: Some(&pipeline) }],
+                bounds.extent().width(),
+                bounds.extent().height(),
+                space,
+            );
+            let associate = |values: &[[f32; 4]]| {
+                values
+                    .iter()
+                    .map(|&[r, g, b, alpha]| [r * alpha, g * alpha, b * alpha, alpha])
+                    .collect::<Vec<_>>()
+            };
+            let error =
+                max_spatial_float_error(&associate(reference.pixels()), &associate(&actual));
+            let coverage = actual.iter().filter(|pixel| pixel[3] > 1.0e-6).count();
+            eprintln!("Advanced Lightning Alpha obstacle {alpha_obstacle}, composite {composite_on_original}: {coverage} covered, associated Float32 error {error:.9e}");
+            assert!(error <= 1.0e-4);
+            assert!(coverage > 0);
+            assert_eq!(diagnostics.spatial_effect_passes, 2);
+            assert_eq!(diagnostics.cpu_fallback_composites, 0);
+            if alpha_obstacle == 0.0 {
+                unobstructed_coverage = Some(coverage);
+            } else if alpha_obstacle > 0.0 && !composite_on_original {
+                assert!(coverage < unobstructed_coverage.unwrap());
+            }
+        }
     }
 
     #[test]

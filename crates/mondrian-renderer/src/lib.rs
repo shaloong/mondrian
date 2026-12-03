@@ -8,6 +8,7 @@
 //! - `GpuFrameCompositor`：类型化工作域合成
 //! - `ViewerGpuExecutionRuntime`：有界 Viewer GPU 执行
 
+mod advanced_lightning_gpu;
 mod bilateral_gpu;
 mod camera_lens_blur_gpu;
 pub mod color;
