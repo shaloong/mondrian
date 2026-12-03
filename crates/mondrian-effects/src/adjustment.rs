@@ -530,6 +530,7 @@ pub(crate) fn apply_render_op(
         | EffectRenderOp::VectorBlur { .. }
         | EffectRenderOp::LightRays { .. }
         | EffectRenderOp::CameraLensBlur { .. }
+        | EffectRenderOp::LightingEffects { .. }
         | EffectRenderOp::AdvancedLightning { .. }
         | EffectRenderOp::Glass { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
@@ -1551,6 +1552,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::Glass { .. } | EffectRenderOp::VectorBlur { .. } => 1,
         EffectRenderOp::LightRays { .. } => 1,
         EffectRenderOp::CameraLensBlur { .. } => 1,
+        EffectRenderOp::LightingEffects { .. } => 1,
         EffectRenderOp::AdvancedLightning { .. } => 1,
         // The graph owns the disjoint output raster and charges it directly.
         EffectRenderOp::VideoCollage { .. } => 0,
@@ -2373,6 +2375,7 @@ fn apply_render_op_f32_region_impl<E>(
         EffectRenderOp::Glass { .. }
         | EffectRenderOp::VectorBlur { .. }
         | EffectRenderOp::CameraLensBlur { .. }
+        | EffectRenderOp::LightingEffects { .. }
         | EffectRenderOp::VideoCollage { .. } => Ok(false),
         EffectRenderOp::GrowBounds { grade } => Ok(grade.output_outset() == [0, 0]),
         EffectRenderOp::DetailPreservingUpscale { grade } => {

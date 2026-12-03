@@ -2182,6 +2182,16 @@ pub enum PreparedHeterogeneousGpuDispatch {
         signal: EffectCompletionToken,
         pass: crate::EffectGpuSpatialPass,
     },
+    /// Illuminate the primary using a graph-local bump map.
+    LightingEffectsMap {
+        node: EffectGraphNodeId,
+        input: EffectMaterializationId,
+        auxiliary: EffectMaterializationId,
+        output: EffectMaterializationId,
+        waits: Arc<[EffectCompletionToken]>,
+        signal: EffectCompletionToken,
+        pass: crate::EffectGpuSpatialPass,
+    },
     /// Combine two AlphaMask-domain materializations.
     MaskCombine {
         node: EffectGraphNodeId,
@@ -2243,6 +2253,7 @@ impl PreparedHeterogeneousGpuDispatch {
             | Self::GlassMap { output, .. }
             | Self::VectorBlurMap { output, .. }
             | Self::CameraLensBlurMap { output, .. }
+            | Self::LightingEffectsMap { output, .. }
             | Self::MaskCombine { output, .. }
             | Self::MatteMix { output, .. }
             | Self::PreviewWindow { output, .. }
@@ -2268,6 +2279,7 @@ impl PreparedHeterogeneousGpuDispatch {
             | Self::GlassMap { waits, .. }
             | Self::VectorBlurMap { waits, .. }
             | Self::CameraLensBlurMap { waits, .. }
+            | Self::LightingEffectsMap { waits, .. }
             | Self::MaskCombine { waits, .. }
             | Self::MatteMix { waits, .. }
             | Self::PreviewWindow { waits, .. }
@@ -2293,6 +2305,7 @@ impl PreparedHeterogeneousGpuDispatch {
             | Self::GlassMap { signal, .. }
             | Self::VectorBlurMap { signal, .. }
             | Self::CameraLensBlurMap { signal, .. }
+            | Self::LightingEffectsMap { signal, .. }
             | Self::MaskCombine { signal, .. }
             | Self::MatteMix { signal, .. }
             | Self::PreviewWindow { signal, .. }
@@ -2317,6 +2330,7 @@ impl PreparedHeterogeneousGpuDispatch {
             | Self::GlassMap { node, .. }
             | Self::VectorBlurMap { node, .. }
             | Self::CameraLensBlurMap { node, .. }
+            | Self::LightingEffectsMap { node, .. }
             | Self::MaskCombine { node, .. }
             | Self::MatteMix { node, .. }
             | Self::PreviewWindow { node, .. }
@@ -2351,7 +2365,8 @@ impl PreparedHeterogeneousGpuDispatch {
             | Self::DisplacementMap { input, auxiliary: mask, .. }
             | Self::GlassMap { input, auxiliary: mask, .. }
             | Self::VectorBlurMap { input, auxiliary: mask, .. }
-            | Self::CameraLensBlurMap { input, auxiliary: mask, .. } => {
+            | Self::CameraLensBlurMap { input, auxiliary: mask, .. }
+            | Self::LightingEffectsMap { input, auxiliary: mask, .. } => {
                 visit(*input)?;
                 visit(*mask)?;
             }
@@ -2605,6 +2620,9 @@ pub enum PreparedHeterogeneousEffectWorkError {
     /// A Camera Lens Blur node could not materialize its Float32 output.
     #[error("heterogeneous Camera Lens Blur execution failed: {0:?}")]
     CameraLensBlur(crate::EffectFloatExecutionError),
+    /// A Lighting Effects node could not materialize its Float32 output.
+    #[error("heterogeneous Lighting Effects execution failed: {0:?}")]
+    LightingEffects(crate::EffectFloatExecutionError),
     /// An Advanced Lightning node could not materialize its Float32 output.
     #[error("heterogeneous Advanced Lightning execution failed: {0:?}")]
     AdvancedLightning(crate::EffectFloatExecutionError),
@@ -2913,7 +2931,8 @@ fn hash_effect_operation_shape(
                 op @ (EffectRenderOp::DisplacementMap { .. }
                 | EffectRenderOp::Glass { .. }
                 | EffectRenderOp::VectorBlur { .. }
-                | EffectRenderOp::CameraLensBlur { .. }),
+                | EffectRenderOp::CameraLensBlur { .. }
+                | EffectRenderOp::LightingEffects { .. }),
             role: crate::AuxiliaryRole::Map,
             sampling,
             output_matte,
@@ -3061,6 +3080,7 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         EffectRenderOp::LightRays { .. } => 165,
         EffectRenderOp::CameraLensBlur { .. } => 166,
         EffectRenderOp::AdvancedLightning { .. } => 167,
+        EffectRenderOp::LightingEffects { .. } => 168,
         EffectRenderOp::CompoundBlur { .. } => 149,
         EffectRenderOp::Texturize { .. } => 150,
         EffectRenderOp::PictureInPicture { .. } => 152,
@@ -3941,6 +3961,21 @@ fn execute_cpu_dag_prefix(
                 result.map_err(PreparedHeterogeneousEffectWorkError::CameraLensBlur)?
             }
             EffectGraphNodeKind::UnaryEffect {
+                op: EffectRenderOp::LightingEffects { grade },
+                ..
+            }
+            | EffectGraphNodeKind::DomainEffect {
+                op: EffectRenderOp::LightingEffects { grade },
+                ..
+            } => {
+                let primary = take_single_cpu_input(&mut inputs, dispatch.node)?;
+                let result = crate::lighting_effects::apply_lighting_effects_controlled(
+                    primary, extent, None, *grade, control,
+                );
+                heterogeneous_processor_checkpoint(control, generation)?;
+                result.map_err(PreparedHeterogeneousEffectWorkError::LightingEffects)?
+            }
+            EffectGraphNodeKind::UnaryEffect {
                 op: EffectRenderOp::VectorBlur { grade }, ..
             }
             | EffectGraphNodeKind::DomainEffect {
@@ -4321,6 +4356,31 @@ fn execute_cpu_dag_prefix(
                 );
                 heterogeneous_processor_checkpoint(control, generation)?;
                 result.map_err(PreparedHeterogeneousEffectWorkError::CameraLensBlur)?
+            }
+            EffectGraphNodeKind::AuxiliaryEffect {
+                op: EffectRenderOp::LightingEffects { grade },
+                role: crate::AuxiliaryRole::Map,
+                sampling,
+                ..
+            } => {
+                let [primary, auxiliary]: [crate::EffectFloatFrame; 2] = inputs
+                    .try_into()
+                    .map_err(|_| PreparedHeterogeneousEffectWorkError::InvalidCpuPrefix {
+                        node: dispatch.node,
+                    })?;
+                let raster = crate::AuxiliaryFloatFrame::new(
+                    auxiliary.view(),
+                    crate::AuxiliaryPolicy::new(crate::AuxiliaryResolution::Authored),
+                );
+                let result = crate::lighting_effects::apply_lighting_effects_controlled(
+                    primary,
+                    extent,
+                    Some((raster, sampling)),
+                    *grade,
+                    control,
+                );
+                heterogeneous_processor_checkpoint(control, generation)?;
+                result.map_err(PreparedHeterogeneousEffectWorkError::LightingEffects)?
             }
             EffectGraphNodeKind::AuxiliaryEffect {
                 op: EffectRenderOp::VectorBlur { grade },
@@ -5243,6 +5303,17 @@ fn prepare_gpu_suffix(
                                         pass,
                                     }
                                 }
+                                crate::EffectGpuSpatialPass::LightingEffects { .. } => {
+                                    PreparedHeterogeneousGpuDispatch::LightingEffectsMap {
+                                        node: *node_id,
+                                        input: *input,
+                                        auxiliary: *auxiliary,
+                                        output: *output,
+                                        waits: Arc::clone(waits),
+                                        signal: *signal,
+                                        pass,
+                                    }
+                                }
                                 _ => return Err(
                                     PreparedHeterogeneousEffectWorkError::UnsupportedRouteShape {
                                         reason: "gpu_auxiliary_dispatch_kernel_unavailable",
@@ -5801,6 +5872,7 @@ fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::LightRays { .. }
             | crate::EffectRenderOp::CameraLensBlur { .. }
             | crate::EffectRenderOp::AdvancedLightning { .. }
+            | crate::EffectRenderOp::LightingEffects { .. }
             | crate::EffectRenderOp::DisplacementMap { .. }
             | crate::EffectRenderOp::DifferenceMatte { .. }
             | crate::EffectRenderOp::Blend { .. }

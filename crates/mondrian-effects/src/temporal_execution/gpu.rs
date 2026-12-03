@@ -767,7 +767,8 @@ impl PreparedEffectTemporalExecution {
                                 },
                             )?;
                             if let EffectGpuSpatialPass::VectorBlur { sampling, .. }
-                            | EffectGpuSpatialPass::CameraLensBlur { sampling, .. } = &mut pass
+                            | EffectGpuSpatialPass::CameraLensBlur { sampling, .. }
+                            | EffectGpuSpatialPass::LightingEffects { sampling, .. } = &mut pass
                             {
                                 *sampling = Some(request.sampling());
                             }

@@ -29,6 +29,7 @@ pub mod advanced_lightning;
 pub mod camera_lens_blur;
 pub mod glass;
 pub mod light_rays;
+pub mod lighting_effects;
 mod rgba_mips;
 pub use camera_lens_blur::{
     camera_lens_blur_frame_f32, CameraLensBlurError, CameraLensBlurGrade, CameraLensBlurParameters,

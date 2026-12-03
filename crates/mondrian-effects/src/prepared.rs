@@ -619,12 +619,14 @@ fn specialize_builtin_definition(
         crate::EffectType::SetMatte
         | crate::EffectType::Glass
         | crate::EffectType::VectorBlur
-        | crate::EffectType::CameraLensBlur => {
+        | crate::EffectType::CameraLensBlur
+        | crate::EffectType::LightingEffects => {
             let parameter = match effect.effect_type {
                 crate::EffectType::SetMatte => "matte_source",
                 crate::EffectType::Glass => "bump_map",
                 crate::EffectType::VectorBlur => "vector_map",
                 crate::EffectType::CameraLensBlur => "blur_map",
+                crate::EffectType::LightingEffects => "bump_layer",
                 _ => unreachable!("only single-map effects enter this branch"),
             };
             let source = effect.effect_type.parameter_id(parameter).expect("builtin visual source");

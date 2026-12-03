@@ -537,6 +537,13 @@ pub enum EffectGpuSpatialPass {
         auxiliary: Option<crate::AuxiliarySampling>,
         external_slot: Option<u32>,
     },
+    /// Relight with five lights and optional height from a second raster.
+    LightingEffects {
+        grade: Arc<crate::lighting_effects::LightingGrade>,
+        sampling: Option<mondrian_core::ImageSampling>,
+        auxiliary: Option<crate::AuxiliarySampling>,
+        external_slot: Option<u32>,
+    },
 }
 
 impl EffectGpuSpatialPass {
@@ -577,7 +584,10 @@ impl EffectGpuSpatialPass {
             | Self::Texturize { external_slot, .. }
             | Self::Glass { auxiliary: Some(_), external_slot, .. }
             | Self::VectorBlur { auxiliary: Some(_), external_slot, .. }
-            | Self::CameraLensBlur { auxiliary: Some(_), external_slot, .. } => Some(external_slot),
+            | Self::CameraLensBlur { auxiliary: Some(_), external_slot, .. }
+            | Self::LightingEffects { auxiliary: Some(_), external_slot, .. } => {
+                Some(external_slot)
+            }
             _ => None,
         }
     }
@@ -686,6 +696,7 @@ impl EffectGpuSpatialPass {
             Self::LightRays { .. } => "light_rays",
             Self::CameraLensBlur { .. } => "camera_lens_blur",
             Self::AdvancedLightning { .. } => "advanced_lightning",
+            Self::LightingEffects { .. } => "lighting_effects",
             Self::VideoCollage { .. } => "video_collage",
         }
     }
@@ -818,6 +829,7 @@ impl EffectGpuSpatialPass {
             | Self::LightRays { .. }
             | Self::CameraLensBlur { .. }
             | Self::AdvancedLightning { .. }
+            | Self::LightingEffects { .. }
             | Self::VideoCollage { .. } => u32::MAX,
             // The differencing reads one map texel either side of the sample, so
             // the reach is bounded even though the tiled map wraps freely.
@@ -944,6 +956,7 @@ impl EffectGpuSpatialPass {
             | Self::LightRays { .. }
             | Self::CameraLensBlur { .. }
             | Self::AdvancedLightning { .. }
+            | Self::LightingEffects { .. }
             | Self::VideoCollage { .. } => u32::MAX,
             Self::Texturize { .. } => crate::texturize::TEXTURIZE_HALO_PIXELS,
             // The window resamples on both axes, so the stage always needs the
@@ -1039,6 +1052,14 @@ pub(crate) fn lower_auxiliary_spatial_pass(
         }
         (EffectRenderOp::CameraLensBlur { grade }, crate::AuxiliaryRole::Map) => {
             Some(EffectGpuSpatialPass::CameraLensBlur {
+                grade: Arc::clone(grade),
+                sampling: None,
+                auxiliary: Some(sampling),
+                external_slot,
+            })
+        }
+        (EffectRenderOp::LightingEffects { grade }, crate::AuxiliaryRole::Map) => {
+            Some(EffectGpuSpatialPass::LightingEffects {
                 grade: Arc::clone(grade),
                 sampling: None,
                 auxiliary: Some(sampling),
@@ -1168,6 +1189,7 @@ impl CompiledEffectGpuPipeline {
                         | EffectGpuSpatialPass::LightRays { .. }
                         | EffectGpuSpatialPass::CameraLensBlur { .. }
                         | EffectGpuSpatialPass::AdvancedLightning { .. }
+                        | EffectGpuSpatialPass::LightingEffects { .. }
                         | EffectGpuSpatialPass::VideoCollage { .. }
                         | EffectGpuSpatialPass::MaskPathStroke { .. }
                         | EffectGpuSpatialPass::ParticleSystem { .. },
@@ -1191,6 +1213,7 @@ impl CompiledEffectGpuPipeline {
                     | EffectGpuSpatialPass::LightRays { sampling: value, .. }
                     | EffectGpuSpatialPass::CameraLensBlur { sampling: value, .. }
                     | EffectGpuSpatialPass::AdvancedLightning { sampling: value, .. }
+                    | EffectGpuSpatialPass::LightingEffects { sampling: value, .. }
                     | EffectGpuSpatialPass::VideoCollage { sampling: value, .. }
                     | EffectGpuSpatialPass::MaskPathStroke { sampling: value, .. }
                     | EffectGpuSpatialPass::ParticleSystem { sampling: value, .. },
@@ -1726,6 +1749,12 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
             })
         }
         EffectRenderOp::CameraLensBlur { grade } => Some(EffectGpuSpatialPass::CameraLensBlur {
+            grade: Arc::clone(grade),
+            sampling: None,
+            auxiliary: None,
+            external_slot: None,
+        }),
+        EffectRenderOp::LightingEffects { grade } => Some(EffectGpuSpatialPass::LightingEffects {
             grade: Arc::clone(grade),
             sampling: None,
             auxiliary: None,

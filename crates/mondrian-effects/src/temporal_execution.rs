@@ -2774,6 +2774,14 @@ impl<'a> ScalarTemporalEvaluator<'a> {
                                     control,
                                 )?;
                                 true
+                            } else if let crate::EffectRenderOp::LightingEffects { grade } = &op {
+                                output = self.lighting_effects(
+                                    output,
+                                    Some((raster, sampling)),
+                                    **grade,
+                                    control,
+                                )?;
+                                true
                             } else if output_matte
                                 && let crate::EffectRenderOp::SetMatte { grade } = op
                             {
@@ -2869,6 +2877,12 @@ impl<'a> ScalarTemporalEvaluator<'a> {
                                     self.temporal_program.address_for_input(context, input)?;
                                 let pixels = self.take_value(input)?;
                                 self.camera_lens_blur(pixels, None, *grade, control)?
+                            }
+                            crate::EffectRenderOp::LightingEffects { grade } => {
+                                let input =
+                                    self.temporal_program.address_for_input(context, input)?;
+                                let pixels = self.take_value(input)?;
+                                self.lighting_effects(pixels, None, *grade, control)?
                             }
                             op => {
                                 let input =
@@ -3449,6 +3463,43 @@ impl<'a> ScalarTemporalEvaluator<'a> {
             extent,
             crate::EffectRasterBounds::from_extent(extent),
             auxiliary,
+            grade,
+            &mut || processor_input_checkpoint(self.request, control),
+        )
+    }
+
+    fn lighting_effects(
+        &mut self,
+        pixels: Vec<[f32; 4]>,
+        bump: Option<(crate::AuxiliaryFloatFrame<'_>, crate::AuxiliarySampling)>,
+        grade: crate::lighting_effects::LightingGrade,
+        control: &mut crate::EffectProcessorControl<'_>,
+    ) -> Result<Vec<[f32; 4]>, EffectTemporalExecutionError> {
+        if !self.raster_region.is_full_frame() {
+            return Err(EffectTemporalExecutionError::UnsupportedRenderOperation {
+                op: "lighting_effects",
+            });
+        }
+        if grade.is_identity() {
+            return Ok(pixels);
+        }
+        self.working.ensure_transient(self.working.frame_bytes)?;
+        let extent = self.request.frame_extent;
+        let view = crate::EffectFloatFrameView::new(
+            extent,
+            crate::EffectValueFormat::new(
+                crate::EffectWorkingPrecision::Float32,
+                crate::EffectColorDomain::SceneLinearRgb,
+                mondrian_core::ColorFrameAlpha::StraightCoverage,
+            ),
+            self.request.sampling,
+            &pixels,
+        );
+        crate::lighting_effects::render_lighting(
+            view,
+            extent,
+            crate::EffectRasterBounds::from_extent(extent),
+            bump,
             grade,
             &mut || processor_input_checkpoint(self.request, control),
         )
@@ -4093,6 +4144,7 @@ fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::LightRays { .. } => "light_rays",
         crate::EffectRenderOp::CameraLensBlur { .. } => "camera_lens_blur",
         crate::EffectRenderOp::AdvancedLightning { .. } => "advanced_lightning",
+        crate::EffectRenderOp::LightingEffects { .. } => "lighting_effects",
         crate::EffectRenderOp::VideoCollage { .. } => "video_collage",
         crate::EffectRenderOp::LensDistortion { .. } => "lens_distortion",
         crate::EffectRenderOp::LensFlare { .. } => "lens_flare",

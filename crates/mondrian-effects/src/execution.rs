@@ -1783,6 +1783,7 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
                     EffectRenderOp::Glass { .. }
                         | EffectRenderOp::VectorBlur { .. }
                         | EffectRenderOp::CameraLensBlur { .. }
+                        | EffectRenderOp::LightingEffects { .. }
                 ) {
                     source = crate::materialize_straight_coverage(
                         source,
@@ -1822,6 +1823,14 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
                         extent,
                         Some((raster, *sampling)),
                         *grade,
+                        control,
+                    )?
+                } else if let EffectRenderOp::LightingEffects { grade } = op {
+                    crate::lighting_effects::apply_lighting_effects_controlled(
+                        source,
+                        extent,
+                        Some((raster, *sampling)),
+                        **grade,
                         control,
                     )?
                 } else if let EffectRenderOp::CameraLensBlur { grade } = op {
@@ -2042,6 +2051,13 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
                 if let EffectRenderOp::AdvancedLightning { grade } = op {
                     let output = crate::advanced_lightning::apply_advanced_lightning_controlled(
                         source, extent, **grade, control,
+                    )?;
+                    outputs.insert(node.id, output);
+                    continue;
+                }
+                if let EffectRenderOp::LightingEffects { grade } = op {
+                    let output = crate::lighting_effects::apply_lighting_effects_controlled(
+                        source, extent, None, **grade, control,
                     )?;
                     outputs.insert(node.id, output);
                     continue;
@@ -3416,6 +3432,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::LightRays { .. } => "light_rays",
         EffectRenderOp::CameraLensBlur { .. } => "camera_lens_blur",
         EffectRenderOp::AdvancedLightning { .. } => "advanced_lightning",
+        EffectRenderOp::LightingEffects { .. } => "lighting_effects",
         EffectRenderOp::VideoCollage { .. } => "video_collage",
         EffectRenderOp::LensDistortion { .. } => "lens_distortion",
         EffectRenderOp::LensFlare { .. } => "lens_flare",
