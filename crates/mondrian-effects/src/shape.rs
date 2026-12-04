@@ -13,13 +13,13 @@
 //!
 //! Distance fields. Closed shapes report a pixel-valued field that is negative
 //! inside and positive outside; the line reports unsigned distance to its spine.
-//! Rectangle and circle use Euclidean signed distance. The ellipse and polygon
-//! use the approximations described below:
+//! Rectangle and circle use Euclidean signed distance. The ellipse solves for
+//! the closest boundary point within the antialias and stroke band.
 //!
 //! ```text
 //! rectangle: q1 = |q| - (b - r), d = |max(q1, 0)| + min(max(q1.x, q1.y), 0) - r
 //! circle:    d = |q| - min(hx, hy)
-//! ellipse:   d = (|(q.x / a, q.y / b)| - 1) * min(a, b)      (approximation)
+//! ellipse:   d = ± |q - closest(q, ellipse)|               (bounded solve)
 //! polygon:   d = max_i (q . n_i - ap),  n_i at (2i + 1) π / n
 //! star:      d = ± min(seg(q', A, B), seg(q', A, B'))          (folded sector)
 //! line:      d = seg(q, (-hx, 0), (hx, 0))
@@ -28,11 +28,9 @@
 //! `hx = size.x / 2` and `hy = size.y / 2` are clamped to be non-negative, `r`
 //! is `corner_radius` clamped to `min(hx, hy)`, `ap = min(hx, hy) cos(π / n)`
 //! is the polygon apothem, and the star folds the polar angle into one sector
-//! of half-width `π / n` before measuring against its two edges. The ellipse
-//! field is a scaled radial approximation, not generally exact even on its axes.
-//! The polygon's maximum half-plane field is not Euclidean distance outside
-//! corners. Both preserve the zero contour but can change AA and stroke widths;
-//! no distance-error bound is promised. Every shape except the line degenerates
+//! of half-width `π / n` before measuring against its two edges. The polygon's
+//! half-plane field approximates the distance outside its corners.
+//! Every shape except the line degenerates
 //! to the empty set when `min(hx, hy) == 0`; the line keeps its one-pixel spine.
 //!
 //! Coverage. `cf = clamp(0.5 - d, 0, 1)` is the fill coverage, with a half-pixel
@@ -679,13 +677,11 @@ pub(crate) fn apply_shape_f32_controlled<E>(
                         outside + inner_x.max(inner_y).min(0.0) - corner_radius
                     }
                     ShapeKind::Circle => (qx * qx + qy * qy).sqrt() - half_width.min(half_height),
-                    ShapeKind::Ellipse => {
-                        let axis_x = half_width.max(f32::MIN_POSITIVE);
-                        let axis_y = half_height.max(f32::MIN_POSITIVE);
-                        let unit_x = qx / axis_x;
-                        let unit_y = qy / axis_y;
-                        ((unit_x * unit_x + unit_y * unit_y).sqrt() - 1.0) * axis_x.min(axis_y)
-                    }
+                    ShapeKind::Ellipse => ellipse_signed_distance(
+                        [qx, qy],
+                        [half_width, half_height],
+                        stroke_width + 0.5,
+                    ),
                     ShapeKind::Polygon => {
                         normals.iter().take(sides).fold(f32::NEG_INFINITY, |furthest, normal| {
                             furthest.max(qx * normal[0] + qy * normal[1] - apothem)
@@ -800,6 +796,86 @@ fn cross(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
 /// The degenerate branch is explicit rather than a clamped denominator so a
 /// zero-length segment reports the distance to its endpoint instead of a
 /// division artifact.
+fn ellipse_signed_distance(point: [f32; 2], axes: [f32; 2], band: f32) -> f32 {
+    let (mut x, mut y) = (point[0].abs(), point[1].abs());
+    let (mut a, mut b) = (axes[0], axes[1]);
+    if a < b {
+        std::mem::swap(&mut a, &mut b);
+        std::mem::swap(&mut x, &mut y);
+    }
+    if b <= 0.0 {
+        return f32::MAX;
+    }
+    if x - a >= band || y - b >= band {
+        return band;
+    }
+    if a == b {
+        return (x * x + y * y).sqrt() - a;
+    }
+    if b <= 1.0e-6 {
+        let outside = (x - a).max(0.0);
+        return (outside * outside + y * y).sqrt();
+    }
+    let major = x / a;
+    let minor = y / b;
+    let radius = major.mul_add(major, minor * minor).sqrt();
+    // The scaled radial distance is a lower bound. Once it clears the
+    // antialias and stroke band, its exact magnitude cannot affect coverage.
+    let lower = (radius - 1.0) * b;
+    if lower.abs() >= band {
+        return lower;
+    }
+    let ratio = b / a;
+    let focus = (-ratio).mul_add(ratio, 1.0);
+    let scaled_minor = (y / a) * ratio;
+    let [dx, dy] = if scaled_minor == 0.0 {
+        if major >= focus {
+            [a - x, 0.0]
+        } else {
+            let boundary_x = major / focus;
+            [
+                a * boundary_x - x,
+                b * (-boundary_x).mul_add(boundary_x, 1.0).max(0.0).sqrt(),
+            ]
+        }
+    } else {
+        // The nearest boundary point has normalized coordinates
+        // major/(focus+s) and scaled_minor/s. Their squared norm is one.
+        let mut lo = scaled_minor.max(major - focus);
+        let mut hi = major.mul_add(major, scaled_minor * scaled_minor).sqrt().max(lo);
+        // Use enough steps to reach Float32 precision even when the bracket
+        // starts wide. Stop as soon as its endpoints are adjacent floats.
+        for _ in 0..32 {
+            let middle = if hi > 2.0 * lo {
+                lo.sqrt() * hi.sqrt()
+            } else {
+                lo + (hi - lo) * 0.5
+            };
+            if middle <= lo || middle >= hi {
+                break;
+            }
+            let u = major / (focus + middle);
+            let v = scaled_minor / middle;
+            if (u - 1.0).mul_add(u + 1.0, v * v) > 0.0 {
+                lo = middle;
+            } else {
+                hi = middle;
+            }
+        }
+        let s = lo + (hi - lo) * 0.5;
+        // Recover the displacement from the multiplier. Subtracting the
+        // two large coordinates would lose precision within the one-pixel band.
+        let t = (-ratio).mul_add(ratio, s);
+        [x * (t / (focus + s)), y * (t / s)]
+    };
+    let magnitude = dx.mul_add(dx, dy * dy).sqrt();
+    if radius < 1.0 {
+        -magnitude
+    } else {
+        magnitude
+    }
+}
+
 fn point_segment_distance(point: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
     let ab = [b[0] - a[0], b[1] - a[1]];
     let ap = [point[0] - a[0], point[1] - a[1]];
@@ -830,6 +906,20 @@ mod tests {
 
     fn filled(width: usize, height: usize) -> Vec<[f32; 4]> {
         vec![[0.2, 0.4, 0.6, 1.0]; width * height]
+    }
+
+    #[test]
+    fn thin_ellipse_fill_stays_within_the_physical_antialias_band() {
+        let grade = valid_grade(ShapeParameters {
+            shape_type: ShapeKind::Ellipse,
+            size: [200.0, 2.0],
+            ..ShapeParameters::default()
+        });
+        let mut frame = vec![[0.0; 4]; 321 * 33];
+        assert!(shape_frame_f32(&mut frame, 321, 33, &grade));
+        assert_eq!(pixel(&frame, 321, 290, 16)[3], 0.0);
+        assert_close(pixel(&frame, 321, 260, 16)[3], 0.5, 1.0e-5);
+        assert!(pixel(&frame, 321, 250, 16)[3] > 0.9);
     }
 
     fn pixel(frame: &[[f32; 4]], width: usize, column: usize, row: usize) -> [f32; 4] {
@@ -928,18 +1018,19 @@ mod tests {
     }
 
     #[test]
-    fn ellipse_uses_the_documented_scaled_radial_field() {
+    fn ellipse_uses_physical_distance_near_both_axes() {
         let mut parameters = ShapeParameters::default();
         parameters.shape_type = ShapeKind::Ellipse;
         parameters.size = [12.0, 6.0];
         let grade = valid_grade(parameters);
         let frame = render(16, 16, &grade);
 
-        // Near the major axis: q = (5.5, 0.5), k = 0.93169, d = -0.2049.
-        assert_close(pixel(&frame, 16, 13, 8)[0], 0.2 + 0.8 * 0.7049, 1e-3);
-        // Near the minor axis: q = (0.5, 2.5), k = 0.83749, d = -0.4875.
-        assert_close(pixel(&frame, 16, 8, 10)[0], 0.2 + 0.8 * 0.9875, 1e-3);
-        // Outside near the minor axis: q = (0.5, 3.5), k = 1.16908, d = 0.5072.
+        // Reference distances minimize squared distance to (6 cos(t), 3 sin(t)).
+        // Near the major axis: q = (5.5, 0.5), d = -0.3875665.
+        assert_close(pixel(&frame, 16, 13, 8)[0], 0.9100532, 1e-5);
+        // Near the minor axis: q = (0.5, 2.5), d = -0.4891195.
+        assert_close(pixel(&frame, 16, 8, 10)[0], 0.9912956, 1e-5);
+        // Outside near the minor axis: q = (0.5, 3.5), d = 0.5100075.
         assert_eq!(pixel(&frame, 16, 8, 11), [0.2, 0.4, 0.6, 1.0]);
     }
 
