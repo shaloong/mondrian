@@ -3487,6 +3487,67 @@ fn shape_segment_distance(point: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
     return length((point - a) - ab * t);
 }
 
+fn ellipse_distance(point: vec2<f32>, axes: vec2<f32>, band: f32) -> f32 {
+    let rotate_axes = axes.x < axes.y;
+    let p = abs(select(point, point.yx, rotate_axes));
+    let size = select(axes, axes.yx, rotate_axes);
+    let a = size.x;
+    let b = size.y;
+    if b <= 0.0 {
+        return 3.402823466e38;
+    }
+    if p.x - a >= band || p.y - b >= band {
+        return band;
+    }
+    if a == b {
+        return length(p) - a;
+    }
+    if b <= 1.0e-6 {
+        return length(vec2(max(p.x - a, 0.0), p.y));
+    }
+    let major = p.x / a;
+    let minor = p.y / b;
+    let radius = sqrt(fma(major, major, minor * minor));
+    let lower = (radius - 1.0) * b;
+    if abs(lower) >= band {
+        return lower;
+    }
+    let ratio = b / a;
+    let focus = fma(-ratio, ratio, 1.0);
+    let scaled_minor = (p.y / a) * ratio;
+    var delta = vec2(a - p.x, 0.0);
+    if scaled_minor == 0.0 {
+        if major < focus {
+            let x = major / focus;
+            delta = vec2(a * x - p.x, b * sqrt(max(fma(-x, x, 1.0), 0.0)));
+        }
+    } else {
+        var lo = max(scaled_minor, major - focus);
+        var hi = max(sqrt(fma(major, major, scaled_minor * scaled_minor)), lo);
+        for (var iteration = 0u; iteration < 32u; iteration += 1u) {
+            var midpoint = lo + (hi - lo) * 0.5;
+            if hi > 2.0 * lo {
+                midpoint = sqrt(lo) * sqrt(hi);
+            }
+            if midpoint <= lo || midpoint >= hi {
+                break;
+            }
+            let u = major / (focus + midpoint);
+            let v = scaled_minor / midpoint;
+            if fma(u - 1.0, u + 1.0, v * v) > 0.0 {
+                lo = midpoint;
+            } else {
+                hi = midpoint;
+            }
+        }
+        let s = lo + (hi - lo) * 0.5;
+        let t = fma(-ratio, ratio, s);
+        delta = p * vec2(t / (focus + s), t / s);
+    }
+    let magnitude = sqrt(fma(delta.x, delta.x, delta.y * delta.y));
+    return select(magnitude, -magnitude, radius < 1.0);
+}
+
 // Signed distance in pixels, negative inside. The largest finite f32 stands in
 // for the CPU kernel's `+INFINITY` empty set: `clamp(0.5 - d, 0.0, 1.0)`
 // saturates to zero for either value, and the finite sentinel cannot leak an
@@ -3498,6 +3559,7 @@ fn shape_distance(
     vertices: f32,
     inner_ratio: f32,
     kind: u32,
+    stroke_width: f32,
 ) -> f32 {
     let hx = half_size.x;
     let hy = half_size.y;
@@ -3528,13 +3590,7 @@ fn shape_distance(
         return length(q) - min(hx, hy);
     }
     if (kind == 2u) {
-        // Ellipse: the normalised-radius distance scaled by the shorter axis.
-        // This is the documented first-order approximation, not an exact
-        // Euclidean distance.
-        let a = max(hx, 1.1754944e-38);
-        let b = max(hy, 1.1754944e-38);
-        let k = length(vec2<f32>(q.x / a, q.y / b));
-        return (k - 1.0) * min(a, b);
+        return ellipse_distance(q, half_size, stroke_width + 0.5);
     }
     let n = clamp(round(vertices), 3.0, 20.0);
     if (kind == 3u) {
@@ -3629,6 +3685,7 @@ fn shape_apply(
         vertices,
         inner_ratio,
         kind,
+        stroke_width,
     );
     // Fill coverage is the 1 px AA band; the line has no fill surface.
     var fill_coverage = clamp(0.5 - distance, 0.0, 1.0);
@@ -16284,6 +16341,17 @@ mod tests {
                 },
             ),
             (
+                "thin ellipse with outside stroke",
+                ShapeParameters {
+                    shape_type: ShapeKind::Ellipse,
+                    size: [200.0, 2.0],
+                    stroke_width: 3.0,
+                    stroke_position: ShapeStrokePosition::Outside,
+                    rotation: 17.0,
+                    ..defaults
+                },
+            ),
+            (
                 "polygon with seven vertices",
                 ShapeParameters {
                     shape_type: ShapeKind::Polygon,
@@ -16504,7 +16572,7 @@ mod tests {
         ] {
             cases.push((label.to_owned(), changed, false));
         }
-        assert_eq!(cases.len(), 113);
+        assert_eq!(cases.len(), 114);
         let input = shape_test_pixels(WIDTH, HEIGHT);
         let transparent_input = vec![[0.7, -0.2, 1.4, 0.0]; (WIDTH * HEIGHT) as usize];
         let frame_from_data = |data| {
