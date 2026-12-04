@@ -2068,6 +2068,13 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
                     outputs.insert(node.id, output);
                     continue;
                 }
+                if let EffectRenderOp::FilmDamage { grade } = op {
+                    let output = crate::film_damage::apply_film_damage_controlled(
+                        source, extent, **grade, control,
+                    )?;
+                    outputs.insert(node.id, output);
+                    continue;
+                }
                 if let EffectRenderOp::LightingEffects { grade } = op {
                     let output = crate::lighting_effects::apply_lighting_effects_controlled(
                         source, extent, None, **grade, control,
@@ -3446,6 +3453,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::CameraLensBlur { .. } => "camera_lens_blur",
         EffectRenderOp::AdvancedLightning { .. } => "advanced_lightning",
         EffectRenderOp::Paint { .. } => "paint",
+        EffectRenderOp::FilmDamage { .. } => "film_damage",
         EffectRenderOp::LightingEffects { .. } => "lighting_effects",
         EffectRenderOp::VideoCollage { .. } => "video_collage",
         EffectRenderOp::LensDistortion { .. } => "lens_distortion",

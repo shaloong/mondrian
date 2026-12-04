@@ -533,6 +533,7 @@ pub(crate) fn apply_render_op(
         | EffectRenderOp::LightingEffects { .. }
         | EffectRenderOp::AdvancedLightning { .. }
         | EffectRenderOp::Paint { .. }
+        | EffectRenderOp::FilmDamage { .. }
         | EffectRenderOp::Glass { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: crate::execution::effect_render_op_name(op),
@@ -1446,6 +1447,9 @@ pub(crate) fn render_op_f32_scratch_frames(op: &EffectRenderOp) -> usize {
     if let EffectRenderOp::Qualifier { qualifier } = op {
         return usize::from(qualifier.mode() != crate::QualifierMode::ColorMatch);
     }
+    if let EffectRenderOp::FilmDamage { grade } = op {
+        return 1 + usize::from(grade.has_blur());
+    }
     render_op_f32_scratch_frame_upper_bound(op)
 }
 
@@ -1557,6 +1561,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::LightingEffects { .. } => 1,
         EffectRenderOp::AdvancedLightning { .. } => 1,
         EffectRenderOp::Paint { .. } => 2,
+        EffectRenderOp::FilmDamage { .. } => 2,
         // The graph owns the disjoint output raster and charges it directly.
         EffectRenderOp::VideoCollage { .. } => 0,
         // One intermediate per pass plus the final destination: the design
@@ -1922,6 +1927,29 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
                 working,
             );
             *working = crate::advanced_lightning::lightning_pixels(
+                view,
+                extent,
+                crate::EffectRasterBounds::from_extent(extent),
+                **grade,
+                &mut || checkpoint().map_err(ControlledRenderOpF32Error::Checkpoint),
+            )?;
+            Ok(true)
+        }
+        EffectRenderOp::FilmDamage { grade } => {
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
+            let view = crate::EffectFloatFrameView::new(
+                extent,
+                crate::EffectValueFormat::new(
+                    crate::EffectWorkingPrecision::Float32,
+                    crate::EffectColorDomain::SceneLinearRgb,
+                    mondrian_core::ColorFrameAlpha::StraightCoverage,
+                ),
+                sampling,
+                working,
+            );
+            *working = crate::film_damage::film_damage_pixels(
                 view,
                 extent,
                 crate::EffectRasterBounds::from_extent(extent),
@@ -3220,6 +3248,7 @@ fn apply_render_op_f32_region_impl<E>(
         | EffectRenderOp::LightRays { .. }
         | EffectRenderOp::AdvancedLightning { .. }
         | EffectRenderOp::Paint { .. }
+        | EffectRenderOp::FilmDamage { .. }
         | EffectRenderOp::Custom { .. } => Ok(false),
     }
 }

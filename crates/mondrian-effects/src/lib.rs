@@ -27,6 +27,7 @@ pub use displacement_map::{
 };
 pub mod advanced_lightning;
 pub mod camera_lens_blur;
+pub mod film_damage;
 pub mod glass;
 pub mod light_rays;
 pub mod lighting_effects;

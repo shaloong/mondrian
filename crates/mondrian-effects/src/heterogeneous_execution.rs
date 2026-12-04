@@ -2629,6 +2629,9 @@ pub enum PreparedHeterogeneousEffectWorkError {
     /// The Paint node could not produce a full Float32 raster.
     #[error("heterogeneous Paint execution failed: {0:?}")]
     Paint(crate::EffectFloatExecutionError),
+    /// Film Damage could not prepare its complete output raster.
+    #[error("heterogeneous Film Damage execution failed: {0:?}")]
+    FilmDamage(crate::EffectFloatExecutionError),
     /// The selected graph route is valid but outside the executable vertical slice.
     #[error(
         "effect heterogeneous route is not the supported CPU-F32 DAG to GPU-F32 DAG-suffix shape: {reason}"
@@ -3085,6 +3088,7 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         EffectRenderOp::AdvancedLightning { .. } => 167,
         EffectRenderOp::LightingEffects { .. } => 168,
         EffectRenderOp::Paint { .. } => 169,
+        EffectRenderOp::FilmDamage { .. } => 170,
         EffectRenderOp::CompoundBlur { .. } => 149,
         EffectRenderOp::Texturize { .. } => 150,
         EffectRenderOp::PictureInPicture { .. } => 152,
@@ -3955,6 +3959,19 @@ fn execute_cpu_dag_prefix(
                 let result = crate::paint::execute_paint_node(primary, extent, &grade, control);
                 heterogeneous_processor_checkpoint(control, generation)?;
                 result.map_err(PreparedHeterogeneousEffectWorkError::Paint)?
+            }
+            EffectGraphNodeKind::UnaryEffect {
+                op: EffectRenderOp::FilmDamage { grade }, ..
+            }
+            | EffectGraphNodeKind::DomainEffect {
+                op: EffectRenderOp::FilmDamage { grade }, ..
+            } => {
+                let primary = take_single_cpu_input(&mut inputs, dispatch.node)?;
+                let result = crate::film_damage::apply_film_damage_controlled(
+                    primary, extent, *grade, control,
+                );
+                heterogeneous_processor_checkpoint(control, generation)?;
+                result.map_err(PreparedHeterogeneousEffectWorkError::FilmDamage)?
             }
             EffectGraphNodeKind::UnaryEffect {
                 op: EffectRenderOp::CameraLensBlur { grade },
@@ -5884,6 +5901,7 @@ fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::CameraLensBlur { .. }
             | crate::EffectRenderOp::AdvancedLightning { .. }
             | crate::EffectRenderOp::Paint { .. }
+            | crate::EffectRenderOp::FilmDamage { .. }
             | crate::EffectRenderOp::LightingEffects { .. }
             | crate::EffectRenderOp::DisplacementMap { .. }
             | crate::EffectRenderOp::DifferenceMatte { .. }

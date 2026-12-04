@@ -4173,6 +4173,7 @@ fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::CameraLensBlur { .. } => "camera_lens_blur",
         crate::EffectRenderOp::AdvancedLightning { .. } => "advanced_lightning",
         crate::EffectRenderOp::Paint { .. } => "paint",
+        crate::EffectRenderOp::FilmDamage { .. } => "film_damage",
         crate::EffectRenderOp::LightingEffects { .. } => "lighting_effects",
         crate::EffectRenderOp::VideoCollage { .. } => "video_collage",
         crate::EffectRenderOp::LensDistortion { .. } => "lens_distortion",
