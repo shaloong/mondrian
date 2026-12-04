@@ -52,6 +52,8 @@ pub(crate) enum EffectSpatialGpuError {
     Glass(#[from] mondrian_effects::GlassError),
     #[error(transparent)]
     VideoCollage(#[from] mondrian_effects::VideoCollageError),
+    #[error(transparent)]
+    FilmDamage(#[from] mondrian_effects::film_damage::FilmDamageError),
 }
 
 /// Reusable pipelines for GPU spatial effect passes.
@@ -68,6 +70,7 @@ pub(crate) struct EffectSpatialGpu {
     lighting_effects: std::sync::OnceLock<crate::lighting_effects_gpu::LightingEffectsGpu>,
     paint: std::sync::OnceLock<crate::paint_gpu::PaintGpu>,
     advanced_lightning: std::sync::OnceLock<crate::advanced_lightning_gpu::AdvancedLightningGpu>,
+    film_damage: std::sync::OnceLock<crate::film_damage_gpu::FilmDamageGpu>,
     video_collage: std::sync::OnceLock<crate::video_collage_gpu::VideoCollageGpu>,
     box_blur: wgpu::RenderPipeline,
     find_edges: wgpu::RenderPipeline,
@@ -2966,6 +2969,7 @@ impl EffectSpatialGpu {
             lighting_effects: std::sync::OnceLock::new(),
             paint: std::sync::OnceLock::new(),
             advanced_lightning: std::sync::OnceLock::new(),
+            film_damage: std::sync::OnceLock::new(),
             video_collage: std::sync::OnceLock::new(),
             minimax,
             channel_blur,
@@ -5000,6 +5004,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::LightingEffects { .. } => Ok(0),
             EffectGpuSpatialPass::Paint { .. } => Ok(0),
             EffectGpuSpatialPass::AdvancedLightning { .. } => Ok(0),
+            EffectGpuSpatialPass::FilmDamage { .. } => Ok(0),
             EffectGpuSpatialPass::VideoCollage { .. } => Ok(0),
             EffectGpuSpatialPass::BlankingFill { grade } => {
                 Ok(if grade.warps_top_layer() { 1 } else { 2 })
@@ -5185,6 +5190,13 @@ impl EffectSpatialGpu {
                 let extent =
                     mondrian_effects::EffectFrameExtent::new(source.width(), source.height());
                 self.record_advanced_lightning(device, encoder, pass, source, output, extent)?;
+                return Ok(output.clone());
+            }
+            EffectGpuSpatialPass::FilmDamage { .. } => {
+                let output = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                let extent =
+                    mondrian_effects::EffectFrameExtent::new(source.width(), source.height());
+                self.record_film_damage(device, encoder, pass, source, output, extent)?;
                 return Ok(output.clone());
             }
             EffectGpuSpatialPass::CameraLensBlur { auxiliary: None, .. } => {
@@ -6547,6 +6559,20 @@ impl EffectSpatialGpu {
         self.lighting_effects
             .get_or_init(|| crate::lighting_effects_gpu::LightingEffectsGpu::new(device))
             .record(device, encoder, pass, inputs)
+    }
+
+    pub(crate) fn record_film_damage(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
+        pass: &EffectGpuSpatialPass,
+        source: &wgpu::Texture,
+        output: &wgpu::Texture,
+        primary_extent: mondrian_effects::EffectFrameExtent,
+    ) -> Result<(), EffectSpatialGpuError> {
+        self.film_damage
+            .get_or_init(|| crate::film_damage_gpu::FilmDamageGpu::new(device))
+            .record(device, encoder, pass, source, output, primary_extent)
     }
 
     pub(crate) fn record_advanced_lightning(

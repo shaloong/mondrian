@@ -2576,6 +2576,107 @@ mod tests {
     }
 
     #[test]
+    fn device_temporal_film_damage_keeps_both_frozen_dirt_ticks() {
+        let context =
+            pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+                .expect("real GPU adapter for temporal Film Damage parity");
+        let mut runtime = HeterogeneousGpuContinuationRuntime::new(
+            context,
+            GpuColorFrameWgpuResourcePoolOptions::default(),
+        )
+        .unwrap();
+        let extent = EffectFrameExtent::new(47, 31);
+        let now = TimelineTime::new(1, 2).unwrap();
+        let historical = TimelineTime::new(1, 4).unwrap();
+        let space = WorkingColorSpace::LinearRec709;
+        let kind = EffectType::FilmDamage;
+        let mut film = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
+        film.set_static_value_by_parameter(
+            &kind.parameter_id("dirt_density").unwrap(),
+            PropertyValue::Float(58.0),
+        )
+        .unwrap();
+        let kind = EffectType::Echo;
+        let mut echo = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
+        for (key, value) in [
+            ("echo_time", PropertyValue::Float(-0.25)),
+            ("operator", PropertyValue::Enum("normal".into())),
+            ("starting_intensity", PropertyValue::Float(0.5)),
+        ] {
+            echo.set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
+                .unwrap();
+        }
+        let program = PreparedEffectProgram::prepare(&[film, echo], &[], space).unwrap();
+        let request = EffectTemporalExecutionRequest::new(
+            1,
+            EffectExecutionContinuity::Discontinuous,
+            now,
+            extent,
+            ImageSampling::UNIT_SQUARE,
+            extent.full_frame_roi(),
+            ExecutionCancellationToken::new(),
+        );
+        let prepared = prepare_temporal_frame_execution(&program, &request, |_| Ok(1)).unwrap();
+        let schedule = prepared.plan_gpu_execution().unwrap();
+        let clocks = schedule
+            .steps()
+            .iter()
+            .filter_map(|step| {
+                let TemporalGpuStepOperation::Spatial { plan, .. } = step.operation() else {
+                    return None;
+                };
+                let [mondrian_effects::EffectGpuStage::Spatial {
+                    pass:
+                        mondrian_effects::EffectGpuSpatialPass::FilmDamage {
+                            grade,
+                            sampling: Some(sampling),
+                        },
+                    ..
+                }] = plan.stages()
+                else {
+                    return None;
+                };
+                let controls = mondrian_effects::film_damage::film_damage_gpu_controls(
+                    **grade,
+                    extent,
+                    mondrian_effects::EffectRasterBounds::from_extent(extent),
+                    *sampling,
+                )
+                .unwrap();
+                Some(controls[5][2])
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(clocks.len(), 2);
+        assert_ne!(clocks[0], clocks[1]);
+        let frames = || GradientFrames { extent, historical, copies: 0 };
+        let cpu = EffectExecutionSession::default()
+            .execute_prepared_temporal_f32(&prepared, &mut frames())
+            .unwrap();
+        let mut auxiliary = PreparedTemporalAuxiliarySet::prepare(
+            frames().source_identity(),
+            request.generation(),
+            [],
+        )
+        .unwrap();
+        let gpu = runtime
+            .execute_temporal_schedule(
+                &schedule,
+                &mut frames(),
+                &mut auxiliary,
+                space,
+                Instant::now() + Duration::from_secs(120),
+                request.cancellation(),
+            )
+            .unwrap();
+        assert_eq!(gpu.dispatches(), schedule.steps().len());
+        assert_eq!(gpu.uploads(), 2);
+        assert_eq!(gpu.readbacks(), 1);
+        let error = max_channel_difference(cpu.tile().pixels(), gpu.output().tile().pixels());
+        eprintln!("Temporal Film Damage maximum Float32 error: {error:.9e}");
+        assert!(error <= 1.0e-4);
+    }
+
+    #[test]
     fn device_temporal_advanced_lightning_keeps_both_conductivity_keys() {
         use mondrian_core::automation::{InterpolationType, Keyframe};
 

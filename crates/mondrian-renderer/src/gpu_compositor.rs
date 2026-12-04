@@ -7131,6 +7131,20 @@ impl GpuFrameCompositor {
                                 pass: pass.name(),
                                 detail: error.to_string(),
                             })?;
+                    } else if matches!(pass, EffectGpuSpatialPass::FilmDamage { .. }) {
+                        self.spatial
+                            .record_film_damage(
+                                device,
+                                encoder,
+                                pass,
+                                &current_texture,
+                                &output.resource().texture,
+                                primary_extent,
+                            )
+                            .map_err(|error| GpuCompositeError::SpatialChainFailed {
+                                pass: pass.name(),
+                                detail: error.to_string(),
+                            })?;
                     } else if matches!(pass, EffectGpuSpatialPass::AdvancedLightning { .. }) {
                         self.spatial
                             .record_advanced_lightning(
@@ -10823,6 +10837,7 @@ fn spatial_failure_pass(error: &crate::spatial_pass_gpu::EffectSpatialGpuError) 
         }
         crate::spatial_pass_gpu::EffectSpatialGpuError::Glass(_) => "glass",
         crate::spatial_pass_gpu::EffectSpatialGpuError::VideoCollage(_) => "video_collage",
+        crate::spatial_pass_gpu::EffectSpatialGpuError::FilmDamage(_) => "film_damage",
     }
 }
 
@@ -23100,6 +23115,141 @@ mod tests {
         let error = max_spatial_float_error(cpu.pixels(), &actual);
         eprintln!("Native Paint over transparent primary maximum Float32 error {error:.9e}");
         assert_spatial_chain_matches(cpu.pixels(), &actual);
+    }
+
+    #[test]
+    fn spatial_chain_film_damage_matches_f32_with_and_without_blur() {
+        use mondrian_core::{
+            ImageSampling, PropertyValue, Rational, SampleAspectRatio, TimelineTime,
+        };
+        use mondrian_effects::{
+            apply_compiled_effect_graph_rgba_f32, compile_clip_effect_graph,
+            instantiate_effect_node, lower_effect_graph_to_gpu_pipeline, EffectFloatFrameView,
+            EffectType, EffectValueFormat, EffectWorkingPrecision,
+        };
+        let context =
+            pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+                .expect("real GPU adapter for Film Damage parity");
+        let extent = EffectFrameExtent::new(61, 37);
+        let [width, height] = [extent.width(), extent.height()];
+        let space = WorkingColorSpace::LinearRec709;
+        let sampling = ImageSampling::new(
+            SampleAspectRatio::new(5, 4).unwrap(),
+            [Rational::new(3, 4), Rational::new(2, 3)],
+        )
+        .unwrap();
+        let mut pixels = spatial_test_pixels(width, height);
+        pixels[0] = [0.5, -0.1, 0.7, 0.0];
+        pixels[18 * width as usize + 24] = [4.5, 2.0, -0.2, 0.5];
+        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+            width,
+            height,
+            sampling,
+            color_space: space,
+            alpha: ColorFrameAlpha::StraightCoverage,
+            data: pixels.clone(),
+        });
+        let format = EffectValueFormat::new(
+            EffectWorkingPrecision::Float32,
+            EffectColorDomain::SceneLinearRgb,
+            ColorFrameAlpha::StraightCoverage,
+        );
+        let input = EffectFloatFrameView::new(extent, format, sampling, &pixels);
+        let kind = EffectType::FilmDamage;
+        for (blur, draws, grow) in [(0.0, 1, false), (0.9, 2, false), (0.9, 3, true)] {
+            let mut effect = instantiate_effect_node(kind.clone()).unwrap();
+            let mut set = |key: &str, value| {
+                effect
+                    .set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
+                    .unwrap();
+            };
+            set("blur", PropertyValue::Float(blur));
+            set("dirt_density", PropertyValue::Float(58.0));
+            set("vignette_tilt", PropertyValue::Float(0.8));
+            set("vignette_angle", PropertyValue::Float(-27.0));
+            for index in 1..=5 {
+                set(&format!("scratch_{index}_add"), PropertyValue::Bool(true));
+                set(
+                    &format!("scratch_{index}_enabled"),
+                    PropertyValue::Bool(true),
+                );
+                set(
+                    &format!("scratch_{index}_moving"),
+                    PropertyValue::Bool(true),
+                );
+                set(
+                    &format!("scratch_{index}_red"),
+                    PropertyValue::Float(0.12 * index as f32),
+                );
+                set(
+                    &format!("scratch_{index}_position"),
+                    PropertyValue::Float(0.14 * index as f32),
+                );
+                set(
+                    &format!("scratch_{index}_width"),
+                    PropertyValue::Float(0.10),
+                );
+            }
+            let mut chain = Vec::with_capacity(2);
+            if grow {
+                let kind = EffectType::GrowBounds;
+                let mut bounds = instantiate_effect_node(kind.clone()).unwrap();
+                bounds
+                    .set_static_value_by_parameter(
+                        &kind.parameter_id("pixels").unwrap(),
+                        PropertyValue::Float(2.0),
+                    )
+                    .unwrap();
+                chain.push(bounds);
+            }
+            chain.push(effect);
+            let graph =
+                compile_clip_effect_graph(&chain, &[], TimelineTime::new(-13, 24).unwrap(), space)
+                    .unwrap();
+            let pipeline = lower_effect_graph_to_gpu_pipeline(&graph)
+                .unwrap()
+                .with_image_sampling(sampling);
+            if !grow {
+                let dci =
+                    crate::spatial_driver::gpu_spatial_chain_plan(&pipeline, 4096, 2160).unwrap();
+                assert_eq!(dci.spatial_passes, draws);
+                assert_eq!(dci.scratch_texture_request(), 0);
+                let intermediate_bytes = u64::from(draws - 1) * 4096 * 2160 * 16;
+                assert_eq!(
+                    dci.scratch_bytes,
+                    intermediate_bytes + crate::film_damage_gpu::FILM_DAMAGE_CONTROL_BYTES
+                );
+            }
+            let reference = apply_compiled_effect_graph_rgba_f32(input, &graph, 0).unwrap();
+            let bounds = graph.output_raster_bounds(extent).unwrap();
+            assert_eq!(reference.extent(), bounds.extent());
+            if !grow {
+                assert!(max_spatial_float_error(reference.pixels(), &pixels) > 0.1);
+            }
+            let mut layer = spatial_test_layer(&frame);
+            let [x, y] = bounds.origin();
+            layer.transform[2] = -x as f32;
+            layer.transform[5] = -y as f32;
+            let (actual, diagnostics) = readback_spatial_test_composite_with_diagnostics(
+                &context,
+                &[GpuCompositeSpatialLayer { layer, spatial_plan: Some(&pipeline) }],
+                bounds.extent().width(),
+                bounds.extent().height(),
+                space,
+            );
+            let associate = |values: &[[f32; 4]]| {
+                values
+                    .iter()
+                    .map(|&[r, g, b, alpha]| [r * alpha, g * alpha, b * alpha, alpha])
+                    .collect::<Vec<_>>()
+            };
+            let error =
+                max_spatial_float_error(&associate(reference.pixels()), &associate(&actual));
+            eprintln!("Film Damage {draws} draws: associated Float32 maximum error {error:.9e}");
+            assert!(error <= 1.0e-4);
+            assert_eq!(diagnostics.spatial_effect_passes, u64::from(draws));
+            assert_eq!(diagnostics.cpu_fallback_composites, 0);
+        }
     }
 
     #[test]

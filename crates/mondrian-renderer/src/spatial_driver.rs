@@ -416,6 +416,25 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     }
                     paint_packets.insert(stages.len(), std::sync::Arc::new(packet));
                     0
+                } else if let EffectGpuSpatialPass::FilmDamage { grade, sampling } = pass {
+                    if sampling.is_none() {
+                        return Err(GpuSpatialChainBlocker::UnsupportedPass {
+                            pass: pass.name(),
+                            detail: "Film Damage requires image sampling".into(),
+                        });
+                    }
+                    let raster_bytes = u64::from(output.width())
+                        .saturating_mul(u64::from(output.height()))
+                        .saturating_mul(GPU_SPATIAL_BYTES_PER_PIXEL);
+                    let intermediate = u64::from(grade.has_blur());
+                    let scratch = raster_bytes
+                        .saturating_mul(intermediate)
+                        .saturating_add(crate::film_damage_gpu::FILM_DAMAGE_CONTROL_BYTES);
+                    direct_working_bytes = direct_working_bytes
+                        .saturating_add(raster_bytes.saturating_mul(2).saturating_add(scratch));
+                    direct_scratch_bytes = direct_scratch_bytes.saturating_add(scratch);
+                    minimum_draw_passes = 1 + u32::from(grade.has_blur());
+                    0
                 } else if let EffectGpuSpatialPass::AdvancedLightning { grade, sampling } = pass {
                     if sampling.is_none() {
                         return Err(GpuSpatialChainBlocker::UnsupportedPass {
