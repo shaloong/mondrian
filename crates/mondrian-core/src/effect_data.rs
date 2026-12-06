@@ -329,6 +329,8 @@ pub enum EffectType {
     Paint,
     FilmDamage,
     CleanPlate,
+    /// Detects isolated defective pixels and applies local repair patches.
+    DeadPixelFixer,
 }
 
 impl EffectType {
@@ -402,6 +404,7 @@ impl EffectType {
             Self::Paint => "builtin.paint".to_string(),
             Self::FilmDamage => "builtin.film_damage".to_string(),
             Self::CleanPlate => "builtin.clean_plate".to_string(),
+            Self::DeadPixelFixer => "builtin.dead_pixel_fixer".to_string(),
             Self::CompoundBlur => "builtin.compound_blur".to_string(),
             Self::Texturize => "builtin.texturize".to_string(),
             Self::PictureInPicture => "builtin.picture_in_picture".to_string(),
@@ -581,6 +584,7 @@ impl EffectType {
             "builtin.paint" => Self::Paint,
             "builtin.film_damage" => Self::FilmDamage,
             "builtin.clean_plate" => Self::CleanPlate,
+            "builtin.dead_pixel_fixer" => Self::DeadPixelFixer,
             "builtin.compound_blur" => Self::CompoundBlur,
             "builtin.texturize" => Self::Texturize,
             "builtin.picture_in_picture" => Self::PictureInPicture,
@@ -763,6 +767,7 @@ impl EffectType {
             Self::Paint => "绘画",
             Self::FilmDamage => "胶片损坏",
             Self::CleanPlate => "清洁板",
+            Self::DeadPixelFixer => "坏点修复",
             Self::CompoundBlur => "复合模糊",
             Self::Texturize => "纹理化",
             Self::PictureInPicture => "画中画",
@@ -947,6 +952,7 @@ impl EffectType {
             Self::Paint => vec!["风格化"],
             Self::FilmDamage => vec!["胶片质感"],
             Self::CleanPlate => vec!["抠像"],
+            Self::DeadPixelFixer => vec!["修复"],
             Self::CompoundBlur => vec!["模糊与锐化"],
             Self::Texturize => vec!["风格化"],
             Self::PictureInPicture => vec!["变换"],
@@ -1117,6 +1123,7 @@ impl EffectType {
             Self::Paint => "paint".to_string(),
             Self::FilmDamage => "film_damage".to_string(),
             Self::CleanPlate => "clean_plate".to_string(),
+            Self::DeadPixelFixer => "dead_pixel_fixer".to_string(),
             Self::CompoundBlur => "compound_blur".to_string(),
             Self::Texturize => "texturize".to_string(),
             Self::PictureInPicture => "picture_in_picture".to_string(),
@@ -1670,6 +1677,7 @@ impl crate::AuthoringFootprint for EffectType {
             Self::Paint => Ok(()),
             Self::FilmDamage => Ok(()),
             Self::CleanPlate => Ok(()),
+            Self::DeadPixelFixer => Ok(()),
             Self::CompoundBlur => Ok(()),
             Self::Texturize => Ok(()),
             Self::PictureInPicture => Ok(()),

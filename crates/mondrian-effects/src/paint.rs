@@ -17,6 +17,10 @@ pub use author::{
     PaintAuthoringError, PaintBlendMode, PaintOptions, PaintStroke, PaintStrokes, PaintToolKind,
     StrokeDuration,
 };
+pub(crate) use raster::tiles::{
+    tile_scratch_bytes as ordered_tile_scratch_bytes, PaintGrid as OrderedTileGrid,
+    PaintTiles as OrderedTiles, StampBounds as TileSupport, TILE_EDGE as ORDERED_TILE_EDGE,
+};
 use raster::{PaintBlend, PaintGrid, PaintStyle, PaintTool, Stroke, Tip};
 pub use raster::{PaintGpuPacket, PaintRasterError};
 

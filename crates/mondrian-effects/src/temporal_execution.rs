@@ -1188,6 +1188,8 @@ pub enum EffectTemporalExecutionError {
     /// Paint geometry or tiled coverage could not be materialized.
     #[error("temporal Paint raster failed: {0:?}")]
     Paint(#[from] crate::paint::PaintRasterError),
+    #[error(transparent)]
+    DeadPixelFixer(#[from] crate::dead_pixel_fixer::DeadPixelFixerError),
     /// Video Collage needs the complete source grid and one address per cell.
     #[error(transparent)]
     VideoCollage(#[from] crate::VideoCollageError),
@@ -2912,6 +2914,31 @@ impl<'a> ScalarTemporalEvaluator<'a> {
                                     &mut || processor_input_checkpoint(self.request, control),
                                 )?
                             }
+                            crate::EffectRenderOp::DeadPixelFixer { grade } => {
+                                let input =
+                                    self.temporal_program.address_for_input(context, input)?;
+                                let pixels = self.take_value(input)?;
+                                if !self.raster_region.is_full_frame() {
+                                    return Err(
+                                        EffectTemporalExecutionError::UnsupportedRenderOperation {
+                                            op: "dead_pixel_fixer",
+                                        },
+                                    );
+                                }
+                                let extent = self.request.frame_extent;
+                                self.working.ensure_transient(
+                                    self.working.frame_bytes.saturating_mul(2).saturating_add(
+                                        grade.scratch_bytes(extent.width(), extent.height()),
+                                    ),
+                                )?;
+                                grade.render_cpu(
+                                    &pixels,
+                                    extent,
+                                    crate::EffectRasterBounds::from_extent(extent),
+                                    self.request.sampling,
+                                    &mut || processor_input_checkpoint(self.request, control),
+                                )?
+                            }
                             op => {
                                 let input =
                                     self.temporal_program.address_for_input(context, input)?;
@@ -4173,6 +4200,7 @@ fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::CameraLensBlur { .. } => "camera_lens_blur",
         crate::EffectRenderOp::AdvancedLightning { .. } => "advanced_lightning",
         crate::EffectRenderOp::Paint { .. } => "paint",
+        crate::EffectRenderOp::DeadPixelFixer { .. } => "dead_pixel_fixer",
         crate::EffectRenderOp::FilmDamage { .. } => "film_damage",
         crate::EffectRenderOp::LightingEffects { .. } => "lighting_effects",
         crate::EffectRenderOp::VideoCollage { .. } => "video_collage",

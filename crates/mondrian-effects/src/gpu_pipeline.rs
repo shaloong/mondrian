@@ -550,6 +550,11 @@ pub enum EffectGpuSpatialPass {
         grade: Arc<crate::paint::PaintFrame>,
         sampling: Option<mondrian_core::ImageSampling>,
     },
+    /// Repairs isolated pixels and explicit patches from the original raster.
+    DeadPixelFixer {
+        grade: Arc<crate::dead_pixel_fixer::DeadPixelGrade>,
+        sampling: Option<mondrian_core::ImageSampling>,
+    },
     /// Associated softening followed by optical and emulsion defects.
     FilmDamage {
         grade: Arc<crate::film_damage::FilmDamage>,
@@ -708,6 +713,7 @@ impl EffectGpuSpatialPass {
             Self::CameraLensBlur { .. } => "camera_lens_blur",
             Self::AdvancedLightning { .. } => "advanced_lightning",
             Self::Paint { .. } => "paint",
+            Self::DeadPixelFixer { .. } => "dead_pixel_fixer",
             Self::FilmDamage { .. } => "film_damage",
             Self::LightingEffects { .. } => "lighting_effects",
             Self::VideoCollage { .. } => "video_collage",
@@ -843,6 +849,7 @@ impl EffectGpuSpatialPass {
             | Self::CameraLensBlur { .. }
             | Self::AdvancedLightning { .. }
             | Self::Paint { .. }
+            | Self::DeadPixelFixer { .. }
             | Self::FilmDamage { .. }
             | Self::LightingEffects { .. }
             | Self::VideoCollage { .. } => u32::MAX,
@@ -972,6 +979,7 @@ impl EffectGpuSpatialPass {
             | Self::CameraLensBlur { .. }
             | Self::AdvancedLightning { .. }
             | Self::Paint { .. }
+            | Self::DeadPixelFixer { .. }
             | Self::FilmDamage { .. }
             | Self::LightingEffects { .. }
             | Self::VideoCollage { .. } => u32::MAX,
@@ -1220,6 +1228,7 @@ impl CompiledEffectGpuPipeline {
                         | EffectGpuSpatialPass::CameraLensBlur { .. }
                         | EffectGpuSpatialPass::AdvancedLightning { .. }
                         | EffectGpuSpatialPass::Paint { .. }
+                        | EffectGpuSpatialPass::DeadPixelFixer { .. }
                         | EffectGpuSpatialPass::FilmDamage { .. }
                         | EffectGpuSpatialPass::LightingEffects { .. }
                         | EffectGpuSpatialPass::VideoCollage { .. }
@@ -1246,6 +1255,7 @@ impl CompiledEffectGpuPipeline {
                     | EffectGpuSpatialPass::CameraLensBlur { sampling: value, .. }
                     | EffectGpuSpatialPass::AdvancedLightning { sampling: value, .. }
                     | EffectGpuSpatialPass::Paint { sampling: value, .. }
+                    | EffectGpuSpatialPass::DeadPixelFixer { sampling: value, .. }
                     | EffectGpuSpatialPass::FilmDamage { sampling: value, .. }
                     | EffectGpuSpatialPass::LightingEffects { sampling: value, .. }
                     | EffectGpuSpatialPass::VideoCollage { sampling: value, .. }
@@ -1784,6 +1794,9 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
         }
         EffectRenderOp::Paint { grade } => {
             Some(EffectGpuSpatialPass::Paint { grade: Arc::clone(grade), sampling: None })
+        }
+        EffectRenderOp::DeadPixelFixer { grade } => {
+            Some(EffectGpuSpatialPass::DeadPixelFixer { grade: Arc::clone(grade), sampling: None })
         }
         EffectRenderOp::FilmDamage { grade } => {
             Some(EffectGpuSpatialPass::FilmDamage { grade: Arc::clone(grade), sampling: None })

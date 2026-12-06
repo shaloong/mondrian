@@ -260,6 +260,8 @@ pub enum EffectFloatExecutionError {
     ParticleSystem(crate::particle_system::ParticleError),
     /// The full-frame Paint pass could not prepare its brush layout.
     Paint(crate::paint::PaintRasterError),
+    /// Sensor defect detection or patch preparation failed.
+    DeadPixelFixer(crate::dead_pixel_fixer::DeadPixelFixerError),
     /// A Video Collage source or cell geometry violates the compiled plan.
     VideoCollage(crate::VideoCollageError),
     /// The graph contains a node shape or render op that cannot execute in float.
@@ -298,6 +300,12 @@ impl From<crate::VideoCollageError> for EffectFloatExecutionError {
 impl From<crate::paint::PaintRasterError> for EffectFloatExecutionError {
     fn from(error: crate::paint::PaintRasterError) -> Self {
         Self::Paint(error)
+    }
+}
+
+impl From<crate::dead_pixel_fixer::DeadPixelFixerError> for EffectFloatExecutionError {
+    fn from(error: crate::dead_pixel_fixer::DeadPixelFixerError) -> Self {
+        Self::DeadPixelFixer(error)
     }
 }
 
@@ -2068,6 +2076,13 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
                     outputs.insert(node.id, output);
                     continue;
                 }
+                if let EffectRenderOp::DeadPixelFixer { grade } = op {
+                    let output = crate::dead_pixel_fixer::execute_dead_pixel_node(
+                        source, extent, grade, control,
+                    )?;
+                    outputs.insert(node.id, output);
+                    continue;
+                }
                 if let EffectRenderOp::FilmDamage { grade } = op {
                     let output = crate::film_damage::apply_film_damage_controlled(
                         source, extent, **grade, control,
@@ -3453,6 +3468,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::CameraLensBlur { .. } => "camera_lens_blur",
         EffectRenderOp::AdvancedLightning { .. } => "advanced_lightning",
         EffectRenderOp::Paint { .. } => "paint",
+        EffectRenderOp::DeadPixelFixer { .. } => "dead_pixel_fixer",
         EffectRenderOp::FilmDamage { .. } => "film_damage",
         EffectRenderOp::LightingEffects { .. } => "lighting_effects",
         EffectRenderOp::VideoCollage { .. } => "video_collage",

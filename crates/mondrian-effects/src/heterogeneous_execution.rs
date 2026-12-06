@@ -2629,6 +2629,9 @@ pub enum PreparedHeterogeneousEffectWorkError {
     /// The Paint node could not produce a full Float32 raster.
     #[error("heterogeneous Paint execution failed: {0:?}")]
     Paint(crate::EffectFloatExecutionError),
+    /// The repair node could not produce a full Float32 raster.
+    #[error("heterogeneous Dead Pixel Fixer execution failed: {0:?}")]
+    DeadPixelFixer(crate::EffectFloatExecutionError),
     /// Film Damage could not prepare its complete output raster.
     #[error("heterogeneous Film Damage execution failed: {0:?}")]
     FilmDamage(crate::EffectFloatExecutionError),
@@ -3090,6 +3093,7 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         EffectRenderOp::Paint { .. } => 169,
         EffectRenderOp::FilmDamage { .. } => 170,
         EffectRenderOp::CleanPlate { .. } => 171,
+        EffectRenderOp::DeadPixelFixer { .. } => 172,
         EffectRenderOp::CompoundBlur { .. } => 149,
         EffectRenderOp::Texturize { .. } => 150,
         EffectRenderOp::PictureInPicture { .. } => 152,
@@ -3960,6 +3964,21 @@ fn execute_cpu_dag_prefix(
                 let result = crate::paint::execute_paint_node(primary, extent, &grade, control);
                 heterogeneous_processor_checkpoint(control, generation)?;
                 result.map_err(PreparedHeterogeneousEffectWorkError::Paint)?
+            }
+            EffectGraphNodeKind::UnaryEffect {
+                op: EffectRenderOp::DeadPixelFixer { grade },
+                ..
+            }
+            | EffectGraphNodeKind::DomainEffect {
+                op: EffectRenderOp::DeadPixelFixer { grade },
+                ..
+            } => {
+                let primary = take_single_cpu_input(&mut inputs, dispatch.node)?;
+                let result = crate::dead_pixel_fixer::execute_dead_pixel_node(
+                    primary, extent, &grade, control,
+                );
+                heterogeneous_processor_checkpoint(control, generation)?;
+                result.map_err(PreparedHeterogeneousEffectWorkError::DeadPixelFixer)?
             }
             EffectGraphNodeKind::UnaryEffect {
                 op: EffectRenderOp::FilmDamage { grade }, ..
@@ -5902,6 +5921,7 @@ fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::CameraLensBlur { .. }
             | crate::EffectRenderOp::AdvancedLightning { .. }
             | crate::EffectRenderOp::Paint { .. }
+            | crate::EffectRenderOp::DeadPixelFixer { .. }
             | crate::EffectRenderOp::FilmDamage { .. }
             | crate::EffectRenderOp::LightingEffects { .. }
             | crate::EffectRenderOp::DisplacementMap { .. }

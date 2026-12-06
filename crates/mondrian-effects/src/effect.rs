@@ -4,6 +4,7 @@ mod advanced_lightning;
 mod calculations;
 mod camera_lens_blur;
 mod clean_plate;
+mod dead_pixel_fixer;
 pub(crate) mod denoise;
 mod film_damage;
 mod light_rays;
@@ -1561,6 +1562,10 @@ pub enum EffectRenderOp {
     CleanPlate {
         grade: crate::clean_plate::CleanPlateGrade,
     },
+    /// Fixes isolated source pixels and applies author-ordered patches.
+    DeadPixelFixer {
+        grade: Arc<crate::dead_pixel_fixer::DeadPixelGrade>,
+    },
     /// Refract through a source-local or independent bump map.
     Glass {
         grade: crate::GlassGrade,
@@ -2110,6 +2115,9 @@ impl std::fmt::Debug for EffectRenderOp {
             }
             Self::CleanPlate { grade } => {
                 formatter.debug_struct("CleanPlate").field("grade", grade).finish()
+            }
+            Self::DeadPixelFixer { grade } => {
+                formatter.debug_struct("DeadPixelFixer").field("grade", grade).finish()
             }
             Self::Glass { grade, lighting, projection } => formatter
                 .debug_struct("Glass")
@@ -3324,6 +3332,10 @@ impl EffectRenderOp {
                 171u8.hash(state);
                 grade.hash(state);
             }
+            EffectRenderOp::DeadPixelFixer { grade } => {
+                172u8.hash(state);
+                grade.hash(state);
+            }
             EffectRenderOp::Calculations { grade } => {
                 162u8.hash(state);
                 grade.hash_state(state);
@@ -3663,6 +3675,7 @@ impl EffectRenderOp {
             EffectRenderOp::Paint { grade } => grade.estimated_cost(),
             EffectRenderOp::FilmDamage { grade } => 1 + u32::from(grade.has_blur()),
             EffectRenderOp::CleanPlate { .. } => 1,
+            EffectRenderOp::DeadPixelFixer { grade } => grade.estimated_cost(),
             EffectRenderOp::VideoCollage { .. } => 8,
             EffectRenderOp::DustScratches { .. } => 4,
             // Three passes, four when the chatter softening is enabled.
@@ -4257,7 +4270,7 @@ impl EffectDefinition {
     }
 }
 
-fn builtin_effect_types() -> [EffectType; 173] {
+fn builtin_effect_types() -> [EffectType; 174] {
     [
         EffectType::BasicCorrection,
         EffectType::WhiteBalance,
@@ -4424,6 +4437,7 @@ fn builtin_effect_types() -> [EffectType; 173] {
         EffectType::Paint,
         EffectType::FilmDamage,
         EffectType::CleanPlate,
+        EffectType::DeadPixelFixer,
         EffectType::CompoundBlur,
         EffectType::Texturize,
         EffectType::PictureInPicture,
@@ -4712,6 +4726,9 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
         EffectType::Paint => paint::define_properties(&mut properties, &effect_type),
         EffectType::FilmDamage => film_damage::define_properties(&mut properties, &effect_type),
         EffectType::CleanPlate => clean_plate::define_properties(&mut properties, &effect_type),
+        EffectType::DeadPixelFixer => {
+            dead_pixel_fixer::define_properties(&mut properties, &effect_type)
+        }
         EffectType::CameraLensBlur => {
             camera_lens_blur::define_properties(&mut properties, &effect_type)
         }
@@ -18848,6 +18865,8 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::Paint, key) => paint::parameter_unit(key),
         (EffectType::FilmDamage, key) => film_damage::parameter_unit(key),
         (EffectType::CleanPlate, "edge_extension") => ParameterUnit::Pixels,
+        (EffectType::DeadPixelFixer, "patch_size") => ParameterUnit::Pixels,
+        (EffectType::DeadPixelFixer, "patch_feather") => ParameterUnit::Percent,
         (EffectType::AdvancedLightning, "origin" | "context" | "forking" | "decay_main_core") => {
             ParameterUnit::Normalized
         }
@@ -19663,7 +19682,10 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
         },
-        EffectType::Paint | EffectType::FilmDamage | EffectType::AdvancedLightning => {
+        EffectType::Paint
+        | EffectType::FilmDamage
+        | EffectType::AdvancedLightning
+        | EffectType::DeadPixelFixer => {
             EffectExecutionContract {
                 execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
                 // These passes derive their geometry from the full source raster.
@@ -20046,6 +20068,7 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
         EffectType::Paint => Some(paint::graph_builder()),
         EffectType::FilmDamage => Some(film_damage::graph_builder(effect_type)),
         EffectType::CleanPlate => Some(clean_plate::graph_builder(effect_type)),
+        EffectType::DeadPixelFixer => Some(dead_pixel_fixer::graph_builder(effect_type)),
         EffectType::BasicCorrection => {
             let exposure_id = builtin_parameter_id(effect_type, "exposure");
             let contrast_id = builtin_parameter_id(effect_type, "contrast");
@@ -30254,6 +30277,7 @@ fn builtin_display_name(effect_type: &EffectType) -> &'static str {
         EffectType::Paint => "绘画",
         EffectType::FilmDamage => "胶片损坏",
         EffectType::CleanPlate => "清洁板",
+        EffectType::DeadPixelFixer => "坏点修复",
         EffectType::CompoundBlur => "复合模糊",
         EffectType::Texturize => "纹理化",
         EffectType::PictureInPicture => "画中画",
@@ -31700,6 +31724,7 @@ mod tests {
             EffectType::Paint,
             EffectType::FilmDamage,
             EffectType::CleanPlate,
+            EffectType::DeadPixelFixer,
             EffectType::CompoundBlur,
             EffectType::Texturize,
             EffectType::PictureInPicture,

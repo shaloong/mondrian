@@ -3841,6 +3841,7 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         | EffectRenderOp::LightingEffects { .. }
         | EffectRenderOp::AdvancedLightning { .. }
         | EffectRenderOp::Paint { .. }
+        | EffectRenderOp::DeadPixelFixer { .. }
         | EffectRenderOp::FilmDamage { .. }
         | EffectRenderOp::DifferenceMatte { .. } => EffectImplementationRequirements {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
@@ -4679,6 +4680,19 @@ fn compile_node_alpha_contracts(
                         image_scale_requirement = crate::EffectImageScaleRequirement::Unit;
                     }
                     binding.alpha_contract()
+                }
+                EffectGraphNodeKind::UnaryEffect {
+                    op: EffectRenderOp::DeadPixelFixer { grade },
+                    ..
+                }
+                | EffectGraphNodeKind::DomainEffect {
+                    op: EffectRenderOp::DeadPixelFixer { grade },
+                    ..
+                } => {
+                    if grade.requires_unit_sampling() {
+                        image_scale_requirement = crate::EffectImageScaleRequirement::Unit;
+                    }
+                    crate::EffectAlphaContract::COVERAGE_OPERATION
                 }
                 EffectGraphNodeKind::Blend { blend_mode: BlendMode::Normal, .. }
                 | EffectGraphNodeKind::MultiInput { blend_mode: BlendMode::Normal, .. } => {

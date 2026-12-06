@@ -4,7 +4,7 @@ pub const TILE_EDGE: u32 = 32;
 const MAX_TILES: u32 = 262_144;
 const MAX_REFERENCES: u32 = 8 * 1024 * 1024;
 
-pub(super) fn tile_scratch_bytes([width, height]: [u32; 2]) -> usize {
+pub(crate) fn tile_scratch_bytes([width, height]: [u32; 2]) -> usize {
     let tiles = u64::from(width.div_ceil(TILE_EDGE))
         .saturating_mul(u64::from(height.div_ceil(TILE_EDGE)))
         .min(u64::from(MAX_TILES)) as usize;

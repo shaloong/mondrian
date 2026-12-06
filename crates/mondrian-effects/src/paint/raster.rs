@@ -5,7 +5,7 @@ mod brush;
 #[path = "composite.rs"]
 mod composite;
 #[path = "tiles.rs"]
-mod tiles;
+pub(super) mod tiles;
 
 use brush::{stamp_centers, BrushError};
 use composite::{apply_stroke, associate, erase, sample_clone, straighten};
