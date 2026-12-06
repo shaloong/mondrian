@@ -430,6 +430,7 @@ pub enum EffectGpuSpatialPass {
         grade: crate::SetChannelsGrade,
         sampling: crate::AuxiliarySampling,
         external_slot: Option<u32>,
+        require_same_extent: bool,
     },
     /// Blur the frame with a separately sampled picture as the per-pixel radius.
     CompoundBlur {
@@ -1037,7 +1038,20 @@ pub(crate) fn lower_auxiliary_spatial_pass(
             })
         }
         (EffectRenderOp::SetChannels { grade }, crate::AuxiliaryRole::Layer) => {
-            Some(EffectGpuSpatialPass::SetChannels { grade: *grade, sampling, external_slot })
+            Some(EffectGpuSpatialPass::SetChannels {
+                grade: *grade,
+                sampling,
+                external_slot,
+                require_same_extent: false,
+            })
+        }
+        (EffectRenderOp::CleanPlate { .. }, crate::AuxiliaryRole::Layer) => {
+            Some(EffectGpuSpatialPass::SetChannels {
+                grade: crate::clean_plate::plate_copy_grade(),
+                sampling,
+                external_slot,
+                require_same_extent: true,
+            })
         }
         (EffectRenderOp::Calculations { grade }, crate::AuxiliaryRole::Layer) => {
             Some(EffectGpuSpatialPass::Calculations { grade: *grade, sampling, external_slot })
@@ -1814,6 +1828,7 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
         EffectRenderOp::CompoundArithmetic { .. } => None,
         EffectRenderOp::Calculations { .. } => None,
         EffectRenderOp::SetChannels { .. } => None,
+        EffectRenderOp::CleanPlate { .. } => None,
         // Compound blur also reads a second raster, so a unary node has no slot
         // to lower; the auxiliary path supplies one.
         EffectRenderOp::CompoundBlur { .. } => None,

@@ -3,6 +3,7 @@
 mod advanced_lightning;
 mod calculations;
 mod camera_lens_blur;
+mod clean_plate;
 pub(crate) mod denoise;
 mod film_damage;
 mod light_rays;
@@ -1557,6 +1558,9 @@ pub enum EffectRenderOp {
     FilmDamage {
         grade: Arc<crate::film_damage::FilmDamage>,
     },
+    CleanPlate {
+        grade: crate::clean_plate::CleanPlateGrade,
+    },
     /// Refract through a source-local or independent bump map.
     Glass {
         grade: crate::GlassGrade,
@@ -2103,6 +2107,9 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::Paint { grade } => formatter.debug_struct("Paint").field("grade", grade).finish(),
             Self::FilmDamage { grade } => {
                 formatter.debug_struct("FilmDamage").field("grade", grade).finish()
+            }
+            Self::CleanPlate { grade } => {
+                formatter.debug_struct("CleanPlate").field("grade", grade).finish()
             }
             Self::Glass { grade, lighting, projection } => formatter
                 .debug_struct("Glass")
@@ -3313,6 +3320,10 @@ impl EffectRenderOp {
                 163u8.hash(state);
                 grade.hash_state(state);
             }
+            EffectRenderOp::CleanPlate { grade } => {
+                171u8.hash(state);
+                grade.hash(state);
+            }
             EffectRenderOp::Calculations { grade } => {
                 162u8.hash(state);
                 grade.hash_state(state);
@@ -3651,6 +3662,7 @@ impl EffectRenderOp {
             EffectRenderOp::LightingEffects { .. } => 35,
             EffectRenderOp::Paint { grade } => grade.estimated_cost(),
             EffectRenderOp::FilmDamage { grade } => 1 + u32::from(grade.has_blur()),
+            EffectRenderOp::CleanPlate { .. } => 1,
             EffectRenderOp::VideoCollage { .. } => 8,
             EffectRenderOp::DustScratches { .. } => 4,
             // Three passes, four when the chatter softening is enabled.
@@ -4245,7 +4257,7 @@ impl EffectDefinition {
     }
 }
 
-fn builtin_effect_types() -> [EffectType; 172] {
+fn builtin_effect_types() -> [EffectType; 173] {
     [
         EffectType::BasicCorrection,
         EffectType::WhiteBalance,
@@ -4411,6 +4423,7 @@ fn builtin_effect_types() -> [EffectType; 172] {
         EffectType::LightingEffects,
         EffectType::Paint,
         EffectType::FilmDamage,
+        EffectType::CleanPlate,
         EffectType::CompoundBlur,
         EffectType::Texturize,
         EffectType::PictureInPicture,
@@ -4698,6 +4711,7 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
         }
         EffectType::Paint => paint::define_properties(&mut properties, &effect_type),
         EffectType::FilmDamage => film_damage::define_properties(&mut properties, &effect_type),
+        EffectType::CleanPlate => clean_plate::define_properties(&mut properties, &effect_type),
         EffectType::CameraLensBlur => {
             camera_lens_blur::define_properties(&mut properties, &effect_type)
         }
@@ -18833,6 +18847,7 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::LightingEffects, key) => lighting_effects::parameter_unit(key),
         (EffectType::Paint, key) => paint::parameter_unit(key),
         (EffectType::FilmDamage, key) => film_damage::parameter_unit(key),
+        (EffectType::CleanPlate, "edge_extension") => ParameterUnit::Pixels,
         (EffectType::AdvancedLightning, "origin" | "context" | "forking" | "decay_main_core") => {
             ParameterUnit::Normalized
         }
@@ -19027,6 +19042,7 @@ fn builtin_effect_definition(effect_type: EffectType) -> EffectDefinition {
                 | EffectType::DisplacementMap
                 | EffectType::Glass
                 | EffectType::VideoCollage
+                | EffectType::CleanPlate
                 | EffectType::DifferenceMatte
                 | EffectType::Blend
                 | EffectType::CompoundArithmetic
@@ -19372,6 +19388,13 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         EffectType::ChannelCombiner | EffectType::SetMatte => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             // Both inputs are sampled at the same output coordinate.
+            topology: EffectGraphTopology::GeneralDag,
+            ..cpu_linear
+        },
+        EffectType::CleanPlate => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            temporal_input: EffectTemporalInputExtent::UNBOUNDED,
+            roi_propagation: EffectRoiPropagation::FullFrame,
             topology: EffectGraphTopology::GeneralDag,
             ..cpu_linear
         },
@@ -20022,6 +20045,7 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
         EffectType::LightingEffects => Some(lighting_effects::graph_builder(effect_type)),
         EffectType::Paint => Some(paint::graph_builder()),
         EffectType::FilmDamage => Some(film_damage::graph_builder(effect_type)),
+        EffectType::CleanPlate => Some(clean_plate::graph_builder(effect_type)),
         EffectType::BasicCorrection => {
             let exposure_id = builtin_parameter_id(effect_type, "exposure");
             let contrast_id = builtin_parameter_id(effect_type, "contrast");
@@ -30229,6 +30253,7 @@ fn builtin_display_name(effect_type: &EffectType) -> &'static str {
         EffectType::LightingEffects => "光照效果",
         EffectType::Paint => "绘画",
         EffectType::FilmDamage => "胶片损坏",
+        EffectType::CleanPlate => "清洁板",
         EffectType::CompoundBlur => "复合模糊",
         EffectType::Texturize => "纹理化",
         EffectType::PictureInPicture => "画中画",
@@ -31674,6 +31699,7 @@ mod tests {
             EffectType::LightingEffects,
             EffectType::Paint,
             EffectType::FilmDamage,
+            EffectType::CleanPlate,
             EffectType::CompoundBlur,
             EffectType::Texturize,
             EffectType::PictureInPicture,

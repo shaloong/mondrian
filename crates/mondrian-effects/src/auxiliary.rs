@@ -414,6 +414,7 @@ pub(crate) fn supports_auxiliary_f32(op: &EffectRenderOp) -> bool {
             | EffectRenderOp::CompoundBlur { .. }
             | EffectRenderOp::Calculations { .. }
             | EffectRenderOp::SetChannels { .. }
+            | EffectRenderOp::CleanPlate { .. }
             | EffectRenderOp::Texturize { .. }
             | EffectRenderOp::DisplacementMap { .. }
             | EffectRenderOp::ChannelCombiner { .. }
@@ -495,6 +496,9 @@ pub(crate) fn apply_auxiliary_effect_f32_region<E>(
 ) -> Result<bool, E> {
     if !region.is_valid_for(primary.len()) {
         return Ok(false);
+    }
+    if matches!(op, EffectRenderOp::CleanPlate { .. }) {
+        return crate::clean_plate::copy_plate_region(primary, region, frame, checkpoint);
     }
     if let EffectRenderOp::SetChannels { grade } = op {
         return crate::set_channels::apply_set_channels_auxiliary_controlled(

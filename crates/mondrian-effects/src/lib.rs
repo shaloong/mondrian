@@ -27,6 +27,7 @@ pub use displacement_map::{
 };
 pub mod advanced_lightning;
 pub mod camera_lens_blur;
+pub mod clean_plate;
 pub mod film_damage;
 pub mod glass;
 pub mod light_rays;
@@ -812,8 +813,8 @@ pub use posterize_time::{
     POSTERIZE_TIME_MIN_RATE, POSTERIZE_TIME_TIMESCALE,
 };
 pub use prepared::{
-    EffectDependencyCheckError, EffectProgramDependencyIdentity, PreparedEffectInput,
-    PreparedEffectProgram, PreparedEffectStack, PreparedGradeGraph,
+    EffectDependencyCheckError, EffectProgramDependencyIdentity, EffectVisualSourceWindow,
+    PreparedEffectInput, PreparedEffectProgram, PreparedEffectStack, PreparedGradeGraph,
 };
 pub use primary_grade::{AscCdlGrade, PrimariesGrade, PrimaryGradeError, WhiteBalanceGrade};
 pub use qualifier::{

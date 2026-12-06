@@ -1627,6 +1627,39 @@ impl CompiledEffectGraph {
         })
     }
 
+    /// Return the Definition stage and exact evaluated controls for a reduced plate slot.
+    /// The window's reference pictures are owned by the host and do not occupy graph slots.
+    pub fn clean_plate_binding(
+        &self,
+        slot: u32,
+    ) -> Option<(
+        &CompiledEffectStageBinding,
+        crate::clean_plate::CleanPlateGrade,
+    )> {
+        self.schedule.ordered_nodes.iter().find_map(|id| {
+            let EffectGraphNodeKind::AuxiliaryEffect {
+                auxiliary,
+                op: EffectRenderOp::CleanPlate { grade },
+                ..
+            } = &self.graph.node(*id)?.kind
+            else {
+                return None;
+            };
+            let EffectGraphNodeKind::ExternalInput { slot: candidate, .. } =
+                self.graph.node(*auxiliary)?.kind
+            else {
+                return None;
+            };
+            if candidate != slot {
+                return None;
+            }
+            self.stage_bindings
+                .iter()
+                .find(|stage| stage.emitted_nodes().contains(id))
+                .map(|stage| (stage, *grade))
+        })
+    }
+
     /// Whether primary history/temporal execution remains necessary after the
     /// caller resolves the external auxiliary rasters. A closed native stage
     /// can declare an unbounded auxiliary retime without requesting primary
@@ -3174,6 +3207,34 @@ impl EffectGraphBuilderState {
         Ok(producer)
     }
 
+    pub(crate) fn append_clean_plate(
+        &mut self,
+        grade: crate::clean_plate::CleanPlateGrade,
+    ) -> Result<(), crate::EffectGraphBuildError> {
+        let slot = self.next_auxiliary_slot()?;
+        let alpha = mondrian_core::ColorFrameAlpha::StraightCoverage;
+        let format = crate::EffectValueFormat::new(
+            crate::EffectWorkingPrecision::Float32,
+            EffectColorDomain::SceneLinearRgb,
+            alpha,
+        );
+        let plate = self.append_external_input_with(
+            slot,
+            format,
+            mondrian_core::ColorFrameAlphaFormats::only(alpha),
+            EffectColorDomainContract::SCENE_LINEAR,
+            TimelineTime::ZERO,
+        );
+        self.current_output = self.add_auxiliary_effect(
+            self.current_output,
+            plate,
+            EffectRenderOp::CleanPlate { grade },
+            AuxiliaryRole::Layer,
+            crate::clean_plate::PLATE_SAMPLING,
+        );
+        Ok(())
+    }
+
     fn next_auxiliary_slot(&self) -> Result<u32, crate::EffectGraphBuildError> {
         let used = self
             .graph
@@ -3663,7 +3724,8 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         | EffectRenderOp::Blend { .. }
         | EffectRenderOp::CompoundArithmetic { .. }
         | EffectRenderOp::Calculations { .. }
-        | EffectRenderOp::SetChannels { .. } => EffectImplementationRequirements {
+        | EffectRenderOp::SetChannels { .. }
+        | EffectRenderOp::CleanPlate { .. } => EffectImplementationRequirements {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             // Both inputs are sampled at the same output coordinate, so the
             // pixel-local envelope stays exact.
@@ -4742,6 +4804,18 @@ fn auxiliary_slot_declarations(
                 let auxiliary = graph
                     .node(*auxiliary)
                     .ok_or(EffectGraphError::NonExternalAuxiliaryInput { node: node.id })?;
+                if matches!(op, EffectRenderOp::CleanPlate { .. })
+                    && (*role != AuxiliaryRole::Layer
+                        || *sampling != crate::clean_plate::PLATE_SAMPLING
+                        || !matches!(auxiliary.kind, EffectGraphNodeKind::ExternalInput {
+                            format, time_offset, ..
+                        } if format.precision() == crate::EffectWorkingPrecision::Float32
+                            && format.domain() == EffectColorDomain::SceneLinearRgb
+                            && format.alpha() == mondrian_core::ColorFrameAlpha::StraightCoverage
+                            && time_offset == TimelineTime::ZERO))
+                {
+                    return Err(EffectGraphError::InvalidAuxiliaryFormat { node: node.id });
+                }
                 if let EffectGraphNodeKind::ExternalInput { slot, .. } = auxiliary.kind {
                     declare(slot, *role, *sampling)?;
                 }

@@ -99,6 +99,71 @@ impl TrackingFrame {
             .with_coverage(rgba.chunks_exact(4).map(|pixel| pixel[3] > 0.0)))
     }
 
+    /// Produce a bounded analysis grid from a complete straight RGBA32F frame.
+    /// Each output cell averages covered source luminance weighted by alpha.
+    pub fn from_covered_rgba_f32_bounded(
+        width: u32,
+        height: u32,
+        rgba: &[[f32; 4]],
+        maximum_dimension: u32,
+    ) -> Result<Self, TrackingError> {
+        const MIN_EXTENT: u32 = 16;
+        if width.min(height).min(maximum_dimension) < MIN_EXTENT
+            || u64::from(width) * u64::from(height) != rgba.len() as u64
+        {
+            return Err(TrackingError::InvalidFrameExtent);
+        }
+        let longest = width.max(height);
+        if longest <= maximum_dimension {
+            return Self::from_covered_rgba_f32(width, height, rgba.as_flattened());
+        }
+        let scaled = |edge| {
+            ((u64::from(edge) * u64::from(maximum_dimension) / u64::from(longest)) as u32)
+                .max(MIN_EXTENT)
+        };
+        let (columns, rows) = (scaled(width), scaled(height));
+        let pixel_count = columns as usize * rows as usize;
+        let mut luminance = Vec::with_capacity(pixel_count);
+        let mut coverage = Vec::with_capacity(pixel_count);
+        let boundary = |index, extent, cells| {
+            (u64::from(index) * u64::from(extent) / u64::from(cells)) as usize
+        };
+        for row in 0..rows {
+            let top = boundary(row, height, rows);
+            let bottom = boundary(row + 1, height, rows);
+            for column in 0..columns {
+                let left = boundary(column, width, columns);
+                let right = boundary(column + 1, width, columns);
+                let mut weighted = 0.0;
+                let mut weight = 0.0;
+                for y in top..bottom {
+                    let start = y * width as usize;
+                    for &[r, g, b, a] in &rgba[start + left..start + right] {
+                        if ![r, g, b, a].into_iter().all(f32::is_finite) {
+                            return Err(TrackingError::NonFiniteFrame);
+                        }
+                        let alpha = f64::from(a.max(0.0));
+                        weighted +=
+                            (0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b))
+                                * alpha;
+                        weight += alpha;
+                    }
+                }
+                coverage.push(weight > 0.0);
+                luminance.push(if weight > 0.0 {
+                    (weighted / weight) as f32
+                } else {
+                    0.0
+                });
+            }
+        }
+        let mut frame = Self::new(columns, rows, luminance)?;
+        if coverage.contains(&false) {
+            frame.coverage = Some(coverage);
+        }
+        Ok(frame)
+    }
+
     /// Build encoded analysis pixels with the same zero-coverage exclusion.
     pub fn from_covered_rgba8(width: u32, height: u32, rgba: &[u8]) -> Result<Self, TrackingError> {
         Ok(Self::from_rgba8(width, height, rgba)?
@@ -966,6 +1031,20 @@ pub fn transform_tracking_shape(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_tracking_luminance_excludes_hidden_color_from_reduction() {
+        let mut pixels = vec![[1000.0, -500.0, 300.0, 0.0]; 64 * 32];
+        pixels[0] = [1.0, 1.0, 1.0, 1.0];
+        pixels[1] = [3.0, 3.0, 3.0, 0.5];
+        let frame = TrackingFrame::from_covered_rgba_f32_bounded(64, 32, &pixels, 32).unwrap();
+        assert_eq!((frame.width(), frame.height()), (32, 16));
+        assert!((frame.sample(0, 0) - 5.0 / 3.0).abs() < 1e-6);
+        assert_eq!(frame.sample(1, 0), 0.0);
+        let coverage = frame.coverage.unwrap();
+        assert!(coverage[0]);
+        assert!(!coverage[1]);
+    }
 
     fn translated_texture(width: u32, height: u32, dx: i32, dy: i32) -> TrackingFrame {
         let mut luma = vec![0.05; (width * height) as usize];

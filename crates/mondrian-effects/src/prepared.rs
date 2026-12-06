@@ -1334,6 +1334,14 @@ impl PreparedEffectInput {
     }
 }
 
+/// Additional author-grid samples needed by a downstream Clip history effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EffectVisualSourceWindow {
+    Selected,
+    ClipStart(usize),
+    WholeClip,
+}
+
 impl PreparedEffectProgram {
     /// Conservative history needed for earlier stages of this Clip.
     pub fn input_history_extent(
@@ -1383,6 +1391,21 @@ impl PreparedEffectProgram {
             EffectTemporalInputExtent,
         ),
     ) -> Result<(), EffectGraphBuildError> {
+        self.visit_visual_source_windows(|reference, offset, temporal, _| {
+            visit(reference, offset, temporal)
+        })
+    }
+
+    /// Visit upstream sources together with the author-grid windows that consume them.
+    pub fn visit_visual_source_windows(
+        &self,
+        mut visit: impl FnMut(
+            mondrian_core::VisualSourceReference,
+            TimelineTime,
+            EffectTemporalInputExtent,
+            EffectVisualSourceWindow,
+        ),
+    ) -> Result<(), EffectGraphBuildError> {
         let inner = &self.inner;
         let stacks = inner
             .grade_before
@@ -1393,6 +1416,7 @@ impl PreparedEffectProgram {
         let instances = stacks.flat_map(|stack| stack.instances.iter()).collect::<Vec<_>>();
         let mut downstream = TimelineTime::ZERO;
         let mut echo = EffectTemporalInputExtent::CURRENT_FRAME;
+        let mut window = EffectVisualSourceWindow::Selected;
         for instance in instances.into_iter().rev() {
             if instance.effect.effect_type == crate::EffectType::VideoCollage {
                 let mut local = TimelineTime::ZERO;
@@ -1409,7 +1433,7 @@ impl PreparedEffectProgram {
                     if reference == mondrian_core::VisualSourceReference::Unbound {
                         local = local.min(tile.offset);
                     } else {
-                        visit(reference, downstream, echo);
+                        visit(reference, downstream, echo, window);
                     }
                 }
                 downstream =
@@ -1421,7 +1445,7 @@ impl PreparedEffectProgram {
                         property.static_value()
                         && *reference != mondrian_core::VisualSourceReference::Unbound
                     {
-                        visit(*reference, downstream, echo);
+                        visit(*reference, downstream, echo, window);
                     }
                 }
                 if instance.effect.effect_type == crate::EffectType::Echo {
@@ -1432,6 +1456,38 @@ impl PreparedEffectProgram {
                             reason: error.to_string(),
                         },
                     )?;
+                }
+                if instance.effect.effect_type == crate::EffectType::CleanPlate {
+                    use mondrian_core::PropertyValue;
+                    let effect = &instance.effect;
+                    let id = |key| {
+                        effect.effect_type.parameter_id(key).expect("builtin Clean Plate parameter")
+                    };
+                    let alignment =
+                        effect.evaluate_enum_parameter(&id("alignment"), TimelineTime::ZERO);
+                    let local = if alignment.as_deref() == Some("frozen") {
+                        let limit = crate::clean_plate::CLEAN_PLATE_MAX_REFERENCES;
+                        let reference_count = id("reference_count");
+                        let animated = effect.properties.iter().any(|(_, property)| {
+                            property.descriptor.parameter_id() == &reference_count
+                                && property.is_enabled()
+                                && property.is_animated()
+                        });
+                        let authored_count =
+                            effect.evaluate_parameter(&reference_count, TimelineTime::ZERO);
+                        let count = match (animated, authored_count) {
+                            (false, Some(PropertyValue::Int(count)))
+                                if (1..=limit as i64).contains(&count) =>
+                            {
+                                count as usize
+                            }
+                            _ => limit,
+                        };
+                        EffectVisualSourceWindow::ClipStart(count)
+                    } else {
+                        EffectVisualSourceWindow::WholeClip
+                    };
+                    window = window.max(local);
                 }
             }
         }

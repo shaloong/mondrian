@@ -3505,6 +3505,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::CompoundArithmetic { .. } => "compound_arithmetic",
         EffectRenderOp::Calculations { .. } => "calculations",
         EffectRenderOp::SetChannels { .. } => "set_channels",
+        EffectRenderOp::CleanPlate { .. } => "clean_plate",
         EffectRenderOp::CompoundBlur { .. } => "compound_blur",
         EffectRenderOp::Texturize { .. } => "texturize",
         EffectRenderOp::PictureInPicture { .. } => "picture_in_picture",

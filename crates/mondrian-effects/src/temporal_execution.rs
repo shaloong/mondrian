@@ -4225,6 +4225,7 @@ fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::CompoundArithmetic { .. } => "compound_arithmetic",
         crate::EffectRenderOp::Calculations { .. } => "calculations",
         crate::EffectRenderOp::SetChannels { .. } => "set_channels",
+        crate::EffectRenderOp::CleanPlate { .. } => "clean_plate",
         crate::EffectRenderOp::CompoundBlur { .. } => "compound_blur",
         crate::EffectRenderOp::Texturize { .. } => "texturize",
         crate::EffectRenderOp::PictureInPicture { .. } => "picture_in_picture",

@@ -31,7 +31,7 @@ pub enum StabilizationLink {
 }
 
 impl StabilizationLink {
-    fn starts_segment(self) -> bool {
+    pub(crate) fn starts_segment(self) -> bool {
         matches!(
             self,
             Self::FirstFrame

@@ -328,6 +328,7 @@ pub enum EffectType {
     /// Replays timed brush strokes authored on a visual Clip.
     Paint,
     FilmDamage,
+    CleanPlate,
 }
 
 impl EffectType {
@@ -400,6 +401,7 @@ impl EffectType {
             Self::LightingEffects => "builtin.lighting_effects".to_string(),
             Self::Paint => "builtin.paint".to_string(),
             Self::FilmDamage => "builtin.film_damage".to_string(),
+            Self::CleanPlate => "builtin.clean_plate".to_string(),
             Self::CompoundBlur => "builtin.compound_blur".to_string(),
             Self::Texturize => "builtin.texturize".to_string(),
             Self::PictureInPicture => "builtin.picture_in_picture".to_string(),
@@ -578,6 +580,7 @@ impl EffectType {
             "builtin.lighting_effects" => Self::LightingEffects,
             "builtin.paint" => Self::Paint,
             "builtin.film_damage" => Self::FilmDamage,
+            "builtin.clean_plate" => Self::CleanPlate,
             "builtin.compound_blur" => Self::CompoundBlur,
             "builtin.texturize" => Self::Texturize,
             "builtin.picture_in_picture" => Self::PictureInPicture,
@@ -759,6 +762,7 @@ impl EffectType {
             Self::LightingEffects => "光照效果",
             Self::Paint => "绘画",
             Self::FilmDamage => "胶片损坏",
+            Self::CleanPlate => "清洁板",
             Self::CompoundBlur => "复合模糊",
             Self::Texturize => "纹理化",
             Self::PictureInPicture => "画中画",
@@ -942,6 +946,7 @@ impl EffectType {
             Self::LightingEffects => vec!["光效"],
             Self::Paint => vec!["风格化"],
             Self::FilmDamage => vec!["胶片质感"],
+            Self::CleanPlate => vec!["抠像"],
             Self::CompoundBlur => vec!["模糊与锐化"],
             Self::Texturize => vec!["风格化"],
             Self::PictureInPicture => vec!["变换"],
@@ -1111,6 +1116,7 @@ impl EffectType {
             Self::LightingEffects => "lighting_effects".to_string(),
             Self::Paint => "paint".to_string(),
             Self::FilmDamage => "film_damage".to_string(),
+            Self::CleanPlate => "clean_plate".to_string(),
             Self::CompoundBlur => "compound_blur".to_string(),
             Self::Texturize => "texturize".to_string(),
             Self::PictureInPicture => "picture_in_picture".to_string(),
@@ -1663,6 +1669,7 @@ impl crate::AuthoringFootprint for EffectType {
             Self::LightingEffects => Ok(()),
             Self::Paint => Ok(()),
             Self::FilmDamage => Ok(()),
+            Self::CleanPlate => Ok(()),
             Self::CompoundBlur => Ok(()),
             Self::Texturize => Ok(()),
             Self::PictureInPicture => Ok(()),
