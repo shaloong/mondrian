@@ -54,6 +54,8 @@ pub(crate) enum EffectSpatialGpuError {
     VideoCollage(#[from] mondrian_effects::VideoCollageError),
     #[error(transparent)]
     FilmDamage(#[from] mondrian_effects::film_damage::FilmDamageError),
+    #[error(transparent)]
+    DeadPixelFixer(#[from] mondrian_effects::dead_pixel_fixer::DeadPixelFixerError),
 }
 
 /// Reusable pipelines for GPU spatial effect passes.
@@ -69,6 +71,7 @@ pub(crate) struct EffectSpatialGpu {
     camera_lens_blur: std::sync::OnceLock<crate::camera_lens_blur_gpu::CameraLensBlurGpu>,
     lighting_effects: std::sync::OnceLock<crate::lighting_effects_gpu::LightingEffectsGpu>,
     paint: std::sync::OnceLock<crate::paint_gpu::PaintGpu>,
+    dead_pixel_fixer: std::sync::OnceLock<crate::dead_pixel_fixer_gpu::DeadPixelFixerGpu>,
     advanced_lightning: std::sync::OnceLock<crate::advanced_lightning_gpu::AdvancedLightningGpu>,
     film_damage: std::sync::OnceLock<crate::film_damage_gpu::FilmDamageGpu>,
     video_collage: std::sync::OnceLock<crate::video_collage_gpu::VideoCollageGpu>,
@@ -2968,6 +2971,7 @@ impl EffectSpatialGpu {
             camera_lens_blur: std::sync::OnceLock::new(),
             lighting_effects: std::sync::OnceLock::new(),
             paint: std::sync::OnceLock::new(),
+            dead_pixel_fixer: std::sync::OnceLock::new(),
             advanced_lightning: std::sync::OnceLock::new(),
             film_damage: std::sync::OnceLock::new(),
             video_collage: std::sync::OnceLock::new(),
@@ -5012,6 +5016,7 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::CameraLensBlur { .. } => Ok(0),
             EffectGpuSpatialPass::LightingEffects { .. } => Ok(0),
             EffectGpuSpatialPass::Paint { .. } => Ok(0),
+            EffectGpuSpatialPass::DeadPixelFixer { .. } => Ok(0),
             EffectGpuSpatialPass::AdvancedLightning { .. } => Ok(0),
             EffectGpuSpatialPass::FilmDamage { .. } => Ok(0),
             EffectGpuSpatialPass::VideoCollage { .. } => Ok(0),
@@ -5260,6 +5265,19 @@ impl EffectSpatialGpu {
                 }
                 let output = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
                 self.record_paint(device, encoder, source, output, &packet)?;
+                return Ok(output.clone());
+            }
+            EffectGpuSpatialPass::DeadPixelFixer { grade, sampling } => {
+                let sampling = sampling.ok_or(EffectSpatialGpuError::MissingImageSampling)?;
+                let extent =
+                    mondrian_effects::EffectFrameExtent::new(source.width(), source.height());
+                let packet = grade.gpu_packet(
+                    extent,
+                    mondrian_effects::EffectRasterBounds::from_extent(extent),
+                    sampling,
+                )?;
+                let output = scratch.first().ok_or(EffectSpatialGpuError::EmptyFrame)?;
+                self.record_dead_pixel_fixer(device, encoder, source, output, &packet)?;
                 return Ok(output.clone());
             }
             EffectGpuSpatialPass::ParticleSystem { .. } => {
@@ -6555,6 +6573,19 @@ impl EffectSpatialGpu {
     ) -> Result<(), EffectSpatialGpuError> {
         self.paint
             .get_or_init(|| crate::paint_gpu::PaintGpu::new(device))
+            .record(device, encoder, source, output, packet)
+    }
+
+    pub(crate) fn record_dead_pixel_fixer(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
+        source: &wgpu::Texture,
+        output: &wgpu::Texture,
+        packet: &mondrian_effects::dead_pixel_fixer::DeadPixelGpuPacket,
+    ) -> Result<(), EffectSpatialGpuError> {
+        self.dead_pixel_fixer
+            .get_or_init(|| crate::dead_pixel_fixer_gpu::DeadPixelFixerGpu::new(device))
             .record(device, encoder, source, output, packet)
     }
 

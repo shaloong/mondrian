@@ -13,6 +13,7 @@ mod paint;
 mod power_window;
 
 use brush_input::BrushInput;
+pub use brush_input::ViewerRepairGuide;
 use clip_transform::ClipTransformEditor;
 pub use clip_transform::{ViewerClipTransform, ViewerClipTransformEdit};
 pub use mask_selection::ViewerMaskSelectionMode;
@@ -719,6 +720,12 @@ impl ViewerSurface {
         if let Some((transform, action)) = projection {
             self.brush_input = Some(BrushInput::new(transform));
             self.on_paint_stroke = Some(action);
+        }
+    }
+
+    pub fn set_repair_guides(&mut self, guides: Vec<ViewerRepairGuide>) {
+        if let Some(input) = &mut self.brush_input {
+            input.set_guides(guides);
         }
     }
 

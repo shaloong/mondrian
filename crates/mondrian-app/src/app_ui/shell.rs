@@ -3004,7 +3004,7 @@ fn update_viewer_widgets(
             configure_viewer_power_window(viewer, model.power_window.as_ref());
         }
         if paint_projection_changed {
-            configure_viewer_paint(viewer, model.paint);
+            configure_viewer_paint(viewer, model.paint.as_ref());
         }
         viewer.set_playback_frame_content_state(
             model.status.clone(),

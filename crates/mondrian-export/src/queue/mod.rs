@@ -19758,6 +19758,12 @@ mod tests {
         export_spatial_effect_matches_cpu(mondrian_effects::EffectType::Paint);
     }
 
+    #[test]
+    #[ignore = "real GPU Export Dead Pixel Fixer qualification; run independently"]
+    fn export_dead_pixel_fixer_replays_frozen_clone_patch_on_the_source_grid() {
+        export_spatial_effect_matches_cpu(mondrian_effects::EffectType::DeadPixelFixer);
+    }
+
     fn export_spatial_effect_matches_cpu(kind: mondrian_effects::EffectType) {
         use mondrian_core::mask_data::MaskParticipation;
         use mondrian_core::{
@@ -19838,6 +19844,23 @@ mod tests {
                 ("softness", PropertyValue::Float(2.75)),
                 ("displacement", PropertyValue::Float(22.0)),
             ]
+        } else if kind == EffectType::DeadPixelFixer {
+            use mondrian_effects::dead_pixel_fixer::{
+                PatchFill, PatchShape, RepairPatch, RepairPatches,
+            };
+            RepairPatches::try_from(vec![RepairPatch {
+                id: 1,
+                center: [0.25, 0.5],
+                size: [8.0, 8.0],
+                feather: 0.0,
+                shape: PatchShape::Rectangle,
+                fill: PatchFill::Clone { center: [0.82, 0.5] },
+                enabled: true,
+            }])
+            .unwrap()
+            .store_in_params(&mut effect.params)
+            .unwrap();
+            vec![("automatic", PropertyValue::Bool(false))]
         } else if kind == EffectType::Paint {
             use mondrian_effects::paint::{
                 PaintOptions, PaintStroke, PaintStrokes, StrokeDuration,
@@ -19960,6 +19983,13 @@ mod tests {
         assert!(cpu.chunks_exact(4).any(|pixel| pixel[0] > 0 && pixel[3] == 255));
         if kind == EffectType::Paint {
             assert!(cpu.chunks_exact(4).any(|pixel| pixel[2] > pixel[0].saturating_add(80)));
+        }
+        if kind == EffectType::DeadPixelFixer {
+            let red = |x: usize| cpu[(11 * raster.width as usize + x) * 4];
+            assert!(
+                red(9) > red(14).saturating_add(20),
+                "clone patch should apply the brighter donor"
+            );
         }
         let max_error = cpu.iter().zip(&gpu).map(|(cpu, gpu)| cpu.abs_diff(*gpu)).max().unwrap();
         eprintln!(

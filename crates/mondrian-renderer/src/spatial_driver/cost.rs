@@ -506,6 +506,7 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "camera_lens_blur" => 120.0,
         "lighting_effects" => 30.0,
         "paint" => 35.0,
+        "dead_pixel_fixer" => 20.0,
         "advanced_lightning" => 18.0,
         "film_damage" => 24.0,
         // Up to three 32-tap integrals, each sampling two emitter levels.
@@ -568,6 +569,7 @@ fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "camera_lens_blur" => 600.0,
         "lighting_effects" => 170.0,
         "paint" => 180.0,
+        "dead_pixel_fixer" => 115.0,
         "advanced_lightning" => 130.0,
         "film_damage" => 145.0,
         "light_rays" => match pass {
@@ -734,6 +736,7 @@ mod tests {
             mask_path_strokes: Default::default(),
             particle_systems: Default::default(),
             paint_packets: Default::default(),
+            dead_pixel_packets: Default::default(),
             spatial_passes,
             point_stages,
             scratch_textures: usize::try_from(largest).unwrap_or(usize::MAX).saturating_add(1),

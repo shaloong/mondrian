@@ -112,5 +112,5 @@ pub use viewer_surface::{
     ViewerFrameContent, ViewerFrameImage, ViewerMaskOverlayStyle, ViewerMaskSelectionMode,
     ViewerPaintStrokeAction, ViewerPowerWindow, ViewerPowerWindowAction,
     ViewerPowerWindowBezierPoint, ViewerPowerWindowShape, ViewerPresentationGeometry,
-    ViewerStatusTone, ViewerSurface,
+    ViewerRepairGuide, ViewerStatusTone, ViewerSurface,
 };

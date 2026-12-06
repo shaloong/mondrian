@@ -6985,6 +6985,7 @@ impl GpuFrameCompositor {
                     let mask_path_stroke = chain.mask_path_strokes.get(&stage_index);
                     let particle_system = chain.particle_systems.get(&stage_index);
                     let paint_packet = chain.paint_packets.get(&stage_index);
+                    let dead_pixel_packet = chain.dead_pixel_packets.get(&stage_index);
                     if mask_path_stroke.is_some_and(|layout| layout.is_empty())
                         || particle_system.is_some_and(|layout| layout.is_empty())
                         || paint_packet.is_some_and(|packet| packet.is_empty())
@@ -7183,6 +7184,19 @@ impl GpuFrameCompositor {
                                     primary_extent,
                                     bump,
                                 },
+                            )
+                            .map_err(|error| GpuCompositeError::SpatialChainFailed {
+                                pass: pass.name(),
+                                detail: error.to_string(),
+                            })?;
+                    } else if let Some(packet) = dead_pixel_packet {
+                        self.spatial
+                            .record_dead_pixel_fixer(
+                                device,
+                                encoder,
+                                &current_texture,
+                                &output.resource().texture,
+                                packet,
                             )
                             .map_err(|error| GpuCompositeError::SpatialChainFailed {
                                 pass: pass.name(),
@@ -10895,6 +10909,7 @@ fn spatial_failure_pass(error: &crate::spatial_pass_gpu::EffectSpatialGpuError) 
         crate::spatial_pass_gpu::EffectSpatialGpuError::Glass(_) => "glass",
         crate::spatial_pass_gpu::EffectSpatialGpuError::VideoCollage(_) => "video_collage",
         crate::spatial_pass_gpu::EffectSpatialGpuError::FilmDamage(_) => "film_damage",
+        crate::spatial_pass_gpu::EffectSpatialGpuError::DeadPixelFixer(_) => "dead_pixel_fixer",
     }
 }
 
@@ -23280,6 +23295,116 @@ mod tests {
         let error = max_spatial_float_error(cpu.pixels(), &actual);
         eprintln!("Native Paint over transparent primary maximum Float32 error {error:.9e}");
         assert_spatial_chain_matches(cpu.pixels(), &actual);
+    }
+
+    #[test]
+    fn spatial_chain_dead_pixel_fixer_matches_cpu_for_detection_and_ordered_patches() {
+        use mondrian_core::{
+            ImageSampling, PropertyValue, Rational, SampleAspectRatio, TimelineTime,
+        };
+        use mondrian_effects::{
+            apply_compiled_effect_graph_rgba_f32, compile_clip_effect_graph,
+            dead_pixel_fixer::{PatchFill, PatchShape, RepairPatch, RepairPatches},
+            instantiate_effect_node, lower_effect_graph_to_gpu_pipeline, EffectFloatFrameView,
+            EffectType, EffectValueFormat, EffectWorkingPrecision,
+        };
+        let context =
+            pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+                .expect("real GPU adapter for dead pixel repair");
+        let [width, height] = [37, 29];
+        let extent = EffectFrameExtent::new(width, height);
+        let space = WorkingColorSpace::LinearRec709;
+        let mut pixels = spatial_test_pixels(width, height);
+        let hot = (width * 14 + 18) as usize;
+        pixels[hot] = [30.0, -30.0, 0.5, 0.6];
+        let format = EffectValueFormat::new(
+            EffectWorkingPrecision::Float32,
+            EffectColorDomain::SceneLinearRgb,
+            ColorFrameAlpha::StraightCoverage,
+        );
+        let kind = EffectType::DeadPixelFixer;
+        for (automatic, mask) in [(true, false), (false, false), (false, true)] {
+            let sampling = ImageSampling::new(
+                SampleAspectRatio::new(5, 4).unwrap(),
+                if automatic {
+                    [Rational::new(1, 1); 2]
+                } else {
+                    [Rational::new(3, 4), Rational::new(2, 3)]
+                },
+            )
+            .unwrap();
+            let mut node = instantiate_effect_node(kind.clone()).unwrap();
+            for (key, value) in [
+                ("automatic", PropertyValue::Bool(automatic)),
+                (
+                    "output",
+                    PropertyValue::Enum(if mask { "mask" } else { "final" }.into()),
+                ),
+            ] {
+                node.set_static_value_by_parameter(&kind.parameter_id(key).unwrap(), value)
+                    .unwrap();
+            }
+            if !automatic {
+                let patches = vec![
+                    RepairPatch {
+                        id: 1,
+                        center: [0.50, 0.50],
+                        size: [10.0, 12.0],
+                        feather: 0.3,
+                        shape: PatchShape::Ellipse,
+                        fill: PatchFill::Grid,
+                        enabled: true,
+                    },
+                    RepairPatch {
+                        id: 2,
+                        center: [0.52, 0.55],
+                        size: [8.0, 6.0],
+                        feather: 0.65,
+                        shape: PatchShape::Rectangle,
+                        fill: PatchFill::Clone { center: [0.72, 0.33] },
+                        enabled: true,
+                    },
+                ];
+                RepairPatches::try_from(patches)
+                    .unwrap()
+                    .store_in_params(&mut node.params)
+                    .unwrap();
+            }
+            let graph = compile_clip_effect_graph(&[node], &[], TimelineTime::ZERO, space).unwrap();
+            let pipeline = lower_effect_graph_to_gpu_pipeline(&graph)
+                .unwrap()
+                .with_image_sampling(sampling);
+            let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+                width,
+                height,
+                sampling,
+                color_space: space,
+                alpha: ColorFrameAlpha::StraightCoverage,
+                data: pixels.clone(),
+            });
+            let cpu = apply_compiled_effect_graph_rgba_f32(
+                EffectFloatFrameView::new(extent, format, sampling, &pixels),
+                &graph,
+                0,
+            )
+            .unwrap();
+            assert_ne!(cpu.pixels()[hot], pixels[hot]);
+            let (actual, diagnostics) = readback_spatial_test_composite_with_diagnostics(
+                &context,
+                &[GpuCompositeSpatialLayer {
+                    layer: spatial_test_layer(&frame),
+                    spatial_plan: Some(&pipeline),
+                }],
+                width,
+                height,
+                space,
+            );
+            assert_eq!(diagnostics.spatial_effect_passes, 1);
+            assert_eq!(diagnostics.cpu_fallback_composites, 0);
+            let error = max_spatial_float_error(cpu.pixels(), &actual);
+            eprintln!("Dead Pixel Fixer automatic={automatic} mask={mask}, Float32 maximum error {error:.9e}");
+            assert_spatial_chain_matches(cpu.pixels(), &actual);
+        }
     }
 
     #[test]

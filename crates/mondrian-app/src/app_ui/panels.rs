@@ -1041,10 +1041,101 @@ pub struct ViewerPanelModel {
     pub(super) paint: Option<ViewerPaintModel>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct ViewerPaintModel {
     capture: crate::app::paint_authoring::PaintCapture,
     overlay: ViewerClipTransform,
+    guides: Vec<mondrian_ui_widgets::ViewerRepairGuide>,
+    repair_geometry: Option<ViewerRepairGeometry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ViewerRepairGeometry {
+    source_extent: [f32; 2],
+    display_from_source: [f32; 6],
+}
+
+impl ViewerRepairGeometry {
+    fn media(geometry: mondrian_core::ResolvedPictureGeometry) -> Self {
+        let encoded = geometry.encoded_resolution();
+        let [width, height] = [encoded.width as f32, encoded.height as f32];
+        let [display_width, display_height] = geometry.display_extent().map(|value| value as f32);
+        let [a, b, tx, c, d, ty] = geometry.source_to_display_affine();
+        // Normalizing a cardinal orientation cancels the display scale.
+        let display_from_source = [
+            a * width / display_width,
+            b * height / display_width,
+            tx / display_width,
+            c * width / display_height,
+            d * height / display_height,
+            ty / display_height,
+        ]
+        .map(f32::round);
+        Self {
+            source_extent: [
+                width * geometry.sample_aspect_ratio().to_f64() as f32,
+                height,
+            ],
+            display_from_source,
+        }
+    }
+
+    fn source_point(self, [x, y]: [f32; 2]) -> [f32; 2] {
+        let [a, b, tx, c, d, ty] = self.display_from_source;
+        let [x, y] = [x - tx, y - ty];
+        // The linear part is orthogonal, so the inverse is its transpose.
+        [a * x + c * y, b * x + d * y]
+    }
+
+    fn guide(
+        self,
+        patch: mondrian_effects::dead_pixel_fixer::RepairPatch,
+    ) -> mondrian_ui_widgets::ViewerRepairGuide {
+        let [a, b, tx, c, d, ty] = self.display_from_source;
+        let [x, y] = patch.center;
+        let [w, h] = std::array::from_fn(|axis| patch.size[axis] / self.source_extent[axis]);
+        mondrian_ui_widgets::ViewerRepairGuide {
+            center: [a * x + b * y + tx, c * x + d * y + ty],
+            normalized_size: [a.abs() * w + b.abs() * h, c.abs() * w + d.abs() * h],
+            ellipse: patch.shape == mondrian_effects::dead_pixel_fixer::PatchShape::Ellipse,
+            enabled: patch.enabled,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dead_pixel_repair_guide_and_pointer_agree_on_rotated_anamorphic_media() {
+    use mondrian_core::{
+        PictureOrientation, PictureStreamMetadata, ResolvedPictureGeometry, SampleAspectRatio,
+    };
+    use mondrian_effects::dead_pixel_fixer::{PatchFill, PatchShape, RepairPatch};
+
+    let picture = ResolvedPictureGeometry::resolve_with_overrides(
+        mondrian_core::Resolution { width: 128, height: 64 },
+        PictureStreamMetadata {
+            sample_aspect_ratio: Some(SampleAspectRatio::new(2, 1).unwrap()),
+            orientation: PictureOrientation::RotateClockwise90,
+            ..Default::default()
+        },
+        Default::default(),
+    )
+    .unwrap();
+    let geometry = ViewerRepairGeometry::media(picture);
+    let patch = RepairPatch {
+        id: 1,
+        center: [0.25, 0.75],
+        size: [10.0, 8.0],
+        feather: 0.0,
+        shape: PatchShape::Rectangle,
+        fill: PatchFill::Grid,
+        enabled: true,
+    };
+    let guide = geometry.guide(patch);
+    assert_eq!(geometry.source_extent, [256.0, 64.0]);
+    assert_eq!(guide.center, [0.25, 0.25]);
+    assert_eq!(guide.normalized_size, [8.0 / 64.0, 10.0 / 256.0]);
+    assert_eq!(geometry.source_point(guide.center), patch.center);
 }
 
 /// App-owned identity plus domain-light Viewer geometry for one Power Window.
@@ -1312,8 +1403,10 @@ impl ViewerPanelModel {
             };
         let paint = viewer_paint_model(state, sequence);
         let status_detail = status_detail.or_else(|| {
-            paint.map(|model| {
-                if model.capture.needs_out_point() {
+            paint.as_ref().map(|model| {
+                if let Some(hint) = model.capture.repair_hint() {
+                    viewer_text(localizer, hint, "在 Viewer 上编辑坏点补丁。")
+                } else if model.capture.needs_out_point() {
                     viewer_text(
                         localizer,
                         "viewer-paint-custom-range-hint",
@@ -1557,7 +1650,41 @@ fn viewer_paint_model(state: &AppState, sequence: &Sequence) -> Option<ViewerPai
     if capture.clip != transform.clip_id || !transform.overlay.editable {
         return None;
     }
-    Some(ViewerPaintModel { capture, overlay: transform.overlay })
+    let repair_geometry = if capture.repair_hint().is_some() {
+        let (_, clip) = clip_for_selection(sequence, &state.primary_selected_clip()?)?;
+        let geometry = if clip.media_asset_id().is_some() {
+            ViewerRepairGeometry::media(viewer_media_picture_geometry(state, clip)?)
+        } else {
+            let owner = match clip.nested_sequence_id() {
+                Some(id) => state.sequences().iter().find(|child| child.id == id)?,
+                None => sequence,
+            };
+            let [width, height] = transform.overlay.frame_extent;
+            ViewerRepairGeometry {
+                source_extent: [
+                    width * owner.settings.pixel_aspect_ratio.ratio().unwrap_or(1.0),
+                    height,
+                ],
+                display_from_source: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            }
+        };
+        Some(geometry)
+    } else {
+        None
+    };
+    let guides = repair_geometry.map_or_else(Vec::new, |geometry| {
+        state
+            .repair_patch_guides(capture)
+            .into_iter()
+            .map(|patch| geometry.guide(patch))
+            .collect()
+    });
+    Some(ViewerPaintModel {
+        capture,
+        overlay: transform.overlay,
+        guides,
+        repair_geometry,
+    })
 }
 
 fn viewer_clip_transform_model(
@@ -1606,15 +1733,8 @@ fn viewer_clip_frame_extent(
     sequence: &Sequence,
     clip: &Clip,
 ) -> Option<[f32; 2]> {
-    let resolution = if let Some(asset_id) = clip.media_asset_id() {
-        let asset = state.asset_library()?.get_asset(asset_id).ok()??;
-        let video = asset.media_probe()?.primary_video()?;
-        let geometry = mondrian_core::ResolvedPictureGeometry::resolve_with_overrides(
-            mondrian_core::Resolution { width: video.width, height: video.height },
-            video.picture,
-            clip.media_interpretation()?.picture_overrides(),
-        )
-        .ok()?;
+    let resolution = if clip.media_asset_id().is_some() {
+        let geometry = viewer_media_picture_geometry(state, clip)?;
         let [width, height] = geometry.display_extent();
         [width as f32, height as f32]
     } else if let Some(child_id) = clip.nested_sequence_id() {
@@ -1633,6 +1753,20 @@ fn viewer_clip_frame_extent(
         .into_iter()
         .all(|extent| extent.is_finite() && extent > 0.0)
         .then_some(resolution)
+}
+
+fn viewer_media_picture_geometry(
+    state: &AppState,
+    clip: &Clip,
+) -> Option<mondrian_core::ResolvedPictureGeometry> {
+    let asset = state.asset_library()?.get_asset(clip.media_asset_id()?).ok()??;
+    let video = asset.media_probe()?.primary_video()?;
+    mondrian_core::ResolvedPictureGeometry::resolve_with_overrides(
+        mondrian_core::Resolution { width: video.width, height: video.height },
+        video.picture,
+        clip.media_interpretation()?.picture_overrides(),
+    )
+    .ok()
 }
 
 pub(super) fn viewer_power_window_model(
@@ -4158,13 +4292,30 @@ pub(super) fn configure_viewer_power_window(
     }
 }
 
-pub(super) fn configure_viewer_paint(surface: &mut ViewerSurface, model: Option<ViewerPaintModel>) {
+pub(super) fn configure_viewer_paint(
+    surface: &mut ViewerSurface,
+    model: Option<&ViewerPaintModel>,
+) {
     surface.replace_paint_projection(model.map(|model| {
         let capture = model.capture;
+        let extent = model.overlay.frame_extent;
+        let repair_geometry = model.repair_geometry;
         let action: Box<mondrian_ui_widgets::ViewerPaintStrokeAction> =
-            Box::new(move |path| capture.action(path));
+            Box::new(move |mut path| {
+                if let Some(geometry) = repair_geometry {
+                    for point in &mut path {
+                        *point = geometry.source_point(*point);
+                    }
+                    capture.action(path, geometry.source_extent)
+                } else {
+                    capture.action(path, extent)
+                }
+            });
         (model.overlay, action)
     }));
+    if let Some(model) = model {
+        surface.set_repair_guides(model.guides.clone());
+    }
 }
 
 fn viewer_panel(model: &ViewerPanelModel) -> ViewerSurface {
@@ -4206,7 +4357,7 @@ fn viewer_panel(model: &ViewerPanelModel) -> ViewerSurface {
     };
     let mut surface = surface;
     configure_viewer_power_window(&mut surface, model.power_window.as_ref());
-    configure_viewer_paint(&mut surface, model.paint);
+    configure_viewer_paint(&mut surface, model.paint.as_ref());
     if let Some(transform) = model.clip_transform.clone() {
         surface
             .with_clip_transform(transform.overlay)

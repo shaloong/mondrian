@@ -16,14 +16,28 @@ struct Draft {
     last: Point,
 }
 
+/// One source-local repair outline displayed over the Viewer image.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewerRepairGuide {
+    pub center: [f32; 2],
+    pub normalized_size: [f32; 2],
+    pub ellipse: bool,
+    pub enabled: bool,
+}
+
 pub(crate) struct BrushInput {
     transform: ViewerClipTransform,
     draft: Option<Draft>,
+    guides: Vec<ViewerRepairGuide>,
 }
 
 impl BrushInput {
     pub(crate) fn new(transform: ViewerClipTransform) -> Self {
-        Self { transform, draft: None }
+        Self { transform, draft: None, guides: Vec::new() }
+    }
+
+    pub(crate) fn set_guides(&mut self, guides: Vec<ViewerRepairGuide>) {
+        self.guides = guides;
     }
 
     pub(crate) fn is_drawing(&self) -> bool {
@@ -110,18 +124,50 @@ impl BrushInput {
     }
 
     pub(crate) fn paint(&self, ctx: &mut PaintContext, canvas: Rect, sequence_extent: [f32; 2]) {
+        let [width, height] = self.transform.frame_extent;
+        let forward_local =
+            |point| transformed_point(self.transform, canvas, sequence_extent, point);
+        for guide in &self.guides {
+            let [x, y] = [width * guide.center[0], height * guide.center[1]];
+            let [rx, ry] = [
+                guide.normalized_size[0] * width * 0.5,
+                guide.normalized_size[1] * height * 0.5,
+            ];
+            let mut outline = |from, to| {
+                let [a, b] = [forward_local(from), forward_local(to)];
+                ctx.encoder.draw_line(a, b, 3.0, Color::BLACK);
+                let ink = if guide.enabled {
+                    Color::WHITE
+                } else {
+                    Color::from_rgba8(160, 160, 160, 255)
+                };
+                ctx.encoder.draw_line(a, b, 1.0, ink);
+            };
+            if guide.ellipse {
+                const SEGMENTS: u32 = 24;
+                let point = |index| {
+                    let angle = (index as f32 / SEGMENTS as f32) * std::f32::consts::TAU;
+                    [x + angle.cos() * rx, y + angle.sin() * ry]
+                };
+                for index in 0..SEGMENTS {
+                    outline(point(index), point(index + 1));
+                }
+            } else {
+                let corners = [
+                    [x - rx, y - ry],
+                    [x + rx, y - ry],
+                    [x + rx, y + ry],
+                    [x - rx, y + ry],
+                ];
+                for index in 0..corners.len() {
+                    outline(corners[index], corners[(index + 1) % corners.len()]);
+                }
+            }
+        }
         let Some(draft) = &self.draft else {
             return;
         };
-        let [width, height] = self.transform.frame_extent;
-        let forward = |[x, y]: [f32; 2]| {
-            transformed_point(
-                self.transform,
-                canvas,
-                sequence_extent,
-                [width * x, height * y],
-            )
-        };
+        let forward = |[x, y]: [f32; 2]| forward_local([width * x, height * y]);
         for points in draft.path.windows(2) {
             let [a, b] = [forward(points[0]), forward(points[1])];
             ctx.encoder.draw_line(a, b, 3.0, Color::BLACK);
