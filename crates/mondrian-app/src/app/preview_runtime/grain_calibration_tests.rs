@@ -445,7 +445,9 @@ fn verify_production_preview_grain_calibration(verify_viewer_gpu: bool) {
             .iter()
             .find_map(|dependency| match dependency {
                 EvaluationDependency::GrainSource(key) => Some(key.decode.source().fingerprint()),
-                EvaluationDependency::MediaProducer(_) => None,
+                EvaluationDependency::MediaProducer(_) | EvaluationDependency::CleanPlate(_) => {
+                    None
+                }
             })
             .expect("the resolved plan retains its fixed grain source")
     };

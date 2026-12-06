@@ -91,7 +91,7 @@ use mondrian_renderer::{
         ProgramOutputBoundary, ProgramOutputModule, ProgramOutputRole, RenderColorStageDiagnostics,
         RenderColorStageGpuBlockerBreakdown, SourceColorModule, WorkingColorModule,
     },
-    color_report_vocab, execute_prepared_visual_closure,
+    color_report_vocab, execute_prepared_visual_closure, prepare_bound_clip_effect_input_closure,
     prepare_bound_visual_frame_closure_for_targets, prepare_decoded_cpu_source_frame,
     project_affine_to_sampled_extents, project_basic_title_transform, BasicTitleRasterizer,
     ColorFrameResidency, CpuColorFrame, GpuColorFrameHandle, GpuColorFrameReadbackPlan,
@@ -102,20 +102,21 @@ use mondrian_renderer::{
     GpuVisualSpatialPlan, GpuVisualTransitionInput, GpuWorkingFloatDecision,
     HeterogeneousCpuPrefixSource, HeterogeneousGpuCompletedEvidence,
     HeterogeneousGpuCompletedFrame, HeterogeneousGpuContinuationError,
-    HeterogeneousGpuContinuationRequest, HeterogeneousGpuContinuationRuntime, PreparedSourceFrame,
-    PreparedVisualChildCanvasPolicy, PreparedVisualExecutionAdapter, PreparedVisualExecutionError,
+    HeterogeneousGpuContinuationRequest, HeterogeneousGpuContinuationRuntime,
+    PreparedClipEffectInputSample, PreparedSourceFrame, PreparedVisualChildCanvasPolicy,
+    PreparedVisualExecutionAdapter, PreparedVisualExecutionError,
     PreparedVisualExecutionNodeInputs, PreparedVisualFrameClosure,
-    PreparedVisualFrameClosureRequest, PreparedVisualFrameEvaluation, PreparedVisualFrameNode,
-    PreparedVisualFrameNodeId, PreparedVisualFrameTarget, PreparedVisualMaterializationContract,
-    PreparedVisualNestedSample, PreparedVisualProgram, PreparedVisualProgramBinding,
-    RenderColorTransformGpuOptions, RenderGpuOutputExecutionResourceGrant,
-    SourceFramePreparationIntent, SpatialChainChoiceReason, TimelineAdjustmentLayer,
-    TimelineBasicTitlePlan, TimelineCompositeColorPathSummary, TimelineCompositeDiagnostics,
-    TimelineCompositeDomainBlockerBreakdown, TimelineCompositeElement,
-    TimelineCompositeLegacyBreakdown, TimelineCompositeOptions, TimelineCompositeScratch,
-    TimelineCpuCompositePrecision, TimelineCrossDissolveLayer, TimelineEffectColorRuntime,
-    TimelineEvaluationRequest, TimelineFrameExecutionRequest, TimelineMediaLayer,
-    TimelineMediaPlan, TimelineRenderPlanElement, TimelineSolidColorLayer,
+    PreparedVisualFrameClosureRequest, PreparedVisualFrameEvaluation,
+    PreparedVisualFrameInvocation, PreparedVisualFrameNode, PreparedVisualFrameNodeId,
+    PreparedVisualFrameTarget, PreparedVisualMaterializationContract, PreparedVisualNestedSample,
+    PreparedVisualProgram, PreparedVisualProgramBinding, RenderColorTransformGpuOptions,
+    RenderGpuOutputExecutionResourceGrant, SourceFramePreparationIntent, SpatialChainChoiceReason,
+    TimelineAdjustmentLayer, TimelineBasicTitlePlan, TimelineCompositeColorPathSummary,
+    TimelineCompositeDiagnostics, TimelineCompositeDomainBlockerBreakdown,
+    TimelineCompositeElement, TimelineCompositeLegacyBreakdown, TimelineCompositeOptions,
+    TimelineCompositeScratch, TimelineCpuCompositePrecision, TimelineCrossDissolveLayer,
+    TimelineEffectColorRuntime, TimelineEvaluationRequest, TimelineFrameExecutionRequest,
+    TimelineMediaLayer, TimelineMediaPlan, TimelineRenderPlanElement, TimelineSolidColorLayer,
     TimelineTemporalDemandBatch, TimelineTemporalSource, TimelineTransitionInput,
     TimelineTransitionInputPlan,
 };
@@ -143,6 +144,7 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Builder as TokioRuntimeBuilder;
 
 mod auxiliary;
+mod clean_plate;
 mod grain_calibration;
 mod processor_sources;
 mod service;
@@ -278,6 +280,7 @@ struct ExportGpuOutputBackend {
     visual: Option<GpuVisualFrameExecutor>,
     heterogeneous_runtime: HeterogeneousGpuContinuationRuntime,
     native_import: Option<mondrian_renderer::NativeVideoImportRuntime>,
+    clean_plate: Option<Arc<mondrian_renderer::clean_plate::CleanPlateGpu>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -1008,6 +1011,7 @@ fn build_export_gpu_output_runtime(
     Ok(Box::new(ExportGpuOutputBackend {
         visual: None,
         native_import: None,
+        clean_plate: None,
         context,
         runtime: GpuColorExecutionSession::with_resource_pool(resource_pool)
             .map_err(|err| format!("create GPU output runtime failed: {err}"))?,
@@ -6627,6 +6631,7 @@ fn preflight_timeline_visual_range_once(
                 root_resolution,
                 root_color_context.clone(),
                 TimelineVisualExecutionIntent::Export,
+                None,
             )
             .map_err(|reason| {
                 if cancel.is_canceled() {
@@ -7525,6 +7530,7 @@ struct ExportVisualRenderSession {
     resource_policy: service::ExportExecutionResourcePolicy,
     effect_execution_generation: u64,
     route_contracts_sealed: bool,
+    clean_plate: clean_plate::Session,
 }
 
 impl ExportVisualRenderSession {
@@ -7593,6 +7599,7 @@ impl ExportVisualRenderSession {
             resource_policy,
             effect_execution_generation,
             route_contracts_sealed: false,
+            clean_plate: clean_plate::Session::default(),
         })
     }
 
@@ -7932,6 +7939,7 @@ pub fn export_input_color_resolution_counts_for_frame(
         timeline.sequence.settings.resolution,
         color_context,
         TimelineVisualExecutionIntent::Export,
+        None,
     )?;
     let mut counts = InputColorResolutionSourceCounts::default();
     for node in closure.nodes() {
@@ -8130,6 +8138,7 @@ type ExportNodeInputs<'a> = PreparedVisualExecutionNodeInputs<
 
 struct ExportPreparedVisualAdapter<'context, 'resources, 'target> {
     context: &'context mut ExportFrameRenderContext<'resources>,
+    timeline: &'context TimelineExportSnapshot,
     root_target: Option<SequenceRenderTarget<'target>>,
     mode: ExportPreparedVisualMode,
 }
@@ -8144,6 +8153,39 @@ impl PreparedVisualExecutionAdapter<Vec<PreparedExportHeterogeneousElement>>
         &mut self,
         inputs: ExportNodeInputs<'_>,
     ) -> Result<Self::Output, Self::Error> {
+        if !inputs.node().auxiliary_visual_sources().iter().any(|(_, source)| {
+            matches!(
+                source,
+                mondrian_renderer::PreparedAuxiliaryVisualSource::CleanPlate(_)
+            )
+        }) {
+            return self.render_node(inputs);
+        }
+        let (plates, reserved) =
+            clean_plate::reduce_node(self.timeline, self.context, &inputs, self.mode)?;
+        let previous =
+            std::mem::replace(&mut self.context.visual_session.clean_plate.frames, plates);
+        let result = clean_plate::with_cpu_reservation(self.context, reserved, |context| {
+            let mut adapter = ExportPreparedVisualAdapter {
+                context,
+                timeline: self.timeline,
+                root_target: self.root_target.take(),
+                mode: self.mode,
+            };
+            let result = adapter.render_node(inputs);
+            self.root_target = adapter.root_target;
+            result
+        });
+        self.context.visual_session.clean_plate.frames = previous;
+        result
+    }
+}
+
+impl ExportPreparedVisualAdapter<'_, '_, '_> {
+    fn render_node(
+        &mut self,
+        inputs: ExportNodeInputs<'_>,
+    ) -> Result<PreparedExportVisualOutput, ExportPreparedVisualError> {
         if inputs.is_root() {
             let target = self
                 .root_target
@@ -8302,6 +8344,7 @@ fn export_nested_child(
         })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_export_visual_frame_closure(
     timeline: &TimelineExportSnapshot,
     visual_session: &mut ExportVisualRenderSession,
@@ -8311,6 +8354,7 @@ fn prepare_export_visual_frame_closure(
     root_resolution: Resolution,
     root_color_context: ProgramColorContext,
     intent: TimelineVisualExecutionIntent,
+    clip_input: Option<&PreparedClipEffectInputSample>,
 ) -> Result<PreparedExportVisualClosure, String> {
     let title_assets = Arc::clone(visual_session.title_assets.get_or_insert_with(|| {
         let mut assets: mondrian_core::TitleAssetMetadata = timeline
@@ -8340,160 +8384,168 @@ fn prepare_export_visual_frame_closure(
         Arc::new(assets)
     }));
     let visual_session = std::cell::RefCell::new(visual_session);
-    let closure = prepare_bound_visual_frame_closure_for_targets(
-        PreparedVisualFrameClosureRequest {
-            root_sequence,
-            sequences: &timeline.sequences,
-            root_position,
-            root_resolution,
-            root_color_context,
-            child_canvas_policy: PreparedVisualChildCanvasPolicy::Authored,
-        },
-        |sequence| {
-            let program = visual_session.borrow_mut().prepare_program(sequence)?;
-            PreparedVisualProgramBinding::checked(sequence, program)
-                .map_err(|error| error.to_string())
-        },
-        |program, invocation| {
-            if cancellation.is_canceled() {
-                return Err("export visual execution canceled".to_owned());
-            }
-            let mut visual_session = visual_session.borrow_mut();
-            let effect_execution_generation = visual_session.effect_execution_generation;
-            let resolution = invocation.resolution;
-            let _color_context = invocation.color_context;
-            let extent = EffectFrameExtent::new(resolution.width, resolution.height);
-            let request = TimelineFrameExecutionRequest::new(
-                intent.evaluation_request(invocation.position),
-                effect_execution_generation,
-                EffectExecutionContinuity::Discontinuous,
-                extent,
-                extent.full_frame_roi(),
-                cancellation.clone(),
-            )
-            .with_title_assets(Some(Arc::clone(&title_assets)));
-            let ExportVisualRenderSession {
-                composite_scratch: scratch,
-                grain_calibration,
-                decode_context,
-                ..
-            } = &mut **visual_session;
-            let mut source = grain_calibration::CalibrationSourceContext {
-                media_dependencies: &timeline.media,
-                color_context: _color_context,
-                decode_context,
-                cancellation,
+    let request = PreparedVisualFrameClosureRequest {
+        root_sequence,
+        sequences: &timeline.sequences,
+        root_position,
+        root_resolution,
+        root_color_context,
+        child_canvas_policy: PreparedVisualChildCanvasPolicy::Authored,
+    };
+    let bind_program = |sequence: &mondrian_timeline::sequence::Sequence| {
+        let program = visual_session.borrow_mut().prepare_program(sequence)?;
+        PreparedVisualProgramBinding::checked(sequence, program).map_err(|error| error.to_string())
+    };
+    let evaluate = |program: &Arc<PreparedVisualProgram>,
+                    invocation: PreparedVisualFrameInvocation<'_>| {
+        if cancellation.is_canceled() {
+            return Err("export visual execution canceled".to_owned());
+        }
+        let mut visual_session = visual_session.borrow_mut();
+        let effect_execution_generation = visual_session.effect_execution_generation;
+        let resolution = invocation.resolution;
+        let _color_context = invocation.color_context;
+        let extent = EffectFrameExtent::new(resolution.width, resolution.height);
+        let request = TimelineFrameExecutionRequest::new(
+            intent.evaluation_request(invocation.position),
+            effect_execution_generation,
+            EffectExecutionContinuity::Discontinuous,
+            extent,
+            extent.full_frame_roi(),
+            cancellation.clone(),
+        )
+        .with_title_assets(Some(Arc::clone(&title_assets)));
+        let ExportVisualRenderSession {
+            composite_scratch: scratch,
+            grain_calibration,
+            decode_context,
+            ..
+        } = &mut **visual_session;
+        let mut source = grain_calibration::CalibrationSourceContext {
+            media_dependencies: &timeline.media,
+            color_context: _color_context,
+            decode_context,
+            cancellation,
+        };
+        let bind =
+            |media: &TimelineMediaPlan,
+             time,
+             graph,
+             color_session: &mut mondrian_renderer::RenderCpuColorExecutionSession| {
+                grain_calibration.bind_graph(
+                    program,
+                    media,
+                    time,
+                    graph,
+                    &mut source,
+                    color_session,
+                )
             };
-            let bind = |media: &TimelineMediaPlan,
-                        time,
-                        graph,
-                        color_session: &mut mondrian_renderer::RenderCpuColorExecutionSession| {
-                grain_calibration.bind_graph(program, media, time, graph, &mut source, color_session)
-            };
-            let prepared_frame = match invocation.target {
-                PreparedVisualFrameTarget::Sequence => {
-                    scratch.prepare_timeline_frame_execution_with_media_binding(program, request, bind)
-                }
-                PreparedVisualFrameTarget::AuxiliaryClip(sample) => {
-                    scratch.prepare_auxiliary_clip_frame_execution_with_media_binding(
-                        program, request, sample, bind,
-                    )
-                }
-                PreparedVisualFrameTarget::ClipEffectInput(input) => {
-                    scratch.prepare_clip_effect_input_frame_execution_with_media_binding(
-                        program, request, input, bind,
-                    )
-                }
+        let prepared_frame = match invocation.target {
+            PreparedVisualFrameTarget::Sequence => {
+                scratch.prepare_timeline_frame_execution_with_media_binding(program, request, bind)
             }
-            .map_err(|error| error.to_string())?;
-            for batch in prepared_frame.batches() {
-                if batch.graph().image_scale_requirement()
-                    == mondrian_effects::EffectImageScaleRequirement::Unit
-                {
-                    return Err(format!(
-                        "Unit-scale temporal export source materialization is unsupported for {:?}",
-                        batch.placement()
-                    ));
-                }
-            }
-            // The media decoder owns aspect-preserving output sizing. Bind its
-            // selected plane before temporal demand expansion or byte admission;
-            // the source resolver still validates every actual decoded sample.
-            let prepared_frame = if prepared_frame.has_unbound_temporal_media() {
-                prepared_frame
-                    .bind_temporal_media_image_domains(|input| {
-                        export_temporal_media_image_domain(
-                            &timeline.media,
-                            input.media(),
-                            resolution,
-                            _color_context,
-                        )
-                    })
-                    .map_err(|error| error.to_string())?
-            } else {
-                prepared_frame
-            };
-            if prepared_frame.execution_plan().is_empty() {
-                return Ok(PreparedVisualFrameEvaluation::new(
-                    prepared_frame,
-                    Vec::new(),
+            PreparedVisualFrameTarget::AuxiliaryClip(sample) => scratch
+                .prepare_auxiliary_clip_frame_execution_with_media_binding(
+                    program, request, sample, bind,
+                ),
+            PreparedVisualFrameTarget::ClipEffectInput(input) => scratch
+                .prepare_clip_effect_input_frame_execution_with_media_binding(
+                    program, request, input, bind,
+                ),
+        }
+        .map_err(|error| error.to_string())?;
+        for batch in prepared_frame.batches() {
+            if batch.graph().image_scale_requirement()
+                == mondrian_effects::EffectImageScaleRequirement::Unit
+            {
+                return Err(format!(
+                    "Unit-scale temporal export source materialization is unsupported for {:?}",
+                    batch.placement()
                 ));
             }
-            let temporal_source_coverage_bytes = prepared_frame.source_coverage_bytes();
-            visual_session
-                .composite_scratch
-                .admit_cpu_active_working_set(
-                    temporal_source_coverage_bytes,
-                    TimelineCpuCompositePrecision::Float32,
-                )
-                .map_err(|error| {
-                    format!(
-                        "export temporal source coverage exceeds the CPU working-set grant: {error}"
+        }
+        // The media decoder owns aspect-preserving output sizing. Bind its
+        // selected plane before temporal demand expansion or byte admission;
+        // the source resolver still validates every actual decoded sample.
+        let prepared_frame = if prepared_frame.has_unbound_temporal_media() {
+            prepared_frame
+                .bind_temporal_media_image_domains(|input| {
+                    export_temporal_media_image_domain(
+                        &timeline.media,
+                        input.media(),
+                        resolution,
+                        _color_context,
                     )
-                })?;
-            let effect_frame_plan = prepare_export_effect_frame_plan(
-                program.as_ref(),
-                prepared_frame.execution_plan(),
-                resolution,
-                &mut visual_session,
-            )
-            .map_err(|error| error.to_string())?;
-            let (render_plan, mut heterogeneous) = effect_frame_plan.into_parts();
-            for route in &mut heterogeneous {
-                let original = &prepared_frame.execution_plan().elements[route.element_index];
-                let (placement, graph) = match original {
-                    TimelineRenderPlanElement::Media(layer) => {
-                        (layer.placement, &layer.effect_graph)
-                    }
-                    TimelineRenderPlanElement::BasicTitle(layer) => {
-                        (layer.placement, &layer.effect_graph)
-                    }
-                    TimelineRenderPlanElement::NestedSequence(layer) => {
-                        (layer.placement, &layer.effect_graph)
-                    }
-                    TimelineRenderPlanElement::SolidColor(layer) => {
-                        (layer.placement, &layer.effect_graph)
-                    }
-                    _ => return Err("heterogeneous source has no original Clip placement".into()),
-                };
-                if let Some(plan) = processor_sources::clip_input_plan(
-                    program,
-                    prepared_frame.request(),
-                    placement,
-                    graph,
-                )? {
-                    route.route.bind_clip_input(plan);
-                }
-            }
-            let prepared_frame = prepared_frame
-                .try_with_execution_plan(render_plan)
-                .map_err(|error| error.to_string())?;
-            Ok(PreparedVisualFrameEvaluation::new(
+                })
+                .map_err(|error| error.to_string())?
+        } else {
+            prepared_frame
+        };
+        if prepared_frame.execution_plan().is_empty() {
+            return Ok(PreparedVisualFrameEvaluation::new(
                 prepared_frame,
-                heterogeneous,
-            ))
-        },
-    )
+                Vec::new(),
+            ));
+        }
+        let temporal_source_coverage_bytes = prepared_frame.source_coverage_bytes();
+        visual_session
+            .composite_scratch
+            .admit_cpu_active_working_set(
+                temporal_source_coverage_bytes,
+                TimelineCpuCompositePrecision::Float32,
+            )
+            .map_err(|error| {
+                format!(
+                    "export temporal source coverage exceeds the CPU working-set grant: {error}"
+                )
+            })?;
+        let effect_frame_plan = prepare_export_effect_frame_plan(
+            program.as_ref(),
+            prepared_frame.execution_plan(),
+            resolution,
+            &mut visual_session,
+        )
+        .map_err(|error| error.to_string())?;
+        let (render_plan, mut heterogeneous) = effect_frame_plan.into_parts();
+        for route in &mut heterogeneous {
+            let original = &prepared_frame.execution_plan().elements[route.element_index];
+            let (placement, graph) = match original {
+                TimelineRenderPlanElement::Media(layer) => (layer.placement, &layer.effect_graph),
+                TimelineRenderPlanElement::BasicTitle(layer) => {
+                    (layer.placement, &layer.effect_graph)
+                }
+                TimelineRenderPlanElement::NestedSequence(layer) => {
+                    (layer.placement, &layer.effect_graph)
+                }
+                TimelineRenderPlanElement::SolidColor(layer) => {
+                    (layer.placement, &layer.effect_graph)
+                }
+                _ => return Err("heterogeneous source has no original Clip placement".into()),
+            };
+            if let Some(plan) = processor_sources::clip_input_plan(
+                program,
+                prepared_frame.request(),
+                placement,
+                graph,
+            )? {
+                route.route.bind_clip_input(plan);
+            }
+        }
+        let prepared_frame = prepared_frame
+            .try_with_execution_plan(render_plan)
+            .map_err(|error| error.to_string())?;
+        Ok(PreparedVisualFrameEvaluation::new(
+            prepared_frame,
+            heterogeneous,
+        ))
+    };
+    let closure = match clip_input {
+        Some(input) => {
+            prepare_bound_clip_effect_input_closure(request, input, bind_program, evaluate)
+        }
+        None => prepare_bound_visual_frame_closure_for_targets(request, bind_program, evaluate),
+    }
     .map_err(|error| error.to_string())?;
     auxiliary::validate_assets(&closure, &timeline.media)?;
     Ok(closure)
@@ -8544,7 +8596,7 @@ fn render_sequence_sample_into(
     timeline_position: FramePosition,
     resolution: Resolution,
     color_context: ProgramColorContext,
-    mut target: SequenceRenderTarget<'_>,
+    target: SequenceRenderTarget<'_>,
 ) -> Result<(), String> {
     let closure = prepare_export_visual_frame_closure(
         timeline,
@@ -8555,7 +8607,17 @@ fn render_sequence_sample_into(
         resolution,
         color_context,
         TimelineVisualExecutionIntent::Export,
+        None,
     )?;
+    execute_export_visual_frame_closure(timeline, context, &closure, target)
+}
+
+fn execute_export_visual_frame_closure(
+    timeline: &TimelineExportSnapshot,
+    context: &mut ExportFrameRenderContext<'_>,
+    closure: &PreparedExportVisualClosure,
+    mut target: SequenceRenderTarget<'_>,
+) -> Result<(), String> {
     let materialization_bytes = closure
         .conservative_cpu_materialization_active_bytes()
         .map_err(|error| error.to_string())?;
@@ -8576,10 +8638,10 @@ fn render_sequence_sample_into(
     );
     let gpu_supported = deliverable_or_resident
         && prepared_export_visual_closure_supports_gpu(
-            &closure,
+            closure,
             &mut context.visual_session.composite_scratch,
         );
-    let cpu_float_supported = prepared_export_visual_closure_supports_cpu_float(&closure);
+    let cpu_float_supported = prepared_export_visual_closure_supports_cpu_float(closure);
     if resident_required && !gpu_supported {
         return Err(
             "resident export requires a fully GPU-native prepared visual closure".to_owned(),
@@ -8601,10 +8663,11 @@ fn render_sequence_sample_into(
     loop {
         let mut adapter = ExportPreparedVisualAdapter {
             context,
+            timeline,
             root_target: Some(target.reborrow()),
             mode,
         };
-        match execute_prepared_visual_closure(&closure, &mut adapter) {
+        match execute_prepared_visual_closure(closure, &mut adapter) {
             Ok(PreparedExportVisualOutput::Root) => return Ok(()),
             Ok(
                 PreparedExportVisualOutput::NestedCpu(_)
@@ -8784,7 +8847,8 @@ fn resident_media_temporal_batch(batch: &TimelineTemporalDemandBatch) -> bool {
                     mondrian_core::VisualSourceReference::Asset { .. },
                 )
                 | PreparedVisualAuxiliaryAddress::GrainSample(_)
-                | PreparedVisualAuxiliaryAddress::InputHistory(_) => Ok(()),
+                | PreparedVisualAuxiliaryAddress::InputHistory(_)
+                | PreparedVisualAuxiliaryAddress::CleanPlate => Ok(()),
                 _ => Err(()),
             },
             |_| (),
@@ -18511,6 +18575,260 @@ mod tests {
     }
 
     #[test]
+    fn export_clean_plate_replays_independent_clip_prefix_roots() {
+        use mondrian_core::timeline_data::TimelineClipEndpointContext;
+        use mondrian_effects::clean_plate::CleanPlateSampling;
+        use mondrian_effects::{EffectNode, EffectNodeExt, EffectProcessorControl, EffectType};
+        use mondrian_renderer::clean_plate::{
+            CleanPlateAlignment, CleanPlateCaptureGrant, CleanPlateGrid, PreparedCleanPlateInputs,
+        };
+
+        let mut sequence = Sequence::new("Independent Export references");
+        let size = Resolution { width: 4, height: 2 };
+        sequence.settings.resolution = size;
+        let grid = sequence.time_base();
+        let mut clip = Clip::new_solid_color(
+            AssetId::new(),
+            mondrian_core::Color::from_rgba8(0, 255, 0, 255),
+            tt(1, Rational::new(grid.num, grid.den * 4)),
+            tt(3, grid),
+        )
+        .unwrap();
+        clip.add_effect_node(EffectNode::with_defaults(EffectType::Invert));
+        clip.add_effect_node(EffectNode::with_defaults(EffectType::Invert));
+        sequence.video_tracks[0].add_clip(clip).unwrap();
+        let mut timeline = TimelineExportSnapshot::unprepared(
+            mondrian_core::ProjectColorEnvironment::default(),
+            sequence,
+            vec![],
+            HashMap::new(),
+            TimelineExportRange::EntireSequence,
+        );
+        let mut session = captured_visual_session_for_test(&mut timeline);
+        let sequence = &timeline.sequence;
+        let color = sequence
+            .settings
+            .root_program_color_context(&timeline.color_environment)
+            .unwrap();
+        let program = session.prepare_program(sequence).unwrap();
+        let plan = mondrian_renderer::evaluate_prepared_visual_program(
+            &program,
+            TimelineEvaluationRequest::export(FramePosition::new(1, grid)),
+        )
+        .unwrap();
+        let [TimelineRenderPlanElement::SolidColor(consumer)] = plan.elements.as_slice() else {
+            panic!("expected the consumer on one solid Clip");
+        };
+        assert_eq!(
+            consumer.placement.endpoint,
+            TimelineClipEndpointContext::Ordinary
+        );
+        let references = PreparedCleanPlateInputs::prepare(
+            &program,
+            consumer.placement,
+            &consumer.effect_graph.stage_bindings()[1],
+            grid,
+            3,
+            CleanPlateAlignment::Frozen,
+        )
+        .unwrap();
+        let extent = EffectFrameExtent::new(size.width, size.height);
+        let cancellation = ExecutionCancellationToken::new();
+        let mut context = ExportFrameRenderContext {
+            media: &timeline.media,
+            color_environment: &timeline.color_environment,
+            alpha_mode: ExportAlphaMode::Preserve,
+            delivery_pixels: ExportDeliveryPixelContract::unmodified(
+                ExportFrameContract::EncodedRgba8Unorm,
+            ),
+            input_color_counts: None,
+            stage_diagnostics: None,
+            composite_diagnostics: None,
+            export_diagnostics: None,
+            visual_session: &mut session,
+            cancellation: &cancellation,
+        };
+        let mut times = Vec::new();
+        let output = references
+            .capture_cpu(
+                CleanPlateGrid {
+                    extent,
+                    sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+                    working_color_space: color.working_color_space(),
+                },
+                CleanPlateSampling::Median,
+                0.0,
+                CleanPlateCaptureGrant {
+                    active_bytes: 4096,
+                    backing_bytes: 384,
+                    band_input_bytes: 192,
+                    band_pixels: 4,
+                },
+                |_| tempfile::tempfile(),
+                |input, _| {
+                    let closure = prepare_export_visual_frame_closure(
+                        &timeline,
+                        context.visual_session,
+                        context.cancellation,
+                        sequence,
+                        FramePosition::new(1, grid),
+                        size,
+                        color.clone(),
+                        TimelineVisualExecutionIntent::Export,
+                        Some(input),
+                    )?;
+                    let root = closure.node(closure.root()).unwrap();
+                    assert_eq!(
+                        root.clip_effect_input().unwrap().sample().placement(),
+                        input.sample().placement()
+                    );
+                    assert_eq!(
+                        root.clip_effect_input().unwrap().frame_seed(),
+                        input.frame_seed()
+                    );
+                    times.push(root.frame());
+                    let mut output = None;
+                    execute_export_visual_frame_closure(
+                        &timeline,
+                        &mut context,
+                        &closure,
+                        SequenceRenderTarget::Working(&mut output),
+                    )?;
+                    output.ok_or_else(|| "Export reference produced no working raster".to_owned())
+                },
+                &mut EffectProcessorControl::uncancelled(),
+            )
+            .unwrap();
+        assert_eq!(times, [0, 1, 2]);
+        assert_eq!(output.rgba_f32().data, vec![[1.0, 0.0, 1.0, 1.0]; 8]);
+    }
+
+    #[test]
+    fn export_clean_plate_materializes_a_frozen_nested_window_in_the_production_adapter() {
+        use mondrian_effects::{instantiate_effect_node, EffectType};
+
+        let _gpu_visual = GpuVisualExecutionGuard::activate();
+        let size = Resolution { width: 32, height: 24 };
+        let mut child = Sequence::new("Clean Plate source");
+        child.settings.resolution = size;
+        let grid = child.time_base();
+        for (frame, rgb) in [(0, [0, 255, 0]), (1, [0, 255, 0]), (2, [255, 0, 0])] {
+            let [r, g, b] = rgb;
+            let clip = Clip::new_solid_color(
+                AssetId::new(),
+                mondrian_core::Color::from_rgba8(r, g, b, 255),
+                tt(frame, grid),
+                tt(1, grid),
+            )
+            .unwrap();
+            child.video_tracks[0].add_clip(clip).unwrap();
+        }
+        let mut parent = Sequence::new("Clean Plate Export");
+        parent.settings.resolution = size;
+        let mut clip = Clip::new_nested_sequence(child.id, tt(0, grid), tt(3, grid), None).unwrap();
+        let mut untreated = parent.clone();
+        untreated.video_tracks[0].add_clip(clip.clone()).unwrap();
+        let kind = EffectType::CleanPlate;
+        let mut effect = instantiate_effect_node(kind.clone()).unwrap();
+        effect
+            .set_static_value_by_parameter(
+                &kind.parameter_id("alignment").unwrap(),
+                mondrian_core::PropertyValue::Enum("frozen".into()),
+            )
+            .unwrap();
+        clip.add_effect_node(effect);
+        parent.video_tracks[0].add_clip(clip).unwrap();
+        let mut timeline = TimelineExportSnapshot::unprepared(
+            mondrian_core::ProjectColorEnvironment::default(),
+            parent,
+            vec![child],
+            HashMap::new(),
+            TimelineExportRange::EntireSequence,
+        );
+        let mut session = captured_visual_session_for_test(&mut timeline);
+        let mut untreated = TimelineExportSnapshot::unprepared(
+            timeline.color_environment.clone(),
+            untreated,
+            timeline.sequences.clone(),
+            HashMap::new(),
+            TimelineExportRange::EntireSequence,
+        );
+        let mut untreated_session = captured_visual_session_for_test(&mut untreated);
+        untreated_session.resource_policy.opportunistic_gpu_acceleration = false;
+        let color = timeline
+            .sequence
+            .settings
+            .root_program_color_context(&timeline.color_environment)
+            .unwrap();
+        let cancellation = ExecutionCancellationToken::new();
+        let render = |timeline: &TimelineExportSnapshot,
+                      session: &mut ExportVisualRenderSession,
+                      frame,
+                      canvas: &mut Vec<u8>| {
+            let mut context = ExportFrameRenderContext {
+                media: &timeline.media,
+                color_environment: &timeline.color_environment,
+                alpha_mode: ExportAlphaMode::Preserve,
+                delivery_pixels: ExportDeliveryPixelContract::unmodified(
+                    ExportFrameContract::EncodedRgba8Unorm,
+                ),
+                input_color_counts: None,
+                stage_diagnostics: None,
+                composite_diagnostics: None,
+                export_diagnostics: None,
+                visual_session: session,
+                cancellation: &cancellation,
+            };
+            render_sequence_frame_into(
+                timeline,
+                &mut context,
+                &timeline.sequence,
+                frame,
+                size,
+                color.clone(),
+                SequenceRenderTarget::Deliverable(canvas),
+            )
+        };
+        session.resource_policy.opportunistic_gpu_acceleration = false;
+        let backing_limit = session.resource_policy.clean_plate_backing_bytes;
+        session.resource_policy.clean_plate_backing_bytes = 0;
+        let mut cpu = Vec::new();
+        let error = render(&timeline, &mut session, 2, &mut cpu).unwrap_err();
+        assert!(error.contains("backing bytes"), "{error}");
+        session.resource_policy.clean_plate_backing_bytes = backing_limit;
+        render(&timeline, &mut session, 2, &mut cpu).unwrap();
+        assert_eq!(cpu.len(), (size.width * size.height * 4) as usize);
+        let mut expected = Vec::new();
+        render(&untreated, &mut untreated_session, 0, &mut expected).unwrap();
+        assert_eq!(
+            cpu, expected,
+            "the frozen plate must match the first two pictures"
+        );
+        let mut untreated_late = Vec::new();
+        render(&untreated, &mut untreated_session, 2, &mut untreated_late).unwrap();
+        assert_ne!(
+            cpu, untreated_late,
+            "the late source picture must be replaced"
+        );
+        assert!(session.clean_plate.frames.is_empty());
+
+        session.resource_policy.opportunistic_gpu_acceleration = true;
+        session
+            .gpu_output
+            .begin_visual_frame()
+            .expect("DX12 for production Clean Plate");
+        let mut gpu = Vec::new();
+        render(&timeline, &mut session, 2, &mut gpu).unwrap();
+        let diagnostics = session.visual_diagnostics();
+        assert!(diagnostics.gpu_visual_nodes_completed >= 2);
+        assert_eq!(diagnostics.gpu_visual_spatial_cpu_retries, 0);
+        assert_eq!(gpu.len(), cpu.len());
+        let error = cpu.iter().zip(&gpu).map(|(&a, &b)| a.abs_diff(b)).max().unwrap();
+        eprintln!("Export Clean Plate production CPU/GPU maximum RGBA8 error: {error}");
+        assert!(error <= 1);
+    }
+
+    #[test]
     fn export_executes_cross_dissolve_through_shared_working_compositor() {
         let mut sequence = Sequence::new("export Cross Dissolve");
         let time_base = sequence.time_base();
@@ -18900,6 +19218,7 @@ mod tests {
             queued.sequence.settings.resolution,
             color,
             TimelineVisualExecutionIntent::Export,
+            None,
         )
         .unwrap();
         let labels = closure.nodes()[0]

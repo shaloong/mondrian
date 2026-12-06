@@ -80,6 +80,8 @@ pub enum PreparedVisualAuxiliaryAddress {
     Authored(VisualSourceReference),
     /// The owning Effect stage's entering value at an exact time offset.
     InputHistory(TimelineTime),
+    /// The owning Clip's input history reduced into one working raster.
+    CleanPlate,
     /// The owning Clip's original media sample used to measure grain.
     GrainSample(mondrian_effects::grain_calibration::GrainSamplePicture),
 }
@@ -118,6 +120,14 @@ impl PreparedVisualAuxiliaryKey {
                 stage_index: stage.stage_index(),
                 slot,
                 address: PreparedVisualAuxiliaryAddress::InputHistory(binding.offset()),
+            });
+        }
+        if let Some((stage, _)) = graph.clean_plate_binding(slot) {
+            return Some(Self {
+                placement,
+                stage_index: stage.stage_index(),
+                slot,
+                address: PreparedVisualAuxiliaryAddress::CleanPlate,
             });
         }
         graph.stage_bindings().iter().find_map(|stage| {
@@ -179,6 +189,8 @@ pub enum PreparedAuxiliaryVisualSource {
         /// Sampling of the independent source grid.
         sampling: mondrian_core::ImageSampling,
     },
+    /// A host reduction whose references are executed one at a time.
+    CleanPlate(Arc<crate::clean_plate::PreparedCleanPlateDemand>),
     /// Interactive evidence for this specific consumer.
     Unavailable(PreparedAuxiliaryVisualUnavailable),
 }
@@ -832,6 +844,35 @@ pub struct PreparedVisualFrameInvocation<'a> {
 /// Prepare all bound frame and standalone Clip targets in one shared closure.
 pub fn prepare_bound_visual_frame_closure_for_targets<T>(
     request: PreparedVisualFrameClosureRequest<'_>,
+    resolve_program: impl FnMut(&Sequence) -> Result<PreparedVisualProgramBinding, String>,
+    evaluate: impl FnMut(
+        &Arc<PreparedVisualProgram>,
+        PreparedVisualFrameInvocation<'_>,
+    ) -> Result<PreparedVisualFrameEvaluation<T>, String>,
+) -> Result<PreparedVisualFrameClosure<T>, PreparedVisualFrameClosureError> {
+    prepare_bound_visual_frame_closure_with_root(request, None, resolve_program, evaluate)
+}
+
+/// Prepare one source-local Effect prefix as the root of a visual closure.
+/// The requested root grid determines the scheduler position; the prepared
+/// input retains its exact off-grid author time and source-sampling boundary.
+/// A consumer can execute and release this closure before resolving another
+/// reference in its window.
+pub fn prepare_bound_clip_effect_input_closure<T>(
+    request: PreparedVisualFrameClosureRequest<'_>,
+    input: &PreparedClipEffectInputSample,
+    resolve_program: impl FnMut(&Sequence) -> Result<PreparedVisualProgramBinding, String>,
+    evaluate: impl FnMut(
+        &Arc<PreparedVisualProgram>,
+        PreparedVisualFrameInvocation<'_>,
+    ) -> Result<PreparedVisualFrameEvaluation<T>, String>,
+) -> Result<PreparedVisualFrameClosure<T>, PreparedVisualFrameClosureError> {
+    prepare_bound_visual_frame_closure_with_root(request, Some(input), resolve_program, evaluate)
+}
+
+fn prepare_bound_visual_frame_closure_with_root<T>(
+    request: PreparedVisualFrameClosureRequest<'_>,
+    clip_input: Option<&PreparedClipEffectInputSample>,
     mut resolve_program: impl FnMut(&Sequence) -> Result<PreparedVisualProgramBinding, String>,
     mut evaluate: impl FnMut(
         &Arc<PreparedVisualProgram>,
@@ -874,14 +915,50 @@ pub fn prepare_bound_visual_frame_closure_for_targets<T>(
         active_path: Vec::new(),
         clip_effect_input_samples: 0,
     };
+    let mut root_position = request.root_position;
+    let root_input = if let Some(input) = clip_input {
+        let program = builder.program(request.root_sequence)?;
+        let placement = input.sample().placement();
+        let grid = root_position.time_base;
+        let invalid = |reason| PreparedVisualFrameClosureError::FrameTimeProjection {
+            sequence_id: request.root_sequence.id,
+            frame: request.root_position.frame,
+            reason,
+        };
+        let input_grid = input.execution_grid();
+        if (input_grid.num, input_grid.den) != (grid.num, grid.den) {
+            return Err(invalid(
+                "historical Clip input was prepared on a different execution grid".into(),
+            ));
+        }
+        let time = program
+            .schedule()
+            .clip_to_sequence_time(placement, placement.clip_time)
+            .map_err(|error| invalid(error.to_string()))?;
+        root_position = time
+            .to_frame_position(Rational::new(grid.den, grid.num), FrameRounding::Floor)
+            .map_err(|error| invalid(error.to_string()))?;
+        Some(input.with_program(&program).map_err(|error| {
+            PreparedVisualFrameClosureError::Evaluation {
+                sequence_id: request.root_sequence.id,
+                frame: root_position.frame,
+                reason: error.to_string(),
+            }
+        })?)
+    } else {
+        None
+    };
     let root = builder.prepare_node(
         request.root_sequence,
-        request.root_position,
+        root_position,
         request.root_resolution,
         request.root_color_context,
         Arc::from([]),
         0,
-        PreparedVisualFrameTarget::Sequence,
+        root_input.as_ref().map_or(
+            PreparedVisualFrameTarget::Sequence,
+            PreparedVisualFrameTarget::ClipEffectInput,
+        ),
     )?;
     Ok(PreparedVisualFrameClosure { root, nodes: builder.nodes })
 }
@@ -1187,7 +1264,9 @@ where
                 node.bindings.push(binding);
             }
             for (key, graph) in auxiliary_keys {
-                use PreparedVisualAuxiliaryAddress::{Authored, GrainSample, InputHistory};
+                use PreparedVisualAuxiliaryAddress::{
+                    Authored, CleanPlate, GrainSample, InputHistory,
+                };
                 let source = match key.address {
                     Authored(VisualSourceReference::Sequence { .. }) => self
                         .prepare_auxiliary_sequence(
@@ -1203,6 +1282,27 @@ where
                     }
                     InputHistory(offset) => {
                         self.prepare_clip_effect_input(id, key, &graph, offset, sequence, depth)?
+                    }
+                    CleanPlate => {
+                        let invalid = |reason| {
+                            PreparedVisualFrameClosureError::AuxiliaryVisualSourcePreparation {
+                                key: Box::new(key),
+                                reason,
+                            }
+                        };
+                        let placement = key.placement.ok_or_else(|| {
+                            invalid("Clean Plate requires an independent Clip input".into())
+                        })?;
+                        let node = &self.nodes[id.index()];
+                        let demand = crate::clean_plate::PreparedCleanPlateDemand::new(
+                            node.program(),
+                            &graph,
+                            placement,
+                            node.position().time_base,
+                            key.slot,
+                        )
+                        .map_err(|error| invalid(error.to_string()))?;
+                        PreparedAuxiliaryVisualSource::CleanPlate(Arc::new(demand))
                     }
                     GrainSample(_)
                     | Authored(
@@ -1597,6 +1697,7 @@ fn collect_auxiliary_visual_keys(
                             VisualSourceReference::Sequence { .. }
                                 | VisualSourceReference::Clip { .. }
                         ) | PreparedVisualAuxiliaryAddress::InputHistory(_)
+                            | PreparedVisualAuxiliaryAddress::CleanPlate
                     )
                     .then(|| (key, Arc::clone(graph)))
                 }));

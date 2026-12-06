@@ -295,6 +295,17 @@ impl PreparedVisualSchedule {
         Ok(&self.tracks[track_index].track.clips[clip_index].content)
     }
 
+    /// Visible, half-open Clip author range. Transition handles do not change
+    /// the trim origin used by consumers that select windows on the Clip grid.
+    pub fn clip_effect_input_author_range(
+        &self,
+        placement: TimelineClipExecutionRef,
+    ) -> Result<TimelineTimeRange> {
+        let (track_index, clip_index) = self.clip_location(placement)?;
+        let clip = &self.tracks[track_index].track.clips[clip_index];
+        Ok(TimelineTimeRange::new(clip.clip_time_in, clip.duration)?)
+    }
+
     /// Prove a same-Sequence picture Clip dependency in strict compositor order.
     ///
     /// Ordinary clips use the schedule's track and sorted clip indexes. A

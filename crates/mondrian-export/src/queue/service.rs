@@ -81,6 +81,8 @@ pub struct ExportExecutionResourcePolicy {
     pub effect_cache_bytes: usize,
     /// Maximum transient Temporal/ROI working bytes for one frame.
     pub effect_working_bytes: usize,
+    /// Logical temporary backing available to simultaneous Clean Plate windows in this attempt.
+    pub clean_plate_backing_bytes: u64,
     /// Maximum frame-independent native Effect instances retained by this job.
     pub effect_processor_instances: usize,
     /// Optional native/buffer residency; active use also fits effect_working_bytes.
@@ -147,6 +149,7 @@ impl Default for ExportExecutionResourcePolicy {
             effect_cache_entries: 32,
             effect_cache_bytes: 96 * 1024 * 1024,
             effect_working_bytes: 384 * 1024 * 1024,
+            clean_plate_backing_bytes: 32 * 1024 * 1024 * 1024,
             effect_processor_instances: 4,
             effect_processor_bytes: 192 * 1024 * 1024,
             cpu_composite_working_set: TimelineCpuWorkingSetGrant {

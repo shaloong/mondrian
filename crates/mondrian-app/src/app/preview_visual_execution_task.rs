@@ -1264,13 +1264,13 @@ fn execute_visual_payload(
                 generation: identity.generation,
                 epoch: payload.epoch,
             };
-            let mut client = payload.source_work.as_ref().map(|sources| {
+            let client = std::cell::RefCell::new(payload.source_work.as_ref().map(|sources| {
                 super::preview_processor_sources::PreviewProcessorSourceClient::new(
                     scope,
                     sources,
                     publish_source,
                 )
-            });
+            }));
             let authority = mondrian_renderer::TimelineFrameExecutionAuthority::new(
                 identity.generation,
                 work.request().continuity(),
@@ -1288,13 +1288,35 @@ fn execute_visual_payload(
                     mondrian_effects::EffectTemporalExecutionError,
                 >,
                  control: &mut mondrian_effects::EffectProcessorControl<'_>| {
-                    match client.as_mut() {
+                    match client.borrow_mut().as_mut() {
                         Some(client) => client.resolve(plan, batch, current, space, admit, control),
                         None => {
                             plan.prepare_available_sources(batch, current, space, admit, control)
                         }
                     }
                 };
+            let references = std::cell::RefCell::new(
+                |keys: &[super::preview_access_mode::MediaPreviewKey],
+                 control: &mut mondrian_effects::EffectProcessorControl<'_>| {
+                    client
+                        .borrow_mut()
+                        .as_mut()
+                        .ok_or_else(|| {
+                            mondrian_effects::EffectTemporalExecutionError::from(
+                                mondrian_effects::EffectExecutionError::InputUnavailable {
+                                    reason: "Clean Plate reference source transport is unavailable"
+                                        .into(),
+                                },
+                            )
+                        })?
+                        .request_frozen_frames(
+                            keys,
+                            work.request().cancellation().deadline(),
+                            true,
+                            control,
+                        )
+                },
+            );
             let mut inputs =
                 mondrian_renderer::TimelineProcessorInputExecution::new(authority, &mut resolve);
             if work.request().generation() != identity.generation {
@@ -1310,7 +1332,13 @@ fn execute_visual_payload(
                 scratch.reconfigure_cpu_working_set(cpu_grant);
                 scratch.bind_effect_execution_generation(identity.generation);
                 let owned = std::cell::RefCell::new(std::mem::take(scratch));
-                let result = work.execute(&owned, &mut control, Some(&mut inputs), &mut blocked);
+                let result = work.execute_with_references(
+                    &owned,
+                    &mut control,
+                    Some(&mut inputs),
+                    &mut blocked,
+                    Some(&references),
+                );
                 *scratch = owned.into_inner();
                 result
             });

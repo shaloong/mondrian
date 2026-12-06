@@ -2282,6 +2282,8 @@ fn export_resource_policy(
         effect_cache_entries: (effect_cache_entries / cache_divisor).max(1),
         effect_cache_bytes: (effect_cache_bytes / cache_divisor).max(1),
         effect_working_bytes,
+        clean_plate_backing_bytes: ExportExecutionResourcePolicy::default()
+            .clean_plate_backing_bytes,
         effect_processor_instances,
         effect_processor_bytes,
         cpu_composite_working_set: cpu_composite_working_set_grant(class),

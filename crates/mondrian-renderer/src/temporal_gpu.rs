@@ -383,12 +383,12 @@ impl fmt::Display for TemporalGpuExecutionError {
 impl std::error::Error for TemporalGpuExecutionError {}
 
 /// Keeps one read mapping alive until every mapped view is dropped.
-struct ReadbackMapLease<'a> {
+pub(crate) struct ReadbackMapLease<'a> {
     buffer: &'a wgpu::Buffer,
 }
 
 impl<'a> ReadbackMapLease<'a> {
-    fn new(buffer: &'a wgpu::Buffer) -> Self {
+    pub(crate) fn new(buffer: &'a wgpu::Buffer) -> Self {
         Self { buffer }
     }
 }

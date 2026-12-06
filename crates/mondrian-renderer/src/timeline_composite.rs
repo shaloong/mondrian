@@ -2684,7 +2684,9 @@ fn scene_linear_float_format(alpha: ColorFrameAlpha) -> mondrian_effects::Effect
     )
 }
 
-fn working_float_view(frame: &WorkingRgbaF32Frame) -> mondrian_effects::EffectFloatFrameView<'_> {
+pub(crate) fn working_float_view(
+    frame: &WorkingRgbaF32Frame,
+) -> mondrian_effects::EffectFloatFrameView<'_> {
     mondrian_effects::EffectFloatFrameView::new(
         mondrian_effects::EffectFrameExtent::new(frame.width, frame.height),
         scene_linear_float_format(frame.alpha),

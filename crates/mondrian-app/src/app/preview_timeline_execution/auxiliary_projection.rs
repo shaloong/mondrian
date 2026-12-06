@@ -406,9 +406,13 @@ pub(super) fn prepare_sources(
         if missing != prepared.unavailable_auxiliary || visual_changed {
             let projection =
                 SourceProjection::new(prepared, graph, missing.clone(), unavailable_visual.clone());
+            let original = &prepared.original_closure;
+            let clip_input =
+                original.node(original.root()).and_then(|root| root.clip_effect_input());
             let closure = prepare_preview_frame_closure_with_projection(
                 graph,
                 request,
+                clip_input,
                 Some(&projection),
                 grain_binding,
             )?;

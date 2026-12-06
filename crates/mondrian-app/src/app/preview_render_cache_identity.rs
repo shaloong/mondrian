@@ -27,6 +27,8 @@ pub(crate) enum PreviewRenderCacheIdentityError {
     Encoding(#[from] serde_json::Error),
     #[error("resolved media frame has no canonical persistent source identity")]
     MissingMediaSource,
+    #[error("Clean Plate requires a resolved window identity")]
+    UnresolvedCleanPlate,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -217,6 +219,7 @@ pub(crate) fn canonical_resolved_node_materialization(
                                     mondrian_renderer::PreparedVisualAuxiliaryAddress::Authored(reference) => bytes.json(&reference)?,
                                     mondrian_renderer::PreparedVisualAuxiliaryAddress::InputHistory(offset) => bytes.json(&("effect_input_history", offset))?,
                                     mondrian_renderer::PreparedVisualAuxiliaryAddress::GrainSample(picture) => encode_fixed_grain_picture(&mut bytes, picture)?,
+                                    mondrian_renderer::PreparedVisualAuxiliaryAddress::CleanPlate => bytes.json("clean_plate_window")?,
                                 }
                                 bytes.json(&source.sequence_id)?;
                                 bytes.u64(source.revision.get());
@@ -359,6 +362,9 @@ fn canonical_auxiliary_instance_path(
                     }
                     mondrian_renderer::PreparedVisualAuxiliaryAddress::GrainSample(picture) => {
                         encode_fixed_grain_picture(bytes, picture)?;
+                    }
+                    mondrian_renderer::PreparedVisualAuxiliaryAddress::CleanPlate => {
+                        return Err(PreviewRenderCacheIdentityError::UnresolvedCleanPlate);
                     }
                 }
             }

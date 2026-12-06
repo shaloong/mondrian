@@ -20,9 +20,9 @@ use mondrian_effects::stabilization::StabilizationRecord;
 use mondrian_effects::{
     effect_registry_revision, prepare_temporal_frame_execution, CompiledEffectGraph,
     EffectExecutionEnvelope, EffectExecutionSession, EffectFrameContext, EffectProjectGeometry,
-    EffectStageOrigin, EffectTemporalExecutionRequest, EffectTemporalSpan, LutPreparationCache,
-    LutPreparationCacheConfig, PreparedEffectProgram, PreparedEffectTemporalExecution,
-    PreparedGradeGraph,
+    EffectStageOrigin, EffectTemporalExecutionRequest, EffectTemporalSpan,
+    EffectVisualSourceWindow, LutPreparationCache, LutPreparationCacheConfig,
+    PreparedEffectProgram, PreparedEffectTemporalExecution, PreparedGradeGraph,
 };
 use mondrian_timeline::scene_light::{SceneLight, SceneLightSample};
 use mondrian_timeline::visual_schedule::PreparedAuxiliaryClipSample;
@@ -206,7 +206,7 @@ fn visual_frame_seed(sequence_time: TimelineTime, time_base: Rational) -> i64 {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct PreparedVisualProgramKey {
+pub(crate) struct PreparedVisualProgramKey {
     sequence_id: SequenceId,
     sequence_revision: SequenceRevision,
     effect_registry_revision: u64,
@@ -444,6 +444,7 @@ pub struct PreparedClipEffectInputSample {
     input: mondrian_effects::PreparedEffectInput,
     graph: Arc<CompiledEffectGraph>,
     frame_seed: i64,
+    execution_grid: Rational,
 }
 
 impl PreparedClipEffectInputSample {
@@ -460,6 +461,10 @@ impl PreparedClipEffectInputSample {
     /// Seed on the caller's exact Sequence grid.
     pub const fn frame_seed(&self) -> i64 {
         self.frame_seed
+    }
+
+    pub(crate) const fn execution_grid(&self) -> Rational {
+        self.execution_grid
     }
 
     /// Author-stage identity within the certified Clip program.
@@ -1185,6 +1190,10 @@ impl PreparedVisualProgram {
         self.key.sequence_revision
     }
 
+    pub(crate) const fn key(&self) -> PreparedVisualProgramKey {
+        self.key
+    }
+
     /// Exact frame time base of the prepared Sequence Evaluation Grid.
     pub fn evaluation_time_base(&self) -> Rational {
         self.schedule.source_time_base()
@@ -1219,13 +1228,7 @@ impl PreparedVisualProgram {
             .schedule
             .sample_clip_effect_input(placement, retime)
             .map_err(|error| failed(error.to_string()))?;
-        let input =
-            self.clip_effect_program(placement)?.input_for_stage(stage).ok_or_else(|| {
-                failed(format!(
-                    "Clip {} has no entering value for this Effect stage",
-                    placement.clip_id
-                ))
-            })?;
+        let input = self.clip_effect_stage_input(placement, stage)?;
         if sample.source().is_none() {
             return Ok(None);
         }
@@ -1243,7 +1246,23 @@ impl PreparedVisualProgram {
             input,
             graph,
             frame_seed: visual_frame_seed(sequence_time, grid),
+            execution_grid: grid,
         }))
+    }
+
+    pub(crate) fn clip_effect_stage_input(
+        &self,
+        placement: TimelineClipExecutionRef,
+        stage: &mondrian_effects::CompiledEffectStageBinding,
+    ) -> Result<mondrian_effects::PreparedEffectInput> {
+        self.clip_effect_program(placement)?.input_for_stage(stage).ok_or_else(|| {
+            MondrianError::EffectGraphEvaluationFailed {
+                reason: format!(
+                    "Clip {} has no entering value for this Effect stage",
+                    placement.clip_id
+                ),
+            }
+        })
     }
 
     /// Freeze one Clip's exact time-expanded Effect execution through the
@@ -1764,9 +1783,9 @@ impl PreparedVisualProgram {
             };
             let mut references = Vec::new();
             program
-                .visit_visual_source_history(|reference, offset, temporal| {
-                    if !references.contains(&(reference, offset, temporal)) {
-                        references.push((reference, offset, temporal));
+                .visit_visual_source_windows(|reference, offset, temporal, window| {
+                    if !references.contains(&(reference, offset, temporal, window)) {
+                        references.push((reference, offset, temporal, window));
                     }
                 })
                 .map_err(|error| MondrianError::EffectGraphEvaluationFailed {
@@ -1777,7 +1796,7 @@ impl PreparedVisualProgram {
             }
             let a = self.schedule.clip_to_sequence_time(clip.placement, clip.first_clip_time)?;
             let b = self.schedule.clip_to_sequence_time(clip.placement, clip.last_clip_time)?;
-            let lower = if references.iter().any(|(_, offset, _)| offset.is_negative()) {
+            let lower = if references.iter().any(|(_, offset, _, _)| offset.is_negative()) {
                 Some(
                     self.schedule
                         .admit_clip_effect_input(clip.placement)
@@ -1790,18 +1809,46 @@ impl PreparedVisualProgram {
             } else {
                 None
             };
-            for (reference, offset, temporal) in references {
+            for (reference, offset, temporal, window) in references {
+                let (mut earliest, mut latest) = (a.min(b), a.max(b));
+                let maximum_samples = match window {
+                    EffectVisualSourceWindow::Selected => None,
+                    EffectVisualSourceWindow::ClipStart(count) => Some(count as i64),
+                    EffectVisualSourceWindow::WholeClip => Some(i64::MAX),
+                };
+                if let Some(maximum_samples) = maximum_samples {
+                    let range = self.schedule.clip_effect_input_author_range(clip.placement)?;
+                    let base = self.evaluation_time_base();
+                    let rate = Rational::new(base.den, base.num);
+                    let count = range
+                        .duration
+                        .to_frame_position(rate, FrameRounding::Ceil)?
+                        .frame
+                        .min(maximum_samples);
+                    if count > 0 {
+                        let last_offset =
+                            TimelineTime::from_frame_position(FramePosition::new(count - 1, base))?;
+                        let first =
+                            self.schedule.clip_to_sequence_time(clip.placement, range.start)?;
+                        let last = self.schedule.clip_to_sequence_time(
+                            clip.placement,
+                            range.start.checked_add(last_offset)?,
+                        )?;
+                        earliest = earliest.min(first);
+                        latest = latest.max(last);
+                    }
+                }
                 let clamped_first = match lower {
-                    Some(lower) if offset.is_negative() => a.min(b).checked_add(offset)?.max(lower),
-                    _ => a.min(b),
+                    Some(lower) if offset.is_negative() => earliest.checked_add(offset)?.max(lower),
+                    _ => earliest,
                 };
                 let first = match temporal.past {
                     EffectTemporalSpan::Finite(past) => clamped_first.checked_sub(past)?,
                     _ => clamped_first,
                 };
                 let last = match temporal.future {
-                    EffectTemporalSpan::Finite(future) => a.max(b).checked_add(future)?,
-                    _ => a.max(b),
+                    EffectTemporalSpan::Finite(future) => latest.checked_add(future)?,
+                    _ => latest,
                 };
                 dependencies.push(PreparedAuxiliaryRangeDependency {
                     placement: Some(clip.placement),
@@ -3981,6 +4028,63 @@ pub(crate) mod tests {
         expected.sort_unstable_by_key(|asset_id| asset_id.to_string());
         assert_eq!(dependencies.media_asset_ids, expected);
         assert_eq!(dependencies.transition_ids, vec![transition_id]);
+    }
+
+    #[test]
+    fn clean_plate_range_dependencies_expand_only_its_upstream_sources() {
+        use mondrian_core::{PropertyValue, VisualSourceReference};
+
+        let before = VisualSourceReference::Sequence {
+            sequence_id: SequenceId::new(),
+            retime: Default::default(),
+        };
+        let after = VisualSourceReference::Sequence {
+            sequence_id: SequenceId::new(),
+            retime: Default::default(),
+        };
+        let matte = |source| {
+            let mut effect = EffectNode::with_defaults(EffectType::SetMatte);
+            effect
+                .set_static_value_by_parameter(
+                    &EffectType::SetMatte.parameter_id("matte_source").unwrap(),
+                    PropertyValue::VisualSource(source),
+                )
+                .unwrap();
+            effect
+        };
+        for (alignment, last_quarter) in [("frozen", 45), ("stable", 61), ("following", 61)] {
+            let mut sequence = Sequence::new("Clean Plate dependencies");
+            let base = sequence.time_base();
+            let quarter = Rational::new(base.num, base.den * 4);
+            let mut clip = Clip::new(AssetId::new(), tt(41, quarter), tt(22, quarter)).unwrap();
+            clip.clip_time_in = tt(17, quarter);
+            let kind = EffectType::CleanPlate;
+            let mut plate = EffectNode::with_defaults(kind.clone());
+            for (parameter, value) in [
+                ("alignment", PropertyValue::Enum(alignment.into())),
+                ("reference_count", PropertyValue::Int(2)),
+            ] {
+                plate
+                    .set_static_value_by_parameter(&kind.parameter_id(parameter).unwrap(), value)
+                    .unwrap();
+            }
+            clip.add_effect_node(matte(before));
+            clip.add_effect_node(plate);
+            clip.add_effect_node(matte(after));
+            sequence.video_tracks[0].add_clip(clip).unwrap();
+            let selected = tt(11, base);
+            let dependencies = prepare_stable(&sequence)
+                .auxiliary_range_dependencies(selected, selected)
+                .unwrap();
+            assert_eq!(dependencies.len(), 2);
+            let window = |reference| {
+                let dependency =
+                    dependencies.iter().find(|entry| entry.reference == reference).unwrap();
+                (dependency.first, dependency.last)
+            };
+            assert_eq!(window(before), (tt(41, quarter), tt(last_quarter, quarter)));
+            assert_eq!(window(after), (selected, selected));
+        }
     }
 
     #[test]

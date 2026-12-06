@@ -147,6 +147,191 @@ fn auxiliary_missing_identity_cache_revalidates_the_original_query_after_the_sou
     auxiliary_cache_recovery(true);
 }
 
+#[test]
+fn clean_plate_same_frame_cache_invalidates_a_replaced_historical_media_source() {
+    use mondrian_effects::{EffectNode, EffectNodeExt, EffectType};
+
+    ensure_test_ocio_loaded();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("historical-plate.png");
+    let write_picture =
+        |color| image::RgbaImage::from_pixel(8, 6, image::Rgba(color)).save(&path).unwrap();
+    write_picture([0, 255, 0, 255]);
+    let physical = path.canonicalize().unwrap();
+    let info = mondrian_media::probe_media_info(&physical).unwrap();
+    let library = AssetLibrary::open(directory.path().join("library")).unwrap();
+    let asset = commit_preview_test_media(&library, physical.clone(), info);
+    let size = mondrian_core::Resolution { width: 8, height: 6 };
+    let mut child = Sequence::new("Frozen historical source");
+    child.settings.resolution = size;
+    let base = child.time_base();
+    let at = |frame| {
+        mondrian_core::TimelineTime::from_frame_position(mondrian_core::FramePosition::new(
+            frame, base,
+        ))
+        .unwrap()
+    };
+    child.video_tracks[0]
+        .add_clip(mondrian_timeline::Clip::new(asset, at(0), at(1)).unwrap())
+        .unwrap();
+    child.video_tracks[0]
+        .add_clip(
+            mondrian_timeline::Clip::new_solid_color(
+                mondrian_core::AssetId::new(),
+                mondrian_core::Color::from_rgba8(255, 0, 0, 255),
+                at(1),
+                at(2),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let mut parent = Sequence::new("Frozen plate Viewer");
+    parent.settings.resolution = size;
+    let mut clip =
+        mondrian_timeline::Clip::new_nested_sequence(child.id, at(0), at(3), None).unwrap();
+    let mut effect = EffectNode::with_defaults(EffectType::CleanPlate);
+    for (name, value) in [
+        (
+            "alignment",
+            mondrian_core::PropertyValue::Enum("frozen".into()),
+        ),
+        ("reference_count", mondrian_core::PropertyValue::Int(1)),
+    ] {
+        effect
+            .set_static_value_by_parameter(
+                &EffectType::CleanPlate.parameter_id(name).unwrap(),
+                value,
+            )
+            .unwrap();
+    }
+    clip.add_effect_node(effect);
+    parent.video_tracks[0].add_clip(clip).unwrap();
+    let mut state = AppState::new();
+    pin_standard_execution_resources(&mut state);
+    state.test_set_asset_library(Some(library));
+    state.test_set_sequence(Some(parent));
+    state.test_set_sequences(vec![child]);
+    state.seek(2).unwrap();
+    let runtime = PreviewProductionRuntime::<()>::try_new_boxed().unwrap();
+    runtime.synchronize_transport_intent(state.preview_transport_intent());
+    let snapshot = state.preview_execution_snapshot(Instant::now());
+    let authoring = snapshot.authoring().unwrap();
+    let sequence = state.active_sequence().unwrap();
+    let color = sequence
+        .settings
+        .root_program_color_context(state.project_color_environment())
+        .unwrap();
+    let (generation, width, height, display_color_space) = runtime
+        .resolve_preview_generation_contract(&snapshot, authoring, sequence)
+        .unwrap();
+    runtime.activate_preview_generation(generation);
+    let key = FrameEvaluationKey {
+        sequence_id: sequence.id,
+        sequence_revision: sequence.revision,
+        author_generation: authoring.author_generation(),
+        frame: 2,
+        width,
+        height,
+        runtime_scale: mondrian_playback::PreviewResolutionScale::Full,
+        raster_requirement: PreviewRasterRequirement::Viewer,
+        display_color_space,
+        display_contract_identity: None,
+    };
+    let acquire = || {
+        runtime.acquire_frame_evaluation(
+            &snapshot,
+            &state,
+            sequence,
+            2,
+            width,
+            height,
+            color.clone(),
+            key,
+        )
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let ready = || loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for a frozen reference"
+        );
+        runtime.poll_playback_work(None, snapshot.transport().intent());
+        match acquire() {
+            FrameResolutionOutcome::Ready(output) => break output,
+            FrameResolutionOutcome::Pending(_) => std::thread::sleep(Duration::from_millis(2)),
+            FrameResolutionOutcome::Unavailable(reason) => panic!("{}", reason.detail()),
+            FrameResolutionOutcome::Empty => panic!("expected Clean Plate output"),
+        }
+    };
+    let first = ready();
+    let first_identity = first.render_cache_identity.expect("complete frozen-window identity");
+    assert!(Arc::ptr_eq(&first, &ready()));
+    let retry = runtime.decode_residency.actionable_retry_revision();
+    runtime.decode_residency.retire_all();
+    runtime.jobs.interrupt_workers_for_lifecycle();
+    while runtime.decode_residency.actionable_retry_revision() == retry {
+        assert!(
+            Instant::now() < deadline,
+            "historical decoder did not retire"
+        );
+        runtime.poll_playback_work(None, snapshot.transport().intent());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(Arc::ptr_eq(
+        &first,
+        &runtime.evaluation_working_set.borrow_mut().get(key, 0).unwrap()
+    ));
+    std::fs::rename(
+        &physical,
+        physical.with_file_name("old-historical-plate.png"),
+    )
+    .unwrap();
+    write_picture([0, 0, 255, 255]);
+    let FrameResolutionOutcome::Unavailable(stale) = acquire() else {
+        panic!("an unprobed replacement must invalidate the cached window");
+    };
+    assert!(
+        stale.detail().contains("source file revision changed"),
+        "{}",
+        stale.detail()
+    );
+    assert!(runtime.evaluation_working_set.borrow_mut().get(key, 0).is_none());
+    let replacement = mondrian_assets::AssetMediaProbeCandidate::new(
+        physical.clone(),
+        mondrian_media::MediaFileFingerprint::capture(&physical),
+        mondrian_media::probe_media_info(&physical).unwrap(),
+    )
+    .unwrap();
+    state.asset_library().unwrap().commit_relink_probe(asset, replacement).unwrap();
+    let second = ready();
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert_ne!(
+        first_identity,
+        second.render_cache_identity.expect("replacement window identity")
+    );
+    assert_ne!(first.output_key, second.output_key);
+    let pixel = |output: &ResolvedFrameEvaluation| {
+        let ResolvedPreviewElement::WithAuxiliary { inputs, .. } = &output.elements[0] else {
+            panic!("expected reduced slot")
+        };
+        inputs[0].sources[0]
+            .frame
+            .as_ref()
+            .unwrap()
+            .working_frame()
+            .unwrap()
+            .frame
+            .rgba_f32()
+            .data[0]
+    };
+    let first_pixel = pixel(&first);
+    let second_pixel = pixel(&second);
+    assert!(first_pixel[1] > first_pixel[2] + 0.25);
+    assert!(second_pixel[2] > second_pixel[1] + 0.25);
+    assert!(Arc::ptr_eq(&second, &ready()));
+    runtime.shutdown_and_wait();
+}
+
 fn auxiliary_cache_recovery(preview_fallback: bool) {
     ensure_test_ocio_loaded();
     let directory = tempfile::tempdir().unwrap();

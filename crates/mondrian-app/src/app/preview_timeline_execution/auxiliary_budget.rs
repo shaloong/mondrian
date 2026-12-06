@@ -52,6 +52,20 @@ pub(super) fn estimate_prepared_auxiliary_working_set(
                     reference @ VisualSourceReference::Asset { .. },
                 ) = key.address
                 else {
+                    if key.address == PreparedVisualAuxiliaryAddress::CleanPlate {
+                        let bytes =
+                            super::super::preview_auxiliary::visual_auxiliary_working_bytes(
+                                spec.role(),
+                                primary,
+                                primary,
+                                true,
+                            )
+                            .map_err(|error| error.unavailability())?;
+                        local = local
+                            .checked_add(bytes)
+                            .ok_or_else(|| refused("Clean Plate working pixel size overflowed"))?;
+                        continue;
+                    }
                     let (evidence, child) = prepared_auxiliary_visual_evidence(closure, node, key)?;
                     let domain =
                         if matches!(key.address, PreparedVisualAuxiliaryAddress::InputHistory(_)) {
@@ -185,9 +199,11 @@ pub(super) fn estimate_prepared_auxiliary_working_set(
                         .iter()
                         .find(|spec| spec.slot() == key.slot)
                         .ok_or_else(|| refused("temporal auxiliary budget lost its slot"))?;
-                    let (domain, has_pixels) = if let Some(frame) =
-                        ready_fixed_grain_picture(sources, node, key)?
+                    let (domain, has_pixels) = if key.address
+                        == PreparedVisualAuxiliaryAddress::CleanPlate
                     {
+                        (primary, true)
+                    } else if let Some(frame) = ready_fixed_grain_picture(sources, node, key)? {
                         (
                             frame.cpu_image_domain().ok_or_else(|| {
                                 refused("fixed grain sample requires its CPU grid")

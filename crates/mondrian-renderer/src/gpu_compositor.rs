@@ -22258,6 +22258,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spatial_chain_clean_plate_consumes_one_reduced_raster() {
+        use mondrian_core::{ImageSampling, TimelineTime};
+        use mondrian_effects::{
+            compile_clip_effect_graph, lower_effect_graph_to_gpu_pipeline, EffectNode,
+            EffectNodeExt, EffectType,
+        };
+
+        let gpu = crate::GpuContext::new_without_float32_filterable_for_test()
+            .await
+            .expect("DX12 device for Clean Plate");
+        let compositor = GpuFrameCompositor::new(&gpu.device).unwrap();
+        let mut ids = GpuColorFrameIdAllocator::new(1).unwrap();
+        let mut resources = GpuColorFrameResourceTable::new();
+        let space = WorkingColorSpace::LinearRec709;
+        let sampling = ImageSampling::UNIT_SQUARE;
+        let (width, height) = (3, 2);
+        let picture = |data| {
+            CpuColorFrame::working(WorkingRgbaF32Frame {
+                width,
+                height,
+                color_space: space,
+                alpha: ColorFrameAlpha::StraightCoverage,
+                sampling,
+                data,
+            })
+        };
+        let current = picture(vec![[0.2, 0.3, 0.5, 0.0]; 6]);
+        let plate = picture(vec![
+            [1.7, -0.4, 0.1, 0.25],
+            [0.0; 4],
+            [4.0, 1.5, 0.7, 1.0],
+            [0.1, 0.2, 0.3, 0.6],
+            [-0.2, 0.5, 0.9, 0.5],
+            [0.9, 0.3, 1.1, 0.7],
+        ]);
+        let graph = compile_clip_effect_graph(
+            &[EffectNode::with_defaults(EffectType::CleanPlate)],
+            &[],
+            TimelineTime::ZERO,
+            space,
+        )
+        .unwrap();
+        let [spec] = graph.auxiliary_inputs() else {
+            panic!("expected one plate slot")
+        };
+        let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+        let upload = GpuColorFrameUploadPlan::from_cpu_color_frame(
+            ids.allocate().unwrap(),
+            &plate,
+            product_gpu_working_texture_format(),
+            "clean-plate-reduced-raster",
+        )
+        .unwrap();
+        let uploaded = GpuColorFrameUploader::upload(&gpu.device, &gpu.queue, &upload);
+        let handle = uploaded.handle().clone();
+        resources.insert(uploaded).unwrap();
+        let rasters = [GpuSpatialAuxiliaryRaster {
+            slot: spec.slot(),
+            frame: &handle,
+            sampling,
+            transform: mondrian_effects::IDENTITY_AFFINE,
+            policy: AuxiliaryPolicy::MATCH_PRIMARY,
+        }];
+        let layer = GpuCompositeSpatialLayer {
+            layer: spatial_test_layer(&current),
+            spatial_plan: Some(&pipeline),
+        };
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("clean-plate-graph-raster"),
+        });
+        let record = compositor
+            .record_with_auxiliary_spatial_effect_chains(
+                &gpu.device,
+                &gpu.queue,
+                &mut encoder,
+                &mut ids,
+                &mut resources,
+                None,
+                GpuCompositeSpatialRequest {
+                    width,
+                    height,
+                    working_color_space: space,
+                    layers: &[layer],
+                },
+                &[&rasters],
+            )
+            .unwrap();
+        assert_eq!(record.diagnostics.spatial_effect_passes, 1);
+        assert_eq!(record.diagnostics.cpu_fallback_composites, 0);
+        let pixels =
+            readback_composite_output(&gpu, encoder, &mut resources, &record.output, width, height);
+        let error = max_spatial_float_error(&plate.rgba_f32().data, &pixels);
+        eprintln!("Clean Plate graph raster replacement: Float32 absolute error {error:.9e}");
+        assert!(error <= 1.0e-4);
+    }
+
+    #[tokio::test]
     async fn spatial_chain_set_channels_samples_four_independent_rasters() {
         use mondrian_core::{
             AssetId, ImageSampling, PropertyValue, TimelineTime, VisualSourceReference,

@@ -5023,6 +5023,19 @@ parameter-mondrian-effect-paint-blend-add = 相加
 parameter-mondrian-effect-paint-blend-multiply = 正片叠底
 parameter-mondrian-effect-paint-blend-screen = 滤色
 
+effect-clean-plate = 清洁板
+parameter-group-clean-plate = 清洁板
+parameter-mondrian-effect-builtin-clean-plate-reference-count-label = 参考帧数
+parameter-mondrian-effect-builtin-clean-plate-sampling-label = 取样方式
+parameter-mondrian-effect-builtin-clean-plate-alignment-label = 对齐模式
+parameter-mondrian-effect-builtin-clean-plate-edge-extension-label = 边界扩展
+parameter-mondrian-effect-clean-plate-sampling-median = 中值
+parameter-mondrian-effect-clean-plate-sampling-average = 平均
+parameter-mondrian-effect-clean-plate-sampling-maximum = 最大值
+parameter-mondrian-effect-clean-plate-alignment-stable = 稳定
+parameter-mondrian-effect-clean-plate-alignment-frozen = 冻结
+parameter-mondrian-effect-clean-plate-alignment-following = 跟随
+
 effect-film-damage = 胶片损坏
 parameter-group-film-damage-softening = 胶片模糊与偏色
 parameter-group-film-damage-vignette = 胶片暗角

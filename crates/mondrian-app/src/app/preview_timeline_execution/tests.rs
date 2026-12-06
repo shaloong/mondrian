@@ -42,6 +42,500 @@ fn color_context(sequence: &Sequence) -> ProgramColorContext {
         .expect("valid test context")
 }
 
+#[test]
+fn preview_clean_plate_materializes_each_reference_as_a_source_local_root() {
+    use mondrian_effects::{EffectNode, EffectNodeExt, EffectProcessorControl, EffectType};
+    use mondrian_renderer::clean_plate::{
+        CleanPlateCaptureGrant, CleanPlateGrid, CleanPlateReductionBackend,
+        CleanPlateReductionRequest,
+    };
+
+    let mut sequence = Sequence::new("Independent Preview references");
+    let size = Resolution { width: 4, height: 2 };
+    sequence.settings.resolution = size;
+    let grid = sequence.time_base();
+    let start = tt(1, Rational::new(grid.num, grid.den * 4));
+    let mut clip = Clip::new_solid_color(
+        AssetId::new(),
+        Color::from_rgba8(255, 0, 0, 255),
+        start,
+        tt(3, grid),
+    )
+    .unwrap();
+    clip.add_effect_node(EffectNode::with_defaults(EffectType::Invert));
+    let mut clean_plate = EffectNode::with_defaults(EffectType::CleanPlate);
+    for (parameter, value) in [("alignment", "frozen"), ("sampling", "average")] {
+        clean_plate
+            .set_static_value_by_parameter(
+                &EffectType::CleanPlate.parameter_id(parameter).unwrap(),
+                mondrian_core::PropertyValue::Enum(value.into()),
+            )
+            .unwrap();
+    }
+    clip.add_effect_node(clean_plate);
+    let clip_id = clip.id;
+    sequence.video_tracks[0].add_clip(clip).unwrap();
+    let programs = RefCell::new(PreparedVisualProgramCache::default());
+    let scratch = RefCell::new(TimelineCompositeScratch::default());
+    let cancellation = ExecutionCancellationToken::new();
+    let graph = PreviewTimelineGraph {
+        programs: &programs,
+        scratch: &scratch,
+        dependency_observer: None,
+        generation: 7,
+        cancellation: &cancellation,
+        author_snapshot: None,
+        heterogeneous_graph_budget: EffectGraphExecutionBudget::new(4096, 4096, 4096, 16, 32),
+    };
+    let request = PreviewTimelineFrameRequest::new(
+        &sequence,
+        &[],
+        1,
+        size,
+        PreviewResolutionScale::Full,
+        color_context(&sequence),
+    );
+    let prepared = prepare_preview_timeline_sources(graph, &request, None, &mut None).unwrap();
+    assert_eq!(prepared.closure.len(), 1);
+    let parent = prepared.closure.node(prepared.closure.root()).unwrap();
+    let [(_, PreparedAuxiliaryVisualSource::CleanPlate(demand))] =
+        parent.auxiliary_visual_sources()
+    else {
+        panic!("Preview preparation must freeze the actual Clean Plate slot");
+    };
+    assert_eq!(demand.placement().clip_id, clip_id);
+    let mut planned = demand.reference_input_candidates(parent.program(), 0).unwrap();
+    let extent = EffectFrameExtent::new(size.width, size.height);
+    let mut times = Vec::new();
+    let output = demand
+        .reduce::<std::fs::File>(
+            parent.program(),
+            CleanPlateReductionRequest {
+                grid: CleanPlateGrid {
+                    extent,
+                    sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+                    working_color_space: request.color_context.working_color_space(),
+                },
+                source_identity: EffectTemporalSourceIdentity::from_complete_semantic_fingerprint(
+                    [1; 32],
+                ),
+                tracking_settings: Default::default(),
+                maximum_tracking_samples: 0,
+                track: None,
+                grant: CleanPlateCaptureGrant {
+                    active_bytes: 4096,
+                    backing_bytes: 0,
+                    band_input_bytes: 128,
+                    band_pixels: 4,
+                },
+                backend: CleanPlateReductionBackend::Cpu,
+            },
+            |_| panic!("average does not open backing storage"),
+            |input, control| {
+                let planned = planned
+                    .next()
+                    .expect("missing admitted reference")
+                    .map_err(|error| error.to_string())?;
+                assert_eq!(planned.sample().placement(), input.sample().placement());
+                assert_eq!(planned.origin(), input.origin());
+                let mut grain = None;
+                let mut prepared =
+                    prepare_preview_timeline_sources(graph, &request, Some(input), &mut grain)
+                        .map_err(|e| format!("{e:?}"))?;
+                let demands = auxiliary_projection::prepare_sources(
+                    &mut prepared,
+                    graph,
+                    &request,
+                    &mut None,
+                    &mut grain,
+                )
+                .map_err(|e| format!("{e:?}"))?;
+                let PreviewPreparationState::Sources(sources) = &mut prepared.state else {
+                    unreachable!()
+                };
+                let mut media = |_| panic!("solid reference has no media decode");
+                let mut title = |_| panic!("solid reference has no title raster");
+                admit_prepared_preview_source_pixels(sources, &demands, &mut media, &mut title)
+                    .map_err(|e| format!("{e:?}"))?;
+                let closure = &prepared.closure;
+                let bytes = closure
+                    .conservative_cpu_materialization_active_bytes()
+                    .map_err(|e| e.to_string())?;
+                scratch
+                    .borrow()
+                    .admit_cpu_active_working_set(bytes, TimelineCpuCompositePrecision::Float32)
+                    .map_err(|e| e.to_string())?;
+                let root = closure.node(closure.root()).unwrap();
+                assert_eq!(
+                    root.clip_effect_input().unwrap().sample().placement(),
+                    input.sample().placement()
+                );
+                times.push(root.frame());
+                let mut adapter = PreviewTimelineExecutionAdapter {
+                    closure,
+                    sources,
+                    media_frame: &mut media,
+                    title_frame: &mut title,
+                    scratch: &scratch,
+                    facts: Vec::new(),
+                    control,
+                    processor_inputs: None,
+                    blocked: &mut None,
+                    temporal_gpu_input_lease: None,
+                    plates: None,
+                    fetch_references: None,
+                    reference_titles: &RefCell::new(
+                        mondrian_renderer::BasicTitleRasterizer::with_cache_budget(1, 0),
+                    ),
+                };
+                let output = execute_prepared_visual_closure(closure, &mut adapter)
+                    .map_err(|e| format!("{e:?}"))?;
+                let PreparedPreviewVisualOutput::Nested(frame) = output else {
+                    return Err("Preview reference reached Sequence presentation".into());
+                };
+                Ok(frame.working_frame().map_err(|e| e.to_string())?.frame)
+            },
+            &mut EffectProcessorControl::uncancelled(),
+        )
+        .unwrap();
+    assert!(planned.next().is_none());
+    assert_eq!(times, [0, 1, 2]);
+    assert_eq!(output.rgba_f32().data, vec![[0.0, 1.0, 1.0, 1.0]; 8]);
+}
+
+#[test]
+fn preview_clean_plate_consumer_receives_the_frozen_window_in_normal_evaluation() {
+    let (_, resolution, plan) = clean_plate_preview_plan();
+    let result = composite_resolved_preview_working(
+        resolution.width,
+        resolution.height,
+        &plan.elements,
+        &plan.color_context,
+        plan.sampling,
+        &mut TimelineCompositeScratch::default(),
+        &mut mondrian_effects::EffectProcessorControl::uncancelled(),
+    )
+    .unwrap();
+    assert_eq!(
+        result.frame.rgba_f32().data.len(),
+        (resolution.width * resolution.height) as usize
+    );
+    assert!(result
+        .frame
+        .rgba_f32()
+        .data
+        .iter()
+        .all(|pixel| pixel[1] > 0.9 && pixel[0] < 0.001));
+}
+
+#[test]
+#[ignore = "real GPU Clean Plate Viewer parity; run independently"]
+fn preview_clean_plate_matches_gpu_through_production_viewer() {
+    ensure_mondrian_default_ocio_loaded().unwrap();
+    let (sequence, resolution, plan) = clean_plate_preview_plan();
+    assert_preview_plan_matches_gpu(plan, sequence, resolution, 1, "Clean Plate");
+}
+
+fn clean_plate_preview_plan() -> (SequenceId, Resolution, ResolvedPreviewPlan) {
+    use mondrian_effects::{EffectNode, EffectNodeExt, EffectType};
+
+    let mut child = Sequence::new("Preview Clean Plate source");
+    let resolution = Resolution { width: 8, height: 6 };
+    child.settings.resolution = resolution;
+    let grid = child.time_base();
+    for (start, duration, color) in [
+        (0, 2, Color::from_rgba8(0, 255, 0, 255)),
+        (2, 1, Color::from_rgba8(255, 0, 0, 255)),
+    ] {
+        child.video_tracks[0]
+            .add_clip(
+                Clip::new_solid_color(AssetId::new(), color, tt(start, grid), tt(duration, grid))
+                    .unwrap(),
+            )
+            .unwrap();
+    }
+    let mut parent = Sequence::new("Preview Clean Plate consumer");
+    parent.settings.resolution = resolution;
+    let mut nested = Clip::new_nested_sequence(child.id, tt(0, grid), tt(3, grid), None).unwrap();
+    let mut plate = EffectNode::with_defaults(EffectType::CleanPlate);
+    plate
+        .set_static_value_by_parameter(
+            &EffectType::CleanPlate.parameter_id("alignment").unwrap(),
+            mondrian_core::PropertyValue::Enum("frozen".into()),
+        )
+        .unwrap();
+    nested.add_effect_node(plate);
+    parent.video_tracks[0].add_clip(nested).unwrap();
+    let output = resolve_preview_timeline(
+        &parent,
+        &[child],
+        2,
+        resolution,
+        PreviewResolutionScale::Full,
+        color_context(&parent),
+        &mut |_| panic!("solid references must not decode media"),
+        &mut |_| panic!("solid references must not rasterize a title"),
+    );
+    let ready = match output {
+        PreviewTimelineResolution::Ready(ready) => ready,
+        PreviewTimelineResolution::Unavailable { reason } => panic!("{:?}", reason),
+        _ => panic!("expected the original Viewer request to resolve"),
+    };
+    (parent.id, resolution, ready.plan)
+}
+
+#[test]
+fn preview_clean_plate_dispatches_frozen_media_one_reference_at_a_time() {
+    use crate::app::preview_access_mode::MediaPreviewKey;
+    use mondrian_effects::{EffectNode, EffectNodeExt, EffectProcessorControl, EffectType};
+
+    let mut sequence = Sequence::new("Preview Clean Plate media");
+    let size = Resolution { width: 8, height: 6 };
+    sequence.settings.resolution = size;
+    let grid = sequence.time_base();
+    let asset = AssetId::new();
+    let mut clip = Clip::new(asset, tt(0, grid), tt(3, grid)).unwrap();
+    let mut plate = EffectNode::with_defaults(EffectType::CleanPlate);
+    plate
+        .set_static_value_by_parameter(
+            &EffectType::CleanPlate.parameter_id("alignment").unwrap(),
+            mondrian_core::PropertyValue::Enum("frozen".into()),
+        )
+        .unwrap();
+    clip.add_effect_node(plate);
+    sequence.video_tracks[0].add_clip(clip).unwrap();
+
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), b"exact producer test fixture").unwrap();
+    let path = file.path().canonicalize().unwrap();
+    let revision = mondrian_media::MediaFileFingerprint::capture(&path);
+    let make_key = |request: &PreviewTimelineMediaRequest| {
+        assert_eq!(request.asset_id, asset);
+        let mut key = MediaPreviewKey::test_cpu(
+            path.clone(),
+            revision,
+            request.source_sample.time(),
+            size,
+            mondrian_media::PreviewSourceColorContract::automatic(
+                ColorSpace::Rec709,
+                mondrian_media::DecodedVideoRange::Full,
+            ),
+        );
+        key.asset_id = asset;
+        key
+    };
+    let color = color_context(&sequence);
+    let frame_for = |key: &MediaPreviewKey| {
+        let time = key.source_sample().time();
+        let pixel = if time < tt(2, grid) {
+            [0.0, 1.0, 0.0, 1.0]
+        } else {
+            [1.0, 0.0, 0.0, 1.0]
+        };
+        let mut identity = PreviewSemanticIdentityBuilder::new(b"preview-test.clean-plate-media");
+        time.hash(&mut identity);
+        MediaPreviewFrame::from_working(
+            CpuColorFrame::working(WorkingRgbaF32Frame {
+                width: size.width,
+                height: size.height,
+                sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+                alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
+                color_space: color.working_color_space(),
+                data: vec![pixel; (size.width * size.height) as usize],
+            }),
+            size,
+            identity.finish_identity(),
+            FramePresentationQuality::Ready,
+            PreviewDecodeExecutionSummary::default(),
+        )
+        .with_source_key(key.clone())
+    };
+    let mut original_reads = 0;
+    let mut media = |request: PreviewTimelineMediaRequest| {
+        original_reads += 1;
+        PreviewTimelineMediaFrame::Ready(frame_for(&make_key(&request)))
+    };
+    let mut freeze = |request: &PreviewTimelineMediaRequest,
+                      validated: Option<&MediaPreviewKey>| {
+        assert!(validated.is_none());
+        assert!(request.cpu_working_required);
+        Ok(make_key(request))
+    };
+    let waves = RefCell::new(Vec::new());
+    let fetch = RefCell::new(
+        |keys: &[MediaPreviewKey], _: &mut EffectProcessorControl<'_>| {
+            assert_eq!(keys.len(), 1, "detached roots request a single source wave");
+            waves.borrow_mut().push(keys[0].source_sample().time());
+            Ok(vec![frame_for(&keys[0])])
+        },
+    );
+    let mut dispatch = |work: Arc<PreparedPreviewTimelineWork>| {
+        PreviewTimelineWorkPoll::Finished(work.execute_with_references(
+            &RefCell::new(TimelineCompositeScratch::default()),
+            &mut EffectProcessorControl::uncancelled(),
+            None,
+            &mut None,
+            Some(&fetch),
+        ))
+    };
+    let result = resolve_preview_timeline_with_graph(
+        PreviewTimelineFrameRequest::new(
+            &sequence,
+            &[],
+            2,
+            size,
+            PreviewResolutionScale::Full,
+            color.clone(),
+        ),
+        PreviewTimelineSourceAdapters::new(&mut media, &mut |_| panic!("no title"))
+            .with_frozen_media(&mut freeze)
+            .with_execution(&mut dispatch),
+        PreviewTimelineGraph {
+            programs: &RefCell::new(PreparedVisualProgramCache::default()),
+            scratch: &RefCell::new(TimelineCompositeScratch::default()),
+            dependency_observer: None,
+            generation: 0,
+            cancellation: &ExecutionCancellationToken::new(),
+            author_snapshot: None,
+            heterogeneous_graph_budget: standalone_preview_heterogeneous_graph_budget(),
+        },
+        None,
+    );
+    let ready = match result {
+        PreviewTimelineResolution::Ready(ready) => ready,
+        PreviewTimelineResolution::Unavailable { reason } => panic!("{:?}", reason),
+        _ => panic!("expected a finished Viewer source request"),
+    };
+    assert_eq!(original_reads, 1);
+    assert_eq!(
+        waves.into_inner(),
+        [tt(2, grid), tt(0, grid), tt(1, grid), tt(2, grid)]
+    );
+    let composed =
+        crate::app::preview_cpu_execution::composite_resolved_preview_working_with_inputs(
+            size.width,
+            size.height,
+            &ready.plan.elements,
+            &ready.plan.color_context,
+            ready.plan.sampling,
+            &mut TimelineCompositeScratch::default(),
+            &mut EffectProcessorControl::uncancelled(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        composed.frame.rgba_f32().data,
+        vec![[0.0, 1.0, 0.0, 1.0]; (size.width * size.height) as usize]
+    );
+}
+
+#[test]
+fn preview_clean_plate_streams_more_title_references_than_the_title_cache_can_hold() {
+    use mondrian_core::PropertyValue;
+    use mondrian_effects::{EffectNode, EffectNodeExt, EffectProcessorControl, EffectType};
+
+    const REFERENCES: i64 = 65;
+    let size = Resolution { width: 128, height: 72 };
+    let mut child = Sequence::new("Historical titles");
+    child.settings.resolution = size;
+    let grid = child.time_base();
+    for frame in 0..REFERENCES {
+        let title = Clip::new_basic_title(
+            format!("Plate {frame}"),
+            mondrian_core::default_basic_title_font_family(),
+            tt(frame, grid),
+            tt(1, grid),
+        )
+        .unwrap();
+        child.video_tracks[0].add_clip(title).unwrap();
+    }
+    child.video_tracks[0]
+        .add_clip(
+            Clip::new_solid_color(
+                AssetId::new(),
+                Color::from_rgba8(255, 0, 0, 255),
+                tt(REFERENCES, grid),
+                tt(1, grid),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let mut parent = Sequence::new("Title reference consumer");
+    parent.settings.resolution = size;
+    let mut nested =
+        Clip::new_nested_sequence(child.id, TimelineTime::ZERO, tt(REFERENCES + 1, grid), None)
+            .unwrap();
+    let mut plate = EffectNode::with_defaults(EffectType::CleanPlate);
+    for (parameter, value) in [
+        ("alignment", PropertyValue::Enum("frozen".into())),
+        ("sampling", PropertyValue::Enum("average".into())),
+        ("reference_count", PropertyValue::Int(REFERENCES)),
+    ] {
+        plate
+            .set_static_value_by_parameter(
+                &EffectType::CleanPlate.parameter_id(parameter).unwrap(),
+                value,
+            )
+            .unwrap();
+    }
+    nested.add_effect_node(plate);
+    parent.video_tracks[0].add_clip(nested).unwrap();
+
+    let mut dispatch = |work: Arc<PreparedPreviewTimelineWork>| {
+        PreviewTimelineWorkPoll::Finished(work.execute(
+            &RefCell::new(TimelineCompositeScratch::default()),
+            &mut EffectProcessorControl::uncancelled(),
+            None,
+            &mut None,
+        ))
+    };
+    let result = resolve_preview_timeline_with_graph(
+        PreviewTimelineFrameRequest::new(
+            &parent,
+            &[child],
+            REFERENCES,
+            size,
+            PreviewResolutionScale::Full,
+            color_context(&parent),
+        ),
+        PreviewTimelineSourceAdapters::new(
+            &mut |_| panic!("generated references have no media frame"),
+            &mut |_| panic!("historical title pixels must be prepared on the execution path"),
+        )
+        .with_frozen_media(&mut |_, _| panic!("generated references have no media key"))
+        .with_execution(&mut dispatch),
+        PreviewTimelineGraph {
+            programs: &RefCell::new(PreparedVisualProgramCache::default()),
+            scratch: &RefCell::new(TimelineCompositeScratch::default()),
+            dependency_observer: None,
+            generation: 0,
+            cancellation: &ExecutionCancellationToken::new(),
+            author_snapshot: None,
+            heterogeneous_graph_budget: standalone_preview_heterogeneous_graph_budget(),
+        },
+        None,
+    );
+    let ready = match result {
+        PreviewTimelineResolution::Ready(ready) => ready,
+        PreviewTimelineResolution::Unavailable { reason } => panic!("{reason:?}"),
+        _ => panic!("the historical title window must finish without waiting for the title cache"),
+    };
+    assert!(!ready.plan.cache_reusable);
+    let rendered = composite_resolved_preview_working(
+        size.width,
+        size.height,
+        &ready.plan.elements,
+        &ready.plan.color_context,
+        ready.plan.sampling,
+        &mut TimelineCompositeScratch::default(),
+        &mut EffectProcessorControl::uncancelled(),
+    )
+    .unwrap();
+    let pixels = &rendered.frame.rgba_f32().data;
+    assert!(pixels.iter().any(|pixel| pixel[3] > 0.5 && pixel[1] > 0.5));
+    assert!(pixels.iter().any(|pixel| pixel[3] == 0.0));
+}
+
 fn temporal_blend_effect(offset: TimelineTime) -> mondrian_effects::EffectNode {
     temporal_sample_effect(TimelineTime::ZERO.checked_sub(offset).expect("past offset"))
 }
@@ -2621,23 +3115,12 @@ fn metadata_burn_in_matches_cpu_through_production_preview() {
 }
 
 fn assert_title_matches_cpu_through_production_preview(title_kind: BasicTitleContentKind) {
-    use crate::app::preview_cpu_execution::output_boundary_from_color_context;
-    use crate::app::preview_viewer_plan::{
-        prepare_gpu_composite_layers_with_heterogeneous_effects, PreparedPreviewViewerGpuLayers,
-    };
     use mondrian_core::automation::{PropertyHost, PropertyMutation, PropertyValue};
     use mondrian_core::timeline_data::EditorialSourceIdentity;
     use mondrian_core::{
         AudioSourceComponentId, AudioSourceTimecode, BasicTitle, SmpteCountingMode,
         SmpteTimecodeReference, TitleAssetNames, TitleTimecode, TitleTimecodeSource,
         VisualSourceReference,
-    };
-    use mondrian_effects::{EffectFrameExtent, EffectGraphExecutionBudget};
-    use mondrian_renderer::{
-        color::ProgramOutputModule, GpuColorFrameReadback, GpuColorFrameReadbackPlan, GpuContext,
-        HeterogeneousCpuPrefixBatchGrant, RenderCpuColorExecutionSession, RenderMonitorAdaptation,
-        ViewerGpuExecutionRequest, ViewerGpuExecutionRuntime, ViewerGpuOutputPrecision,
-        ViewerSourceRect,
     };
     use mondrian_timeline::clip::Transform2D;
 
@@ -2866,7 +3349,32 @@ fn assert_title_matches_cpu_through_production_preview(title_kind: BasicTitleCon
     ) else {
         panic!("decorated title did not enter the Preview plan");
     };
-    let plan = resolved.plan;
+    assert_preview_plan_matches_gpu(
+        resolved.plan,
+        sequence.id,
+        raster,
+        2,
+        &format!("{title_kind:?} title"),
+    );
+}
+
+fn assert_preview_plan_matches_gpu(
+    plan: ResolvedPreviewPlan,
+    sequence_id: SequenceId,
+    raster: Resolution,
+    expected_layers: usize,
+    label: &str,
+) {
+    use crate::app::preview_cpu_execution::output_boundary_from_color_context;
+    use crate::app::preview_viewer_plan::{
+        prepare_gpu_composite_layers_with_heterogeneous_effects, PreparedPreviewViewerGpuLayers,
+    };
+    use mondrian_renderer::{
+        color::ProgramOutputModule, GpuColorFrameReadback, GpuColorFrameReadbackPlan, GpuContext,
+        HeterogeneousCpuPrefixBatchGrant, RenderCpuColorExecutionSession, RenderMonitorAdaptation,
+        ViewerGpuExecutionRequest, ViewerGpuExecutionRuntime, ViewerGpuOutputPrecision,
+        ViewerSourceRect,
+    };
     let cpu = composite_resolved_preview_working(
         raster.width,
         raster.height,
@@ -2887,26 +3395,40 @@ fn assert_title_matches_cpu_through_production_preview(title_kind: BasicTitleCon
     .rgba;
     assert!(expected.chunks_exact(4).any(|pixel| pixel[0].abs_diff(pixel[1]) > 8));
     let working = plan.color_context.working_color_space();
+    let mut bindings = Vec::new();
+    for element in &plan.elements {
+        collect_auxiliary_bindings(element, &mut bindings);
+    }
+    let mut scratch = TimelineCompositeScratch::default();
+    scratch.set_spatial_chain_preference(mondrian_renderer::SpatialChainPreference::ForceGpu);
+    let registered = crate::app::preview_auxiliary::prepare_auxiliary_rasters(
+        &bindings,
+        &mut scratch,
+        &mut mondrian_effects::EffectProcessorControl::uncancelled(),
+        &mut Vec::new(),
+        &mut RenderColorStageDiagnostics::default(),
+    )
+    .unwrap();
     let PreparedPreviewViewerGpuLayers::Ordinary { layers } =
         prepare_gpu_composite_layers_with_heterogeneous_effects(
             &plan.elements,
             working,
             plan.sampling,
-            &mut TimelineCompositeScratch::default(),
+            &mut scratch,
             HeterogeneousCpuPrefixBatchGrant::new(
                 Default::default(),
                 EffectGraphExecutionBudget::new(0, 0, 0, 0, 0),
                 0,
                 0,
             ),
-            &[],
+            &registered,
             EffectFrameExtent::new(raster.width, raster.height),
         )
         .unwrap()
     else {
-        panic!("decorated title must use ordinary GPU layers");
+        panic!("{label} must use ordinary GPU layers");
     };
-    assert_eq!(layers.len(), 2);
+    assert_eq!(layers.len(), expected_layers);
     let adaptation = RenderMonitorAdaptation::new(
         boundary.output_color_space(),
         boundary.output_color_space(),
@@ -2914,10 +3436,7 @@ fn assert_title_matches_cpu_through_production_preview(title_kind: BasicTitleCon
     )
     .unwrap();
     let gpu = pollster::block_on(GpuContext::new()).expect("real Preview GPU adapter");
-    eprintln!(
-        "Decorated Basic Title Preview adapter: {:?}",
-        gpu.adapter.get_info()
-    );
+    eprintln!("{label} Preview adapter: {:?}", gpu.adapter.get_info());
     let mut runtime =
         ViewerGpuExecutionRuntime::new(&gpu.adapter, &gpu.device, &gpu.queue).unwrap();
     let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
@@ -2927,7 +3446,7 @@ fn assert_title_matches_cpu_through_production_preview(title_kind: BasicTitleCon
             &gpu.queue,
             &mut encoder,
             ViewerGpuExecutionRequest {
-                sequence_id: sequence.id,
+                sequence_id,
                 timeline_frame: 0,
                 width: raster.width,
                 height: raster.height,
@@ -2982,7 +3501,7 @@ fn assert_title_matches_cpu_through_production_preview(title_kind: BasicTitleCon
         .map(|(cpu, gpu)| cpu.abs_diff(*gpu))
         .max()
         .unwrap();
-    eprintln!("Title Preview ({title_kind:?}) maximum error: {max_error} RGBA8 steps");
+    eprintln!("{label} Preview maximum error: {max_error} RGBA8 steps");
     assert!(max_error <= 1);
 }
 

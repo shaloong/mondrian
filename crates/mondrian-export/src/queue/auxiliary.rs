@@ -22,6 +22,7 @@ type Media = HashMap<AssetId, crate::preset::ExportMediaDependency>;
 enum Source<'a> {
     Visual(Option<&'a CpuColorFrame>),
     Asset(Box<(ExportDecodeCacheKey, ExportVideoLayerDecodeRequest<'a>)>),
+    Reduced(Arc<CpuColorFrame>),
 }
 
 struct RasterPlan<'a> {
@@ -115,7 +116,7 @@ pub(super) fn prepare_gpu_rasters(
 ) -> Result<Vec<GpuVisualAuxiliaryInput>, String> {
     graph.auxiliary_inputs().iter().map(|spec| {
         let key = auxiliary_key_for_slot(graph, Some(placement), spec.slot())?;
-        use PreparedVisualAuxiliaryAddress::{Authored, GrainSample, InputHistory};
+        use PreparedVisualAuxiliaryAddress::{Authored, CleanPlate, GrainSample, InputHistory};
         let (picture, (extent, sampling)) = match key.address {
             Authored(VisualSourceReference::Asset { asset_id, retime }) => {
                 let (source, domain) = plan_asset(inputs.node(), context.media, asset_id, retime, inputs.node().time())?;
@@ -130,7 +131,7 @@ pub(super) fn prepare_gpu_rasters(
                         (GpuVisualAuxiliaryPicture::Cpu(Arc::new(frame.clone())), frame_domain(frame))
                     }
                     Source::Visual(None) => transparent_gpu_picture(domain),
-                    Source::Visual(Some(_)) => return Err(format!("required export auxiliary Asset {asset_id} resolved a visual child")),
+                    Source::Visual(Some(_)) | Source::Reduced(_) => return Err(format!("required export auxiliary Asset {asset_id} resolved a visual child")),
                 }
             }
             Authored(VisualSourceReference::Clip { .. } | VisualSourceReference::Sequence { .. }) | InputHistory(_) => {
@@ -154,6 +155,9 @@ pub(super) fn prepare_gpu_rasters(
                     PreparedAuxiliaryVisualSource::Transparent { resolution, sampling, .. } => {
                         transparent_gpu_picture((EffectFrameExtent::new(resolution.width, resolution.height), *sampling))
                     }
+                    PreparedAuxiliaryVisualSource::CleanPlate(_) => {
+                        return Err(format!("expected a child picture at Export slot {}", key.slot));
+                    }
                     PreparedAuxiliaryVisualSource::Unavailable(reason) => {
                         return Err(format!("required export auxiliary source {key:?} is unavailable: {reason:?}"));
                     }
@@ -161,6 +165,11 @@ pub(super) fn prepare_gpu_rasters(
             }
             Authored(VisualSourceReference::Unbound) => return Err(format!("required export auxiliary slot {} is unbound", key.slot)),
             GrainSample(_) => return Err(format!("fixed grain slot {} requires a source-grid batch", key.slot)),
+            CleanPlate => {
+                let plate = reduced_frame(context, key)?;
+                let domain = frame_domain(&plate);
+                (GpuVisualAuxiliaryPicture::Cpu(plate), domain)
+            }
         };
         // Coverage-only mattes can reconstruct their alpha directly. Layers
         // keep the authored grid so the kernel reconstructs each channel once.
@@ -204,39 +213,87 @@ pub(super) fn prepare_rasters(
             if graph.auxiliary_inputs().is_empty() {
                 return Ok(());
             }
-            let side = match (node.clip_effect_input(), placement.map(|placement| placement.endpoint)) {
-                (Some(_), _) | (_, None | Some(TimelineClipEndpointContext::Ordinary)) => TimelineAuxiliarySide::Element,
-                (_, Some(TimelineClipEndpointContext::TransitionLeft { .. })) => TimelineAuxiliarySide::TransitionLeft,
-                (_, Some(TimelineClipEndpointContext::TransitionRight { .. })) => TimelineAuxiliarySide::TransitionRight,
+            let side = match (
+                node.clip_effect_input(),
+                placement.map(|placement| placement.endpoint),
+            ) {
+                (Some(_), _) | (_, None | Some(TimelineClipEndpointContext::Ordinary)) => {
+                    TimelineAuxiliarySide::Element
+                }
+                (_, Some(TimelineClipEndpointContext::TransitionLeft { .. })) => {
+                    TimelineAuxiliarySide::TransitionLeft
+                }
+                (_, Some(TimelineClipEndpointContext::TransitionRight { .. })) => {
+                    TimelineAuxiliarySide::TransitionRight
+                }
             };
             let primary = primary_domain(element, side, graph, canvas)?;
             let mut rasters = Vec::new();
             let mut extents = Vec::new();
             for spec in graph.auxiliary_inputs() {
                 let key = auxiliary_key_for_slot(graph, placement, spec.slot())?;
-                use PreparedVisualAuxiliaryAddress::{Authored, GrainSample, InputHistory};
-                let (source, source_domain) = match key.address {
-                    Authored(VisualSourceReference::Clip { .. } | VisualSourceReference::Sequence { .. }) | InputHistory(_) => visual_source(inputs, key)?,
-                    Authored(VisualSourceReference::Asset { asset_id, retime }) => plan_asset(node, context.media, asset_id, retime, node.time())?,
-                    Authored(VisualSourceReference::Unbound) => return Err(format!("required export auxiliary slot {} is unbound", key.slot)),
-                    GrainSample(_) => return Err(format!("fixed grain slot {} requires a source-grid batch", key.slot)),
+                use PreparedVisualAuxiliaryAddress::{
+                    Authored, CleanPlate, GrainSample, InputHistory,
                 };
-                let (domain, policy) = timeline_auxiliary_registration_geometry(spec.role(), primary, source_domain);
+                let (source, source_domain) = match key.address {
+                    Authored(
+                        VisualSourceReference::Clip { .. } | VisualSourceReference::Sequence { .. },
+                    )
+                    | InputHistory(_) => visual_source(inputs, key)?,
+                    Authored(VisualSourceReference::Asset { asset_id, retime }) => {
+                        plan_asset(node, context.media, asset_id, retime, node.time())?
+                    }
+                    Authored(VisualSourceReference::Unbound) => {
+                        return Err(format!(
+                            "required export auxiliary slot {} is unbound",
+                            key.slot
+                        ))
+                    }
+                    GrainSample(_) => {
+                        return Err(format!(
+                            "fixed grain slot {} requires a source-grid batch",
+                            key.slot
+                        ))
+                    }
+                    CleanPlate => {
+                        let plate = reduced_frame(context, key)?;
+                        let domain = frame_domain(&plate);
+                        (Source::Reduced(plate), domain)
+                    }
+                };
+                let (domain, policy) =
+                    timeline_auxiliary_registration_geometry(spec.role(), primary, source_domain);
                 // Source decodes and every possible newly registered plane are
                 // charged before any decode or registration allocation.
                 if matches!(source, Source::Asset(_)) {
-                    registration_bytes = add_bytes(registration_bytes, frame_bytes(source_domain.0)?)?;
+                    registration_bytes =
+                        add_bytes(registration_bytes, frame_bytes(source_domain.0)?)?;
                 }
-                if !matches!(&source, Source::Visual(Some(frame)) if source_domain == domain && !frame.rgba_f32().alpha.is_premultiplied()) {
+                let registered_in_place = match &source {
+                    Source::Visual(Some(frame)) => {
+                        source_domain == domain && !frame.rgba_f32().alpha.is_premultiplied()
+                    }
+                    Source::Reduced(_) => source_domain == domain,
+                    Source::Visual(None) | Source::Asset(_) => false,
+                };
+                if !registered_in_place {
                     registration_bytes = add_bytes(registration_bytes, frame_bytes(domain.0)?)?;
                 }
                 extents.push((spec.slot(), domain.0));
                 rasters.push(RasterPlan { slot: spec.slot(), source, domain, policy });
             }
-            let peak = mondrian_effects::estimate_compiled_float_raster_working_bytes(graph, primary.0, &extents)
-                .map_err(|error| format!("export auxiliary graph cannot be sized: {error:?}"))?;
+            let peak = mondrian_effects::estimate_compiled_float_raster_working_bytes(
+                graph, primary.0, &extents,
+            )
+            .map_err(|error| format!("export auxiliary graph cannot be sized: {error:?}"))?;
             graph_peak = graph_peak.max(u64::try_from(peak).map_err(|error| error.to_string())?);
-            plans.push(GraphPlan { index, side, graph: Arc::clone(graph), primary: primary.0, rasters });
+            plans.push(GraphPlan {
+                index,
+                side,
+                graph: Arc::clone(graph),
+                primary: primary.0,
+                rasters,
+            });
             Ok::<(), String>(())
         })?;
     }
@@ -263,8 +320,13 @@ pub(super) fn prepare_rasters(
         for raster in plan.rasters {
             control.check().map_err(|error| error.to_string())?;
             let decoded;
+            let reduced;
             let source = match raster.source {
                 Source::Visual(frame) => frame,
+                Source::Reduced(frame) => {
+                    reduced = frame;
+                    Some(reduced.as_ref())
+                }
                 Source::Asset(request) => {
                     let (key, request) = *request;
                     decoded = decode_export_picture(
@@ -309,6 +371,18 @@ fn frame_bytes(extent: EffectFrameExtent) -> Result<u64, String> {
     (u64::from(extent.width()) * u64::from(extent.height()))
         .checked_mul(16)
         .ok_or_else(|| "export auxiliary extent exceeds the CPU byte range".into())
+}
+
+fn reduced_frame(
+    context: &ExportFrameRenderContext<'_>,
+    key: PreparedVisualAuxiliaryKey,
+) -> Result<Arc<CpuColorFrame>, String> {
+    context.visual_session.clean_plate.frames.get(&key).cloned().ok_or_else(|| {
+        format!(
+            "Export Clean Plate slot {} has no admitted reduction",
+            key.slot
+        )
+    })
 }
 
 fn add_bytes(total: u64, added: u64) -> Result<u64, String> {
@@ -384,6 +458,10 @@ fn visual_source<'a>(
                 EffectFrameExtent::new(resolution.width, resolution.height),
                 *sampling,
             ),
+        )),
+        PreparedAuxiliaryVisualSource::CleanPlate(_) => Err(format!(
+            "Export Clean Plate slot {} requires window materialization",
+            key.slot,
         )),
         PreparedAuxiliaryVisualSource::Unavailable(reason) => Err(format!(
             "required export auxiliary source {key:?} is unavailable: {reason:?}"
@@ -582,6 +660,11 @@ pub(super) fn prepare_temporal_rasters(
                     retime,
                     temporal_consumer_time(node, key)?,
                 )?,
+                PreparedVisualAuxiliaryAddress::CleanPlate => {
+                    let plate = reduced_frame(context, key)?;
+                    let domain = frame_domain(&plate);
+                    (Source::Reduced(plate), domain)
+                }
                 _ => visual_source(inputs, key)?,
             };
             let spec = graph
@@ -618,8 +701,13 @@ pub(super) fn prepare_temporal_rasters(
     for (demand, source, (extent, sampling), fixed_picture) in planned {
         control.check().map_err(|error| error.to_string())?;
         let decoded;
+        let reduced;
         let frame = match source {
             Source::Visual(frame) => frame,
+            Source::Reduced(frame) => {
+                reduced = frame;
+                Some(reduced.as_ref())
+            }
             Source::Asset(request) => {
                 let (key, request) = *request;
                 decoded = decode_export_picture(

@@ -289,7 +289,8 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         // payload they actually consume, but cannot acquire Current's protected
         // working-set grant or preempt nearer speculative work under that role.
         let frame = match intent {
-            MediaPreviewRequestIntent::Current(demand_id) => {
+            MediaPreviewRequestIntent::Current(demand_id)
+            | MediaPreviewRequestIntent::CurrentReference(demand_id) => {
                 self.frame_store.borrow_mut().protected_media_frame(key, demand_id)
             }
             MediaPreviewRequestIntent::Prefetch => {

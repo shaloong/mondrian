@@ -170,6 +170,7 @@ fn render_frozen_working_frame(
         resolution,
         color_context,
         intent,
+        None,
     )?;
     let semantic_trace = prepared_visual_execution_semantic_trace(&closure)?;
     let materialization_bytes = closure
@@ -202,6 +203,7 @@ fn render_frozen_working_frame(
     };
     let mut adapter = ExportPreparedVisualAdapter {
         context: &mut context,
+        timeline,
         root_target: Some(SequenceRenderTarget::Working(&mut working_frame)),
         mode: ExportPreparedVisualMode::Cpu,
     };

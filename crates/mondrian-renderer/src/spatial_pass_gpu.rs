@@ -4599,6 +4599,15 @@ impl EffectSpatialGpu {
                 sampling,
             );
         }
+        if matches!(
+            pass,
+            EffectGpuSpatialPass::SetChannels { require_same_extent: true, .. }
+        ) && (auxiliary.width(), auxiliary.height()) != (primary.width(), primary.height())
+        {
+            return Err(EffectSpatialGpuError::UnsupportedPass(
+                "clean_plate_reference_extent",
+            ));
+        }
         let channel_pass = match *pass {
             EffectGpuSpatialPass::Calculations { grade, sampling, .. } => Some((
                 &self.calculations,

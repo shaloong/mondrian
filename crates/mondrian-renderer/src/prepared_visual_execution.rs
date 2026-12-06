@@ -59,6 +59,11 @@ impl<'a, T, O> PreparedVisualExecutionNodeInputs<'a, T, O> {
         self.node.id() == self.closure.root()
     }
 
+    /// Outputs that coexist with this node's materialization.
+    pub fn retained_outputs(&self) -> impl Iterator<Item = &'a O> + '_ {
+        self.outputs.iter().filter_map(Option::as_ref)
+    }
+
     /// Exact inbound ordinary or temporal nested binding.
     pub const fn inbound_binding(&self) -> Option<&'a PreparedVisualNestedBinding> {
         match self.inbound {
@@ -243,6 +248,7 @@ fn auxiliary_child(source: &PreparedAuxiliaryVisualSource) -> Option<PreparedVis
     match source {
         PreparedAuxiliaryVisualSource::Child { child, .. } => Some(*child),
         PreparedAuxiliaryVisualSource::Transparent { .. }
+        | PreparedAuxiliaryVisualSource::CleanPlate(_)
         | PreparedAuxiliaryVisualSource::Unavailable(_) => None,
     }
 }

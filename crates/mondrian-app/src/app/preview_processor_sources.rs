@@ -17,7 +17,9 @@ use mondrian_renderer::{
     TimelineTemporalSource,
 };
 
-use super::preview_access_mode::{MediaPreviewKey, PreviewMediaWorkPolicy};
+use super::preview_access_mode::{
+    MediaPreviewKey, MediaPreviewRequestIntent, PreviewMediaWorkPolicy,
+};
 use super::preview_media_frame::MediaPreviewFrame;
 use super::preview_processor_feedback::PreviewProcessorFeedbackScope;
 use super::preview_timeline_execution::PreviewTimelineMediaFrame;
@@ -167,10 +169,11 @@ impl PreviewProcessorSourceRequest {
                 PreviewTimelineMediaFrame::Ready(frame) => {
                     if frame.presentation_quality()
                         != mondrian_playback::FramePresentationQuality::Ready
+                        || frame.source_key() != Some(key)
                     {
                         let _ = self.reply.try_send(Err(PreviewUnavailability::blocked(
                             PreviewOutputStage::MediaDecode,
-                            "plugin source dependency requires an exact Ready media sample",
+                            "frozen source dependency requires an exact Ready media sample",
                         )));
                         return true;
                     }
@@ -297,48 +300,12 @@ impl<'a> PreviewProcessorSourceClient<'a> {
         if keys.is_empty() {
             return plan.prepare_available_sources(batch, current, space, admit, control);
         }
-        let (reply, receiver) = mpsc::sync_channel(1);
-        let active = Arc::new(AtomicBool::new(true));
-        let _owner = SourceWaitOwner(active.clone());
-        let mut policy = self.work.policy;
-        if let Some(deadline) = batch.execution_request().cancellation().deadline() {
-            policy.deadline = Some(policy.deadline.map_or(deadline, |own| own.min(deadline)));
-        }
-        let mut request = PreviewProcessorSourceRequest {
-            scope: self.scope,
-            policy,
-            ready: vec![None; keys.len()],
-            keys: keys.clone(),
-            reply,
-            active,
-            retry_admission: false,
-        };
-        loop {
-            control.check().map_err(|_| EffectTemporalExecutionError::Canceled)?;
-            match (self.publish)(request) {
-                Ok(()) => break,
-                Err(mpsc::TrySendError::Full(back)) => {
-                    request = back;
-                    std::thread::park_timeout(SOURCE_WAIT_POLL);
-                }
-                Err(mpsc::TrySendError::Disconnected(_)) => {
-                    control.check().map_err(|_| EffectTemporalExecutionError::Canceled)?;
-                    return Err(unavailable("source request transport disconnected".into()));
-                }
-            }
-        }
-        let frames = loop {
-            control.check().map_err(|_| EffectTemporalExecutionError::Canceled)?;
-            match receiver.recv_timeout(SOURCE_WAIT_POLL) {
-                Ok(Ok(frames)) => break frames,
-                Ok(Err(reason)) => return Err(unavailable(reason.detail().to_owned())),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    control.check().map_err(|_| EffectTemporalExecutionError::Canceled)?;
-                    return Err(unavailable("source request owner retired".into()));
-                }
-            }
-        };
+        let frames = self.request_frozen_frames(
+            &keys,
+            batch.execution_request().cancellation().deadline(),
+            false,
+            control,
+        )?;
         // The prepared source's existing OnceLock owns its already-budgeted
         // working allocation. This uncached color scope avoids reborrowing the
         // compositor's active color Session; plugin DSP stays in its one bank.
@@ -370,18 +337,109 @@ impl<'a> PreviewProcessorSourceClient<'a> {
             control,
         )
     }
+
+    /// Ask Runtime for one already-bound source wave within the original job.
+    /// The returned frames own their leases until the caller releases the wave.
+    /// Reference roots may release current attribution between calls.
+    pub(crate) fn request_frozen_frames(
+        &mut self,
+        keys: &[MediaPreviewKey],
+        deadline: Option<Instant>,
+        release_current_after_use: bool,
+        control: &mut EffectProcessorControl<'_>,
+    ) -> Result<Vec<MediaPreviewFrame>, EffectTemporalExecutionError> {
+        let unavailable = |reason: String| -> EffectTemporalExecutionError {
+            mondrian_effects::EffectExecutionError::InputUnavailable { reason }.into()
+        };
+        control.check().map_err(|_| EffectTemporalExecutionError::Canceled)?;
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        if keys.len() > MAX_SOURCE_REQUEST_FRAMES {
+            return Err(unavailable(
+                "source dependency batch exceeds the host frame limit".into(),
+            ));
+        }
+        let (reply, receiver) = mpsc::sync_channel(1);
+        let active = Arc::new(AtomicBool::new(true));
+        let _owner = SourceWaitOwner(active.clone());
+        let mut policy = self.work.policy;
+        if release_current_after_use
+            && let MediaPreviewRequestIntent::Current(demand) = policy.intent
+        {
+            policy.intent = MediaPreviewRequestIntent::CurrentReference(demand);
+        }
+        if let Some(deadline) = deadline {
+            policy.deadline = Some(policy.deadline.map_or(deadline, |own| own.min(deadline)));
+        }
+        let mut request = PreviewProcessorSourceRequest {
+            scope: self.scope,
+            policy,
+            ready: vec![None; keys.len()],
+            keys: keys.to_vec(),
+            reply,
+            active,
+            retry_admission: false,
+        };
+        loop {
+            control.check().map_err(|_| EffectTemporalExecutionError::Canceled)?;
+            match (self.publish)(request) {
+                Ok(()) => break,
+                Err(mpsc::TrySendError::Full(back)) => {
+                    request = back;
+                    std::thread::park_timeout(SOURCE_WAIT_POLL);
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    control.check().map_err(|_| EffectTemporalExecutionError::Canceled)?;
+                    return Err(unavailable("source request transport disconnected".into()));
+                }
+            }
+        }
+        loop {
+            control.check().map_err(|_| EffectTemporalExecutionError::Canceled)?;
+            match receiver.recv_timeout(SOURCE_WAIT_POLL) {
+                Ok(Ok(frames)) => return Ok(frames),
+                Ok(Err(reason)) => return Err(unavailable(reason.detail().to_owned())),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    control.check().map_err(|_| EffectTemporalExecutionError::Canceled)?;
+                    return Err(unavailable("source request owner retired".into()));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::app::preview_frame_store::{
-        MediaWorkReservationAdmission, PreviewFrameStoreAdapter,
+        MediaWorkReservationAdmission, PreviewFrameStoreAdapter, PreviewFrameStoreAdapterConfig,
     };
 
-    #[test]
-    fn processor_source_partial_ready_retains_one_store_lease_and_releases_on_cancellation() {
-        let file = tempfile::NamedTempFile::new().unwrap();
+    fn test_frame() -> MediaPreviewFrame {
+        MediaPreviewFrame::from_working(
+            CpuColorFrame::working(mondrian_core::WorkingRgbaF32Frame {
+                width: 1,
+                height: 1,
+                sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+                data: vec![[0.25, 0.5, 2.0, 1.0]],
+                alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
+                color_space: mondrian_core::WorkingColorSpace::LinearRec709,
+            }),
+            mondrian_core::Resolution { width: 1, height: 1 },
+            crate::app::preview_execution::PreviewSemanticIdentityBuilder::new(
+                b"source-partial-ready",
+            )
+            .finish_identity(),
+            mondrian_playback::FramePresentationQuality::Ready,
+            crate::app::preview_execution::PreviewDecodeExecutionSummary::from_path(
+                mondrian_media::PreviewDecodeExecutionPath::SoftwareCpu,
+            ),
+        )
+    }
+
+    fn test_keys(file: &tempfile::NamedTempFile) -> [MediaPreviewKey; 2] {
         std::fs::write(file.path(), b"source identity").unwrap();
         let path = file.path().canonicalize().unwrap();
         let key = MediaPreviewKey::test_cpu(
@@ -401,25 +459,24 @@ mod tests {
                 mondrian_core::TimelineTime::new(1, 1).unwrap(),
             ))
             .unwrap();
-        let frame = MediaPreviewFrame::from_working(
-            CpuColorFrame::working(mondrian_core::WorkingRgbaF32Frame {
-                width: 1,
-                height: 1,
-                sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
-                data: vec![[0.25, 0.5, 2.0, 1.0]],
-                alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
-                color_space: mondrian_core::WorkingColorSpace::LinearRec709,
-            }),
-            mondrian_core::Resolution { width: 1, height: 1 },
-            crate::app::preview_execution::PreviewSemanticIdentityBuilder::new(
-                b"source-partial-ready",
-            )
-            .finish_identity(),
-            mondrian_playback::FramePresentationQuality::Ready,
-            crate::app::preview_execution::PreviewDecodeExecutionSummary::from_path(
-                mondrian_media::PreviewDecodeExecutionPath::SoftwareCpu,
-            ),
-        );
+        [key, next]
+    }
+
+    fn test_policy() -> PreviewMediaWorkPolicy {
+        PreviewMediaWorkPolicy {
+            intent: super::super::preview_access_mode::MediaPreviewRequestIntent::Prefetch,
+            access_mode: mondrian_media::PreviewDecodeAccessMode::RandomAccessStillFrame,
+            deadline: None,
+            demand_identity: None,
+            direction: mondrian_media::PreviewPlaybackDirection::Forward,
+        }
+    }
+
+    #[test]
+    fn processor_source_partial_ready_retains_one_store_lease_and_releases_on_cancellation() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let [key, next] = test_keys(&file);
+        let frame = test_frame();
         let bytes = frame.reserved_cpu_bytes();
         let mut store = PreviewFrameStoreAdapter::default();
         let MediaWorkReservationAdmission::Reserved(lease) = store
@@ -440,13 +497,7 @@ mod tests {
         let (reply, receiver) = mpsc::sync_channel(1);
         let mut request = PreviewProcessorSourceRequest {
             scope: PreviewProcessorFeedbackScope { key: None, generation: 1, epoch },
-            policy: PreviewMediaWorkPolicy {
-                intent: super::super::preview_access_mode::MediaPreviewRequestIntent::Prefetch,
-                access_mode: mondrian_media::PreviewDecodeAccessMode::RandomAccessStillFrame,
-                deadline: None,
-                demand_identity: None,
-                direction: mondrian_media::PreviewPlaybackDirection::Forward,
-            },
+            policy: test_policy(),
             keys: vec![key.clone(), next],
             ready: vec![None, None],
             reply,
@@ -480,5 +531,81 @@ mod tests {
         drop(request);
         assert!(receiver.try_recv().is_err());
         assert_eq!(store.diagnostics().media_aggregate_reserved_bytes, 0);
+    }
+
+    #[test]
+    fn processor_source_frozen_waves_retire_before_the_next_reference() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let keys = test_keys(&file);
+        let store = std::cell::RefCell::new(PreviewFrameStoreAdapter::new(
+            PreviewFrameStoreAdapterConfig {
+                current_media_working_set_entry_limit: 1,
+                ..Default::default()
+            },
+        ));
+        let bytes = test_frame().reserved_cpu_bytes();
+        let epoch = mondrian_playback::PlaybackEngine::default().snapshot().epoch;
+        let demand = mondrian_playback::MediaWorkDemandId::for_preview_generation(epoch, 1, 0);
+        let work = PreviewProcessorSourceWork::from_bindings(
+            PreviewMediaWorkPolicy {
+                intent: MediaPreviewRequestIntent::Current(demand),
+                ..test_policy()
+            },
+            [],
+        );
+        let mut publish = |mut request: PreviewProcessorSourceRequest| {
+            let mut store = store.borrow_mut();
+            assert_eq!(request.keys.len(), 1);
+            assert_eq!(
+                request.policy.intent,
+                MediaPreviewRequestIntent::CurrentReference(demand)
+            );
+            let key = request.keys[0].clone();
+            let MediaWorkReservationAdmission::Reserved(lease) = store
+                .reserve_media_work(&key, request.policy.intent.media_work_intent(), bytes, 0)
+                .unwrap()
+            else {
+                panic!("reference reserves one exact frame")
+            };
+            assert!(store.insert_media_frame(key.clone(), test_frame(), lease).is_admitted());
+            assert!(request.poll(|requested, _| {
+                PreviewTimelineMediaFrame::Ready(
+                    store.protected_media_frame(requested, demand).unwrap().unwrap(),
+                )
+            }));
+            Ok(())
+        };
+        let scope = PreviewProcessorFeedbackScope { key: None, generation: 1, epoch };
+        let mut client = PreviewProcessorSourceClient::new(scope, &work, &mut publish);
+        let mut control = EffectProcessorControl::uncancelled();
+        for key in &keys {
+            let frames = client
+                .request_frozen_frames(std::slice::from_ref(key), None, true, &mut control)
+                .unwrap();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].source_key(), Some(key));
+            drop(frames);
+        }
+        assert_eq!(
+            store.borrow().diagnostics().media_aggregate_reserved_bytes,
+            2 * bytes
+        );
+        assert_eq!(
+            store.borrow().diagnostics().media_current_working_set_entry_high_water,
+            1
+        );
+        assert!(store.borrow_mut().media_frame(&keys[0]).is_some());
+        let mut publish_wrong_sample = |mut request: PreviewProcessorSourceRequest| {
+            assert!(request.poll(|_, _| PreviewTimelineMediaFrame::Ready(
+                test_frame().with_source_key(keys[0].clone())
+            )));
+            Ok(())
+        };
+        let mut client = PreviewProcessorSourceClient::new(scope, &work, &mut publish_wrong_sample);
+        let rejected = client.request_frozen_frames(&keys[1..], None, true, &mut control);
+        assert!(
+            rejected.is_err(),
+            "another sample must not enter the reference wave"
+        );
     }
 }

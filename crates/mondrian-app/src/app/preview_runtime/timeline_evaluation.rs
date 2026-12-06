@@ -31,10 +31,32 @@ pub(super) struct CurrentAuxiliaryAdvisory {
 fn media_pending_dependency_from_wait(
     dependencies: &[EvaluationDependency],
 ) -> Option<PreviewTimelinePendingDependency> {
-    dependencies.first().map(|dependency| PreviewTimelinePendingDependency::Media {
-        asset_id: dependency.media_key().asset_id,
-        wait: crate::app::preview_timeline_execution::PreviewTimelineMediaWait::Producer,
+    dependencies.iter().find_map(EvaluationDependency::media_key).map(|key| {
+        PreviewTimelinePendingDependency::Media {
+            asset_id: key.asset_id,
+            wait: crate::app::preview_timeline_execution::PreviewTimelineMediaWait::Producer,
+        }
     })
+}
+
+fn clean_plate_media_configuration(
+    request: &PreviewTimelineMediaRequest,
+) -> PreviewTimelineMediaRequest {
+    let mut configuration = request.clone();
+    configuration.source_sample =
+        mondrian_core::SourceSampleTarget::covering(mondrian_core::TimelineTime::ZERO);
+    configuration
+}
+
+fn retarget_clean_plate_media(
+    key: &MediaPreviewKey,
+    sample: mondrian_core::SourceSampleTarget,
+) -> Result<MediaPreviewKey, PreviewUnavailability> {
+    let mut retargeted = key.clone();
+    retargeted.decode = key.decode.at_source_sample(sample).map_err(|error| {
+        PreviewUnavailability::blocked(PreviewOutputStage::MediaResolution, error.to_string())
+    })?;
+    Ok(retargeted)
 }
 
 impl<O: Clone> PreviewProductionRuntime<O> {
@@ -117,6 +139,9 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                         super::grain_calibration::grain_source_is_current(snapshot, key)
                     }
                     EvaluationDependency::MediaProducer(_) => true,
+                    EvaluationDependency::CleanPlate(evidence) => {
+                        self.clean_plate_sources_are_current(snapshot, proxy_demands, evidence)
+                    }
                 })
             {
                 bump(&self.metrics.timeline_evaluation_hits);
@@ -183,6 +208,17 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         );
         match resolution {
             PreviewTimelineResolution::Ready(resolved) => {
+                if !dependencies.iter().all(|source| match source {
+                    EvaluationDependency::CleanPlate(evidence) => {
+                        self.clean_plate_sources_are_current(snapshot, proxy_demands, evidence)
+                    }
+                    _ => true,
+                }) {
+                    return FrameResolutionOutcome::Unavailable(PreviewUnavailability::blocked(
+                        PreviewOutputStage::MediaResolution,
+                        "Clean Plate reference sources changed during Preview execution",
+                    ));
+                }
                 let plan = resolved.plan;
                 if let Err(reason) =
                     crate::app::preview_auxiliary::admit_resolved_auxiliary_projection(
@@ -380,6 +416,37 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         })
     }
 
+    fn clean_plate_sources_are_current(
+        &self,
+        snapshot: &PreviewExecutionSnapshot<'_>,
+        proxy_demands: &dyn PreviewProxyDemandSink,
+        evidence: &crate::app::preview_timeline_execution::CleanPlateSourceEvidence,
+    ) -> bool {
+        let Some(authoring) = snapshot.authoring() else {
+            return false;
+        };
+        let mut current_media = HashMap::new();
+        let quality = crate::app::preview_quality::preview_representation_quality(
+            self.execution_scale(snapshot),
+        );
+        evidence.sequences.iter().all(|&(id, revision)| {
+            authoring.sequences().iter().any(|sequence| sequence.id == id && sequence.revision == revision)
+        }) && evidence.auxiliary.iter().all(|(request, expected)| {
+                matches!(self.resolve_auxiliary_asset(snapshot, request), Ok(current) if &current == expected)
+            }) && evidence.unavailable_auxiliary.iter().all(|request| {
+                matches!(self.resolve_auxiliary_asset(snapshot, request), Err(reason) if reason.permits_missing_source_fallback())
+            })
+            && evidence.media.iter().all(|(request, expected)| {
+                // Frames from the same source configuration share one physical
+                // revision check. The exact sample is still part of each key.
+                let Ok(current) = current_media.entry(clean_plate_media_configuration(request)).or_insert_with(|| {
+                    self.media_preview_key_for_timeline_request(snapshot, proxy_demands, request, quality, false, false)
+                }) else { return false };
+                retarget_clean_plate_media(current, request.source_sample)
+                    .is_ok_and(|retargeted| &retargeted == expected)
+            })
+    }
+
     fn request_timeline_render_cache_lookup(&self, evaluation: &ResolvedFrameEvaluation) {
         if let Some(identity) = evaluation.render_cache_identity {
             let _ = self
@@ -505,11 +572,26 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         Vec<EvaluationDependency>,
     ) {
         let media_dependencies = RefCell::new(prior_dependencies.to_vec());
+        let observed_media = RefCell::new(
+            prior_dependencies
+                .iter()
+                .filter_map(|dependency| match dependency {
+                    EvaluationDependency::MediaProducer(key) => Some(key.clone()),
+                    _ => None,
+                })
+                .collect::<std::collections::HashSet<_>>(),
+        );
         let pending_dependencies = RefCell::new(Vec::new());
         let observed_keys = RefCell::new(Vec::new());
         let observe = |dependency: EvaluationDependency, pending: bool| {
             let mut dependencies = media_dependencies.borrow_mut();
-            if !dependencies.contains(&dependency) {
+            let first_observation = match &dependency {
+                EvaluationDependency::MediaProducer(key) => {
+                    observed_media.borrow_mut().insert(key.clone())
+                }
+                _ => !dependencies.contains(&dependency),
+            };
+            if first_observation {
                 dependencies.push(dependency.clone());
             }
             if pending {
@@ -544,6 +626,37 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         };
         let mut title_frame =
             |request: PreviewTimelineTitleRequest| self.title_frame_for_plan(request);
+        let mut frozen_media = HashMap::new();
+        let mut freeze_media =
+            |request: &PreviewTimelineMediaRequest, validated: Option<&MediaPreviewKey>| {
+                let key = match validated {
+                    Some(key) => key.clone(),
+                    None => {
+                        // A reference window may contain thousands of samples
+                        // from the same admitted file and stream.
+                        let frozen = frozen_media
+                            .entry(clean_plate_media_configuration(request))
+                            .or_insert_with(|| {
+                                let policy = self.media_source_work_policy(snapshot);
+                                self.media_preview_key_for_timeline_request(
+                                    snapshot,
+                                    proxy_demands,
+                                    request,
+                                    crate::app::preview_quality::preview_representation_quality(
+                                        self.execution_scale(snapshot),
+                                    ),
+                                    true,
+                                    policy.access_mode
+                                        == mondrian_media::PreviewDecodeAccessMode::PlaybackCursor,
+                                )
+                            });
+                        let frozen = frozen.as_ref().map_err(Clone::clone)?;
+                        retarget_clean_plate_media(frozen, request.source_sample)?
+                    }
+                };
+                observe(EvaluationDependency::MediaProducer(key.clone()), false);
+                Ok(key)
+            };
         let mut auxiliary_asset =
             |request: &crate::app::preview_auxiliary::PreviewAuxiliaryAssetRequest| {
                 self.resolve_auxiliary_asset(snapshot, request)
@@ -569,7 +682,18 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         };
         let heterogeneous_graph_budget =
             self.heterogeneous_effect_decision.get().cpu_prefix_grant().graph_execution();
-        let mut execute = |work| self.execute_prepared_timeline_work(snapshot, work);
+        let mut execute = |work: Arc<PreparedPreviewTimelineWork>| {
+            {
+                let mut dependencies = media_dependencies.borrow_mut();
+                dependencies.retain(|dependency| {
+                    !matches!(dependency, EvaluationDependency::CleanPlate(_))
+                });
+                if let Some(evidence) = work.clean_plate_evidence() {
+                    dependencies.push(EvaluationDependency::CleanPlate(Arc::clone(evidence)));
+                }
+            }
+            self.execute_prepared_timeline_work(snapshot, work)
+        };
         let mut grain_binding = |binding: PreviewGrainGraphBinding<'_>, graph| {
             self.bind_preview_grain_graph(
                 snapshot,
@@ -582,6 +706,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         let resolution = resolve_preview_timeline_with_programs_and_observer(
             request.with_title_assets(self.title_assets.borrow().names()),
             PreviewTimelineSourceAdapters::new(&mut media_frame, &mut title_frame)
+                .with_frozen_media(&mut freeze_media)
                 .with_auxiliary_assets(&mut auxiliary_asset)
                 .with_grain_binding(&mut grain_binding)
                 .with_execution(&mut execute),

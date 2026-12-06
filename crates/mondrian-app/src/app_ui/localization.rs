@@ -303,6 +303,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "绘画笔刷" => Some("parameter-group-paint-brush"),
         "绘画笔触" => Some("parameter-group-paint-stroke"),
         "胶片模糊与偏色" => Some("parameter-group-film-damage-softening"),
+        "清洁板" => Some("parameter-group-clean-plate"),
         "胶片暗角" => Some("parameter-group-film-damage-vignette"),
         "胶片污迹" => Some("parameter-group-film-damage-dirt"),
         "胶片划痕 1" => Some("parameter-group-film-damage-scratch-1"),

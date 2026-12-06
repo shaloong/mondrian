@@ -11,6 +11,7 @@
 mod advanced_lightning_gpu;
 mod bilateral_gpu;
 mod camera_lens_blur_gpu;
+pub mod clean_plate;
 pub mod color;
 pub mod color_accuracy;
 pub mod color_frame;
@@ -346,14 +347,14 @@ pub use prepared_visual_execution::{
     PreparedVisualExecutionNodeInputs, PreparedVisualExecutionStructureError,
 };
 pub use prepared_visual_frame_closure::{
-    prepare_bound_visual_frame_closure, prepare_bound_visual_frame_closure_for_targets,
-    prepare_visual_frame_closure, PreparedAuxiliaryVisualSource,
-    PreparedAuxiliaryVisualUnavailable, PreparedVisualAuxiliaryAddress, PreparedVisualAuxiliaryKey,
-    PreparedVisualChildCanvasPolicy, PreparedVisualFrameClosure, PreparedVisualFrameClosureError,
-    PreparedVisualFrameClosureRequest, PreparedVisualFrameEvaluation,
-    PreparedVisualFrameInvocation, PreparedVisualFrameNode, PreparedVisualFrameNodeId,
-    PreparedVisualFrameTarget, PreparedVisualInstanceStep, PreparedVisualNestedBinding,
-    PreparedVisualNestedInstanceStep, PreparedVisualNestedSample,
+    prepare_bound_clip_effect_input_closure, prepare_bound_visual_frame_closure,
+    prepare_bound_visual_frame_closure_for_targets, prepare_visual_frame_closure,
+    PreparedAuxiliaryVisualSource, PreparedAuxiliaryVisualUnavailable,
+    PreparedVisualAuxiliaryAddress, PreparedVisualAuxiliaryKey, PreparedVisualChildCanvasPolicy,
+    PreparedVisualFrameClosure, PreparedVisualFrameClosureError, PreparedVisualFrameClosureRequest,
+    PreparedVisualFrameEvaluation, PreparedVisualFrameInvocation, PreparedVisualFrameNode,
+    PreparedVisualFrameNodeId, PreparedVisualFrameTarget, PreparedVisualInstanceStep,
+    PreparedVisualNestedBinding, PreparedVisualNestedInstanceStep, PreparedVisualNestedSample,
 };
 pub use prepared_visual_program::{
     prepared_visual_author_fingerprint, PreparedAuxiliaryConsumerLocation,

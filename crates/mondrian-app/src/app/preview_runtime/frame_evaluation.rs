@@ -173,19 +173,33 @@ pub(crate) enum EvaluationState {
 /// keeps completion of one source sample, proxy, color interpretation, or
 /// hardware-preparation intent from invalidating another sample of the same
 /// Asset.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) enum EvaluationDependency {
     /// Exact media work has an admitted queued/in-flight producer. Transient
     /// admission deferrals are deliberately never represented here.
     MediaProducer(MediaPreviewKey),
     /// A fixed original-media sample whose profile affects the frame.
     GrainSource(MediaPreviewKey),
+    CleanPlate(Arc<crate::app::preview_timeline_execution::CleanPlateSourceEvidence>),
 }
 
+impl PartialEq for EvaluationDependency {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::MediaProducer(a), Self::MediaProducer(b))
+            | (Self::GrainSource(a), Self::GrainSource(b)) => a == b,
+            (Self::CleanPlate(a), Self::CleanPlate(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+impl Eq for EvaluationDependency {}
+
 impl EvaluationDependency {
-    pub(super) const fn media_key(&self) -> &MediaPreviewKey {
+    pub(super) const fn media_key(&self) -> Option<&MediaPreviewKey> {
         match self {
-            Self::MediaProducer(key) | Self::GrainSource(key) => key,
+            Self::MediaProducer(key) | Self::GrainSource(key) => Some(key),
+            Self::CleanPlate(_) => None,
         }
     }
 }
@@ -654,7 +668,10 @@ impl EvaluationWorkingSet {
     /// Drop exact dependents and report whether a waiting candidate became actionable.
     pub(crate) fn invalidate_for_media_key(&mut self, media_key: &MediaPreviewKey) -> bool {
         if self.completed.as_ref().is_some_and(|proof| {
-            proof.dependencies.iter().any(|dependency| dependency.media_key() == media_key)
+            proof
+                .dependencies
+                .iter()
+                .any(|dependency| dependency.media_key() == Some(media_key))
         }) {
             self.completed = None;
         }
@@ -663,7 +680,7 @@ impl EvaluationWorkingSet {
             let matches = entry
                 .pending_dependencies
                 .iter()
-                .any(|dependency| dependency.media_key() == media_key);
+                .any(|dependency| dependency.media_key() == Some(media_key));
             if !matches {
                 return true;
             }
@@ -673,7 +690,7 @@ impl EvaluationWorkingSet {
                 entry.pending_dependencies = entry
                     .pending_dependencies
                     .iter()
-                    .filter(|dependency| dependency.media_key() != media_key)
+                    .filter(|dependency| dependency.media_key() != Some(media_key))
                     .cloned()
                     .collect::<Vec<_>>()
                     .into();
@@ -687,7 +704,7 @@ impl EvaluationWorkingSet {
                 .evaluation
                 .dependencies
                 .iter()
-                .any(|dependency| dependency.media_key() == media_key)
+                .any(|dependency| dependency.media_key() == Some(media_key))
         });
         released
     }

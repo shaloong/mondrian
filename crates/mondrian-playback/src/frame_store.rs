@@ -120,6 +120,9 @@ pub enum MediaPrefetchBatchReservationAdmission {
 pub enum MediaWorkReservationIntent {
     /// Visible work attributed to one exact current Viewer working set.
     Current(MediaWorkDemandId),
+    /// A current reference decode. Its completed frame is charged to the
+    /// demand only while a consumer holds a protection lease.
+    CurrentReference(MediaWorkDemandId),
     /// Speculative work admitted only within optional cache policy.
     Prefetch,
 }
@@ -127,14 +130,14 @@ pub enum MediaWorkReservationIntent {
 impl MediaWorkReservationIntent {
     const fn class(self) -> MediaWorkReservationClass {
         match self {
-            Self::Current(_) => MediaWorkReservationClass::Current,
+            Self::Current(_) | Self::CurrentReference(_) => MediaWorkReservationClass::Current,
             Self::Prefetch => MediaWorkReservationClass::Prefetch,
         }
     }
 
     const fn demand_id(self) -> Option<MediaWorkDemandId> {
         match self {
-            Self::Current(demand_id) => Some(demand_id),
+            Self::Current(demand_id) | Self::CurrentReference(demand_id) => Some(demand_id),
             Self::Prefetch => None,
         }
     }
@@ -579,6 +582,7 @@ struct MediaResourceRecord {
     charge: MediaResourceCharge,
     class: MediaWorkReservationClass,
     demand_id: Option<MediaWorkDemandId>,
+    release_demand_on_commit: bool,
     phase: MediaResourcePhase,
     used_current_working_set_grant: bool,
     protections: HashMap<MediaWorkDemandId, usize>,
@@ -679,10 +683,11 @@ impl MediaResourceLedger {
 
     fn reserve(
         &mut self,
-        class: MediaWorkReservationClass,
-        demand_id: Option<MediaWorkDemandId>,
+        intent: MediaWorkReservationIntent,
         charge: MediaResourceCharge,
     ) -> Option<u64> {
+        let class = intent.class();
+        let demand_id = intent.demand_id();
         let current_demand_fits = match (class, demand_id) {
             (MediaWorkReservationClass::Current, Some(demand_id)) => {
                 self.current_demand_can_add(demand_id, None, charge)
@@ -706,6 +711,10 @@ impl MediaResourceLedger {
                 charge,
                 class,
                 demand_id,
+                release_demand_on_commit: matches!(
+                    intent,
+                    MediaWorkReservationIntent::CurrentReference(_)
+                ),
                 phase: MediaResourcePhase::Work,
                 used_current_working_set_grant,
                 protections: HashMap::new(),
@@ -760,6 +769,7 @@ impl MediaResourceLedger {
                     charge,
                     class,
                     demand_id,
+                    release_demand_on_commit: false,
                     phase: MediaResourcePhase::Work,
                     used_current_working_set_grant,
                     protections: HashMap::new(),
@@ -854,6 +864,9 @@ impl MediaResourceLedger {
         }
         record.charge = charge;
         record.phase = MediaResourcePhase::Frame;
+        if record.release_demand_on_commit {
+            record.demand_id = None;
+        }
         self.recompute_aggregate();
         self.observe();
         true
@@ -1375,7 +1388,7 @@ where
                 ledger.record_current_working_set_rejection();
                 return MediaWorkReservationAdmission::RejectedCurrentDemandGrant;
             }
-            let Some(id) = ledger.reserve(class, demand_id, charge) else {
+            let Some(id) = ledger.reserve(intent, charge) else {
                 ledger.record_rejection();
                 return MediaWorkReservationAdmission::RejectedAggregateCapacity;
             };
@@ -2552,6 +2565,47 @@ mod tests {
         assert!(!diagnostics.media_capacity_overcommitted);
         drop(first);
         drop(second);
+    }
+
+    #[test]
+    fn successive_references_share_the_viewer_grant_while_cached_pixels_remain() {
+        let mut policy = config(128);
+        policy.media_entry_capacity = 8;
+        policy.current_media_working_set_entry_limit = 2;
+        let mut store = TestStore::new(policy);
+        let demand_id = demand(7);
+        let root = reserve(&mut store, 1, MediaWorkReservationClass::Current, 7, 8, 0);
+        assert!(store.admit_media_frame(1, vec![1], root, 8, 0).is_resident());
+        let intent = MediaWorkReservationIntent::CurrentReference(demand_id);
+        let MediaWorkReservationAdmission::Reserved(first) =
+            store.reserve_media_work(&2, intent, 8, 0)
+        else {
+            panic!("the entering picture and one reference fit");
+        };
+        assert!(matches!(
+            store.reserve_media_work(&3, intent, 8, 0),
+            MediaWorkReservationAdmission::RejectedCurrentDemandGrant
+        ));
+        assert!(store.admit_media_frame(2, vec![2], first, 8, 0).is_resident());
+        let borrowed = store.protected_media_frame(&2, demand_id).unwrap().unwrap();
+        assert!(matches!(
+            store.reserve_media_work(&3, intent, 8, 0),
+            MediaWorkReservationAdmission::RejectedCurrentDemandGrant
+        ));
+        drop(borrowed);
+        let MediaWorkReservationAdmission::Reserved(second) =
+            store.reserve_media_work(&3, intent, 8, 0)
+        else {
+            panic!("releasing the first reference returns its share of the Viewer grant");
+        };
+        assert!(store.admit_media_frame(3, vec![3], second, 8, 0).is_resident());
+        let borrowed = store.protected_media_frame(&3, demand_id).unwrap().unwrap();
+        assert_eq!(borrowed.0, vec![3]);
+        assert_eq!(payload(&mut store, 2), Some(vec![2]));
+        let diagnostics = store.diagnostics();
+        assert_eq!(diagnostics.media_aggregate_entries, 3);
+        assert_eq!(diagnostics.media_current_working_set_entry_high_water, 2);
+        assert!(!diagnostics.media_capacity_overcommitted);
     }
 
     #[test]

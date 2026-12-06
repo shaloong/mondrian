@@ -5095,6 +5095,19 @@ parameter-mondrian-effect-paint-blend-add = Add
 parameter-mondrian-effect-paint-blend-multiply = Multiply
 parameter-mondrian-effect-paint-blend-screen = Screen
 
+effect-clean-plate = Clean Plate
+parameter-group-clean-plate = Clean Plate
+parameter-mondrian-effect-builtin-clean-plate-reference-count-label = Reference Frames
+parameter-mondrian-effect-builtin-clean-plate-sampling-label = Sampling Method
+parameter-mondrian-effect-builtin-clean-plate-alignment-label = Alignment Mode
+parameter-mondrian-effect-builtin-clean-plate-edge-extension-label = Edge Extension
+parameter-mondrian-effect-clean-plate-sampling-median = Median
+parameter-mondrian-effect-clean-plate-sampling-average = Average
+parameter-mondrian-effect-clean-plate-sampling-maximum = Maximum
+parameter-mondrian-effect-clean-plate-alignment-stable = Stable
+parameter-mondrian-effect-clean-plate-alignment-frozen = Frozen
+parameter-mondrian-effect-clean-plate-alignment-following = Follow
+
 effect-film-damage = Film Damage
 parameter-group-film-damage-softening = Film Blur and Color Shift
 parameter-group-film-damage-vignette = Film Vignette
