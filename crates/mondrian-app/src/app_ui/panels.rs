@@ -3027,6 +3027,7 @@ impl InspectorPanelModel {
             return Self::empty();
         };
 
+        let ocio_names = std::cell::OnceCell::new();
         let time = state.current_timeline_time().ok().flatten().unwrap_or(sequence.playhead);
         let clip_author_time = clip.clamped_visual_author_time(time).unwrap_or(clip.clip_time_in);
         let opacity = (f64::from(clip.transform.evaluate_opacity(clip_author_time)) * 100.0)
@@ -3328,14 +3329,23 @@ impl InspectorPanelModel {
                                 .is_none_or(|(column, row)| column < columns && row < rows)
                             })
                             .map(|(path, property)| {
-                                inspector_effect_property_model(
+                                let mut model = inspector_effect_property_model(
                                     path,
                                     property,
                                     clip_author_time,
                                     clip,
                                     localizer,
                                     sequence.time_base(),
-                                )
+                                );
+                                if effect.effect_type == EffectType::OcioColorSpaceTransform {
+                                    let names = ocio_names.get_or_init(|| {
+                                        mondrian_core::OcioNamedColorSpaceTransform::available_color_spaces(
+                                            state.project_color_environment().engine(),
+                                        ).unwrap_or_default()
+                                    });
+                                    model.enum_labels.extend(names.iter().map(|name| (name.clone(), name.clone())));
+                                }
+                                model
                             })
                             .collect()
                     },

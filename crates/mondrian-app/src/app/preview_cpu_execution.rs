@@ -222,6 +222,9 @@ fn timeline_composite_is_blocked(error: &TimelineCompositeError) -> bool {
             mondrian_effects::dead_pixel_fixer::DeadPixelFixerError::InvalidRaster
         ),
         TimelineCompositeError::FloatEffect {
+            reason: EffectFloatExecutionError::OcioColorSpaceTransform(_),
+        } => true,
+        TimelineCompositeError::FloatEffect {
             reason:
                 EffectFloatExecutionError::FrameContract(
                     mondrian_effects::EffectFloatFrameError::ConsumerNotAdmitted { .. },

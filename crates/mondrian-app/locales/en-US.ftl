@@ -5096,6 +5096,11 @@ parameter-mondrian-effect-paint-blend-multiply = Multiply
 parameter-mondrian-effect-paint-blend-screen = Screen
 
 effect-dead-pixel-fixer = Dead Pixel Fixer
+effect-ocio-color-space-transform = OCIO Color Space Transform
+ocio-effect-working-space = Sequence Working Space
+parameter-group-ocio-color-space-transform = OCIO Color Space Transform
+parameter-mondrian-effect-builtin-ocio-color-space-transform-input-color-space-label = Input Color Space
+parameter-mondrian-effect-builtin-ocio-color-space-transform-output-color-space-label = Output Color Space
 parameter-group-dead-pixel-fixer = Dead Pixel Repair
 parameter-mondrian-effect-builtin-dead-pixel-fixer-automatic-label = Detect Isolated Pixels
 parameter-mondrian-effect-builtin-dead-pixel-fixer-tolerance-label = Detection Tolerance

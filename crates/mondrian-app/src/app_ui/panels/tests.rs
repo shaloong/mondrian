@@ -8685,6 +8685,54 @@ fn numeric_slider_input_control_disabled_text_input_does_not_dispatch() {
 }
 
 #[test]
+fn ocio_color_space_transform_inspector_uses_canonical_project_spaces() {
+    let kind = EffectType::OcioColorSpaceTransform;
+    let mut effect = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
+    effect
+        .set_static_value_by_parameter(
+            &kind.parameter_id("input_color_space").unwrap(),
+            PropertyValue::Text("Linear Rec.2020".to_owned()),
+        )
+        .unwrap();
+    let mut sequence = Sequence::new("OCIO color spaces");
+    let track_id = sequence.video_tracks[0].id;
+    let mut clip = Clip::new(
+        AssetId::new(),
+        TimelineTime::ZERO,
+        tt(25, sequence.time_base()),
+    )
+    .unwrap();
+    let clip_id = clip.id;
+    clip.add_effect_node(effect);
+    sequence.video_tracks[0].add_clip(clip).unwrap();
+    let mut state = AppState::new();
+    state.test_set_sequence(Some(sequence));
+    state.selection.selected_clips.push(SelectedClipRef {
+        track_id,
+        is_video_track: true,
+        clip_id,
+    });
+    let english = Localizer::new(AppUiLocale::EnUs).unwrap();
+    let model = InspectorPanelModel::from_app_state(&state, &english);
+    let [input, output] = model.effects[0].properties.as_slice() else {
+        panic!("OCIO exposes exactly two endpoint controls");
+    };
+    assert_eq!(input.label, "Input Color Space");
+    assert_eq!(
+        input.value,
+        PropertyValue::Text("Linear Rec.2020".to_owned())
+    );
+    assert_eq!(output.label, "Output Color Space");
+    assert_eq!(output.value, PropertyValue::Text(String::new()));
+    assert_eq!(input.enum_labels, output.enum_labels);
+    assert_eq!(
+        input.enum_labels.get("Linear Rec.2020").map(String::as_str),
+        Some("Linear Rec.2020")
+    );
+    assert!(!input.schema.is_animatable && !output.schema.is_animatable);
+}
+
+#[test]
 fn app_state_models_disable_effect_actions_for_locked_selected_track() {
     let mut state = AppState::new();
     let mut sequence = Sequence::new("edit");

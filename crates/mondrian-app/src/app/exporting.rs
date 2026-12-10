@@ -9,7 +9,7 @@ use super::*;
 use crate::app::AppMessage;
 use mondrian_core::{JobId, MondrianError, Result};
 use mondrian_export::delivery::resolve_export_delivery;
-use mondrian_export::prepare_timeline_export_dependencies_with_audio_selection;
+use mondrian_export::prepare_timeline_export_dependencies_in_color_environment;
 use mondrian_export::preset::{
     BuiltinExportPreset, Container, ExportAudioProgramSelection, ExportConfig,
     ExportMediaDependency, ExportOutputPolicy, ExportPreset, ImageSequenceFormat,
@@ -404,9 +404,10 @@ pub(crate) fn capture_timeline_export_snapshot_with_audio_selection(
     range: TimelineExportRange,
     audio_selection: ExportAudioProgramSelection,
 ) -> std::result::Result<TimelineExportSnapshot, String> {
-    let dependencies = prepare_timeline_export_dependencies_with_audio_selection(
+    let dependencies = prepare_timeline_export_dependencies_in_color_environment(
         &sequence,
         &sequences,
+        state.project_color_environment(),
         range,
         audio_selection,
     )

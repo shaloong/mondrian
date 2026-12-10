@@ -59,6 +59,7 @@ pub mod gpu_visual_frame;
 mod heterogeneous_cpu;
 pub mod heterogeneous_gpu;
 pub mod native_video;
+mod ocio_effect_gpu;
 pub mod ocio_gpu;
 pub mod picture_sampling;
 pub mod prepared_visual_execution;
@@ -194,7 +195,8 @@ pub use color_transform::{
     RenderEffectColorDomainGpuPlan, RenderEffectColorDomainGpuPlanError,
     RenderEffectColorDomainGpuPlanner, RenderInputTransform, RenderInputTransformResult,
     RenderIntermediateColorTransform, RenderMonitorAdaptation, RenderMonitorAdaptationError,
-    RenderOcioDisplayView, RenderOutputTransformFloatResult, RenderOutputTransformResult,
+    RenderNamedColorTransform, RenderOcioDisplayView, RenderOutputTransformFloatResult,
+    RenderOutputTransformResult,
 };
 pub use context::GpuContext;
 pub use context::{

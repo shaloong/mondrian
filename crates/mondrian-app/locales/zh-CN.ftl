@@ -5024,6 +5024,11 @@ parameter-mondrian-effect-paint-blend-multiply = 正片叠底
 parameter-mondrian-effect-paint-blend-screen = 滤色
 
 effect-dead-pixel-fixer = 坏点修复
+effect-ocio-color-space-transform = OCIO 色彩配置转换
+ocio-effect-working-space = 序列工作色彩空间
+parameter-group-ocio-color-space-transform = OCIO 色彩配置转换
+parameter-mondrian-effect-builtin-ocio-color-space-transform-input-color-space-label = 输入色彩空间
+parameter-mondrian-effect-builtin-ocio-color-space-transform-output-color-space-label = 输出色彩空间
 parameter-group-dead-pixel-fixer = 坏点修复
 parameter-mondrian-effect-builtin-dead-pixel-fixer-automatic-label = 自动检测坏点
 parameter-mondrian-effect-builtin-dead-pixel-fixer-tolerance-label = 检测容差

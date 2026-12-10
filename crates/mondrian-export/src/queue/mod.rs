@@ -15578,9 +15578,10 @@ mod tests {
         audio_selection: crate::preset::ExportAudioProgramSelection,
     ) {
         let resource_policy = service::ExportExecutionResourcePolicy::default();
-        let mut execution = crate::prepare_timeline_export_dependencies_with_audio_selection(
+        let mut execution = crate::prepare_timeline_export_dependencies_in_color_environment(
             &timeline.sequence,
             &timeline.sequences,
+            &timeline.color_environment,
             timeline.range,
             audio_selection,
         )

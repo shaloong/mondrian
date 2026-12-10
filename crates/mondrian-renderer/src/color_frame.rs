@@ -55,6 +55,8 @@ pub enum ColorFrameEncoding {
     EncodedRgba16,
     /// Monitor-device RGB values produced by an explicit calibration processor.
     DeviceFloat,
+    /// Floating-point RGB encoded in an explicitly named OCIO space.
+    OcioFloat,
 }
 
 /// Memory residency for a render-graph frame.
@@ -78,6 +80,8 @@ pub enum ColorFrameSpace {
     Working(WorkingColorSpace),
     /// Monitor-device RGB identity after ICC calibration.
     Device(DisplayCalibrationKey),
+    /// Exact engine and canonical name of an intermediate OCIO color space.
+    OcioNamed([u8; 32]),
     /// Non-color data that must never enter a color transform.
     NonColorData,
 }
@@ -87,14 +91,14 @@ impl ColorFrameSpace {
     pub const fn color(self) -> Option<ColorSpace> {
         match self {
             Self::Color(space) => Some(space),
-            Self::Working(_) | Self::Device(_) | Self::NonColorData => None,
+            Self::Working(_) | Self::Device(_) | Self::OcioNamed(_) | Self::NonColorData => None,
         }
     }
 
     /// Return the linear identity, if this is a working frame.
     pub const fn working(self) -> Option<WorkingColorSpace> {
         match self {
-            Self::Color(_) | Self::Device(_) | Self::NonColorData => None,
+            Self::Color(_) | Self::Device(_) | Self::OcioNamed(_) | Self::NonColorData => None,
             Self::Working(space) => Some(space),
         }
     }
@@ -145,6 +149,13 @@ impl ColorFrameDescriptor {
 
     /// Whether non-color space identity and non-color frame role agree.
     pub const fn has_coherent_space_domain(self) -> bool {
+        if matches!(self.color_space, ColorFrameSpace::OcioNamed(_))
+            || matches!(self.encoding, ColorFrameEncoding::OcioFloat)
+        {
+            return matches!(self.color_space, ColorFrameSpace::OcioNamed(_))
+                && matches!(self.domain, ColorFrameDomain::Effect)
+                && matches!(self.encoding, ColorFrameEncoding::OcioFloat);
+        }
         matches!(
             (self.color_space, self.domain),
             (
@@ -328,6 +339,11 @@ impl GpuColorFrameHandle {
                 domain: descriptor.domain,
             });
         }
+        if descriptor.encoding == ColorFrameEncoding::OcioFloat
+            && texture_format != GpuColorFrameTextureFormat::Rgba32Float
+        {
+            return Err(GpuColorFrameHandleError::NamedOcioRequiresRgba32Float { texture_format });
+        }
         if descriptor.width == 0 || descriptor.height == 0 {
             return Err(GpuColorFrameHandleError::EmptyExtent {
                 width: descriptor.width,
@@ -398,13 +414,19 @@ pub enum GpuColorFrameHandleError {
     /// The descriptor does not describe a GPU-resident frame.
     #[error("GPU color frame handle requires a GPU-resident descriptor")]
     CpuResidentDescriptor,
-    /// Non-color space identity must pair exactly with a non-color frame role.
+    /// The space and frame role are inconsistent.
     #[error("GPU color frame has incoherent space {space:?} and domain {domain:?}")]
     IncoherentSpaceDomain {
         /// Rejected sample-space identity.
         space: ColorFrameSpace,
         /// Rejected render-graph role.
         domain: ColorFrameDomain,
+    },
+    /// Named OCIO intermediates retain their full floating-point precision.
+    #[error("named OCIO frame requires an Rgba32Float texture, got {texture_format:?}")]
+    NamedOcioRequiresRgba32Float {
+        /// Rejected physical texture sample format.
+        texture_format: GpuColorFrameTextureFormat,
     },
     /// The descriptor has an empty pixel extent.
     #[error("GPU color frame handle requires a non-empty extent, got {width}x{height}")]

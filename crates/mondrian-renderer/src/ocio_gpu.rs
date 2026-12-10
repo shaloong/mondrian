@@ -7,10 +7,10 @@ use lru::LruCache;
 use mondrian_core::ColorSpace;
 use mondrian_core::{
     extract_ocio_display_identity_gpu_shader_bundle, extract_ocio_identity_gpu_shader_bundle,
-    extract_ocio_pq_oetf_gpu_function, ColorEngine, GpuLanguage, OcioColorSpaceIdentity,
-    OcioGpuShaderBundle, OcioGpuTextureChannel, OcioGpuTextureDimensions,
-    OcioGpuTextureInterpolation, OcioGpuUniformType, OcioGpuUniformValue,
-    MONDRIAN_OCIO_GPU_FUNCTION_NAME, MONDRIAN_OCIO_GPU_PIXEL_NAME,
+    extract_ocio_named_gpu_shader_bundle, extract_ocio_pq_oetf_gpu_function, ColorEngine,
+    GpuLanguage, OcioColorSpaceIdentity, OcioGpuShaderBundle, OcioGpuTextureChannel,
+    OcioGpuTextureDimensions, OcioGpuTextureInterpolation, OcioGpuUniformType, OcioGpuUniformValue,
+    OcioNamedColorSpaceTransform, MONDRIAN_OCIO_GPU_FUNCTION_NAME, MONDRIAN_OCIO_GPU_PIXEL_NAME,
     MONDRIAN_OCIO_GPU_RESOURCE_PREFIX, MONDRIAN_OCIO_PQ_GPU_FUNCTION_NAME,
 };
 use sha2::{Digest, Sha256};
@@ -52,6 +52,25 @@ impl OcioGpuCanonicalIdentity {
         diagnostic.copy_from_slice(&self.0[..8]);
         u64::from_le_bytes(diagnostic)
     }
+}
+
+pub(crate) fn named_color_space_identity(
+    transform: &OcioNamedColorSpaceTransform,
+    name: &str,
+) -> [u8; 32] {
+    OcioGpuCanonicalIdentity::for_hash(
+        b"named-intermediate-color-space",
+        &(
+            transform.identity().0.static_processor_identity(),
+            transform.config_cache_id(),
+            name,
+        ),
+    )
+    .0
+}
+
+pub(crate) fn effect_color_engine_identity(engine: &ColorEngine) -> [u8; 32] {
+    OcioGpuCanonicalIdentity::for_hash(b"prepared-effect-color-engine", engine).0
 }
 
 /// `Hash` sink with stable integer encoding and a SHA-256 result.
@@ -191,6 +210,11 @@ pub enum OcioGpuShaderRequest {
         view: String,
         language: GpuLanguage,
     },
+    /// Compile the named processor frozen for the current render snapshot.
+    NamedColorSpace {
+        transform: Arc<OcioNamedColorSpaceTransform>,
+        language: GpuLanguage,
+    },
 }
 
 impl Hash for OcioGpuShaderRequest {
@@ -211,6 +235,11 @@ impl Hash for OcioGpuShaderRequest {
                 view.hash(state);
                 (*language as i32).hash(state);
             }
+            Self::NamedColorSpace { transform, language } => {
+                2u8.hash(state);
+                transform.hash(state);
+                (*language as i32).hash(state);
+            }
         }
     }
 }
@@ -219,7 +248,9 @@ impl OcioGpuShaderRequest {
     /// Return the shader language requested from OCIO.
     pub fn language(&self) -> GpuLanguage {
         match self {
-            Self::ColorSpace { language, .. } | Self::DisplayView { language, .. } => *language,
+            Self::ColorSpace { language, .. }
+            | Self::DisplayView { language, .. }
+            | Self::NamedColorSpace { language, .. } => *language,
         }
     }
 
@@ -227,6 +258,7 @@ impl OcioGpuShaderRequest {
     pub fn engine(&self) -> &ColorEngine {
         match self {
             Self::ColorSpace { engine, .. } | Self::DisplayView { engine, .. } => engine,
+            Self::NamedColorSpace { transform, .. } => transform.identity().0,
         }
     }
 
@@ -238,6 +270,10 @@ impl OcioGpuShaderRequest {
             }
             Self::DisplayView { engine, src, display, view, .. } => {
                 format!("{}:{src:?}->{display}/{view}", engine.name())
+            }
+            Self::NamedColorSpace { transform, .. } => {
+                let (engine, src, dst) = transform.identity();
+                format!("{}:{src}->{dst}", engine.name())
             }
         }
     }
@@ -4156,6 +4192,22 @@ pub struct OcioGpuWgpuWrapperInputBindingCacheDiagnostics {
 }
 
 impl OcioGpuWgpuPreparedWrapperInputLayout {
+    pub(crate) fn prepare_bind_group_for_view(
+        &self,
+        device: &wgpu::Device,
+        view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) -> OcioGpuWgpuWrapperBindGroup {
+        OcioGpuWgpuBindGroupPreparer::prepare_wrapper_bind_group_with_layout(
+            device,
+            &self.wrapper_binding,
+            self.layout_hash,
+            &self.layout,
+            view,
+            sampler,
+        )
+    }
+
     pub(crate) fn matches_wrapper_binding(
         &self,
         wrapper_binding: &OcioGpuWgpuWrapperBindingPlan,
@@ -5669,6 +5721,9 @@ fn extract_bundle(request: &OcioGpuShaderRequest) -> Result<OcioGpuShaderBundle,
         OcioGpuShaderRequest::DisplayView { engine, src, display, view, language } => {
             extract_ocio_display_identity_gpu_shader_bundle(engine, *src, display, view, *language)
         }
+        OcioGpuShaderRequest::NamedColorSpace { transform, language } => {
+            extract_ocio_named_gpu_shader_bundle(transform, *language)
+        }
     }
 }
 
@@ -6041,6 +6096,21 @@ fn static_request_identity(request: &OcioGpuShaderRequest) -> OcioGpuCanonicalId
                 ),
             )
         }
+        OcioGpuShaderRequest::NamedColorSpace { transform, language } => {
+            let (engine, src, dst) = transform.identity();
+            OcioGpuCanonicalIdentity::for_hash(
+                b"static-shader-request",
+                &(
+                    2u8,
+                    engine.static_processor_identity(),
+                    src,
+                    dst,
+                    transform.config_cache_id(),
+                    transform.processor_cache_id(),
+                    *language as i32,
+                ),
+            )
+        }
     }
 }
 
@@ -6401,7 +6471,72 @@ fn lower_ocio_program_source_for_wgpu(shader_plan: &OcioGpuShaderPlan) -> Result
         LegacySamplerDeclarationKind::Sampler1D,
     );
     let source = lower_legacy_sampler_declarations(&source, &binding_contract, &sampler_policy)?;
-    lower_legacy_sampler_texture_calls(&source, &binding_contract, &legacy_sampler_1d_names)
+    let source =
+        lower_legacy_sampler_texture_calls(&source, &binding_contract, &legacy_sampler_1d_names)?;
+    if matches!(
+        shader_plan.request,
+        OcioGpuShaderRequest::NamedColorSpace { .. }
+    ) {
+        return lower_named_trilinear_lut_samples(source, bundle);
+    }
+    Ok(source)
+}
+
+fn lower_named_trilinear_lut_samples(
+    mut source: String,
+    bundle: &OcioGpuShaderBundle,
+) -> Result<String, String> {
+    let mut functions = String::new();
+    // Native texture filtering quantizes fractional weights. Keep the OCIO LUT
+    // and its clamp-to-edge policy while interpolating its Float32 samples in
+    // the shader. This also applies to the forward LUT that OCIO bakes for an
+    // inverse transform.
+    for lut in bundle
+        .textures_3d
+        .iter()
+        .filter(|lut| lut.interpolation == OcioGpuTextureInterpolation::Linear)
+    {
+        let sampler = format!("sampler3D({}, {})", lut.texture_name, lut.sampler_name);
+        let pattern = format!("textureLod({sampler}, ");
+        let function = format!("mondrian_ocio_precise_lut_{}", lut.index);
+        let mut replaced = false;
+        while let Some(start) = source.find(&pattern) {
+            let end = find_matching_texture_call_end(&source, start)
+                .ok_or_else(|| "unclosed OCIO 3D texture sample".to_owned())?;
+            let uv = source[start + pattern.len()..end]
+                .strip_suffix(", 0.0")
+                .ok_or_else(|| "OCIO 3D texture sample must use level zero".to_owned())?;
+            let call = format!("{function}({uv})");
+            source.replace_range(start..=end, &call);
+            replaced = true;
+        }
+        if replaced {
+            let edge = lut.edge_len;
+            let last = edge.saturating_sub(1);
+            functions.push_str(&format!(
+                r#"vec4 {function}(vec3 uv) {{
+    vec3 coords = clamp(uv * float({edge}) - 0.5, vec3(0.0), vec3({last}));
+    ivec3 lo = ivec3(floor(coords));
+    ivec3 hi = min(lo + ivec3(1), ivec3({last}));
+    vec3 frac = coords - vec3(lo);
+    vec4 low_yz = mix(texelFetch({sampler}, lo, 0), texelFetch({sampler}, ivec3(hi.x, lo.yz), 0), frac.x);
+    vec4 high_y = mix(texelFetch({sampler}, ivec3(lo.x, hi.y, lo.z), 0), texelFetch({sampler}, ivec3(hi.xy, lo.z), 0), frac.x);
+    vec4 high_z = mix(texelFetch({sampler}, ivec3(lo.xy, hi.z), 0), texelFetch({sampler}, ivec3(hi.x, lo.y, hi.z), 0), frac.x);
+    vec4 high_yz = mix(texelFetch({sampler}, ivec3(lo.x, hi.yz), 0), texelFetch({sampler}, hi, 0), frac.x);
+    return mix(mix(low_yz, high_y, frac.y), mix(high_z, high_yz, frac.y), frac.z);
+}}
+"#,
+            ));
+        }
+    }
+    if !functions.is_empty() {
+        let declaration = format!("vec4 {MONDRIAN_OCIO_GPU_FUNCTION_NAME}(");
+        let index = source
+            .find(&declaration)
+            .ok_or_else(|| "named OCIO shader has no canonical color function".to_owned())?;
+        source.insert_str(index, &functions);
+    }
+    Ok(source)
 }
 
 fn lower_redundant_nested_component_swizzles(source: &str) -> String {

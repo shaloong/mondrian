@@ -12,15 +12,15 @@ use mondrian_core::timeline_data::{
     TimelineClipExecutionRef,
 };
 use mondrian_core::{
-    AssetId, AuthoringList, ClipId, FramePosition, FrameRounding, GradeDefinitionId,
+    AssetId, AuthoringList, ClipId, ColorEngine, FramePosition, FrameRounding, GradeDefinitionId,
     GradeGraphNodeId, MondrianError, Rational, Resolution, Result, SequenceId, SequenceRevision,
     TimelineTime, TimelineTimeRange, VideoTransitionId, VisualSourceRetime,
 };
 use mondrian_effects::stabilization::StabilizationRecord;
 use mondrian_effects::{
     effect_registry_revision, prepare_temporal_frame_execution, CompiledEffectGraph,
-    EffectExecutionEnvelope, EffectExecutionSession, EffectFrameContext, EffectProjectGeometry,
-    EffectStageOrigin, EffectTemporalExecutionRequest, EffectTemporalSpan,
+    EffectExecutionEnvelope, EffectExecutionSession, EffectFrameContext, EffectPreparationContext,
+    EffectProjectGeometry, EffectStageOrigin, EffectTemporalExecutionRequest, EffectTemporalSpan,
     EffectVisualSourceWindow, LutPreparationCache, LutPreparationCacheConfig,
     PreparedEffectProgram, PreparedEffectTemporalExecution, PreparedGradeGraph,
 };
@@ -211,6 +211,7 @@ pub(crate) struct PreparedVisualProgramKey {
     sequence_revision: SequenceRevision,
     effect_registry_revision: u64,
     visual_author_fingerprint: [u8; 32],
+    color_engine_identity: [u8; 32],
     auxiliary_preview: bool,
     auxiliary_source_view: [u8; 32],
 }
@@ -243,6 +244,7 @@ impl PreparedVisualProgramKey {
     fn for_sequence_with_author_fingerprint(
         sequence: &Sequence,
         visual_author_fingerprint: [u8; 32],
+        color_engine_identity: [u8; 32],
         auxiliary_preview: bool,
     ) -> Self {
         Self {
@@ -250,6 +252,7 @@ impl PreparedVisualProgramKey {
             sequence_revision: sequence.revision,
             effect_registry_revision: effect_registry_revision(),
             visual_author_fingerprint,
+            color_engine_identity,
             auxiliary_preview,
             auxiliary_source_view: [0; 32],
         }
@@ -620,6 +623,7 @@ impl PreparedVisualMaterializationContract {
 #[derive(Clone)]
 pub struct PreparedVisualProgram {
     key: PreparedVisualProgramKey,
+    color_engine: Arc<ColorEngine>,
     materialization: PreparedVisualMaterializationContract,
     schedule: Arc<PreparedVisualSchedule>,
     clip_effects: HashMap<ClipId, PreparedClipEffects>,
@@ -669,15 +673,18 @@ impl PreparedVisualProgram {
         auxiliary_preview: bool,
     ) -> std::result::Result<Self, PreparedVisualProgramError> {
         let lut_cache = LutPreparationCache::uncached();
+        let color_engine = Arc::new(ColorEngine::mondrian_standard());
+        let color_engine_identity = crate::ocio_gpu::effect_color_engine_identity(&color_engine);
         let visual_author_fingerprint = prepared_visual_author_fingerprint(sequence)?;
         let mut retries = 0;
         loop {
             let key = PreparedVisualProgramKey::for_sequence_with_author_fingerprint(
                 sequence,
                 visual_author_fingerprint,
+                color_engine_identity,
                 auxiliary_preview,
             );
-            match Self::prepare_reusing_with_key(sequence, None, &lut_cache, key) {
+            match Self::prepare_reusing_with_key(sequence, None, &lut_cache, &color_engine, key) {
                 Err(PreparedVisualProgramError::EffectRegistryChanged { .. })
                     if retries + 1 < MAX_VISUAL_DEFINITION_BIND_RETRIES =>
                 {
@@ -692,6 +699,7 @@ impl PreparedVisualProgram {
         sequence: &Sequence,
         previous: Option<&Self>,
         lut_cache: &LutPreparationCache,
+        color_engine: &Arc<ColorEngine>,
         key: PreparedVisualProgramKey,
     ) -> std::result::Result<Self, PreparedVisualProgramError> {
         let schedule = Arc::new(PreparedVisualSchedule::compile(sequence).map_err(|error| {
@@ -708,6 +716,8 @@ impl PreparedVisualProgram {
         let mut prepared_transitions = 0;
         let mut blocked_transitions = 0;
         let working_color_space = sequence.settings.color.working_color_space;
+        let resources =
+            EffectPreparationContext::with_project_color_engine(lut_cache, color_engine);
         let pixel_aspect_ratio =
             sequence.settings.pixel_aspect_ratio.exact_ratio().ok_or_else(|| {
                 PreparedVisualProgramError::Schedule {
@@ -723,13 +733,13 @@ impl PreparedVisualProgram {
                     .active()
                     .ok_or_else(|| "active grade version does not exist".to_owned())
                     .and_then(|version| {
-                        let prepare = if key.auxiliary_preview {
-                            PreparedGradeGraph::prepare_for_auxiliary_preview_with_lut_cache
-                        } else {
-                            PreparedGradeGraph::prepare_with_lut_cache
-                        };
-                        prepare(&version.graph, working_color_space, lut_cache)
-                            .map_err(|error| error.to_string())
+                        PreparedGradeGraph::prepare_with_resources(
+                            &version.graph,
+                            working_color_space,
+                            resources,
+                            key.auxiliary_preview,
+                        )
+                        .map_err(|error| error.to_string())
                     });
                 let prepared = match prepared {
                     Ok(grade) => PreparedSharedGrade::Ready(grade),
@@ -751,36 +761,16 @@ impl PreparedVisualProgram {
              before: &[PreparedGradeGraph],
              after: &[PreparedGradeGraph],
              frame_context: Option<EffectFrameContext>| {
-                if key.auxiliary_preview {
-                    PreparedEffectProgram::prepare_hierarchical_for_auxiliary_preview(
-                        effects,
-                        masks,
-                        before,
-                        after,
-                        working_color_space,
-                        frame_context,
-                        lut_cache,
-                    )
-                } else if let Some(context) = frame_context {
-                    PreparedEffectProgram::prepare_hierarchical_with_frame_context(
-                        effects,
-                        masks,
-                        before,
-                        after,
-                        working_color_space,
-                        context,
-                        lut_cache,
-                    )
-                } else {
-                    PreparedEffectProgram::prepare_hierarchical_with_lut_cache(
-                        effects,
-                        masks,
-                        before,
-                        after,
-                        working_color_space,
-                        lut_cache,
-                    )
-                }
+                PreparedEffectProgram::prepare_hierarchical_with_resources(
+                    effects,
+                    masks,
+                    before,
+                    after,
+                    working_color_space,
+                    frame_context,
+                    resources,
+                    key.auxiliary_preview,
+                )
             };
         let shared_identity = prepare_program(&[], &[], &[], &[], None).map_err(|error| {
             PreparedVisualProgramError::IdentityProgram {
@@ -890,6 +880,7 @@ impl PreparedVisualProgram {
                     .filter(|program| {
                         program.key.auxiliary_preview == key.auxiliary_preview
                             && program.key.auxiliary_source_view == key.auxiliary_source_view
+                            && program.key.color_engine_identity == key.color_engine_identity
                     })
                     .and_then(|program| program.clip_effects.get(&clip.id))
                     .and_then(|effects| match effects {
@@ -1007,6 +998,7 @@ impl PreparedVisualProgram {
         .saturating_add(schedule.sound_timecode_retained_bytes());
         Ok(Self {
             key,
+            color_engine: Arc::clone(color_engine),
             materialization: PreparedVisualMaterializationContract {
                 author_resolution: sequence.settings.resolution,
                 sample_aspect_ratio: pixel_aspect_ratio,
@@ -1032,6 +1024,11 @@ impl PreparedVisualProgram {
             retained_bytes_estimate,
             auxiliary_source_view_retained_bytes: 0,
         })
+    }
+
+    /// The project color engine under which this immutable program was prepared.
+    pub fn color_engine(&self) -> &ColorEngine {
+        &self.color_engine
     }
 
     /// Placement schedule owned by this exact execution program.
@@ -2610,6 +2607,8 @@ pub struct PreparedVisualProgramCache {
     config: PreparedVisualProgramCacheConfig,
     auxiliary_preview: bool,
     lut_cache: LutPreparationCache,
+    color_engine: Arc<ColorEngine>,
+    color_engine_identity: [u8; 32],
     retained_bytes: usize,
     scope_generation: u64,
     entries: HashMap<ScopedPreparedVisualProgramKey, Arc<PreparedVisualProgram>>,
@@ -2658,10 +2657,14 @@ impl PreparedVisualProgramCache {
         config: PreparedVisualProgramCacheConfig,
         auxiliary_preview: bool,
     ) -> Self {
+        let color_engine = Arc::new(ColorEngine::mondrian_standard());
+        let color_engine_identity = crate::ocio_gpu::effect_color_engine_identity(&color_engine);
         Self {
             config,
             auxiliary_preview,
             lut_cache: LutPreparationCache::new(config.lut_cache),
+            color_engine,
+            color_engine_identity,
             retained_bytes: 0,
             scope_generation: 0,
             entries: HashMap::new(),
@@ -2680,6 +2683,17 @@ impl PreparedVisualProgramCache {
             author_fingerprint_evaluations: 0,
             author_snapshot_failure_hits: 0,
         }
+    }
+
+    /// Scope subsequent program preparation to the exact project engine.
+    /// A changed engine retires resident bindings and negative admissions.
+    pub fn bind_project_color_engine(&mut self, color_engine: &ColorEngine) {
+        if self.color_engine.as_ref() == color_engine {
+            return;
+        }
+        self.rotate_scope();
+        self.color_engine_identity = crate::ocio_gpu::effect_color_engine_identity(color_engine);
+        self.color_engine = Arc::new(color_engine.clone());
     }
 
     /// Apply a new grant online, trim residency, and retire grant-bound
@@ -2828,6 +2842,7 @@ impl PreparedVisualProgramCache {
         let program_key = PreparedVisualProgramKey::for_sequence_with_author_fingerprint(
             sequence,
             visual_author_fingerprint,
+            self.color_engine_identity,
             self.auxiliary_preview,
         );
         let key = ScopedPreparedVisualProgramKey::new(self.scope_generation, program_key);
@@ -2846,6 +2861,7 @@ impl PreparedVisualProgramCache {
                     && candidate.effect_registry_revision() == program_key.effect_registry_revision
                     && candidate.key.auxiliary_preview == program_key.auxiliary_preview
                     && candidate.key.auxiliary_source_view == program_key.auxiliary_source_view
+                    && candidate.key.color_engine_identity == program_key.color_engine_identity
             })
             .map(|(_, candidate)| candidate)
             .cloned();
@@ -2853,6 +2869,7 @@ impl PreparedVisualProgramCache {
             sequence,
             previous.as_deref(),
             &self.lut_cache,
+            &self.color_engine,
             program_key,
         )?);
         let prepared_key = ScopedPreparedVisualProgramKey::new(self.scope_generation, program.key);
@@ -4207,6 +4224,64 @@ pub(crate) mod tests {
         );
         assert!(additional_allocation > 0);
         assert_eq!(independent_bytes, shared_bytes + additional_allocation);
+    }
+
+    #[test]
+    fn project_color_engine_rebind_prepares_resources_and_retires_cached_snapshot() {
+        let effect_type = EffectType::External("test.visual.project-color-engine".to_owned());
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed_by_preparer = Arc::clone(&observed);
+        register_effect_definition(
+            EffectDefinition::new(
+                effect_type.key(),
+                "Project color fixture",
+                Default::default(),
+                EffectColorDomainContract::SCENE_LINEAR,
+            )
+            .with_execution_contract(cpu_float_contract())
+            .with_prepared_graph_builder(Arc::new(
+                move |_, working_space, resources| {
+                    let engine =
+                        resources.color_engine().expect("project engine for effect preparation");
+                    let space = mondrian_core::ocio_color_space_identity_name(working_space.into());
+                    let processor =
+                        mondrian_core::OcioNamedColorSpaceTransform::prepare(engine, space, space)
+                            .expect("resolve the named processor in the bound project config");
+                    observed_by_preparer.lock().unwrap().push(processor.identity().0.clone());
+                    Ok(mondrian_effects::PreparedEffectEvaluator::new(Arc::new(
+                        |_, _, _| Ok(()),
+                    )))
+                },
+            )),
+        )
+        .expect("register project color fixture");
+        let sequence = single_solid_sequence(Some(EffectNode::new(effect_type)));
+        let default_engine = ColorEngine::mondrian_standard();
+        let legacy_engine = ColorEngine::MondrianStandard {
+            package: mondrian_core::MondrianStandardPackageIdentity::V2,
+        };
+        let (first, second) = with_stable_effect_registry(|| {
+            let mut cache = PreparedVisualProgramCache::new(4);
+            let snapshot = PreparedVisualAuthorSnapshotIdentity::new(11);
+            let first = cache.bind_author_snapshot(snapshot, &sequence).ok()?;
+            cache.bind_project_color_engine(&default_engine);
+            let reused = cache.bind_author_snapshot(snapshot, &sequence).ok()?;
+            assert!(Arc::ptr_eq(first.program(), reused.program()));
+            cache.bind_project_color_engine(&legacy_engine);
+            let second = cache.bind_author_snapshot(snapshot, &sequence).ok()?;
+            let raw = cache.prepare(&sequence).ok()?;
+            assert!(Arc::ptr_eq(second.program(), &raw));
+            Some((first, second))
+        });
+        assert_eq!(first.program().color_engine(), &default_engine);
+        assert_eq!(second.program().color_engine(), &legacy_engine);
+        assert_ne!(
+            first.program().key().color_engine_identity,
+            second.program().key().color_engine_identity
+        );
+        let observed = observed.lock().unwrap();
+        assert!(observed.contains(&default_engine));
+        assert!(observed.contains(&legacy_engine));
     }
 
     #[test]

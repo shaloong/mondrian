@@ -4317,6 +4317,30 @@ pub(super) fn inspector_property_value_widget(
             }))
         }
         PropertyValue::Text(value)
+            if property
+                .schema
+                .parameter_id
+                .as_str()
+                .starts_with("mondrian.effect.builtin.ocio_color_space_transform.") =>
+        {
+            let working = localizer.text("ocio-effect-working-space");
+            let select = |name: String| {
+                inspector_property_action(selection, target.clone(), PropertyValue::Text(name))
+            };
+            let mut items = vec![
+                MenuItem::new(working.clone(), select(String::new())).checked(value.is_empty())
+            ];
+            items.extend(property.enum_labels.iter().map(|(name, label)| {
+                MenuItem::new(label.clone(), select(name.clone())).checked(value == name)
+            }));
+            let label = if value.is_empty() {
+                working
+            } else {
+                value.clone()
+            };
+            Box::new(Dropdown::new(label, items).enabled(can_edit && selection.is_some()))
+        }
+        PropertyValue::Text(value)
             if property.path == mondrian_core::BasicTitle::CLIP_INFO_TRACK_PATH
                 || mondrian_core::TITLE_METADATA_LINE_PATHS
                     .iter()

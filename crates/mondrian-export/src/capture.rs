@@ -486,6 +486,23 @@ pub fn prepare_timeline_export_dependencies_with_audio_selection(
     range: TimelineExportRange,
     audio_selection: ExportAudioProgramSelection,
 ) -> Result<PreparedTimelineExportDependencies, TimelineExportDependencyError> {
+    prepare_timeline_export_dependencies_in_color_environment(
+        root,
+        sequences,
+        &mondrian_core::ProjectColorEnvironment::default(),
+        range,
+        audio_selection,
+    )
+}
+
+/// Freeze visual resources in the project color environment used by export.
+pub fn prepare_timeline_export_dependencies_in_color_environment(
+    root: &Sequence,
+    sequences: &[Sequence],
+    color_environment: &mondrian_core::ProjectColorEnvironment,
+    range: TimelineExportRange,
+    audio_selection: ExportAudioProgramSelection,
+) -> Result<PreparedTimelineExportDependencies, TimelineExportDependencyError> {
     let resolved_range = range.resolve(root)?;
     let (first, last) =
         resolved_range
@@ -499,6 +516,7 @@ pub fn prepare_timeline_export_dependencies_with_audio_selection(
     let mut stable_visual = None;
     for _ in 0..MAX_STABLE_VISUAL_CAPTURE_ATTEMPTS {
         let mut programs = PreparedVisualProgramCache::new(sequences.len().saturating_add(1));
+        programs.bind_project_color_engine(color_environment.engine());
         let mut preparation_registry_change = None;
         let result = prepare_visual_range_closure(root, sequences, root_range, |sequence| {
             programs.prepare(sequence).map_err(|error| {
@@ -701,12 +719,16 @@ pub fn validate_timeline_export_execution_snapshot_with_audio_selection(
         sequences,
         PreparedVisualNestedRange::Bounded { first, last },
         |sequence| {
-            visual.program(sequence.id, sequence.revision).ok_or_else(|| {
+            let program = visual.program(sequence.id, sequence.revision).ok_or_else(|| {
                 format!(
                     "Sequence {} revision {:?} is absent from the frozen export visual snapshot",
                     sequence.id, sequence.revision
                 )
-            })
+            })?;
+            if program.color_engine() != color_environment.engine() {
+                return Err(format!("Sequence {} frozen export visual program was prepared for a different color engine", sequence.id));
+            }
+            Ok(program)
         },
     )
     .map_err(map_visual_closure_error)?;
@@ -983,6 +1005,101 @@ mod tests {
             time_base.den,
         )
         .expect("test TimelineTime")
+    }
+
+    #[test]
+    fn frozen_visual_programs_bind_project_color_engine_for_ocio_color_space_transform() {
+        let mut child = Sequence::new("Nested project color");
+        let mut clip = Clip::new_solid_color(
+            AssetId::new(),
+            mondrian_core::Color::from_rgba8(80, 160, 200, 255),
+            TimelineTime::ZERO,
+            tt(10, child.time_base()),
+        )
+        .unwrap();
+        let clip_id = clip.id;
+        let kind = mondrian_effects::EffectType::OcioColorSpaceTransform;
+        let mut effect = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
+        let source =
+            mondrian_core::ocio_color_space_identity_name(mondrian_core::ColorSpace::Srgb.into());
+        effect
+            .set_static_value_by_parameter(
+                &kind.parameter_id("input_color_space").unwrap(),
+                mondrian_core::PropertyValue::Text(source.to_owned()),
+            )
+            .unwrap();
+        clip.add_effect_node(effect);
+        child.video_tracks[0].add_clip(clip).unwrap();
+        let mut root = Sequence::new("Root project color");
+        let time_base = root.time_base();
+        root.video_tracks[0]
+            .add_clip(
+                Clip::new_nested_sequence(child.id, tt(0, time_base), tt(10, time_base), None)
+                    .unwrap(),
+            )
+            .unwrap();
+        let sequences = [child];
+        let range = TimelineExportRange::WorkArea { start_frame: 0, end_frame_exclusive: 10 };
+        let environment = mondrian_core::ProjectColorEnvironment::new(
+            mondrian_core::ColorEngine::MondrianStandard {
+                package: mondrian_core::MondrianStandardPackageIdentity::V2,
+            },
+        );
+        let mut execution = prepare_timeline_export_dependencies_in_color_environment(
+            &root,
+            &sequences,
+            &environment,
+            range,
+            ExportAudioProgramSelection::Disabled,
+        )
+        .expect("capture root and child under the project's selected color engine")
+        .execution_snapshot()
+        .clone();
+        for sequence in std::iter::once(&root).chain(&sequences) {
+            let program = execution
+                .visual()
+                .program(sequence.id, sequence.revision)
+                .expect("selected visual program");
+            assert_eq!(program.color_engine(), environment.engine());
+        }
+        let child = &sequences[0];
+        let child_program = execution.visual().program(child.id, child.revision).unwrap();
+        child_program
+            .clip_execution_envelope(clip_id)
+            .expect("prepared CMT-04 Clip")
+            .admit_single_frame_backend(
+                mondrian_effects::EffectProcessingBackend::Gpu,
+                mondrian_effects::EffectWorkingPrecision::Float32,
+            )
+            .expect("frozen named effect admits native GPU execution");
+        execution
+            .visual_mut()
+            .install_title_fonts(PreparedBasicTitleFontSet::default())
+            .unwrap();
+        validate_timeline_export_execution_snapshot(
+            &root,
+            &sequences,
+            &environment,
+            range,
+            false,
+            &execution,
+            &HashMap::new(),
+        )
+        .expect("admit the frozen project color environment");
+        let error = validate_timeline_export_execution_snapshot(
+            &root,
+            &sequences,
+            &mondrian_core::ProjectColorEnvironment::default(),
+            range,
+            false,
+            &execution,
+            &HashMap::new(),
+        )
+        .expect_err("reject a different color engine for the same author snapshot");
+        assert!(
+            error.to_string().contains("different color engine"),
+            "{error}"
+        );
     }
 
     fn sequence_with_note_extent(end: TimelineTime) -> Sequence {

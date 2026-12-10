@@ -507,6 +507,7 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
         "lighting_effects" => 30.0,
         "paint" => 35.0,
         "dead_pixel_fixer" => 20.0,
+        "ocio_color_space_transform" => 4.0,
         "advanced_lightning" => 18.0,
         "film_damage" => 24.0,
         // Up to three 32-tap integrals, each sampling two emitter levels.
@@ -537,6 +538,9 @@ fn gpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
 /// Rates are effective multi-core rates, so they already include the row-band
 /// parallelism `throughput.rs` reports.
 fn cpu_ns_per_px(pass: &EffectGpuSpatialPass) -> f64 {
+    if let EffectGpuSpatialPass::OcioColorSpaceTransform { route } = pass {
+        return 30.0 * route.pass_count() as f64;
+    }
     match pass.name() {
         "box_blur" | "offset" | "mirror" | "flip" | "split" => 1.0,
         "channel_blur" => 3.0,

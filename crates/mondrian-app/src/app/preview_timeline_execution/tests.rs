@@ -43,6 +43,55 @@ fn color_context(sequence: &Sequence) -> ProgramColorContext {
 }
 
 #[test]
+fn preview_prepares_nested_programs_under_the_requested_project_color_engine() {
+    let child = solid_sequence("Nested color", Color::from_rgba8(20, 40, 80, 255));
+    let mut root = Sequence::new("Preview color owner");
+    let time_base = root.time_base();
+    root.video_tracks[0]
+        .add_clip(
+            Clip::new_nested_sequence(child.id, tt(0, time_base), tt(10, time_base), None).unwrap(),
+        )
+        .unwrap();
+    let sequences = [child];
+    let programs = RefCell::new(PreparedVisualProgramCache::for_auxiliary_preview());
+    let scratch = RefCell::new(TimelineCompositeScratch::default());
+    let cancellation = ExecutionCancellationToken::new();
+    let graph = PreviewTimelineGraph {
+        programs: &programs,
+        scratch: &scratch,
+        dependency_observer: None,
+        generation: 7,
+        cancellation: &cancellation,
+        author_snapshot: Some(PreparedVisualAuthorSnapshotIdentity::new(3)),
+        heterogeneous_graph_budget: standalone_preview_heterogeneous_graph_budget(),
+    };
+    let prepare = |package| {
+        let engine = mondrian_core::ColorEngine::MondrianStandard { package };
+        let environment = mondrian_core::ProjectColorEnvironment::new(engine.clone());
+        let context = root.settings.root_program_color_context(&environment).unwrap();
+        let request = PreviewTimelineFrameRequest::new(
+            &root,
+            &sequences,
+            0,
+            Resolution { width: 4, height: 2 },
+            PreviewResolutionScale::Full,
+            context,
+        );
+        let prepared = prepare_preview_timeline_sources(graph, &request, None, &mut None).unwrap();
+        assert_eq!(prepared.closure.len(), 2);
+        for node in prepared.closure.nodes() {
+            assert_eq!(node.program().color_engine(), &engine);
+        }
+        Arc::clone(prepared.closure.node(prepared.closure.root()).unwrap().program())
+    };
+    let legacy = prepare(mondrian_core::MondrianStandardPackageIdentity::V2);
+    let current = prepare(mondrian_core::MondrianStandardPackageIdentity::V3);
+    assert_ne!(legacy.color_engine(), current.color_engine());
+    assert!(!Arc::ptr_eq(&legacy, &current));
+    assert_eq!(programs.borrow().diagnostics().scope_rotations, 2);
+}
+
+#[test]
 fn preview_clean_plate_materializes_each_reference_as_a_source_local_root() {
     use mondrian_effects::{EffectNode, EffectNodeExt, EffectProcessorControl, EffectType};
     use mondrian_renderer::clean_plate::{

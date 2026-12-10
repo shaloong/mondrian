@@ -6,10 +6,12 @@ use crate::{
     OcioGpuWgpuExecutionPlan,
 };
 use mondrian_core::{
+    ocio_color_space_identity_name,
     types::{ColorEngine, ColorSpace},
     GpuLanguage, OcioColorSpaceIdentity, OcioCpuProcessorCacheDiagnostics, OcioCpuProcessorSession,
-    WorkingColorSpace, WorkingRgbaF32Frame,
+    OcioNamedColorSpaceTransform, WorkingColorSpace, WorkingRgbaF32Frame,
 };
+use std::sync::Arc;
 
 /// Backend used to execute a render color transform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -162,6 +164,109 @@ pub struct RenderIntermediateColorTransform {
     pub output_encoding: ColorFrameEncoding,
     /// Color engine used to resolve and execute the OCIO processor.
     pub engine: ColorEngine,
+}
+
+/// Typed intermediate stages for one prepared project OCIO conversion.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RenderNamedColorTransform {
+    processor: Arc<OcioNamedColorSpaceTransform>,
+    working_space: WorkingColorSpace,
+}
+
+impl RenderNamedColorTransform {
+    /// Bind a named processor to the sequence's working-space boundary.
+    pub fn new(processor: OcioNamedColorSpaceTransform, working_space: WorkingColorSpace) -> Self {
+        Self { processor: Arc::new(processor), working_space }
+    }
+
+    /// Apply the prepared processor in place and return the produced frame descriptor.
+    pub fn execute_cpu(
+        &self,
+        session: &mut OcioCpuProcessorSession,
+        input: ColorFrameDescriptor,
+        pixels: &mut [[f32; 4]],
+    ) -> Result<ColorFrameDescriptor, RenderColorTransformError> {
+        let output = self.output_descriptor(input)?;
+        let fail = |reason: String| {
+            RenderColorTransformError::execution_failed(
+                RenderColorTransformDirection::Intermediate,
+                input,
+                output,
+                reason,
+            )
+        };
+        if input.residency != ColorFrameResidency::Cpu || pixels.len() != input.pixel_count() {
+            return Err(fail(
+                "named OCIO CPU input does not match its frame descriptor".into(),
+            ));
+        }
+        session
+            .convert_named_float(&self.processor, pixels.as_flattened_mut())
+            .map_err(fail)?;
+        Ok(output)
+    }
+
+    fn output_descriptor(
+        &self,
+        input: ColorFrameDescriptor,
+    ) -> Result<ColorFrameDescriptor, RenderColorTransformError> {
+        require_straight_compatible_color_alpha(input)?;
+        let (engine, src, dst) = self.processor.identity();
+        let working_name = ocio_color_space_identity_name(self.working_space.into());
+        if let ColorEngine::CustomOcio { identity } = engine
+            && identity.working_space() != working_name
+        {
+            return Err(RenderColorTransformError::execution_failed(
+                RenderColorTransformDirection::Intermediate,
+                input,
+                input,
+                "named OCIO transform has a different pinned project working space",
+            ));
+        }
+        let source_matches = match input.color_space {
+            ColorFrameSpace::OcioNamed(identity) => {
+                identity == crate::ocio_gpu::named_color_space_identity(&self.processor, src)
+            }
+            space => frame_space_identity(space)
+                .is_some_and(|identity| ocio_color_space_identity_name(identity) == src),
+        };
+        if !source_matches
+            || !input.has_coherent_space_domain()
+            || !matches!(
+                (input.domain, input.encoding),
+                (ColorFrameDomain::Working, ColorFrameEncoding::LinearFloat)
+                    | (
+                        ColorFrameDomain::Source | ColorFrameDomain::Effect,
+                        ColorFrameEncoding::LinearFloat | ColorFrameEncoding::EncodedFloat
+                    )
+                    | (ColorFrameDomain::Effect, ColorFrameEncoding::OcioFloat)
+            )
+        {
+            return Err(RenderColorTransformError::execution_failed(
+                RenderColorTransformDirection::Intermediate,
+                input,
+                input,
+                format!("named OCIO input does not carry '{src}' Float32 RGB"),
+            ));
+        }
+        let (color_space, domain, encoding) = if dst == working_name {
+            (
+                self.working_space.into(),
+                ColorFrameDomain::Working,
+                ColorFrameEncoding::LinearFloat,
+            )
+        } else {
+            (
+                ColorFrameSpace::OcioNamed(crate::ocio_gpu::named_color_space_identity(
+                    &self.processor,
+                    dst,
+                )),
+                ColorFrameDomain::Effect,
+                ColorFrameEncoding::OcioFloat,
+            )
+        };
+        Ok(ColorFrameDescriptor { color_space, domain, encoding, ..input })
+    }
 }
 
 /// Preview-only colorimetric adaptation from Program Output to the local monitor.
@@ -808,6 +913,14 @@ impl CpuColorTransformExecutor {
                     "non-color data cannot enter an input color transform",
                 ));
             }
+            ColorFrameSpace::OcioNamed(_) => {
+                return Err(RenderColorTransformError::execution_failed(
+                    RenderColorTransformDirection::InputToWorking,
+                    descriptor,
+                    output_descriptor,
+                    "named OCIO intermediate requires its prepared return transform",
+                ));
+            }
         };
         let samples = frame.data().chunks_exact(4);
         if !samples.remainder().is_empty() {
@@ -1437,6 +1550,32 @@ impl<'a> RenderColorTransformGpuPlanner<'a> {
         )
     }
 
+    /// Plan a GPU-resident named transform with a checked source-space boundary.
+    pub fn plan_named_transform(
+        &mut self,
+        input: ColorFrameDescriptor,
+        transform: &RenderNamedColorTransform,
+    ) -> Result<RenderColorTransformGpuPlan, RenderColorTransformError> {
+        let output = transform.output_descriptor(input)?;
+        if input.residency != ColorFrameResidency::Gpu {
+            return Err(RenderColorTransformError::execution_failed(
+                RenderColorTransformDirection::Intermediate,
+                input,
+                output,
+                "named OCIO GPU plan requires a resident input frame",
+            ));
+        }
+        self.plan(
+            RenderColorTransformDirection::Intermediate,
+            input,
+            output,
+            OcioGpuShaderRequest::NamedColorSpace {
+                transform: Arc::clone(&transform.processor),
+                language: self.options.language,
+            },
+        )
+    }
+
     fn plan(
         &mut self,
         direction: RenderColorTransformDirection,
@@ -1468,7 +1607,9 @@ fn frame_space_identity(space: ColorFrameSpace) -> Option<OcioColorSpaceIdentity
     match space {
         ColorFrameSpace::Color(space) => Some(OcioColorSpaceIdentity::Color(space)),
         ColorFrameSpace::Working(space) => Some(OcioColorSpaceIdentity::Working(space)),
-        ColorFrameSpace::Device(_) | ColorFrameSpace::NonColorData => None,
+        ColorFrameSpace::Device(_)
+        | ColorFrameSpace::OcioNamed(_)
+        | ColorFrameSpace::NonColorData => None,
     }
 }
 

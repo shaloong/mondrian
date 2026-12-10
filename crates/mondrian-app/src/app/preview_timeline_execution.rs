@@ -2830,6 +2830,10 @@ fn prepare_preview_frame_closure_with_projection(
     projection: Option<&auxiliary_projection::SourceProjection>,
     grain_binding: &mut Option<&mut PreviewGrainGraphBinder<'_>>,
 ) -> Result<PreparedVisualFrameClosure<PreparedTimelinePreviewEffectRoutes>, PreviewTimelineAbort> {
+    graph
+        .programs
+        .borrow_mut()
+        .bind_project_color_engine(request.color_context.engine());
     let child_canvas_policy = match request.raster_requirement {
         PreviewRasterRequirement::CanonicalProgram => PreparedVisualChildCanvasPolicy::Authored,
         PreviewRasterRequirement::Viewer => PreparedVisualChildCanvasPolicy::preview_scaled(
@@ -2851,9 +2855,18 @@ fn prepare_preview_frame_closure_with_projection(
         root_color_context: request.color_context.clone(),
         child_canvas_policy,
     };
-    let bind_program = |sequence: &Sequence| match projection {
-        Some(projection) => projection.resolve(sequence, graph),
-        None => graph.resolve_program(sequence).map_err(|error| error.to_string()),
+    let bind_program = |sequence: &Sequence| {
+        let binding = match projection {
+            Some(projection) => projection.resolve(sequence, graph),
+            None => graph.resolve_program(sequence).map_err(|error| error.to_string()),
+        }?;
+        if binding.program().color_engine() != request.color_context.engine() {
+            return Err(format!(
+                "Sequence {} visual program was prepared for a different color engine",
+                sequence.id
+            ));
+        }
+        Ok(binding)
     };
     let evaluate = |program: &Arc<mondrian_renderer::PreparedVisualProgram>,
                     invocation: PreparedVisualFrameInvocation<'_>| {

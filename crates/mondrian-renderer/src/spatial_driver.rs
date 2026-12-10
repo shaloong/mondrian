@@ -419,6 +419,18 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                     }
                     paint_packets.insert(stages.len(), std::sync::Arc::new(packet));
                     0
+                } else if let EffectGpuSpatialPass::OcioColorSpaceTransform { route } = pass {
+                    let pixels =
+                        u64::from(output.width()).saturating_mul(u64::from(output.height()));
+                    let pass_count = route.pass_count() as u64;
+                    let raster_bytes = pixels.saturating_mul(GPU_SPATIAL_BYTES_PER_PIXEL);
+                    direct_working_bytes = direct_working_bytes
+                        .saturating_add(raster_bytes.saturating_mul(pass_count + 1));
+                    direct_scratch_bytes = direct_scratch_bytes
+                        .saturating_add(raster_bytes.saturating_mul(pass_count - 1));
+                    minimum_draw_passes = pass_count as u32;
+                    exact_draw_pixels = Some(pixels.saturating_mul(pass_count));
+                    0
                 } else if let EffectGpuSpatialPass::DeadPixelFixer { grade, sampling } = pass {
                     let sampling =
                         sampling.ok_or_else(|| GpuSpatialChainBlocker::UnsupportedPass {

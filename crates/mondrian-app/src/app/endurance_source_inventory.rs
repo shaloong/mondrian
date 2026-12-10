@@ -18,7 +18,7 @@ use mondrian_core::{AssetId, MediaFileFingerprint, ProjectId, SequenceId, Sequen
 use mondrian_export::ExportPreset;
 #[cfg(windows)]
 use mondrian_export::{
-    prepare_timeline_export_dependencies_with_audio_selection, ExportAudioProgramSelection,
+    prepare_timeline_export_dependencies_in_color_environment, ExportAudioProgramSelection,
     TimelineExportRange,
 };
 use mondrian_platform::EndurancePhaseKind;
@@ -630,6 +630,7 @@ fn derive_phase_closures(
             EndurancePhaseKind::PlaybackReference => dependency_sets(
                 root,
                 app.sequences(),
+                app.project_color_environment(),
                 TimelineExportRange::EntireSequence,
                 ExportAudioProgramSelection::Primary,
                 &requirement.phase_id,
@@ -650,6 +651,7 @@ fn derive_phase_closures(
                 let closure = dependency_sets(
                     root,
                     app.sequences(),
+                    app.project_color_environment(),
                     export.range.timeline_range(),
                     preset.preset.audio_program_selection(),
                     &requirement.phase_id,
@@ -666,6 +668,7 @@ fn derive_phase_closures(
                 let mut playback = dependency_sets(
                     root,
                     app.sequences(),
+                    app.project_color_environment(),
                     TimelineExportRange::EntireSequence,
                     ExportAudioProgramSelection::Primary,
                     &requirement.phase_id,
@@ -685,6 +688,7 @@ fn derive_phase_closures(
                 let export = dependency_sets(
                     root,
                     app.sequences(),
+                    app.project_color_environment(),
                     export.range.timeline_range(),
                     preset.preset.audio_program_selection(),
                     &requirement.phase_id,
@@ -721,13 +725,15 @@ fn derive_phase_closures(
 fn dependency_sets(
     root: &mondrian_timeline::Sequence,
     sequences: &[mondrian_timeline::Sequence],
+    color_environment: &mondrian_core::ProjectColorEnvironment,
     range: TimelineExportRange,
     audio_selection: ExportAudioProgramSelection,
     phase_id: &str,
 ) -> Result<(BTreeSet<SequenceId>, BTreeSet<AssetId>), EnduranceSourceInventoryError> {
-    let dependencies = prepare_timeline_export_dependencies_with_audio_selection(
+    let dependencies = prepare_timeline_export_dependencies_in_color_environment(
         root,
         sequences,
+        color_environment,
         range,
         audio_selection,
     )

@@ -5017,6 +5017,9 @@ impl EffectSpatialGpu {
             EffectGpuSpatialPass::LightingEffects { .. } => Ok(0),
             EffectGpuSpatialPass::Paint { .. } => Ok(0),
             EffectGpuSpatialPass::DeadPixelFixer { .. } => Ok(0),
+            EffectGpuSpatialPass::OcioColorSpaceTransform { .. } => {
+                Err(EffectSpatialGpuError::UnsupportedPass("ocio_color_space_transform_requires_color_runtime"))
+            }
             EffectGpuSpatialPass::AdvancedLightning { .. } => Ok(0),
             EffectGpuSpatialPass::FilmDamage { .. } => Ok(0),
             EffectGpuSpatialPass::VideoCollage { .. } => Ok(0),
@@ -5992,7 +5995,8 @@ impl EffectSpatialGpu {
                     .record_smart_blur(device, encoder, *grade, source, scratch, width, height);
             }
             EffectGpuSpatialPass::BoxBlur { .. } => {}
-            EffectGpuSpatialPass::DirectionalBlur { .. } => {
+            EffectGpuSpatialPass::DirectionalBlur { .. }
+            | EffectGpuSpatialPass::OcioColorSpaceTransform { .. } => {
                 return Err(EffectSpatialGpuError::UnsupportedPass(pass.name()));
             }
         }

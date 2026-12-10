@@ -5843,6 +5843,7 @@ pub struct GpuFrameCompositor {
     procedural_accum_bind_group: wgpu::BindGroup,
     creative_luts: GpuCreativeLutRuntime,
     spatial: EffectSpatialGpu,
+    ocio_effect: Mutex<crate::ocio_effect_gpu::OcioEffectGpu>,
     spatial_scratch: Mutex<GpuSpatialScratchPool>,
 }
 
@@ -6200,6 +6201,7 @@ impl GpuFrameCompositor {
             creative_luts,
             spatial: EffectSpatialGpu::new(device),
             spatial_scratch: Mutex::new(GpuSpatialScratchPool::new()),
+            ocio_effect: Mutex::default(),
         })
     }
 
@@ -7002,7 +7004,59 @@ impl GpuFrameCompositor {
                         "gpu-spatial-pass",
                         resource_pool,
                     )?;
-                    if let Some(packet) = paint_packet {
+                    if let EffectGpuSpatialPass::OcioColorSpaceTransform { route } = pass {
+                        if working_descriptor.color_space.working() != Some(route.working_space()) {
+                            return Err(GpuCompositeError::SpatialChainFailed {
+                                pass: pass.name(),
+                                detail: "named OCIO route has a different working space".to_owned(),
+                            });
+                        }
+                        let intermediate = if route.pass_count() == 2 {
+                            let transform = route.passes().next().expect("authored OCIO route");
+                            let (_, _, named_output) = transform.identity();
+                            let identity = crate::ocio_gpu::named_color_space_identity(
+                                transform,
+                                named_output,
+                            );
+                            let descriptor = ColorFrameDescriptor {
+                                color_space: crate::ColorFrameSpace::OcioNamed(identity),
+                                domain: ColorFrameDomain::Effect,
+                                encoding: ColorFrameEncoding::OcioFloat,
+                                ..working_descriptor
+                            };
+                            Some(create_working_resource(
+                                device,
+                                ids,
+                                descriptor,
+                                "gpu-ocio-named-intermediate",
+                                resource_pool,
+                            )?)
+                        } else {
+                            None
+                        };
+                        self.ocio_effect
+                            .lock()
+                            .record(
+                                device,
+                                queue,
+                                encoder,
+                                route,
+                                crate::ocio_effect_gpu::OcioEffectGpuTargets {
+                                    input: &current_view,
+                                    intermediate: intermediate
+                                        .as_ref()
+                                        .map(|entry| entry.resource()),
+                                    output: &output.resource().texture_view,
+                                },
+                            )
+                            .map_err(|detail| GpuCompositeError::SpatialChainFailed {
+                                pass: pass.name(),
+                                detail,
+                            })?;
+                        if let Some(intermediate) = intermediate {
+                            table.insert(intermediate).map_err(GpuCompositeError::ResourceTable)?;
+                        }
+                    } else if let Some(packet) = paint_packet {
                         self.spatial
                             .record_paint(
                                 device,
@@ -23295,6 +23349,134 @@ mod tests {
         let error = max_spatial_float_error(cpu.pixels(), &actual);
         eprintln!("Native Paint over transparent primary maximum Float32 error {error:.9e}");
         assert_spatial_chain_matches(cpu.pixels(), &actual);
+    }
+
+    #[test]
+    fn spatial_chain_ocio_color_space_transform_matches_cpu_with_named_lut() {
+        use mondrian_core::{
+            ColorEngine, ImageSampling, OcioConfigSource, PropertyValue, TimelineTime,
+        };
+        use mondrian_effects::{
+            apply_compiled_effect_graph_rgba_f32, instantiate_effect_node,
+            lower_effect_graph_to_gpu_pipeline, EffectFloatFrameView, EffectPreparationContext,
+            EffectType, EffectValueFormat, EffectWorkingPrecision, LutPreparationCache,
+            PreparedEffectProgram,
+        };
+        let context = pollster::block_on(crate::GpuContext::new()).expect("DX12 GPU context");
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config.ocio");
+        std::fs::write(&config, r#"ocio_profile_version: 2.1
+search_path: .
+strictparsing: true
+roles:
+  default: Linear Rec.2020
+  scene_linear: Linear Rec.2020
+displays:
+  Test Display:
+    - !<View> {name: Test View, colorspace: Authored Output}
+colorspaces:
+  - !<ColorSpace>
+    name: Linear Rec.2020
+    isdata: false
+  - !<ColorSpace>
+    name: Authored Input
+    isdata: false
+    to_scene_reference: !<MatrixTransform> {matrix: [0.5, 0, 0, 0, 0, 0.75, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]}
+  - !<ColorSpace>
+    name: Authored Output
+    isdata: false
+    from_scene_reference: !<FileTransform> {src: test.cube, interpolation: tetrahedral}
+"#).unwrap();
+        std::fs::write(directory.path().join("test.cube"), "LUT_3D_SIZE 2\n0 0 0\n0.5 0 0\n0 0.5 0\n0.5 0.5 0\n0 0 0.5\n0.5 0 0.5\n0 0.5 0.5\n0.5 0.5 0.5\n").unwrap();
+        let space = WorkingColorSpace::LinearRec2020;
+        let engine = ColorEngine::custom_ocio(
+            OcioConfigSource::Path { path: config },
+            space,
+            mondrian_core::ColorSpace::Rec709,
+            "Test Display",
+            "Test View",
+        )
+        .expect("pin matrix and LUT configuration");
+        let [width, height] = [13, 7];
+        let extent = EffectFrameExtent::new(width, height);
+        let sampling = ImageSampling::UNIT_SQUARE;
+        let pixels = (0..height)
+            .flat_map(|y| {
+                (0..width).map(move |x| {
+                    [
+                        x as f32 / width as f32,
+                        y as f32 / height as f32,
+                        (x + y) as f32 / (width + height) as f32,
+                        (x % 4) as f32 / 3.0,
+                    ]
+                })
+            })
+            .collect::<Vec<_>>();
+        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+            width,
+            height,
+            sampling,
+            color_space: space,
+            alpha: ColorFrameAlpha::StraightCoverage,
+            data: pixels.clone(),
+        });
+        let format = EffectValueFormat::new(
+            EffectWorkingPrecision::Float32,
+            EffectColorDomain::SceneLinearRgb,
+            ColorFrameAlpha::StraightCoverage,
+        );
+        let cache = LutPreparationCache::uncached();
+        for (destination, draws) in [("", 1), ("Authored Output", 2)] {
+            let mut node = instantiate_effect_node(EffectType::OcioColorSpaceTransform).unwrap();
+            for (parameter, value) in [
+                ("input_color_space", "Authored Input"),
+                ("output_color_space", destination),
+            ] {
+                let id = node.effect_type.parameter_id(parameter).unwrap();
+                node.set_static_value_by_parameter(&id, PropertyValue::Text(value.to_owned()))
+                    .unwrap();
+            }
+            let program = PreparedEffectProgram::prepare_hierarchical_with_resources(
+                &[node],
+                &[],
+                &[],
+                &[],
+                space,
+                None,
+                EffectPreparationContext::with_project_color_engine(&cache, &engine),
+                false,
+            )
+            .unwrap();
+            let graph = program.evaluate(TimelineTime::ZERO).unwrap();
+            let pipeline = lower_effect_graph_to_gpu_pipeline(&graph).unwrap();
+            let cpu = apply_compiled_effect_graph_rgba_f32(
+                EffectFloatFrameView::new(extent, format, sampling, &pixels),
+                &graph,
+                0,
+            )
+            .unwrap();
+            assert!(cpu.pixels()[3][0] < pixels[3][0] * 0.6);
+            let (actual, diagnostics) = readback_spatial_test_composite_with_diagnostics(
+                &context,
+                &[GpuCompositeSpatialLayer {
+                    layer: spatial_test_layer(&frame),
+                    spatial_plan: Some(&pipeline),
+                }],
+                width,
+                height,
+                space,
+            );
+            assert_eq!(diagnostics.spatial_effect_passes, draws);
+            assert_eq!(diagnostics.cpu_fallback_composites, 0);
+            let expected = cpu
+                .pixels()
+                .iter()
+                .map(|pixel| spatial_test_normal_over_opaque([0.0; 4], *pixel))
+                .collect::<Vec<_>>();
+            let error = max_spatial_float_error(&expected, &actual);
+            eprintln!("OCIO color space {draws} draw(s), Float32 maximum error {error:.9e}");
+            assert_spatial_chain_matches(&expected, &actual);
+        }
     }
 
     #[test]

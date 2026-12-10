@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::preset::{ExportConfig, ExportOutputPolicy};
 use crate::{
-    prepare_timeline_export_dependencies_with_audio_selection,
+    prepare_timeline_export_dependencies_in_color_environment,
     validate_timeline_export_execution_snapshot_with_audio_selection,
 };
 
@@ -1356,9 +1356,10 @@ impl RenderQueue {
         let audio_selection = job.config.preset.audio_program_selection();
         let resource_policy = self.inner.state.lock().resource_policy;
         if job.config.timeline.prepared_execution().is_none() {
-            let prepared = match prepare_timeline_export_dependencies_with_audio_selection(
+            let prepared = match prepare_timeline_export_dependencies_in_color_environment(
                 &job.config.timeline.sequence,
                 &job.config.timeline.sequences,
+                &job.config.timeline.color_environment,
                 job.config.timeline.range,
                 audio_selection,
             ) {
