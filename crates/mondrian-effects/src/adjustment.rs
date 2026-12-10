@@ -619,6 +619,12 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
+        EffectRenderOp::OcioColorSpaceTransform { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "ocio_color_space_transform",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::AcesTransform { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: "aces_transform",
@@ -1673,6 +1679,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         | EffectRenderOp::ChromaticAdaptation { .. }
         | EffectRenderOp::StarBurst { .. }
         | EffectRenderOp::ColorSpaceTransform { .. }
+        | EffectRenderOp::OcioColorSpaceTransform { .. }
         | EffectRenderOp::AcesTransform { .. }
         | EffectRenderOp::LightSweep { .. }
         | EffectRenderOp::MaskPathStroke { .. }
@@ -1796,6 +1803,7 @@ impl EffectRasterRegion {
 pub(crate) enum ControlledRenderOpF32Error<E> {
     MaskPathStroke(crate::mask_path_stroke::MaskPathStrokeError),
     ParticleSystem(crate::particle_system::ParticleError),
+    OcioColorSpaceTransform(crate::OcioColorSpaceTransformError),
     Frame(crate::EffectFloatFrameError),
     Checkpoint(E),
 }
@@ -1811,6 +1819,7 @@ impl<E> ControlledRenderOpF32Error<E> {
         self,
         mask_path_stroke: impl FnOnce(crate::mask_path_stroke::MaskPathStrokeError) -> E,
         particle_system: impl FnOnce(crate::particle_system::ParticleError) -> E,
+        ocio: impl FnOnce(crate::OcioColorSpaceTransformError) -> E,
     ) -> E
     where
         E: From<crate::EffectFloatFrameError>,
@@ -1818,6 +1827,7 @@ impl<E> ControlledRenderOpF32Error<E> {
         match self {
             Self::MaskPathStroke(error) => mask_path_stroke(error),
             Self::ParticleSystem(error) => particle_system(error),
+            Self::OcioColorSpaceTransform(error) => ocio(error),
             Self::Frame(error) => error.into(),
             Self::Checkpoint(error) => error,
         }
@@ -1865,6 +1875,13 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
     let extent = crate::EffectFrameExtent::new(region.frame_width, region.frame_height);
     let roi = crate::EffectPixelRoi::new(region.x, region.y, region.width, region.height);
     match op {
+        EffectRenderOp::OcioColorSpaceTransform { route } => {
+            if !region.is_valid_for(working.len()) {
+                return Ok(false);
+            }
+            crate::ocio_color_space_transform::apply_controlled(route, working, checkpoint)?;
+            Ok(true)
+        }
         EffectRenderOp::MaskPathStroke { geometry } => {
             if !region.is_valid_for(working.len()) {
                 return Err(ControlledRenderOpF32Error::MaskPathStroke(
@@ -3137,6 +3154,7 @@ fn apply_render_op_f32_region_impl<E>(
             )?;
             Ok(true)
         }
+        EffectRenderOp::OcioColorSpaceTransform { .. } => Ok(false),
         EffectRenderOp::AcesTransform { grade } => {
             crate::aces_transform::apply_aces_transform_f32_controlled(
                 working,

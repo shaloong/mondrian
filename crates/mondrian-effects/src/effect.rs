@@ -417,6 +417,25 @@ pub enum EffectResourceDependency {
         /// Stable provider-defined resource key.
         identity: String,
     },
+    /// External configuration and LUT resources frozen in a Custom OCIO project.
+    ProjectOcio {
+        /// Exact engine that must still resolve the pinned configuration.
+        engine: Arc<mondrian_core::ColorEngine>,
+        /// Fingerprint of the complete pinned project identity.
+        semantic_fingerprint: [u8; 32],
+    },
+}
+
+impl EffectResourceDependency {
+    pub(crate) fn project_ocio(engine: &mondrian_core::ColorEngine) -> Result<Self, String> {
+        let identity = serde_json::to_vec(engine).map_err(|error| {
+            format!("cannot encode the pinned OCIO project dependency: {error}")
+        })?;
+        Ok(Self::ProjectOcio {
+            engine: Arc::new(engine.clone()),
+            semantic_fingerprint: Sha256::digest(&identity).into(),
+        })
+    }
 }
 
 /// Evaluator and immutable dependencies produced once during preparation.
@@ -479,10 +498,15 @@ impl PreparedEffectEvaluator {
     }
 }
 
-fn effect_resource_dependency_retained_bytes(dependency: &EffectResourceDependency) -> usize {
+pub(crate) fn effect_resource_dependency_retained_bytes(
+    dependency: &EffectResourceDependency,
+) -> usize {
     match dependency {
         EffectResourceDependency::CubeLut { path, .. } => path.as_os_str().len(),
         EffectResourceDependency::ExtensionManaged { identity } => identity.capacity(),
+        EffectResourceDependency::ProjectOcio { engine, .. } => {
+            serde_json::to_vec(engine.as_ref()).map_or(0, |identity| identity.len())
+        }
     }
 }
 
@@ -494,11 +518,25 @@ fn effect_resource_dependency_retained_bytes(dependency: &EffectResourceDependen
 #[derive(Clone, Copy)]
 pub struct EffectPreparationContext<'a> {
     lut_cache: &'a LutPreparationCache,
+    color_engine: Option<&'a mondrian_core::ColorEngine>,
 }
 
 impl<'a> EffectPreparationContext<'a> {
     pub(crate) const fn new(lut_cache: &'a LutPreparationCache) -> Self {
-        Self { lut_cache }
+        Self { lut_cache, color_engine: None }
+    }
+
+    /// Bind immutable effect resources to the exact color engine of the render owner.
+    pub const fn with_project_color_engine(
+        lut_cache: &'a LutPreparationCache,
+        color_engine: &'a mondrian_core::ColorEngine,
+    ) -> Self {
+        Self { lut_cache, color_engine: Some(color_engine) }
+    }
+
+    /// Exact project color engine when this preparation is render-owner scoped.
+    pub const fn color_engine(self) -> Option<&'a mondrian_core::ColorEngine> {
+        self.color_engine
     }
 
     /// Prepare one external `.cube` LUT through the caller-owned bounded cache.
@@ -1397,6 +1435,11 @@ pub enum EffectRenderOp {
         /// Authored spaces, transfer functions and mapping settings.
         grade: crate::ColorSpaceTransformGrade,
     },
+    /// Apply a frozen, named OCIO conversion and return to the working space.
+    OcioColorSpaceTransform {
+        /// Exact authored and working-space processor routes.
+        route: Arc<crate::PreparedOcioColorSpaceTransform>,
+    },
     /// ACES transform: applies the ACES RRT and an optional ODT.
     AcesTransform {
         /// Authored ACES version, transforms, exposure and tone controls.
@@ -2013,6 +2056,9 @@ impl std::fmt::Debug for EffectRenderOp {
             }
             Self::ColorSpaceTransform { grade } => {
                 formatter.debug_struct("ColorSpaceTransform").field("grade", grade).finish()
+            }
+            Self::OcioColorSpaceTransform { route } => {
+                formatter.debug_struct("OcioColorSpaceTransform").field("route", route).finish()
             }
             Self::AcesTransform { grade } => {
                 formatter.debug_struct("AcesTransform").field("grade", grade).finish()
@@ -3336,6 +3382,10 @@ impl EffectRenderOp {
                 172u8.hash(state);
                 grade.hash(state);
             }
+            EffectRenderOp::OcioColorSpaceTransform { route } => {
+                173u8.hash(state);
+                route.hash(state);
+            }
             EffectRenderOp::Calculations { grade } => {
                 162u8.hash(state);
                 grade.hash_state(state);
@@ -3717,6 +3767,7 @@ impl EffectRenderOp {
             EffectRenderOp::ChromaticAdaptation { .. } => 2,
             EffectRenderOp::StarBurst { .. } => 2,
             EffectRenderOp::ColorSpaceTransform { .. } => 4,
+            EffectRenderOp::OcioColorSpaceTransform { route } => 4 * route.pass_count() as u32,
             EffectRenderOp::AcesTransform { .. } => 5,
             EffectRenderOp::LightSweep { .. } => 1,
             EffectRenderOp::Beam { .. } => 2,
@@ -4270,7 +4321,7 @@ impl EffectDefinition {
     }
 }
 
-fn builtin_effect_types() -> [EffectType; 174] {
+fn builtin_effect_types() -> [EffectType; 175] {
     [
         EffectType::BasicCorrection,
         EffectType::WhiteBalance,
@@ -4438,6 +4489,7 @@ fn builtin_effect_types() -> [EffectType; 174] {
         EffectType::FilmDamage,
         EffectType::CleanPlate,
         EffectType::DeadPixelFixer,
+        EffectType::OcioColorSpaceTransform,
         EffectType::CompoundBlur,
         EffectType::Texturize,
         EffectType::PictureInPicture,
@@ -14116,6 +14168,24 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                 Some(0.01),
             );
         }
+        EffectType::OcioColorSpaceTransform => {
+            for (parameter, label) in [
+                ("input_color_space", "输入色彩空间"),
+                ("output_color_space", "输出色彩空间"),
+            ] {
+                let mut descriptor = PropertyDescriptor::new(
+                    effect_type.property_path(parameter),
+                    label,
+                    PropertyValue::Text(String::new()),
+                )
+                .with_parameter_id(builtin_parameter_id(&effect_type, parameter))
+                .with_animatable(false)
+                .with_cache_impact(ParameterCacheImpact::Resource);
+                descriptor.ui_metadata.group_name = Some("OCIO 色彩配置转换".to_owned());
+                descriptor.ui_metadata.display_order = Some(properties.iter().count() as u32);
+                properties.define(descriptor);
+            }
+        }
         EffectType::ColorSpaceTransform => {
             // The twenty-five authored values mirror the specified transform:
             // the two spaces and transfer functions, then the tone and gamut
@@ -19626,6 +19696,11 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             // hash, so no neighbour or history enters the result.
             ..cpu_linear
         },
+        EffectType::OcioColorSpaceTransform => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            resource_lifetime: EffectResourceLifetime::PreparedProgram,
+            ..cpu_linear
+        },
         EffectType::ColorSpaceTransform => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             // Every output channel is a function of the same input pixel, the
@@ -19962,6 +20037,9 @@ fn finite_kernel_roi_contract(radius: f32) -> EffectRoiPropagation {
 }
 
 fn builtin_graph_preparer_for(effect_type: &EffectType) -> Option<EffectGraphPreparer> {
+    if *effect_type == EffectType::OcioColorSpaceTransform {
+        return Some(Arc::new(crate::ocio_color_space_transform::prepare));
+    }
     if *effect_type == EffectType::RadioWaves {
         return Some(Arc::new(|effect, _, _| radio_waves::prepare(effect)));
     }
@@ -20056,6 +20134,7 @@ fn builtin_graph_preparer_for(effect_type: &EffectType) -> Option<EffectGraphPre
 
 fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuilder> {
     match effect_type {
+        EffectType::OcioColorSpaceTransform => None,
         EffectType::ParticleSystem => Some(crate::particle_system::graph_builder()),
         EffectType::Denoise => Some(Arc::new(denoise::build_graph)),
         EffectType::Calculations => Some(calculations::graph_builder(effect_type)),
@@ -30256,6 +30335,7 @@ fn builtin_display_name(effect_type: &EffectType) -> &'static str {
         EffectType::ChromaticAdaptation => "色度适应",
         EffectType::StarBurst => "星空",
         EffectType::ColorSpaceTransform => "色彩空间转换",
+        EffectType::OcioColorSpaceTransform => "OCIO 色彩配置转换",
         EffectType::AcesTransform => "ACES 转换",
         EffectType::LightSweep => "扫光",
         EffectType::Beam => "光束",
@@ -31725,6 +31805,7 @@ mod tests {
             EffectType::FilmDamage,
             EffectType::CleanPlate,
             EffectType::DeadPixelFixer,
+            EffectType::OcioColorSpaceTransform,
             EffectType::CompoundBlur,
             EffectType::Texturize,
             EffectType::PictureInPicture,

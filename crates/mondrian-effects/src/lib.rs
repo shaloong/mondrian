@@ -29,6 +29,10 @@ pub mod advanced_lightning;
 pub mod camera_lens_blur;
 pub mod clean_plate;
 pub mod dead_pixel_fixer;
+mod ocio_color_space_transform;
+pub use ocio_color_space_transform::{
+    OcioColorSpaceTransformError, PreparedOcioColorSpaceTransform,
+};
 pub mod film_damage;
 pub mod glass;
 pub mod light_rays;

@@ -1215,6 +1215,7 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::ChromaticAdaptation { .. } => "chromatic_adaptation",
         EffectRenderOp::StarBurst { .. } => "star_burst",
         EffectRenderOp::ColorSpaceTransform { .. } => "color_space_transform",
+        EffectRenderOp::OcioColorSpaceTransform { .. } => "ocio_color_space_transform",
         EffectRenderOp::AcesTransform { .. } => "aces_transform",
         EffectRenderOp::LightSweep { .. } => "light_sweep",
         EffectRenderOp::Shape { .. } => "shape",

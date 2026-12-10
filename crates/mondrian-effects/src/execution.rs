@@ -258,6 +258,8 @@ pub enum EffectFloatExecutionError {
     MaskPathStroke(crate::mask_path_stroke::MaskPathStrokeError),
     /// Particle layout preparation or application failed.
     ParticleSystem(crate::particle_system::ParticleError),
+    /// A frozen named OCIO processor failed.
+    OcioColorSpaceTransform(crate::OcioColorSpaceTransformError),
     /// The full-frame Paint pass could not prepare its brush layout.
     Paint(crate::paint::PaintRasterError),
     /// Sensor defect detection or patch preparation failed.
@@ -1992,6 +1994,7 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
                         error.into_execution_error(
                             EffectFloatExecutionError::MaskPathStroke,
                             EffectFloatExecutionError::ParticleSystem,
+                            EffectFloatExecutionError::OcioColorSpaceTransform,
                         )
                     })?;
                     if !supported {
@@ -2163,6 +2166,7 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
                         error.into_execution_error(
                             EffectFloatExecutionError::MaskPathStroke,
                             EffectFloatExecutionError::ParticleSystem,
+                            EffectFloatExecutionError::OcioColorSpaceTransform,
                         )
                     })?
                 };
@@ -3445,6 +3449,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::ChromaticAdaptation { .. } => "chromatic_adaptation",
         EffectRenderOp::StarBurst { .. } => "star_burst",
         EffectRenderOp::ColorSpaceTransform { .. } => "color_space_transform",
+        EffectRenderOp::OcioColorSpaceTransform { .. } => "ocio_color_space_transform",
         EffectRenderOp::AcesTransform { .. } => "aces_transform",
         EffectRenderOp::LightSweep { .. } => "light_sweep",
         EffectRenderOp::Shape { .. } => "shape",

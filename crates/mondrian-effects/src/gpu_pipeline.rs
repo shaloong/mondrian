@@ -555,6 +555,11 @@ pub enum EffectGpuSpatialPass {
         grade: Arc<crate::dead_pixel_fixer::DeadPixelGrade>,
         sampling: Option<mondrian_core::ImageSampling>,
     },
+    /// Convert authored OCIO values and normalize the named output to working RGB.
+    OcioColorSpaceTransform {
+        /// Frozen named routes in ordinal pass order.
+        route: Arc<crate::PreparedOcioColorSpaceTransform>,
+    },
     /// Associated softening followed by optical and emulsion defects.
     FilmDamage {
         grade: Arc<crate::film_damage::FilmDamage>,
@@ -714,6 +719,7 @@ impl EffectGpuSpatialPass {
             Self::AdvancedLightning { .. } => "advanced_lightning",
             Self::Paint { .. } => "paint",
             Self::DeadPixelFixer { .. } => "dead_pixel_fixer",
+            Self::OcioColorSpaceTransform { .. } => "ocio_color_space_transform",
             Self::FilmDamage { .. } => "film_damage",
             Self::LightingEffects { .. } => "lighting_effects",
             Self::VideoCollage { .. } => "video_collage",
@@ -836,7 +842,7 @@ impl EffectGpuSpatialPass {
             | Self::Blend { .. }
             | Self::CompoundArithmetic { .. } => 0,
             Self::Calculations { .. } => 0,
-            Self::SetChannels { .. } => 0,
+            Self::SetChannels { .. } | Self::OcioColorSpaceTransform { .. } => 0,
             // The box average reads at most the rounded radius; the ceiling plus
             // one covers a fractional radius. Unlike the resampling passes this
             // reach is finite, so the plane can still be tiled.
@@ -987,6 +993,7 @@ impl EffectGpuSpatialPass {
             // The window resamples on both axes, so the stage always needs the
             // complete frame raster vertically as well.
             Self::PictureInPicture { .. } => u32::MAX,
+            Self::OcioColorSpaceTransform { .. } => 0,
             Self::InnerOuterKey { grade } => grade.halo(),
             Self::MaskPathStroke { .. } | Self::ParticleSystem { .. } => 0,
             Self::GrowBounds { grade } => grade.output_outset()[1],
@@ -1797,6 +1804,9 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
         }
         EffectRenderOp::DeadPixelFixer { grade } => {
             Some(EffectGpuSpatialPass::DeadPixelFixer { grade: Arc::clone(grade), sampling: None })
+        }
+        EffectRenderOp::OcioColorSpaceTransform { route } => {
+            Some(EffectGpuSpatialPass::OcioColorSpaceTransform { route: Arc::clone(route) })
         }
         EffectRenderOp::FilmDamage { grade } => {
             Some(EffectGpuSpatialPass::FilmDamage { grade: Arc::clone(grade), sampling: None })

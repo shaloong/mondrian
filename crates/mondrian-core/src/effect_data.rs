@@ -331,6 +331,8 @@ pub enum EffectType {
     CleanPlate,
     /// Detects isolated defective pixels and applies local repair patches.
     DeadPixelFixer,
+    /// Convert between named spaces in the project OCIO configuration.
+    OcioColorSpaceTransform,
 }
 
 impl EffectType {
@@ -405,6 +407,7 @@ impl EffectType {
             Self::FilmDamage => "builtin.film_damage".to_string(),
             Self::CleanPlate => "builtin.clean_plate".to_string(),
             Self::DeadPixelFixer => "builtin.dead_pixel_fixer".to_string(),
+            Self::OcioColorSpaceTransform => "builtin.ocio_color_space_transform".to_string(),
             Self::CompoundBlur => "builtin.compound_blur".to_string(),
             Self::Texturize => "builtin.texturize".to_string(),
             Self::PictureInPicture => "builtin.picture_in_picture".to_string(),
@@ -585,6 +588,7 @@ impl EffectType {
             "builtin.film_damage" => Self::FilmDamage,
             "builtin.clean_plate" => Self::CleanPlate,
             "builtin.dead_pixel_fixer" => Self::DeadPixelFixer,
+            "builtin.ocio_color_space_transform" => Self::OcioColorSpaceTransform,
             "builtin.compound_blur" => Self::CompoundBlur,
             "builtin.texturize" => Self::Texturize,
             "builtin.picture_in_picture" => Self::PictureInPicture,
@@ -768,6 +772,7 @@ impl EffectType {
             Self::FilmDamage => "胶片损坏",
             Self::CleanPlate => "清洁板",
             Self::DeadPixelFixer => "坏点修复",
+            Self::OcioColorSpaceTransform => "OCIO 色彩配置转换",
             Self::CompoundBlur => "复合模糊",
             Self::Texturize => "纹理化",
             Self::PictureInPicture => "画中画",
@@ -953,6 +958,7 @@ impl EffectType {
             Self::FilmDamage => vec!["胶片质感"],
             Self::CleanPlate => vec!["抠像"],
             Self::DeadPixelFixer => vec!["修复"],
+            Self::OcioColorSpaceTransform => vec!["颜色"],
             Self::CompoundBlur => vec!["模糊与锐化"],
             Self::Texturize => vec!["风格化"],
             Self::PictureInPicture => vec!["变换"],
@@ -1124,6 +1130,7 @@ impl EffectType {
             Self::FilmDamage => "film_damage".to_string(),
             Self::CleanPlate => "clean_plate".to_string(),
             Self::DeadPixelFixer => "dead_pixel_fixer".to_string(),
+            Self::OcioColorSpaceTransform => "ocio_color_space_transform".to_string(),
             Self::CompoundBlur => "compound_blur".to_string(),
             Self::Texturize => "texturize".to_string(),
             Self::PictureInPicture => "picture_in_picture".to_string(),
@@ -1678,6 +1685,7 @@ impl crate::AuthoringFootprint for EffectType {
             Self::FilmDamage => Ok(()),
             Self::CleanPlate => Ok(()),
             Self::DeadPixelFixer => Ok(()),
+            Self::OcioColorSpaceTransform => Ok(()),
             Self::CompoundBlur => Ok(()),
             Self::Texturize => Ok(()),
             Self::PictureInPicture => Ok(()),

@@ -1185,6 +1185,9 @@ pub enum EffectTemporalExecutionError {
     /// Particle layout preparation or application failed.
     #[error(transparent)]
     ParticleSystem(crate::particle_system::ParticleError),
+    /// A frozen named OCIO processor failed.
+    #[error(transparent)]
+    OcioColorSpaceTransform(crate::OcioColorSpaceTransformError),
     /// Paint geometry or tiled coverage could not be materialized.
     #[error("temporal Paint raster failed: {0:?}")]
     Paint(#[from] crate::paint::PaintRasterError),
@@ -3050,6 +3053,7 @@ impl<'a> ScalarTemporalEvaluator<'a> {
                                         error.into_execution_error(
                                             EffectTemporalExecutionError::MaskPathStroke,
                                             EffectTemporalExecutionError::ParticleSystem,
+                                            EffectTemporalExecutionError::OcioColorSpaceTransform,
                                         )
                                     })
                                 };
@@ -4177,6 +4181,7 @@ fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::ChromaticAdaptation { .. } => "chromatic_adaptation",
         crate::EffectRenderOp::StarBurst { .. } => "star_burst",
         crate::EffectRenderOp::ColorSpaceTransform { .. } => "color_space_transform",
+        crate::EffectRenderOp::OcioColorSpaceTransform { .. } => "ocio_color_space_transform",
         crate::EffectRenderOp::AcesTransform { .. } => "aces_transform",
         crate::EffectRenderOp::LightSweep { .. } => "light_sweep",
         crate::EffectRenderOp::Shape { .. } => "shape",

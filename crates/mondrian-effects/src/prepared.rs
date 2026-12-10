@@ -122,7 +122,7 @@ impl PreparedEffectStack {
             effects,
             working_color_space,
             None,
-            lut_cache,
+            EffectPreparationContext::new(lut_cache),
             &[],
             false,
         )
@@ -139,7 +139,7 @@ impl PreparedEffectStack {
             effects,
             working_color_space,
             None,
-            &LutPreparationCache::uncached(),
+            EffectPreparationContext::new(&LutPreparationCache::uncached()),
             masks,
             false,
         )
@@ -149,7 +149,7 @@ impl PreparedEffectStack {
         effects: &[EffectNode],
         working_color_space: WorkingColorSpace,
         frame_context: Option<EffectFrameContext>,
-        lut_cache: &LutPreparationCache,
+        resources: EffectPreparationContext<'_>,
         masks: &[MaskComponent],
         auxiliary_preview: bool,
     ) -> Result<Self, EffectGraphBuildError> {
@@ -159,7 +159,7 @@ impl PreparedEffectStack {
                 effects,
                 working_color_space,
                 frame_context,
-                lut_cache,
+                resources,
                 masks,
                 auxiliary_preview,
             ) {
@@ -179,7 +179,7 @@ impl PreparedEffectStack {
         effects: &[EffectNode],
         working_color_space: WorkingColorSpace,
         frame_context: Option<EffectFrameContext>,
-        lut_cache: &LutPreparationCache,
+        resources: EffectPreparationContext<'_>,
         masks: &[MaskComponent],
         auxiliary_preview: bool,
     ) -> Result<Self, EffectGraphBuildError> {
@@ -245,11 +245,7 @@ impl PreparedEffectStack {
             })?;
             stage_contracts.push(contract);
 
-            let evaluator = definition.prepare_evaluator(
-                effect,
-                working_color_space,
-                EffectPreparationContext::new(lut_cache),
-            )?;
+            let evaluator = definition.prepare_evaluator(effect, working_color_space, resources)?;
             if !evaluator.dependencies().is_empty()
                 && contract.resource_lifetime < EffectResourceLifetime::PreparedProgram
             {
@@ -415,10 +411,7 @@ impl PreparedEffectStack {
         let dependencies = self
             .dependencies
             .iter()
-            .map(|dependency| match dependency {
-                EffectResourceDependency::CubeLut { path, .. } => path.as_os_str().len(),
-                EffectResourceDependency::ExtensionManaged { identity } => identity.capacity(),
-            })
+            .map(crate::effect::effect_resource_dependency_retained_bytes)
             .fold(0_usize, usize::saturating_add);
         let binding_nodes = self
             .zero_stage_bindings
@@ -946,7 +939,12 @@ impl PreparedGradeGraph {
         working_color_space: WorkingColorSpace,
         lut_cache: &LutPreparationCache,
     ) -> Result<Self, EffectGraphBuildError> {
-        Self::prepare_with_auxiliary_preview_policy(graph, working_color_space, lut_cache, false)
+        Self::prepare_with_resources(
+            graph,
+            working_color_space,
+            EffectPreparationContext::new(lut_cache),
+            false,
+        )
     }
 
     /// Prepare a Preview-only grade whose missing typed source can be an advisory identity.
@@ -955,13 +953,19 @@ impl PreparedGradeGraph {
         working_color_space: WorkingColorSpace,
         lut_cache: &LutPreparationCache,
     ) -> Result<Self, EffectGraphBuildError> {
-        Self::prepare_with_auxiliary_preview_policy(graph, working_color_space, lut_cache, true)
+        Self::prepare_with_resources(
+            graph,
+            working_color_space,
+            EffectPreparationContext::new(lut_cache),
+            true,
+        )
     }
 
-    fn prepare_with_auxiliary_preview_policy(
+    /// Prepare a grade using the render owner's immutable project resources.
+    pub fn prepare_with_resources(
         graph: &GradeGraph,
         working_color_space: WorkingColorSpace,
-        lut_cache: &LutPreparationCache,
+        resources: EffectPreparationContext<'_>,
         auxiliary_preview: bool,
     ) -> Result<Self, EffectGraphBuildError> {
         graph.validate_author_state().map_err(|error| {
@@ -982,7 +986,7 @@ impl PreparedGradeGraph {
             &effects,
             working_color_space,
             None,
-            lut_cache,
+            resources,
             &[],
             auxiliary_preview,
         )?;
@@ -1642,14 +1646,14 @@ impl PreparedEffectProgram {
         frame_context: Option<EffectFrameContext>,
         lut_cache: &LutPreparationCache,
     ) -> Result<Self, EffectGraphBuildError> {
-        Self::prepare_hierarchical_with_optional_frame_context(
+        Self::prepare_hierarchical_with_resources(
             effects,
             masks,
             grade_before,
             grade_after,
             working_color_space,
             frame_context,
-            lut_cache,
+            EffectPreparationContext::new(lut_cache),
             true,
         )
     }
@@ -1673,14 +1677,14 @@ impl PreparedEffectProgram {
         working_color_space: WorkingColorSpace,
         lut_cache: &LutPreparationCache,
     ) -> Result<Self, EffectGraphBuildError> {
-        Self::prepare_hierarchical_with_optional_frame_context(
+        Self::prepare_hierarchical_with_resources(
             effects,
             masks,
             grade_before,
             grade_after,
             working_color_space,
             None,
-            lut_cache,
+            EffectPreparationContext::new(lut_cache),
             false,
         )
     }
@@ -1695,27 +1699,28 @@ impl PreparedEffectProgram {
         frame_context: EffectFrameContext,
         lut_cache: &LutPreparationCache,
     ) -> Result<Self, EffectGraphBuildError> {
-        Self::prepare_hierarchical_with_optional_frame_context(
+        Self::prepare_hierarchical_with_resources(
             effects,
             masks,
             grade_before,
             grade_after,
             working_color_space,
             Some(frame_context),
-            lut_cache,
+            EffectPreparationContext::new(lut_cache),
             false,
         )
     }
 
+    /// Prepare a Clip hierarchy using the render owner's immutable project resources.
     #[allow(clippy::too_many_arguments)]
-    fn prepare_hierarchical_with_optional_frame_context(
+    pub fn prepare_hierarchical_with_resources(
         effects: &[EffectNode],
         masks: &[MaskComponent],
         grade_before: &[PreparedGradeGraph],
         grade_after: &[PreparedGradeGraph],
         working_color_space: WorkingColorSpace,
         frame_context: Option<EffectFrameContext>,
-        lut_cache: &LutPreparationCache,
+        resources: EffectPreparationContext<'_>,
         auxiliary_preview: bool,
     ) -> Result<Self, EffectGraphBuildError> {
         if grade_before
@@ -1729,7 +1734,7 @@ impl PreparedEffectProgram {
             effects,
             working_color_space,
             frame_context,
-            lut_cache,
+            resources,
             masks,
             auxiliary_preview,
         )?;
@@ -2154,6 +2159,12 @@ pub enum EffectDependencyCheckError {
         /// Structured adapter error rendered for diagnostics.
         reason: String,
     },
+    /// A frozen Custom OCIO configuration or LUT dependency changed.
+    #[error("cannot revalidate the pinned OCIO effect dependency: {reason}")]
+    ProjectOcio {
+        /// Structured OCIO diagnostic.
+        reason: String,
+    },
 }
 
 fn dependency_identity(stack: &PreparedEffectStack) -> EffectProgramDependencyIdentity {
@@ -2176,6 +2187,10 @@ fn dependency_identity(stack: &PreparedEffectStack) -> EffectProgramDependencyId
                 hasher.update([1]);
                 hasher.update((identity.len() as u64).to_le_bytes());
                 hasher.update(identity.as_bytes());
+            }
+            EffectResourceDependency::ProjectOcio { semantic_fingerprint, .. } => {
+                hasher.update([2]);
+                hasher.update(semantic_fingerprint);
             }
         }
     }
@@ -2616,6 +2631,11 @@ fn dependencies_are_current_for_stack(
                 }
             }
             EffectResourceDependency::ExtensionManaged { .. } => {}
+            EffectResourceDependency::ProjectOcio { engine, .. } => {
+                engine
+                    .ensure_loaded()
+                    .map_err(|reason| EffectDependencyCheckError::ProjectOcio { reason })?;
+            }
         }
     }
     Ok(true)
