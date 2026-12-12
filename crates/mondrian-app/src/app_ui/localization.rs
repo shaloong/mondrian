@@ -472,6 +472,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "星空" => Some("parameter-group-star-burst"),
         "色彩空间转换" => Some("parameter-group-color-space-transform"),
         "OCIO 色彩配置转换" => Some("parameter-group-ocio-color-space-transform"),
+        "配置文件转换" => Some("parameter-group-color-profile-converter"),
         "ACES 转换" => Some("parameter-group-aces-transform"),
         "扫光" => Some("parameter-group-light-sweep"),
         "光束" => Some("parameter-group-beam"),

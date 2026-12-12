@@ -683,11 +683,14 @@ fn sample_creative_lut(effect: EffectUniform, rgb: vec3<f32>) -> vec3<f32> {
     let base_layer = effect.header.y;
     let edge = effect.header.z;
     let maximum = f32(edge - 1u);
-    let normalized = clamp(
+    var normalized = clamp(
         (rgb - effect.params.yzw) / (effect.color.xyz - effect.params.yzw),
         vec3<f32>(0.0),
         vec3<f32>(1.0),
     );
+    if effect.header.w != 0u {
+        normalized = sqrt(normalized);
+    }
     let scaled = normalized * maximum;
     let lower = vec3<u32>(floor(scaled));
     let upper = min(lower + vec3<u32>(1u), vec3<u32>(edge - 1u));
@@ -10392,7 +10395,7 @@ fn effect_uniforms_for_ops(
                     extra3,
                 }
             }
-            EffectGpuPointOp::Lut3D { lut, intensity } => {
+            EffectGpuPointOp::Lut3D { lut, intensity, sqrt_input } => {
                 let effective_intensity = intensity.clamp(0.0, 1.0);
                 let location = if effective_intensity <= 1.0e-4 {
                     crate::creative_lut_gpu::GpuCreativeLutLocation { base_layer: 0, edge_size: 2 }
@@ -10406,7 +10409,12 @@ fn effect_uniforms_for_ops(
                     })?
                 };
                 GpuEffectUniform {
-                    header: [2, location.base_layer, location.edge_size, 0],
+                    header: [
+                        2,
+                        location.base_layer,
+                        location.edge_size,
+                        u32::from(*sqrt_input),
+                    ],
                     params: [
                         *intensity,
                         lut.domain_min[0],
@@ -23477,6 +23485,97 @@ colorspaces:
             eprintln!("OCIO color space {draws} draw(s), Float32 maximum error {error:.9e}");
             assert_spatial_chain_matches(&expected, &actual);
         }
+    }
+
+    #[test]
+    fn gpu_color_profile_converter_fuses_authored_icc_lut_and_matches_cpu() {
+        use mondrian_core::{
+            ImageSampling, ParameterResourceReference, PropertyValue, TimelineTime,
+        };
+        use mondrian_effects::{
+            apply_compiled_effect_graph_rgba_f32, compile_clip_effect_graph,
+            instantiate_effect_node, lower_effect_graph_to_gpu_plan, EffectFloatFrameView,
+            EffectType, EffectValueFormat, EffectWorkingPrecision,
+        };
+        mod fixture {
+            include!("../../mondrian-core/test-support/icc_rgb_fixture.rs");
+        }
+        let context =
+            pollster::block_on(crate::GpuContext::new_without_float32_filterable_for_test())
+                .expect("real GPU adapter for ICC profile conversion");
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("input.icc");
+        let output = dir.path().join("output.icm");
+        let white = [0.9642, 1.0, 0.8249];
+        std::fs::write(&input, fixture::matrix_profile(256, white, None)).unwrap();
+        std::fs::write(&output, fixture::srgb_profile()).unwrap();
+        let kind = EffectType::ColorProfileConverter;
+        let mut node = instantiate_effect_node(kind.clone()).unwrap();
+        for (name, path) in [("input_profile", input), ("output_profile", output)] {
+            node.set_static_value_by_parameter(
+                &kind.parameter_id(name).unwrap(),
+                PropertyValue::Resource(ParameterResourceReference::ExternalFile {
+                    path: path.into(),
+                }),
+            )
+            .unwrap();
+        }
+        let space = WorkingColorSpace::LinearRec709;
+        let graph = compile_clip_effect_graph(&[node], &[], TimelineTime::ZERO, space).unwrap();
+        let plan = lower_effect_graph_to_gpu_plan(&graph).unwrap();
+        assert!(matches!(
+            plan.operations(),
+            [mondrian_effects::EffectGpuPointOp::Lut3D { intensity, sqrt_input: true, .. }]
+                if *intensity == 1.0
+        ));
+        let [width, height] = [17, 11];
+        let mut pixels = spatial_test_pixels(width, height);
+        for (index, pixel) in pixels.iter_mut().enumerate() {
+            pixel[3] = (index % 5) as f32 * 0.25;
+        }
+        let shadow = 0.006_34_f32;
+        pixels[1][0] = shadow;
+        let format = EffectValueFormat::new(
+            EffectWorkingPrecision::Float32,
+            EffectColorDomain::SceneLinearRgb,
+            ColorFrameAlpha::StraightCoverage,
+        );
+        let cpu = apply_compiled_effect_graph_rgba_f32(
+            EffectFloatFrameView::new(
+                EffectFrameExtent::new(width, height),
+                format,
+                ImageSampling::UNIT_SQUARE,
+                &pixels,
+            ),
+            &graph,
+            0,
+        )
+        .unwrap();
+        let shadow_reference = 1.055 * shadow.powf(1.0 / 2.4) - 0.055;
+        assert!((cpu.pixels()[1][0] - shadow_reference).abs() < 1.0e-3);
+        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+            sampling: ImageSampling::UNIT_SQUARE,
+            alpha: ColorFrameAlpha::StraightCoverage,
+            width,
+            height,
+            color_space: space,
+            data: pixels,
+        });
+        let mut layer = spatial_test_layer(&frame);
+        layer.effect_plan = Some(&plan);
+        let (actual, diagnostics) =
+            readback_test_composite_with_diagnostics(&context, &[layer], width, height, space);
+        assert_eq!(diagnostics.spatial_effect_passes, 0);
+        assert_eq!(diagnostics.execution.fused_point_operations, 1);
+        assert_eq!(diagnostics.cpu_fallback_composites, 0);
+        let expected = cpu
+            .pixels()
+            .iter()
+            .map(|pixel| spatial_test_normal_over_opaque([0.0; 4], *pixel))
+            .collect::<Vec<_>>();
+        let error = max_spatial_float_error(&expected, &actual);
+        eprintln!("ICC profile converter Float32 maximum error {error:.9e}");
+        assert_spatial_chain_matches(&expected, &actual);
     }
 
     #[test]

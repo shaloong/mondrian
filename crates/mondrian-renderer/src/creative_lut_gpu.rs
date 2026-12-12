@@ -354,7 +354,7 @@ fn collect_active_luts(
 ) -> Result<Vec<Arc<PreparedLut3D>>, GpuCreativeLutError> {
     let mut unique = BTreeMap::<[u8; 32], Arc<PreparedLut3D>>::new();
     for operation in operations {
-        let EffectGpuPointOp::Lut3D { lut, intensity } = operation else {
+        let EffectGpuPointOp::Lut3D { lut, intensity, .. } = operation else {
             continue;
         };
         if intensity.clamp(0.0, 1.0) <= LUT_INTENSITY_NOOP_THRESHOLD {
