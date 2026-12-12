@@ -417,6 +417,11 @@ pub enum EffectResourceDependency {
         /// Stable provider-defined resource key.
         identity: String,
     },
+    /// An external ICC profile frozen by its complete contents.
+    IccProfile {
+        path: PathBuf,
+        fingerprint: mondrian_core::display_calibration::IccProfileFingerprint,
+    },
     /// External configuration and LUT resources frozen in a Custom OCIO project.
     ProjectOcio {
         /// Exact engine that must still resolve the pinned configuration.
@@ -502,7 +507,8 @@ pub(crate) fn effect_resource_dependency_retained_bytes(
     dependency: &EffectResourceDependency,
 ) -> usize {
     match dependency {
-        EffectResourceDependency::CubeLut { path, .. } => path.as_os_str().len(),
+        EffectResourceDependency::CubeLut { path, .. }
+        | EffectResourceDependency::IccProfile { path, .. } => path.as_os_str().len(),
         EffectResourceDependency::ExtensionManaged { identity } => identity.capacity(),
         EffectResourceDependency::ProjectOcio { engine, .. } => {
             serde_json::to_vec(engine.as_ref()).map_or(0, |identity| identity.len())
@@ -1440,6 +1446,10 @@ pub enum EffectRenderOp {
         /// Exact authored and working-space processor routes.
         route: Arc<crate::PreparedOcioColorSpaceTransform>,
     },
+    ColorProfileConverter {
+        lut: Arc<PreparedLut3D>,
+        sqrt_input: bool,
+    },
     /// ACES transform: applies the ACES RRT and an optional ODT.
     AcesTransform {
         /// Authored ACES version, transforms, exposure and tone controls.
@@ -2060,6 +2070,11 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::OcioColorSpaceTransform { route } => {
                 formatter.debug_struct("OcioColorSpaceTransform").field("route", route).finish()
             }
+            Self::ColorProfileConverter { lut, sqrt_input } => formatter
+                .debug_struct("ColorProfileConverter")
+                .field("lut", lut)
+                .field("sqrt_input", sqrt_input)
+                .finish(),
             Self::AcesTransform { grade } => {
                 formatter.debug_struct("AcesTransform").field("grade", grade).finish()
             }
@@ -3386,6 +3401,11 @@ impl EffectRenderOp {
                 173u8.hash(state);
                 route.hash(state);
             }
+            EffectRenderOp::ColorProfileConverter { lut, sqrt_input } => {
+                174u8.hash(state);
+                lut.semantic_fingerprint().hash(state);
+                sqrt_input.hash(state);
+            }
             EffectRenderOp::Calculations { grade } => {
                 162u8.hash(state);
                 grade.hash_state(state);
@@ -3741,7 +3761,7 @@ impl EffectRenderOp {
             EffectRenderOp::Emboss { .. } => 4,
             EffectRenderOp::HueSaturation { .. } => 2,
             EffectRenderOp::UnsharpMask { .. } => 4,
-            EffectRenderOp::Lut3D { .. } => 2,
+            EffectRenderOp::Lut3D { .. } | EffectRenderOp::ColorProfileConverter { .. } => 2,
             EffectRenderOp::GaussianBlur { .. } => 4,
             EffectRenderOp::Sharpen { .. } => 4,
             EffectRenderOp::ChromaticAberration { .. } => 4,
@@ -4321,7 +4341,7 @@ impl EffectDefinition {
     }
 }
 
-fn builtin_effect_types() -> [EffectType; 175] {
+fn builtin_effect_types() -> [EffectType; 176] {
     [
         EffectType::BasicCorrection,
         EffectType::WhiteBalance,
@@ -4490,6 +4510,7 @@ fn builtin_effect_types() -> [EffectType; 175] {
         EffectType::CleanPlate,
         EffectType::DeadPixelFixer,
         EffectType::OcioColorSpaceTransform,
+        EffectType::ColorProfileConverter,
         EffectType::CompoundBlur,
         EffectType::Texturize,
         EffectType::PictureInPicture,
@@ -14168,6 +14189,102 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                 Some(0.01),
             );
         }
+        EffectType::ColorProfileConverter => {
+            let group = "配置文件转换";
+            for (profile, profile_label, linearize, linearize_label) in [
+                (
+                    "input_profile",
+                    "输入配置文件",
+                    "linearize_input",
+                    "线性化输入配置文件",
+                ),
+                (
+                    "output_profile",
+                    "输出配置文件",
+                    "linearize_output",
+                    "线性化输出配置文件",
+                ),
+            ] {
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    profile,
+                    group,
+                    profile_label,
+                    PropertyValue::Resource(ParameterResourceReference::Unbound),
+                    None,
+                    None,
+                    None,
+                );
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    linearize,
+                    group,
+                    linearize_label,
+                    PropertyValue::Bool(false),
+                    None,
+                    None,
+                    None,
+                );
+            }
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "intent",
+                group,
+                "意图",
+                "relative_colorimetric",
+                [
+                    ("perceptual", "感知"),
+                    ("relative_colorimetric", "相对色度"),
+                    ("saturation", "饱和度"),
+                    ("absolute_colorimetric", "绝对色度"),
+                ]
+                .into_iter()
+                .map(|(key, label)| {
+                    ParameterEnumOption::new(
+                        key,
+                        label,
+                        format!("mondrian.effect.color_profile_converter.intent.{key}"),
+                    )
+                })
+                .collect(),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "black_point_compensation",
+                group,
+                "黑场补偿",
+                PropertyValue::Bool(false),
+                None,
+                None,
+                None,
+            );
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "scene_compensation",
+                group,
+                "场景参考配置文件补偿",
+                "automatic",
+                [
+                    ("automatic", "自动"),
+                    ("enabled", "开启"),
+                    ("disabled", "关闭"),
+                ]
+                .into_iter()
+                .map(|(key, label)| {
+                    ParameterEnumOption::new(
+                        key,
+                        label,
+                        format!("mondrian.effect.color_profile_converter.scene_compensation.{key}"),
+                    )
+                })
+                .collect(),
+            );
+        }
         EffectType::OcioColorSpaceTransform => {
             for (parameter, label) in [
                 ("input_color_space", "输入色彩空间"),
@@ -18443,6 +18560,16 @@ fn define_builtin_property(
                 vec!["cube".to_owned()],
             ));
     }
+    if *effect_type == EffectType::ColorProfileConverter {
+        descriptor = descriptor.with_animatable(false);
+        if matches!(parameter, "input_profile" | "output_profile") {
+            descriptor = descriptor
+                .with_cache_impact(ParameterCacheImpact::Resource)
+                .with_resource_contract(mondrian_core::ParameterResourceContract::external_file(
+                    vec!["icc".to_owned(), "icm".to_owned()],
+                ));
+        }
+    }
     if matches!(effect_type, EffectType::Qualifier) && parameter == "matte_preview" {
         descriptor = descriptor.with_cache_impact(ParameterCacheImpact::Topology);
     }
@@ -19696,11 +19823,13 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             // hash, so no neighbour or history enters the result.
             ..cpu_linear
         },
-        EffectType::OcioColorSpaceTransform => EffectExecutionContract {
-            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
-            resource_lifetime: EffectResourceLifetime::PreparedProgram,
-            ..cpu_linear
-        },
+        EffectType::OcioColorSpaceTransform | EffectType::ColorProfileConverter => {
+            EffectExecutionContract {
+                execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+                resource_lifetime: EffectResourceLifetime::PreparedProgram,
+                ..cpu_linear
+            }
+        }
         EffectType::ColorSpaceTransform => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             // Every output channel is a function of the same input pixel, the
@@ -20037,6 +20166,9 @@ fn finite_kernel_roi_contract(radius: f32) -> EffectRoiPropagation {
 }
 
 fn builtin_graph_preparer_for(effect_type: &EffectType) -> Option<EffectGraphPreparer> {
+    if *effect_type == EffectType::ColorProfileConverter {
+        return Some(Arc::new(crate::color_profile_converter::prepare));
+    }
     if *effect_type == EffectType::OcioColorSpaceTransform {
         return Some(Arc::new(crate::ocio_color_space_transform::prepare));
     }
@@ -20134,7 +20266,7 @@ fn builtin_graph_preparer_for(effect_type: &EffectType) -> Option<EffectGraphPre
 
 fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuilder> {
     match effect_type {
-        EffectType::OcioColorSpaceTransform => None,
+        EffectType::OcioColorSpaceTransform | EffectType::ColorProfileConverter => None,
         EffectType::ParticleSystem => Some(crate::particle_system::graph_builder()),
         EffectType::Denoise => Some(Arc::new(denoise::build_graph)),
         EffectType::Calculations => Some(calculations::graph_builder(effect_type)),
@@ -30336,6 +30468,7 @@ fn builtin_display_name(effect_type: &EffectType) -> &'static str {
         EffectType::StarBurst => "星空",
         EffectType::ColorSpaceTransform => "色彩空间转换",
         EffectType::OcioColorSpaceTransform => "OCIO 色彩配置转换",
+        EffectType::ColorProfileConverter => "配置文件转换",
         EffectType::AcesTransform => "ACES 转换",
         EffectType::LightSweep => "扫光",
         EffectType::Beam => "光束",
@@ -31806,6 +31939,7 @@ mod tests {
             EffectType::CleanPlate,
             EffectType::DeadPixelFixer,
             EffectType::OcioColorSpaceTransform,
+            EffectType::ColorProfileConverter,
             EffectType::CompoundBlur,
             EffectType::Texturize,
             EffectType::PictureInPicture,

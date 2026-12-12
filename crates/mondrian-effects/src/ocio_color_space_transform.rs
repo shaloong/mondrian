@@ -236,14 +236,14 @@ colorspaces:
                 );
             }
         }
-        assert!(program.dependencies_are_current().expect("same pinned dependency"));
+        assert!(program.root_resources_are_current().expect("same pinned dependency"));
         std::fs::write(
             lut,
             "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n",
         )
         .unwrap();
         assert!(matches!(
-            program.dependencies_are_current(),
+            program.root_resources_are_current(),
             Err(EffectDependencyCheckError::ProjectOcio { reason }) if reason.contains("dependency resources changed")
         ));
         let historical = apply_compiled_effect_graph_rgba_f32(source, &graph, 0).unwrap();

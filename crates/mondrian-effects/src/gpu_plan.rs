@@ -241,6 +241,8 @@ pub enum EffectGpuPointOp {
         lut: Arc<crate::PreparedLut3D>,
         /// Blend from the unbounded source RGB to the domain-clamped LUT sample.
         intensity: f32,
+        /// Use a square-root coordinate for a cube baked on a quadratic input grid.
+        sqrt_input: bool,
     },
     /// CRT scanlines: a coordinate-driven band pattern carried whole, so the
     /// shader reads the exact packed controls and never re-derives them.
@@ -979,9 +981,16 @@ pub(crate) fn lower_point_op(
             right: *right,
             bottom: *bottom,
         }),
-        EffectRenderOp::Lut3D { lut, intensity } => {
-            Ok(EffectGpuPointOp::Lut3D { lut: Arc::clone(lut), intensity: *intensity })
-        }
+        EffectRenderOp::Lut3D { lut, intensity } => Ok(EffectGpuPointOp::Lut3D {
+            lut: Arc::clone(lut),
+            intensity: *intensity,
+            sqrt_input: false,
+        }),
+        EffectRenderOp::ColorProfileConverter { lut, sqrt_input } => Ok(EffectGpuPointOp::Lut3D {
+            lut: Arc::clone(lut),
+            intensity: 1.0,
+            sqrt_input: *sqrt_input,
+        }),
         EffectRenderOp::HueSaturation { grade } => {
             Ok(EffectGpuPointOp::HueSaturation { grade: *grade })
         }
@@ -1287,6 +1296,7 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::TemporalGrain { .. } => "temporal_grain",
         EffectRenderOp::SpatialGrain { .. } => "spatial_grain",
         EffectRenderOp::Lut3D { .. } => "lut_3d",
+        EffectRenderOp::ColorProfileConverter { .. } => "color_profile_converter",
         EffectRenderOp::DifferenceMatte { .. } => "difference_matte",
         EffectRenderOp::Blend { .. } => "blend",
         EffectRenderOp::CompoundArithmetic { .. } => "compound_arithmetic",
@@ -1460,7 +1470,7 @@ mod tests {
         assert_eq!(plan.operations().len(), 3);
         assert!(matches!(
             &plan.operations()[1],
-            EffectGpuPointOp::Lut3D { lut: lowered, intensity }
+            EffectGpuPointOp::Lut3D { lut: lowered, intensity, sqrt_input: false }
                 if Arc::ptr_eq(lowered, &lut) && *intensity == 0.75
         ));
         assert_eq!(plan.node_ids().len(), 3);

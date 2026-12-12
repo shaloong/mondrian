@@ -2139,6 +2139,11 @@ impl PreparedEffectProgram {
         Ok(true)
     }
 
+    #[cfg(test)]
+    pub(crate) fn root_resources_are_current(&self) -> Result<bool, EffectDependencyCheckError> {
+        resources_are_current_for_stack(&self.inner.stack)
+    }
+
     /// Cheap process-local definition/extension revision check.
     ///
     /// This does not read external resources and can reject a cached program
@@ -2191,6 +2196,13 @@ fn dependency_identity(stack: &PreparedEffectStack) -> EffectProgramDependencyId
             EffectResourceDependency::ProjectOcio { semantic_fingerprint, .. } => {
                 hasher.update([2]);
                 hasher.update(semantic_fingerprint);
+            }
+            EffectResourceDependency::IccProfile { path, fingerprint } => {
+                hasher.update([3]);
+                let bytes = path.as_os_str().as_encoded_bytes();
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(bytes);
+                hasher.update(fingerprint.as_bytes());
             }
         }
     }
@@ -2617,6 +2629,12 @@ fn dependencies_are_current_for_stack(
     if effect_registry_revision() != stack.definition_registry_revision() {
         return Ok(false);
     }
+    resources_are_current_for_stack(stack)
+}
+
+fn resources_are_current_for_stack(
+    stack: &PreparedEffectStack,
+) -> Result<bool, EffectDependencyCheckError> {
     for dependency in stack.dependencies() {
         match dependency {
             EffectResourceDependency::CubeLut { path, semantic_fingerprint } => {
@@ -2631,6 +2649,21 @@ fn dependencies_are_current_for_stack(
                 }
             }
             EffectResourceDependency::ExtensionManaged { .. } => {}
+            EffectResourceDependency::IccProfile { path, fingerprint } => {
+                use mondrian_core::{
+                    display_calibration::IccProfileFingerprint,
+                    icc_rgb_transform::read_rgb_profile_file,
+                };
+                let bytes = read_rgb_profile_file(path).map_err(|error| {
+                    EffectDependencyCheckError::Unreadable {
+                        path: path.clone(),
+                        reason: error.to_string(),
+                    }
+                })?;
+                if IccProfileFingerprint::from_bytes(&bytes) != *fingerprint {
+                    return Ok(false);
+                }
+            }
             EffectResourceDependency::ProjectOcio { engine, .. } => {
                 engine
                     .ensure_loaded()

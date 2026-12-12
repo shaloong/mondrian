@@ -28,6 +28,7 @@ pub use displacement_map::{
 pub mod advanced_lightning;
 pub mod camera_lens_blur;
 pub mod clean_plate;
+mod color_profile_converter;
 pub mod dead_pixel_fixer;
 mod ocio_color_space_transform;
 pub use ocio_color_space_transform::{

@@ -3098,6 +3098,7 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         EffectRenderOp::CleanPlate { .. } => 171,
         EffectRenderOp::DeadPixelFixer { .. } => 172,
         EffectRenderOp::OcioColorSpaceTransform { .. } => 173,
+        EffectRenderOp::ColorProfileConverter { .. } => 174,
         EffectRenderOp::CompoundBlur { .. } => 149,
         EffectRenderOp::Texturize { .. } => 150,
         EffectRenderOp::PictureInPicture { .. } => 152,
@@ -5980,6 +5981,7 @@ fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::Emboss { .. }
             | crate::EffectRenderOp::Crop { .. }
             | crate::EffectRenderOp::Lut3D { .. }
+            | crate::EffectRenderOp::ColorProfileConverter { .. }
             | crate::EffectRenderOp::Custom { processor: Some(_), .. } => {
                 Ok(render_op_f32_scratch_frames(op))
             }

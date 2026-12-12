@@ -816,7 +816,9 @@ impl EffectRenderGraph {
 
 fn render_op_retained_bytes_estimate(op: &EffectRenderOp) -> usize {
     match op {
-        EffectRenderOp::Lut3D { lut, .. } => lut.retained_bytes_estimate(),
+        EffectRenderOp::Lut3D { lut, .. } | EffectRenderOp::ColorProfileConverter { lut, .. } => {
+            lut.retained_bytes_estimate()
+        }
         EffectRenderOp::Qualifier { qualifier } => qualifier.retained_bytes_estimate(),
         EffectRenderOp::HdrGrading { grade } => grade.retained_bytes_estimate(),
         EffectRenderOp::Glass { lighting: Some(lighting), .. } => lighting.retained_bytes(),
@@ -4123,11 +4125,13 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             },
             ..cpu_float
         },
-        EffectRenderOp::Lut3D { .. } => EffectImplementationRequirements {
-            execution_modes: cpu_float.execution_modes.union(EffectExecutionModes::GPU_F32),
-            resource_lifetime: EffectResourceLifetime::PreparedProgram,
-            ..cpu_float
-        },
+        EffectRenderOp::Lut3D { .. } | EffectRenderOp::ColorProfileConverter { .. } => {
+            EffectImplementationRequirements {
+                execution_modes: cpu_float.execution_modes.union(EffectExecutionModes::GPU_F32),
+                resource_lifetime: EffectResourceLifetime::PreparedProgram,
+                ..cpu_float
+            }
+        }
         EffectRenderOp::Custom { cache_policy, processor, .. } => {
             EffectImplementationRequirements {
                 execution_modes: processor.as_ref().map_or(

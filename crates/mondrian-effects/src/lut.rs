@@ -241,16 +241,23 @@ impl Lut3D {
     /// Callers performing a partial-intensity mix blend the sampled result back
     /// to the original unbounded source value.
     pub fn sample(&self, rgb: [f32; 3]) -> [f32; 3] {
+        self.sample_with_input_shaping(rgb, false)
+    }
+
+    fn sample_with_input_shaping(&self, rgb: [f32; 3], sqrt_input: bool) -> [f32; 3] {
         if self.size < 2 || self.data.is_empty() {
             return rgb;
         }
 
         let max = (self.size - 1) as f32;
-        let normalized: [f32; 3] = std::array::from_fn(|channel| {
+        let mut normalized: [f32; 3] = std::array::from_fn(|channel| {
             ((rgb[channel] - self.domain_min[channel])
                 / (self.domain_max[channel] - self.domain_min[channel]))
                 .clamp(0.0, 1.0)
         });
+        if sqrt_input {
+            normalized = normalized.map(f32::sqrt);
+        }
         let r = normalized[0] * max;
         let g = normalized[1] * max;
         let b = normalized[2] * max;
@@ -322,6 +329,16 @@ impl Lut3D {
         intensity: f32,
         checkpoint: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<(), E> {
+        self.apply_rgba_f32_with_input_shaping(rgba, intensity, false, checkpoint)
+    }
+
+    pub(crate) fn apply_rgba_f32_with_input_shaping<E>(
+        &self,
+        rgba: &mut [[f32; 4]],
+        intensity: f32,
+        sqrt_input: bool,
+        checkpoint: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
         checkpoint()?;
         let intensity = intensity.clamp(0.0, 1.0);
         if intensity <= 1.0e-4 {
@@ -334,7 +351,7 @@ impl Lut3D {
                     continue;
                 }
                 let source = [pixel[0], pixel[1], pixel[2]];
-                let graded = self.sample(source);
+                let graded = self.sample_with_input_shaping(source, sqrt_input);
                 let output = lerp3(source, graded, intensity);
                 pixel[0] = output[0];
                 pixel[1] = output[1];

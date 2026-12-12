@@ -3521,6 +3521,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::TemporalGrain { .. } => "temporal_grain",
         EffectRenderOp::SpatialGrain { .. } => "spatial_grain",
         EffectRenderOp::Lut3D { .. } => "lut3d",
+        EffectRenderOp::ColorProfileConverter { .. } => "color_profile_converter",
         EffectRenderOp::DifferenceMatte { .. } => "difference_matte",
         EffectRenderOp::Blend { .. } => "blend",
         EffectRenderOp::CompoundArithmetic { .. } => "compound_arithmetic",

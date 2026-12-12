@@ -33,6 +33,7 @@ pub mod gallery;
 pub mod grade_graph;
 pub mod hdr_metadata;
 pub mod icc;
+pub mod icc_rgb_transform;
 pub mod image_alpha;
 pub use image_alpha::{ColorFrameAlpha, ColorFrameAlphaFormats};
 pub mod image_sampling;

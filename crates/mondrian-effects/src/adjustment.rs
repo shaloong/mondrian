@@ -625,6 +625,12 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
+        EffectRenderOp::ColorProfileConverter { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "color_profile_converter",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::AcesTransform { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: "aces_transform",
@@ -1688,7 +1694,8 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         | EffectRenderOp::SolidComposite { .. }
         | EffectRenderOp::Beam { .. }
         | EffectRenderOp::Strobe { .. }
-        | EffectRenderOp::Lut3D { .. } => 0,
+        | EffectRenderOp::Lut3D { .. }
+        | EffectRenderOp::ColorProfileConverter { .. } => 0,
         // The two blur passes each keep one full-frame plane.
         EffectRenderOp::Abstraction { .. } => 2,
         // The shade pre-blur and the ink edge pass each keep one plane.
@@ -3268,6 +3275,10 @@ fn apply_render_op_f32_region_impl<E>(
         | EffectRenderOp::TemporalGrain { .. } => Ok(false),
         EffectRenderOp::Lut3D { lut, intensity } => {
             lut.apply_rgba_f32_in_place_controlled(working, *intensity, checkpoint)?;
+            Ok(true)
+        }
+        EffectRenderOp::ColorProfileConverter { lut, sqrt_input } => {
+            lut.apply_rgba_f32_with_input_shaping(working, 1.0, *sqrt_input, checkpoint)?;
             Ok(true)
         }
         // Mask path geometry is prepared by the region dispatcher so it can

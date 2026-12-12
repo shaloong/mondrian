@@ -4253,6 +4253,7 @@ fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::TemporalGrain { .. } => "temporal_grain",
         crate::EffectRenderOp::SpatialGrain { .. } => "spatial_grain",
         crate::EffectRenderOp::Lut3D { .. } => "lut3d",
+        crate::EffectRenderOp::ColorProfileConverter { .. } => "color_profile_converter",
         crate::EffectRenderOp::DifferenceMatte { .. } => "difference_matte",
         crate::EffectRenderOp::Blend { .. } => "blend",
         crate::EffectRenderOp::CompoundArithmetic { .. } => "compound_arithmetic",
