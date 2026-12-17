@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use mondrian_core::types::{BlendMode, ColorSpace};
 use mondrian_core::{OcioColorSpaceIdentity, OutputTransformIntentResolutionError};
 use mondrian_effects::{
-    mask_path_stroke::MaskPathStrokeError, AutoCorrectError, CompiledEffectGraph,
+    mask_path_stroke::MaskPathStrokeError, AutoCorrectError, BallActionError, CompiledEffectGraph,
     EffectExecutionError, EffectFloatExecutionError, EffectFloatUnsupportedReason,
     PaintBucketError, PixelPollyError,
 };
@@ -236,6 +236,9 @@ fn timeline_composite_is_blocked(error: &TimelineCompositeError) -> bool {
         } => false,
         TimelineCompositeError::FloatEffect {
             reason: EffectFloatExecutionError::PixelPolly(_),
+        } => false,
+        TimelineCompositeError::FloatEffect {
+            reason: EffectFloatExecutionError::BallAction(_),
         } => false,
         TimelineCompositeError::FloatEffect {
             reason: EffectFloatExecutionError::OcioColorSpaceTransform(_),
@@ -891,6 +894,32 @@ mod tests {
             let error =
                 PreviewCpuExecutionError::TimelineComposite(TimelineCompositeError::FloatEffect {
                     reason: EffectFloatExecutionError::PixelPolly(reason),
+                });
+            let unavailable = error.unavailability();
+            assert_eq!(unavailable.disposition(), Failed);
+            assert_eq!(unavailable.stage(), PreviewOutputStage::TimelineComposite);
+            assert!(unavailable.detail().contains(&format!("{reason:?}")));
+            assert!(error.processor_blocked().is_none());
+        }
+    }
+
+    #[test]
+    fn ball_action_errors_are_final_failures_not_capability_blockers() {
+        use PreviewUnavailabilityDisposition::Failed;
+
+        for reason in [
+            BallActionError::NonFinite("scatter"),
+            BallActionError::OutOfRange("ball_size"),
+            BallActionError::InvalidOption { field: "coloring", code: 9 },
+            BallActionError::InvalidPixelBuffer,
+            BallActionError::ExtentOverflow,
+            BallActionError::AllocationFailed,
+            BallActionError::NonFiniteInput,
+            BallActionError::NonFiniteOutput,
+        ] {
+            let error =
+                PreviewCpuExecutionError::TimelineComposite(TimelineCompositeError::FloatEffect {
+                    reason: EffectFloatExecutionError::BallAction(reason),
                 });
             let unavailable = error.unavailability();
             assert_eq!(unavailable.disposition(), Failed);

@@ -1677,6 +1677,11 @@ pub enum EffectRenderOp {
         /// The nine per-frame controls plus effect-owner time and nominal rate.
         grade: crate::PixelPollyGrade,
     },
+    /// Whole-frame CPU reconstruction of a grid of shaded textured disks.
+    BallAction {
+        /// The twelve authored controls, stored as validated f64 values.
+        grade: crate::BallActionGrade,
+    },
     Lut3D {
         lut: Arc<PreparedLut3D>,
         intensity: f32,
@@ -2236,6 +2241,9 @@ impl std::fmt::Debug for EffectRenderOp {
             }
             Self::PixelPolly { grade } => {
                 formatter.debug_struct("PixelPolly").field("grade", grade).finish()
+            }
+            Self::BallAction { grade } => {
+                formatter.debug_struct("BallAction").field("grade", grade).finish()
             }
             Self::Lut3D { lut, intensity } => formatter
                 .debug_struct("Lut3D")
@@ -3656,6 +3664,10 @@ impl EffectRenderOp {
                 180u8.hash(state);
                 grade.hash_signature(state);
             }
+            EffectRenderOp::BallAction { grade } => {
+                181u8.hash(state);
+                grade.hash_signature(state);
+            }
             EffectRenderOp::Custom { key, params, cache_key, cache_policy, processor } => {
                 7u8.hash(state);
                 key.hash(state);
@@ -3738,6 +3750,7 @@ impl EffectRenderOp {
             EffectRenderOp::AutoCorrect { .. } => 2,
             EffectRenderOp::PaintBucket { .. } => 2,
             EffectRenderOp::PixelPolly { .. } => 2,
+            EffectRenderOp::BallAction { .. } => 2,
             EffectRenderOp::Tint { .. } => 1,
             EffectRenderOp::Vibrance { .. } => 1,
             EffectRenderOp::Tritone { .. } => 1,
@@ -4419,7 +4432,7 @@ impl EffectDefinition {
     }
 }
 
-fn builtin_effect_types() -> [EffectType; 182] {
+fn builtin_effect_types() -> [EffectType; 183] {
     [
         EffectType::BasicCorrection,
         EffectType::WhiteBalance,
@@ -4583,6 +4596,7 @@ fn builtin_effect_types() -> [EffectType; 182] {
         EffectType::AutoCorrect,
         EffectType::PaintBucket,
         EffectType::PixelPolly,
+        EffectType::BallAction,
         EffectType::VectorBlur,
         EffectType::LightRays,
         EffectType::CameraLensBlur,
@@ -6493,6 +6507,172 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                 PropertyValue::Double(crate::PIXEL_POLLY_DEFAULT_START_TIME),
                 Some(crate::PIXEL_POLLY_MIN_START_TIME),
                 Some(crate::PIXEL_POLLY_MAX_START_TIME),
+                Some(1.0),
+            );
+        }
+        EffectType::BallAction => {
+            let group = "球阵";
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "grid_spacing",
+                group,
+                "网格间距",
+                PropertyValue::Double(crate::BALL_ACTION_DEFAULT_GRID_SPACING),
+                Some(crate::BALL_ACTION_MIN_GRID_SPACING),
+                Some(crate::BALL_ACTION_MAX_GRID_SPACING),
+                Some(1.0),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "ball_size",
+                group,
+                "球体大小",
+                PropertyValue::Double(crate::BALL_ACTION_DEFAULT_BALL_SIZE),
+                Some(crate::BALL_ACTION_MIN_BALL_SIZE),
+                Some(crate::BALL_ACTION_MAX_BALL_SIZE),
+                Some(1.0),
+            );
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "coloring",
+                group,
+                "着色",
+                "2",
+                crate::BALL_ACTION_COLORING_OPTIONS
+                    .iter()
+                    .map(|option| {
+                        ParameterEnumOption::new(
+                            option.code.to_string(),
+                            option.zh.to_string(),
+                            format!("mondrian.effect.ball_action.coloring.{}", option.code),
+                        )
+                    })
+                    .collect(),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "shading",
+                group,
+                "明暗",
+                PropertyValue::Double(crate::BALL_ACTION_DEFAULT_SHADING),
+                Some(crate::BALL_ACTION_MIN_SHADING),
+                Some(crate::BALL_ACTION_MAX_SHADING),
+                Some(1.0),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "scatter",
+                group,
+                "散布",
+                PropertyValue::Double(crate::BALL_ACTION_DEFAULT_SCATTER),
+                Some(crate::BALL_ACTION_MIN_SCATTER),
+                Some(crate::BALL_ACTION_MAX_SCATTER),
+                Some(1.0),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "scatter_motion",
+                group,
+                "散布方向",
+                PropertyValue::Double(crate::BALL_ACTION_DEFAULT_SCATTER_MOTION),
+                None,
+                None,
+                Some(1.0),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "displace",
+                group,
+                "置换",
+                PropertyValue::Double(crate::BALL_ACTION_DEFAULT_DISPLACE),
+                Some(crate::BALL_ACTION_MIN_DISPLACE),
+                Some(crate::BALL_ACTION_MAX_DISPLACE),
+                Some(1.0),
+            );
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "displace_property",
+                group,
+                "置换属性",
+                "4",
+                crate::BALL_ACTION_DISPLACE_PROPERTY_OPTIONS
+                    .iter()
+                    .map(|option| {
+                        ParameterEnumOption::new(
+                            option.code.to_string(),
+                            option.zh.to_string(),
+                            format!(
+                                "mondrian.effect.ball_action.displace_property.{}",
+                                option.code
+                            ),
+                        )
+                    })
+                    .collect(),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "twist_angle",
+                group,
+                "扭转角度",
+                PropertyValue::Double(crate::BALL_ACTION_DEFAULT_TWIST_ANGLE),
+                None,
+                None,
+                Some(1.0),
+            );
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "twist_property",
+                group,
+                "扭转属性",
+                "1",
+                crate::BALL_ACTION_TWIST_PROPERTY_OPTIONS
+                    .iter()
+                    .map(|option| {
+                        ParameterEnumOption::new(
+                            option.code.to_string(),
+                            option.zh.to_string(),
+                            format!("mondrian.effect.ball_action.twist_property.{}", option.code),
+                        )
+                    })
+                    .collect(),
+            );
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "rotation_axis",
+                group,
+                "旋转轴",
+                "1",
+                crate::BALL_ACTION_ROTATION_AXIS_OPTIONS
+                    .iter()
+                    .map(|option| {
+                        ParameterEnumOption::new(
+                            option.code.to_string(),
+                            option.zh.to_string(),
+                            format!("mondrian.effect.ball_action.rotation_axis.{}", option.code),
+                        )
+                    })
+                    .collect(),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "rotation",
+                group,
+                "旋转",
+                PropertyValue::Double(crate::BALL_ACTION_DEFAULT_ROTATION),
+                None,
+                None,
                 Some(1.0),
             );
         }
@@ -19176,6 +19356,15 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::PixelPolly, "direction_randomness" | "speed_randomness") => {
             ParameterUnit::Normalized
         }
+        (EffectType::BallAction, "grid_spacing" | "scatter" | "displace") => ParameterUnit::Pixels,
+        (EffectType::BallAction, "ball_size") => ParameterUnit::Percent,
+        (EffectType::BallAction, "scatter_motion" | "twist_angle" | "rotation") => {
+            ParameterUnit::Degrees
+        }
+        (
+            EffectType::BallAction,
+            "coloring" | "shading" | "displace_property" | "twist_property" | "rotation_axis",
+        ) => ParameterUnit::Unitless,
         (EffectType::Timewarp, "speed") => ParameterUnit::Percent,
         (EffectType::ParticleSystem, "emitter_position") => ParameterUnit::Normalized,
         (EffectType::Stabilizer, "smoothness" | "max_zoom" | "additional_zoom") => {
@@ -20423,6 +20612,12 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         EffectType::PixelPolly => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32,
             // Tiles can leave and re-enter the frame, so the complete raster is a dependency.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::BallAction => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32,
+            // Every cell mean and every ball's coverage is derived from the whole frame.
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
         },
@@ -30734,6 +30929,120 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
                 Ok(())
             }))
         }
+        EffectType::BallAction => {
+            let grid_spacing_id = builtin_parameter_id(effect_type, "grid_spacing");
+            let ball_size_id = builtin_parameter_id(effect_type, "ball_size");
+            let coloring_id = builtin_parameter_id(effect_type, "coloring");
+            let shading_id = builtin_parameter_id(effect_type, "shading");
+            let scatter_id = builtin_parameter_id(effect_type, "scatter");
+            let scatter_motion_id = builtin_parameter_id(effect_type, "scatter_motion");
+            let displace_id = builtin_parameter_id(effect_type, "displace");
+            let displace_property_id = builtin_parameter_id(effect_type, "displace_property");
+            let twist_angle_id = builtin_parameter_id(effect_type, "twist_angle");
+            let twist_property_id = builtin_parameter_id(effect_type, "twist_property");
+            let rotation_axis_id = builtin_parameter_id(effect_type, "rotation_axis");
+            let rotation_id = builtin_parameter_id(effect_type, "rotation");
+            Some(Arc::new(move |effect, context, graph| {
+                let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason,
+                };
+                let number = |id: &ParameterId,
+                              name: &str,
+                              fallback: f64|
+                 -> Result<f64, EffectGraphBuildError> {
+                    match effect.evaluate_parameter(id, context.time) {
+                        Some(PropertyValue::Double(value)) => Ok(value),
+                        Some(_) => Err(invalid(format!("ball action {name} must be a number"))),
+                        None => Ok(fallback),
+                    }
+                };
+                let option = |id: &ParameterId,
+                              name: &str,
+                              fallback: u8|
+                 -> Result<u8, EffectGraphBuildError> {
+                    match effect.evaluate_parameter(id, context.time) {
+                        Some(PropertyValue::Enum(key)) => match name {
+                            "coloring" => crate::BallActionColoring::from_key(&key)
+                                .map(crate::BallActionColoring::code),
+                            "displace_property" => {
+                                crate::BallActionDisplaceProperty::from_key(&key)
+                                    .map(crate::BallActionDisplaceProperty::code)
+                            }
+                            "twist_property" => crate::BallActionTwistProperty::from_key(&key)
+                                .map(crate::BallActionTwistProperty::code),
+                            _ => crate::BallActionRotationAxis::from_key(&key)
+                                .map(crate::BallActionRotationAxis::code),
+                        }
+                        .ok_or_else(|| {
+                            invalid(format!("ball action {name} has an unknown option code"))
+                        }),
+                        Some(_) => Err(invalid(format!(
+                            "ball action {name} must be an enumeration"
+                        ))),
+                        None => Ok(fallback),
+                    }
+                };
+                let grade = crate::BallActionGrade::new(
+                    number(
+                        &grid_spacing_id,
+                        "grid_spacing",
+                        crate::BALL_ACTION_DEFAULT_GRID_SPACING,
+                    )?,
+                    number(
+                        &ball_size_id,
+                        "ball_size",
+                        crate::BALL_ACTION_DEFAULT_BALL_SIZE,
+                    )?,
+                    option(
+                        &coloring_id,
+                        "coloring",
+                        crate::BALL_ACTION_DEFAULT_COLORING,
+                    )?,
+                    number(&shading_id, "shading", crate::BALL_ACTION_DEFAULT_SHADING)?,
+                    number(&scatter_id, "scatter", crate::BALL_ACTION_DEFAULT_SCATTER)?,
+                    number(
+                        &scatter_motion_id,
+                        "scatter_motion",
+                        crate::BALL_ACTION_DEFAULT_SCATTER_MOTION,
+                    )?,
+                    number(
+                        &displace_id,
+                        "displace",
+                        crate::BALL_ACTION_DEFAULT_DISPLACE,
+                    )?,
+                    option(
+                        &displace_property_id,
+                        "displace_property",
+                        crate::BALL_ACTION_DEFAULT_DISPLACE_PROPERTY,
+                    )?,
+                    number(
+                        &twist_angle_id,
+                        "twist_angle",
+                        crate::BALL_ACTION_DEFAULT_TWIST_ANGLE,
+                    )?,
+                    option(
+                        &twist_property_id,
+                        "twist_property",
+                        crate::BALL_ACTION_DEFAULT_TWIST_PROPERTY,
+                    )?,
+                    option(
+                        &rotation_axis_id,
+                        "rotation_axis",
+                        crate::BALL_ACTION_DEFAULT_ROTATION_AXIS,
+                    )?,
+                    number(
+                        &rotation_id,
+                        "rotation",
+                        crate::BALL_ACTION_DEFAULT_ROTATION,
+                    )?,
+                )
+                .map_err(|error| invalid(format!("ball action: {error}")))?;
+                graph.append_unary(EffectRenderOp::BallAction { grade });
+                Ok(())
+            }))
+        }
         EffectType::JpegDamage => {
             let quality_id = builtin_parameter_id(effect_type, "quality");
             let resolution_id = builtin_parameter_id(effect_type, "resolution");
@@ -31229,6 +31538,7 @@ fn builtin_display_name(effect_type: &EffectType) -> &'static str {
         EffectType::AutoCorrect => "自动校正",
         EffectType::PaintBucket => "油漆桶",
         EffectType::PixelPolly => "像素爆散",
+        EffectType::BallAction => "球阵",
         EffectType::JpegDamage => "JPEG 损坏",
         EffectType::Colorama => "色光",
         EffectType::ChannelCombiner => "通道合成器",
@@ -32727,6 +33037,7 @@ mod tests {
             EffectType::AutoCorrect,
             EffectType::PaintBucket,
             EffectType::PixelPolly,
+            EffectType::BallAction,
             EffectType::VectorBlur,
             EffectType::LightRays,
             EffectType::CameraLensBlur,

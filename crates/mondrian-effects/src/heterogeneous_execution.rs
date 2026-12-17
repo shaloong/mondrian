@@ -2623,6 +2623,9 @@ pub enum PreparedHeterogeneousEffectWorkError {
     /// Pixel Polly admission or Float32 frame execution failed.
     #[error(transparent)]
     PixelPolly(crate::PixelPollyError),
+    /// Ball Action admission or Float32 frame execution failed.
+    #[error(transparent)]
+    BallAction(crate::BallActionError),
     /// A Glass node failed while producing its complete CPU materialization.
     #[error("heterogeneous Glass execution failed: {0:?}")]
     Glass(crate::EffectFloatExecutionError),
@@ -3105,6 +3108,7 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         EffectRenderOp::AutoCorrect { .. } => 178,
         EffectRenderOp::PaintBucket { .. } => 179,
         EffectRenderOp::PixelPolly { .. } => 180,
+        EffectRenderOp::BallAction { .. } => 181,
         EffectRenderOp::VectorBlur { .. } => 164,
         EffectRenderOp::LightRays { .. } => 165,
         EffectRenderOp::CameraLensBlur { .. } => 166,
@@ -4167,6 +4171,7 @@ fn execute_cpu_dag_prefix(
                             PreparedHeterogeneousEffectWorkError::AutoCorrect,
                             PreparedHeterogeneousEffectWorkError::PaintBucket,
                             PreparedHeterogeneousEffectWorkError::PixelPolly,
+                            PreparedHeterogeneousEffectWorkError::BallAction,
                         )
                     })?
                 };
@@ -5919,6 +5924,7 @@ fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::AutoCorrect { .. }
             | crate::EffectRenderOp::PaintBucket { .. }
             | crate::EffectRenderOp::PixelPolly { .. }
+            | crate::EffectRenderOp::BallAction { .. }
             | crate::EffectRenderOp::JpegDamage { .. }
             | crate::EffectRenderOp::Colorama { .. }
             | crate::EffectRenderOp::KeyCleaner { .. }

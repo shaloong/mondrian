@@ -446,6 +446,12 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
+        EffectRenderOp::BallAction { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "ball_action",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::JpegDamage { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: "jpeg_damage",
@@ -1539,6 +1545,8 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::AutoCorrect { .. } => 0,
         EffectRenderOp::PaintBucket { .. } => 0,
         EffectRenderOp::PixelPolly { .. } => 0,
+        // Ball Action owns only its heap cell-mean table; no full-frame plane.
+        EffectRenderOp::BallAction { .. } => 0,
         EffectRenderOp::JpegDamage { .. } => 0,
         EffectRenderOp::Colorama { .. } => 0,
         EffectRenderOp::ChannelCombiner { .. } => 0,
@@ -1854,6 +1862,7 @@ pub(crate) enum ControlledRenderOpF32Error<E> {
     AutoCorrect(crate::AutoCorrectError),
     PaintBucket(crate::PaintBucketError),
     PixelPolly(crate::PixelPollyError),
+    BallAction(crate::BallActionError),
     Frame(crate::EffectFloatFrameError),
     Checkpoint(E),
 }
@@ -1873,6 +1882,7 @@ impl<E> ControlledRenderOpF32Error<E> {
         auto_correct: impl FnOnce(crate::AutoCorrectError) -> E,
         paint_bucket: impl FnOnce(crate::PaintBucketError) -> E,
         pixel_polly: impl FnOnce(crate::PixelPollyError) -> E,
+        ball_action: impl FnOnce(crate::BallActionError) -> E,
     ) -> E
     where
         E: From<crate::EffectFloatFrameError>,
@@ -1884,6 +1894,7 @@ impl<E> ControlledRenderOpF32Error<E> {
             Self::AutoCorrect(error) => auto_correct(error),
             Self::PaintBucket(error) => paint_bucket(error),
             Self::PixelPolly(error) => pixel_polly(error),
+            Self::BallAction(error) => ball_action(error),
             Self::Frame(error) => error.into(),
             Self::Checkpoint(error) => error,
         }
@@ -2054,6 +2065,28 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
                     ControlledRenderOpF32Error::PixelPolly(error)
                 }
                 crate::pixel_polly::PixelPollyControlledError::Checkpoint(error) => {
+                    ControlledRenderOpF32Error::Checkpoint(error)
+                }
+            })?;
+            let _ = changed;
+            Ok(true)
+        }
+        EffectRenderOp::BallAction { grade } => {
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
+            let changed = crate::ball_action::apply_ball_action_f32_controlled(
+                working.as_mut_slice(),
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )
+            .map_err(|error| match error {
+                crate::ball_action::BallActionControlledError::BallAction(error) => {
+                    ControlledRenderOpF32Error::BallAction(error)
+                }
+                crate::ball_action::BallActionControlledError::Checkpoint(error) => {
                     ControlledRenderOpF32Error::Checkpoint(error)
                 }
             })?;
@@ -2432,6 +2465,9 @@ fn apply_render_op_f32_region_impl<E>(
         // Pixel Polly is full-frame only and is intercepted by the region
         // wrapper before the unary path is reached.
         EffectRenderOp::PixelPolly { .. } => Ok(false),
+        // Ball Action is full-frame only and is intercepted by the region
+        // wrapper before the unary path is reached.
+        EffectRenderOp::BallAction { .. } => Ok(false),
         EffectRenderOp::JpegDamage { grade } => {
             crate::jpeg_damage::apply_jpeg_damage_f32_region_controlled(
                 working,

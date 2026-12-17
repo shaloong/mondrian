@@ -309,6 +309,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "清洁板" => Some("parameter-group-clean-plate"),
         "坏点修复" => Some("parameter-group-dead-pixel-fixer"),
         "像素爆散" => Some("parameter-group-pixel-polly"),
+        "球阵" => Some("parameter-group-ball-action"),
         "胶片暗角" => Some("parameter-group-film-damage-vignette"),
         "胶片污迹" => Some("parameter-group-film-damage-dirt"),
         "胶片划痕 1" => Some("parameter-group-film-damage-scratch-1"),
@@ -1757,7 +1758,7 @@ mod tests {
             .filter(|effect_type| effect_type.key().starts_with("builtin."))
             .map(|effect_type| effect_type.key())
             .collect::<BTreeSet<_>>();
-        assert_eq!(universe.len(), 182);
+        assert_eq!(universe.len(), 183);
         assert!(universe.contains("builtin.auto_correct"));
         assert!(universe.contains("builtin.paint_bucket"));
         assert!(universe.contains("builtin.pixel_polly"));
@@ -2120,6 +2121,173 @@ mod tests {
             assert_eq!(
                 keys.iter().filter(|key| **key == "effect-category-simulation").count(),
                 1
+            );
+        }
+    }
+
+    #[test]
+    fn sim07_ball_action_localization_covers_labels_and_all_option_tables_in_both_locales() {
+        use std::collections::BTreeSet;
+
+        let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
+        let en = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
+        let pseudo = Localizer::new(AppUiLocale::Pseudo).expect("Pseudo catalog");
+
+        for (key, zh_value, en_value) in [
+            ("effect-ball-action", "球阵", "Ball Action"),
+            ("parameter-group-ball-action", "球阵", "Ball Action"),
+            (
+                "parameter-mondrian-effect-builtin-ball-action-grid-spacing-label",
+                "网格间距",
+                "Grid Spacing",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-ball-action-ball-size-label",
+                "球体大小",
+                "Ball Size",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-ball-action-coloring-label",
+                "着色",
+                "Coloring",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-ball-action-shading-label",
+                "明暗",
+                "Shading",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-ball-action-scatter-label",
+                "散布",
+                "Scatter",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-ball-action-scatter-motion-label",
+                "散布方向",
+                "Scatter Motion",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-ball-action-displace-label",
+                "置换",
+                "Displace",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-ball-action-displace-property-label",
+                "置换属性",
+                "Displace Property",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-ball-action-twist-angle-label",
+                "扭转角度",
+                "Twist Angle",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-ball-action-twist-property-label",
+                "扭转属性",
+                "Twist Property",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-ball-action-rotation-axis-label",
+                "旋转轴",
+                "Rotation Axis",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-ball-action-rotation-label",
+                "旋转",
+                "Rotation",
+            ),
+        ] {
+            assert_eq!(zh.text(key), zh_value, "zh-CN {key}");
+            assert_eq!(en.text(key), en_value, "en-US {key}");
+            assert!(
+                pseudo.requested.get_message(key).is_some(),
+                "missing Pseudo {key}"
+            );
+        }
+
+        let groups: [(&str, &[mondrian_effects::BallActionOption]); 4] = [
+            ("coloring", &mondrian_effects::BALL_ACTION_COLORING_OPTIONS),
+            (
+                "displace-property",
+                &mondrian_effects::BALL_ACTION_DISPLACE_PROPERTY_OPTIONS,
+            ),
+            (
+                "twist-property",
+                &mondrian_effects::BALL_ACTION_TWIST_PROPERTY_OPTIONS,
+            ),
+            (
+                "rotation-axis",
+                &mondrian_effects::BALL_ACTION_ROTATION_AXIS_OPTIONS,
+            ),
+        ];
+        let mut expected_options = BTreeSet::new();
+        for (group, options) in groups {
+            for option in options {
+                let key = format!(
+                    "parameter-mondrian-effect-ball-action-{group}-{}",
+                    option.code
+                );
+                assert_eq!(zh.text(&key), option.zh, "zh-CN {key}");
+                assert_eq!(en.text(&key), option.en, "en-US {key}");
+                assert!(
+                    pseudo.requested.get_message(&key).is_some(),
+                    "missing Pseudo option {key}"
+                );
+                assert!(
+                    expected_options.insert(key),
+                    "duplicate Ball Action option key"
+                );
+            }
+        }
+        assert_eq!(expected_options.len(), 34);
+
+        assert_eq!(zh.text("effect-category-simulation"), "粒子与模拟");
+        assert_eq!(en.text("effect-category-simulation"), "Simulation");
+        assert_eq!(
+            builtin_parameter_group_message_id("球阵"),
+            Some("parameter-group-ball-action")
+        );
+
+        for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
+            assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
+            assert!(
+                !catalog.starts_with('\u{feff}'),
+                "{locale} catalog must not have a BOM"
+            );
+            assert!(
+                !catalog.contains("\\u{"),
+                "{locale} catalog must not contain raw escapes"
+            );
+            let keys = catalog
+                .lines()
+                .filter_map(|line| line.split_once(" = ").map(|(key, _)| key))
+                .collect::<BTreeSet<_>>();
+            let actual_options = keys
+                .iter()
+                .filter(|key| key.starts_with("parameter-mondrian-effect-ball-action-"))
+                .map(|key| (*key).to_owned())
+                .collect::<BTreeSet<_>>();
+            assert_eq!(
+                actual_options, expected_options,
+                "{locale} Ball Action option keys differ from the authoritative option tables"
+            );
+            let ball_action_keys = keys
+                .iter()
+                .filter(|key| {
+                    key.starts_with("effect-ball-action")
+                        || key.starts_with("parameter-group-ball-action")
+                        || key.starts_with("parameter-mondrian-effect-ball-action-")
+                        || key.starts_with("parameter-mondrian-effect-builtin-ball-action-")
+                })
+                .count();
+            assert_eq!(
+                ball_action_keys, 48,
+                "{locale} Ball Action key count (2 identity + 12 labels + 34 options)"
+            );
+            let trailing: Vec<&str> = catalog.lines().rev().take(8).collect();
+            assert!(
+                trailing.iter().any(|line| line.starts_with("effect-auto-correct = ")),
+                "{locale} Auto Correct block must stay last"
             );
         }
     }
