@@ -4,6 +4,11 @@
 
 pub mod abstraction;
 pub mod adjustment;
+pub mod anaglyph_stereo;
+pub use anaglyph_stereo::{
+    anaglyph_stereo_frame_f32, apply_anaglyph_stereo_auxiliary_controlled, AnaglyphStereoError,
+    AnaglyphStereoGrade, AnaglyphStereoUnits, AnaglyphStereoViewMode,
+};
 pub mod auxiliary;
 pub mod set_channels;
 pub use set_channels::{

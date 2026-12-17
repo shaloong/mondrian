@@ -728,6 +728,12 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
+        EffectRenderOp::AnaglyphStereo { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "anaglyph_stereo",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::Calculations { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: "calculations",
@@ -1561,6 +1567,9 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::CompoundArithmetic { .. } => 0,
         EffectRenderOp::Calculations { .. } => 0,
         EffectRenderOp::SetChannels { .. } => 0,
+        // The kernel snapshots the primary so resampled taps never read a
+        // rewritten pixel: exactly one frame of scratch.
+        EffectRenderOp::AnaglyphStereo { .. } => 1,
         EffectRenderOp::CleanPlate { .. } => 0,
         // The kernel stages the whole source picture so the clamped disc taps
         // read an unmodified frame: exactly one frame of scratch.
@@ -2400,6 +2409,10 @@ fn apply_render_op_f32_region_impl<E>(
             crate::set_channels::apply_set_channels_controlled(working, *grade, checkpoint)?;
             Ok(true)
         }
+        // The anaglyph combination reads a second raster and samples arbitrary
+        // positions, so the unary dispatch cannot lower it; the auxiliary path
+        // owns the kernel.
+        EffectRenderOp::AnaglyphStereo { .. } => Ok(false),
         EffectRenderOp::Calculations { grade } => {
             crate::calculations::apply_calculations_controlled(working, *grade, checkpoint)?;
             Ok(true)

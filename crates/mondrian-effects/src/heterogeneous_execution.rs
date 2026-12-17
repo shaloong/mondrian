@@ -3091,6 +3091,7 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         EffectRenderOp::CompoundArithmetic { .. } => 148,
         EffectRenderOp::Calculations { .. } => 162,
         EffectRenderOp::SetChannels { .. } => 163,
+        EffectRenderOp::AnaglyphStereo { .. } => 176,
         EffectRenderOp::VectorBlur { .. } => 164,
         EffectRenderOp::LightRays { .. } => 165,
         EffectRenderOp::CameraLensBlur { .. } => 166,
@@ -5949,6 +5950,7 @@ fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::CompoundArithmetic { .. }
             | crate::EffectRenderOp::Calculations { .. }
             | crate::EffectRenderOp::SetChannels { .. }
+            | crate::EffectRenderOp::AnaglyphStereo { .. }
             | crate::EffectRenderOp::CleanPlate { .. }
             | crate::EffectRenderOp::CompoundBlur { .. }
             | crate::EffectRenderOp::Texturize { .. }

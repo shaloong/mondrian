@@ -414,6 +414,7 @@ pub(crate) fn supports_auxiliary_f32(op: &EffectRenderOp) -> bool {
             | EffectRenderOp::CompoundBlur { .. }
             | EffectRenderOp::Calculations { .. }
             | EffectRenderOp::SetChannels { .. }
+            | EffectRenderOp::AnaglyphStereo { .. }
             | EffectRenderOp::CleanPlate { .. }
             | EffectRenderOp::Texturize { .. }
             | EffectRenderOp::DisplacementMap { .. }
@@ -439,6 +440,11 @@ pub(crate) fn apply_auxiliary_effect_f32<E>(
     if let EffectRenderOp::SetMatte { grade } = op {
         return crate::set_matte::apply_set_matte_auxiliary_controlled(
             primary, width, height, frame, *grade, sampling, checkpoint,
+        );
+    }
+    if let EffectRenderOp::AnaglyphStereo { grade } = op {
+        return crate::anaglyph_stereo::apply_anaglyph_stereo_auxiliary_controlled(
+            primary, width, height, frame, grade, checkpoint,
         );
     }
     if let EffectRenderOp::DisplacementMap { grade } = op {
@@ -508,6 +514,23 @@ pub(crate) fn apply_auxiliary_effect_f32_region<E>(
     if let EffectRenderOp::Calculations { grade } = op {
         return crate::calculations::apply_calculations_auxiliary_controlled(
             primary, region, frame, *grade, sampling, checkpoint,
+        );
+    }
+    if let EffectRenderOp::AnaglyphStereo { grade } = op {
+        if region.x() != 0
+            || region.y() != 0
+            || region.width() != region.frame_width()
+            || region.height() != region.frame_height()
+        {
+            return Ok(false);
+        }
+        return crate::anaglyph_stereo::apply_anaglyph_stereo_auxiliary_controlled(
+            primary,
+            region.width(),
+            region.height(),
+            frame,
+            grade,
+            checkpoint,
         );
     }
     let frame_width = region.frame_width();

@@ -3733,6 +3733,13 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
             // pixel-local envelope stays exact.
             ..cpu_float
         },
+        EffectRenderOp::AnaglyphStereo { .. } => EffectImplementationRequirements {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // Pair and shift modes read other source positions (and outside a
+            // cropped input), so the whole frame is required.
+            roi_from_effect_input: EffectRoiPropagation::FullFrame,
+            ..cpu_float
+        },
         EffectRenderOp::CompoundBlur { .. } => EffectImplementationRequirements {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             // The disc taps reach up to `max_blur` pixels into the frame, so the
@@ -4841,6 +4848,15 @@ fn auxiliary_slot_declarations(
                 }
                 if let EffectGraphNodeKind::ExternalInput { slot, .. } = auxiliary.kind {
                     declare(slot, *role, *sampling)?;
+                }
+                // An explicit external primary view is a real raster input produced
+                // outside the graph, declared by the same auxiliary effect that
+                // consumes it as its owning primary operand. Hosts bind it through
+                // the ordinary auxiliary slot contract.
+                if let Some(EffectGraphNodeKind::ExternalInput { slot, .. }) =
+                    graph.node(*input).map(|node| &node.kind)
+                {
+                    declare(*slot, *role, *sampling)?;
                 }
             }
             EffectGraphNodeKind::VideoCollage { input, sources, grade } => {

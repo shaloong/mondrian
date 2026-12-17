@@ -1,6 +1,7 @@
 //! 效果节点抽象
 
 mod advanced_lightning;
+mod anaglyph_stereo;
 mod calculations;
 mod camera_lens_blur;
 mod clean_plate;
@@ -1517,6 +1518,10 @@ pub enum EffectRenderOp {
     SetChannels {
         grade: crate::SetChannelsGrade,
     },
+    /// Combine a primary view and a right auxiliary view into an anaglyph or stereo layout.
+    AnaglyphStereo {
+        grade: crate::AnaglyphStereoGrade,
+    },
     /// Compound arithmetic: runs one of the fifteen documented operators on the
     /// frame and a second layer delivered on another layer.
     CompoundArithmetic {
@@ -2108,6 +2113,9 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::Blend { grade } => formatter.debug_struct("Blend").field("grade", grade).finish(),
             Self::SetChannels { grade } => {
                 formatter.debug_struct("SetChannels").field("grade", grade).finish()
+            }
+            Self::AnaglyphStereo { grade } => {
+                formatter.debug_struct("AnaglyphStereo").field("grade", grade).finish()
             }
             Self::Calculations { grade } => {
                 formatter.debug_struct("Calculations").field("grade", grade).finish()
@@ -3397,6 +3405,10 @@ impl EffectRenderOp {
                 163u8.hash(state);
                 grade.hash_state(state);
             }
+            EffectRenderOp::AnaglyphStereo { grade } => {
+                176u8.hash(state);
+                grade.hash_state(state);
+            }
             EffectRenderOp::CleanPlate { grade } => {
                 171u8.hash(state);
                 grade.hash(state);
@@ -3814,6 +3826,7 @@ impl EffectRenderOp {
             EffectRenderOp::CompoundArithmetic { .. } => 1,
             EffectRenderOp::Calculations { .. } => 1,
             EffectRenderOp::SetChannels { .. } => 1,
+            EffectRenderOp::AnaglyphStereo { .. } => 1,
             EffectRenderOp::CompoundBlur { .. } => 5,
             EffectRenderOp::Texturize { .. } => 3,
             EffectRenderOp::PictureInPicture { .. } => 5,
@@ -4354,7 +4367,7 @@ impl EffectDefinition {
     }
 }
 
-fn builtin_effect_types() -> [EffectType; 177] {
+fn builtin_effect_types() -> [EffectType; 178] {
     [
         EffectType::BasicCorrection,
         EffectType::WhiteBalance,
@@ -4513,6 +4526,7 @@ fn builtin_effect_types() -> [EffectType; 177] {
         EffectType::CompoundArithmetic,
         EffectType::Calculations,
         EffectType::SetChannels,
+        EffectType::AnaglyphStereo,
         EffectType::VectorBlur,
         EffectType::LightRays,
         EffectType::CameraLensBlur,
@@ -4802,6 +4816,9 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
         EffectType::Denoise => denoise::define_properties(&mut properties, &effect_type),
         EffectType::Calculations => calculations::define_properties(&mut properties, &effect_type),
         EffectType::SetChannels => set_channels::define_properties(&mut properties, &effect_type),
+        EffectType::AnaglyphStereo => {
+            anaglyph_stereo::define_properties(&mut properties, &effect_type)
+        }
         EffectType::VectorBlur => vector_blur::define_properties(&mut properties, &effect_type),
         EffectType::LightRays => light_rays::define_properties(&mut properties, &effect_type),
         EffectType::AdvancedLightning => {
@@ -19280,6 +19297,7 @@ fn builtin_effect_definition(effect_type: EffectType) -> EffectDefinition {
                 | EffectType::CompoundArithmetic
                 | EffectType::Calculations
                 | EffectType::SetChannels
+                | EffectType::AnaglyphStereo
                 | EffectType::VectorBlur
                 | EffectType::CameraLensBlur
                 | EffectType::LightingEffects
@@ -19572,6 +19590,14 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
                 ..cpu_linear
             }
         }
+        EffectType::AnaglyphStereo => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            // Pair and shift modes sample source positions other than the output
+            // pixel, including outside a cropped input, so the whole frame is required.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            topology: EffectGraphTopology::GeneralDag,
+            ..cpu_linear
+        },
         EffectType::CompoundArithmetic => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             // The operator reads one sample of each input at the same output
@@ -20288,6 +20314,7 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
         EffectType::Denoise => Some(Arc::new(denoise::build_graph)),
         EffectType::Calculations => Some(calculations::graph_builder(effect_type)),
         EffectType::SetChannels => Some(set_channels::graph_builder(effect_type)),
+        EffectType::AnaglyphStereo => Some(anaglyph_stereo::graph_builder(effect_type)),
         EffectType::VectorBlur => Some(vector_blur::graph_builder(effect_type)),
         EffectType::LightRays => Some(light_rays::graph_builder(effect_type)),
         EffectType::CameraLensBlur => Some(camera_lens_blur::graph_builder(effect_type)),
@@ -30500,6 +30527,7 @@ fn builtin_display_name(effect_type: &EffectType) -> &'static str {
         EffectType::CompoundArithmetic => "复合运算",
         EffectType::Calculations => "计算",
         EffectType::SetChannels => "设置通道",
+        EffectType::AnaglyphStereo => "立体 3D",
         EffectType::VectorBlur => "矢量模糊",
         EffectType::LightRays => "射光",
         EffectType::CameraLensBlur => "景深模糊",
@@ -31948,6 +31976,7 @@ mod tests {
             EffectType::CompoundArithmetic,
             EffectType::Calculations,
             EffectType::SetChannels,
+            EffectType::AnaglyphStereo,
             EffectType::VectorBlur,
             EffectType::LightRays,
             EffectType::CameraLensBlur,

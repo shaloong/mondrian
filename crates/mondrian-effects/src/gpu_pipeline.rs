@@ -432,6 +432,12 @@ pub enum EffectGpuSpatialPass {
         external_slot: Option<u32>,
         require_same_extent: bool,
     },
+    /// Combine a primary view and a right auxiliary view into an anaglyph or stereo layout.
+    AnaglyphStereo {
+        grade: crate::AnaglyphStereoGrade,
+        sampling: crate::AuxiliarySampling,
+        external_slot: Option<u32>,
+    },
     /// Blur the frame with a separately sampled picture as the per-pixel radius.
     CompoundBlur {
         /// Authored layer slot, maximum radius, size mode and invert flag.
@@ -606,6 +612,7 @@ impl EffectGpuSpatialPass {
             | Self::CompoundArithmetic { external_slot, .. }
             | Self::Calculations { external_slot, .. }
             | Self::SetChannels { external_slot, .. }
+            | Self::AnaglyphStereo { external_slot, .. }
             | Self::CompoundBlur { external_slot, .. }
             | Self::Texturize { external_slot, .. }
             | Self::Glass { auxiliary: Some(_), external_slot, .. }
@@ -707,6 +714,7 @@ impl EffectGpuSpatialPass {
             Self::CompoundArithmetic { .. } => "compound_arithmetic",
             Self::Calculations { .. } => "calculations",
             Self::SetChannels { .. } => "set_channels",
+            Self::AnaglyphStereo { .. } => "anaglyph_stereo",
             Self::CompoundBlur { .. } => "compound_blur",
             Self::Texturize { .. } => "texturize",
             Self::PictureInPicture { .. } => "picture_in_picture",
@@ -849,6 +857,7 @@ impl EffectGpuSpatialPass {
             | Self::CompoundArithmetic { .. } => 0,
             Self::Calculations { .. } => 0,
             Self::SetChannels { .. } | Self::OcioColorSpaceTransform { .. } => 0,
+            Self::AnaglyphStereo { .. } => u32::MAX,
             // The box average reads at most the rounded radius; the ceiling plus
             // one covers a fractional radius. Unlike the resampling passes this
             // reach is finite, so the plane can still be tiled.
@@ -980,6 +989,7 @@ impl EffectGpuSpatialPass {
             | Self::CompoundArithmetic { .. } => 0,
             Self::Calculations { .. } => 0,
             Self::SetChannels { .. } => 0,
+            Self::AnaglyphStereo { .. } => u32::MAX,
             // The box average reads at most the rounded radius; the ceiling plus
             // one covers a fractional radius. Unlike the resampling passes this
             // reach is finite, so the plane can still be tiled.
@@ -1067,6 +1077,9 @@ pub(crate) fn lower_auxiliary_spatial_pass(
                 external_slot,
                 require_same_extent: false,
             })
+        }
+        (EffectRenderOp::AnaglyphStereo { grade }, crate::AuxiliaryRole::Layer) => {
+            Some(EffectGpuSpatialPass::AnaglyphStereo { grade: *grade, sampling, external_slot })
         }
         (EffectRenderOp::CleanPlate { .. }, crate::AuxiliaryRole::Layer) => {
             Some(EffectGpuSpatialPass::SetChannels {
@@ -1864,6 +1877,7 @@ pub fn spatial_pass_for(op: &EffectRenderOp) -> Option<EffectGpuSpatialPass> {
         EffectRenderOp::CompoundArithmetic { .. } => None,
         EffectRenderOp::Calculations { .. } => None,
         EffectRenderOp::SetChannels { .. } => None,
+        EffectRenderOp::AnaglyphStereo { .. } => None,
         EffectRenderOp::CleanPlate { .. } => None,
         // Compound blur also reads a second raster, so a unary node has no slot
         // to lower; the auxiliary path supplies one.

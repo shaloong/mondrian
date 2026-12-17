@@ -337,6 +337,8 @@ pub enum EffectType {
     ColorProfileConverter,
     /// Deform the image with ordered Clip-local brush strokes.
     Liquify,
+    /// Combine a primary view and a right auxiliary view into one anaglyph/stereo image.
+    AnaglyphStereo,
 }
 
 impl EffectType {
@@ -409,6 +411,7 @@ impl EffectType {
             Self::LightingEffects => "builtin.lighting_effects".to_string(),
             Self::Paint => "builtin.paint".to_string(),
             Self::Liquify => "builtin.liquify".to_string(),
+            Self::AnaglyphStereo => "builtin.anaglyph_stereo".to_string(),
             Self::FilmDamage => "builtin.film_damage".to_string(),
             Self::CleanPlate => "builtin.clean_plate".to_string(),
             Self::DeadPixelFixer => "builtin.dead_pixel_fixer".to_string(),
@@ -592,6 +595,7 @@ impl EffectType {
             "builtin.lighting_effects" => Self::LightingEffects,
             "builtin.paint" => Self::Paint,
             "builtin.liquify" => Self::Liquify,
+            "builtin.anaglyph_stereo" => Self::AnaglyphStereo,
             "builtin.film_damage" => Self::FilmDamage,
             "builtin.clean_plate" => Self::CleanPlate,
             "builtin.dead_pixel_fixer" => Self::DeadPixelFixer,
@@ -778,6 +782,7 @@ impl EffectType {
             Self::LightingEffects => "光照效果",
             Self::Paint => "绘画",
             Self::Liquify => "液化",
+            Self::AnaglyphStereo => "立体 3D",
             Self::FilmDamage => "胶片损坏",
             Self::CleanPlate => "清洁板",
             Self::DeadPixelFixer => "坏点修复",
@@ -966,6 +971,7 @@ impl EffectType {
             Self::LightingEffects => vec!["光效"],
             Self::Paint => vec!["风格化"],
             Self::Liquify => vec!["变形"],
+            Self::AnaglyphStereo => vec!["通道"],
             Self::FilmDamage => vec!["胶片质感"],
             Self::CleanPlate => vec!["抠像"],
             Self::DeadPixelFixer => vec!["修复"],
@@ -1140,6 +1146,7 @@ impl EffectType {
             Self::LightingEffects => "lighting_effects".to_string(),
             Self::Paint => "paint".to_string(),
             Self::Liquify => "liquify".to_string(),
+            Self::AnaglyphStereo => "anaglyph_stereo".to_string(),
             Self::FilmDamage => "film_damage".to_string(),
             Self::CleanPlate => "clean_plate".to_string(),
             Self::DeadPixelFixer => "dead_pixel_fixer".to_string(),
@@ -1697,6 +1704,7 @@ impl crate::AuthoringFootprint for EffectType {
             Self::LightingEffects => Ok(()),
             Self::Paint => Ok(()),
             Self::Liquify => Ok(()),
+            Self::AnaglyphStereo => Ok(()),
             Self::FilmDamage => Ok(()),
             Self::CleanPlate => Ok(()),
             Self::DeadPixelFixer => Ok(()),
