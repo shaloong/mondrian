@@ -1198,6 +1198,7 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::Equalize { .. } => "equalize",
         EffectRenderOp::AutoCorrect { .. } => "auto_correct",
         EffectRenderOp::PaintBucket { .. } => "paint_bucket",
+        EffectRenderOp::PixelPolly { .. } => "pixel_polly",
         EffectRenderOp::JpegDamage { .. } => "jpeg_damage",
         EffectRenderOp::Colorama { .. } => "colorama",
         EffectRenderOp::ChannelCombiner { .. } => "channel_combiner",

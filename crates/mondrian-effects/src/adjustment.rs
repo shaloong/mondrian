@@ -440,6 +440,12 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
+        EffectRenderOp::PixelPolly { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "pixel_polly",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::JpegDamage { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: "jpeg_damage",
@@ -1532,6 +1538,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::Equalize { .. } => 0,
         EffectRenderOp::AutoCorrect { .. } => 0,
         EffectRenderOp::PaintBucket { .. } => 0,
+        EffectRenderOp::PixelPolly { .. } => 0,
         EffectRenderOp::JpegDamage { .. } => 0,
         EffectRenderOp::Colorama { .. } => 0,
         EffectRenderOp::ChannelCombiner { .. } => 0,
@@ -1846,6 +1853,7 @@ pub(crate) enum ControlledRenderOpF32Error<E> {
     OcioColorSpaceTransform(crate::OcioColorSpaceTransformError),
     AutoCorrect(crate::AutoCorrectError),
     PaintBucket(crate::PaintBucketError),
+    PixelPolly(crate::PixelPollyError),
     Frame(crate::EffectFloatFrameError),
     Checkpoint(E),
 }
@@ -1864,6 +1872,7 @@ impl<E> ControlledRenderOpF32Error<E> {
         ocio: impl FnOnce(crate::OcioColorSpaceTransformError) -> E,
         auto_correct: impl FnOnce(crate::AutoCorrectError) -> E,
         paint_bucket: impl FnOnce(crate::PaintBucketError) -> E,
+        pixel_polly: impl FnOnce(crate::PixelPollyError) -> E,
     ) -> E
     where
         E: From<crate::EffectFloatFrameError>,
@@ -1874,6 +1883,7 @@ impl<E> ControlledRenderOpF32Error<E> {
             Self::OcioColorSpaceTransform(error) => ocio(error),
             Self::AutoCorrect(error) => auto_correct(error),
             Self::PaintBucket(error) => paint_bucket(error),
+            Self::PixelPolly(error) => pixel_polly(error),
             Self::Frame(error) => error.into(),
             Self::Checkpoint(error) => error,
         }
@@ -2025,6 +2035,28 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
             // The adjustment dispatcher reports whether the op was admitted.
             // An unchanged raster (empty frame or fully masked preview) is still
             // a successfully executed Paint Bucket node.
+            let _ = changed;
+            Ok(true)
+        }
+        EffectRenderOp::PixelPolly { grade } => {
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
+            let changed = crate::pixel_polly::apply_pixel_polly_f32_controlled(
+                working.as_mut_slice(),
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )
+            .map_err(|error| match error {
+                crate::pixel_polly::PixelPollyControlledError::PixelPolly(error) => {
+                    ControlledRenderOpF32Error::PixelPolly(error)
+                }
+                crate::pixel_polly::PixelPollyControlledError::Checkpoint(error) => {
+                    ControlledRenderOpF32Error::Checkpoint(error)
+                }
+            })?;
             let _ = changed;
             Ok(true)
         }
@@ -2397,6 +2429,9 @@ fn apply_render_op_f32_region_impl<E>(
         // Paint Bucket reads the whole frame while flood-filling and is
         // intercepted by the region wrapper before the unary path is reached.
         EffectRenderOp::PaintBucket { .. } => Ok(false),
+        // Pixel Polly is full-frame only and is intercepted by the region
+        // wrapper before the unary path is reached.
+        EffectRenderOp::PixelPolly { .. } => Ok(false),
         EffectRenderOp::JpegDamage { grade } => {
             crate::jpeg_damage::apply_jpeg_damage_f32_region_controlled(
                 working,

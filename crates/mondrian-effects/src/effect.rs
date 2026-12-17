@@ -1672,6 +1672,11 @@ pub enum EffectRenderOp {
         /// The ten per-frame fill controls.
         grade: crate::PaintBucketGrade,
     },
+    /// Whole-frame stateless particle splatting of grid-cell tiles.
+    PixelPolly {
+        /// The nine per-frame controls plus effect-owner time and nominal rate.
+        grade: crate::PixelPollyGrade,
+    },
     Lut3D {
         lut: Arc<PreparedLut3D>,
         intensity: f32,
@@ -2228,6 +2233,9 @@ impl std::fmt::Debug for EffectRenderOp {
             }
             Self::PaintBucket { grade } => {
                 formatter.debug_struct("PaintBucket").field("grade", grade).finish()
+            }
+            Self::PixelPolly { grade } => {
+                formatter.debug_struct("PixelPolly").field("grade", grade).finish()
             }
             Self::Lut3D { lut, intensity } => formatter
                 .debug_struct("Lut3D")
@@ -3644,6 +3652,10 @@ impl EffectRenderOp {
                 179u8.hash(state);
                 grade.hash_signature(state);
             }
+            EffectRenderOp::PixelPolly { grade } => {
+                180u8.hash(state);
+                grade.hash_signature(state);
+            }
             EffectRenderOp::Custom { key, params, cache_key, cache_policy, processor } => {
                 7u8.hash(state);
                 key.hash(state);
@@ -3725,6 +3737,7 @@ impl EffectRenderOp {
             EffectRenderOp::Equalize { .. } => 2,
             EffectRenderOp::AutoCorrect { .. } => 2,
             EffectRenderOp::PaintBucket { .. } => 2,
+            EffectRenderOp::PixelPolly { .. } => 2,
             EffectRenderOp::Tint { .. } => 1,
             EffectRenderOp::Vibrance { .. } => 1,
             EffectRenderOp::Tritone { .. } => 1,
@@ -4406,7 +4419,7 @@ impl EffectDefinition {
     }
 }
 
-fn builtin_effect_types() -> [EffectType; 181] {
+fn builtin_effect_types() -> [EffectType; 182] {
     [
         EffectType::BasicCorrection,
         EffectType::WhiteBalance,
@@ -4569,6 +4582,7 @@ fn builtin_effect_types() -> [EffectType; 181] {
         EffectType::Equalize,
         EffectType::AutoCorrect,
         EffectType::PaintBucket,
+        EffectType::PixelPolly,
         EffectType::VectorBlur,
         EffectType::LightRays,
         EffectType::CameraLensBlur,
@@ -6372,6 +6386,114 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                         )
                     })
                     .collect(),
+            );
+        }
+        EffectType::PixelPolly => {
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "force",
+                "像素爆散",
+                "力度",
+                PropertyValue::Double(crate::PIXEL_POLLY_DEFAULT_FORCE),
+                Some(crate::PIXEL_POLLY_MIN_FORCE),
+                Some(crate::PIXEL_POLLY_MAX_FORCE),
+                Some(1.0),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "gravity",
+                "像素爆散",
+                "重力",
+                PropertyValue::Double(crate::PIXEL_POLLY_DEFAULT_GRAVITY),
+                Some(crate::PIXEL_POLLY_MIN_GRAVITY),
+                Some(crate::PIXEL_POLLY_MAX_GRAVITY),
+                Some(0.1),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "spinning",
+                "像素爆散",
+                "旋转速度",
+                PropertyValue::Double(crate::PIXEL_POLLY_DEFAULT_SPINNING),
+                None,
+                None,
+                Some(1.0),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "force_center",
+                "像素爆散",
+                "力中心",
+                PropertyValue::DoubleVec2(crate::PIXEL_POLLY_DEFAULT_FORCE_CENTER),
+                None,
+                None,
+                Some(1.0),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "direction_randomness",
+                "像素爆散",
+                "方向随机性",
+                PropertyValue::Double(crate::PIXEL_POLLY_DEFAULT_DIRECTION_RANDOMNESS),
+                Some(crate::PIXEL_POLLY_MIN_DIRECTION_RANDOMNESS),
+                Some(crate::PIXEL_POLLY_MAX_DIRECTION_RANDOMNESS),
+                Some(0.01),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "speed_randomness",
+                "像素爆散",
+                "速度随机性",
+                PropertyValue::Double(crate::PIXEL_POLLY_DEFAULT_SPEED_RANDOMNESS),
+                Some(crate::PIXEL_POLLY_MIN_SPEED_RANDOMNESS),
+                Some(crate::PIXEL_POLLY_MAX_SPEED_RANDOMNESS),
+                Some(0.01),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "grid_spacing",
+                "像素爆散",
+                "网格间距",
+                PropertyValue::Double(crate::PIXEL_POLLY_DEFAULT_GRID_SPACING),
+                Some(crate::PIXEL_POLLY_MIN_GRID_SPACING),
+                Some(crate::PIXEL_POLLY_MAX_GRID_SPACING),
+                Some(1.0),
+            );
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "object",
+                "像素爆散",
+                "碎片形状",
+                &crate::PIXEL_POLLY_DEFAULT_OBJECT.to_string(),
+                crate::PIXEL_POLLY_OBJECT_OPTIONS
+                    .iter()
+                    .map(|option| {
+                        ParameterEnumOption::new(
+                            option.code.to_string(),
+                            option.zh.to_string(),
+                            format!("mondrian.effect.pixel_polly.object.{}", option.code),
+                        )
+                    })
+                    .collect(),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "start_time",
+                "像素爆散",
+                "开始时间（秒）",
+                PropertyValue::Double(crate::PIXEL_POLLY_DEFAULT_START_TIME),
+                Some(crate::PIXEL_POLLY_MIN_START_TIME),
+                Some(crate::PIXEL_POLLY_MAX_START_TIME),
+                Some(1.0),
             );
         }
         EffectType::Tint => {
@@ -19046,6 +19168,14 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::PaintBucket, "tolerance") => ParameterUnit::Unitless,
         (EffectType::PaintBucket, "view_threshold" | "invert_fill") => ParameterUnit::Normalized,
         (EffectType::PaintBucket, "opacity") => ParameterUnit::Percent,
+        (EffectType::PixelPolly, "force" | "gravity" | "object" | "start_time") => {
+            ParameterUnit::Unitless
+        }
+        (EffectType::PixelPolly, "spinning") => ParameterUnit::Degrees,
+        (EffectType::PixelPolly, "force_center" | "grid_spacing") => ParameterUnit::Pixels,
+        (EffectType::PixelPolly, "direction_randomness" | "speed_randomness") => {
+            ParameterUnit::Normalized
+        }
         (EffectType::Timewarp, "speed") => ParameterUnit::Percent,
         (EffectType::ParticleSystem, "emitter_position") => ParameterUnit::Normalized,
         (EffectType::Stabilizer, "smoothness" | "max_zoom" | "additional_zoom") => {
@@ -20287,6 +20417,12 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         EffectType::PaintBucket => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32,
             // The flood fill reads the complete raster before writing any pixel.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::PixelPolly => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32,
+            // Tiles can leave and re-enter the frame, so the complete raster is a dependency.
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
         },
@@ -30502,6 +30638,102 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
                 Ok(())
             }))
         }
+        EffectType::PixelPolly => {
+            let force_id = builtin_parameter_id(effect_type, "force");
+            let gravity_id = builtin_parameter_id(effect_type, "gravity");
+            let spinning_id = builtin_parameter_id(effect_type, "spinning");
+            let force_center_id = builtin_parameter_id(effect_type, "force_center");
+            let direction_randomness_id = builtin_parameter_id(effect_type, "direction_randomness");
+            let speed_randomness_id = builtin_parameter_id(effect_type, "speed_randomness");
+            let grid_spacing_id = builtin_parameter_id(effect_type, "grid_spacing");
+            let object_id = builtin_parameter_id(effect_type, "object");
+            let start_time_id = builtin_parameter_id(effect_type, "start_time");
+            Some(Arc::new(move |effect, context, graph| {
+                let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason,
+                };
+                let number = |id: &ParameterId,
+                              name: &str,
+                              fallback: f64|
+                 -> Result<f64, EffectGraphBuildError> {
+                    match effect.evaluate_parameter(id, context.time) {
+                        Some(PropertyValue::Double(value)) => Ok(value),
+                        Some(_) => Err(invalid(format!("pixel polly {name} must be a number"))),
+                        None => Ok(fallback),
+                    }
+                };
+                let point = |id: &ParameterId,
+                             name: &str,
+                             fallback: [f64; 2]|
+                 -> Result<[f64; 2], EffectGraphBuildError> {
+                    match effect.evaluate_parameter(id, context.time) {
+                        Some(PropertyValue::DoubleVec2(value)) => Ok(value),
+                        Some(_) => Err(invalid(format!("pixel polly {name} must be a 2D vector"))),
+                        None => Ok(fallback),
+                    }
+                };
+                let option = |id: &ParameterId, name: &str| -> Result<u8, EffectGraphBuildError> {
+                    match effect.evaluate_parameter(id, context.time) {
+                        Some(PropertyValue::Enum(key)) => crate::pixel_polly_object_from_key(&key)
+                            .map(crate::PixelPollyObject::code)
+                            .ok_or_else(|| {
+                                invalid(format!("pixel polly {name} has an unknown option code"))
+                            }),
+                        Some(_) => Err(invalid(format!(
+                            "pixel polly {name} must be an enumeration"
+                        ))),
+                        None => Ok(crate::PIXEL_POLLY_DEFAULT_OBJECT),
+                    }
+                };
+                let frame_context = context.frame_context.ok_or_else(|| {
+                    invalid("pixel polly requires frame context for its frame_rate".to_owned())
+                })?;
+                let frame_rate = frame_context.frame_rate().to_f64();
+                let time_seconds = context.time.to_f64();
+                let grade = crate::PixelPollyGrade::new(
+                    number(&force_id, "force", crate::PIXEL_POLLY_DEFAULT_FORCE)?,
+                    number(&gravity_id, "gravity", crate::PIXEL_POLLY_DEFAULT_GRAVITY)?,
+                    number(
+                        &spinning_id,
+                        "spinning",
+                        crate::PIXEL_POLLY_DEFAULT_SPINNING,
+                    )?,
+                    point(
+                        &force_center_id,
+                        "force_center",
+                        crate::PIXEL_POLLY_DEFAULT_FORCE_CENTER,
+                    )?,
+                    number(
+                        &direction_randomness_id,
+                        "direction_randomness",
+                        crate::PIXEL_POLLY_DEFAULT_DIRECTION_RANDOMNESS,
+                    )?,
+                    number(
+                        &speed_randomness_id,
+                        "speed_randomness",
+                        crate::PIXEL_POLLY_DEFAULT_SPEED_RANDOMNESS,
+                    )?,
+                    number(
+                        &grid_spacing_id,
+                        "grid_spacing",
+                        crate::PIXEL_POLLY_DEFAULT_GRID_SPACING,
+                    )?,
+                    option(&object_id, "object")?,
+                    number(
+                        &start_time_id,
+                        "start_time",
+                        crate::PIXEL_POLLY_DEFAULT_START_TIME,
+                    )?,
+                    time_seconds,
+                    frame_rate,
+                )
+                .map_err(|error| invalid(format!("pixel polly: {error}")))?;
+                graph.append_unary(EffectRenderOp::PixelPolly { grade });
+                Ok(())
+            }))
+        }
         EffectType::JpegDamage => {
             let quality_id = builtin_parameter_id(effect_type, "quality");
             let resolution_id = builtin_parameter_id(effect_type, "resolution");
@@ -30996,6 +31228,7 @@ fn builtin_display_name(effect_type: &EffectType) -> &'static str {
         EffectType::Equalize => "均衡",
         EffectType::AutoCorrect => "自动校正",
         EffectType::PaintBucket => "油漆桶",
+        EffectType::PixelPolly => "像素爆散",
         EffectType::JpegDamage => "JPEG 损坏",
         EffectType::Colorama => "色光",
         EffectType::ChannelCombiner => "通道合成器",
@@ -32493,6 +32726,7 @@ mod tests {
             EffectType::Equalize,
             EffectType::AutoCorrect,
             EffectType::PaintBucket,
+            EffectType::PixelPolly,
             EffectType::VectorBlur,
             EffectType::LightRays,
             EffectType::CameraLensBlur,

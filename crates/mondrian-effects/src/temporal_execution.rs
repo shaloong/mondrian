@@ -1194,6 +1194,9 @@ pub enum EffectTemporalExecutionError {
     /// Paint Bucket admission or Float32 frame execution failed.
     #[error(transparent)]
     PaintBucket(crate::PaintBucketError),
+    /// Pixel Polly admission or Float32 frame execution failed.
+    #[error(transparent)]
+    PixelPolly(crate::PixelPollyError),
     /// Paint geometry or tiled coverage could not be materialized.
     #[error("temporal Paint raster failed: {0:?}")]
     Paint(#[from] crate::paint::PaintRasterError),
@@ -3090,6 +3093,7 @@ impl<'a> ScalarTemporalEvaluator<'a> {
                                             EffectTemporalExecutionError::OcioColorSpaceTransform,
                                             EffectTemporalExecutionError::AutoCorrect,
                                             EffectTemporalExecutionError::PaintBucket,
+                                            EffectTemporalExecutionError::PixelPolly,
                                         )
                                     })
                                 };
@@ -4189,6 +4193,7 @@ fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::Equalize { .. } => "equalize",
         crate::EffectRenderOp::AutoCorrect { .. } => "auto_correct",
         crate::EffectRenderOp::PaintBucket { .. } => "paint_bucket",
+        crate::EffectRenderOp::PixelPolly { .. } => "pixel_polly",
         crate::EffectRenderOp::JpegDamage { .. } => "jpeg_damage",
         crate::EffectRenderOp::Colorama { .. } => "colorama",
         crate::EffectRenderOp::ChannelCombiner { .. } => "channel_combiner",

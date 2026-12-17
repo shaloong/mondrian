@@ -264,6 +264,8 @@ pub enum EffectFloatExecutionError {
     AutoCorrect(crate::AutoCorrectError),
     /// Paint Bucket admission or Float32 frame execution failed.
     PaintBucket(crate::PaintBucketError),
+    /// Pixel Polly admission or Float32 frame execution failed.
+    PixelPolly(crate::PixelPollyError),
     /// The full-frame Paint pass could not prepare its brush layout.
     Paint(crate::paint::PaintRasterError),
     /// The full-frame Liquify pass could not prepare its brush layout.
@@ -2008,6 +2010,7 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
                             EffectFloatExecutionError::OcioColorSpaceTransform,
                             EffectFloatExecutionError::AutoCorrect,
                             EffectFloatExecutionError::PaintBucket,
+                            EffectFloatExecutionError::PixelPolly,
                         )
                     })?;
                     if !supported {
@@ -2188,6 +2191,7 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
                             EffectFloatExecutionError::OcioColorSpaceTransform,
                             EffectFloatExecutionError::AutoCorrect,
                             EffectFloatExecutionError::PaintBucket,
+                            EffectFloatExecutionError::PixelPolly,
                         )
                     })?
                 };
@@ -3442,6 +3446,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::Equalize { .. } => "equalize",
         EffectRenderOp::AutoCorrect { .. } => "auto_correct",
         EffectRenderOp::PaintBucket { .. } => "paint_bucket",
+        EffectRenderOp::PixelPolly { .. } => "pixel_polly",
         EffectRenderOp::JpegDamage { .. } => "jpeg_damage",
         EffectRenderOp::Colorama { .. } => "colorama",
         EffectRenderOp::ChannelCombiner { .. } => "channel_combiner",

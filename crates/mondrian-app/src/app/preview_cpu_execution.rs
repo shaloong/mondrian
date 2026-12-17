@@ -13,7 +13,7 @@ use mondrian_core::{OcioColorSpaceIdentity, OutputTransformIntentResolutionError
 use mondrian_effects::{
     mask_path_stroke::MaskPathStrokeError, AutoCorrectError, CompiledEffectGraph,
     EffectExecutionError, EffectFloatExecutionError, EffectFloatUnsupportedReason,
-    PaintBucketError,
+    PaintBucketError, PixelPollyError,
 };
 use mondrian_renderer::{
     color::{
@@ -233,6 +233,9 @@ fn timeline_composite_is_blocked(error: &TimelineCompositeError) -> bool {
         ),
         TimelineCompositeError::FloatEffect {
             reason: EffectFloatExecutionError::PaintBucket(_),
+        } => false,
+        TimelineCompositeError::FloatEffect {
+            reason: EffectFloatExecutionError::PixelPolly(_),
         } => false,
         TimelineCompositeError::FloatEffect {
             reason: EffectFloatExecutionError::OcioColorSpaceTransform(_),
@@ -864,6 +867,30 @@ mod tests {
             let error =
                 PreviewCpuExecutionError::TimelineComposite(TimelineCompositeError::FloatEffect {
                     reason: EffectFloatExecutionError::PaintBucket(reason),
+                });
+            let unavailable = error.unavailability();
+            assert_eq!(unavailable.disposition(), Failed);
+            assert_eq!(unavailable.stage(), PreviewOutputStage::TimelineComposite);
+            assert!(unavailable.detail().contains(&format!("{reason:?}")));
+            assert!(error.processor_blocked().is_none());
+        }
+    }
+
+    #[test]
+    fn pixel_polly_errors_are_final_failures_not_capability_blockers() {
+        use PreviewUnavailabilityDisposition::Failed;
+
+        for reason in [
+            PixelPollyError::NonFinite("force"),
+            PixelPollyError::OutOfRange("grid_spacing"),
+            PixelPollyError::InvalidOption { field: "object", code: 9 },
+            PixelPollyError::InvalidFrameRate,
+            PixelPollyError::InvalidPixelBuffer,
+            PixelPollyError::ExtentOverflow,
+        ] {
+            let error =
+                PreviewCpuExecutionError::TimelineComposite(TimelineCompositeError::FloatEffect {
+                    reason: EffectFloatExecutionError::PixelPolly(reason),
                 });
             let unavailable = error.unavailability();
             assert_eq!(unavailable.disposition(), Failed);

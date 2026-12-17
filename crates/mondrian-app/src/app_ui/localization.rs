@@ -253,6 +253,7 @@ pub(crate) fn effect_category_message_id(category: &str) -> Option<&'static str>
         "生成器" => Some("effect-category-generator"),
         "颜色/调色" => Some("effect-category-color-grading"),
         "边缘修补" => Some("effect-category-edge-repair"),
+        "粒子与模拟" => Some("effect-category-simulation"),
         _ => None,
     }
 }
@@ -307,6 +308,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "胶片模糊与偏色" => Some("parameter-group-film-damage-softening"),
         "清洁板" => Some("parameter-group-clean-plate"),
         "坏点修复" => Some("parameter-group-dead-pixel-fixer"),
+        "像素爆散" => Some("parameter-group-pixel-polly"),
         "胶片暗角" => Some("parameter-group-film-damage-vignette"),
         "胶片污迹" => Some("parameter-group-film-damage-dirt"),
         "胶片划痕 1" => Some("parameter-group-film-damage-scratch-1"),
@@ -1755,9 +1757,10 @@ mod tests {
             .filter(|effect_type| effect_type.key().starts_with("builtin."))
             .map(|effect_type| effect_type.key())
             .collect::<BTreeSet<_>>();
-        assert_eq!(universe.len(), 181);
+        assert_eq!(universe.len(), 182);
         assert!(universe.contains("builtin.auto_correct"));
         assert!(universe.contains("builtin.paint_bucket"));
+        assert!(universe.contains("builtin.pixel_polly"));
 
         assert_eq!(
             builtin_parameter_group_message_id("自动校正"),
@@ -1941,5 +1944,183 @@ mod tests {
             en.parameter_group_text("mondrian.effect.builtin.paint_bucket.tolerance", "油漆桶"),
             "Paint Bucket"
         );
+    }
+
+    #[test]
+    fn sim08_pixel_polly_localization_covers_labels_and_all_object_options_in_both_locales() {
+        use std::collections::BTreeSet;
+
+        let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
+        let en = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
+        let pseudo = Localizer::new(AppUiLocale::Pseudo).expect("Pseudo catalog");
+
+        for (key, zh_value, en_value) in [
+            ("effect-pixel-polly", "像素爆散", "Pixel Polly"),
+            ("parameter-group-pixel-polly", "像素爆散", "Pixel Polly"),
+            (
+                "parameter-mondrian-effect-builtin-pixel-polly-force-label",
+                "力度",
+                "Force",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-pixel-polly-gravity-label",
+                "重力",
+                "Gravity",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-pixel-polly-spinning-label",
+                "旋转速度",
+                "Spinning",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-pixel-polly-force-center-label",
+                "力中心",
+                "Force Center",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-pixel-polly-direction-randomness-label",
+                "方向随机性",
+                "Direction Randomness",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-pixel-polly-speed-randomness-label",
+                "速度随机性",
+                "Speed Randomness",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-pixel-polly-grid-spacing-label",
+                "网格间距",
+                "Grid Spacing",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-pixel-polly-object-label",
+                "碎片形状",
+                "Object",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-pixel-polly-start-time-label",
+                "开始时间（秒）",
+                "Start Time (sec)",
+            ),
+        ] {
+            assert_eq!(zh.text(key), zh_value, "zh-CN {key}");
+            assert_eq!(en.text(key), en_value, "en-US {key}");
+            assert!(
+                pseudo.requested.get_message(key).is_some(),
+                "missing Pseudo {key}"
+            );
+        }
+
+        let mut zh_labels = BTreeSet::new();
+        let mut en_labels = BTreeSet::new();
+        for key in [
+            "parameter-mondrian-effect-builtin-pixel-polly-force-label",
+            "parameter-mondrian-effect-builtin-pixel-polly-gravity-label",
+            "parameter-mondrian-effect-builtin-pixel-polly-spinning-label",
+            "parameter-mondrian-effect-builtin-pixel-polly-force-center-label",
+            "parameter-mondrian-effect-builtin-pixel-polly-direction-randomness-label",
+            "parameter-mondrian-effect-builtin-pixel-polly-speed-randomness-label",
+            "parameter-mondrian-effect-builtin-pixel-polly-grid-spacing-label",
+            "parameter-mondrian-effect-builtin-pixel-polly-object-label",
+            "parameter-mondrian-effect-builtin-pixel-polly-start-time-label",
+        ] {
+            assert!(
+                zh_labels.insert(zh.text(key)),
+                "duplicate zh-CN label {key}"
+            );
+            assert!(
+                en_labels.insert(en.text(key)),
+                "duplicate en-US label {key}"
+            );
+        }
+        assert_eq!(zh_labels.len(), 9);
+        assert_eq!(en_labels.len(), 9);
+
+        let expected_codes = [1_u8, 2, 3, 4, 5];
+        assert_eq!(
+            mondrian_effects::PIXEL_POLLY_OBJECT_OPTIONS.map(|option| option.code),
+            expected_codes
+        );
+        let mut expected_options = BTreeSet::new();
+        for option in mondrian_effects::PIXEL_POLLY_OBJECT_OPTIONS {
+            let key = format!(
+                "parameter-mondrian-effect-pixel-polly-object-{}",
+                option.code
+            );
+            assert_eq!(zh.text(&key), option.zh);
+            assert_eq!(en.text(&key), option.en);
+            assert!(
+                pseudo.requested.get_message(&key).is_some(),
+                "missing Pseudo option {key}"
+            );
+            assert!(
+                expected_options.insert(key),
+                "duplicate expected Pixel Polly option key"
+            );
+        }
+        assert_eq!(expected_options.len(), 5);
+
+        assert_eq!(zh.text("effect-category-simulation"), "粒子与模拟");
+        assert_eq!(en.text("effect-category-simulation"), "Simulation");
+        assert_eq!(
+            effect_category_message_id("粒子与模拟"),
+            Some("effect-category-simulation")
+        );
+        assert_eq!(
+            builtin_parameter_group_message_id("像素爆散"),
+            Some("parameter-group-pixel-polly")
+        );
+        assert_eq!(
+            zh.parameter_group_text(
+                "mondrian.effect.builtin.pixel_polly.grid_spacing",
+                "像素爆散"
+            ),
+            "像素爆散"
+        );
+        assert_eq!(
+            en.parameter_group_text(
+                "mondrian.effect.builtin.pixel_polly.grid_spacing",
+                "像素爆散"
+            ),
+            "Pixel Polly"
+        );
+
+        for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
+            assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
+            assert!(
+                !catalog.contains("\\u{"),
+                "{locale} catalog must not contain raw escapes"
+            );
+            let keys = catalog
+                .lines()
+                .filter_map(|line| line.split_once(" = ").map(|(key, _)| key))
+                .collect::<BTreeSet<_>>();
+            let actual_options = keys
+                .iter()
+                .filter(|key| key.starts_with("parameter-mondrian-effect-pixel-polly-object-"))
+                .map(|key| (*key).to_owned())
+                .collect::<BTreeSet<_>>();
+            assert_eq!(
+                actual_options, expected_options,
+                "{locale} Pixel Polly option keys differ from the authoritative option table"
+            );
+            let pixel_polly_keys = keys
+                .iter()
+                .filter(|key| {
+                    key.starts_with("effect-pixel-polly")
+                        || key.starts_with("parameter-group-pixel-polly")
+                        || key.starts_with("parameter-mondrian-effect-pixel-polly-")
+                        || key.starts_with("parameter-mondrian-effect-builtin-pixel-polly-")
+                })
+                .count();
+            assert_eq!(
+                pixel_polly_keys, 16,
+                "{locale} Pixel Polly key count (2 identity + 9 labels + 5 options)"
+            );
+            assert_eq!(
+                keys.iter().filter(|key| **key == "effect-category-simulation").count(),
+                1
+            );
+        }
     }
 }
