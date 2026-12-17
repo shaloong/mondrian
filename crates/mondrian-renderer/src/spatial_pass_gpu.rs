@@ -172,6 +172,7 @@ pub(crate) struct EffectSpatialGpu {
     compound_arithmetic: wgpu::RenderPipeline,
     calculations: wgpu::RenderPipeline,
     set_channels: wgpu::RenderPipeline,
+    anaglyph_stereo: wgpu::RenderPipeline,
     compound_blur: wgpu::RenderPipeline,
     texturize: wgpu::RenderPipeline,
     picture_in_picture: wgpu::RenderPipeline,
@@ -1904,6 +1905,10 @@ impl EffectSpatialGpu {
             auxiliary_pipeline("mondrian.effect-spatial.calculations", "fs_calculations");
         let set_channels =
             auxiliary_pipeline("mondrian.effect-spatial.set-channels", "fs_set_channels");
+        let anaglyph_stereo = auxiliary_pipeline(
+            "mondrian.effect-spatial.anaglyph-stereo",
+            "fs_anaglyph_stereo",
+        );
         let texturize = auxiliary_pipeline("mondrian.effect-spatial.texturize", "fs_texturize");
         // Inner/outer key (KEY-03) writes the matte as a scalar plane and
         // ping-pongs it between two scratch textures; the matte draw reads the
@@ -2996,6 +3001,7 @@ impl EffectSpatialGpu {
             compound_arithmetic,
             calculations,
             set_channels,
+            anaglyph_stereo,
             compound_blur,
             texturize,
             picture_in_picture,
@@ -4616,6 +4622,13 @@ impl EffectSpatialGpu {
                 "clean_plate_reference_extent",
             ));
         }
+        if matches!(pass, EffectGpuSpatialPass::AnaglyphStereo { .. })
+            && (auxiliary.width(), auxiliary.height()) != (primary.width(), primary.height())
+        {
+            return Err(EffectSpatialGpuError::UnsupportedPass(
+                "anaglyph_stereo_auxiliary_extent",
+            ));
+        }
         let channel_pass = match *pass {
             EffectGpuSpatialPass::Calculations { grade, sampling, .. } => Some((
                 &self.calculations,
@@ -4630,6 +4643,13 @@ impl EffectSpatialGpu {
                 sampling,
                 "set_channels_output_extent",
                 "set_channels_transform",
+            )),
+            EffectGpuSpatialPass::AnaglyphStereo { grade, sampling, .. } => Some((
+                &self.anaglyph_stereo,
+                grade.gpu_controls(),
+                sampling,
+                "anaglyph_stereo_output_extent",
+                "anaglyph_stereo_transform",
             )),
             _ => None,
         };
@@ -5055,7 +5075,8 @@ impl EffectSpatialGpu {
             // DCI 4K 2 x 141,557,760 = 283,115,520 B.
             | EffectGpuSpatialPass::Blend { .. }
             | EffectGpuSpatialPass::Calculations { .. }
-            | EffectGpuSpatialPass::SetChannels { .. } => Ok(1),
+            | EffectGpuSpatialPass::SetChannels { .. }
+            | EffectGpuSpatialPass::AnaglyphStereo { .. } => Ok(1),
             // One draw folds the auxiliary sample, the fifteen operators, the
             // overflow rule and the channel mode into the written texel, so the
             // pool is `pass_count + 1` = two textures (design §6). The `scale`
@@ -5339,6 +5360,7 @@ impl EffectSpatialGpu {
             | EffectGpuSpatialPass::CompoundArithmetic { .. }
             | EffectGpuSpatialPass::Calculations { .. }
             | EffectGpuSpatialPass::SetChannels { .. }
+            | EffectGpuSpatialPass::AnaglyphStereo { .. }
             | EffectGpuSpatialPass::CompoundBlur { .. }
             | EffectGpuSpatialPass::Texturize { .. }
             | EffectGpuSpatialPass::Glass { auxiliary: Some(_), .. }
@@ -12594,7 +12616,7 @@ fn spatial_composite_shader_source() -> String {
         "const AUX_PIXEL_CENTRE: f32 = {:?};\n\
          const AUX_FINITE_MAX_BITS: u32 = 0x{:08x}u;\n\
          const AUX_BILINEAR_TAPS: array<vec2<i32>, 4> = array<vec2<i32>, 4>({taps});\n\
-         {SPATIAL_COMPOSITE_SHADER}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+         {SPATIAL_COMPOSITE_SHADER}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
         mondrian_effects::PIXEL_CENTRE,
         f32::MAX.to_bits(),
         include_str!("channel_combiner.wgsl"),
@@ -12610,6 +12632,7 @@ fn spatial_composite_shader_source() -> String {
         include_str!("calculations.wgsl"),
         include_str!("set_channels_slots.wgsl"),
         include_str!("set_channels.wgsl"),
+        include_str!("anaglyph_stereo.wgsl"),
     )
 }
 

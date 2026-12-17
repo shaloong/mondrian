@@ -27618,6 +27618,187 @@ colorspaces:
         ));
     }
 
+    // ANA-01 「立体 3D」/ Anaglyph stereo: the primary texture carries the
+    // primary view and the right auxiliary texture the right view. Every view
+    // mode and both offset units resample the same pair with transparent
+    // borders and must match the Float32 CPU kernel within Float32 slack.
+    #[tokio::test]
+    async fn gpu_anaglyph_stereo_matches_the_cpu_kernel() {
+        use mondrian_effects::{
+            anaglyph_stereo_frame_f32, AnaglyphStereoGrade, AnaglyphStereoUnits,
+            AnaglyphStereoViewMode, AuxiliarySampling, EffectGpuSpatialPass, IDENTITY_AFFINE,
+        };
+
+        let context = crate::GpuContext::new_without_float32_filterable_for_test()
+            .await
+            .expect("GPU for anaglyph stereo parity");
+        let executor = crate::spatial_pass_gpu::EffectSpatialGpu::new(&context.device);
+        let (width, height) = (11, 8);
+        // Over-range colour and both zero and full coverage appear here, so
+        // the clamp and alpha-maximum of the combine step are exercised.
+        let primary_pixels: Vec<[f32; 4]> = (0..width * height)
+            .map(|i| {
+                [
+                    (i % 13) as f32 / 9.0 - 0.45,
+                    (i % 17) as f32 / 11.0 - 0.35,
+                    (i % 23) as f32 / 13.0 - 0.2,
+                    if i % 11 == 0 {
+                        0.0
+                    } else {
+                        (1 + i % 7) as f32 / 7.0
+                    },
+                ]
+            })
+            .collect();
+        let auxiliary_pixels: Vec<[f32; 4]> = (0..width * height)
+            .map(|i| {
+                [
+                    (i % 19) as f32 / 10.0 - 0.5,
+                    (i % 29) as f32 / 17.0 - 0.4,
+                    (i % 31) as f32 / 15.0 - 0.1,
+                    if i % 9 == 0 {
+                        0.0
+                    } else {
+                        (1 + i % 5) as f32 / 5.0
+                    },
+                ]
+            })
+            .collect();
+        let primary = key_cleaner_upload(&context, &primary_pixels, width, height);
+        let auxiliary = key_cleaner_upload(&context, &auxiliary_pixels, width, height);
+        // The effects builder declares the right view on the primary grid with
+        // a transparent border; the shader resamples the frame on its own
+        // grid, so this hint must not change the result.
+        let sampling = AuxiliarySampling::new(
+            mondrian_effects::AuxiliaryCoordinateMapping::PrimaryGrid,
+            mondrian_effects::AuxiliaryFilter::Linear,
+            mondrian_effects::AuxiliaryOutOfBounds::Transparent,
+        );
+        let mut encoder = context
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        for mode in AnaglyphStereoViewMode::ALL {
+            for units in [
+                AnaglyphStereoUnits::Pixels,
+                AnaglyphStereoUnits::PercentOfSource,
+            ] {
+                let swap = units == AnaglyphStereoUnits::Pixels;
+                let (convergence, alignment) = match units {
+                    AnaglyphStereoUnits::Pixels => (1.25, -0.75),
+                    AnaglyphStereoUnits::PercentOfSource => (2.5, -1.5),
+                };
+                let grade =
+                    AnaglyphStereoGrade::new(mode, units, swap, convergence, alignment, 19.0)
+                        .expect("a valid anaglyph grade");
+                let cpu = anaglyph_stereo_frame_f32(
+                    &primary_pixels,
+                    &auxiliary_pixels,
+                    width,
+                    height,
+                    &grade,
+                )
+                .expect("the CPU kernel accepts the common extent");
+                let pass =
+                    EffectGpuSpatialPass::AnaglyphStereo { grade, sampling, external_slot: None };
+                assert_eq!(
+                    crate::spatial_pass_gpu::EffectSpatialGpu::texture_pass_count(&pass)
+                        .expect("the anaglyph has a pass count"),
+                    1,
+                    "{mode:?}/{units:?}: recorded pass count"
+                );
+                let destination = key_cleaner_scratch(&context, width, height, 1).remove(0);
+                let scratch = key_cleaner_scratch(&context, width, height, 1);
+                let output = executor
+                    .record_auxiliary(
+                        &context.device,
+                        &mut encoder,
+                        &pass,
+                        &primary,
+                        &auxiliary,
+                        &destination,
+                        &scratch,
+                        IDENTITY_AFFINE,
+                    )
+                    .unwrap_or_else(|error| {
+                        panic!("{mode:?}/{units:?}: the anaglyph records: {error}")
+                    });
+                assert_eq!(
+                    (output.width(), output.height()),
+                    (width, height),
+                    "{mode:?}/{units:?}"
+                );
+                context.queue.submit(Some(encoder.finish()));
+                encoder = context
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+                let gpu = key_cleaner_readback(&context, &output, width, height);
+                let rgb = cpu
+                    .iter()
+                    .zip(&gpu)
+                    .flat_map(|(cpu, gpu)| [cpu[0] - gpu[0], cpu[1] - gpu[1], cpu[2] - gpu[2]])
+                    .fold(0.0_f32, |worst, error| worst.max(error.abs()));
+                let alpha = cpu
+                    .iter()
+                    .zip(&gpu)
+                    .map(|(cpu, gpu)| (cpu[3] - gpu[3]).abs())
+                    .fold(0.0_f32, f32::max);
+                eprintln!("ANA-01 {mode:?}/{units:?}: rgb={rgb:.3e} alpha={alpha:.3e}");
+                assert!(rgb <= 2.0e-4, "{mode:?}/{units:?}: rgb error {rgb:.3e}");
+                assert!(
+                    alpha <= 1.0e-5,
+                    "{mode:?}/{units:?}: alpha error {alpha:.3e}"
+                );
+            }
+        }
+
+        // A mismatched right view extent and a mismatched destination are
+        // refused by name instead of reading past either raster.
+        let grade = AnaglyphStereoGrade::default_grade();
+        let pass = EffectGpuSpatialPass::AnaglyphStereo { grade, sampling, external_slot: None };
+        let narrow_auxiliary = key_cleaner_upload(
+            &context,
+            &auxiliary_pixels[..(width - 1) as usize * height as usize],
+            width - 1,
+            height,
+        );
+        let destination = key_cleaner_scratch(&context, width, height, 1).remove(0);
+        assert!(matches!(
+            executor.record_auxiliary(
+                &context.device,
+                &mut encoder,
+                &pass,
+                &primary,
+                &narrow_auxiliary,
+                &destination,
+                &[],
+                IDENTITY_AFFINE,
+            ),
+            Err(
+                crate::spatial_pass_gpu::EffectSpatialGpuError::UnsupportedPass(
+                    "anaglyph_stereo_auxiliary_extent"
+                )
+            )
+        ));
+        let wrong_destination = key_cleaner_scratch(&context, width + 1, height, 1).remove(0);
+        assert!(matches!(
+            executor.record_auxiliary(
+                &context.device,
+                &mut encoder,
+                &pass,
+                &primary,
+                &auxiliary,
+                &wrong_destination,
+                &[],
+                IDENTITY_AFFINE,
+            ),
+            Err(
+                crate::spatial_pass_gpu::EffectSpatialGpuError::UnsupportedPass(
+                    "anaglyph_stereo_output_extent"
+                )
+            )
+        ));
+    }
+
     // CHN-02 「混合」/ Blend: the reference layer folds onto the premultiplied
     // primary texel in straight scene-linear colour, the mode grades the pair,
     // and the authored weight mixes the graded colour back with the original
