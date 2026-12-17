@@ -7,6 +7,9 @@ use mondrian_core::{
 };
 use mondrian_editor_state::{Action, AuthoringSessionId};
 use mondrian_effects::dead_pixel_fixer::{PatchFill, PatchShape, RepairPatch, RepairPatches};
+use mondrian_effects::liquify::{
+    LiquifyBrush, LiquifyStroke, LiquifyStrokes, LiquifyTool, Reconstruction,
+};
 use mondrian_effects::paint::{
     PaintBlendMode, PaintOptions, PaintStroke, PaintStrokes, PaintToolKind, StrokeDuration,
 };
@@ -35,6 +38,10 @@ enum ViewerPaintTool {
         options: PaintOptions,
     },
     Repair(RepairTool),
+    Liquify {
+        brush: LiquifyBrush,
+        revision: SequenceRevision,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -63,11 +70,73 @@ pub(super) struct PaintStrokeAction {
     capture: PaintCapture,
     path: Vec<[f32; 2]>,
     frame_extent: [f32; 2],
+    #[serde(default)]
+    pick_source: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LiquifyGuides {
+    pub(crate) frame: std::sync::Arc<mondrian_effects::liquify::LiquifyFrame>,
+    pub(crate) divisions: u32,
+    pub(crate) rgb: [u8; 3],
 }
 
 impl PaintCapture {
     pub(crate) fn needs_out_point(self) -> bool {
         matches!(self.tool, ViewerPaintTool::Stroke { duration: None, .. })
+    }
+
+    pub(crate) fn liquify_brush(self) -> Option<LiquifyBrush> {
+        if let ViewerPaintTool::Liquify { brush, .. } = self.tool {
+            Some(brush)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn liquify_guides(
+        self,
+        clip: &mondrian_timeline::clip::Clip,
+    ) -> Option<LiquifyGuides> {
+        self.liquify_brush()?;
+        let effect = clip.effects.iter().find(|e| e.id == self.effect)?;
+        let id = |key| EffectType::Liquify.parameter_id(key).ok();
+        let value = |key| effect.evaluate_parameter(&id(key)?, self.begin);
+        let selected = |key| effect.evaluate_enum_parameter(&id(key)?, self.begin);
+        if value("show_mesh")? != PropertyValue::Bool(true) {
+            return None;
+        }
+        let divisions = match selected("mesh_size")?.as_str() {
+            "small" => 40,
+            "medium" => 24,
+            "large" => 12,
+            _ => return None,
+        };
+        let rgb = match selected("mesh_color")?.as_str() {
+            "red" => [255, 0, 0],
+            "green" => [0, 255, 0],
+            "blue" => [0, 0, 255],
+            "cyan" => [0, 255, 255],
+            "magenta" => [255, 0, 255],
+            "yellow" => [255, 255, 0],
+            "white" => [255; 3],
+            _ => return None,
+        };
+        let PropertyValue::Vec2(offset) = value("mesh_offset")? else {
+            return None;
+        };
+        let mask = match effect.evaluate_mask_reference_parameter(&id("freeze_mask")?)? {
+            None => None,
+            Some(id) => Some(clip.mask(id).filter(|m| m.enabled)?.evaluate_at(self.begin)),
+        };
+        let frame = mondrian_effects::liquify::LiquifyFrame::new(
+            LiquifyStrokes::from_params(&effect.params).ok()?,
+            mask,
+            offset.to_array(),
+            value("amount")?.as_f32()?,
+        )
+        .ok()?;
+        Some(LiquifyGuides { frame: std::sync::Arc::new(frame), divisions, rgb })
     }
 
     pub(crate) fn repair_hint(self) -> Option<&'static str> {
@@ -86,10 +155,24 @@ impl PaintCapture {
     }
 
     pub(crate) fn action(self, path: Vec<[f32; 2]>, frame_extent: [f32; 2]) -> Action {
+        self.stroke_action(path, frame_extent, false)
+    }
+
+    pub(crate) fn stroke_action(
+        self,
+        path: Vec<[f32; 2]>,
+        frame_extent: [f32; 2],
+        pick_source: bool,
+    ) -> Action {
         Action::Custom {
             namespace: APP_SHELL_NAMESPACE.into(),
             name: ACTION.into(),
-            payload: serde_json::json!(PaintStrokeAction { capture: self, path, frame_extent }),
+            payload: serde_json::json!(PaintStrokeAction {
+                capture: self,
+                path,
+                frame_extent,
+                pick_source
+            }),
         }
     }
 }
@@ -132,12 +215,17 @@ impl AppState {
             effect.id == selection.effect_id
                 && matches!(
                     effect.effect_type,
-                    EffectType::Paint | EffectType::DeadPixelFixer
+                    EffectType::Paint | EffectType::DeadPixelFixer | EffectType::Liquify
                 )
                 && effect.is_enabled
         })?;
         let begin = clip.clamped_visual_author_time(time).ok()?;
-        let tool = if effect.effect_type == EffectType::DeadPixelFixer {
+        let tool = if effect.effect_type == EffectType::Liquify {
+            ViewerPaintTool::Liquify {
+                brush: liquify_brush(effect, begin)?,
+                revision: sequence.revision,
+            }
+        } else if effect.effect_type == EffectType::DeadPixelFixer {
             ViewerPaintTool::Repair(repair_tool(effect, begin, sequence.revision)?)
         } else {
             ViewerPaintTool::Stroke {
@@ -177,13 +265,18 @@ impl AppState {
     }
 
     pub(super) fn commit_paint_stroke(&mut self, action: PaintStrokeAction) -> Result<()> {
-        let PaintStrokeAction { capture, path, frame_extent } = action;
+        let PaintStrokeAction { capture, path, frame_extent, pick_source } = action;
+        if pick_source && !capture.liquify_brush().is_some_and(|b| b.tool == LiquifyTool::Clone) {
+            return Err(error("请先选择液化仿制工具"));
+        }
         if self.selected_paint_capture() != Some(capture) {
             return Err(error("选中的效果、时间或工具设置已变化"));
         }
         let description = match capture.tool {
             ViewerPaintTool::Stroke { .. } => "绘制笔触",
             ViewerPaintTool::Repair(_) => "编辑坏点补丁",
+            ViewerPaintTool::Liquify { .. } if pick_source => "选择液化仿制源",
+            ViewerPaintTool::Liquify { .. } => "编辑液化笔触",
         };
         self.commit_sequence_edit(capture.sequence, description, |sequence| {
             let effect = sequence
@@ -206,6 +299,29 @@ impl AppState {
                             options,
                             normalized_path: path,
                         })
+                        .map_err(error)?;
+                    strokes.store_in_params(&mut effect.params).map_err(error)
+                }
+                ViewerPaintTool::Liquify { brush, .. } => {
+                    if pick_source {
+                        let &point = path
+                            .first()
+                            .filter(|p| p.iter().all(|v| (0.0..=1.0).contains(v)))
+                            .ok_or_else(|| error("仿制源必须位于画面内"))?;
+                        effect
+                            .properties
+                            .write_value(
+                                &EffectType::Liquify.property_path("clone_source"),
+                                capture.begin,
+                                PropertyValue::Vec2(point.into()),
+                                mondrian_core::automation::InterpolationType::Linear,
+                            )
+                            .map_err(error)?;
+                        return Ok(());
+                    }
+                    let mut strokes = LiquifyStrokes::from_params(&effect.params).map_err(error)?;
+                    strokes
+                        .append(LiquifyStroke { brush, normalized_path: path })
                         .map_err(error)?;
                     strokes.store_in_params(&mut effect.params).map_err(error)
                 }
@@ -241,6 +357,47 @@ fn paint_duration(
     };
 
     Some(duration)
+}
+
+fn liquify_brush(effect: &EffectNode, time: TimelineTime) -> Option<LiquifyBrush> {
+    let parameter = |key| EffectType::Liquify.parameter_id(key).ok();
+    let evaluate = |key| effect.evaluate_parameter(&parameter(key)?, time);
+    let selected = |key| effect.evaluate_enum_parameter(&parameter(key)?, time);
+    let tool = match selected("tool")?.as_str() {
+        "warp" => LiquifyTool::Warp,
+        "turbulence" => LiquifyTool::Turbulence,
+        "twirl_clockwise" => LiquifyTool::TwirlClockwise,
+        "twirl_counterclockwise" => LiquifyTool::TwirlCounterclockwise,
+        "pucker" => LiquifyTool::Pucker,
+        "bloat" => LiquifyTool::Bloat,
+        "shift" => LiquifyTool::Shift,
+        "reflection" => LiquifyTool::Reflection,
+        "clone" => LiquifyTool::Clone,
+        "reconstruct" => LiquifyTool::Reconstruct,
+        _ => return None,
+    };
+    let reconstruction = match selected("reconstruction")?.as_str() {
+        "revert" => Reconstruction::Revert,
+        "displace" => Reconstruction::Displace,
+        "similarity" => Reconstruction::Similarity,
+        "affine" => Reconstruction::Affine,
+        _ => return None,
+    };
+    let PropertyValue::Bool(clone_offset) = evaluate("clone_offset")? else {
+        return None;
+    };
+    let PropertyValue::Vec2(source) = evaluate("clone_source")? else {
+        return None;
+    };
+    Some(LiquifyBrush {
+        tool,
+        diameter: evaluate("diameter")?.as_f32()?,
+        pressure: evaluate("pressure")?.as_f32()?,
+        jitter: evaluate("jitter")?.as_f32()?,
+        reconstruction,
+        clone_source: source.to_array(),
+        clone_offset,
+    })
 }
 
 fn repair_tool(
@@ -500,6 +657,58 @@ mod tests {
             .dispatch_action(capture.action(vec![[0.5, 0.5]], [1920.0, 1080.0]))
             .is_err());
         assert_eq!(strokes(&state).visible_at(tt(5)).count(), 0);
+    }
+
+    #[test]
+    fn liquify_authoring_picks_a_source_snapshots_settings_and_undoes_one_stroke() {
+        let kind = EffectType::Liquify;
+        let (mut state, clip_id, _) = fixture("single_frame", None);
+        let mut node = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
+        let effect_id = node.id;
+        node.set_static_value_by_parameter(
+            &kind.parameter_id("tool").unwrap(),
+            PropertyValue::Enum("clone".into()),
+        )
+        .unwrap();
+        node.set_static_value_by_parameter(
+            &kind.parameter_id("show_mesh").unwrap(),
+            PropertyValue::Bool(true),
+        )
+        .unwrap();
+        let sequence = state.active_sequence().unwrap().id;
+        state
+            .commit_sequence_edit(sequence, "Liquify fixture", |sequence| {
+                sequence.video_tracks[0].clips[0].effects = vec![node].into();
+                Ok(())
+            })
+            .unwrap();
+        state.select_effect_by_id(clip_id, effect_id).unwrap();
+        let current = |state: &AppState| {
+            LiquifyStrokes::from_params(
+                &state.active_sequence().unwrap().video_tracks[0].clips[0].effects[0].params,
+            )
+            .unwrap()
+        };
+        let pick = state.selected_paint_capture().unwrap();
+        state
+            .dispatch_action(pick.stroke_action(vec![[0.15, 0.8]], [96., 64.], true))
+            .unwrap();
+        assert!(current(&state).as_slice().is_empty());
+        let stroke = state.selected_paint_capture().unwrap();
+        let clip = &state.active_sequence().unwrap().video_tracks[0].clips[0];
+        let guides = stroke.liquify_guides(clip).unwrap();
+        assert_eq!(guides.rgb, [255; 3]);
+        assert!(!guides.frame.viewer_grid([96., 64.], guides.divisions).unwrap().is_empty());
+        assert!(state.dispatch_action(pick.action(vec![[0.5, 0.5]], [96., 64.])).is_err());
+        state
+            .dispatch_action(stroke.action(vec![[0.5, 0.5], [0.6, 0.5]], [96., 64.]))
+            .unwrap();
+        let saved = current(&state);
+        assert_eq!(saved.as_slice()[0].brush.clone_source, [0.15, 0.8]);
+        state.dispatch_action(Action::Undo).unwrap();
+        assert!(current(&state).as_slice().is_empty());
+        state.dispatch_action(Action::Redo).unwrap();
+        assert_eq!(current(&state), saved);
     }
 
     #[test]

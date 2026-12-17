@@ -216,6 +216,9 @@ fn timeline_composite_is_blocked(error: &TimelineCompositeError) -> bool {
             )
         }
         TimelineCompositeError::FloatEffect {
+            reason: EffectFloatExecutionError::Liquify(error),
+        } => !matches!(error, mondrian_effects::liquify::LiquifyError::InvalidGrid),
+        TimelineCompositeError::FloatEffect {
             reason: EffectFloatExecutionError::DeadPixelFixer(error),
         } => !matches!(
             error,

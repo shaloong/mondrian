@@ -33,6 +33,7 @@ mod film_damage_gpu;
 mod glass_gpu;
 mod light_rays_gpu;
 mod lighting_effects_gpu;
+mod liquify_gpu;
 mod mask_deformation_gpu;
 mod mask_path_stroke_gpu;
 mod paint_gpu;

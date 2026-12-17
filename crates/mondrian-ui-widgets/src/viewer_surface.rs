@@ -394,6 +394,7 @@ pub struct ViewerSurface {
     on_clip_transform_edit: Option<Box<ViewerClipTransformAction>>,
     brush_input: Option<BrushInput>,
     on_paint_stroke: Option<Box<ViewerPaintStrokeAction>>,
+    on_pick_brush_source: Option<Box<ViewerPaintStrokeAction>>,
     overlay_viewport: Cell<Option<Rect>>,
     control_icons: Vec<(ViewerControl, VectorIcon)>,
     play_pause_icon: Option<VectorIcon>,
@@ -449,6 +450,7 @@ impl ViewerSurface {
             on_clip_transform_edit: None,
             brush_input: None,
             on_paint_stroke: None,
+            on_pick_brush_source: None,
             overlay_viewport: Cell::new(None),
             control_icons: Vec::new(),
             play_pause_icon: None,
@@ -717,9 +719,24 @@ impl ViewerSurface {
             self.brush_input.as_ref().is_some_and(BrushInput::is_drawing);
         self.brush_input = None;
         self.on_paint_stroke = None;
+        self.on_pick_brush_source = None;
         if let Some((transform, action)) = projection {
             self.brush_input = Some(BrushInput::new(transform));
             self.on_paint_stroke = Some(action);
+        }
+    }
+
+    /// Projection-only distortion grid, physical brush outline and optional Alt-click picker.
+    pub fn set_distortion_brush(
+        &mut self,
+        grid: Vec<Vec<[f32; 2]>>,
+        ink: Color,
+        size: [f32; 2],
+        picker: Option<Box<ViewerPaintStrokeAction>>,
+    ) {
+        if let Some(input) = &mut self.brush_input {
+            input.set_mesh(grid, ink, size);
+            self.on_pick_brush_source = picker;
         }
     }
 
@@ -1045,6 +1062,15 @@ impl Widget for ViewerSurface {
         match event {
             UiEvent::MouseMove { position, .. } => {
                 let canvas = self.canvas_rect();
+                if let Some(brush) = self.brush_input.as_mut()
+                    && brush.hover(
+                        canvas,
+                        [self.source_width as f32, self.source_height as f32],
+                        *position,
+                    )
+                {
+                    ctx.request_repaint();
+                }
                 if let Some(paint) = self.brush_input.as_mut().filter(|paint| paint.is_drawing()) {
                     if paint.extend(
                         canvas,
@@ -1145,6 +1171,19 @@ impl Widget for ViewerSurface {
                         *position,
                     )
                 {
+                    if modifiers.alt
+                        && let Some(pick) = self.on_pick_brush_source.as_ref()
+                    {
+                        if let Some(path) = paint.finish(
+                            canvas,
+                            [self.source_width as f32, self.source_height as f32],
+                            *position,
+                        ) {
+                            (ctx.dispatch)(pick(path));
+                        }
+                        ctx.request_repaint();
+                        return EventResult::Handled;
+                    }
                     ctx.request_pointer_capture(self.id);
                     ctx.request_repaint();
                     return EventResult::Handled;

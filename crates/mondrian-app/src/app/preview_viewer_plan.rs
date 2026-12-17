@@ -2357,6 +2357,66 @@ mod heterogeneous_tests {
     }
 
     #[test]
+    fn liquify_preview_binds_the_exact_scaled_raster_to_the_gpu() {
+        use mondrian_core::{ImageSampling, Rational, SampleAspectRatio};
+        use mondrian_effects::{
+            liquify::{LiquifyBrush, LiquifyStroke, LiquifyStrokes},
+            EffectGpuSpatialPass, EffectGpuStage,
+        };
+        let kind = EffectType::Liquify;
+        let mut effect = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
+        LiquifyStrokes::try_from(vec![LiquifyStroke {
+            brush: LiquifyBrush::default(),
+            normalized_path: vec![[0.2, 0.5], [0.5, 0.5]],
+        }])
+        .unwrap()
+        .store_in_params(&mut effect.params)
+        .unwrap();
+        let program = PreparedEffectProgram::prepare(&[effect], &[], WORKING_SPACE).unwrap();
+        let extent = EffectFrameExtent::new(37, 23);
+        let sampling = ImageSampling::new(
+            SampleAspectRatio::new(4, 3).unwrap(),
+            [Rational::new(1, 2), Rational::new(2, 3)],
+        )
+        .unwrap();
+        let mut scratch = TimelineCompositeScratch::default();
+        scratch.set_spatial_chain_preference(mondrian_renderer::SpatialChainPreference::ForceGpu);
+        let prepared = prepare_gpu_composite_layers_with_heterogeneous_effects(
+            &[ordinary_solid(
+                program.evaluate(TimelineTime::ZERO).unwrap(),
+                43,
+            )],
+            WORKING_SPACE,
+            sampling,
+            &mut scratch,
+            cpu_grant(),
+            &[],
+            extent,
+        )
+        .unwrap();
+        let PreparedPreviewViewerGpuLayers::Ordinary { layers } = prepared else {
+            panic!("liquify strokes must use the ordinary spatial route");
+        };
+        let ViewerGpuSourceLayer::SolidColor { spatial_plan: Some(plan), .. } =
+            source_layer(&layers)
+        else {
+            panic!("the liquify warp must be retained");
+        };
+        assert!(matches!(plan.pipeline.stages(), [EffectGpuStage::Spatial {
+            pass: EffectGpuSpatialPass::Liquify { sampling: Some(bound), .. }, ..
+        }] if *bound == sampling));
+        let admitted = gpu_spatial_chain_plan_with_auxiliary(
+            &plan.pipeline,
+            extent.width(),
+            extent.height(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(admitted.spatial_passes, 1);
+        assert_eq!(admitted.output_bounds.extent(), extent);
+    }
+
+    #[test]
     fn paint_preview_admits_only_the_frozen_stroke_at_its_exact_frame() {
         use mondrian_core::{ImageSampling, Rational, SampleAspectRatio};
         use mondrian_effects::{

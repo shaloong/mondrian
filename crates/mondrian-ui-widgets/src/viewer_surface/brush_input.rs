@@ -29,15 +29,45 @@ pub(crate) struct BrushInput {
     transform: ViewerClipTransform,
     draft: Option<Draft>,
     guides: Vec<ViewerRepairGuide>,
+    mesh: Vec<Vec<[f32; 2]>>,
+    ink: Color,
+    tip_size: Option<[f32; 2]>,
+    hover: Option<[f32; 2]>,
 }
 
 impl BrushInput {
     pub(crate) fn new(transform: ViewerClipTransform) -> Self {
-        Self { transform, draft: None, guides: Vec::new() }
+        Self {
+            transform,
+            draft: None,
+            guides: Vec::new(),
+            mesh: Vec::new(),
+            ink: Color::WHITE,
+            tip_size: None,
+            hover: None,
+        }
     }
 
     pub(crate) fn set_guides(&mut self, guides: Vec<ViewerRepairGuide>) {
         self.guides = guides;
+    }
+
+    pub(crate) fn set_mesh(&mut self, mesh: Vec<Vec<[f32; 2]>>, ink: Color, tip_size: [f32; 2]) {
+        self.mesh = mesh;
+        self.ink = ink;
+        self.tip_size = Some(tip_size);
+    }
+
+    pub(crate) fn hover(&mut self, canvas: Rect, extent: [f32; 2], pointer: Point) -> bool {
+        if self.tip_size.is_none() {
+            return false;
+        }
+        let hover = self
+            .normalized_position(canvas, extent, pointer)
+            .filter(|p| canvas.contains(pointer) && p.iter().all(|v| (0.0..=1.0).contains(v)));
+        let changed = self.hover != hover;
+        self.hover = hover;
+        changed
     }
 
     pub(crate) fn is_drawing(&self) -> bool {
@@ -127,7 +157,22 @@ impl BrushInput {
         let [width, height] = self.transform.frame_extent;
         let forward_local =
             |point| transformed_point(self.transform, canvas, sequence_extent, point);
-        for guide in &self.guides {
+        let forward = |[x, y]: [f32; 2]| forward_local([width * x, height * y]);
+        for line in &self.mesh {
+            for pair in line.windows(2) {
+                ctx.encoder.draw_line(forward(pair[0]), forward(pair[1]), 1.0, self.ink);
+            }
+        }
+        let tip =
+            self.tip_size
+                .zip(self.hover)
+                .map(|(normalized_size, center)| ViewerRepairGuide {
+                    center,
+                    normalized_size,
+                    ellipse: true,
+                    enabled: true,
+                });
+        for guide in self.guides.iter().chain(tip.as_ref()) {
             let [x, y] = [width * guide.center[0], height * guide.center[1]];
             let [rx, ry] = [
                 guide.normalized_size[0] * width * 0.5,
@@ -167,7 +212,6 @@ impl BrushInput {
         let Some(draft) = &self.draft else {
             return;
         };
-        let forward = |[x, y]: [f32; 2]| forward_local([width * x, height * y]);
         for points in draft.path.windows(2) {
             let [a, b] = [forward(points[0]), forward(points[1])];
             ctx.encoder.draw_line(a, b, 3.0, Color::BLACK);

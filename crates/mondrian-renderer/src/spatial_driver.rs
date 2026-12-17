@@ -116,6 +116,8 @@ pub struct GpuSpatialChainPlan {
         HashMap<usize, std::sync::Arc<mondrian_effects::paint::PaintGpuPacket>>,
     pub(crate) dead_pixel_packets:
         HashMap<usize, std::sync::Arc<mondrian_effects::dead_pixel_fixer::DeadPixelGpuPacket>>,
+    pub(crate) liquify_packets:
+        HashMap<usize, std::sync::Arc<mondrian_effects::liquify::LiquifyPacket>>,
     /// Final raster dimensions and pixel origin relative to the input layer.
     pub output_bounds: EffectRasterBounds,
 }
@@ -225,6 +227,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
     let mut particle_systems = HashMap::new();
     let mut paint_packets = HashMap::new();
     let mut dead_pixel_packets = HashMap::new();
+    let mut liquify_packets = HashMap::new();
     let mut spatial_passes = 0_u32;
     let mut point_stages = 0_u32;
     let mut largest_pass_count = 0_u32;
@@ -466,6 +469,36 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
                         .saturating_add(raster_bytes.saturating_mul(2).saturating_add(payload));
                     direct_scratch_bytes = direct_scratch_bytes.saturating_add(payload);
                     dead_pixel_packets.insert(stages.len(), std::sync::Arc::new(packet));
+                    0
+                } else if let EffectGpuSpatialPass::Liquify { grade, sampling } = pass {
+                    let sampling =
+                        sampling.ok_or_else(|| GpuSpatialChainBlocker::UnsupportedPass {
+                            pass: pass.name(),
+                            detail: "Liquify requires image sampling".into(),
+                        })?;
+                    let packet = grade
+                        .gpu_packet(primary_extent, output_bounds, sampling)
+                        .map_err(|error| GpuSpatialChainBlocker::UnsupportedPass {
+                            pass: pass.name(),
+                            detail: error.to_string(),
+                        })?;
+                    if !crate::liquify_gpu::LiquifyGpu::packet_fits(
+                        &packet,
+                        &wgpu::Limits::default(),
+                    ) {
+                        return Err(GpuSpatialChainBlocker::UnsupportedPass {
+                            pass: pass.name(),
+                            detail: "Liquify exceeds device storage limits".into(),
+                        });
+                    }
+                    let payload = packet.upload_bytes();
+                    let raster_bytes = u64::from(output.width())
+                        .saturating_mul(u64::from(output.height()))
+                        .saturating_mul(GPU_SPATIAL_BYTES_PER_PIXEL);
+                    direct_working_bytes = direct_working_bytes
+                        .saturating_add(raster_bytes.saturating_mul(2).saturating_add(payload));
+                    direct_scratch_bytes = direct_scratch_bytes.saturating_add(payload);
+                    liquify_packets.insert(stages.len(), packet);
                     0
                 } else if let EffectGpuSpatialPass::FilmDamage { grade, sampling } = pass {
                     if sampling.is_none() {
@@ -743,6 +776,7 @@ pub fn gpu_spatial_chain_plan_with_auxiliary(
         particle_systems,
         paint_packets,
         dead_pixel_packets,
+        liquify_packets,
         output_bounds,
     })
 }

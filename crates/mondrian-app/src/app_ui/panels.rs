@@ -1047,6 +1047,7 @@ pub(super) struct ViewerPaintModel {
     overlay: ViewerClipTransform,
     guides: Vec<mondrian_ui_widgets::ViewerRepairGuide>,
     repair_geometry: Option<ViewerRepairGeometry>,
+    liquify_guides: Option<crate::app::paint_authoring::LiquifyGuides>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1404,7 +1405,21 @@ impl ViewerPanelModel {
         let paint = viewer_paint_model(state, sequence);
         let status_detail = status_detail.or_else(|| {
             paint.as_ref().map(|model| {
-                if let Some(hint) = model.capture.repair_hint() {
+                if let Some(brush) = model.capture.liquify_brush() {
+                    if brush.tool == mondrian_effects::liquify::LiquifyTool::Clone {
+                        viewer_text(
+                            localizer,
+                            "viewer-liquify-clone-hint",
+                            "按住 Alt 单击以选择仿制源，再拖动以复制该处的变形。",
+                        )
+                    } else {
+                        viewer_text(
+                            localizer,
+                            "viewer-liquify-hint",
+                            "在画面上拖动以扭曲图像，松开后可撤销整笔。",
+                        )
+                    }
+                } else if let Some(hint) = model.capture.repair_hint() {
                     viewer_text(localizer, hint, "在 Viewer 上编辑坏点补丁。")
                 } else if model.capture.needs_out_point() {
                     viewer_text(
@@ -1650,8 +1665,10 @@ fn viewer_paint_model(state: &AppState, sequence: &Sequence) -> Option<ViewerPai
     if capture.clip != transform.clip_id || !transform.overlay.editable {
         return None;
     }
-    let repair_geometry = if capture.repair_hint().is_some() {
+    let mut liquify_guides = None;
+    let repair_geometry = if capture.repair_hint().is_some() || capture.liquify_brush().is_some() {
         let (_, clip) = clip_for_selection(sequence, &state.primary_selected_clip()?)?;
+        liquify_guides = capture.liquify_guides(clip);
         let geometry = if clip.media_asset_id().is_some() {
             ViewerRepairGeometry::media(viewer_media_picture_geometry(state, clip)?)
         } else {
@@ -1684,6 +1701,7 @@ fn viewer_paint_model(state: &AppState, sequence: &Sequence) -> Option<ViewerPai
         overlay: transform.overlay,
         guides,
         repair_geometry,
+        liquify_guides,
     })
 }
 
@@ -4325,6 +4343,42 @@ pub(super) fn configure_viewer_paint(
     }));
     if let Some(model) = model {
         surface.set_repair_guides(model.guides.clone());
+        if let (Some(brush), Some(geometry)) =
+            (model.capture.liquify_brush(), model.repair_geometry)
+        {
+            let capture = model.capture;
+            let [a, b, tx, c, d, ty] = geometry.display_from_source;
+            let [w, h] = geometry.source_extent.map(|v| brush.diameter / v);
+            let size = [a.abs() * w + b.abs() * h, c.abs() * w + d.abs() * h];
+            let picker: Option<Box<mondrian_ui_widgets::ViewerPaintStrokeAction>> =
+                if brush.tool == mondrian_effects::liquify::LiquifyTool::Clone {
+                    Some(Box::new(move |path| {
+                        capture.stroke_action(
+                            path.into_iter().map(|point| geometry.source_point(point)).collect(),
+                            geometry.source_extent,
+                            true,
+                        )
+                    }))
+                } else {
+                    None
+                };
+            let mut grid = Vec::new();
+            let mut ink = Color::WHITE;
+            if let Some(guides) = &model.liquify_guides {
+                let [r, g, b_ink] = guides.rgb;
+                ink = Color::from_rgba8(r, g, b_ink, 200);
+                if let Ok(mut lines) =
+                    guides.frame.viewer_grid(geometry.source_extent, guides.divisions)
+                {
+                    for point in lines.iter_mut().flatten() {
+                        let [x, y] = *point;
+                        *point = [a * x + b * y + tx, c * x + d * y + ty];
+                    }
+                    grid = lines;
+                }
+            }
+            surface.set_distortion_brush(grid, ink, size, picker);
+        }
     }
 }
 

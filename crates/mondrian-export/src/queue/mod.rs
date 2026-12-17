@@ -19765,6 +19765,12 @@ mod tests {
         export_spatial_effect_matches_cpu(mondrian_effects::EffectType::DeadPixelFixer);
     }
 
+    #[test]
+    #[ignore = "real GPU Export Liquify qualification; run independently"]
+    fn export_liquify_replays_the_frozen_distortion_on_the_source_grid() {
+        export_spatial_effect_matches_cpu(mondrian_effects::EffectType::Liquify);
+    }
+
     fn export_spatial_effect_matches_cpu(kind: mondrian_effects::EffectType) {
         use mondrian_core::mask_data::MaskParticipation;
         use mondrian_core::{
@@ -19845,6 +19851,20 @@ mod tests {
                 ("softness", PropertyValue::Float(2.75)),
                 ("displacement", PropertyValue::Float(22.0)),
             ]
+        } else if kind == EffectType::Liquify {
+            use mondrian_effects::liquify::{LiquifyBrush, LiquifyStroke, LiquifyStrokes};
+            LiquifyStrokes::try_from(vec![LiquifyStroke {
+                brush: LiquifyBrush {
+                    diameter: 24.,
+                    pressure: 100.,
+                    ..Default::default()
+                },
+                normalized_path: vec![[0.23, 0.5], [0.55, 0.5]],
+            }])
+            .unwrap()
+            .store_in_params(&mut effect.params)
+            .unwrap();
+            vec![("show_mesh", PropertyValue::Bool(true))]
         } else if kind == EffectType::DeadPixelFixer {
             use mondrian_effects::dead_pixel_fixer::{
                 PatchFill, PatchShape, RepairPatch, RepairPatches,
@@ -19984,6 +20004,13 @@ mod tests {
         assert!(cpu.chunks_exact(4).any(|pixel| pixel[0] > 0 && pixel[3] == 255));
         if kind == EffectType::Paint {
             assert!(cpu.chunks_exact(4).any(|pixel| pixel[2] > pixel[0].saturating_add(80)));
+        }
+        if kind == EffectType::Liquify {
+            let red = |x: usize, y: usize| cpu[(y * raster.width as usize + x) * 4];
+            assert!(
+                red(19, 0) > red(19, 11).saturating_add(15),
+                "the warp must visibly move the ramp"
+            );
         }
         if kind == EffectType::DeadPixelFixer {
             let red = |x: usize| cpu[(11 * raster.width as usize + x) * 4];
