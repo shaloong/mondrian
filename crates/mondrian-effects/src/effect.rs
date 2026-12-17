@@ -1667,6 +1667,11 @@ pub enum EffectRenderOp {
         /// The six per-frame correction controls.
         grade: crate::AutoCorrectGrade,
     },
+    /// Whole-frame tolerance flood fill with connected masking and straight-alpha blending.
+    PaintBucket {
+        /// The ten per-frame fill controls.
+        grade: crate::PaintBucketGrade,
+    },
     Lut3D {
         lut: Arc<PreparedLut3D>,
         intensity: f32,
@@ -2220,6 +2225,9 @@ impl std::fmt::Debug for EffectRenderOp {
             }
             Self::AutoCorrect { grade } => {
                 formatter.debug_struct("AutoCorrect").field("grade", grade).finish()
+            }
+            Self::PaintBucket { grade } => {
+                formatter.debug_struct("PaintBucket").field("grade", grade).finish()
             }
             Self::Lut3D { lut, intensity } => formatter
                 .debug_struct("Lut3D")
@@ -3632,6 +3640,10 @@ impl EffectRenderOp {
                 178u8.hash(state);
                 grade.hash_signature(state);
             }
+            EffectRenderOp::PaintBucket { grade } => {
+                179u8.hash(state);
+                grade.hash_signature(state);
+            }
             EffectRenderOp::Custom { key, params, cache_key, cache_policy, processor } => {
                 7u8.hash(state);
                 key.hash(state);
@@ -3712,6 +3724,7 @@ impl EffectRenderOp {
             EffectRenderOp::Threshold { .. } => 1,
             EffectRenderOp::Equalize { .. } => 2,
             EffectRenderOp::AutoCorrect { .. } => 2,
+            EffectRenderOp::PaintBucket { .. } => 2,
             EffectRenderOp::Tint { .. } => 1,
             EffectRenderOp::Vibrance { .. } => 1,
             EffectRenderOp::Tritone { .. } => 1,
@@ -4393,7 +4406,7 @@ impl EffectDefinition {
     }
 }
 
-fn builtin_effect_types() -> [EffectType; 180] {
+fn builtin_effect_types() -> [EffectType; 181] {
     [
         EffectType::BasicCorrection,
         EffectType::WhiteBalance,
@@ -4555,6 +4568,7 @@ fn builtin_effect_types() -> [EffectType; 180] {
         EffectType::AnaglyphStereo,
         EffectType::Equalize,
         EffectType::AutoCorrect,
+        EffectType::PaintBucket,
         EffectType::VectorBlur,
         EffectType::LightRays,
         EffectType::CameraLensBlur,
@@ -6217,6 +6231,147 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                 Some(crate::AUTO_CORRECT_MIN_BLEND_WITH_ORIGINAL as f64),
                 Some(crate::AUTO_CORRECT_MAX_BLEND_WITH_ORIGINAL as f64),
                 Some(0.1),
+            );
+        }
+        EffectType::PaintBucket => {
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "fill_point",
+                "油漆桶",
+                "填充点",
+                PropertyValue::Vec2(glam::Vec2::new(
+                    crate::PAINT_BUCKET_DEFAULT_FILL_POINT[0],
+                    crate::PAINT_BUCKET_DEFAULT_FILL_POINT[1],
+                )),
+                None,
+                None,
+                Some(1.0),
+            );
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "fill_selector",
+                "油漆桶",
+                "填充选择器",
+                &crate::PAINT_BUCKET_DEFAULT_FILL_SELECTOR.to_string(),
+                crate::PAINT_BUCKET_FILL_SELECTOR_OPTIONS
+                    .iter()
+                    .map(|option| {
+                        ParameterEnumOption::new(
+                            option.code.to_string(),
+                            option.zh.to_string(),
+                            format!("mondrian.effect.paint_bucket.fill_selector.{}", option.code),
+                        )
+                    })
+                    .collect(),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "tolerance",
+                "油漆桶",
+                "容差",
+                PropertyValue::Float(crate::PAINT_BUCKET_DEFAULT_TOLERANCE),
+                Some(crate::PAINT_BUCKET_MIN_TOLERANCE as f64),
+                Some(crate::PAINT_BUCKET_MAX_TOLERANCE as f64),
+                Some(1.0),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "view_threshold",
+                "油漆桶",
+                "查看阈值",
+                PropertyValue::Float(crate::PAINT_BUCKET_DEFAULT_VIEW_THRESHOLD),
+                Some(crate::PAINT_BUCKET_MIN_VIEW_THRESHOLD as f64),
+                Some(crate::PAINT_BUCKET_MAX_VIEW_THRESHOLD as f64),
+                Some(0.01),
+            );
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "stroke",
+                "油漆桶",
+                "描边",
+                &crate::PAINT_BUCKET_DEFAULT_STROKE.to_string(),
+                crate::PAINT_BUCKET_STROKE_OPTIONS
+                    .iter()
+                    .map(|option| {
+                        ParameterEnumOption::new(
+                            option.code.to_string(),
+                            option.zh.to_string(),
+                            format!("mondrian.effect.paint_bucket.stroke.{}", option.code),
+                        )
+                    })
+                    .collect(),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "context",
+                "油漆桶",
+                "上下文",
+                PropertyValue::Float(crate::PAINT_BUCKET_DEFAULT_CONTEXT),
+                Some(crate::PAINT_BUCKET_MIN_CONTEXT as f64),
+                Some(crate::PAINT_BUCKET_MAX_CONTEXT as f64),
+                Some(1.0),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "invert_fill",
+                "油漆桶",
+                "反转填充",
+                PropertyValue::Float(crate::PAINT_BUCKET_DEFAULT_INVERT_FILL),
+                Some(crate::PAINT_BUCKET_MIN_INVERT_FILL as f64),
+                Some(crate::PAINT_BUCKET_MAX_INVERT_FILL as f64),
+                Some(0.01),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "color",
+                "油漆桶",
+                "颜色",
+                PropertyValue::Color(Color {
+                    r: crate::PAINT_BUCKET_DEFAULT_COLOR[0],
+                    g: crate::PAINT_BUCKET_DEFAULT_COLOR[1],
+                    b: crate::PAINT_BUCKET_DEFAULT_COLOR[2],
+                    a: crate::PAINT_BUCKET_DEFAULT_COLOR[3],
+                }),
+                None,
+                None,
+                None,
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "opacity",
+                "油漆桶",
+                "不透明度",
+                PropertyValue::Float(crate::PAINT_BUCKET_DEFAULT_OPACITY),
+                Some(crate::PAINT_BUCKET_MIN_OPACITY as f64),
+                Some(crate::PAINT_BUCKET_MAX_OPACITY as f64),
+                Some(1.0),
+            );
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "blend_mode",
+                "油漆桶",
+                "混合模式",
+                &crate::PAINT_BUCKET_DEFAULT_BLEND_MODE.to_string(),
+                crate::PAINT_BUCKET_BLEND_MODE_OPTIONS
+                    .iter()
+                    .map(|option| {
+                        ParameterEnumOption::new(
+                            option.code.to_string(),
+                            option.zh.to_string(),
+                            format!("mondrian.effect.paint_bucket.blend_mode.{}", option.code),
+                        )
+                    })
+                    .collect(),
             );
         }
         EffectType::Tint => {
@@ -18887,6 +19042,10 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
             ParameterUnit::Percent
         }
         (EffectType::AutoCorrect, "neutral_midtones") => ParameterUnit::Normalized,
+        (EffectType::PaintBucket, "fill_point" | "context") => ParameterUnit::Pixels,
+        (EffectType::PaintBucket, "tolerance") => ParameterUnit::Unitless,
+        (EffectType::PaintBucket, "view_threshold" | "invert_fill") => ParameterUnit::Normalized,
+        (EffectType::PaintBucket, "opacity") => ParameterUnit::Percent,
         (EffectType::Timewarp, "speed") => ParameterUnit::Percent,
         (EffectType::ParticleSystem, "emitter_position") => ParameterUnit::Normalized,
         (EffectType::Stabilizer, "smoothness" | "max_zoom" | "additional_zoom") => {
@@ -20122,6 +20281,12 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         EffectType::AutoCorrect => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32,
             // Auto Correct histograms and applies over the complete raster.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::PaintBucket => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32,
+            // The flood fill reads the complete raster before writing any pixel.
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
         },
@@ -30235,6 +30400,108 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
                 Ok(())
             }))
         }
+        EffectType::PaintBucket => {
+            let fill_point_id = builtin_parameter_id(effect_type, "fill_point");
+            let fill_selector_id = builtin_parameter_id(effect_type, "fill_selector");
+            let tolerance_id = builtin_parameter_id(effect_type, "tolerance");
+            let view_threshold_id = builtin_parameter_id(effect_type, "view_threshold");
+            let stroke_id = builtin_parameter_id(effect_type, "stroke");
+            let context_id = builtin_parameter_id(effect_type, "context");
+            let invert_fill_id = builtin_parameter_id(effect_type, "invert_fill");
+            let color_id = builtin_parameter_id(effect_type, "color");
+            let opacity_id = builtin_parameter_id(effect_type, "opacity");
+            let blend_mode_id = builtin_parameter_id(effect_type, "blend_mode");
+            Some(Arc::new(move |effect, context, graph| {
+                let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason,
+                };
+                let number = |id: &ParameterId,
+                              name: &str,
+                              fallback: f32|
+                 -> Result<f32, EffectGraphBuildError> {
+                    match effect.evaluate_parameter(id, context.time) {
+                        Some(PropertyValue::Float(value)) => Ok(value),
+                        Some(_) => Err(invalid(format!("paint bucket {name} must be a number"))),
+                        None => Ok(fallback),
+                    }
+                };
+                let option = |id: &ParameterId,
+                              name: &str,
+                              fallback: u8,
+                              parse: fn(&str) -> Option<u8>|
+                 -> Result<u8, EffectGraphBuildError> {
+                    match effect.evaluate_parameter(id, context.time) {
+                        Some(PropertyValue::Enum(key)) => parse(&key).ok_or_else(|| {
+                            invalid(format!("paint bucket {name} has an unknown option code"))
+                        }),
+                        Some(_) => Err(invalid(format!(
+                            "paint bucket {name} must be an enumeration"
+                        ))),
+                        None => Ok(fallback),
+                    }
+                };
+                let fill_point = match effect.evaluate_parameter(&fill_point_id, context.time) {
+                    Some(PropertyValue::Vec2(point)) => [point.x, point.y],
+                    Some(_) => {
+                        return Err(invalid(
+                            "paint bucket fill_point must be a 2D point".to_owned(),
+                        ));
+                    }
+                    None => crate::PAINT_BUCKET_DEFAULT_FILL_POINT,
+                };
+                let color = match effect.evaluate_parameter(&color_id, context.time) {
+                    Some(PropertyValue::Color(color)) => [color.r, color.g, color.b, color.a],
+                    Some(_) => {
+                        return Err(invalid("paint bucket color must be a color".to_owned()));
+                    }
+                    None => crate::PAINT_BUCKET_DEFAULT_COLOR,
+                };
+                let grade = crate::PaintBucketGrade::new(
+                    fill_point,
+                    option(
+                        &fill_selector_id,
+                        "fill_selector",
+                        crate::PAINT_BUCKET_DEFAULT_FILL_SELECTOR,
+                        crate::paint_bucket_fill_selector_from_key,
+                    )?,
+                    number(
+                        &tolerance_id,
+                        "tolerance",
+                        crate::PAINT_BUCKET_DEFAULT_TOLERANCE,
+                    )?,
+                    number(
+                        &view_threshold_id,
+                        "view_threshold",
+                        crate::PAINT_BUCKET_DEFAULT_VIEW_THRESHOLD,
+                    )?,
+                    option(
+                        &stroke_id,
+                        "stroke",
+                        crate::PAINT_BUCKET_DEFAULT_STROKE,
+                        crate::paint_bucket_stroke_from_key,
+                    )?,
+                    number(&context_id, "context", crate::PAINT_BUCKET_DEFAULT_CONTEXT)?,
+                    number(
+                        &invert_fill_id,
+                        "invert_fill",
+                        crate::PAINT_BUCKET_DEFAULT_INVERT_FILL,
+                    )?,
+                    color,
+                    number(&opacity_id, "opacity", crate::PAINT_BUCKET_DEFAULT_OPACITY)?,
+                    option(
+                        &blend_mode_id,
+                        "blend_mode",
+                        crate::PAINT_BUCKET_DEFAULT_BLEND_MODE,
+                        crate::paint_bucket_blend_mode_from_key,
+                    )?,
+                )
+                .map_err(|error| invalid(format!("paint bucket: {error}")))?;
+                graph.append_unary(EffectRenderOp::PaintBucket { grade });
+                Ok(())
+            }))
+        }
         EffectType::JpegDamage => {
             let quality_id = builtin_parameter_id(effect_type, "quality");
             let resolution_id = builtin_parameter_id(effect_type, "resolution");
@@ -30728,6 +30995,7 @@ fn builtin_display_name(effect_type: &EffectType) -> &'static str {
         EffectType::PhotoFilter => "照片滤镜",
         EffectType::Equalize => "均衡",
         EffectType::AutoCorrect => "自动校正",
+        EffectType::PaintBucket => "油漆桶",
         EffectType::JpegDamage => "JPEG 损坏",
         EffectType::Colorama => "色光",
         EffectType::ChannelCombiner => "通道合成器",
@@ -32224,6 +32492,7 @@ mod tests {
             EffectType::AnaglyphStereo,
             EffectType::Equalize,
             EffectType::AutoCorrect,
+            EffectType::PaintBucket,
             EffectType::VectorBlur,
             EffectType::LightRays,
             EffectType::CameraLensBlur,

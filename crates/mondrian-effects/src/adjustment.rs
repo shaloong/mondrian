@@ -434,6 +434,12 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
+        EffectRenderOp::PaintBucket { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "paint_bucket",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::JpegDamage { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: "jpeg_damage",
@@ -1525,6 +1531,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::PhotoFilter { .. } => 0,
         EffectRenderOp::Equalize { .. } => 0,
         EffectRenderOp::AutoCorrect { .. } => 0,
+        EffectRenderOp::PaintBucket { .. } => 0,
         EffectRenderOp::JpegDamage { .. } => 0,
         EffectRenderOp::Colorama { .. } => 0,
         EffectRenderOp::ChannelCombiner { .. } => 0,
@@ -1838,6 +1845,7 @@ pub(crate) enum ControlledRenderOpF32Error<E> {
     ParticleSystem(crate::particle_system::ParticleError),
     OcioColorSpaceTransform(crate::OcioColorSpaceTransformError),
     AutoCorrect(crate::AutoCorrectError),
+    PaintBucket(crate::PaintBucketError),
     Frame(crate::EffectFloatFrameError),
     Checkpoint(E),
 }
@@ -1855,6 +1863,7 @@ impl<E> ControlledRenderOpF32Error<E> {
         particle_system: impl FnOnce(crate::particle_system::ParticleError) -> E,
         ocio: impl FnOnce(crate::OcioColorSpaceTransformError) -> E,
         auto_correct: impl FnOnce(crate::AutoCorrectError) -> E,
+        paint_bucket: impl FnOnce(crate::PaintBucketError) -> E,
     ) -> E
     where
         E: From<crate::EffectFloatFrameError>,
@@ -1864,6 +1873,7 @@ impl<E> ControlledRenderOpF32Error<E> {
             Self::ParticleSystem(error) => particle_system(error),
             Self::OcioColorSpaceTransform(error) => ocio(error),
             Self::AutoCorrect(error) => auto_correct(error),
+            Self::PaintBucket(error) => paint_bucket(error),
             Self::Frame(error) => error.into(),
             Self::Checkpoint(error) => error,
         }
@@ -1992,6 +2002,31 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
                     ControlledRenderOpF32Error::Checkpoint(error)
                 }
             })
+        }
+        EffectRenderOp::PaintBucket { grade } => {
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
+            let changed = crate::paint_bucket::apply_paint_bucket_f32_controlled(
+                working.as_mut_slice(),
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )
+            .map_err(|error| match error {
+                crate::paint_bucket::PaintBucketControlledError::PaintBucket(error) => {
+                    ControlledRenderOpF32Error::PaintBucket(error)
+                }
+                crate::paint_bucket::PaintBucketControlledError::Checkpoint(error) => {
+                    ControlledRenderOpF32Error::Checkpoint(error)
+                }
+            })?;
+            // The adjustment dispatcher reports whether the op was admitted.
+            // An unchanged raster (empty frame or fully masked preview) is still
+            // a successfully executed Paint Bucket node.
+            let _ = changed;
+            Ok(true)
         }
         EffectRenderOp::AdvancedLightning { grade } => {
             if !region.is_full_frame() {
@@ -2359,6 +2394,9 @@ fn apply_render_op_f32_region_impl<E>(
         // AutoCorrect requires the complete frame and is intercepted by the
         // region wrapper before the unary implementation is reached.
         EffectRenderOp::AutoCorrect { .. } => Ok(false),
+        // Paint Bucket reads the whole frame while flood-filling and is
+        // intercepted by the region wrapper before the unary path is reached.
+        EffectRenderOp::PaintBucket { .. } => Ok(false),
         EffectRenderOp::JpegDamage { grade } => {
             crate::jpeg_damage::apply_jpeg_damage_f32_region_controlled(
                 working,

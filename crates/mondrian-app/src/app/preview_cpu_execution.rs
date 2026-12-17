@@ -13,6 +13,7 @@ use mondrian_core::{OcioColorSpaceIdentity, OutputTransformIntentResolutionError
 use mondrian_effects::{
     mask_path_stroke::MaskPathStrokeError, AutoCorrectError, CompiledEffectGraph,
     EffectExecutionError, EffectFloatExecutionError, EffectFloatUnsupportedReason,
+    PaintBucketError,
 };
 use mondrian_renderer::{
     color::{
@@ -230,6 +231,9 @@ fn timeline_composite_is_blocked(error: &TimelineCompositeError) -> bool {
             error,
             AutoCorrectError::NonFinite(_) | AutoCorrectError::OutOfRange(_)
         ),
+        TimelineCompositeError::FloatEffect {
+            reason: EffectFloatExecutionError::PaintBucket(_),
+        } => false,
         TimelineCompositeError::FloatEffect {
             reason: EffectFloatExecutionError::OcioColorSpaceTransform(_),
         } => true,
@@ -842,6 +846,29 @@ mod tests {
             assert_eq!(unavailable.disposition(), disposition);
             assert_eq!(unavailable.stage(), PreviewOutputStage::TimelineComposite);
             assert!(unavailable.detail().contains(detail));
+            assert!(error.processor_blocked().is_none());
+        }
+    }
+
+    #[test]
+    fn paint_bucket_errors_are_final_failures_not_capability_blockers() {
+        use PreviewUnavailabilityDisposition::Failed;
+
+        for reason in [
+            PaintBucketError::NonFinite("tolerance"),
+            PaintBucketError::OutOfRange("opacity"),
+            PaintBucketError::InvalidOption { field: "stroke", code: 0 },
+            PaintBucketError::InvalidPixelBuffer,
+            PaintBucketError::ExtentOverflow,
+        ] {
+            let error =
+                PreviewCpuExecutionError::TimelineComposite(TimelineCompositeError::FloatEffect {
+                    reason: EffectFloatExecutionError::PaintBucket(reason),
+                });
+            let unavailable = error.unavailability();
+            assert_eq!(unavailable.disposition(), Failed);
+            assert_eq!(unavailable.stage(), PreviewOutputStage::TimelineComposite);
+            assert!(unavailable.detail().contains(&format!("{reason:?}")));
             assert!(error.processor_blocked().is_none());
         }
     }

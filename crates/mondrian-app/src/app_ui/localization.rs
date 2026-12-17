@@ -495,6 +495,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "立体 3D" => Some("parameter-group-anaglyph-stereo"),
         "色调均化" => Some("parameter-group-equalize"),
         "自动校正" => Some("parameter-group-auto-correct"),
+        "油漆桶" => Some("parameter-group-paint-bucket"),
         _ => None,
     }
 }
@@ -1754,8 +1755,9 @@ mod tests {
             .filter(|effect_type| effect_type.key().starts_with("builtin."))
             .map(|effect_type| effect_type.key())
             .collect::<BTreeSet<_>>();
-        assert_eq!(universe.len(), 180);
+        assert_eq!(universe.len(), 181);
         assert!(universe.contains("builtin.auto_correct"));
+        assert!(universe.contains("builtin.paint_bucket"));
 
         assert_eq!(
             builtin_parameter_group_message_id("自动校正"),
@@ -1776,6 +1778,168 @@ mod tests {
                 "自动校正"
             ),
             "Auto Correct"
+        );
+    }
+
+    #[test]
+    fn i08_paint_bucket_localization_covers_labels_and_all_enum_options_in_both_locales() {
+        use std::collections::BTreeSet;
+
+        let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
+        let en = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
+        let pseudo = Localizer::new(AppUiLocale::Pseudo).expect("Pseudo catalog");
+
+        for (key, zh_value, en_value) in [
+            ("effect-paint-bucket", "油漆桶", "Paint Bucket"),
+            ("parameter-group-paint-bucket", "油漆桶", "Paint Bucket"),
+            (
+                "parameter-mondrian-effect-builtin-paint-bucket-fill-point-label",
+                "填充点",
+                "Fill Point",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-paint-bucket-fill-selector-label",
+                "填充选择器",
+                "Fill Selector",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-paint-bucket-tolerance-label",
+                "容差",
+                "Tolerance",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-paint-bucket-view-threshold-label",
+                "查看阈值",
+                "View Threshold",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-paint-bucket-stroke-label",
+                "描边",
+                "Stroke",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-paint-bucket-context-label",
+                "上下文",
+                "Context",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-paint-bucket-invert-fill-label",
+                "反转填充",
+                "Invert Fill",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-paint-bucket-color-label",
+                "颜色",
+                "Color",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-paint-bucket-opacity-label",
+                "不透明度",
+                "Opacity",
+            ),
+            (
+                "parameter-mondrian-effect-builtin-paint-bucket-blend-mode-label",
+                "混合模式",
+                "Blend Mode",
+            ),
+        ] {
+            assert_eq!(zh.text(key), zh_value, "zh-CN key {key}");
+            assert_eq!(en.text(key), en_value, "en-US key {key}");
+        }
+
+        let mut expected_options = BTreeSet::new();
+        for (prefix, options) in [
+            (
+                "fill-selector",
+                &mondrian_effects::PAINT_BUCKET_FILL_SELECTOR_OPTIONS[..],
+            ),
+            ("stroke", &mondrian_effects::PAINT_BUCKET_STROKE_OPTIONS[..]),
+            (
+                "blend-mode",
+                &mondrian_effects::PAINT_BUCKET_BLEND_MODE_OPTIONS[..],
+            ),
+        ] {
+            for option in options {
+                let key = format!(
+                    "parameter-mondrian-effect-paint-bucket-{prefix}-{}",
+                    option.code
+                );
+                assert_eq!(zh.text(&key), option.zh, "zh-CN option {key}");
+                assert_eq!(en.text(&key), option.en, "en-US option {key}");
+                assert!(
+                    pseudo.requested.get_message(&key).is_some(),
+                    "missing Pseudo option {key}"
+                );
+                assert!(
+                    expected_options.insert(key),
+                    "duplicate expected Paint Bucket option key"
+                );
+            }
+        }
+        assert_eq!(expected_options.len(), 34);
+        assert_eq!(
+            mondrian_effects::PAINT_BUCKET_FILL_SELECTOR_OPTIONS.len(),
+            6
+        );
+        assert_eq!(mondrian_effects::PAINT_BUCKET_STROKE_OPTIONS.len(), 5);
+        assert_eq!(mondrian_effects::PAINT_BUCKET_BLEND_MODE_OPTIONS.len(), 23);
+        assert_eq!(
+            zh.text("parameter-mondrian-effect-paint-bucket-blend-mode-1"),
+            "仅填充"
+        );
+        assert_eq!(
+            en.text("parameter-mondrian-effect-paint-bucket-blend-mode-1"),
+            "Fill Only"
+        );
+        assert_eq!(
+            zh.text("parameter-mondrian-effect-paint-bucket-fill-selector-6"),
+            "亮度（项目扩展）"
+        );
+        assert_eq!(
+            en.text("parameter-mondrian-effect-paint-bucket-fill-selector-6"),
+            "Luminance (Project Extension)"
+        );
+
+        for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
+            let keys = catalog
+                .lines()
+                .filter_map(|line| line.split_once(" = ").map(|(key, _)| key))
+                .collect::<BTreeSet<_>>();
+            let actual_options = keys
+                .iter()
+                .filter(|key| key.starts_with("parameter-mondrian-effect-paint-bucket-"))
+                .map(|key| (*key).to_owned())
+                .collect::<BTreeSet<_>>();
+            assert_eq!(
+                actual_options, expected_options,
+                "{locale} Paint Bucket option keys differ from the authoritative option tables"
+            );
+            let paint_bucket_keys = keys
+                .iter()
+                .filter(|key| {
+                    key.starts_with("effect-paint-bucket")
+                        || key.starts_with("parameter-group-paint-bucket")
+                        || key.starts_with("parameter-mondrian-effect-paint-bucket-")
+                        || key.starts_with("parameter-mondrian-effect-builtin-paint-bucket-")
+                })
+                .count();
+            assert_eq!(
+                paint_bucket_keys, 46,
+                "{locale} Paint Bucket key count (2 identity + 10 labels + 34 options)"
+            );
+        }
+
+        assert_eq!(
+            builtin_parameter_group_message_id("油漆桶"),
+            Some("parameter-group-paint-bucket")
+        );
+        assert_eq!(
+            zh.parameter_group_text("mondrian.effect.builtin.paint_bucket.tolerance", "油漆桶"),
+            "油漆桶"
+        );
+        assert_eq!(
+            en.parameter_group_text("mondrian.effect.builtin.paint_bucket.tolerance", "油漆桶"),
+            "Paint Bucket"
         );
     }
 }

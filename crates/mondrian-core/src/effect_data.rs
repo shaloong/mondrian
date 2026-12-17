@@ -343,6 +343,8 @@ pub enum EffectType {
     Equalize,
     /// Correct color casts, tone range, midtones, and blend against the input.
     AutoCorrect,
+    /// Flood-fill a tolerance-matched region and paint it with straight-alpha color.
+    PaintBucket,
 }
 
 impl EffectType {
@@ -418,6 +420,7 @@ impl EffectType {
             Self::AnaglyphStereo => "builtin.anaglyph_stereo".to_string(),
             Self::Equalize => "builtin.equalize".to_string(),
             Self::AutoCorrect => "builtin.auto_correct".to_string(),
+            Self::PaintBucket => "builtin.paint_bucket".to_string(),
             Self::FilmDamage => "builtin.film_damage".to_string(),
             Self::CleanPlate => "builtin.clean_plate".to_string(),
             Self::DeadPixelFixer => "builtin.dead_pixel_fixer".to_string(),
@@ -604,6 +607,7 @@ impl EffectType {
             "builtin.anaglyph_stereo" => Self::AnaglyphStereo,
             "builtin.equalize" => Self::Equalize,
             "builtin.auto_correct" => Self::AutoCorrect,
+            "builtin.paint_bucket" => Self::PaintBucket,
             "builtin.film_damage" => Self::FilmDamage,
             "builtin.clean_plate" => Self::CleanPlate,
             "builtin.dead_pixel_fixer" => Self::DeadPixelFixer,
@@ -793,6 +797,7 @@ impl EffectType {
             Self::AnaglyphStereo => "立体 3D",
             Self::Equalize => "均衡",
             Self::AutoCorrect => "自动校正",
+            Self::PaintBucket => "油漆桶",
             Self::FilmDamage => "胶片损坏",
             Self::CleanPlate => "清洁板",
             Self::DeadPixelFixer => "坏点修复",
@@ -984,6 +989,7 @@ impl EffectType {
             Self::AnaglyphStereo => vec!["通道"],
             Self::Equalize => vec!["颜色", "调色"],
             Self::AutoCorrect => vec!["颜色", "调色"],
+            Self::PaintBucket => vec!["生成器"],
             Self::FilmDamage => vec!["胶片质感"],
             Self::CleanPlate => vec!["抠像"],
             Self::DeadPixelFixer => vec!["修复"],
@@ -1161,6 +1167,7 @@ impl EffectType {
             Self::AnaglyphStereo => "anaglyph_stereo".to_string(),
             Self::Equalize => "equalize".to_string(),
             Self::AutoCorrect => "auto_correct".to_string(),
+            Self::PaintBucket => "paint_bucket".to_string(),
             Self::FilmDamage => "film_damage".to_string(),
             Self::CleanPlate => "clean_plate".to_string(),
             Self::DeadPixelFixer => "dead_pixel_fixer".to_string(),
@@ -1721,6 +1728,7 @@ impl crate::AuthoringFootprint for EffectType {
             Self::AnaglyphStereo => Ok(()),
             Self::Equalize => Ok(()),
             Self::AutoCorrect => Ok(()),
+            Self::PaintBucket => Ok(()),
             Self::FilmDamage => Ok(()),
             Self::CleanPlate => Ok(()),
             Self::DeadPixelFixer => Ok(()),

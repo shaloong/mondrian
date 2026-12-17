@@ -2617,6 +2617,9 @@ pub enum PreparedHeterogeneousEffectWorkError {
     /// Auto Correct admission or Float32 frame execution failed.
     #[error(transparent)]
     AutoCorrect(crate::AutoCorrectError),
+    /// Paint Bucket admission or Float32 frame execution failed.
+    #[error(transparent)]
+    PaintBucket(crate::PaintBucketError),
     /// A Glass node failed while producing its complete CPU materialization.
     #[error("heterogeneous Glass execution failed: {0:?}")]
     Glass(crate::EffectFloatExecutionError),
@@ -3097,6 +3100,7 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         EffectRenderOp::AnaglyphStereo { .. } => 176,
         EffectRenderOp::Equalize { .. } => 177,
         EffectRenderOp::AutoCorrect { .. } => 178,
+        EffectRenderOp::PaintBucket { .. } => 179,
         EffectRenderOp::VectorBlur { .. } => 164,
         EffectRenderOp::LightRays { .. } => 165,
         EffectRenderOp::CameraLensBlur { .. } => 166,
@@ -4157,6 +4161,7 @@ fn execute_cpu_dag_prefix(
                             PreparedHeterogeneousEffectWorkError::ParticleSystem,
                             PreparedHeterogeneousEffectWorkError::OcioColorSpaceTransform,
                             PreparedHeterogeneousEffectWorkError::AutoCorrect,
+                            PreparedHeterogeneousEffectWorkError::PaintBucket,
                         )
                     })?
                 };
@@ -5907,6 +5912,7 @@ fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::PhotoFilter { .. }
             | crate::EffectRenderOp::Equalize { .. }
             | crate::EffectRenderOp::AutoCorrect { .. }
+            | crate::EffectRenderOp::PaintBucket { .. }
             | crate::EffectRenderOp::JpegDamage { .. }
             | crate::EffectRenderOp::Colorama { .. }
             | crate::EffectRenderOp::KeyCleaner { .. }
