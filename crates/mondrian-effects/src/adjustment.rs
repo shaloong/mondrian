@@ -533,6 +533,7 @@ pub(crate) fn apply_render_op(
         | EffectRenderOp::LightingEffects { .. }
         | EffectRenderOp::AdvancedLightning { .. }
         | EffectRenderOp::Paint { .. }
+        | EffectRenderOp::Liquify { .. }
         | EffectRenderOp::DeadPixelFixer { .. }
         | EffectRenderOp::FilmDamage { .. }
         | EffectRenderOp::Glass { .. } => {
@@ -1434,6 +1435,7 @@ pub(crate) fn render_op_tile_scratch_bytes(op: &EffectRenderOp, width: u32, heig
             crate::advanced_lightning::LIGHTNING_CPU_GEOMETRY_BYTES
         }
         EffectRenderOp::Paint { grade } => grade.scratch_bytes(width, height),
+        EffectRenderOp::Liquify { grade } => grade.scratch_bytes(width, height),
         EffectRenderOp::DeadPixelFixer { grade } => grade.scratch_bytes(width, height),
         EffectRenderOp::Glass { .. } | EffectRenderOp::VectorBlur { .. } => {
             crate::GlassHeightPlan::scratch_bytes(crate::EffectFrameExtent::new(width, height))
@@ -1582,6 +1584,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::LightingEffects { .. } => 1,
         EffectRenderOp::AdvancedLightning { .. } => 1,
         EffectRenderOp::Paint { .. } => 2,
+        EffectRenderOp::Liquify { .. } => 1,
         EffectRenderOp::DeadPixelFixer { .. } => 1,
         EffectRenderOp::FilmDamage { .. } => 2,
         // The graph owns the disjoint output raster and charges it directly.
@@ -3288,6 +3291,7 @@ fn apply_render_op_f32_region_impl<E>(
         | EffectRenderOp::LightRays { .. }
         | EffectRenderOp::AdvancedLightning { .. }
         | EffectRenderOp::Paint { .. }
+        | EffectRenderOp::Liquify { .. }
         | EffectRenderOp::DeadPixelFixer { .. }
         | EffectRenderOp::FilmDamage { .. }
         | EffectRenderOp::Custom { .. } => Ok(false),

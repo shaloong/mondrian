@@ -1248,6 +1248,7 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::CameraLensBlur { .. } => "camera_lens_blur",
         EffectRenderOp::AdvancedLightning { .. } => "advanced_lightning",
         EffectRenderOp::Paint { .. } => "paint",
+        EffectRenderOp::Liquify { .. } => "liquify",
         EffectRenderOp::DeadPixelFixer { .. } => "dead_pixel_fixer",
         EffectRenderOp::FilmDamage { .. } => "film_damage",
         EffectRenderOp::LightingEffects { .. } => "lighting_effects",

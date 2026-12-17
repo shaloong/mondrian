@@ -44,6 +44,18 @@ pub fn stamp_centers(path: &[[f32; 2]], tip: Tip) -> Result<Vec<[f32; 2]>, Brush
     if !tip.valid() {
         return Err(BrushError::InvalidTip);
     }
+    let spacing = f64::from(tip.diameter) * f64::from(tip.spacing_percent) * 0.01;
+    spaced_path(path, spacing, tip.smoothing * 0.25)
+}
+
+pub(crate) fn spaced_path(
+    path: &[[f32; 2]],
+    spacing: f64,
+    smoothing: f32,
+) -> Result<Vec<[f32; 2]>, BrushError> {
+    if !spacing.is_finite() || spacing <= 0.0 || !(0.0..=0.25).contains(&smoothing) {
+        return Err(BrushError::InvalidTip);
+    }
     if path.len() > MAX_PATH_POINTS
         || path
             .iter()
@@ -55,8 +67,6 @@ pub fn stamp_centers(path: &[[f32; 2]], tip: Tip) -> Result<Vec<[f32; 2]>, Brush
     let Some(&first) = path.first() else {
         return Ok(Vec::new());
     };
-    let spacing = f64::from(tip.diameter) * f64::from(tip.spacing_percent) * 0.01;
-    let smoothing = tip.smoothing * 0.25;
     let filtered = |index: usize| {
         let point = path[index];
         if index == 0 || index + 1 == path.len() {

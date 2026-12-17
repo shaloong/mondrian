@@ -2,6 +2,7 @@
 
 #[path = "brush.rs"]
 mod brush;
+pub(crate) use brush::spaced_path;
 #[path = "composite.rs"]
 mod composite;
 #[path = "tiles.rs"]

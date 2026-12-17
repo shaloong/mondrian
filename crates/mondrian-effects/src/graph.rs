@@ -3843,6 +3843,7 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         | EffectRenderOp::LightingEffects { .. }
         | EffectRenderOp::AdvancedLightning { .. }
         | EffectRenderOp::Paint { .. }
+        | EffectRenderOp::Liquify { .. }
         | EffectRenderOp::DeadPixelFixer { .. }
         | EffectRenderOp::FilmDamage { .. }
         | EffectRenderOp::DifferenceMatte { .. } => EffectImplementationRequirements {

@@ -2,6 +2,7 @@
 
 mod author;
 mod raster;
+pub(crate) use raster::spaced_path;
 
 use std::hash::{Hash, Hasher};
 

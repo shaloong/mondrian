@@ -38,6 +38,7 @@ pub mod film_damage;
 pub mod glass;
 pub mod light_rays;
 pub mod lighting_effects;
+pub mod liquify;
 pub mod paint;
 mod rgba_mips;
 pub use camera_lens_blur::{

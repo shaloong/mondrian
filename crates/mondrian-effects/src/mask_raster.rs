@@ -19,7 +19,7 @@ use std::{collections::HashMap, sync::Arc};
 const MASK_RASTER_CHECKPOINT_PIXELS: usize = 4_096;
 
 /// Typed failure from Mask geometry preparation or raster execution.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum MaskRasterError {
     /// The generation or owner canceled preparation/raster work.
     #[error("mask rasterization was canceled")]
@@ -392,6 +392,14 @@ impl PreparedMaskRaster {
             rgba.extend_from_slice(&[255, 255, 255, value]);
         }
         Ok(rgba)
+    }
+
+    pub(crate) fn rasterize_alpha_controlled<E>(
+        &self,
+        region: EffectPixelRoi,
+        checkpoint: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Vec<f32>, ControlledMaskRasterError<E>> {
+        self.rasterize_region_controlled(region, checkpoint, |alpha| alpha)
     }
 
     fn rasterize_region_controlled<T, E>(

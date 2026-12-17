@@ -335,6 +335,8 @@ pub enum EffectType {
     OcioColorSpaceTransform,
     /// Convert RGB sample values between two authored ICC profiles.
     ColorProfileConverter,
+    /// Deform the image with ordered Clip-local brush strokes.
+    Liquify,
 }
 
 impl EffectType {
@@ -406,6 +408,7 @@ impl EffectType {
             Self::AdvancedLightning => "builtin.advanced_lightning".to_string(),
             Self::LightingEffects => "builtin.lighting_effects".to_string(),
             Self::Paint => "builtin.paint".to_string(),
+            Self::Liquify => "builtin.liquify".to_string(),
             Self::FilmDamage => "builtin.film_damage".to_string(),
             Self::CleanPlate => "builtin.clean_plate".to_string(),
             Self::DeadPixelFixer => "builtin.dead_pixel_fixer".to_string(),
@@ -588,6 +591,7 @@ impl EffectType {
             "builtin.advanced_lightning" => Self::AdvancedLightning,
             "builtin.lighting_effects" => Self::LightingEffects,
             "builtin.paint" => Self::Paint,
+            "builtin.liquify" => Self::Liquify,
             "builtin.film_damage" => Self::FilmDamage,
             "builtin.clean_plate" => Self::CleanPlate,
             "builtin.dead_pixel_fixer" => Self::DeadPixelFixer,
@@ -773,6 +777,7 @@ impl EffectType {
             Self::AdvancedLightning => "高级闪电",
             Self::LightingEffects => "光照效果",
             Self::Paint => "绘画",
+            Self::Liquify => "液化",
             Self::FilmDamage => "胶片损坏",
             Self::CleanPlate => "清洁板",
             Self::DeadPixelFixer => "坏点修复",
@@ -960,6 +965,7 @@ impl EffectType {
             Self::AdvancedLightning => vec!["光效"],
             Self::LightingEffects => vec!["光效"],
             Self::Paint => vec!["风格化"],
+            Self::Liquify => vec!["变形"],
             Self::FilmDamage => vec!["胶片质感"],
             Self::CleanPlate => vec!["抠像"],
             Self::DeadPixelFixer => vec!["修复"],
@@ -1133,6 +1139,7 @@ impl EffectType {
             Self::AdvancedLightning => "advanced_lightning".to_string(),
             Self::LightingEffects => "lighting_effects".to_string(),
             Self::Paint => "paint".to_string(),
+            Self::Liquify => "liquify".to_string(),
             Self::FilmDamage => "film_damage".to_string(),
             Self::CleanPlate => "clean_plate".to_string(),
             Self::DeadPixelFixer => "dead_pixel_fixer".to_string(),
@@ -1689,6 +1696,7 @@ impl crate::AuthoringFootprint for EffectType {
             Self::AdvancedLightning => Ok(()),
             Self::LightingEffects => Ok(()),
             Self::Paint => Ok(()),
+            Self::Liquify => Ok(()),
             Self::FilmDamage => Ok(()),
             Self::CleanPlate => Ok(()),
             Self::DeadPixelFixer => Ok(()),

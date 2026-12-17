@@ -2632,6 +2632,9 @@ pub enum PreparedHeterogeneousEffectWorkError {
     /// The Paint node could not produce a full Float32 raster.
     #[error("heterogeneous Paint execution failed: {0:?}")]
     Paint(crate::EffectFloatExecutionError),
+    /// The Liquify node could not produce a full Float32 raster.
+    #[error("heterogeneous Liquify execution failed: {0:?}")]
+    Liquify(crate::EffectFloatExecutionError),
     /// The repair node could not produce a full Float32 raster.
     #[error("heterogeneous Dead Pixel Fixer execution failed: {0:?}")]
     DeadPixelFixer(crate::EffectFloatExecutionError),
@@ -3094,6 +3097,7 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         EffectRenderOp::AdvancedLightning { .. } => 167,
         EffectRenderOp::LightingEffects { .. } => 168,
         EffectRenderOp::Paint { .. } => 169,
+        EffectRenderOp::Liquify { .. } => 175,
         EffectRenderOp::FilmDamage { .. } => 170,
         EffectRenderOp::CleanPlate { .. } => 171,
         EffectRenderOp::DeadPixelFixer { .. } => 172,
@@ -3969,6 +3973,13 @@ fn execute_cpu_dag_prefix(
                 let result = crate::paint::execute_paint_node(primary, extent, &grade, control);
                 heterogeneous_processor_checkpoint(control, generation)?;
                 result.map_err(PreparedHeterogeneousEffectWorkError::Paint)?
+            }
+            EffectGraphNodeKind::UnaryEffect { op: EffectRenderOp::Liquify { grade }, .. }
+            | EffectGraphNodeKind::DomainEffect { op: EffectRenderOp::Liquify { grade }, .. } => {
+                let primary = take_single_cpu_input(&mut inputs, dispatch.node)?;
+                let result = crate::liquify::execute_liquify_node(primary, extent, &grade, control);
+                heterogeneous_processor_checkpoint(control, generation)?;
+                result.map_err(PreparedHeterogeneousEffectWorkError::Liquify)?
             }
             EffectGraphNodeKind::UnaryEffect {
                 op: EffectRenderOp::DeadPixelFixer { grade },
@@ -5928,6 +5939,7 @@ fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::CameraLensBlur { .. }
             | crate::EffectRenderOp::AdvancedLightning { .. }
             | crate::EffectRenderOp::Paint { .. }
+            | crate::EffectRenderOp::Liquify { .. }
             | crate::EffectRenderOp::DeadPixelFixer { .. }
             | crate::EffectRenderOp::FilmDamage { .. }
             | crate::EffectRenderOp::LightingEffects { .. }
