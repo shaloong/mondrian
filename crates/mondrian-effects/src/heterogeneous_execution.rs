@@ -3092,6 +3092,7 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         EffectRenderOp::Calculations { .. } => 162,
         EffectRenderOp::SetChannels { .. } => 163,
         EffectRenderOp::AnaglyphStereo { .. } => 176,
+        EffectRenderOp::Equalize { .. } => 177,
         EffectRenderOp::VectorBlur { .. } => 164,
         EffectRenderOp::LightRays { .. } => 165,
         EffectRenderOp::CameraLensBlur { .. } => 166,
@@ -5899,6 +5900,7 @@ fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::Fractal { .. }
             | crate::EffectRenderOp::RemoveColorMatting { .. }
             | crate::EffectRenderOp::PhotoFilter { .. }
+            | crate::EffectRenderOp::Equalize { .. }
             | crate::EffectRenderOp::JpegDamage { .. }
             | crate::EffectRenderOp::Colorama { .. }
             | crate::EffectRenderOp::KeyCleaner { .. }

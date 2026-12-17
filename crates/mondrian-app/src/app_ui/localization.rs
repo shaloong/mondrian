@@ -493,6 +493,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "降噪混合" => Some("parameter-group-denoise-blend"),
         "降噪预览区域" => Some("parameter-group-denoise-preview"),
         "立体 3D" => Some("parameter-group-anaglyph-stereo"),
+        "色调均化" => Some("parameter-group-equalize"),
         _ => None,
     }
 }

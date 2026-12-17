@@ -422,6 +422,12 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
+        EffectRenderOp::Equalize { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "equalize",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::JpegDamage { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: "jpeg_damage",
@@ -1511,6 +1517,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::Fractal { .. } => 0,
         EffectRenderOp::RemoveColorMatting { .. } => 0,
         EffectRenderOp::PhotoFilter { .. } => 0,
+        EffectRenderOp::Equalize { .. } => 0,
         EffectRenderOp::JpegDamage { .. } => 0,
         EffectRenderOp::Colorama { .. } => 0,
         EffectRenderOp::ChannelCombiner { .. } => 0,
@@ -2308,6 +2315,18 @@ fn apply_render_op_f32_region_impl<E>(
         EffectRenderOp::PhotoFilter { grade } => {
             crate::photo_filter::apply_photo_filter_f32_controlled(working, grade, checkpoint)?;
             Ok(true)
+        }
+        // Equalize histograms the entire raster, so a partial region must not be
+        // lowered through the unary region path.
+        EffectRenderOp::Equalize { grade } => {
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
+            crate::equalize::apply_equalize_f32_controlled(
+                working.as_mut_slice(),
+                grade,
+                checkpoint,
+            )
         }
         EffectRenderOp::JpegDamage { grade } => {
             crate::jpeg_damage::apply_jpeg_damage_f32_region_controlled(

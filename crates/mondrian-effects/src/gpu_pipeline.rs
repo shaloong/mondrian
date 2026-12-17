@@ -2282,6 +2282,25 @@ mod tests {
     }
 
     #[test]
+    fn equalize_is_a_full_frame_cpu_only_operation_without_gpu_admission() {
+        let op = EffectRenderOp::Equalize { grade: crate::EqualizeGrade::default() };
+        assert!(crate::spatial_pass_for(&op).is_none());
+        assert_eq!(crate::adjustment::render_op_f32_scratch_frames(&op), 0);
+
+        let mut builder = EffectGraphBuilderState::new();
+        builder.append_unary(op);
+        let error = lower_effect_graph_to_gpu_pipeline(&compile(builder))
+            .expect_err("equalize is not admitted on GPU");
+        assert!(
+            matches!(
+                error,
+                EffectGpuPlanBlocker::NodeExecutionModeNotAdmitted { .. }
+            ),
+            "equalize must stop at CPU-only admission, got: {error:?}"
+        );
+    }
+
+    #[test]
     fn eyedropper_fill_stays_cpu_only_and_has_no_spatial_pass() {
         let grade = crate::EyedropperFillGrade::new(
             [128.0, 128.0],

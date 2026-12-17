@@ -3431,6 +3431,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::Fractal { .. } => "fractal",
         EffectRenderOp::RemoveColorMatting { .. } => "remove_color_matting",
         EffectRenderOp::PhotoFilter { .. } => "photo_filter",
+        EffectRenderOp::Equalize { .. } => "equalize",
         EffectRenderOp::JpegDamage { .. } => "jpeg_damage",
         EffectRenderOp::Colorama { .. } => "colorama",
         EffectRenderOp::ChannelCombiner { .. } => "channel_combiner",

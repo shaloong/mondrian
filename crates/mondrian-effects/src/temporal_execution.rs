@@ -4178,6 +4178,7 @@ fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::Fractal { .. } => "fractal",
         crate::EffectRenderOp::RemoveColorMatting { .. } => "remove_color_matting",
         crate::EffectRenderOp::PhotoFilter { .. } => "photo_filter",
+        crate::EffectRenderOp::Equalize { .. } => "equalize",
         crate::EffectRenderOp::JpegDamage { .. } => "jpeg_damage",
         crate::EffectRenderOp::Colorama { .. } => "colorama",
         crate::EffectRenderOp::ChannelCombiner { .. } => "channel_combiner",

@@ -166,6 +166,7 @@ pub mod dust_scratches;
 pub mod echo;
 pub mod effect;
 pub mod emboss;
+pub mod equalize;
 pub mod film_look;
 pub mod find_edges;
 pub mod flip;
@@ -1042,6 +1043,10 @@ pub use echo::{
 };
 pub use emboss::{
     EmbossError, EmbossGrade, EMBOSS_HALO_PIXELS, EMBOSS_MAX_CONTRAST_PERCENT, EMBOSS_MAX_RELIEF,
+};
+pub use equalize::{
+    equalize_frame_f32, EqualizeError, EqualizeGrade, EqualizeMode, EQUALIZE_DEFAULT_AMOUNT,
+    EQUALIZE_MAX_AMOUNT, EQUALIZE_MIN_AMOUNT,
 };
 pub use film_look::{
     film_look_frame_f32, FilmLookError, FilmLookGpuControls, FilmLookGrade, FilmLookParameters,

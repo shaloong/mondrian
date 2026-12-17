@@ -1657,6 +1657,11 @@ pub enum EffectRenderOp {
     BlankingFill {
         grade: crate::BlankingFillGrade,
     },
+    /// Whole-frame tonal equalization over an 8-bit quantized histogram.
+    Equalize {
+        /// The histogram mode and post-equalization blend amount.
+        grade: crate::EqualizeGrade,
+    },
     Lut3D {
         lut: Arc<PreparedLut3D>,
         intensity: f32,
@@ -2204,6 +2209,9 @@ impl std::fmt::Debug for EffectRenderOp {
                 .finish(),
             Self::VideoCollage { grade } => {
                 formatter.debug_struct("VideoCollage").field("grade", grade).finish()
+            }
+            Self::Equalize { grade } => {
+                formatter.debug_struct("Equalize").field("grade", grade).finish()
             }
             Self::Lut3D { lut, intensity } => formatter
                 .debug_struct("Lut3D")
@@ -3608,6 +3616,10 @@ impl EffectRenderOp {
                 lut.semantic_fingerprint().hash(state);
                 intensity.to_bits().hash(state);
             }
+            EffectRenderOp::Equalize { grade } => {
+                177u8.hash(state);
+                grade.hash_signature(state);
+            }
             EffectRenderOp::Custom { key, params, cache_key, cache_policy, processor } => {
                 7u8.hash(state);
                 key.hash(state);
@@ -3686,6 +3698,7 @@ impl EffectRenderOp {
             EffectRenderOp::DropShadow { .. } => 6,
             EffectRenderOp::FindEdges { .. } => 4,
             EffectRenderOp::Threshold { .. } => 1,
+            EffectRenderOp::Equalize { .. } => 2,
             EffectRenderOp::Tint { .. } => 1,
             EffectRenderOp::Vibrance { .. } => 1,
             EffectRenderOp::Tritone { .. } => 1,
@@ -4367,7 +4380,7 @@ impl EffectDefinition {
     }
 }
 
-fn builtin_effect_types() -> [EffectType; 178] {
+fn builtin_effect_types() -> [EffectType; 179] {
     [
         EffectType::BasicCorrection,
         EffectType::WhiteBalance,
@@ -4527,6 +4540,7 @@ fn builtin_effect_types() -> [EffectType; 178] {
         EffectType::Calculations,
         EffectType::SetChannels,
         EffectType::AnaglyphStereo,
+        EffectType::Equalize,
         EffectType::VectorBlur,
         EffectType::LightRays,
         EffectType::CameraLensBlur,
@@ -6089,6 +6103,38 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                 Some(crate::THRESHOLD_MIN_LEVEL as f64),
                 Some(crate::THRESHOLD_MAX_LEVEL as f64),
                 Some(0.01),
+            );
+        }
+        EffectType::Equalize => {
+            let default_mode = crate::EqualizeMode::default();
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "mode",
+                "色调均化",
+                "色调均化",
+                default_mode.as_key(),
+                crate::EqualizeMode::ALL
+                    .into_iter()
+                    .map(|mode| {
+                        ParameterEnumOption::new(
+                            mode.as_key(),
+                            mode.label(),
+                            format!("mondrian.effect.equalize.mode.{}", mode.as_key()),
+                        )
+                    })
+                    .collect(),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "amount",
+                "色调均化",
+                "色调均化量",
+                PropertyValue::Float(crate::EQUALIZE_DEFAULT_AMOUNT),
+                Some(crate::EQUALIZE_MIN_AMOUNT as f64),
+                Some(crate::EQUALIZE_MAX_AMOUNT as f64),
+                Some(0.1),
             );
         }
         EffectType::Tint => {
@@ -19979,6 +20025,12 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
         },
+        EffectType::Equalize => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32,
+            // Equalization histograms and applies over the complete raster.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
         EffectType::Bulge => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32,
             roi_propagation: EffectRoiPropagation::FullFrame,
@@ -29992,6 +30044,40 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
                 Ok(())
             }))
         }
+        EffectType::Equalize => {
+            let mode_id = builtin_parameter_id(effect_type, "mode");
+            let amount_id = builtin_parameter_id(effect_type, "amount");
+            Some(Arc::new(move |effect, context, graph| {
+                let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason,
+                };
+                let mode = match effect.evaluate_parameter(&mode_id, context.time) {
+                    Some(PropertyValue::Enum(key)) => crate::EqualizeMode::from_key(&key)
+                        .ok_or_else(|| {
+                            invalid(format!("equalize mode `{key}` is not a declared option"))
+                        })?,
+                    Some(_) => {
+                        return Err(invalid("equalize mode must be an enumeration".to_owned()));
+                    }
+                    None => crate::EqualizeMode::default(),
+                };
+                let amount = match effect.evaluate_parameter(&amount_id, context.time) {
+                    Some(PropertyValue::Float(value)) => value,
+                    Some(_) => {
+                        return Err(invalid("equalize amount must be a number".to_owned()));
+                    }
+                    None => crate::EQUALIZE_DEFAULT_AMOUNT,
+                };
+                let grade = crate::EqualizeGrade::new(mode, amount)
+                    .map_err(|error| invalid(error.to_string()))?;
+                if !grade.is_identity() {
+                    graph.append_unary(EffectRenderOp::Equalize { grade });
+                }
+                Ok(())
+            }))
+        }
         EffectType::JpegDamage => {
             let quality_id = builtin_parameter_id(effect_type, "quality");
             let resolution_id = builtin_parameter_id(effect_type, "resolution");
@@ -30483,6 +30569,7 @@ fn builtin_display_name(effect_type: &EffectType) -> &'static str {
         EffectType::ChangeToColor => "定向改色",
         EffectType::RemoveColorMatting => "移除颜色遮罩",
         EffectType::PhotoFilter => "照片滤镜",
+        EffectType::Equalize => "均衡",
         EffectType::JpegDamage => "JPEG 损坏",
         EffectType::Colorama => "色光",
         EffectType::ChannelCombiner => "通道合成器",
@@ -31977,6 +32064,7 @@ mod tests {
             EffectType::Calculations,
             EffectType::SetChannels,
             EffectType::AnaglyphStereo,
+            EffectType::Equalize,
             EffectType::VectorBlur,
             EffectType::LightRays,
             EffectType::CameraLensBlur,
