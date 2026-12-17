@@ -98,6 +98,7 @@ pub use float_frame::{
     EffectFloatFrameError, EffectFloatFrameView,
 };
 pub use float_working_set::estimate_compiled_float_raster_working_bytes;
+pub mod auto_correct;
 pub mod basic_3d;
 pub mod bilateral_blur;
 pub use bilateral_blur::{
@@ -358,6 +359,17 @@ pub use adjustment::{
 pub use arithmetic::{
     arithmetic_frame_f32, ArithmeticError, ArithmeticGrade, ArithmeticOperator,
     ARITHMETIC_MAX_VALUE, ARITHMETIC_MIN_VALUE, ARITHMETIC_OPERATOR_COUNT,
+};
+pub use auto_correct::{
+    auto_correct_frame_f32, AutoCorrectError, AutoCorrectGrade,
+    AUTO_CORRECT_DEFAULT_BLEND_WITH_ORIGINAL, AUTO_CORRECT_DEFAULT_NEUTRAL_MIDTONES,
+    AUTO_CORRECT_DEFAULT_SCENE_DETECTION, AUTO_CORRECT_DEFAULT_TEMPORAL_SMOOTHING,
+    AUTO_CORRECT_DEFAULT_TRIM_BLACK, AUTO_CORRECT_DEFAULT_TRIM_WHITE,
+    AUTO_CORRECT_MAX_BLEND_WITH_ORIGINAL, AUTO_CORRECT_MAX_NEUTRAL_MIDTONES,
+    AUTO_CORRECT_MAX_SCENE_DETECTION, AUTO_CORRECT_MAX_TEMPORAL_SMOOTHING,
+    AUTO_CORRECT_MAX_TRIM_BLACK, AUTO_CORRECT_MAX_TRIM_WHITE, AUTO_CORRECT_MIN_BLEND_WITH_ORIGINAL,
+    AUTO_CORRECT_MIN_NEUTRAL_MIDTONES, AUTO_CORRECT_MIN_SCENE_DETECTION,
+    AUTO_CORRECT_MIN_TEMPORAL_SMOOTHING, AUTO_CORRECT_MIN_TRIM_BLACK, AUTO_CORRECT_MIN_TRIM_WHITE,
 };
 pub use basic_3d::{
     basic_3d_frame_f32, Basic3DError, Basic3DGrade, BASIC_3D_MAX_ANGLE, BASIC_3D_MAX_DISTANCE,

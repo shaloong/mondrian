@@ -494,6 +494,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "降噪预览区域" => Some("parameter-group-denoise-preview"),
         "立体 3D" => Some("parameter-group-anaglyph-stereo"),
         "色调均化" => Some("parameter-group-equalize"),
+        "自动校正" => Some("parameter-group-auto-correct"),
         _ => None,
     }
 }
@@ -1653,5 +1654,128 @@ mod tests {
                 "opaque reason survives every requested locale including pseudo"
             );
         }
+    }
+
+    #[test]
+    fn i07_auto_correct_localization_is_complete_utf8_lf_and_ordered_in_both_locales() {
+        use std::collections::BTreeSet;
+
+        const KEYS: [&str; 8] = [
+            "effect-auto-correct",
+            "parameter-group-auto-correct",
+            "parameter-mondrian-effect-builtin-auto-correct-temporal-smoothing-label",
+            "parameter-mondrian-effect-builtin-auto-correct-scene-detection-label",
+            "parameter-mondrian-effect-builtin-auto-correct-trim-black-label",
+            "parameter-mondrian-effect-builtin-auto-correct-trim-white-label",
+            "parameter-mondrian-effect-builtin-auto-correct-neutral-midtones-label",
+            "parameter-mondrian-effect-builtin-auto-correct-blend-with-original-label",
+        ];
+        const ZH_VALUES: [&str; 8] = [
+            "自动校正",
+            "自动校正",
+            "瞬时平滑（秒）",
+            "场景检测",
+            "修剪黑色",
+            "修剪白色",
+            "对齐中性中间调",
+            "与原始图像混合",
+        ];
+        const EN_VALUES: [&str; 8] = [
+            "Auto Correct",
+            "Auto Correct",
+            "Temporal Smoothing (seconds)",
+            "Scene Detection",
+            "Trim Black",
+            "Trim White",
+            "Neutralize Midtones",
+            "Blend with Original",
+        ];
+        let mut key_sets = Vec::new();
+        for (locale, catalog, values) in [
+            (AppUiLocale::ZhCn, ZH_CN_CATALOG, ZH_VALUES),
+            (AppUiLocale::EnUs, EN_US_CATALOG, EN_VALUES),
+        ] {
+            assert_eq!(
+                std::str::from_utf8(catalog.as_bytes()).expect("UTF-8 catalog"),
+                catalog
+            );
+            assert!(!catalog.starts_with('\u{feff}'), "catalog has a BOM");
+            assert!(!catalog.contains('\r'), "catalog is not LF-only");
+            assert!(catalog.ends_with('\n'), "catalog lacks its final LF");
+            assert!(!catalog.ends_with("\n\n"), "catalog has a blank tail");
+            let lines = catalog.lines().collect::<Vec<_>>();
+            let tail = &lines[lines.len() - KEYS.len()..];
+            assert_eq!(
+                tail.iter()
+                    .map(|line| line.split_once(" = ").expect("key/value line").0)
+                    .collect::<Vec<_>>(),
+                KEYS
+            );
+            for (line, (key, expected)) in tail.iter().zip(KEYS.iter().zip(values)) {
+                assert_eq!(*line, format!("{key} = {expected}"));
+            }
+            let ids = catalog
+                .lines()
+                .filter_map(|line| {
+                    let (key, _) = line.split_once('=')?;
+                    let key = key.trim();
+                    (!key.is_empty()
+                        && key.bytes().all(|byte| {
+                            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+                        }))
+                    .then_some(key)
+                })
+                .collect::<BTreeSet<_>>();
+            for key in KEYS {
+                assert!(ids.contains(key), "missing key {key} in {locale:?}");
+            }
+            let localizer = Localizer::new(locale).expect("catalog");
+            for (key, expected) in KEYS.iter().zip(values) {
+                assert_eq!(localizer.text(key), expected);
+                assert!(
+                    localizer.requested.get_message(key).is_some(),
+                    "missing {locale:?} message {key}"
+                );
+            }
+            key_sets.push(ids);
+        }
+        assert_eq!(key_sets[0], key_sets[1], "catalog key sets diverged");
+        let auto_correct_keys = key_sets[0]
+            .iter()
+            .filter(|key| {
+                key.starts_with("effect-auto-correct")
+                    || key.starts_with("parameter-group-auto-correct")
+                    || key.starts_with("parameter-mondrian-effect-builtin-auto-correct-")
+            })
+            .count();
+        assert_eq!(auto_correct_keys, 8);
+        let universe = mondrian_effects::effect_library_types()
+            .into_iter()
+            .filter(|effect_type| effect_type.key().starts_with("builtin."))
+            .map(|effect_type| effect_type.key())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(universe.len(), 180);
+        assert!(universe.contains("builtin.auto_correct"));
+
+        assert_eq!(
+            builtin_parameter_group_message_id("自动校正"),
+            Some("parameter-group-auto-correct")
+        );
+        let chinese = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
+        assert_eq!(
+            chinese.parameter_group_text(
+                "mondrian.effect.builtin.auto_correct.temporal_smoothing",
+                "自动校正"
+            ),
+            "自动校正"
+        );
+        let english = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
+        assert_eq!(
+            english.parameter_group_text(
+                "mondrian.effect.builtin.auto_correct.temporal_smoothing",
+                "自动校正"
+            ),
+            "Auto Correct"
+        );
     }
 }

@@ -1662,6 +1662,11 @@ pub enum EffectRenderOp {
         /// The histogram mode and post-equalization blend amount.
         grade: crate::EqualizeGrade,
     },
+    /// Whole-frame automatic color and tonal correction.
+    AutoCorrect {
+        /// The six per-frame correction controls.
+        grade: crate::AutoCorrectGrade,
+    },
     Lut3D {
         lut: Arc<PreparedLut3D>,
         intensity: f32,
@@ -2212,6 +2217,9 @@ impl std::fmt::Debug for EffectRenderOp {
             }
             Self::Equalize { grade } => {
                 formatter.debug_struct("Equalize").field("grade", grade).finish()
+            }
+            Self::AutoCorrect { grade } => {
+                formatter.debug_struct("AutoCorrect").field("grade", grade).finish()
             }
             Self::Lut3D { lut, intensity } => formatter
                 .debug_struct("Lut3D")
@@ -3620,6 +3628,10 @@ impl EffectRenderOp {
                 177u8.hash(state);
                 grade.hash_signature(state);
             }
+            EffectRenderOp::AutoCorrect { grade } => {
+                178u8.hash(state);
+                grade.hash_signature(state);
+            }
             EffectRenderOp::Custom { key, params, cache_key, cache_policy, processor } => {
                 7u8.hash(state);
                 key.hash(state);
@@ -3699,6 +3711,7 @@ impl EffectRenderOp {
             EffectRenderOp::FindEdges { .. } => 4,
             EffectRenderOp::Threshold { .. } => 1,
             EffectRenderOp::Equalize { .. } => 2,
+            EffectRenderOp::AutoCorrect { .. } => 2,
             EffectRenderOp::Tint { .. } => 1,
             EffectRenderOp::Vibrance { .. } => 1,
             EffectRenderOp::Tritone { .. } => 1,
@@ -4380,7 +4393,7 @@ impl EffectDefinition {
     }
 }
 
-fn builtin_effect_types() -> [EffectType; 179] {
+fn builtin_effect_types() -> [EffectType; 180] {
     [
         EffectType::BasicCorrection,
         EffectType::WhiteBalance,
@@ -4541,6 +4554,7 @@ fn builtin_effect_types() -> [EffectType; 179] {
         EffectType::SetChannels,
         EffectType::AnaglyphStereo,
         EffectType::Equalize,
+        EffectType::AutoCorrect,
         EffectType::VectorBlur,
         EffectType::LightRays,
         EffectType::CameraLensBlur,
@@ -6134,6 +6148,74 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                 PropertyValue::Float(crate::EQUALIZE_DEFAULT_AMOUNT),
                 Some(crate::EQUALIZE_MIN_AMOUNT as f64),
                 Some(crate::EQUALIZE_MAX_AMOUNT as f64),
+                Some(0.1),
+            );
+        }
+        EffectType::AutoCorrect => {
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "temporal_smoothing",
+                "自动校正",
+                "瞬时平滑（秒）",
+                PropertyValue::Float(crate::AUTO_CORRECT_DEFAULT_TEMPORAL_SMOOTHING),
+                Some(crate::AUTO_CORRECT_MIN_TEMPORAL_SMOOTHING as f64),
+                Some(crate::AUTO_CORRECT_MAX_TEMPORAL_SMOOTHING as f64),
+                Some(0.01),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "scene_detection",
+                "自动校正",
+                "场景检测",
+                PropertyValue::Float(crate::AUTO_CORRECT_DEFAULT_SCENE_DETECTION),
+                Some(crate::AUTO_CORRECT_MIN_SCENE_DETECTION as f64),
+                Some(crate::AUTO_CORRECT_MAX_SCENE_DETECTION as f64),
+                Some(0.01),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "trim_black",
+                "自动校正",
+                "修剪黑色",
+                PropertyValue::Float(crate::AUTO_CORRECT_DEFAULT_TRIM_BLACK),
+                Some(crate::AUTO_CORRECT_MIN_TRIM_BLACK as f64),
+                Some(crate::AUTO_CORRECT_MAX_TRIM_BLACK as f64),
+                Some(0.01),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "trim_white",
+                "自动校正",
+                "修剪白色",
+                PropertyValue::Float(crate::AUTO_CORRECT_DEFAULT_TRIM_WHITE),
+                Some(crate::AUTO_CORRECT_MIN_TRIM_WHITE as f64),
+                Some(crate::AUTO_CORRECT_MAX_TRIM_WHITE as f64),
+                Some(0.01),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "neutral_midtones",
+                "自动校正",
+                "对齐中性中间调",
+                PropertyValue::Float(crate::AUTO_CORRECT_DEFAULT_NEUTRAL_MIDTONES),
+                Some(crate::AUTO_CORRECT_MIN_NEUTRAL_MIDTONES as f64),
+                Some(crate::AUTO_CORRECT_MAX_NEUTRAL_MIDTONES as f64),
+                Some(0.01),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "blend_with_original",
+                "自动校正",
+                "与原始图像混合",
+                PropertyValue::Float(crate::AUTO_CORRECT_DEFAULT_BLEND_WITH_ORIGINAL),
+                Some(crate::AUTO_CORRECT_MIN_BLEND_WITH_ORIGINAL as f64),
+                Some(crate::AUTO_CORRECT_MAX_BLEND_WITH_ORIGINAL as f64),
                 Some(0.1),
             );
         }
@@ -18799,6 +18881,12 @@ fn lut_processing_domain(key: &str) -> Option<EffectColorDomain> {
 
 fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> ParameterUnit {
     match (effect_type, parameter) {
+        (EffectType::AutoCorrect, "temporal_smoothing") => ParameterUnit::TimelineTime,
+        (EffectType::AutoCorrect, "scene_detection") => ParameterUnit::Unitless,
+        (EffectType::AutoCorrect, "trim_black" | "trim_white" | "blend_with_original") => {
+            ParameterUnit::Percent
+        }
+        (EffectType::AutoCorrect, "neutral_midtones") => ParameterUnit::Normalized,
         (EffectType::Timewarp, "speed") => ParameterUnit::Percent,
         (EffectType::ParticleSystem, "emitter_position") => ParameterUnit::Normalized,
         (EffectType::Stabilizer, "smoothness" | "max_zoom" | "additional_zoom") => {
@@ -20028,6 +20116,12 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         EffectType::Equalize => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32,
             // Equalization histograms and applies over the complete raster.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::AutoCorrect => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32,
+            // Auto Correct histograms and applies over the complete raster.
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
         },
@@ -30078,6 +30172,69 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
                 Ok(())
             }))
         }
+        EffectType::AutoCorrect => {
+            let temporal_smoothing_id = builtin_parameter_id(effect_type, "temporal_smoothing");
+            let scene_detection_id = builtin_parameter_id(effect_type, "scene_detection");
+            let trim_black_id = builtin_parameter_id(effect_type, "trim_black");
+            let trim_white_id = builtin_parameter_id(effect_type, "trim_white");
+            let neutral_midtones_id = builtin_parameter_id(effect_type, "neutral_midtones");
+            let blend_with_original_id = builtin_parameter_id(effect_type, "blend_with_original");
+            Some(Arc::new(move |effect, context, graph| {
+                let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason,
+                };
+                let number = |id: &ParameterId,
+                              name: &str,
+                              fallback: f32|
+                 -> Result<f32, EffectGraphBuildError> {
+                    match effect.evaluate_parameter(id, context.time) {
+                        Some(PropertyValue::Float(value)) => Ok(value),
+                        Some(_) => Err(invalid(format!("auto correct {name} must be a number"))),
+                        None => Ok(fallback),
+                    }
+                };
+                let grade = crate::AutoCorrectGrade::new(
+                    number(
+                        &temporal_smoothing_id,
+                        "temporal_smoothing",
+                        crate::AUTO_CORRECT_DEFAULT_TEMPORAL_SMOOTHING,
+                    )?,
+                    number(
+                        &scene_detection_id,
+                        "scene_detection",
+                        crate::AUTO_CORRECT_DEFAULT_SCENE_DETECTION,
+                    )?,
+                    number(
+                        &trim_black_id,
+                        "trim_black",
+                        crate::AUTO_CORRECT_DEFAULT_TRIM_BLACK,
+                    )?,
+                    number(
+                        &trim_white_id,
+                        "trim_white",
+                        crate::AUTO_CORRECT_DEFAULT_TRIM_WHITE,
+                    )?,
+                    number(
+                        &neutral_midtones_id,
+                        "neutral_midtones",
+                        crate::AUTO_CORRECT_DEFAULT_NEUTRAL_MIDTONES,
+                    )?,
+                    number(
+                        &blend_with_original_id,
+                        "blend_with_original",
+                        crate::AUTO_CORRECT_DEFAULT_BLEND_WITH_ORIGINAL,
+                    )?,
+                )
+                .map_err(|error| invalid(error.to_string()))?;
+                grade.execution_admission().map_err(|error| invalid(error.to_string()))?;
+                if !grade.is_identity() {
+                    graph.append_unary(EffectRenderOp::AutoCorrect { grade });
+                }
+                Ok(())
+            }))
+        }
         EffectType::JpegDamage => {
             let quality_id = builtin_parameter_id(effect_type, "quality");
             let resolution_id = builtin_parameter_id(effect_type, "resolution");
@@ -30570,6 +30727,7 @@ fn builtin_display_name(effect_type: &EffectType) -> &'static str {
         EffectType::RemoveColorMatting => "移除颜色遮罩",
         EffectType::PhotoFilter => "照片滤镜",
         EffectType::Equalize => "均衡",
+        EffectType::AutoCorrect => "自动校正",
         EffectType::JpegDamage => "JPEG 损坏",
         EffectType::Colorama => "色光",
         EffectType::ChannelCombiner => "通道合成器",
@@ -32065,6 +32223,7 @@ mod tests {
             EffectType::SetChannels,
             EffectType::AnaglyphStereo,
             EffectType::Equalize,
+            EffectType::AutoCorrect,
             EffectType::VectorBlur,
             EffectType::LightRays,
             EffectType::CameraLensBlur,

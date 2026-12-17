@@ -2614,6 +2614,9 @@ pub enum PreparedHeterogeneousEffectWorkError {
     /// A frozen named OCIO processor failed.
     #[error(transparent)]
     OcioColorSpaceTransform(crate::OcioColorSpaceTransformError),
+    /// Auto Correct admission or Float32 frame execution failed.
+    #[error(transparent)]
+    AutoCorrect(crate::AutoCorrectError),
     /// A Glass node failed while producing its complete CPU materialization.
     #[error("heterogeneous Glass execution failed: {0:?}")]
     Glass(crate::EffectFloatExecutionError),
@@ -3093,6 +3096,7 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         EffectRenderOp::SetChannels { .. } => 163,
         EffectRenderOp::AnaglyphStereo { .. } => 176,
         EffectRenderOp::Equalize { .. } => 177,
+        EffectRenderOp::AutoCorrect { .. } => 178,
         EffectRenderOp::VectorBlur { .. } => 164,
         EffectRenderOp::LightRays { .. } => 165,
         EffectRenderOp::CameraLensBlur { .. } => 166,
@@ -4152,6 +4156,7 @@ fn execute_cpu_dag_prefix(
                             PreparedHeterogeneousEffectWorkError::MaskPathStroke,
                             PreparedHeterogeneousEffectWorkError::ParticleSystem,
                             PreparedHeterogeneousEffectWorkError::OcioColorSpaceTransform,
+                            PreparedHeterogeneousEffectWorkError::AutoCorrect,
                         )
                     })?
                 };
@@ -5901,6 +5906,7 @@ fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::RemoveColorMatting { .. }
             | crate::EffectRenderOp::PhotoFilter { .. }
             | crate::EffectRenderOp::Equalize { .. }
+            | crate::EffectRenderOp::AutoCorrect { .. }
             | crate::EffectRenderOp::JpegDamage { .. }
             | crate::EffectRenderOp::Colorama { .. }
             | crate::EffectRenderOp::KeyCleaner { .. }

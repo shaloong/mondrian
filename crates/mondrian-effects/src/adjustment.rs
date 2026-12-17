@@ -428,6 +428,12 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
+        EffectRenderOp::AutoCorrect { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "auto_correct",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::JpegDamage { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: "jpeg_damage",
@@ -1518,6 +1524,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::RemoveColorMatting { .. } => 0,
         EffectRenderOp::PhotoFilter { .. } => 0,
         EffectRenderOp::Equalize { .. } => 0,
+        EffectRenderOp::AutoCorrect { .. } => 0,
         EffectRenderOp::JpegDamage { .. } => 0,
         EffectRenderOp::Colorama { .. } => 0,
         EffectRenderOp::ChannelCombiner { .. } => 0,
@@ -1830,6 +1837,7 @@ pub(crate) enum ControlledRenderOpF32Error<E> {
     MaskPathStroke(crate::mask_path_stroke::MaskPathStrokeError),
     ParticleSystem(crate::particle_system::ParticleError),
     OcioColorSpaceTransform(crate::OcioColorSpaceTransformError),
+    AutoCorrect(crate::AutoCorrectError),
     Frame(crate::EffectFloatFrameError),
     Checkpoint(E),
 }
@@ -1846,6 +1854,7 @@ impl<E> ControlledRenderOpF32Error<E> {
         mask_path_stroke: impl FnOnce(crate::mask_path_stroke::MaskPathStrokeError) -> E,
         particle_system: impl FnOnce(crate::particle_system::ParticleError) -> E,
         ocio: impl FnOnce(crate::OcioColorSpaceTransformError) -> E,
+        auto_correct: impl FnOnce(crate::AutoCorrectError) -> E,
     ) -> E
     where
         E: From<crate::EffectFloatFrameError>,
@@ -1854,6 +1863,7 @@ impl<E> ControlledRenderOpF32Error<E> {
             Self::MaskPathStroke(error) => mask_path_stroke(error),
             Self::ParticleSystem(error) => particle_system(error),
             Self::OcioColorSpaceTransform(error) => ocio(error),
+            Self::AutoCorrect(error) => auto_correct(error),
             Self::Frame(error) => error.into(),
             Self::Checkpoint(error) => error,
         }
@@ -1964,6 +1974,24 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
                 checkpoint().map_err(ControlledRenderOpF32Error::Checkpoint)
             })?;
             Ok(true)
+        }
+        EffectRenderOp::AutoCorrect { grade } => {
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
+            crate::auto_correct::apply_auto_correct_f32_controlled(
+                working.as_mut_slice(),
+                grade,
+                checkpoint,
+            )
+            .map_err(|error| match error {
+                crate::auto_correct::AutoCorrectControlledError::AutoCorrect(error) => {
+                    ControlledRenderOpF32Error::AutoCorrect(error)
+                }
+                crate::auto_correct::AutoCorrectControlledError::Checkpoint(error) => {
+                    ControlledRenderOpF32Error::Checkpoint(error)
+                }
+            })
         }
         EffectRenderOp::AdvancedLightning { grade } => {
             if !region.is_full_frame() {
@@ -2328,6 +2356,9 @@ fn apply_render_op_f32_region_impl<E>(
                 checkpoint,
             )
         }
+        // AutoCorrect requires the complete frame and is intercepted by the
+        // region wrapper before the unary implementation is reached.
+        EffectRenderOp::AutoCorrect { .. } => Ok(false),
         EffectRenderOp::JpegDamage { grade } => {
             crate::jpeg_damage::apply_jpeg_damage_f32_region_controlled(
                 working,

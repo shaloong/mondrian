@@ -1188,6 +1188,9 @@ pub enum EffectTemporalExecutionError {
     /// A frozen named OCIO processor failed.
     #[error(transparent)]
     OcioColorSpaceTransform(crate::OcioColorSpaceTransformError),
+    /// Auto Correct admission or Float32 frame execution failed.
+    #[error(transparent)]
+    AutoCorrect(crate::AutoCorrectError),
     /// Paint geometry or tiled coverage could not be materialized.
     #[error("temporal Paint raster failed: {0:?}")]
     Paint(#[from] crate::paint::PaintRasterError),
@@ -3082,6 +3085,7 @@ impl<'a> ScalarTemporalEvaluator<'a> {
                                             EffectTemporalExecutionError::MaskPathStroke,
                                             EffectTemporalExecutionError::ParticleSystem,
                                             EffectTemporalExecutionError::OcioColorSpaceTransform,
+                                            EffectTemporalExecutionError::AutoCorrect,
                                         )
                                     })
                                 };
@@ -4179,6 +4183,7 @@ fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::RemoveColorMatting { .. } => "remove_color_matting",
         crate::EffectRenderOp::PhotoFilter { .. } => "photo_filter",
         crate::EffectRenderOp::Equalize { .. } => "equalize",
+        crate::EffectRenderOp::AutoCorrect { .. } => "auto_correct",
         crate::EffectRenderOp::JpegDamage { .. } => "jpeg_damage",
         crate::EffectRenderOp::Colorama { .. } => "colorama",
         crate::EffectRenderOp::ChannelCombiner { .. } => "channel_combiner",

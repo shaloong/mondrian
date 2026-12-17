@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use mondrian_core::types::{BlendMode, ColorSpace};
 use mondrian_core::{OcioColorSpaceIdentity, OutputTransformIntentResolutionError};
 use mondrian_effects::{
-    mask_path_stroke::MaskPathStrokeError, CompiledEffectGraph, EffectExecutionError,
-    EffectFloatExecutionError, EffectFloatUnsupportedReason,
+    mask_path_stroke::MaskPathStrokeError, AutoCorrectError, CompiledEffectGraph,
+    EffectExecutionError, EffectFloatExecutionError, EffectFloatUnsupportedReason,
 };
 use mondrian_renderer::{
     color::{
@@ -223,6 +223,12 @@ fn timeline_composite_is_blocked(error: &TimelineCompositeError) -> bool {
         } => !matches!(
             error,
             mondrian_effects::dead_pixel_fixer::DeadPixelFixerError::InvalidRaster
+        ),
+        TimelineCompositeError::FloatEffect {
+            reason: EffectFloatExecutionError::AutoCorrect(error),
+        } => !matches!(
+            error,
+            AutoCorrectError::NonFinite(_) | AutoCorrectError::OutOfRange(_)
         ),
         TimelineCompositeError::FloatEffect {
             reason: EffectFloatExecutionError::OcioColorSpaceTransform(_),
@@ -801,6 +807,43 @@ mod tests {
         assert!(timeline_composite_is_blocked(
             &TimelineCompositeError::EncodedEffect(EffectExecutionError::AuxiliaryRequiresFloat32,)
         ));
+    }
+
+    #[test]
+    fn auto_correct_unimplemented_controls_block_but_invalid_authored_fields_fail() {
+        use AutoCorrectError::{
+            NonFinite, OutOfRange, SceneDetectionUnsupported, TemporalSmoothingUnsupported,
+        };
+        use PreviewUnavailabilityDisposition::{Blocked, Failed};
+
+        for (reason, disposition, detail) in [
+            (
+                TemporalSmoothingUnsupported,
+                Blocked,
+                "TemporalSmoothingUnsupported",
+            ),
+            (
+                SceneDetectionUnsupported,
+                Blocked,
+                "SceneDetectionUnsupported",
+            ),
+            (NonFinite("trim_black"), Failed, "NonFinite(\"trim_black\")"),
+            (
+                OutOfRange("trim_black"),
+                Failed,
+                "OutOfRange(\"trim_black\")",
+            ),
+        ] {
+            let error =
+                PreviewCpuExecutionError::TimelineComposite(TimelineCompositeError::FloatEffect {
+                    reason: EffectFloatExecutionError::AutoCorrect(reason),
+                });
+            let unavailable = error.unavailability();
+            assert_eq!(unavailable.disposition(), disposition);
+            assert_eq!(unavailable.stage(), PreviewOutputStage::TimelineComposite);
+            assert!(unavailable.detail().contains(detail));
+            assert!(error.processor_blocked().is_none());
+        }
     }
 
     #[test]

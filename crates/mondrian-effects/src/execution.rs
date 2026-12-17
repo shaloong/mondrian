@@ -260,6 +260,8 @@ pub enum EffectFloatExecutionError {
     ParticleSystem(crate::particle_system::ParticleError),
     /// A frozen named OCIO processor failed.
     OcioColorSpaceTransform(crate::OcioColorSpaceTransformError),
+    /// Auto Correct admission or Float32 frame execution failed.
+    AutoCorrect(crate::AutoCorrectError),
     /// The full-frame Paint pass could not prepare its brush layout.
     Paint(crate::paint::PaintRasterError),
     /// The full-frame Liquify pass could not prepare its brush layout.
@@ -2002,6 +2004,7 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
                             EffectFloatExecutionError::MaskPathStroke,
                             EffectFloatExecutionError::ParticleSystem,
                             EffectFloatExecutionError::OcioColorSpaceTransform,
+                            EffectFloatExecutionError::AutoCorrect,
                         )
                     })?;
                     if !supported {
@@ -2180,6 +2183,7 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
                             EffectFloatExecutionError::MaskPathStroke,
                             EffectFloatExecutionError::ParticleSystem,
                             EffectFloatExecutionError::OcioColorSpaceTransform,
+                            EffectFloatExecutionError::AutoCorrect,
                         )
                     })?
                 };
@@ -3432,6 +3436,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::RemoveColorMatting { .. } => "remove_color_matting",
         EffectRenderOp::PhotoFilter { .. } => "photo_filter",
         EffectRenderOp::Equalize { .. } => "equalize",
+        EffectRenderOp::AutoCorrect { .. } => "auto_correct",
         EffectRenderOp::JpegDamage { .. } => "jpeg_damage",
         EffectRenderOp::Colorama { .. } => "colorama",
         EffectRenderOp::ChannelCombiner { .. } => "channel_combiner",
