@@ -27,6 +27,12 @@ use std::sync::Arc;
 use tracing::info;
 use uuid::Uuid;
 
+// SQLite orders asset timestamps as text. Keep the UTC suffix used in the
+// library and a fixed fractional width even at a whole second.
+fn library_timestamp(instant: jiff::Timestamp) -> String {
+    instant.strftime("%Y-%m-%dT%H:%M:%S%.9f+00:00").to_string()
+}
+
 /// Persisted Asset Library classification used by product routing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AssetKind {
@@ -730,7 +736,7 @@ impl AssetLibrary {
             .unwrap_or("untitled")
             .to_string();
 
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = library_timestamp(jiff::Timestamp::now());
         let mut db = self.db.lock();
         let transaction = db
             .transaction()
@@ -845,7 +851,7 @@ impl AssetLibrary {
     }
 
     pub fn create_adjustment_layer_asset(&self, name: Option<&str>) -> Result<AssetId> {
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = library_timestamp(jiff::Timestamp::now());
         let asset_id = AssetId::new();
         let asset_name = name
             .map(str::trim)
@@ -883,7 +889,7 @@ impl AssetLibrary {
     }
 
     pub fn create_solid_color_asset(&self, name: Option<&str>) -> Result<AssetId> {
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = library_timestamp(jiff::Timestamp::now());
         let asset_id = AssetId::new();
         let asset_name = name
             .map(str::trim)
@@ -931,7 +937,7 @@ impl AssetLibrary {
             media_info: info,
         } = candidate;
         let kind = detect_asset_kind(&info, &canonical_path)?;
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = library_timestamp(jiff::Timestamp::now());
         let metadata_json = serde_json::to_string(&info)?;
         let source_fingerprint_json = serde_json::to_string(&source_fingerprint)?;
 
@@ -1026,7 +1032,7 @@ impl AssetLibrary {
         let kind = detect_asset_kind(&info, &expected_path)?;
         let metadata_json = serde_json::to_string(&info)?;
         let source_fingerprint_json = serde_json::to_string(&source_fingerprint)?;
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = library_timestamp(jiff::Timestamp::now());
         let mut db = self.db.lock();
         let transaction = db
             .transaction()
@@ -1181,7 +1187,7 @@ impl AssetLibrary {
         interpretation: AssetMediaInterpretation,
     ) -> Result<()> {
         let interpretation_json = serde_json::to_string(&interpretation)?;
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = library_timestamp(jiff::Timestamp::now());
         let db = self.db.lock();
         let changed = db
             .execute(
@@ -1253,7 +1259,7 @@ impl AssetLibrary {
             return Ok(AssetLibraryRemovalOutcome { retired_assets: 0, deleted_folders: 0 });
         }
 
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = library_timestamp(jiff::Timestamp::now());
         let mut db = self.db.lock();
         let transaction = db
             .transaction()
@@ -1385,7 +1391,7 @@ impl AssetLibrary {
 
     pub fn create_folder(&self, name: &str, parent_id: Option<&str>) -> Result<String> {
         let id = Uuid::new_v4().to_string();
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = library_timestamp(jiff::Timestamp::now());
         let db = self.db.lock();
         db.execute(
             "INSERT INTO folders (id, name, parent_id, sort_order, created_at, updated_at) \
@@ -1407,7 +1413,11 @@ impl AssetLibrary {
         let changed = db
             .execute(
                 "UPDATE folders SET name = ?1, updated_at = ?2 WHERE id = ?3",
-                rusqlite::params![trimmed, chrono::Utc::now().to_rfc3339(), folder_id],
+                rusqlite::params![
+                    trimmed,
+                    library_timestamp(jiff::Timestamp::now()),
+                    folder_id
+                ],
             )
             .map_err(|e| MondrianError::AssetDbError { reason: e.to_string() })?;
         if changed == 0 {
@@ -1554,7 +1564,7 @@ impl AssetLibrary {
             }
         }
 
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = library_timestamp(jiff::Timestamp::now());
         for asset_id in &assets_to_move {
             let changed = transaction
                 .execute(
@@ -2098,6 +2108,18 @@ mod tests {
             std::fs::read(&owned_path).expect("replacement must survive cleanup"),
             replacement
         );
+    }
+
+    #[test]
+    fn library_timestamps_sort_by_instant_across_fraction_boundaries() {
+        let start: jiff::Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+        let stamps = [0, 1, 10, 100_000_001, 1_000_000_000].map(|nanos| {
+            let instant = start + std::time::Duration::from_nanos(nanos);
+            let text = library_timestamp(instant);
+            assert_eq!(text.parse::<jiff::Timestamp>().unwrap(), instant);
+            text
+        });
+        assert!(stamps.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
     #[test]

@@ -2658,7 +2658,7 @@ mod tests {
             f.session.prepare_native_audio_terminal_group(&mut group, vec![member]).unwrap();
         let saved_revision = saving.document.document_revision + 1;
         let mut persisted_meta = saving.document.meta.clone();
-        persisted_meta.updated_at += chrono::Duration::seconds(1);
+        persisted_meta.updated_at += std::time::Duration::from_secs(1);
         let saved_updated_at = persisted_meta.updated_at;
         let saved_file = f.root.path().join("completed-save-as.mdp");
         f.session

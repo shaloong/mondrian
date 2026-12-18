@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use mondrian_audio::{
     AudioProcessorResolver, AudioRuntimeResourceGrant, BuiltInAudioProcessorResolver,
 };
@@ -541,7 +541,7 @@ pub struct RenderJob {
     id: JobId,
     pub(crate) config: ExportConfig,
     pub(crate) regulatory_pse: Mutex<Option<crate::PreparedRegulatoryPseProvider>>,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
 }
 
 impl RenderJob {
@@ -551,7 +551,7 @@ impl RenderJob {
             id: JobId::new(),
             config,
             regulatory_pse: Mutex::new(None),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         }
     }
 
@@ -583,11 +583,11 @@ pub struct ExportJobSnapshot {
     /// Bounded execution diagnostics.
     pub diagnostics: ExportJobDiagnostics,
     /// Admission timestamp.
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     /// Worker-dispatch timestamp.
-    pub started_at: Option<DateTime<Utc>>,
+    pub started_at: Option<Timestamp>,
     /// Authoritative terminal timestamp.
-    pub completed_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<Timestamp>,
     /// Shared terminal evidence, present only after completion.
     pub terminal_evidence: Option<ExecutionTerminalEvidence>,
     /// Deliverable publication evidence, present after an attempted
@@ -1647,7 +1647,7 @@ impl RenderQueue {
                 entry.payload = None;
                 entry.snapshot.status = JobStatus::Cancelled;
                 entry.snapshot.publication = ExportPublicationState::NotPublished;
-                entry.snapshot.completed_at = Some(Utc::now());
+                entry.snapshot.completed_at = Some(Timestamp::now());
                 entry.snapshot.terminal_evidence = Some(ExecutionTerminalEvidence {
                     generation: entry.snapshot.generation,
                     priority: ExecutionPriority::UserInitiated,
@@ -2023,7 +2023,7 @@ impl RenderQueue {
                         entry.payload = None;
                         entry.snapshot.status = JobStatus::Cancelled;
                         entry.snapshot.publication = ExportPublicationState::NotPublished;
-                        entry.snapshot.completed_at = Some(Utc::now());
+                        entry.snapshot.completed_at = Some(Timestamp::now());
                         entry.snapshot.terminal_evidence = Some(ExecutionTerminalEvidence {
                             generation: entry.snapshot.generation,
                             priority: ExecutionPriority::UserInitiated,
@@ -2155,7 +2155,7 @@ fn take_next_pending_job(inner: &RenderQueueInner) -> Option<ExportWork> {
                     "admitted export payload was unavailable at dispatch",
                 ));
                 entry.snapshot.publication = ExportPublicationState::NotPublished;
-                entry.snapshot.completed_at = Some(Utc::now());
+                entry.snapshot.completed_at = Some(Timestamp::now());
                 entry.snapshot.terminal_evidence = Some(ExecutionTerminalEvidence {
                     generation,
                     priority: ExecutionPriority::UserInitiated,
@@ -2170,7 +2170,7 @@ fn take_next_pending_job(inner: &RenderQueueInner) -> Option<ExportWork> {
             let resource_policy = state.resource_policy;
             let entry = &mut state.jobs[index];
             entry.snapshot.status = JobStatus::Running { phase: ExportProgressPhase::Preparing };
-            entry.snapshot.started_at = Some(Utc::now());
+            entry.snapshot.started_at = Some(Timestamp::now());
             entry.snapshot.executed = true;
             let work = ExportWork {
                 job,
@@ -2421,7 +2421,7 @@ fn publish_terminal(
     entry.snapshot.publication = publication;
     entry.snapshot.artifact_publication = artifact_publication;
     entry.snapshot.status = status;
-    entry.snapshot.completed_at = Some(Utc::now());
+    entry.snapshot.completed_at = Some(Timestamp::now());
     entry.snapshot.terminal_evidence = Some(ExecutionTerminalEvidence {
         generation,
         priority: ExecutionPriority::UserInitiated,

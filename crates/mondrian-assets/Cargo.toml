@@ -14,14 +14,14 @@ mondrian-storage = { workspace = true }
 serde      = { workspace = true }
 serde_json = { workspace = true }
 uuid       = { workspace = true }
-chrono     = { workspace = true }
+jiff       = { workspace = true }
 thiserror  = { workspace = true }
 anyhow     = { workspace = true }
 tracing    = { workspace = true }
 parking_lot = { workspace = true }
 
 # SQLite
-rusqlite   = { version = "0.31", features = ["bundled", "backup"] }
+rusqlite   = { version = "0.41", features = ["bundled", "backup"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

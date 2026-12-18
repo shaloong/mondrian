@@ -45,7 +45,7 @@ use crate::{
     PreparedTimelineAudioOutputSnapshot, PreparedTimelineAudioSnapshot,
     PreparedTimelineVisualSnapshot,
 };
-use chrono::Utc;
+use jiff::Timestamp;
 use mondrian_audio::{
     AudioDecodedSource, AudioLoudnessAnalyzer, AudioLoudnessReport, AudioMediaResolver,
     AudioProcessingMode, AudioProcessorResolver, AudioProgramDeliveryRuntime, AudioProgramRuntime,
@@ -3046,7 +3046,7 @@ fn execute_professional_delivery_export(
                 metadata: author_output.metadata.clone(),
                 composition_id: crate::professional_delivery::CompositionPlaylistId::new(),
                 packing_list_id: crate::professional_delivery::PackingListId::new(),
-                issued_at: Utc::now(),
+                issued_at: Timestamp::now(),
                 document_ids: ProfessionalPackageDocumentIds::new(),
                 picture: ProfessionalPackageTrack {
                     id: picture_id,
@@ -3268,7 +3268,7 @@ fn execute_professional_delivery_export(
                 metadata: author_output.metadata,
                 composition_id: crate::professional_delivery::CompositionPlaylistId::new(),
                 packing_list_id: crate::professional_delivery::PackingListId::new(),
-                issued_at: Utc::now(),
+                issued_at: Timestamp::now(),
                 document_ids: ProfessionalPackageDocumentIds::new(),
                 picture: ProfessionalPackageTrack {
                     id: picture_id,

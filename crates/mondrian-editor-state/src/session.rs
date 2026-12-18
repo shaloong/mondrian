@@ -3481,7 +3481,7 @@ mod tests {
         forged.sequences.sequence_mut(sequence_id).expect("default Sequence").revision =
             SequenceRevision::new(u64::MAX).expect("forged revision");
         forged.document_revision = u64::MAX;
-        forged.meta.updated_at += chrono::Duration::seconds(1);
+        forged.meta.updated_at += std::time::Duration::from_secs(1);
         forged.sequences.active_sequence_id = forged
             .sequences
             .sequences

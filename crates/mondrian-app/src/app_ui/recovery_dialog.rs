@@ -4,8 +4,8 @@
 //! reads Project archives or decides admission; confirmation emits the exact
 //! candidate, which the Recovery Module revalidates before acquiring a lease.
 
-use chrono::{Local, TimeZone};
 use fluent_bundle::FluentArgs;
+use jiff::{tz::TimeZone, Timestamp};
 use mondrian_ui_core::types::*;
 use mondrian_ui_core::widget::{EventContext, PaintContext};
 use mondrian_ui_core::{EventResult, Widget};
@@ -163,8 +163,12 @@ pub(crate) fn unix_now_ms() -> Option<u64> {
 fn recovery_exact_time_label(saved_at_unix_ms: u64) -> String {
     i64::try_from(saved_at_unix_ms)
         .ok()
-        .and_then(|millis| Local.timestamp_millis_opt(millis).single())
-        .map(|time| time.format("%Y-%m-%d %H:%M:%S %:z").to_string())
+        .and_then(|millis| Timestamp::from_millisecond(millis).ok())
+        .map(|time| {
+            time.to_zoned_datetime(TimeZone::system())
+                .strftime("%Y-%m-%d %H:%M:%S %:z")
+                .to_string()
+        })
         .unwrap_or_else(|| format!("Unix {saved_at_unix_ms} ms"))
 }
 
