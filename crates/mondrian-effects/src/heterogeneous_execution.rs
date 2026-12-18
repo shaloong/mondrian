@@ -2626,6 +2626,9 @@ pub enum PreparedHeterogeneousEffectWorkError {
     /// Ball Action admission or Float32 frame execution failed.
     #[error(transparent)]
     BallAction(crate::BallActionError),
+    /// Vegas admission or Float32 frame execution failed.
+    #[error(transparent)]
+    Vegas(crate::VegasError),
     /// A Glass node failed while producing its complete CPU materialization.
     #[error("heterogeneous Glass execution failed: {0:?}")]
     Glass(crate::EffectFloatExecutionError),
@@ -3109,6 +3112,7 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         EffectRenderOp::PaintBucket { .. } => 179,
         EffectRenderOp::PixelPolly { .. } => 180,
         EffectRenderOp::BallAction { .. } => 181,
+        EffectRenderOp::Vegas { .. } => 182,
         EffectRenderOp::VectorBlur { .. } => 164,
         EffectRenderOp::LightRays { .. } => 165,
         EffectRenderOp::CameraLensBlur { .. } => 166,
@@ -4172,6 +4176,7 @@ fn execute_cpu_dag_prefix(
                             PreparedHeterogeneousEffectWorkError::PaintBucket,
                             PreparedHeterogeneousEffectWorkError::PixelPolly,
                             PreparedHeterogeneousEffectWorkError::BallAction,
+                            PreparedHeterogeneousEffectWorkError::Vegas,
                         )
                     })?
                 };
@@ -5925,6 +5930,7 @@ fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::PaintBucket { .. }
             | crate::EffectRenderOp::PixelPolly { .. }
             | crate::EffectRenderOp::BallAction { .. }
+            | crate::EffectRenderOp::Vegas { .. }
             | crate::EffectRenderOp::JpegDamage { .. }
             | crate::EffectRenderOp::Colorama { .. }
             | crate::EffectRenderOp::KeyCleaner { .. }

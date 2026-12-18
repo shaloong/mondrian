@@ -1200,6 +1200,7 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::PaintBucket { .. } => "paint_bucket",
         EffectRenderOp::PixelPolly { .. } => "pixel_polly",
         EffectRenderOp::BallAction { .. } => "ball_action",
+        EffectRenderOp::Vegas { .. } => "vegas",
         EffectRenderOp::JpegDamage { .. } => "jpeg_damage",
         EffectRenderOp::Colorama { .. } => "colorama",
         EffectRenderOp::ChannelCombiner { .. } => "channel_combiner",

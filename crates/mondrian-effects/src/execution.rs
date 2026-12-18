@@ -268,6 +268,8 @@ pub enum EffectFloatExecutionError {
     PixelPolly(crate::PixelPollyError),
     /// Ball Action admission or Float32 frame execution failed.
     BallAction(crate::BallActionError),
+    /// Vegas admission or Float32 frame execution failed.
+    Vegas(crate::VegasError),
     /// The full-frame Paint pass could not prepare its brush layout.
     Paint(crate::paint::PaintRasterError),
     /// The full-frame Liquify pass could not prepare its brush layout.
@@ -1817,6 +1819,7 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
                         | EffectRenderOp::VectorBlur { .. }
                         | EffectRenderOp::CameraLensBlur { .. }
                         | EffectRenderOp::LightingEffects { .. }
+                        | EffectRenderOp::Vegas { .. }
                 ) {
                     source = crate::materialize_straight_coverage(
                         source,
@@ -1929,6 +1932,23 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
                     );
                     release_float_execution_buffer(&mut buffer_pool, source);
                     result
+                } else if let EffectRenderOp::Vegas { grade, .. } = op {
+                    crate::vegas::execute_vegas_auxiliary_controlled(
+                        source.allocation_mut(),
+                        source_extent.width() as usize,
+                        source_extent.height() as usize,
+                        raster,
+                        *sampling,
+                        grade,
+                        &mut || scalar_checkpoint(control),
+                    )
+                    .map_err(|error| match error {
+                        crate::vegas::VegasControlledError::Vegas(error) => {
+                            EffectFloatExecutionError::Vegas(error)
+                        }
+                        crate::vegas::VegasControlledError::Checkpoint(error) => error,
+                    })?;
+                    source
                 } else {
                     let supported = crate::auxiliary::apply_auxiliary_effect_f32(
                         source.allocation_mut(),
@@ -2014,6 +2034,7 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
                             EffectFloatExecutionError::PaintBucket,
                             EffectFloatExecutionError::PixelPolly,
                             EffectFloatExecutionError::BallAction,
+                            EffectFloatExecutionError::Vegas,
                         )
                     })?;
                     if !supported {
@@ -2196,6 +2217,7 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
                             EffectFloatExecutionError::PaintBucket,
                             EffectFloatExecutionError::PixelPolly,
                             EffectFloatExecutionError::BallAction,
+                            EffectFloatExecutionError::Vegas,
                         )
                     })?
                 };
@@ -3452,6 +3474,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::PaintBucket { .. } => "paint_bucket",
         EffectRenderOp::PixelPolly { .. } => "pixel_polly",
         EffectRenderOp::BallAction { .. } => "ball_action",
+        EffectRenderOp::Vegas { .. } => "vegas",
         EffectRenderOp::JpegDamage { .. } => "jpeg_damage",
         EffectRenderOp::Colorama { .. } => "colorama",
         EffectRenderOp::ChannelCombiner { .. } => "channel_combiner",

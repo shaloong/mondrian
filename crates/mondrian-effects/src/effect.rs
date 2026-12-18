@@ -1321,6 +1321,14 @@ pub enum EffectRenderOp {
         /// Ordered immutable geometry and brush controls, independent of clip IDs.
         geometry: Arc<crate::MaskPathStrokeGeometry>,
     },
+    /// GEN-16 Vegas: CPU-only phased dashed contour strokes.
+    Vegas {
+        /// Validated authored controls (all 26 fields, including mode-inactive ones).
+        grade: crate::VegasGrade,
+        /// Enabled clip mask shapes in author order for mask-path strokes.
+        /// Empty for image-contour strokes.
+        masks: Arc<[crate::mask::MaskShape]>,
+    },
     /// Fill: paints the whole layer with one colour behind an inset feather ramp.
     Fill {
         /// Authored feather, colour, invert and opacity.
@@ -1934,6 +1942,11 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::MaskPathStroke { geometry } => {
                 formatter.debug_struct("MaskPathStroke").field("geometry", geometry).finish()
             }
+            Self::Vegas { grade, masks } => formatter
+                .debug_struct("Vegas")
+                .field("grade", grade)
+                .field("masks", &masks.len())
+                .finish(),
             Self::Fill { grade } => formatter.debug_struct("Fill").field("grade", grade).finish(),
             Self::DustScratches { grade } => {
                 formatter.debug_struct("DustScratches").field("grade", grade).finish()
@@ -3052,6 +3065,18 @@ impl EffectRenderOp {
                 155u8.hash(state);
                 geometry.hash_signature(state);
             }
+            EffectRenderOp::Vegas { grade, masks } => {
+                182u8.hash(state);
+                grade.hash_signature(state);
+                // Mask geometry frames only describe the path source: ghost,
+                // expansion, feather and opacity never reach this list. Their
+                // authored geometry must still change graph identity, so the
+                // resolved shapes are hashed by variant and bit pattern.
+                masks.len().hash(state);
+                for mask in &**masks {
+                    crate::graph::shape_variant_hash(mask, state);
+                }
+            }
             EffectRenderOp::Fill { grade } => {
                 96u8.hash(state);
                 let (params, color) = grade.gpu_controls();
@@ -3818,6 +3843,9 @@ impl EffectRenderOp {
             EffectRenderOp::CircleEllipse { .. } => 1,
             EffectRenderOp::ParticleSystem { .. } => 8,
             EffectRenderOp::MaskPathStroke { .. } => 8,
+            // Full-frame contour tracing plus up to 250 dashed slabs; a fixed
+            // planning estimate only (never a compute budget or clamp).
+            EffectRenderOp::Vegas { .. } => 16,
             EffectRenderOp::Stroke { .. } => 5,
             EffectRenderOp::Fill { .. } => 1,
             EffectRenderOp::SetMatte { .. } => 2,
@@ -4432,7 +4460,7 @@ impl EffectDefinition {
     }
 }
 
-fn builtin_effect_types() -> [EffectType; 183] {
+fn builtin_effect_types() -> [EffectType; 184] {
     [
         EffectType::BasicCorrection,
         EffectType::WhiteBalance,
@@ -4530,6 +4558,7 @@ fn builtin_effect_types() -> [EffectType; 183] {
         EffectType::CircleEllipse,
         EffectType::Stroke,
         EffectType::MaskPathStroke,
+        EffectType::Vegas,
         EffectType::Scribble,
         EffectType::WriteOn,
         EffectType::RadioWaves,
@@ -12365,6 +12394,249 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                     .collect(),
             );
         }
+        EffectType::Vegas => {
+            let group = "勾画";
+            macro_rules! float_property {
+                ($key:literal, $label:literal, $value:expr, $min:expr, $max:expr, $step:expr) => {
+                    define_builtin_property(
+                        &mut properties,
+                        &effect_type,
+                        $key,
+                        group,
+                        $label,
+                        PropertyValue::Double($value),
+                        $min,
+                        $max,
+                        $step,
+                    );
+                };
+            }
+            macro_rules! option_property {
+                ($key:literal, $label:literal, $default:expr, $options:expr) => {
+                    define_builtin_enum_property(
+                        &mut properties,
+                        &effect_type,
+                        $key,
+                        group,
+                        $label,
+                        $default,
+                        $options
+                            .iter()
+                            .map(|option: &crate::VegasOption| {
+                                ParameterEnumOption::new(
+                                    option.code.to_string(),
+                                    option.zh.to_string(),
+                                    format!("mondrian.effect.vegas.{}.{}", $key, option.code),
+                                )
+                            })
+                            .collect(),
+                    );
+                };
+            }
+            option_property!(
+                "stroke",
+                "描边",
+                crate::VEGAS_DEFAULT_STROKE,
+                crate::VEGAS_STROKE_OPTIONS
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "input_layer",
+                group,
+                "输入图层",
+                PropertyValue::VisualSource(mondrian_core::VisualSourceReference::Unbound),
+                None,
+                None,
+                None,
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "invert_input",
+                group,
+                "反转输入",
+                PropertyValue::Bool(crate::VEGAS_DEFAULT_INVERT_INPUT),
+                None,
+                None,
+                None,
+            );
+            option_property!(
+                "if_layer_size_differs",
+                "如果图层大小不同",
+                crate::VEGAS_DEFAULT_IF_LAYER_SIZE_DIFFERS,
+                crate::VEGAS_SIZE_OPTIONS
+            );
+            option_property!(
+                "channel",
+                "通道",
+                crate::VEGAS_DEFAULT_CHANNEL,
+                crate::VEGAS_CHANNEL_OPTIONS
+            );
+            float_property!(
+                "threshold",
+                "阈值",
+                crate::VEGAS_DEFAULT_THRESHOLD,
+                Some(crate::VEGAS_MIN_THRESHOLD),
+                Some(crate::VEGAS_MAX_THRESHOLD),
+                Some(1.0)
+            );
+            float_property!(
+                "preblur",
+                "预模糊",
+                crate::VEGAS_DEFAULT_PREBLUR,
+                Some(0.0),
+                Some(crate::VEGAS_MAX_PREBLUR),
+                Some(0.1)
+            );
+            float_property!(
+                "tolerance",
+                "容差",
+                crate::VEGAS_DEFAULT_TOLERANCE,
+                Some(0.0),
+                Some(crate::VEGAS_MAX_TOLERANCE),
+                Some(0.01)
+            );
+            option_property!(
+                "render",
+                "渲染",
+                crate::VEGAS_DEFAULT_RENDER,
+                crate::VEGAS_RENDER_OPTIONS
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "selected_contour",
+                group,
+                "选定等高线",
+                PropertyValue::Int(i64::from(crate::VEGAS_DEFAULT_SELECTED_CONTOUR)),
+                Some(1.0),
+                Some(f64::from(crate::VEGAS_MAX_SELECTED_CONTOUR)),
+                Some(1.0),
+            );
+            option_property!(
+                "if_shorter_contour",
+                "设置较短的等高线",
+                crate::VEGAS_DEFAULT_IF_SHORTER_CONTOUR,
+                crate::VEGAS_SHORTER_OPTIONS
+            );
+            float_property!("path", "路径", 0.0, None, None, Some(0.01));
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "segments",
+                group,
+                "片段",
+                PropertyValue::Int(i64::from(crate::VEGAS_DEFAULT_SEGMENTS)),
+                Some(1.0),
+                Some(f64::from(crate::VEGAS_MAX_SEGMENTS)),
+                Some(1.0),
+            );
+            float_property!(
+                "length",
+                "长度",
+                crate::VEGAS_DEFAULT_LENGTH,
+                Some(0.0),
+                Some(1.0),
+                Some(0.01)
+            );
+            option_property!(
+                "segment_distribution",
+                "片段分布",
+                crate::VEGAS_DEFAULT_SEGMENT_DISTRIBUTION,
+                crate::VEGAS_DISTRIBUTION_OPTIONS
+            );
+            float_property!("rotation", "旋转", 0.0, None, None, Some(1.0));
+            float_property!(
+                "random_phase",
+                "随机相位",
+                crate::VEGAS_DEFAULT_RANDOM_PHASE,
+                Some(0.0),
+                Some(crate::VEGAS_MAX_RANDOM_PHASE),
+                Some(0.01)
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "random_seed",
+                group,
+                "随机植入",
+                PropertyValue::Int(i64::from(crate::VEGAS_DEFAULT_RANDOM_SEED)),
+                Some(1.0),
+                Some(f64::from(crate::VEGAS_MAX_RANDOM_SEED)),
+                Some(1.0),
+            );
+            option_property!(
+                "blend_mode",
+                "混合模式",
+                crate::VEGAS_DEFAULT_BLEND_MODE,
+                crate::VEGAS_BLEND_OPTIONS
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "color",
+                group,
+                "颜色",
+                PropertyValue::Color(Color {
+                    r: crate::VEGAS_DEFAULT_COLOR[0],
+                    g: crate::VEGAS_DEFAULT_COLOR[1],
+                    b: crate::VEGAS_DEFAULT_COLOR[2],
+                    a: 1.0,
+                }),
+                None,
+                None,
+                None,
+            );
+            float_property!(
+                "width",
+                "宽度",
+                crate::VEGAS_DEFAULT_WIDTH,
+                Some(crate::VEGAS_MIN_WIDTH),
+                Some(crate::VEGAS_MAX_WIDTH),
+                Some(0.1)
+            );
+            float_property!(
+                "hardness",
+                "硬度",
+                crate::VEGAS_DEFAULT_HARDNESS,
+                Some(0.0),
+                Some(crate::VEGAS_MAX_HARDNESS),
+                Some(0.01)
+            );
+            float_property!(
+                "start_opacity",
+                "起始点不透明度",
+                crate::VEGAS_DEFAULT_START_OPACITY,
+                Some(0.0),
+                Some(1.0),
+                Some(0.01)
+            );
+            float_property!(
+                "mid_opacity",
+                "中点不透明度",
+                crate::VEGAS_DEFAULT_MID_OPACITY,
+                Some(-1.0),
+                Some(1.0),
+                Some(0.01)
+            );
+            float_property!(
+                "mid_position",
+                "中点位置",
+                crate::VEGAS_DEFAULT_MID_POSITION,
+                Some(crate::VEGAS_MIN_MID_POSITION),
+                Some(crate::VEGAS_MAX_MID_POSITION),
+                Some(0.01)
+            );
+            float_property!(
+                "end_opacity",
+                "结束点不透明度",
+                crate::VEGAS_DEFAULT_END_OPACITY,
+                Some(0.0),
+                Some(1.0),
+                Some(0.01)
+            );
+        }
         EffectType::Fill => {
             // One-based index into the clip's original authored mask list;
             // zero keeps the existing unmasked fill path.
@@ -19617,6 +19889,17 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::Stroke | EffectType::MaskPathStroke, "start" | "end" | "spacing") => {
             ParameterUnit::Percent
         }
+        (EffectType::Vegas, "width" | "preblur" | "tolerance") => ParameterUnit::Pixels,
+        (EffectType::Vegas, "rotation") => ParameterUnit::Degrees,
+        (
+            EffectType::Vegas,
+            "hardness" | "start_opacity" | "mid_opacity" | "mid_position" | "end_opacity"
+            | "length" | "random_phase",
+        ) => ParameterUnit::Normalized,
+        (
+            EffectType::Vegas,
+            "threshold" | "path" | "selected_contour" | "segments" | "random_seed",
+        ) => ParameterUnit::Unitless,
         (EffectType::Fill, "feather_x" | "feather_y") => ParameterUnit::Pixels,
         (EffectType::Fill, "all_masks" | "opacity") => ParameterUnit::Normalized,
         (EffectType::DustScratches, "radius") => ParameterUnit::Pixels,
@@ -20329,6 +20612,14 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         EffectType::MaskPathStroke | EffectType::Scribble => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             // Brush coverage depends on authored geometry, not neighboring source pixels.
+            ..cpu_linear
+        },
+        EffectType::Vegas => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32,
+            // A bound input is an auxiliary picture layer, not a mask.
+            topology: EffectGraphTopology::GeneralDag,
+            // Pixel-square boundary tracing depends on the complete scalar raster.
+            roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
         },
         EffectType::Stroke => EffectExecutionContract {
@@ -25887,6 +26178,255 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
                     });
                 }
                 Ok(())
+            }))
+        }
+        EffectType::Vegas => {
+            let ids = [
+                "stroke",
+                "input_layer",
+                "invert_input",
+                "if_layer_size_differs",
+                "channel",
+                "threshold",
+                "preblur",
+                "tolerance",
+                "render",
+                "selected_contour",
+                "if_shorter_contour",
+                "path",
+                "segments",
+                "length",
+                "segment_distribution",
+                "rotation",
+                "random_phase",
+                "random_seed",
+                "blend_mode",
+                "color",
+                "width",
+                "hardness",
+                "start_opacity",
+                "mid_opacity",
+                "mid_position",
+                "end_opacity",
+            ]
+            .map(|key| builtin_parameter_id(effect_type, key));
+            Some(Arc::new(move |effect, context, graph| {
+                let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason,
+                };
+                let value = |id: &ParameterId| effect.evaluate_parameter(id, context.time);
+                let number = |id: &ParameterId,
+                              name: &str,
+                              fallback: f64|
+                 -> Result<f64, EffectGraphBuildError> {
+                    match value(id) {
+                        Some(PropertyValue::Double(value)) => Ok(value),
+                        Some(_) => Err(invalid(format!("Vegas {name} must be a number"))),
+                        None => Ok(fallback),
+                    }
+                };
+                let integer = |id: &ParameterId,
+                               name: &str,
+                               fallback: u32|
+                 -> Result<u32, EffectGraphBuildError> {
+                    match value(id) {
+                        Some(PropertyValue::Int(value)) => u32::try_from(value)
+                            .map_err(|_| invalid(format!("Vegas {name} is out of range"))),
+                        Some(_) => Err(invalid(format!("Vegas {name} must be an integer"))),
+                        None => Ok(fallback),
+                    }
+                };
+                let boolean = |id: &ParameterId,
+                               name: &str,
+                               fallback: bool|
+                 -> Result<bool, EffectGraphBuildError> {
+                    match value(id) {
+                        Some(PropertyValue::Bool(value)) => Ok(value),
+                        Some(_) => Err(invalid(format!("Vegas {name} must be a boolean"))),
+                        None => Ok(fallback),
+                    }
+                };
+                let enum_key = |id: &ParameterId,
+                                name: &str,
+                                fallback: &str|
+                 -> Result<String, EffectGraphBuildError> {
+                    match value(id) {
+                        Some(PropertyValue::Enum(key)) => Ok(key),
+                        Some(_) => Err(invalid(format!("Vegas {name} must be an option key"))),
+                        None => Ok(fallback.to_owned()),
+                    }
+                };
+                let option_error =
+                    |name: &str| invalid(format!("Vegas {name} is not a declared option"));
+                let stroke_key = enum_key(&ids[0], "stroke", crate::VEGAS_DEFAULT_STROKE)?;
+                let stroke = crate::VegasStrokeSource::from_key(&stroke_key)
+                    .ok_or_else(|| option_error("stroke"))?;
+                let Some(input_layer) = effect.evaluate_visual_source_parameter(&ids[1]) else {
+                    return Err(invalid(
+                        "Vegas input_layer must be a visual source reference".to_owned(),
+                    ));
+                };
+                let invert_input =
+                    boolean(&ids[2], "invert_input", crate::VEGAS_DEFAULT_INVERT_INPUT)?;
+                let size_fit_key = enum_key(
+                    &ids[3],
+                    "if_layer_size_differs",
+                    crate::VEGAS_DEFAULT_IF_LAYER_SIZE_DIFFERS,
+                )?;
+                let if_layer_size_differs = crate::VegasSizeFit::from_key(&size_fit_key)
+                    .ok_or_else(|| option_error("if_layer_size_differs"))?;
+                let channel_key = enum_key(&ids[4], "channel", crate::VEGAS_DEFAULT_CHANNEL)?;
+                let channel = crate::VegasChannel::from_key(&channel_key)
+                    .ok_or_else(|| option_error("channel"))?;
+                let threshold = number(&ids[5], "threshold", crate::VEGAS_DEFAULT_THRESHOLD)?;
+                let preblur = number(&ids[6], "preblur", crate::VEGAS_DEFAULT_PREBLUR)?;
+                let tolerance = number(&ids[7], "tolerance", crate::VEGAS_DEFAULT_TOLERANCE)?;
+                let render_key = enum_key(&ids[8], "render", crate::VEGAS_DEFAULT_RENDER)?;
+                let render = crate::VegasRender::from_key(&render_key)
+                    .ok_or_else(|| option_error("render"))?;
+                let selected_contour = integer(
+                    &ids[9],
+                    "selected_contour",
+                    crate::VEGAS_DEFAULT_SELECTED_CONTOUR,
+                )?;
+                let short_rule_key = enum_key(
+                    &ids[10],
+                    "if_shorter_contour",
+                    crate::VEGAS_DEFAULT_IF_SHORTER_CONTOUR,
+                )?;
+                let if_shorter_contour = crate::VegasShortRule::from_key(&short_rule_key)
+                    .ok_or_else(|| option_error("if_shorter_contour"))?;
+                let path = number(&ids[11], "path", 0.0)?;
+                let segments = integer(&ids[12], "segments", crate::VEGAS_DEFAULT_SEGMENTS)?;
+                let length = number(&ids[13], "length", crate::VEGAS_DEFAULT_LENGTH)?;
+                let distribution_key = enum_key(
+                    &ids[14],
+                    "segment_distribution",
+                    crate::VEGAS_DEFAULT_SEGMENT_DISTRIBUTION,
+                )?;
+                let segment_distribution = crate::VegasDistribution::from_key(&distribution_key)
+                    .ok_or_else(|| option_error("segment_distribution"))?;
+                let rotation = number(&ids[15], "rotation", 0.0)?;
+                let random_phase =
+                    number(&ids[16], "random_phase", crate::VEGAS_DEFAULT_RANDOM_PHASE)?;
+                let random_seed =
+                    integer(&ids[17], "random_seed", crate::VEGAS_DEFAULT_RANDOM_SEED)?;
+                let blend_key = enum_key(&ids[18], "blend_mode", crate::VEGAS_DEFAULT_BLEND_MODE)?;
+                let blend_mode = crate::VegasBlend::from_key(&blend_key)
+                    .ok_or_else(|| option_error("blend_mode"))?;
+                let ink_rgb = match value(&ids[19]) {
+                    Some(PropertyValue::Color(color)) => [color.r, color.g, color.b],
+                    Some(_) => return Err(invalid("Vegas color must be a color".to_owned())),
+                    None => crate::VEGAS_DEFAULT_COLOR,
+                };
+                let width = number(&ids[20], "width", crate::VEGAS_DEFAULT_WIDTH)?;
+                let hardness = number(&ids[21], "hardness", crate::VEGAS_DEFAULT_HARDNESS)?;
+                let start_opacity = number(
+                    &ids[22],
+                    "start_opacity",
+                    crate::VEGAS_DEFAULT_START_OPACITY,
+                )?;
+                let mid_opacity =
+                    number(&ids[23], "mid_opacity", crate::VEGAS_DEFAULT_MID_OPACITY)?;
+                let mid_position =
+                    number(&ids[24], "mid_position", crate::VEGAS_DEFAULT_MID_POSITION)?;
+                let end_opacity =
+                    number(&ids[25], "end_opacity", crate::VEGAS_DEFAULT_END_OPACITY)?;
+                let grade = crate::VegasGrade::new(
+                    stroke,
+                    input_layer,
+                    invert_input,
+                    if_layer_size_differs,
+                    channel,
+                    threshold,
+                    preblur,
+                    tolerance,
+                    render,
+                    selected_contour,
+                    if_shorter_contour,
+                    path,
+                    segments,
+                    length,
+                    segment_distribution,
+                    rotation,
+                    random_phase,
+                    random_seed,
+                    blend_mode,
+                    ink_rgb,
+                    width,
+                    hardness,
+                    start_opacity,
+                    mid_opacity,
+                    mid_position,
+                    end_opacity,
+                )
+                .map_err(|error| invalid(format!("Vegas: {error}")))?;
+                match stroke {
+                    crate::VegasStrokeSource::ImageContours => {
+                        if grade.is_identity() {
+                            return Ok(());
+                        }
+                        if matches!(input_layer, mondrian_core::VisualSourceReference::Unbound) {
+                            graph.append_unary(EffectRenderOp::Vegas {
+                                grade,
+                                masks: Vec::new().into(),
+                            });
+                            return Ok(());
+                        }
+                        // The bound source is an auxiliary layer, never a
+                        // replacement for the primary canvas. The graph maps
+                        // it to primary size before this zero-copy kernel.
+                        let auxiliary = graph.append_visual_source_input(
+                            effect,
+                            &ids[1],
+                            crate::EffectValueFormat::new(
+                                crate::EffectWorkingPrecision::Float32,
+                                EffectColorDomain::SceneLinearRgb,
+                                mondrian_core::ColorFrameAlpha::StraightCoverage,
+                            ),
+                            EffectColorDomainContract::SCENE_LINEAR,
+                        )?;
+                        let sampling = match if_layer_size_differs {
+                            crate::VegasSizeFit::Stretch => {
+                                crate::AuxiliarySampling::FRAME_TRANSFORM_LINEAR_CLAMP
+                            }
+                            crate::VegasSizeFit::CenterCrop => crate::AuxiliarySampling::new(
+                                crate::AuxiliaryCoordinateMapping::FrameTransform,
+                                crate::AuxiliaryFilter::Linear,
+                                crate::AuxiliaryOutOfBounds::Transparent,
+                            ),
+                        };
+                        let output = graph.add_auxiliary_effect(
+                            graph.current_output(),
+                            auxiliary,
+                            EffectRenderOp::Vegas { grade, masks: Vec::new().into() },
+                            crate::AuxiliaryRole::Layer,
+                            sampling,
+                        );
+                        graph.set_current_output(output);
+                        Ok(())
+                    }
+                    crate::VegasStrokeSource::MaskPaths => {
+                        // Mask paths are the flattened shape geometry in clip
+                        // author order. Mask paint attributes (invert, ghost,
+                        // feather, expansion, opacity) are never consulted.
+                        let masks = graph
+                            .resolve_all_enabled_effect_masks()
+                            .map_err(|error| invalid(error.to_string()))?;
+                        if masks.is_empty() || grade.is_identity() {
+                            return Ok(());
+                        }
+                        let shapes: Arc<[crate::mask::MaskShape]> = masks
+                            .into_iter()
+                            .map(|mask| mask.shape.clone())
+                            .collect::<Vec<_>>()
+                            .into();
+                        graph.append_unary(EffectRenderOp::Vegas { grade, masks: shapes });
+                        Ok(())
+                    }
+                }
             }))
         }
         EffectType::Fill => {
@@ -31526,6 +32066,7 @@ fn builtin_display_name(effect_type: &EffectType) -> &'static str {
         EffectType::CircleEllipse => "圆形与椭圆",
         EffectType::Stroke => "轮廓描边",
         EffectType::MaskPathStroke => "蒙版路径描边",
+        EffectType::Vegas => "勾画",
         EffectType::Scribble => "涂写",
         EffectType::WriteOn => "书写",
         EffectType::RadioWaves => "无线电波",
@@ -32971,6 +33512,7 @@ mod tests {
             EffectType::CircleEllipse,
             EffectType::Stroke,
             EffectType::MaskPathStroke,
+            EffectType::Vegas,
             EffectType::Scribble,
             EffectType::WriteOn,
             EffectType::RadioWaves,

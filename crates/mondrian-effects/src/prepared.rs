@@ -274,6 +274,7 @@ impl PreparedEffectStack {
             && instances.iter().any(|instance| {
                 fill_may_use_masks(&instance.effect)
                     || mask_path_stroke_may_use_all_masks(&instance.effect)
+                    || vegas_may_use_masks(&instance.effect)
                     || instance.effect.properties.iter().any(|(_, property)| {
                         matches!(
                             property.static_value(),
@@ -542,6 +543,24 @@ fn mask_path_stroke_may_use_all_masks(effect: &EffectNode) -> bool {
         property.descriptor.parameter_id() == &all_masks
             && (matches!(property.static_value(), PropertyValue::Bool(true))
                 || (property.is_enabled() && property.is_animated()))
+    })
+}
+
+fn vegas_may_use_masks(effect: &EffectNode) -> bool {
+    if effect.effect_type != crate::EffectType::Vegas {
+        return false;
+    }
+    let stroke = effect
+        .effect_type
+        .parameter_id("stroke")
+        .expect("builtin Vegas stroke parameter");
+    effect.properties.iter().any(|(_, property)| {
+        property.descriptor.parameter_id() == &stroke
+            && (property.is_enabled() && property.is_animated()
+                || matches!(
+                    property.static_value(),
+                    mondrian_core::automation::PropertyValue::Enum(value) if value == "2"
+                ))
     })
 }
 

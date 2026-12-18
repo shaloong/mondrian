@@ -452,6 +452,12 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
+        EffectRenderOp::Vegas { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "vegas",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::JpegDamage { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: "jpeg_damage",
@@ -1737,6 +1743,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         | EffectRenderOp::AcesTransform { .. }
         | EffectRenderOp::LightSweep { .. }
         | EffectRenderOp::MaskPathStroke { .. }
+        | EffectRenderOp::Vegas { .. }
         | EffectRenderOp::ParticleSystem { .. }
         | EffectRenderOp::Shape { .. }
         | EffectRenderOp::SolidComposite { .. }
@@ -1863,6 +1870,7 @@ pub(crate) enum ControlledRenderOpF32Error<E> {
     PaintBucket(crate::PaintBucketError),
     PixelPolly(crate::PixelPollyError),
     BallAction(crate::BallActionError),
+    Vegas(crate::VegasError),
     Frame(crate::EffectFloatFrameError),
     Checkpoint(E),
 }
@@ -1883,6 +1891,7 @@ impl<E> ControlledRenderOpF32Error<E> {
         paint_bucket: impl FnOnce(crate::PaintBucketError) -> E,
         pixel_polly: impl FnOnce(crate::PixelPollyError) -> E,
         ball_action: impl FnOnce(crate::BallActionError) -> E,
+        vegas: impl FnOnce(crate::VegasError) -> E,
     ) -> E
     where
         E: From<crate::EffectFloatFrameError>,
@@ -1895,6 +1904,7 @@ impl<E> ControlledRenderOpF32Error<E> {
             Self::PaintBucket(error) => paint_bucket(error),
             Self::PixelPolly(error) => pixel_polly(error),
             Self::BallAction(error) => ball_action(error),
+            Self::Vegas(error) => vegas(error),
             Self::Frame(error) => error.into(),
             Self::Checkpoint(error) => error,
         }
@@ -2087,6 +2097,30 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
                     ControlledRenderOpF32Error::BallAction(error)
                 }
                 crate::ball_action::BallActionControlledError::Checkpoint(error) => {
+                    ControlledRenderOpF32Error::Checkpoint(error)
+                }
+            })?;
+            let _ = changed;
+            Ok(true)
+        }
+        EffectRenderOp::Vegas { grade, masks } => {
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
+            let changed = crate::vegas::execute_vegas_f32_controlled(
+                working.as_mut_slice(),
+                region.width as usize,
+                region.height as usize,
+                None,
+                grade,
+                masks,
+                checkpoint,
+            )
+            .map_err(|error| match error {
+                crate::vegas::VegasControlledError::Vegas(error) => {
+                    ControlledRenderOpF32Error::Vegas(error)
+                }
+                crate::vegas::VegasControlledError::Checkpoint(error) => {
                     ControlledRenderOpF32Error::Checkpoint(error)
                 }
             })?;
@@ -3459,6 +3493,7 @@ fn apply_render_op_f32_region_impl<E>(
         // Mask path geometry is prepared by the region dispatcher so it can
         // distinguish a geometry error from an execution checkpoint.
         EffectRenderOp::MaskPathStroke { .. }
+        | EffectRenderOp::Vegas { .. }
         | EffectRenderOp::ParticleSystem { .. }
         | EffectRenderOp::LightRays { .. }
         | EffectRenderOp::AdvancedLightning { .. }

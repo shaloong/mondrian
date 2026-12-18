@@ -520,13 +520,13 @@ pub(crate) fn flatten_token_error(
     }
 }
 
-struct Work<'a, F> {
+pub(crate) struct Work<'a, F> {
     checkpoint: &'a mut F,
     since_checkpoint: usize,
 }
 
 impl<'a, F> Work<'a, F> {
-    fn new(checkpoint: &'a mut F) -> Self {
+    pub(crate) fn new(checkpoint: &'a mut F) -> Self {
         Self { checkpoint, since_checkpoint: 0 }
     }
 }
@@ -543,7 +543,7 @@ impl<F> Work<'_, F> {
         Ok(())
     }
 
-    fn check<E>(&mut self) -> Result<(), ControlledMaskPathStrokeError<E>>
+    pub(crate) fn check<E>(&mut self) -> Result<(), ControlledMaskPathStrokeError<E>>
     where
         F: FnMut() -> Result<(), E>,
     {
@@ -617,15 +617,15 @@ fn checked_position(point: DVec2) -> Result<DVec2, MaskPathStrokeError> {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Vertex {
-    point: DVec2,
-    distance: f64,
+pub(crate) struct Vertex {
+    pub(crate) point: DVec2,
+    pub(crate) distance: f64,
 }
 
-struct FlatPath {
-    start: usize,
-    end: usize,
-    closed: bool,
+pub(crate) struct FlatPath {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) closed: bool,
 }
 
 struct Flattener<'a> {
@@ -739,7 +739,7 @@ fn check_subdivision(depth: u8) -> Result<(), MaskPathStrokeError> {
     }
 }
 
-fn flatten_shape<E>(
+pub(crate) fn flatten_shape<E>(
     shape: &MaskShape,
     extent: DVec2,
     vertices: &mut Vec<Vertex>,

@@ -1200,6 +1200,9 @@ pub enum EffectTemporalExecutionError {
     /// Ball Action admission or Float32 frame execution failed.
     #[error(transparent)]
     BallAction(crate::BallActionError),
+    /// Vegas admission or Float32 frame execution failed.
+    #[error(transparent)]
+    Vegas(crate::VegasError),
     /// Paint geometry or tiled coverage could not be materialized.
     #[error("temporal Paint raster failed: {0:?}")]
     Paint(#[from] crate::paint::PaintRasterError),
@@ -3098,6 +3101,7 @@ impl<'a> ScalarTemporalEvaluator<'a> {
                                             EffectTemporalExecutionError::PaintBucket,
                                             EffectTemporalExecutionError::PixelPolly,
                                             EffectTemporalExecutionError::BallAction,
+                                            EffectTemporalExecutionError::Vegas,
                                         )
                                     })
                                 };
@@ -4199,6 +4203,7 @@ fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::PaintBucket { .. } => "paint_bucket",
         crate::EffectRenderOp::PixelPolly { .. } => "pixel_polly",
         crate::EffectRenderOp::BallAction { .. } => "ball_action",
+        crate::EffectRenderOp::Vegas { .. } => "vegas",
         crate::EffectRenderOp::JpegDamage { .. } => "jpeg_damage",
         crate::EffectRenderOp::Colorama { .. } => "colorama",
         crate::EffectRenderOp::ChannelCombiner { .. } => "channel_combiner",

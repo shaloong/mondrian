@@ -13,7 +13,7 @@ use mondrian_core::{OcioColorSpaceIdentity, OutputTransformIntentResolutionError
 use mondrian_effects::{
     mask_path_stroke::MaskPathStrokeError, AutoCorrectError, BallActionError, CompiledEffectGraph,
     EffectExecutionError, EffectFloatExecutionError, EffectFloatUnsupportedReason,
-    PaintBucketError, PixelPollyError,
+    PaintBucketError, PixelPollyError, VegasError,
 };
 use mondrian_renderer::{
     color::{
@@ -240,6 +240,9 @@ fn timeline_composite_is_blocked(error: &TimelineCompositeError) -> bool {
         TimelineCompositeError::FloatEffect {
             reason: EffectFloatExecutionError::BallAction(_),
         } => false,
+        TimelineCompositeError::FloatEffect { reason: EffectFloatExecutionError::Vegas(_) } => {
+            false
+        }
         TimelineCompositeError::FloatEffect {
             reason: EffectFloatExecutionError::OcioColorSpaceTransform(_),
         } => true,
@@ -920,6 +923,36 @@ mod tests {
             let error =
                 PreviewCpuExecutionError::TimelineComposite(TimelineCompositeError::FloatEffect {
                     reason: EffectFloatExecutionError::BallAction(reason),
+                });
+            let unavailable = error.unavailability();
+            assert_eq!(unavailable.disposition(), Failed);
+            assert_eq!(unavailable.stage(), PreviewOutputStage::TimelineComposite);
+            assert!(unavailable.detail().contains(&format!("{reason:?}")));
+            assert!(error.processor_blocked().is_none());
+        }
+    }
+
+    #[test]
+    fn vegas_errors_are_final_failures_not_capability_blockers() {
+        use PreviewUnavailabilityDisposition::Failed;
+
+        for reason in [
+            VegasError::NonFinite("width"),
+            VegasError::OutOfRange("segments"),
+            VegasError::InvalidPixelBuffer,
+            VegasError::ExtentOverflow,
+            VegasError::AllocationFailed { resource: "preblur" },
+            VegasError::NonFiniteInput,
+            VegasError::MissingAuxiliary,
+            VegasError::InvalidMaskGeometry(MaskPathStrokeError::InvalidGeometry {
+                reason: "test",
+            }),
+            VegasError::BudgetExceeded { resource: "mask vertices", limit: 1 },
+            VegasError::InvalidBoundary,
+        ] {
+            let error =
+                PreviewCpuExecutionError::TimelineComposite(TimelineCompositeError::FloatEffect {
+                    reason: EffectFloatExecutionError::Vegas(reason),
                 });
             let unavailable = error.unavailability();
             assert_eq!(unavailable.disposition(), Failed);

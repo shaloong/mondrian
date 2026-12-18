@@ -141,6 +141,7 @@ impl Localizer {
             || address.starts_with("mondrian.effect.qualifier.")
             || address.starts_with("mondrian.effect.stroke.paint_style.")
             || address.starts_with("builtin.lut_3d.")
+            || address.starts_with("mondrian.effect.vegas.")
         {
             let message_id = format!("parameter-{}", address.replace(['.', '_'], "-"));
             return format_from(&self.requested, &message_id, None)
@@ -310,6 +311,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "坏点修复" => Some("parameter-group-dead-pixel-fixer"),
         "像素爆散" => Some("parameter-group-pixel-polly"),
         "球阵" => Some("parameter-group-ball-action"),
+        "勾画" => Some("parameter-group-vegas"),
         "胶片暗角" => Some("parameter-group-film-damage-vignette"),
         "胶片污迹" => Some("parameter-group-film-damage-dirt"),
         "胶片划痕 1" => Some("parameter-group-film-damage-scratch-1"),
@@ -1758,10 +1760,11 @@ mod tests {
             .filter(|effect_type| effect_type.key().starts_with("builtin."))
             .map(|effect_type| effect_type.key())
             .collect::<BTreeSet<_>>();
-        assert_eq!(universe.len(), 183);
+        assert_eq!(universe.len(), 184);
         assert!(universe.contains("builtin.auto_correct"));
         assert!(universe.contains("builtin.paint_bucket"));
         assert!(universe.contains("builtin.pixel_polly"));
+        assert!(universe.contains("builtin.vegas"));
 
         assert_eq!(
             builtin_parameter_group_message_id("自动校正"),
@@ -2284,6 +2287,214 @@ mod tests {
                 ball_action_keys, 48,
                 "{locale} Ball Action key count (2 identity + 12 labels + 34 options)"
             );
+            let trailing: Vec<&str> = catalog.lines().rev().take(8).collect();
+            assert!(
+                trailing.iter().any(|line| line.starts_with("effect-auto-correct = ")),
+                "{locale} Auto Correct block must stay last"
+            );
+        }
+    }
+
+    #[test]
+    fn gen16_vegas_localization_covers_labels_and_all_option_tables_in_both_locales() {
+        use std::collections::BTreeSet;
+
+        let zh = Localizer::new(AppUiLocale::ZhCn).expect("Chinese catalog");
+        let en = Localizer::new(AppUiLocale::EnUs).expect("English catalog");
+        let pseudo = Localizer::new(AppUiLocale::Pseudo).expect("Pseudo catalog");
+
+        let labels: [(&str, &str, &str); 26] = [
+            ("stroke", "描边", "Stroke"),
+            ("input-layer", "输入图层", "Input Layer"),
+            ("invert-input", "反转输入", "Invert Input"),
+            (
+                "if-layer-size-differs",
+                "如果图层大小不同",
+                "If Layer Size Differs",
+            ),
+            ("channel", "通道", "Channel"),
+            ("threshold", "阈值", "Threshold"),
+            ("preblur", "预模糊", "Pre-Blur"),
+            ("tolerance", "容差", "Tolerance"),
+            ("render", "渲染", "Render"),
+            ("selected-contour", "选定等高线", "Selected Contour"),
+            (
+                "if-shorter-contour",
+                "设置较短的等高线",
+                "If Shorter Contour",
+            ),
+            ("path", "路径", "Path"),
+            ("segments", "片段", "Segments"),
+            ("length", "长度", "Length"),
+            ("segment-distribution", "片段分布", "Segment Distribution"),
+            ("rotation", "旋转", "Rotation"),
+            ("random-phase", "随机相位", "Random Phase"),
+            ("random-seed", "随机植入", "Random Seed"),
+            ("blend-mode", "混合模式", "Blend Mode"),
+            ("color", "颜色", "Color"),
+            ("width", "宽度", "Width"),
+            ("hardness", "硬度", "Hardness"),
+            ("start-opacity", "起始点不透明度", "Start Opacity"),
+            ("mid-opacity", "中点不透明度", "Midpoint Opacity"),
+            ("mid-position", "中点位置", "Midpoint Position"),
+            ("end-opacity", "结束点不透明度", "End Opacity"),
+        ];
+        let mut expected_labels = BTreeSet::new();
+        for (key, zh_value, en_value) in labels {
+            let message_id = format!("parameter-mondrian-effect-builtin-vegas-{key}-label");
+            assert_eq!(zh.text(&message_id), zh_value, "zh-CN {message_id}");
+            assert_eq!(en.text(&message_id), en_value, "en-US {message_id}");
+            assert!(
+                pseudo.requested.get_message(&message_id).is_some(),
+                "missing Pseudo {message_id}"
+            );
+            assert!(
+                expected_labels.insert(message_id.clone()),
+                "duplicate Vegas label key {message_id}"
+            );
+            // The Inspector resolves the parameter's schema message, including the label
+            // suffix, rather than synthesizing the message id from the parameter id.
+            let address = format!(
+                "mondrian.effect.builtin.vegas.{}.label",
+                key.replace('-', "_")
+            );
+            assert_eq!(
+                zh.parameter_text(&address, zh_value),
+                zh_value,
+                "zh-CN {address}"
+            );
+            assert_eq!(
+                en.parameter_text(&address, "zh fallback"),
+                en_value,
+                "en-US {address}"
+            );
+        }
+        assert_eq!(expected_labels.len(), 26);
+
+        for (key, zh_value, en_value) in [
+            ("effect-vegas", "勾画", "Vegas"),
+            ("parameter-group-vegas", "勾画", "Vegas"),
+        ] {
+            assert_eq!(zh.text(key), zh_value, "zh-CN {key}");
+            assert_eq!(en.text(key), en_value, "en-US {key}");
+            assert!(
+                pseudo.requested.get_message(key).is_some(),
+                "missing Pseudo {key}"
+            );
+        }
+
+        let groups: [(&str, &[mondrian_effects::VegasOption]); 7] = [
+            ("stroke", &mondrian_effects::VEGAS_STROKE_OPTIONS),
+            (
+                "if-layer-size-differs",
+                &mondrian_effects::VEGAS_SIZE_OPTIONS,
+            ),
+            ("channel", &mondrian_effects::VEGAS_CHANNEL_OPTIONS),
+            ("render", &mondrian_effects::VEGAS_RENDER_OPTIONS),
+            (
+                "if-shorter-contour",
+                &mondrian_effects::VEGAS_SHORTER_OPTIONS,
+            ),
+            (
+                "segment-distribution",
+                &mondrian_effects::VEGAS_DISTRIBUTION_OPTIONS,
+            ),
+            ("blend-mode", &mondrian_effects::VEGAS_BLEND_OPTIONS),
+        ];
+        let mut expected_options = BTreeSet::new();
+        for (group, options) in groups {
+            for option in options {
+                let key = format!("parameter-mondrian-effect-vegas-{group}-{}", option.code);
+                assert_eq!(zh.text(&key), option.zh, "zh-CN {key}");
+                assert_eq!(en.text(&key), option.en, "en-US {key}");
+                assert!(
+                    pseudo.requested.get_message(&key).is_some(),
+                    "missing Pseudo option {key}"
+                );
+                assert!(
+                    expected_options.insert(key.clone()),
+                    "duplicate Vegas option key {key}"
+                );
+                let address = format!(
+                    "mondrian.effect.vegas.{}.{}",
+                    group.replace('-', "_"),
+                    option.code
+                );
+                assert_eq!(
+                    zh.parameter_text(&address, ""),
+                    option.zh,
+                    "zh-CN {address}"
+                );
+                assert_eq!(
+                    en.parameter_text(&address, ""),
+                    option.en,
+                    "en-US {address}"
+                );
+            }
+        }
+        assert_eq!(expected_options.len(), 23);
+
+        // The group heading and the visual-source picker wording exist in both locales; the
+        // unbound input_layer default has no extra option message.
+        assert_eq!(
+            builtin_parameter_group_message_id("勾画"),
+            Some("parameter-group-vegas")
+        );
+        assert_eq!(
+            zh.parameter_group_text("mondrian.effect.builtin.vegas.stroke", "勾画"),
+            "勾画"
+        );
+        assert_eq!(
+            en.parameter_group_text("mondrian.effect.builtin.vegas.stroke", "勾画"),
+            "Vegas"
+        );
+        assert_eq!(
+            en.parameter_text(
+                "mondrian.effect.builtin.vegas.input_layer.label",
+                "输入图层",
+            ),
+            "Input Layer"
+        );
+
+        let mut zh_keys = BTreeSet::new();
+        for (locale, catalog) in [("zh-CN", ZH_CN_CATALOG), ("en-US", EN_US_CATALOG)] {
+            assert!(!catalog.contains('\r'), "{locale} catalog must be LF-only");
+            assert!(
+                !catalog.starts_with('\u{feff}'),
+                "{locale} catalog must not have a BOM"
+            );
+            assert!(
+                !catalog.contains("\\u{"),
+                "{locale} catalog must not contain raw escapes"
+            );
+            let lines: Vec<&str> = catalog
+                .lines()
+                .filter(|line| {
+                    line.starts_with("effect-vegas")
+                        || line.starts_with("parameter-group-vegas")
+                        || line.starts_with("parameter-mondrian-effect-vegas-")
+                        || line.starts_with("parameter-mondrian-effect-builtin-vegas-")
+                })
+                .collect();
+            assert_eq!(
+                lines.len(),
+                51,
+                "{locale} Vegas key count (2 identity + 26 labels + 23 options)"
+            );
+            let keys = catalog
+                .lines()
+                .filter_map(|line| {
+                    line.split_once(" = ").map(|(key, _)| key).or_else(|| line.strip_suffix(" ="))
+                })
+                .collect::<BTreeSet<_>>();
+            assert_eq!(
+                zh_keys.is_empty() || zh_keys == keys,
+                true,
+                "{locale} catalog key sets diverged"
+            );
+            if locale == "zh-CN" {
+                zh_keys = keys;
+            }
             let trailing: Vec<&str> = catalog.lines().rev().take(8).collect();
             assert!(
                 trailing.iter().any(|line| line.starts_with("effect-auto-correct = ")),

@@ -300,6 +300,9 @@ pub enum EffectType {
     Shape,
     /// Paints a brush stroke along one or more authored clip mask paths.
     MaskPathStroke,
+    /// GEN-16 Vegas: pixel-square image contour or enabled native mask paths
+    /// drawn as phased, dashed light strokes (CPU Float32, full-frame).
+    Vegas,
     Scribble,
     WriteOn,
     /// Deterministic native particle emitter and analytic compositor.
@@ -489,6 +492,7 @@ impl EffectType {
             Self::Grid => "builtin.grid".to_string(),
             Self::CircleEllipse => "builtin.circle_ellipse".to_string(),
             Self::MaskPathStroke => "builtin.mask_path_stroke".to_string(),
+            Self::Vegas => "builtin.vegas".to_string(),
             Self::Scribble => "builtin.scribble".to_string(),
             Self::WriteOn => "builtin.write_on".to_string(),
             Self::RadioWaves => "builtin.radio_waves".to_string(),
@@ -678,6 +682,7 @@ impl EffectType {
             "builtin.grid" => Self::Grid,
             "builtin.circle_ellipse" => Self::CircleEllipse,
             "builtin.mask_path_stroke" => Self::MaskPathStroke,
+            "builtin.vegas" => Self::Vegas,
             "builtin.scribble" => Self::Scribble,
             "builtin.write_on" => Self::WriteOn,
             "builtin.radio_waves" => Self::RadioWaves,
@@ -868,6 +873,7 @@ impl EffectType {
             Self::CircleEllipse => "圆形与椭圆",
             Self::Stroke => "轮廓描边",
             Self::MaskPathStroke => "蒙版路径描边",
+            Self::Vegas => "勾画",
             Self::Scribble => "涂写",
             Self::WriteOn => "书写",
             Self::RadioWaves => "无线电波",
@@ -1061,6 +1067,7 @@ impl EffectType {
             Self::CircleEllipse => vec!["生成器"],
             Self::Stroke
             | Self::MaskPathStroke
+            | Self::Vegas
             | Self::Scribble
             | Self::WriteOn
             | Self::RadioWaves
@@ -1241,6 +1248,7 @@ impl EffectType {
             Self::Grid => "grid".to_string(),
             Self::CircleEllipse => "circle_ellipse".to_string(),
             Self::MaskPathStroke => "mask_path_stroke".to_string(),
+            Self::Vegas => "vegas".to_string(),
             Self::Scribble => "scribble".to_string(),
             Self::WriteOn => "write_on".to_string(),
             Self::RadioWaves => "radio_waves".to_string(),
@@ -1804,6 +1812,7 @@ impl crate::AuthoringFootprint for EffectType {
             Self::CircleEllipse => Ok(()),
             Self::Stroke
             | Self::MaskPathStroke
+            | Self::Vegas
             | Self::Scribble
             | Self::WriteOn
             | Self::RadioWaves
