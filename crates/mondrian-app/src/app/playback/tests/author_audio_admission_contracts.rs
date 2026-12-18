@@ -85,13 +85,13 @@ fn assert_pending_edit_admission(edit: PendingEdit) {
                         .unwrap(),
                     )
                 } else {
-                    state.active_sequence().unwrap().audio_program.musical_time_reference
+                    state.active_sequence().unwrap().audio_program.musical_time_reference()
                 };
                 state.dispatch_action(
                     crate::app::ui_actions::sequence_set_musical_time_reference_action(
                         crate::app::product_action::SequenceSetMusicalTimeReferencePayload {
                             sequence_id: sequence,
-                            reference,
+                            reference: reference.map(Into::into),
                         },
                     ),
                 )

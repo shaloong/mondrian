@@ -2,8 +2,9 @@
 
 use super::demux_protocol::{
     read_worker_command, read_worker_request, write_closed_message, write_end_message,
-    write_error_message, write_open_phase_message, write_packet_message, write_protocol_preamble,
-    write_seek_complete_message, write_stream_message, DemuxOpenPhase, DemuxWorkerCommand,
+    write_error_message, write_input_released, write_open_phase_message, write_packet_message,
+    write_protocol_preamble, write_seek_complete_message, write_stream_message, DemuxOpenPhase,
+    DemuxWorkerCommand,
 };
 use super::ensure_ffmpeg_initialized;
 use super::seek_index::preview_seek_index_contract_from_stream;
@@ -20,7 +21,8 @@ const EAGAIN_RETRY_DELAY: Duration = Duration::from_millis(1);
 
 /// Run the isolated Preview demux worker over stdin/stdout.
 ///
-/// The helper owns exactly one `AVFormatContext`. Stdout is exclusively the
+/// The helper is bound to one source revision and owns at most one
+/// `AVFormatContext`. Stdout is exclusively the
 /// bounded versioned binary protocol; diagnostics belong on stderr. The parent may
 /// terminate the process at any point to recover a blocked FFmpeg format call.
 pub fn run_preview_demux_worker() -> anyhow::Result<()> {
@@ -45,17 +47,16 @@ pub fn run_preview_demux_worker() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn run_worker(
+fn open_stream(
     path: &Path,
     source_revision: MediaFileFingerprint,
     video_stream_index: Option<u32>,
-    reader: &mut impl io::Read,
     writer: &mut impl Write,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<(ffmpeg::format::context::Input, usize)> {
     if let Err(error) = validate_source_revision(path, source_revision, "before open") {
         return send_failure(writer, 0, error);
     }
-    let mut input = match open_input(path, writer) {
+    let input = match open_input(path, writer) {
         Ok(input) => input,
         Err(error) => return send_failure(writer, 0, error),
     };
@@ -121,6 +122,22 @@ fn run_worker(
         return Err(error.into());
     }
 
+    Ok((input, stream_index))
+}
+
+fn run_worker(
+    path: &Path,
+    source_revision: MediaFileFingerprint,
+    video_stream_index: Option<u32>,
+    reader: &mut impl io::Read,
+    writer: &mut impl Write,
+) -> anyhow::Result<()> {
+    let mut stream = Some(open_stream(
+        path,
+        source_revision,
+        video_stream_index,
+        writer,
+    )?);
     let mut expected_command_id = 1_u64;
     loop {
         let command = match read_worker_command(reader) {
@@ -154,15 +171,18 @@ fn run_worker(
             }
         };
 
-        match command {
-            DemuxWorkerCommand::Seek { command_id, min_ts, target_ts, max_ts, flags } => {
+        match (command, stream.as_mut()) {
+            (
+                DemuxWorkerCommand::Seek { command_id, min_ts, target_ts, max_ts, flags },
+                Some((input, stream_index)),
+            ) => {
                 // SAFETY: input owns the live AVFormatContext and this process
                 // serializes all operations. Parent termination is the
                 // interruption boundary if FFmpeg does not return.
                 let result = unsafe {
                     ffmpeg::ffi::avformat_seek_file(
                         input.as_mut_ptr(),
-                        stream_index as i32,
+                        *stream_index as i32,
                         min_ts,
                         target_ts,
                         max_ts,
@@ -175,18 +195,41 @@ fn run_worker(
                 write_seek_complete_message(writer, command_id, result)?;
                 writer.flush()?;
             }
-            DemuxWorkerCommand::Read { command_id } => {
-                match read_next_video_packet(&mut input, stream_index) {
+            (DemuxWorkerCommand::Read { command_id }, Some((input, stream_index))) => {
+                match read_next_video_packet(input, *stream_index) {
                     Ok(Some(packet)) => write_packet_message(writer, command_id, &packet)?,
                     Ok(None) => write_end_message(writer, command_id)?,
                     Err(error) => return send_failure(writer, command_id, error),
                 }
                 writer.flush()?;
             }
-            DemuxWorkerCommand::Close { command_id } => {
+            (DemuxWorkerCommand::ReleaseInput { command_id }, Some(_)) => {
+                // Acknowledge only after FFmpeg has released the file handle.
+                drop(stream.take());
+                write_input_released(writer, command_id)?;
+                writer.flush()?;
+            }
+            (DemuxWorkerCommand::Reopen { .. }, None) => {
+                // The command has no path or stream selector. Repeat both
+                // revision checks and probe a fresh initial packet prefix.
+                stream = Some(open_stream(
+                    path,
+                    source_revision,
+                    video_stream_index,
+                    writer,
+                )?);
+            }
+            (DemuxWorkerCommand::Close { command_id }, _) => {
                 write_closed_message(writer, command_id)?;
                 writer.flush()?;
                 return Ok(());
+            }
+            _ => {
+                return send_failure(
+                    writer,
+                    command.command_id(),
+                    anyhow::anyhow!("Preview demux command does not match input ownership"),
+                )
             }
         }
     }

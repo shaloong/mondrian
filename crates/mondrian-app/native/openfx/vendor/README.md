@@ -21,6 +21,9 @@ Mondrian changes to upstream source:
 - `host/src/ofxhImageEffect.cpp` retains fallback image-memory owners with
   RAII until byte allocation succeeds, so allocation failure releases the owner.
 
+- Filter Clip Preferences honor multiple depths when the host and plug-in
+  declare support, preserving the Filter component restriction.
+
 The product filter host is maintained separately in `../host`.
 
 - `host/src/ofxhParam.cpp` registers the OFX scalar Integer/Double default

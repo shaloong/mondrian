@@ -59,6 +59,9 @@ pub struct AppUiPreferences {
     pub video_scopes: VideoScopesSettings,
     /// Runtime output-device intent. This is a user preference, never Project state.
     pub audio_output_device: mondrian_media::RealtimeAudioOutputDeviceSelection,
+    /// Machine monitoring layout applied when the next editor playback owner is created.
+    #[serde(default = "default_audio_output_layout")]
+    pub audio_output_layout: mondrian_core::AudioChannelLayout,
     /// Machine-local professional output routing intent. Loading preferences
     /// never auto-acquires a DeckLink/AJA device.
     pub reference_output: mondrian_reference_output::ReferenceOutputRoutingPreferences,
@@ -83,10 +86,15 @@ impl Default for AppUiPreferences {
             viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
             video_scopes: VideoScopesSettings::default(),
             audio_output_device: mondrian_media::RealtimeAudioOutputDeviceSelection::SystemDefault,
+            audio_output_layout: default_audio_output_layout(),
             reference_output: Default::default(),
             display_management: mondrian_core::DisplayManagementPolicy::default(),
         }
     }
+}
+
+pub(super) fn default_audio_output_layout() -> mondrian_core::AudioChannelLayout {
+    mondrian_media::AudioPlaybackConfig::product_default().channel_layout
 }
 
 impl AppUiPreferences {
@@ -280,6 +288,7 @@ mod tests {
                 viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
                 video_scopes: Default::default(),
                 audio_output_device: Default::default(),
+                audio_output_layout: default_audio_output_layout(),
                 reference_output: Default::default(),
                 display_management: Default::default(),
             })
@@ -332,6 +341,7 @@ mod tests {
                 )
                 .expect("fixture device identity"),
             },
+            audio_output_layout: mondrian_core::AudioChannelLayout::Surround71,
             reference_output: mondrian_reference_output::ReferenceOutputRoutingPreferences {
                 provider: Some(mondrian_reference_output::ReferenceOutputProvider::DeckLink),
                 device_id: Some(
@@ -493,13 +503,26 @@ mod tests {
     fn malformed_openfx_contexts_never_fall_back_to_filter() {
         let mut value = serde_json::to_value(AppUiPreferences::default()).unwrap();
         for selection in [
-            serde_json::json!({"path": std::env::temp_dir().join("plugin.ofx.bundle"), "context":"retimer"}),
+            serde_json::json!({"path": std::env::temp_dir().join("plugin.ofx.bundle"), "context":"unrecognized_context"}),
             serde_json::json!({"path": std::env::temp_dir().join("plugin.ofx.bundle"), "context":"generator", "unknown":true}),
             serde_json::json!({"path": std::env::temp_dir().join("plugin.ofx.bundle")}),
         ] {
             value["installed_openfx_bundles"] = serde_json::json!([selection]);
             assert_rejected_preferences_preserve_file(value.clone());
         }
+    }
+
+    #[test]
+    fn openfx_general_selection_preserves_context_without_inventing_connections() {
+        let path = temp_preferences_path("general-context-selection");
+        let mut preferences = AppUiPreferences::default();
+        preferences.record_openfx_bundle(OpenFxBundleSelection {
+            path: path.with_extension("ofx.bundle"),
+            context: crate::openfx_host::OpenFxContext::General,
+        });
+        persist_app_ui_preferences_to(&path, &preferences).unwrap();
+        assert_eq!(load_app_ui_preferences_from(&path), preferences);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -597,6 +620,7 @@ mod tests {
                 viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
                 video_scopes: Default::default(),
                 audio_output_device: Default::default(),
+                audio_output_layout: default_audio_output_layout(),
                 reference_output: Default::default(),
                 display_management: Default::default(),
                 custom_workspace_layout: Some(AppUiWorkspaceLayout::Split {
@@ -665,6 +689,7 @@ mod tests {
                 viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
                 video_scopes: Default::default(),
                 audio_output_device: Default::default(),
+                audio_output_layout: default_audio_output_layout(),
                 reference_output: Default::default(),
                 display_management: Default::default(),
                 custom_workspace_layout: Some(AppUiWorkspaceLayout::Panel {
@@ -740,6 +765,7 @@ mod tests {
                 viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
                 video_scopes: Default::default(),
                 audio_output_device: Default::default(),
+                audio_output_layout: default_audio_output_layout(),
                 reference_output: Default::default(),
                 display_management: Default::default(),
             })
@@ -777,6 +803,7 @@ mod tests {
                 viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
                 video_scopes: Default::default(),
                 audio_output_device: Default::default(),
+                audio_output_layout: default_audio_output_layout(),
                 reference_output: Default::default(),
                 display_management: Default::default(),
             })

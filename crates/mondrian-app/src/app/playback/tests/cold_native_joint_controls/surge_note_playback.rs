@@ -69,9 +69,12 @@ impl AudioOutputAdapter for RecordingOutput {
     fn activate_after_discard(
         &self,
         token: mondrian_media::RealtimeAudioOutputQuiescenceToken,
-        frames: usize,
-    ) -> Result<(), mondrian_media::RealtimeAudioOutputControlError> {
-        self.original.activate_after_discard(token, frames)
+        activation: mondrian_media::RealtimeAudioOutputActivation,
+    ) -> Result<
+        mondrian_media::RealtimeAudioOutputActivationOutcome,
+        mondrian_media::RealtimeAudioOutputControlError,
+    > {
+        self.original.activate_after_discard(token, activation)
     }
     fn buffered_frames(&self) -> usize {
         self.original.buffered_frames()
@@ -272,6 +275,9 @@ impl Observations {
                     | Status::InstalledAwaitingAcknowledgement { target } => *target,
                     Status::Refused(reason) => {
                         panic!("real author publication refused: {reason:?}")
+                    }
+                    Status::AwaitingSource { target } => {
+                        panic!("single-owner Surge terminal batch awaited {target:?}")
                     }
                 };
                 let current = owner(renderer);
@@ -504,9 +510,7 @@ fn fresh_clap_surge_case() -> (
     // supplies an execution owner nor manufactures native ports/Note dialect.
     let offer =
         mondrian_audio::probe_clap_note_processing_offer(&helper, &plugin, ID, render, Some(&seed))
-            .expect("real same-seed NoteOffer5");
-    assert_eq!(offer.schema_version, 6);
-    assert_eq!(offer.notes.schema_version, 2); // response version, not port count
+            .expect("real same-seed CLAP Note processing offer");
     assert_eq!(offer.notes.plugin_id, ID);
     assert_eq!(offer.notes.state_sha256, Some(digest));
     assert_eq!(offer.notes.sample_rate, 48_000);
@@ -518,12 +522,12 @@ fn fresh_clap_surge_case() -> (
         mondrian_audio::AudioProcessingMode::Realtime
     );
     assert_eq!(offer.latency_frames(), 0);
+    let note_port = offer.notes.contract.ports.first().expect("actual negotiated CLAP Note input");
     assert_eq!(
-        offer.notes.contract.completion,
+        note_port.completion,
         mondrian_audio::AudioNoteCompletionPolicy::NativeEnd
     );
     assert!(offer.notes.contract.ports.iter().all(|port| port.channel_count == 16));
-    let note_port = offer.notes.contract.ports.first().expect("actual negotiated CLAP Note input");
     assert_eq!(
         offer.main_audio_input(),
         mondrian_audio::ClapMainAudioInput::Absent
@@ -547,7 +551,7 @@ fn fresh_clap_surge_case() -> (
     assert_eq!(auxiliary_inputs[0].1, AudioChannelLayout::Stereo);
     assert!(
         matches!(&instance.definition, mondrian_timeline::audio::AudioProcessorDefinitionRef::Clap {
-        plugin_id, schema_version: 1, binary_sha256: Some(hash),
+        plugin_id, schema_version: 1, binary_sha256: Some(hash), ..
     } if plugin_id == ID && *hash == offer.notes.binary_sha256)
     );
     let mut ids = std::collections::BTreeSet::new();
@@ -608,9 +612,9 @@ fn note_sequence(
         .pre_fader
         .processors
         .push(instance);
-    sequence.audio_program.musical_time_reference = Some(
+    sequence.audio_program.set_constant_musical_time_reference(Some(
         MusicalTimeReference::new(TimelineTime::ZERO, TimelineTime::new(1, 2).unwrap()).unwrap(),
-    );
+    ));
     sequence.audio_program.note_lanes.push(AudioNoteLane {
         schema_version: 1,
         id: AudioNoteLaneId::new(),
@@ -623,6 +627,11 @@ fn note_sequence(
             key: 60,
             on_velocity: 0.75,
             off_velocity: 0.25,
+            initial_pressure: None,
+            pressure_points: None,
+            initial_tuning: None,
+            parameter_modulations: None,
+            tuning_points: None,
         }]),
     });
     sequence.audio_program.routes.clear();

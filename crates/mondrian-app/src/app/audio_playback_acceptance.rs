@@ -521,7 +521,7 @@ pub(crate) fn evaluate_professional_audio_playback(
                 .unwrap_or(u64::MAX),
         );
         callback_count = output.callback_count;
-        output_underrun_frames = output.underrun_frames;
+        output_underrun_frames = output.underrun_frames();
         let callback_age_us = output
             .last_callback_age
             .map(|duration| duration.as_micros().min(u128::from(u64::MAX)) as u64)
@@ -591,12 +591,13 @@ pub(crate) fn evaluate_professional_audio_playback(
         );
         require(
             &mut failures,
-            output.underrun_frames == 0 && audio.active_interval_underrun_frames == 0,
+            output.stream_underrun_frames == 0 && audio.active_interval_underrun_frames == 0,
             "audio_output_underrun_observed",
             "zero callback and active-interval missing frames",
             format!(
                 "callback={}, interval={}",
-                output.underrun_frames, audio.active_interval_underrun_frames
+                output.underrun_frames(),
+                audio.active_interval_underrun_frames
             ),
             "CPAL callback and Audio Playback telemetry",
         );
@@ -956,12 +957,15 @@ mod tests {
             },
             callback_consumed_frames: active_frames,
             active_callback_consumed_frames: active_frames,
+            inactive_callback_frames: 0,
             active_duration: Some(active_duration),
             callback_count: active_duration.as_secs().saturating_mul(100),
-            underrun_frames: 0,
+            stream_sample_rate: OUTPUT_SAMPLE_RATE,
+            stream_underrun_frames: 0,
             last_callback_frames: 480,
             last_callback_playback_delay: Some(Duration::from_millis(10)),
             last_callback_playback_delay_uncertainty: Some(Duration::from_millis(10)),
+            last_callback_clock_offset_ns: None,
             last_callback_age: Some(Duration::from_millis(1)),
             buffered_frames: 9_600,
             stream_failed: false,

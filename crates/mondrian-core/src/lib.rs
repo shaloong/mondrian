@@ -29,11 +29,14 @@ pub mod error;
 pub mod events;
 pub mod execution_cancellation;
 pub mod execution_work;
+pub mod float_samples;
 pub mod gallery;
 pub mod grade_graph;
 pub mod hdr_metadata;
 pub mod icc;
 pub mod image_alpha;
+pub mod rgba8_quantization;
+pub mod work_revision;
 pub use image_alpha::{ColorFrameAlpha, ColorFrameAlphaFormats};
 pub mod image_sampling;
 pub use image_sampling::{ImageSampling, ImageSamplingError};
@@ -44,6 +47,7 @@ pub mod native_audio;
 pub mod native_audio_author;
 pub mod native_audio_editor;
 pub mod native_audio_parameter_observation;
+pub mod native_audio_port_names;
 pub mod native_child_settlement;
 pub mod native_path;
 mod numeric_bezier;
@@ -85,13 +89,15 @@ pub use grade_graph::*;
 pub use hdr_metadata::*;
 pub use media_contract::*;
 pub use musical_time::{
-    MusicalTimeReference, MusicalTimeReferenceError, MusicalTimeSignature,
-    TimelineTransportActivity,
+    MusicalBarAnchor, MusicalMeterChange, MusicalTempoChange, MusicalTimeReference,
+    MusicalTimeReferenceError, MusicalTimeSignature, MusicalTimeline, MusicalTimelineError,
+    PreparedMusicalTimeline, SampleMusicalChange, TimelineTransportActivity,
 };
 pub use native_audio::*;
 pub use native_audio_author::*;
 pub use native_audio_editor::*;
 pub use native_audio_parameter_observation::*;
+pub use native_audio_port_names::*;
 pub use native_child_settlement::*;
 pub use native_path::*;
 pub use ocio::*;

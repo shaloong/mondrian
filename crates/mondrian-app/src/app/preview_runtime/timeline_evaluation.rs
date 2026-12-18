@@ -104,7 +104,24 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                 snapshot.transport().runtime_scale(),
                 color_context,
             )
-            .with_raster_requirement(self.raster_requirement.get()),
+            .with_raster_requirement(self.raster_requirement.get())
+            .with_interactive_approximation(
+                self.raster_requirement.get() == PreviewRasterRequirement::Viewer
+                    && !snapshot.transport().is_speculative_preparation()
+                    && !snapshot.transport().is_playing()
+                    && snapshot.transport().seek_source()
+                        == crate::app::ui_actions::TimelineSeekSource::PointerDrag,
+            )
+            .with_ordered(if snapshot.transport().is_playing() {
+                // The immediate successor can continue the same traversal.
+                // Farther lookahead may not consume its mutable cursor.
+                !snapshot.transport().is_lookahead_preparation()
+                    && snapshot.transport().playback_direction()
+                        == mondrian_media::PreviewPlaybackDirection::Forward
+            } else {
+                snapshot.transport().seek_source()
+                    == crate::app::ui_actions::TimelineSeekSource::Settled
+            }),
             preparation,
             prior_dependencies,
         );
@@ -125,6 +142,8 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     EvaluationReusePolicy::Transient
                 };
                 let evaluation = Arc::new(ResolvedFrameEvaluation {
+                    processor_sources: plan.processor_sources,
+                    working: plan.working,
                     cpu_materialization_active_bytes: plan.cpu_materialization_active_bytes,
                     key: evaluation_key,
                     output_key: plan.cache_key,
@@ -132,6 +151,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     color_context: plan.color_context,
                     resolved_quality,
                     reuse_policy,
+                    approximation: plan.approximation,
                     dependencies: dependencies.into(),
                     render_cache_identity: plan.render_cache_identity,
                     sampling: plan.sampling,
@@ -313,7 +333,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         };
         let heterogeneous_graph_budget =
             self.heterogeneous_effect_decision.get().cpu_prefix_grant().graph_execution();
-        let mut execute = |work| self.execute_prepared_timeline_work(snapshot, work);
+        let mut execute = |work| self.execute_prepared_timeline_work(snapshot, proxy_demands, work);
         let resolution = resolve_preview_timeline_with_programs_and_observer(
             request,
             PreviewTimelineSourceAdapters::new(&mut media_frame, &mut title_frame)
@@ -379,6 +399,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
     pub(super) fn execute_prepared_timeline_work(
         &self,
         snapshot: &PreviewExecutionSnapshot<'_>,
+        proxy_demands: &dyn PreviewProxyDemandSink,
         work: Arc<PreparedPreviewTimelineWork>,
     ) -> PreviewTimelineWorkPoll {
         let unavailable = |reason| {
@@ -392,6 +413,23 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                 "prepared Timeline execution lost its original owner",
             ));
         }
+        let processor_sources = || {
+            work.processor_sources(self.media_source_work_policy(snapshot), |request| {
+                self.freeze_media_preview_key_for_timeline_request(
+                    snapshot,
+                    proxy_demands,
+                    &request,
+                )
+            })
+        };
+        if !work.needs_visual_worker() {
+            if work.needs_processor_source_handoff()
+                && let Err(reason) = processor_sources()
+            {
+                return unavailable(reason);
+            }
+            return PreviewTimelineWorkPoll::Finished(work.execute_inline(&self.scratch));
+        }
         let key = work.key();
         let scope = super::super::preview_processor_feedback::PreviewProcessorFeedbackScope {
             key: Some(
@@ -403,8 +441,17 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         if !snapshot.transport().is_speculative_preparation() {
             self.bind_current_processor_feedback_scope(scope);
         }
-        // This attempt ends on failure; its per-attempt key is never reused.
-        if let Some(failure) = self.visual_failures.borrow_mut().remove(&key) {
+        if self
+            .visual_failures
+            .borrow()
+            .get(&key)
+            .is_some_and(|failure| failure.native_wait.is_some() && !failure.retry_is_ready())
+        {
+            self.execution.borrow_mut().set_pending(true);
+            return PreviewTimelineWorkPoll::Pending;
+        }
+        let failure = self.visual_failures.borrow_mut().remove(&key);
+        if let Some(failure) = failure.filter(|failure| !failure.retry_is_ready()) {
             let is_user_blocked = failure.blocked.is_some();
             if !snapshot.transport().is_speculative_preparation()
                 && let Some(receipt) = failure.blocked
@@ -429,7 +476,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             });
         }
         let ready = self.visual_ready.borrow_mut().remove(&key);
-        if let Some(mut ready) = ready {
+        if let Some(ready) = ready {
             if ready.generation() != generation
                 || ready.epoch() != epoch
                 || !ready.feedback_observation_is_active()
@@ -439,19 +486,19 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     "prepared Timeline completion is stale",
                 ));
             }
-            if !snapshot.transport().is_speculative_preparation()
-                && let Ok(feedback) = ready.take_processor_feedback()
-            {
-                *self.pending_processor_feedback.borrow_mut() = Some(
-                    super::super::preview_processor_feedback::PreviewProcessorFeedbackUpdate {
-                        scope,
-                        feedback,
-                    },
-                );
-            }
             return match ready.into_prepared_timeline() {
-                Ok((output, lease)) => {
+                Ok((output, feedback, lease)) => {
                     if lease.finalize_preparation() {
+                        if !snapshot.transport().is_speculative_preparation()
+                            && !feedback.is_empty()
+                        {
+                            self.completed_preparation_feedback.borrow_mut().replace(Box::new(
+                                super::super::preview_processor_feedback::PreviewProcessorFeedbackUpdate {
+                                    scope,
+                                    feedback,
+                                },
+                            ));
+                        }
                         PreviewTimelineWorkPoll::Finished(output)
                     } else {
                         unavailable(PreviewUnavailability::stopped(
@@ -476,8 +523,45 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                 "Preview visual execution worker is unavailable",
             ));
         };
+        let transport = snapshot.transport();
+        let ordered_successor =
+            transport.is_successor_preparation() && work.ordered_media_assets().is_some();
+        let now = Instant::now();
+        if ordered_successor && transport.priming_work_deadline().is_some_and(|at| now >= at) {
+            return unavailable(PreviewUnavailability::stopped(
+                PreviewOutputStage::TimelineComposite,
+                "ordered successor missed its original Priming work deadline",
+            ));
+        }
         work.bind_cancellation(task.cancellation_handle(key));
-        let sources = match work.processor_sources(self.media_source_work_policy(snapshot)) {
+        if work.ordered_media_assets().is_some() && task.has_pending_key(&key) {
+            // A successor that becomes current shares the original CPU
+            // attempt and its one working-frame reservation. Its current
+            // presentation ticket is obtained separately after preparation.
+            self.execution.borrow_mut().set_pending(true);
+            return PreviewTimelineWorkPoll::Pending;
+        }
+        let ordered_sources = match work
+            .ordered_media_assets()
+            .map(|assets| {
+                self.capture_ordered_preview_sources(
+                    snapshot,
+                    assets,
+                    work.request().frame_extent(),
+                )
+            })
+            .transpose()
+        {
+            Ok(sources) => sources,
+            Err(reason) => return unavailable(reason),
+        };
+        let sources = match if ordered_sources.is_some() {
+            Ok(crate::app::preview_processor_sources::PreviewProcessorSourceWork::from_node_bindings(
+                self.media_source_work_policy(snapshot), [],
+            ))
+        } else {
+            processor_sources()
+        } {
             Ok(sources) => sources,
             Err(reason) => return unavailable(reason),
         };
@@ -492,7 +576,11 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             .then(|| snapshot.transport().demand())
             .flatten();
         let sampled_at = Instant::now();
-        let adapter_deadline = demand.and_then(|demand| demand.adapter_deadline());
+        let adapter_deadline = if ordered_successor {
+            transport.priming_work_deadline()
+        } else {
+            demand.and_then(|demand| demand.adapter_deadline())
+        };
         let deadline = match (adapter_deadline, work.request().cancellation().deadline()) {
             (Some(owner), Some(prepared)) => Some(owner.min(prepared)),
             (owner, prepared) => owner.or(prepared),
@@ -500,6 +588,12 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         .map(|deadline| task.project_adapter_deadline(deadline, sampled_at));
         let grant = self.heterogeneous_effect_decision.get().cpu_prefix_grant();
         let sequence_id = work.sequence_id();
+        let native_gui =
+            if ordered_sources.is_some() || work.materializes_interactive_approximation() {
+                None
+            } else {
+                self.native_visual_gui_work(snapshot, sequence_id, scope)
+            };
         let payload = VisualExecutionTaskPayload::prepared_timeline(
             epoch,
             work,
@@ -507,7 +601,12 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             self.scratch.borrow().cpu_working_set_diagnostics().grant,
         )
         .with_processor_sources(sources)
-        .with_native_gui_work(self.native_visual_gui_work(snapshot, sequence_id, scope));
+        .with_ordered_sources(ordered_sources)
+        .with_viewer_edit_confirmation(self.viewer_edit_confirmation_for(
+            snapshot,
+            super::super::preview_viewer_overlay::ViewerOverlayWorker::VisualExecution,
+        ))
+        .with_native_gui_work(native_gui);
         let submission = task.submit(VisualExecutionAdmission::new(
             key,
             generation,

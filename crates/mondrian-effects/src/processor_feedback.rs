@@ -1,6 +1,6 @@
 //! Bounded processor feedback; execution facts are never authoring authority.
 
-use mondrian_core::{EffectId, EffectProcessorOwnerId};
+use mondrian_core::EffectProcessorOwnerId;
 use serde::{Deserialize, Serialize};
 
 /// Explicit product policy; these are not bounds imposed by any plugin standard.
@@ -11,6 +11,65 @@ pub const EFFECT_PROCESSOR_NOTICE_TEXT_BYTES: usize = 4096;
 pub const EFFECT_PROCESSOR_NOTICE_ID_BYTES: usize = 256;
 /// Maximum feedback-bearing processor occurrences per execution attempt.
 pub const EFFECT_PROCESSOR_FEEDBACK_SLOTS: usize = 32;
+/// Owned display metadata admitted per current processor snapshot. This is
+/// reserved separately from notices and never changes render eligibility.
+pub const EFFECT_PROCESSOR_PARAMETER_PRESENTATION_BYTES: usize = 32 * 1024;
+
+/// Display data for one existing choice key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectProcessorChoiceOption {
+    /// Stable value used by the authoring schema.
+    pub key: String,
+    /// Caption reported by the native instance.
+    pub label: String,
+    /// Native visual rank, if supplied.
+    pub display_rank: Option<i32>,
+}
+
+/// Identity of a control or value-free group in the selected definition.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectProcessorPresentationTarget {
+    Parameter(String),
+    Group(String),
+}
+
+/// Current instance presentation as a delta from its definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectProcessorParameterPresentation {
+    pub target: EffectProcessorPresentationTarget,
+    /// Instance editability when it differs from the descriptor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Group visibility override. True hides the Group and its descendants.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_secret: Option<bool>,
+    /// Absolute-time ruler marker visibility when it differs from the definition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_time_marker: Option<bool>,
+    /// Complete changed option list in native order, or empty for unchanged options.
+    pub options: Box<[EffectProcessorChoiceOption]>,
+}
+
+impl EffectProcessorParameterPresentation {
+    pub fn parameter_path(&self) -> Option<&str> {
+        match &self.target {
+            EffectProcessorPresentationTarget::Parameter(path) => Some(path),
+            EffectProcessorPresentationTarget::Group(_) => None,
+        }
+    }
+
+    fn retained_bytes(&self) -> usize {
+        let name = match &self.target {
+            EffectProcessorPresentationTarget::Parameter(path) => path,
+            EffectProcessorPresentationTarget::Group(id) => id,
+        };
+        std::mem::size_of::<Self>()
+            + name.len()
+            + std::mem::size_of_val(self.options.as_ref())
+            + self.options.iter().map(|row| row.key.len() + row.label.len()).sum::<usize>()
+    }
+}
 
 /// Bounded observational requirements from the sole compiled execution graph.
 /// No graph, instance, pixels, or authoring interpretation is duplicated here.
@@ -20,6 +79,19 @@ pub struct EffectProcessorFeedbackRequirements {
     owned_bytes: usize,
 }
 impl EffectProcessorFeedbackRequirements {
+    /// One original provider binding, including named providers outside a Clip graph.
+    pub fn for_processor(binding: &crate::CustomEffectProcessorBinding) -> Self {
+        let bound = binding.float32_factory().map_or(0, |factory| factory.feedback_budget_bytes());
+        if bound == 0 {
+            Self::default()
+        } else {
+            Self {
+                occurrences: 1,
+                owned_bytes: bound
+                    .saturating_sub(std::mem::size_of::<EffectProcessorFeedbackSnapshot>()),
+            }
+        }
+    }
     /// Count scheduled providers and their maximum separately owned metadata.
     /// This conservative upper bound also covers cache misses and first prepares.
     pub fn for_compiled_graph(compiled: &crate::CompiledEffectGraph) -> Self {
@@ -40,16 +112,8 @@ impl EffectProcessorFeedbackRequirements {
                 op: crate::EffectRenderOp::Custom { processor: Some(binding), .. },
                 ..
             } = &node.kind
-                && let Some(factory) = binding.float32_factory()
             {
-                let bound = factory.feedback_budget_bytes();
-                if bound != 0 {
-                    requirements.occurrences = requirements.occurrences.saturating_add(1);
-                    requirements.owned_bytes = requirements.owned_bytes.saturating_add(
-                        bound
-                            .saturating_sub(std::mem::size_of::<EffectProcessorFeedbackSnapshot>()),
-                    );
-                }
+                requirements.merge(Self::for_processor(binding));
             }
         }
         requirements
@@ -218,6 +282,8 @@ struct SnapshotWire {
     progress: Option<EffectProcessorProgress>,
     #[serde(deserialize_with = "deserialize_bounded_notices")]
     notices: Vec<EffectProcessorNotice>,
+    #[serde(default)]
+    parameter_presentation: Option<Box<[EffectProcessorParameterPresentation]>>,
 }
 
 fn deserialize_bounded_notices<'de, D: serde::Deserializer<'de>>(
@@ -265,6 +331,8 @@ pub struct EffectProcessorFeedbackSnapshot {
     persistent: Option<EffectProcessorNotice>,
     progress: Option<EffectProcessorProgress>,
     notices: Box<[EffectProcessorNotice]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parameter_presentation: Option<Box<[EffectProcessorParameterPresentation]>>,
 }
 impl EffectProcessorFeedbackSnapshot {
     /// Validate a complete native report before it enters an execution consumer.
@@ -298,6 +366,7 @@ impl EffectProcessorFeedbackSnapshot {
             persistent,
             progress,
             notices: notices.into_boxed_slice(),
+            parameter_presentation: None,
         })
     }
     /// Native callback owner identity, meaningful only inside its supervised child.
@@ -324,6 +393,55 @@ impl EffectProcessorFeedbackSnapshot {
     pub fn notices(&self) -> &[EffectProcessorNotice] {
         &self.notices
     }
+    /// Display observations supplied by the same completed instance.
+    pub fn parameter_presentation(&self) -> Option<&[EffectProcessorParameterPresentation]> {
+        self.parameter_presentation.as_deref()
+    }
+
+    /// Admit a complete optional presentation in the existing feedback ledger.
+    pub fn set_parameter_presentation(
+        &mut self,
+        presentation: Box<[EffectProcessorParameterPresentation]>,
+    ) -> Result<(), EffectProcessorFeedbackError> {
+        let valid_text = |text: &str| !text.is_empty() && text.len() <= 256 && !text.contains('\0');
+        let bytes = presentation
+            .iter()
+            .try_fold(0usize, |total, row| total.checked_add(row.retained_bytes()));
+        if bytes.is_none_or(|bytes| bytes > EFFECT_PROCESSOR_PARAMETER_PRESENTATION_BYTES) {
+            return Err(EffectProcessorFeedbackError::Snapshot);
+        }
+        let mut targets = std::collections::BTreeSet::new();
+        for row in presentation.iter() {
+            let valid_target = match &row.target {
+                EffectProcessorPresentationTarget::Parameter(path) => {
+                    valid_text(path) && row.group_secret.is_none()
+                }
+                EffectProcessorPresentationTarget::Group(id) => {
+                    valid_text(id) && row.options.is_empty() && row.show_time_marker.is_none()
+                }
+            };
+            let mut keys = std::collections::BTreeSet::new();
+            let mut ranks = std::collections::BTreeSet::new();
+            if !valid_target
+                || !targets.insert(&row.target)
+                || (row.enabled.is_none()
+                    && row.group_secret.is_none()
+                    && row.show_time_marker.is_none()
+                    && row.options.is_empty())
+                || row.options.iter().any(|option| {
+                    !valid_text(&option.key)
+                        || !valid_text(&option.label)
+                        || !keys.insert(option.key.as_str())
+                        || option.display_rank.is_some_and(|rank| !ranks.insert(rank))
+                })
+                || (!ranks.is_empty() && ranks.len() != row.options.len())
+            {
+                return Err(EffectProcessorFeedbackError::Snapshot);
+            }
+        }
+        self.parameter_presentation = Some(presentation);
+        Ok(())
+    }
     /// Whether the standards-defined persistent error prevents proceeding.
     pub fn is_blocked(&self) -> bool {
         self.persistent()
@@ -339,6 +457,12 @@ impl EffectProcessorFeedbackSnapshot {
                 .sum::<usize>()
             + self.progress.iter().map(|value| value.label.owned_text_bytes()).sum::<usize>()
             + self.notices.iter().map(EffectProcessorNotice::retained_bytes).sum::<usize>()
+            + self
+                .parameter_presentation
+                .iter()
+                .flat_map(|rows| rows.iter())
+                .map(EffectProcessorParameterPresentation::retained_bytes)
+                .sum::<usize>()
     }
     /// Conservative complete snapshot bound used before provider loading.
     pub const fn maximum_retained_bytes() -> usize {
@@ -346,19 +470,24 @@ impl EffectProcessorFeedbackSnapshot {
             + EFFECT_PROCESSOR_NOTICE_SLOTS * std::mem::size_of::<EffectProcessorNotice>()
             + (EFFECT_PROCESSOR_NOTICE_SLOTS + 2)
                 * (EFFECT_PROCESSOR_NOTICE_TEXT_BYTES + EFFECT_PROCESSOR_NOTICE_ID_BYTES)
+            + EFFECT_PROCESSOR_PARAMETER_PRESENTATION_BYTES
     }
 }
 impl TryFrom<SnapshotWire> for EffectProcessorFeedbackSnapshot {
     type Error = EffectProcessorFeedbackError;
     fn try_from(value: SnapshotWire) -> Result<Self, Self::Error> {
-        Self::new(
+        let mut snapshot = Self::new(
             value.native_owner,
             value.invocation,
             value.persistent_revision,
             value.persistent,
             value.progress,
             value.notices,
-        )
+        )?;
+        if let Some(presentation) = value.parameter_presentation {
+            snapshot.set_parameter_presentation(presentation)?;
+        }
+        Ok(snapshot)
     }
 }
 
@@ -386,21 +515,44 @@ pub enum EffectProcessorExecutionOrigin {
     },
 }
 
+/// How a processor call contributes to the top-level graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectProcessorFrameOutput {
+    /// A dependency, layout query, or another call without top-level pixels.
+    Diagnostic,
+    /// Pixels admitted by the CPU producer.
+    Raster,
+    /// An exclusive native frame awaiting renderer admission on its exact submission.
+    PendingDevice,
+}
+
+impl EffectProcessorFrameOutput {
+    /// Whether this receipt belongs to an image that may appear in the graph.
+    /// A pending device frame still needs independent GPU completion and presentation.
+    pub const fn contributes_to_frame(self) -> bool {
+        !matches!(self, Self::Diagnostic)
+    }
+}
+
 /// Trusted compiler/resource binding attached after exactly one processor call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectProcessorFeedbackReceipt {
-    /// Authored occurrence from the compiler, never supplied by the plugin.
-    pub effect_id: EffectId,
     /// Exact sizing/format identity of the sole residency key.
     pub preparation: crate::EffectFloatProcessorPreparation,
     /// Immutable provider registration revision of that key.
     pub provider_revision: u64,
     /// Actual retained/evicted decision; it does not change the feedback meaning.
     pub retention: crate::EffectProcessorRetention,
+    /// The image contribution of this call, independent of eventual publication.
+    pub frame_output: EffectProcessorFrameOutput,
     /// Supervisor identity and actual facts.
     pub feedback: EffectProcessorFeedback,
 }
 impl EffectProcessorFeedbackReceipt {
+    /// Authored occurrence from the sole preparation, never supplied by the plugin.
+    pub const fn occurrence_id(&self) -> crate::EffectProcessorOccurrenceId {
+        self.preparation.occurrence_id
+    }
     /// Logical retained receipt storage, with no raster allocation.
     pub fn retained_bytes(&self) -> usize {
         std::mem::size_of::<Self>() + self.feedback.snapshot.retained_bytes()
@@ -533,6 +685,7 @@ impl IntoIterator for EffectProcessorFeedbackBatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mondrian_core::EffectId;
 
     fn notice(kind: EffectProcessorNoticeKind) -> EffectProcessorNotice {
         EffectProcessorNotice::new(kind, "插件 α 中文".to_owned(), "native-id".to_owned())
@@ -541,11 +694,10 @@ mod tests {
     fn receipt(owner: EffectProcessorOwnerId, invocation: u64) -> EffectProcessorFeedbackReceipt {
         let effect_id = EffectId::new();
         EffectProcessorFeedbackReceipt {
-            effect_id,
             preparation: crate::EffectFloatProcessorPreparation {
                 project_geometry: None,
                 input_role: crate::EffectFloatProcessorInputRole::SingleImage,
-                effect_id,
+                occurrence_id: effect_id.into(),
                 width: 1,
                 height: 1,
                 format: crate::EffectValueFormat::new(
@@ -555,6 +707,7 @@ mod tests {
                 ),
             },
             provider_revision: 1,
+            frame_output: EffectProcessorFrameOutput::Raster,
             retention: crate::EffectProcessorRetention::Retained,
             feedback: EffectProcessorFeedback {
                 owner,
@@ -710,7 +863,7 @@ mod tests {
             )
             .expect("full notice")
         };
-        let snapshot = EffectProcessorFeedbackSnapshot::new(
+        let mut snapshot = EffectProcessorFeedbackSnapshot::new(
             1,
             1,
             1,
@@ -718,18 +871,49 @@ mod tests {
             Some(EffectProcessorProgress::new(1, false, 1.0, full()).expect("closed progress")),
             (0..EFFECT_PROCESSOR_NOTICE_SLOTS).map(|_| full()).collect(),
         )
-        .expect("maximum snapshot");
+        .expect("maximum notice storage");
+        let notice_bytes = EFFECT_PROCESSOR_NOTICE_SLOTS
+            * std::mem::size_of::<EffectProcessorNotice>()
+            + (EFFECT_PROCESSOR_NOTICE_SLOTS + 2)
+                * (EFFECT_PROCESSOR_NOTICE_TEXT_BYTES + EFFECT_PROCESSOR_NOTICE_ID_BYTES);
+        let inline_bytes = std::mem::size_of::<EffectProcessorFeedbackSnapshot>();
+        assert_eq!(snapshot.retained_bytes(), inline_bytes + notice_bytes);
+        assert_eq!(
+            EffectProcessorFeedbackSnapshot::maximum_retained_bytes(),
+            inline_bytes + notice_bytes + EFFECT_PROCESSOR_PARAMETER_PRESENTATION_BYTES
+        );
+
+        let (path, key, label) = ("mode", "linear", "Linear");
+        snapshot
+            .set_parameter_presentation(Box::new([EffectProcessorParameterPresentation {
+                target: EffectProcessorPresentationTarget::Parameter(path.into()),
+                enabled: Some(true),
+                group_secret: None,
+                show_time_marker: None,
+                options: Box::new([EffectProcessorChoiceOption {
+                    key: key.into(),
+                    label: label.into(),
+                    display_rank: Some(0),
+                }]),
+            }]))
+            .expect("one admitted display row");
+        let presentation_bytes = std::mem::size_of::<EffectProcessorParameterPresentation>()
+            + std::mem::size_of::<EffectProcessorChoiceOption>()
+            + path.len()
+            + key.len()
+            + label.len();
         assert_eq!(
             snapshot.retained_bytes(),
-            EffectProcessorFeedbackSnapshot::maximum_retained_bytes()
+            inline_bytes + notice_bytes + presentation_bytes
         );
+
         let mut receipt = receipt(EffectProcessorOwnerId::new(), 1);
         receipt.feedback.snapshot = snapshot;
         assert_eq!(
             receipt.retained_bytes(),
             std::mem::size_of::<EffectProcessorFeedbackReceipt>()
-                + EffectProcessorFeedbackSnapshot::maximum_retained_bytes()
-                - std::mem::size_of::<EffectProcessorFeedbackSnapshot>()
+                + notice_bytes
+                + presentation_bytes
         );
     }
 
@@ -762,6 +946,28 @@ mod tests {
             EffectProcessorFeedbackBatch::storage_bytes()
         );
         assert_eq!(target.into_iter().count(), EFFECT_PROCESSOR_FEEDBACK_SLOTS);
+    }
+
+    #[test]
+    fn idle_feedback_replacement_uses_the_exact_typed_preparation() {
+        let owner = EffectProcessorOwnerId::new();
+        let original = receipt(owner, 1);
+        let crate::EffectProcessorOccurrenceId::Effect(effect_id) = original.occurrence_id() else {
+            panic!("Effect fixture");
+        };
+        let mut foreign = original.clone();
+        foreign.preparation.occurrence_id = mondrian_core::VideoTransitionId(effect_id.0).into();
+        let mut batch = EffectProcessorFeedbackBatch::new();
+        batch.push(original.clone()).unwrap();
+        assert!(!batch.replace_current(foreign));
+        assert_eq!(batch.iter().next(), Some(&original));
+        let next = EffectProcessorFeedbackReceipt {
+            preparation: original.preparation,
+            ..receipt(owner, 2)
+        };
+        assert_eq!(next.occurrence_id(), original.occurrence_id());
+        assert!(batch.replace_current(next.clone()));
+        assert_eq!(batch.iter().next(), Some(&next));
     }
 }
 

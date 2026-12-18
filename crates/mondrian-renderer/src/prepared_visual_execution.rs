@@ -100,9 +100,9 @@ where
     // Validate the entire closure before any child DSP. An omitted producer
     // binding must never turn a stripped temporal graph into a silent bypass.
     for node in closure.nodes() {
-        if node.evaluation().has_unbound_temporal_media() {
+        if node.evaluation().has_unbound_temporal_sources() {
             return Err(PreparedVisualExecutionError::Structure(
-                PreparedVisualExecutionStructureError::UnboundTemporalMedia { node: node.id() },
+                PreparedVisualExecutionStructureError::UnboundTemporalSource { node: node.id() },
             ));
         }
     }
@@ -261,9 +261,9 @@ impl PreparedVisualFrameNodeId {
 /// Structural failure detected before or during the shared execution walk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreparedVisualExecutionStructureError {
-    /// A file-backed temporal input has no producer-selected pixel domain.
-    UnboundTemporalMedia {
-        /// Node whose Media input preparation is incomplete.
+    /// A temporal input has no producer-selected pixel domain.
+    UnboundTemporalSource {
+        /// Node whose source image preparation is incomplete.
         node: PreparedVisualFrameNodeId,
     },
     /// A valid prepared closure must contain one root.
@@ -324,10 +324,10 @@ pub enum PreparedVisualExecutionStructureError {
 impl fmt::Display for PreparedVisualExecutionStructureError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnboundTemporalMedia { node } => {
+            Self::UnboundTemporalSource { node } => {
                 write!(
                     formatter,
-                    "node {node:?} has unbound temporal Media image domains"
+                    "node {node:?} has unbound temporal source image domains"
                 )
             }
             Self::EmptyClosure => write!(formatter, "prepared visual execution closure is empty"),

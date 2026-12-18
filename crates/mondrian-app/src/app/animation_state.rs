@@ -1,5 +1,23 @@
 use super::*;
 
+/// Resolve only the canonical properties of this container. Clip properties
+/// retain their existing merged projection; a Transition borrows its own bag.
+pub(super) fn animation_owner_properties(
+    sequence: &Sequence,
+    owner: AnimationOwner,
+) -> Option<std::borrow::Cow<'_, mondrian_core::automation::PropertyBag>> {
+    match owner {
+        AnimationOwner::Clip(clip_id) => {
+            sequence.find_clip(clip_id)?.property_bag().ok().map(std::borrow::Cow::Owned)
+        }
+        AnimationOwner::VideoTransition(id) => sequence
+            .video_transitions
+            .iter()
+            .find(|transition| transition.id == id)
+            .map(|transition| std::borrow::Cow::Borrowed(&transition.properties)),
+    }
+}
+
 pub(super) fn effect_project_geometry(
     settings: &SequenceSettings,
     step: &str,
@@ -22,6 +40,39 @@ pub(super) fn effect_project_geometry(
 }
 
 impl AppState {
+    /// Reconcile the sole key selection after a successful numeric author edit.
+    pub(super) fn update_numeric_curve_selection(
+        &mut self,
+        owner: AnimationOwner,
+        property: AnimationParameterAddress,
+        edit: &super::product_action::ClipCurveEditPayload,
+        keyframe_id: KeyframeId,
+    ) {
+        let selection = AnimationPropertySelection { owner, property: property.clone() };
+        if let Some(removed) = edit.removed_keyframe_ids() {
+            // Preserve the original linear membership work for bulk deletion.
+            let removed: HashSet<_> = removed.iter().copied().collect();
+            self.animation_selection.selected_keyframes.retain(|selected| {
+                selected.property != selection || !removed.contains(&selected.keyframe_id)
+            });
+            self.set_active_animation_property(owner, property);
+        } else if let Some(ids) = edit.retained_group_keyframe_ids() {
+            self.set_animation_keyframe_selection(
+                ids.iter()
+                    .map(|id| AnimationKeyframeSelection {
+                        property: selection.clone(),
+                        keyframe_id: *id,
+                    })
+                    .collect(),
+            );
+        } else {
+            self.select_animation_keyframe_only(AnimationKeyframeSelection {
+                property: selection,
+                keyframe_id,
+            });
+        }
+    }
+
     pub(super) fn instantiate_effect_for_active_sequence(
         &self,
         effect_type: EffectType,
@@ -38,14 +89,15 @@ impl AppState {
 
     pub fn active_animation_property_address(
         &self,
-        clip_id: ClipId,
+        owner: impl Into<AnimationOwner>,
     ) -> Option<&AnimationParameterAddress> {
+        let owner = owner.into();
         self.animation_selection
             .active_property
             .as_ref()
-            .filter(|selection| selection.clip_id == clip_id)
+            .filter(|selection| selection.owner == owner)
             .map(|selection| &selection.property)
-            .or_else(|| self.animation_selection.remembered_active_properties.get(&clip_id))
+            .or_else(|| self.animation_selection.remembered_active_properties.get(&owner))
     }
 
     pub fn active_animation_property_path(&self, clip_id: ClipId) -> Option<String> {
@@ -60,24 +112,25 @@ impl AppState {
 
     pub fn set_active_animation_property(
         &mut self,
-        clip_id: ClipId,
+        owner: impl Into<AnimationOwner>,
         property: AnimationParameterAddress,
     ) {
-        let changed_clip = self
+        let owner = owner.into();
+        let changed_owner = self
             .animation_selection
             .active_property
             .as_ref()
-            .map(|selection| selection.clip_id != clip_id)
+            .map(|selection| selection.owner != owner)
             .unwrap_or(false);
-        if changed_clip {
+        if changed_owner {
             self.animation_selection.selected_keyframes.clear();
             self.animation_selection.bubble_host = None;
         }
         self.animation_selection
             .remembered_active_properties
-            .insert(clip_id, property.clone());
+            .insert(owner, property.clone());
         self.animation_selection.active_property =
-            Some(AnimationPropertySelection { clip_id, property });
+            Some(AnimationPropertySelection { owner, property });
     }
 
     pub fn clear_animation_selection(&mut self) {
@@ -97,25 +150,32 @@ impl AppState {
     pub fn clear_animation_keyframe_selection_for_clip(&mut self, clip_id: ClipId) {
         self.animation_selection
             .selected_keyframes
-            .retain(|selection| selection.property.clip_id != clip_id);
+            .retain(|selection| selection.property.owner != AnimationOwner::Clip(clip_id));
     }
 
     /// Inspect copy intent without allocating an owned selection snapshot.
-    pub(super) fn has_selected_animation_keyframes_for_clip(&self, clip_id: ClipId) -> bool {
+    pub(crate) fn has_selected_animation_keyframes_for_clip(&self, clip_id: ClipId) -> bool {
         self.animation_selection
             .selected_keyframes
             .iter()
-            .any(|selection| selection.property.clip_id == clip_id)
+            .any(|selection| selection.property.owner == AnimationOwner::Clip(clip_id))
     }
 
     pub fn selected_animation_keyframes_for_clip(
         &self,
         clip_id: ClipId,
     ) -> Vec<AnimationKeyframeSelection> {
+        self.selected_animation_keyframes_for_owner(AnimationOwner::Clip(clip_id))
+    }
+
+    pub fn selected_animation_keyframes_for_owner(
+        &self,
+        owner: AnimationOwner,
+    ) -> Vec<AnimationKeyframeSelection> {
         self.animation_selection
             .selected_keyframes
             .iter()
-            .filter(|selection| selection.property.clip_id == clip_id)
+            .filter(|selection| selection.property.owner == owner)
             .cloned()
             .collect()
     }
@@ -204,7 +264,7 @@ impl AppState {
 
     pub fn select_animation_keyframe_only(&mut self, selection: AnimationKeyframeSelection) {
         self.set_active_animation_property(
-            selection.property.clip_id,
+            selection.property.owner,
             selection.property.property.clone(),
         );
         self.animation_selection.selected_keyframes.clear();
@@ -213,7 +273,7 @@ impl AppState {
 
     pub fn toggle_animation_keyframe_selection(&mut self, selection: AnimationKeyframeSelection) {
         self.set_active_animation_property(
-            selection.property.clip_id,
+            selection.property.owner,
             selection.property.property.clone(),
         );
         if !self.animation_selection.selected_keyframes.insert(selection.clone()) {
@@ -227,7 +287,7 @@ impl AppState {
     ) {
         if let Some(first) = selections.first() {
             self.set_active_animation_property(
-                first.property.clip_id,
+                first.property.owner,
                 first.property.property.clone(),
             );
         }
@@ -240,7 +300,8 @@ impl AppState {
         valid_keys: &HashSet<KeyframeId>,
     ) {
         self.animation_selection.selected_keyframes.retain(|selection| {
-            selection.property.clip_id != clip_id || valid_keys.contains(&selection.keyframe_id)
+            selection.property.owner != AnimationOwner::Clip(clip_id)
+                || valid_keys.contains(&selection.keyframe_id)
         });
     }
 
@@ -385,7 +446,7 @@ impl AppState {
             batches.entry(path.to_owned()).or_default().push(keys);
             selections.push(AnimationKeyframeSelection {
                 property: AnimationPropertySelection {
-                    clip_id: selection.clip_id,
+                    owner: crate::app::AnimationOwner::Clip(selection.clip_id),
                     property: destination_property,
                 },
                 keyframe_id: id,
@@ -546,6 +607,37 @@ impl AppState {
                 Ok((seq.id, effect_id))
             })?;
         Ok(effect_id)
+    }
+
+    /// Edit the real Clip-owned input topology through the original authoring
+    /// transaction. `None` and an explicit empty connection list are distinct.
+    /// Rendering admission remains the Definition/Renderer compiler's authority.
+    pub fn set_clip_effect_image_inputs(
+        &mut self,
+        clip_id: ClipId,
+        effect_id: EffectId,
+        inputs: Option<Vec<mondrian_timeline::EffectImageInput>>,
+    ) -> mondrian_core::Result<bool> {
+        let sequence = active_sequence_for_visual_effect(self, "set_clip_effect_image_inputs")?;
+        let clip =
+            authorable_visual_effect_clip(sequence, clip_id, "set_clip_effect_image_inputs")?;
+        if !clip.effects.iter().any(|effect| effect.id == effect_id) {
+            return Err(mondrian_core::MondrianError::WorkflowStepFailed {
+                step_id: "set_clip_effect_image_inputs".into(),
+                reason: format!("Effect {effect_id} does not belong to Clip {clip_id}"),
+            });
+        }
+        if clip.image_inputs_for_effect(effect_id) == inputs.as_deref() {
+            return Ok(false);
+        }
+        self.commit_active_sequence_edit("修改特效图像输入", move |sequence| {
+            let clip = sequence.find_clip_mut(clip_id).ok_or_else(|| {
+                mondrian_core::MondrianError::ClipNotFound { clip_id: clip_id.to_string() }
+            })?;
+            clip.set_effect_image_inputs(effect_id, inputs)?;
+            Ok(())
+        })?;
+        Ok(true)
     }
 
     pub fn set_clip_effect_enabled(

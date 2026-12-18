@@ -605,11 +605,18 @@ fn reference_transport(origin: usize) -> TransportEvent {
 
 // The Runtime control is a separate harness; its SDK-reference neighbours keep
 // their own assertions and qualification. No production test API is introduced.
-#[cfg(windows)]
+#[cfg(any(unix, windows))]
 use mondrian_audio as audio;
-#[cfg(windows)]
+#[cfg(any(unix, windows))]
 #[path = "support/clap_effect_runtime_pcm.rs"]
 mod clap_effect_runtime_pcm;
-#[cfg(windows)]
+#[cfg(any(unix, windows))]
 #[path = "support/external_vendor_support.rs"]
 mod external_vendor_support;
+#[cfg(any(unix, windows))]
+#[path = "support/native_runtime_owner.rs"]
+mod native_runtime_owner;
+
+#[cfg(unix)]
+#[path = "support/native_child_census.rs"]
+mod native_child_census;

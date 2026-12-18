@@ -34,8 +34,8 @@ impl mondrian_media::AudioOutputAdapter for ProcessOutput {
         self.ordinary.is_quiescent(token)
     }
     fn activate_after_discard(&self, token: mondrian_media::RealtimeAudioOutputQuiescenceToken,
-        frames: usize) -> Result<(), mondrian_media::RealtimeAudioOutputControlError> {
-        self.ordinary.activate_after_discard(token, frames)
+        activation: mondrian_media::RealtimeAudioOutputActivation) -> Result<mondrian_media::RealtimeAudioOutputActivationOutcome, mondrian_media::RealtimeAudioOutputControlError> {
+        self.ordinary.activate_after_discard(token, activation)
     }
     fn buffered_frames(&self) -> usize { self.ordinary.buffered_frames() }
     fn capacity_frames(&self) -> Option<usize> { self.ordinary.capacity_frames() }

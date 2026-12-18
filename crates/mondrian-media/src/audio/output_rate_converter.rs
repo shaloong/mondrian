@@ -9,9 +9,11 @@ const CONVERTER_SINC_LENGTH: usize = 128;
 pub(super) struct OutputSampleRateConverter {
     channels: usize,
     resampler: SincFixedIn<f32>,
-    pending_interleaved: Vec<f32>,
+    // The unfinished block lives in the prefix of each planar input channel.
+    pending_frames: usize,
     input: Vec<Vec<f32>>,
     output: Vec<Vec<f32>>,
+    converted: Vec<f32>,
     trim_remaining: usize,
 }
 
@@ -44,9 +46,10 @@ impl OutputSampleRateConverter {
         Ok(Self {
             channels,
             resampler,
-            pending_interleaved: Vec::with_capacity(CONVERTER_CHUNK_FRAMES * channels),
+            pending_frames: 0,
             input,
             output,
+            converted: Vec::new(),
             trim_remaining,
         })
     }
@@ -55,12 +58,13 @@ impl OutputSampleRateConverter {
         &self,
         additional_samples: usize,
     ) -> Result<usize, String> {
-        let total_samples = self
-            .pending_interleaved
-            .len()
-            .checked_add(additional_samples)
+        if !additional_samples.is_multiple_of(self.channels) {
+            return Err("output sample-rate conversion requires complete frames".to_owned());
+        }
+        let total_frames = self
+            .pending_frames
+            .checked_add(additional_samples / self.channels)
             .ok_or_else(|| "output sample-rate conversion extent overflowed".to_owned())?;
-        let total_frames = total_samples / self.channels;
         let blocks = total_frames / CONVERTER_CHUNK_FRAMES;
         blocks
             .checked_mul(self.resampler.output_frames_max())
@@ -68,20 +72,31 @@ impl OutputSampleRateConverter {
             .ok_or_else(|| "output sample-rate conversion capacity proof overflowed".to_owned())
     }
 
-    pub(super) fn process(&mut self, samples: &[f32]) -> Result<Vec<f32>, String> {
-        let mut combined = std::mem::take(&mut self.pending_interleaved);
-        combined.extend_from_slice(samples);
-        let block_samples = CONVERTER_CHUNK_FRAMES * self.channels;
-        let complete_samples = combined.len() / block_samples * block_samples;
-        let mut converted = Vec::with_capacity(
-            complete_samples / block_samples * self.resampler.output_frames_max() * self.channels,
-        );
-        for block in combined[..complete_samples].chunks_exact(block_samples) {
-            for channel in 0..self.channels {
-                for frame in 0..CONVERTER_CHUNK_FRAMES {
-                    self.input[channel][frame] = block[frame * self.channels + channel];
+    /// Keep the whole result private until conversion succeeds. The queue
+    /// producer copies it before the next enqueue can reuse this storage.
+    pub(super) fn process(&mut self, mut samples: &[f32]) -> Result<&[f32], String> {
+        let maximum = self.maximum_output_samples(samples.len())?;
+        self.converted.clear();
+        self.converted
+            .try_reserve_exact(maximum)
+            .map_err(|error| format!("failed to reserve converted output samples: {error}"))?;
+        while !samples.is_empty() {
+            let start = self.pending_frames;
+            let frames = (CONVERTER_CHUNK_FRAMES - start).min(samples.len() / self.channels);
+            let (block, rest) = samples.split_at(frames * self.channels);
+            samples = rest;
+            for (channel, input) in self.input.iter_mut().enumerate() {
+                for (sample, frame) in
+                    input[start..start + frames].iter_mut().zip(block.chunks_exact(self.channels))
+                {
+                    *sample = frame[channel];
                 }
             }
+            if start + frames < CONVERTER_CHUNK_FRAMES {
+                self.pending_frames += frames;
+                break;
+            }
+            self.pending_frames = 0;
             let (_, output_frames) = self
                 .resampler
                 .process_into_buffer(&self.input, &mut self.output, None)
@@ -90,18 +105,18 @@ impl OutputSampleRateConverter {
             self.trim_remaining -= skip;
             for frame in skip..output_frames {
                 for channel in 0..self.channels {
-                    converted.push(self.output[channel][frame]);
+                    self.converted.push(self.output[channel][frame]);
                 }
             }
         }
-        self.pending_interleaved.extend_from_slice(&combined[complete_samples..]);
-        Ok(converted)
+        Ok(&self.converted)
     }
 
     pub(super) fn reset(&mut self) {
         self.resampler.reset();
         self.trim_remaining = self.resampler.output_delay();
-        self.pending_interleaved.clear();
+        self.pending_frames = 0;
+        self.converted.clear();
     }
 }
 
@@ -170,11 +185,32 @@ mod tests {
     }
 
     #[test]
+    fn partial_input_survives_bad_frames_and_reset_drops_the_prefix() {
+        let channels = 6;
+        let mut converter = OutputSampleRateConverter::new(48_000, 96_000, channels).unwrap();
+        let source: Vec<_> = (0..CONVERTER_CHUNK_FRAMES * channels * 8)
+            .map(|i| (i % 59) as f32 / 59.0)
+            .collect();
+        let expected = converter.process(&source).unwrap().to_vec();
+        assert!(!expected.is_empty());
+        let capacity = converter.converted.capacity();
+        let split = (CONVERTER_CHUNK_FRAMES - 1) * channels;
+        converter.reset();
+        assert!(converter.process(&source[..split]).unwrap().is_empty());
+        assert!(converter.process(&source[..channels - 1]).is_err());
+        assert_eq!(converter.process(&source[split..]).unwrap(), expected);
+        converter.process(&source[channels..split]).unwrap();
+        converter.reset();
+        assert_eq!(converter.process(&source).unwrap(), expected);
+        assert_eq!(converter.converted.capacity(), capacity);
+    }
+
+    #[test]
     fn reset_restarts_filter_history_and_delay_trimming() {
         let mut converter =
             OutputSampleRateConverter::new(48_000, 44_100, 2).expect("construct converter");
         let source = vec![0.25; 3_840 * 2];
-        let first = converter.process(&source).expect("first conversion");
+        let first = converter.process(&source).expect("first conversion").to_vec();
         converter.reset();
         let second = converter.process(&source).expect("second conversion");
         assert_eq!(second, first);

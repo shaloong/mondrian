@@ -113,6 +113,7 @@ fn read_u32(reader: &mut impl Read) -> io::Result<u32> {
 pub(super) enum EditorReply {
     Outcome(NativeAudioEditorOutcome),
     Failed(String),
+    Pending(NativeAudioObjectBindRequest),
 }
 
 pub(super) fn write_reply(writer: &mut impl Write, reply: EditorReply) -> io::Result<()> {
@@ -124,6 +125,7 @@ pub(super) fn write_reply(writer: &mut impl Write, reply: EditorReply) -> io::Re
         EditorReply::Outcome(NativeAudioEditorOutcome::Refused(_)) => 3,
         EditorReply::Outcome(NativeAudioEditorOutcome::ClosePending { .. }) => 4,
         EditorReply::Failed(_) => 5,
+        EditorReply::Pending(_) => 6,
     };
     writer.write_all(&tag.to_le_bytes())?;
     match reply {
@@ -154,6 +156,9 @@ pub(super) fn write_reply(writer: &mut impl Write, reply: EditorReply) -> io::Re
             };
             writer.write_all(&value.to_le_bytes())?;
         }
+        EditorReply::Pending(binding) => {
+            super::native_audio_object_wire::write_bind_request(writer, binding)?;
+        }
         EditorReply::Failed(detail) => {
             let mut length = detail.len().min(super::protocol::MAX_WORKER_DETAIL_BYTES);
             while !detail.is_char_boundary(length) {
@@ -170,6 +175,22 @@ pub(super) fn read_reply(
     reader: &mut impl Read,
     expected: NativeAudioObjectBindRequest,
     opening: bool,
+) -> io::Result<EditorReply> {
+    read_reply_frame(reader, expected, opening, false)
+}
+
+pub(super) fn read_deferred_open_reply(
+    reader: &mut impl Read,
+    expected: NativeAudioObjectBindRequest,
+) -> io::Result<EditorReply> {
+    read_reply_frame(reader, expected, true, true)
+}
+
+fn read_reply_frame(
+    reader: &mut impl Read,
+    expected: NativeAudioObjectBindRequest,
+    opening: bool,
+    allow_pending: bool,
 ) -> io::Result<EditorReply> {
     let mut header = [0_u8; 8];
     reader.read_exact(&mut header)?;
@@ -234,6 +255,13 @@ pub(super) fn read_reply(
             let detail = std::str::from_utf8(&bytes[..length])
                 .map_err(|_| invalid("native editor failure detail UTF-8"))?;
             return Ok(EditorReply::Failed(detail.to_owned()));
+        }
+        6 if allow_pending => {
+            let binding = super::native_audio_object_wire::read_bind_request(reader)?;
+            if binding != expected {
+                return Err(invalid("native deferred editor reply correlation mismatch"));
+            }
+            return Ok(EditorReply::Pending(binding));
         }
         _ => return Err(invalid("native editor reply does not match command")),
     };

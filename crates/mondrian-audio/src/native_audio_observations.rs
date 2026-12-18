@@ -121,28 +121,18 @@ impl NativeAudioLogRecord {
     }
 }
 
-/// Fixed response storage with explicit lifetime-sticky loss facts.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Bounded diagnostic response. Preserve polls carry only sticky loss facts.
+/// Only the non-realtime consumer of a nonempty batch needs record storage.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NativeAudioLogBatch {
-    pub(crate) records: [NativeAudioLogRecord; NATIVE_AUDIO_LOG_RECORDS],
-    pub(crate) count: usize,
+    pub(crate) records: Vec<NativeAudioLogRecord>,
     pub(crate) loss_reasons: u32,
-}
-
-impl Default for NativeAudioLogBatch {
-    fn default() -> Self {
-        Self {
-            records: [NativeAudioLogRecord::EMPTY; NATIVE_AUDIO_LOG_RECORDS],
-            count: 0,
-            loss_reasons: 0,
-        }
-    }
 }
 
 impl NativeAudioLogBatch {
     /// Retained records in producer reservation order.
     pub fn records(&self) -> &[NativeAudioLogRecord] {
-        &self.records[..self.count]
+        &self.records
     }
     /// Whether bounded capacity was unavailable for at least one callback.
     pub const fn capacity_loss(&self) -> bool {
@@ -176,8 +166,9 @@ pub enum NativeAudioObservationConsumption {
     /// Consume diagnostics and a complete author batch only after the sole
     /// installed Runtime has admitted this exact same-object binding.
     DrainAuthor(crate::NativeAudioObjectBindRequest),
-    /// Confirm a delivery only after canonical Session and live parameter-plan
-    /// handoff acceptance. Public facts alone never authorize this operation.
+    /// Confirm the exact prefix after the host admits its continuation via
+    /// an installed author Plan or a frozen delivery's nonstructural refresh.
+    /// Public facts alone never authorize this operation.
     AcknowledgeAuthor(crate::NativeAudioAuthorAcknowledgement),
     /// Confirm a privately prepared old-prefix/fresh-object transition.
     AcknowledgeReenteredAuthor(crate::NativeAudioReenteredAuthorAcknowledgement),

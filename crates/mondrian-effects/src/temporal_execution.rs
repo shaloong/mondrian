@@ -7,10 +7,11 @@
 
 mod program;
 mod schedule;
+#[cfg(test)]
+mod source_tests;
 
 use crate::adjustment::{
-    apply_custom_render_op_f32_on_bank, apply_render_op_f32_region_controlled,
-    render_op_f32_scratch_frames, EffectRasterRegion,
+    apply_render_op_f32_region_controlled, render_op_f32_scratch_frames, EffectRasterRegion,
 };
 use crate::execution::{
     apply_alpha_mask_f32_region_controlled, blend_rgba_f32_region_controlled,
@@ -231,7 +232,37 @@ pub struct PreparedEffectTemporalProgram {
     program: Arc<PreparedTemporalValueProgram>,
 }
 
+impl PreparedEffectTemporalExecution {
+    /// Freeze an already immutable static graph through the original temporal
+    /// planner. Author-time reevaluation must use PreparedEffectProgram instead.
+    /// This also lets a source owner prepare the canonical raw-Source graph
+    /// without introducing a separate demand or materialization protocol.
+    pub fn from_compiled(
+        graph: Arc<CompiledEffectGraph>,
+        request: &EffectTemporalExecutionRequest,
+    ) -> Result<Self, EffectTemporalExecutionError> {
+        let prepared = prepare_temporal_execution_inner(graph, request, None)?;
+        if prepared.program.temporal_nodes() != 0 {
+            ensure_temporal_program(&prepared.program)?;
+        }
+        Ok(prepared)
+    }
+}
+
 impl PreparedEffectTemporalProgram {
+    /// Root compiled graph frozen at the exact requested time. A caller may
+    /// retain it for ordinary execution only after proving current-frame-only
+    /// semantics; sampled graphs remain owned by this time-expanded program.
+    pub const fn graph(&self) -> &Arc<CompiledEffectGraph> {
+        &self.graph
+    }
+
+    /// Source-image scale capability of this exact frozen root graph. Image
+    /// producers negotiate geometry before spatial demand expansion.
+    pub fn image_scale_requirement(&self) -> crate::EffectImageScaleRequirement {
+        self.graph.image_scale_requirement()
+    }
+
     /// Exact, ordered source instants for early scheduling without a pixel ROI.
     pub fn source_times(&self) -> &[TimelineTime] {
         self.program.source_times()
@@ -267,6 +298,64 @@ impl PreparedEffectTemporalExecution {
     /// Exact raw-source dependencies of the complete expanded execution.
     pub const fn demands(&self) -> &EffectTemporalFrameDemandBatch {
         &self.demands
+    }
+
+    /// An invocation-owned identity prefix can return its frozen Source as
+    /// the result. Shared providers, crops and graphs with executable values
+    /// continue through the scalar evaluator.
+    pub(crate) fn try_forward_source(
+        &self,
+        frames: &PreparedTemporalFrameSet,
+        resources: &mut crate::EffectProcessorResources<'_>,
+        held_bytes: usize,
+        control: &mut crate::EffectProcessorControl<'_>,
+    ) -> Result<Option<EffectFrameTileF32>, EffectTemporalExecutionError> {
+        let source = TemporalValueAddress::Source(self.request.output_time);
+        let [demand] = self.demands.requests() else {
+            return Ok(None);
+        };
+        if self.program.root() != source
+            || self.program.ordered_values() != [source]
+            || frames.source_identity.is_some()
+            || frames.requests() != self.demands.requests()
+            || demand.time() != self.request.output_time
+            || demand.input_roi().region() != self.request.output_roi
+            || self.request.output_roi.is_empty()
+        {
+            return Ok(None);
+        }
+        let Some(tile) = frames.frames.get(demand).filter(|tile| {
+            tile.owns_unique_backing() && tile.retained_bytes() == frames.retained_coverage_bytes()
+        }) else {
+            return Ok(None);
+        };
+        let request = scoped_input_request(&self.request, control);
+        processor_input_checkpoint(&request, control)?;
+        let prepared = prepare_temporal_scalar_request(
+            &self.graph,
+            &request,
+            Arc::clone(&self.program),
+            frames,
+            false,
+        );
+        processor_input_checkpoint(&request, control)?;
+        let prepared = prepared?;
+        if prepared.demand.input_roi().region() != tile.roi()
+            || prepared.demand.output_roi() != tile.roi()
+        {
+            return Ok(None);
+        }
+        let required = held_bytes
+            .checked_add(tile.retained_bytes())
+            .ok_or(EffectTemporalExecutionError::SourceCoverageSizeOverflow)?;
+        let admission = resources.acquire_transient(required);
+        processor_input_checkpoint(&request, control)?;
+        admission?;
+        // The caller consumes the frame set on return. Share its immutable
+        // allocation briefly so the set stays complete for its entire lifetime.
+        let mut tile = tile.clone();
+        tile.frame_seed = request.output_frame_seed;
+        Ok(Some(tile))
     }
 }
 
@@ -316,7 +405,16 @@ pub struct EffectFrameTileF32 {
     sampling: mondrian_core::ImageSampling,
     roi: EffectPixelRoi,
     frame_seed: i64,
+    format: crate::EffectValueFormat,
     pixels: Arc<Vec<[f32; 4]>>,
+}
+
+pub(crate) const fn temporal_coverage_format() -> crate::EffectValueFormat {
+    crate::EffectValueFormat::new(
+        crate::EffectWorkingPrecision::Float32,
+        crate::EffectColorDomain::SceneLinearRgb,
+        mondrian_core::ColorFrameAlpha::StraightCoverage,
+    )
 }
 
 impl EffectFrameTileF32 {
@@ -330,6 +428,7 @@ impl EffectFrameTileF32 {
             sampling,
             roi,
             frame_seed,
+            format,
             pixels,
         } = self;
         match Arc::try_unwrap(pixels) {
@@ -340,11 +439,105 @@ impl EffectFrameTileF32 {
                 sampling,
                 roi,
                 frame_seed,
+                format,
                 pixels,
             }),
         }
     }
-    /// Validate and retain one exact source tile.
+
+    /// Transfer a uniquely owned validated tile as its packed Float32 raster.
+    /// Its packed extent, representation and pixel validation still apply
+    /// to the same allocation. Shared ownership returns the tile unchanged.
+    pub fn try_into_float_frame(self) -> Result<crate::EffectFloatFrame, Self> {
+        let extent = EffectFrameExtent::new(self.roi.width(), self.roi.height());
+        let format = self.format;
+        let sampling = self.sampling;
+        self.try_into_pixels().map(|pixels| {
+            crate::EffectFloatFrame::from_validated_parts(extent, format, sampling, pixels)
+        })
+    }
+
+    /// Stage the exact requested coverage of a working frame and validate the retained tile.
+    pub fn from_working_frame(
+        frame: &mondrian_core::color::WorkingRgbaF32Frame,
+        request: EffectTemporalFrameRequest,
+        frame_seed: i64,
+        checkpoint: &mut impl FnMut() -> Result<(), EffectTemporalFrameProviderError>,
+    ) -> Result<Self, EffectTemporalFrameProviderError> {
+        checkpoint()?;
+        if frame.sampling != request.sampling() {
+            return Err(crate::EffectFloatFrameError::SamplingMismatch {
+                expected: request.sampling(),
+                actual: frame.sampling,
+            }
+            .into());
+        }
+        let extent = request.frame_extent();
+        let roi = request.input_roi().region();
+        let invalid = |reason: &str| EffectTemporalFrameProviderError::InvalidTile {
+            reason: reason.to_owned(),
+        };
+        if extent != EffectFrameExtent::new(frame.width, frame.height)
+            || roi != clamp_roi(roi, extent)
+        {
+            return Err(invalid(
+                "source extent or ROI differs from the temporal request",
+            ));
+        }
+        let source_width = frame.width as usize;
+        if source_width.checked_mul(frame.height as usize) != Some(frame.data.len()) {
+            return Err(invalid(
+                "source extent differs from the working frame storage",
+            ));
+        }
+        let count =
+            checked_pixel_count(roi).ok_or_else(|| invalid("source ROI storage overflowed"))?;
+        let mut pixels = Vec::with_capacity(count);
+        let coverage = temporal_coverage_format().alpha();
+        // Independent RGB needs no arithmetic. Check the stricter of the
+        // source and destination alpha domains before copying a whole block.
+        // On failure the scalar path preserves the first conversion error.
+        use mondrian_core::ColorFrameAlpha;
+        let copy_contract = match frame.alpha {
+            ColorFrameAlpha::Opaque => Some(ColorFrameAlpha::Opaque),
+            ColorFrameAlpha::StraightFloat => Some(coverage),
+            _ => None,
+        };
+        if !roi.is_empty() {
+            for y in roi.y()..roi.y() + roi.height() {
+                let start = y as usize * source_width + roi.x() as usize;
+                let row = &frame.data[start..start + roi.width() as usize];
+                for block in row.chunks(4096) {
+                    checkpoint()?;
+                    if frame.alpha == coverage
+                        || copy_contract.is_some_and(|alpha| alpha.admits_rgba_f32(block))
+                    {
+                        // The tile constructor validates the unchanged samples below.
+                        pixels.extend_from_slice(block);
+                    } else {
+                        for &sample in block {
+                            pixels.push(crate::convert_alpha_sample(
+                                sample,
+                                frame.alpha,
+                                coverage,
+                            )?);
+                        }
+                    }
+                }
+            }
+        }
+        Self::new_controlled(
+            request.time(),
+            extent,
+            frame.sampling,
+            roi,
+            frame_seed,
+            pixels,
+            checkpoint,
+        )
+    }
+
+    /// Validate and retain one normalized straight scene-linear source tile.
     pub fn new(
         time: TimelineTime,
         frame_extent: EffectFrameExtent,
@@ -363,6 +556,28 @@ impl EffectFrameTileF32 {
         )
     }
 
+    /// Validate a normalized straight source tile under the original render deadline.
+    pub fn new_controlled(
+        time: TimelineTime,
+        frame_extent: EffectFrameExtent,
+        sampling: mondrian_core::ImageSampling,
+        roi: EffectPixelRoi,
+        frame_seed: i64,
+        pixels: Vec<[f32; 4]>,
+        checkpoint: &mut impl FnMut() -> Result<(), EffectTemporalFrameProviderError>,
+    ) -> Result<Self, EffectTemporalFrameProviderError> {
+        Self::from_shared_with_format(
+            time,
+            frame_extent,
+            sampling,
+            roi,
+            frame_seed,
+            temporal_coverage_format(),
+            Arc::new(pixels),
+            checkpoint,
+        )
+    }
+
     fn from_shared(
         time: TimelineTime,
         frame_extent: EffectFrameExtent,
@@ -370,6 +585,53 @@ impl EffectFrameTileF32 {
         roi: EffectPixelRoi,
         frame_seed: i64,
         pixels: Arc<Vec<[f32; 4]>>,
+    ) -> Result<Self, EffectTemporalFrameProviderError> {
+        Self::from_shared_with_format(
+            time,
+            frame_extent,
+            sampling,
+            roi,
+            frame_seed,
+            temporal_coverage_format(),
+            pixels,
+            &mut || Ok(()),
+        )
+    }
+
+    /// Retain an exact typed image without changing association, domain or
+    /// precision. Temporal coverage consumers still require their declared
+    /// normalized straight scene-linear representation.
+    pub fn new_with_format(
+        time: TimelineTime,
+        frame_extent: EffectFrameExtent,
+        sampling: mondrian_core::ImageSampling,
+        roi: EffectPixelRoi,
+        frame_seed: i64,
+        format: crate::EffectValueFormat,
+        pixels: Vec<[f32; 4]>,
+    ) -> Result<Self, EffectTemporalFrameProviderError> {
+        Self::from_shared_with_format(
+            time,
+            frame_extent,
+            sampling,
+            roi,
+            frame_seed,
+            format,
+            Arc::new(pixels),
+            &mut || Ok(()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_shared_with_format(
+        time: TimelineTime,
+        frame_extent: EffectFrameExtent,
+        sampling: mondrian_core::ImageSampling,
+        roi: EffectPixelRoi,
+        frame_seed: i64,
+        format: crate::EffectValueFormat,
+        pixels: Arc<Vec<[f32; 4]>>,
+        checkpoint: &mut impl FnMut() -> Result<(), EffectTemporalFrameProviderError>,
     ) -> Result<Self, EffectTemporalFrameProviderError> {
         let expected =
             checked_pixel_count(roi).ok_or(EffectTemporalFrameProviderError::InvalidTile {
@@ -388,19 +650,20 @@ impl EffectFrameTileF32 {
                 reason: "tile ROI exceeds the complete frame extent".to_owned(),
             });
         }
-        for (index, sample) in pixels.iter().enumerate() {
-            if !sample.iter().all(|channel| channel.is_finite())
-                || !mondrian_core::ColorFrameAlpha::StraightCoverage.admits_alpha(sample[3])
-            {
-                return Err(EffectTemporalFrameProviderError::InvalidTile { reason: format!("normalized straight source tile sample {index} violates its exact contract") });
-            }
-        }
+        crate::EffectFloatFrameView::new(
+            EffectFrameExtent::new(roi.width(), roi.height()),
+            format,
+            sampling,
+            pixels.as_slice(),
+        )
+        .validate_controlled(checkpoint)?;
         Ok(Self {
             time,
             frame_extent,
             sampling,
             roi,
             frame_seed,
+            format,
             pixels,
         })
     }
@@ -430,9 +693,34 @@ impl EffectFrameTileF32 {
         self.frame_seed
     }
 
-    /// Straight-alpha scene-linear Float32 pixels in row-major order.
+    /// Actual retained pixel representation; never inferred from pixel values.
+    pub const fn format(&self) -> crate::EffectValueFormat {
+        self.format
+    }
+
+    /// Owned pixel backing capacity, excluding shared immutable compiler data.
+    pub fn retained_bytes(&self) -> usize {
+        self.pixels.capacity().saturating_mul(std::mem::size_of::<[f32; 4]>())
+    }
+
+    pub(crate) const fn backing_owner_bytes() -> usize {
+        std::mem::size_of::<Vec<[f32; 4]>>() + 2 * std::mem::size_of::<usize>()
+    }
+
+    pub(crate) fn owns_unique_backing(&self) -> bool {
+        Arc::strong_count(&self.pixels) == 1
+    }
+
+    /// Pixels in the declared format, in row-major order.
     pub fn pixels(&self) -> &[[f32; 4]] {
         self.pixels.as_slice()
+    }
+
+    /// Transfer the existing immutable backing without copying pixels. A
+    /// consumer needing a Vec can unwrap unique ownership, or explicitly admit
+    /// and copy aliased backing while retaining its original format metadata.
+    pub fn into_shared_pixels(self) -> Arc<Vec<[f32; 4]>> {
+        self.pixels
     }
 }
 
@@ -457,6 +745,12 @@ pub enum EffectTemporalFrameProviderError {
     },
 }
 
+impl From<crate::EffectFloatFrameError> for EffectTemporalFrameProviderError {
+    fn from(error: crate::EffectFloatFrameError) -> Self {
+        Self::InvalidTile { reason: error.to_string() }
+    }
+}
+
 /// Adapter that copies prepared Clip-domain source or nested-Sequence pixels
 /// into an executor-owned destination.
 ///
@@ -466,7 +760,9 @@ pub enum EffectTemporalFrameProviderError {
 /// [`PreparedTemporalFrameSet`] assembled before pixel execution.
 pub trait EffectTemporalFrameProvider {
     /// Complete immutable source/mapping identity used by cache admission.
-    fn source_identity(&self) -> EffectTemporalSourceIdentity;
+    fn source_identity(
+        &self,
+    ) -> Result<EffectTemporalSourceIdentity, EffectTemporalFrameProviderError>;
 
     /// Exact immutable source-coverage bytes retained for this execution.
     fn retained_coverage_bytes(&self) -> usize;
@@ -495,7 +791,7 @@ pub trait EffectTemporalFrameProvider {
 /// rasterization, color conversion, or allocation.
 #[derive(Debug, Clone)]
 pub struct PreparedTemporalFrameSet {
-    source_identity: EffectTemporalSourceIdentity,
+    source_identity: Option<EffectTemporalSourceIdentity>,
     generation: u64,
     requests: Arc<[EffectTemporalFrameRequest]>,
     frames: HashMap<EffectTemporalFrameRequest, EffectFrameTileF32>,
@@ -503,9 +799,34 @@ pub struct PreparedTemporalFrameSet {
 }
 
 impl PreparedTemporalFrameSet {
+    /// Transfer the validated request/tile pairs without copying pixels. The
+    /// map has no iteration-order contract; ordered consumers use requests().
+    pub fn into_frames(
+        self,
+    ) -> impl ExactSizeIterator<Item = (EffectTemporalFrameRequest, EffectFrameTileF32)> {
+        self.frames.into_iter()
+    }
+
     /// Freeze one completely resolved demand batch.
     pub fn prepare(
         source_identity: EffectTemporalSourceIdentity,
+        batch: EffectTemporalFrameDemandBatch,
+        resolved: impl IntoIterator<Item = (EffectTemporalFrameRequest, EffectFrameTileF32)>,
+    ) -> Result<Self, PreparedTemporalFrameSetError> {
+        Self::prepare_inner(Some(source_identity), batch, resolved)
+    }
+
+    /// Freeze validated tiles for invocation-local input execution or transfer.
+    /// Session output execution still requires a complete source identity.
+    pub fn prepare_uncached(
+        batch: EffectTemporalFrameDemandBatch,
+        resolved: impl IntoIterator<Item = (EffectTemporalFrameRequest, EffectFrameTileF32)>,
+    ) -> Result<Self, PreparedTemporalFrameSetError> {
+        Self::prepare_inner(None, batch, resolved)
+    }
+
+    fn prepare_inner(
+        source_identity: Option<EffectTemporalSourceIdentity>,
         batch: EffectTemporalFrameDemandBatch,
         resolved: impl IntoIterator<Item = (EffectTemporalFrameRequest, EffectFrameTileF32)>,
     ) -> Result<Self, PreparedTemporalFrameSetError> {
@@ -572,8 +893,13 @@ impl PreparedTemporalFrameSet {
 }
 
 impl EffectTemporalFrameProvider for PreparedTemporalFrameSet {
-    fn source_identity(&self) -> EffectTemporalSourceIdentity {
+    fn source_identity(
+        &self,
+    ) -> Result<EffectTemporalSourceIdentity, EffectTemporalFrameProviderError> {
         self.source_identity
+            .ok_or_else(|| EffectTemporalFrameProviderError::Unavailable {
+                reason: "invocation-local Source has no temporal cache identity".into(),
+            })
     }
 
     fn retained_coverage_bytes(&self) -> usize {
@@ -673,7 +999,7 @@ pub enum PreparedTemporalFrameSetError {
 #[derive(Debug, Clone)]
 pub struct EffectTemporalExecutionOutput {
     tile: EffectFrameTileF32,
-    cache_identity: [u8; 32],
+    cache_identity: Option<[u8; 32]>,
     provider_requests: usize,
     execution_tiles: usize,
     peak_working_bytes: usize,
@@ -689,8 +1015,8 @@ impl EffectTemporalExecutionOutput {
         &self.tile
     }
 
-    /// Complete versioned identity used for Session-local cache lookup.
-    pub const fn cache_identity(&self) -> [u8; 32] {
+    /// Complete versioned Session identity, when this is a Session output.
+    pub const fn cache_identity(&self) -> Option<[u8; 32]> {
         self.cache_identity
     }
 
@@ -870,6 +1196,15 @@ pub enum EffectTemporalExecutionError {
     },
 }
 
+impl From<crate::EffectProcessorTransientMemoryRefusal> for EffectTemporalExecutionError {
+    fn from(refusal: crate::EffectProcessorTransientMemoryRefusal) -> Self {
+        Self::WorkingSetBudgetExceeded {
+            required_bytes: refusal.required_bytes,
+            budget_bytes: refusal.available_bytes,
+        }
+    }
+}
+
 const MAX_TEMPORAL_SCALAR_TILES: usize = 4_096;
 
 /// Collect every source frame required by the bounded finite temporal production
@@ -945,6 +1280,20 @@ fn prepare_temporal_frame_execution_with_evaluator(
 }
 
 impl PreparedEffectInput {
+    /// Freeze this exact upstream value's time program before its original
+    /// source producer binds image geometry. No pixels or DSP are produced.
+    pub fn prepare_time_program(
+        &self,
+        request: &EffectTemporalExecutionRequest,
+        mut sample_frame_seed: impl FnMut(TimelineTime) -> Result<i64, String>,
+    ) -> Result<PreparedEffectTemporalProgram, EffectTemporalExecutionError> {
+        prepare_exact_frame_program_with_evaluator(
+            request,
+            |time| self.evaluate(time).map_err(|error| error.to_string()),
+            &mut sample_frame_seed,
+        )
+    }
+
     /// Prepare the exact entering value using the existing bounded executor.
     /// Ordinary as well as temporal upstream programs are valid here. This
     /// capability selects the original program's upstream value; it does not
@@ -952,13 +1301,10 @@ impl PreparedEffectInput {
     pub fn prepare_execution(
         &self,
         request: &EffectTemporalExecutionRequest,
-        mut sample_frame_seed: impl FnMut(TimelineTime) -> Result<i64, String>,
+        sample_frame_seed: impl FnMut(TimelineTime) -> Result<i64, String>,
     ) -> Result<PreparedEffectTemporalExecution, EffectTemporalExecutionError> {
-        prepare_exact_frame_execution_with_evaluator(
-            request,
-            |time| self.evaluate(time).map_err(|error| error.to_string()),
-            &mut sample_frame_seed,
-        )
+        self.prepare_time_program(request, sample_frame_seed)?
+            .bind_image_domain(request)
     }
 }
 
@@ -1085,6 +1431,13 @@ fn bind_temporal_image_domain(
                 precision: EffectWorkingPrecision::Float32,
             })
         })
+        // Keep exact time/contract validation above, but do not ask a source
+        // adapter to decode/materialize a frame that supplies no pixels. The
+        // scalar executor already treats this demand as empty work.
+        .filter(|request| match request {
+            Ok(request) => !request.input_roi.region().is_empty(),
+            Err(_) => true,
+        })
         .collect::<Result<Vec<_>, EffectTemporalExecutionError>>()?;
     let coverage_bytes = requests.iter().try_fold(0usize, |total, request| {
         checked_pixel_count(request.input_roi.region())
@@ -1132,7 +1485,7 @@ fn finite_temporal_bounds(
 struct PreparedScalarTemporalRequest {
     temporal_program: Arc<PreparedTemporalValueProgram>,
     demand: EffectExecutionDemand,
-    cache_identity: [u8; 32],
+    cache_identity: Option<[u8; 32]>,
     retained_coverage_bytes: usize,
     mask_rasters: HashMap<usize, Arc<PreparedMaskRasterSet>>,
 }
@@ -1313,6 +1666,7 @@ impl EffectExecutionSession {
             &request,
             Arc::clone(&execution.program),
             provider,
+            true,
         )?;
         self.bind_generation(request.generation);
         // Dynamic Source requests are not part of the frozen provider's
@@ -1331,7 +1685,7 @@ impl EffectExecutionSession {
             control,
             compiled,
             &request,
-            provider,
+            ScalarSources::Borrowed(provider),
             prepared,
         )?;
         processor_input_checkpoint(&request, control)?;
@@ -1347,9 +1701,12 @@ impl EffectExecutionSession {
         request: &EffectTemporalExecutionRequest,
         output: &EffectTemporalExecutionOutput,
     ) {
-        if compiled.output_cache_enabled() && !request.cancellation.is_canceled() {
+        if compiled.output_cache_enabled()
+            && !request.cancellation.is_canceled()
+            && let Some(identity) = output.cache_identity
+        {
             self.put_temporal_output(
-                output.cache_identity,
+                identity,
                 EffectTemporalCachedOutput {
                     pixels: Arc::clone(&output.tile.pixels),
                     frame_seed: output.tile.frame_seed,
@@ -1395,6 +1752,7 @@ impl EffectExecutionSession {
             request,
             Arc::clone(&execution.program),
             provider,
+            true,
         )?;
         self.bind_generation(request.generation);
         if let Some(output) = self.cached_or_empty_temporal_output(compiled, request, &prepared)? {
@@ -1408,7 +1766,7 @@ impl EffectExecutionSession {
                     .map_err(|source| EffectTemporalExecutionError::MaskRasterFailed { source })
             },
         )?;
-        self.processors.trim_working(budget.saturating_sub(mask_reservation));
+        self.processors.admit_working(budget, mask_reservation)?;
         let prepared = prepared.prepare_mask_rasters(request, budget)?;
         let retained_execution_bytes = prepared.retained_execution_bytes()?;
         let available = budget.checked_sub(retained_execution_bytes).ok_or(
@@ -1421,7 +1779,7 @@ impl EffectExecutionSession {
             &mut self.processor_execution(),
             &mut control,
             request,
-            provider,
+            ScalarSources::Borrowed(provider),
             prepared,
             available,
         )?;
@@ -1439,7 +1797,8 @@ impl EffectExecutionSession {
         prepared: &PreparedScalarTemporalRequest,
     ) -> Result<Option<EffectTemporalExecutionOutput>, EffectTemporalExecutionError> {
         if compiled.output_cache_enabled()
-            && let Some(cached) = self.get_temporal_output(&prepared.cache_identity)
+            && let Some(identity) = prepared.cache_identity
+            && let Some(cached) = self.get_temporal_output(&identity)
         {
             let tile = EffectFrameTileF32::from_shared(
                 request.output_time,
@@ -1451,7 +1810,7 @@ impl EffectExecutionSession {
             )?;
             return Ok(Some(EffectTemporalExecutionOutput {
                 tile,
-                cache_identity: prepared.cache_identity,
+                cache_identity: Some(identity),
                 provider_requests: 0,
                 execution_tiles: 0,
                 peak_working_bytes: 0,
@@ -1466,7 +1825,8 @@ pub(crate) fn processor_input_checkpoint(
     control: &mut crate::EffectProcessorControl<'_>,
 ) -> Result<(), EffectTemporalExecutionError> {
     control.checkpoint().map_err(|reason| match reason {
-        crate::EffectProcessorStopReason::Canceled => EffectTemporalExecutionError::Canceled,
+        crate::EffectProcessorStopReason::Canceled
+        | crate::EffectProcessorStopReason::FrameReplaced => EffectTemporalExecutionError::Canceled,
         reason => EffectTemporalExecutionError::CustomProcessor(
             crate::EffectExecutionError::CustomProcessorStopped { reason },
         ),
@@ -1485,9 +1845,49 @@ fn scoped_input_request(
     request
 }
 
+/// Only an invocation that consumes its frozen inputs may spend their
+/// allocations. Public providers and the tiled executor can read them again.
+pub(crate) enum ScalarSources<'a> {
+    Borrowed(&'a mut dyn EffectTemporalFrameProvider),
+    Invocation(PreparedTemporalFrameSet),
+}
+
+impl ScalarSources<'_> {
+    fn provider(&mut self) -> &mut dyn EffectTemporalFrameProvider {
+        match self {
+            Self::Borrowed(provider) => *provider,
+            Self::Invocation(frames) => frames,
+        }
+    }
+
+    fn take_exact(&mut self, request: EffectTemporalFrameRequest) -> Option<Vec<[f32; 4]>> {
+        let Self::Invocation(frames) = self else {
+            return None;
+        };
+        // One exact key proves unambiguous coverage. The scalar schedule
+        // fetches a Source(time) once, then tracks graph fan-out separately.
+        // Keep the original admission even when the copy can be elided.
+        if frames.source_identity.is_some() || frames.requests() != [request] {
+            return None;
+        }
+        let tile = frames.frames.get(&request)?;
+        if !tile.owns_unique_backing() || tile.retained_bytes() != frames.retained_coverage_bytes()
+        {
+            return None;
+        }
+        match frames.frames.remove(&request)?.try_into_pixels() {
+            Ok(pixels) => Some(pixels),
+            Err(shared) => {
+                frames.frames.insert(request, shared);
+                None
+            }
+        }
+    }
+}
+
 pub(crate) fn execute_prepared_input_on_bank(
     execution: &PreparedEffectTemporalExecution,
-    provider: &mut dyn EffectTemporalFrameProvider,
+    mut sources: ScalarSources<'_>,
     scope: &mut crate::processor_residency::FloatProcessorExecution<'_>,
     control: &mut crate::EffectProcessorControl<'_>,
 ) -> Result<EffectTemporalExecutionOutput, EffectTemporalExecutionError> {
@@ -1498,12 +1898,13 @@ pub(crate) fn execute_prepared_input_on_bank(
         compiled,
         &request,
         Arc::clone(&execution.program),
-        provider,
+        sources.provider(),
+        false,
     )?;
     if let Some(output) = empty_temporal_output(&request, &prepared)? {
         return Ok(output);
     }
-    execute_prepared_scalar_on_bank(scope, control, compiled, &request, provider, prepared)
+    execute_prepared_scalar_on_bank(scope, control, compiled, &request, sources, prepared)
 }
 
 fn prepare_temporal_scalar_request(
@@ -1511,6 +1912,7 @@ fn prepare_temporal_scalar_request(
     request: &EffectTemporalExecutionRequest,
     temporal_program: Arc<PreparedTemporalValueProgram>,
     provider: &dyn EffectTemporalFrameProvider,
+    require_cache_identity: bool,
 ) -> Result<PreparedScalarTemporalRequest, EffectTemporalExecutionError> {
     if request.cancellation.is_canceled() {
         return Err(EffectTemporalExecutionError::Canceled);
@@ -1543,15 +1945,18 @@ fn prepare_temporal_scalar_request(
         request.output_roi,
     )?;
     ensure_bounded_temporal_window(demand.temporal_window())?;
-    let source_identity = provider.source_identity();
     let retained_coverage_bytes = provider.retained_coverage_bytes();
-    let cache_identity = temporal_cache_identity(
-        compiled,
-        request,
-        demand.input_roi(),
-        source_identity,
-        temporal_program.fingerprint(),
-    );
+    let cache_identity = if require_cache_identity {
+        Some(temporal_cache_identity(
+            compiled,
+            request,
+            demand.input_roi(),
+            provider.source_identity()?,
+            temporal_program.fingerprint(),
+        ))
+    } else {
+        None
+    };
     Ok(PreparedScalarTemporalRequest {
         temporal_program,
         demand,
@@ -1590,7 +1995,7 @@ fn execute_prepared_scalar_on_bank(
     control: &mut crate::EffectProcessorControl<'_>,
     compiled: &CompiledEffectGraph,
     request: &EffectTemporalExecutionRequest,
-    provider: &mut dyn EffectTemporalFrameProvider,
+    mut sources: ScalarSources<'_>,
     prepared: PreparedScalarTemporalRequest,
 ) -> Result<EffectTemporalExecutionOutput, EffectTemporalExecutionError> {
     let budget = scope.working_bytes;
@@ -1602,12 +2007,13 @@ fn execute_prepared_scalar_on_bank(
                 .map_err(|source| EffectTemporalExecutionError::MaskRasterFailed { source })
         },
     )?;
-    scope.bank.trim_working(budget.saturating_sub(mask_reservation));
+    scope.bank.admit_working(budget, mask_reservation)?;
     let prepared = prepared.prepare_mask_rasters(request, budget)?;
     let direct_working_bytes = temporal_scalar_required_bytes(
         &prepared.temporal_program,
         &prepared.demand,
         &prepared.mask_rasters,
+        control.processor_parallelism(),
     )?;
     let retained_execution_bytes = prepared.retained_execution_bytes()?;
     let direct_required = retained_execution_bytes
@@ -1621,7 +2027,7 @@ fn execute_prepared_scalar_on_bank(
             scope,
             control,
             request,
-            provider,
+            sources,
             prepared,
             budget - retained_execution_bytes,
         )?;
@@ -1631,7 +2037,13 @@ fn execute_prepared_scalar_on_bank(
     }
 
     execute_tiled_temporal_f32(
-        scope, control, compiled, request, provider, prepared, budget,
+        scope,
+        control,
+        compiled,
+        request,
+        sources.provider(),
+        prepared,
+        budget,
     )
 }
 
@@ -1639,7 +2051,7 @@ fn execute_prepared_temporal_tile_f32(
     scope: &mut crate::processor_residency::FloatProcessorExecution<'_>,
     control: &mut crate::EffectProcessorControl<'_>,
     request: &EffectTemporalExecutionRequest,
-    provider: &mut dyn EffectTemporalFrameProvider,
+    sources: ScalarSources<'_>,
     prepared: PreparedScalarTemporalRequest,
     working_budget: usize,
 ) -> Result<EffectTemporalExecutionOutput, EffectTemporalExecutionError> {
@@ -1647,6 +2059,7 @@ fn execute_prepared_temporal_tile_f32(
         &prepared.temporal_program,
         &prepared.demand,
         &prepared.mask_rasters,
+        control.processor_parallelism(),
     )?;
     if footprint.required_bytes > working_budget {
         return Err(EffectTemporalExecutionError::WorkingSetBudgetExceeded {
@@ -1661,39 +2074,50 @@ fn execute_prepared_temporal_tile_f32(
         prepared.demand.exact_halo(),
         Arc::clone(&prepared.temporal_program),
         mask_rasters,
-        provider,
+        sources,
         working_budget,
     )?;
     let output = evaluator.execute(scope, control, &footprint.pixel_reservations)?;
     processor_input_checkpoint(request, control)?;
-    let output_pixel_bytes = checked_pixel_count(prepared.demand.output_roi())
-        .and_then(|pixels| pixels.checked_mul(std::mem::size_of::<[f32; 4]>()))
-        .ok_or(EffectTemporalExecutionError::WorkingSetBudgetExceeded {
+    let input_roi = prepared.demand.input_roi().region();
+    let output_roi = prepared.demand.output_roi();
+    let output_pixel_count = checked_pixel_count(output_roi).ok_or(
+        EffectTemporalExecutionError::WorkingSetBudgetExceeded {
             required_bytes: usize::MAX,
             budget_bytes: evaluator.working.budget,
-        })?;
-    // The crop Vec enters `Arc<Vec<_>>` ownership without copying its pixel
-    // allocation, so publication adds exactly one output-sized buffer.
+        },
+    )?;
+    // The last graph value is uniquely owned. Reuse it only when both the
+    // raster and its charged allocation fit the published tile exactly.
+    let reuse_output = input_roi == output_roi
+        && output.len() == output_pixel_count
+        && output.capacity() == output_pixel_count;
+    let crop_pixel_count = if reuse_output { 0 } else { output_pixel_count };
+    let crop_bytes = crop_pixel_count.checked_mul(std::mem::size_of::<[f32; 4]>()).ok_or(
+        EffectTemporalExecutionError::WorkingSetBudgetExceeded {
+            required_bytes: usize::MAX,
+            budget_bytes: evaluator.working.budget,
+        },
+    )?;
     let feedback_bytes = scope.feedback_bytes(control);
+    evaluator.working.ensure_transient(crop_bytes.saturating_add(feedback_bytes))?;
+    scope.bank.admit_working(
+        working_budget,
+        evaluator.working.resident_bytes + crop_bytes + feedback_bytes,
+    )?;
     evaluator
         .working
-        .ensure_transient(output_pixel_bytes.saturating_add(feedback_bytes))?;
-    scope.bank.trim_working(
-        working_budget - evaluator.working.resident_bytes - output_pixel_bytes - feedback_bytes,
-    );
-    evaluator
-        .working
-        .ensure_transient(output_pixel_bytes + feedback_bytes + scope.bank.counts().1)?;
-    let output_pixels = Arc::new(crop_tile(
-        &output,
-        prepared.demand.input_roi().region(),
-        prepared.demand.output_roi(),
-        &request.cancellation,
-    )?);
+        .ensure_transient(crop_bytes + feedback_bytes + scope.bank.counts().1)?;
+    let output_pixels = if reuse_output {
+        output
+    } else {
+        let cropped = crop_tile(&output, input_roi, output_roi, &request.cancellation)?;
+        drop(output);
+        cropped
+    };
     let output_seed = request.output_frame_seed;
     let provider_requests = evaluator.provider_requests;
     let peak_working_bytes = evaluator.working.peak;
-    drop(output);
     drop(evaluator);
     let tile = EffectFrameTileF32::from_shared(
         request.output_time,
@@ -1701,7 +2125,7 @@ fn execute_prepared_temporal_tile_f32(
         request.sampling,
         prepared.demand.output_roi(),
         output_seed,
-        output_pixels,
+        Arc::new(output_pixels),
     )?;
     Ok(EffectTemporalExecutionOutput {
         tile,
@@ -1764,8 +2188,9 @@ fn execute_tiled_temporal_f32(
         tile_budget,
         budget,
         &mask_rasters,
+        control.processor_parallelism(),
     )?;
-    scope.bank.trim_working(tile_budget);
+    scope.bank.admit_working(tile_budget, 0)?;
     let mut assembled = vec![[0.0_f32; 4]; output_pixels];
     let mut provider_requests = 0usize;
     let mut peak_working_bytes = base_resident_bytes;
@@ -1788,6 +2213,7 @@ fn execute_tiled_temporal_f32(
             &tile_request,
             Arc::clone(&prepared.temporal_program),
             provider,
+            prepared.cache_identity.is_some(),
         )?;
         if tile_prepared.retained_coverage_bytes != prepared.retained_coverage_bytes {
             return Err(EffectTemporalExecutionError::InvalidGraphLiveness {
@@ -1803,7 +2229,7 @@ fn execute_tiled_temporal_f32(
             scope,
             control,
             &tile_request,
-            provider,
+            ScalarSources::Borrowed(provider),
             tile_prepared,
             tile_budget,
         )?;
@@ -1940,28 +2366,28 @@ fn stitch_temporal_output_tile(
     Ok(())
 }
 
-struct ScalarTemporalEvaluator<'a> {
+struct ScalarTemporalEvaluator<'a, 'source> {
     request: &'a EffectTemporalExecutionRequest,
     input_roi: EffectInputRoi,
     raster_region: EffectRasterRegion,
     exact_halo: Option<EffectRoiHalo>,
     temporal_program: Arc<PreparedTemporalValueProgram>,
     mask_rasters: HashMap<usize, Arc<PreparedMaskRasterSet>>,
-    provider: &'a mut dyn EffectTemporalFrameProvider,
+    sources: ScalarSources<'source>,
     outputs: HashMap<TemporalValueAddress, Vec<[f32; 4]>>,
     remaining_uses: HashMap<TemporalValueAddress, usize>,
     provider_requests: usize,
     working: ScalarWorkingSet,
 }
 
-impl<'a> ScalarTemporalEvaluator<'a> {
+impl<'a, 'source> ScalarTemporalEvaluator<'a, 'source> {
     fn new(
         request: &'a EffectTemporalExecutionRequest,
         input_roi: EffectInputRoi,
         exact_halo: Option<EffectRoiHalo>,
         temporal_program: Arc<PreparedTemporalValueProgram>,
         mask_rasters: HashMap<usize, Arc<PreparedMaskRasterSet>>,
-        provider: &'a mut dyn EffectTemporalFrameProvider,
+        sources: ScalarSources<'source>,
         working_budget: usize,
     ) -> Result<Self, EffectTemporalExecutionError> {
         let input_region = input_roi.region();
@@ -1993,7 +2419,7 @@ impl<'a> ScalarTemporalEvaluator<'a> {
             exact_halo,
             temporal_program,
             mask_rasters,
-            provider,
+            sources,
             outputs: HashMap::with_capacity(output_capacity),
             remaining_uses,
             provider_requests: 0,
@@ -2017,8 +2443,8 @@ impl<'a> ScalarTemporalEvaluator<'a> {
                     budget_bytes: self.working.budget,
                 });
             }
-            scope.bank.trim_working(self.working.budget - occupied);
-            self.working.peak = self.working.peak.max(occupied + scope.bank.counts().1);
+            let admitted = scope.bank.admit_working(self.working.budget, occupied)?;
+            self.working.peak = self.working.peak.max(admitted);
             processor_input_checkpoint(self.request, control)?;
             let output = match address {
                 TemporalValueAddress::Source(time) => self.fetch_source(time, control)?,
@@ -2033,11 +2459,74 @@ impl<'a> ScalarTemporalEvaluator<'a> {
                         },
                     )?;
                     match node.kind {
-                        EffectGraphNodeKind::CustomSource { .. } => {
-                            return Err(EffectTemporalExecutionError::UnsupportedGraphNode {
+                        EffectGraphNodeKind::CustomSource { op, domain_contract } => {
+                            if domain_contract.output != crate::EffectColorDomain::SceneLinearRgb {
+                                return Err(EffectTemporalExecutionError::ColorDomainUnsupported);
+                            }
+                            if !self.raster_region.is_full_frame() {
+                                return Err(
+                                    EffectTemporalExecutionError::UnsupportedRenderOperation {
+                                        op: render_op_name(&op),
+                                    },
+                                );
+                            }
+                            self.working.reserve_frame()?;
+                            let len = checked_pixel_count(self.input_roi.region())
+                                .ok_or(crate::EffectFloatFrameError::ExtentOverflow)?;
+                            let mut pixels = Vec::new();
+                            pixels.try_reserve_exact(len).map_err(|_| {
+                                crate::EffectFloatFrameError::AllocationUnavailable {
+                                    required_bytes: self.working.frame_bytes,
+                                }
+                            })?;
+                            while pixels.len() < len {
+                                processor_input_checkpoint(self.request, control)?;
+                                pixels.resize(len.min(pixels.len().saturating_add(4096)), [0.; 4]);
+                            }
+                            // This bounded executor explicitly consumes finite
+                            // Coverage. Stage the producer's declared Float
+                            // association, then use the existing checked adapter.
+                            let format = crate::execution::source_staging_format(
+                                &context_ref.graph,
                                 node_id,
-                                kind: "custom_source",
-                            })
+                                temporal_coverage_format(),
+                                true,
+                            )
+                            .map_err(|_| {
+                                EffectTemporalExecutionError::UnsupportedGraphNode {
+                                    node_id,
+                                    kind: "source_output_format_not_admitted",
+                                }
+                            })?;
+                            let frame = crate::EffectFloatFrame::from_pixels(
+                                EffectFrameExtent::new(
+                                    self.raster_region.frame_width(),
+                                    self.raster_region.frame_height(),
+                                ),
+                                format,
+                                self.request.sampling,
+                                pixels,
+                            )?;
+                            let role = match &op {
+                                crate::EffectRenderOp::Custom {
+                                    processor: Some(binding), ..
+                                } if binding.image_source_contract().is_some() => {
+                                    binding.input_role()
+                                }
+                                _ => {
+                                    return Err(
+                                        EffectTemporalExecutionError::UnsupportedGraphNode {
+                                            node_id,
+                                            kind: "image_source_requires_compiled_provider",
+                                        },
+                                    )
+                                }
+                            };
+                            control.with_input_stage(None, |control| {
+                                self.execute_custom_value(
+                                    frame, &op, frame_seed, role, scope, control,
+                                )
+                            })?
                         }
                         EffectGraphNodeKind::Source => {
                             return Err(EffectTemporalExecutionError::InvalidGraphLiveness {
@@ -2073,90 +2562,43 @@ impl<'a> ScalarTemporalEvaluator<'a> {
                                 self.working.ensure_transient(
                                     scratch_bytes.saturating_add(scope.feedback_bytes(control)),
                                 )?;
-                                let execution = if matches!(
-                                    op,
-                                    crate::EffectRenderOp::Custom { .. }
-                                ) {
-                                    if !self.raster_region.is_full_frame() {
-                                        Ok(false)
+                                let execution =
+                                    if matches!(op, crate::EffectRenderOp::Custom { .. }) {
+                                        if !self.raster_region.is_full_frame() {
+                                            Ok(false)
+                                        } else {
+                                            let frame = crate::EffectFloatFrame::from_pixels(
+                                                self.request.frame_extent,
+                                                temporal_coverage_format(),
+                                                self.request.sampling,
+                                                output,
+                                            )?;
+                                            output = control.with_input_stage(
+                                                input_stage,
+                                                |control| {
+                                                    self.execute_custom_value(
+                                                frame,
+                                                &op,
+                                                frame_seed,
+                                                crate::EffectFloatProcessorInputRole::SingleImage,
+                                                scope,
+                                                control,
+                                            )
+                                                },
+                                            )?;
+                                            Ok(true)
+                                        }
                                     } else {
-                                        processor_input_checkpoint(self.request, control)?;
-                                        let owned_pixel_bytes = self
-                                            .outputs
-                                            .values()
-                                            .chain(std::iter::once(&output))
-                                            .fold(0usize, |bytes, buffer| {
-                                                bytes.saturating_add(
-                                                    buffer.capacity().saturating_mul(
-                                                        std::mem::size_of::<[f32; 4]>(),
-                                                    ),
-                                                )
-                                            });
-                                        let caller_owned_bytes = owned_pixel_bytes.saturating_add(
-                                            scope.working_bytes.saturating_sub(self.working.budget),
-                                        );
-                                        // This temporal executable slice has an exact
-                                        // Coverage source/output materialization contract.
-                                        // The custom provider receives/returns the same
-                                        // canonical Float value as scalar/mixed execution.
-                                        let extent = crate::EffectFrameExtent::new(
-                                            self.raster_region.frame_width(),
-                                            self.raster_region.frame_height(),
-                                        );
-                                        let format = crate::EffectValueFormat::new(
-                                            crate::EffectWorkingPrecision::Float32,
-                                            crate::EffectColorDomain::SceneLinearRgb,
-                                            mondrian_core::ColorFrameAlpha::StraightCoverage,
-                                        );
-                                        let mut frame = crate::EffectFloatFrame::from_pixels(
-                                            extent,
-                                            format,
-                                            self.request.sampling,
-                                            output,
-                                        )?;
-                                        let feedback_before = scope.feedback_bytes(control);
-                                        let processor_bytes = control.with_input_stage(input_stage, |control| apply_custom_render_op_f32_on_bank(
-                                            &mut frame,
+                                        apply_render_op_f32_region_controlled(
+                                            &mut output,
+                                            self.raster_region,
                                             &op,
                                             frame_seed,
-                                            scope,
-                                            caller_owned_bytes,
-                                            control,
-                                        ))
-                                        .map_err(|error| match error {
-                                            crate::EffectExecutionError::CustomProcessorStopped {
-                                                reason: crate::EffectProcessorStopReason::Canceled,
-                                            } => EffectTemporalExecutionError::Canceled,
-                                            other => EffectTemporalExecutionError::CustomProcessor(other),
-                                        })?;
-                                        // Admission follows the completed owned provider
-                                        // result. It does not quarantine/retire a valid
-                                        // instance or request a fallback replay.
-                                        frame = crate::materialize_finite_coverage_controlled(
-                                            frame,
-                                            crate::EffectAlphaConsumer::StraightCoverageOperation,
                                             &mut || {
                                                 processor_input_checkpoint(self.request, control)
                                             },
-                                        )?;
-                                        output = frame.into_parts().3;
-                                        self.working.ensure_transient(
-                                            scratch_bytes
-                                                .saturating_add(processor_bytes)
-                                                .saturating_add(feedback_before),
-                                        )?;
-                                        processor_input_checkpoint(self.request, control)?;
-                                        Ok(true)
-                                    }
-                                } else {
-                                    apply_render_op_f32_region_controlled(
-                                        &mut output,
-                                        self.raster_region,
-                                        &op,
-                                        frame_seed,
-                                        &mut || processor_input_checkpoint(self.request, control),
-                                    )
-                                };
+                                        )
+                                    };
                                 match execution {
                                     Ok(true) => {}
                                     Ok(false) => {
@@ -2350,6 +2792,70 @@ impl<'a> ScalarTemporalEvaluator<'a> {
         Ok(output)
     }
 
+    /// Unary and NoImage values borrow the same original processor bank. The
+    /// caller installs the corresponding input binding before this invocation.
+    fn execute_custom_value(
+        &mut self,
+        mut frame: crate::EffectFloatFrame,
+        op: &crate::EffectRenderOp,
+        frame_seed: i64,
+        role: crate::EffectFloatProcessorInputRole,
+        scope: &mut crate::processor_residency::FloatProcessorExecution<'_>,
+        control: &mut crate::EffectProcessorControl<'_>,
+    ) -> Result<Vec<[f32; 4]>, EffectTemporalExecutionError> {
+        processor_input_checkpoint(self.request, control)?;
+        let owned_pixel_bytes =
+            self.outputs.values().fold(frame.retained_bytes(), |bytes, buffer| {
+                bytes.saturating_add(
+                    buffer.capacity().saturating_mul(std::mem::size_of::<[f32; 4]>()),
+                )
+            });
+        let caller_owned_bytes = owned_pixel_bytes
+            .saturating_add(scope.working_bytes.saturating_sub(self.working.budget));
+        let feedback_before = scope.feedback_bytes(control);
+        let invoke = match role {
+            crate::EffectFloatProcessorInputRole::SingleImage => {
+                crate::adjustment::apply_custom_render_op_f32_on_bank
+            }
+            crate::EffectFloatProcessorInputRole::NoImage
+            | crate::EffectFloatProcessorInputRole::NamedImages(_) => {
+                crate::adjustment::apply_custom_source_op_f32_on_bank
+            }
+        };
+        let processor_bytes = invoke(
+            &mut frame,
+            op,
+            frame_seed,
+            scope,
+            caller_owned_bytes,
+            control,
+        )
+        .map_err(|error| match error {
+            crate::EffectExecutionError::CustomProcessorStopped {
+                reason: crate::EffectProcessorStopReason::Canceled,
+            } => EffectTemporalExecutionError::Canceled,
+            other => EffectTemporalExecutionError::CustomProcessor(other),
+        })?;
+        // A completed owned result never causes processor replay or silent
+        // alpha clipping. This is the existing finite-Coverage consumer.
+        frame = crate::materialize_finite_coverage_controlled(
+            frame,
+            crate::EffectAlphaConsumer::StraightCoverageOperation,
+            &mut || processor_input_checkpoint(self.request, control),
+        )?;
+        let scratch_bytes = render_op_f32_scratch_frames(op)
+            .checked_mul(self.working.frame_bytes)
+            .ok_or(EffectTemporalExecutionError::WorkingSetBudgetExceeded {
+                required_bytes: usize::MAX,
+                budget_bytes: self.working.budget,
+            })?;
+        self.working.ensure_transient(
+            scratch_bytes.saturating_add(processor_bytes).saturating_add(feedback_before),
+        )?;
+        processor_input_checkpoint(self.request, control)?;
+        Ok(frame.into_parts().3)
+    }
+
     fn fetch_source(
         &mut self,
         time: TimelineTime,
@@ -2372,9 +2878,17 @@ impl<'a> ScalarTemporalEvaluator<'a> {
             },
         )?;
         self.working.reserve_frame()?;
-        let mut pixels = Vec::with_capacity(pixel_count);
-        self.provider
-            .copy_frame(provider_request, &self.request.cancellation, &mut pixels)?;
+        let pixels = if let Some(pixels) = self.sources.take_exact(provider_request) {
+            pixels
+        } else {
+            let mut pixels = Vec::with_capacity(pixel_count);
+            self.sources.provider().copy_frame(
+                provider_request,
+                &self.request.cancellation,
+                &mut pixels,
+            )?;
+            pixels
+        };
         self.provider_requests = self.provider_requests.saturating_add(1);
         processor_input_checkpoint(self.request, control)?;
         if pixels.len() != pixel_count {
@@ -2512,6 +3026,12 @@ fn validate_provider_tile(
     tile: &EffectFrameTileF32,
     request: EffectTemporalFrameRequest,
 ) -> Result<(), EffectTemporalFrameProviderError> {
+    if tile.format != temporal_coverage_format() {
+        return Err(EffectTemporalFrameProviderError::InvalidTile {
+            reason: "temporal coverage requires normalized straight scene-linear Float32"
+                .to_owned(),
+        });
+    }
     if tile.time != request.time {
         return Err(EffectTemporalFrameProviderError::InvalidTile {
             reason: "tile time does not match the exact request".to_owned(),
@@ -2827,6 +3347,91 @@ mod tests {
     use mondrian_core::BlendMode;
 
     #[test]
+    fn temporal_straight_copy_preserves_roi_bits_and_first_conversion_error() {
+        use mondrian_core::ColorFrameAlpha::{Opaque, StraightFloat};
+        let extent = EffectFrameExtent::new(4101, 1);
+        let roi = EffectPixelRoi::new(1, 0, extent.width() - 2, 1);
+        let request = EffectTemporalFrameRequest {
+            generation: 1,
+            time: TimelineTime::ZERO,
+            frame_extent: extent,
+            sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+            input_roi: EffectInputRoi::Exact(roi),
+            exact_halo: None,
+            precision: EffectWorkingPrecision::Float32,
+        };
+        for (alpha, valid, invalid) in [(Opaque, 1.0, 0.5), (StraightFloat, 0.25, -0.25)] {
+            let mut frame = mondrian_core::color::WorkingRgbaF32Frame {
+                width: extent.width(),
+                height: extent.height(),
+                sampling: request.sampling(),
+                alpha,
+                color_space: mondrian_core::WorkingColorSpace::LinearRec709,
+                data: vec![[-0.0, -4.0, 16.0, valid]; extent.width() as usize],
+            };
+            frame.data[0][0] = f32::NAN; // Outside the requested coverage.
+            let stage = |frame: &mondrian_core::color::WorkingRgbaF32Frame| {
+                EffectFrameTileF32::from_working_frame(frame, request, 0, &mut || Ok(()))
+            };
+            let tile = stage(&frame).unwrap();
+            assert_eq!(tile.roi(), roi);
+            assert_eq!(tile.pixels().len(), roi.width() as usize);
+            for (actual, expected) in tile.pixels().iter().zip(&frame.data[1..]) {
+                assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+            }
+            let tail = roi.width() as usize;
+            frame.data[tail - 1][3] = invalid;
+            frame.data[tail][0] = f32::INFINITY;
+            let first = crate::convert_alpha_sample(
+                frame.data[tail - 1],
+                alpha,
+                temporal_coverage_format().alpha(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                stage(&frame).unwrap_err(),
+                EffectTemporalFrameProviderError::from(first)
+            );
+        }
+    }
+
+    #[test]
+    fn source_tile_validation_stops_before_reading_later_pixels() {
+        let extent = EffectFrameExtent::new(512, 256);
+        let count = extent.width() as usize * extent.height() as usize;
+        let mut pixels = vec![[1.0; 4]; count];
+        pixels.last_mut().unwrap()[0] = f32::NAN;
+        let sampling = mondrian_core::ImageSampling::UNIT_SQUARE;
+        let roi = extent.full_frame_roi();
+        let mut visited_batches = 0;
+        let result = EffectFrameTileF32::new_controlled(
+            TimelineTime::ZERO,
+            extent,
+            sampling,
+            roi,
+            0,
+            pixels.clone(),
+            &mut || {
+                visited_batches += 1;
+                if visited_batches == 2 {
+                    return Err(EffectTemporalFrameProviderError::Canceled);
+                }
+                Ok(())
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(EffectTemporalFrameProviderError::Canceled)
+        ));
+        assert_eq!(visited_batches, 2);
+        let result = EffectFrameTileF32::new(TimelineTime::ZERO, extent, sampling, roi, 0, pixels);
+        assert!(matches!(
+            result,
+            Err(EffectTemporalFrameProviderError::InvalidTile { .. })
+        ));
+    }
+
+    #[test]
     fn output_tile_transfer_never_clones_shared_pixels() {
         let extent = EffectFrameExtent::new(2, 1);
         let pixels = vec![[1.0; 4]; 2];
@@ -2872,6 +3477,7 @@ mod tests {
         identity: EffectTemporalSourceIdentity,
         extent: EffectFrameExtent,
         requests: Vec<EffectTemporalFrameRequest>,
+        last_destination: Option<*const [f32; 4]>,
     }
 
     impl GradientProvider {
@@ -2880,6 +3486,7 @@ mod tests {
                 identity: EffectTemporalSourceIdentity::from_complete_semantic_fingerprint([7; 32]),
                 extent,
                 requests: Vec::new(),
+                last_destination: None,
             }
         }
 
@@ -2894,8 +3501,10 @@ mod tests {
     }
 
     impl EffectTemporalFrameProvider for GradientProvider {
-        fn source_identity(&self) -> EffectTemporalSourceIdentity {
-            self.identity
+        fn source_identity(
+            &self,
+        ) -> Result<EffectTemporalSourceIdentity, EffectTemporalFrameProviderError> {
+            Ok(self.identity)
         }
 
         fn retained_coverage_bytes(&self) -> usize {
@@ -2921,6 +3530,7 @@ mod tests {
                 provider_cancellation_checkpoint(cancellation)?;
             }
             self.requests.push(request);
+            self.last_destination = Some(destination.as_ptr());
             Ok(())
         }
     }
@@ -3299,6 +3909,111 @@ mod tests {
         assert!(tiled.peak_working_bytes() <= budget);
         assert_eq!(tiled.tile().pixels(), direct.tile().pixels());
         assert_eq!(tiled.provider_requests(), tiled.execution_tiles() * 3);
+    }
+
+    #[test]
+    fn typed_image_tile_preserves_float_emission_and_representation_on_ownership_transfer() {
+        let time = TimelineTime::new(-3, 2).unwrap();
+        let extent = EffectFrameExtent::new(4, 3);
+        let roi = EffectPixelRoi::new(1, 1, 2, 1);
+        let sampling = mondrian_core::ImageSampling::UNIT_SQUARE;
+        let format = temporal_coverage_format()
+            .with_alpha(mondrian_core::ColorFrameAlpha::PremultipliedFloat);
+        let pixels = vec![[3.0, -0.25, 2.0, 0.0], [4.0, 1.0, 0.0, 1.5]];
+        assert!(
+            EffectFrameTileF32::new(time, extent, sampling, roi, 7, pixels.clone()).is_err(),
+            "coverage constructor retains its original contract"
+        );
+        let tile = EffectFrameTileF32::new_with_format(
+            time,
+            extent,
+            sampling,
+            roi,
+            7,
+            format,
+            pixels.clone(),
+        )
+        .unwrap();
+        let shared = tile.clone();
+        let retained = tile.try_into_float_frame().unwrap_err();
+        assert_eq!(retained.format(), format);
+        assert_eq!(retained.time(), time);
+        assert_eq!(retained.frame_seed(), 7);
+        assert_eq!(retained.pixels(), pixels);
+        drop(shared);
+        let allocation = retained.pixels().as_ptr();
+        let frame = retained.try_into_float_frame().unwrap();
+        assert_eq!(frame.extent(), EffectFrameExtent::new(2, 1));
+        assert_eq!(frame.format(), format);
+        assert_eq!(frame.sampling(), sampling);
+        assert_eq!(frame.pixels(), pixels);
+        assert_eq!(frame.pixels().as_ptr(), allocation);
+    }
+
+    #[test]
+    fn temporal_frame_set_refuses_typed_images_outside_its_coverage_contract() {
+        let offset = TimelineTime::new(1, 2).unwrap();
+        let graph = bind_linear(
+            [crate::EffectRenderOp::TemporalFrameBlend {
+                sample_offset: past_offset(offset),
+                mix: 0.25,
+            }],
+            temporal_contract(offset, EffectRoiPropagation::PixelLocal),
+        );
+        let extent = EffectFrameExtent::new(2, 1);
+        let request = EffectTemporalExecutionRequest::new(
+            19,
+            EffectExecutionContinuity::Discontinuous,
+            TimelineTime::ONE,
+            extent,
+            mondrian_core::ImageSampling::UNIT_SQUARE,
+            extent.full_frame_roi(),
+            ExecutionCancellationToken::new(),
+        );
+        let batch = collect_temporal_frame_demands(&graph, &request).unwrap();
+        assert!(!batch.requests().is_empty());
+        for format in [
+            temporal_coverage_format()
+                .with_alpha(mondrian_core::ColorFrameAlpha::PremultipliedCoverage),
+            temporal_coverage_format().with_alpha(mondrian_core::ColorFrameAlpha::StraightFloat),
+            temporal_coverage_format().with_domain(crate::EffectColorDomain::DisplayEncodedRgb {
+                color_space: mondrian_core::ColorSpace::Rec709,
+            }),
+        ] {
+            let tiles = batch
+                .requests()
+                .iter()
+                .copied()
+                .map(|demand| {
+                    let roi = demand.input_roi().region();
+                    (
+                        demand,
+                        EffectFrameTileF32::new_with_format(
+                            demand.time(),
+                            extent,
+                            request.sampling(),
+                            roi,
+                            0,
+                            format,
+                            vec![[0.25, 0.5, 0.75, 1.0]; checked_pixel_count(roi).unwrap()],
+                        )
+                        .unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let result = PreparedTemporalFrameSet::prepare(
+                EffectTemporalSourceIdentity::from_complete_semantic_fingerprint([47; 32]),
+                batch.clone(),
+                tiles,
+            );
+            assert!(
+                matches!(
+                    result,
+                    Err(PreparedTemporalFrameSetError::InvalidTile { .. })
+                ),
+                "representation must not be inferred from otherwise legal coverage pixels"
+            );
+        }
     }
 
     #[test]
@@ -3992,7 +4707,10 @@ mod tests {
         }
 
         impl EffectTemporalFrameProvider for CancelingProvider {
-            fn source_identity(&self) -> EffectTemporalSourceIdentity {
+            fn source_identity(
+                &self,
+            ) -> Result<EffectTemporalSourceIdentity, EffectTemporalFrameProviderError>
+            {
                 self.inner.source_identity()
             }
 
@@ -4138,9 +4856,13 @@ mod tests {
         let output_bytes = 3_840 * 2_160 * std::mem::size_of::<[f32; 4]>();
         let base_resident_bytes = source_coverage_bytes + output_bytes;
         let budget = 384 * 1024 * 1024;
-        let direct_working =
-            temporal_scalar_required_bytes(&temporal_program, &demand, &mask_rasters)
-                .expect("direct proof");
+        let direct_working = temporal_scalar_required_bytes(
+            &temporal_program,
+            &demand,
+            &mask_rasters,
+            std::num::NonZeroUsize::MIN,
+        )
+        .expect("direct proof");
         assert!(base_resident_bytes <= budget);
         assert!(source_coverage_bytes + direct_working.required_bytes > budget);
 
@@ -4153,6 +4875,7 @@ mod tests {
             budget - base_resident_bytes,
             budget,
             &mask_rasters,
+            std::num::NonZeroUsize::MIN,
         )
         .expect("bounded UHD tile schedule");
         assert_eq!(tiles.len(), 64);
@@ -4223,6 +4946,50 @@ mod tests {
             ),
             Err(PreparedTemporalFrameSetError::GenerationMismatch { expected: 3, actual: 2 })
         ));
+    }
+
+    #[test]
+    fn direct_source_transfer_cannot_execute_with_a_temporal_cache_identity() {
+        let graph = bind_linear(
+            [crate::EffectRenderOp::Vignette { intensity: 0.4, feather: 0.6 }],
+            temporal_contract(TimelineTime::ZERO, EffectRoiPropagation::PixelLocal),
+        );
+        let extent = EffectFrameExtent::new(2, 2);
+        let request = EffectTemporalExecutionRequest::new(
+            1,
+            EffectExecutionContinuity::Continuous,
+            TimelineTime::ZERO,
+            extent,
+            mondrian_core::ImageSampling::UNIT_SQUARE,
+            extent.full_frame_roi(),
+            ExecutionCancellationToken::new(),
+        );
+        let execution =
+            PreparedEffectTemporalExecution::from_compiled(graph, &request).expect("prepare");
+        let batch = execution.demands();
+        let resolved = batch.requests().iter().copied().map(|demand| {
+            let roi = demand.input_roi().region();
+            let tile = EffectFrameTileF32::new(
+                demand.time(),
+                demand.frame_extent(),
+                demand.sampling(),
+                roi,
+                0,
+                vec![[0.25, 0.5, 1.0, 1.0]; checked_pixel_count(roi).unwrap()],
+            )
+            .unwrap();
+            (demand, tile)
+        });
+        let mut transfer = PreparedTemporalFrameSet::prepare_uncached(batch.clone(), resolved)
+            .expect("complete raw source");
+        let mut session = EffectExecutionSession::new(EffectExecutionSessionConfig::default());
+        assert!(matches!(
+            session.execute_prepared_temporal_f32(&execution, &mut transfer),
+            Err(EffectTemporalExecutionError::Provider(
+                EffectTemporalFrameProviderError::Unavailable { .. }
+            ))
+        ));
+        assert_eq!(transfer.into_frames().len(), batch.requests().len());
     }
 
     #[test]
@@ -4434,6 +5201,40 @@ mod tests {
     }
 
     #[test]
+    fn exact_temporal_output_preserves_its_allocation() {
+        let graph = bind_linear(
+            [],
+            temporal_contract(TimelineTime::ZERO, EffectRoiPropagation::PixelLocal),
+        );
+        let extent = EffectFrameExtent::new(11, 7);
+        let time = TimelineTime::ONE;
+        let roi = EffectPixelRoi::new(2, 1, 5, 3);
+        let request = EffectTemporalExecutionRequest::new(
+            1,
+            EffectExecutionContinuity::Continuous,
+            time,
+            extent,
+            mondrian_core::ImageSampling::UNIT_SQUARE,
+            roi,
+            ExecutionCancellationToken::new(),
+        );
+        let mut provider = GradientProvider::new(extent);
+        let output = EffectExecutionSession::default()
+            .execute_temporal_roi_f32(&graph, &request, &mut provider)
+            .expect("exact source-only temporal output");
+        assert_eq!(output.provider_requests(), 1);
+        assert_eq!(output.tile().roi(), roi);
+        assert_eq!(
+            output.tile().pixels()[0],
+            GradientProvider::pixel(time, roi.x(), roi.y())
+        );
+        assert_eq!(
+            Some(output.tile().pixels().as_ptr()),
+            provider.last_destination
+        );
+    }
+
+    #[test]
     fn output_publication_is_part_of_the_working_set_budget() {
         let graph = bind_linear(
             [crate::EffectRenderOp::TemporalFrameBlend {
@@ -4483,6 +5284,48 @@ mod tests {
                 budget_bytes: exact_peak - 1,
             }
         );
+    }
+
+    #[test]
+    fn empty_spatial_demands_prepare_no_source_frames_under_any_roi_policy() {
+        let extent = EffectFrameExtent::new(4, 3);
+        for policy in [
+            EffectRoiPropagation::PixelLocal,
+            EffectRoiPropagation::Expand { horizontal_pixels: 2, vertical_pixels: 3 },
+            EffectRoiPropagation::FullFrame,
+            EffectRoiPropagation::UnknownRequiresFullFrame,
+        ] {
+            let graph = bind_linear(
+                [crate::EffectRenderOp::TemporalFrameBlend {
+                    sample_offset: TimelineTime::ZERO,
+                    mix: 0.5,
+                }],
+                temporal_contract(TimelineTime::ZERO, policy),
+            );
+            for (extent, roi) in [
+                (extent, EffectPixelRoi::new(0, 0, 0, 0)),
+                (extent, EffectPixelRoi::new(1, 1, 0, 1)),
+                (extent, EffectPixelRoi::new(1, 1, 1, 0)),
+                (extent, EffectPixelRoi::new(extent.width() + 1, 0, 1, 1)),
+                (
+                    EffectFrameExtent::new(0, 3),
+                    EffectPixelRoi::new(0, 0, 1, 1),
+                ),
+            ] {
+                let request = EffectTemporalExecutionRequest::new(
+                    37,
+                    EffectExecutionContinuity::Continuous,
+                    TimelineTime::ONE,
+                    extent,
+                    mondrian_core::ImageSampling::UNIT_SQUARE,
+                    roi,
+                    ExecutionCancellationToken::new(),
+                );
+                let demands = collect_temporal_frame_demands(&graph, &request).unwrap();
+                assert!(demands.is_empty(), "{policy:?}, {extent:?}, {roi:?}");
+                assert_eq!(demands.coverage_bytes(), 0);
+            }
+        }
     }
 
     #[test]

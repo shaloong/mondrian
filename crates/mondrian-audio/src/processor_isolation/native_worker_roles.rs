@@ -64,6 +64,42 @@ pub trait IsolatedAudioProcessorMainRole {
         Ok(false)
     }
 
+    /// Verify the current attachment owner before lending transport to an editor
+    /// open, and retain its main-owned author delivery fact for that borrow.
+    /// Callback source and restart observations still come from the live DSP role.
+    fn native_editor_open_delivery(
+        &self,
+        _binding: crate::NativeAudioObjectBindRequest,
+    ) -> Result<Option<crate::NativeAudioAuthorDeliveryState>, AudioProcessorHostError> {
+        Ok(None)
+    }
+
+    /// Facts borrowed from the current main owner before servicing an attached
+    /// editor. Attachment and retained author delivery stay main-owned until
+    /// the relay joins; the DSP reads live callback source facts.
+    fn attached_editor_source(
+        &self,
+    ) -> Result<
+        Option<(
+            crate::NativeAudioObjectObservation,
+            crate::NativeAudioAuthorDeliveryState,
+        )>,
+        AudioProcessorHostError,
+    > {
+        Ok(None)
+    }
+
+    /// Open a view using the existing main role. The caller supplies only
+    /// view requests whose static parameter projection has already settled.
+    /// None delegates to the joined full owner.
+    fn open_native_editor_view(
+        &mut self,
+        _request: &crate::NativeAudioEditorOpenRequest,
+        _projected: bool,
+    ) -> Option<Result<crate::NativeAudioEditorOutcome, AudioProcessorHostError>> {
+        None
+    }
+
     /// Observe a close request on the same attached parent, without removing
     /// the view or replacing the native owner before its DSP role has joined.
     fn native_editor_close_requested(&self) -> Result<bool, AudioProcessorHostError> {
@@ -87,6 +123,28 @@ pub trait IsolatedAudioProcessorProcessingRole: Send {
         &mut self,
         block: IsolatedAudioProcessorWorkerBlock<'_>,
     ) -> Result<(), AudioProcessorHostError>;
+    /// Snapshot the shared native restart state at a DSP slot boundary.
+    /// This reads the callback owner's facts without calling the native main role.
+    fn pending_reprepare(&self) -> Option<crate::NativeObservedRequest> {
+        None
+    }
+
+    /// Current existing callback source and controller-sync backlog during
+    /// editor attachment. None means a producer is publishing this source.
+    fn try_editor_open_source(
+        &self,
+    ) -> Result<Option<(crate::NativeAudioAuthorSourceStatus, bool)>, AudioProcessorHostError> {
+        Err(AudioProcessorHostError::InvalidContract(
+            "native editor relay has no DSP-side source".into(),
+        ))
+    }
+
+    /// Observe only sticky producer loss on the same live object. The main
+    /// owner retains the only receiver capable of draining diagnostics.
+    fn editor_open_log_loss_reasons(&self) -> u32 {
+        0
+    }
+
     /// Optional bounded idle DSP service, without PCM or transport advancement.
     /// Ordinary native roles have no idle wakeup or callback by default.
     fn idle_service_interval(&self) -> Option<std::time::Duration> {

@@ -75,12 +75,22 @@ pub struct AudioProgramDeliveryRuntime {
     evidence: AudioDeliveryEvidence,
     program_pcm: Vec<f32>,
     submitted_window: Option<AudioSubmittedWindowCursor>,
+    live_meters: bool,
 }
 
 #[derive(Clone, Copy)]
 struct AudioSubmittedWindowCursor {
     epoch: AudioContinuityEpoch,
     next_start_sample: i64,
+    playback_loop: Option<AudioDeliveryLoop>,
+}
+
+#[derive(Clone, Copy)]
+struct AudioDeliveryLoop {
+    range: mondrian_core::AudioSampleLoop,
+    // Each new graph epoch starts at its projected project position. The
+    // device output clock can already have passed one or more iterations.
+    output_origin_offset: i64,
 }
 
 impl AudioProgramDeliveryRuntime {
@@ -110,10 +120,22 @@ impl AudioProgramDeliveryRuntime {
     /// Delivery neither resets DSP nor introduces another observation store.
     pub fn poll_native_observations(
         &mut self,
+        priority: Option<&mondrian_core::NativeAudioEditorTarget>,
         cancellation: &ExecutionCancellationToken,
     ) -> Result<Option<mondrian_core::NativeAudioObservationBatch>, crate::AudioProcessorHostError>
     {
-        self.runtime.poll_native_observations(cancellation)
+        self.runtime.poll_native_observations_with_priority(priority, cancellation)
+    }
+
+    /// Service a nonstructural notification on this offline, frozen delivery's
+    /// exact native owner. The worker retains its live DSP and the delivery
+    /// retains its immutable program and submitted PCM position.
+    pub fn service_frozen_native_parameter_refresh(
+        &mut self,
+        hold: crate::NativeAudioAuthorExecutionHold,
+        cancellation: &ExecutionCancellationToken,
+    ) -> Result<(), crate::NativeAudioAuthorAdmissionError> {
+        self.runtime.service_frozen_native_parameter_refresh(hold, cancellation)
     }
 
     /// Check the sole Runtime's existing author obligations before retiring its
@@ -185,6 +207,24 @@ impl AudioProgramDeliveryRuntime {
         self.runtime.native_editor_target(address)
     }
 
+    /// Resolve one authored occurrence in the current installed source.
+    pub fn native_owner_lease_for_locator(
+        &self,
+        locator: mondrian_core::NativeAudioEditorLocator,
+    ) -> Result<Option<crate::AudioNativeProcessorOwnerLease>, crate::AudioNativeOwnerError> {
+        self.runtime.native_owner_lease_for_locator(locator)
+    }
+
+    /// Query input presentation labels on the exact current installed instance.
+    pub fn query_native_port_names(
+        &mut self,
+        lease: crate::AudioNativeProcessorOwnerLease,
+        after_revision: u64,
+        cancellation: &mondrian_core::ExecutionCancellationToken,
+    ) -> Result<Option<crate::NativeAudioPortNames>, crate::AudioNativeOwnerError> {
+        self.runtime.query_native_port_names(lease, after_revision, cancellation)
+    }
+
     /// Forward one explicit presentation query to the same owned Runtime.
     pub fn query_native_parameter(
         &mut self,
@@ -201,6 +241,24 @@ impl AudioProgramDeliveryRuntime {
         cancellation: &mondrian_core::ExecutionCancellationToken,
     ) -> Result<mondrian_core::NativeAudioEditorControlOutcome, crate::AudioNativeOwnerError> {
         self.runtime.control_native_editor(intent, cancellation)
+    }
+
+    /// Begin an editor operation on this renderer's retained Runtime.
+    pub fn start_native_editor_control(
+        &mut self,
+        intent: mondrian_core::NativeAudioEditorControlIntent,
+        cancellation: &mondrian_core::ExecutionCancellationToken,
+    ) -> Result<crate::NativeAudioEditorControlProgress, crate::AudioNativeOwnerError> {
+        self.runtime.start_native_editor_control(intent, cancellation)
+    }
+
+    /// Advance the existing request on the same Runtime.
+    pub fn poll_native_editor_control(
+        &mut self,
+        continuation: crate::NativeAudioEditorContinuation,
+        cancellation: &mondrian_core::ExecutionCancellationToken,
+    ) -> Result<crate::NativeAudioEditorControlProgress, crate::AudioNativeOwnerError> {
+        self.runtime.poll_native_editor_control(continuation, cancellation)
     }
 
     /// Prepare Mondrian's standard delivery mapping for one concrete target.
@@ -242,7 +300,17 @@ impl AudioProgramDeliveryRuntime {
             },
             program_pcm: vec![0.0; program_samples],
             submitted_window: None,
+            live_meters: true,
         })
+    }
+
+    /// Configure a consumer that has no live Track/Bus/Output meter display.
+    ///
+    /// This applies to subsequent renders, including nested PCM and retained
+    /// replans. It does not change delivered samples or artifact analysis.
+    pub fn without_live_meters(mut self) -> Self {
+        self.live_meters = false;
+        self
     }
 
     /// Exact Program-to-target mapping evidence.
@@ -286,7 +354,7 @@ impl AudioProgramDeliveryRuntime {
         self.runtime.requires_state_entry()
     }
 
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     pub(crate) fn submitted_window_for_test(&self) -> Option<(AudioContinuityEpoch, i64)> {
         self.submitted_window.map(|cursor| (cursor.epoch, cursor.next_start_sample))
     }
@@ -308,10 +376,58 @@ impl AudioProgramDeliveryRuntime {
         start_sample: i64,
         cancellation: &ExecutionCancellationToken,
     ) -> Result<(), AudioDeliveryError> {
+        self.enter_submitted_window(epoch, start_sample, None, cancellation)
+    }
+
+    /// Frozen loop range for the current retained playback entry.
+    pub fn retained_playback_loop(&self) -> Option<mondrian_core::AudioSampleLoop> {
+        self.submitted_window?.playback_loop.map(|scope| scope.range)
+    }
+
+    /// Enter a retained loop at an unwrapped device output sample.
+    pub fn enter_playback_loop_cancellable(
+        &mut self,
+        epoch: AudioContinuityEpoch,
+        output_start_sample: i64,
+        range: mondrian_core::AudioSampleLoop,
+        cancellation: &ExecutionCancellationToken,
+    ) -> Result<(), AudioDeliveryError> {
+        let rate = self.runtime.render_contract().sample_rate;
+        if range.start().rate().hz() != rate {
+            return Err(
+                AudioExecutionError::from(mondrian_core::AudioTimeError::RateMismatch {
+                    left: range.start().rate().hz(),
+                    right: rate,
+                })
+                .into(),
+            );
+        }
+        let start_sample = range.project_sample(output_start_sample);
+        self.enter_submitted_window(
+            epoch,
+            start_sample,
+            Some(AudioDeliveryLoop {
+                range,
+                output_origin_offset: output_start_sample - start_sample,
+            }),
+            cancellation,
+        )
+    }
+
+    fn enter_submitted_window(
+        &mut self,
+        epoch: AudioContinuityEpoch,
+        start_sample: i64,
+        playback_loop: Option<AudioDeliveryLoop>,
+        cancellation: &ExecutionCancellationToken,
+    ) -> Result<(), AudioDeliveryError> {
         self.runtime
             .enter_state_cancellable(AudioStateEntry { epoch, start_sample }, cancellation)?;
-        self.submitted_window =
-            Some(AudioSubmittedWindowCursor { epoch, next_start_sample: start_sample });
+        self.submitted_window = Some(AudioSubmittedWindowCursor {
+            epoch,
+            next_start_sample: start_sample,
+            playback_loop,
+        });
         Ok(())
     }
 
@@ -518,12 +634,22 @@ impl AudioProgramDeliveryRuntime {
     /// window. A stateless ordinary execution failure consumes its admitted
     /// window so the consumer can substitute equal-duration silence and continue.
     /// Without entry, stateless direct callers retain independent random windows.
+    /// A retained loop accepts unwrapped output positions and maps them into
+    /// the current Program epoch before checking or advancing its cursor.
     pub fn render_into_cancellable(
         &mut self,
-        request: AudioRenderRequest,
+        mut request: AudioRenderRequest,
         destination: &mut [f32],
         cancellation: &ExecutionCancellationToken,
     ) -> Result<(), AudioDeliveryError> {
+        let playback_loop = self.submitted_window.and_then(|cursor| cursor.playback_loop);
+        if let Some(scope) = playback_loop {
+            request.start_sample = request
+                .start_sample
+                .checked_sub(scope.output_origin_offset)
+                .ok_or(AudioDeliveryError::SampleExtentOverflow)?;
+        }
+        let sample_loop = playback_loop.map(|scope| scope.range);
         let contract = self.runtime.render_contract();
         if request.frames > contract.max_block_frames {
             return Err(AudioDeliveryError::BlockTooLarge {
@@ -547,7 +673,7 @@ impl AudioProgramDeliveryRuntime {
             .ok_or(AudioDeliveryError::SampleExtentOverflow)?;
         // The same whole-root preflight must win over queued later-window
         // coordinate errors while native control retains the first window.
-        self.runtime.preflight_render_cancellable(request, cancellation)?;
+        self.runtime.preflight_render_cancellable(request, cancellation, sample_loop)?;
         let next_start_sample =
             crate::render::checked_advance_sample(request.start_sample, request.frames)?;
         if let Some(cursor) = self.submitted_window
@@ -563,10 +689,12 @@ impl AudioProgramDeliveryRuntime {
         let generation_state = self.runtime.requires_state_entry();
         let result = self
             .runtime
-            .render_into_admitted_cancellable(
+            .render_into_admitted_with_meters(
                 request,
                 &mut self.program_pcm[..program_samples],
                 cancellation,
+                sample_loop,
+                self.live_meters,
             )
             .map_err(AudioDeliveryError::ProgramExecution)
             .and_then(|()| {
@@ -947,6 +1075,34 @@ mod tests {
         assert!(!runtime.requires_state_entry());
         AudioProgramDeliveryRuntime::prepare_standard(runtime, AudioChannelLayout::Stereo)
             .expect("actual delivery")
+    }
+
+    #[test]
+    fn delivery_without_live_meters_preserves_pcm_and_does_not_publish_a_meter_frame() {
+        let source = || Arc::new(FailOnceSource(std::sync::atomic::AtomicBool::new(false)));
+        let mut live = source_delivery(source());
+        let mut unmetered = source_delivery(source()).without_live_meters();
+        let observe_live = live.meter_observer();
+        let observe_unmetered = unmetered.meter_observer();
+        let before = observe_unmetered.latest();
+        let request = AudioRenderRequest {
+            start_sample: 0,
+            frames: 4,
+            transport_activity: None,
+        };
+        let cancellation = ExecutionCancellationToken::new();
+        let mut live_pcm = [0.0; 8];
+        let mut unmetered_pcm = [0.0; 8];
+
+        live.render_into_cancellable(request, &mut live_pcm, &cancellation).unwrap();
+        unmetered
+            .render_into_cancellable(request, &mut unmetered_pcm, &cancellation)
+            .unwrap();
+
+        assert!(live_pcm.iter().any(|sample| *sample != 0.0));
+        assert_eq!(live_pcm.map(f32::to_bits), unmetered_pcm.map(f32::to_bits));
+        assert_eq!(observe_live.latest().frames, request.frames);
+        assert_eq!(observe_unmetered.latest(), before);
     }
 
     #[test]

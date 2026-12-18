@@ -23,6 +23,18 @@ name = "mondrian"
 path = "src/main.rs"
 
 [[bin]]
+name = "mondrian-audio-worker"
+path = "src/bin/mondrian_audio_worker.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "mondrian-openfx-worker"
+path = "src/bin/mondrian_openfx_worker.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "mondrian-golden"
 path = "src/bin/mondrian_golden.rs"
 required-features = ["validation"]
@@ -120,7 +132,6 @@ bench = false
 [[example]]
 name = "openfx_frame_diagnostic"
 path = "examples/openfx_frame_diagnostic.rs"
-required-features = ["validation"]
 test = true
 harness = true
 bench = false
@@ -133,6 +144,7 @@ test = false
 bench = false
 
 [dependencies]
+mio = { version = "1.2.1", features = ["net", "os-poll"] }
 tiff = { version = "0.11.3", optional = true }
 mondrian-validation-launcher = { workspace = true, optional = true }
 mondrian-storage  = { workspace = true }
@@ -192,14 +204,21 @@ sys-locale = { workspace = true }
 uuid = { workspace = true }
 url = { workspace = true }
 sha2 = { workspace = true }
+blake3 = { workspace = true }
 chrono = { workspace = true }
 # 并发
 parking_lot = { workspace = true }
 glam  = { workspace = true }
 bytemuck = { workspace = true }
+half = "2.7"
 wgpu = { workspace = true }
 winit = "0.30"
 pollster = "0.4"
+
+# Enable runtime ARM SHA-2 dispatch on Apple Silicon and the assembly
+# fallback for Linux x86-64 CPUs without SHA extensions.
+[target.'cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", target_arch = "x86_64")))'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 accesskit = "0.25"
@@ -207,10 +226,15 @@ accesskit_winit = { version = "0.34", default-features = false, features = ["rwh
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
-windows-sys = { workspace = true, features = ["Win32_Security", "Win32_UI_WindowsAndMessaging", "Win32_System_Performance"] }
+windows-sys = { workspace = true, features = ["Win32_Networking_WinSock", "Win32_Security", "Win32_UI_WindowsAndMessaging", "Win32_System_Performance"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+linux-raw-sys = "0.12"
+mio = { version = "1.2.1", features = ["os-ext"] }
+rustix = { version = "1.1.4", features = ["fs", "net", "stdio"] }
 
 [build-dependencies]
 cc = "1"
@@ -220,6 +244,9 @@ winres = "0.1"
 
 [dev-dependencies]
 accesskit = "0.25"
+exr = "1.74.2"
+fontdb = { workspace = true }
+ttf-parser = "0.25"
 serde-saphyr = "2.0.0"
 toml = { workspace = true }
 mondrian-editor-state = { workspace = true, features = ["test-support"] }

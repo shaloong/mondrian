@@ -49,6 +49,22 @@ pub(super) struct PreviewPacketSourceOpen {
     pub seek_index: PreviewSeekIndex,
 }
 
+/// A retired worker either still owns its cursor or has acknowledged
+/// closing the input. Only the former can supply cached stream metadata.
+pub(super) enum RetiredPacketSource {
+    Open(PreviewPacketSourceOpen),
+    Released(Box<IsolatedDemuxSession>),
+}
+
+impl RetiredPacketSource {
+    pub(super) fn is_healthy(&self) -> bool {
+        match self {
+            Self::Open(open) => open.source.is_healthy(),
+            Self::Released(worker) => worker.is_healthy(),
+        }
+    }
+}
+
 pub(super) enum PreviewPacketSourceOpenError {
     DirectCanceled,
     IsolatedCanceled(PreviewDecodeCancellationCheckpoint),
@@ -56,12 +72,14 @@ pub(super) enum PreviewPacketSourceOpenError {
 }
 
 impl PreviewPacketSource {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn open(
         path: &Path,
         fingerprint: MediaFileFingerprint,
         video_stream_index: Option<u32>,
         seek_index_cache: &PreviewSeekIndexCache,
         demux_worker: Option<&PreviewDemuxWorkerConfig>,
+        retained: Option<RetiredPacketSource>,
         interrupt_state: &Arc<PreviewDecodeInterruptState>,
         should_cancel: &(dyn Fn() -> bool + Send + Sync),
     ) -> std::result::Result<PreviewPacketSourceOpen, PreviewPacketSourceOpenError> {
@@ -74,14 +92,21 @@ impl PreviewPacketSource {
                 };
                 interrupt_state.set_checkpoint(last_open_checkpoint);
             };
-            return match IsolatedDemuxSession::open(
-                config,
-                path,
-                fingerprint,
-                video_stream_index,
-                should_cancel,
-                &mut observe_open_phase,
-            ) {
+            let result = match retained {
+                Some(RetiredPacketSource::Open(open)) => return Ok(open),
+                Some(RetiredPacketSource::Released(worker)) => {
+                    worker.reopen(video_stream_index, should_cancel, &mut observe_open_phase)
+                }
+                None => IsolatedDemuxSession::open(
+                    config,
+                    path,
+                    fingerprint,
+                    video_stream_index,
+                    should_cancel,
+                    &mut observe_open_phase,
+                ),
+            };
+            return match result {
                 Ok(open) => {
                     let stream = open.stream;
                     let seek_index = seek_index_cache
@@ -462,6 +487,7 @@ mod tests {
                 synthetic_remote_revision,
                 None,
                 &PreviewSeekIndexCache::default(),
+                None,
                 None,
                 &interrupt_state,
                 should_cancel.as_ref(),

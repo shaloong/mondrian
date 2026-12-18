@@ -24,6 +24,28 @@ The generic boundary proves crash/hang/protocol containment only. It does not by
 itself advertise that a native format, plugin, vendor UI, or security sandbox is
 available.
 
+Native kernel handles acquire ownership only after their creation result has
+passed that API's failure-sentinel check. In Windows process-memory observation,
+both NULL and INVALID_HANDLE_VALUE must refuse without constructing a Drop owner
+or changing the native error. This preserves OpenProcess failures and the
+snapshot's bounded ERROR_BAD_LENGTH retry. Eager `then_some(Self(raw))` would
+construct and destroy even the refused owner. The App's high-resolution wait
+timer follows the same validate-before-own rule; its existing fallback and
+thread-local lifetime are unchanged. These are resource/error-path guarantees,
+not evidence of physical timer precision or whole-process memory bounds.
+
+Realtime plugin algorithm selection is separate from OS priority admission.
+Native DSP and the queued Media producer share `mondrian-audio-scheduling`'s
+same-thread, non-Send/Sync scope. Windows owns/reverts MMCSS; Linux/macOS
+observe their inherited [POSIX policy/priority](https://man7.org/linux/man-pages/man3/pthread_getschedparam.3.html)
+and confirm those fields at exit, without requesting a priority boost. Typed
+evidence distinguishes these policies; POSIX has no manufactured MMCSS task
+index or relative priority. A changed policy or unconfirmed exit poisons later
+admission even if fallback cleanup subsequently succeeds. DSP entry/exit facts
+remain child-local; current Ready/Closed messages do not establish native
+realtime qualification. Device timing, RTKit/QoS/workgroup promotion and measured
+deadline safety remain separate obligations at this existing backend boundary.
+
 ## Native format admission
 
 The current upstream VST3 SDK is MIT licensed; CLAP is MIT and OpenFX is
@@ -69,6 +91,17 @@ job quota in authored order before constructing the live set. The disjoint hard
 slices sum to the original grant; each Runtime must admit its reprepare overlap
 inside its own slice. This bounds the existing Runtime ledger, not all SDK,
 foreign-plugin or outer-consumer allocations.
+
+VST3 configuration capture stops processing, cycles activation, checks the
+routes and reads latency and tail. The committed activation supplies one
+entry for a cold component. A previously running component can also use
+that entry for a pure latency notification when the execution contract
+is unchanged and no Note input, editor or author handoff is involved.
+Recreating it can repeat a notification issued on each object's first block.
+Restart processing with a cleared parameter delivery cache and recheck
+pending notifications before accepting audio. A later seek still reloads
+the committed configuration. See the [restart flags](https://github.com/steinbergmedia/vst3_pluginterfaces/blob/4f547e8e102b47de4a8b8aaf343c73b700786372/vst/ivsteditcontroller.h)
+and [processing lifecycle](https://steinbergmedia.github.io/vst3_dev_portal/pages/Technical%2BDocumentation/API%2BDocumentation/Index.html).
 
 Each successful CLAP activation supplies one fresh signal entry, including a
 retained restart. Reconfiguration revokes availability before stop/deactivation;
@@ -140,9 +173,17 @@ label and rich-text authoring need additional contracts. Numeric curve queries
 come from the canonical author evaluator; constants and current-frame samples
 retain distinct native query authority rather than pretending to be history.
 
-The parent supplies pinned binary identity, explicit time/rate/range/PAR and
+The parent supplies pinned binary identity, explicit time/rate/range and actual
+Core `ImageSampling` (PAR and independent render-scale axes), together with
 complete Float32 RGBA values with canonical Core association metadata for Filter.
 Explicit Generator requests carry Output staging format and no incoming image.
+The existing lazy native Create consumes the first actual invocation's sampling;
+later density changes retain its owner when the prepared raster extent is unchanged.
+Native actions, image properties and canonical/pixel RoD/RoI mappings use that
+same sampling. Canonical X is pixel X × PAR / SX; canonical Y is pixel Y / SY
+for the progressive CPU path. Project geometry and spatial parameter defaults
+remain independent of raster density. Temporal Source delivery requires the
+invocation's sampling, with independently declared pixel bounds and origin.
 Resident instances reuse supervised workers and exact-sized shared mappings
 (Filter Source/Output, Generator Output only), with strict sequenced control packets
 and borrowed cancellation/deadline authority. Native code borrows mapped rasters
@@ -152,30 +193,126 @@ a process nor serialize frame files. The graph executor owns native factory
 instances and charges controlled shared/executor storage; arbitrary private
 plugin allocations are not a bounded-RSS promise.
 
-Native qualification covers the CPU Float32/RGBA Filter/current-frame subset and
-limited Windows owned Output-only Generator Direct/real NoImage graph execution.
-The GeneratorProbe passes literal RGBA, retained-owner and pre-native frame13 refusal
-checks; a separate unfetched-Output negative also passes. Untouched official Basic
-authored/resident and SessionProbe capabilities regressions pass under their original
-supervision with empty stderr and clean owners. This is not a fully verified Generator
-context or third-party qualification; spatial Double/Normalised defaults required by
-official Rectangle remain unsupported.
-It uses owner-supplied extent/PAR/time without a fake Source. Catalog/Effect Browser
-insertion remains Filter-only. Renderer CPU-plan admission and typed composition
-reject reachable CustomSource nodes with `SourceMaterializationUnsupported` before
-their provider/raster work; a compositor caller may already have materialized media.
-Preview root/nested routes reject through their CPU blocker (`NoCompleteRootRoute`
-at root). Export uses the shared plan preflight and converts its error to text;
-that path is source-reviewed, without an independent negative runtime gate.
-Dead source nodes remain admitted.
-This does not add a Timeline source content type. Tiles, temporal access, GPU,
-General/Transition/Paint/Retimer and custom/overlay interactions remain unavailable.
+Native CPU qualification includes finite official Basic Filter and Rectangle
+Output-only Generator cases on Linux, through the normal Product and existing
+graph/residency path. They cover explicit authored values, full/reduced/nonuniform
+sampling, pixels and retained owners; the compatibility matrix records their
+conditions. Untouched Rectangle Double/Normalised defaults additionally pass
+independent native-constructor and canonical-author graph tests on Linux, with
+different project windows, a fixed output raster and changing render density.
+It uses owner-supplied extent/PAR/time without a fake Source. The existing visual
+Effect catalog supports explicit Filter/Generator selection; Generator factories
+declare `NoImage`. Browser, project restoration and Preview/Export qualification
+remain specific to their recorded consumer tests. A standalone NoImage graph
+qualification alone does not qualify those complete workflows or introduce a new
+Timeline media type. Explicit CPU Source images can borrow complete rasters or
+admitted packed regions. Stored bounds, view bounds and full RoD are distinct;
+row bytes describe the actual backing, with one content identity per immutable
+time binding. Live effect and Clip tile declarations can require full images instead.
+`SupportsTiles=1` describes this native input-image capability, as defined by the
+[OFX property](https://github.com/AcademySoftwareFoundation/openfx/blob/e40728885390ec16276d11e00025de9b4282060c/include/ofxImageEffect.h).
+Source RoD queries use an invocation-owned metadata service, distinct from pixel
+fetches, following the [OFX suite contract](https://openfx.readthedocs.io/en/main/Reference/suites/ofxImageEffectSuiteReference.html).
+The original upstream graph/service/bank resolves an empty spatial demand with
+actual source geometry and no pixel coverage or DSP. Time validation still runs;
+the shared demand collector omits zero-pixel source preparation requests. Worker
+IPC22 binds region/purpose together with owner/sequence/service/time and admits
+host identity-time parameter queries; older peers refuse before loading. The same
+invocation cache keeps at most256 aggregate metadata/payload records. A metadata
+slot can acquire its first map; later regions/full images append maps, preserving
+the time binding's content ordinal and every live lease. Coverage can reuse a
+cached superset. Metadata replies contain no backing file or image lease.
+Empty support is valid canonical metadata; nonempty axes still reject aliased
+edges. A full-frame pixel request of an empty Source returns normal OFX absence
+without faulting its owner, regardless of whether metadata or pixels were queried
+first. It reuses that same scalar cache slot and transfers no pixel backing.
+Reserved capacity in an empty producer buffer is admitted at its actual overlap
+through the original owner; it is neither silently omitted nor forbidden outright.
+Tiled Source requests clip against that time's actual RoD before entering the
+original graph/service/bank. Packed payloads retain that complete RoD and the
+original sampling. The shared upstream ROI contract still controls source work;
+unknown custom processors remain conservative. Current/prefilled complete images
+reuse their backing and non-tiled fetches retain full-image behavior. Initial
+source sets require full coverage; regional maps enter only via exact outstanding
+requests. Successful explicit Source ROI replies can also drive null-region
+Render fetches when both tile declarations permit it. The immutable reply is
+borrowed through the outer `ImageAccess` only, then retired before its action-local
+map; nested actions do not rebind it. Explicit fetch bounds take precedence,
+UserEdited access outside Render keeps full images, and ReplyDefault stays
+conservative. Clipping uses each requested time's actual RoD, never the current
+frame's RoD. Output still renders full RoD; output tile scheduling remains separate. GPU,
+Paint Product admission and custom/overlay interactions remain unavailable.
+Typed Product Transition now uses the original Catalog/Sequence authoring and
+Preview/Export consumers. Native named-input profiles render Transition and
+General through the same Session, image suites, Control and FrameBorrow. General's
+Rust resident now uses an immutable explicit connected-name layout with bounded
+variable packets and the original Core bank; zero inputs use NoImage and remain
+General, not Generator. An Output-only descriptor proves an empty layout and can
+use a real EffectNode through the original NoImage compiler; any declared image
+input still requires author connection intent. Windows/Linux normal-Product controls
+cover three inputs, zero connections and Output-only NLE parameter history,
+save/reopen and Preview-renderer/Export pixels. Typed Clip-owned image connections
+now persist in schema36 with strong references, copy/history and cache invalidation;
+the renderer blocks active rows until a source-aware compiler binds the original
+producers. Named-input NLE execution remains unavailable. Legacy capability profiles
+remain unchanged. Current contracts, finite Windows/Linux evidence and
+remaining boundaries are in [ADR0017](../adr/0017-bind-native-image-inputs-by-declared-clip.md).
+HostSupport initializes RoD outArgs once from the action's requested time/scale;
+ReplyDefault uses that immutable default. Its Retimer default reads host-owned
+`SourceTime` at the output time, then unions the two representable neighboring
+Source frames. The internal native C ABI also admits Retimer using the existing Source/Output
+owner and temporal service; cold metadata and live instances share the same
+mandated-parameter preparation. The typed Product context, Catalog/picker and
+supervised worker now admit Retimer through the same SingleImage/Source service.
+Context-specific identities preserve existing Filter keys. Resident IPC27,
+Describe7 and Catalog4 reject stale peers before native loading. The additive
+native description entry emits parameters and declared Clips from the same
+selected context epoch. Rust copies exact names/declaration order, optional,
+temporal/mask flags and standard component capabilities before native teardown.
+That inventory is neither a connection map nor evidence of image availability;
+it does not create an instance or authorize an inferred General authoring recipe. Core owns an
+explicit identity/custom mapping mode and the existing scalar/animation curve;
+zero is a valid held frame, never an identity sentinel. The native SourceTime
+pseudo-parameter is excluded from plugin-authored feedback. No second clock,
+parameter store or execution graph is introduced. Finite graph qualification is
+recorded in the compatibility matrix. Finite CPU NLE working-output, public
+parameter/history and Project/cold-Catalog restoration qualification now uses
+that same path. A further finite real-media gate verifies trim/move, forward3:2,
+reverse and held-source boundaries, upstream author-time animation, history and
+archive restoration without changing either clock. Native Source-wait Seek
+cancellation/recovery also passes through the existing epoch/generation authority: old
+input waits, feedback and output cannot survive retirement. Finite Float32 OpenEXR
+file publication also uses the original public App Export queue and immutable
+admission snapshot, with independent full-pixel, negative/HDR and physical channel
+checks. Timed playback, other encoded formats, desktop presentation and GPU
+execution remain separate gates.
+This source time must
+address the upstream Effect-input frame grid: the existing Timeline source mapper
+applies Clip/media retiming afterward, exactly once.
+In that native context, SourceTime value, keys and presentation belong to the
+host, including static mappings; the original parameter/property authorities
+refuse plugin edits while preserving its opaque DataPtr. Mandatory clip formats
+and premultiplication cannot change. Output is implicitly continuously sampled;
+optional FrameVarying declarations still use the existing preference state.
+The existing read-only parameter query ABI can supply host-derived `f(t)=t`,
+with native-frame calculus and no authored keys. Its immutable query snapshot
+uses the original Arc cache and survives native instance destruction. Explicit
+author curves still use Core's prepared evaluator; this adds no stored clock.
+Output allocation and Source views share one progressive canonical/pixel grid.
+The balanced encoder avoids spurious intermediate overflow; its bounded inverse
+preserves emitted integer boundaries and orders adjacent canonical encodings on
+their own sides, without epsilon snapping. An unidentifiable pixel boundary is
+refused; a Source view can still supply its existing complete backing. Output
+continues to admit its actual complete pixel allocation before any DSP.
 The untouched pinned official Basic and the separately owned SessionProbe
 qualify actual pixels, automation, instance reuse, edits/seeks, cancellation,
 failure isolation and selected contracts. A successful Basic run cannot qualify
 all vendors, features, platforms or throughput. Bottom-left native coordinates
 use negative row bytes over the product's top-row-first raster; canonical
 project/clip geometry includes PAR while image bounds remain pixel coordinates.
+Shared source origins use top-left, downward row order. The adapter maps their
+native lower Y using the current raster height minus shared Y minus actual source
+height; this location conversion is independent of the negative memory stride.
 `tests/openfx_reference` builds external licensed fixtures without shipping them.
 
 `mondrian-app::openfx_effect` can now register one explicitly selected and
@@ -315,6 +452,24 @@ cover two distinct sidechains and subsequent silence. Clean ae3c78f packaged
 worker/strict owned stereo DLL qualification also covers restored port state,
 activation-valid latency, PDC, routing Undo and Unicode archive output.
 Mixed layouts, other vendors and formats retain their separate open scope.
+
+CLAP POSIX FD service uses the existing plugin-main tick on Linux and macOS;
+Windows does not advertise this OS-specific extension. The owner borrows up to
+64 descriptors and never duplicates or closes them. A nonblocking, level-triggered
+poll snapshots readiness; callbacks run outside handler borrows and recheck a
+registration generation after every native entry. Modify/unregister/re-register
+therefore revoke queued delivery, including reuse of the same integer FD. Empty
+interest disables a watch; terminal conditions report ERROR. This fixed storage is
+charged before native preparation. FD/timer lifetime follows the plugin instance,
+independently of GUI incarnation; this is not an audio-thread or full-heap claim.
+
+CLAP and VST3 share the existing scoped native editor container. On X11 its
+owned focus proxy receives keys; toplevel activation remains distinct from
+XEmbed logical focus. Timestamped WM admission and fresh server ownership checks
+prevent late attachment from reclaiming another window's focus. Forwarding
+retargets the uniquely owned original key event, preserving release type and
+input facts; no audio, parameter or author authority is introduced here.
+
 Descriptor discovery executes one installed library in a separate deadline-bound
 child and validates its bounded response. The same child can probe a selected
 definition for exact Mono/Stereo port, latency, and tail facts after restoring
@@ -494,11 +649,12 @@ explicit `FiniteStraightCoverage`; it is not a claim that Float division and
 reassociation are bitwise reversible. Native/cache raw preservation has a bit
 oracle; conversion/Over has independent numerical oracles. Artistic blends,
 resampling and temporal tile routes retain explicit coverage semantics in this
-slice. This does not qualify all OpenFX contexts, extensions or arbitrary vendor
-plugins. The current independently evaluable route rejects required
-sequential rendering and temporal clip access at description, creation and
-render admission; optional sequential optimization remains legal. Begin/render/
-end actions explicitly report nonsequential execution during edits and seeks.
+slice. The independent CPU route admits independently renderable effects,
+including effects that prefer frame order. Its actions report nonsequential
+execution. The selected descriptor's frame order is part of Catalog metadata.
+Required effects enter progressive CPU export or settled CPU Preview after the root schedule proves
+their full native range. The worker verifies the range again as it renders and
+brackets it with one Begin and one End. See [ADR 0016](../adr/0016-plan-native-temporal-dependencies-in-the-existing-graph.md).
 The output allocation is reused and cleared, with a per-render
 fetch flag preventing publication of a previous frame. Native failures poison
 the handle; subsequent calls fail until the owner retires and recreates it.
@@ -506,19 +662,19 @@ the handle; subsequent calls fail until the owner retires and recreates it.
 The standalone single-frame API uses the resident protocol and retires after
 one frame. Authored graph execution uses prepared native factory instances with
 session reuse, borrowed execution control and coordinated frame-memory grants.
-Vendor sequential/temporal-state support remains a separate contract.
+Temporal Source access still uses the current invocation's borrowed input service.
 The official Basic Gain child qualification
 covers repeated edits, seeks, changed input and pixel aspect, omitted defaults,
 nonfinite input, extent rejection and repeated native destruction/recreation.
 The separate product-worker test checks discovery and compiled-graph pixel
 parity with the same admitted Float32 Filter contract.
 
-An instrumented external Basic wrapper separately checks nonsequential action
-flags and nonempty change-action groups. Seven supervised cases cover normal
-and optional sequential requests, required sequence/temporal rejection,
-instance/runtime contract changes, and a plugin returning successful Render
-without fetching a new output. This hostile contract fixture complements the
-untouched official pixel reference; it is never part of the product package.
+An instrumented Basic wrapper checks nonsequential action flags and nonempty
+change-action groups. Its independent-route controls cover ordinary and
+preferred order, Required refusal without a range, instance/runtime contract
+changes, and Render returning success without fetching new Output. Its ordered
+control checks accumulation and cleanup on one instance. The wrapper is an
+acceptance fixture.
 
 ### Resident OpenFX control and frame transport
 
@@ -543,10 +699,10 @@ bounded. Binary fingerprints remain verified before/after parent rendering and
 before child rendering; fingerprint optimization requires separate evidence.
 
 Parent I/O checkpoints borrow the owning execution checkpoint and observe child status
-and operation deadline. A canceled, failed, malformed or timed-out operation
-terminates and reaps the child before output publication or mapping retirement.
-Graceful shutdown drops the native instance before acknowledging closure, then
-verifies process exit; a stalled shutdown is killed/reaped under a short cap.
+and operation deadline. A stopped operation cannot publish results. Its
+frame mappings remain owned until the matching terminal returns their loans
+or the process exits. Graceful shutdown closes native actions before
+acknowledging closure, then observes module release and process exit.
 The authored definition binds an immutable processor factory with an explicit
 input role. Its instances belong exclusively to each execution Session and author EffectId;
 preparation/rendering borrow EffectProcessorControl and propagate the observed
@@ -558,9 +714,8 @@ interpretation.
 Resident preparation and rendering now take the owning scheduler's borrowed
 checkpoint directly. Both core cancellation tokens and the effect executor's
 sticky deadline/cancellation control can drive the same transport. No adapter
-creates a mirror token or listener thread. Owner stops kill and reap the child
-before the shared mapping is released or a frame is returned; native hang
-qualification covers cancellation and a shorter owner deadline independently.
+creates a mirror token or listener thread. A stalled or malformed worker remains
+subject to bounded termination and reaping by the original process owner.
 
 Filter Source and Output handles borrow the current mapped frame only during legal
 OFX actions; Generator exposes Output alone. Each fetch creates an independent
@@ -999,8 +1154,14 @@ in pixel coordinates. Rust request admission and the native C seam both refuse
 nonrepresentable canonical extents without imposing an arbitrary PAR maximum.
 These constant-time checks add no steady-state bootstrap calls or raster copies.
 Filter/Generator duration remains host-owned. The pinned SDK permits GetTimeDomain
-only in General; Timeline Bounds queries do not implement that action. General,
-Transition/Paint/Retimer, GPU, temporal access, interact/author callbacks, colour
+only in General; Timeline Bounds queries do not implement that action. General
+now queries its domain after canonical parameter/Clip changes and before native
+frame preparation. A valid result feeds Output mapped/unmapped range queries for
+that invocation; ReplyDefault uses required-input union or unbounded support.
+Neither the Timeline interval nor input availability is rewritten. Windows/Linux
+normal-Product three/zero-input controls cover default and handled domains; SDK
+memory-purge/retry remains separate. Arbitrary General NLE sources, Paint, GPU,
+broader temporal access, interact/author callbacks, colour
 negotiation and whole-host throughput remain separate unfinished work.
 
 ### Selected OpenFX binary API admission
@@ -1302,8 +1463,8 @@ CPU Preview treats invalid complete Float frame storage as a typed frame-contrac
 
 ### Cooperative current-work control and live progress
 
-The supervised native session uses wire generation 8 with one existing TCP
-connection and one request authority. Its domain-owned control pump is the sole
+The supervised native session uses one versioned TCP connection and one
+request authority. Its domain-owned control pump is the sole
 socket reader/writer in the child; native actions remain on the dispatch thread.
 Render and Cancel name the exact parent-issued processor owner and checked work
 serial. Cancellation accepted while queued remains sticky during activation.
@@ -1332,10 +1493,18 @@ unchanged. Progress is not frame readiness or Retained/Evicted evidence.
 
 The parent owning thread samples its canonical work checkpoint throughout I/O.
 An explicit cancellation submits one exact Cancel and drains within the smaller
-of the original scheduler/native deadline and a 100 ms retirement grace. A
-deadline already expired does not acquire extra grace. An uncooperative plugin
-is killed/reaped under that authority; advanced DSP is never replayed. A late
-Rendered/UserBlocked reply cannot override the owning stop or publish pixels.
+of the original scheduler/native deadline and a 100 ms retirement grace.
+The matching terminal returns frame loans. The worker confirms action closure
+only after SDK teardown, including canceled construction, and retains the
+module owner until the response commits. A cancellation that races with result
+publication cannot synthesize that closure receipt.
+
+The original resource bank may retire a replaced independent CPU owner after
+this receipt, within its existing byte and instance limits. On scheduler expiry
+it can also drain a committed invocation in the background. The process owner
+retains its instance lease until observed OS exit, with bounded termination
+for an unresponsive child. The scheduler's stop still precludes output and
+feedback publication.
 
 The pump adds a declared 8 MiB requested stack and conservative 64 KiB guard
 allowance, fixed owner/cursor/slot sizes, and admitted packet capacities to the

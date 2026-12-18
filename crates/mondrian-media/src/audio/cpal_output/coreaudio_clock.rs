@@ -21,12 +21,12 @@ unsafe extern "C" {
     fn mach_absolute_time() -> u64;
 }
 
-pub(super) struct CoreAudioHostClock {
+pub(in crate::audio) struct CoreAudioHostClock {
     timebase: MachTimebase,
 }
 
 impl CoreAudioHostClock {
-    pub(super) fn new() -> Result<Self, Error> {
+    pub(in crate::audio) fn new() -> Result<Self, Error> {
         let mut timebase = MachTimebase::default();
         // Public mach API; `timebase` has the SDK's mach_timebase_info_data_t ABI.
         let status = unsafe { mach_timebase_info(&mut timebase) };
@@ -45,16 +45,44 @@ impl CoreAudioHostClock {
         callback_span: Duration,
         observed_at: Instant,
     ) -> Option<(Duration, Duration)> {
+        self.observe(info.timestamp(), callback_span, observed_at)
+    }
+
+    pub(in crate::audio) fn observe_native(
+        &self,
+        ticks: u64,
+        latency: Duration,
+        callback_span: Duration,
+        observed_at: Instant,
+    ) -> Option<(Duration, Duration)> {
+        let callback = self.convert(ticks)?;
+        let playback = callback.checked_add(latency)?;
+        self.observe(
+            OutputStreamTimestamp { callback, playback },
+            callback_span,
+            observed_at,
+        )
+    }
+
+    fn convert(&self, ticks: u64) -> Option<StreamInstant> {
         // CPAL uses this same integer conversion for its CoreAudio StreamInstant.
-        let ticks = unsafe { mach_absolute_time() };
         let nanos =
             u128::from(ticks) * u128::from(self.timebase.numer) / u128::from(self.timebase.denom);
-        let native_now = StreamInstant::new(
+        Some(StreamInstant::new(
             u64::try_from(nanos / 1_000_000_000).ok()?,
             (nanos % 1_000_000_000) as u32,
-        );
+        ))
+    }
+
+    fn observe(
+        &self,
+        timestamp: OutputStreamTimestamp,
+        callback_span: Duration,
+        observed_at: Instant,
+    ) -> Option<(Duration, Duration)> {
+        let native_now = self.convert(unsafe { mach_absolute_time() })?;
         let query_span = Instant::now().checked_duration_since(observed_at)?;
-        tail_delay(info.timestamp(), native_now, callback_span, query_span)
+        tail_delay(timestamp, native_now, callback_span, query_span)
     }
 }
 

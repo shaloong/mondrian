@@ -185,6 +185,9 @@ const PREVIEW_REVERSE_DECODE_WINDOW_BYTE_BUDGET: usize = 96 * 1024 * 1024;
 // those external leases; otherwise a canceled random seek can block inside the
 // driver waiting for a surface and never reach its next cooperative checkpoint.
 const PREVIEW_NATIVE_DECODE_EXTRA_HW_FRAMES: i32 = 32;
+// A speculative key-packet lookup trades one demux seek for less decoding.
+// Apply it to longer still seeks independently of the full-decode preroll.
+const PREVIEW_EXACT_SEEK_LOCATOR_MIN_DISTANCE_FRAMES: usize = 16;
 // Exact random access can discard dependency-free non-reference output while
 // traversing the distant prefix of a long GOP. Restore full decode well before
 // the target so reordered output and the exact requested picture remain
@@ -1037,6 +1040,15 @@ pub enum PreviewTemporalExtentSource {
     FrameDuration,
     /// A later decoded frame supplied the exclusive successor boundary.
     SuccessorBoundary,
+    /// The decoder and field processor drained. No later presentation can
+    /// shorten this final picture's positive declared duration.
+    TerminalDuration,
+}
+
+impl PreviewTemporalExtentSource {
+    fn confirms_interval(self) -> bool {
+        matches!(self, Self::SuccessorBoundary | Self::TerminalDuration)
+    }
 }
 
 /// Exact projection from source-local targets onto a decoder selection clock.
@@ -1104,11 +1116,9 @@ impl PreviewDecodeTemporalSelection {
         let requested_pts = self.selection_clock?.project(target)?;
         let end = self.selected_pts.checked_add(self.selected_duration_pts)?;
         // A packet duration alone can overlap a later VFR picture. At an
-        // exact start it proves only that point; wider reuse requires the
-        // actual successor observed by the canonical decoder selector.
-        if requested_pts != self.selected_pts
-            && self.extent_source != PreviewTemporalExtentSource::SuccessorBoundary
-        {
+        // exact start it proves only that point. Wider reuse requires an
+        // observed successor or a confirmed end of stream.
+        if requested_pts != self.selected_pts && !self.extent_source.confirms_interval() {
             return None;
         }
         (self.selected_pts <= requested_pts && requested_pts < end)
@@ -1166,6 +1176,13 @@ impl DecodedTemporalExtent {
     }
 
     fn with_successor(self, successor_pts: i64) -> Self {
+        // A later observation can tighten an existing boundary, but it
+        // cannot bridge a picture that has already left the retained window.
+        if self.source == PreviewTemporalExtentSource::SuccessorBoundary
+            && self.end_pts().is_some_and(|end| end <= successor_pts)
+        {
+            return self;
+        }
         let Some(successor_duration) = successor_pts.checked_sub(self.start_pts) else {
             return self;
         };

@@ -3,9 +3,11 @@
 //! The reader never touches native objects, author state, or PCM storage. Only
 //! one command may be decoded until the main owner acknowledges its response.
 
+use super::control_stream::ControlStream;
 use super::native_worker_command::{decode, NativeCommand};
 use crate::AudioProcessorHostError;
 use std::io::{self, Read};
+#[cfg(test)]
 use std::net::{Shutdown, TcpStream};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Condvar, Mutex};
@@ -19,7 +21,8 @@ struct SlotState<T> {
     closed: bool,
 }
 
-/// An inline fixed slot borrowed by scoped workers; no Arc or hidden queue heap.
+/// One inline payload borrowed by scoped workers. The owner initializes the
+/// platform synchronization storage before handing the slot to another thread.
 /// Poison or closure is explicit and cannot publish a phantom completion.
 pub(super) struct FixedSlot<T> {
     state: Mutex<SlotState<T>>,
@@ -34,10 +37,16 @@ pub(super) enum NativeSlotReceive<T> {
 
 impl<T> FixedSlot<T> {
     pub(super) fn new() -> Self {
-        Self {
+        let slot = Self {
             state: Mutex::new(SlotState { value: None, closed: false }),
             ready: Condvar::new(),
-        }
+        };
+        // On macOS both primitives allocate their backing on first use. Do
+        // this on the creating thread, including for the DSP readiness slot.
+        // No waiter exists yet and Condvar notifications are not buffered.
+        drop(slot.state.lock().expect("a fresh slot cannot be poisoned"));
+        slot.ready.notify_all();
+        slot
     }
 
     pub(super) fn publish(&self, value: T) -> Result<(), AudioProcessorHostError> {
@@ -78,17 +87,34 @@ impl<T> FixedSlot<T> {
         &self,
         timeout: Duration,
     ) -> Result<Option<T>, AudioProcessorHostError> {
+        self.take_timeout_if(timeout, |_| true)
+    }
+
+    fn take_timeout_if(
+        &self,
+        timeout: Duration,
+        accept: impl Fn(&T) -> bool,
+    ) -> Result<Option<T>, AudioProcessorHostError> {
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or_else(|| failed("native slot", "wait deadline overflowed"))?;
+        self.take_until_if(deadline, accept)
+    }
+
+    pub(super) fn take_until_if(
+        &self,
+        deadline: Instant,
+        accept: impl Fn(&T) -> bool,
+    ) -> Result<Option<T>, AudioProcessorHostError> {
         let mut state = self.state.lock().map_err(|_| failed("native slot", "poisoned state"))?;
         loop {
             if state.closed {
                 return Err(failed("native slot", "owner closed"));
             }
-            if let Some(value) = state.value.take() {
+            if state.value.as_ref().is_some_and(&accept) {
+                let value = state.value.take();
                 self.ready.notify_all();
-                return Ok(Some(value));
+                return Ok(value);
             }
             let now = Instant::now();
             if now >= deadline {
@@ -149,12 +175,31 @@ pub(super) struct NativeReaderSlots {
 /// Poll the existing owner closure without interrupting a partially decoded
 /// frame. Socket timeouts stay inside each read, so read_exact retains its
 /// progress through both command headers and bounded payloads.
-struct NativeCommandReader<'a> {
-    stream: &'a mut TcpStream,
+struct NativeCommandReader<'a, R> {
+    stream: &'a mut R,
     owner: &'a FixedSlot<Result<NativeCommand, AudioProcessorHostError>>,
+    // Only this lane owns the read cursor after handoff. One transport read
+    // can supply both the header and a short suffix. Any trailing bytes stay
+    // here until the owner acknowledges the current command.
+    bytes: [u8; super::protocol::WorkerCommand::MAX_HEADER_BYTES],
+    unread: std::ops::Range<usize>,
 }
 
-impl Read for NativeCommandReader<'_> {
+impl<'a, R> NativeCommandReader<'a, R> {
+    fn new(
+        stream: &'a mut R,
+        owner: &'a FixedSlot<Result<NativeCommand, AudioProcessorHostError>>,
+    ) -> Self {
+        Self {
+            stream,
+            owner,
+            bytes: [0; super::protocol::WorkerCommand::MAX_HEADER_BYTES],
+            unread: 0..0,
+        }
+    }
+}
+
+impl<R: Read> Read for NativeCommandReader<'_, R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         if buffer.is_empty() {
             return Ok(0);
@@ -174,14 +219,31 @@ impl Read for NativeCommandReader<'_> {
                     "native reader owner closed",
                 ));
             }
-            match self.stream.read(buffer) {
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) => {}
-                result => return result,
+            if self.unread.is_empty() {
+                let direct = buffer.len() >= self.bytes.len();
+                let result = if direct {
+                    self.stream.read(buffer)
+                } else {
+                    self.stream.read(&mut self.bytes)
+                };
+                match result {
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue
+                    }
+                    Ok(n) if !direct => self.unread = 0..n,
+                    result => return result,
+                }
             }
+            let n = self.unread.len().min(buffer.len());
+            let end = self.unread.start + n;
+            buffer[..n].copy_from_slice(&self.bytes[self.unread.start..end]);
+            self.unread.start = end;
+            return Ok(n);
         }
     }
 }
@@ -192,26 +254,23 @@ pub(super) struct NativeCommandIngress<'a> {
 }
 
 fn run_native_reader(
-    stream: &mut TcpStream,
+    stream: &mut impl Read,
     commands: &FixedSlot<Result<NativeCommand, AudioProcessorHostError>>,
     completed: &FixedSlot<()>,
     parameter_lanes: usize,
     profile: Option<crate::NativeWorkerLaneResourceProfile>,
 ) {
-    let mut reader = NativeCommandReader { stream, owner: commands };
+    let mut reader = NativeCommandReader::new(stream, commands);
     let result = catch_unwind(AssertUnwindSafe(|| loop {
         let command = decode(&mut reader, parameter_lanes).and_then(|command| {
             if let Some(profile) = profile {
                 let empty = crate::NativeHostBufferLayout { bytes: 0, alignment: 1 };
                 profile
-                    .admit_observed_lane_owners(
-                        profile.owning_layouts(),
-                        crate::NativeWorkerControlOverlapLayout {
-                            decoded_input: command.owned_input_layout()?,
-                            reply_storage: empty,
-                            staged_seed: empty,
-                        },
-                    )
+                    .admit_control_overlap(crate::NativeWorkerControlOverlapLayout {
+                        decoded_input: command.owned_input_layout()?,
+                        reply_storage: empty,
+                        staged_seed: empty,
+                    })
                     .map_err(AudioProcessorHostError::from)?;
             }
             Ok(command)
@@ -235,12 +294,68 @@ fn run_native_reader(
     }
 }
 
+fn editor_relay_accepts(
+    entry: &Result<NativeCommand, AudioProcessorHostError>,
+    opening: bool,
+) -> bool {
+    use super::protocol::{CommandKind, WorkerCommand};
+    match entry {
+        Ok(NativeCommand::PollEditorOpen(_)) => opening,
+        Err(_)
+        | Ok(NativeCommand::PollObservations(crate::NativeAudioObservationConsumption::Preserve))
+        | Ok(NativeCommand::Plain(WorkerCommand {
+            kind:
+                CommandKind::PollPending
+                | CommandKind::Process
+                | CommandKind::ProcessAt { .. }
+                | CommandKind::ProcessLoop { .. },
+            ..
+        })) => true,
+        _ => false,
+    }
+}
+
 impl NativeCommandIngress<'_> {
     pub(super) fn receive(&self) -> Result<Option<NativeCommand>, AudioProcessorHostError> {
         self.commands.take_timeout(NATIVE_MAIN_SERVICE_INTERVAL)?.transpose()
     }
 
-    /// Acknowledge only after the sole main writer completed the correlated reply.
+    pub(super) fn receive_until(
+        &self,
+        deadline: Instant,
+    ) -> Result<Option<NativeCommand>, AudioProcessorHostError> {
+        self.commands.take_until_if(deadline, |_| true)?.transpose()
+    }
+
+    /// The reader waits for one acknowledgement, including across a change
+    /// of reply writer. Both owners classify the same slot head.
+    pub(super) fn receive_editor_relay(
+        &self,
+        opening: bool,
+        accepting: impl Fn() -> bool,
+    ) -> Result<Option<NativeCommand>, AudioProcessorHostError> {
+        self.commands
+            .take_timeout_if(NATIVE_MAIN_SERVICE_INTERVAL, |entry| {
+                accepting() && editor_relay_accepts(entry, opening)
+            })?
+            .transpose()
+    }
+
+    pub(super) fn receive_attached_editor_owner_command(
+        &self,
+    ) -> Result<Option<NativeCommand>, AudioProcessorHostError> {
+        self.commands
+            .take_timeout_if(NATIVE_MAIN_SERVICE_INTERVAL, |entry| {
+                !editor_relay_accepts(entry, false)
+            })?
+            .transpose()
+    }
+
+    pub(super) fn abort_editor_relay(&self) {
+        self.commands.close();
+    }
+
+    /// Acknowledge only after the current sole writer completed the correlated reply.
     /// The reader decodes the next command on that connection unless Shutdown
     /// completed; its acknowledgement ends the terminal reader loop.
     pub(super) fn acknowledge(&self) -> Result<(), AudioProcessorHostError> {
@@ -249,18 +364,19 @@ impl NativeCommandIngress<'_> {
 }
 
 pub(super) fn with_native_ingress<T>(
-    control: &mut TcpStream,
+    control: &mut ControlStream,
     parameter_lanes: usize,
     profile: Option<crate::NativeWorkerLaneResourceProfile>,
-    main: impl FnOnce(&mut TcpStream, &NativeCommandIngress<'_>) -> Result<T, AudioProcessorHostError>,
+    main: impl FnOnce(
+        &mut ControlStream,
+        &NativeCommandIngress<'_>,
+    ) -> Result<T, AudioProcessorHostError>,
 ) -> Result<T, AudioProcessorHostError> {
-    let mut reader = control.try_clone().map_err(|error| failed("native reader", error))?;
     // This is a cancellation polling interval, not an idle command deadline.
-    // The single reader retains partial frames across polls while main keeps
-    // its independent bounded message service and the parent its own deadline.
-    reader
-        .set_read_timeout(Some(NATIVE_READER_CANCEL_INTERVAL))
-        .map_err(|error| failed("native reader timeout", error))?;
+    // The reader retains partial frames across polls.
+    let (mut reader, stop) = control
+        .ingress_reader(NATIVE_READER_CANCEL_INTERVAL)
+        .map_err(|error| failed("native reader", error))?;
     let slots = NativeReaderSlots {
         commands: FixedSlot::new(),
         completed: FixedSlot::new(),
@@ -298,12 +414,11 @@ pub(super) fn with_native_ingress<T>(
         .unwrap_or(Err(AudioProcessorHostError::AdapterPanicked(
             "native main command service",
         )));
-        // Closing slots releases a blocked publish/ack and the reader's next
-        // bounded cancellation poll. Read-half shutdown preserves the parent's
-        // ability to observe an already-written shutdown/error response.
+        // Release blocked slot users and stop only the read half. The parent
+        // can still observe an already-written shutdown or error response.
         commands.close();
         completed.close();
-        let shutdown = control.shutdown(Shutdown::Read);
+        let shutdown = stop.stop(control);
         let joined = task.join();
         let shutdown = match shutdown {
             Err(error) if error.kind() != std::io::ErrorKind::NotConnected => {
@@ -349,6 +464,86 @@ mod tests {
     use super::super::protocol::{CommandKind, WorkerCommand};
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn native_reader_coalesces_fixed_requests_and_keeps_fragmented_bytes_in_order() {
+        use crate::NativeAudioObservationConsumption::Preserve;
+
+        struct Transport<'a> {
+            data: &'a [u8],
+            chunk: usize,
+            reads: usize,
+        }
+        impl Read for Transport<'_> {
+            fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+                self.reads += 1;
+                let limit = self.chunk.min(bytes.len());
+                self.data.read(&mut bytes[..limit])
+            }
+        }
+
+        let command = WorkerCommand {
+            kind: CommandKind::ProcessLoop { execution_start_sample: 97, loop_samples: [7, 37] },
+            transport_activity: Some(mondrian_core::TimelineTransportActivity::Playing),
+            start_sample: 7,
+            frames: 6,
+            event_count: 0,
+            note_count: 0,
+        };
+        let mut wire = Vec::new();
+        super::super::native_audio_object_wire::write_observation_poll(&mut wire, Preserve)
+            .unwrap();
+        command.write_to(&mut wire).unwrap();
+        let owner = FixedSlot::new();
+        for chunk in 1..=wire.len() {
+            let mut stream = Transport { data: &wire, chunk, reads: 0 };
+            let mut reader = NativeCommandReader::new(&mut stream, &owner);
+            assert!(matches!(
+                decode(&mut reader, 0).unwrap(),
+                NativeCommand::PollObservations(Preserve)
+            ));
+            assert!(
+                matches!(decode(&mut reader, 0).unwrap(), NativeCommand::Plain(c) if c == command)
+            );
+            assert!(stream.data.is_empty());
+            if chunk == wire.len() {
+                assert_eq!(stream.reads, 2);
+            }
+        }
+    }
+
+    #[test]
+    fn native_reader_closure_revokes_buffered_input() {
+        let owner = FixedSlot::new();
+        let mut stream = b"pending".as_slice();
+        let mut reader = NativeCommandReader::new(&mut stream, &owner);
+        let mut byte = [0];
+        reader.read_exact(&mut byte).unwrap();
+        assert!(!reader.unread.is_empty());
+        owner.close();
+        assert_eq!(
+            reader.read(&mut byte).unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+    }
+
+    #[test]
+    fn native_fixed_slot_first_exchange_needs_no_worker_allocation() {
+        use crate::processor_isolation::measure_host_allocations_for_test;
+
+        let slot = FixedSlot::new();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                measure_host_allocations_for_test(|| {
+                    slot.publish(7).unwrap();
+                    slot.take().unwrap()
+                })
+            });
+            let (value, allocations) = worker.join().unwrap();
+            assert_eq!(value, 7);
+            assert_eq!(allocations, [0; 4]);
+        });
+    }
 
     #[test]
     fn native_fixed_slot_preserves_backpressure_and_close_wakes_writer() {
@@ -493,7 +688,8 @@ mod tests {
                     );
                 }
             });
-            let (mut socket, _) = listener.accept().expect("existing child connection");
+            let (socket, _) = listener.accept().expect("existing child connection");
+            let mut socket = ControlStream::worker_tcp(socket);
             with_native_ingress(&mut socket, 0, None, |writer, ingress| {
                 let first = loop {
                     if let Some(command) = ingress.receive()? {
@@ -546,7 +742,8 @@ mod tests {
                     .recv_timeout(Duration::from_secs(2))
                     .expect("child must finish its owned cancellation");
             });
-            let (mut socket, _) = listener.accept().expect("existing child connection");
+            let (socket, _) = listener.accept().expect("existing child connection");
+            let mut socket = ControlStream::worker_tcp(socket);
             received
                 .recv_timeout(Duration::from_secs(2))
                 .expect("real parent partial header");
@@ -589,7 +786,8 @@ mod tests {
                     WorkerResponse::Completed
                 );
             });
-            let (mut socket, _) = listener.accept().expect("existing child connection");
+            let (socket, _) = listener.accept().expect("existing child connection");
+            let mut socket = ControlStream::worker_tcp(socket);
             received.recv_timeout(Duration::from_secs(2)).expect("real partial request");
             with_native_ingress(&mut socket, parameter_lanes, None, |writer, ingress| {
                 let pending = Instant::now();

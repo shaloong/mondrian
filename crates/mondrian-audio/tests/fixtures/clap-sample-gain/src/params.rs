@@ -150,21 +150,48 @@ impl GainParams {
     }
 }
 
-/// Implementation of the State extension.
-///
-/// Our state "serialization" is extremely simple and basic: we only have the value of the
-/// volume parameter to store, so we just store its bytes (in little-endian) and call it a day.
+#[cfg(feature = "large-state")]
+const STATE_PADDING_BYTES: usize = 96 * 1024 - 4;
+
+/// The ordinary fixture stores its volume as four little-endian bytes.
+/// The large-state variant requires an exact opaque tail across multiple
+/// native stream calls to exercise host capture and restoration limits.
 impl PluginStateImpl for GainPluginMainThread<'_> {
     fn save(&self, output: &mut OutputStream) -> Result<(), PluginError> {
         let volume_param = self.shared.params.get_volume();
 
         output.write_all(&volume_param.to_le_bytes())?;
+        #[cfg(feature = "large-state")]
+        {
+            let block = [0xa5; 4096];
+            let mut remaining = STATE_PADDING_BYTES;
+            while remaining != 0 {
+                let count = remaining.min(block.len());
+                output.write_all(&block[..count])?;
+                remaining -= count;
+            }
+        }
         Ok(())
     }
 
     fn load(&self, input: &mut InputStream) -> Result<(), PluginError> {
         let mut buf = [0; 4];
         input.read_exact(&mut buf)?;
+        #[cfg(feature = "large-state")]
+        {
+            let mut block = [0; 4096];
+            let mut remaining = STATE_PADDING_BYTES;
+            while remaining != 0 {
+                let count = remaining.min(block.len());
+                input.read_exact(&mut block[..count])?;
+                if block[..count].iter().any(|&byte| byte != 0xa5) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData, "invalid large state tail",
+                    ).into());
+                }
+                remaining -= count;
+            }
+        }
         let volume_value = f32::from_le_bytes(buf);
         self.shared.params.set_volume(volume_value);
         Ok(())

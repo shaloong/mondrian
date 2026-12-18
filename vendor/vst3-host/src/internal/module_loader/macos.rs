@@ -6,18 +6,19 @@
 //! - Must call bundleExit before unloading or on program termination
 //! - Host must reject plugins not exporting these functions
 
-use super::{ModuleLoader, VstModule};
+use super::VstModule;
 use crate::error::{Error, Result};
+use crate::internal::utils::{bundle_directory, has_vst3_extension};
 use core_foundation::{
     base::{Boolean, CFRelease, CFRetain, CFTypeRef, TCFType},
     bundle::{
-        CFBundleCreate, CFBundleGetFunctionPointerForName, CFBundleLoadExecutable, CFBundleRef,
+        CFBundle, CFBundleGetFunctionPointerForName, CFBundleLoadExecutable, CFBundleRef,
         CFBundleUnloadExecutable,
     },
     string::CFString,
-    url::CFURLCreateFromFileSystemRepresentation,
+    url::CFURL,
 };
-use std::{ffi::CString, path::Path, ptr};
+use std::path::{Path, PathBuf};
 use vst3::Steinberg::IPluginFactory;
 
 /// The architecture this host binary was built for (what the plugin must also provide).
@@ -28,21 +29,42 @@ const HOST_ARCH: &str = "x86_64";
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 const HOST_ARCH: &str = "unknown";
 
-/// Best-effort: read the bundle's Mach-O executable and return the CPU architectures it
-/// contains ("arm64"/"x86_64"). Empty if it can't be read/parsed. Used only to produce a
-/// clearer error when `CFBundleLoadExecutable` fails (commonly an arch mismatch).
-fn bundle_executable_archs(bundle_path: &Path) -> Vec<&'static str> {
-    let macos_dir = bundle_path.join("Contents/MacOS");
-    let exe = std::fs::read_dir(&macos_dir)
-        .ok()
-        .and_then(|it| it.flatten().map(|e| e.path()).find(|p| p.is_file()));
-    let Some(exe) = exe else {
-        return Vec::new();
-    };
-    let Ok(data) = std::fs::read(&exe) else {
-        return Vec::new();
-    };
-    parse_macho_archs(&data)
+/// Resolve the executable on the same Core Foundation bundle the loader will use.
+/// An explicit binary selects that file only, even if the bundle has other executables.
+pub(crate) fn resolve_bundle(selection: &Path) -> Result<(CFBundle, PathBuf)> {
+    let selected = selection.canonicalize()?;
+    let bundle_path = if selected.is_dir() {
+        has_vst3_extension(&selected).then_some(selected.clone())
+    } else {
+        // Prefer the bundle that the caller named. An escaping file symlink must
+        // not silently select the bundle containing its target.
+        bundle_directory(selection)
+            .or_else(|| bundle_directory(&selected))
+            .map(Path::canonicalize)
+            .transpose()?
+            .filter(|parent| has_vst3_extension(parent) && parent.is_dir())
+    }
+    .ok_or_else(|| Error::PluginLoadFailed("VST3 selection requires a .vst3 bundle".into()))?;
+
+    let bundle = CFURL::from_path(&bundle_path, true)
+        .and_then(CFBundle::new)
+        .ok_or_else(|| Error::PluginLoadFailed("Could not open the VST3 bundle".into()))?;
+    let executable = bundle
+        .executable_url()
+        .and_then(|url| url.to_path())
+        .ok_or_else(|| Error::PluginLoadFailed("VST3 bundle has no executable URL".into()))?
+        .canonicalize()?;
+    if !executable.is_file() || !executable.starts_with(&bundle_path) {
+        return Err(Error::PluginLoadFailed(
+            "VST3 bundle executable must be a regular file within the bundle".into(),
+        ));
+    }
+    if selected != bundle_path && selected != executable {
+        return Err(Error::PluginLoadFailed(
+            "VST3 selection differs from the bundle executable".into(),
+        ));
+    }
+    Ok((bundle, executable))
 }
 
 /// Parse Mach-O / fat-binary headers for CPU types we care about. Only x86_64 and arm64 are
@@ -98,7 +120,7 @@ type GetPluginFactoryFunc = unsafe extern "C" fn() -> *mut IPluginFactory;
 /// macOS VST3 module implementation using CFBundle APIs
 pub struct MacOSModule {
     /// CoreFoundation bundle reference
-    bundle: CFBundleRef,
+    bundle: CFBundle,
     /// Path to the module (diagnostics / config record)
     #[allow(dead_code)]
     path: std::path::PathBuf,
@@ -110,81 +132,21 @@ pub struct MacOSModule {
 
 impl MacOSModule {
     /// Load a VST3 bundle using the correct macOS sequence
-    fn load_internal(path: &Path) -> Result<Self> {
+    pub(super) fn load(bundle_owner: CFBundle, executable: PathBuf) -> Result<Box<dyn VstModule>> {
+        let bundle = bundle_owner.as_concrete_TypeRef();
         unsafe {
-            log::info!("=== macOS VST3 MODULE LOADING START ===");
-            log::info!("Loading VST3 bundle: {}", path.display());
-
-            // For VST3 bundles, we need to load the bundle itself, not the binary
-            // The CFBundle APIs will automatically find and load the correct binary
-            let bundle_path = if path.extension().and_then(|s| s.to_str()) == Some("vst3") {
-                // This is already a .vst3 bundle, use it directly
-                path.to_path_buf()
-            } else {
-                // This might be a path to the binary inside the bundle
-                // Try to find the .vst3 bundle in the parent directories
-                let mut current = path;
-                loop {
-                    if let Some(ext) = current.extension() {
-                        if ext == "vst3" {
-                            break current.to_path_buf();
-                        }
-                    }
-                    match current.parent() {
-                        Some(parent) => current = parent,
-                        None => {
-                            return Err(Error::PluginLoadFailed(
-                                "Could not find .vst3 bundle in path hierarchy".to_string(),
-                            ))
-                        }
-                    }
-                }
-            };
-
-            log::debug!("Using bundle path: {}", bundle_path.display());
-
-            // Note: plugins with ObjC symbol conflicts (e.g. Waves/WaveShell) are
-            // routed to the private-namespace loader (see module_loader/mod.rs); the
-            // standard path below needs no conflict resolution.
-
-            // Step 1: Create CFBundle from bundle path
-            log::debug!("Step 1: Creating CFBundle from bundle path...");
-            let path_cstring = CString::new(bundle_path.to_string_lossy().as_bytes())
-                .map_err(|e| Error::PluginLoadFailed(format!("Invalid path string: {}", e)))?;
-
-            let url = CFURLCreateFromFileSystemRepresentation(
-                ptr::null_mut(),
-                path_cstring.as_ptr() as *const u8,
-                path_cstring.as_bytes().len() as isize,
-                1, // isDirectory - VST3 bundles are directories (1 = true)
-            );
-
-            if url.is_null() {
-                return Err(Error::PluginLoadFailed(
-                    "Failed to create URL from path".to_string(),
-                ));
-            }
-
-            let bundle = CFBundleCreate(ptr::null_mut(), url);
-            CFRelease(url as CFTypeRef);
-
-            if bundle.is_null() {
-                return Err(Error::PluginLoadFailed(
-                    "Failed to create CFBundle".to_string(),
-                ));
-            }
-
-            log::debug!("CFBundle created successfully");
+            log::debug!("Loading VST3 executable: {}", executable.display());
 
             // Step 2: Load the bundle executable
             log::debug!("Step 2: Loading bundle executable...");
             let load_result = CFBundleLoadExecutable(bundle);
             if load_result == 0 {
-                CFRelease(bundle as CFTypeRef);
                 // The most common cause on Apple Silicon is an architecture mismatch
                 // (e.g. an x86_64-only plugin in an arm64 host). Diagnose it so the error
                 // is actionable rather than just "failed to load".
-                let detail = match bundle_executable_archs(&bundle_path) {
+                let detail = match std::fs::read(&executable)
+                    .map_or_else(|_| Vec::new(), |data| parse_macho_archs(&data))
+                {
                     archs if !archs.is_empty() && !archs.contains(&HOST_ARCH) => format!(
                         "Failed to load bundle executable: plugin is {}-only but this host \
                          is {HOST_ARCH}. Run the host under Rosetta or use a universal/{HOST_ARCH} \
@@ -206,7 +168,6 @@ impl MacOSModule {
 
             if bundle_entry_ptr.is_null() {
                 CFBundleUnloadExecutable(bundle);
-                CFRelease(bundle as CFTypeRef);
                 return Err(Error::PluginLoadFailed(
                     "Bundle does not export the required 'bundleEntry' function".to_string(),
                 ));
@@ -223,7 +184,6 @@ impl MacOSModule {
 
             if bundle_exit_ptr.is_null() {
                 CFBundleUnloadExecutable(bundle);
-                CFRelease(bundle as CFTypeRef);
                 return Err(Error::PluginLoadFailed(
                     "Bundle does not export the required 'bundleExit' function".to_string(),
                 ));
@@ -239,7 +199,6 @@ impl MacOSModule {
             if entry_result == 0 {
                 CFRelease(bundle as CFTypeRef); // Release our retain
                 CFBundleUnloadExecutable(bundle);
-                CFRelease(bundle as CFTypeRef);
                 return Err(Error::PluginLoadFailed(
                     "bundleEntry function returned false".to_string(),
                 ));
@@ -258,7 +217,6 @@ impl MacOSModule {
                 bundle_exit();
                 CFRelease(bundle as CFTypeRef); // Release bundleEntry's retain
                 CFBundleUnloadExecutable(bundle);
-                CFRelease(bundle as CFTypeRef);
                 return Err(Error::PluginLoadFailed(
                     "Bundle does not export 'GetPluginFactory' function".to_string(),
                 ));
@@ -268,14 +226,14 @@ impl MacOSModule {
             log::debug!("GetPluginFactory function found");
 
             log::info!("=== macOS VST3 MODULE LOADING COMPLETE ===");
-            log::info!("Bundle loaded successfully: {}", path.display());
+            log::info!("Bundle loaded successfully: {}", executable.display());
 
-            Ok(MacOSModule {
-                bundle,
-                path: bundle_path,
+            Ok(Box::new(Self {
+                bundle: bundle_owner,
+                path: executable,
                 bundle_exit: Some(bundle_exit),
                 get_factory_fn: Some(get_factory_fn),
-            })
+            }))
         }
     }
 }
@@ -321,6 +279,8 @@ impl Drop for MacOSModule {
         unsafe {
             log::debug!("=== macOS VST3 MODULE CLEANUP START ===");
 
+            let bundle = self.bundle.as_concrete_TypeRef();
+
             // Step 1: Call bundleExit if available
             if let Some(bundle_exit) = self.bundle_exit.take() {
                 log::debug!("Calling bundleExit...");
@@ -332,31 +292,16 @@ impl Drop for MacOSModule {
                 }
 
                 // Release the retain from bundleEntry
-                CFRelease(self.bundle as CFTypeRef);
+                CFRelease(bundle as CFTypeRef);
             }
 
             // Step 2: Unload the bundle executable
             log::debug!("Unloading bundle executable...");
-            CFBundleUnloadExecutable(self.bundle);
+            CFBundleUnloadExecutable(bundle);
             log::debug!("Bundle executable unloaded");
-
-            // Step 3: Release the bundle
-            log::debug!("Releasing CFBundle...");
-            CFRelease(self.bundle as CFTypeRef);
-            log::debug!("CFBundle released");
 
             log::debug!("=== macOS VST3 MODULE CLEANUP COMPLETE ===");
         }
-    }
-}
-
-/// macOS module loader implementation
-pub struct MacOSModuleLoader;
-
-impl ModuleLoader for MacOSModuleLoader {
-    fn load(path: &Path) -> Result<Box<dyn VstModule>> {
-        let module = MacOSModule::load_internal(path)?;
-        Ok(Box::new(module))
     }
 }
 

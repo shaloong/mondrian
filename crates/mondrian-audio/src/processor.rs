@@ -281,7 +281,8 @@ pub struct AudioProcessorPrepareRequest<'a> {
     opaque_state: Option<&'a [u8]>,
     render_contract: AudioRenderContract,
     note_input_requested: bool,
-    musical_time_reference: Option<mondrian_core::MusicalTimeReference>,
+    generated_note_capacity: usize,
+    prepared_musical_timeline: Option<mondrian_core::PreparedMusicalTimeline>,
     native_child_settlement_registrar: Option<&'a mondrian_core::NativeChildSettlementRegistrar>,
 }
 
@@ -300,7 +301,8 @@ impl<'a> AudioProcessorPrepareRequest<'a> {
             opaque_state,
             render_contract,
             note_input_requested: false,
-            musical_time_reference: None,
+            generated_note_capacity: 0,
+            prepared_musical_timeline: None,
             native_child_settlement_registrar: None,
         }
     }
@@ -340,6 +342,28 @@ impl<'a> AudioProcessorPrepareRequest<'a> {
         self.parameters
     }
 
+    /// Prepared event bound for these immutable lanes. A multi-keyframe curve
+    /// needs one event per sample under the canonical lowering. Other lanes keep
+    /// one slot each for constants, static editor exchange and retained native
+    /// author updates, even when their current value belongs to opaque state.
+    /// This reserves storage; it never manufactures events for native-owned lanes.
+    pub fn parameter_event_capacity(&self) -> Result<usize, AudioProcessorHostError> {
+        self.parameters.values().try_fold(0_usize, |count, parameter| {
+            let events = if parameter.automation.as_ref().is_some_and(|curve| {
+                !crate::processor_parameters::parameter_curve_is_constant(curve)
+            }) {
+                self.render_contract.max_block_frames
+            } else {
+                1
+            };
+            count.checked_add(events).ok_or_else(|| {
+                AudioProcessorHostError::InvalidContract(
+                    "prepared parameter-event capacity overflowed".to_owned(),
+                )
+            })
+        })
+    }
+
     /// Opaque author state to restore before any Session block executes.
     pub const fn opaque_state(&self) -> Option<&[u8]> {
         self.opaque_state
@@ -355,23 +379,56 @@ impl<'a> AudioProcessorPrepareRequest<'a> {
         self
     }
 
+    /// Request a generated Note output batch for each successful process block.
+    pub const fn with_generated_note_capacity(mut self, capacity: usize) -> Self {
+        self.generated_note_capacity = capacity;
+        self
+    }
+
+    /// Prepared capacity requested for generated Note output, or zero when disabled.
+    pub const fn generated_note_capacity(&self) -> usize {
+        self.generated_note_capacity
+    }
+
     /// Whether this occurrence has selected authored Notes to bind. Metadata
     /// discovery alone remains separate from actual Note execution admission.
     pub const fn note_input_requested(&self) -> bool {
         self.note_input_requested
     }
 
-    pub(crate) const fn with_musical_time_reference(
+    #[cfg(test)]
+    pub(crate) fn with_musical_time_reference(
         mut self,
         reference: Option<mondrian_core::MusicalTimeReference>,
     ) -> Self {
-        self.musical_time_reference = reference;
+        self.prepared_musical_timeline = reference.map(|reference| {
+            mondrian_core::PreparedMusicalTimeline::constant(
+                AudioSampleRate::new(self.render_contract.sample_rate).unwrap(),
+                reference,
+            )
+        });
         self
     }
 
-    /// Immutable musical reference of this occurrence's owning Sequence.
-    pub const fn musical_time_reference(&self) -> Option<mondrian_core::MusicalTimeReference> {
-        self.musical_time_reference
+    /// Constant musical reference when the prepared Sequence has no tempo changes.
+    pub fn musical_time_reference(&self) -> Option<mondrian_core::MusicalTimeReference> {
+        self.prepared_musical_timeline()
+            .and_then(mondrian_core::PreparedMusicalTimeline::constant_reference)
+    }
+
+    pub(crate) fn with_prepared_musical_timeline(
+        mut self,
+        timeline: Option<&mondrian_core::PreparedMusicalTimeline>,
+    ) -> Self {
+        self.prepared_musical_timeline = timeline.cloned();
+        self
+    }
+
+    /// Immutable musical timeline of this occurrence's owning Sequence.
+    pub const fn prepared_musical_timeline(
+        &self,
+    ) -> Option<&mondrian_core::PreparedMusicalTimeline> {
+        self.prepared_musical_timeline.as_ref()
     }
 }
 
@@ -448,6 +505,13 @@ pub trait AudioProcessorFactory: Send + Sync {
     /// Fixed latency, continuity, and processing-mode admission facts.
     fn execution_contract(&self) -> AudioProcessorExecutionContract;
 
+    /// Fixed input event storage, if this adapter has a bound beyond the host's
+    /// canonical event batch. Retained author plans must fit the existing owner;
+    /// a larger demand requires a fresh preparation before processing.
+    fn parameter_event_capacity(&self) -> Option<usize> {
+        None
+    }
+
     /// Stable auxiliary-input buses negotiated for this Render Contract.
     ///
     /// The default is an exact empty contract. Adapters must return the same
@@ -470,10 +534,27 @@ pub trait AudioProcessorFactory: Send + Sync {
         crate::AudioProcessorNoteInputContract::default()
     }
 
+    /// Prepared parameter lanes that accept a delta addressed to an exact note.
+    fn supports_note_parameter_modulation(&self, _lane: u16) -> bool {
+        false
+    }
+
+    /// Generated Note outputs of this prepared processor occurrence.
+    fn generated_note_output_contract(
+        &self,
+    ) -> Option<&crate::AudioProcessorGeneratedNoteContract> {
+        None
+    }
+
     /// Optional control-side native names keyed by admitted auxiliary buses.
     /// Names never enter execution-contract equality or per-block processing.
-    fn auxiliary_input_names(&self) -> Vec<AudioProcessorInputName> {
+    fn auxiliary_input_names(&self) -> Vec<AudioProcessorPortName> {
         Vec::new()
+    }
+
+    /// Optional control-side label for the prepared processor's main input.
+    fn main_input_name(&self) -> Option<String> {
+        None
     }
 
     /// Bind reusable native configuration to a new immutable factory with the
@@ -492,6 +573,16 @@ pub trait AudioProcessorFactory: Send + Sync {
     ) -> Result<Option<Arc<dyn AudioProcessorFactory>>, AudioProcessorHostError> {
         Ok(None)
     }
+    /// Compare opaque state against this exact immutable factory payload.
+    /// This read-only check cannot authorize an author edit or install.
+    fn matches_native_configuration(
+        &self,
+        _format: crate::NativeConfigurationFormat,
+        _configuration: &[u8],
+    ) -> bool {
+        false
+    }
+
     /// Conservative known-parent layout request for an execution-only restart
     /// Factory. No allocation, native call, author edit or installation occurs.
     /// The caller must admit this overlap before requesting the replacement.
@@ -500,14 +591,15 @@ pub trait AudioProcessorFactory: Send + Sync {
         &self,
         _identity: crate::NativeConfigurationSeedTicket,
         _configuration_bytes: usize,
-        _inputs: Option<&crate::ClapAudioInputProposal>,
+        _inputs: Option<&crate::NativeAudioPortProposal>,
+        _notes: Option<&crate::AudioProcessorNoteInputContract>,
     ) -> Option<usize> {
         None
     }
 
     /// Prepare an immutable execution-only Factory from the caller's actual
-    /// retained capture. Latency/tail and an explicit authenticated CLAP input
-    /// proposal may change; schema, output ports and render mode remain fixed.
+    /// retained capture. Latency/tail and authenticated native auxiliary port
+    /// geometry may change; parameter schema and Main render mode remain fixed.
     /// `report_peak` records known-parent overlap even before an error returns.
     /// Neither the returned Factory nor the capture ticket grants native/Source
     /// or canonical author permission. No create/probe/Enter/seed RPC is allowed.
@@ -515,7 +607,9 @@ pub trait AudioProcessorFactory: Send + Sync {
         &self,
         _identity: crate::NativeConfigurationSeedTicket,
         _configuration: &[u8],
-        _inputs: Option<&crate::ClapAudioInputProposal>,
+        _inputs: Option<&crate::NativeAudioPortProposal>,
+        _input_names: Option<&crate::NativeAudioPortNameRows>,
+        _notes: Option<&crate::AudioProcessorNoteInputContract>,
         _report_peak: &mut dyn FnMut(usize),
     ) -> Result<Option<Arc<dyn AudioProcessorFactory>>, AudioProcessorHostError> {
         Ok(None)
@@ -579,6 +673,12 @@ pub trait AudioProcessor: Send {
         })
     }
 
+    /// Borrow the independent supervised connection for a non-consuming
+    /// render preflight. Other adapters keep their synchronous semantics.
+    fn native_preflight_lane(&mut self) -> Option<crate::NativePreflightLane<'_>> {
+        None
+    }
+
     /// Observe native object, cleanup and pending configuration before a root
     /// DSP window without consuming callbacks or diagnostics. Generic adapters
     /// retain both existing observation/query semantics; the isolated adapter
@@ -609,6 +709,15 @@ pub trait AudioProcessor: Send {
         ))
     }
 
+    /// Read presentation-only input labels newer than this exact owner's revision.
+    fn query_native_port_names(
+        &mut self,
+        _binding: crate::NativeAudioObjectBindRequest,
+        _after_revision: u64,
+    ) -> Result<Option<crate::NativeAudioPortNames>, AudioProcessorHostError> {
+        Ok(None)
+    }
+
     /// Query one admitted native ID on the joined full owner, without author
     /// flushing, callback consumption, DSP or state entry. Non-RT control only.
     fn query_native_parameter(
@@ -629,6 +738,21 @@ pub trait AudioProcessor: Send {
         Ok(crate::NativeAudioEditorOutcome::Refused(
             crate::NativeAudioEditorRefusal::UnsupportedAdapter,
         ))
+    }
+
+    /// Advance an authorized open by at most one request/response. Adapters
+    /// that do not split native opening retain their synchronous Begin path.
+    fn advance_native_audio_editor_open(
+        &mut self,
+        step: crate::NativeAudioEditorOpenStep,
+    ) -> Result<crate::NativeAudioEditorOpenProgress, AudioProcessorHostError> {
+        use crate::{NativeAudioEditorOpenProgress as Progress, NativeAudioEditorOpenStep as Step};
+        match step {
+            Step::Begin(request) => self.open_native_audio_editor(request).map(Progress::Settled),
+            Step::Poll(_) => Ok(Progress::Settled(crate::NativeAudioEditorOutcome::Refused(
+                crate::NativeAudioEditorRefusal::UnsupportedAdapter,
+            ))),
+        }
     }
 
     /// Close this same bound view; native teardown failure retains its owner.
@@ -678,22 +802,32 @@ pub trait AudioProcessor: Send {
         ))
     }
 
-    /// Stage input owners after Root resource admission, keeping native DSP inactive.
-    fn stage_clap_audio_input_buffers(
+    /// Stage a stopped CLAP Note binding under the caller's byte grant.
+    /// A successful receipt reports actual retained child storage.
+    fn stage_clap_note_inputs(
         &mut self,
-        _request: crate::ClapAudioInputBufferRequest,
-    ) -> Result<crate::ClapAudioInputBufferOutcome, AudioProcessorHostError> {
-        Ok(crate::ClapAudioInputBufferOutcome::Refused(
+        _proposal: crate::NativeClapNoteInputProposal,
+        _grant: usize,
+    ) -> Result<Result<usize, crate::NativeConfigurationRefusal>, AudioProcessorHostError> {
+        Ok(Err(crate::NativeConfigurationRefusal::UnsupportedAdapter))
+    }
+
+    /// Stage input owners after Root resource admission, keeping native DSP inactive.
+    fn stage_native_audio_port_buffers(
+        &mut self,
+        _request: crate::NativeAudioPortBufferRequest,
+    ) -> Result<crate::NativeAudioPortBufferOutcome, AudioProcessorHostError> {
+        Ok(crate::NativeAudioPortBufferOutcome::Refused(
             crate::NativeConfigurationRefusal::UnsupportedAdapter,
         ))
     }
 
     /// Stage matching shared input storage on both peers while DSP remains stopped.
-    fn stage_clap_audio_input_mapping(
+    fn stage_native_audio_port_mapping(
         &mut self,
-        _request: crate::ClapAudioInputMappingRequest,
-    ) -> Result<crate::ClapAudioInputMappingOutcome, AudioProcessorHostError> {
-        Ok(crate::ClapAudioInputMappingOutcome::Refused(
+        _request: crate::NativeAudioPortMappingRequest,
+    ) -> Result<crate::NativeAudioPortMappingOutcome, AudioProcessorHostError> {
+        Ok(crate::NativeAudioPortMappingOutcome::Refused(
             crate::NativeConfigurationRefusal::UnsupportedAdapter,
         ))
     }
@@ -725,6 +859,12 @@ pub trait AudioProcessor: Send {
         ))
     }
 
+    /// Whether a processing reply already reported a restart.
+    /// This reads retained adapter data without querying the plugin or consuming its notice.
+    fn observed_reprepare_after_process(&self) -> bool {
+        false
+    }
+
     /// Check pending native requests before admitting a complete root window.
     ///
     /// Native isolation uses its bounded process deadline for a fixed pending
@@ -750,17 +890,19 @@ pub trait AudioProcessor: Send {
 
 /// Exact immutable facts for one processor callback.
 #[derive(Debug, Clone, Copy)]
-pub struct AudioProcessorProcessContext {
+pub struct AudioProcessorProcessContext<'a> {
     request: AudioRenderRequest,
+    execution_start_sample: i64,
     sample_rate: AudioSampleRate,
     channel_layout: AudioChannelLayout,
     processing_mode: AudioProcessingMode,
     kernel_backend: AudioKernelBackend,
     admitted_root_window: bool,
-    musical_time_reference: Option<mondrian_core::MusicalTimeReference>,
+    prepared_musical_timeline: Option<&'a mondrian_core::PreparedMusicalTimeline>,
+    sample_loop: Option<mondrian_core::AudioSampleLoop>,
 }
 
-impl AudioProcessorProcessContext {
+impl<'a> AudioProcessorProcessContext<'a> {
     pub(crate) const fn new(
         request: AudioRenderRequest,
         sample_rate: AudioSampleRate,
@@ -770,12 +912,14 @@ impl AudioProcessorProcessContext {
     ) -> Self {
         Self {
             request,
+            execution_start_sample: request.start_sample,
             sample_rate,
             channel_layout,
             processing_mode,
             kernel_backend,
             admitted_root_window: false,
-            musical_time_reference: None,
+            prepared_musical_timeline: None,
+            sample_loop: None,
         }
     }
 
@@ -784,17 +928,32 @@ impl AudioProcessorProcessContext {
         self
     }
 
-    pub(crate) const fn with_musical_time_reference(
+    pub(crate) const fn with_sample_loop(
         mut self,
-        reference: Option<mondrian_core::MusicalTimeReference>,
+        range: Option<mondrian_core::AudioSampleLoop>,
     ) -> Self {
-        self.musical_time_reference = reference;
+        self.sample_loop = range;
         self
     }
 
-    /// Same immutable Sequence reference admitted during factory preparation.
-    pub const fn musical_time_reference(self) -> Option<mondrian_core::MusicalTimeReference> {
-        self.musical_time_reference
+    /// Playback cycle on this callback's project sample grid.
+    pub const fn sample_loop(self) -> Option<mondrian_core::AudioSampleLoop> {
+        self.sample_loop
+    }
+
+    pub(crate) const fn with_prepared_musical_timeline(
+        mut self,
+        timeline: Option<&'a mondrian_core::PreparedMusicalTimeline>,
+    ) -> Self {
+        self.prepared_musical_timeline = timeline;
+        self
+    }
+
+    /// The same immutable sample-grid map admitted during factory preparation.
+    pub const fn prepared_musical_timeline(
+        self,
+    ) -> Option<&'a mondrian_core::PreparedMusicalTimeline> {
+        self.prepared_musical_timeline
     }
 
     pub(crate) const fn has_root_window_admission(self) -> bool {
@@ -804,6 +963,18 @@ impl AudioProcessorProcessContext {
     /// Exact Sequence-domain block coordinates.
     pub const fn request(self) -> AudioRenderRequest {
         self.request
+    }
+
+    /// First sample on this processor's continuous execution grid.
+    pub const fn execution_start_sample(self) -> i64 {
+        self.execution_start_sample
+    }
+
+    /// Supply the execution coordinate for a block evaluated at a projected
+    /// project position.
+    pub(crate) const fn with_execution_start_sample(mut self, sample: i64) -> Self {
+        self.execution_start_sample = sample;
+        self
     }
 
     /// Exact consumer fact propagated with this original signal window.
@@ -887,7 +1058,7 @@ pub struct AudioProcessorOutputBus<'a> {
 pub struct AudioProcessorAuxiliaryOutputBusContract {
     /// Definition-owned stable identity, independent of presentation names.
     pub bus_key: String,
-    /// Exact layout; this host currently admits the render layout only.
+    /// Exact native channel layout for this output.
     pub channel_layout: AudioChannelLayout,
 }
 
@@ -899,75 +1070,67 @@ pub struct AudioProcessorAuxiliaryOutputContract {
 }
 
 impl AudioProcessorAuxiliaryOutputContract {
-    pub(crate) fn validate(
-        &self,
-        main_layout: AudioChannelLayout,
-    ) -> Result<(), AudioProcessorHostError> {
+    pub(crate) fn validate_keys(&self) -> Result<(), AudioProcessorHostError> {
         let mut keys = std::collections::BTreeSet::new();
         for bus in &self.buses {
             if bus.bus_key.trim().is_empty()
                 || bus.bus_key.len() > 128
                 || bus.bus_key.chars().any(char::is_control)
                 || !keys.insert(bus.bus_key.as_str())
-                || bus.channel_layout != main_layout
             {
                 return Err(AudioProcessorHostError::InvalidContract(
-                    "processor outputs require unique bounded keys and the exact render layout"
-                        .to_owned(),
+                    "processor outputs require unique bounded keys".to_owned(),
                 ));
             }
         }
         Ok(())
     }
+
+    /// Total native width of all ordered auxiliary output buses.
+    pub(crate) fn channel_count(&self) -> usize {
+        self.buses.iter().map(|bus| bus.channel_layout.channel_count()).sum()
+    }
 }
 
-/// Control-side native name independent of a bus's routing identity and layout.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AudioProcessorInputName {
-    /// Exact stable key in the auxiliary input contract.
-    pub bus_key: String,
-    /// Native text suitable for one control row.
-    pub name: String,
+pub use mondrian_core::{AudioProcessorPortName, NativeAudioPortNames};
+
+pub(crate) fn validate_main_input_label(name: Option<&str>) -> Result<(), AudioProcessorHostError> {
+    if name.is_some_and(|name| AudioProcessorPortName::normalized_name(name) != Some(name)) {
+        return Err(AudioProcessorHostError::InvalidContract(
+            "invalid main input presentation label".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
-impl AudioProcessorInputName {
-    /// Capture valid native text; absent or invalid names use the key in the UI.
-    pub fn capture(bus_key: impl Into<String>, name: &str) -> Option<Self> {
-        let name = name.trim();
-        Self::valid_name(name).then(|| Self { bus_key: bus_key.into(), name: name.to_owned() })
-    }
+pub(crate) fn validate_auxiliary_input_names(
+    names: &[AudioProcessorPortName],
+    contract: &AudioProcessorAuxiliaryInputContract,
+) -> Result<(), AudioProcessorHostError> {
+    validate_auxiliary_port_names(names, contract.buses.iter().map(|bus| bus.bus_key.as_str()))
+}
 
-    fn valid_name(name: &str) -> bool {
-        !name.trim().is_empty()
-            && name.len() <= 1024
-            && !name.chars().any(|character| {
-                character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')
-            })
+pub(crate) fn validate_auxiliary_port_names<'a>(
+    names: &[AudioProcessorPortName],
+    keys: impl ExactSizeIterator<Item = &'a str> + Clone,
+) -> Result<(), AudioProcessorHostError> {
+    if names.len() > keys.len() {
+        return Err(AudioProcessorHostError::InvalidContract(
+            "too many auxiliary port names".to_owned(),
+        ));
     }
-
-    pub(crate) fn validate_all(
-        names: &[Self],
-        contract: &AudioProcessorAuxiliaryInputContract,
-    ) -> Result<(), AudioProcessorHostError> {
-        if names.len() > contract.buses.len() {
+    let mut seen = std::collections::BTreeSet::new();
+    for name in names {
+        if !keys.clone().any(|key| key == name.bus_key)
+            || !seen.insert(name.bus_key.as_str())
+            || !AudioProcessorPortName::valid_name(&name.name)
+        {
             return Err(AudioProcessorHostError::InvalidContract(
-                "too many auxiliary input names".to_owned(),
+                "invalid auxiliary port presentation metadata".to_owned(),
             ));
         }
-        let mut keys = std::collections::BTreeSet::new();
-        for name in names {
-            if !contract.buses.iter().any(|bus| bus.bus_key == name.bus_key)
-                || !keys.insert(name.bus_key.as_str())
-                || !Self::valid_name(&name.name)
-            {
-                return Err(AudioProcessorHostError::InvalidContract(
-                    "invalid auxiliary input presentation metadata".to_owned(),
-                ));
-            }
-        }
-        Ok(())
     }
+    Ok(())
 }
 
 /// Complete immutable auxiliary-input contract of one prepared processor.
@@ -978,10 +1141,9 @@ pub struct AudioProcessorAuxiliaryInputContract {
 }
 
 impl AudioProcessorAuxiliaryInputContract {
-    pub(crate) fn validate(
-        &self,
-        main_layout: AudioChannelLayout,
-    ) -> Result<(), AudioProcessorHostError> {
+    /// Port identities are intrinsic to the processor. The schedule validates
+    /// the mix for each connected source against the bus's declared layout.
+    pub(crate) fn validate_keys(&self) -> Result<(), AudioProcessorHostError> {
         let mut keys = std::collections::BTreeSet::new();
         for bus in &self.buses {
             if bus.bus_key.trim().is_empty()
@@ -994,15 +1156,6 @@ impl AudioProcessorAuxiliaryInputContract {
                         .to_owned(),
                 ));
             }
-            if bus.channel_layout != main_layout
-                && mondrian_core::AudioChannelMixMatrix::standard(main_layout, bus.channel_layout)
-                    .is_err()
-            {
-                return Err(AudioProcessorHostError::InvalidContract(format!(
-                    "processor auxiliary bus {} has no standard mapping from {main_layout:?} to {:?}",
-                    bus.bus_key, bus.channel_layout
-                )));
-            }
         }
         Ok(())
     }
@@ -1014,10 +1167,15 @@ impl AudioProcessorAuxiliaryInputContract {
 /// auxiliary lookup is the stable extension point for sidechains; absent buses
 /// return `None` instead of being silently mixed into the main input.
 pub trait AudioProcessorAudioIo {
-    /// Borrow the admitted Note stream for this same process call. The empty
-    /// default preserves parameter/PCM-only consumers. Unsupported adapters
+    /// Report the processor's current tail after this successful native block.
+    /// The Session applies it to the original occurrence at the next causal boundary.
+    fn report_tail(&mut self, _tail: AudioProcessorTail) {}
+
+    /// Borrow the admitted performance stream for this same process call. The empty
+    /// default preserves parameter/PCM-only consumers. Events are in sample
+    /// order, and adapters preserve their order at equal offsets. Unsupported adapters
     /// must reject nonempty input before touching PCM or native DSP.
-    fn note_events(&self) -> &[crate::AudioNoteEvent] {
+    fn performance_events(&self) -> &[crate::AudioProcessorEvent] {
         &[]
     }
     /// Retain one copied completion within the prepared output capacity. True
@@ -1026,6 +1184,15 @@ pub trait AudioProcessorAudioIo {
     /// voice-capacity credit occurs here; the parent applies it after return.
     fn try_push_note_end(&mut self, _event: crate::AudioNoteEndEvent) -> bool {
         false
+    }
+    /// Retain the complete batch of performance events generated by this processor block.
+    /// A refusal retains nothing. Inspect the batch length before consuming it.
+    /// Retained notes are provisional until the process call succeeds.
+    fn try_push_generated_events(
+        &mut self,
+        notes: &mut dyn ExactSizeIterator<Item = crate::AudioGeneratedEvent>,
+    ) -> bool {
+        notes.len() == 0
     }
     /// Negotiated main-bus layout.
     fn main_layout(&self) -> AudioChannelLayout;

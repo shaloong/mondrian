@@ -19,10 +19,12 @@ use mondrian_export::{
     ExportExecutionResourcePolicy, ExportQueueDiagnostics,
     EXPORT_HETEROGENEOUS_ROUTE_CONTRACT_LOGICAL_BYTES,
 };
-use mondrian_media::{HwDeviceContextPoolPolicy, PreviewSeekIndexCachePolicy};
+use mondrian_media::{
+    HwDeviceContextPoolPolicy, PreviewDecodeCpuBudget, PreviewSeekIndexCachePolicy,
+};
 use mondrian_platform::{
     ExecutionMemoryProbe, PhysicalMemoryCapacityProbe, ProcessMemoryProbeResult,
-    ProcessMemoryScope, SystemMemoryProbeResult, SystemPlatformService,
+    ProcessMemoryScope, SystemMemoryProbe, SystemMemoryProbeResult, SystemPlatformService,
 };
 #[cfg(test)]
 use mondrian_playback::MAX_BOUNDED_VIDEO_PREROLL_FRAMES;
@@ -30,7 +32,7 @@ use mondrian_playback::{PreviewFrameStoreConfig, PreviewResolutionScale};
 use mondrian_renderer::{
     GpuVisualFrameExecutionResourceGrant, HeterogeneousCpuPrefixBatchGrant,
     HeterogeneousGpuResourceGrant, PreparedVisualProgramCacheConfig,
-    RenderGpuOutputExecutionResourceGrant, TimelineCpuWorkingSetGrant,
+    RenderGpuOutputExecutionResourceGrant, TimelineCpuExecutionPolicy, TimelineCpuWorkingSetGrant,
     ViewerGpuExecutionResourceGrant, ViewerGpuExecutionRuntime,
 };
 
@@ -83,12 +85,24 @@ pub(crate) struct MachineResourceProfile {
 }
 
 impl MachineResourceProfile {
+    #[cfg(test)]
     pub(crate) fn from_capacity(
         installed_memory_bytes: Option<u64>,
         logical_cpu_count: usize,
     ) -> Self {
+        Self::from_memory_observations(installed_memory_bytes, None, logical_cpu_count)
+    }
+
+    fn from_memory_observations(
+        installed_memory_bytes: Option<u64>,
+        os_visible_memory_bytes: Option<u64>,
+        logical_cpu_count: usize,
+    ) -> Self {
         const GIB: u64 = 1024 * 1024 * 1024;
-        let class = match installed_memory_bytes {
+        let installed_memory_bytes = installed_memory_bytes.filter(|&bytes| bytes != 0);
+        let capacity =
+            installed_memory_bytes.or(os_visible_memory_bytes.filter(|&bytes| bytes != 0));
+        let class = match capacity {
             Some(bytes) if bytes >= 32 * GIB => MachineResourceClass::Professional,
             Some(bytes) if bytes >= 16 * GIB => MachineResourceClass::Standard,
             Some(bytes) if bytes >= 8 * GIB => MachineResourceClass::MinimumSupported,
@@ -112,12 +126,19 @@ impl Default for MachineResourceProfile {
 }
 
 impl MachineResourceProfile {
-    /// Detect reliable physical-memory capacity where the platform Adapter
-    /// exposes it. Unsupported platforms remain explicitly conservative.
+    /// Detect machine capacity from firmware or the OS physical-memory lower bound.
     fn detect() -> Self {
-        let memory = SystemPlatformService.physical_memory_capacity();
-        Self::from_capacity(
-            memory.installed_physical_bytes,
+        let installed = SystemPlatformService.physical_memory_capacity().installed_physical_bytes;
+        // Firmware discovery may be denied while the OS still reports a
+        // usable capacity. Keep the lower bound separate from installed RAM.
+        let os_visible = if installed.is_none_or(|bytes| bytes == 0) {
+            SystemPlatformService.current_system_memory().total_physical_bytes
+        } else {
+            None
+        };
+        Self::from_memory_observations(
+            installed,
+            os_visible,
             std::thread::available_parallelism().ok().map(usize::from).unwrap_or(1),
         )
     }
@@ -1863,7 +1884,10 @@ fn derive_decision(
             effect_cache: PreviewEffectCacheDecision {
                 max_entries: (effect_cache_entries / cache_divisor).max(1),
                 max_bytes: (effect_cache_bytes / cache_divisor).max(1),
-                max_working_bytes: effect_working_bytes,
+                max_working_bytes: active_effect_cpu_working_bytes(
+                    profile.class,
+                    effect_working_bytes,
+                ),
                 max_processor_instances: effect_processor_instances,
                 max_processor_bytes: effect_processor_bytes,
                 max_gpu_plan_entries: (effect_gpu_plan_entries / cache_divisor).max(1),
@@ -1959,6 +1983,21 @@ fn effect_processor_residency(
     )
 }
 
+fn active_effect_cpu_working_bytes(class: MachineResourceClass, base_bytes: usize) -> usize {
+    match class {
+        MachineResourceClass::Standard | MachineResourceClass::Professional => {
+            // A full-depth OpenFX call can hold six RGBA32F planes across
+            // input, IPC, device and graph output. The same active ledger
+            // charges the worker and controls (~58 MiB for the 4K Gain probes).
+            // This floor grants no additional idle residency or GPU cache.
+            let size = mondrian_core::Resolution::DCI4K;
+            let plane = size.width as usize * size.height as usize * size_of::<[f32; 4]>();
+            base_bytes.max(6 * plane + 64 * MIB)
+        }
+        _ => base_bytes,
+    }
+}
+
 fn preview_heterogeneous_effect_execution_decision(
     class: MachineResourceClass,
     effect_working_bytes: usize,
@@ -1978,16 +2017,17 @@ fn preview_heterogeneous_effect_execution_decision(
         MachineResourceClass::Standard => 768 * MIB as u64,
         MachineResourceClass::Professional => 1_280 * MIB as u64,
     };
+    let active_cpu_effect_bytes = active_effect_cpu_working_bytes(class, effect_working_bytes);
     let effect_working_bytes = effect_working_bytes as u64;
     PreviewHeterogeneousEffectExecutionDecision {
         cpu_prefix: HeterogeneousCpuPrefixBatchGrant::new(
             EffectExecutionSessionConfig {
                 max_processor_instances,
                 max_processor_bytes,
-                ..EffectExecutionSessionConfig::uncached(effect_working_bytes as usize)
+                ..EffectExecutionSessionConfig::uncached(active_cpu_effect_bytes)
             },
             EffectGraphExecutionBudget::new(
-                effect_working_bytes,
+                active_cpu_effect_bytes as u64,
                 effect_working_bytes,
                 effect_working_bytes,
                 PREVIEW_HETEROGENEOUS_MAX_MATERIALIZATIONS,
@@ -2000,7 +2040,8 @@ fn preview_heterogeneous_effect_execution_decision(
             effect_working_bytes,
             effect_working_bytes,
             PREVIEW_HETEROGENEOUS_MAX_MATERIALIZATIONS as u64,
-            0,
+            // One status word per materialization. Preview never reads back a raster.
+            PREVIEW_HETEROGENEOUS_MAX_MATERIALIZATIONS as u64 * std::mem::size_of::<u32>() as u64,
         ),
     }
 }
@@ -2148,6 +2189,14 @@ fn export_gpu_visual_active_grant(
     GpuVisualFrameExecutionResourceGrant::new(max_active_bytes, max_active_textures)
 }
 
+/// Keep the full compositor pool. Source callbacks may use lanes outside
+/// the native processor grant while that processor waits for its input.
+pub(super) fn visual_processor_policy(
+    policy: TimelineCpuExecutionPolicy,
+) -> TimelineCpuExecutionPolicy {
+    policy.with_processor_thread_limit(crate::openfx_effect::OPENFX_CALLBACK_LIMIT)
+}
+
 fn export_resource_policy(
     class: MachineResourceClass,
     cache_divisor: usize,
@@ -2264,6 +2313,7 @@ fn export_resource_policy(
     };
     let (effect_processor_instances, effect_processor_bytes) =
         effect_processor_residency(class, effect_working_bytes, native_residency_divisor);
+    let cpu_composite_working_set = cpu_composite_working_set_grant(class);
     ExportExecutionResourcePolicy {
         // Realtime Preview/Audio owns GPU priority. An admitted explicit
         // Export remains live, but equivalent CPU-capable visual work must not
@@ -2271,6 +2321,10 @@ fn export_resource_policy(
         opportunistic_gpu_acceleration: !realtime,
         ffmpeg_filter_threads: cpu_parallelism.clamp(1, 8),
         ffmpeg_codec_threads: cpu_parallelism.clamp(1, 8),
+        visual_decoder_threads_per_session: PreviewDecodeCpuBudget::for_available_parallelism(
+            cpu_parallelism,
+        )
+        .max_decoder_threads_per_worker,
         // Reachable-closure and per-frame working limits are correctness
         // admission grants, not optional residency. Pressure may delay the
         // next attempt and trim caches, but cannot make the same valid Export
@@ -2281,10 +2335,24 @@ fn export_resource_policy(
         lut_cache_bytes: (lut_cache_bytes / cache_divisor).max(1),
         effect_cache_entries: (effect_cache_entries / cache_divisor).max(1),
         effect_cache_bytes: (effect_cache_bytes / cache_divisor).max(1),
-        effect_working_bytes,
+        effect_working_bytes: active_effect_cpu_working_bytes(class, effect_working_bytes),
+        effect_gpu_working_bytes: effect_working_bytes,
+        temporal_working_source_bytes: match class {
+            MachineResourceClass::BelowMinimum => 0,
+            MachineResourceClass::UnknownConservative | MachineResourceClass::MinimumSupported => {
+                32 * MIB
+            }
+            MachineResourceClass::Standard => 64 * MIB,
+            MachineResourceClass::Professional => 128 * MIB,
+        } / cache_divisor,
         effect_processor_instances,
         effect_processor_bytes,
-        cpu_composite_working_set: cpu_composite_working_set_grant(class),
+        cpu_composite_working_set,
+        cpu_visual_execution: visual_processor_policy(
+            TimelineCpuExecutionPolicy::for_available_parallelism(cpu_parallelism),
+        ),
+        image_encode_ahead_bytes: (cpu_composite_working_set.max_active_bytes / 8) as usize
+            / cache_divisor,
         effect_gpu_plan_entries: (effect_gpu_plan_entries / cache_divisor).max(1),
         effect_gpu_plan_bytes: (effect_gpu_plan_bytes / cache_divisor).max(1),
         heterogeneous_route_contract_entries,
@@ -2309,6 +2377,7 @@ fn export_resource_policy(
             (audio_source_bytes / cache_divisor).max(1),
             (audio_decoder_sessions / cache_divisor).max(1),
         ),
+        audio_pcm_write_ahead: !realtime && cpu_parallelism > 1,
         audio_runtime_grant: audio_runtime_resource_grant(class),
     }
 }
@@ -2482,6 +2551,26 @@ mod tests {
     }
 
     #[test]
+    fn os_visible_capacity_classifies_without_claiming_installed_ram() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let visible = 16 * GIB - 1;
+        let fallback = MachineResourceProfile::from_memory_observations(None, Some(visible), 8);
+        assert_eq!(fallback.class, MachineResourceClass::MinimumSupported);
+        assert_eq!(fallback.installed_memory_bytes, None);
+
+        let decision = ExecutionResourceCoordinator::new(fallback).decision();
+        assert!(decision.preview.effect_cache.max_processor_instances > 0);
+
+        let exact =
+            MachineResourceProfile::from_memory_observations(Some(16 * GIB), Some(visible), 8);
+        assert_eq!(exact.class, MachineResourceClass::Standard);
+        assert_eq!(exact.installed_memory_bytes, Some(16 * GIB));
+
+        let unknown = MachineResourceProfile::from_memory_observations(None, Some(0), 8);
+        assert_eq!(unknown.class, MachineResourceClass::UnknownConservative);
+    }
+
+    #[test]
     fn unknown_capacity_is_fail_safe_minimum() {
         let profile = MachineResourceProfile::from_capacity(None, 0);
         assert_eq!(profile.class, MachineResourceClass::UnknownConservative);
@@ -2562,6 +2651,36 @@ mod tests {
             unavailable.preview.viewer_gpu.grant.max_active_texture_bytes(),
             384 * MIB_U64
         );
+    }
+
+    #[test]
+    fn dci_float_effects_share_active_capacity_across_preview_and_export() {
+        let size = mondrian_core::Resolution::DCI4K;
+        let pixels = size.width as usize * size.height as usize;
+        // Include a worker, just as the device-backed invocation does. A
+        // raster-only check would also pass with the old UHD grant.
+        let peak = 6 * pixels * size_of::<[f32; 4]>() + 58 * MIB;
+        for class in [
+            MachineResourceClass::Standard,
+            MachineResourceClass::Professional,
+        ] {
+            let coordinator = ExecutionResourceCoordinator::new(profile(class));
+            let nominal = coordinator.decision();
+            let active = nominal.preview.effect_cache.max_working_bytes;
+            assert!(active >= peak);
+            for decision in [
+                nominal,
+                coordinator.observe_pressure(ExecutionResourcePressure::Critical),
+            ] {
+                let route = decision.preview.heterogeneous_effects;
+                assert_eq!(decision.preview.effect_cache.max_working_bytes, active);
+                assert_eq!(
+                    route.cpu_prefix_grant().effect_session().max_working_bytes,
+                    active
+                );
+                assert_eq!(decision.export.resource_policy.effect_working_bytes, active);
+            }
+        }
     }
 
     #[test]
@@ -2663,7 +2782,12 @@ mod tests {
             minimum_gpu.max_device_bytes() >= UHD_CPU_PREFIX_RETAINED_BYTES,
             "the GPU suffix must retain both sides of one point-effect pass"
         );
-        assert_eq!(minimum_gpu.max_readback_bytes(), 0);
+        assert_eq!(
+            minimum_gpu.max_readback_bytes(),
+            minimum_gpu.max_device_materializations() * std::mem::size_of::<u32>() as u64,
+            "each possible native materialization may return one validation word"
+        );
+        assert!(minimum_gpu.max_readback_bytes() < UHD_RGBA_F32_FRAME_BYTES);
 
         assert!(
             standard
@@ -2759,8 +2883,8 @@ mod tests {
 
     #[test]
     fn pressure_trims_export_residency_without_shrinking_correctness_grants() {
-        let coordinator =
-            ExecutionResourceCoordinator::new(profile(MachineResourceClass::MinimumSupported));
+        let machine = profile(MachineResourceClass::MinimumSupported);
+        let coordinator = ExecutionResourceCoordinator::new(machine);
         let nominal = coordinator.decision();
         let elevated = coordinator.observe_pressure(ExecutionResourcePressure::Elevated);
 
@@ -2779,6 +2903,24 @@ mod tests {
         assert_eq!(
             elevated.export.resource_policy.cpu_composite_working_set,
             nominal.export.resource_policy.cpu_composite_working_set
+        );
+        assert_eq!(
+            elevated.export.resource_policy.cpu_visual_execution,
+            nominal.export.resource_policy.cpu_visual_execution
+        );
+        assert_eq!(
+            nominal.export.resource_policy.cpu_visual_execution,
+            TimelineCpuExecutionPolicy::for_available_parallelism(machine.logical_cpu_count)
+                .with_processor_thread_limit(crate::openfx_effect::OPENFX_CALLBACK_LIMIT)
+        );
+        assert_eq!(
+            nominal.export.resource_policy.visual_decoder_threads_per_session,
+            PreviewDecodeCpuBudget::for_available_parallelism(machine.logical_cpu_count)
+                .max_decoder_threads_per_worker,
+        );
+        assert_eq!(
+            elevated.export.resource_policy.visual_decoder_threads_per_session,
+            nominal.export.resource_policy.visual_decoder_threads_per_session,
         );
         assert_eq!(
             elevated.preview.cpu_composite_working_set,
@@ -2937,6 +3079,16 @@ mod tests {
     }
 
     #[test]
+    fn pcm_write_ahead_yields_to_realtime_and_single_core_exports() {
+        let policy = |realtime, cpus| {
+            export_resource_policy(MachineResourceClass::Standard, 1, 1, realtime, cpus)
+        };
+        assert!(!policy(false, 1).audio_pcm_write_ahead);
+        assert!(!policy(true, 4).audio_pcm_write_ahead);
+        assert!(policy(false, 4).audio_pcm_write_ahead);
+    }
+
+    #[test]
     fn eight_sixteen_and_thirty_two_gib_classes_publish_explicit_audio_budgets() {
         let minimum =
             ExecutionResourceCoordinator::new(profile(MachineResourceClass::MinimumSupported))
@@ -2981,10 +3133,28 @@ mod tests {
         assert_eq!(standard.preview.effect_cache.max_bytes, 192 * MIB);
         assert_eq!(professional.preview.effect_cache.max_bytes, 384 * MIB);
         assert_eq!(minimum.preview.effect_cache.max_working_bytes, 256 * MIB);
-        assert_eq!(standard.preview.effect_cache.max_working_bytes, 384 * MIB);
+        let standard_effect_working_bytes = standard.preview.effect_cache.max_working_bytes;
+        // Both tiers must admit the measured full-depth UHD working set.
+        assert!(standard_effect_working_bytes >= 832 * MIB);
+        let standard_route = standard.preview.heterogeneous_effects;
         assert_eq!(
-            professional.preview.effect_cache.max_working_bytes,
-            768 * MIB
+            standard_route.cpu_prefix_grant().effect_session().max_working_bytes,
+            standard_effect_working_bytes
+        );
+        assert_eq!(
+            standard.export.resource_policy.effect_working_bytes,
+            standard_effect_working_bytes
+        );
+        assert_eq!(
+            standard_route.gpu_continuation_grant().max_device_bytes(),
+            standard.export.resource_policy.effect_gpu_working_bytes as u64
+        );
+        assert_eq!(
+            standard.export.resource_policy.effect_gpu_working_bytes,
+            384 * MIB
+        );
+        assert!(
+            professional.preview.effect_cache.max_working_bytes >= standard_effect_working_bytes
         );
         assert_eq!(minimum.preview.effect_cache.max_gpu_plan_entries, 16);
         assert_eq!(standard.preview.effect_cache.max_gpu_plan_bytes, 2 * MIB);
@@ -4160,7 +4330,10 @@ mod tests {
                     ..ExecutionResourceDemandSnapshot::default()
                 });
         let policy = decision.preview.effect_cache;
-        assert_eq!(policy.max_working_bytes, 768 * MIB);
+        assert_eq!(
+            policy.max_working_bytes,
+            decision.export.resource_policy.effect_working_bytes
+        );
         assert_eq!(
             (policy.max_processor_instances, policy.max_processor_bytes),
             (8, 384 * MIB)

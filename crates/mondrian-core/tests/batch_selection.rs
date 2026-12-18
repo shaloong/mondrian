@@ -846,12 +846,12 @@ fn canonical_paste_preserves_bounded_float_endpoints_and_wide_hold_integers() {
         ),
     ] {
         let groups: Vec<_> = values
-            .iter()
+            .into_iter()
             .enumerate()
             .map(|(index, value)| {
                 vec![Keyframe::from_preset(
                     TimelineTime::new(index as i64, 7).expect("time"),
-                    *value,
+                    value,
                     mode,
                 )]
             })

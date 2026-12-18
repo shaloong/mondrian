@@ -5,16 +5,17 @@ use super::{CurvePoint, HIT_RADIUS, MIN_POINT_GAP, PADDING};
 pub(super) fn normalize_points(
     mut points: Vec<CurvePoint>,
     author_values: bool,
+    anchored_endpoints: bool,
 ) -> Vec<CurvePoint> {
     points.retain(|point| point.x.is_finite() && point.y.is_finite());
-    if points.is_empty() {
-        points.push(CurvePoint::new(0.0, 0.0));
-        points.push(CurvePoint::new(1.0, 1.0));
-    } else if points.len() == 1 {
-        let y = points[0].y;
-        points.clear();
-        points.push(CurvePoint { x: 0.0, y });
-        points.push(CurvePoint { x: 1.0, y });
+    if anchored_endpoints {
+        if points.is_empty() {
+            points.push(CurvePoint::new(0.0, 0.0));
+            points.push(CurvePoint::new(1.0, 1.0));
+        } else if points.len() == 1 {
+            let y = points[0].y;
+            points = vec![CurvePoint { x: 0.0, y }, CurvePoint { x: 1.0, y }];
+        }
     }
     points.iter_mut().for_each(|point| {
         point.x = point.x.clamp(0.0, 1.0);
@@ -23,11 +24,10 @@ pub(super) fn normalize_points(
         }
     });
     points.sort_by(|a, b| a.x.total_cmp(&b.x));
-    if let Some(first) = points.first_mut() {
-        first.x = 0.0;
-    }
-    if let Some(last) = points.last_mut() {
-        last.x = 1.0;
+    if anchored_endpoints {
+        points[0].x = 0.0;
+        let last = points.len() - 1;
+        points[last].x = 1.0;
     }
     points
 }
@@ -409,6 +409,7 @@ mod tests {
                 CurvePoint { x: 0.4, y: -1.0 },
             ],
             false,
+            true,
         );
 
         assert_eq!(
@@ -423,7 +424,7 @@ mod tests {
 
     #[test]
     fn normalize_points_expands_single_point_to_flat_curve() {
-        let points = normalize_points(vec![CurvePoint::new(0.4, 0.65)], false);
+        let points = normalize_points(vec![CurvePoint::new(0.4, 0.65)], false, true);
 
         assert_eq!(
             points,

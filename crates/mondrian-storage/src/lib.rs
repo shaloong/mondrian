@@ -7,6 +7,7 @@
 //! regenerable media caches.
 
 use anyhow::Context;
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -18,8 +19,9 @@ use std::os::windows::fs::OpenOptionsExt as WindowsOpenOptionsExt;
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
@@ -324,6 +326,53 @@ pub struct OwnedPublicationDirectory {
     identity: ObjectIdentity,
     owns_path: bool,
     retain_source_on_failure: bool,
+    file_sync: Option<BackgroundFileSync>,
+}
+
+const FILE_SYNC_WORKERS: usize = 4;
+
+struct BackgroundFileSync {
+    sender: mpsc::SyncSender<(PathBuf, File)>,
+    workers: Vec<JoinHandle<anyhow::Result<()>>>,
+}
+
+impl BackgroundFileSync {
+    fn start() -> Self {
+        // Only an idle worker can accept a file. A busy pool leaves it to
+        // the publication barrier, without blocking the producer.
+        let (sender, receiver) = mpsc::sync_channel::<(PathBuf, File)>(0);
+        let receiver = Arc::new(Mutex::new(receiver));
+        let workers = (0..FILE_SYNC_WORKERS)
+            .filter_map(|_| {
+                let receiver = Arc::clone(&receiver);
+                thread::Builder::new()
+                    .name("mondrian-file-sync".into())
+                    .spawn(move || loop {
+                        let next = receiver.lock().expect("file sync receiver").recv();
+                        let Ok((path, file)) = next else {
+                            return Ok(());
+                        };
+                        file.sync_all()
+                            .with_context(|| format!("failed to synchronize {}", path.display()))?;
+                    })
+                    .ok()
+            })
+            .collect();
+        Self { sender, workers }
+    }
+
+    fn finish(self) -> anyhow::Result<()> {
+        drop(self.sender);
+        let mut result = Ok(());
+        for worker in self.workers {
+            let joined = worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("background publication file sync worker panicked"))
+                .and_then(|result| result);
+            result = result.and(joined);
+        }
+        result
+    }
 }
 
 /// Identity-bound reservation temporarily released to an external writer.
@@ -568,6 +617,7 @@ impl OwnedPublicationDirectory {
                         identity,
                         owns_path: true,
                         retain_source_on_failure: false,
+                        file_sync: None,
                     });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -585,6 +635,25 @@ impl OwnedPublicationDirectory {
         &self.path
     }
 
+    /// Give an idle worker a completed direct child to synchronize.
+    ///
+    /// Publication still synchronizes the complete tree. Any error from an
+    /// accepted synchronization is reported before the target is named.
+    pub fn schedule_file_sync(&mut self, name: &OsStr) {
+        if Path::new(name).file_name() != Some(name) || self.revalidate_namespace().is_err() {
+            return;
+        }
+        let path = self.path.join(name);
+        let Ok(file) = open_direct_exclusive_file(&path) else {
+            return;
+        };
+        if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+            return;
+        }
+        let sync = self.file_sync.get_or_insert_with(BackgroundFileSync::start);
+        let _ = sync.sender.try_send((path, file));
+    }
+
     /// Preserve the validated staging tree after a pre-namespace failure.
     pub fn preserve_source_on_before_namespace_failure(mut self) -> Self {
         self.retain_source_on_failure = true;
@@ -595,6 +664,9 @@ impl OwnedPublicationDirectory {
     pub fn publish_create_new(
         mut self,
     ) -> Result<DirectoryPublicationEvidence, DirectoryPublicationFailure> {
+        if let Some(sync) = self.file_sync.take() {
+            sync.finish().context("failed to synchronize a staged publication file")?;
+        }
         self.revalidate_namespace().map_err(|error| {
             DirectoryPublicationFailure::BeforeNamespace(
                 error.context("failed to revalidate populated-directory staging identity"),
@@ -675,6 +747,9 @@ impl OwnedPublicationDirectory {
 
 impl Drop for OwnedPublicationDirectory {
     fn drop(&mut self) {
+        if let Some(sync) = self.file_sync.take() {
+            let _ = sync.finish();
+        }
         if !self.retain_source_on_failure {
             self.cleanup_if_still_owned();
         }
@@ -700,6 +775,7 @@ fn validate_absent_target(target: &Path) -> Result<(), DirectoryPublicationFailu
 
 fn sync_directory_tree(directory: &Path) -> Result<(), DirectoryPublicationFailure> {
     let entries = fs::read_dir(directory)?.collect::<Result<Vec<_>, _>>()?;
+    let mut files = Vec::new();
     for entry in entries {
         let path = entry.path();
         let file_type = entry.file_type()?;
@@ -714,7 +790,7 @@ fn sync_directory_tree(directory: &Path) -> Result<(), DirectoryPublicationFailu
         if file_type.is_dir() {
             sync_directory_tree(&path)?;
         } else if file_type.is_file() {
-            sync_publication_file(&path)?;
+            files.push(path);
         } else {
             return Err(DirectoryPublicationFailure::BeforeNamespace(
                 anyhow::anyhow!(
@@ -724,8 +800,43 @@ fn sync_directory_tree(directory: &Path) -> Result<(), DirectoryPublicationFailu
             ));
         }
     }
+    sync_publication_files(&files)?;
     sync_publication_staging_directory(directory)?;
     Ok(())
+}
+
+fn sync_publication_files(files: &[PathBuf]) -> std::io::Result<()> {
+    if files.len() < FILE_SYNC_WORKERS {
+        return files.iter().try_for_each(|path| sync_publication_file(path));
+    }
+
+    let next = AtomicUsize::new(0);
+    let sync_files = || {
+        std::iter::from_fn(|| files.get(next.fetch_add(1, Ordering::Relaxed))).try_for_each(
+            |path| {
+                sync_publication_file(path).inspect_err(|_| {
+                    // Closed admission still leaves the caller responsible for joining in-flight syncs.
+                    next.store(files.len(), Ordering::Relaxed);
+                })
+            },
+        )
+    };
+    // Include the caller in the bound. If an extra thread cannot start,
+    // the remaining workers still consume the same queue.
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (1..FILE_SYNC_WORKERS)
+            .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, sync_files).ok())
+            .collect();
+        let mut result = sync_files();
+        for worker in workers {
+            let joined = worker
+                .join()
+                .map_err(|_| std::io::Error::other("publication file sync worker panicked"))
+                .and_then(|result| result);
+            result = result.and(joined);
+        }
+        result
+    })
 }
 
 #[cfg(windows)]
@@ -1916,20 +2027,97 @@ mod tests {
         let target = root.join("frames");
         let staging =
             OwnedPublicationDirectory::create_sibling(&target, "sequence").expect("staging");
-        fs::write(staging.path().join("frame-000001.png"), b"frame-one").expect("write frame");
+        let frames = [b"first", b"other", b"third", b"final"];
+        for (index, bytes) in frames.iter().enumerate() {
+            fs::write(staging.path().join(format!("frame-{index}.png")), bytes)
+                .expect("write frame");
+        }
         fs::write(staging.path().join("manifest.json"), b"{}").expect("write manifest");
 
         let evidence = staging.publish_create_new().expect("publish directory");
 
         assert_eq!(evidence.path(), target);
-        assert_eq!(
-            fs::read(target.join("frame-000001.png")).expect("published frame"),
-            b"frame-one"
-        );
+        for (index, bytes) in frames.iter().enumerate() {
+            assert_eq!(
+                fs::read(target.join(format!("frame-{index}.png"))).unwrap(),
+                *bytes
+            );
+        }
         assert_eq!(
             fs::read(target.join("manifest.json")).expect("published manifest"),
             b"{}"
         );
+    }
+
+    #[test]
+    fn file_sync_batch_rejects_missing_member() {
+        let root = unique_root("publication-sync-missing-member");
+        let files = (0..8).map(|index| root.join(index.to_string())).collect::<Vec<_>>();
+        for path in &files[..files.len() - 1] {
+            fs::write(path, b"publication payload").expect("staging member");
+        }
+
+        let error = sync_publication_files(&files).expect_err("missing staging member");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn background_sync_error_prevents_namespace_publication() {
+        let root = unique_root("publication-background-sync-failure");
+        let target = root.join("frames");
+        let mut staging =
+            OwnedPublicationDirectory::create_sibling(&target, "sequence").expect("staging");
+        let staged_file = staging.path().join("frame.exr");
+        fs::write(&staged_file, b"staged image").expect("frame");
+        let (sender, _receiver) = mpsc::sync_channel(0);
+        staging.file_sync = Some(BackgroundFileSync {
+            sender,
+            workers: vec![thread::spawn(|| {
+                Err(std::io::Error::other("sync failed").into())
+            })],
+        });
+
+        let error = staging
+            .preserve_source_on_before_namespace_failure()
+            .publish_create_new()
+            .expect_err("failed background sync must surface even if a later sync could succeed");
+        assert!(matches!(
+            error,
+            DirectoryPublicationFailure::BeforeNamespace(_)
+        ));
+        assert!(!target.exists());
+        assert_eq!(
+            fs::read(staged_file).expect("recoverable frame"),
+            b"staged image"
+        );
+    }
+
+    #[test]
+    fn staging_drop_joins_background_sync_before_removal() {
+        let root = unique_root("publication-background-sync-drop");
+        let target = root.join("frames");
+        let mut staging =
+            OwnedPublicationDirectory::create_sibling(&target, "sequence").expect("staging");
+        let staging_path = staging.path().to_owned();
+        let staged_file = staging_path.join("frame.exr");
+        fs::write(&staged_file, b"staged image").expect("frame");
+        let (sender, receiver) = mpsc::sync_channel(0);
+        let (observed, completed) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            // Wait for the owner to close the admission lane.
+            assert!(receiver.recv().is_err());
+            observed.send(fs::read(staged_file)).expect("record staged frame");
+            Ok(())
+        });
+        staging.file_sync = Some(BackgroundFileSync { sender, workers: vec![worker] });
+
+        drop(staging);
+        assert_eq!(
+            completed.try_recv().expect("joined worker").expect("frame exists"),
+            b"staged image"
+        );
+        assert!(!staging_path.exists());
+        assert!(!target.exists());
     }
 
     #[test]

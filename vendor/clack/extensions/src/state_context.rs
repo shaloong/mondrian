@@ -87,7 +87,7 @@ mod plugin {
     unsafe extern "C" fn load<P>(
         plugin: *const clap_plugin,
         stream: *const clap_istream,
-        context: clap_plugin_state_context_type,
+        context: u32,
     ) -> bool
     where
         for<'a> P: Plugin<MainThread<'a>: PluginStateContextImpl>,
@@ -111,7 +111,7 @@ mod plugin {
     unsafe extern "C" fn save<P>(
         plugin: *const clap_plugin,
         stream: *const clap_ostream,
-        context: clap_plugin_state_context_type,
+        context: u32,
     ) -> bool
     where
         for<'a> P: Plugin<MainThread<'a>: PluginStateContextImpl>,
@@ -148,11 +148,11 @@ pub enum StateContextType {
 }
 
 impl StateContextType {
-    /// Returns the [`StateContextType`] from its raw, C-FFI compatible representation.
+    /// Returns the [`StateContextType`] from the CLAP callback's `uint32_t` argument.
     ///
     /// If the given value doesn't match a known [`StateContextType`], this returns `None` instead.
     #[inline]
-    pub fn from_raw(raw: clap_plugin_state_context_type) -> Option<Self> {
+    pub fn from_raw(raw: u32) -> Option<Self> {
         match raw {
             CLAP_STATE_CONTEXT_FOR_PRESET => Some(Self::ForPreset),
             CLAP_STATE_CONTEXT_FOR_DUPLICATE => Some(Self::ForDuplicate),
@@ -163,7 +163,7 @@ impl StateContextType {
 
     /// Returns this [`StateContextType`] as its raw, C-FFI compatible representation.
     #[inline]
-    pub fn to_raw(self) -> clap_plugin_state_context_type {
+    pub fn to_raw(self) -> u32 {
         self as u32
     }
 }

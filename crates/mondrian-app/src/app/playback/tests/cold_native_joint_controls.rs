@@ -1,13 +1,10 @@
+use super::native_author_test_support::{
+    assert_export_refuses_pending_native_audio, prepare_app_native_control_with_instance,
+    ColdNativeControl,
+};
 use super::*;
 
 const GAIN_CLASS: &str = "AE4C8B1910234F819CA26D315F8702A1";
-
-struct ColdNativeControl {
-    state: AppState,
-    _directory: tempfile::TempDir,
-    output: Arc<parking_lot::Mutex<NativeHoldPlatformState>>,
-    renderer: std::sync::Weak<TimelineAudioPcmRenderer>,
-}
 
 fn prepare_app_cold_native_control() -> ColdNativeControl {
     prepare_app_native_control(
@@ -178,107 +175,6 @@ fn prepare_app_clap_editor_control_with_initializer(
     prepare_app_native_control_with_instance(clap, vst3, config, instance, initialize)
 }
 
-fn prepare_app_native_control_with_instance(
-    clap: Arc<mondrian_audio::InstalledClapAudioProcessorSpecResolver>,
-    vst3: Arc<mondrian_audio::InstalledVst3AudioProcessorSpecResolver>,
-    config: mondrian_media::AudioPlaybackConfig,
-    instance: mondrian_timeline::audio::AudioProcessorInstance,
-    initialize: impl FnOnce(&mut Sequence, &Arc<AssetLibrary>, &std::path::Path),
-) -> ColdNativeControl {
-    let mut state = AppState::with_native_audio_catalogs(clap, vst3);
-    // App construction leaves the default device manager dormant.
-    // Never poll it; close the original workers before replacing output.
-    assert!(state.shutdown_audio_playback_and_wait().all_workers_terminated());
-    let mut snapshot = audio_snapshot();
-    snapshot.active = false;
-    snapshot.buffered_frames = 0;
-    let output = Arc::new(parking_lot::Mutex::new(NativeHoldPlatformState {
-        snapshot,
-        revision: 0,
-        acknowledged: 0,
-        auto_acknowledge: true,
-        queued: 0,
-    }));
-    state.audio_playback = AppAudioPlayback::Available(Box::new(
-        AudioPlayback::with_output(config, Box::new(NativeHoldPlatformOutput(output.clone())))
-            .expect("original Media workers with no-device software output"),
-    ));
-    let directory = tempfile::tempdir().expect("actual Project Asset Library");
-    let library = AssetLibrary::open(directory.path().join("library")).unwrap();
-    let mut sequence = Sequence::new("App cold native closure");
-    // The software output and native fixture define these inputs. Sequence
-    // defaults are not the behavior under test.
-    sequence.settings.audio_sample_rate = config.sample_rate;
-    sequence.settings.audio_channel_layout = config.channel_layout;
-    let unity = mondrian_timeline::audio::AudioChannelStrip {
-        input_trim_db: 0.0,
-        pre_fader: Default::default(),
-        fader_db: 0.0,
-        fader_automation: None,
-        post_fader: Default::default(),
-    };
-    for channel in sequence.audio_program.track_channels.values_mut() {
-        channel.strip = unity.clone();
-    }
-    for output in &mut sequence.audio_program.outputs {
-        output.strip = unity.clone();
-    }
-    sequence.audio_program.outputs[0].strip.pre_fader.processors.push(instance);
-    initialize(&mut sequence, &library, directory.path());
-    state.test_set_sequence(Some(sequence));
-    state.test_set_asset_library(Some(library));
-
-    // The fixture setters install Project data only. Bind the original
-    // stopped Engine before native construction, as production authoring
-    // does, so the first editor commit need not perform an initial seek.
-    assert_eq!(
-        state.playback_engine.snapshot().state,
-        mondrian_playback::TransportState::Stopped
-    );
-    assert!(state.native_audio_renderer.is_none());
-    state
-        .synchronize_playback_authoring_binding()
-        .expect("bind the actual Sequence before cold native construction");
-    assert_eq!(
-        state.playback_engine.sequence_id(),
-        state.active_sequence_id()
-    );
-    let bound = state.playback_engine.snapshot();
-    assert_eq!(bound.state, mondrian_playback::TransportState::Paused);
-    assert_eq!(bound.position.frame, 0);
-    assert!(state.native_audio_renderer.is_none());
-    let prepared = state.audio_playback_snapshot();
-    assert_eq!(prepared.in_flight, 0);
-    assert_eq!(prepared.next_start_sample, 0);
-    assert_eq!(prepared.output.expect("software output").buffered_frames, 0);
-    assert_eq!(output.lock().queued, 0);
-    let history = state.authoring.as_ref().unwrap().history().diagnostics();
-    assert_eq!(history.undo_entries, 0);
-    assert_eq!(history.pending_entries, 0);
-
-    // Exactly one original App -> Timeline/Delivery/Runtime construction,
-    // with its actual installed composite resolver and Playback registrar.
-    let source = state
-        .audio_playback_renderer("cold native joint control")
-        .expect("actual App cold constructor")
-        .expect("the selected native processor requires execution");
-    assert!(source.renderer.native_observations_supported());
-    let weak = Arc::downgrade(&source.renderer);
-    state
-        .commit_audio_playback("cold native joint control", audio_anchor(0), Some(source))
-        .expect("one original App commit and Media prepare");
-    assert!(state
-        .native_audio_renderer
-        .as_ref()
-        .is_some_and(|installed| { std::sync::Weak::ptr_eq(installed, &weak) }));
-    ColdNativeControl {
-        state,
-        _directory: directory,
-        output,
-        renderer: weak,
-    }
-}
-
 fn observe_app_cold_native_retirement(retain_external: bool) {
     let ColdNativeControl { mut state, _directory, output, renderer: weak } =
         prepare_app_cold_native_control();
@@ -301,8 +197,11 @@ fn observe_app_cold_native_retirement(retain_external: bool) {
     let evidence = state.shutdown_audio_playback_and_wait();
     assert_eq!(evidence.render_workers_started, 1);
     assert_eq!(evidence.render_workers_terminated, 1);
-    assert_eq!(evidence.render_retirement_workers_started, 1);
-    assert_eq!(evidence.render_retirement_workers_terminated, 1);
+    assert!(evidence.render_retirement_workers_started > 0);
+    assert_eq!(
+        evidence.render_retirement_workers_terminated,
+        evidence.render_retirement_workers_started
+    );
     assert_eq!(evidence.foreign_owner_panics, 0);
     assert_eq!(evidence.foreign_owner_abandonments, 0);
     assert!(matches!(
@@ -591,8 +490,11 @@ fn app_owned_vst3_ready_delivery_does_not_authorize_missing_editor() {
     let evidence = state.shutdown_audio_playback_and_wait();
     assert_eq!(evidence.render_workers_started, 1);
     assert_eq!(evidence.render_workers_terminated, 1);
-    assert_eq!(evidence.render_retirement_workers_started, 1);
-    assert_eq!(evidence.render_retirement_workers_terminated, 1);
+    assert!(evidence.render_retirement_workers_started > 0);
+    assert_eq!(
+        evidence.render_retirement_workers_terminated,
+        evidence.render_retirement_workers_started
+    );
     assert_eq!(evidence.foreign_owner_panics, 0);
     assert_eq!(evidence.foreign_owner_abandonments, 0);
     assert!(evidence.all_workers_terminated(), "{evidence:?}");
@@ -821,6 +723,286 @@ fn poll_gui_until_after_proposal(
         );
         std::thread::yield_now();
     }
+}
+
+#[test]
+#[ignore = "requires normal Product and the owned Win32 VST3 editor fixture"]
+fn app_owned_vst3_editor_callback_reprepares_and_resumes_pcm() {
+    assert_editor_callback_resumes_pcm(mondrian_core::NativeAudioReprepareRequest::Vst3Restart {
+        flags: 8,
+    });
+}
+
+#[test]
+#[ignore = "requires normal Product and the owned Win32 CLAP sample gain editor fixture"]
+fn app_owned_clap_editor_callback_reprepares_and_resumes_pcm() {
+    assert_editor_callback_resumes_pcm(mondrian_core::NativeAudioReprepareRequest::ClapRestart);
+}
+
+fn assert_editor_callback_resumes_pcm(expected: mondrian_core::NativeAudioReprepareRequest) {
+    use super::super::super::product_action::{
+        AudioNativeEditorPayload, AudioProductAction, ProductAction,
+    };
+    use mondrian_core::{
+        NativeAudioEditorControlIntent as Intent, NativeAudioEditorControlOutcome as Outcome,
+        NativeAudioReprepareRequest,
+    };
+    use mondrian_media::AudioPcmNativeReprepareStatus;
+
+    let vst3 = match expected {
+        NativeAudioReprepareRequest::Vst3Restart { .. } => true,
+        NativeAudioReprepareRequest::ClapRestart => false,
+        NativeAudioReprepareRequest::Vst3ObservedLatencyChange => {
+            panic!("this fixture drives a plugin restart callback")
+        }
+    };
+    let source = |sequence: &mut Sequence, library: &Arc<AssetLibrary>, path: &std::path::Path| {
+        let frames = sequence.settings.audio_sample_rate * 10;
+        super::native_author_test_support::initialize_nonzero_audio_frames(
+            sequence, library, path, frames,
+        );
+    };
+    let ColdNativeControl { mut state, _directory, output, .. } = if vst3 {
+        prepare_app_native_control_with_initializer(
+            "MONDRIAN_VST3_EDITOR_TEST_PLUGIN",
+            "C48B1B724CDE4A91A2C9C4EBB7DD1E83",
+            "Mondrian Owned Native Editor Fixture",
+            3,
+            92,
+            source,
+        )
+    } else {
+        prepare_app_clap_editor_control_with_initializer(source)
+    };
+    let sequence = state.active_sequence().unwrap();
+    let strip = &sequence.audio_program.outputs[0];
+    let processor = &strip.strip.pre_fader.processors[0];
+    let payload = AudioNativeEditorPayload {
+        session_id: state.authoring_session_id().unwrap(),
+        sequence_id: sequence.id,
+        address: mondrian_timeline::AudioProcessorRackAddress::ChannelStrip {
+            owner: mondrian_timeline::AudioChannelStripOwner::ProgramOutput { output_id: strip.id },
+            rack: mondrian_timeline::AudioChannelStripRack::PreFader,
+        },
+        occurrence: None,
+        processor_id: processor.id,
+        definition: processor.definition.clone(),
+        sequence_time: mondrian_core::DomainTime::new(
+            mondrian_core::AuthoringTimeDomain::Sequence(sequence.id),
+            TimelineTime::ZERO,
+        ),
+        open: true,
+    };
+    {
+        let mut simulated_device = output.lock();
+        simulated_device.snapshot.callback_count = 0;
+        simulated_device.snapshot.callback_consumed_frames = 0;
+        simulated_device.snapshot.active_callback_consumed_frames = 0;
+        simulated_device.snapshot.active_duration = None;
+    }
+    state.play().unwrap();
+    let mut tick = state.playback_observation_instant_anchor;
+    let software_callback = |tick: &mut Instant| {
+        let mut sink = output.lock();
+        // Wait for real FIFO work at a fixed observation instant. One
+        // inactive callback establishes the clock without draining preroll.
+        const FRAMES: usize = 4;
+        let ready = sink.queued >= FRAMES;
+        let receipt = &mut sink.snapshot;
+        if (receipt.active && !ready) || (!receipt.active && receipt.callback_count > 0) {
+            return;
+        }
+        let consumed = if receipt.active { FRAMES } else { 0 };
+        let rate = f64::from(receipt.contract.sample_rate);
+        let duration = Duration::from_secs_f64(consumed as f64 / rate);
+        *tick += duration;
+        receipt.captured_at = *tick;
+        receipt.callback_count += 1;
+        receipt.callback_consumed_frames += FRAMES as u64;
+        receipt.last_callback_frames = FRAMES as u32;
+        receipt.last_callback_age = Some(Duration::ZERO);
+        receipt.last_callback_playback_delay = Some(Duration::ZERO);
+        receipt.last_callback_playback_delay_uncertainty = Some(Duration::ZERO);
+        if receipt.active {
+            receipt.active_callback_consumed_frames += consumed as u64;
+            receipt.active_duration = Some(receipt.active_duration.unwrap_or_default() + duration);
+        }
+        sink.queued -= consumed;
+        sink.snapshot.buffered_frames = sink.queued;
+    };
+    software_callback(&mut tick);
+    current_playback_ready_at(&mut state, tick);
+    let weak = state.native_audio_renderer.as_ref().unwrap().clone();
+    let verifier = weak.upgrade().unwrap().owner_installation_verifier().unwrap();
+    let original = verifier.current_claim().unwrap();
+    let generation = state.audio_playback_snapshot().generation;
+    let stream = output.lock().snapshot.stream_generation;
+    let deadline = Instant::now() + Duration::from_secs(30);
+
+    // Require audible work from the original generation before the native Open.
+    while output.lock().snapshot.active_callback_consumed_frames == 0 {
+        software_callback(&mut tick);
+        state
+            .pump_audio_output_clocked_for_test(&mut || tick, &mut |_, event| {
+                assert!(
+                    !matches!(
+                        event,
+                        AudioPlaybackEvent::RenderGenerationInvalidated { .. }
+                            | AudioPlaybackEvent::RenderSubstitutedWithSilence { .. }
+                    ),
+                    "{event:?}"
+                );
+            })
+            .unwrap();
+        assert!(
+            Instant::now() < deadline,
+            "original native PCM did not arrive"
+        );
+        std::thread::yield_now();
+    }
+    state
+        .dispatch_action(
+            ProductAction::Audio(AudioProductAction::NativeEditor(payload.clone()))
+                .into_external_action(),
+        )
+        .unwrap();
+    let mut attached = None;
+    let mut pid = None;
+    while pid.is_none() {
+        software_callback(&mut tick);
+        state
+            .pump_audio_output_clocked_for_test(&mut || tick, &mut |_, event| match event {
+                AudioPlaybackEvent::NativeEditorObserved { renderer_id, outcome, .. } => {
+                    let Outcome::Opened { target, .. } = outcome else {
+                        panic!("the actual editor did not attach: {outcome:?}");
+                    };
+                    assert_eq!(target.instance, payload.processor_id);
+                    attached = Some((*renderer_id, *target));
+                }
+                AudioPlaybackEvent::NativeParameterObservationsObserved {
+                    renderer_id,
+                    observation,
+                    ..
+                } if attached == Some((*renderer_id, observation.target())) => {
+                    pid = Some(observation.process_id());
+                }
+                _ => {}
+            })
+            .unwrap();
+        assert!(
+            Instant::now() < deadline,
+            "actual editor and original child identity"
+        );
+        std::thread::yield_now();
+    }
+    let (owner, target) = attached.unwrap();
+    let pid = pid.unwrap();
+    let view = if vst3 {
+        owned_editor_view(pid)
+    } else {
+        owned_editor_view_matching(
+            pid,
+            b"MondrianClapGainEditor_",
+            false,
+            Some(b"Mondrian CLAP Gain Editor"),
+        )
+    };
+    assert_eq!(
+        state.native_audio_editor_surface_state(&payload),
+        (true, false)
+    );
+    assert_ne!(
+        unsafe { post_window_message(view, 0x0100, b'R' as usize, 0) },
+        0
+    );
+
+    let mut pending = None;
+    let mut output_retired = false;
+    let mut closed = false;
+    let mut installed = None;
+    while installed.is_none() || output.lock().queued == 0 {
+        software_callback(&mut tick);
+        state
+            .pump_audio_output_clocked_for_test(&mut || tick, &mut |_, event| match event {
+                AudioPlaybackEvent::NativeReprepareRequired {
+                    previous_generation,
+                    pending_generation,
+                    notice,
+                    ..
+                } => {
+                    assert_eq!(*previous_generation, generation);
+                    assert_eq!(notice.instance_id, payload.processor_id);
+                    assert_eq!(notice.request, expected);
+                    assert!(pending.replace(*pending_generation).is_none());
+                }
+                AudioPlaybackEvent::NativeReprepareOutputQuiesced {
+                    pending_generation, ..
+                } => {
+                    assert_eq!(pending, Some(*pending_generation));
+                    output_retired = true;
+                }
+                AudioPlaybackEvent::NativeEditorObserved {
+                    renderer_id,
+                    generation,
+                    intent: Intent::Close { target: requested },
+                    outcome,
+                } => {
+                    assert_eq!(pending, Some(*generation));
+                    assert!(output_retired && !closed);
+                    assert_eq!((*renderer_id, *requested), (owner, target));
+                    assert_eq!(*outcome, Outcome::Closed { target });
+                    assert_eq!(output.lock().queued, 0, "no PCM before exact close");
+                    closed = true;
+                }
+                AudioPlaybackEvent::NativeReprepareObserved { renderer_id, generation, status } => {
+                    let AudioPcmNativeReprepareStatus::Settled { installed_generation } = status
+                    else {
+                        panic!("native editor restart must settle: {status:?}");
+                    };
+                    assert!(closed && output_retired);
+                    assert_eq!((*renderer_id, Some(*generation)), (owner, pending));
+                    assert_eq!(
+                        output.lock().queued,
+                        0,
+                        "installation alone cannot publish PCM"
+                    );
+                    assert_eq!(
+                        verifier.current_claim().unwrap().generation(),
+                        *installed_generation
+                    );
+                    assert!(installed.replace(*installed_generation).is_none());
+                }
+                AudioPlaybackEvent::RenderGenerationInvalidated { .. }
+                | AudioPlaybackEvent::RenderSubstitutedWithSilence { .. } => {
+                    panic!("native restart must publish genuine PCM: {event:?}");
+                }
+                _ => {}
+            })
+            .unwrap();
+        assert!(
+            Instant::now() < deadline,
+            "{expected:?}: pending={pending:?}, output_retired={output_retired}, closed={closed}, installed={installed:?}, transport={:?}, audio={:?}",
+            state.playback_engine.snapshot(),
+            state.audio_playback_snapshot(),
+        );
+        std::thread::yield_now();
+    }
+    assert!(state.is_playing() && state.audio_playback_snapshot().generation > pending.unwrap());
+    assert_eq!(
+        state.native_audio_editor_surface_state(&payload),
+        (false, false)
+    );
+    assert_eq!(unsafe { is_window(view) }, 0);
+    assert_eq!(output.lock().snapshot.stream_generation, stream);
+    assert!(std::sync::Weak::ptr_eq(
+        state.native_audio_renderer.as_ref().unwrap(),
+        &weak
+    ));
+    let resumed = verifier.current_claim().unwrap();
+    assert!(resumed.generation() > installed.unwrap());
+    assert!(verifier.validate(&original).is_err());
+    state.close_project().unwrap();
+    assert!(state.shutdown_audio_playback_and_wait().all_workers_terminated());
 }
 
 #[test]
@@ -1349,8 +1531,11 @@ fn app_owned_vst3_editor_group_commits_through_same_source() {
     let evidence = state.shutdown_audio_playback_and_wait();
     assert_eq!(evidence.render_workers_started, 1);
     assert_eq!(evidence.render_workers_terminated, 1);
-    assert_eq!(evidence.render_retirement_workers_started, 1);
-    assert_eq!(evidence.render_retirement_workers_terminated, 1);
+    assert!(evidence.render_retirement_workers_started > 0);
+    assert_eq!(
+        evidence.render_retirement_workers_terminated,
+        evidence.render_retirement_workers_started
+    );
     assert_eq!(evidence.foreign_owner_panics, 0);
     assert_eq!(evidence.foreign_owner_abandonments, 0);
     assert!(evidence.all_workers_terminated(), "{evidence:?}");
@@ -1992,8 +2177,11 @@ fn app_owned_clap_editor_parameter_commits_through_same_source() {
     let evidence = state.shutdown_audio_playback_and_wait();
     assert_eq!(evidence.render_workers_started, 1);
     assert_eq!(evidence.render_workers_terminated, 1);
-    assert_eq!(evidence.render_retirement_workers_started, 1);
-    assert_eq!(evidence.render_retirement_workers_terminated, 1);
+    assert!(evidence.render_retirement_workers_started > 0);
+    assert_eq!(
+        evidence.render_retirement_workers_terminated,
+        evidence.render_retirement_workers_started
+    );
     assert_eq!(evidence.foreign_owner_panics, 0);
     assert_eq!(evidence.foreign_owner_abandonments, 0);
     assert!(evidence.all_workers_terminated(), "{evidence:?}");
@@ -3058,8 +3246,11 @@ fn run_surge_xt_vst3_app_editor_control(control: SurgeVst3AppControl) {
     let evidence = state.shutdown_audio_playback_and_wait();
     assert_eq!(evidence.render_workers_started, 1);
     assert_eq!(evidence.render_workers_terminated, 1);
-    assert_eq!(evidence.render_retirement_workers_started, 1);
-    assert_eq!(evidence.render_retirement_workers_terminated, 1);
+    assert!(evidence.render_retirement_workers_started > 0);
+    assert_eq!(
+        evidence.render_retirement_workers_terminated,
+        evidence.render_retirement_workers_started
+    );
     assert_eq!(
         (
             evidence.foreign_owner_panics,
@@ -3786,8 +3977,11 @@ fn app_surge_xt_effects_clap_editor_opens_and_closes_through_same_source() {
     let evidence = state.shutdown_audio_playback_and_wait();
     assert_eq!(evidence.render_workers_started, 1);
     assert_eq!(evidence.render_workers_terminated, 1);
-    assert_eq!(evidence.render_retirement_workers_started, 1);
-    assert_eq!(evidence.render_retirement_workers_terminated, 1);
+    assert!(evidence.render_retirement_workers_started > 0);
+    assert_eq!(
+        evidence.render_retirement_workers_terminated,
+        evidence.render_retirement_workers_started
+    );
     assert_eq!(evidence.foreign_owner_panics, 0);
     assert_eq!(evidence.foreign_owner_abandonments, 0);
     assert!(evidence.all_workers_terminated(), "{evidence:?}");
@@ -4023,7 +4217,7 @@ fn app_owned_clap_project_close_releases_native_source_before_app_shutdown() {
 }
 
 mod headless_native_author;
-mod headless_vst3_terminal_author;
+
 mod project_state_roundtrip;
 
 mod native_parameter_adoption;

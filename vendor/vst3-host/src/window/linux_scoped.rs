@@ -10,6 +10,13 @@ use xcb::{x, Xid};
 
 const MAX_EVENTS_PER_TURN: usize = 64;
 
+#[path = "linux_scoped_input.rs"]
+mod input;
+
+#[cfg(test)]
+#[path = "linux_scoped_focus_tests.rs"]
+mod focus_tests;
+
 /// Affinity of the Linux thread that initializes and services the native plugin.
 ///
 /// This !Send token does not open a display. Headless processing needs no X11
@@ -49,15 +56,23 @@ struct X11Parent {
     window: x::Window,
     protocols: x::Atom,
     delete_window: x::Atom,
+    take_focus: x::Atom,
+    focus_proxy: x::Window,
     xembed: x::Atom,
     xembed_info: x::Atom,
     embedded: RefCell<Vec<x::Window>>,
+    active: Cell<bool>,
+    activation_time: Cell<x::Timestamp>,
+    focused: Cell<Option<x::Window>>,
 }
 
 impl X11Parent {
     /// Negotiate only actual direct XEmbed children. Plain X11 children retain
     /// their own mapping policy. All requests stay on the native control thread.
     fn refresh_embedded_child(&self, window: x::Window) -> Result<()> {
+        if window == self.focus_proxy {
+            return Ok(());
+        }
         let result = self.refresh_live_embedded_child(window);
         if matches!(
             result,
@@ -68,7 +83,7 @@ impl X11Parent {
         ) {
             // A client can destroy its own window between an event and a reply.
             // Other protocol/connection failures must still fail native service.
-            self.embedded.borrow_mut().retain(|child| *child != window);
+            self.forget_child(window);
             return Ok(());
         }
         result.map_err(native_error)
@@ -79,7 +94,7 @@ impl X11Parent {
             .connection
             .wait_for_reply(self.connection.send_request(&x::QueryTree { window }))?;
         if tree.parent() != self.window {
-            self.embedded.borrow_mut().retain(|child| *child != window);
+            self.forget_child(window);
             return Ok(());
         }
         // The property may be installed after CreateNotify. Subscribe before
@@ -107,9 +122,11 @@ impl X11Parent {
             || info.bytes_after() != 0
             || info.value::<u32>().len() != 2
         {
+            self.forget_child(window);
             return Ok(());
         }
-        if !self.embedded.borrow().contains(&window) {
+        let newly_embedded = !self.embedded.borrow().contains(&window);
+        if newly_embedded {
             // XEmbed v0: data1 is this embedder, data2 is the negotiated version.
             let event = x::ClientMessageEvent::new(
                 window,
@@ -127,9 +144,24 @@ impl X11Parent {
         if info.value::<u32>()[1] & 1 != 0 {
             self.connection
                 .send_and_check_request(&x::MapWindow { window })?;
+            if self.focused.get().is_none() {
+                self.focus_child(window, x::CURRENT_TIME, 0)?;
+            }
         } else {
             self.connection
                 .send_and_check_request(&x::UnmapWindow { window })?;
+            if self.focused.get() == Some(window) {
+                self.send_xembed(window, x::CURRENT_TIME, 5, 0)?;
+                self.focused.set(None);
+            }
+        }
+        if newly_embedded {
+            let was_active = self.active.get();
+            self.refresh_activation(x::CURRENT_TIME)?;
+            if was_active && self.active.get() {
+                self.send_xembed(window, x::CURRENT_TIME, 1, 0)?;
+            }
+            self.ensure_keyboard_proxy(self.activation_time.get())?;
         }
         Ok(())
     }
@@ -177,7 +209,11 @@ impl LinuxNativeEditorContainer {
                 value_list: &[
                     x::Cw::BackPixel(screen.black_pixel()),
                     x::Cw::EventMask(
-                        x::EventMask::STRUCTURE_NOTIFY | x::EventMask::SUBSTRUCTURE_NOTIFY,
+                        x::EventMask::STRUCTURE_NOTIFY
+                            | x::EventMask::SUBSTRUCTURE_NOTIFY
+                            | x::EventMask::FOCUS_CHANGE
+                            | x::EventMask::KEY_PRESS
+                            | x::EventMask::KEY_RELEASE,
                     ),
                 ],
             })
@@ -195,6 +231,7 @@ impl LinuxNativeEditorContainer {
         };
         let protocols = atom(b"WM_PROTOCOLS")?;
         let delete_window = atom(b"WM_DELETE_WINDOW")?;
+        let take_focus = atom(b"WM_TAKE_FOCUS")?;
         let utf8 = atom(b"UTF8_STRING")?;
         let net_name = atom(b"_NET_WM_NAME")?;
         let xembed = atom(b"_XEMBED")?;
@@ -205,7 +242,34 @@ impl LinuxNativeEditorContainer {
                 window,
                 property: protocols,
                 r#type: x::ATOM_ATOM,
-                data: &[delete_window],
+                data: &[delete_window, take_focus],
+            })
+            .map_err(native_error)?;
+        // The mapped, clipped proxy has no foreign descendants. X input stays
+        // with this owner; logical focus is separately communicated by XEmbed.
+        let focus_proxy = connection.generate_id();
+        connection
+            .send_and_check_request(&x::CreateWindow {
+                depth: x::COPY_FROM_PARENT as u8,
+                wid: focus_proxy,
+                parent: window,
+                x: -1,
+                y: -1,
+                width: 1,
+                height: 1,
+                border_width: 0,
+                class: x::WindowClass::InputOutput,
+                visual: x::COPY_FROM_PARENT,
+                value_list: &[x::Cw::EventMask(
+                    x::EventMask::FOCUS_CHANGE
+                        | x::EventMask::KEY_PRESS
+                        | x::EventMask::KEY_RELEASE,
+                )],
+            })
+            .map_err(native_error)?;
+        connection
+            .send_and_check_request(&x::MapWindow {
+                window: focus_proxy,
             })
             .map_err(native_error)?;
         for property in [x::ATOM_WM_NAME, net_name] {
@@ -226,9 +290,14 @@ impl LinuxNativeEditorContainer {
                 window,
                 protocols,
                 delete_window,
+                take_focus,
+                focus_proxy,
                 xembed,
                 xembed_info,
                 embedded: RefCell::new(Vec::new()),
+                active: Cell::new(false),
+                activation_time: Cell::new(x::CURRENT_TIME),
+                focused: Cell::new(None),
             }),
             close_requested: Cell::new(false),
         })
@@ -310,8 +379,27 @@ impl LinuxNativeEditorContainer {
                     if let x::ClientMessageData::Data32(data) = event.data() {
                         if data[0] == parent.delete_window.resource_id() {
                             self.close_requested.set(true);
+                        } else if data[0] == parent.take_focus.resource_id() {
+                            parent.take_keyboard_focus(data[1]).map_err(native_error)?;
                         }
                     }
+                }
+                xcb::Event::X(x::Event::ClientMessage(event))
+                    if event.window() == parent.window && event.r#type() == parent.xembed =>
+                {
+                    if let x::ClientMessageData::Data32(data) = event.data() {
+                        parent.handle_focus_request(data).map_err(native_error)?;
+                    }
+                }
+                xcb::Event::X(x::Event::FocusIn(_)) | xcb::Event::X(x::Event::FocusOut(_)) => {
+                    parent
+                        .refresh_activation(x::CURRENT_TIME)
+                        .map_err(native_error)?;
+                }
+                xcb::Event::X(x::Event::KeyPress(event) | x::Event::KeyRelease(event))
+                    if event.event() == parent.focus_proxy || event.event() == parent.window =>
+                {
+                    parent.forward_key(event).map_err(native_error)?;
                 }
                 xcb::Event::X(x::Event::ConfigureNotify(event))
                     if event.window() == parent.window =>
@@ -337,10 +425,7 @@ impl LinuxNativeEditorContainer {
                     parent.refresh_embedded_child(event.window())?;
                 }
                 xcb::Event::X(x::Event::DestroyNotify(event)) => {
-                    parent
-                        .embedded
-                        .borrow_mut()
-                        .retain(|child| *child != event.window());
+                    parent.forget_child(event.window());
                 }
                 _ => {}
             }
@@ -497,10 +582,29 @@ mod tests {
             data,
             [x::CURRENT_TIME, 0, 0, parent.window.resource_id(), 0]
         );
+        let expect_logical_focus = |opcode| {
+            let mut notification = None;
+            service_until(container, || {
+                if let Some(xcb::Event::X(x::Event::ClientMessage(event))) =
+                    client.poll_for_event().unwrap()
+                {
+                    assert_eq!((event.window(), event.r#type()), (window, parent.xembed));
+                    notification = Some(event.data());
+                }
+                notification.is_some()
+            });
+            assert!(
+                matches!(notification, Some(x::ClientMessageData::Data32(data))
+                if data == [x::CURRENT_TIME, opcode, 0, 0, 0])
+            );
+        };
+        expect_logical_focus(4);
         set_mapping(0);
         service_until(container, || state() == x::MapState::Unmapped);
+        expect_logical_focus(5);
         set_mapping(1);
         service_until(container, || state() == x::MapState::Viewable);
+        expect_logical_focus(4);
         assert!(
             client.poll_for_event().unwrap().is_none(),
             "mapping changes do not repeat attachment"

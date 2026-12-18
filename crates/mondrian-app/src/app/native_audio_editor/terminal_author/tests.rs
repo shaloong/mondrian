@@ -62,6 +62,40 @@ fn apply_member(
 }
 
 #[test]
+fn windowless_author_occurrence_survives_device_rebinding() {
+    let (_directory, _state, sample) = pending_open_with_parameter(true);
+    let previous = direct_target(&sample);
+    let rebound = NativeAudioEditorTarget {
+        continuity_epoch: Some(previous.continuity_epoch.unwrap_or(0) + 1),
+        installed_generation: previous.installed_generation.checked_add(1).unwrap(),
+        binding: mondrian_core::AudioProcessorBindingId::new(),
+        ..previous
+    };
+    assert!(same_windowless_author_occurrence(previous, rebound));
+    let foreign_session = mondrian_core::AudioRenderSessionId::new();
+    let foreign_plan = AudioPreparedPlanId::new();
+    for target in [
+        NativeAudioEditorTarget {
+            root_session: foreign_session,
+            local_session: foreign_session,
+            ..rebound
+        },
+        NativeAudioEditorTarget {
+            root_plan: foreign_plan,
+            local_plan: foreign_plan,
+            ..rebound
+        },
+        NativeAudioEditorTarget {
+            instance: mondrian_core::AudioProcessorInstanceId::new(),
+            ..rebound
+        },
+        NativeAudioEditorTarget { insertion: Insertion::PostFader, ..rebound },
+    ] {
+        assert!(!same_windowless_author_occurrence(previous, target));
+    }
+}
+
+#[test]
 fn terminal_member_maps_all_direct_root_racks_and_preserves_ordered_projection() {
     let (_directory, mut state, sample) = pending_open_with_parameter(true);
     let mut sequence = state.active_sequence().unwrap().clone();
@@ -185,7 +219,7 @@ fn terminal_member_maps_all_direct_root_racks_and_preserves_ordered_projection()
 }
 
 #[test]
-fn terminal_member_rejects_scope_nested_unpinned_and_unknown_without_publication() {
+fn terminal_member_rejects_scope_unpinned_and_unknown_without_publication() {
     let (_directory, mut state, sample) = pending_open_with_parameter(true);
     let target = direct_target(&sample);
     let author = state.authoring.as_ref().unwrap();
@@ -199,7 +233,6 @@ fn terminal_member_rejects_scope_nested_unpinned_and_unknown_without_publication
             },
             ..target
         },
-        NativeAudioEditorTarget { local_plan: AudioPreparedPlanId::new(), ..target },
         NativeAudioEditorTarget {
             instance: mondrian_core::AudioProcessorInstanceId::new(),
             ..target
@@ -352,7 +385,6 @@ fn terminal_delivery_requires_actual_media_source_before_session_group_or_public
     let (_directory, mut state, sample, renderer) = opened_author();
     state.native_audio_editor = None;
     let target = direct_target(&sample);
-    let proposal = terminal(target, sample.sequence(), vec![Callback::GroupFinished]);
     assert!(state.native_audio_author_work.is_none());
     assert!(
         !state.project_audio_source_is_current(),
@@ -364,17 +396,28 @@ fn terminal_delivery_requires_actual_media_source_before_session_group_or_public
     let history = author.history().diagnostics();
     let before = serde_json::to_value(author.document()).unwrap();
     let snapshot = author.execution_snapshot();
-    let error = state
-        .observe_native_audio_author_delivery(
-            AudioPcmRendererMaterializationId::new(),
-            state.audio_playback_snapshot().generation,
-            proposal,
-        )
-        .expect_err("an actual captured renderer Arc is insufficient without the Media Source");
-    assert!(
-        error.to_string().contains("not the Media Source"),
-        "{error:?}"
-    );
+    for target in [
+        target,
+        NativeAudioEditorTarget {
+            local_plan: AudioPreparedPlanId::new(),
+            local_session: mondrian_core::AudioRenderSessionId::new(),
+            ..target
+        },
+    ] {
+        let proposal = terminal(target, sample.sequence(), vec![Callback::GroupFinished]);
+        let error = state
+            .observe_native_audio_author_delivery(
+                AudioPcmRendererMaterializationId::new(),
+                state.audio_playback_snapshot().generation,
+                proposal,
+                Instant::now(),
+            )
+            .expect_err("an actual captured renderer Arc is insufficient without the Media Source");
+        assert!(
+            error.to_string().contains("not the Media Source"),
+            "{error:?}"
+        );
+    }
     assert!(state.native_audio_author_work.is_none());
     assert!(state.native_audio_editor.is_none());
     assert!(state

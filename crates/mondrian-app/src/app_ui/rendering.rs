@@ -328,6 +328,7 @@ impl AppUiRenderDiagnosticReporter {
 pub struct AppUiFrameRenderer {
     ui_renderer: UiRenderer,
     text_renderer: TextRenderer,
+    openfx_overlay_texture: Option<(u64, wgpu::Texture)>,
 }
 
 impl AppUiFrameRenderer {
@@ -336,6 +337,7 @@ impl AppUiFrameRenderer {
         Self {
             ui_renderer: UiRenderer::new(device, surface_format),
             text_renderer: TextRenderer::new(),
+            openfx_overlay_texture: None,
         }
     }
 
@@ -358,6 +360,7 @@ impl AppUiFrameRenderer {
         Ok(Self {
             ui_renderer: UiRenderer::from_presentation(device, presentation),
             text_renderer: TextRenderer::new(),
+            openfx_overlay_texture: None,
         })
     }
 
@@ -384,6 +387,78 @@ impl AppUiFrameRenderer {
     /// Number of external GPU texture views currently registered with the UI renderer.
     pub fn external_texture_count(&self) -> usize {
         self.ui_renderer.external_texture_count()
+    }
+
+    /// Reuse one renderer-owned texture for the currently selected legacy overlay.
+    pub(super) fn sync_openfx_overlay_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        upload: Option<&super::openfx_overlay_paint::OverlayTextureUpload>,
+    ) -> bool {
+        let key = ExternalTextureKey::new(super::openfx_overlay_paint::RASTER_TEXTURE_KEY)
+            .expect("valid OpenFX overlay texture key");
+        let Some(upload) = upload else {
+            if self.openfx_overlay_texture.take().is_some() {
+                self.unregister_external_texture(&key);
+            }
+            return true;
+        };
+        if self
+            .openfx_overlay_texture
+            .as_ref()
+            .is_some_and(|(serial, _)| *serial == upload.serial)
+        {
+            return true;
+        }
+        let [width, height] = upload.raster.extent;
+        let limit = device.limits().max_texture_dimension_2d;
+        if width > limit || height > limit {
+            if self.openfx_overlay_texture.take().is_some() {
+                self.unregister_external_texture(&key);
+            }
+            return false;
+        }
+        let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+        if self
+            .openfx_overlay_texture
+            .as_ref()
+            .is_none_or(|(_, texture)| texture.size() != size)
+        {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("OpenFX legacy Viewer overlay"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&Default::default());
+            self.register_external_texture_view(
+                device,
+                key,
+                &view,
+                ExternalTextureTransfer::Linear,
+            )
+            .expect("sRGB texture samples are linear");
+            self.openfx_overlay_texture = Some((upload.serial, texture));
+        }
+        let (serial, texture) =
+            self.openfx_overlay_texture.as_mut().expect("allocated overlay texture");
+        queue.write_texture(
+            texture.as_image_copy(),
+            &upload.raster.rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            size,
+        );
+        *serial = upload.serial;
+        true
     }
 
     /// Resolve text draw commands, upload pending glyphs, and present a frame.
@@ -546,6 +621,289 @@ fn renderer_glyph_uploads(uploads: Vec<mondrian_ui_text::atlas::GlyphUpload>) ->
             data: upload.data,
         })
         .collect()
+}
+
+/// Offscreen RGBA8 target for tests that must inspect actual UI renderer pixels.
+#[cfg(test)]
+pub(super) struct TestUiFramebuffer {
+    renderer: AppUiFrameRenderer,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    texture: wgpu::Texture,
+    extent: wgpu::Extent3d,
+}
+
+#[cfg(test)]
+impl TestUiFramebuffer {
+    pub(super) fn new(size: (u32, u32)) -> Self {
+        Self::create(size, false)
+    }
+
+    pub(super) fn new_with_viewer_gpu(size: (u32, u32)) -> Self {
+        Self::create(size, true)
+    }
+
+    fn create((width, height): (u32, u32), with_viewer_gpu: bool) -> Self {
+        assert_eq!((width * 4) % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT, 0);
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            ..Default::default()
+        }))
+        .expect("offscreen Viewer requires a wgpu adapter");
+        let (device, queue) = if with_viewer_gpu {
+            let context =
+                super::window::request_app_ui_device(&adapter).expect("product Viewer GPU device");
+            ((*context.device).clone(), (*context.queue).clone())
+        } else {
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("offscreen UI device")
+        };
+        let format = if with_viewer_gpu {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
+        let renderer = if with_viewer_gpu {
+            AppUiFrameRenderer::new_for_surface(
+                &device,
+                format,
+                wgpu::SurfaceColorSpace::Srgb,
+                ColorSpace::Rec709,
+                None,
+            )
+            .expect("offscreen SDR presentation contract")
+        } else {
+            AppUiFrameRenderer::new(&device, format)
+        };
+        let extent = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("offscreen Viewer"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        Self { renderer, adapter, device, queue, texture, extent }
+    }
+
+    pub(super) fn register_viewer_frame(
+        &mut self,
+        frame: &crate::app::preview_execution::PreviewGpuFrame,
+        presentation: mondrian_ui_widgets::ViewerExternalTexturePresentation,
+        key: ExternalTextureKey,
+    ) -> mondrian_renderer::ViewerGpuPresentationOutputLease {
+        assert!(!frame.has_heterogeneous_gpu_execution());
+        let (output, completed) = self.complete_viewer_frame(frame, presentation, Vec::new());
+        assert!(completed.is_empty());
+        self.register_viewer_output(key, &output);
+        output
+    }
+
+    pub(super) fn register_heterogeneous_viewer_frame(
+        &mut self,
+        host: &super::host::AppUiHost,
+        frame: &mut crate::app::preview_execution::PreviewGpuFrame,
+        presentation: mondrian_ui_widgets::ViewerExternalTexturePresentation,
+        key: ExternalTextureKey,
+    ) -> mondrian_renderer::ViewerGpuPresentationOutputLease {
+        use crate::app::preview_runtime::PreviewVisualGpuCompletionDisposition;
+        let inputs = frame.take_heterogeneous_gpu_inputs();
+        assert!(!inputs.is_empty());
+        let (output, completed) = self.complete_viewer_frame(frame, presentation, inputs);
+        let execution = frame
+            .take_heterogeneous_gpu_execution()
+            .expect("the candidate retains its Broker lease");
+        let disposition =
+            host.finalize_heterogeneous_viewer_gpu(execution, &completed, false).unwrap();
+        assert!(matches!(
+            disposition,
+            PreviewVisualGpuCompletionDisposition::PublishCurrent
+        ));
+        self.register_viewer_output(key, &output);
+        output
+    }
+
+    fn complete_viewer_frame(
+        &mut self,
+        frame: &crate::app::preview_execution::PreviewGpuFrame,
+        presentation: mondrian_ui_widgets::ViewerExternalTexturePresentation,
+        heterogeneous_inputs: Vec<mondrian_renderer::ViewerHeterogeneousGpuInput>,
+    ) -> (
+        mondrian_renderer::ViewerGpuPresentationOutputLease,
+        mondrian_renderer::ViewerHeterogeneousGpuCompletedBatch,
+    ) {
+        use crate::app::preview_execution::PreviewGpuWorkingInput;
+        use mondrian_renderer::{
+            ViewerGpuExecutionRequest, ViewerGpuExecutionRuntime, ViewerGpuOutputPrecision,
+            ViewerSourceRect,
+        };
+
+        let mut viewer = ViewerGpuExecutionRuntime::new(&self.adapter, &self.device, &self.queue)
+            .expect("offscreen Viewer GPU runtime");
+        let output_precision = ViewerGpuOutputPrecision::minimum_for_display(
+            frame.monitor_adaptation.monitor_color_space(),
+            false,
+        );
+        viewer
+            .prepare_program_output_backend(
+                &self.device,
+                &self.queue,
+                frame.working_color_space,
+                &frame.program_output_boundary,
+                &frame.monitor_adaptation,
+                output_precision,
+                false,
+            )
+            .expect("prepare the Program Output backend");
+        let PreviewGpuWorkingInput::GpuComposite { layers } = &frame.working_input;
+        let source = presentation.normalized_source_rect();
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        let mut record = viewer
+            .record(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                ViewerGpuExecutionRequest {
+                    sequence_id: frame.sequence_id,
+                    timeline_frame: frame.frame,
+                    width: frame.width,
+                    height: frame.height,
+                    working_color_space: frame.working_color_space,
+                    layers,
+                    heterogeneous_inputs,
+                    program_output_boundary: &frame.program_output_boundary,
+                    monitor_adaptation: &frame.monitor_adaptation,
+                    source_rect: ViewerSourceRect {
+                        x: source.x,
+                        y: source.y,
+                        width: source.width,
+                        height: source.height,
+                    },
+                    output_width: presentation.output_width,
+                    output_height: presentation.output_height,
+                    output_precision,
+                    display_calibration: None,
+                    presentation_backdrop: None,
+                    program_scopes: None,
+                    signal_monitoring: None,
+                },
+            )
+            .expect("record the ordinary GPU Viewer graph");
+        let output = viewer.take_presentation_output(&mut record).expect("detach exact GPU output");
+        let submission = record
+            .submit_commands(&self.queue, encoder.finish())
+            .expect("submit the Viewer frame and its native acquisitions");
+        let submitted = record.assert_adapter_submission(submission.clone());
+        let timeout = std::time::Duration::from_secs(5);
+        let completed = if submitted.is_empty() {
+            self.device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(submission),
+                    timeout: Some(timeout),
+                })
+                .expect("complete the GPU Viewer output");
+            mondrian_renderer::ViewerHeterogeneousGpuCompletedBatch::default()
+        } else {
+            submitted
+                .wait_until(&self.device, Instant::now() + timeout)
+                .expect("complete the exact heterogeneous Viewer submission")
+        };
+        (output, completed)
+    }
+
+    fn register_viewer_output(
+        &mut self,
+        key: ExternalTextureKey,
+        output: &mondrian_renderer::ViewerGpuPresentationOutputLease,
+    ) {
+        self.renderer
+            .register_external_texture_view(
+                &self.device,
+                key,
+                output.texture_view(),
+                ExternalTextureTransfer::SurfaceCodeValues,
+            )
+            .expect("register the completed Viewer texture");
+    }
+
+    pub(super) fn unregister_viewer_frame(&mut self, key: &ExternalTextureKey) -> bool {
+        self.renderer.unregister_external_texture(key)
+    }
+
+    pub(super) fn sync_openfx_overlay_texture(
+        &mut self,
+        upload: Option<&super::openfx_overlay_paint::OverlayTextureUpload>,
+    ) {
+        assert!(self.renderer.sync_openfx_overlay_texture(&self.device, &self.queue, upload));
+    }
+
+    pub(super) fn render(&mut self, commands: Vec<DrawCommand>) -> Vec<u8> {
+        use std::time::Duration;
+
+        let renderer = &mut self.renderer;
+        let commands = resolve_text_commands(commands, &mut renderer.text_renderer).commands;
+        let glyphs = renderer_glyph_uploads(renderer.text_renderer.take_pending_uploads());
+        if !glyphs.is_empty() {
+            renderer.ui_renderer.upload_glyphs(&self.queue, &glyphs);
+        }
+        let view = self.texture.create_view(&Default::default());
+        let size = (self.extent.width, self.extent.height);
+        let stats = renderer.ui_renderer.render_resolved_commands(
+            &self.device,
+            &self.queue,
+            &view,
+            &commands,
+            size,
+        );
+        assert_eq!(stats.failed_raster_images, 0);
+        assert_eq!(stats.failed_external_textures, 0);
+
+        let row_bytes = size.0 * 4;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("offscreen Viewer readback"),
+            size: u64::from(row_bytes) * u64::from(size.1),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            self.texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row_bytes),
+                    rows_per_image: Some(size.1),
+                },
+            },
+            self.extent,
+        );
+        let submission = self.queue.submit([encoder.finish()]);
+        let slice = readback.slice(..);
+        let (send, recv) = std::sync::mpsc::sync_channel(1);
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            let _ = send.send(result);
+        });
+        let timeout = Duration::from_secs(5);
+        self.device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(timeout),
+            })
+            .expect("finish offscreen Viewer frame");
+        recv.recv_timeout(timeout)
+            .expect("offscreen map callback")
+            .expect("map offscreen Viewer pixels");
+        let pixels = slice.get_mapped_range().expect("read offscreen Viewer pixels").to_vec();
+        readback.unmap();
+        pixels
+    }
 }
 
 #[cfg(test)]

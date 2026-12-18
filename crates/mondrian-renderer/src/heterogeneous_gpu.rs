@@ -2,8 +2,8 @@
 //!
 //! This Module consumes the exact handoff produced by
 //! [`mondrian_effects::PreparedHeterogeneousCpuCompletion`]. It validates the
-//! caller binding and graph-value token chain, uploads the completed CPU frontier,
-//! and records only the already-lowered GPU suffix. Recording, queue
+//! caller binding and graph-value token chain, imports native frontier surfaces
+//! or uploads CPU pixels, and records the already-lowered GPU suffix. Recording, queue
 //! submission, GPU completion, and optional CPU readback are distinct evidence
 //! states; command recording is never reported as completion.
 
@@ -41,6 +41,7 @@ const GPU_F32_LANE: EffectExecutionLaneId = EffectExecutionLaneId::new(2);
 const CPU_DISPATCH_COST: u32 = 10;
 const GPU_DISPATCH_COST: u32 = 1;
 const CPU_TO_GPU_TRANSFER_COST: u32 = 1;
+pub(crate) const NATIVE_FRONTIER_STATUS_BYTES: u64 = std::mem::size_of::<u32>() as u64;
 const HETEROGENEOUS_GPU_WAIT_SLICE: Duration = Duration::from_millis(10);
 static NEXT_HETEROGENEOUS_GPU_BATCH_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -221,6 +222,7 @@ pub struct HeterogeneousGpuRecordingRequirements {
     upload_bytes: u64,
     device_bytes: u64,
     device_materializations: u64,
+    readback_bytes: u64,
 }
 
 impl HeterogeneousGpuRecordingRequirements {
@@ -235,6 +237,7 @@ impl HeterogeneousGpuRecordingRequirements {
             device_materializations: physical
                 .materializations
                 .max(plan.peak_device_materializations()),
+            readback_bytes: 0,
         })
     }
 
@@ -252,6 +255,45 @@ impl HeterogeneousGpuRecordingRequirements {
     /// Conservative physical texture count for the one-submission recording.
     pub const fn device_materializations(self) -> u64 {
         self.device_materializations
+    }
+
+    /// Headroom offered to native surfaces while preserving the full CPU
+    /// fallback grant and the transient validation buffers.
+    pub fn native_frontier_headroom(self, grant: HeterogeneousGpuResourceGrant) -> usize {
+        if self.device_materializations >= grant.max_device_materializations()
+            || grant.max_readback_bytes() < NATIVE_FRONTIER_STATUS_BYTES
+        {
+            return 0;
+        }
+        let bytes = grant
+            .max_device_bytes()
+            .saturating_sub(self.device_bytes)
+            .saturating_sub(NATIVE_FRONTIER_STATUS_BYTES * 2);
+        usize::try_from(bytes).unwrap_or(usize::MAX)
+    }
+
+    /// Include surfaces and status buffers live through an inline validation submission.
+    pub(crate) fn with_inline_device_frontiers(
+        mut self,
+        completion: &PreparedHeterogeneousCpuCompletion,
+    ) -> Result<Self, HeterogeneousGpuContinuationError> {
+        let overflow = || HeterogeneousGpuContinuationError::InvalidPlan {
+            reason: "native_frontier_byte_count",
+        };
+        for frame in completion.boundary_values().iter().filter_map(|value| value.device_frame()) {
+            self.device_bytes = self
+                .device_bytes
+                .checked_add(frame.retained_bytes() as u64)
+                .and_then(|bytes| bytes.checked_add(NATIVE_FRONTIER_STATUS_BYTES * 2))
+                .ok_or_else(overflow)?;
+            self.device_materializations =
+                self.device_materializations.checked_add(1).ok_or_else(overflow)?;
+            self.readback_bytes = self
+                .readback_bytes
+                .checked_add(NATIVE_FRONTIER_STATUS_BYTES)
+                .ok_or_else(overflow)?;
+        }
+        Ok(self)
     }
 
     /// Reject a resource decision before CPU prefix execution begins.
@@ -273,6 +315,11 @@ impl HeterogeneousGpuRecordingRequirements {
             HeterogeneousGpuResourceKind::DeviceMaterializations,
             self.device_materializations,
             grant.max_device_materializations(),
+        )?;
+        enforce_resource_grant(
+            HeterogeneousGpuResourceKind::ReadbackBytes,
+            self.readback_bytes,
+            grant.max_readback_bytes(),
         )
     }
 }
@@ -316,6 +363,13 @@ impl HeterogeneousGpuBatchId {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub(crate) use crate::dx12_shared_frame::WindowsDeviceFrontierAdmission as DeviceFrontierAdmission;
+#[cfg(target_os = "macos")]
+pub(crate) use crate::metal_shared_frame::MetalSharedFrameAdmission as DeviceFrontierAdmission;
+#[cfg(target_os = "linux")]
+pub(crate) use crate::vulkan_shared_frame::VulkanSharedFrameAdmission as DeviceFrontierAdmission;
+
 /// Renderer resources borrowed while recording into a caller-owned command
 /// encoder and texture table.
 pub struct HeterogeneousGpuRecordResources<'a> {
@@ -326,6 +380,14 @@ pub struct HeterogeneousGpuRecordResources<'a> {
     table: &'a mut GpuColorFrameResourceTable<GpuColorFrameWgpuResource>,
     compositor: &'a GpuFrameCompositor,
     resource_pool: Option<&'a Arc<GpuColorFrameWgpuResourcePool>>,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    device_frontier: Option<(
+        &'a mut DeviceFrontierAdmission,
+        &'a ExecutionCancellationToken,
+        Instant,
+    )>,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    inline_device_frontier: Option<&'a DeviceFrontierAdmission>,
 }
 
 impl<'a> HeterogeneousGpuRecordResources<'a> {
@@ -348,7 +410,19 @@ impl<'a> HeterogeneousGpuRecordResources<'a> {
             table,
             compositor,
             resource_pool,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            device_frontier: None,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            inline_device_frontier: None,
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    pub(crate) fn bind_inline_device_frontier(
+        &mut self,
+        admission: Option<&'a DeviceFrontierAdmission>,
+    ) {
+        self.inline_device_frontier = admission;
     }
 
     /// Consume one CPU completion and record its exact GPU suffix.
@@ -427,6 +501,9 @@ pub enum HeterogeneousGpuContinuationError {
     /// CPU pixels could not be packed for upload.
     #[error("heterogeneous GPU upload plan failed: {0:?}")]
     UploadPlan(GpuColorFrameUploadError),
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    #[error("heterogeneous native frontier admission failed: {0}")]
+    DeviceFrontier(#[source] crate::shared_frame_validation::SharedFrameError),
     /// The shared renderer resource table rejected a resource.
     #[error("heterogeneous GPU resource table failed: {0:?}")]
     ResourceTable(GpuColorFrameResourceTableError),
@@ -606,6 +683,10 @@ pub struct HeterogeneousGpuRecordedContinuation {
     output: crate::GpuColorFrameHandle,
     evidence: HeterogeneousGpuRecordedEvidence,
     retained_resources: RetainedGpuResources,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    validation: Vec<crate::shared_frame_validation::SharedFrameValidationStatus>,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) acquires: Vec<crate::context::VulkanShaderAcquire>,
 }
 
 impl HeterogeneousGpuRecordedContinuation {
@@ -630,6 +711,11 @@ impl HeterogeneousGpuRecordedContinuation {
         self,
         submission_index: wgpu::SubmissionIndex,
     ) -> HeterogeneousGpuSubmittedContinuation {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        assert!(
+            self.acquires.is_empty(),
+            "Vulkan frame must submit its acquire with the consumer"
+        );
         self.bind_submission(
             submission_index,
             HeterogeneousGpuSubmissionAuthority::TrustedAdapterAssertion,
@@ -659,6 +745,8 @@ impl HeterogeneousGpuRecordedContinuation {
                 authority,
             },
             retained_resources: self.retained_resources,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            validation: self.validation,
         }
     }
 }
@@ -711,6 +799,8 @@ pub struct HeterogeneousGpuSubmittedContinuation {
     output: crate::GpuColorFrameHandle,
     evidence: HeterogeneousGpuSubmittedEvidence,
     retained_resources: RetainedGpuResources,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    validation: Vec<crate::shared_frame_validation::SharedFrameValidationStatus>,
 }
 
 impl HeterogeneousGpuSubmittedContinuation {
@@ -749,7 +839,7 @@ impl HeterogeneousGpuSubmittedContinuation {
                 });
             }
         }
-        Ok(self.complete_after_observed_submission())
+        self.complete_after_observed_submission()
     }
 
     /// Register a short completion callback for an Adapter-owned submission.
@@ -769,7 +859,9 @@ impl HeterogeneousGpuSubmittedContinuation {
     pub fn register_completion_callback(
         self,
         queue: &wgpu::Queue,
-        callback: impl FnOnce(HeterogeneousGpuCompletedContinuation) + Send + 'static,
+        callback: impl FnOnce(Result<HeterogeneousGpuCompletedContinuation, HeterogeneousGpuContinuationError>)
+            + Send
+            + 'static,
     ) {
         queue.on_submitted_work_done(move || {
             callback(self.complete_after_observed_submission());
@@ -778,16 +870,22 @@ impl HeterogeneousGpuSubmittedContinuation {
 
     pub(crate) fn complete_after_observed_submission(
         mut self,
-    ) -> HeterogeneousGpuCompletedContinuation {
+    ) -> Result<HeterogeneousGpuCompletedContinuation, HeterogeneousGpuContinuationError> {
         self.retained_resources.mark_completed();
-        HeterogeneousGpuCompletedContinuation {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        for validation in self.validation {
+            validation
+                .complete()
+                .map_err(HeterogeneousGpuContinuationError::DeviceFrontier)?;
+        }
+        Ok(HeterogeneousGpuCompletedContinuation {
             output: self.output,
             evidence: HeterogeneousGpuCompletedEvidence {
                 submitted: self.evidence,
                 readback_bytes: None,
             },
             _retained_resources: self.retained_resources,
-        }
+        })
     }
 }
 
@@ -874,6 +972,71 @@ impl HeterogeneousGpuCompletedFrame {
 
 /// Record one exact CPU-completed heterogeneous continuation into
 /// caller-owned renderer resources.
+fn admit_device_frontier(
+    resources: &mut HeterogeneousGpuRecordResources<'_>,
+    binding: HeterogeneousGpuContinuationBinding,
+    frame: mondrian_effects::EffectGpuFrontierFrame,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    validation: &mut Vec<crate::shared_frame_validation::SharedFrameValidationStatus>,
+    #[cfg(any(target_os = "linux", target_os = "windows"))] acquires: &mut Vec<
+        crate::context::VulkanShaderAcquire,
+    >,
+) -> Result<GpuColorFrameResource<GpuColorFrameWgpuResource>, HeterogeneousGpuContinuationError> {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    {
+        let extent = binding.frame_extent();
+        let handle = crate::GpuColorFrameHandle::new(
+            resources.ids.allocate()?,
+            crate::ColorFrameDescriptor {
+                width: extent.width(),
+                height: extent.height(),
+                color_space: crate::ColorFrameSpace::Working(binding.working_color_space()),
+                domain: crate::ColorFrameDomain::Working,
+                encoding: crate::ColorFrameEncoding::LinearFloat,
+                residency: crate::ColorFrameResidency::Gpu,
+                alpha: frame.request().transfer().format().alpha(),
+            },
+            GpuColorFrameTextureFormat::Rgba32Float,
+            "heterogeneous-effect-native-frontier",
+        )?;
+        if let Some(admission) = resources.inline_device_frontier {
+            let recorded = admission
+                .record_frontier(frame, handle, resources.encoder)
+                .map_err(HeterogeneousGpuContinuationError::DeviceFrontier)?;
+            #[cfg(target_os = "macos")]
+            let (frame, status) = recorded;
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            let (frame, status, acquire) = recorded;
+            #[cfg(target_os = "linux")]
+            acquires.push(acquire);
+            #[cfg(target_os = "windows")]
+            acquires.extend(acquire);
+            validation.push(status);
+            return Ok(frame);
+        }
+        let (admission, cancellation, deadline) = resources.device_frontier.as_mut().ok_or(
+            HeterogeneousGpuContinuationError::InvalidPlan {
+                reason: "missing_device_frontier_owner",
+            },
+        )?;
+        let grant = DeviceFrontierAdmission::required_bytes(&handle).ok_or(
+            HeterogeneousGpuContinuationError::InvalidPlan { reason: "native_frontier_size" },
+        )?;
+        admission
+            .admit_frontier(frame, handle, grant, *deadline, || {
+                cancellation.is_canceled()
+            })
+            .map_err(HeterogeneousGpuContinuationError::DeviceFrontier)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (resources, binding, frame);
+        Err(HeterogeneousGpuContinuationError::InvalidPlan {
+            reason: "unsupported_device_frontier",
+        })
+    }
+}
+
 pub fn record_heterogeneous_gpu_continuation(
     resources: &mut HeterogeneousGpuRecordResources<'_>,
     request: HeterogeneousGpuContinuationRequest,
@@ -881,72 +1044,151 @@ pub fn record_heterogeneous_gpu_continuation(
 ) -> Result<HeterogeneousGpuRecordedContinuation, HeterogeneousGpuContinuationError> {
     validate_completion(request, &completion)?;
     let batch_id = allocate_heterogeneous_gpu_batch_id()?;
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    let inline = resources.inline_device_frontier.is_some()
+        && completion.boundary_values().iter().any(|value| value.device_frame().is_some());
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    let inline = false;
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    let mut validation = Vec::new();
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let mut acquires = Vec::new();
+    let inline_requirements = if inline {
+        let requirements = HeterogeneousGpuRecordingRequirements::from_prepared(
+            completion.execution_plan(),
+            completion.gpu_suffix(),
+        )?
+        .with_inline_device_frontiers(&completion)?;
+        requirements.validate(request.grant())?;
+        Some(requirements)
+    } else {
+        None
+    };
     let (boundary_values, execution_plan, gpu_suffix, cpu_evidence) = completion.into_parts();
     let binding = request.binding();
     let recorded_device = gpu_recording_device_demand(&execution_plan, &gpu_suffix)?;
     let mut uploaded_handles = HashMap::with_capacity(boundary_values.len());
+    let mut upload_bytes = 0_u64;
+    let native_bytes = boundary_values
+        .iter()
+        .filter_map(|value| value.device_frame())
+        .try_fold(0_u64, |bytes, frame| {
+            bytes.checked_add(frame.retained_bytes() as u64)
+        })
+        .ok_or(HeterogeneousGpuContinuationError::InvalidPlan {
+            reason: "native_frontier_byte_count",
+        })?;
+    if !inline && native_bytes != 0 {
+        // The stable texture is already in the graph allocation plan. Retain
+        // the unsettled native frames and one validation status pair alongside it.
+        let bytes = recorded_device
+            .bytes
+            .max(execution_plan.peak_device_bytes())
+            .checked_add(native_bytes)
+            .and_then(|bytes| bytes.checked_add(NATIVE_FRONTIER_STATUS_BYTES * 2))
+            .ok_or(HeterogeneousGpuContinuationError::InvalidPlan {
+                reason: "native_frontier_byte_count",
+            })?;
+        enforce_resource_grant(
+            HeterogeneousGpuResourceKind::DeviceBytes,
+            bytes,
+            request.grant().max_device_bytes(),
+        )?;
+        enforce_resource_grant(
+            HeterogeneousGpuResourceKind::DeviceMaterializations,
+            recorded_device
+                .materializations
+                .max(execution_plan.peak_device_materializations())
+                .saturating_add(1),
+            request.grant().max_device_materializations(),
+        )?;
+        enforce_resource_grant(
+            HeterogeneousGpuResourceKind::ReadbackBytes,
+            NATIVE_FRONTIER_STATUS_BYTES,
+            request.grant().max_readback_bytes(),
+        )?;
+    }
     let upload_result = (|| {
         for boundary in boundary_values {
             let (transfer, frame) = boundary.into_parts();
-            if frame.format() != transfer.format() {
-                return Err(HeterogeneousGpuContinuationError::InvalidPlan {
-                    reason: "frontier_actual_format_mismatch",
-                });
-            }
-            let (extent, format, sampling, pixels) = frame.into_parts();
             if uploaded_handles.contains_key(&transfer.gpu_materialization()) {
                 return Err(HeterogeneousGpuContinuationError::InvalidPlan {
                     reason: "gpu_frontier_materialization_reused",
                 });
             }
-            if extent != binding.frame_extent() {
-                return Err(HeterogeneousGpuContinuationError::InvalidPlan {
-                    reason: "frontier_actual_extent_mismatch",
-                });
-            }
-            let width = extent.width();
-            let height = extent.height();
-            let upload_plan = match transfer.format().domain() {
-                EffectColorDomain::SceneLinearRgb => {
-                    let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
-                        sampling,
-                        alpha: format.alpha(),
-                        width,
-                        height,
-                        color_space: binding.working_color_space(),
-                        data: pixels,
-                    });
-                    GpuColorFrameUploadPlan::from_cpu_color_frame(
-                        resources.ids.allocate()?,
-                        &frame,
-                        GpuColorFrameTextureFormat::Rgba32Float,
-                        "heterogeneous-effect-cpu-frontier",
-                    )
-                }
-                EffectColorDomain::AlphaMask => {
-                    let frame = CpuAlphaMaskFrame::new(width, height, pixels);
-                    GpuColorFrameUploadPlan::from_cpu_alpha_mask_frame(
-                        resources.ids.allocate()?,
-                        &frame,
-                        "heterogeneous-effect-alpha-mask-frontier",
-                    )
-                }
-                domain => {
-                    return Err(HeterogeneousGpuContinuationError::UnsupportedEffectDomain {
-                        domain,
-                    });
-                }
-            }
-            .map_err(HeterogeneousGpuContinuationError::UploadPlan)?;
-            let uploaded = match resources.resource_pool {
-                Some(pool) => GpuColorFrameUploader::upload_with_pool(
-                    resources.device,
-                    resources.queue,
-                    &upload_plan,
-                    pool,
-                ),
-                None => {
-                    GpuColorFrameUploader::upload(resources.device, resources.queue, &upload_plan)
+            use mondrian_effects::HeterogeneousFrontierFrame;
+            let uploaded = match frame {
+                HeterogeneousFrontierFrame::Device(frame) => admit_device_frontier(
+                    resources,
+                    binding,
+                    frame,
+                    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+                    &mut validation,
+                    #[cfg(any(target_os = "linux", target_os = "windows"))]
+                    &mut acquires,
+                )?,
+                HeterogeneousFrontierFrame::Cpu(frame) => {
+                    if frame.format() != transfer.format() {
+                        return Err(HeterogeneousGpuContinuationError::InvalidPlan {
+                            reason: "frontier_actual_format_mismatch",
+                        });
+                    }
+                    let (extent, format, sampling, pixels) = frame.into_parts();
+                    if extent != binding.frame_extent() {
+                        return Err(HeterogeneousGpuContinuationError::InvalidPlan {
+                            reason: "frontier_actual_extent_mismatch",
+                        });
+                    }
+                    upload_bytes += u64::from(extent.width()) * u64::from(extent.height()) * 16;
+                    let width = extent.width();
+                    let height = extent.height();
+                    let upload_plan = match transfer.format().domain() {
+                        EffectColorDomain::SceneLinearRgb => {
+                            let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+                                sampling,
+                                alpha: format.alpha(),
+                                width,
+                                height,
+                                color_space: binding.working_color_space(),
+                                data: pixels,
+                            });
+                            GpuColorFrameUploadPlan::from_cpu_color_frame(
+                                resources.ids.allocate()?,
+                                &frame,
+                                GpuColorFrameTextureFormat::Rgba32Float,
+                                "heterogeneous-effect-cpu-frontier",
+                            )
+                        }
+                        EffectColorDomain::AlphaMask => {
+                            let frame = CpuAlphaMaskFrame::new(width, height, pixels);
+                            GpuColorFrameUploadPlan::from_cpu_alpha_mask_frame(
+                                resources.ids.allocate()?,
+                                &frame,
+                                "heterogeneous-effect-alpha-mask-frontier",
+                            )
+                        }
+                        domain => {
+                            return Err(
+                                HeterogeneousGpuContinuationError::UnsupportedEffectDomain {
+                                    domain,
+                                },
+                            );
+                        }
+                    }
+                    .map_err(HeterogeneousGpuContinuationError::UploadPlan)?;
+                    match resources.resource_pool {
+                        Some(pool) => GpuColorFrameUploader::upload_with_pool(
+                            resources.device,
+                            resources.queue,
+                            &upload_plan,
+                            pool,
+                        ),
+                        None => GpuColorFrameUploader::upload(
+                            resources.device,
+                            resources.queue,
+                            &upload_plan,
+                        ),
+                    }
                 }
             };
             let uploaded_handle = uploaded.handle().clone();
@@ -982,16 +1224,24 @@ pub fn record_heterogeneous_gpu_continuation(
             uploads: Arc::from(cpu_evidence.transfers()),
             output_signal: cpu_evidence.pending_output_token(),
             gpu_nodes: gpu_suffix.node_ids().into(),
-            upload_bytes: execution_plan.transfer_bytes(),
+            upload_bytes,
             peak_device_bytes: execution_plan.peak_device_bytes(),
             peak_device_materializations: execution_plan.peak_device_materializations(),
-            recorded_device_bytes: recorded_device.bytes,
-            recorded_device_materializations: recorded_device.materializations,
+            recorded_device_bytes: inline_requirements
+                .map_or(recorded_device.bytes, |demand| demand.device_bytes()),
+            recorded_device_materializations: inline_requirements
+                .map_or(recorded_device.materializations, |demand| {
+                    demand.device_materializations()
+                }),
         },
         retained_resources: RetainedGpuResources::new(
             retained,
             resources.resource_pool.map(Arc::clone),
         ),
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        validation,
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        acquires,
     })
 }
 
@@ -1475,6 +1725,8 @@ pub struct HeterogeneousGpuContinuationRuntime {
     ids: GpuColorFrameIdAllocator,
     table: GpuColorFrameResourceTable<GpuColorFrameWgpuResource>,
     resource_pool: Arc<GpuColorFrameWgpuResourcePool>,
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    device_frontier: Option<DeviceFrontierAdmission>,
     poisoned: bool,
 }
 
@@ -1524,6 +1776,8 @@ impl HeterogeneousGpuContinuationRuntime {
             ids,
             table: GpuColorFrameResourceTable::new(),
             resource_pool,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            device_frontier: None,
             poisoned: false,
         })
     }
@@ -1559,6 +1813,21 @@ impl HeterogeneousGpuContinuationRuntime {
         {
             return Err(error);
         }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        if let Some(admission) = &self.device_frontier {
+            admission
+                .poll_retirement()
+                .map_err(HeterogeneousGpuContinuationError::DeviceFrontier)?;
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        if self.device_frontier.is_none()
+            && completion.boundary_values().iter().any(|value| value.device_frame().is_some())
+        {
+            self.device_frontier = Some(
+                DeviceFrontierAdmission::new(&self.context.device, &self.context.queue)
+                    .map_err(HeterogeneousGpuContinuationError::DeviceFrontier)?,
+            );
+        }
         let mut encoder =
             self.context.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("heterogeneous-effect-continuation"),
@@ -1573,6 +1842,13 @@ impl HeterogeneousGpuContinuationRuntime {
                 &self.compositor,
                 Some(&self.resource_pool),
             );
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+            {
+                resources.device_frontier = self
+                    .device_frontier
+                    .as_mut()
+                    .map(|admission| (admission, cancellation, deadline));
+            }
             resources.record(request, completion)
         };
         let recorded = match recorded_result {
@@ -1691,7 +1967,14 @@ impl HeterogeneousGpuContinuationRuntime {
         // A successful MAP_READ callback for this copy destination is stronger
         // than recording evidence: the exact submission has completed and its
         // output/upload resources may now become reusable.
-        let mut completed = submitted.complete_after_observed_submission();
+        let mut completed = match submitted.complete_after_observed_submission() {
+            Ok(completed) => completed,
+            Err(error) => {
+                self.release_output(output_id);
+                self.compositor.clear_frame_resources();
+                return Err(error);
+            }
+        };
         let mapped = match slice.get_mapped_range() {
             Ok(mapped) => mapped,
             Err(error) => {
@@ -1866,7 +2149,13 @@ fn validate_completion(
             && completion.boundary_values().iter().zip(evidence.transfers()).all(
                 |(boundary, transfer)| {
                     boundary.transfer() == *transfer
-                        && u64::try_from(boundary.pixels().len()) == Ok(expected_pixels)
+                        && boundary.extent() == binding.frame_extent()
+                        && boundary.cpu_frame().is_none_or(|frame| {
+                            u64::try_from(frame.pixels().len()) == Ok(expected_pixels)
+                        })
+                        && boundary
+                            .device_frame()
+                            .is_none_or(|frame| frame.request().transfer() == *transfer)
                 },
             ),
         "cpu_frontier_values",
@@ -2666,11 +2955,7 @@ fn validate_gpu_readback_sampling(
     completion: &PreparedHeterogeneousCpuCompletion,
     sampling: mondrian_core::ImageSampling,
 ) -> Result<(), HeterogeneousGpuContinuationError> {
-    if completion
-        .boundary_values()
-        .iter()
-        .any(|value| value.frame().sampling() != sampling)
-    {
+    if completion.boundary_values().iter().any(|value| value.sampling() != sampling) {
         return Err(HeterogeneousGpuContinuationError::InvalidPlan {
             reason: "readback_source_sampling_mismatch",
         });
@@ -3049,7 +3334,7 @@ mod tests {
         assert!(completion
             .boundary_values()
             .iter()
-            .all(|value| value.frame().sampling() == mondrian_core::ImageSampling::UNIT_SQUARE));
+            .all(|value| value.sampling() == mondrian_core::ImageSampling::UNIT_SQUARE));
     }
 
     #[test]
@@ -3109,7 +3394,7 @@ mod tests {
         let graph = cpu_only_graph();
         let input = test_input();
         let completion = cpu_completion_with_gpu_node_count(Arc::clone(&graph), &input, 0);
-        let expected = completion.boundary_values()[0].pixels().to_vec();
+        let expected = completion.boundary_values()[0].cpu_frame().unwrap().pixels().to_vec();
         let output_token = completion.evidence().pending_output_token();
         let mut runtime = HeterogeneousGpuContinuationRuntime::new(
             context,

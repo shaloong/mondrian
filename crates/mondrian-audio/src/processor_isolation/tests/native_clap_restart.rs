@@ -5,6 +5,19 @@ use super::*;
 fn installed_clap_restart_activation_profile_pcm() {
     let catalog = restart_catalog();
     for mode in [AudioProcessingMode::Realtime, AudioProcessingMode::Offline] {
+        let render = AudioRenderContract { processing_mode: mode, ..test_render_contract() };
+        let default = catalog
+            .create_instance("org.mondrian.fixture.sidechain", render, None)
+            .expect("capture default project configuration");
+        assert_eq!(default.opaque_state.as_deref().unwrap().last(), Some(&b'P'));
+        let mut rejected = restart_state(false);
+        rejected.push(b'!');
+        assert!(
+            catalog
+                .create_instance("org.mondrian.fixture.sidechain", render, Some(rejected))
+                .is_err(),
+            "a failed project restore cannot fall back to base state"
+        );
         for restart_seen in [false, true] {
             let (spec, delay) = restart_spec(&catalog, mode, restart_seen);
             let keys: Vec<_> =
@@ -106,17 +119,28 @@ fn restart_catalog() -> DiscoveredClapAudioProcessorSpecResolver {
         .expect("native restart discovery")
 }
 
+fn restart_state(project_restart_seen: bool) -> Vec<u8> {
+    let mut state = vec![7];
+    state.extend_from_slice(&0.5_f32.to_le_bytes());
+    state.push(0); // The base load restores the initial three-frame profile.
+    if project_restart_seen {
+        state.push(b'P');
+    }
+    state
+}
+
 fn restart_spec(
     catalog: &DiscoveredClapAudioProcessorSpecResolver,
     mode: AudioProcessingMode,
     seen: bool,
 ) -> (IsolatedAudioProcessorWorkerSpec, usize) {
     let render = AudioRenderContract { processing_mode: mode, ..test_render_contract() };
-    let mut state = vec![7];
-    state.extend_from_slice(&0.5_f32.to_le_bytes());
-    state.push(u8::from(seen));
     let instance = catalog
-        .create_instance("org.mondrian.fixture.sidechain", render, Some(state))
+        .create_instance(
+            "org.mondrian.fixture.sidechain",
+            render,
+            Some(restart_state(seen)),
+        )
         .expect("actual state/mode activation profile");
     assert!(instance.parameters.is_empty());
     let spec = catalog
@@ -140,7 +164,7 @@ fn restart_spec(
     (spec, delay)
 }
 
-fn restart_context(start: i64, mode: AudioProcessingMode) -> AudioProcessorProcessContext {
+fn restart_context(start: i64, mode: AudioProcessingMode) -> AudioProcessorProcessContext<'static> {
     AudioProcessorProcessContext::new(
         AudioRenderRequest {
             transport_activity: None,

@@ -224,6 +224,10 @@ impl AppState {
             }
         };
         let output_path = config.output_path.display().to_string();
+        // The worker can freeze the attempt's grant as soon as enqueue wakes it.
+        // Apply the current projection before publication, then account for the
+        // new queued demand after enqueue.
+        let _ = self.refresh_internal_execution_resource_decision();
         let job_id = self.render_queue.enqueue(RenderJob::new(config)).map_err(|error| {
             let reason = error.to_string();
             self.set_status_hint(
@@ -238,10 +242,29 @@ impl AppState {
         Ok(job_id)
     }
 
+    fn export_authoring_block(&self) -> Option<&'static str> {
+        // Preview can consume draft controls while their originating native
+        // interaction still owns the decision to commit or cancel.
+        if self.native_viewer_parameter_gesture().is_some() {
+            return Some("请先结束或取消 OpenFX 监视器参数编辑，再导出");
+        }
+        if self
+            .authoring
+            .as_ref()
+            .is_some_and(|session| session.has_pending_native_authoring())
+        {
+            return Some("请等待原生音频插件确认当前参数与状态，再导出");
+        }
+        None
+    }
+
     pub(crate) fn build_timeline_export_config(
         &self,
         request: TimelineExportRequest,
     ) -> std::result::Result<ExportConfig, String> {
+        if let Some(reason) = self.export_authoring_block() {
+            return Err(reason.to_owned());
+        }
         if request.output_path.as_os_str().is_empty() {
             return Err("请指定输出路径".to_owned());
         }
@@ -501,7 +524,7 @@ fn resolve_export_media_dependencies(
                 source_video_stream: primary_video.cloned(),
                 video_stream_index: primary_video.map(|video| video.index),
                 picture_source_extent: primary_video.and_then(|video| {
-                    export_picture_source_extent(&asset.kind, video.duration, video.total_frames)
+                    export_picture_source_extent(&asset.kind, video.duration, video.exact_duration)
                 }),
                 source_resolution: primary_video
                     .map(|video| Resolution { width: video.width, height: video.height }),
@@ -519,7 +542,7 @@ fn resolve_export_media_dependencies(
 fn export_picture_source_extent(
     asset_kind: &AssetKind,
     stream_duration: Option<std::time::Duration>,
-    _total_frames: Option<u64>,
+    exact_duration: Option<mondrian_core::TimelineTime>,
 ) -> Option<mondrian_timeline::PictureSourceExtent> {
     if matches!(asset_kind, AssetKind::StillImage) {
         return Some(mondrian_timeline::PictureSourceExtent::Still);
@@ -527,9 +550,18 @@ fn export_picture_source_extent(
     if !matches!(asset_kind, AssetKind::Video) {
         return None;
     }
-    let duration = stream_duration.filter(|duration| !duration.is_zero())?;
-    let nanoseconds = i64::try_from(duration.as_nanos()).ok()?;
-    let duration = mondrian_core::TimelineTime::new(nanoseconds, 1_000_000_000).ok()?;
+    let duration = match exact_duration {
+        Some(duration) if duration > mondrian_core::TimelineTime::ZERO => duration,
+        Some(_) => return None,
+        None => {
+            // Older snapshots retain their conservative nanosecond handle
+            // bound. This compatibility path is not evidence of the complete
+            // produced-image domain; fresh probes carry exact stream time.
+            let duration = stream_duration.filter(|duration| !duration.is_zero())?;
+            let nanoseconds = i64::try_from(duration.as_nanos()).ok()?;
+            mondrian_core::TimelineTime::new(nanoseconds, 1_000_000_000).ok()?
+        }
+    };
     let range =
         mondrian_core::TimelineTimeRange::new(mondrian_core::TimelineTime::ZERO, duration).ok()?;
     Some(mondrian_timeline::PictureSourceExtent::TimelineRange(range))
@@ -632,11 +664,238 @@ mod tests {
     use mondrian_timeline::{clip::Clip, sequence::Sequence};
 
     #[test]
+    fn export_picture_source_extent_preserves_fractional_stream_end() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("fractional-picture-end.mp4");
+        let frames = 3_u32;
+        let fps = 9_u32;
+        let output = mondrian_media::ffmpeg_command()
+            .unwrap()
+            .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i"])
+            .arg(format!("color=s=16x16:r={fps}"))
+            .arg("-frames:v")
+            .arg(frames.to_string())
+            .args(["-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p"])
+            .arg("-video_track_timescale")
+            .arg((fps * 1_000).to_string())
+            .arg("-movie_timescale")
+            .arg((fps * 1_000).to_string())
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // MOV edit lists use the movie clock, not only the video-track clock.
+        // Prove the file itself retains the intended end before testing the
+        // host's projection; a muxer-rounded file is a different oracle.
+        let raw = mondrian_media::ffprobe_command()
+            .unwrap()
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=time_base,duration_ts",
+                "-of",
+                "json",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            raw.status.success(),
+            "{}",
+            String::from_utf8_lossy(&raw.stderr)
+        );
+        let native: serde_json::Value = serde_json::from_slice(&raw.stdout).unwrap();
+        assert_eq!(
+            native["streams"][0]["duration_ts"].as_i64(),
+            Some(i64::from(frames * 1_000))
+        );
+        let expected_time_base = format!("1/{}", fps * 1_000);
+        assert_eq!(
+            native["streams"][0]["time_base"].as_str(),
+            Some(expected_time_base.as_str())
+        );
+        let probe = mondrian_media::probe_media_info(&path).unwrap();
+        let video = probe.primary_video().unwrap();
+        let expected_duration =
+            mondrian_core::TimelineTime::new(i64::from(frames), i64::from(fps)).unwrap();
+        let expected = mondrian_core::TimelineTimeRange::new(
+            mondrian_core::TimelineTime::ZERO,
+            expected_duration,
+        )
+        .unwrap();
+        assert_eq!(
+            export_picture_source_extent(&AssetKind::Video, video.duration, video.exact_duration),
+            Some(mondrian_timeline::PictureSourceExtent::TimelineRange(
+                expected
+            )),
+            "the actual selected stream's final image period must not be shortened to nanoseconds"
+        );
+        let path = path.canonicalize().unwrap();
+        let fingerprint = mondrian_media::MediaFileFingerprint::capture(&path);
+        let library = AssetLibrary::open(root.path().join("library")).unwrap();
+        let candidate =
+            mondrian_assets::AssetMediaProbeCandidate::new(path, fingerprint, probe).unwrap();
+        let asset = library.commit_media_probe(candidate, None).unwrap();
+        let preview_asset = library.get_asset(asset).unwrap().unwrap();
+        let mut state = AppState::default();
+        state.test_set_asset_library(Some(library));
+        let mut sequence = Sequence::new("Exact selected stream capture");
+        // The native media clock is independent of the Sequence's supported
+        // evaluation grid. Keep the Sequence's valid settings, without asserting
+        // or copying any incidental product frame-rate default.
+        sequence.settings.resolution = Resolution { width: 16, height: 16 };
+        let input_color = sequence
+            .settings
+            .root_program_color_context(&mondrian_core::ProjectColorEnvironment::default())
+            .unwrap()
+            .media_input(true);
+        let proxy_config = mondrian_media::ProxyConfig {
+            cache_dir: root.path().join("proxy"),
+            ..Default::default()
+        };
+        use crate::app::preview_media_source::{
+            resolve_preview_media_source, PreviewMediaSourceOutcome, PreviewMediaSourceRequest,
+        };
+        let PreviewMediaSourceOutcome::Ready(preview) =
+            resolve_preview_media_source(PreviewMediaSourceRequest {
+                asset: &preview_asset,
+                color_space_override: Some(mondrian_core::ColorSpace::Rec709),
+                alpha_interpretation: mondrian_core::timeline_data::AlphaInterpretation::Straight,
+                picture_overrides: Default::default(),
+                source_sample: mondrian_core::SourceSampleTarget::covering(
+                    mondrian_core::TimelineTime::ZERO,
+                ),
+                input_color: &input_color,
+                prefer_proxy: false,
+                request_missing_proxy_generation: false,
+                proxy_config: &proxy_config,
+                proxy_color: None,
+                hardware_admission: Default::default(),
+                cpu_working_required: true,
+                representation_quality: mondrian_media::PreviewRepresentationQuality::Full,
+            })
+        else {
+            panic!("actual admitted video must resolve in Preview");
+        };
+        assert_eq!(
+            preview.key.original_picture,
+            Some(crate::app::preview_access_mode::PreviewPictureSource {
+                fingerprint,
+                video_stream_index: preview.key.decode.source().video_stream_index(),
+                extent: Some(mondrian_timeline::PictureSourceExtent::TimelineRange(
+                    expected
+                )),
+            },)
+        );
+        sequence.video_tracks.clear();
+        let mut track = mondrian_timeline::Track::new_video("Source");
+        let frame_time = mondrian_core::TimelineTime::new(1, i64::from(fps)).unwrap();
+        let cut = frame_time.checked_scale(mondrian_core::TimeScale::new(2, 1).unwrap()).unwrap();
+        let left = Clip::new(asset, mondrian_core::TimelineTime::ZERO, cut).unwrap();
+        let mut right = Clip::new(asset, cut, frame_time).unwrap();
+        right.set_constant_source_time_map(cut, mondrian_core::TimeScale::ONE).unwrap();
+        sequence
+            .video_transitions
+            .push(mondrian_timeline::VideoTransition::cross_dissolve(
+                left.id,
+                right.id,
+                mondrian_core::TimelineTimeRange::new(
+                    frame_time,
+                    expected_duration.checked_sub(frame_time).unwrap(),
+                )
+                .unwrap(),
+            ));
+        track.add_clip(left).unwrap();
+        track.add_clip(right).unwrap();
+        sequence.video_tracks.push(track);
+        let snapshot = capture_timeline_export_snapshot(
+            &state,
+            sequence.clone(),
+            vec![sequence],
+            TimelineExportRange::EntireSequence,
+            false,
+        )
+        .unwrap();
+        let dependency = &snapshot.media[&asset];
+        assert_eq!(dependency.source_fingerprint, fingerprint);
+        assert_eq!(
+            dependency.source_video_stream.as_ref().unwrap().exact_duration,
+            Some(expected_duration)
+        );
+        assert_eq!(
+            dependency.picture_source_extent,
+            Some(mondrian_timeline::PictureSourceExtent::TimelineRange(
+                expected
+            )),
+            "Asset persistence and actual frozen Export capture must retain the native boundary"
+        );
+        let validate = |media: &_| {
+            mondrian_export::validate_timeline_export_execution_snapshot(
+                &snapshot.sequence,
+                &snapshot.sequences,
+                &snapshot.color_environment,
+                TimelineExportRange::EntireSequence,
+                false,
+                snapshot.prepared_execution().unwrap(),
+                media,
+            )
+        };
+        validate(&snapshot.media)
+            .expect("real source extent must admit both hidden endpoint handles");
+        let mut legacy_media = snapshot.media.clone();
+        let dependency = legacy_media.get_mut(&asset).unwrap();
+        let stream = dependency.source_video_stream.as_mut().unwrap();
+        stream.exact_duration = None;
+        dependency.picture_source_extent =
+            export_picture_source_extent(&AssetKind::Video, stream.duration, None);
+        let Some(mondrian_timeline::PictureSourceExtent::TimelineRange(legacy)) =
+            dependency.picture_source_extent
+        else {
+            panic!("legacy conservative source bound");
+        };
+        assert!(
+            legacy.end().unwrap() < expected.end().unwrap(),
+            "fixture must expose the nanosecond projection loss"
+        );
+        assert!(matches!(validate(&legacy_media), Err(
+            mondrian_export::TimelineExportDependencyError::TransitionSourceHandles(
+                mondrian_timeline::VideoTransitionSourceHandleValidationError::InsufficientSourceHandles { .. }
+            )
+        )), "the same frozen closure must refuse the shorter legacy source evidence");
+    }
+
+    #[test]
+    fn exact_picture_extent_owns_admission_and_invalid_evidence_cannot_fall_back() {
+        use mondrian_core::{TimelineTime, TimelineTimeRange};
+        let legacy = Some(std::time::Duration::from_nanos(333_333_333));
+        let exact = TimelineTime::new(1, 3).unwrap();
+        assert_eq!(
+            export_picture_source_extent(&AssetKind::Video, legacy, Some(exact)),
+            Some(mondrian_timeline::PictureSourceExtent::TimelineRange(
+                TimelineTimeRange::new(TimelineTime::ZERO, exact).unwrap()
+            ))
+        );
+        for invalid in [TimelineTime::ZERO, TimelineTime::new(-1, 3).unwrap()] {
+            assert_eq!(
+                export_picture_source_extent(&AssetKind::Video, legacy, Some(invalid)),
+                None,
+                "invalid exact facts must not be hidden by an older display duration"
+            );
+        }
+    }
+
+    #[test]
     fn still_authority_comes_from_asset_kind_not_one_frame_movie_count() {
         let one_frame_duration = std::time::Duration::from_millis(40);
-        let movie =
-            export_picture_source_extent(&AssetKind::Video, Some(one_frame_duration), Some(1))
-                .expect("one-frame Movie has finite picture time");
+        let movie = export_picture_source_extent(&AssetKind::Video, Some(one_frame_duration), None)
+            .expect("one-frame Movie has finite picture time");
         let expected_duration = mondrian_core::TimelineTime::new(40, 1_000).expect("40 ms");
         assert_eq!(
             movie,
@@ -649,11 +908,11 @@ mod tests {
             )
         );
         assert_eq!(
-            export_picture_source_extent(&AssetKind::StillImage, None, Some(1)),
+            export_picture_source_extent(&AssetKind::StillImage, None, None),
             Some(mondrian_timeline::PictureSourceExtent::Still)
         );
         assert_eq!(
-            export_picture_source_extent(&AssetKind::Video, None, Some(1)),
+            export_picture_source_extent(&AssetKind::Video, None, None),
             None,
             "one-frame Movie without selected-stream duration must fail closed"
         );

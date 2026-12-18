@@ -33,6 +33,11 @@ use mondrian_renderer::{
 };
 
 use super::preview_media_residency::PreviewMediaResidencyGuard;
+use super::preview_processor_feedback::{
+    PreviewProcessorProgressPublisher, PreviewProcessorProgressUpdate, PreviewProgressSlot,
+};
+use super::preview_timeline_execution::OrderedPlayback;
+use super::preview_viewer_overlay::{OpenFxViewerDraw, ViewerOverlayBinding, ViewerOverlaySlot};
 use super::preview_work_notification::PreviewWorkNotifier;
 use super::preview_worker_lifecycle::PreviewOwnedWorkerShutdown;
 
@@ -69,6 +74,7 @@ enum VisualExecutionWork {
         work: Arc<super::preview_timeline_execution::PreparedPreviewTimelineWork>,
         effect_session: mondrian_effects::EffectExecutionSessionConfig,
         cpu_grant: mondrian_renderer::TimelineCpuWorkingSetGrant,
+        ordered: Option<Arc<super::preview_timeline_execution::OrderedPreviewSources>>,
     },
     HeterogeneousCpuPrefixBatch {
         request: HeterogeneousCpuPrefixBatchRequest,
@@ -88,6 +94,7 @@ pub(crate) struct VisualExecutionTaskPayload {
     epoch: PlaybackEpoch,
     native_gui_work: Option<super::preview_native_gui::PreviewNativeGuiWorkBatch>,
     work: VisualExecutionWork,
+    viewer_edit_confirmation: Option<super::preview_viewer_overlay::ViewerEditConfirmation>,
     #[cfg(test)]
     control: VisualExecutionTestControl,
 }
@@ -103,10 +110,26 @@ impl VisualExecutionTaskPayload {
             epoch,
             source_work: None,
             native_gui_work: None,
-            work: VisualExecutionWork::PreparedTimeline { work, effect_session, cpu_grant },
+            viewer_edit_confirmation: None,
+            work: VisualExecutionWork::PreparedTimeline {
+                work,
+                effect_session,
+                cpu_grant,
+                ordered: None,
+            },
             #[cfg(test)]
             control: VisualExecutionTestControl::default(),
         }
+    }
+
+    pub(super) fn with_ordered_sources(
+        mut self,
+        sources: Option<super::preview_timeline_execution::OrderedPreviewSources>,
+    ) -> Self {
+        if let VisualExecutionWork::PreparedTimeline { ordered, .. } = &mut self.work {
+            *ordered = sources.map(Arc::new);
+        }
+        self
     }
     /// Construct one atomic heterogeneous CPU-prefix task.
     pub(crate) fn heterogeneous_cpu_prefix_batch(
@@ -119,6 +142,7 @@ impl VisualExecutionTaskPayload {
             source_work: None,
             epoch,
             native_gui_work: None,
+            viewer_edit_confirmation: None,
             work: VisualExecutionWork::HeterogeneousCpuPrefixBatch {
                 request,
                 gpu_grant,
@@ -127,6 +151,14 @@ impl VisualExecutionTaskPayload {
             #[cfg(test)]
             control: VisualExecutionTestControl::default(),
         }
+    }
+
+    pub(crate) fn with_viewer_edit_confirmation(
+        mut self,
+        confirmation: Option<super::preview_viewer_overlay::ViewerEditConfirmation>,
+    ) -> Self {
+        self.viewer_edit_confirmation = confirmation;
+        self
     }
 
     pub(crate) fn with_processor_sources(
@@ -281,6 +313,7 @@ pub(crate) enum VisualExecutionTaskFailure {
     PreparedTimeline {
         reason: String,
         blocked: Option<Arc<mondrian_effects::EffectProcessorFeedbackReceipt>>,
+        exclusive_instance_wait: Option<mondrian_core::EffectProcessorOwnerId>,
     },
     /// Broker lifecycle, preemption, or deadline evidence stopped execution.
     #[error("visual execution stopped by Broker lifecycle: {evidence:?}")]
@@ -303,6 +336,14 @@ pub(crate) enum VisualExecutionTaskFailure {
 }
 
 impl VisualExecutionTaskFailure {
+    pub(crate) fn exclusive_instance_wait(&self) -> Option<mondrian_core::EffectProcessorOwnerId> {
+        match self {
+            Self::PreparedTimeline { exclusive_instance_wait, .. } => *exclusive_instance_wait,
+            Self::RendererBatch(error) => error.exclusive_instance_wait(),
+            _ => None,
+        }
+    }
+
     /// Canonical user-blocked receipt from the renderer's actual failed work.
     pub(crate) fn processor_blocked(
         &self,
@@ -350,6 +391,7 @@ impl VisualExecutionPrefixReady {
     ) -> Result<
         (
             super::preview_timeline_execution::PreviewTimelineResolution,
+            mondrian_effects::EffectProcessorFeedbackBatch,
             VisualExecutionLease,
         ),
         Self,
@@ -362,7 +404,9 @@ impl VisualExecutionPrefixReady {
         }
         let Self { output, lease, .. } = self;
         match output {
-            VisualExecutionTaskOutput::PreparedTimeline { output, .. } => Ok((*output, lease)),
+            VisualExecutionTaskOutput::PreparedTimeline { output, feedback, .. } => {
+                Ok((*output, feedback, lease))
+            }
             _ => unreachable!("checked output kind"),
         }
     }
@@ -391,23 +435,6 @@ impl VisualExecutionPrefixReady {
                 .execution_cancellation_evidence(self.identity.execution_id)
                 .is_none()
     }
-    /// Move actual metadata; only the current Viewer adapter may publish it.
-    pub(crate) fn take_processor_feedback(
-        &mut self,
-    ) -> Result<
-        mondrian_effects::EffectProcessorFeedbackBatch,
-        mondrian_effects::EffectProcessorFeedbackError,
-    > {
-        match &mut self.output {
-            VisualExecutionTaskOutput::PreparedTimeline { feedback, .. } => {
-                Ok(std::mem::take(feedback))
-            }
-            VisualExecutionTaskOutput::HeterogeneousCpuPrefixBatch { output, .. } => {
-                output.take_processor_feedback()
-            }
-        }
-    }
-
     /// Complete logical artifact identity.
     pub(crate) const fn key(&self) -> VisualExecutionTaskKey {
         self.identity.key
@@ -511,8 +538,6 @@ impl VisualExecutionFailed {
 )]
 pub(crate) enum VisualExecutionTaskResult {
     SourceRequest(Box<super::preview_processor_sources::PreviewProcessorSourceRequest>),
-    /// Bounded actual execution observation, with no Broker completion lease.
-    Progress(super::preview_processor_feedback::PreviewProcessorProgressUpdate),
     /// Same bounded transport, opaque exact owner/work/service identity.
     NativeQuestion(super::preview_native_gui::NativeVisualQuestionPresentation),
     NativeGuiAction(super::preview_native_gui::NativeVisualGuiActionDelivery),
@@ -799,6 +824,8 @@ pub(crate) struct VisualExecutionTask {
     broker: VisualExecutionBroker,
     clock: SharedVisualExecutionClock,
     results: Option<mpsc::Receiver<VisualExecutionTaskResult>>,
+    progress: Arc<PreviewProgressSlot>,
+    overlay: Arc<ViewerOverlaySlot>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -852,6 +879,10 @@ impl VisualExecutionTask {
         let worker_broker = broker.clone();
         let worker_clock = clock.clone();
         let (result_sender, result_receiver) = mpsc::sync_channel(config.result_capacity);
+        let progress = Arc::new(PreviewProgressSlot::default());
+        let worker_progress = Arc::clone(&progress);
+        let overlay = Arc::new(ViewerOverlaySlot::default());
+        let worker_overlay = overlay.clone();
         let worker = thread::Builder::new()
             .name("mondrian-preview-visual-execution".to_owned())
             .spawn(move || {
@@ -861,6 +892,8 @@ impl VisualExecutionTask {
                     config.result_capacity,
                     result_sender,
                     work_notifier,
+                    worker_overlay,
+                    worker_progress,
                 )
             })
             .map_err(VisualExecutionTaskStartError::WorkerStart)?;
@@ -868,8 +901,15 @@ impl VisualExecutionTask {
             broker,
             clock,
             results: Some(result_receiver),
+            progress,
+            overlay,
             worker: Some(worker),
         })
+    }
+
+    /// Whether this work already owns a pending binding in the Broker.
+    pub(crate) fn has_pending_key(&self, key: &VisualExecutionTaskKey) -> bool {
+        self.broker.has_pending_key(key)
     }
 
     /// Atomically submit using the exact domain Broker result semantics.
@@ -911,7 +951,10 @@ impl VisualExecutionTask {
 
     /// Observe an external generation and prune obsolete queued work.
     pub(crate) fn prune_before(&self, generation: u64) -> usize {
-        self.broker.prune_before(generation)
+        self.overlay.prune_before(generation);
+        let pruned = self.broker.prune_before(generation);
+        self.broker.interrupt_worker_waits();
+        pruned
     }
 
     /// Snapshot authoritative Broker lifecycle diagnostics.
@@ -924,6 +967,84 @@ impl VisualExecutionTask {
     /// adds neither frame work nor a second request/result transport.
     pub(crate) fn reconcile_native_guis(&self) {
         self.broker.interrupt_worker_waits();
+    }
+
+    pub(crate) fn submit_overlay_input(
+        &self,
+        generation: u64,
+        binding: ViewerOverlayBinding,
+        input: crate::openfx_host::OverlayInput,
+    ) -> Option<super::preview_viewer_overlay::ViewerOverlayInputReply> {
+        let reply = self.overlay.submit_input(generation, binding, input)?;
+        self.broker.interrupt_worker_waits();
+        Some(reply)
+    }
+
+    pub(crate) fn submit_private_state(
+        &self,
+        generation: u64,
+        occurrence: mondrian_effects::EffectProcessorOccurrenceId,
+        frame: super::preview_viewer_overlay::PresentedOpenFxFrame,
+        deadline: Instant,
+        button: Option<String>,
+    ) -> Option<super::preview_viewer_overlay::PrivateStateReply> {
+        let reply = self
+            .overlay
+            .submit_private_state(generation, occurrence, frame, deadline, button)?;
+        self.broker.interrupt_worker_waits();
+        Some(reply)
+    }
+
+    pub(crate) fn submit_parametric_background(
+        &self,
+        generation: u64,
+        binding: super::preview_viewer_overlay::ParametricBackgroundBinding,
+    ) -> Option<super::preview_viewer_overlay::ParametricBackgroundReply> {
+        let reply = self.overlay.submit_parametric_background(generation, binding)?;
+        self.broker.interrupt_worker_waits();
+        Some(reply)
+    }
+
+    pub(crate) fn submit_overlay_draw(
+        &self,
+        generation: u64,
+        binding: ViewerOverlayBinding,
+    ) -> bool {
+        if !self.overlay.replace(generation, binding) {
+            return false;
+        }
+        self.broker.interrupt_worker_waits();
+        true
+    }
+
+    pub(crate) fn cancel_overlay_draw(&self) {
+        self.overlay.cancel();
+    }
+
+    pub(crate) fn has_overlay_draw(&self, generation: u64) -> bool {
+        self.overlay.has_completed(generation)
+    }
+
+    pub(crate) fn take_overlay_draw(
+        &self,
+        generation: u64,
+        binding: &ViewerOverlayBinding,
+    ) -> Option<OpenFxViewerDraw> {
+        self.overlay.take_completed(generation, binding)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_progress_for_test(&self, update: &PreviewProcessorProgressUpdate) {
+        self.progress.publish(
+            update.scope,
+            update.receipt.as_ref().expect("live observation fixture"),
+            &PreviewWorkNotifier::default(),
+        );
+    }
+
+    pub(crate) fn take_progress(&self) -> Option<PreviewProcessorProgressUpdate> {
+        self.results.as_ref()?;
+        self.progress.take()
     }
 
     /// Poll at most one worker result without blocking the caller.
@@ -944,6 +1065,7 @@ impl VisualExecutionTask {
     /// move-only result already owned by the foreground remains responsible
     /// for its own exact lease cleanup.
     pub(crate) fn close_after_worker_disconnect(&self) {
+        self.overlay.close();
         self.broker.close();
     }
 
@@ -956,6 +1078,7 @@ impl VisualExecutionTask {
     }
 
     pub(crate) fn begin_shutdown(&mut self) {
+        self.overlay.close();
         self.results.take();
         self.broker.close();
     }
@@ -1000,14 +1123,31 @@ fn visual_execution_worker(
     result_capacity: usize,
     results: mpsc::SyncSender<VisualExecutionTaskResult>,
     work_notifier: PreviewWorkNotifier,
+    overlay: Arc<ViewerOverlaySlot>,
+    progress: Arc<PreviewProgressSlot>,
 ) {
     let _exit_notification = work_notifier.worker_exit_notification();
-    let mut executor = HeterogeneousCpuPrefixBatchExecutor::default();
+    let new_executor = || {
+        let mut executor = HeterogeneousCpuPrefixBatchExecutor::default();
+        executor.with_composite_scratch(|scratch| {
+            scratch.bind_idle_processor_wake(broker.worker_lifecycle_waker());
+        });
+        executor
+    };
+    let mut executor = new_executor();
+    let mut ordered_playback = None;
     let mut lifecycle_revision = broker.worker_lifecycle_revision();
     loop {
+        if ordered_playback.as_ref().is_some_and(OrderedPlayback::is_retired) {
+            ordered_playback = None;
+            executor.with_composite_scratch(|scratch| {
+                let _ = scratch.finish_sequential_render();
+            });
+        }
+        let wait = overlay.dispatch_delay(Instant::now()).unwrap_or(Duration::from_secs(60));
         let received = match broker.receive_timeout_after_lifecycle_revision(
             FrameWorkerLane::Any,
-            Duration::from_secs(60),
+            wait,
             lifecycle_revision,
         ) {
             mondrian_playback::FrameWorkReceiveWait::Work(received) => received,
@@ -1017,7 +1157,15 @@ fn visual_execution_worker(
                 continue;
             }
             mondrian_playback::FrameWorkReceiveWait::TimedOut => {
-                executor.reconcile_processor_guis();
+                if overlay.dispatch_delay(Instant::now()).is_some_and(|delay| delay.is_zero()) {
+                    // The Broker tried to dequeue frame work first. A GUI
+                    // lifecycle wake alone never authorizes a native Draw.
+                    if executor.with_composite_scratch(|scratch| overlay.dispatch_next(scratch)) {
+                        work_notifier.result_became_pollable();
+                    }
+                } else {
+                    executor.reconcile_processor_guis();
+                }
                 continue;
             }
             mondrian_playback::FrameWorkReceiveWait::Closed => break,
@@ -1085,25 +1233,14 @@ fn visual_execution_worker(
                 },
             )
         });
-        let progress_results = results.clone();
+        let progress = Arc::clone(&progress);
         let progress_notifier = work_notifier.clone();
         let progress_publication =
             move |receipt: &mondrian_effects::EffectProcessorProgressReceipt| {
-                // Full progress channels drop observational metadata only.
-                // They never block DSP, cancellation or terminal publication.
-                let update = super::preview_processor_feedback::PreviewProcessorProgressUpdate {
-                    scope,
-                    receipt: Some(receipt.clone()),
-                };
-                if progress_results.try_send(VisualExecutionTaskResult::Progress(update)).is_ok() {
-                    progress_notifier.result_became_pollable();
-                }
+                progress.publish(scope, receipt, &progress_notifier);
             };
-        let sink = match question_service {
-            Some(question_service) => super::preview_processor_feedback::PreviewProcessorProgressPublisher::with_question_service(
-                result_capacity, question_service, progress_publication),
-            None => super::preview_processor_feedback::PreviewProcessorProgressPublisher::new_observer(result_capacity, progress_publication),
-        };
+        let sink =
+            PreviewProcessorProgressPublisher::new_observer(question_service, progress_publication);
         executor.bind_processor_observation(mondrian_effects::EffectProcessorObservation {
             sink: Some(sink),
             deadline: owner_deadline,
@@ -1138,17 +1275,26 @@ fn visual_execution_worker(
                         )) => Err(mpsc::TrySendError::Disconnected(*request)),
                         _ => unreachable!("source publication returns its original payload"),
                     };
-                execute_visual_payload(
+                let confirmation = execution.payload.viewer_edit_confirmation.filter(|confirmation| {
+                    executor.with_composite_scratch(|scratch| confirmation.arm(scratch))
+                });
+                let result = execute_visual_payload(
                     execution.payload,
                     identity,
                     &broker,
                     &mut executor,
+                    &mut ordered_playback,
                     &mut publish_source,
-                )
+                );
+                if let Some(confirmation) = confirmation {
+                    executor.with_composite_scratch(|scratch| confirmation.clear(scratch));
+                }
+                result
             }))
             .unwrap_or_else(|payload| {
                 // No mutable renderer/effect residency survives a task panic.
-                executor = HeterogeneousCpuPrefixBatchExecutor::default();
+                executor = new_executor();
+                ordered_playback = None;
                 Err(VisualExecutionTaskFailure::WorkerPanicked {
                     detail: bounded_panic_detail(payload),
                 })
@@ -1195,6 +1341,7 @@ fn execute_visual_payload(
     identity: VisualExecutionIdentity,
     broker: &VisualExecutionBroker,
     executor: &mut HeterogeneousCpuPrefixBatchExecutor,
+    ordered_playback: &mut Option<OrderedPlayback>,
     publish_source: &mut dyn FnMut(
         super::preview_processor_sources::PreviewProcessorSourceRequest,
     ) -> Result<
@@ -1203,8 +1350,7 @@ fn execute_visual_payload(
     >,
 ) -> Result<VisualExecutionTaskOutput, VisualExecutionTaskFailure> {
     match payload.work {
-        VisualExecutionWork::PreparedTimeline { work, effect_session, cpu_grant } => {
-            let cancellation = work.request().cancellation().clone();
+        VisualExecutionWork::PreparedTimeline { work, effect_session, cpu_grant, ordered } => {
             let mut observed_cancellation = None;
             let mut checkpoint = || {
                 if let Some(evidence) =
@@ -1223,6 +1369,7 @@ fn execute_visual_payload(
                 (!work.is_active()).then_some(mondrian_effects::EffectProcessorStopReason::Canceled)
             };
             let mut control = mondrian_effects::EffectProcessorControl::new(&mut checkpoint);
+            control.bind_native_viewer_owner();
             let mut observation = executor.processor_observation();
             if let Some(deadline) = work.request().cancellation().deadline() {
                 observation.deadline =
@@ -1245,35 +1392,10 @@ fn execute_visual_payload(
                     publish_source,
                 )
             });
-            let authority = mondrian_renderer::TimelineFrameExecutionAuthority::new(
-                identity.generation,
-                work.request().continuity(),
-                cancellation,
-            );
-            let mut resolve =
-                |plan: &mondrian_renderer::PreparedTimelineClipInputPlan,
-                 batch: &mondrian_renderer::TimelineTemporalDemandBatch,
-                 current: Option<&mondrian_renderer::CpuColorFrame>,
-                 space: mondrian_core::WorkingColorSpace,
-                 admit: &mut dyn FnMut(
-                    usize,
-                ) -> Result<
-                    (),
-                    mondrian_effects::EffectTemporalExecutionError,
-                >,
-                 control: &mut mondrian_effects::EffectProcessorControl<'_>| {
-                    match client.as_mut() {
-                        Some(client) => client.resolve(plan, batch, current, space, admit, control),
-                        None => {
-                            plan.prepare_available_sources(batch, current, space, admit, control)
-                        }
-                    }
-                };
-            let mut inputs =
-                mondrian_renderer::TimelineProcessorInputExecution::new(authority, &mut resolve);
             if work.request().generation() != identity.generation {
                 return Err(VisualExecutionTaskFailure::PreparedTimeline {
                     blocked: None,
+                    exclusive_instance_wait: None,
                     reason: "prepared Timeline changed its original generation".into(),
                 });
             }
@@ -1283,7 +1405,19 @@ fn execute_visual_payload(
                 scratch.reconfigure_cpu_working_set(cpu_grant);
                 scratch.bind_effect_execution_generation(identity.generation);
                 let owned = std::cell::RefCell::new(std::mem::take(scratch));
-                let result = work.execute(&owned, &mut control, Some(&mut inputs), &mut blocked);
+                let result = match (ordered.as_deref(), client.as_mut()) {
+                    (Some(sources), Some(client)) => work.execute_ordered(
+                        sources, &owned, &mut control, client, &mut blocked,
+                        (identity.work_class == FrameWorkClass::Playback).then_some(ordered_playback),
+                    ),
+                    (Some(_), None) => super::preview_timeline_execution::PreviewTimelineResolution::Unavailable {
+                        reason: super::preview_unavailability::PreviewUnavailability::failed(
+                            super::preview_unavailability::PreviewOutputStage::TimelineEvaluation,
+                            "ordered Preview lost its source request transport",
+                        ),
+                    },
+                    (None, client) => work.execute(&owned, &mut control, client, &mut blocked),
+                };
                 *scratch = owned.into_inner();
                 result
             });
@@ -1293,6 +1427,7 @@ fn execute_visual_payload(
                 return Err(observed_cancellation.map_or(
                     VisualExecutionTaskFailure::PreparedTimeline {
                         blocked: None,
+                        exclusive_instance_wait: None,
                         reason: format!("prepared Timeline stopped: {reason:?}"),
                     },
                     |evidence| VisualExecutionTaskFailure::BrokerCanceled { evidence },
@@ -1304,6 +1439,7 @@ fn execute_visual_payload(
                     let feedback = control.take_feedback().map_err(|error| {
                         VisualExecutionTaskFailure::PreparedTimeline {
                             blocked: None,
+                            exclusive_instance_wait: None,
                             reason: error.to_string(),
                         }
                     })?;
@@ -1317,12 +1453,14 @@ fn execute_visual_payload(
                     reason,
                 } => Err(VisualExecutionTaskFailure::PreparedTimeline {
                     blocked,
+                    exclusive_instance_wait: reason.exclusive_instance_wait(),
                     reason: reason.detail().to_owned(),
                 }),
                 super::preview_timeline_execution::PreviewTimelineResolution::Pending {
                     ..
                 } => Err(VisualExecutionTaskFailure::PreparedTimeline {
                     blocked: None,
+                    exclusive_instance_wait: None,
                     reason: "source-ready worker returned to pre-DSP preparation".into(),
                 }),
             }
@@ -1361,6 +1499,7 @@ fn execute_visual_payload(
                     })
                 };
                 let mut control = mondrian_effects::EffectProcessorControl::new(&mut checkpoint);
+                control.bind_native_viewer_owner();
                 control.bind_observation(observation);
                 let source_scope =
                     super::preview_processor_feedback::PreviewProcessorFeedbackScope {
@@ -1379,20 +1518,31 @@ fn execute_visual_payload(
                         publish_source,
                     )
                 });
+                let mut sources = source_client.as_mut().map(|client| {
+                    let cpu = executor
+                        .with_composite_scratch(|scratch| scratch.cpu_visual_execution_lease());
+                    super::preview_processor_sources::PreviewTimelineProcessorSources::new(
+                        client, None, cpu,
+                    )
+                });
                 let mut resolve = |plan: &mondrian_renderer::PreparedTimelineClipInputPlan,
                     batch: &mondrian_renderer::TimelineTemporalDemandBatch, current: Option<&mondrian_renderer::CpuColorFrame>,
                     space: mondrian_core::WorkingColorSpace,
                     admit: &mut dyn FnMut(usize) -> Result<(), mondrian_effects::EffectTemporalExecutionError>,
                     control: &mut mondrian_effects::EffectProcessorControl<'_>| {
-                    match source_client.as_mut() {
-                        Some(client) => client.resolve(plan, batch, current, space, admit, control),
-                        None => plan.prepare_available_sources(batch, current, space, admit, control),
-                    }
+                    plan.prepare_available_sources(batch, current, space, admit, control)
                 };
-                let mut inputs = mondrian_renderer::TimelineProcessorInputExecution::new(
-                    authority,
-                    &mut resolve,
-                );
+                let mut inputs = match sources.as_mut() {
+                    Some(sources) => {
+                        mondrian_renderer::TimelineProcessorInputExecution::with_sources(
+                            authority, sources,
+                        )
+                    }
+                    None => mondrian_renderer::TimelineProcessorInputExecution::new(
+                        authority,
+                        &mut resolve,
+                    ),
+                };
                 executor.execute_with_timeline_inputs(request, &mut inputs, &mut control)
             };
             match output {

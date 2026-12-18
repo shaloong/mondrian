@@ -4,6 +4,11 @@ Owned validation plugin `org.mondrian.fixture.sidechain`, implemented with the
 pinned Clack SDK under MIT OR Apache-2.0. It is a separate binary from the
 sample gain fixture and does not implement Mondrian routing or curve semantics.
 
+On Linux the [shared build script](../native_runtime_lifetime.rs) marks the ELF
+`NODELETE`: Rust's thread-ID TLS guard can run after the final instance and
+`dlclose`, when a host-owned thread exits. Instance destruction keeps its normal
+boundary; this fixture's code mapping intentionally lives until process exit.
+
 Stereo DSP is `gain * (2 * main + 3 * input11 + 5 * input7)`, delayed by exactly
 three sample frames. Native input IDs11 and7 deliberately differ from index and
 share the same display name. State is five bytes: one mode followed by a finite
@@ -21,8 +26,8 @@ $env:MONDRIAN_CLAP_SIDECHAIN_TEST_PLUGIN = (Resolve-Path target/clap-sidechain-f
 cargo test -p mondrian-audio --lib installed_clap_sidechain -- --ignored --test-threads=1
 ```
 
-Build the current product first. This fixture does not qualify arbitrary vendor
-plugins, other layouts, MIDI, native editors or other platforms.
+Build the current product first. Build success alone supplies no native execution
+qualification; recorded gates define platform/layout/event/editor coverage.
 
 Render and thread lifecycle qualification: states 0–2 retain their exact original
 ports, gain and three-frame delay. State 3 exposes realtime gain/delay unchanged,
@@ -99,6 +104,18 @@ callback, covering Runtime, App preroll and production Export without changing
 the fixed musical reference. Original short boundary controls remain.
 Modes0–15 retain their prior contracts; this is an owned fixture, not third-party
 compatibility or realtime/performance evidence.
+
+## Main-thread timers (state mode 14)
+
+Mode14 uses the original five-byte mode/gain state and standard timer/log/thread-
+check extensions. Its main callback arranges two explicit one-millisecond timers
+due in one host snapshot; A unregisters both, B is skipped, duplicate unregister
+refuses and subsequent main turns must not repeat either callback. The brief wait
+runs only on plugin main, never DSP. This is an owned snapshot/lifecycle control,
+not a portable callback-order or timer-cadence specification. The same native gate
+runs on Windows/Linux with original-owner child settlement; Windows retains its
+additional Job/HANDLE/natural-exit checks. Mode14 does not prove IPC-free idle
+triggering; the separate Windows mode15 uses its nonce-bound event handshake.
 
 ## Mixed input layouts (state modes 17/18)
 

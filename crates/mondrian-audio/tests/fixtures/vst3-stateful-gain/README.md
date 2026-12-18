@@ -9,6 +9,9 @@ sample offset -1; missing queues hold that value. It allocates no processing
 buffer and contains no Mondrian curve evaluator. The source is licensed MIT OR Apache-2.0; see
 `LICENSES/VST3-RS-MIT.txt` at the repository root.
 
+The Linux build keeps the library mapped through process exit because the Note
+oracle uses Rust thread IDs. Instance destruction and ModuleExit run normally.
+
 On Windows, build the fixture outside the Mondrian workspace:
 
 ```powershell

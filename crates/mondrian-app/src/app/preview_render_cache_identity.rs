@@ -13,7 +13,7 @@ use mondrian_renderer::{
 };
 use serde::Serialize;
 
-use super::preview_access_mode::MediaPreviewKey;
+use super::preview_access_mode::{MediaPreviewKey, PreviewPictureSource};
 use super::preview_viewer_plan::{ResolvedPreviewElement, ResolvedPreviewTransitionInput};
 
 /// Canonical encoding failure. Supported semantic projections contain no maps
@@ -24,6 +24,8 @@ pub(crate) enum PreviewRenderCacheIdentityError {
     Encoding(#[from] serde_json::Error),
     #[error("resolved media frame has no canonical persistent source identity")]
     MissingMediaSource,
+    #[error("registered Transition inputs are resolved inside the live invocation")]
+    InvocationInputs,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -53,6 +55,7 @@ struct CanonicalMediaSource<'a> {
     path: String,
     fingerprint: mondrian_media::MediaFileFingerprint,
     video_stream_index: u32,
+    original_picture: Option<PreviewPictureSource>,
     physical_source_extent: Resolution,
     source_sample: mondrian_core::SourceSampleTarget,
     representation: CanonicalRepresentation,
@@ -84,10 +87,11 @@ pub(crate) fn canonical_media_source_fingerprint(
         }
     };
     let projection = CanonicalMediaSource {
-        schema: 1,
+        schema: 2,
         path: source.path().to_string_lossy().into_owned(),
         fingerprint: source.fingerprint(),
         video_stream_index: source.video_stream_index(),
+        original_picture: key.original_picture,
         physical_source_extent: source.source_extent(),
         source_sample: key.decode.source_sample(),
         representation,
@@ -101,7 +105,7 @@ pub(crate) fn canonical_media_source_fingerprint(
     };
     let bytes = serde_json::to_vec(&projection)?;
     Ok(sha256_domain(
-        b"mondrian.preview.canonical-media-source.v1",
+        b"mondrian.preview.canonical-media-source.v2",
         &bytes,
     ))
 }
@@ -129,6 +133,9 @@ pub(crate) fn canonical_resolved_node_materialization(
     bytes.u64(elements.len() as u64);
     for element in elements {
         match element {
+            ResolvedPreviewElement::RegisteredTransition { .. } => {
+                return Err(PreviewRenderCacheIdentityError::InvocationInputs);
+            }
             ResolvedPreviewElement::SolidColor(layer) => {
                 bytes.u8(0);
                 encode_solid(layer, &mut bytes)?;
@@ -356,6 +363,57 @@ mod tests {
             canonical_media_source_fingerprint(&media_key(11)).expect("first identity"),
             canonical_media_source_fingerprint(&media_key(12)).expect("second identity")
         );
+    }
+
+    #[test]
+    fn original_picture_evidence_rotates_cache_identity_without_changing_proxy_decode() {
+        let proxy = media_key(13);
+        let picture = PreviewPictureSource {
+            fingerprint: MediaPreviewKey::test_fingerprint(17),
+            video_stream_index: 7,
+            extent: Some(mondrian_timeline::PictureSourceExtent::TimelineRange(
+                mondrian_core::TimelineTimeRange::new(
+                    TimelineTime::ZERO,
+                    TimelineTime::new(1, 3).unwrap(),
+                )
+                .unwrap(),
+            )),
+        };
+        let mut exact = proxy.clone();
+        exact.original_picture = Some(picture);
+        let expected = canonical_media_source_fingerprint(&exact).unwrap();
+        for original_picture in [
+            None,
+            Some(PreviewPictureSource { extent: None, ..picture }),
+            Some(PreviewPictureSource {
+                extent: Some(mondrian_timeline::PictureSourceExtent::Still),
+                ..picture
+            }),
+            Some(PreviewPictureSource {
+                extent: Some(mondrian_timeline::PictureSourceExtent::TimelineRange(
+                    mondrian_core::TimelineTimeRange::new(
+                        TimelineTime::ZERO,
+                        TimelineTime::new(2, 3).unwrap(),
+                    )
+                    .unwrap(),
+                )),
+                ..picture
+            }),
+            Some(PreviewPictureSource { video_stream_index: 8, ..picture }),
+            Some(PreviewPictureSource {
+                fingerprint: MediaPreviewKey::test_fingerprint(18),
+                ..picture
+            }),
+        ] {
+            let mut changed = proxy.clone();
+            changed.original_picture = original_picture;
+            assert_eq!(changed.decode, exact.decode);
+            assert_ne!(changed, exact);
+            assert_ne!(
+                canonical_media_source_fingerprint(&changed).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]

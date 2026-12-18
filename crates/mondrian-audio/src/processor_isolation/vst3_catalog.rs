@@ -3,11 +3,12 @@
 use super::vst3_discovery::{
     canonical_binary, probe_vst3_plugin_registration_with_state,
     probe_vst3_plugin_registration_with_state_and_settlement,
+    scan_vst3_binary_descriptors_cancellable,
 };
 use super::vst3_worker::fingerprint;
 use super::{
-    scan_vst3_binary_descriptors, IsolatedAudioProcessorSpecResolver,
-    IsolatedAudioProcessorWorkerSpec, Vst3AudioProcessorSpecResolver, Vst3PluginDescriptor,
+    IsolatedAudioProcessorSpecResolver, IsolatedAudioProcessorWorkerSpec,
+    Vst3AudioProcessorSpecResolver, Vst3PluginDescriptor,
 };
 use crate::{AudioProcessorHostError, AudioProcessorPrepareRequest, AudioRenderContract};
 use mondrian_core::{AudioProcessorInstanceId, AuthoringMap, ExactAutomationCurve};
@@ -32,13 +33,22 @@ impl DiscoveredVst3AudioProcessorSpecResolver {
         helper_executable: PathBuf,
         binaries: impl IntoIterator<Item = PathBuf>,
     ) -> Result<Self, AudioProcessorHostError> {
+        Self::discover_cancellable(helper_executable, binaries, None)
+    }
+
+    fn discover_cancellable(
+        helper_executable: PathBuf,
+        binaries: impl IntoIterator<Item = PathBuf>,
+        cancellation: Option<&mondrian_core::ExecutionCancellationToken>,
+    ) -> Result<Self, AudioProcessorHostError> {
         if !helper_executable.is_absolute() {
             return Err(invalid("VST3 helper executable must be absolute"));
         }
         let mut plugins = BTreeMap::new();
         for binary in binaries {
             let (path, hash) = canonical_binary(&binary)?;
-            let descriptors = scan_vst3_binary_descriptors(&helper_executable, &path)?;
+            let descriptors =
+                scan_vst3_binary_descriptors_cancellable(&helper_executable, &path, cancellation)?;
             if fingerprint(&path)? != hash {
                 return Err(unavailable("VST3 binary changed during discovery"));
             }
@@ -109,13 +119,13 @@ fn author_instance_from_probe(
         parameter = parameter
             .with_ui_metadata(AudioProcessorParameterUiMetadata {
                 display_name: Some(descriptor.name.clone()),
-                hidden: false,
+                hidden: descriptor.is_hidden(),
             })
             .map_err(|error| invalid(format!("VST3 parameter UI metadata is invalid: {error}")))?;
         let value = descriptor.author_scalar_from_normalized(*current)?;
-        if opaque_state.is_some() {
-            // Native state owns the initial value until an explicit author edit.
-            // from_schema supplies a default curve, so absence must be explicit.
+        if opaque_state.is_some() || descriptor.is_hidden() {
+            // Preserve native initial values and keep hidden controls free from
+            // a synthetic host curve when the plugin supplies no state.
             parameter.automation = None;
         } else {
             parameter
@@ -164,6 +174,7 @@ impl IsolatedAudioProcessorSpecResolver for DiscoveredVst3AudioProcessorSpecReso
             .plugins
             .get(class_id)
             .ok_or_else(|| unavailable(format!("VST3 class {class_id} is not installed")))?;
+        let static_parameters = static_preparation_parameters(&request)?;
         let probe = probe_vst3_plugin_registration_with_state_and_settlement(
             &self.helper_executable,
             path,
@@ -171,15 +182,44 @@ impl IsolatedAudioProcessorSpecResolver for DiscoveredVst3AudioProcessorSpecReso
             request.render_contract(),
             request.opaque_state(),
             false,
+            static_parameters,
             request.native_child_settlement_registrar(),
         )?;
         if probe.registration.binary_sha256 != *expected_hash {
             return Err(unavailable("VST3 binary changed after discovery"));
         }
         Vst3AudioProcessorSpecResolver::new(self.helper_executable.clone(), [probe.registration])?
-            .resolve(request)?
-            .with_native_probe_input_names(probe.input_names)
+            .resolve_with_prepared_state(request, probe.captured_state.as_deref())?
+            .with_native_probe_input_names(None, probe.input_names)
     }
+}
+
+fn static_preparation_parameters(
+    request: &AudioProcessorPrepareRequest<'_>,
+) -> Result<Vec<(u32, f64)>, AudioProcessorHostError> {
+    // A disposal probe evaluates static configuration only. Time-varying
+    // timelines keep their ordinary parameter queue and restart callbacks.
+    if request.note_input_requested()
+        || request.generated_note_capacity() != 0
+        || request.parameters().values().any(|parameter| {
+            parameter.automation.as_ref().is_some_and(|curve| !curve.keyframes.is_empty())
+        })
+    {
+        return Ok(Vec::new());
+    }
+    let mut values = Vec::new();
+    for (id, parameter) in request.parameters() {
+        if let Some(curve) = &parameter.automation {
+            let id = id
+                .as_str()
+                .strip_prefix("vst3.param.")
+                .and_then(|id| id.parse::<u32>().ok())
+                .ok_or_else(|| invalid("VST3 static preparation requires a native parameter ID"))?;
+            values.push((id, curve.default_value));
+        }
+    }
+    values.sort_unstable_by_key(|&(id, _)| id);
+    Ok(values)
 }
 
 /// Mutable selected-binary catalog shared by Preview and Export.
@@ -203,6 +243,26 @@ impl InstalledVst3AudioProcessorSpecResolver {
         &self,
         binary: PathBuf,
     ) -> Result<Vec<Vst3PluginDescriptor>, AudioProcessorHostError> {
+        self.install(binary, false, None)
+    }
+
+    /// Publish classes from background discovery. A standard-location scan
+    /// keeps existing providers, while explicit restoration uses strict IDs.
+    pub fn install_discovered_plugin(
+        &self,
+        binary: PathBuf,
+        keep_existing: bool,
+        cancellation: &mondrian_core::ExecutionCancellationToken,
+    ) -> Result<Vec<Vst3PluginDescriptor>, AudioProcessorHostError> {
+        self.install(binary, keep_existing, Some(cancellation))
+    }
+
+    fn install(
+        &self,
+        binary: PathBuf,
+        keep_existing: bool,
+        cancellation: Option<&mondrian_core::ExecutionCancellationToken>,
+    ) -> Result<Vec<Vst3PluginDescriptor>, AudioProcessorHostError> {
         let (selected, before) = canonical_binary(&binary)?;
         let helper = self
             .catalog
@@ -210,19 +270,27 @@ impl InstalledVst3AudioProcessorSpecResolver {
             .map_err(|_| unavailable("VST3 catalog lock is poisoned"))?
             .helper_executable
             .clone();
-        let discovered =
-            DiscoveredVst3AudioProcessorSpecResolver::discover(helper, [selected.clone()])?;
+        let mut discovered = DiscoveredVst3AudioProcessorSpecResolver::discover_cancellable(
+            helper,
+            [selected.clone()],
+            cancellation,
+        )?;
         if fingerprint(&selected)? != before {
             return Err(unavailable("VST3 binary changed during installation"));
         }
         let mut catalog =
             self.catalog.write().map_err(|_| unavailable("VST3 catalog lock is poisoned"))?;
-        for id in discovered.plugins.keys() {
-            if catalog.plugins.get(id).is_some_and(|(_, path, _)| path != &selected) {
-                return Err(invalid(format!(
-                    "VST3 class {id} is already supplied by another binary"
-                )));
-            }
+        if cancellation.is_some_and(|token| token.is_canceled()) {
+            return Err(unavailable("VST3 discovery canceled"));
+        }
+        let supplied_elsewhere =
+            |id: &str| catalog.plugins.get(id).is_some_and(|(_, path, _)| path != &selected);
+        if keep_existing {
+            discovered.plugins.retain(|id, _| !supplied_elsewhere(id));
+        } else if let Some(id) = discovered.plugins.keys().find(|id| supplied_elsewhere(id)) {
+            return Err(invalid(format!(
+                "VST3 class {id} is already supplied by another binary"
+            )));
         }
         catalog.plugins.retain(|_, (_, path, _)| path != &selected);
         let descriptors = discovered
@@ -326,7 +394,7 @@ mod author_instance_contracts {
                 )
                 .unwrap(),
                 main_audio_input: Vst3MainAudioInput::Present,
-                audio_output_count: 1,
+                auxiliary_outputs: Default::default(),
                 main_audio_output_count: 1,
                 auxiliary_inputs: Default::default(),
                 parameters: vec![
@@ -335,6 +403,7 @@ mod author_instance_contracts {
                     parameter(3, "Read only", 0, false, true),
                 ],
                 event_bus_contract: Vst3EventBusContractV1::empty(),
+                tuning_channels: [0; crate::AUDIO_NOTE_INPUT_PORTS],
             },
             input_names: Vec::new(),
             current_values: vec![(1, 0.25), (2, 0.625), (3, 0.75)],
@@ -408,6 +477,17 @@ mod author_instance_contracts {
                 0.875
             );
         }
+    }
+
+    #[test]
+    fn hidden_vst3_parameter_keeps_a_native_owned_value_without_a_state_blob() {
+        let mut source = probe(None);
+        let descriptor = &mut source.registration.parameters[1];
+        descriptor.flags |= vst3_host::controller_parameters::PARAMETER_FLAG_HIDDEN;
+        let id = descriptor.parameter_id().unwrap();
+        let instance = author_instance_from_probe(source, None).unwrap();
+        assert!(instance.parameters[&id].ui.hidden);
+        assert!(instance.parameters[&id].automation.is_none());
     }
 
     #[test]

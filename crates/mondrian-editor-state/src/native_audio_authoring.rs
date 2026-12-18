@@ -57,11 +57,6 @@ impl NativeAudioAuthorOwner {
         processor_id: AudioProcessorInstanceId,
         definition: &AudioProcessorDefinitionRef,
     ) -> Result<()> {
-        if session.active_sequence().is_none_or(|sequence| sequence.id != sequence_id) {
-            return Err(native_error(
-                "native editor author Sequence is no longer active",
-            ));
-        }
         let sequence = session
             .sequence(sequence_id)
             .ok_or_else(|| native_error("native editor author Sequence is absent"))?;
@@ -87,6 +82,7 @@ impl NativeAudioAuthorOwner {
 #[derive(Debug, Clone)]
 pub struct NativeAudioAuthorGesture {
     session_id: AuthoringSessionId,
+    playback_root: SequenceId,
     sequence_id: SequenceId,
     gesture_id: AuthoringGestureId,
     owner: NativeAudioAuthorOwner,
@@ -124,6 +120,7 @@ impl NativeAudioAuthorGesture {
                 "native author gesture belongs to a stale Session or generation",
             ));
         }
+        admit_playback_root(session, self.playback_root)?;
         self.owner.admit(
             session,
             self.sequence_id,
@@ -199,6 +196,7 @@ enum TerminalAuthorGroupPhase {
 #[derive(Debug)]
 pub struct NativeAudioTerminalAuthorGroup {
     session_id: AuthoringSessionId,
+    playback_root: SequenceId,
     sequence_id: SequenceId,
     gesture_id: AuthoringGestureId,
     expected_generation: crate::AuthorGeneration,
@@ -227,6 +225,7 @@ impl NativeAudioTerminalAuthorGroup {
         {
             return Err(native_error("terminal author group is stale or foreign"));
         }
+        admit_playback_root(session, self.playback_root)?;
         self.first.admit(session, self.sequence_id)
     }
 }
@@ -285,11 +284,34 @@ impl AuthoringSession {
         processor_id: AudioProcessorInstanceId,
         expected_definition: AudioProcessorDefinitionRef,
     ) -> Result<NativeAudioAuthorGesture> {
+        self.begin_native_audio_playback_gesture(
+            sequence_id,
+            sequence_id,
+            owner,
+            processor_id,
+            expected_definition,
+        )
+    }
+
+    /// Begin a gesture for the authored Sequence under the current playback root.
+    ///
+    /// The caller authenticates the installed Source and the target's membership
+    /// in its audio graph. History belongs to `sequence_id`.
+    pub fn begin_native_audio_playback_gesture(
+        &mut self,
+        playback_root: SequenceId,
+        sequence_id: SequenceId,
+        owner: NativeAudioAuthorOwner,
+        processor_id: AudioProcessorInstanceId,
+        expected_definition: AudioProcessorDefinitionRef,
+    ) -> Result<NativeAudioAuthorGesture> {
+        admit_playback_root(self, playback_root)?;
         owner.admit(self, sequence_id, processor_id, &expected_definition)?;
         let gesture_id = AuthoringGestureId::new();
         self.begin_native_sequence_gesture(gesture_id, sequence_id)?;
         Ok(NativeAudioAuthorGesture {
             session_id: self.session_id(),
+            playback_root,
             sequence_id,
             gesture_id,
             owner,
@@ -400,6 +422,20 @@ impl AuthoringSession {
         sequence_id: SequenceId,
         first: NativeAudioTerminalAuthorMember,
     ) -> Result<NativeAudioTerminalAuthorGroup> {
+        self.begin_native_audio_playback_terminal_group(sequence_id, sequence_id, first)
+    }
+
+    /// Begin terminal authoring for a Sequence in the installed playback graph.
+    ///
+    /// The caller authenticates the Source and its membership before opening the
+    /// group. The root stays selected while the target Sequence owns the edit.
+    pub fn begin_native_audio_playback_terminal_group(
+        &mut self,
+        playback_root: SequenceId,
+        sequence_id: SequenceId,
+        first: NativeAudioTerminalAuthorMember,
+    ) -> Result<NativeAudioTerminalAuthorGroup> {
+        admit_playback_root(self, playback_root)?;
         let target = TerminalAuthorTarget::of(&first);
         target.admit(self, sequence_id)?;
         let before = self
@@ -417,6 +453,7 @@ impl AuthoringSession {
         self.begin_native_terminal_sequence_gesture(gesture_id, sequence_id)?;
         Ok(NativeAudioTerminalAuthorGroup {
             session_id: self.session_id(),
+            playback_root,
             sequence_id,
             gesture_id,
             expected_generation: self.author_generation(),
@@ -682,6 +719,15 @@ fn admit_terminal_members(
     Ok(())
 }
 
+fn admit_playback_root(session: &AuthoringSession, root: SequenceId) -> Result<()> {
+    if session.active_sequence().is_none_or(|sequence| sequence.id != root) {
+        return Err(native_error(
+            "native author playback root is no longer active",
+        ));
+    }
+    Ok(())
+}
+
 fn native_error(reason: impl std::fmt::Display) -> MondrianError {
     MondrianError::WorkflowStepFailed {
         step_id: "native_audio_authoring".to_owned(),
@@ -726,6 +772,14 @@ mod tests {
             Self::with_initial_configuration(scope, Some(vec![1, 2]))
         }
         fn with_initial_configuration(scope: bool, configuration: Option<Vec<u8>>) -> Self {
+            Self::with_playback_root(scope, configuration, None)
+        }
+
+        fn with_playback_root(
+            scope: bool,
+            configuration: Option<Vec<u8>>,
+            playback_root: Option<Sequence>,
+        ) -> Self {
             let root = tempfile::tempdir().expect("runtime");
             let library = AssetLibrary::open(root.path().join("library")).expect("Library");
             let mut sequence = Sequence::new("Native author contract");
@@ -804,9 +858,16 @@ mod tests {
                 },
             )
             .expect("insert exact author instance");
+            let sequences = if let Some(root) = playback_root {
+                let mut sequences = SequenceCollection::new(root);
+                sequences.add_sequence(sequence).expect("authored child");
+                sequences
+            } else {
+                SequenceCollection::new(sequence)
+            };
             let document = ProjectDocument::new(
                 "Native author project",
-                SequenceCollection::new(sequence),
+                sequences,
                 ProjectColorEnvironment::default(),
                 SequenceSettings::default(),
                 ProjectSettings::default(),
@@ -2394,6 +2455,89 @@ mod tests {
             })
             .expect("second canonical owner");
         (owner, id)
+    }
+
+    #[test]
+    fn native_playback_gesture_targets_child_and_cancels_without_changing_root() {
+        let root = Sequence::new("Playback root");
+        let root_id = root.id;
+        let mut f = Fixture::with_playback_root(false, Some(vec![1, 2]), Some(root));
+        let original_child = f.session.sequence(f.sequence_id).unwrap().clone();
+        let original_root = f.session.active_sequence().unwrap().clone();
+        let gesture = f
+            .session
+            .begin_native_audio_playback_gesture(
+                root_id,
+                f.sequence_id,
+                f.owner,
+                f.processor_id,
+                f.definition.clone(),
+            )
+            .unwrap();
+        let update = f.update(&[(0, 0.5)], Some(vec![3]));
+        let commit = f.session.update_native_audio_gesture(&gesture, update).unwrap().unwrap();
+        assert_eq!(commit.changed_sequence_ids, vec![f.sequence_id]);
+        assert_eq!(f.session.active_sequence().unwrap(), &original_root);
+        f.session.cancel_native_audio_gesture(&gesture).unwrap();
+        assert!(f
+            .session
+            .sequence(f.sequence_id)
+            .unwrap()
+            .author_state_eq_ignoring_revision(&original_child));
+        assert_eq!(f.session.active_sequence().unwrap(), &original_root);
+    }
+
+    #[test]
+    fn native_playback_terminal_group_publishes_only_the_authored_child() {
+        use mondrian_core::NativeAudioAuthorCompletion::CoherentConfiguration;
+
+        let root = Sequence::new("Playback root");
+        let root_id = root.id;
+        let mut f = Fixture::with_playback_root(false, Some(vec![1, 2]), Some(root));
+        let original_child = f.session.sequence(f.sequence_id).unwrap().clone();
+        let original_root = f.session.active_sequence().unwrap().clone();
+        let member = terminal_member(
+            &f,
+            f.owner,
+            f.processor_id,
+            &[(0, 0.5)],
+            Some(vec![3]),
+            CoherentConfiguration,
+        );
+
+        assert!(f
+            .session
+            .begin_native_audio_terminal_group(f.sequence_id, member.clone())
+            .is_err());
+        assert!(!f.session.has_pending_native_authoring());
+        let mut group = f
+            .session
+            .begin_native_audio_playback_terminal_group(root_id, f.sequence_id, member.clone())
+            .unwrap();
+        let mut ticket =
+            f.session.prepare_native_audio_terminal_group(&mut group, vec![member]).unwrap();
+        assert_eq!(ticket.candidate_sequence().unwrap().id, f.sequence_id);
+        assert_eq!(f.session.sequence(f.sequence_id).unwrap(), &original_child);
+        let commit = f
+            .session
+            .commit_native_audio_terminal_group(&mut group, &mut ticket)
+            .unwrap()
+            .unwrap();
+        assert_eq!(commit.changed_sequence_ids, vec![f.sequence_id]);
+        assert_eq!(
+            f.processor().opaque_state.as_ref().unwrap().as_slice(),
+            &[3]
+        );
+        assert_eq!(f.session.active_sequence().unwrap(), &original_root);
+        f.session.finish_native_audio_terminal_group(&mut group).unwrap();
+        let undo = f.session.undo().unwrap().unwrap();
+        assert_eq!(undo.changed_sequence_ids, vec![f.sequence_id]);
+        assert!(f
+            .session
+            .sequence(f.sequence_id)
+            .unwrap()
+            .author_state_eq_ignoring_revision(&original_child));
+        assert_eq!(f.session.active_sequence().unwrap(), &original_root);
     }
 
     #[test]

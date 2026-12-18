@@ -3,14 +3,22 @@
 //! Returning true acknowledges one retained event, never a discarded event.
 //! This is an execution-source owner, not author/runtime installation authority.
 
+use super::clap_note_input_contract::ClapNotePorts;
+#[cfg(test)]
+use super::clap_note_input_contract::{ClapNoteDialect, ClapNoteRoute};
 use super::clap_parameter_source::{
     ClapOutputSourceBusy, ClapParameterPublication, ClapParameterSource,
     ClapParameterSourceFailure, CLAP_PARAMETER_SOURCE_EVENTS,
 };
 use super::ClapParameterDescriptor;
-use crate::{AudioNoteEndEvent, AudioProcessorHostError};
+#[cfg(test)]
+use crate::processor_notes::TEST_NOTE_INPUT_PORTS;
+#[cfg(test)]
+use crate::AudioGeneratedNote;
+use crate::{AudioGeneratedEvent, AudioNoteEndEvent, AudioProcessorHostError};
 use clack_host::events::event_types::{
-    NoteEndEvent, ParamGestureBeginEvent, ParamGestureEndEvent, ParamValueEvent,
+    Midi2Event, MidiEvent, NoteChokeEvent, NoteEndEvent, NoteExpressionEvent, NoteOffEvent,
+    NoteOnEvent, ParamGestureBeginEvent, ParamGestureEndEvent, ParamValueEvent,
 };
 use clack_host::events::io::{OutputEventBuffer, TryPushError};
 use clack_host::events::spaces::EventSpaceId;
@@ -18,6 +26,15 @@ use clack_host::events::{Event, UnknownEvent};
 use clack_host::prelude::OutputEvents;
 use std::alloc::Layout;
 use std::sync::Arc;
+
+#[cfg(test)]
+const TEST_PORTS: ClapNotePorts<'static> = ClapNotePorts {
+    prepared: &TEST_NOTE_INPUT_PORTS,
+    routes: &[
+        ClapNoteRoute { index: 0, dialect: ClapNoteDialect::Native },
+        ClapNoteRoute { index: 1, dialect: ClapNoteDialect::Native },
+    ],
+};
 
 /// Maximum retained callbacks before the sole non-RT native observer accepts them.
 /// A full source returns false to the native producer; no retained prefix is cleared.
@@ -116,6 +133,10 @@ pub enum ClapOutputRefusal {
     InvalidNoteAddress,
     /// Future/unknown flags cannot authorize this bounded first Note subset.
     InvalidNoteFlags,
+    /// A parameter value has an address outside the CLAP wildcard and coordinate domains.
+    InvalidParameterAddress,
+    /// A Note or release has semantics the Session cannot represent.
+    UnsupportedNoteRepresentation,
 }
 
 #[derive(Clone, Copy)]
@@ -144,6 +165,7 @@ pub struct ClapOutputEvents {
     pending_author: u32,
     open_gestures: u32,
     refusals: u16,
+    scalar_refused: bool,
 }
 
 fn invalid(detail: &'static str) -> AudioProcessorHostError {
@@ -189,10 +211,7 @@ impl ClapOutputEvents {
         events
             .try_reserve_exact(CLAP_OUTPUT_EVENTS)
             .map_err(|_| invalid("CLAP output event storage unavailable"))?;
-        let mut note_ends = Vec::new();
-        note_ends
-            .try_reserve_exact(note_capacity)
-            .map_err(|_| invalid("CLAP NoteEnd observation storage unavailable"))?;
+        let note_ends = Self::reserve_note_ends(note_capacity)?;
         // A reservation never turns an allocator's extra capacity into a grant.
         if events.capacity() > CLAP_OUTPUT_EVENTS
             || contracts.capacity() > parameters.len()
@@ -211,6 +230,7 @@ impl ClapOutputEvents {
             pending_author: 0,
             open_gestures: 0,
             refusals: 0,
+            scalar_refused: false,
         };
         if owner.allocated_bytes()?
             > Self::reservation_bytes_with_notes(parameters.len(), note_capacity)?
@@ -225,6 +245,29 @@ impl ClapOutputEvents {
             ));
         }
         Ok(owner)
+    }
+
+    pub(super) fn reserve_note_ends(
+        capacity: usize,
+    ) -> Result<Vec<AudioNoteEndEvent>, AudioProcessorHostError> {
+        if capacity > crate::AUDIO_NOTE_ENDS_PER_BLOCK {
+            return Err(invalid("CLAP NoteEnd storage exceeds the bounded subset"));
+        }
+        let mut events = Vec::new();
+        events
+            .try_reserve_exact(capacity)
+            .map_err(|_| invalid("CLAP NoteEnd observation storage unavailable"))?;
+        if events.capacity() > capacity {
+            return Err(invalid("CLAP NoteEnd observation exceeds reservation"));
+        }
+        Ok(events)
+    }
+
+    pub(super) fn install_note_ends(&mut self, events: Vec<AudioNoteEndEvent>, capacity: usize) {
+        debug_assert!(events.is_empty() && events.capacity() == capacity);
+        self.note_ends = events;
+        self.note_limit = capacity;
+        self.note_failed = false;
     }
 
     /// Exact requested owner layouts; actual Vec capacity is checked at creation.
@@ -264,27 +307,30 @@ impl ClapOutputEvents {
             parameters: &mut self.parameters,
             limit: self.limit,
             refusals: &mut self.refusals,
+            scalar_refused: &mut self.scalar_refused,
             pending_author: &mut self.pending_author,
             open_gestures: &mut self.open_gestures,
             source: &self.source,
             _publication: publication,
             origin,
             previous_time: None,
+            generated_notes: None,
         })
     }
 
     /// Explicit Process-only capability. Configuration rejection precedes the
     /// native operation, and a busy publication cannot clear earlier observations.
     /// The caller copies/accepts prior operation ends before starting another one.
-    pub fn writer_with_notes(
-        &mut self,
+    pub(super) fn writer_with_notes<'a>(
+        &'a mut self,
         origin: ClapOutputOrigin,
-        native_input_count: usize,
+        ports: ClapNotePorts<'a>,
         capacity: usize,
-    ) -> Result<ClapOutputWriter<'_>, AudioProcessorHostError> {
+    ) -> Result<ClapOutputWriter<'a>, AudioProcessorHostError> {
         if !matches!(origin, ClapOutputOrigin::Process { .. })
-            || native_input_count == 0
-            || native_input_count > crate::AUDIO_NOTE_INPUT_PORTS
+            || ports.prepared.is_empty()
+            || ports.prepared.len() > crate::AUDIO_NOTE_INPUT_PORTS
+            || ports.routes.len() != ports.prepared.len()
             || capacity == 0
             || capacity > self.note_limit
         {
@@ -299,17 +345,19 @@ impl ClapOutputEvents {
         Ok(ClapOutputWriter {
             note_ends: &mut self.note_ends,
             note_failed: &mut self.note_failed,
-            note_capability: Some((native_input_count, capacity)),
+            note_capability: Some((ports, capacity)),
             events: &mut self.events,
             parameters: &mut self.parameters,
             limit: self.limit,
             refusals: &mut self.refusals,
+            scalar_refused: &mut self.scalar_refused,
             pending_author: &mut self.pending_author,
             open_gestures: &mut self.open_gestures,
             source: &self.source,
             _publication: publication,
             origin,
             previous_time: None,
+            generated_notes: None,
         })
     }
 
@@ -323,6 +371,23 @@ impl ClapOutputEvents {
     /// The native DSP caller must fault before accepting PCM or completions.
     pub const fn note_failed(&self) -> bool {
         self.note_failed
+    }
+
+    /// Cold construction has no editor or published author binding. A full
+    /// parameter census follows this drain and owns the restored base values.
+    pub(super) fn finish_cold_parameter_flush(
+        &mut self,
+    ) -> Result<Option<u64>, AudioProcessorHostError> {
+        if self.open_gestures != 0
+            || self.scalar_refused
+            || self.source.snapshot().incomplete != 0
+            || self.events.iter().any(|event| event.origin != ClapOutputOrigin::InactiveFlush)
+        {
+            return Err(AudioProcessorHostError::NativeParameterSourceUnavailable);
+        }
+        let through = self.events.last().map(|event| event.sequence);
+        self.retire_prevalidated(self.events.len());
+        Ok(through)
     }
 
     /// Read the same callback source without consuming its retained prefix.
@@ -379,14 +444,17 @@ impl ClapOutputEvents {
             .ok_or_else(|| invalid("CLAP output actual owner bytes overflowed"))
     }
 
-    /// Local sticky rejections include failures which do not set the shared source.
-    /// Reading this never clears the original accepted output prefix.
-    #[cfg(windows)]
-    pub(super) const fn has_refusals(&self) -> bool {
-        self.refusals != 0
+    /// Sticky rejections whose domain does not rule out a missing scalar value.
+    /// A well-formed explicit voice address is outside scalar authoring.
+    /// Its rejected callback still reports failure to CLAP and remains in the
+    /// lifetime refusal bits. Malformed or ambiguous events stay conservative.
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    pub(super) const fn has_scalar_output_refusals(&self) -> bool {
+        self.scalar_refused
     }
 
     /// Every observed refusal remains explicit; reading never clears accepted events.
+    #[cfg(test)]
     pub const fn refused(&self, reason: ClapOutputRefusal) -> bool {
         self.refusals & (1 << (reason as u8)) != 0
     }
@@ -428,11 +496,12 @@ pub(super) fn acknowledge_parameter_prefix(
 pub struct ClapOutputWriter<'a> {
     note_ends: &'a mut Vec<AudioNoteEndEvent>,
     note_failed: &'a mut bool,
-    note_capability: Option<(usize, usize)>,
+    note_capability: Option<(ClapNotePorts<'a>, usize)>,
     events: &'a mut Vec<ClapOutputParameterEvent>,
     parameters: &'a mut [ParameterContract],
     limit: usize,
     refusals: &'a mut u16,
+    scalar_refused: &'a mut bool,
     pending_author: &'a mut u32,
     open_gestures: &'a mut u32,
     source: &'a ClapParameterSource,
@@ -440,10 +509,71 @@ pub struct ClapOutputWriter<'a> {
     _publication: ClapParameterPublication<'a>,
     origin: ClapOutputOrigin,
     previous_time: Option<u32>,
+    generated_notes: Option<ClapGeneratedNoteWriter<'a>>,
 }
 
-impl ClapOutputWriter<'_> {
+struct ClapGeneratedNoteWriter<'a> {
+    outputs: &'a super::clap_generated_notes::GeneratedOutputRoster,
+    push: &'a mut dyn FnMut(AudioGeneratedEvent) -> bool,
+    failed: &'a mut bool,
+}
+
+impl<'a> ClapOutputWriter<'a> {
+    pub(super) fn route_generated_notes(
+        &mut self,
+        outputs: &'a super::clap_generated_notes::GeneratedOutputRoster,
+        push: &'a mut dyn FnMut(AudioGeneratedEvent) -> bool,
+        failed: &'a mut bool,
+    ) {
+        debug_assert!(matches!(self.origin, ClapOutputOrigin::Process { .. }));
+        self.generated_notes = Some(ClapGeneratedNoteWriter { outputs, push, failed });
+    }
+
+    fn reject_generated(&mut self, reason: ClapOutputRefusal, invalidate: bool) -> TryPushError {
+        if invalidate && let Some(generated) = self.generated_notes.as_mut() {
+            *generated.failed = true;
+        }
+        self.record_refusal(reason)
+    }
+
+    fn try_push_generated(&mut self, event: &UnknownEvent) -> Result<(), TryPushError> {
+        let (Some(generated), ClapOutputOrigin::Process { frames, .. }) =
+            (self.generated_notes.as_mut(), self.origin)
+        else {
+            return Err(self.record_refusal(ClapOutputRefusal::UnsupportedEvent));
+        };
+        if *generated.failed {
+            return Err(TryPushError::new());
+        }
+        let result = if matches!(
+            event.header().as_raw().type_,
+            NoteExpressionEvent::TYPE_ID | NoteOffEvent::TYPE_ID | NoteChokeEvent::TYPE_ID
+        ) {
+            super::clap_generated_notes::push_selector(
+                event,
+                generated.outputs,
+                frames as usize,
+                generated.push,
+            )
+        } else {
+            super::clap_generated_notes::generated_event(event, generated.outputs, frames as usize)
+                .and_then(|note| {
+                    (generated.push)(note).then_some(()).ok_or(ClapOutputRefusal::Capacity)
+                })
+        };
+        // Unrelated messages can be declined independently. Losing an actual
+        // Note edge would publish an incomplete voice lifetime to the Session.
+        result.map_err(|reason| {
+            self.reject_generated(reason, reason != ClapOutputRefusal::UnsupportedEvent)
+        })
+    }
+
     fn reject(&mut self, reason: ClapOutputRefusal) -> TryPushError {
+        *self.scalar_refused |= reason != ClapOutputRefusal::PerVoiceParameter;
+        self.record_refusal(reason)
+    }
+
+    fn record_refusal(&mut self, reason: ClapOutputRefusal) -> TryPushError {
         *self.refusals |= 1 << (reason as u8);
         TryPushError::new()
     }
@@ -460,7 +590,7 @@ impl ClapOutputWriter<'_> {
         let Some(end) = event.as_event::<NoteEndEvent>() else {
             return Err(self.reject_note(ClapOutputRefusal::InvalidExtent));
         };
-        let Some((input_count, capacity)) = self.note_capability else {
+        let Some((ports, capacity)) = self.note_capability else {
             return Err(self.reject_note(ClapOutputRefusal::UnsupportedEvent));
         };
         let raw = end.as_raw();
@@ -473,14 +603,29 @@ impl ClapOutputWriter<'_> {
             // Standard-valid wildcard Note ID exceeds this first host subset.
             return Err(self.reject_note(ClapOutputRefusal::UnsupportedEvent));
         }
+        let port_index = if raw.port_index == -1 {
+            -1
+        } else {
+            let Ok(native_index) = u16::try_from(raw.port_index) else {
+                return Err(self.reject_note(ClapOutputRefusal::InvalidNoteAddress));
+            };
+            let Some(index) = ports.routes.iter().position(|route| route.index == native_index)
+            else {
+                return Err(self.reject_note(ClapOutputRefusal::InvalidNoteAddress));
+            };
+            if ports.prepared[index].completion != crate::AudioNoteCompletionPolicy::NativeEnd {
+                return Err(self.reject_note(ClapOutputRefusal::InvalidNoteAddress));
+            }
+            index as i16
+        };
         let observation = AudioNoteEndEvent {
             native_note_id: raw.note_id,
-            port_index: raw.port_index,
+            port_index,
             channel: raw.channel,
             key: raw.key,
             flags: raw.header.flags,
         };
-        if !observation.valid(input_count) {
+        if !observation.valid(ports.prepared.len()) {
             return Err(self.reject_note(ClapOutputRefusal::InvalidNoteAddress));
         }
         if self.note_ends.len() >= capacity {
@@ -504,19 +649,47 @@ impl OutputEventBuffer for ClapOutputWriter<'_> {
             // cannot pollute the parameter/gesture ordering cursor.
             return self.try_push_note_end(event);
         }
+        let generated_type = header.space_id == EventSpaceId::core().id()
+            && matches!(
+                header.type_,
+                NoteOnEvent::TYPE_ID
+                    | NoteOffEvent::TYPE_ID
+                    | NoteChokeEvent::TYPE_ID
+                    | NoteExpressionEvent::TYPE_ID
+                    | MidiEvent::TYPE_ID
+                    | Midi2Event::TYPE_ID
+            );
         if !self.origin.admits(header.time) {
-            return Err(self.reject(ClapOutputRefusal::InvalidTime));
+            return Err(if generated_type {
+                self.reject_generated(ClapOutputRefusal::InvalidTime, true)
+            } else {
+                self.reject(ClapOutputRefusal::InvalidTime)
+            });
         }
         if self.previous_time.is_some_and(|previous| header.time < previous) {
-            return Err(self.reject(ClapOutputRefusal::InvalidOrder));
+            return Err(if generated_type {
+                self.reject_generated(ClapOutputRefusal::InvalidOrder, true)
+            } else {
+                self.reject(ClapOutputRefusal::InvalidOrder)
+            });
         }
         // Even an unsupported event occupies its actual position in the native
         // callback list; rejecting it cannot make a later older offset legal.
         self.previous_time = Some(header.time);
+        if generated_type {
+            return self.try_push_generated(event);
+        }
         // Downcast only through the SDK's exact size/space/type check. Its
         // generic as_core_event path does not itself validate concrete sizes.
         let (parameter, kind) = if let Some(value) = event.as_event::<ParamValueEvent>() {
             let raw = value.as_raw();
+            if raw.note_id < -1
+                || raw.port_index < -1
+                || !(-1..=15).contains(&raw.channel)
+                || !(-1..=127).contains(&raw.key)
+            {
+                return Err(self.reject(ClapOutputRefusal::InvalidParameterAddress));
+            }
             if raw.note_id != -1 || raw.port_index != -1 || raw.channel != -1 || raw.key != -1 {
                 return Err(self.reject(ClapOutputRefusal::PerVoiceParameter));
             }
@@ -657,6 +830,7 @@ mod note_output_contract_tests {
             enumeration: false,
             read_only: false,
             hidden: false,
+            per_note_modulation: false,
         }]
     }
 
@@ -692,6 +866,354 @@ mod note_output_contract_tests {
     }
 
     #[test]
+    fn note_end_requires_an_admitted_original_port_and_returns_the_prepared_index() {
+        let mut owner = owner(2);
+        let ports = ClapNotePorts {
+            prepared: &TEST_NOTE_INPUT_PORTS[1..],
+            routes: &[ClapNoteRoute { index: 1, dialect: ClapNoteDialect::Native }],
+        };
+        {
+            let mut writer = owner.writer_with_notes(origin(), ports, 2).unwrap();
+            let mut output = writer.as_output();
+            assert!(output.try_push(end(1, 0, 3, 60, 0)).is_err());
+            output.try_push(end(2, 1, 3, 60, 0)).unwrap();
+            output.try_push(end(3, -1, 3, 60, 0)).unwrap();
+        }
+        assert!(owner.note_failed());
+        assert_eq!(owner.note_ends().len(), 2);
+        assert_eq!(
+            (
+                owner.note_ends()[0].native_note_id,
+                owner.note_ends()[0].port_index
+            ),
+            (2, 0)
+        );
+        assert_eq!(
+            (
+                owner.note_ends()[1].native_note_id,
+                owner.note_ends()[1].port_index
+            ),
+            (3, -1)
+        );
+    }
+
+    #[test]
+    fn generated_note_refusal_faults_the_batch_without_losing_parameter_evidence() {
+        let mut owner = owner(0);
+        use super::super::clap_generated_notes::{
+            output_roster, ClapGeneratedOutputPort, MIDI1_DIALECT,
+        };
+        let outputs = output_roster(&[ClapGeneratedOutputPort {
+            native_id: 4,
+            native_index: 0,
+            dialects: MIDI1_DIALECT,
+        }]);
+        let mut accepted = None;
+        let mut push = |note| {
+            if accepted.is_some() {
+                return false;
+            }
+            accepted = Some(note);
+            true
+        };
+        let mut failed = false;
+        {
+            let mut writer = owner.writer(origin()).unwrap();
+            writer.route_generated_notes(&outputs, &mut push, &mut failed);
+            let mut output = writer.as_output();
+            output.try_push(MidiEvent::new(0, 0, [0x90, 60, 80])).unwrap();
+            assert!(output.try_push(MidiEvent::new(0, 0, [0xf8, 0, 0])).is_err());
+            assert!(output.try_push(MidiEvent::new(0, 0, [0x80, 60, 0])).is_err());
+            output.try_push(parameter(0)).unwrap();
+        }
+        assert!(failed);
+        assert_eq!(accepted.unwrap().note().unwrap().key, 60);
+        assert!(owner.refused(ClapOutputRefusal::UnsupportedEvent));
+        assert!(owner.refused(ClapOutputRefusal::Capacity));
+        assert!(!owner.scalar_refused);
+        assert_eq!(owner.events().len(), 1);
+    }
+
+    #[test]
+    fn generated_native_releases_select_only_native_ports_with_bounded_storage() {
+        use super::super::clap_generated_notes::{
+            output_roster, ClapGeneratedOutputPort, MIDI1_DIALECT, NATIVE_DIALECT,
+        };
+        use super::super::clap_worker::parameter_allocation_tests::assert_no_host_allocations;
+        use crate::{AudioGeneratedNote, AudioGeneratedNotePayload};
+        use clack_host::events::Match;
+
+        let outputs = output_roster(&[
+            ClapGeneratedOutputPort {
+                native_id: 4,
+                native_index: 0,
+                dialects: NATIVE_DIALECT,
+            },
+            ClapGeneratedOutputPort {
+                native_id: 5,
+                native_index: 1,
+                dialects: MIDI1_DIALECT,
+            },
+            ClapGeneratedOutputPort {
+                native_id: 8,
+                native_index: 2,
+                dialects: NATIVE_DIALECT,
+            },
+        ]);
+        let mut owner = owner(1);
+        let mut failed = false;
+        let mut notes = Vec::with_capacity(3);
+        assert_no_host_allocations(|| {
+            let mut push = |note| {
+                if notes.len() == notes.capacity() {
+                    return false;
+                }
+                notes.push(note);
+                true
+            };
+            let mut writer = owner.writer(origin()).unwrap();
+            writer.route_generated_notes(&outputs, &mut push, &mut failed);
+            let mut output = writer.as_output();
+            let address = Pckn::new(2_u16, 3_u16, 60_u16, Match::All);
+            output.try_push(NoteOffEvent::new(1, address, 0.25)).unwrap();
+            output.try_push(NoteChokeEvent::new(2, Pckn::match_all())).unwrap();
+            assert!(output.try_push(NoteOffEvent::new(3, address, 0.5)).is_err());
+            output.try_push(parameter(3)).unwrap();
+        });
+        assert!(failed && !owner.scalar_refused);
+        assert!(owner.refused(ClapOutputRefusal::Capacity));
+        assert_eq!(owner.events().len(), 1);
+        let any = AudioGeneratedNote::WILDCARD;
+        let exact_key = AudioGeneratedNote {
+            sample_offset: 1,
+            port_index: 2,
+            channel: 3,
+            key: 60,
+            native_note_id: -1,
+            ump_group: 0,
+            payload: AudioGeneratedNotePayload::ReleaseMatching(0.25),
+        };
+        let all_keys = AudioGeneratedNote {
+            sample_offset: 2,
+            channel: any,
+            key: any,
+            payload: AudioGeneratedNotePayload::ChokeMatching,
+            ..exact_key
+        };
+        assert_eq!(
+            notes,
+            [
+                exact_key.into(),
+                AudioGeneratedNote { port_index: 0, ..all_keys }.into(),
+                all_keys.into()
+            ]
+        );
+    }
+
+    #[test]
+    fn unrepresentable_native_release_invalidates_notes_but_preserves_parameters() {
+        use super::super::clap_generated_notes::{
+            output_roster, ClapGeneratedOutputPort, NATIVE_DIALECT,
+        };
+        use super::super::clap_worker::parameter_allocation_tests::assert_no_host_allocations;
+
+        let outputs = output_roster(&[ClapGeneratedOutputPort {
+            native_id: 4,
+            native_index: 0,
+            dialects: NATIVE_DIALECT,
+        }]);
+        let address = Pckn::new(0_u16, 3_u16, 60_u16, 7_u32);
+        let choke = NoteChokeEvent::new(1, Pckn::new(1_u16, 3_u16, 60_u16, 7_u32));
+        let invalid = NoteOffEvent::new(1, Pckn::match_all(), f64::NAN);
+        for (event, reason) in [
+            (choke.as_unknown(), ClapOutputRefusal::InvalidNoteAddress),
+            (invalid.as_unknown(), ClapOutputRefusal::InvalidValue),
+        ] {
+            let mut owner = owner(1);
+            let mut failed = false;
+            let mut accepted = 0;
+            assert_no_host_allocations(|| {
+                let mut push = |_| {
+                    accepted += 1;
+                    true
+                };
+                let mut writer = owner.writer(origin()).unwrap();
+                writer.route_generated_notes(&outputs, &mut push, &mut failed);
+                let mut output = writer.as_output();
+                output.try_push(NoteOnEvent::new(0, address, 0.8)).unwrap();
+                assert!(output.try_push(event).is_err());
+                assert!(output.try_push(NoteOnEvent::new(2, address, 0.9)).is_err());
+                output.try_push(parameter(2)).unwrap();
+            });
+            assert!(failed && !owner.scalar_refused);
+            assert_eq!(accepted, 1);
+            assert_eq!(owner.events().len(), 1);
+            assert!(owner.refused(reason));
+        }
+    }
+
+    #[test]
+    fn midi2_generated_note_refusal_preserves_scalar_output_but_invalidates_the_note_batch() {
+        use super::super::clap_generated_notes::{
+            output_roster, ClapGeneratedOutputPort, MIDI2_DIALECT,
+        };
+        let outputs = output_roster(&[ClapGeneratedOutputPort {
+            native_id: 4,
+            native_index: 0,
+            dialects: MIDI2_DIALECT,
+        }]);
+        let mut owner = owner(2);
+        let mut notes = Vec::new();
+        let mut push = |note| {
+            notes.push(note);
+            true
+        };
+        let mut failed = false;
+        {
+            let mut writer = owner.writer(origin()).unwrap();
+            writer.route_generated_notes(&outputs, &mut push, &mut failed);
+            let mut output = writer.as_output();
+            output
+                .try_push(Midi2Event::new(1, 0, [0x4090_3c00, 0xffff_0000, 0, 0]))
+                .unwrap();
+            output.try_push(Midi2Event::new(1, 0, [0x40b0_4000, 0, 0, 0])).unwrap();
+            assert!(output.try_push(Midi2Event::new(1, 0, [0x4000_3c00, 0, 0, 0])).is_err());
+            output.try_push(Midi2Event::new(2, 0, [0x4080_3c00, 0, 0, 0])).unwrap();
+            assert!(output.try_push(Midi2Event::new(2, 0, [0x4190_3c01, 0, 0, 0])).is_err());
+            assert!(output.try_push(Midi2Event::new(2, 0, [0x4090_3c00, 0, 0, 0])).is_err());
+            output.try_push(parameter(2)).unwrap();
+        }
+        assert!(failed);
+        assert_eq!(notes.len(), 3);
+        assert_eq!(
+            notes[0].note().unwrap().payload,
+            crate::AudioGeneratedNotePayload::On(1.0)
+        );
+        assert!(matches!(notes[1], AudioGeneratedEvent::Channel(event)
+        if event.payload == (crate::AudioChannelPayload::ControlChange {
+            controller: 64, value: crate::AudioMidiValue::Bits32(0)
+        })));
+        assert_eq!(
+            notes[2].note().unwrap().payload,
+            crate::AudioGeneratedNotePayload::Off(0.0)
+        );
+        assert!(owner.refused(ClapOutputRefusal::UnsupportedEvent));
+        assert!(owner.refused(ClapOutputRefusal::UnsupportedNoteRepresentation));
+        assert!(!owner.scalar_refused);
+        assert_eq!(owner.events().len(), 1);
+    }
+
+    #[test]
+    fn generated_expressions_expand_only_native_ports_without_allocating() {
+        use super::super::clap_generated_notes::{
+            output_roster, ClapGeneratedOutputPort, MIDI1_DIALECT, NATIVE_DIALECT,
+        };
+        use super::super::clap_worker::parameter_allocation_tests::assert_no_host_allocations;
+        use crate::AudioGeneratedNotePayload;
+        use clack_host::events::event_types::NoteExpressionType;
+        use clack_host::events::Match;
+
+        let outputs = output_roster(&[
+            ClapGeneratedOutputPort {
+                native_id: 4,
+                native_index: 0,
+                dialects: NATIVE_DIALECT,
+            },
+            ClapGeneratedOutputPort {
+                native_id: 5,
+                native_index: 1,
+                dialects: MIDI1_DIALECT,
+            },
+            ClapGeneratedOutputPort {
+                native_id: 8,
+                native_index: 2,
+                dialects: NATIVE_DIALECT,
+            },
+        ]);
+        let mut owner = owner(1);
+        let mut notes = Vec::with_capacity(4);
+        let mut failed = false;
+        let wildcard = Pckn::new(Match::All, 3_u16, Match::All, Match::All);
+        let exact = Pckn::new(2_u16, 3_u16, 61_u16, 73_u32);
+        assert_no_host_allocations(|| {
+            let mut push = |note| {
+                if notes.len() == notes.capacity() {
+                    return false;
+                }
+                notes.push(note);
+                true
+            };
+            let mut writer = owner.writer(origin()).unwrap();
+            writer.route_generated_notes(&outputs, &mut push, &mut failed);
+            let mut output = writer.as_output();
+            output
+                .try_push(NoteExpressionEvent::new(
+                    1,
+                    wildcard,
+                    NoteExpressionType::Tuning,
+                    1.0,
+                ))
+                .unwrap();
+            assert!(output
+                .try_push(NoteExpressionEvent::new(
+                    1,
+                    exact,
+                    NoteExpressionType::Volume,
+                    0.5
+                ))
+                .is_err());
+            output
+                .try_push(NoteExpressionEvent::new(
+                    1,
+                    exact,
+                    NoteExpressionType::Pressure,
+                    0.5,
+                ))
+                .unwrap();
+            output
+                .try_push(NoteExpressionEvent::new(
+                    1,
+                    exact,
+                    NoteExpressionType::Tuning,
+                    -0.5,
+                ))
+                .unwrap();
+            assert!(output
+                .try_push(NoteExpressionEvent::new(
+                    2,
+                    exact,
+                    NoteExpressionType::Tuning,
+                    0.0
+                ))
+                .is_err());
+            output.try_push(parameter(2)).unwrap();
+        });
+        assert!(failed && !owner.scalar_refused);
+        assert!(owner.refused(ClapOutputRefusal::Capacity));
+        assert!(notes
+            .iter()
+            .map(|event| {
+                let note = event.note().unwrap();
+                (note.port_index, note.key, note.payload)
+            })
+            .eq([
+                (
+                    0,
+                    AudioGeneratedNote::WILDCARD,
+                    AudioGeneratedNotePayload::Tuning(1.0)
+                ),
+                (
+                    2,
+                    AudioGeneratedNote::WILDCARD,
+                    AudioGeneratedNotePayload::Tuning(1.0)
+                ),
+                (2, 61, AudioGeneratedNotePayload::Pressure(0.5)),
+                (2, 61, AudioGeneratedNotePayload::Tuning(-0.5)),
+            ]));
+        assert_eq!(owner.events().len(), 1);
+    }
+
+    #[test]
     fn note_end_max_between_parameters_keeps_parameter_source_order_and_copies_tuple() {
         let mut owner = owner(2);
         let bytes = owner.allocated_bytes().expect("actual owner layouts");
@@ -701,7 +1223,8 @@ mod note_output_contract_tests {
         );
         let mut completion = end(30, 1, 3, 60, EventFlags::IS_LIVE.bits());
         {
-            let mut writer = owner.writer_with_notes(origin(), 2, 2).expect("Process capability");
+            let mut writer =
+                owner.writer_with_notes(origin(), TEST_PORTS, 2).expect("Process capability");
             let mut output = writer.as_output();
             output.try_push(parameter(2)).expect("first parameter");
             output.try_push(completion).expect("End ignores MAX time and NaN velocity");
@@ -738,7 +1261,7 @@ mod note_output_contract_tests {
     fn note_end_concrete_id_accepts_raw_pck_wildcards_and_preserves_duplicates_as_observations() {
         let mut owner = owner(2);
         {
-            let mut writer = owner.writer_with_notes(origin(), 2, 2).expect("notes");
+            let mut writer = owner.writer_with_notes(origin(), TEST_PORTS, 2).expect("notes");
             let mut output = writer.as_output();
             output.try_push(end(30, -1, -1, -1, 3)).expect("concrete ID PCK wildcards");
             output
@@ -767,7 +1290,7 @@ mod note_output_contract_tests {
         let mut owner = owner(1);
         let bytes = owner.allocated_bytes().expect("bytes");
         {
-            let mut writer = owner.writer_with_notes(origin(), 2, 1).expect("notes");
+            let mut writer = owner.writer_with_notes(origin(), TEST_PORTS, 1).expect("notes");
             let mut output = writer.as_output();
             output.try_push(end(10, 0, 0, 60, 0)).expect("first copied completion");
             assert!(output.try_push(end(11, 1, 0, 60, 0)).is_err());
@@ -789,7 +1312,8 @@ mod note_output_contract_tests {
         assert_eq!(owner.events().len(), 1);
         assert_eq!(owner.allocated_bytes().expect("no growth"), bytes);
         {
-            let mut writer = owner.writer_with_notes(origin(), 2, 1).expect("next operation");
+            let mut writer =
+                owner.writer_with_notes(origin(), TEST_PORTS, 1).expect("next operation");
             writer
                 .as_output()
                 .try_push(end(20, 1, 15, 127, 0))
@@ -812,7 +1336,7 @@ mod note_output_contract_tests {
     fn note_end_invalid_address_unknown_flags_and_wildcard_id_never_pollute_parameter_order() {
         let mut owner = owner(2);
         {
-            let mut writer = owner.writer_with_notes(origin(), 2, 2).expect("notes");
+            let mut writer = owner.writer_with_notes(origin(), TEST_PORTS, 2).expect("notes");
             let mut output = writer.as_output();
             output.try_push(parameter(2)).expect("first parameter");
             for invalid in [
@@ -857,7 +1381,7 @@ mod note_output_contract_tests {
         // Concrete downcast must reject size before accessing any Note payload.
         let unknown = unsafe { UnknownEvent::from_raw(&truncated) };
         {
-            let mut writer = owner.writer_with_notes(origin(), 2, 1).expect("notes");
+            let mut writer = owner.writer_with_notes(origin(), TEST_PORTS, 1).expect("notes");
             let mut output = writer.as_output();
             output.try_push(parameter(2)).expect("parameter");
             assert!(output.try_push(unknown).is_err());
@@ -874,7 +1398,8 @@ mod note_output_contract_tests {
     fn no_note_and_flush_writers_refuse_max_end_without_clock_or_discarding_process_observations() {
         let mut owner = owner(1);
         {
-            let mut writer = owner.writer_with_notes(origin(), 2, 1).expect("Process notes");
+            let mut writer =
+                owner.writer_with_notes(origin(), TEST_PORTS, 1).expect("Process notes");
             writer.as_output().try_push(end(30, 1, 3, 60, 0)).expect("actual observation");
         }
         for call in [
@@ -896,10 +1421,10 @@ mod note_output_contract_tests {
         assert!(!owner.note_failed());
         assert_eq!(owner.note_ends()[0].native_note_id, 30);
         assert_eq!(owner.events().len(), 6);
-        assert!(owner.writer_with_notes(ClapOutputOrigin::InactiveFlush, 2, 1).is_err());
+        assert!(owner.writer_with_notes(ClapOutputOrigin::InactiveFlush, TEST_PORTS, 1).is_err());
         assert_eq!(owner.note_ends()[0].native_note_id, 30);
-        assert!(owner.writer_with_notes(origin(), 0, 1).is_err());
-        assert!(owner.writer_with_notes(origin(), 2, 2).is_err());
+        assert!(owner.writer_with_notes(origin(), ClapNotePorts::default(), 1).is_err());
+        assert!(owner.writer_with_notes(origin(), TEST_PORTS, 2).is_err());
         assert!(ClapOutputEvents::reservation_bytes_with_notes(0, usize::MAX).is_err());
     }
 }

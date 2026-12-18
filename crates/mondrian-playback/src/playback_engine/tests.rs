@@ -1,6 +1,295 @@
 use super::*;
 
 #[test]
+fn fractional_video_frame_end_stays_on_the_last_owned_sample_until_wrap() {
+    use mondrian_core::TimelineTimeRange;
+
+    let grid = Rational::new(1001, 30_000);
+    let frame = |number| FramePosition::new(number, grid);
+    let time = |number| TimelineTime::from_frame_position(frame(number)).unwrap();
+    let rate = AudioSampleRate::new(48_000).unwrap();
+    let range =
+        AudioSampleLoop::from_timeline(TimelineTimeRange::new(time(1), time(3)).unwrap(), rate)
+            .unwrap();
+    let binding = PlaybackTimelineBinding::new(None, 1, grid, 12).unwrap();
+    let mut engine = PlaybackEngine::new(grid, PlaybackPolicy::default()).unwrap();
+    let at =
+        |ns| MonotonicTimestamp::from_duration(Duration::from_nanos(u64::try_from(ns).unwrap()));
+    engine.play_timeline_with_loop(binding, frame(0), range, at(0)).unwrap();
+    engine.complete_priming(ClockMaster::Synthetic, at(0)).unwrap();
+    let traversal = engine.frame_loop().unwrap();
+    assert_eq!(traversal.frame_at_offset(0, 4), Some(1));
+    assert_eq!(traversal.frame_at_offset(3, 2), Some(2));
+    assert_eq!(traversal.offset_to_frame(3, 1), Some(1));
+    assert_eq!(traversal.offset_to_frame(3, 4), None);
+
+    let exclusive_sample = audio_sample_position_ns_floor(range.end()).unwrap();
+    let terminal_picture = timeline_frame_boundary_ns(frame(4)).unwrap();
+    assert!(terminal_picture < exclusive_sample);
+    let before = engine.monotonic_high_water();
+    let demand = engine.frame_demand();
+    assert_eq!(
+        engine.projected_synthetic_frame_at(at(terminal_picture)),
+        Ok(Some(3))
+    );
+    assert_eq!(
+        engine.projected_synthetic_frame_at(at(exclusive_sample)),
+        Ok(Some(1))
+    );
+    assert_eq!(engine.monotonic_high_water(), before);
+    assert_eq!(engine.frame_demand(), demand);
+    assert_eq!(
+        engine.tick(at(terminal_picture)).unwrap().position,
+        frame(3)
+    );
+    assert_eq!(
+        engine.tick(at(exclusive_sample)).unwrap().position,
+        frame(1)
+    );
+}
+
+#[test]
+fn subframe_loop_head_exposes_only_its_remaining_samples() {
+    use mondrian_core::TimelineTimeRange;
+
+    let grid = Rational::new(1001, 30_000);
+    let frame = |number| FramePosition::new(number, grid);
+    let rate = AudioSampleRate::new(48_000).unwrap();
+    let range = AudioSampleLoop::from_timeline(
+        TimelineTimeRange::new(
+            TimelineTime::new(1, 2).unwrap(),
+            TimelineTime::new(2, 1).unwrap(),
+        )
+        .unwrap(),
+        rate,
+    )
+    .unwrap();
+    let binding = PlaybackTimelineBinding::new(None, 1, grid, 120).unwrap();
+    let phase_budget = Duration::from_millis(20);
+    let policy = PlaybackPolicy {
+        max_video_presentation_phase_error: phase_budget,
+        ..PlaybackPolicy::default()
+    };
+    let mut engine = PlaybackEngine::new(grid, policy).unwrap();
+    let at =
+        |ns| MonotonicTimestamp::from_duration(Duration::from_nanos(u64::try_from(ns).unwrap()));
+    engine.play_timeline_with_loop(binding, frame(0), range, at(0)).unwrap();
+    engine.complete_priming(ClockMaster::Synthetic, at(0)).unwrap();
+
+    let wrap = audio_sample_position_ns_floor(range.end()).unwrap();
+    let head = audio_sample_position_ns_floor(range.start()).unwrap();
+    let next_frame = timeline_frame_boundary_ns(frame(15)).unwrap();
+    let head_duration = next_frame - head;
+    assert_eq!(head_duration, 500_000);
+    let frame_start = timeline_frame_boundary_ns(frame(14)).unwrap();
+    let frame_phase = timeline_position_ns_floor(frame(14)).unwrap();
+    assert_eq!(engine.tick(at(frame_start)).unwrap().position, frame(14));
+    let initial = engine.frame_demand().unwrap();
+    assert_eq!(
+        initial.deadline,
+        Some(at(frame_phase + phase_budget.as_nanos() as i128))
+    );
+    assert_eq!(engine.tick(at(head)).unwrap().position, frame(14));
+    assert_eq!(
+        engine.frame_demand().unwrap().identity(),
+        initial.identity()
+    );
+
+    assert_eq!(engine.tick(at(wrap)).unwrap().position, frame(14));
+    assert_ne!(
+        engine.frame_demand().unwrap().identity(),
+        initial.identity()
+    );
+    assert_eq!(
+        engine.frame_demand().unwrap().deadline,
+        Some(at(wrap + head_duration))
+    );
+    assert_eq!(
+        engine.tick(at(wrap + head_duration - 1)).unwrap().position,
+        frame(14)
+    );
+    assert_eq!(
+        engine.tick(at(wrap + head_duration)).unwrap().position,
+        frame(15)
+    );
+
+    let mut audio = PlaybackEngine::new(grid, policy).unwrap();
+    audio.play_timeline_with_loop(binding, frame(0), range, at(0)).unwrap();
+    audio.complete_priming(ClockMaster::Synthetic, at(0)).unwrap();
+    let observe = |engine: &mut PlaybackEngine, frames, timestamp| {
+        let mut observation = audio_observation(engine, frames, timestamp);
+        observation.estimated_latency_frames = 0;
+        engine.observe_audio_device_clock(observation).unwrap()
+    };
+    assert_eq!(
+        observe(&mut audio, 0, at(0)).clock_master,
+        Some(ClockMaster::AudioDevice)
+    );
+    let samples_at_wrap = u64::try_from(range.end().sample()).unwrap();
+    assert_eq!(
+        observe(&mut audio, samples_at_wrap, at(wrap)).position,
+        frame(14)
+    );
+    let demand = audio.pending_frame_demand().unwrap();
+    let ticket = FramePresentationTicket::for_demand(demand, FramePresentationQuality::Ready);
+    let inside = at(wrap + head_duration / 2);
+    assert_eq!(
+        audio.frame_presentation_delivery_kind(ticket, inside).unwrap(),
+        Some(FrameDeliveryKind::Ready)
+    );
+    assert_eq!(
+        audio
+            .frame_presentation_delivery_kind(ticket, at(wrap + head_duration))
+            .unwrap(),
+        Some(FrameDeliveryKind::Late),
+        "the clipped frame ends even if generic late grace remains"
+    );
+    let evidence = audio
+        .observe_frame_delivery(
+            FrameDeliveryCandidate::for_demand(demand.identity(), FrameDeliveryKind::Ready)
+                .complete_at(inside),
+        )
+        .unwrap();
+    assert_eq!(evidence.presentation_reference_ns(), Some(head));
+    assert_eq!(
+        evidence.clock_phase().unwrap().phase_ns() - head,
+        head_duration / 2
+    );
+}
+
+#[test]
+fn loop_wraps_video_without_rewinding_the_device_or_renewing_old_tickets() {
+    use mondrian_core::TimelineTimeRange;
+
+    let grid = Rational::new(1, 20);
+    let rate = AudioSampleRate::new(48_000).unwrap();
+    let frame = |number| FramePosition::new(number, grid);
+    let time = |number| TimelineTime::from_frame_position(frame(number)).unwrap();
+    let range =
+        AudioSampleLoop::from_timeline(TimelineTimeRange::new(time(1), time(2)).unwrap(), rate)
+            .unwrap();
+    let binding = PlaybackTimelineBinding::new(None, 1, grid, 3).unwrap();
+    let mut engine = PlaybackEngine::new(grid, PlaybackPolicy::default()).unwrap();
+    let epoch = engine.play_timeline_with_loop(binding, frame(0), range, ts(0)).unwrap().epoch;
+    engine.complete_priming(ClockMaster::Synthetic, ts(0)).unwrap();
+    let observe = |engine: &mut PlaybackEngine, ms| {
+        let mut observation = audio_observation(engine, ms * 48, ts(ms));
+        observation.estimated_latency_frames = 0;
+        engine.observe_audio_device_clock(observation).unwrap()
+    };
+    assert_eq!(
+        observe(&mut engine, 0).clock_master,
+        Some(ClockMaster::AudioDevice)
+    );
+    assert_eq!(engine.projected_synthetic_frame_at(ts(0)).unwrap(), None);
+    assert_eq!(observe(&mut engine, 100).position, frame(2));
+    let before_wrap = engine.pending_frame_demand().unwrap();
+    assert!(before_wrap.deadline.unwrap() <= ts(150));
+    assert_eq!(
+        engine.next_wake(ts(150)).unwrap().unwrap().after(),
+        Duration::ZERO
+    );
+    let ticket = FramePresentationTicket::for_demand(before_wrap, FramePresentationQuality::Ready);
+    assert_eq!(
+        engine.frame_presentation_delivery_kind(ticket, ts(150)).unwrap(),
+        Some(FrameDeliveryKind::Late)
+    );
+
+    let wrapped = observe(&mut engine, 150);
+    assert_eq!(wrapped.position, frame(1));
+    assert_eq!(wrapped.state, TransportState::Playing);
+    assert_eq!(wrapped.clock_master, Some(ClockMaster::AudioDevice));
+    assert_eq!(wrapped.epoch, epoch);
+    assert_eq!(
+        engine.authoritative_audio_sample_position_at(epoch, ts(150), rate).unwrap(),
+        range.end()
+    );
+    assert_ne!(
+        engine.pending_frame_demand().unwrap().identity(),
+        before_wrap.identity()
+    );
+    assert_eq!(
+        engine.frame_presentation_delivery_kind(ticket, ts(150)).unwrap(),
+        None
+    );
+
+    let first_cycle = engine.pending_frame_demand().unwrap();
+    assert_eq!(observe(&mut engine, 250).position, frame(1));
+    assert_ne!(
+        engine.pending_frame_demand().unwrap().identity(),
+        first_cycle.identity()
+    );
+    assert_eq!(
+        engine.audio_device_lost(ts(300)).unwrap().position,
+        frame(2)
+    );
+    let fallback = engine.tick(ts(350)).unwrap();
+    assert_eq!(fallback.clock_master, Some(ClockMaster::Synthetic));
+    assert_eq!(fallback.position, frame(1));
+    assert_eq!(
+        engine
+            .authoritative_audio_sample_position_at(epoch, ts(350), rate)
+            .unwrap()
+            .sample(),
+        16_800
+    );
+
+    let hold = engine.hold_for_native_audio_control(31, None, ts(400)).unwrap();
+    assert_eq!(engine.snapshot().position, frame(2));
+    assert!(engine.finalize_native_audio_control_hold(hold, None, ts(410)).unwrap());
+    assert!(engine.finish_native_audio_control_hold_reprime(hold, binding, ts(420)).unwrap());
+    let replacement = engine.snapshot();
+    assert_ne!(replacement.epoch, epoch);
+    assert_eq!(replacement.position, frame(2));
+    assert_eq!(engine.sample_loop(), Some(range));
+    assert_eq!(
+        engine
+            .authoritative_audio_sample_position_at(replacement.epoch, ts(420), rate)
+            .unwrap()
+            .sample(),
+        19_200
+    );
+    engine.complete_priming(ClockMaster::Synthetic, ts(420)).unwrap();
+    assert_eq!(engine.tick(ts(470)).unwrap().position, frame(1));
+
+    let before_seek = engine.snapshot();
+    assert_eq!(
+        engine.seek_timeline(binding, frame(3), ts(480)),
+        Err(PlaybackError::InvalidPlaybackLoop)
+    );
+    assert_eq!(engine.snapshot(), before_seek);
+    let seek = engine.seek_timeline(binding, frame(2), ts(480)).unwrap();
+    assert_ne!(seek.epoch, replacement.epoch);
+    assert_eq!(engine.sample_loop(), Some(range));
+    engine.complete_priming(ClockMaster::Synthetic, ts(480)).unwrap();
+    assert_eq!(engine.tick(ts(530)).unwrap().position, frame(1));
+}
+
+#[test]
+fn fractional_sample_wrap_uses_the_device_timestamp_at_each_cycle() {
+    use mondrian_core::TimelineTimeRange;
+
+    let rate = AudioSampleRate::new(44_100).unwrap();
+    let position = |sample| AudioSamplePosition::new(sample, rate);
+    let ns = |sample| audio_sample_position_ns_floor(position(sample)).unwrap();
+    let start = TimelineTime::new(11, i64::from(rate.hz())).unwrap();
+    let duration = TimelineTime::new(7, i64::from(rate.hz())).unwrap();
+    let range =
+        AudioSampleLoop::from_timeline(TimelineTimeRange::new(start, duration).unwrap(), rate)
+            .unwrap();
+    for iteration in 1..=6 {
+        let boundary = 18 + (iteration - 1) * 7;
+        let before = project_loop_phase(range, ns(boundary) - 1).unwrap();
+        let after = project_loop_phase(range, ns(boundary)).unwrap();
+        assert_eq!(before.iteration, i128::from(iteration - 1));
+        assert_eq!(before.until_wrap_ns, 1);
+        assert_eq!(after.iteration, i128::from(iteration));
+        assert!(after.position_ns.abs_diff(ns(range.project_sample(boundary))) <= 1);
+        assert_eq!(after.until_wrap_ns, ns(boundary + 7) - ns(boundary));
+    }
+}
+
+#[test]
 fn frame_period_uses_the_bound_grid_and_active_signed_rate() {
     for (grid, rate, period_ns) in [
         (Rational::new(1, 24), PlaybackRate::FORWARD_1X, 41_666_667),
@@ -197,6 +486,7 @@ fn audio_observation(
         estimated_latency_frames: u32::try_from(consumed_frames.min(1_000))
             .expect("bounded latency"),
         uncertainty_frames: 240,
+        clock_offset_ns: None,
         underrun_frames: 0,
         state: AudioDeviceClockState::Running,
     }
@@ -566,12 +856,78 @@ fn invalid_final_audio_observation_cannot_block_confirmed_device_loss() {
         .expect("mandatory loss handoff");
 
     assert!(!application.final_observation_applied());
+    assert_eq!(
+        application.final_observation(),
+        FinalAudioObservationStatus::Invalid(PlaybackError::MismatchedAudioSampleRate)
+    );
     assert_eq!(application.snapshot(), engine.snapshot());
     assert_eq!(
         application.snapshot().clock_master,
         Some(ClockMaster::Synthetic)
     );
     assert_eq!(engine.monotonic_high_water(), ts(20));
+}
+
+#[test]
+fn device_loss_classifies_the_frozen_sample_without_replaying_old_clock_work() {
+    use FinalAudioObservationStatus as Status;
+
+    let mut base = engine();
+    let old_epoch = base.snapshot().epoch;
+    base.play(100, ts(0)).unwrap();
+    base.complete_priming(ClockMaster::Synthetic, ts(0)).unwrap();
+    let initial = audio_observation(&base, 1_000, ts(10));
+    let stream = initial.stream_generation;
+    let alternate = stream + 1;
+    let mut inactive = base.clone();
+    base.observe_audio_device_clock(initial).unwrap();
+    let final_sample = audio_observation(&base, 1_480, ts(20));
+    let retire = |engine: &mut PlaybackEngine, id, sample| {
+        engine.audio_device_lost_with_final_observation(id, sample, ts(20)).unwrap()
+    };
+    let inactive_loss = retire(&mut inactive, stream, Some(final_sample));
+    assert_eq!(inactive_loss.final_observation(), Status::NoAudioMaster);
+    let omitted = retire(&mut base.clone(), stream, None);
+    assert_eq!(omitted.final_observation(), Status::Absent);
+    assert_eq!(
+        omitted.snapshot().clock_master,
+        Some(ClockMaster::Synthetic)
+    );
+    for (id, sample, expected) in [
+        (alternate, final_sample, Status::DifferentStream),
+        (
+            stream,
+            AudioDeviceClockObservation { stream_generation: alternate, ..final_sample },
+            Status::DifferentStream,
+        ),
+        (
+            stream,
+            AudioDeviceClockObservation { epoch: old_epoch, ..final_sample },
+            Status::Invalid(PlaybackError::MismatchedPlaybackEpoch),
+        ),
+        (
+            stream,
+            AudioDeviceClockObservation { observed_at: ts(9), ..final_sample },
+            Status::Stale,
+        ),
+        (
+            stream,
+            AudioDeviceClockObservation { observed_at: ts(21), ..final_sample },
+            Status::AfterLoss,
+        ),
+    ] {
+        let mut engine = base.clone();
+        let loss = retire(&mut engine, id, Some(sample));
+        assert_eq!(loss.final_observation(), expected);
+        assert_eq!(loss.snapshot(), omitted.snapshot());
+        assert_eq!(engine.monotonic_high_water(), ts(20));
+    }
+    for sample in [initial, final_sample] {
+        let loss = retire(&mut base.clone(), stream, Some(sample));
+        assert!(loss.final_observation_applied());
+        assert_eq!(loss.snapshot().audio_clock_observation, Some(sample));
+        assert_eq!(loss.snapshot().clock_master, Some(ClockMaster::Synthetic));
+    }
 }
 
 #[test]
@@ -825,6 +1181,57 @@ fn refreshed_audio_point_cannot_rewind_an_already_extrapolated_phase() {
         engine.audio_device_anchor.expect("retained anchor").last_uncertainty_frames,
         752
     );
+}
+
+#[test]
+fn device_clock_comparison_uses_correlation_across_unobserved_callbacks() {
+    for direction in [-1_i64, 1] {
+        let mut engine = engine();
+        engine.policy.max_audio_clock_uncertainty = Duration::from_millis(5);
+        engine.play(100, ts(0)).unwrap();
+        engine.complete_priming(ClockMaster::Synthetic, ts(0)).unwrap();
+        let mut first = audio_observation(&engine, 1_000, ts(0));
+        first.uncertainty_frames = 2;
+        first.clock_offset_ns = Some(-1_000_000);
+        assert_eq!(
+            engine.observe_audio_device_clock(first).unwrap().clock_master,
+            Some(ClockMaster::AudioDevice)
+        );
+
+        // The reader misses the callback where the correlation changed by
+        // 24 frames. Current local precision remains two frames.
+        let delta_frames = 720 + direction * 24;
+        let mut next = audio_observation(&engine, 1_000 + delta_frames as u64, ts(15));
+        next.uncertainty_frames = 2;
+        next.clock_offset_ns = first.clock_offset_ns.map(|offset| offset + direction * 500_000);
+
+        let mut no_correlation = engine.clone();
+        let mut unpaired = next;
+        unpaired.clock_offset_ns = None;
+        assert_eq!(
+            no_correlation.observe_audio_device_clock(unpaired).unwrap().clock_master,
+            Some(ClockMaster::Synthetic)
+        );
+
+        let mut wrong_direction = engine.clone();
+        unpaired.clock_offset_ns = first.clock_offset_ns.map(|offset| offset - direction * 500_000);
+        assert_eq!(
+            wrong_direction.observe_audio_device_clock(unpaired).unwrap().clock_master,
+            Some(ClockMaster::Synthetic)
+        );
+
+        let mut discontinuous = engine.clone();
+        let limit_ns = i64::try_from(engine.policy.max_audio_clock_uncertainty.as_nanos()).unwrap();
+        unpaired.clock_offset_ns = first.clock_offset_ns.map(|offset| offset + limit_ns + 1);
+        assert_eq!(
+            discontinuous.observe_audio_device_clock(unpaired).unwrap().audio_clock_fallback,
+            Some(AudioClockFallbackReason::UncertaintyLimitExceeded)
+        );
+        assert_eq!(
+            engine.observe_audio_device_clock(next).unwrap().clock_master,
+            Some(ClockMaster::AudioDevice)
+        );
+    }
 }
 
 #[test]
@@ -1306,7 +1713,7 @@ fn video_preroll(
         ready_media_frames,
         preservable_media_frames,
         bounded_cold_activation_ready: true,
-        presentation_successor_ready: true,
+        presentation_successor: VideoPrerollSuccessor::Ready,
     }
 }
 
@@ -1418,7 +1825,7 @@ fn presented_current_frame_waits_for_physical_presentation_successor() {
     let delivery = current_delivery(&engine, FrameDeliveryKind::Ready, ts(5));
     assert!(engine.observe_frame_delivery(delivery).unwrap().accepted());
     let mut observation = video_preroll(&engine, 8, 8);
-    observation.presentation_successor_ready = false;
+    observation.presentation_successor = VideoPrerollSuccessor::Pending;
 
     assert!(!engine.observe_video_preroll(observation, ts(17)).unwrap());
     assert_eq!(
@@ -1427,9 +1834,35 @@ fn presented_current_frame_waits_for_physical_presentation_successor() {
     );
     assert_eq!(engine.next_wake(ts(1500)).unwrap(), None);
 
-    observation.presentation_successor_ready = true;
+    observation.presentation_successor = VideoPrerollSuccessor::Ready;
     assert!(engine.observe_video_preroll(observation, ts(1510)).unwrap());
     assert_eq!(engine.snapshot().state, TransportState::Playing);
+}
+
+#[test]
+fn unavailable_successor_uses_original_fallback_without_claiming_readiness() {
+    let mut engine = engine();
+    engine.play(100, ts(0)).unwrap();
+    let demand = engine.frame_demand().unwrap();
+    let deadline = demand.deadline.unwrap();
+    let mut observation = video_preroll(&engine, 1, 1);
+    observation.presentation_successor = VideoPrerollSuccessor::Unavailable;
+
+    assert!(engine
+        .observe_frame_delivery(current_delivery(&engine, FrameDeliveryKind::Ready, ts(1)))
+        .unwrap()
+        .accepted());
+    assert!(!engine.observe_video_preroll(observation, ts(2)).unwrap());
+    // A later poll without new physical evidence cannot reopen the wait.
+    observation.presentation_successor = VideoPrerollSuccessor::Pending;
+    assert!(!engine.observe_video_preroll(observation, ts(3)).unwrap());
+    assert_eq!(engine.snapshot().state, TransportState::Priming);
+    assert_eq!(
+        engine.tick(deadline).unwrap().state,
+        TransportState::Playing
+    );
+    assert_eq!(engine.snapshot().position, demand.target);
+    assert!(engine.pending_frame_demand().is_none());
 }
 
 #[test]
@@ -1530,7 +1963,7 @@ fn invalid_or_stale_video_preroll_cannot_mutate_session() {
                 ready_media_frames: 1,
                 preservable_media_frames: 1,
                 bounded_cold_activation_ready: true,
-                presentation_successor_ready: true,
+                presentation_successor: VideoPrerollSuccessor::Ready,
             },
             ts(2)
         )
@@ -1547,7 +1980,7 @@ fn invalid_or_stale_video_preroll_cannot_mutate_session() {
                 ready_media_frames: 1,
                 preservable_media_frames: 1,
                 bounded_cold_activation_ready: true,
-                presentation_successor_ready: true,
+                presentation_successor: VideoPrerollSuccessor::Ready,
             },
             ts(2)
         )
@@ -1645,6 +2078,77 @@ fn atomic_running_seek_rotates_one_epoch_and_publishes_priming_demand() {
 }
 
 #[test]
+fn seek_audio_preparation_keeps_video_demand_and_starts_clock_at_admission() {
+    for video_ready in [false, true] {
+        let mut engine = engine();
+        engine.play(100, ts(0)).unwrap();
+        engine.complete_priming(ClockMaster::Synthetic, ts(0)).unwrap();
+        let old = engine.snapshot().epoch;
+        let target = FramePosition::new(30, Rational::new(1, 25));
+        let seek = engine
+            .seek_timeline_awaiting_audio_source(timeline_binding(100), target, ts(10))
+            .unwrap();
+        let demand = engine.pending_frame_demand().unwrap();
+        let after_deadline =
+            demand.deadline.unwrap().checked_add(engine.frame_period().unwrap()).unwrap();
+        if video_ready {
+            let delivery = current_delivery(&engine, FrameDeliveryKind::Ready, ts(11));
+            assert!(engine.observe_frame_delivery(delivery).unwrap().accepted());
+            engine.observe_video_preroll(video_preroll(&engine, 0, 0), ts(12)).unwrap();
+        }
+        assert!(!engine.audio_source_prepared(old, ts(13)).unwrap());
+        assert_eq!(
+            engine.complete_priming(ClockMaster::Synthetic, ts(13)).unwrap().state,
+            TransportState::Priming
+        );
+        let waiting = engine.tick(after_deadline).unwrap();
+        assert_eq!(
+            (waiting.state, waiting.position),
+            (TransportState::Priming, target)
+        );
+        assert_eq!(engine.frame_demand().unwrap().identity(), demand.identity());
+        assert_eq!(engine.next_wake(after_deadline).unwrap(), None);
+        assert!(engine.audio_source_prepared(seek.epoch, after_deadline).unwrap());
+        assert!(!engine.audio_source_prepared(seek.epoch, after_deadline).unwrap());
+        let started = engine.tick(after_deadline).unwrap();
+        assert_eq!(
+            (started.state, started.position),
+            (TransportState::Playing, target)
+        );
+        let next = after_deadline.checked_add(engine.frame_period().unwrap()).unwrap();
+        assert_eq!(engine.tick(next).unwrap().position.frame, target.frame + 1);
+    }
+}
+
+#[test]
+fn stop_pause_and_later_seek_reject_retired_audio_preparation() {
+    let mut engine = engine();
+    engine.play(100, ts(0)).unwrap();
+    let seek = |engine: &mut PlaybackEngine, frame, now| {
+        engine
+            .seek_timeline_awaiting_audio_source(
+                timeline_binding(100),
+                FramePosition::new(frame, Rational::new(1, 25)),
+                now,
+            )
+            .unwrap()
+    };
+    let previous = seek(&mut engine, 15, ts(10));
+    let current = seek(&mut engine, 31, ts(20));
+    assert!(!engine.audio_source_prepared(previous.epoch, ts(30)).unwrap());
+    engine.pause(ts(40)).unwrap();
+    assert!(!engine.audio_source_prepared(current.epoch, ts(50)).unwrap());
+    assert_eq!(engine.snapshot().position, current.position);
+    assert_eq!(engine.snapshot().state, TransportState::Paused);
+    engine.play(100, ts(60)).unwrap();
+    let last = seek(&mut engine, 50, ts(70));
+    engine.stop(ts(80)).unwrap();
+    assert!(!engine.audio_source_prepared(last.epoch, ts(90)).unwrap());
+    assert_eq!(engine.snapshot().position.frame, 0);
+    assert_eq!(engine.snapshot().state, TransportState::Stopped);
+}
+
+#[test]
 fn rejected_atomic_binding_does_not_consume_time_or_mutate_transport() {
     let mut engine = engine();
     let before = engine.snapshot();
@@ -1727,6 +2231,42 @@ fn sustained_pressure_recovers_by_resolution_without_proxy_semantics() {
         engine.snapshot().preview_scale,
         PreviewResolutionScale::Full
     );
+}
+
+#[test]
+fn recovery_counts_only_deliveries_at_the_current_scale() {
+    use FrameDeliveryKind::{Degraded, Late, Ready};
+    use PreviewResolutionScale::{Full, Half};
+
+    let policy = PlaybackPolicy {
+        pressure_window: 3,
+        pressure_threshold: 2,
+        healthy_deliveries_to_recover: 2,
+        ..PlaybackPolicy::default()
+    };
+    let mut engine = PlaybackEngine::new(Rational::new(1, 50), policy).unwrap();
+    let mut now = ts(0);
+    engine.play(100, now).unwrap();
+    let first = current_delivery(&engine, Degraded, now);
+    engine.observe_frame_delivery(first).unwrap();
+    engine.observe_video_preroll(video_preroll(&engine, 1, 1), now).unwrap();
+
+    let mut deliver = |kind| {
+        now = now.checked_add(engine.frame_period().unwrap()).unwrap();
+        engine.tick(now).unwrap();
+        let delivery = current_delivery(&engine, kind, now);
+        engine.observe_frame_delivery(delivery).unwrap();
+        engine.snapshot().preview_scale
+    };
+    assert_eq!(deliver(Degraded), Full);
+    // The last Full result is healthy, but closes a pressured window.
+    assert_eq!(deliver(Ready), Half);
+    assert_eq!(deliver(Ready), Half, "only one healthy Half delivery");
+    assert_eq!(deliver(Ready), Full);
+    // Half results cannot fill the next Full pressure window either.
+    assert_eq!(deliver(Late), Full);
+    assert_eq!(deliver(Late), Full, "only two observations at Full");
+    assert_eq!(deliver(Late), Half);
 }
 
 #[test]
@@ -1934,6 +2474,10 @@ fn reverse_shuttle_reaches_start_with_an_untimed_boundary_frame() {
         .expect("reverse");
     engine.complete_priming(ClockMaster::Synthetic, ts(0)).expect("priming");
 
+    assert_eq!(
+        engine.projected_synthetic_frame_at(ts(40)).unwrap(),
+        Some(0)
+    );
     let ended = engine.tick(ts(40)).expect("boundary");
     let still = engine.frame_demand().expect("boundary still");
     assert_eq!(ended.state, TransportState::Ended);

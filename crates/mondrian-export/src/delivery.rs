@@ -583,6 +583,8 @@ pub(crate) const fn ffmpeg_audio_channel_layout(
     match layout {
         AudioChannelLayout::Mono => Some("mono"),
         AudioChannelLayout::Stereo => Some("stereo"),
+        AudioChannelLayout::Front30 => Some("3.0"),
+        AudioChannelLayout::Front31 => Some("3.1"),
         AudioChannelLayout::Surround51Side => Some("5.1(side)"),
         AudioChannelLayout::Surround51Back => Some("5.1"),
         AudioChannelLayout::Surround71 => Some("7.1"),
@@ -602,9 +604,11 @@ fn validate_audio_layout(
                 AudioChannelLayout::Mono | AudioChannelLayout::Stereo
             )
         }
-        AudioCodecConfig::Aac { .. } | AudioCodecConfig::Pcm { .. } => {
-            ffmpeg_audio_channel_layout(layout).is_some()
+        AudioCodecConfig::Aac { .. } => {
+            // FFmpeg's native AAC encoder publishes 3.1 with an unknown layout.
+            layout != AudioChannelLayout::Front31 && ffmpeg_audio_channel_layout(layout).is_some()
         }
+        AudioCodecConfig::Pcm { .. } => ffmpeg_audio_channel_layout(layout).is_some(),
     };
     if supported {
         Ok(())
@@ -1461,7 +1465,12 @@ mod tests {
         let mut preset = ExportPreset::h264_aac_sdr_1080p();
         resolve_export_delivery(&preset, &settings, &environment)
             .expect("AAC admits an explicit 7.1 lowering");
+        settings.audio_channel_layout = AudioChannelLayout::Front31;
+        let error = resolve_export_delivery(&preset, &settings, &environment)
+            .expect_err("AAC cannot publish an exact 3.1 layout");
+        assert_eq!(error.code, ExportDeliveryIssueCode::UnsupportedAudioLayout);
 
+        settings.audio_channel_layout = AudioChannelLayout::Surround71;
         preset.media_file_mut().expect("media preset").audio =
             AudioCodecConfig::Mp3 { bitrate_kbps: 192 };
         let error = resolve_export_delivery(&preset, &settings, &environment)
@@ -1488,6 +1497,8 @@ mod tests {
         for layout in [
             AudioChannelLayout::Mono,
             AudioChannelLayout::Stereo,
+            AudioChannelLayout::Front30,
+            AudioChannelLayout::Front31,
             AudioChannelLayout::Surround51Side,
             AudioChannelLayout::Surround51Back,
             AudioChannelLayout::Surround71,

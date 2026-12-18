@@ -7,6 +7,7 @@
 //! and returns move-only completions for
 //! [`crate::record_heterogeneous_gpu_continuation`].
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -27,8 +28,8 @@ use crate::{
 /// Exact immutable CPU-F32 → GPU-F32 route prepared before source pixels are
 /// materialized.
 ///
-/// The route owns the graph-value plan and lowered GPU suffix. Binding pixels
-/// later cannot change the selected lanes, transfers, precision, or extent.
+/// The route owns the graph-value plan and lowered GPU suffix. Once admitted
+/// against an actual source extent, a batch cannot change any of those bindings.
 #[derive(Debug, Clone)]
 pub struct PreparedHeterogeneousEffectRoute {
     graph: Arc<CompiledEffectGraph>,
@@ -84,6 +85,27 @@ impl PreparedHeterogeneousEffectRoute {
     /// Exact frame extent used by graph-value planning.
     pub fn frame_extent(&self) -> EffectFrameExtent {
         self.work.plan().frame_extent()
+    }
+
+    /// Bind an already selected route to the decoded source's physical extent.
+    /// Preview canvas scale and decoder representation need not match.
+    pub fn bind_source_extent(
+        self,
+        extent: EffectFrameExtent,
+    ) -> Result<Self, PreparedHeterogeneousEffectWorkError> {
+        if self.frame_extent() == extent {
+            return Ok(self);
+        }
+        let mut rebound = Self::prepare(Arc::clone(&self.graph), extent, self.budget)?;
+        if rebound.shape_identity() != self.shape_identity() {
+            return Err(
+                PreparedHeterogeneousEffectWorkError::UnsupportedRouteShape {
+                    reason: "source_extent_changed_heterogeneous_route_shape",
+                },
+            );
+        }
+        rebound.clip_input = self.clip_input;
+        Ok(rebound)
     }
 
     /// Exact compiled graph whose route was prepared.
@@ -205,12 +227,18 @@ impl HeterogeneousCpuPrefixSource {
     }
 }
 
-/// One addressable working-linear input to an atomic heterogeneous CPU batch.
+#[derive(Debug, Clone)]
+enum BatchSource {
+    Ready(HeterogeneousCpuPrefixSource),
+    Prepared(crate::CachedPreparedSourceFrame),
+}
+
+/// One source to be evaluated as working-linear pixels in an atomic CPU batch.
 #[derive(Debug, Clone)]
 pub struct HeterogeneousCpuPrefixBatchItem {
     address: u32,
     route: PreparedHeterogeneousEffectRoute,
-    source: HeterogeneousCpuPrefixSource,
+    source: BatchSource,
     working_color_space: WorkingColorSpace,
     frame_seed: i64,
 }
@@ -228,7 +256,24 @@ impl HeterogeneousCpuPrefixBatchItem {
         Self {
             address,
             route,
-            source: HeterogeneousCpuPrefixSource::working_frame(input),
+            source: BatchSource::Ready(HeterogeneousCpuPrefixSource::working_frame(input)),
+            working_color_space,
+            frame_seed,
+        }
+    }
+
+    /// Bind decoded pixels and their exact input transform for worker-side conversion.
+    pub fn new_prepared_source(
+        address: u32,
+        route: PreparedHeterogeneousEffectRoute,
+        source: crate::CachedPreparedSourceFrame,
+        working_color_space: WorkingColorSpace,
+        frame_seed: i64,
+    ) -> Self {
+        Self {
+            address,
+            route,
+            source: BatchSource::Prepared(source),
             working_color_space,
             frame_seed,
         }
@@ -248,7 +293,9 @@ impl HeterogeneousCpuPrefixBatchItem {
         Self {
             address,
             route,
-            source: HeterogeneousCpuPrefixSource::solid_color(extent, sampling, color),
+            source: BatchSource::Ready(HeterogeneousCpuPrefixSource::solid_color(
+                extent, sampling, color,
+            )),
             working_color_space,
             frame_seed,
         }
@@ -274,20 +321,13 @@ impl HeterogeneousCpuPrefixBatchItem {
         self.frame_seed
     }
 
-    /// Typed CPU frame descriptor.
-    pub fn descriptor(&self) -> crate::ColorFrameDescriptor {
+    /// Known raster extent, including sources whose materialization is deferred.
+    pub fn frame_extent(&self) -> EffectFrameExtent {
         match &self.source {
-            HeterogeneousCpuPrefixSource::WorkingFrame(frame) => frame.descriptor(),
-            HeterogeneousCpuPrefixSource::SolidColor { extent, .. } => {
-                crate::ColorFrameDescriptor {
-                    width: extent.width(),
-                    height: extent.height(),
-                    color_space: ColorFrameSpace::Working(self.working_color_space),
-                    domain: ColorFrameDomain::Working,
-                    encoding: ColorFrameEncoding::LinearFloat,
-                    residency: ColorFrameResidency::Cpu,
-                    alpha: ColorFrameAlpha::StraightCoverage,
-                }
+            BatchSource::Ready(source) => source.extent(),
+            BatchSource::Prepared(source) => {
+                let (width, height) = source.source().extent();
+                EffectFrameExtent::new(width, height)
             }
         }
     }
@@ -346,6 +386,7 @@ impl HeterogeneousCpuPrefixBatchGrant {
 pub struct HeterogeneousCpuPrefixBatchRequest {
     grant: HeterogeneousCpuPrefixBatchGrant,
     items: Box<[HeterogeneousCpuPrefixBatchItem]>,
+    native_frontier: Option<(crate::NativeEffectFrontier, HeterogeneousGpuResourceGrant)>,
 }
 
 impl HeterogeneousCpuPrefixBatchRequest {
@@ -355,7 +396,49 @@ impl HeterogeneousCpuPrefixBatchRequest {
         grant: HeterogeneousCpuPrefixBatchGrant,
         items: impl Into<Box<[HeterogeneousCpuPrefixBatchItem]>>,
     ) -> Self {
-        Self { grant, items: items.into() }
+        Self { grant, items: items.into(), native_frontier: None }
+    }
+
+    /// Offer this batch the actual consumer's device and GPU grant.
+    pub fn with_native_frontier(
+        mut self,
+        device: Option<crate::NativeEffectFrontier>,
+        grant: HeterogeneousGpuResourceGrant,
+    ) -> Self {
+        self.native_frontier = device.map(|device| (device, grant));
+        self
+    }
+
+    fn native_frontier_headroom(
+        &self,
+        retained_bytes: u64,
+    ) -> Option<(&crate::NativeEffectFrontier, usize)> {
+        let (device, grant) = self.native_frontier.as_ref()?;
+        let (mut bytes, mut textures, mut frontiers) = (0_u64, 0_u64, 0_u64);
+        for item in &self.items {
+            let recording = item.route.gpu_recording_requirements();
+            bytes = bytes.checked_add(recording.device_bytes())?;
+            textures = textures.checked_add(recording.device_materializations())?;
+            frontiers = frontiers.checked_add(item.route.work().device_frontier_count() as u64)?;
+        }
+        if frontiers == 0 || textures.checked_add(frontiers)? > grant.max_device_materializations()
+        {
+            return None;
+        }
+        let status_bytes =
+            frontiers.checked_mul(crate::heterogeneous_gpu::NATIVE_FRONTIER_STATUS_BYTES)?;
+        if status_bytes > grant.max_readback_bytes() {
+            return None;
+        }
+        let available_bytes = grant
+            .max_device_bytes()
+            .checked_sub(bytes)?
+            .checked_sub(status_bytes.checked_mul(2)?)?
+            .min(self.grant.max_batch_retained_bytes.checked_sub(retained_bytes)?);
+        Some((
+            device,
+            usize::try_from(available_bytes).unwrap_or(usize::MAX),
+        ))
     }
 
     /// Frozen resource authority.
@@ -371,7 +454,7 @@ impl HeterogeneousCpuPrefixBatchRequest {
     /// Validate frame contracts, unique addresses, and retained-value
     /// authority without preparing or executing an Effect graph.
     pub fn validate(&self) -> Result<(), HeterogeneousCpuPrefixBatchError> {
-        validate_batch_request(self)
+        validate_batch_request(self).map(drop)
     }
 
     /// Validate every route against the GPU authority frozen by the same
@@ -388,6 +471,13 @@ impl HeterogeneousCpuPrefixBatchRequest {
 }
 
 impl HeterogeneousCpuPrefixBatchError {
+    pub fn exclusive_instance_wait(&self) -> Option<mondrian_core::EffectProcessorOwnerId> {
+        match self {
+            Self::Execute { source, .. } => source.exclusive_instance_wait(),
+            _ => None,
+        }
+    }
+
     /// The exact processor/occurrence that blocked this attempted batch.
     /// This is not successful frame completion or GPU publication evidence.
     pub fn processor_blocked(
@@ -437,15 +527,21 @@ impl HeterogeneousCpuPrefixBatchOutput {
     }
 
     /// Move bounded facts out of this admitted batch without copying any raster.
+    ///
+    /// Observe each source address before merging its receipts. Observations
+    /// are provisional until the complete batch fits the feedback budget.
     pub fn take_processor_feedback(
         &mut self,
+        mut observe: impl FnMut(u32, &mondrian_effects::EffectProcessorFeedbackBatch),
     ) -> Result<
         mondrian_effects::EffectProcessorFeedbackBatch,
         mondrian_effects::EffectProcessorFeedbackError,
     > {
         let mut feedback = mondrian_effects::EffectProcessorFeedbackBatch::new();
         for item in &mut self.completions {
-            feedback.append(item.completion.take_processor_feedback())?;
+            let source = item.completion.take_processor_feedback();
+            observe(item.address, &source);
+            feedback.append(source)?;
         }
         Ok(feedback)
     }
@@ -521,6 +617,12 @@ pub enum HeterogeneousCpuPrefixFrameContractViolation {
 /// Request validation, route preparation, or controlled execution failure.
 #[derive(Debug, thiserror::Error)]
 pub enum HeterogeneousCpuPrefixBatchError {
+    /// The submitted source could not produce its exact working raster.
+    #[error("CPU batch item {address} input color preparation failed: {source}")]
+    InputColor {
+        address: u32,
+        source: Arc<crate::RenderColorTransformError>,
+    },
     /// The prepared Clip cannot borrow an input service for this job.
     #[error("CPU batch item {address} input plan failed: {source}")]
     InputPlan {
@@ -707,7 +809,8 @@ impl HeterogeneousCpuPrefixBatchExecutor {
         control: &mut mondrian_effects::EffectProcessorControl<'_>,
         mut sources: Option<&mut crate::TimelineProcessorInputExecution<'_>>,
     ) -> Result<HeterogeneousCpuPrefixBatchOutput, HeterogeneousCpuPrefixBatchError> {
-        request.validate()?;
+        let retained_bytes = validate_batch_request(&request)?;
+        let mut frontier = request.native_frontier_headroom(retained_bytes);
         let mut feedback = mondrian_effects::EffectProcessorFeedbackRequirements::default();
         for item in &request.items {
             feedback.merge(
@@ -726,27 +829,65 @@ impl HeterogeneousCpuPrefixBatchExecutor {
         let mut completions = Vec::with_capacity(request.items.len());
         for item in &request.items {
             stop_controlled(control)?;
-            let completion_result = if let Some(inputs) = sources.as_deref_mut()
-                && let Some(plan) = &item.route.clip_input
-            {
-                let current = match &item.source {
-                    HeterogeneousCpuPrefixSource::WorkingFrame(frame) => Some(frame),
-                    HeterogeneousCpuPrefixSource::SolidColor { .. } => None,
-                };
-                inputs
-                    .with_clip_inputs(
-                        plan,
-                        current,
-                        item.working_color_space,
-                        control,
-                        |control| execute_batch_item(&mut self.scratch, item, generation, control),
-                    )
-                    .map_err(|source| HeterogeneousCpuPrefixBatchError::InputPlan {
-                        address: item.address,
-                        source,
-                    })?
-            } else {
-                execute_batch_item(&mut self.scratch, item, generation, control)
+            let source = match &item.source {
+                BatchSource::Ready(source) => Cow::Borrowed(source),
+                BatchSource::Prepared(source) => {
+                    let converted = source
+                        .working_frame(self.scratch.color_execution_mut())
+                        .map_err(|source| HeterogeneousCpuPrefixBatchError::InputColor {
+                            address: item.address,
+                            source,
+                        })?
+                        .frame;
+                    stop_controlled(control)?;
+                    validate_working_frame(item, &converted)?;
+                    Cow::Owned(HeterogeneousCpuPrefixSource::WorkingFrame(converted))
+                }
+            };
+            let current = match source.as_ref() {
+                HeterogeneousCpuPrefixSource::WorkingFrame(frame) => Some(frame),
+                HeterogeneousCpuPrefixSource::SolidColor { .. } => None,
+            };
+            let mut execute = |control: &mut mondrian_effects::EffectProcessorControl<'_>| {
+                Ok::<_, HeterogeneousCpuPrefixBatchError>(
+                    if let Some(inputs) = sources.as_deref_mut()
+                        && let Some(plan) = &item.route.clip_input
+                    {
+                        inputs
+                            .with_clip_inputs(
+                                plan,
+                                current,
+                                item.working_color_space,
+                                control,
+                                |control| {
+                                    execute_batch_item(
+                                        &mut self.scratch,
+                                        item,
+                                        &source,
+                                        generation,
+                                        control,
+                                    )
+                                },
+                            )
+                            .map_err(|source| HeterogeneousCpuPrefixBatchError::InputPlan {
+                                address: item.address,
+                                source,
+                            })?
+                    } else {
+                        execute_batch_item(&mut self.scratch, item, &source, generation, control)
+                    },
+                )
+            };
+            let completion_result = match frontier {
+                Some((device, bytes)) if bytes != 0 && item.route.work().has_device_frontier() => {
+                    control.with_gpu_frontier_admission(
+                        device.device(),
+                        bytes,
+                        device.storage(),
+                        execute,
+                    )?
+                }
+                _ => execute(control)?,
             };
             let completion = match completion_result {
                 Ok(completion) => completion,
@@ -761,6 +902,15 @@ impl HeterogeneousCpuPrefixBatchExecutor {
                 }
             };
             stop_controlled(control)?;
+            if let Some((_, remaining)) = &mut frontier {
+                for frame in
+                    completion.boundary_values().iter().filter_map(|value| value.device_frame())
+                {
+                    *remaining = remaining
+                        .checked_sub(frame.retained_bytes())
+                        .ok_or(HeterogeneousCpuPrefixBatchError::BatchPixelBytesOverflow)?;
+                }
+            }
             completions
                 .push(HeterogeneousCpuPrefixBatchCompletion { address: item.address, completion });
         }
@@ -771,10 +921,11 @@ impl HeterogeneousCpuPrefixBatchExecutor {
 fn execute_batch_item(
     scratch: &mut TimelineCompositeScratch,
     item: &HeterogeneousCpuPrefixBatchItem,
+    source: &HeterogeneousCpuPrefixSource,
     generation: u64,
     control: &mut mondrian_effects::EffectProcessorControl<'_>,
 ) -> Result<PreparedHeterogeneousCpuCompletion, PreparedHeterogeneousEffectWorkError> {
-    match &item.source {
+    match source {
         HeterogeneousCpuPrefixSource::WorkingFrame(input) => scratch
             .execute_prepared_heterogeneous_cpu_prefix_with_control(
                 item.route.work(),
@@ -827,7 +978,8 @@ pub(crate) fn heterogeneous_stop_reason(
     reason: mondrian_effects::EffectProcessorStopReason,
 ) -> HeterogeneousCpuExecutionStopReason {
     match reason {
-        mondrian_effects::EffectProcessorStopReason::Canceled => {
+        mondrian_effects::EffectProcessorStopReason::Canceled
+        | mondrian_effects::EffectProcessorStopReason::FrameReplaced => {
             HeterogeneousCpuExecutionStopReason::Canceled
         }
         mondrian_effects::EffectProcessorStopReason::DeadlineExpired => {
@@ -848,7 +1000,7 @@ fn stop_controlled(
 
 fn validate_batch_request(
     request: &HeterogeneousCpuPrefixBatchRequest,
-) -> Result<(), HeterogeneousCpuPrefixBatchError> {
+) -> Result<u64, HeterogeneousCpuPrefixBatchError> {
     if request.items.is_empty() {
         return Err(HeterogeneousCpuPrefixBatchError::EmptyBatch);
     }
@@ -877,15 +1029,22 @@ fn validate_batch_request(
             });
         }
         match &item.source {
-            HeterogeneousCpuPrefixSource::WorkingFrame(_) => {
-                validate_working_frame(item).map_err(|violation| {
-                    HeterogeneousCpuPrefixBatchError::FrameContract {
-                        address: item.address,
-                        violation,
-                    }
-                })?;
+            BatchSource::Ready(HeterogeneousCpuPrefixSource::WorkingFrame(frame)) => {
+                validate_working_frame(item, frame)?;
             }
-            HeterogeneousCpuPrefixSource::SolidColor { color, .. } => {
+            BatchSource::Prepared(source) => {
+                let actual = source.source().working_color_space();
+                if actual != item.working_color_space {
+                    return Err(HeterogeneousCpuPrefixBatchError::FrameContract {
+                        address: item.address,
+                        violation: HeterogeneousCpuPrefixFrameContractViolation::ColorSpace {
+                            expected: item.working_color_space,
+                            actual: ColorFrameSpace::Working(actual),
+                        },
+                    });
+                }
+            }
+            BatchSource::Ready(HeterogeneousCpuPrefixSource::SolidColor { color, .. }) => {
                 if ![color.r, color.g, color.b, color.a].into_iter().all(f32::is_finite) {
                     return Err(HeterogeneousCpuPrefixBatchError::NonFiniteSolidColor {
                         address: item.address,
@@ -893,8 +1052,7 @@ fn validate_batch_request(
                 }
             }
         }
-        let descriptor = item.descriptor();
-        let actual_extent = item.source.extent();
+        let actual_extent = item.frame_extent();
         if item.route.frame_extent() != actual_extent {
             return Err(HeterogeneousCpuPrefixBatchError::PreparedExtentMismatch {
                 address: item.address,
@@ -907,8 +1065,8 @@ fn validate_batch_request(
                 address: item.address,
             });
         }
-        let frame_bytes = u64::from(descriptor.width)
-            .checked_mul(u64::from(descriptor.height))
+        let frame_bytes = u64::from(actual_extent.width())
+            .checked_mul(u64::from(actual_extent.height()))
             .and_then(|pixels| {
                 pixels
                     .checked_mul(u64::try_from(std::mem::size_of::<[f32; 4]>()).unwrap_or(u64::MAX))
@@ -925,15 +1083,22 @@ fn validate_batch_request(
             limit: request.grant.max_batch_retained_bytes,
         });
     }
-    Ok(())
+    Ok(retained_pixel_bytes)
 }
 
 fn validate_working_frame(
     item: &HeterogeneousCpuPrefixBatchItem,
+    input: &CpuColorFrame,
+) -> Result<(), HeterogeneousCpuPrefixBatchError> {
+    validate_working_frame_contract(item, input).map_err(|violation| {
+        HeterogeneousCpuPrefixBatchError::FrameContract { address: item.address, violation }
+    })
+}
+
+fn validate_working_frame_contract(
+    item: &HeterogeneousCpuPrefixBatchItem,
+    input: &CpuColorFrame,
 ) -> Result<(), HeterogeneousCpuPrefixFrameContractViolation> {
-    let HeterogeneousCpuPrefixSource::WorkingFrame(input) = &item.source else {
-        return Ok(());
-    };
     let descriptor = input.descriptor();
     if descriptor.domain != ColorFrameDomain::Working {
         return Err(HeterogeneousCpuPrefixFrameContractViolation::Domain {
@@ -1145,7 +1310,8 @@ mod tests {
     #[test]
     fn original_control_deadline_survives_the_compositor_prefix_entry() {
         let item = item(7);
-        let HeterogeneousCpuPrefixSource::WorkingFrame(input) = item.source else {
+        let BatchSource::Ready(HeterogeneousCpuPrefixSource::WorkingFrame(input)) = item.source
+        else {
             panic!("working source fixture");
         };
         let mut scratch = TimelineCompositeScratch::default();
@@ -1273,8 +1439,7 @@ mod tests {
     fn procedural_solid_is_materialized_only_inside_validated_execution() {
         let source = Color { r: 0.2, g: 0.4, b: 0.6, a: 0.75 };
         let item = solid_item(5, source);
-        assert_eq!(item.descriptor().width, EXTENT.width());
-        assert_eq!(item.descriptor().height, EXTENT.height());
+        assert_eq!(item.frame_extent(), EXTENT);
 
         let request = HeterogeneousCpuPrefixBatchRequest::new(grant(), vec![item]);
         request

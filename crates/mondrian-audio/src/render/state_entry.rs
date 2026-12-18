@@ -42,7 +42,8 @@ impl PreparedAudioSessionStorage {
         current: &mut AudioRenderSession,
         selection: &crate::processor_host::native_reprepare::ReprepareSelection,
         expected: crate::AudioProcessorExecutionContract,
-        inputs: Option<&crate::ClapAudioInputProposal>,
+        ports: Option<crate::processor_host::native_reprepare::RepreparePortMatch<'_>>,
+        notes: Option<&crate::AudioProcessorNoteInputContract>,
         cancellation: &mondrian_core::ExecutionCancellationToken,
     ) -> Result<(), crate::NativeAudioReprepareError> {
         if !self.is_empty_unentered()
@@ -69,8 +70,15 @@ impl PreparedAudioSessionStorage {
             &self.plan().schedule,
             selection,
             expected,
-            inputs,
+            ports,
+            notes,
             cancellation,
+        )?;
+        let destination = self.identity();
+        current.processor_host.stage_reprepare_notes(
+            &mut self.session.processor_host,
+            current.plan.program(),
+            destination,
         )
     }
 
@@ -81,6 +89,13 @@ impl PreparedAudioSessionStorage {
             .processor_host
             .swap_state_entry_instances(&mut self.session.processor_host);
         std::mem::swap(current, &mut self.session);
+    }
+
+    pub(crate) fn swap_reprepared(&mut self, current: &mut AudioRenderSession) {
+        self.swap_retained(current);
+        current
+            .processor_host
+            .install_retained_note_restart(&mut self.session.processor_host);
     }
 }
 

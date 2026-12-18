@@ -463,7 +463,16 @@ fn installed_vst3_note_oracle_rejects_invalid_batches_before_native_and_accepts_
                 velocity: 0.5,
                 note_id: -1,
             },
-            PluginEventData::PolyPressure { channel: 3, pitch: 61, pressure: 0.5, note_id: 1 },
+            PluginEventData::PolyPressure { channel: 3, pitch: 61, pressure: 1.25, note_id: 1 },
+            PluginEventData::PolyPressure {
+                channel: 3,
+                pitch: 61,
+                pressure: f32::NAN,
+                note_id: 1,
+            },
+            PluginEventData::PolyPressure { channel: 16, pitch: 61, pressure: 0.5, note_id: 1 },
+            PluginEventData::PolyPressure { channel: 3, pitch: 128, pressure: 0.5, note_id: 1 },
+            PluginEventData::PolyPressure { channel: 3, pitch: 61, pressure: 0.5, note_id: -1 },
         ] {
             let mut event = valid.clone();
             event.data = data;
@@ -1388,6 +1397,12 @@ fn installed_vst3_deferred_restore_bounds_first_native_setup_and_preserves_event
     plugin
         .load_state(&state)
         .expect("restore precedes the first actual native setup");
+    assert_eq!(
+        preparation_audit(&plugin),
+        PreparationAudit { restored: 1, channels: 2, ..cold },
+        "state restoration leaves the component available for arrangement negotiation"
+    );
+    plugin.set_process_mode(ProcessMode::Offline).unwrap();
     let restored = preparation_audit(&plugin);
     assert_eq!(
         restored,
@@ -1477,8 +1492,13 @@ fn installed_vst3_deferred_restore_bounds_first_native_setup_and_preserves_event
         default_cold,
         PreparationAudit { instance: default_cold.instance, ..cold }
     );
+    default_plugin.load_state(&state).unwrap();
+    assert_eq!(
+        preparation_audit(&default_plugin),
+        PreparationAudit { restored: 1, channels: 2, ..default_cold }
+    );
     assert!(matches!(
-        default_plugin.load_state(&state),
+        default_plugin.start_processing(),
         Err(vst3_host::Error::InterfaceError(message))
             if message.contains("Failed to setup processing"),
     ));

@@ -45,6 +45,24 @@ pub struct AudioNativeProcessorOwnerLease {
     installed_root_serial: NonZeroU64,
 }
 
+/// Exclusive custody of one accepted editor-open request. Its installed lease
+/// can expire while the same native object still owns the actual result.
+#[derive(Debug)]
+#[must_use]
+pub struct NativeAudioEditorContinuation {
+    pub(crate) lease: AudioNativeProcessorOwnerLease,
+    pub(crate) binding: crate::NativeAudioObjectBindRequest,
+}
+
+/// Progress of one installed Runtime editor-control operation.
+#[derive(Debug)]
+pub enum NativeAudioEditorControlProgress {
+    /// The existing renderer must return to this exact operation.
+    Pending(NativeAudioEditorContinuation),
+    /// The terminal result for the original intent, including any required cleanup.
+    Settled(mondrian_core::NativeAudioEditorControlOutcome),
+}
+
 impl AudioNativeProcessorOwnerLease {
     pub(crate) const fn issue(
         address: AudioNativeProcessorAddress,

@@ -186,6 +186,7 @@ fn real_gpu_upload_retirement_observes_idle_pending_and_panicked_workers() {
                 output_height: 2,
                 output_precision: mondrian_renderer::ViewerGpuOutputPrecision::Encoded8,
                 display_calibration: None,
+                presentation_backdrop: None,
                 program_scopes: None,
                 signal_monitoring: None,
             },
@@ -303,6 +304,7 @@ fn exercise_compact_candidate(shared_input: bool) {
         output_height: 2,
         output_precision: ViewerGpuOutputPrecision::Encoded8,
         display_calibration: None,
+        presentation_backdrop: None,
         program_scopes: None,
         signal_monitoring: None,
     };

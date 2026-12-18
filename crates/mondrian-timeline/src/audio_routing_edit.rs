@@ -507,6 +507,18 @@ fn inspect_mix_bus_dependencies<'a>(
             processor_slots.get(&route.processor_id).copied(),
         )?;
     }
+    for route in &sequence.audio_program.note_routes {
+        // Track-lock ownership belongs to the source rack, regardless of port type.
+        let source = AudioRouteSource::ProcessorOutput {
+            processor_id: route.source_id,
+            port: crate::audio::AudioProcessorOutputPort::Main,
+        };
+        record(
+            &source,
+            processor_slots.get(&route.source_id).copied(),
+            processor_slots.get(&route.target_id).copied(),
+        )?;
+    }
     Ok(inspections)
 }
 
@@ -814,6 +826,10 @@ fn apply_to_candidate(
                     !matches!(route.source, AudioRouteSource::Bus { bus_id: source, .. } if source == *bus_id)
                         && !matches!(&route.source, AudioRouteSource::ProcessorOutput { processor_id, .. } if removed_processor_ids.contains(processor_id))
                         && !removed_processor_ids.contains(&route.processor_id)
+                });
+                sequence.audio_program.note_routes.retain(|route| {
+                    !removed_processor_ids.contains(&route.source_id)
+                        && !removed_processor_ids.contains(&route.target_id)
                 });
             }
             debug_assert_eq!(sequence.audio_program.buses.len() + 1, before);

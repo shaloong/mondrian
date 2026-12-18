@@ -12,26 +12,30 @@ use crate::{
     AudioProcessorOccurrenceOwner,
 };
 use mondrian_core::{
-    AudioNoteId, AudioNoteLaneId, AudioSamplePosition, AudioSampleRate, AudioSampleRounding,
+    AudioNoteId, AudioNoteLaneId, AudioSampleLoop, AudioSamplePosition, AudioSampleRate,
+    AudioSampleRounding,
 };
-use mondrian_timeline::audio::{AudioNoteTarget, AudioProcessorDefinitionRef};
+use mondrian_timeline::audio::{
+    AudioNoteExpressionKind, AudioNoteTarget, AudioProcessorDefinitionRef,
+};
 use std::mem::size_of;
 
 /// Pure format admission on the actual selected target, before resolver IO.
 /// A VST Note always needs an authored musical reference; CLAP keeps None.
 pub(super) fn admits_note_format(
     definition: &AudioProcessorDefinitionRef,
-    reference: Option<mondrian_core::MusicalTimeReference>,
+    has_music: bool,
 ) -> bool {
     matches!(definition, AudioProcessorDefinitionRef::Clap { .. })
-        || reference.is_some() && matches!(definition, AudioProcessorDefinitionRef::Vst3 { .. })
+        || has_music && matches!(definition, AudioProcessorDefinitionRef::Vst3 { .. })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(u8)]
 pub(crate) enum PreparedNotePhase {
-    Off = 0,
-    On = 1,
+    Off,
+    On,
+    Expression(AudioNoteExpressionKind),
+    ParameterModulation(u16),
 }
 
 /// Complete author identity plus once-projected absolute Sequence sample.
@@ -45,9 +49,64 @@ pub(crate) struct PreparedNoteEvent {
     pub(crate) target_slot: usize,
     pub(crate) channel: u8,
     pub(crate) key: u8,
+    /// Velocity for edges, otherwise the expression value or modulation delta.
     pub(crate) velocity: f64,
-    /// Mutual endpoint index in this one immutable, sorted score.
+    /// Initial per-kind values, also used by cold chase and loop reentry.
+    pub(crate) initial_expressions: [Option<f64>; 2],
+    /// The On endpoint's contiguous points for each kind in author order.
+    pub(crate) expression_ranges: [[usize; 2]; 2],
+    /// This On's parameter curves in the same expression schedule.
+    pub(crate) modulation_curves: [usize; 2],
+    /// Mutual edge index for On/Off. An expression refers to its original On.
     pub(crate) mate_event_index: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ExpressionPoint {
+    sample: i64,
+    phase: PreparedNotePhase,
+    value: f64,
+    on_index: usize,
+}
+
+/// One owner for expression data. The index provides chronological access while
+/// each On's range supports a binary search when chasing that voice.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct ExpressionSchedule {
+    points: Vec<ExpressionPoint>,
+    by_time: Vec<usize>,
+    /// One nonempty range into points per projected note parameter curve.
+    modulation_curves: Vec<[usize; 2]>,
+}
+
+impl ExpressionSchedule {
+    fn storage_bytes(&self) -> Option<usize> {
+        expression_storage_bytes(
+            self.points.capacity(),
+            self.by_time.capacity(),
+            self.modulation_curves.capacity(),
+        )
+    }
+
+    fn partition(&self, before: impl Fn(i64) -> bool) -> usize {
+        self.by_time.partition_point(|&index| before(self.points[index].sample))
+    }
+}
+
+fn expression_storage_bytes(points: usize, indices: usize, curves: usize) -> Option<usize> {
+    let points = std::alloc::Layout::array::<ExpressionPoint>(points).ok()?.size();
+    let indices = std::alloc::Layout::array::<usize>(indices).ok()?.size();
+    points
+        .checked_add(indices)?
+        .checked_add(std::alloc::Layout::array::<[usize; 2]>(curves).ok()?.size())
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ScheduledNoteEvent {
+    pub(crate) event: PreparedNoteEvent,
+    pub(crate) iteration: u64,
+    pub(crate) execution_sample: i64,
+    pub(crate) on_execution_sample: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +122,7 @@ pub(crate) struct ProjectedNoteScore {
     lanes: Vec<ProjectedLane>,
     events: Vec<PreparedNoteEvent>,
     on_events_by_author: Vec<usize>,
+    expressions: ExpressionSchedule,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +139,7 @@ pub(crate) struct RequestedNoteScore {
     targets: Vec<RequestedTarget>,
     events: Vec<PreparedNoteEvent>,
     on_events_by_author: Vec<usize>,
+    expressions: ExpressionSchedule,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,7 +152,12 @@ pub(crate) struct PreparedNoteTarget {
     pub(crate) native_port_id: u32,
     /// Current restored input ABI index, not a UUID hash or author list position.
     pub(crate) native_port_index: u16,
+    /// Position in the immutable admitted input list, used by processor block I/O.
+    pub(crate) port_index: u16,
     pub(crate) channel_count: u8,
+    pub(crate) requires_pressure: bool,
+    pub(crate) requires_tuning_channels: u16,
+    pub(crate) requires_parameter_modulation: bool,
     pub(crate) completion: crate::AudioNoteCompletionPolicy,
     pub(crate) limits: AudioNoteExecutionLimits,
 }
@@ -102,6 +168,7 @@ pub(crate) struct PreparedNoteScore {
     targets: Vec<PreparedNoteTarget>,
     events: Vec<PreparedNoteEvent>,
     on_events_by_author: Vec<usize>,
+    expressions: ExpressionSchedule,
 }
 
 fn invalid(detail: &str) -> AudioCompileError {
@@ -198,6 +265,8 @@ pub(crate) fn requested_note_lowering_peak_bytes(
     lanes: usize,
     events: usize,
     key_bytes: usize,
+    expression_points: usize,
+    modulation_curves: usize,
 ) -> Result<usize, AudioCompileError> {
     [
         NotePhaseRows::Project { lanes },
@@ -208,7 +277,12 @@ pub(crate) fn requested_note_lowering_peak_bytes(
     .into_iter()
     .try_fold(0_usize, |peak, rows| {
         note_phase_payload_bytes(rows, events, key_bytes).map(|bytes| peak.max(bytes))
-    })
+    })?
+    .checked_add(
+        expression_storage_bytes(expression_points, expression_points, modulation_curves)
+            .ok_or(AudioCompileError::NoteEventCountOverflow)?,
+    )
+    .ok_or(AudioCompileError::NoteEventCountOverflow)
 }
 
 fn require_phase_payload(actual: usize, requested: usize) -> Result<(), AudioCompileError> {
@@ -219,13 +293,44 @@ fn require_phase_payload(actual: usize, requested: usize) -> Result<(), AudioCom
 }
 
 impl ProjectedNoteScore {
+    pub(crate) fn project_program(
+        program: &crate::plan::CompiledAudioProgram,
+        rate: AudioSampleRate,
+    ) -> Result<Self, AudioCompileError> {
+        let graph = program.graph();
+        Self::project_with_parameter_lanes(&program.note_lanes, rate, |target, id| {
+            let processor = graph.note_target_processor(target)?;
+            let lane = processor.parameters.keys().position(|key| key == id)?;
+            u16::try_from(lane).ok()
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn project(
         lanes: &[CompiledNoteLane],
         rate: AudioSampleRate,
     ) -> Result<Self, AudioCompileError> {
+        Self::project_with_parameter_lanes(lanes, rate, |_, _| None)
+    }
+
+    fn project_with_parameter_lanes(
+        lanes: &[CompiledNoteLane],
+        rate: AudioSampleRate,
+        parameter_lane: impl Fn(&AudioNoteTarget, &mondrian_core::ParameterId) -> Option<u16>,
+    ) -> Result<Self, AudioCompileError> {
         let mut event_count = 0_usize;
+        let mut expression_count = 0_usize;
+        let mut modulation_count = 0_usize;
         let mut lane_count = 0_usize;
         for lane in lanes {
+            let (points, curves, _) = crate::plan::note_expression_extent(&lane.notes)
+                .ok_or(AudioCompileError::NoteEventCountOverflow)?;
+            expression_count = expression_count
+                .checked_add(points)
+                .ok_or(AudioCompileError::NoteEventCountOverflow)?;
+            modulation_count = modulation_count
+                .checked_add(curves)
+                .ok_or(AudioCompileError::NoteEventCountOverflow)?;
             event_count = event_count
                 .checked_add(
                     lane.notes
@@ -270,6 +375,8 @@ impl ProjectedNoteScore {
             return Err(invalid("prepared Note lane identities are not unique"));
         }
         let mut events = reserve::<PreparedNoteEvent>(event_count)?;
+        let mut points = reserve::<ExpressionPoint>(expression_count)?;
+        let mut modulation_curves = reserve::<[usize; 2]>(modulation_count)?;
         // All selected endpoints finish (or report their exact error) before a
         // target-format decision or any caller can begin factory resolution.
         for lane in lanes {
@@ -300,6 +407,76 @@ impl ProjectedNoteScore {
                         end_sample: end,
                     });
                 }
+                let mut initial_expressions = [None; 2];
+                let mut expression_ranges = [[0; 2]; 2];
+                for kind in AudioNoteExpressionKind::ALL {
+                    let first_point = points.len();
+                    let (mut initial, authored) = note.expression(kind);
+                    for point in authored.into_iter().flat_map(|points| points.iter()) {
+                        let time = note
+                            .start
+                            .checked_add(point.offset)
+                            .map_err(|_| invalid("Note expression time overflowed"))?;
+                        let sample = project(time)?;
+                        // No control interval exists at the exclusive release
+                        // sample. At any other shared sample the later point wins.
+                        if sample >= end {
+                            break;
+                        }
+                        if sample == start {
+                            initial = Some(point.value);
+                        } else if points.len() > first_point
+                            && points.last().is_some_and(|last| last.sample == sample)
+                        {
+                            points.last_mut().expect("point in this note").value = point.value;
+                        } else {
+                            points.push(ExpressionPoint {
+                                sample,
+                                phase: PreparedNotePhase::Expression(kind),
+                                value: point.value,
+                                on_index: pair,
+                            });
+                        }
+                    }
+                    initial_expressions[kind as usize] = initial;
+                    expression_ranges[kind as usize] = [first_point, points.len()];
+                }
+                let first_curve = modulation_curves.len();
+                for curve in note.parameter_modulations.iter().flatten() {
+                    let parameter =
+                        parameter_lane(&lane.target, &curve.parameter).ok_or_else(|| {
+                            invalid("Note modulation parameter is absent from its processor")
+                        })?;
+                    let phase = PreparedNotePhase::ParameterModulation(parameter);
+                    let first = points.len();
+                    for point in &curve.points {
+                        let time = note
+                            .start
+                            .checked_add(point.offset)
+                            .map_err(|_| invalid("Note modulation time overflowed"))?;
+                        let sample = project(time)?;
+                        if sample >= end {
+                            break;
+                        }
+                        if points.len() > first
+                            && points.last().is_some_and(|last| last.sample == sample)
+                        {
+                            points.last_mut().expect("point in this curve").value = point.value;
+                        } else {
+                            points.push(ExpressionPoint {
+                                sample,
+                                phase,
+                                value: point.value,
+                                on_index: pair,
+                            });
+                        }
+                    }
+                    if first < points.len() {
+                        modulation_curves.push([first, points.len()]);
+                    }
+                }
+                modulation_curves[first_curve..]
+                    .sort_unstable_by_key(|&[first, _]| points[first].phase);
                 events.push(PreparedNoteEvent {
                     sample: start,
                     phase: PreparedNotePhase::On,
@@ -309,6 +486,9 @@ impl ProjectedNoteScore {
                     channel: note.channel,
                     key: note.key,
                     velocity: note.on_velocity,
+                    initial_expressions,
+                    expression_ranges,
+                    modulation_curves: [first_curve, modulation_curves.len()],
                     mate_event_index: pair,
                 });
                 events.push(PreparedNoteEvent {
@@ -320,6 +500,9 @@ impl ProjectedNoteScore {
                     channel: note.channel,
                     key: note.key,
                     velocity: note.off_velocity,
+                    initial_expressions: [None; 2],
+                    expression_ranges: [[0; 2]; 2],
+                    modulation_curves: [0; 2],
                     mate_event_index: pair,
                 });
             }
@@ -341,6 +524,19 @@ impl ProjectedNoteScore {
             event.mate_event_index =
                 pairs[event.mate_event_index][usize::from(event.phase == PreparedNotePhase::On)];
         }
+        let mut by_time = reserve::<usize>(points.len())?;
+        for (index, point) in points.iter_mut().enumerate() {
+            point.on_index = pairs[point.on_index][0];
+            by_time.push(index);
+        }
+        by_time.sort_unstable_by_key(|&index| {
+            let point = points[index];
+            let on = events[point.on_index];
+            (point.sample, point.phase, on.lane_id, on.note_id)
+        });
+        require_requested_capacity(points.capacity(), expression_count)?;
+        require_requested_capacity(by_time.capacity(), points.len())?;
+        require_requested_capacity(modulation_curves.capacity(), modulation_count)?;
         on_events_by_author
             .sort_unstable_by_key(|&index| (events[index].lane_id, events[index].note_id));
         // These capacities overlap physically until pair projection finishes.
@@ -374,6 +570,7 @@ impl ProjectedNoteScore {
             lanes: projected_lanes,
             events,
             on_events_by_author,
+            expressions: ExpressionSchedule { points, by_time, modulation_curves },
         })
     }
 
@@ -460,7 +657,7 @@ impl ProjectedNoteScore {
             let (insertion, processor) = matched.ok_or_else(|| {
                 invalid("prepared Note target processor is absent from its Track rack")
             })?;
-            if !admits_note_format(&processor.definition, program.musical_time_reference) {
+            if !admits_note_format(&processor.definition, program.musical_timeline.is_some()) {
                 return Err(AudioCompileError::NoteExecutionNotSupported {
                     lane_id: lane.lane_id,
                     processor_id: lane.target.processor_id,
@@ -503,6 +700,7 @@ impl ProjectedNoteScore {
             targets,
             events: self.events,
             on_events_by_author: self.on_events_by_author,
+            expressions: self.expressions,
         })
     }
 }
@@ -573,15 +771,16 @@ impl RequestedNoteScore {
                 return Err(invalid("prepared Note factory occurrence is ambiguous"));
             }
             let contract = processor.factory.note_inputs();
-            let port = contract
+            let (port_index, port) = contract
                 .ports
                 .iter()
-                .find(|port| port.port_key == request.input_port_key)
+                .enumerate()
+                .find(|(_, port)| port.port_key == request.input_port_key)
                 .ok_or_else(|| {
-                invalid(
+                    invalid(
                     "prepared Note stable input-port key is absent from the exact factory contract",
                 )
-            })?;
+                })?;
             targets.push(PreparedNoteTarget {
                 lane_id: request.lane_id,
                 processor_slot,
@@ -589,8 +788,12 @@ impl RequestedNoteScore {
                 input_port_key: request.input_port_key,
                 native_port_id: port.native_id,
                 native_port_index: port.native_index,
+                port_index: port_index as u16,
                 channel_count: port.channel_count,
-                completion: contract.completion,
+                requires_pressure: false,
+                requires_tuning_channels: 0,
+                requires_parameter_modulation: false,
+                completion: port.completion,
                 limits: contract.limits,
             });
             #[cfg(test)]
@@ -604,7 +807,7 @@ impl RequestedNoteScore {
         }
         for event in &self.events {
             let target = targets
-                .get(event.target_slot)
+                .get_mut(event.target_slot)
                 .ok_or_else(|| invalid("prepared Note event target rank is absent"))?;
             if target.lane_id != event.lane_id {
                 return Err(invalid("prepared Note event target identity differs"));
@@ -613,6 +816,59 @@ impl RequestedNoteScore {
                 return Err(invalid(
                     "prepared Note channel exceeds admitted input channels",
                 ));
+            }
+            for kind in AudioNoteExpressionKind::ALL {
+                let [first, end] = event.expression_ranges[kind as usize];
+                if event.initial_expressions[kind as usize].is_none() && first == end {
+                    continue;
+                }
+                let port = &processors[target.processor_slot].factory.note_inputs().ports
+                    [usize::from(target.port_index)];
+                match kind {
+                    AudioNoteExpressionKind::Pressure if port.supports_pressure => {
+                        target.requires_pressure = true;
+                    }
+                    AudioNoteExpressionKind::Tuning
+                        if port.tuning_channels & (1 << event.channel) != 0 =>
+                    {
+                        target.requires_tuning_channels |= 1 << event.channel;
+                    }
+                    AudioNoteExpressionKind::Pressure => {
+                        return Err(invalid(
+                            "prepared Note input does not admit per-note pressure",
+                        ));
+                    }
+                    AudioNoteExpressionKind::Tuning => {
+                        return Err(invalid(
+                            "prepared Note input does not admit tuning on this channel",
+                        ));
+                    }
+                }
+            }
+            let [first, end] = event.modulation_curves;
+            target.requires_parameter_modulation |= first != end;
+            for &[point, _] in &self.expressions.modulation_curves[first..end] {
+                let PreparedNotePhase::ParameterModulation(lane) =
+                    self.expressions.points[point].phase
+                else {
+                    return Err(invalid("prepared Note modulation curve has no parameter"));
+                };
+                if target.completion.uses_key_address()
+                    || processors[target.processor_slot]
+                        .parameter_ids
+                        .get(usize::from(lane))
+                        .is_none()
+                    || !processors[target.processor_slot]
+                        .factory
+                        .supports_note_parameter_modulation(lane)
+                        .map_err(|_| {
+                            invalid("could not verify the prepared Note modulation capability")
+                        })?
+                {
+                    return Err(invalid(
+                        "prepared Note target does not admit modulation of this parameter",
+                    ));
+                }
             }
         }
         // Existing grid/occurrence/port/rank errors win over a new phase refusal.
@@ -628,18 +884,27 @@ impl RequestedNoteScore {
         )?;
         require_phase_payload(actual_payload, requested_payload)?;
         drop(source_targets);
-        let bound = PreparedNoteScore {
+        let mut bound = PreparedNoteScore {
             sample_rate: self.sample_rate,
             targets,
             events: self.events,
             on_events_by_author: self.on_events_by_author,
+            expressions: self.expressions,
         };
         bound.validate_pairs().map_err(invalid)?;
+        bound.validate_key_addressed_notes()?;
         let retained_upper = note_phase_payload_bytes(
             NotePhaseRows::Retained { prepared: lane_count },
             event_count,
             key_length?,
-        )?;
+        )?
+        .checked_add(
+            bound
+                .expressions
+                .storage_bytes()
+                .ok_or(AudioCompileError::NoteEventCountOverflow)?,
+        )
+        .ok_or(AudioCompileError::NoteEventCountOverflow)?;
         let retained_actual =
             bound.storage_bytes().map_err(|_| AudioCompileError::NoteEventCountOverflow)?;
         require_phase_payload(retained_actual, retained_upper)?;
@@ -649,7 +914,84 @@ impl RequestedNoteScore {
     }
 }
 
+fn validate_key_addresses(
+    events: &[PreparedNoteEvent],
+    targets: &[PreparedNoteTarget],
+    on_indices: &mut [usize],
+    is_key_addressed: impl Fn(&PreparedNoteTarget) -> bool,
+) -> Result<(), AudioCompileError> {
+    let address = |event: &PreparedNoteEvent| {
+        let target = &targets[event.target_slot];
+        (
+            target.processor_slot,
+            target.port_index,
+            event.channel,
+            event.key,
+        )
+    };
+    // Both callers borrow proved endpoint indices from the same prepared score.
+    on_indices.sort_unstable_by_key(|&i| (address(&events[i]), events[i].sample, i));
+    for pair in on_indices.windows(2) {
+        let first = &events[pair[0]];
+        let second = &events[pair[1]];
+        if is_key_addressed(&targets[first.target_slot])
+            && address(first) == address(second)
+            && events[first.mate_event_index].sample > second.sample
+        {
+            return Err(invalid(
+                "overlapping Notes on one key-addressed processor input",
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl PreparedNoteScore {
+    /// A key-addressed format cannot preserve two independent authored notes
+    /// held at once on one processor port/channel/key. Temporarily reuse the
+    /// already admitted On index before publishing the immutable score.
+    fn validate_key_addressed_notes(&mut self) -> Result<(), AudioCompileError> {
+        if !self.targets.iter().any(|target| target.completion.uses_key_address()) {
+            return Ok(());
+        }
+        validate_key_addresses(
+            &self.events,
+            &self.targets,
+            &mut self.on_events_by_author,
+            |target| target.completion.uses_key_address(),
+        )?;
+        self.on_events_by_author.sort_unstable_by_key(|&i| {
+            let on = &self.events[i];
+            (on.lane_id, on.note_id)
+        });
+        Ok(())
+    }
+
+    /// Reuse the regular Note collision rule for a prospective policy change.
+    /// The original author index stays immutable while the old Session is held.
+    pub(crate) fn validate_replacement_key_addresses<E: From<AudioCompileError>>(
+        &self,
+        is_new_key_addressed: impl Fn(&PreparedNoteTarget) -> bool,
+        admit_scratch: impl FnOnce(usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let affected =
+            self.on_events_by_author.iter().copied().filter(|&index| {
+                is_new_key_addressed(&self.targets[self.events[index].target_slot])
+            });
+        let count = affected.clone().count();
+        if count < 2 {
+            return Ok(());
+        }
+        let bytes = std::alloc::Layout::array::<usize>(count)
+            .map_err(|_| AudioCompileError::NoteEventCountOverflow)?
+            .size();
+        admit_scratch(bytes)?;
+        let mut scratch = reserve::<usize>(count)?;
+        scratch.extend(affected);
+        validate_key_addresses(&self.events, &self.targets, &mut scratch, |_| true)?;
+        Ok(())
+    }
+
     /// Compare the cached immutable binding, without resolver/native queries or
     /// allocating another contract. Called before Session storage and dispatch.
     pub(crate) fn matches_factory_contracts(
@@ -661,7 +1003,7 @@ impl PreparedNoteScore {
                 return false;
             };
             let contract = processor.factory.note_inputs();
-            let Some(port) = contract.ports.get(usize::from(target.native_port_index)) else {
+            let Some(port) = contract.ports.get(usize::from(target.port_index)) else {
                 return false;
             };
             processor.occurrence == target.occurrence
@@ -669,8 +1011,26 @@ impl PreparedNoteScore {
                 && port.native_id == target.native_port_id
                 && port.port_key == target.input_port_key
                 && port.channel_count == target.channel_count
-                && contract.completion == target.completion
+                && (!target.requires_pressure || port.supports_pressure)
+                && (target.requires_tuning_channels & !port.tuning_channels == 0)
+                && port.completion == target.completion
                 && contract.limits == target.limits
+        }) && self.on_events_by_author.iter().all(|&index| {
+            let event = self.events[index];
+            let [first, end] = event.modulation_curves;
+            let processor = &processors[self.targets[event.target_slot].processor_slot];
+            self.expressions.modulation_curves[first..end].iter().all(|&[point, _]| {
+                let PreparedNotePhase::ParameterModulation(lane) =
+                    self.expressions.points[point].phase
+                else {
+                    return false;
+                };
+                processor.parameter_ids.get(usize::from(lane)).is_some()
+                    && processor
+                        .factory
+                        .supports_note_parameter_modulation(lane)
+                        .is_ok_and(|supported| supported)
+            })
         })
     }
 
@@ -707,6 +1067,7 @@ impl PreparedNoteScore {
             targets,
             events,
             on_events_by_author,
+            expressions: ExpressionSchedule::default(),
         };
         score.validate_pairs().map_err(invalid)?;
         Ok(score)
@@ -723,6 +1084,29 @@ impl PreparedNoteScore {
     }
     pub(crate) fn targets(&self) -> &[PreparedNoteTarget] {
         &self.targets
+    }
+
+    /// Recover the latest step at a normal or chased onset using the original
+    /// projected curve. Both admission and delivery use this same iterator.
+    pub(crate) fn onset_modulation(
+        &self,
+        event: PreparedNoteEvent,
+    ) -> impl Iterator<Item = crate::AudioNoteInputPayload> + '_ {
+        let [first, end] = event.modulation_curves;
+        self.expressions.modulation_curves[first..end]
+            .iter()
+            .filter_map(move |&[first, end]| {
+                let points = &self.expressions.points[first..end];
+                let count = points.partition_point(|point| point.sample <= event.sample);
+                let point = points.get(count.checked_sub(1)?)?;
+                let PreparedNotePhase::ParameterModulation(lane) = point.phase else {
+                    unreachable!("validated modulation curve");
+                };
+                Some(crate::AudioNoteInputPayload::ParameterModulation {
+                    lane,
+                    amount: point.value,
+                })
+            })
     }
 
     /// Validate the one paired IR once at its construction/bind boundary.
@@ -747,6 +1131,9 @@ impl PreparedNoteScore {
             prior = Some(identity);
         }
         for (index, event) in self.events.iter().enumerate() {
+            if !matches!(event.phase, PreparedNotePhase::Off | PreparedNotePhase::On) {
+                return Err("expression must refer to a prepared Note On");
+            }
             let target = self
                 .targets
                 .get(event.target_slot)
@@ -774,6 +1161,85 @@ impl PreparedNoteScore {
             if event.phase == PreparedNotePhase::On && event.sample >= mate.sample {
                 return Err("Off changed its original input port");
             }
+            for kind in AudioNoteExpressionKind::ALL {
+                let [first, end] = event.expression_ranges[kind as usize];
+                let points = self
+                    .expressions
+                    .points
+                    .get(first..end)
+                    .ok_or("invalid prepared Note expression range")?;
+                let initial = event.initial_expressions[kind as usize];
+                if initial.is_some_and(|value| !kind.accepts(value)) {
+                    return Err("invalid prepared Note onset expression");
+                }
+                if initial.is_some() || !points.is_empty() {
+                    let admitted = match kind {
+                        AudioNoteExpressionKind::Pressure => target.requires_pressure,
+                        AudioNoteExpressionKind::Tuning => {
+                            event.channel < 16
+                                && target.requires_tuning_channels & (1 << event.channel) != 0
+                        }
+                    };
+                    if event.phase != PreparedNotePhase::On || !admitted {
+                        return Err("invalid prepared Note expression target");
+                    }
+                }
+                let mut previous = event.sample;
+                for point in points {
+                    if point.on_index != index
+                        || point.sample <= previous
+                        || point.sample >= mate.sample
+                        || point.phase != PreparedNotePhase::Expression(kind)
+                        || !kind.accepts(point.value)
+                    {
+                        return Err("invalid prepared Note expression point");
+                    }
+                    previous = point.sample;
+                }
+            }
+            let [first, end] = event.modulation_curves;
+            let curves = self
+                .expressions
+                .modulation_curves
+                .get(first..end)
+                .ok_or("invalid prepared Note modulation range")?;
+            if !curves.is_empty()
+                && (event.phase != PreparedNotePhase::On
+                    || !target.requires_parameter_modulation
+                    || target.completion.uses_key_address())
+            {
+                return Err("invalid prepared Note modulation target");
+            }
+            let mut previous_lane = None;
+            for &[first, end] in curves {
+                let points = self
+                    .expressions
+                    .points
+                    .get(first..end)
+                    .ok_or("invalid prepared Note modulation point range")?;
+                let Some(PreparedNotePhase::ParameterModulation(lane)) =
+                    points.first().map(|p| p.phase)
+                else {
+                    return Err("invalid prepared Note modulation curve");
+                };
+                if previous_lane.is_some_and(|previous| previous >= lane) {
+                    return Err("duplicated or unordered prepared Note modulation lane");
+                }
+                previous_lane = Some(lane);
+                let mut previous_sample = None;
+                for point in points {
+                    if point.on_index != index
+                        || point.phase != PreparedNotePhase::ParameterModulation(lane)
+                        || point.sample < event.sample
+                        || point.sample >= mate.sample
+                        || previous_sample.is_some_and(|sample| sample >= point.sample)
+                        || !point.value.is_finite()
+                    {
+                        return Err("invalid prepared Note modulation point");
+                    }
+                    previous_sample = Some(point.sample);
+                }
+            }
             if index > 0 && event_order(self.events[index - 1]) > event_order(*event) {
                 return Err("prepared Note event order differs");
             }
@@ -797,6 +1263,8 @@ impl PreparedNoteScore {
             cutoff,
             normal: begin.min(finish),
             finish,
+            expressions: self.expressions.partition(|sample| sample < start.max(cutoff)),
+            expression_end: self.expressions.partition(|sample| sample < end),
             chase: 0,
             include_chase: start <= cutoff && cutoff < end,
         })
@@ -810,12 +1278,103 @@ impl PreparedNoteScore {
             cutoff,
             normal: self.events.partition_point(|event| event.sample < cutoff),
             finish: self.events.partition_point(|event| event.sample <= cutoff),
+            expressions: self.expressions.partition(|sample| sample < cutoff),
+            expression_end: self.expressions.partition(|sample| sample <= cutoff),
             chase: 0,
             include_chase: true,
         }
     }
 
-    pub(crate) fn effective_on_sample(&self, event: PreparedNoteEvent, cutoff: i64) -> i64 {
+    pub(crate) fn linear_note_event(
+        &self,
+        event: PreparedNoteEvent,
+        cutoff: i64,
+    ) -> ScheduledNoteEvent {
+        ScheduledNoteEvent {
+            event,
+            iteration: 0,
+            execution_sample: event.sample,
+            on_execution_sample: self.effective_on_sample(event, cutoff),
+        }
+    }
+
+    /// One contiguous DSP span in the processor's compensated execution clock.
+    /// Endpoints at the loop-out belong to the next call, where old releases
+    /// are sent before the repeated interval's chased and authored onsets.
+    pub(crate) fn playback_window(
+        &self,
+        execution: std::ops::Range<i64>,
+        cutoff: i64,
+        sample_loop: Option<AudioSampleLoop>,
+    ) -> Result<impl Iterator<Item = ScheduledNoteEvent> + use<'_>, &'static str> {
+        let (project, offset, iteration, project_cutoff, release) = match sample_loop {
+            Some(range) => {
+                let segment = range.segment_at(execution.start);
+                let extent = execution
+                    .end
+                    .checked_sub(execution.start)
+                    .and_then(|frames| u64::try_from(frames).ok())
+                    .ok_or("Note window overflow")?;
+                if extent > segment.frames_until_wrap
+                    || range.start().rate().hz() != self.sample_rate
+                {
+                    return Err("Note window crosses its compensated loop boundary or sample grid");
+                }
+                let loop_start = range.start().sample();
+                let loop_end = range.end().sample();
+                let period = loop_end - loop_start;
+                let project = segment.project_start;
+                let offset = execution.start - project;
+                let iteration = (offset / period) as u64;
+                let project_cutoff = if iteration == 0 {
+                    cutoff
+                } else {
+                    cutoff.saturating_sub(offset).max(loop_start)
+                };
+                let release = if segment.starts_iteration && cutoff < execution.start && extent > 0
+                {
+                    let previous_offset = offset - period;
+                    let previous_cutoff = if previous_offset == 0 {
+                        cutoff
+                    } else {
+                        cutoff.saturating_sub(previous_offset).max(loop_start)
+                    };
+                    Some((loop_end, previous_offset, previous_cutoff))
+                } else {
+                    None
+                };
+                (project, offset, iteration, project_cutoff, release)
+            }
+            None => (execution.start, 0, 0, cutoff, None),
+        };
+        let normal = self.window(project, execution.end - offset, project_cutoff)?;
+        let releases =
+            release
+                .into_iter()
+                .flat_map(move |(loop_end, previous_offset, previous_cutoff)| {
+                    self.on_events_by_author.iter().filter_map(move |&index| {
+                        let on = self.events[index];
+                        let event = self.events[on.mate_event_index];
+                        (on.sample < loop_end && event.sample >= loop_end).then(|| {
+                            ScheduledNoteEvent {
+                                event,
+                                iteration: iteration - 1,
+                                execution_sample: execution.start,
+                                on_execution_sample: on.sample.max(previous_cutoff)
+                                    + previous_offset,
+                            }
+                        })
+                    })
+                });
+        Ok(releases.chain(normal.map(move |event| ScheduledNoteEvent {
+            event,
+            iteration,
+            execution_sample: event.sample + offset,
+            on_execution_sample: self.effective_on_sample(event, project_cutoff) + offset,
+        })))
+    }
+
+    fn effective_on_sample(&self, event: PreparedNoteEvent, cutoff: i64) -> i64 {
         let on = if event.phase == PreparedNotePhase::On {
             event
         } else {
@@ -846,6 +1405,7 @@ impl PreparedNoteScore {
             event_bytes
                 .checked_add(index_bytes)
                 .and_then(|bytes| bytes.checked_add(target_bytes))
+                .and_then(|bytes| bytes.checked_add(self.expressions.storage_bytes()?))
                 .ok_or(AudioResourceFootprintError::ExtentOverflow)?,
             |bytes, target| {
                 bytes
@@ -866,6 +1426,21 @@ impl PreparedNoteScore {
         visitor(AudioProcessorFactoryStorageBorrow::complete(
             &self.on_events_by_author,
         )?)?;
+        if self.expressions.points.capacity() != 0 {
+            visitor(AudioProcessorFactoryStorageBorrow::complete(
+                &self.expressions.points,
+            )?)?;
+        }
+        if self.expressions.by_time.capacity() != 0 {
+            visitor(AudioProcessorFactoryStorageBorrow::complete(
+                &self.expressions.by_time,
+            )?)?;
+        }
+        if self.expressions.modulation_curves.capacity() != 0 {
+            visitor(AudioProcessorFactoryStorageBorrow::complete(
+                &self.expressions.modulation_curves,
+            )?)?;
+        }
         for target in &self.targets {
             visitor(AudioProcessorFactoryStorageBorrow::complete(
                 &target.input_port_key,
@@ -888,6 +1463,8 @@ pub(crate) struct PreparedNoteWindow<'a> {
     cutoff: i64,
     normal: usize,
     finish: usize,
+    expressions: usize,
+    expression_end: usize,
     chase: usize,
     include_chase: bool,
 }
@@ -914,6 +1491,14 @@ impl PreparedNoteWindow<'_> {
             let mut on = self.score.events[index];
             let off = self.score.events[on.mate_event_index];
             if on.sample < self.cutoff && self.cutoff < off.sample {
+                for kind in AudioNoteExpressionKind::ALL {
+                    let [first, end] = on.expression_ranges[kind as usize];
+                    let points = &self.score.expressions.points[first..end];
+                    let prior = points.partition_point(|point| point.sample <= self.cutoff);
+                    if prior > 0 {
+                        on.initial_expressions[kind as usize] = Some(points[prior - 1].value);
+                    }
+                }
                 on.sample = self.cutoff;
                 return Some(on);
             }
@@ -921,30 +1506,56 @@ impl PreparedNoteWindow<'_> {
         }
         None
     }
+
+    fn expression(&mut self) -> Option<PreparedNoteEvent> {
+        while self.expressions < self.expression_end {
+            let index = self.score.expressions.by_time[self.expressions];
+            let point = self.score.expressions.points[index];
+            let on = self.score.events[point.on_index];
+            if point.sample == on.sample || (point.sample == self.cutoff && on.sample < self.cutoff)
+            {
+                // The corresponding normal or chased On already carries this step.
+                self.expressions += 1;
+            } else {
+                return Some(PreparedNoteEvent {
+                    sample: point.sample,
+                    phase: point.phase,
+                    velocity: point.value,
+                    initial_expressions: [None; 2],
+                    expression_ranges: [[0; 2]; 2],
+                    modulation_curves: [0; 2],
+                    mate_event_index: point.on_index,
+                    ..on
+                });
+            }
+        }
+        None
+    }
 }
 impl Iterator for PreparedNoteWindow<'_> {
     type Item = PreparedNoteEvent;
     fn next(&mut self) -> Option<Self::Item> {
-        match (self.normal(), self.chased()) {
+        let edge = match (self.normal(), self.chased()) {
+            (Some(normal), Some(chased)) if event_order(normal) <= event_order(chased) => {
+                Some((normal, false))
+            }
+            (_, Some(chased)) => Some((chased, true)),
+            (Some(normal), None) => Some((normal, false)),
             (None, None) => None,
-            (Some(event), None) => {
-                self.normal += 1;
-                Some(event)
-            }
-            (None, Some(event)) => {
-                self.chase += 1;
-                Some(event)
-            }
-            (Some(normal), Some(chased)) => {
-                if event_order(normal) <= event_order(chased) {
-                    self.normal += 1;
-                    Some(normal)
-                } else {
-                    self.chase += 1;
-                    Some(chased)
-                }
-            }
+        };
+        if let Some(change) = self.expression()
+            && edge.is_none_or(|(event, _)| event_order(change) < event_order(event))
+        {
+            self.expressions += 1;
+            return Some(change);
         }
+        let (event, chased) = edge?;
+        if chased {
+            self.chase += 1;
+        } else {
+            self.normal += 1;
+        }
+        Some(event)
     }
 }
 
@@ -990,6 +1601,11 @@ mod tests {
             key: 60,
             on_velocity: -0.0,
             off_velocity: f64::from_bits(0x3fd3_3333_3333_3335),
+            initial_pressure: None,
+            pressure_points: None,
+            initial_tuning: None,
+            parameter_modulations: None,
+            tuning_points: None,
         }
     }
     fn lane(target: &AudioNoteTarget, notes: Vec<AudioNote>) -> CompiledNoteLane {
@@ -1012,6 +1628,7 @@ mod tests {
         AudioProcessorDefinitionRef::Clap {
             plugin_id: "owned-metadata-only".to_owned(),
             schema_version: 1,
+            audio_port_config: None,
             binary_sha256: Some([1; 32]),
         }
     }
@@ -1046,7 +1663,7 @@ mod tests {
         // Pure semantic fixture for projection/target checks. No routing/audio
         // execution or real compiled-author validation is claimed by it.
         CompiledAudioProgram {
-            musical_time_reference: None,
+            musical_timeline: None,
             output_id: ProgramOutputId::new(),
             contributions: Vec::new(),
             processing_scopes: BTreeMap::new(),
@@ -1057,6 +1674,7 @@ mod tests {
             output: strip(),
             routes: Vec::new(),
             sidechain_routes: Vec::new(),
+            note_routes: Vec::new(),
             note_lanes: lanes,
         }
     }
@@ -1073,15 +1691,24 @@ mod tests {
     }
     fn port_contract() -> crate::AudioProcessorNoteInputContract {
         crate::AudioProcessorNoteInputContract {
-            completion: crate::AudioNoteCompletionPolicy::NativeEnd,
             ports: vec![
                 crate::AudioProcessorNoteInputPort {
+                    completion: crate::AudioNoteCompletionPolicy::NativeEnd,
+                    supports_pressure: true,
+                    supports_choke: true,
+                    channel_input: crate::AudioChannelInput::Unsupported,
+                    tuning_channels: 0,
                     channel_count: 16,
                     port_key: "other".to_owned(),
                     native_id: 7,
                     native_index: 0,
                 },
                 crate::AudioProcessorNoteInputPort {
+                    completion: crate::AudioNoteCompletionPolicy::NativeEnd,
+                    supports_pressure: true,
+                    supports_choke: true,
+                    channel_input: crate::AudioChannelInput::Unsupported,
+                    tuning_channels: 0,
                     channel_count: 16,
                     port_key: " notes.é ".to_owned(),
                     native_id: 123,
@@ -1112,6 +1739,9 @@ mod tests {
         fn note_input_contract(&self) -> crate::AudioProcessorNoteInputContract {
             self.queries.fetch_add(1, Ordering::Relaxed);
             self.notes.clone()
+        }
+        fn supports_note_parameter_modulation(&self, lane: u16) -> bool {
+            lane == 1
         }
         fn create(
             &self,
@@ -1159,6 +1789,7 @@ mod tests {
             auxiliary_buses: 0..0,
             output_buses: 0..0,
             main_output_buffer: None,
+            routes_generated_notes: false,
             factory,
         }
     }
@@ -1321,6 +1952,49 @@ mod tests {
     }
 
     #[test]
+    fn key_addressed_notes_reject_cross_lane_overlap_but_allow_retrigger() {
+        use crate::AudioNoteCompletionPolicy::SuccessfulKeyOffBlock;
+        for (next_start, second_channel, expected) in [(1, 3, false), (2, 3, true), (1, 4, true)] {
+            let target = target();
+            let mut first = note(time(0, 1), time(2, 1));
+            first.channel = 3;
+            let mut second = note(time(next_start, 1), time(3, 1));
+            second.channel = second_channel;
+            let insertion = AudioProcessorInsertionPoint::PreFader;
+            let program = program(
+                vec![lane(&target, vec![first]), lane(&target, vec![second])],
+                clap(),
+                insertion,
+            );
+            let sample_rate = rate(48_000);
+            let requested = ProjectedNoteScore::project(&program.note_lanes, sample_rate)
+                .unwrap()
+                .resolve_targets(&program)
+                .unwrap();
+            let occurrence = AudioProcessorOccurrence {
+                instance_id: target.processor_id,
+                owner: AudioProcessorOccurrenceOwner::Track(target.track_id),
+                insertion,
+            };
+            let mut ports = port_contract();
+            for port in &mut ports.ports {
+                port.completion = SuccessfulKeyOffBlock;
+                port.supports_pressure = false;
+                port.supports_choke = false;
+            }
+            ports.limits.output_ends = 0;
+            ports.limits.live_voices = 0;
+            let processor = prepared(occurrence, ports, Arc::new(AtomicUsize::new(0)));
+            let result = requested.bind(&[processor], sample_rate);
+            if expected {
+                result.unwrap().validate_pairs().unwrap();
+            } else {
+                assert!(result.unwrap_err().to_string().contains("overlapping Notes"));
+            }
+        }
+    }
+
+    #[test]
     fn binding_refuses_wrong_grid_occurrence_and_nonexact_port_key() {
         let target = target();
         let program = program(
@@ -1352,6 +2026,220 @@ mod tests {
         );
         assert!(requested.clone().bind(&[wrong], rate(48000)).is_err());
         assert!(requested.bind(&[], rate(48000)).is_err());
+    }
+
+    #[test]
+    fn authored_onset_pressure_requires_an_exact_voice_expression_path() {
+        let target = target();
+        let mut authored = note(time(0, 1), time(1, 1));
+        let pressure = f64::from_bits(0x3fd5_5555_5555_5556);
+        authored.initial_pressure = Some(pressure);
+        let program = program(
+            vec![lane(&target, vec![authored])],
+            clap(),
+            AudioProcessorInsertionPoint::PreFader,
+        );
+        let rate = rate(48000);
+        let requested = ProjectedNoteScore::project(&program.note_lanes, rate)
+            .unwrap()
+            .resolve_targets(&program)
+            .unwrap();
+        let occurrence = requested.targets[0].occurrence;
+        let queries = Arc::new(AtomicUsize::new(0));
+        let ports = port_contract();
+        let mut unavailable_ports = ports.clone();
+        for port in &mut unavailable_ports.ports {
+            port.supports_pressure = false;
+        }
+        let unsupported = prepared(occurrence, unavailable_ports, queries.clone());
+        assert!(requested
+            .clone()
+            .bind(&[unsupported], rate)
+            .unwrap_err()
+            .to_string()
+            .contains("does not admit per-note pressure"));
+        let supported = prepared(occurrence, ports, queries);
+        let score = requested.bind(&[supported], rate).unwrap();
+        assert!(score.targets()[0].requires_pressure);
+        assert_eq!(
+            score.events()[0].initial_expressions[0].map(f64::to_bits),
+            Some(pressure.to_bits())
+        );
+        assert_eq!(score.events()[1].initial_expressions, [None; 2]);
+    }
+
+    #[test]
+    fn expression_steps_project_per_kind_and_chase_without_double_delivery() {
+        use mondrian_timeline::audio::AudioNoteExpressionPoint;
+        let target = target();
+        let mut authored = note(time(0, 1), time(5, 48_000));
+        authored.initial_pressure = Some(0.125);
+        authored.pressure_points = Some(
+            [
+                AudioNoteExpressionPoint { offset: time(3, 96_000), value: 0.25 },
+                AudioNoteExpressionPoint { offset: time(4, 96_000), value: 0.5 },
+                AudioNoteExpressionPoint { offset: time(6, 96_000), value: 0.75 },
+                AudioNoteExpressionPoint { offset: time(9, 96_000), value: 1.0 },
+            ]
+            .into(),
+        );
+        authored.initial_tuning = Some(-3.0);
+        authored.tuning_points = Some(
+            [
+                AudioNoteExpressionPoint { offset: time(3, 96_000), value: 1.0 },
+                AudioNoteExpressionPoint { offset: time(4, 96_000), value: 7.0 },
+                AudioNoteExpressionPoint { offset: time(9, 96_000), value: -4.0 },
+            ]
+            .into(),
+        );
+        let channel = authored.channel;
+        let program = program(
+            vec![lane(&target, vec![authored])],
+            clap(),
+            AudioProcessorInsertionPoint::PreFader,
+        );
+        let rate = rate(48_000);
+        let requested = ProjectedNoteScore::project(&program.note_lanes, rate)
+            .unwrap()
+            .resolve_targets(&program)
+            .unwrap();
+        let mut ports = port_contract();
+        let rejected = prepared(
+            requested.targets[0].occurrence,
+            ports.clone(),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        assert!(requested
+            .clone()
+            .bind(&[rejected], rate)
+            .unwrap_err()
+            .to_string()
+            .contains("does not admit tuning on this channel"));
+        ports.ports[1].tuning_channels = 1 << channel;
+        let processor = prepared(
+            requested.targets[0].occurrence,
+            ports,
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let score = requested.bind(&[processor], rate).unwrap();
+        assert!(score.targets()[0].requires_pressure);
+        let events = score.window(0, 6, 0).unwrap().collect::<Vec<_>>();
+        assert_eq!(events.len(), 5);
+        assert_eq!(events[0].initial_expressions, [Some(0.125), Some(-3.0)]);
+        let expression = PreparedNotePhase::Expression;
+        assert_eq!(
+            (events[1].phase, events[1].sample, events[1].velocity),
+            (expression(AudioNoteExpressionKind::Pressure), 2, 0.5)
+        );
+        assert_eq!(
+            (events[2].phase, events[2].sample, events[2].velocity),
+            (expression(AudioNoteExpressionKind::Tuning), 2, 7.0)
+        );
+        assert_eq!(
+            (events[3].phase, events[3].sample, events[3].velocity),
+            (expression(AudioNoteExpressionKind::Pressure), 3, 0.75)
+        );
+        assert_eq!(
+            (events[4].phase, events[4].sample),
+            (PreparedNotePhase::Off, 5)
+        );
+        for (cutoff, pressure, tuning) in [
+            (1, 0.125, -3.0),
+            (2, 0.5, 7.0),
+            (3, 0.75, 7.0),
+            (4, 0.75, 7.0),
+        ] {
+            let entry = score.entry_events(cutoff).collect::<Vec<_>>();
+            assert_eq!(entry.len(), 1);
+            assert_eq!(entry[0].phase, PreparedNotePhase::On);
+            assert_eq!(entry[0].sample, cutoff);
+            assert_eq!(entry[0].initial_expressions, [Some(pressure), Some(tuning)]);
+        }
+        assert!(score.entry_events(5).next().is_none());
+    }
+
+    #[test]
+    fn modulation_projects_to_its_lane_and_chases_once_at_each_entry() {
+        use mondrian_timeline::audio::{AudioNoteExpressionPoint, AudioNoteParameterModulation};
+        let target = target();
+        let mut authored = note(time(0, 1), time(5, 48_000));
+        let parameter = mondrian_core::ParameterId::new("native.pitch").unwrap();
+        authored.parameter_modulations = Some(
+            [AudioNoteParameterModulation {
+                parameter: parameter.clone(),
+                points: [
+                    AudioNoteExpressionPoint { offset: time(0, 1), value: -0.125 },
+                    AudioNoteExpressionPoint { offset: time(3, 96_000), value: 0.25 },
+                    AudioNoteExpressionPoint { offset: time(4, 96_000), value: 0.5 },
+                    AudioNoteExpressionPoint { offset: time(3, 48_000), value: 0.0 },
+                    AudioNoteExpressionPoint { offset: time(9, 96_000), value: 1.0 },
+                ]
+                .into(),
+            }]
+            .into(),
+        );
+        let program = program(
+            vec![lane(&target, vec![authored])],
+            clap(),
+            AudioProcessorInsertionPoint::PreFader,
+        );
+        let rate = rate(48_000);
+        let requested =
+            ProjectedNoteScore::project_with_parameter_lanes(&program.note_lanes, rate, |_, id| {
+                (id == &parameter).then_some(1)
+            })
+            .unwrap()
+            .resolve_targets(&program)
+            .unwrap();
+        let mut processor = prepared(
+            requested.targets[0].occurrence,
+            port_contract(),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        assert!(requested
+            .clone()
+            .bind(std::slice::from_ref(&processor), rate)
+            .unwrap_err()
+            .to_string()
+            .contains("does not admit modulation"));
+        processor.parameter_ids = vec![
+            mondrian_core::ParameterId::new("native.mix").unwrap(),
+            parameter,
+        ];
+        let score = requested.bind(&[processor], rate).unwrap();
+        let modulation =
+            |amount| crate::AudioNoteInputPayload::ParameterModulation { lane: 1, amount };
+        let events = score.window(0, 6, 0).unwrap().collect::<Vec<_>>();
+        assert_eq!(
+            events.iter().map(|event| (event.sample, event.phase)).collect::<Vec<_>>(),
+            [
+                (0, PreparedNotePhase::On),
+                (2, PreparedNotePhase::ParameterModulation(1)),
+                (3, PreparedNotePhase::ParameterModulation(1)),
+                (5, PreparedNotePhase::Off),
+            ]
+        );
+        assert_eq!(
+            score.onset_modulation(events[0]).collect::<Vec<_>>(),
+            [modulation(-0.125)]
+        );
+        assert_eq!((events[1].velocity, events[2].velocity), (0.5, 0.0));
+        for (cutoff, chased) in [(1, -0.125), (2, 0.5), (3, 0.0), (4, 0.0)] {
+            let entry = score.entry_events(cutoff).collect::<Vec<_>>();
+            assert_eq!(
+                entry.len(),
+                1,
+                "curve point at the cutoff is delivered with Note On"
+            );
+            assert_eq!(entry[0].phase, PreparedNotePhase::On);
+            assert_eq!(
+                score.onset_modulation(entry[0]).collect::<Vec<_>>(),
+                [modulation(chased)]
+            );
+            let repeated = score.window(cutoff, cutoff + 1, cutoff).unwrap().collect::<Vec<_>>();
+            assert_eq!(repeated, entry);
+        }
+        assert!(score.entry_events(5).next().is_none());
     }
 
     #[test]

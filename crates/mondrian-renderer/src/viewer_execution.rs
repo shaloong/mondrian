@@ -134,6 +134,103 @@ pub enum ViewerGpuExecutionLayer {
     CrossDissolve(Box<ViewerGpuCrossDissolveLayer>),
 }
 
+/// Select the CPU working compositor when typed source alpha exceeds the
+/// Viewer GPU compositor's exact input contract. The result can still be
+/// carried by the ordinary GPU presentation route. GPU recording remains
+/// responsible for validating the materialized descriptors.
+pub fn viewer_gpu_alpha_composite_blocker(
+    layers: &[ViewerGpuExecutionLayer],
+    width: u32,
+    height: u32,
+) -> Option<crate::GpuCompositingBlockerReason> {
+    let mut active_layers = layers.iter().filter(|layer| match layer {
+        ViewerGpuExecutionLayer::Source(source) => source.has_contribution(),
+        ViewerGpuExecutionLayer::Adjustment { opacity, effect_plan, blend_policy, .. } => {
+            *opacity > 0.0
+                && !(*blend_policy == mondrian_effects::EffectPassBlendPolicy::Mix
+                    && effect_plan.is_identity())
+        }
+        ViewerGpuExecutionLayer::CrossDissolve(transition) => {
+            transition.active_sources().any(ViewerGpuSourceLayer::has_contribution)
+        }
+    });
+    let first = active_layers.next()?;
+    let second = active_layers.next();
+    if second.is_none()
+        && let ViewerGpuExecutionLayer::Source(source) = first
+        && source.can_preserve_associated_raster(width, height)
+    {
+        return None;
+    }
+
+    std::iter::once(first)
+        .chain(second)
+        .chain(active_layers)
+        .any(|layer| match layer {
+            ViewerGpuExecutionLayer::Source(source) => source.needs_exact_alpha_composition(),
+            ViewerGpuExecutionLayer::Adjustment { .. } => false,
+            ViewerGpuExecutionLayer::CrossDissolve(transition) => transition
+                .active_sources()
+                .any(|source| source.has_contribution() && source.needs_exact_alpha_composition()),
+        })
+        .then_some(crate::GpuCompositingBlockerReason::AlphaRequiresCpu)
+}
+
+impl ViewerGpuCrossDissolveLayer {
+    fn active_sources(&self) -> impl Iterator<Item = &ViewerGpuSourceLayer> {
+        [
+            (&self.left, self.progress < 1.0),
+            (&self.right, self.progress > 0.0),
+        ]
+        .into_iter()
+        .filter_map(|(endpoint, active)| match endpoint {
+            ViewerGpuTransitionInput::Source(source) if active => Some(source.as_ref()),
+            _ => None,
+        })
+    }
+}
+
+impl ViewerGpuSourceLayer {
+    pub(crate) fn known_image_descriptors(&self) -> [Option<crate::ColorFrameDescriptor>; 2] {
+        match self {
+            Self::Media { frame, gpu_source, is_data_texture: false, .. } => [
+                frame.as_ref().map(CpuColorFrame::descriptor),
+                gpu_source.as_ref().map(|source| source.source.descriptor()),
+            ],
+            _ => [None; 2],
+        }
+    }
+
+    fn has_contribution(&self) -> bool {
+        match self {
+            Self::Media { opacity, .. } => *opacity > 0.0,
+            Self::SolidColor { layer, .. } => layer.opacity > 0.0 && layer.color.a > 0.0,
+        }
+    }
+
+    fn needs_exact_alpha_composition(&self) -> bool {
+        self.known_image_descriptors()
+            .into_iter()
+            .flatten()
+            .any(|d| !d.alpha.is_coverage() || !d.alpha.is_straight_compatible())
+    }
+
+    fn can_preserve_associated_raster(&self, width: u32, height: u32) -> bool {
+        let Self::Media { opacity, blend_mode, transform, effect_plan, .. } = self else {
+            return false;
+        };
+        crate::gpu_compositor::preserves_single_layer_geometry(
+            *opacity,
+            mondrian_effects::EffectPassBlendPolicy::Blend(*blend_mode),
+            *transform,
+            Some(effect_plan),
+        ) && self.known_image_descriptors().into_iter().flatten().all(|d| {
+            (d.alpha.is_coverage() && d.alpha.is_straight_compatible())
+                || (d.alpha.is_premultiplied() && d.width == width && d.height == height)
+        })
+    }
+}
+
 /// CPU media source plus its exact GPU input transform contract.
 #[derive(Debug, Clone)]
 pub struct ViewerGpuMediaSource {
@@ -888,6 +985,86 @@ fn unavailable_native_import_support(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn associated_alpha_requires_cpu_only_when_the_gpu_must_change_samples() {
+        use mondrian_core::{
+            ColorFrameAlpha, ImageSampling, WorkingColorSpace, WorkingRgbaF32Frame,
+        };
+        let graph = mondrian_effects::compile_reference_render_graph(
+            mondrian_effects::EffectGraphBuilderState::new().finish(),
+        )
+        .unwrap();
+        let plan = Arc::new(mondrian_effects::lower_effect_graph_to_gpu_plan(&graph).unwrap());
+        let media = |alpha, opacity| ViewerGpuSourceLayer::Media {
+            frame: Some(CpuColorFrame::working(WorkingRgbaF32Frame {
+                sampling: ImageSampling::UNIT_SQUARE,
+                width: 2,
+                height: 1,
+                color_space: WorkingColorSpace::LinearRec709,
+                alpha,
+                data: vec![[0.25, -0.05, 0.0, 0.0]; 2],
+            })),
+            is_data_texture: false,
+            gpu_source: None,
+            native_source: None,
+            cpu_yuv_source: None,
+            heterogeneous_input: None,
+            opacity,
+            blend_mode: BlendMode::Normal,
+            transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            effect_plan: Arc::clone(&plan),
+            frame_seed: 0,
+        };
+        let layer =
+            |alpha, opacity| ViewerGpuExecutionLayer::Source(Box::new(media(alpha, opacity)));
+        let associated = ColorFrameAlpha::PremultipliedFloat;
+        let coverage = ColorFrameAlpha::StraightCoverage;
+        let needs_cpu = Some(crate::GpuCompositingBlockerReason::AlphaRequiresCpu);
+        assert_eq!(
+            viewer_gpu_alpha_composite_blocker(&[layer(associated, 1.0)], 2, 1),
+            None
+        );
+        assert_eq!(
+            viewer_gpu_alpha_composite_blocker(&[layer(associated, 1.0)], 3, 1),
+            needs_cpu
+        );
+        assert_eq!(
+            viewer_gpu_alpha_composite_blocker(&[layer(associated, 0.5)], 2, 1),
+            needs_cpu
+        );
+        assert_eq!(
+            viewer_gpu_alpha_composite_blocker(
+                &[layer(coverage, 1.0), layer(associated, 1.0)],
+                2,
+                1
+            ),
+            needs_cpu,
+        );
+        assert_eq!(
+            viewer_gpu_alpha_composite_blocker(
+                &[layer(coverage, 0.0), layer(associated, 1.0)],
+                2,
+                1
+            ),
+            None,
+        );
+        let dissolve = |progress| {
+            ViewerGpuExecutionLayer::CrossDissolve(Box::new(ViewerGpuCrossDissolveLayer {
+                left: ViewerGpuTransitionInput::Source(Box::new(media(coverage, 1.0))),
+                right: ViewerGpuTransitionInput::Source(Box::new(media(associated, 1.0))),
+                progress,
+            }))
+        };
+        assert_eq!(
+            viewer_gpu_alpha_composite_blocker(&[dissolve(0.0)], 2, 1),
+            None
+        );
+        assert_eq!(
+            viewer_gpu_alpha_composite_blocker(&[dissolve(0.5)], 2, 1),
+            needs_cpu
+        );
+    }
 
     #[test]
     fn decoded_surface_mapping_is_explicit_and_fail_closed() {

@@ -21,6 +21,7 @@ mod clip_fragment;
 pub mod clip_linking;
 mod cut_edit;
 pub mod dynamic_hdr;
+pub mod effect_image_inputs;
 pub mod grade;
 pub mod insert_edit;
 pub mod keyframe;
@@ -88,6 +89,10 @@ pub use cut_edit::{
     SlipEditOutcome, SlipEditRequest, SplitEditOutcome, SplitEditRequest,
 };
 pub use dynamic_hdr::*;
+pub use effect_image_inputs::{
+    EffectImageInput, EffectImageInputConnections, EffectImageInputError, EffectImageInputSource,
+    MAX_EFFECT_IMAGE_INPUTS,
+};
 pub use grade::{GradeGroup, GradeScope};
 pub use insert_edit::{
     apply_insert_edit, InsertAutomationPolicy, InsertEditError, InsertEditOutcome,

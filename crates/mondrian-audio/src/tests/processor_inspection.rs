@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 enum FactoryMode {
     Valid,
     DuplicateKeys,
-    WrongLayout,
+    IndependentLayout,
     MixedLayout,
     OfflineOnly,
     Panic,
@@ -64,7 +64,7 @@ impl AudioProcessorResolver for InspectionResolver {
         if matches!(self.mode, FactoryMode::DuplicateKeys) {
             buses.push(buses[0].clone());
         }
-        if matches!(self.mode, FactoryMode::WrongLayout) {
+        if matches!(self.mode, FactoryMode::IndependentLayout) {
             buses[0].channel_layout = AudioChannelLayout::discrete(3).unwrap();
         }
         if matches!(self.mode, FactoryMode::MixedLayout) {
@@ -87,14 +87,14 @@ struct InspectionFactory {
 }
 
 impl AudioProcessorFactory for InspectionFactory {
-    fn auxiliary_input_names(&self) -> Vec<AudioProcessorInputName> {
+    fn auxiliary_input_names(&self) -> Vec<AudioProcessorPortName> {
         if matches!(self.mode, FactoryMode::PanicNames) {
             panic!("injected name query panic");
         }
         let mut names = self
             .buses
             .iter()
-            .map(|bus| AudioProcessorInputName {
+            .map(|bus| AudioProcessorPortName {
                 bus_key: bus.bus_key.clone(),
                 name: "压缩探测 🙂".into(),
             })
@@ -141,6 +141,7 @@ fn author_processor(state: u8) -> AudioProcessorInstance {
         definition: mondrian_timeline::AudioProcessorDefinitionRef::Clap {
             plugin_id: "test.inspection".into(),
             schema_version: 1,
+            audio_port_config: None,
             binary_sha256: None,
         },
         bypassed: false,
@@ -386,7 +387,6 @@ fn processor_input_inspection_reuses_mode_layout_key_and_panic_admission() {
     };
     for mode in [
         FactoryMode::DuplicateKeys,
-        FactoryMode::WrongLayout,
         FactoryMode::OfflineOnly,
         FactoryMode::Panic,
         FactoryMode::UnknownNameKey,
@@ -421,6 +421,14 @@ fn processor_input_inspection_reuses_mode_layout_key_and_panic_admission() {
     assert_eq!(resolver.calls.load(Ordering::SeqCst), 1);
     assert_eq!(resolver.creates.load(Ordering::SeqCst), 0);
     assert_eq!(serde_json::to_value(&sequence).unwrap(), before);
+    let resolver = InspectionResolver::new(expected, FactoryMode::IndependentLayout);
+    let facts = inspect_audio_processor_inputs(&sequence, request, &resolver)
+        .expect("inspection exposes the native layout before a route exists");
+    assert_eq!(
+        facts.auxiliary_inputs.buses[0].channel_layout,
+        AudioChannelLayout::discrete(3).unwrap(),
+    );
+    assert_eq!(resolver.creates.load(Ordering::SeqCst), 0);
     let resolver = InspectionResolver::new(expected, FactoryMode::Valid);
     let overflow = usize::try_from(u64::from(u32::MAX) + 1).ok();
     for (sample_rate, max_block_frames) in [(0, 64), (48_000, 0)]
@@ -492,7 +500,7 @@ fn processor_input_inspection_reads_the_builtin_factory_contract() {
 #[test]
 fn processor_input_names_bound_unicode_without_changing_bus_identity() {
     let japanese = "探".repeat(127);
-    let captured = AudioProcessorInputName::capture("detector.7", &format!("  {japanese}  "))
+    let captured = AudioProcessorPortName::capture("detector.7", &format!("  {japanese}  "))
         .expect("full native UTF-16 name remains valid UTF-8");
     assert_eq!(captured.name, japanese);
     for invalid in [
@@ -504,7 +512,7 @@ fn processor_input_names_bound_unicode_without_changing_bus_identity() {
         "unicode\u{2029}paragraph",
         &"x".repeat(1025),
     ] {
-        assert!(AudioProcessorInputName::capture("detector.7", invalid).is_none());
+        assert!(AudioProcessorPortName::capture("detector.7", invalid).is_none());
     }
     let contract = AudioProcessorAuxiliaryInputContract {
         buses: vec![AudioProcessorAuxiliaryInputBusContract {
@@ -512,12 +520,12 @@ fn processor_input_names_bound_unicode_without_changing_bus_identity() {
             channel_layout: AudioChannelLayout::Stereo,
         }],
     };
-    AudioProcessorInputName::validate_all(std::slice::from_ref(&captured), &contract)
+    crate::validate_auxiliary_input_names(std::slice::from_ref(&captured), &contract)
         .expect("admitted key");
     assert!(
-        AudioProcessorInputName::validate_all(&[captured.clone(), captured], &contract).is_err()
+        crate::validate_auxiliary_input_names(&[captured.clone(), captured], &contract).is_err()
     );
-    assert!(serde_json::from_str::<AudioProcessorInputName>(
+    assert!(serde_json::from_str::<AudioProcessorPortName>(
         r#"{"bus_key":"detector.7","name":"Probe","unknown":true}"#
     )
     .is_err());

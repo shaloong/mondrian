@@ -1,5 +1,8 @@
 //! Fixed bounded non-RT seed control; a refused body is consumed before reply.
 
+#[cfg(test)]
+use crate::processor_isolation::protocol::TEST_VERSION_BYTES as V;
+
 use super::native_configuration_seed::*;
 use super::protocol::{MAX_WORKER_DETAIL_BYTES, PROTOCOL_VERSION};
 use super::{NativeConfigurationFormat, NativeRequestCohort};
@@ -10,7 +13,9 @@ use std::io::{self, Read, Write};
 use std::num::NonZeroU64;
 
 const MAGIC: u32 = u32::from_le_bytes(*b"MASD");
-const TICKET_SIZE: usize = 104;
+const TICKET_BASE_SIZE: usize = 104;
+const TICKET_SIZE: usize =
+    TICKET_BASE_SIZE + super::native_configuration_wire::VST3_TUNING_WIRE_BYTES;
 const STAGE_SIZE: usize = TICKET_SIZE + 8;
 const MAX_SEED_BYTES: usize = 128 * 1024;
 
@@ -50,17 +55,23 @@ fn put_ticket(bytes: &mut [u8], ticket: NativeConfigurationSeedTicket) -> io::Re
     }
     put64(bytes, 0, ticket.control_token.get());
     put32(bytes, 8, ticket.serviced_cohort.serial);
-    let (kind, flags) = match (ticket.serviced_cohort.request, ticket.format) {
+    let (kind, flags, codec) = match (ticket.serviced_cohort.request, ticket.format) {
         (
             NativeAudioReprepareRequest::Vst3Restart { flags },
             NativeConfigurationFormat::Vst3ComponentAndController,
-        ) => (1, flags),
-        (NativeAudioReprepareRequest::ClapRestart, NativeConfigurationFormat::ClapState) => (2, 0),
+        ) => (1, flags, 1),
+        (NativeAudioReprepareRequest::ClapRestart, NativeConfigurationFormat::ClapState) => {
+            (2, 0, 2)
+        }
+        (
+            NativeAudioReprepareRequest::Vst3ObservedLatencyChange,
+            NativeConfigurationFormat::Vst3ComponentAndController,
+        ) => (3, 0, 1),
         _ => return Err(invalid("seed configuration codec differs from cohort")),
     };
     put32(bytes, 12, kind);
     put32(bytes, 16, flags);
-    put32(bytes, 20, kind);
+    put32(bytes, 20, codec);
     let contract = ticket.observed_contract;
     put64(bytes, 24, contract.algorithmic_latency_frames() as u64);
     let (tail, frames) = match contract.tail() {
@@ -80,6 +91,11 @@ fn put_ticket(bytes: &mut [u8], ticket: NativeConfigurationSeedTicket) -> io::Re
     put64(bytes, 56, contract.session_scratch_bytes() as u64);
     put64(bytes, 64, ticket.configuration_bytes as u64);
     bytes[72..104].copy_from_slice(&ticket.configuration_sha256);
+    super::native_configuration_wire::put_vst3_tuning_channels(
+        &mut bytes[TICKET_BASE_SIZE..TICKET_SIZE],
+        ticket.serviced_cohort.request,
+        ticket.vst3_tuning_channels,
+    )?;
     Ok(())
 }
 
@@ -97,6 +113,10 @@ fn get_ticket(bytes: &[u8]) -> io::Result<NativeConfigurationSeedTicket> {
         (2, 0, 2) => (
             NativeAudioReprepareRequest::ClapRestart,
             NativeConfigurationFormat::ClapState,
+        ),
+        (3, 0, 1) => (
+            NativeAudioReprepareRequest::Vst3ObservedLatencyChange,
+            NativeConfigurationFormat::Vst3ComponentAndController,
         ),
         _ => return Err(invalid("seed cohort/codec mismatch")),
     };
@@ -130,6 +150,10 @@ fn get_ticket(bytes: &[u8]) -> io::Result<NativeConfigurationSeedTicket> {
         serviced_cohort,
         control_token,
         observed_contract,
+        vst3_tuning_channels: super::native_configuration_wire::get_vst3_tuning_channels(
+            &bytes[TICKET_BASE_SIZE..TICKET_SIZE],
+            request,
+        )?,
         format,
         configuration_bytes,
         configuration_sha256,
@@ -366,10 +390,53 @@ mod seed_wire_tests {
                 format: NativeConfigurationFormat::ClapState,
                 configuration_bytes: bytes.len(),
                 configuration_sha256: Sha256::digest(bytes).into(),
+                vst3_tuning_channels: None,
             },
             configuration: bytes,
             seed_capacity_grant_bytes: grant,
         }
+    }
+
+    #[test]
+    fn observed_vst3_latency_seed_uses_vst3_codec_and_independent_request_tag() {
+        let mut ticket = seed_request(&[7, 1, 2], 3).ticket;
+        ticket.serviced_cohort =
+            NativeRequestCohort::new(7, NativeAudioReprepareRequest::Vst3ObservedLatencyChange)
+                .unwrap();
+        ticket.format = NativeConfigurationFormat::Vst3ComponentAndController;
+        let mut encoded = [0; TICKET_SIZE];
+        put_ticket(&mut encoded, ticket).unwrap();
+        assert_eq!(get_ticket(&encoded).unwrap(), ticket);
+        assert_eq!(get32(&encoded, 12).unwrap(), 3);
+        assert_eq!(get32(&encoded, 20).unwrap(), 1);
+        put32(&mut encoded, 16, 8);
+        assert!(get_ticket(&encoded).is_err());
+    }
+
+    #[test]
+    fn vst3_note_expression_seed_distinguishes_removed_capability_from_no_census() {
+        let mut ticket = seed_request(&[7, 1, 2], 3).ticket;
+        ticket.serviced_cohort.request = NativeAudioReprepareRequest::Vst3Restart {
+            flags: NativeAudioReprepareRequest::VST3_NOTE_EXPRESSION_CHANGED,
+        };
+        ticket.format = NativeConfigurationFormat::Vst3ComponentAndController;
+        let mut encoded = [0; TICKET_SIZE];
+        assert!(put_ticket(&mut encoded, ticket).is_err());
+
+        let mut masks = [0u16; crate::AUDIO_NOTE_INPUT_PORTS];
+        masks[2] = 0b101;
+        for masks in [masks, [0; crate::AUDIO_NOTE_INPUT_PORTS]] {
+            ticket.vst3_tuning_channels = Some(masks);
+            put_ticket(&mut encoded, ticket).unwrap();
+            assert_eq!(get_ticket(&encoded).unwrap(), ticket);
+        }
+
+        ticket.serviced_cohort.request = NativeAudioReprepareRequest::Vst3Restart { flags: 8 };
+        assert!(put_ticket(&mut encoded, ticket).is_err());
+        ticket.vst3_tuning_channels = None;
+        put_ticket(&mut encoded, ticket).unwrap();
+        encoded[TICKET_BASE_SIZE] = 1;
+        assert!(get_ticket(&encoded).is_err());
     }
 
     #[test]
@@ -428,16 +495,15 @@ mod seed_wire_tests {
         )
         .expect("reply");
         assert_eq!(
-            &bytes[..16],
-            &[77, 65, 83, 68, 25, 0, 0, 0, 0, 0, 0, 0, 112, 0, 0, 0]
+            &bytes[..12],
+            &[77, 65, 83, 68, V[0], V[1], V[2], V[3], 0, 0, 0, 0]
         );
+        assert_eq!(get32(&bytes, 12).unwrap() as usize, TICKET_SIZE + 8);
         assert!(
             matches!(read_reply(&mut bytes.as_slice(), request.ticket, 19).expect("same-child receipt"),
             SeedReply::Outcome(NativeConfigurationSeedOutcome::Accepted(observed)) if observed == receipt)
         );
-        for version in [
-            8_u32, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26,
-        ] {
+        for version in crate::processor_isolation::protocol::unsupported_protocol_versions() {
             let mut old = bytes.clone();
             put32(&mut old, 4, version);
             let mut input = old.as_slice();

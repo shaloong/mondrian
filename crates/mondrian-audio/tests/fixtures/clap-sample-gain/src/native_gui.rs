@@ -296,6 +296,16 @@ unsafe extern "system" fn procedure(
             unsafe { SetFocus(hwnd) };
             return 0;
         }
+        WM_KEYDOWN if wparam == usize::from(b'R') => {
+            // Exercise the host's retained restart from the actual GUI thread.
+            if lparam & (1_isize << 30) == 0
+                && context.armed.get()
+                && context.thread == unsafe { GetCurrentThreadId() }
+            {
+                context.host.request_restart();
+            }
+            return 0;
+        }
         WM_KEYDOWN if wparam == usize::from(b'G') => {
             // Bit 30 rejects OS key-repeat; the phase also rejects an unfinished G.
             if lparam & (1_isize << 30) == 0

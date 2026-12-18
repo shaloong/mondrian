@@ -4,12 +4,38 @@
 #define HOST_DEMO_PARAM_INSTANCE_H
 
 #include <array>
+#include <atomic>
+#include <string_view>
+#include <vector>
 
 namespace MondrianOpenFx {
 
-  OfxStatus parameterKeyCount(const FilterEffectInstance& effect, const std::string& name, unsigned int& count);
-  OfxStatus parameterKeyTime(const FilterEffectInstance& effect, const std::string& name, int index, OfxTime& time);
-  OfxStatus parameterKeyIndex(const FilterEffectInstance& effect, const std::string& name, OfxTime time, int direction, int& index);
+  enum class DoubleInterpretation : int {
+    Unsupported = -2,
+    NotDouble = -1,
+    Plain,
+    Scale,
+    Angle,
+    Xy,
+    XyAbsolute,
+    X,
+    XAbsolute,
+    Y,
+    YAbsolute,
+    Time,
+    AbsoluteTime,
+    NormalisedX,
+    NormalisedXAbsolute,
+    NormalisedY,
+    NormalisedYAbsolute,
+    NormalisedXy,
+    NormalisedXyAbsolute,
+  };
+
+  DoubleInterpretation doubleInterpretation(const OFX::Host::Param::Base& parameter);
+  int spatialDefaultCoordinates(const OFX::Host::Param::Base& parameter);
+
+  bool supportsStringWriteback(const OFX::Host::Param::Base& parameter);
 
   // Read-only key queries share the same binding authority as value queries.
   template<class SdkInstance>
@@ -19,15 +45,94 @@ namespace MondrianOpenFx {
   public:
     ParameterQueryInstance(OFX::Host::Param::Descriptor& descriptor, FilterEffectInstance* effect)
         : SdkInstance(descriptor, effect), _effect(effect) {}
+    ParameterQueryInstance(OFX::Host::Param::Descriptor& descriptor, FilterEffectInstance& effect)
+        : SdkInstance(descriptor, effect), _effect(&effect) {}
+    ParameterQueryInstance(OFX::Host::Param::Descriptor& descriptor, FilterEffectInstance& effect,
+                           const std::shared_ptr<OFX::Host::Param::BytesStorageBudget>& budget)
+        : SdkInstance(descriptor, effect, budget), _effect(&effect) {}
+    void setEnabled() override {
+      _effect->frameState().parameterEnabledChanged.store(true, std::memory_order_relaxed);
+    }
     OfxStatus getNumKeys(unsigned int& count) const override {
-      return parameterKeyCount(*_effect, this->getName(), count);
+      return parameterKeyCount(_effect->frameState(), this->getName(), count);
     }
     OfxStatus getKeyTime(int index, OfxTime& time) const override {
-      return parameterKeyTime(*_effect, this->getName(), index, time);
+      return parameterKeyTime(_effect->frameState(), this->getName(), index, time);
     }
     OfxStatus getKeyIndex(OfxTime time, int direction, int& index) const override {
-      return parameterKeyIndex(*_effect, this->getName(), time, direction, index);
+      return parameterKeyIndex(_effect->frameState(), this->getName(), time, direction, index);
     }
+    OfxStatus deleteKey(OfxTime time) override {
+      return (_effect->frameState().rejectInteractiveKeyWrite() ||
+              _effect->hostControlsParameter(this->getName())) ? kOfxStatErrUnsupported
+          : SdkInstance::deleteKey(time);
+    }
+    OfxStatus deleteAllKeys() override {
+      return (_effect->frameState().rejectInteractiveKeyWrite() ||
+              _effect->hostControlsParameter(this->getName())) ? kOfxStatErrUnsupported
+          : SdkInstance::deleteAllKeys();
+    }
+    OfxStatus copyFrom(const OFX::Host::Param::Instance& source, OfxTime offset,
+                      const OfxRangeD* range) override {
+      return (_effect->frameState().rejectInteractiveKeyWrite() ||
+              _effect->hostControlsParameter(this->getName())) ? kOfxStatErrUnsupported
+          : SdkInstance::copyFrom(source, offset, range);
+    }
+  };
+
+  class GroupParameter final : public OFX::Host::Param::GroupInstance {
+    FilterEffectInstance& _effect;
+  public:
+    GroupParameter(FilterEffectInstance& effect, OFX::Host::Param::Descriptor& descriptor)
+        : OFX::Host::Param::GroupInstance(descriptor, &effect), _effect(effect) {}
+
+    void setEnabled() override {
+      _effect.frameState().parameterEnabledChanged.store(true, std::memory_order_relaxed);
+    }
+    void setSecret() override {
+      _effect.frameState().groupSecretChanged.store(true, std::memory_order_relaxed);
+    }
+  };
+
+  class BytesParameter : public ParameterQueryInstance<OFX::Host::Param::BytesInstance> {
+    bool permitsBytesWrite() const override;
+    OfxStatus stagedKeyTimes(std::vector<OfxTime>& times) const;
+    OfxStatus replaceFrom(const BytesParameter&, OfxTime, const OfxRangeD*, bool clear);
+
+  protected:
+    BytesParameter(FilterEffectInstance&, OFX::Host::Param::Descriptor&,
+                   const std::shared_ptr<OFX::Host::Param::BytesStorageBudget>&);
+    virtual OfxStatus getAt(OfxTime time, OfxBytes& output) const;
+    OfxStatus setAt(OfxTime time, const OfxBytes& source);
+
+  public:
+    BytesParameter(FilterEffectInstance& effect, OFX::Host::Param::Descriptor& descriptor);
+    OfxStatus getV(va_list args) override;
+    OfxStatus getV(OfxTime time, va_list args) override;
+    OfxStatus setV(OfxTime time, va_list args) override;
+    OfxStatus getNumKeys(unsigned int& count) const override;
+    OfxStatus getKeyTime(int index, OfxTime& time) const override;
+    OfxStatus getKeyIndex(OfxTime time, int direction, int& index) const override;
+    OfxStatus deleteKey(OfxTime time) override;
+    OfxStatus deleteAllKeys() override;
+    OfxStatus copyFrom(const OFX::Host::Param::Instance&, OfxTime, const OfxRangeD*) override;
+    OfxBytes value() const noexcept override;
+    OfxStatus set(const OfxBytes& source) override;
+  };
+
+  class AnimatedCustomParameter final : public BytesParameter {
+    OfxCustomParamInterpFuncV1* const interpolation;
+    OfxStatus getAt(OfxTime time, OfxBytes& output) const override;
+    OfxStatus getString(OfxTime time, const char** output) const;
+    OfxStatus setString(const char* value, std::optional<OfxTime> time);
+
+  public:
+    AnimatedCustomParameter(FilterEffectInstance&, OFX::Host::Param::Descriptor&,
+                            const std::shared_ptr<OFX::Host::Param::BytesStorageBudget>&);
+    OfxStatus getV(va_list args) override;
+    OfxStatus getV(OfxTime time, va_list args) override;
+    OfxStatus setV(va_list args) override;
+    OfxStatus setV(OfxTime time, va_list args) override;
   };
 
   class PushbuttonParameter : public OFX::Host::Param::PushbuttonInstance {
@@ -53,9 +158,13 @@ namespace MondrianOpenFx {
   class DoubleParameter : public ParameterQueryInstance<OFX::Host::Param::DoubleInstance> {
   protected:
     OFX::Host::Param::Descriptor& _descriptor;
+    const double _defaultValue;
+    const bool _usesProjectDefault;
     double _value;
   public:
+    double defaultValue() const;
     DoubleParameter(FilterEffectInstance* effect, const std::string& name, OFX::Host::Param::Descriptor& descriptor);
+    void notify(const std::string& name, bool single, int indexOrCount) override;
     OfxStatus get(double&);
     OfxStatus get(OfxTime time, double&);
     OfxStatus set(double);
@@ -77,10 +186,16 @@ namespace MondrianOpenFx {
   };
 
   class ChoiceParameter : public ParameterQueryInstance<OFX::Host::Param::ChoiceInstance> {
+    std::atomic<bool> _presentationChanged{false};
+    std::atomic<int> _optionCount;
   protected:
     int _value;
-    const int _ordinalCount;
   public:
+    // Only host assignment compares an old index which a menu may have removed.
+    int currentOrdinal() const { return _value; }
+    bool admitsOrdinal(int value) const;
+    void notify(const std::string& name, bool single, int indexOrCount) override;
+    bool presentationChanged() const { return _presentationChanged.load(std::memory_order_relaxed); }
     void setOption(int index) override;
     ChoiceParameter(FilterEffectInstance* effect,  const std::string& name, OFX::Host::Param::Descriptor& descriptor);
     OfxStatus get(int&);
@@ -91,8 +206,14 @@ namespace MondrianOpenFx {
 
   class StrChoiceParameter : public ParameterQueryInstance<OFX::Host::Param::StringInstance> {
     std::string _value;
-    bool contains(const std::string& value) const;
+    std::atomic<bool> _presentationChanged{false};
   public:
+    // Host assignment compares the old key even if the latest option list
+    // has removed it. Plugin queries still validate membership.
+    std::string_view currentKey() const;
+    bool admitsKey(std::string_view value) const;
+    void notify(const std::string& name, bool single, int indexOrCount) override;
+    bool presentationChanged() const { return _presentationChanged.load(std::memory_order_relaxed); }
     StrChoiceParameter(FilterEffectInstance* effect, OFX::Host::Param::Descriptor& descriptor);
     OfxStatus get(std::string&) override;
     OfxStatus get(OfxTime time, std::string&) override;
@@ -110,6 +231,9 @@ namespace MondrianOpenFx {
     OfxStatus set(OfxTime time, const char*) override;
   };
 
+  struct NumericParameterLayout { int kind; int dimensions; bool integer; };
+  NumericParameterLayout numericParameterLayout(const std::string& type);
+
   // Bounded execution snapshot for one atomic SDK parameter.
   template<class T, size_t N>
   class NumericTupleState {
@@ -119,12 +243,14 @@ namespace MondrianOpenFx {
     std::array<T, N> _defaultValues;
     T property(const char* name, size_t index) const;
     bool admits(const std::array<T, N>& values) const;
+    std::array<T, N> currentValues() const;
   public:
     NumericTupleState(FilterEffectInstance* effect, OFX::Host::Param::Descriptor& descriptor);
     const std::array<T, N>& defaults() const { return _defaultValues; }
     OfxStatus read(const std::array<T*, N>& outputs) const;
     OfxStatus read(OfxTime time, const std::array<T*, N>& outputs) const;
-    OfxStatus write(const std::array<T, N>& values);
+    OfxStatus write(const std::array<T, N>& values,
+                    const OFX::Host::Property::Set* interactiveProperties = nullptr);
     OfxStatus write(OfxTime time, const std::array<T, N>& values);
     OfxStatus derive(OfxTime time, const std::array<T*, N>& outputs) const;
     OfxStatus integrate(OfxTime start, OfxTime end, const std::array<T*, N>& outputs) const;
@@ -141,7 +267,9 @@ namespace MondrianOpenFx {
     const std::array<T, 2>& defaults() const { return _value.defaults(); }
     OfxStatus get(T& x, T& y) override { return _value.read({&x, &y}); }
     OfxStatus get(OfxTime time, T& x, T& y) override { return _value.read(time, {&x, &y}); }
-    OfxStatus set(T x, T y) override { return _value.write({x, y}); }
+    OfxStatus set(T x, T y) override {
+      return _value.write({x, y}, &this->getProperties());
+    }
     OfxStatus set(OfxTime time, T x, T y) override { return _value.write(time, {x, y}); }
     OfxStatus derive(OfxTime time, T& x, T& y) override { return _value.derive(time, {&x, &y}); }
     OfxStatus integrate(OfxTime start, OfxTime end, T& x, T& y) override {
@@ -157,7 +285,7 @@ namespace MondrianOpenFx {
         : ParameterQueryInstance<SdkInstance>(descriptor, effect), _value(effect, descriptor) {}
     OfxStatus get(T& x, T& y, T& z) override { return _value.read({&x, &y, &z}); }
     OfxStatus get(OfxTime time, T& x, T& y, T& z) override { return _value.read(time, {&x, &y, &z}); }
-    OfxStatus set(T x, T y, T z) override { return _value.write({x, y, z}); }
+    OfxStatus set(T x, T y, T z) override { return _value.write({x, y, z}, &this->getProperties()); }
     OfxStatus set(OfxTime time, T x, T y, T z) override { return _value.write(time, {x, y, z}); }
     OfxStatus derive(OfxTime time, T& x, T& y, T& z) override { return _value.derive(time, {&x, &y, &z}); }
     OfxStatus integrate(OfxTime start, OfxTime end, T& x, T& y, T& z) override {
@@ -173,7 +301,7 @@ namespace MondrianOpenFx {
         : ParameterQueryInstance<SdkInstance>(descriptor, effect), _value(effect, descriptor) {}
     OfxStatus get(T& x, T& y, T& z, T& w) override { return _value.read({&x, &y, &z, &w}); }
     OfxStatus get(OfxTime time, T& x, T& y, T& z, T& w) override { return _value.read(time, {&x, &y, &z, &w}); }
-    OfxStatus set(T x, T y, T z, T w) override { return _value.write({x, y, z, w}); }
+    OfxStatus set(T x, T y, T z, T w) override { return _value.write({x, y, z, w}, &this->getProperties()); }
     OfxStatus set(OfxTime time, T x, T y, T z, T w) override { return _value.write(time, {x, y, z, w}); }
     OfxStatus derive(OfxTime time, T& x, T& y, T& z, T& w) override { return _value.derive(time, {&x, &y, &z, &w}); }
     OfxStatus integrate(OfxTime start, OfxTime end, T& x, T& y, T& z, T& w) override {

@@ -1,10 +1,11 @@
 //! 后台渲染队列
 
 mod audio_delivery;
+mod audio_pcm;
 mod final_broadcast_qc;
 mod st436;
 
-use audio_delivery::{partition_stem_grants, ExportAudioDelivery};
+use audio_delivery::{batch_stem_grants, ExportAudioDelivery};
 
 #[cfg(test)]
 use mondrian_audio::AudioContinuityEpoch;
@@ -18,10 +19,9 @@ use crate::delivery::{
 };
 pub use crate::frame_contract::{ExportFrameContract, ExportFramePackingError};
 use crate::image_sequence::{
-    apply_ffmpeg_image_encoder_args, ffmpeg_frame_pattern, frame_file_name,
-    image_sequence_frame_contract, resolve_image_sequence_encoding, validate_and_write_manifest,
-    validate_image_sequence_frame_samples, write_native_tiff_float_frame,
-    ImageSequenceEncoderAdapter, ImageSequenceValidationContract,
+    apply_ffmpeg_image_encoder_args, ffmpeg_frame_pattern, image_sequence_frame_contract,
+    image_sequence_uses_associated_alpha, resolve_image_sequence_encoding,
+    validate_and_write_manifest, ImageSequenceEncoderAdapter, ImageSequenceValidationContract,
 };
 #[cfg(test)]
 use crate::preset::TimelineExportRange;
@@ -56,9 +56,9 @@ use mondrian_core::timeline_data::{AlphaInterpretation, TimelineClipExecutionRef
 use mondrian_core::types::{AssetId, ColorEngine, ColorSpace, FramePosition, Rational};
 use mondrian_core::{
     legalize_encoded_rgba_f32, AudioChannelLayout, AudioSamplePosition, AudioSampleRate,
-    AudioSampleRounding, AudioSourceComponentId, ExecutionCancellationToken, FrameRounding,
-    Resolution, ResolvedPictureGeometry, SequenceId, SignalComplianceContract, SignalLegalizer,
-    TimelineTime, TimelineTimeRange, WorkingColorSpace, WorkingRgbaF32Frame,
+    AudioSampleRounding, AudioSourceComponentId, ColorFrameAlpha, ExecutionCancellationToken,
+    FrameRounding, Resolution, ResolvedPictureGeometry, SequenceId, SignalComplianceContract,
+    SignalLegalizer, TimelineTime, TimelineTimeRange, WorkingColorSpace, WorkingRgbaF32Frame,
 };
 use mondrian_effects::{
     identity_compiled_effect_graph, EffectExecutionContinuity, EffectExecutionSessionConfig,
@@ -130,15 +130,17 @@ use mondrian_timeline::sequence::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 #[cfg(test)]
 use std::collections::HashSet;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use tokio::runtime::Builder as TokioRuntimeBuilder;
 
+mod native_image_ranges;
+mod native_image_sink;
 mod processor_sources;
 mod service;
 #[cfg(feature = "validation")]
@@ -148,7 +150,8 @@ use processor_sources::ExportProcessorSources;
 pub use service::*;
 #[cfg(feature = "validation")]
 pub use validation::{
-    export_visual_frame_validation, ExportVisualFrameValidation,
+    export_ordered_working_frame_validation, export_visual_frame_validation,
+    export_visual_frame_validation_with_policy, ExportVisualFrameValidation,
     FrozenTimelineReferenceFrameSession,
 };
 use visual_effect_execution::{
@@ -162,7 +165,7 @@ use visual_effect_execution::{ExportHeterogeneousEffectError, ExportHeterogeneou
 fn export_frame_contract(delivery: &ResolvedExportDeliveryContract) -> ExportFrameContract {
     match delivery.artifact {
         ResolvedExportArtifactEncoding::ImageSequence { format } => {
-            image_sequence_frame_contract(format)
+            image_sequence_frame_contract(format, delivery.pixel_format)
         }
         ResolvedExportArtifactEncoding::MediaFile { .. }
         | ResolvedExportArtifactEncoding::AudioStems { .. }
@@ -197,6 +200,36 @@ fn cpu_output_boundary_float(
         }
     }
     ProgramOutputModule::execute_cpu_float(frame, boundary, session)
+}
+
+/// Flatten residual coverage in the working color space before the delivery
+/// transform. A pass can change alpha after the compositor's initial black.
+fn flatten_cpu_delivery_frame(
+    frame: CpuColorFrame,
+    cancellation: &ExecutionCancellationToken,
+) -> Result<CpuColorFrame, String> {
+    use mondrian_core::ColorFrameAlpha;
+
+    if frame.descriptor().alpha == ColorFrameAlpha::Opaque {
+        return Ok(frame);
+    }
+    let mut frame = frame.into_rgba_f32();
+    for chunk in frame.data.chunks_mut(4096) {
+        if cancellation.is_canceled() {
+            return Err("opaque CPU delivery canceled".into());
+        }
+        for sample in chunk {
+            let [r, g, b, _] = mondrian_effects::convert_alpha_sample(
+                *sample,
+                frame.alpha,
+                ColorFrameAlpha::PremultipliedFloat,
+            )
+            .map_err(|error| format!("cannot flatten CPU delivery over black: {error}"))?;
+            *sample = [r, g, b, 1.];
+        }
+    }
+    frame.alpha = ColorFrameAlpha::Opaque;
+    Ok(CpuColorFrame::working(frame))
 }
 
 #[cfg(test)]
@@ -668,8 +701,7 @@ impl ExportGpuExecutionRuntime {
         &mut self,
         frame: &CpuColorFrame,
         boundary: &ProgramOutputBoundary,
-        frame_contract: ExportFrameContract,
-        legalizer: SignalLegalizer,
+        delivery_pixels: ExportDeliveryPixelContract,
         cancellation: &ExecutionCancellationToken,
     ) -> Result<ExportGpuOutputAttemptOutcome, ExportGpuOutputExecutionError> {
         #[cfg(test)]
@@ -684,8 +716,7 @@ impl ExportGpuExecutionRuntime {
                     backend,
                     ExportGpuBoundaryInput::Cpu(frame),
                     boundary,
-                    frame_contract,
-                    legalizer,
+                    delivery_pixels,
                     self.active_output_grant,
                     cancellation,
                 );
@@ -716,8 +747,7 @@ impl ExportGpuExecutionRuntime {
         &mut self,
         frame: &GpuColorFrameHandle,
         boundary: &ProgramOutputBoundary,
-        frame_contract: ExportFrameContract,
-        legalizer: SignalLegalizer,
+        delivery_pixels: ExportDeliveryPixelContract,
         cancellation: &ExecutionCancellationToken,
     ) -> Result<ExportGpuOutputAttemptOutcome, ExportGpuOutputExecutionError> {
         self.ensure_ready().map_err(ExportGpuOutputExecutionError::from)?;
@@ -727,8 +757,7 @@ impl ExportGpuExecutionRuntime {
                     backend,
                     ExportGpuBoundaryInput::Gpu(frame),
                     boundary,
-                    frame_contract,
-                    legalizer,
+                    delivery_pixels,
                     self.active_output_grant,
                     cancellation,
                 )
@@ -835,6 +864,22 @@ impl ExportGpuExecutionRuntime {
             contract,
         )
         .map_err(|error| error.to_string())
+    }
+
+    fn device_frontier(
+        &mut self,
+    ) -> Option<(
+        mondrian_effects::EffectGpuFrameDevice,
+        std::sync::Arc<mondrian_renderer::GpuContext>,
+    )> {
+        self.ensure_ready().ok()?;
+        let ExportGpuExecutionRuntimeState::Ready { backend, .. } = &self.state else {
+            return None;
+        };
+        Some((
+            backend.context.effect_frontier_device()?,
+            std::sync::Arc::clone(&backend.context),
+        ))
     }
 
     fn execute_heterogeneous(
@@ -1025,8 +1070,7 @@ fn execute_export_gpu_output_boundary_with_backend(
     backend: &mut ExportGpuOutputBackend,
     frame: ExportGpuBoundaryInput<'_>,
     boundary: &ProgramOutputBoundary,
-    frame_contract: ExportFrameContract,
-    legalizer: SignalLegalizer,
+    delivery_pixels: ExportDeliveryPixelContract,
     active_grant: RenderGpuOutputExecutionResourceGrant,
     cancellation: &ExecutionCancellationToken,
 ) -> Result<ExportGpuOutputAttemptOutcome, ExportGpuOutputExecutionError> {
@@ -1038,6 +1082,7 @@ fn execute_export_gpu_output_boundary_with_backend(
             label: Some("mondrian-export-gpu-output-boundary"),
         });
 
+    let ExportDeliveryPixelContract { frame: frame_contract, legalizer, .. } = delivery_pixels;
     let boundary_texture_format = if legalizer.is_active()
         && matches!(frame_contract, ExportFrameContract::EncodedRgba8Unorm)
     {
@@ -1150,7 +1195,7 @@ fn execute_export_gpu_output_boundary_with_backend(
                         )
                         .map_err(|_| ExportGpuOutputFallbackReason::ReadbackUnpackFailed)?;
                     }
-                    frame_contract.pack_rgba_f32(&f32_data)?
+                    delivery_pixels.pack_float(&f32_data, record.output().descriptor().alpha)?
                 }
             })
         },
@@ -1324,13 +1369,13 @@ pub struct ExportHeterogeneousCompletionEvidence {
     pub frame_seed: i64,
     /// Exact linear working-space identity proved across CPU and GPU execution.
     pub working_color_space: WorkingColorSpace,
-    /// Number of CPU-frontier uploads proved complete by the renderer.
+    /// Number of frontier materializations proved complete by the renderer.
     pub completed_upload_count: u32,
     /// Last upload completion token in deterministic transfer order.
     pub last_completed_upload_token: u32,
     /// Final graph-output completion token proved by the renderer.
     pub completed_output_token: u32,
-    /// Raw CPU-to-GPU transfer bytes proved by the graph-value plan.
+    /// Raw CPU-to-GPU upload bytes. Native frontier imports do not upload a CPU raster.
     pub upload_bytes: u64,
     /// Padded GPU-to-CPU readback bytes that completed.
     pub readback_bytes: u64,
@@ -1398,6 +1443,14 @@ pub struct ExportJobVisualDiagnostics {
     pub heterogeneous_terminal_failures: u64,
     /// Effect preflight observations with an exact CPU implementation; not executed routes.
     pub cpu_compatible_effect_checks: u64,
+    /// Largest compositor active charge among the preflighted progressive
+    /// frames, when all selected graphs permit independent CPU owners.
+    /// Deferred Source requests and the owners' combined grants are separate.
+    #[serde(default)]
+    pub independent_cpu_materialization_peak_bytes: Option<u64>,
+    /// Number of independent native CPU output ranges actually dispatched.
+    #[serde(default)]
+    pub independent_cpu_ranges: u32,
     /// Aggregate completed CPU-to-GPU bytes.
     pub heterogeneous_upload_bytes: u64,
     /// Aggregate completed GPU-to-CPU readback bytes.
@@ -1456,6 +1509,8 @@ pub enum ExportResidentEncodeBlocker {
     ResourceGrant,
     /// Requested QC needs a decoded delivery-picture observation before publication.
     BroadcastQcObservationRequired,
+    /// The prepared visual schedule has an ordered CPU complete-image effect.
+    SequentialCpuEffects,
     /// Platform, driver, exact-device conversion, or encoder Session was unavailable.
     BackendUnavailable,
 }
@@ -2474,7 +2529,10 @@ impl ExportPublicationFailure {
 
 enum ProducedArtifactValidation {
     MediaFile(Box<ExportValidationExpectations>),
-    ImageSequence(ImageSequenceValidationContract),
+    ImageSequence {
+        contract: ImageSequenceValidationContract,
+        cpu: mondrian_renderer::TimelineCpuVisualExecutionLease,
+    },
 }
 
 #[derive(Debug)]
@@ -2624,7 +2682,7 @@ fn execute_ffmpeg_export_job(
     let outcome = execute_timeline_export(
         job,
         &job.config.timeline,
-        partial_output.as_path(),
+        TimelineExportOutput::MediaFile(partial_output.as_path()),
         &mut validation_contract,
         cancel,
         execution_gate,
@@ -2822,13 +2880,14 @@ fn execute_professional_delivery_export(
     if let Err(outcome) = preflight_timeline_visual_range_at_resolution(
         &job.config.timeline,
         range,
+        delivery.field_order,
         Resolution {
             width: delivery.resolution.width,
             height: delivery.resolution.height,
         },
         export_color_context,
         cancel,
-        execution_gate,
+        || execution_gate.wait_at_boundary(ExportProgressPhase::Preparing, cancel),
         &mut visual_session,
     ) {
         return outcome;
@@ -3487,12 +3546,12 @@ fn render_professional_picture_essence(
             ExportAlphaMode::FlattenBlack,
             delivery,
             cancel,
-            execution_gate,
+            FrameSchedule::Queue(execution_gate),
             report,
             report_diagnostics,
             visual_session,
             observations,
-            &mut |_index, canvas| {
+            &mut |_index, canvas: &mut Vec<u8>| {
                 let rgba = frame_contract
                     .to_rgba_f32(canvas)
                     .map_err(|error| JobExecutionResult::Failed(error.to_string()))?;
@@ -3928,7 +3987,7 @@ fn execute_image_sequence_export(
             "图像序列当前仅支持 CreateNew 发布；不会递归替换已有目录".to_owned(),
         );
     }
-    let staging = match OwnedPublicationDirectory::create_sibling(
+    let mut staging = match OwnedPublicationDirectory::create_sibling(
         final_output,
         &format!("export-{}", job.id()),
     ) {
@@ -3951,7 +4010,7 @@ fn execute_image_sequence_export(
     let outcome = execute_timeline_export(
         job,
         &job.config.timeline,
-        &output_pattern,
+        TimelineExportOutput::ImageSequence { pattern: &output_pattern, staging: &mut staging },
         &mut validation_contract,
         cancel,
         execution_gate,
@@ -3962,7 +4021,7 @@ fn execute_image_sequence_export(
     if !matches!(outcome, JobExecutionResult::ReversibleWorkCompleted) {
         return outcome;
     }
-    let Some(ProducedArtifactValidation::ImageSequence(validation_contract)) = validation_contract
+    let Some(ProducedArtifactValidation::ImageSequence { contract, cpu }) = validation_contract
     else {
         return JobExecutionResult::Failed(
             "image-sequence export completed without its validation contract".to_owned(),
@@ -3972,7 +4031,7 @@ fn execute_image_sequence_export(
         return JobExecutionResult::Cancelled;
     }
     report(ExportProgress::validating(0.99));
-    if let Err(error) = validate_and_write_manifest(staging.path(), validation_contract, cancel) {
+    if let Err(error) = validate_and_write_manifest(staging.path(), contract, cancel, &cpu) {
         return if cancel.is_canceled() {
             JobExecutionResult::Cancelled
         } else {
@@ -4213,10 +4272,18 @@ impl DecodedVideoLayer {
     }
 }
 
+enum TimelineExportOutput<'a> {
+    MediaFile(&'a Path),
+    ImageSequence {
+        pattern: &'a Path,
+        staging: &'a mut OwnedPublicationDirectory,
+    },
+}
+
 fn execute_timeline_export(
     job: &RenderJob,
     timeline: &TimelineExportSnapshot,
-    output_path: &Path,
+    output: TimelineExportOutput<'_>,
     validation_contract_out: &mut Option<ProducedArtifactValidation>,
     cancel: &ExecutionCancellationToken,
     execution_gate: &service::ExportExecutionGate,
@@ -4224,6 +4291,10 @@ fn execute_timeline_export(
     report_diagnostics: &mut dyn FnMut(ExportJobDiagnostics),
     audio_owner: &mut ExportAudioSourceOwner<'_>,
 ) -> JobExecutionResult {
+    let (output_path, image_staging) = match output {
+        TimelineExportOutput::MediaFile(path) => (path, None),
+        TimelineExportOutput::ImageSequence { pattern, staging } => (pattern, Some(staging)),
+    };
     let mut temp_audio_path_to_cleanup: Option<PathBuf> = None;
     let result = (|| {
         if !execution_gate.wait_at_boundary(ExportProgressPhase::Preparing, cancel) {
@@ -4284,13 +4355,14 @@ fn execute_timeline_export(
         if let Err(outcome) = preflight_timeline_visual_range_at_resolution(
             timeline,
             range,
+            delivery.field_order,
             Resolution {
                 width: delivery.resolution.width,
                 height: delivery.resolution.height,
             },
             export_color_context,
             cancel,
-            execution_gate,
+            || execution_gate.wait_at_boundary(ExportProgressPhase::Preparing, cancel),
             &mut visual_session,
         ) {
             return outcome;
@@ -4400,15 +4472,19 @@ fn execute_timeline_export(
                 }))
             }
             ResolvedExportArtifactEncoding::ImageSequence { format } => {
-                ProducedArtifactValidation::ImageSequence(ImageSequenceValidationContract {
-                    format: *format,
-                    frame_count: range.total_frames,
-                    width,
-                    height,
-                    frame_rate: delivery.frame_rate,
-                    color_space: delivery.color_target.color_space,
-                    alpha_mode: job.config.preset.alpha_mode,
-                })
+                ProducedArtifactValidation::ImageSequence {
+                    contract: ImageSequenceValidationContract {
+                        format: *format,
+                        frame_count: range.total_frames,
+                        width,
+                        height,
+                        frame_rate: delivery.frame_rate,
+                        sample_aspect_ratio: delivery.sample_aspect_ratio,
+                        color_space: delivery.color_target.color_space,
+                        alpha_mode: job.config.preset.alpha_mode,
+                    },
+                    cpu: visual_session.composite_scratch.cpu_visual_execution_lease(),
+                }
             }
             ResolvedExportArtifactEncoding::AudioStems { .. } => {
                 return JobExecutionResult::Failed(
@@ -4421,6 +4497,7 @@ fn execute_timeline_export(
                 );
             }
         };
+        let ordered_effects = visual_session.composite_scratch.has_sequential_render();
         match crate::dynamic_hdr::execute_dynamic_hdr_delivery(
             &dynamic_hdr_delivery,
             &job.config,
@@ -4432,6 +4509,9 @@ fn execute_timeline_export(
             cancel,
         ) {
             Ok(Some(evidence)) => {
+                if let Err(error) = visual_session.composite_scratch.finish_sequential_render() {
+                    return JobExecutionResult::Failed(error.to_string());
+                }
                 if job.config.broadcast_qc.is_some() {
                     return JobExecutionResult::Failed(
                         "broadcast QC requires decoded delivery-picture observation; byte-preserved Dynamic HDR export cannot bypass analysis"
@@ -4449,29 +4529,31 @@ fn execute_timeline_export(
             Ok(None) => {}
             Err(error) => return JobExecutionResult::Failed(error),
         }
-        match try_execute_smart_render(
-            job,
-            timeline,
-            &delivery,
-            range,
-            &audio_input,
-            &validation_contract,
-            output_path,
-            cancel,
-            execution_gate,
-            report,
-        ) {
-            Ok(Some(evidence)) => {
-                report_diagnostics(ExportJobDiagnostics {
-                    audio: audio_analysis,
-                    smart_render: Some(evidence),
-                    ..ExportJobDiagnostics::default()
-                });
-                *validation_contract_out = Some(validation_contract);
-                return JobExecutionResult::ReversibleWorkCompleted;
+        if !ordered_effects {
+            match try_execute_smart_render(
+                job,
+                timeline,
+                &delivery,
+                range,
+                &audio_input,
+                &validation_contract,
+                output_path,
+                cancel,
+                execution_gate,
+                report,
+            ) {
+                Ok(Some(evidence)) => {
+                    report_diagnostics(ExportJobDiagnostics {
+                        audio: audio_analysis,
+                        smart_render: Some(evidence),
+                        ..ExportJobDiagnostics::default()
+                    });
+                    *validation_contract_out = Some(validation_contract);
+                    return JobExecutionResult::ReversibleWorkCompleted;
+                }
+                Ok(None) => {}
+                Err(outcome) => return outcome,
             }
-            Ok(None) => {}
-            Err(outcome) => return outcome,
         }
         visual_session.visual_diagnostics.resident_encode_admission_attempts = visual_session
             .visual_diagnostics
@@ -4479,6 +4561,8 @@ fn execute_timeline_export(
             .saturating_add(1);
         let resident_qualification = if job.config.broadcast_qc.is_some() {
             Err(ExportResidentEncodeBlocker::BroadcastQcObservationRequired)
+        } else if ordered_effects {
+            Err(ExportResidentEncodeBlocker::SequentialCpuEffects)
         } else {
             qualify_resident_video_export(
                 timeline,
@@ -4582,28 +4666,27 @@ fn execute_timeline_export(
             | ResolvedExportArtifactEncoding::AudioStems { .. }
             | ResolvedExportArtifactEncoding::ProfessionalDelivery { .. } => None,
         };
-        if let Some((format, image_contract)) = image_encoding
-            && image_contract.adapter == ImageSequenceEncoderAdapter::NativeTiffFloat
+        if let Some((_, image_contract)) = image_encoding
+            && image_contract.adapter == ImageSequenceEncoderAdapter::NativeFrame
+            && let ProducedArtifactValidation::ImageSequence { contract: image_validation, .. } =
+                &validation_contract
         {
-            let Some(directory) = output_path.parent() else {
+            let Some(staging) = image_staging else {
                 return JobExecutionResult::Failed(
-                    "native image-sequence output pattern has no parent directory".to_owned(),
+                    "native image sequence requires an owned staging directory".to_owned(),
                 );
             };
             let outcome = write_native_image_sequence_frames(
-                directory,
-                format,
+                staging,
+                *image_validation,
                 timeline,
                 range,
-                width,
-                height,
-                job.config.preset.alpha_mode,
                 &delivery,
                 cancel,
                 execution_gate,
                 report,
                 report_diagnostics,
-                &mut visual_session,
+                visual_session,
                 ExportRenderObservations {
                     broadcast_qc_profile: job.config.broadcast_qc.as_ref(),
                     initial_diagnostics: ExportRenderInitialDiagnostics {
@@ -4966,7 +5049,7 @@ fn execute_resident_video_export(
             Ok(context) => context,
             Err(error) => return ResidentExportAttemptOutcome::Failed(error),
         };
-        let frame_contract = export_frame_contract(delivery);
+        let delivery_pixels = ExportDeliveryPixelContract::from_delivery(delivery);
         let total = range.total_frames.max(1);
         let mut submitted = 0_u64;
 
@@ -4988,7 +5071,7 @@ fn execute_resident_video_export(
                 height,
                 ExportAlphaMode::FlattenBlack,
                 root_color_context.clone(),
-                ExportDeliveryPixelContract::new(frame_contract, delivery.legalizer),
+                delivery_pixels,
                 Some(&mut frame_color_counts),
                 Some(&mut frame_stage_diagnostics),
                 Some(&mut frame_composite_diagnostics),
@@ -5849,6 +5932,14 @@ impl Drop for ExportAudioTempFile {
     }
 }
 
+fn export_audio_chunk_frames(sample_rate: u32) -> usize {
+    (sample_rate as usize / 5).clamp(1_024, 16_384)
+}
+
+fn stem_pcm_progress(ratio: f32) -> ExportProgress {
+    ExportProgress::preparing((0.02 + 0.70 * ratio).clamp(0.02, 0.72))
+}
+
 fn prepare_timeline_audio_delivery(
     timeline: &TimelineExportSnapshot,
     prepared_audio: &PreparedTimelineAudioOutputSnapshot,
@@ -5972,9 +6063,8 @@ fn render_audio_stems_to_pcm_f32(
 ) -> Result<Vec<RenderedAudioStemPcm>, JobExecutionResult> {
     struct ActiveStemPcm {
         path: PathBuf,
-        guard: ExportAudioTempFile,
         writer: BufWriter<std::fs::File>,
-        delivery: ExportAudioDelivery,
+        guard: ExportAudioTempFile,
         loudness: AudioLoudnessAnalyzer,
     }
 
@@ -5985,184 +6075,139 @@ fn render_audio_stems_to_pcm_f32(
     let resource_grant = execution_gate.resource_policy().audio_runtime_grant;
     let native_child_settlement = execution_gate.native_child_settlement_registrar();
 
-    // Measure without retaining other Runtimes, then partition the original
-    // job grant. Each live Runtime must admit dynamic overlap in its own slice.
-    let mut footprints = Vec::new();
-    let mut aggregate = AudioRuntimeResourceFootprint::default();
-    for output in prepared_audio.outputs() {
-        let delivery = prepare_timeline_audio_delivery(
-            timeline,
-            output,
-            range,
-            sample_rate,
-            channel_layout,
-            &cache,
-            resource_grant,
-            execution_gate.audio_processor_resolver(),
-            native_child_settlement.as_ref(),
-        )
-        .map_err(JobExecutionResult::Failed)?;
-        let footprint = delivery.resource_footprint();
-        aggregate = add_audio_runtime_footprint(aggregate, footprint).ok_or_else(|| {
-            JobExecutionResult::Failed(
-                "audio-stem aggregate Runtime footprint exceeds addressable capacity".to_owned(),
+    let batches = if prepared_audio.output_count() == 1 {
+        // The only Runtime admits its full footprint against the job grant
+        // during preparation. Measuring it separately would create a second
+        // native instance without changing the grant.
+        vec![vec![resource_grant]]
+    } else {
+        // Measure each Output before allocating disjoint grants to batches.
+        let mut footprints = Vec::with_capacity(prepared_audio.output_count());
+        for output in prepared_audio.outputs() {
+            if !execution_gate.wait_at_boundary(ExportProgressPhase::Preparing, cancel) {
+                return Err(JobExecutionResult::Cancelled);
+            }
+            let delivery = prepare_timeline_audio_delivery(
+                timeline,
+                output,
+                range,
+                sample_rate,
+                channel_layout,
+                &cache,
+                resource_grant,
+                execution_gate.audio_processor_resolver(),
+                native_child_settlement.as_ref(),
             )
-        })?;
-        validate_audio_runtime_footprint_grant(aggregate, resource_grant)
             .map_err(JobExecutionResult::Failed)?;
-        footprints.push(footprint);
-    }
-    let grants =
-        partition_stem_grants(&footprints, resource_grant).map_err(JobExecutionResult::Failed)?;
+            footprints.push(delivery.resource_footprint());
+        }
+        batch_stem_grants(&footprints, resource_grant).map_err(JobExecutionResult::Failed)?
+    };
 
     let (start_sample, total_samples) =
         timeline_audio_sample_range(range, sample_rate).map_err(JobExecutionResult::Failed)?;
-    let mut active = Vec::with_capacity(grants.len());
-    for (output, resource_grant) in prepared_audio.outputs().zip(grants) {
-        if !execution_gate.wait_at_boundary(ExportProgressPhase::Preparing, cancel) {
-            return Err(JobExecutionResult::Cancelled);
-        }
-        let temp = tempfile::Builder::new()
-            .prefix("mondrian-export-stem-")
-            .suffix(".f32")
-            .tempfile()
-            .map_err(|error| {
-                JobExecutionResult::Failed(format!(
-                    "failed to allocate stem PCM temporary file: {error}"
-                ))
-            })?;
-        let path = temp.path().to_path_buf();
-        drop(temp);
-        let guard = ExportAudioTempFile::armed(&path);
-        let file = std::fs::File::create(&path).map_err(|error| {
-            JobExecutionResult::Failed(format!(
-                "failed to create stem PCM temporary file {}: {error}",
-                path.display()
-            ))
-        })?;
-        let delivery = prepare_timeline_audio_delivery(
-            timeline,
-            output,
-            range,
-            sample_rate,
-            channel_layout,
-            &cache,
-            resource_grant,
-            execution_gate.audio_processor_resolver(),
-            native_child_settlement.as_ref(),
-        )
-        .map_err(JobExecutionResult::Failed)?;
-        let mut delivery = ExportAudioDelivery::new(delivery, cancel).map_err(|error| {
-            if cancel.is_canceled() {
-                JobExecutionResult::Cancelled
-            } else {
-                JobExecutionResult::Failed(error)
-            }
-        })?;
-        delivery.enter_state(start_sample, cancel).map_err(|error| {
-            if cancel.is_canceled() {
-                return JobExecutionResult::Cancelled;
-            }
-            JobExecutionResult::Failed(format!(
-                "failed to enter audio-stem continuity state: {error}"
-            ))
-        })?;
-        let loudness =
-            AudioLoudnessAnalyzer::new(sample_rate, channel_layout).map_err(|error| {
-                JobExecutionResult::Failed(format!(
-                    "audio-stem loudness/true-peak contract is unavailable: {error}"
-                ))
-            })?;
-        active.push(ActiveStemPcm {
-            path,
-            guard,
-            writer: BufWriter::new(file),
-            delivery,
-            loudness,
-        });
-    }
-
     let channels = channel_layout.channel_count();
-    let chunk_frames_target = (sample_rate as usize / 5).clamp(1_024, 16_384);
-    let mut pcm = vec![0.0_f32; chunk_frames_target * channels];
-    let mut sample_bytes = Vec::<u8>::with_capacity(chunk_frames_target * channels * 4);
-    let mut rendered_samples = 0usize;
+    let chunk_frames_target = export_audio_chunk_frames(sample_rate);
     let cache_window_frames = usize::try_from(sample_rate)
         .unwrap_or(usize::MAX)
         .saturating_mul(EXPORT_AUDIO_SOURCE_WINDOW_SECONDS)
         .max(1);
     let cache_window_frames_i64 = i64::try_from(cache_window_frames).unwrap_or(i64::MAX);
-    while rendered_samples < total_samples {
-        if !execution_gate.wait_at_boundary(ExportProgressPhase::Preparing, cancel) {
-            return Err(JobExecutionResult::Cancelled);
-        }
-        let rendered_samples_i64 = i64::try_from(rendered_samples).map_err(|_| {
-            JobExecutionResult::Failed("audio-stem sample position exceeds i64".to_owned())
-        })?;
-        let chunk_start = start_sample.checked_add(rendered_samples_i64).ok_or_else(|| {
-            JobExecutionResult::Failed("audio-stem sample position exceeds i64".to_owned())
-        })?;
-        let frames_to_cache_boundary = usize::try_from(
-            cache_window_frames_i64 - chunk_start.rem_euclid(cache_window_frames_i64),
-        )
-        .unwrap_or(usize::MAX)
-        .max(1);
-        let chunk_frames = (total_samples - rendered_samples)
-            .min(chunk_frames_target)
-            .min(frames_to_cache_boundary)
-            .max(1);
-        let chunk_samples = chunk_frames * channels;
-        for stem in &mut active {
-            stem.delivery
-                .render_into_cancellable(
-                    AudioRenderRequest {
-                        transport_activity: Some(mondrian_core::TimelineTransportActivity::Playing),
-                        start_sample: chunk_start,
-                        frames: chunk_frames,
-                    },
-                    &mut pcm[..chunk_samples],
-                    cancel,
-                )
+
+    let mut outputs = prepared_audio.outputs();
+    let mut rendered = Vec::with_capacity(prepared_audio.output_count());
+    for grants in batches {
+        let mut active = Vec::with_capacity(grants.len());
+        let mut deliveries = Vec::with_capacity(grants.len());
+        for resource_grant in grants {
+            let output = outputs.next().expect("one grant per selected stem Output");
+            if !execution_gate.wait_at_boundary(ExportProgressPhase::Preparing, cancel) {
+                return Err(JobExecutionResult::Cancelled);
+            }
+            let (file, path) = tempfile::Builder::new()
+                .prefix("mondrian-export-stem-")
+                .suffix(".f32")
+                .tempfile()
+                .and_then(|file| file.keep().map_err(|error| error.error))
                 .map_err(|error| {
-                    if cancel.is_canceled() {
-                        JobExecutionResult::Cancelled
-                    } else {
-                        JobExecutionResult::Failed(format!(
-                            "audio-stem Program execution failed: {error}"
-                        ))
-                    }
+                    JobExecutionResult::Failed(format!(
+                        "failed to create stem PCM temporary file: {error}"
+                    ))
                 })?;
-            stem.loudness.observe_interleaved(&pcm[..chunk_samples]).map_err(|error| {
+            let guard = ExportAudioTempFile::armed(&path);
+            let writer = BufWriter::new(file);
+            let delivery = prepare_timeline_audio_delivery(
+                timeline,
+                output,
+                range,
+                sample_rate,
+                channel_layout,
+                &cache,
+                resource_grant,
+                execution_gate.audio_processor_resolver(),
+                native_child_settlement.as_ref(),
+            )
+            .map_err(JobExecutionResult::Failed)?;
+            let mut delivery = ExportAudioDelivery::new(delivery, cancel).map_err(|error| {
+                if cancel.is_canceled() {
+                    JobExecutionResult::Cancelled
+                } else {
+                    JobExecutionResult::Failed(error)
+                }
+            })?;
+            delivery.enter_state(start_sample, cancel).map_err(|error| {
+                if cancel.is_canceled() {
+                    return JobExecutionResult::Cancelled;
+                }
                 JobExecutionResult::Failed(format!(
-                    "audio-stem loudness/true-peak analysis failed: {error}"
+                    "failed to enter audio-stem continuity state: {error}"
                 ))
             })?;
-            sample_bytes.clear();
-            for sample in &pcm[..chunk_samples] {
-                sample_bytes.extend_from_slice(&sample.to_le_bytes());
-            }
-            stem.writer.write_all(&sample_bytes).map_err(|error| {
-                JobExecutionResult::Failed(format!("failed to write stem PCM: {error}"))
-            })?;
+            let loudness =
+                AudioLoudnessAnalyzer::new(sample_rate, channel_layout).map_err(|error| {
+                    JobExecutionResult::Failed(format!(
+                        "audio-stem loudness/true-peak contract is unavailable: {error}"
+                    ))
+                })?;
+            active.push(ActiveStemPcm { path, guard, writer, loudness });
+            deliveries.push(delivery);
         }
-        rendered_samples += chunk_frames;
-        let ratio = rendered_samples as f32 / total_samples.max(1) as f32;
-        report(ExportProgress::preparing(
-            (0.02 + 0.70 * ratio).clamp(0.02, 0.72),
-        ));
-    }
 
-    let mut rendered = Vec::with_capacity(active.len());
-    for mut stem in active {
-        stem.writer.flush().map_err(|error| {
-            JobExecutionResult::Failed(format!("failed to flush stem PCM: {error}"))
-        })?;
-        let loudness = stem.loudness.finish().map_err(|error| {
-            JobExecutionResult::Failed(format!(
-                "failed to finish audio-stem loudness/true-peak analysis: {error}"
-            ))
-        })?;
-        rendered.push(RenderedAudioStemPcm { path: stem.path, _guard: stem.guard, loudness });
+        let batch_size = active.len();
+        audio_pcm::Plan {
+            start: start_sample,
+            frames: total_samples,
+            block: chunk_frames_target,
+            channels,
+            cache_window: Some(cache_window_frames_i64),
+        }
+        .render(
+            &mut deliveries,
+            execution_gate,
+            cancel,
+            |index, pcm| {
+                let stem = &mut active[index];
+                audio_pcm::write_block(&mut stem.writer, &mut stem.loudness, pcm)
+            },
+            |completed| {
+                let fraction = completed as f32 / total_samples as f32;
+                let ratio = (rendered.len() as f32 + batch_size as f32 * fraction)
+                    / prepared_audio.output_count() as f32;
+                report(stem_pcm_progress(ratio));
+            },
+        )?;
+
+        for mut stem in active {
+            stem.writer.flush().map_err(|error| {
+                JobExecutionResult::Failed(format!("failed to flush stem PCM: {error}"))
+            })?;
+            let loudness = stem.loudness.finish().map_err(|error| {
+                JobExecutionResult::Failed(format!(
+                    "failed to finish audio-stem loudness/true-peak analysis: {error}"
+                ))
+            })?;
+            rendered.push(RenderedAudioStemPcm { path: stem.path, _guard: stem.guard, loudness });
+        }
     }
     Ok(rendered)
 }
@@ -6249,63 +6294,30 @@ fn render_timeline_audio_to_pcm_f32(
             return JobExecutionResult::Failed(format!("进入导出音频连续性状态失败: {error}"));
         }
 
-        let chunk_frames_target = (sample_rate as usize / 5).clamp(1024, 16_384);
+        let chunk_frames_target = export_audio_chunk_frames(sample_rate);
         let mut writer = BufWriter::new(file);
-        let mut rendered_samples = 0usize;
         let channels = channel_layout.channel_count();
-        let mut sample_bytes = Vec::<u8>::with_capacity(chunk_frames_target * channels * 4);
-        let mut pcm = vec![0.0_f32; chunk_frames_target * channels];
-
-        while rendered_samples < total_samples {
-            if !execution_gate.wait_at_boundary(ExportProgressPhase::Preparing, cancel) {
-                return JobExecutionResult::Cancelled;
-            }
-
-            let remaining = total_samples - rendered_samples;
-            let chunk_frames = remaining.min(chunk_frames_target).max(1);
-            let rendered_samples_i64 = match i64::try_from(rendered_samples) {
-                Ok(value) => value,
-                Err(_) => {
-                    return JobExecutionResult::Failed("导出音频样本位置超出支持范围".to_owned());
-                }
-            };
-            let chunk_start = match start_sample.checked_add(rendered_samples_i64) {
-                Some(value) => value,
-                None => {
-                    return JobExecutionResult::Failed("导出音频样本位置超出支持范围".to_owned());
-                }
-            };
-            let chunk_samples = chunk_frames * channels;
-            if let Err(error) = delivery.render_into_cancellable(
-                AudioRenderRequest {
-                    transport_activity: Some(mondrian_core::TimelineTransportActivity::Playing),
-                    start_sample: chunk_start,
-                    frames: chunk_frames,
-                },
-                &mut pcm[..chunk_samples],
-                cancel,
-            ) {
-                if cancel.is_canceled() {
-                    return JobExecutionResult::Cancelled;
-                }
-                return JobExecutionResult::Failed(format!("执行导出音频 Program 失败: {error}"));
-            }
-            if let Err(error) = loudness.observe_interleaved(&pcm[..chunk_samples]) {
-                return JobExecutionResult::Failed(format!("导出音频响度/真峰值分析失败: {error}"));
-            }
-            sample_bytes.clear();
-            sample_bytes.reserve(chunk_samples * 4);
-            for sample in &pcm[..chunk_samples] {
-                sample_bytes.extend_from_slice(&sample.to_le_bytes());
-            }
-            if let Err(err) = writer.write_all(&sample_bytes) {
-                return JobExecutionResult::Failed(format!("写入临时音频文件失败: {}", err));
-            }
-
-            rendered_samples += chunk_frames;
-            let ratio = rendered_samples as f32 / total_samples as f32;
-            let progress = (0.02 + 0.14 * ratio).clamp(0.02, 0.16);
-            report(ExportProgress::preparing(progress));
+        let result = audio_pcm::Plan {
+            start: start_sample,
+            frames: total_samples,
+            block: chunk_frames_target,
+            channels,
+            cache_window: None,
+        }
+        .render(
+            std::slice::from_mut(&mut delivery),
+            execution_gate,
+            cancel,
+            |_, pcm| audio_pcm::write_block(&mut writer, &mut loudness, pcm),
+            |rendered| {
+                let ratio = rendered as f32 / total_samples as f32;
+                report(ExportProgress::preparing(
+                    (0.02 + 0.14 * ratio).clamp(0.02, 0.16),
+                ));
+            },
+        );
+        if let Err(error) = result {
+            return error;
         }
 
         if let Err(err) = writer.flush() {
@@ -6408,47 +6420,20 @@ impl AudioDecodedSource for ExportDecodedAudioSource {
 fn preflight_timeline_visual_range_at_resolution(
     timeline: &TimelineExportSnapshot,
     range: TimelineRenderRange,
+    field_order: mondrian_core::timeline_data::FieldOrder,
     root_resolution: Resolution,
     root_color_context: ProgramColorContext,
     cancel: &ExecutionCancellationToken,
-    execution_gate: &service::ExportExecutionGate,
+    mut allow_next_frame: impl FnMut() -> bool,
     visual_session: &mut ExportVisualRenderSession,
 ) -> Result<(), JobExecutionResult> {
-    if visual_session.route_contracts_sealed {
-        return preflight_timeline_visual_range_once(
-            timeline,
-            range,
-            root_resolution,
-            root_color_context,
-            cancel,
-            execution_gate,
-            visual_session,
-        );
-    }
-    preflight_timeline_visual_range_once(
-        timeline,
-        range,
-        root_resolution,
-        root_color_context,
-        cancel,
-        execution_gate,
-        visual_session,
-    )?;
-    visual_session.route_contracts_sealed = true;
-    Ok(())
-}
-
-fn preflight_timeline_visual_range_once(
-    timeline: &TimelineExportSnapshot,
-    range: TimelineRenderRange,
-    root_resolution: Resolution,
-    root_color_context: ProgramColorContext,
-    cancel: &ExecutionCancellationToken,
-    execution_gate: &service::ExportExecutionGate,
-    visual_session: &mut ExportVisualRenderSession,
-) -> Result<(), JobExecutionResult> {
+    let mut sequential = mondrian_effects::EffectSequentialRenderPreflight::default();
+    let mut independent_cpu_peak = (range.total_frames > 1
+        && field_order == mondrian_core::timeline_data::FieldOrder::Progressive)
+        .then_some(0_u64);
+    let mut direct_cpu_range = range.total_frames >= native_image_ranges::MIN_FRAMES;
     for index in 0..range.total_frames {
-        if !execution_gate.wait_at_boundary(ExportProgressPhase::Preparing, cancel) {
+        if !allow_next_frame() {
             return Err(JobExecutionResult::Cancelled);
         }
         let progressive_position = || {
@@ -6456,9 +6441,7 @@ fn preflight_timeline_visual_range_once(
                 .evaluation_frame(index)
                 .map(|frame| FramePosition::new(frame, timeline.sequence.time_base()))
         };
-        let positions = if timeline.sequence.settings.field_order
-            == mondrian_core::timeline_data::FieldOrder::Progressive
-        {
+        let positions = if field_order == mondrian_core::timeline_data::FieldOrder::Progressive {
             [
                 Some(progressive_position().map_err(JobExecutionResult::Failed)?),
                 None,
@@ -6487,6 +6470,7 @@ fn preflight_timeline_visual_range_once(
                 root_resolution,
                 root_color_context.clone(),
                 TimelineVisualExecutionIntent::Export,
+                Some(&mut sequential),
             )
             .map_err(|reason| {
                 if cancel.is_canceled() {
@@ -6500,6 +6484,21 @@ fn preflight_timeline_visual_range_once(
             let materialization_bytes = closure
                 .conservative_cpu_materialization_active_bytes()
                 .map_err(|error| JobExecutionResult::Failed(error.to_string()))?;
+            independent_cpu_peak = independent_cpu_peak
+                .filter(|_| {
+                    closure.nodes().iter().all(|node| node.evaluation().payload().is_empty())
+                        && closure.permits_independent_cpu_owners()
+                })
+                .map(|peak| peak.max(materialization_bytes));
+            direct_cpu_range = direct_cpu_range
+                && independent_cpu_peak.is_some()
+                && native_image_ranges::direct_cpu_filter(&closure)
+                && !(visual_session.resource_policy.opportunistic_gpu_acceleration
+                    && prepared_export_visual_closure_supports_gpu(
+                        &closure,
+                        &timeline.media,
+                        &mut visual_session.composite_scratch,
+                    ));
             visual_session
                 .composite_scratch
                 .admit_cpu_active_working_set(
@@ -6516,6 +6515,17 @@ fn preflight_timeline_visual_range_once(
             }
         }
     }
+    let sequential = sequential
+        .seal()
+        .map_err(|error| JobExecutionResult::Failed(error.to_string()))?;
+    visual_session
+        .composite_scratch
+        .begin_sequential_render(sequential)
+        .map_err(|error| JobExecutionResult::Failed(error.to_string()))?;
+    visual_session.route_contracts_sealed = true;
+    visual_session.visual_diagnostics.independent_cpu_materialization_peak_bytes =
+        independent_cpu_peak;
+    visual_session.direct_cpu_range = direct_cpu_range;
     Ok(())
 }
 
@@ -6553,12 +6563,12 @@ fn write_timeline_frames(
         alpha_mode,
         delivery,
         cancel,
-        execution_gate,
+        FrameSchedule::Queue(execution_gate),
         report,
         report_diagnostics,
         visual_session,
         observations,
-        &mut |_index, canvas| {
+        &mut |_index, canvas: &mut Vec<u8>| {
             let owned = std::mem::take(canvas);
             match child.write_owned(owned, cancel) {
                 Ok(returned) => {
@@ -6573,39 +6583,73 @@ fn write_timeline_frames(
 
 #[allow(clippy::too_many_arguments)]
 fn write_native_image_sequence_frames(
-    directory: &Path,
-    format: crate::preset::ImageSequenceFormat,
+    staging: &mut OwnedPublicationDirectory,
+    contract: ImageSequenceValidationContract,
     timeline: &TimelineExportSnapshot,
     range: TimelineRenderRange,
-    width: u32,
-    height: u32,
-    alpha_mode: ExportAlphaMode,
     delivery: &ResolvedExportDeliveryContract,
     cancel: &ExecutionCancellationToken,
     execution_gate: &service::ExportExecutionGate,
     report: &mut dyn FnMut(ExportProgress),
     report_diagnostics: &mut dyn FnMut(ExportJobDiagnostics),
-    visual_session: &mut ExportVisualRenderSession,
+    mut visual_session: ExportVisualRenderSession,
     observations: ExportRenderObservations<'_>,
 ) -> JobExecutionResult {
-    let frame_contract = export_frame_contract(delivery);
-    render_timeline_frames_with_sink(
-        timeline,
-        range,
-        width,
-        height,
-        alpha_mode,
-        delivery,
-        cancel,
-        execution_gate,
-        report,
-        report_diagnostics,
-        visual_session,
+    if let Some(plan) = native_image_ranges::Plan::admit(
+        &visual_session,
+        contract,
+        export_frame_contract(delivery),
         observations,
-        &mut |index, canvas| {
-            let path = directory.join(frame_file_name(index, format));
-            write_native_tiff_float_frame(&path, width, height, alpha_mode, frame_contract, canvas)
-                .map_err(JobExecutionResult::Failed)
+    ) {
+        return plan.render(
+            staging,
+            contract,
+            timeline,
+            range,
+            delivery,
+            cancel,
+            execution_gate,
+            report,
+            report_diagnostics,
+            visual_session,
+            observations,
+        );
+    }
+    let policy = visual_session.resource_policy;
+    let encode_ahead_bytes =
+        if range.total_frames > 1 && policy.cpu_visual_execution.worker_threads() > 1 {
+            policy.image_encode_ahead_bytes
+        } else {
+            0
+        };
+    let directory = staging.path().to_owned();
+    native_image_sink::with_native_image_sink(
+        native_image_sink::NativeImageDestination {
+            directory: &directory,
+            frame_indices: 0..range.total_frames,
+            on_written: &mut |name| staging.schedule_file_sync(name),
+        },
+        contract,
+        export_frame_contract(delivery),
+        cancel,
+        visual_session.composite_scratch.cpu_visual_execution_lease(),
+        encode_ahead_bytes,
+        |sink| {
+            render_timeline_frames_with_sink(
+                timeline,
+                range,
+                contract.width,
+                contract.height,
+                contract.alpha_mode,
+                delivery,
+                cancel,
+                FrameSchedule::Queue(execution_gate),
+                report,
+                report_diagnostics,
+                &mut visual_session,
+                observations,
+                sink,
+            )
         },
     )
 }
@@ -6626,9 +6670,25 @@ struct ExportRenderObservations<'a> {
 struct ExportDeliveryPixelContract {
     frame: ExportFrameContract,
     legalizer: SignalLegalizer,
+    associated_alpha: bool,
 }
 
-type ExportFrameSink<'a> = dyn FnMut(u64, &mut Vec<u8>) -> Result<(), JobExecutionResult> + 'a;
+trait ExportFrameSink {
+    fn write(&mut self, index: u64, canvas: &mut Vec<u8>) -> Result<(), JobExecutionResult>;
+
+    fn drain(&mut self) -> Result<(), JobExecutionResult> {
+        Ok(())
+    }
+}
+
+impl<F> ExportFrameSink for F
+where
+    F: FnMut(u64, &mut Vec<u8>) -> Result<(), JobExecutionResult>,
+{
+    fn write(&mut self, index: u64, canvas: &mut Vec<u8>) -> Result<(), JobExecutionResult> {
+        self(index, canvas)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ResidentVideoExportPlan {
@@ -6777,13 +6837,44 @@ fn qualify_resident_video_export(
 }
 
 impl ExportDeliveryPixelContract {
-    const fn new(frame: ExportFrameContract, legalizer: SignalLegalizer) -> Self {
-        Self { frame, legalizer }
+    fn from_delivery(delivery: &ResolvedExportDeliveryContract) -> Self {
+        let frame = export_frame_contract(delivery);
+        let associated_alpha = matches!(
+            delivery.artifact,
+            ResolvedExportArtifactEncoding::ImageSequence { format }
+                if image_sequence_uses_associated_alpha(format, frame)
+        );
+        Self {
+            frame,
+            legalizer: delivery.legalizer,
+            associated_alpha,
+        }
     }
 
     const fn unmodified(frame: ExportFrameContract) -> Self {
-        Self::new(frame, SignalLegalizer::Off)
+        Self {
+            frame,
+            legalizer: SignalLegalizer::Off,
+            associated_alpha: false,
+        }
     }
+
+    fn pack_float(
+        self,
+        rgba: &[f32],
+        alpha: ColorFrameAlpha,
+    ) -> Result<Vec<u8>, crate::frame_contract::ExportFramePackingError> {
+        if self.associated_alpha {
+            ExportFrameContract::pack_associated_gbra_f32(rgba, alpha)
+        } else {
+            self.frame.pack_rgba_f32(rgba)
+        }
+    }
+}
+
+enum FrameSchedule<'a> {
+    Queue(&'a service::ExportExecutionGate),
+    Independent(&'a native_image_ranges::Owner),
 }
 
 fn render_timeline_frames_with_sink(
@@ -6794,14 +6885,15 @@ fn render_timeline_frames_with_sink(
     alpha_mode: ExportAlphaMode,
     delivery: &ResolvedExportDeliveryContract,
     cancel: &ExecutionCancellationToken,
-    execution_gate: &service::ExportExecutionGate,
+    schedule: FrameSchedule<'_>,
     report: &mut dyn FnMut(ExportProgress),
     report_diagnostics: &mut dyn FnMut(ExportJobDiagnostics),
     visual_session: &mut ExportVisualRenderSession,
     observations: ExportRenderObservations<'_>,
-    write_frame: &mut ExportFrameSink<'_>,
+    sink: &mut impl ExportFrameSink,
 ) -> JobExecutionResult {
-    let frame_contract = export_frame_contract(delivery);
+    let delivery_pixels = ExportDeliveryPixelContract::from_delivery(delivery);
+    let frame_contract = delivery_pixels.frame;
     let root_color_context = match resolved_export_color_context(timeline, delivery) {
         Ok(context) => context,
         Err(error) => return JobExecutionResult::Failed(error),
@@ -6829,14 +6921,26 @@ fn render_timeline_frames_with_sink(
         Err(error) => return JobExecutionResult::Failed(error),
     };
 
-    for index in 0..total {
-        if !execution_gate.wait_at_boundary(ExportProgressPhase::Rendering, cancel) {
+    let indices = match schedule {
+        FrameSchedule::Queue(_) => 0..total,
+        FrameSchedule::Independent(owner) => owner.indices.clone(),
+    };
+    for index in indices {
+        let boundary = match schedule {
+            FrameSchedule::Queue(gate) => {
+                gate.wait_at_boundary_before_yield(ExportProgressPhase::Rendering, cancel, || {
+                    sink.drain()
+                })
+            }
+            FrameSchedule::Independent(owner) => owner.before_frame(sink),
+        };
+        if let Err(outcome) = boundary {
             finish_incomplete_export_broadcast_qc(
                 &mut broadcast_qc,
                 &mut diagnostics,
                 report_diagnostics,
             );
-            return JobExecutionResult::Cancelled;
+            return outcome;
         }
 
         let mut frame_color_counts = InputColorResolutionSourceCounts::default();
@@ -6859,7 +6963,7 @@ fn render_timeline_frames_with_sink(
                     height,
                     alpha_mode,
                     root_color_context.clone(),
-                    ExportDeliveryPixelContract::new(frame_contract, delivery.legalizer),
+                    delivery_pixels,
                     &mut canvas,
                     Some(&mut frame_color_counts),
                     Some(&mut frame_stage_diagnostics),
@@ -6888,7 +6992,7 @@ fn render_timeline_frames_with_sink(
                     height,
                     alpha_mode,
                     root_color_context.clone(),
-                    ExportDeliveryPixelContract::new(frame_contract, delivery.legalizer),
+                    delivery_pixels,
                     &mut first_field_canvas,
                     Some(&mut frame_color_counts),
                     Some(&mut frame_stage_diagnostics),
@@ -6906,7 +7010,7 @@ fn render_timeline_frames_with_sink(
                             height,
                             alpha_mode,
                             root_color_context.clone(),
-                            ExportDeliveryPixelContract::new(frame_contract, delivery.legalizer),
+                            delivery_pixels,
                             &mut second_field_canvas,
                             Some(&mut frame_color_counts),
                             Some(&mut frame_stage_diagnostics),
@@ -6990,13 +7094,7 @@ fn render_timeline_frames_with_sink(
             }
         }
 
-        if let ResolvedExportArtifactEncoding::ImageSequence { format } = delivery.artifact
-            && let Err(error) =
-                validate_image_sequence_frame_samples(format, frame_contract, &canvas)
-        {
-            return JobExecutionResult::Failed(error);
-        }
-        if let Err(outcome) = write_frame(index, &mut canvas) {
+        if let Err(outcome) = sink.write(index, &mut canvas) {
             finish_incomplete_export_broadcast_qc(
                 &mut broadcast_qc,
                 &mut diagnostics,
@@ -7005,10 +7103,25 @@ fn render_timeline_frames_with_sink(
             return outcome;
         }
 
-        let rendered = index + 1;
-        let ratio = rendered as f32 / total as f32;
-        let progress = (0.18 + 0.72 * ratio).clamp(0.18, 0.92);
-        report(ExportProgress::rendering(progress, rendered, total));
+        report(frame_progress(index + 1, total));
+    }
+
+    if let Err(outcome) = sink.drain() {
+        finish_incomplete_export_broadcast_qc(
+            &mut broadcast_qc,
+            &mut diagnostics,
+            report_diagnostics,
+        );
+        return outcome;
+    }
+
+    if let Err(error) = visual_session.composite_scratch.finish_sequential_render() {
+        finish_incomplete_export_broadcast_qc(
+            &mut broadcast_qc,
+            &mut diagnostics,
+            report_diagnostics,
+        );
+        return JobExecutionResult::Failed(error.to_string());
     }
 
     if let Some(session) = broadcast_qc.take() {
@@ -7040,6 +7153,11 @@ fn render_timeline_frames_with_sink(
     }
 
     JobExecutionResult::ReversibleWorkCompleted
+}
+
+fn frame_progress(rendered: u64, total: u64) -> ExportProgress {
+    let ratio = rendered as f32 / total as f32;
+    ExportProgress::rendering((0.18 + 0.72 * ratio).clamp(0.18, 0.92), rendered, total)
 }
 
 fn prepare_export_broadcast_qc(
@@ -7105,6 +7223,18 @@ fn export_output_boundary_from_context(
 ) -> Result<ProgramOutputBoundary, String> {
     ProgramOutputModule::boundary(ProgramOutputRole::Export, color_context)
         .map_err(|error| error.to_string())
+}
+
+fn export_delivery_output_boundary(
+    color_context: &ProgramColorContext,
+    delivery: ExportDeliveryPixelContract,
+) -> Result<ProgramOutputBoundary, String> {
+    let boundary = export_output_boundary_from_context(color_context)?;
+    Ok(if delivery.associated_alpha {
+        boundary.with_linear_association_preserved()
+    } else {
+        boundary
+    })
 }
 
 fn resolved_export_color_context(
@@ -7356,11 +7486,15 @@ enum ResolvedExportTransitionInput {
 struct ResolvedExportTitle {
     frame: CpuColorFrame,
     transform: [f32; 6],
+    // None only for already-executed complete temporal work, whose graph is
+    // replaced by identity before this producer result is composited.
+    source_geometry: Option<mondrian_renderer::BasicTitleRasterMetadata>,
 }
 
 struct ExportVisualRenderSession {
     title_rasterizer: BasicTitleRasterizer,
     decode_context: PreviewDecodeSessionContext,
+    temporal_working_sources: ExportTemporalWorkingSources,
     prepared_visual: PreparedTimelineVisualSnapshot,
     #[cfg(test)]
     reference_visual_programs: Option<PreparedVisualProgramCache>,
@@ -7373,13 +7507,34 @@ struct ExportVisualRenderSession {
     resource_policy: service::ExportExecutionResourcePolicy,
     effect_execution_generation: u64,
     route_contracts_sealed: bool,
+    direct_cpu_range: bool,
 }
 
 impl ExportVisualRenderSession {
+    fn cpu_media_decode_limit(&self, canvas: Resolution) -> Option<Resolution> {
+        // Ordered Preview and Export run the same complete-image graph on the
+        // original media grid. Canvas projection follows Effect execution.
+        (!self.composite_scratch.has_sequential_render()).then_some(canvas)
+    }
+
     fn for_execution_generation(
         effect_execution_generation: u64,
         resource_policy: service::ExportExecutionResourcePolicy,
         prepared_visual: &PreparedTimelineVisualSnapshot,
+    ) -> Result<Self, String> {
+        Self::for_execution_generation_with_resources(
+            effect_execution_generation,
+            resource_policy,
+            prepared_visual,
+            Default::default(),
+        )
+    }
+
+    fn for_execution_generation_with_resources(
+        effect_execution_generation: u64,
+        resource_policy: service::ExportExecutionResourcePolicy,
+        prepared_visual: &PreparedTimelineVisualSnapshot,
+        resources: mondrian_media::PreviewDecodeWorkerResources,
     ) -> Result<Self, String> {
         let program_count = prepared_visual.program_count();
         let retained_bytes = prepared_visual.retained_bytes();
@@ -7403,6 +7558,7 @@ impl ExportVisualRenderSession {
             max_processor_bytes: resource_policy.effect_processor_bytes,
         });
         composite_scratch.reconfigure_cpu_working_set(resource_policy.cpu_composite_working_set);
+        composite_scratch.reconfigure_cpu_execution(resource_policy.cpu_visual_execution);
         composite_scratch.reconfigure_color_execution(resource_policy.cpu_color_processor_capacity);
         let mut gpu_output = ExportGpuExecutionRuntime::default();
         gpu_output.configure(resource_policy);
@@ -7424,7 +7580,14 @@ impl ExportVisualRenderSession {
                 title_fonts,
             )
             .map_err(|error| format!("failed to load frozen Basic Title font closure: {error}"))?,
-            decode_context: PreviewDecodeSessionContext::default(),
+            decode_context: PreviewDecodeSessionContext::bootstrap()
+                .with_worker_resources(resources)
+                .with_decoder_thread_limit(resource_policy.visual_decoder_threads_per_session)
+                .build(),
+            temporal_working_sources: ExportTemporalWorkingSources {
+                max_bytes: resource_policy.temporal_working_source_bytes,
+                retained: VecDeque::new(),
+            },
             prepared_visual: prepared_visual.clone(),
             #[cfg(test)]
             reference_visual_programs: None,
@@ -7437,6 +7600,7 @@ impl ExportVisualRenderSession {
             resource_policy,
             effect_execution_generation,
             route_contracts_sealed: false,
+            direct_cpu_range: false,
         })
     }
 
@@ -7776,6 +7940,7 @@ pub fn export_input_color_resolution_counts_for_frame(
         timeline.sequence.settings.resolution,
         color_context,
         TimelineVisualExecutionIntent::Export,
+        None,
     )?;
     let mut counts = InputColorResolutionSourceCounts::default();
     for node in closure.nodes() {
@@ -7812,7 +7977,8 @@ pub fn export_input_color_resolution_counts_for_frame(
                 | TimelineRenderPlanElement::TimelineGrade(_)
                 | TimelineRenderPlanElement::SolidColor(_)
                 | TimelineRenderPlanElement::BasicTitle(_)
-                | TimelineRenderPlanElement::NestedSequence(_) => {}
+                | TimelineRenderPlanElement::NestedSequence(_)
+                | TimelineRenderPlanElement::RegisteredTransition(_) => {}
             }
         }
     }
@@ -8116,9 +8282,10 @@ fn prepare_export_visual_frame_closure(
     root_resolution: Resolution,
     root_color_context: ProgramColorContext,
     intent: TimelineVisualExecutionIntent,
+    mut sequential: Option<&mut mondrian_effects::EffectSequentialRenderPreflight>,
 ) -> Result<PreparedExportVisualClosure, String> {
     let visual_session = std::cell::RefCell::new(visual_session);
-    prepare_visual_frame_closure(
+    let closure = prepare_visual_frame_closure(
         PreparedVisualFrameClosureRequest {
             root_sequence,
             sequences: &timeline.sequences,
@@ -8175,6 +8342,46 @@ fn prepare_export_visual_frame_closure(
                     .map_err(|error| error.to_string())?
             } else {
                 prepared_frame
+            };
+            let prepared_frame = {
+                let session = &mut **visual_session;
+                let scratch = &session.composite_scratch;
+                let titles = &mut session.title_rasterizer;
+                let mut checkpoint = || {
+                    cancellation
+                        .is_canceled()
+                        .then_some(mondrian_effects::EffectProcessorStopReason::Canceled)
+                };
+                let mut control = mondrian_effects::EffectProcessorControl::new(&mut checkpoint);
+                prepared_frame
+                    .bind_temporal_title_images(_color_context.working_color_space(), |input| {
+                        processor_sources::rasterize_title_wave(
+                            titles,
+                            input,
+                            _color_context.working_color_space(),
+                            &mut |bytes| {
+                                scratch
+                                    .admit_cpu_active_working_set(
+                                        bytes as u64,
+                                        TimelineCpuCompositePrecision::Float32,
+                                    )
+                                    .map_err(|error| {
+                                        mondrian_effects::EffectExecutionError::InputUnavailable {
+                                            reason: error.to_string(),
+                                        }
+                                        .into()
+                                    })
+                            },
+                            &mut control,
+                        )
+                        .map_err(|error| {
+                            mondrian_renderer::TimelineTemporalPreparationError::SourceSampling {
+                                clip_id: input.title().placement.clip_id,
+                                reason: error.to_string(),
+                            }
+                        })
+                    })
+                    .map_err(|error| error.to_string())?
             };
             if prepared_frame.execution_plan().is_empty() {
                 return Ok(PreparedVisualFrameEvaluation::new(
@@ -8237,7 +8444,110 @@ fn prepare_export_visual_frame_closure(
             ))
         },
     )
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    let visual_session = visual_session.into_inner();
+    let scratch = &visual_session.composite_scratch;
+    for node in closure.nodes() {
+        node.admit_cpu_compositing(scratch, sequential.as_deref_mut()).map_err(|error| format!(
+            "Sequence {} frame {} cannot enter the current export compositor after explicit Effect route selection: {error}",
+            node.sequence_id(), node.frame()
+        ))?;
+    }
+    if scratch.has_sequential_render()
+        || (sequential.is_some()
+            && closure.nodes().iter().any(|node| {
+                mondrian_renderer::timeline_plan_requires_continuity(node.evaluation().plan())
+            }))
+    {
+        admit_ordered_export_media(&closure, &timeline.media, scratch)?;
+    }
+    Ok(closure)
+}
+
+/// Account for original-grid sources before decoding or advancing any instance
+/// in this output frame. Root and nested composites each retain their own
+/// deduplicated media set. Only one node's decoder/working sources are live
+/// at a time; already materialized child outputs are in the closure's bound.
+fn admit_ordered_export_media(
+    closure: &PreparedExportVisualClosure,
+    dependencies: &HashMap<AssetId, crate::preset::ExportMediaDependency>,
+    scratch: &TimelineCompositeScratch,
+) -> Result<(), String> {
+    let mut source_peak = 0_u64;
+    for node in closure.nodes() {
+        let mut sources = std::collections::HashSet::new();
+        let mut retained = 0_u64;
+        let mut largest = 0_u64;
+        let mut observe = |media: &TimelineMediaPlan, decode_limit| -> Result<(), String> {
+            let (key, request) = prepare_export_media_decode(
+                dependencies,
+                media,
+                decode_limit,
+                node.color_context(),
+                None,
+                ExportDecodedSourceRoute::CpuWorking,
+            )?;
+            if sources.insert(key) {
+                let (width, height) = mondrian_media::preview::fit_target_size(
+                    request.source_resolution.width,
+                    request.source_resolution.height,
+                    Some(request.decode_resolution.width),
+                    Some(request.decode_resolution.height),
+                );
+                let bytes = u64::from(width)
+                    .checked_mul(u64::from(height))
+                    .and_then(|pixels| pixels.checked_mul(std::mem::size_of::<[f32; 4]>() as u64))
+                    .ok_or("ordered Export source byte estimate overflowed")?;
+                retained = retained
+                    .checked_add(bytes)
+                    .ok_or("ordered Export source byte estimate overflowed")?;
+                largest = largest.max(bytes);
+            }
+            Ok(())
+        };
+        let batches: std::collections::HashSet<_> = node
+            .evaluation()
+            .temporal_batches()
+            .iter()
+            .map(|batch| batch.placement())
+            .collect();
+        for (index, element) in node.evaluation().plan().elements.iter().enumerate() {
+            match element {
+                TimelineRenderPlanElement::Media(media) if !batches.contains(&media.placement) => {
+                    observe(media, export_cpu_media_limit(node, index, None))?;
+                }
+                TimelineRenderPlanElement::CrossDissolve(transition) => {
+                    for input in [&transition.left, &transition.right] {
+                        if let TimelineTransitionInputPlan::Media(media) = input
+                            && !batches.contains(&media.placement)
+                        {
+                            observe(media, None)?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Match the existing producer allowance for decoded RGBA, alpha
+        // normalization and two float color buffers. One buffer is already
+        // charged as retained. This also covers the compositor's source-sized
+        // Effect output and normalization scratch.
+        let peak = largest
+            .checked_mul(3)
+            .and_then(|extra| retained.checked_add(extra))
+            .ok_or("ordered Export source working set overflowed")?;
+        source_peak = source_peak.max(peak);
+    }
+    let active = closure
+        .conservative_cpu_materialization_active_bytes()
+        .map_err(|error| error.to_string())?
+        .checked_add(source_peak)
+        .ok_or("ordered Export active working set overflowed")?;
+    scratch
+        .admit_cpu_active_working_set(active, TimelineCpuCompositePrecision::Float32)
+        .map_err(|error| {
+            format!("ordered Export original media exceeds its CPU working-set grant: {error}")
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8296,6 +8606,7 @@ fn render_sequence_sample_into(
         resolution,
         color_context,
         TimelineVisualExecutionIntent::Export,
+        None,
     )?;
     let materialization_bytes = closure
         .conservative_cpu_materialization_active_bytes()
@@ -8318,6 +8629,7 @@ fn render_sequence_sample_into(
     let gpu_supported = deliverable_or_resident
         && prepared_export_visual_closure_supports_gpu(
             &closure,
+            context.media,
             &mut context.visual_session.composite_scratch,
         );
     let cpu_float_supported = prepared_export_visual_closure_supports_cpu_float(&closure);
@@ -8366,6 +8678,7 @@ fn prepared_export_visual_closure_supports_cpu_float(
 
 fn prepared_export_element_supports_cpu_float(element: &TimelineRenderPlanElement) -> bool {
     match element {
+        TimelineRenderPlanElement::RegisteredTransition(_) => true,
         TimelineRenderPlanElement::Media(media) => {
             compiled_effect_graph_supports_cpu_float(&media.effect_graph)
         }
@@ -8423,6 +8736,7 @@ fn compiled_effect_graph_supports_cpu_float(graph: &mondrian_effects::CompiledEf
 
 fn prepared_export_visual_closure_supports_gpu(
     closure: &PreparedExportVisualClosure,
+    media: &HashMap<AssetId, crate::preset::ExportMediaDependency>,
     scratch: &mut TimelineCompositeScratch,
 ) -> bool {
     closure.nodes().iter().all(|node| {
@@ -8433,12 +8747,13 @@ fn prepared_export_visual_closure_supports_gpu(
                 .plan()
                 .elements
                 .iter()
-                .all(|element| prepared_export_element_supports_gpu(element, scratch))
+                .all(|element| prepared_export_element_supports_gpu(element, media, scratch))
     })
 }
 
 fn prepared_export_element_supports_gpu(
     element: &TimelineRenderPlanElement,
+    media: &HashMap<AssetId, crate::preset::ExportMediaDependency>,
     scratch: &mut TimelineCompositeScratch,
 ) -> bool {
     let graph_supported = |graph: &Arc<mondrian_effects::CompiledEffectGraph>,
@@ -8446,7 +8761,10 @@ fn prepared_export_element_supports_gpu(
         scratch.get_or_lower_effect_gpu_plan(graph).is_ok()
     };
     match element {
-        TimelineRenderPlanElement::Media(media) => graph_supported(&media.effect_graph, scratch),
+        TimelineRenderPlanElement::RegisteredTransition(_) => false,
+        TimelineRenderPlanElement::Media(layer) => {
+            prepared_export_media_supports_gpu(layer, media, scratch)
+        }
         TimelineRenderPlanElement::BasicTitle(title) => {
             graph_supported(&title.effect_graph, scratch)
         }
@@ -8463,20 +8781,47 @@ fn prepared_export_element_supports_gpu(
             graph_supported(&grade.effect_graph, scratch)
         }
         TimelineRenderPlanElement::CrossDissolve(transition) => {
-            prepared_export_transition_input_supports_gpu(&transition.left, scratch)
-                && prepared_export_transition_input_supports_gpu(&transition.right, scratch)
+            prepared_export_transition_input_supports_gpu(&transition.left, media, scratch)
+                && prepared_export_transition_input_supports_gpu(&transition.right, media, scratch)
         }
     }
 }
 
+fn prepared_export_media_supports_gpu(
+    layer: &mondrian_renderer::TimelineMediaPlan,
+    media: &HashMap<AssetId, crate::preset::ExportMediaDependency>,
+    scratch: &mut TimelineCompositeScratch,
+) -> bool {
+    // The Float RGB decoder may retain an associated channel. A probe proves
+    // its storage layout, while actual association is a decoded-frame fact.
+    // Until the compositor consumes associated RGB, select the same prepared
+    // CPU graph up front for these inputs and decode only once.
+    let may_carry_associated_alpha = matches!(
+        layer.alpha_interpretation,
+        AlphaInterpretation::Auto | AlphaInterpretation::Premultiplied
+    ) && media.get(&layer.asset_id).is_some_and(|dependency| {
+        dependency.interpretation.payload
+            != mondrian_core::timeline_data::AssetColorPayload::NonColorData
+            && dependency
+                .source_video_stream
+                .as_ref()
+                .and_then(|stream| stream.proven_sampling())
+                .is_some_and(|sampling| {
+                    sampling.has_alpha && sampling.pixel_format.is_planar_float_rgb()
+                })
+    });
+    !may_carry_associated_alpha && scratch.get_or_lower_effect_gpu_plan(&layer.effect_graph).is_ok()
+}
+
 fn prepared_export_transition_input_supports_gpu(
     input: &TimelineTransitionInputPlan,
+    media: &HashMap<AssetId, crate::preset::ExportMediaDependency>,
     scratch: &mut TimelineCompositeScratch,
 ) -> bool {
     match input {
         TimelineTransitionInputPlan::Transparent => true,
-        TimelineTransitionInputPlan::Media(media) => {
-            scratch.get_or_lower_effect_gpu_plan(&media.effect_graph).is_ok()
+        TimelineTransitionInputPlan::Media(layer) => {
+            prepared_export_media_supports_gpu(layer, media, scratch)
         }
         TimelineTransitionInputPlan::BasicTitle(title) => {
             scratch.get_or_lower_effect_gpu_plan(&title.effect_graph).is_ok()
@@ -8555,8 +8900,7 @@ fn render_prepared_visual_node_gpu(
                 decoded_media[index] = Some(decode_export_media_plan(
                     context.media,
                     media,
-                    width,
-                    height,
+                    Some(resolution),
                     &color_context,
                     &mut decode_cache,
                     context.input_color_counts.as_deref_mut(),
@@ -8586,7 +8930,8 @@ fn render_prepared_visual_node_gpu(
             TimelineRenderPlanElement::Adjustment(_)
             | TimelineRenderPlanElement::TimelineGrade(_)
             | TimelineRenderPlanElement::SolidColor(_)
-            | TimelineRenderPlanElement::CrossDissolve(_) => {}
+            | TimelineRenderPlanElement::CrossDissolve(_)
+            | TimelineRenderPlanElement::RegisteredTransition(_) => {}
         }
     }
 
@@ -8727,6 +9072,11 @@ fn render_prepared_visual_node_gpu(
                 blend_policy: mondrian_effects::EffectPassBlendPolicy::Mix,
                 frame_seed: grade.frame_seed,
             },
+            TimelineRenderPlanElement::RegisteredTransition(_) => {
+                return Err(
+                    "registered Transition requires its declared CPU Float32 compositor".into(),
+                );
+            }
             TimelineRenderPlanElement::CrossDissolve(transition) => {
                 GpuVisualFrameElement::CrossDissolve {
                     left: lower_export_gpu_transition_input(
@@ -8747,7 +9097,7 @@ fn render_prepared_visual_node_gpu(
                         &transition.right,
                         &mut decode_cache,
                     )?,
-                    progress: transition.progress,
+                    progress: transition.progress as f32,
                 }
             }
         };
@@ -8880,8 +9230,7 @@ fn lower_export_gpu_transition_input(
             let decoded = decode_export_media_plan(
                 context.media,
                 media,
-                width,
-                height,
+                Some(resolution),
                 color_context,
                 decode_cache,
                 context.input_color_counts.as_deref_mut(),
@@ -8997,7 +9346,7 @@ fn finish_export_gpu_visual_output(
     output: GpuColorFrameHandle,
     canvas: &mut Vec<u8>,
 ) -> Result<(), String> {
-    let boundary = export_output_boundary_from_context(color_context)?;
+    let boundary = export_delivery_output_boundary(color_context, context.delivery_pixels)?;
     if color_context.output_tone_map()
         && boundary.ocio_display_view().is_none()
         && let Some(diagnostics) = context.export_diagnostics.as_deref_mut()
@@ -9012,8 +9361,7 @@ fn finish_export_gpu_visual_output(
         .execute_gpu_frame(
             &output,
             &boundary,
-            context.delivery_pixels.frame,
-            context.delivery_pixels.legalizer,
+            context.delivery_pixels,
             context.cancellation,
         )
         .map_err(|error| match error {
@@ -9060,7 +9408,7 @@ fn finish_export_gpu_visual_output_resident(
             "resident encode requires GPU legalizer lowering; CPU legalizer is active".to_owned(),
         );
     }
-    let boundary = export_output_boundary_from_context(color_context)?;
+    let boundary = export_delivery_output_boundary(color_context, context.delivery_pixels)?;
     let attempt = context
         .visual_session
         .gpu_output
@@ -9119,6 +9467,7 @@ fn render_prepared_visual_node_into(
     }
     let temporal_batches = node.evaluation().temporal_batches();
     let heterogeneous = node.evaluation().payload();
+    let decode_limit = context.visual_session.cpu_media_decode_limit(resolution);
 
     let mut decode_cache = HashMap::<ExportDecodeCacheKey, Arc<DecodedVideoLayer>>::with_capacity(
         render_plan.len().saturating_mul(2),
@@ -9149,8 +9498,7 @@ fn render_prepared_visual_node_into(
                     decoded_media[index] = Some(decode_export_media_plan(
                         media_dependencies,
                         media,
-                        width,
-                        height,
+                        export_cpu_media_limit(node, index, decode_limit),
                         &color_context,
                         &mut decode_cache,
                         context.input_color_counts.as_deref_mut(),
@@ -9162,14 +9510,32 @@ fn render_prepared_visual_node_into(
                 }
             }
             TimelineRenderPlanElement::BasicTitle(title) => {
-                title_media[index] = Some(render_export_basic_title_plan(
-                    context.visual_session,
-                    materialization,
-                    title,
-                    width,
-                    height,
-                    color_context.working_color_space(),
-                )?);
+                title_media[index] = Some(
+                    if let Some(temporal) = temporal_layers.get(&title.placement) {
+                        ResolvedExportTitle {
+                            frame: temporal.frame.clone(),
+                            source_geometry: None,
+                            transform: project_export_picture_affine(
+                                title.transform,
+                                temporal.source_to_display_affine,
+                                temporal.source_resolution,
+                                decoded_frame_resolution(&temporal.frame),
+                                author_resolution,
+                                resolution,
+                                "temporal title",
+                            )?,
+                        }
+                    } else {
+                        render_export_basic_title_plan(
+                            context.visual_session,
+                            materialization,
+                            title,
+                            width,
+                            height,
+                            color_context.working_color_space(),
+                        )?
+                    },
+                );
             }
             TimelineRenderPlanElement::CrossDissolve(transition) => {
                 let left = resolve_export_transition_input(
@@ -9197,7 +9563,8 @@ fn render_prepared_visual_node_into(
             TimelineRenderPlanElement::Adjustment(_)
             | TimelineRenderPlanElement::TimelineGrade(_)
             | TimelineRenderPlanElement::SolidColor(_)
-            | TimelineRenderPlanElement::NestedSequence(_) => {}
+            | TimelineRenderPlanElement::NestedSequence(_)
+            | TimelineRenderPlanElement::RegisteredTransition(_) => {}
         }
     }
 
@@ -9282,15 +9649,18 @@ fn render_prepared_visual_node_into(
             }
             TimelineRenderPlanElement::Adjustment(_)
             | TimelineRenderPlanElement::TimelineGrade(_)
-            | TimelineRenderPlanElement::CrossDissolve(_) => {
+            | TimelineRenderPlanElement::CrossDissolve(_)
+            | TimelineRenderPlanElement::RegisteredTransition(_) => {
                 return Err(format!(
                     "unsupported heterogeneous route escaped preflight at {}",
                     route.placement.label()
                 ));
             }
         };
+        let cpu = context.visual_session.composite_scratch.cpu_visual_execution_lease();
         let mut sources = ExportProcessorSources::new(
             node.evaluation().execution_request(),
+            &cpu,
             context.media,
             &color_context,
             &decode_cache,
@@ -9322,6 +9692,12 @@ fn render_prepared_visual_node_into(
             TimelineRenderPlanElement::Adjustment(adjustment) => {
                 composite_elements.push(TimelineCompositeElement::Adjustment(
                     TimelineAdjustmentLayer {
+                        processor_input_plan: processor_sources::clip_input_plan(
+                            node.program(),
+                            node.evaluation().execution_request(),
+                            adjustment.placement,
+                            &adjustment.effect_graph,
+                        )?,
                         effect_graph: adjustment.effect_graph.clone(),
                         opacity: adjustment.opacity,
                         blend_policy: adjustment.blend_policy,
@@ -9332,6 +9708,7 @@ fn render_prepared_visual_node_into(
             TimelineRenderPlanElement::TimelineGrade(grade) => {
                 composite_elements.push(TimelineCompositeElement::Adjustment(
                     TimelineAdjustmentLayer {
+                        processor_input_plan: None,
                         effect_graph: grade.effect_graph.clone(),
                         opacity: 1.0,
                         blend_policy: mondrian_effects::EffectPassBlendPolicy::Mix,
@@ -9394,11 +9771,12 @@ fn render_prepared_visual_node_into(
                     transform: resolved.transform,
                     effect_graph: title.effect_graph.clone(),
                     frame_seed: title.frame_seed,
-                    processor_input_plan: processor_sources::clip_input_plan(
+                    processor_input_plan: processor_sources::title_input_plan(
                         node.program(),
                         node.evaluation().execution_request(),
                         title.placement,
                         &title.effect_graph,
+                        resolved.source_geometry,
                     )?,
                 }));
             }
@@ -9453,9 +9831,12 @@ fn render_prepared_visual_node_into(
                     resolution,
                     "solid color",
                 )?;
-                if let Some(temporal) = temporal_layers.get(&solid.placement) {
+                let materialized = heterogeneous_media[index]
+                    .as_ref()
+                    .or_else(|| temporal_layers.get(&solid.placement).map(|layer| &layer.frame));
+                if let Some(frame) = materialized {
                     composite_elements.push(TimelineCompositeElement::Media(TimelineMediaLayer {
-                        frame: &temporal.frame,
+                        frame,
                         opacity: solid.opacity,
                         blend_mode: solid.blend_mode,
                         transform,
@@ -9489,6 +9870,11 @@ fn render_prepared_visual_node_into(
                     ));
                 }
             }
+            TimelineRenderPlanElement::RegisteredTransition(plan) => {
+                composite_elements.push(TimelineCompositeElement::RegisteredTransition(
+                    plan.composite_layer(plan.output_alpha()),
+                ));
+            }
             TimelineRenderPlanElement::CrossDissolve(transition) => {
                 let Some((left, right)) = transition_inputs[index].as_ref() else {
                     return Err("Cross Dissolve inputs were not resolved".to_owned());
@@ -9511,7 +9897,7 @@ fn render_prepared_visual_node_into(
                             &transition.right,
                             right,
                         )?,
-                        progress: transition.progress,
+                        progress: transition.progress as f32,
                     },
                 ));
             }
@@ -9552,40 +9938,37 @@ fn render_prepared_visual_node_into(
             .then_some(mondrian_effects::EffectProcessorStopReason::Canceled)
     };
     let mut control = mondrian_effects::EffectProcessorControl::new(&mut checkpoint);
+    if context.visual_session.composite_scratch.has_sequential_render()
+        && let Some(scope) = node.sequential_render_scope()
+    {
+        control.bind_sequential_scope(scope);
+    }
     let rendered = {
+        let cpu = context.visual_session.composite_scratch.cpu_visual_execution_lease();
         let mut sources = ExportProcessorSources::new(
             node.evaluation().execution_request(),
+            &cpu,
             context.media,
             &color_context,
             &decode_cache,
             context.input_color_counts.as_deref_mut(),
             context.stage_diagnostics.as_deref_mut(),
         );
+        sources
+            .retain_temporal_working_sources(&mut context.visual_session.temporal_working_sources);
         let authority = sources.authority.clone();
-        let mut resolve =
-            |plan: &mondrian_renderer::PreparedTimelineClipInputPlan,
-             batch: &TimelineTemporalDemandBatch,
-             current: Option<&CpuColorFrame>,
-             space: WorkingColorSpace,
-             admit: &mut dyn FnMut(
-                usize,
-            ) -> Result<
-                (),
-                mondrian_effects::EffectTemporalExecutionError,
-            >,
-             control: &mut mondrian_effects::EffectProcessorControl<'_>| {
-                sources.resolve(
-                    &mut context.visual_session.decode_context,
-                    plan,
-                    batch,
-                    current,
-                    space,
-                    admit,
-                    control,
-                )
-            };
-        let mut inputs =
-            mondrian_renderer::TimelineProcessorInputExecution::new(authority, &mut resolve);
+        let mut sources = processor_sources::ExportTimelineProcessorSources {
+            sources: &mut sources,
+            visual: &context.visual_session.prepared_visual,
+            decode: &mut context.visual_session.decode_context,
+            titles: &mut context.visual_session.title_rasterizer,
+            node,
+            cpu,
+        };
+        let mut inputs = mondrian_renderer::TimelineProcessorInputExecution::with_sources(
+            authority,
+            &mut sources,
+        );
         mondrian_renderer::composite_timeline_elements_color_frame_with_inputs(
             width,
             height,
@@ -9620,16 +10003,23 @@ fn render_prepared_visual_node_into(
         ));
     }
 
+    let frame = if context.alpha_mode == ExportAlphaMode::FlattenBlack
+        && !matches!(&target, SequenceRenderTarget::Working(_))
+    {
+        flatten_cpu_delivery_frame(rendered.frame, context.cancellation)?
+    } else {
+        rendered.frame
+    };
     let output_target = match target {
         SequenceRenderTarget::Working(output) => {
-            *output = Some(rendered.frame);
+            *output = Some(frame);
             return Ok(());
         }
         SequenceRenderTarget::Resident(resident) => {
             return finish_export_gpu_visual_output_resident(
                 context,
                 &color_context,
-                ExportGpuBoundaryInput::Cpu(&rendered.frame),
+                ExportGpuBoundaryInput::Cpu(&frame),
                 resident,
             );
         }
@@ -9639,7 +10029,7 @@ fn render_prepared_visual_node_into(
     let mut gpu_output_fallback_reasons = ExportGpuOutputFallbackBreakdown::default();
     let mut gpu_output_attempts = 0u64;
     let mut gpu_output_cpu_fallbacks = 0u64;
-    let boundary = export_output_boundary_from_context(&color_context)?;
+    let boundary = export_delivery_output_boundary(&color_context, context.delivery_pixels)?;
     if color_context.output_tone_map()
         && boundary.ocio_display_view().is_none()
         && let Some(diagnostics) = context.export_diagnostics.as_deref_mut()
@@ -9648,13 +10038,24 @@ fn render_prepared_visual_node_into(
             ExportOutputTransformIssueReason::ToneMapRequestedWithoutExportViewTransform,
         );
     }
-    let attempt = if context.visual_session.resource_policy.opportunistic_gpu_acceleration {
+    let output_encoding = if frame_contract.requires_float_output_boundary()
+        || context.delivery_pixels.legalizer.is_active()
+    {
+        mondrian_renderer::ColorFrameEncoding::EncodedFloat
+    } else {
+        mondrian_renderer::ColorFrameEncoding::EncodedRgba8
+    };
+    let attempt = if context.visual_session.resource_policy.opportunistic_gpu_acceleration
+        && ProgramOutputModule::gpu_accepts_input_alpha(
+            frame.descriptor(),
+            &boundary,
+            output_encoding,
+        ) {
         gpu_output_attempts = gpu_output_attempts.saturating_add(1);
         match context.visual_session.gpu_output.execute(
-            &rendered.frame,
+            &frame,
             &boundary,
-            frame_contract,
-            context.delivery_pixels.legalizer,
+            context.delivery_pixels,
             context.cancellation,
         ) {
             Ok(attempt) => Some(attempt),
@@ -9694,7 +10095,7 @@ fn render_prepared_visual_node_into(
                 || context.delivery_pixels.legalizer.is_active()
             {
                 match cpu_output_boundary_float(
-                    &rendered.frame,
+                    &frame,
                     &boundary,
                     context.visual_session.composite_scratch.color_execution_mut(),
                 ) {
@@ -9702,6 +10103,7 @@ fn render_prepared_visual_node_into(
                         if let Some(diagnostics) = context.stage_diagnostics.as_deref_mut() {
                             diagnostics.accumulate(float_result.stage_diagnostics);
                         }
+                        let alpha = float_result.frame.descriptor().alpha;
                         let mut encoded = float_result.frame.into_rgba_f32();
                         if context.delivery_pixels.legalizer.is_active() {
                             let compliance = SignalComplianceContract::normalized_rgb(
@@ -9718,8 +10120,8 @@ fn render_prepared_visual_node_into(
                             .map_err(|error| format!("export legalizer failed: {error}"))?;
                         }
                         let flat: &[f32] = bytemuck::cast_slice(&encoded.data);
-                        frame_contract
-                            .pack_rgba_f32(flat)
+                        context.delivery_pixels
+                            .pack_float(flat, alpha)
                             .map_err(|error| format!("export CPU float output cannot enter the declared FFmpeg pipe: {error}"))?
                     }
                     Err(float_err) => {
@@ -9740,7 +10142,7 @@ fn render_prepared_visual_node_into(
                 }
             } else {
                 let encoded = ProgramOutputModule::execute_cpu_rgba8(
-                    &rendered.frame,
+                    &frame,
                     &boundary,
                     context.visual_session.composite_scratch.color_execution_mut(),
                 )
@@ -9766,11 +10168,28 @@ fn render_prepared_visual_node_into(
     Ok(())
 }
 
+fn export_cpu_media_limit(
+    node: &PreparedVisualFrameNode<Vec<PreparedExportHeterogeneousElement>>,
+    element_index: usize,
+    decode_limit: Option<Resolution>,
+) -> Option<Resolution> {
+    // A prepared heterogeneous route still owns its sealed source extent.
+    if node
+        .evaluation()
+        .payload()
+        .iter()
+        .any(|route| route.element_index == element_index)
+    {
+        Some(node.execution_resolution())
+    } else {
+        decode_limit
+    }
+}
+
 fn decode_export_media_plan(
     media_dependencies: &HashMap<AssetId, crate::preset::ExportMediaDependency>,
     media: &TimelineMediaPlan,
-    width: u32,
-    height: u32,
+    decode_limit: Option<Resolution>,
     color_context: &ProgramColorContext,
     cache: &mut HashMap<ExportDecodeCacheKey, Arc<DecodedVideoLayer>>,
     input_color_counts: Option<&mut InputColorResolutionSourceCounts>,
@@ -9782,8 +10201,7 @@ fn decode_export_media_plan(
     let (key, request) = prepare_export_media_decode(
         media_dependencies,
         media,
-        width,
-        height,
+        decode_limit,
         color_context,
         input_color_counts,
         route,
@@ -9809,6 +10227,13 @@ fn decode_export_media_plan(
     } else {
         None
     };
+    // Let a later processor request reuse this picture if Media selects the
+    // same allocation again. Jobs without processor sources use no retention.
+    let temporal_working_sources = (route == ExportDecodedSourceRoute::CpuWorking
+        && visual_session.temporal_working_sources.max_bytes > 0
+        && media.effect_graph.requires_processor_input_service())
+    .then_some(&mut visual_session.temporal_working_sources);
+    let original_extent = request.source_resolution;
     let decoded = decode_video_layer_scaled(
         request,
         ExportVideoLayerDecodeExecutionContext {
@@ -9817,8 +10242,17 @@ fn decode_export_media_plan(
             decode_context: &mut visual_session.decode_context,
             cancellation,
             route,
+            temporal_working_sources,
         },
     )?;
+    if decode_limit.is_none() && decoded.extent() != original_extent {
+        return Err(format!(
+            "asset={} ordered Export decoded {:?}, expected the frozen source grid {:?}",
+            media.asset_id,
+            decoded.extent(),
+            original_extent
+        ));
+    }
     if decoded.source_fingerprint != key.source_fingerprint
         || decoded.video_stream_index != key.video_stream_index
     {
@@ -9851,8 +10285,7 @@ fn export_temporal_media_image_domain(
     let (_, request) = prepare_export_media_decode(
         media_dependencies,
         media,
-        resolution.width,
-        resolution.height,
+        Some(resolution),
         color_context,
         None,
         ExportDecodedSourceRoute::CpuWorking,
@@ -9877,8 +10310,7 @@ fn export_temporal_media_image_domain(
 fn prepare_export_media_decode<'a>(
     media_dependencies: &'a HashMap<AssetId, crate::preset::ExportMediaDependency>,
     media: &TimelineMediaPlan,
-    width: u32,
-    height: u32,
+    decode_limit: Option<Resolution>,
     color_context: &ProgramColorContext,
     input_color_counts: Option<&mut InputColorResolutionSourceCounts>,
     route: ExportDecodedSourceRoute,
@@ -9936,7 +10368,7 @@ fn prepare_export_media_decode<'a>(
     let decode_resolution = if unit {
         source_resolution
     } else {
-        Resolution { width, height }
+        decode_limit.unwrap_or(source_resolution)
     };
     let key = ExportDecodeCacheKey::new(
         media.asset_id,
@@ -10122,7 +10554,12 @@ fn render_export_basic_title_plan(
         target_resolution,
     )
     .ok_or_else(|| "Basic Title export transform geometry is invalid".to_owned())?;
-    Ok(ResolvedExportTitle { frame: raster.into_frame(), transform })
+    let source_geometry = Some(raster.metadata());
+    Ok(ResolvedExportTitle {
+        frame: raster.into_frame(),
+        transform,
+        source_geometry,
+    })
 }
 
 fn resolve_export_temporal_batches(
@@ -10131,7 +10568,7 @@ fn resolve_export_temporal_batches(
     batches: &[TimelineTemporalDemandBatch],
     decode_cache: &mut HashMap<ExportDecodeCacheKey, Arc<DecodedVideoLayer>>,
 ) -> Result<HashMap<TimelineClipExecutionRef, PreparedExportTemporalLayer>, String> {
-    use mondrian_effects::{EffectProcessorControl, EffectTemporalExecutionError};
+    use mondrian_effects::EffectProcessorControl;
 
     let node = inputs.node();
     let materialization = node.materialization_contract();
@@ -10177,11 +10614,11 @@ fn resolve_export_temporal_batches(
             }
             resolved.push((
                 demand.effect_request,
-                export_temporal_tile(&frame, demand.effect_request)?,
+                export_temporal_tile(&frame, demand.effect_request, context.cancellation)?,
             ));
         }
         let source_identity =
-            export_temporal_source_identity(context, inputs.closure(), batch, &color_context)?;
+            export_temporal_source_identity(context, inputs, batch, &color_context)?;
         let mut prepared = PreparedTemporalFrameSet::prepare(
             source_identity,
             batch.effect_demands().clone(),
@@ -10194,7 +10631,19 @@ fn resolve_export_temporal_batches(
             owner,
             batch.placement(),
             batch.graph(),
-        )?;
+        )?
+        .map(|plan| {
+            if let Some(domain) = batch.title_image_domain() {
+                plan.as_ref()
+                    .clone()
+                    .with_title_image_domain(domain)
+                    .map(Arc::new)
+                    .map_err(|error| error.to_string())
+            } else {
+                Ok(plan)
+            }
+        })
+        .transpose()?;
         let mut checkpoint = || {
             context
                 .cancellation
@@ -10204,6 +10653,7 @@ fn resolve_export_temporal_batches(
         let mut control = EffectProcessorControl::new(&mut checkpoint);
         control.bind_observation(context.visual_session.composite_scratch.processor_observation());
         let session = &mut context.visual_session;
+        let cpu = session.composite_scratch.cpu_visual_execution_lease();
         let scratch = &mut session.composite_scratch;
         let mut run = |control: &mut EffectProcessorControl<'_>| {
             scratch.execute_prepared_temporal_batch_with_control(batch, &mut prepared, control)
@@ -10211,28 +10661,35 @@ fn resolve_export_temporal_batches(
         let output = if let Some(plan) = plan {
             let mut sources = ExportProcessorSources::new(
                 owner,
+                &cpu,
                 context.media,
                 &color_context,
                 decode_cache,
                 context.input_color_counts.as_deref_mut(),
                 context.stage_diagnostics.as_deref_mut(),
             );
+            sources.retain_temporal_working_sources(&mut session.temporal_working_sources);
             let authority = sources.authority.clone();
-            let mut resolve =
-                |batch: &TimelineTemporalDemandBatch,
-                 admit: &mut dyn FnMut(usize) -> Result<(), EffectTemporalExecutionError>,
-                 control: &mut EffectProcessorControl<'_>| {
-                    sources.resolve(
-                        &mut session.decode_context,
-                        &plan,
-                        batch,
-                        None,
-                        color_context.working_color_space(),
-                        admit,
-                        control,
-                    )
-                };
-            plan.with_input_service(&authority, &mut resolve, &mut control, run)
+            let mut sources = processor_sources::ExportTimelineProcessorSources {
+                sources: &mut sources,
+                visual: &session.prepared_visual,
+                decode: &mut session.decode_context,
+                titles: &mut session.title_rasterizer,
+                node,
+                cpu,
+            };
+            let mut inputs = mondrian_renderer::TimelineProcessorInputExecution::with_sources(
+                authority,
+                &mut sources,
+            );
+            inputs
+                .with_clip_inputs(
+                    &plan,
+                    None,
+                    color_context.working_color_space(),
+                    &mut control,
+                    run,
+                )
                 .map_err(|error| format!("export temporal input service failed: {error}"))?
         } else {
             run(&mut control)
@@ -10284,6 +10741,51 @@ fn resolve_export_temporal_source(
         return Err("export temporal source resolution was canceled".to_owned());
     }
     let (frame, source_resolution, source_to_display_affine) = match &demand.source {
+        TimelineTemporalSource::BasicTitle { title } => {
+            let domain =
+                batch.title_image_domain().ok_or("temporal title lost its bound image domain")?;
+            let session = &mut *context.visual_session;
+            let scratch = &session.composite_scratch;
+            let mut checkpoint = || {
+                context
+                    .cancellation
+                    .is_canceled()
+                    .then_some(mondrian_effects::EffectProcessorStopReason::Canceled)
+            };
+            let mut control = mondrian_effects::EffectProcessorControl::new(&mut checkpoint);
+            let coverage = batch.effect_demands().coverage_bytes();
+            let frame = processor_sources::materialize_title_sample(
+                &mut session.title_rasterizer,
+                materialization,
+                domain,
+                title,
+                color_context.working_color_space(),
+                &mut |bytes| {
+                    let bytes = bytes.checked_add(coverage).ok_or(
+                        mondrian_effects::EffectTemporalExecutionError::SourceCoverageSizeOverflow,
+                    )?;
+                    scratch
+                        .admit_cpu_active_working_set(
+                            bytes as u64,
+                            TimelineCpuCompositePrecision::Float32,
+                        )
+                        .map_err(|error| {
+                            mondrian_effects::EffectExecutionError::InputUnavailable {
+                                reason: error.to_string(),
+                            }
+                            .into()
+                        })
+                },
+                &mut control,
+            )
+            .map_err(|error| error.to_string())?;
+            let extent = domain.image().extent();
+            (
+                frame,
+                Resolution { width: extent.width(), height: extent.height() },
+                domain.image().sampled_source_to_author(),
+            )
+        }
         TimelineTemporalSource::Media {
             asset_id,
             source_sample,
@@ -10311,8 +10813,7 @@ fn resolve_export_temporal_source(
             let decoded = decode_export_media_plan(
                 context.media,
                 &plan,
-                resolution.width,
-                resolution.height,
+                Some(resolution),
                 color_context,
                 decode_cache,
                 context.input_color_counts.as_deref_mut(),
@@ -10344,10 +10845,12 @@ fn resolve_export_temporal_source(
             }
             let child_resolution = child_node.execution_resolution();
             let child_author_resolution = child_node.author_resolution();
-            if child_resolution != resolution {
+            let extent = demand.effect_request.frame_extent();
+            let expected = Resolution { width: extent.width(), height: extent.height() };
+            if child_resolution != expected {
                 return Err(format!(
                     "nested Sequence {sequence_id} temporal source extent {:?} differs from admitted Effect extent {:?}; resampling before Effects is not permitted",
-                    child_resolution, resolution
+                    child_resolution, expected
                 ));
             }
             (
@@ -10407,54 +10910,29 @@ fn resolve_export_temporal_source(
 fn export_temporal_tile(
     frame: &CpuColorFrame,
     request: mondrian_effects::EffectTemporalFrameRequest,
+    cancellation: &ExecutionCancellationToken,
 ) -> Result<EffectFrameTileF32, String> {
-    let roi = request.input_roi().region();
-    let source = frame.rgba_f32();
-    if source.sampling != request.sampling() {
-        return Err(mondrian_effects::EffectFloatFrameError::SamplingMismatch {
-            expected: request.sampling(),
-            actual: source.sampling,
-        }
-        .to_string());
-    }
-    let mut pixels = Vec::with_capacity(roi.width() as usize * roi.height() as usize);
-    for y in roi.y()..roi.y().saturating_add(roi.height()) {
-        let start = y as usize * source.width as usize + roi.x() as usize;
-        let end = start.saturating_add(roi.width() as usize);
-        let row = source
-            .data
-            .get(start..end)
-            .ok_or_else(|| "temporal ROI exceeded the resolved export frame".to_owned())?;
-        for sample in row {
-            pixels.push(
-                mondrian_effects::convert_alpha_sample(
-                    *sample,
-                    source.alpha,
-                    mondrian_core::ColorFrameAlpha::StraightCoverage,
-                )
-                .map_err(|error| {
-                    format!("temporal Coverage source materialization refused: {error}")
-                })?,
-            );
-        }
-    }
-    EffectFrameTileF32::new(
-        request.time(),
-        request.frame_extent(),
-        source.sampling,
-        roi,
+    EffectFrameTileF32::from_working_frame(
+        frame.rgba_f32(),
+        request,
         request.time().numerator(),
-        pixels,
+        &mut || {
+            if cancellation.is_canceled() {
+                return Err(mondrian_effects::EffectTemporalFrameProviderError::Canceled);
+            }
+            Ok(())
+        },
     )
     .map_err(|error| error.to_string())
 }
 
 fn export_temporal_source_identity(
     context: &ExportFrameRenderContext<'_>,
-    closure: &PreparedExportVisualClosure,
+    inputs: &ExportNodeInputs<'_>,
     batch: &TimelineTemporalDemandBatch,
     color_context: &ProgramColorContext,
 ) -> Result<EffectTemporalSourceIdentity, String> {
+    let closure = inputs.closure();
     let mut hasher = Sha256::new();
     hasher.update(b"mondrian.export-temporal-source.v2");
     hasher.update(batch.graph().semantic_fingerprint());
@@ -10525,6 +11003,26 @@ fn export_temporal_source_identity(
         hasher.update(demand.effect_request.time().numerator().to_le_bytes());
         hasher.update(demand.effect_request.time().denominator().to_le_bytes());
         match &demand.source {
+            TimelineTemporalSource::BasicTitle { title } => {
+                let domain = batch
+                    .title_image_domain()
+                    .ok_or("temporal title identity lost its bound source domain")?;
+                let materialization = inputs.node().materialization_contract();
+                let request = mondrian_renderer::basic_title_raster_request_identity(
+                    title,
+                    materialization.author_resolution(),
+                    materialization.title_safe_margin(),
+                    domain.producer_resolution(),
+                    inputs.node().color_context().working_color_space(),
+                    materialization.sample_aspect_ratio(),
+                );
+                hasher.update([3]);
+                hasher.update(request.digest());
+                hasher.update(domain.font_fingerprint());
+                for value in domain.image().origin() {
+                    hasher.update(value.to_le_bytes());
+                }
+            }
             TimelineTemporalSource::Media {
                 asset_id,
                 source_sample,
@@ -10613,8 +11111,7 @@ fn resolve_export_transition_input(
             ResolvedExportTransitionInput::Decoded(decode_export_media_plan(
                 context.media,
                 media,
-                width,
-                height,
+                context.visual_session.cpu_media_decode_limit(resolution),
                 color_context,
                 decode_cache,
                 context.input_color_counts.as_deref_mut(),
@@ -10781,11 +11278,12 @@ fn lower_export_transition_input<'a>(
             effect_graph: title.effect_graph.clone(),
             frame_seed: title.frame_seed,
 
-            processor_input_plan: processor_sources::clip_input_plan(
+            processor_input_plan: processor_sources::title_input_plan(
                 export_visual_node(closure, parent_node_id)?.program(),
                 export_visual_node(closure, parent_node_id)?.evaluation().execution_request(),
                 title.placement,
                 &title.effect_graph,
+                resolved.source_geometry,
             )?,
         }),
         (
@@ -10951,6 +11449,56 @@ struct ExportVideoLayerDecodeExecutionContext<'a> {
     cancellation: &'a ExecutionCancellationToken,
     route: ExportDecodedSourceRoute,
     native_import_support: Option<&'a mondrian_renderer::GpuNativeDecodedFrameImportSupport>,
+    temporal_working_sources: Option<&'a mut ExportTemporalWorkingSources>,
+}
+
+/// Job-owned retention shared by entering and off-time processor sources.
+/// Every hit requires a fresh exact selection by Media for the given request.
+struct ExportTemporalWorkingSources {
+    max_bytes: usize,
+    retained: VecDeque<(ExportTemporalWorkingSourceKey, CpuColorFrame)>,
+}
+
+impl ExportTemporalWorkingSources {
+    // Limit lookup work and metadata even when the byte grant fits many tiny
+    // images. Four entries can cover a current picture and three nearby taps.
+    const MAX_FRAMES: usize = 4;
+
+    fn get(&mut self, key: &ExportTemporalWorkingSourceKey) -> Option<CpuColorFrame> {
+        let index = self.retained.iter().position(|(stored, _)| stored == key)?;
+        let entry = self.retained.remove(index)?;
+        let frame = entry.1.clone();
+        self.retained.push_back(entry);
+        Some(frame)
+    }
+
+    fn insert(&mut self, key: ExportTemporalWorkingSourceKey, frame: &CpuColorFrame) {
+        let capacity_bytes = |frame: &CpuColorFrame| {
+            frame.rgba_f32().data.capacity() * std::mem::size_of::<[f32; 4]>()
+        };
+        let bytes = capacity_bytes(frame);
+        if bytes > self.max_bytes {
+            return;
+        }
+        let mut previous_bytes: usize =
+            self.retained.iter().map(|(_, frame)| capacity_bytes(frame)).sum();
+        while previous_bytes > self.max_bytes - bytes || self.retained.len() == Self::MAX_FRAMES {
+            let (_, oldest) = self.retained.pop_front().expect("retained working-source frame");
+            previous_bytes -= capacity_bytes(&oldest);
+        }
+        self.retained.push_back((key, frame.clone()));
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct ExportTemporalWorkingSourceKey {
+    source_fingerprint: MediaFileFingerprint,
+    video_stream_index: u32,
+    pixels: mondrian_renderer::DecodedCpuSourceReuseToken,
+    alpha: AlphaInterpretation,
+    intent: SourceFramePreparationIntent,
+    sampling: mondrian_core::ImageSampling,
+    picture_geometry: ResolvedPictureGeometry,
 }
 
 fn decode_video_layer_scaled(
@@ -10974,6 +11522,7 @@ fn decode_video_layer_scaled(
         cancellation,
         route,
         native_import_support,
+        mut temporal_working_sources,
     } = execution;
     let path = dependency.path.as_path();
     if !dependency.source_fingerprint.authorizes_reuse() {
@@ -11026,7 +11575,7 @@ fn decode_video_layer_scaled(
         media_request = media_request.with_camera_raw(intent);
     }
     if route == ExportDecodedSourceRoute::GpuInput
-        && alpha_interpretation == AlphaInterpretation::Straight
+        && !alpha_interpretation.requires_alpha_override()
         && !source_color.is_scene_linear()
         && !source_color.is_data_texture()
         && picture_geometry.scan() == mondrian_core::PictureScan::Progressive
@@ -11039,7 +11588,7 @@ fn decode_video_layer_scaled(
         media_request.representation = mondrian_media::PreviewDecodeRepresentation::CompactCpuYuv;
     }
     if route == ExportDecodedSourceRoute::GpuInput
-        && alpha_interpretation == AlphaInterpretation::Straight
+        && !alpha_interpretation.requires_alpha_override()
         && !source_color.is_scene_linear()
         && !source_color.is_data_texture()
         && picture_geometry.scan() == mondrian_core::PictureScan::Progressive
@@ -11055,12 +11604,14 @@ fn decode_video_layer_scaled(
                 .is_ok_and(|source| source.native_surface_hint().is_some())
         })
     {
-        // Media owns codec/profile eligibility. Renderer validates the observed
-        // native handle and physical layout through its exact route contract.
-        // Once chosen, this request cannot return CPU pixels or silently fall back.
+        // GPU input may be a native surface or a CPU image uploaded by the
+        // existing compositor. Renderer import support is not a guarantee that
+        // this codec/device can decode natively. Preserve that preference while
+        // Media reports the actual payload/residency; explicit required-native
+        // Media requests retain their fail-closed contract.
         media_request.representation = mondrian_media::PreviewDecodeRepresentation::NativeSurface;
         media_request.hardware_decode_request =
-            mondrian_media::PreviewHardwareDecodeRequest::RequireGpuResident;
+            mondrian_media::PreviewHardwareDecodeRequest::PreferGpuResident;
         media_request.hardware_decode_device_selector = support.hardware_decode_device_selector;
     }
     let decode_cancellation = cancellation.clone();
@@ -11108,7 +11659,7 @@ fn decode_video_layer_scaled(
         }
         Ok(PreviewDecodeOutcome::CpuYuvFrame(frame)) => {
             if route != ExportDecodedSourceRoute::GpuInput
-                || alpha_interpretation != AlphaInterpretation::Straight
+                || alpha_interpretation.requires_alpha_override()
             {
                 return Err(
                     "compact source reached a CPU/alpha-normalizing Export route".to_owned(),
@@ -11137,7 +11688,7 @@ fn decode_video_layer_scaled(
         }
         Ok(PreviewDecodeOutcome::NativeGpuFrame(frame)) => {
             if route != ExportDecodedSourceRoute::GpuInput
-                || alpha_interpretation != AlphaInterpretation::Straight
+                || alpha_interpretation.requires_alpha_override()
             {
                 return Err("native source reached a CPU/alpha-normalizing Export route".to_owned());
             }
@@ -11171,6 +11722,37 @@ fn decode_video_layer_scaled(
             ));
         }
     };
+    let retain_key = temporal_working_sources.as_ref().and_then(|retention| {
+        let bytes = decoded.working_rgba_bytes()?;
+        (route == ExportDecodedSourceRoute::CpuWorking
+            && bytes != 0
+            && bytes <= retention.max_bytes
+            && !decode_diagnostics.temporal_approximation
+            && !preparation_intent.is_data_texture())
+        .then(|| ExportTemporalWorkingSourceKey {
+            source_fingerprint: dependency.source_fingerprint,
+            video_stream_index,
+            pixels: decoded.reuse_token(),
+            alpha: alpha_interpretation,
+            intent: preparation_intent.clone(),
+            sampling,
+            picture_geometry,
+        })
+    });
+    if let Some(retention) = temporal_working_sources.as_deref_mut()
+        && let Some(key) = retain_key.as_ref()
+        && let Some(frame) = retention.get(key)
+    {
+        return Ok(Arc::new(DecodedVideoLayer {
+            pixels: DecodedVideoLayerPixels::CpuWorking { frame, is_data_texture: false },
+            source_resolution,
+            picture_geometry,
+            source_fingerprint: dependency.source_fingerprint,
+            video_stream_index,
+            decode_diagnostics: Some(decode_diagnostics),
+            stage_diagnostics: RenderColorStageDiagnostics::default(),
+        }));
+    }
     let source: PreparedSourceFrame = prepare_decoded_cpu_source_frame(
         decoded,
         alpha_interpretation,
@@ -11201,6 +11783,11 @@ fn decode_video_layer_scaled(
             RenderColorStageDiagnostics::default(),
         ),
     };
+    if let (Some(retention), Some(key), DecodedVideoLayerPixels::CpuWorking { frame, .. }) =
+        (temporal_working_sources, retain_key, &pixels)
+    {
+        retention.insert(key, frame);
+    }
     Ok(Arc::new(DecodedVideoLayer {
         pixels,
         source_resolution,
@@ -11278,9 +11865,14 @@ pub(crate) use helpers::*;
 
 #[cfg(test)]
 mod tests {
+    mod native_parameter_capacity;
     mod native_reprepare;
     mod native_transport_output;
+    mod native_vst3_surround;
     mod processor_sources;
+    mod published_clap_reprepare;
+    mod published_vst3_static;
+    mod transition_sources;
 
     #[test]
     fn smart_render_unclosed_probe_cannot_request_pixel_fallback() {
@@ -11532,6 +12124,7 @@ mod tests {
         preflight_timeline_visual_range_at_resolution(
             timeline,
             range,
+            timeline.sequence.settings.field_order,
             timeline.sequence.settings.resolution,
             timeline
                 .sequence
@@ -11543,7 +12136,7 @@ mod tests {
                     ))
                 })?,
             cancel,
-            execution_gate,
+            || execution_gate.wait_at_boundary(ExportProgressPhase::Preparing, cancel),
             visual_session,
         )
     }
@@ -12434,7 +13027,8 @@ mod tests {
             .find(|demand| demand.time() == TimelineTime::ZERO)
             .copied()
             .expect("finite blend demands the current source frame");
-        let tile = export_temporal_tile(&frame, current).unwrap();
+        let cancellation = ExecutionCancellationToken::new();
+        let tile = export_temporal_tile(&frame, current, &cancellation).unwrap();
         assert_eq!(tile.sampling(), sampling);
         assert_eq!(
             tile.roi(),
@@ -12455,11 +13049,24 @@ mod tests {
             .find(|demand| demand.time() == TimelineTime::ZERO)
             .copied()
             .expect("finite blend demands the current source frame");
-        let error = export_temporal_tile(&frame, incompatible_current)
+        let error = export_temporal_tile(&frame, incompatible_current, &cancellation)
             .expect_err("source pixels must not acquire the target sampling label");
         assert!(error.contains("sampling"));
         assert_eq!(frame.rgba_f32().sampling, sampling);
         assert_eq!(frame.rgba_f32().data, pixels);
+
+        let mut invalid = frame.rgba_f32().clone();
+        let roi = current.input_roi().region();
+        let offset = roi.y() as usize * invalid.width as usize + roi.x() as usize;
+        invalid.data[offset][0] = f32::NAN;
+        assert!(
+            export_temporal_tile(&CpuColorFrame::working(invalid), current, &cancellation).is_err()
+        );
+
+        cancellation.cancel();
+        let error = export_temporal_tile(&frame, current, &cancellation)
+            .expect_err("a canceled source request cannot publish a tile");
+        assert!(error.contains("canceled"));
     }
 
     #[test]
@@ -12752,6 +13359,109 @@ mod tests {
     }
 
     #[test]
+    fn opaque_cpu_delivery_preserves_associated_light_in_working_space() {
+        use mondrian_core::ColorFrameAlpha;
+        let cancellation = ExecutionCancellationToken::new();
+        for (alpha, source, expected) in [
+            (
+                ColorFrameAlpha::StraightCoverage,
+                [-2., 4., 0.5, 0.5],
+                [-1., 2., 0.25, 1.],
+            ),
+            (
+                ColorFrameAlpha::PremultipliedFloat,
+                [-1., 2., 0.25, 0.],
+                [-1., 2., 0.25, 1.],
+            ),
+        ] {
+            let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+                width: 1,
+                height: 1,
+                alpha,
+                sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+                color_space: WorkingColorSpace::LinearRec709,
+                data: vec![source],
+            });
+            let opaque = flatten_cpu_delivery_frame(frame, &cancellation).unwrap();
+            assert_eq!(opaque.descriptor().alpha, ColorFrameAlpha::Opaque);
+            assert_eq!(opaque.rgba_f32().data, [expected]);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a real GPU output backend"]
+    fn associated_hdr_float_delivery_preserves_the_gpu_output_contract() {
+        mondrian_core::ensure_mondrian_default_ocio_loaded().expect("production OCIO");
+        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+            width: 2,
+            height: 2,
+            alpha: ColorFrameAlpha::PremultipliedFloat,
+            sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+            color_space: WorkingColorSpace::LinearRec709,
+            data: vec![
+                [-1., 2., 0.5, 0.],
+                [2., 0.25, -1., 0.5],
+                [-2., 4., 1., 0.25],
+                [4., 2., 0.5, 1.],
+            ],
+        });
+        let delivery = ExportDeliveryPixelContract {
+            frame: ExportFrameContract::FloatMasterRgba32,
+            legalizer: SignalLegalizer::Off,
+            associated_alpha: true,
+        };
+        let boundary = ProgramOutputBoundary::export(
+            ColorSpace::LinearRec2020,
+            false,
+            ColorEngine::mondrian_standard(),
+        )
+        .with_linear_association_preserved();
+        assert!(ProgramOutputModule::gpu_accepts_input_alpha(
+            frame.descriptor(),
+            &boundary,
+            mondrian_renderer::ColorFrameEncoding::EncodedFloat,
+        ));
+        let expected = cpu_output_boundary_float(
+            &frame,
+            &boundary,
+            &mut mondrian_renderer::RenderCpuColorExecutionSession::new(2),
+        )
+        .unwrap();
+        let expected = delivery
+            .pack_float(
+                bytemuck::cast_slice(&expected.frame.rgba_f32().data),
+                expected.frame.descriptor().alpha,
+            )
+            .unwrap();
+        let actual = ExportGpuExecutionRuntime::default()
+            .execute(
+                &frame,
+                &boundary,
+                delivery,
+                &ExecutionCancellationToken::new(),
+            )
+            .unwrap();
+        assert_eq!(actual.stage_diagnostics.gpu_color_stages, 1);
+        assert_eq!(actual.stage_diagnostics.upload_stages, 1);
+        assert_eq!(actual.stage_diagnostics.readback_stages, 1);
+        assert_eq!(actual.pipe_bytes.len(), expected.len());
+        for (i, (actual, expected)) in
+            actual.pipe_bytes.chunks_exact(4).zip(expected.chunks_exact(4)).enumerate()
+        {
+            let actual = f32::from_le_bytes(actual.try_into().unwrap());
+            let expected = f32::from_le_bytes(expected.try_into().unwrap());
+            if i >= 12 {
+                assert_eq!(actual.to_bits(), expected.to_bits(), "alpha sample {i}");
+            } else {
+                assert!(
+                    (actual - expected).abs() < 2e-5,
+                    "RGB sample {i}: {actual} != {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn executor_publishes_every_high_precision_image_master_after_exact_validation() {
         if !ffmpeg_is_available_for_test() {
             eprintln!("skipping high-precision image-master test: FFmpeg unavailable");
@@ -12815,7 +13525,38 @@ mod tests {
     }
 
     #[test]
-    fn ffmpeg_executor_publishes_all_program_outputs_as_validated_audio_stems() {
+    fn single_program_stem_rejects_an_exhausted_runtime_grant() {
+        let directory = tempfile::tempdir().expect("temporary export parent");
+        let output = directory.path().join("single.wavstems");
+        let mut config = dummy_config(&output.to_string_lossy());
+        config.preset = crate::preset::ExportPreset::audio_stems_pcm24();
+        assert_eq!(config.timeline.sequence.audio_program.outputs.len(), 1);
+
+        let queue = RenderQueue::new();
+        let mut policy = service::ExportExecutionResourcePolicy::default();
+        policy.audio_runtime_grant.max_runtime_occurrences = 0;
+        queue.set_resource_policy(policy);
+        let id = queue.enqueue(RenderJob::new(config)).expect("queue stem export");
+        assert!(wait_until(10_000, || queue
+            .list_jobs()
+            .iter()
+            .any(|job| job.id == id && job.status.is_terminal())));
+        let result = queue.list_jobs().into_iter().find(|job| job.id == id).unwrap();
+        assert!(
+            matches!(&result.status, JobStatus::Failed(failure)
+            if failure.detail.contains("audio runtime RuntimeOccurrences")
+                && failure.detail.contains("grant is 0")),
+            "{:?}",
+            result.status
+        );
+        let shutdown = queue.shutdown_and_wait(Duration::from_secs(2));
+        assert!(shutdown.all_resources_released(), "{shutdown:?}");
+        assert!(!output.exists());
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn queue_publishes_all_program_outputs_with_one_resident_stem_runtime() {
         if !ffmpeg_is_available_for_test() {
             eprintln!("skipping audio-stem integration test: FFmpeg unavailable");
             return;
@@ -12845,19 +13586,22 @@ mod tests {
             .iter()
             .map(|output| output.id)
             .collect::<Vec<_>>();
-        let job = RenderJob::new(config);
-        let result = FfmpegExportExecutor.execute(
-            &job,
-            &ExecutionCancellationToken::new(),
-            &open_execution_gate(),
-            &mut |_| {},
-            &mut |_| {},
-            &mut |_| {},
-        );
-
+        let queue = RenderQueue::new();
+        let mut policy = service::ExportExecutionResourcePolicy::default();
+        // Each Output is one root Program. Both together cannot be admitted.
+        policy.audio_runtime_grant.max_runtime_occurrences = 1;
+        queue.set_resource_policy(policy);
+        let id = queue.enqueue(RenderJob::new(config)).expect("admit stem export");
+        assert!(wait_until(10_000, || queue
+            .list_jobs()
+            .iter()
+            .any(|job| job.id == id && job.status.is_terminal())));
+        let jobs = queue.list_jobs();
+        let job = jobs.iter().find(|job| job.id == id).unwrap();
         assert!(
-            matches!(result, JobExecutionResult::Published(_)),
-            "{result:?}"
+            matches!(job.status, JobStatus::Completed),
+            "{:?}",
+            job.status
         );
         let manifest_path = output.join(crate::audio_stems::AUDIO_STEM_MANIFEST_FILE_NAME);
         let manifest: serde_json::Value = serde_json::from_slice(
@@ -14508,6 +15252,109 @@ mod tests {
     }
 
     #[test]
+    fn export_temporal_working_sources_reuse_exact_pictures_within_grant() {
+        mondrian_core::ensure_mondrian_default_ocio_loaded().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("temporal.y4m");
+        let mut bytes = b"YUV4MPEG2 W4 H2 F24:1 Ip A1:1 C420jpeg\n".to_vec();
+        for luma in [32, 64, 96] {
+            bytes.extend_from_slice(b"FRAME\n");
+            bytes.extend_from_slice(&[luma; 8]);
+            bytes.extend_from_slice(&[128; 4]);
+        }
+        std::fs::write(&source, bytes).unwrap();
+        let mut dependency = test_media_dependency(
+            source.clone(),
+            None,
+            AssetMediaInterpretation::default(),
+            None,
+        );
+        dependency.source_video_stream =
+            mondrian_media::probe_media_info(&source).unwrap().primary_video().cloned();
+        let mut sequence = Sequence::new("Temporal working sources");
+        sequence.settings.color.input.missing_metadata_policy =
+            MissingColorMetadataPolicy::AssumeRec709;
+        let color = sequence
+            .settings
+            .root_program_color_context(&mondrian_core::ProjectColorEnvironment::default())
+            .unwrap();
+        let asset_id = AssetId::new();
+        let route = ExportDecodedSourceRoute::CpuWorking;
+        let prep = resolve_export_source_preparation(
+            ExportSourcePreparationRequest {
+                route,
+                asset_id,
+                color_space_override: None,
+                auto_tone_map: false,
+                dependency: &dependency,
+                input_video_range: DecodedVideoRangeContract::OverrideLimited,
+                color_context: &color,
+            },
+            None,
+        )
+        .unwrap();
+        let mut decoder = PreviewDecodeSessionContext::new();
+        let mut color_session = mondrian_renderer::RenderCpuColorExecutionSession::new(0);
+        let cancellation = ExecutionCancellationToken::new();
+        let resolution = Resolution { width: 4, height: 2 };
+        let mut decode = |frame, retention: &mut ExportTemporalWorkingSources| {
+            decode_video_layer_scaled(
+                ExportVideoLayerDecodeRequest {
+                    asset_id,
+                    dependency: &dependency,
+                    source_sample: mondrian_core::SourceSampleTarget::covering(
+                        TimelineTime::new(frame, 24).unwrap(),
+                    ),
+                    decode_resolution: resolution,
+                    source_resolution: resolution,
+                    picture_geometry: square_picture_geometry(resolution),
+                    source_color: prep.source_contract,
+                    alpha_interpretation: AlphaInterpretation::Straight,
+                    preparation_intent: prep.preparation_intent.clone(),
+                },
+                ExportVideoLayerDecodeExecutionContext {
+                    color_session: &mut color_session,
+                    decode_context: &mut decoder,
+                    cancellation: &cancellation,
+                    route,
+                    native_import_support: None,
+                    temporal_working_sources: Some(retention),
+                },
+            )
+            .unwrap()
+        };
+        let mut retention =
+            ExportTemporalWorkingSources { max_bytes: 0, retained: VecDeque::new() };
+        let first = decode(0, &mut retention);
+        assert!(retention.retained.is_empty());
+        let frame = first.cpu_frame().unwrap().rgba_f32();
+        retention.max_bytes = 2 * frame.data.capacity() * std::mem::size_of::<[f32; 4]>();
+        let first = decode(0, &mut retention);
+        let second = decode(1, &mut retention);
+        assert_eq!(retention.retained.len(), 2);
+        let first_again = decode(0, &mut retention);
+        assert_eq!(first_again.stage_diagnostics.cpu_input_stages, 0);
+        assert!(std::ptr::eq(
+            first.cpu_frame().unwrap().rgba_f32(),
+            first_again.cpu_frame().unwrap().rgba_f32()
+        ));
+        assert_ne!(
+            first.cpu_frame().unwrap().rgba_f32().data,
+            second.cpu_frame().unwrap().rgba_f32().data
+        );
+        decode(2, &mut retention);
+        assert_eq!(retention.retained.len(), 2);
+        assert_eq!(
+            decode(0, &mut retention).stage_diagnostics.cpu_input_stages,
+            0
+        );
+        assert_eq!(
+            decode(1, &mut retention).stage_diagnostics.cpu_input_stages,
+            1
+        );
+    }
+
+    #[test]
     fn export_assumed_rec709_decodes_untagged_yuv_into_working_color() {
         mondrian_core::ensure_mondrian_default_ocio_loaded().expect("production OCIO");
         let root = tempfile::tempdir().expect("untagged YUV source directory");
@@ -14591,6 +15438,7 @@ mod tests {
                     decode_context: &mut decoder,
                     cancellation: &cancellation,
                     route,
+                    temporal_working_sources: None,
                 },
             );
             // Close the real decode session even when reproducing a decode rejection.
@@ -14931,8 +15779,7 @@ mod tests {
         let decoded = decode_export_media_plan(
             &dependencies,
             &media,
-            3,
-            2,
+            Some(Resolution { width: 3, height: 2 }),
             &context,
             &mut cache,
             None,
@@ -14959,8 +15806,7 @@ mod tests {
         assert!(decode_export_media_plan(
             &dependencies,
             &media,
-            3,
-            2,
+            Some(Resolution { width: 3, height: 2 }),
             &context,
             &mut cache,
             None,
@@ -15025,6 +15871,7 @@ mod tests {
                 decode_context: &mut decode_context,
                 cancellation: &cancellation,
                 route: ExportDecodedSourceRoute::CpuWorking,
+                temporal_working_sources: None,
             },
         )
         .expect("decode and prepare RGB data texture");
@@ -15234,6 +16081,7 @@ mod tests {
                 decode_context: &mut decode_context,
                 cancellation: &cancellation,
                 route: ExportDecodedSourceRoute::CpuWorking,
+                temporal_working_sources: None,
             },
         );
         let error = match result {
@@ -15246,7 +16094,7 @@ mod tests {
     }
 
     #[test]
-    fn export_decode_context_reuses_across_frames_and_retires_at_job_boundary() {
+    fn export_decode_context_obeys_thread_grant_reuses_and_retires() {
         const FIXTURE: &[u8] = include_bytes!("../../../../tests/fixtures/small/h264-bframes.mp4");
         let root =
             std::env::temp_dir().join(format!("mondrian-export-decode-context-{}", JobId::new()));
@@ -15260,7 +16108,13 @@ mod tests {
             None,
         );
         let asset_id = AssetId::new();
-        let mut session = ExportVisualRenderSession::default();
+        let mut session = ExportVisualRenderSession::for_reference_generation(
+            1,
+            service::ExportExecutionResourcePolicy {
+                visual_decoder_threads_per_session: 1,
+                ..service::ExportExecutionResourcePolicy::default()
+            },
+        );
         let cancellation = ExecutionCancellationToken::new();
         let decode = |source_time: TimelineTime,
                       session: &mut ExportVisualRenderSession|
@@ -15291,6 +16145,7 @@ mod tests {
                     decode_context: &mut session.decode_context,
                     cancellation: &cancellation,
                     route: ExportDecodedSourceRoute::CpuWorking,
+                    temporal_working_sources: None,
                 },
             )
             .unwrap_or_else(|error| {
@@ -15322,6 +16177,16 @@ mod tests {
             second.decode_diagnostics.as_ref().expect("real decode diagnostics").access_mode,
             PreviewDecodeAccessMode::PlaybackCursor
         );
+        for frame in [&first, &second] {
+            assert_eq!(
+                frame
+                    .decode_diagnostics
+                    .as_ref()
+                    .expect("real decode diagnostics")
+                    .threading_count,
+                1,
+            );
+        }
 
         let backward = decode(TimelineTime::ZERO, &mut session);
         let backward_diagnostics =
@@ -15330,6 +16195,11 @@ mod tests {
             backward_diagnostics.access_mode,
             PreviewDecodeAccessMode::PlaybackCursor
         );
+        if backward_diagnostics.session_disposition
+            != PreviewDecodeSessionDisposition::BypassedCache
+        {
+            assert_eq!(backward_diagnostics.threading_count, 1);
+        }
         assert_eq!(
             backward_diagnostics.requested_pts,
             backward_diagnostics.selected_pts
@@ -15338,6 +16208,17 @@ mod tests {
 
         session.release_decode_sessions().expect("consume Export decode sources");
         assert_eq!(session.decode_context.resident_session_count(), 0);
+        let reopened = decode(TimelineTime::ZERO, &mut session);
+        let diagnostics =
+            reopened.decode_diagnostics.as_ref().expect("reopened decode diagnostics");
+        assert_eq!(
+            diagnostics.session_disposition,
+            PreviewDecodeSessionDisposition::Opened
+        );
+        assert_eq!(diagnostics.threading_count, 1);
+        session
+            .release_decode_sessions()
+            .expect("consume reopened Export decode source");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -15392,6 +16273,7 @@ mod tests {
                 decode_context: &mut decode_context,
                 cancellation: &cancellation,
                 route: ExportDecodedSourceRoute::CpuWorking,
+                temporal_working_sources: None,
             },
         )
         .expect_err("stale export dependency must fail before decoder setup");
@@ -15777,6 +16659,34 @@ mod tests {
     }
 
     #[test]
+    fn export_visual_session_uses_the_frozen_cpu_policy() {
+        let caller = std::thread::current().id();
+        for workers in [1, 2] {
+            let policy = service::ExportExecutionResourcePolicy {
+                cpu_visual_execution: mondrian_renderer::TimelineCpuExecutionPolicy::new(
+                    workers, 1,
+                ),
+                ..service::ExportExecutionResourcePolicy::default()
+            };
+            let session = ExportVisualRenderSession::for_reference_generation(1, policy);
+            let cpu = session.composite_scratch.cpu_visual_execution_lease();
+            let mut results = Vec::new();
+            cpu.try_for_each_ordered(
+                2,
+                [0, 1],
+                |index| Ok::<_, ()>((index, std::thread::current().id() != caller)),
+                |result| {
+                    results.push(result);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            let uses_pool = workers > 1;
+            assert_eq!(results, [(0, uses_pool), (1, uses_pool)]);
+        }
+    }
+
+    #[test]
     fn queue_freezes_resource_policy_per_attempt_and_next_attempt_observes_update() {
         let observations = Arc::new(StdMutex::new(Vec::new()));
         let first_started = Arc::new(Barrier::new(2));
@@ -15789,10 +16699,14 @@ mod tests {
         }));
         let first_policy = service::ExportExecutionResourcePolicy {
             effect_cache_entries: 7,
+            visual_decoder_threads_per_session: 1,
+            cpu_visual_execution: mondrian_renderer::TimelineCpuExecutionPolicy::new(1, 512),
             ..service::ExportExecutionResourcePolicy::default()
         };
         let second_policy = service::ExportExecutionResourcePolicy {
             effect_cache_entries: 19,
+            visual_decoder_threads_per_session: 2,
+            cpu_visual_execution: mondrian_renderer::TimelineCpuExecutionPolicy::new(2, 1024),
             ..service::ExportExecutionResourcePolicy::default()
         };
         queue.set_resource_policy(first_policy);
@@ -18753,6 +19667,7 @@ mod tests {
             definition: mondrian_timeline::AudioProcessorDefinitionRef::Clap {
                 plugin_id: "test.mondrian.generator-capable".to_owned(),
                 schema_version: 1,
+                audio_port_config: None,
                 binary_sha256: None,
             },
             bypassed: false,
@@ -18841,6 +19756,7 @@ mod tests {
                 definition: mondrian_timeline::AudioProcessorDefinitionRef::Clap {
                     plugin_id: "org.example.export-test".to_owned(),
                     schema_version: 1,
+                    audio_port_config: None,
                     binary_sha256: None,
                 },
                 bypassed: false,
@@ -20000,6 +20916,7 @@ mod tests {
                 ),
                 mondrian_renderer::TimelineCompositeElement::Adjustment(
                     mondrian_renderer::TimelineAdjustmentLayer {
+                        processor_input_plan: None,
                         effect_graph: compile_reference_effect_graph(&EffectRenderPlan {
                             ops: vec![mondrian_effects::EffectRenderOp::ColorAdjust {
                                 exposure: 0.0,

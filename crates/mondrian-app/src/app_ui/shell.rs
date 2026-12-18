@@ -1197,6 +1197,45 @@ fn resource_asset_choices(
 }
 
 impl AppUiAppRoot {
+    pub(super) fn inspector_has_parametric_backgrounds(&self) -> bool {
+        let inspector = &self.models.inspector;
+        inspector
+            .effects
+            .iter()
+            .flat_map(|effect| &effect.properties)
+            .chain(inspector.video_transition.iter().flat_map(|transition| &transition.properties))
+            .any(|property| property.parametric_background.is_some())
+    }
+
+    pub(super) fn inspector_parameter_enabled(
+        &self,
+        target: &super::resource_dialog::InspectorPropertyTarget,
+    ) -> Option<bool> {
+        target.property(&self.models.inspector).map(|property| property.is_enabled())
+    }
+
+    pub(super) fn resolve_instance_choice(
+        &self,
+        selection: super::inspector_choice::InstanceChoiceSelection,
+        state: &AppState,
+        presented_origin: impl FnOnce(
+            mondrian_core::EffectId,
+        ) -> Option<crate::openfx_host::OpenFxNativeFrameIdentity>,
+    ) -> Option<Action> {
+        use super::resource_dialog::InspectorPropertyTarget;
+        let InspectorPropertyTarget::Effect { clip_id, effect_id, .. } = &selection.target else {
+            return None;
+        };
+        if state.primary_selected_clip()?.clip_id != *clip_id {
+            return None;
+        }
+        let property = selection.target.property(&self.models.inspector)?;
+        let rows = state
+            .processor_feedback
+            .presented_parameter_presentation(*effect_id, || presented_origin(*effect_id));
+        selection.resolve(property, rows.unwrap_or_default())
+    }
+
     /// Route typed resource drafts before ordinary author actions.
     pub(crate) fn try_handle_resource_action(
         &mut self,
@@ -1229,15 +1268,14 @@ impl AppUiAppRoot {
             crate::app_ui::panels::InspectorPanelModel::from_app_state(state, &self.localizer)
         });
         let model = refreshed.as_ref().unwrap_or(&self.models.inspector);
-        if let ResourceEditorAction::Open { clip_id, target } = event {
-            let Some(property) = target.property(clip_id, model) else {
+        if let ResourceEditorAction::Open { target } = event {
+            let Some(property) = target.property(model) else {
                 return Ok(ResourceActionOutcome::Handled(None));
             };
             let mondrian_core::PropertyValue::Resource(reference) = &property.value else {
                 return Ok(ResourceActionOutcome::Handled(None));
             };
             let draft = ResourceDraft::new(
-                clip_id,
                 target,
                 reference.clone(),
                 property.schema.clone(),
@@ -1516,6 +1554,7 @@ impl AppUiAppRoot {
                 preferences.audio_output_device.clone(),
                 AudioOutputDeviceCatalogState::Loading,
             );
+        preferences_model.audio_output_layout = preferences.audio_output_layout;
         preferences_model.set_locale_preference(
             preferences.locale_preference,
             sys_locale::get_locale().as_deref(),
@@ -1774,6 +1813,69 @@ impl AppUiAppRoot {
         self.modal = Some(modal);
     }
 
+    pub(super) fn start_clap_port_preset_query(
+        &mut self,
+        state: &AppState,
+        request: super::clap_port_preset_dialog::OpenRequest,
+    ) -> std::io::Result<Option<super::clap_port_preset_dialog::PresetQuery>> {
+        if self.modal.is_some() {
+            return Ok(None);
+        }
+        let Some((dialog, query)) = super::clap_port_preset_dialog::ClapPortPresetDialog::start(
+            state,
+            request,
+            self.preferences_model.locale,
+        )?
+        else {
+            return Ok(None);
+        };
+        self.show_modal(ShellModal::ClapPortPreset(Box::new(dialog)));
+        Ok(Some(query))
+    }
+
+    pub(super) fn poll_clap_port_preset_dialog(
+        &mut self,
+        state: &AppState,
+        query: &mut Option<super::clap_port_preset_dialog::PresetQuery>,
+    ) -> bool {
+        let expired = matches!(&self.modal, Some(ShellModal::ClapPortPreset(dialog)) if !dialog.is_current(state));
+        if expired {
+            self.modal = None;
+        }
+        let Some(pending) = query.as_mut() else {
+            return expired;
+        };
+        let dialog = match &mut self.modal {
+            Some(ShellModal::ClapPortPreset(dialog)) => Some(dialog),
+            _ => {
+                pending.cancel();
+                None
+            }
+        };
+        let Some(result) = pending.poll() else {
+            return expired;
+        };
+        *query = None;
+        if let Some(dialog) = dialog {
+            dialog.finish(result);
+            return true;
+        }
+        expired
+    }
+
+    pub(super) fn select_clap_port_preset(
+        &mut self,
+        state: &AppState,
+        choice: super::clap_port_preset_dialog::Choice,
+    ) -> Option<Action> {
+        let Some(ShellModal::ClapPortPreset(dialog)) = &self.modal else {
+            return None;
+        };
+        let action = dialog.action(choice, state)?;
+        self.modal = None;
+        Some(action)
+    }
+
     /// Show the pending-close confirmation modal.
     pub fn show_pending_close_dialog(&mut self, action: PendingCloseDialogAction) {
         self.show_modal(ShellModal::pending_close(
@@ -1860,16 +1962,19 @@ impl AppUiAppRoot {
             self.modal = None;
         }
 
-        let curve_states = if self.models.author_control_scope.is_some()
-            && self.models.author_control_scope == models.author_control_scope
-        {
+        let same_author_scope = self.models.author_control_scope.is_some()
+            && self.models.author_control_scope == models.author_control_scope;
+        if same_author_scope {
+            models.inspector.retain_parameter_editability(&self.models.inspector);
+            models.inspector.retain_effect_group_expansion(&self.models.inspector);
+            models.inspector.retain_parametric_selection(&self.models.inspector);
+        }
+        let curve_states = if same_author_scope {
             collect_curve_view_state(&self.dock)
         } else {
             Vec::new()
         };
-        let control_states = if self.models.author_control_scope.is_some()
-            && self.models.author_control_scope == models.author_control_scope
-        {
+        let control_states = if same_author_scope {
             collect_control_inspection_state(&self.dock)
         } else {
             Vec::new()
@@ -1882,11 +1987,15 @@ impl AppUiAppRoot {
         let panel_scroll_state = collect_panel_scroll_state(&self.dock);
         self.models = models;
         apply_viewer_zoom_mode(&mut self.models, self.viewer_zoom_mode);
-        self.dock = build_dock_tree_for_workspace(
+        let mut dock = build_dock_tree_for_workspace(
             self.models.clone(),
             self.workspace_preset,
             self.custom_workspace_layout.as_ref(),
         );
+        if let Some(previous) = find_viewer_surface(&self.dock) {
+            restore_viewer_keyboard_identity(&mut dock, previous);
+        }
+        self.dock = dock;
         self.dock.restore_layout(&layout);
         restore_curve_view_state(&mut self.dock, &curve_states);
         restore_control_inspection_state(&mut self.dock, &control_states);
@@ -1921,6 +2030,7 @@ impl AppUiAppRoot {
             viewer_canvas_background: self.models.viewer.canvas_background,
             video_scopes: self.models.scopes.settings,
             audio_output_device: Default::default(),
+            audio_output_layout: self.preferences_model.audio_output_layout,
             reference_output: Default::default(),
             display_management: self.preferences_model.display_management.clone(),
         };
@@ -1954,9 +2064,79 @@ impl AppUiAppRoot {
         );
         self.models.viewer = viewer;
         self.models.timeline.playhead_frame = frame;
+        self.models.timeline.refresh_effect_markers(state, preview);
+        let can_edit = self.models.inspector.is_editable;
+        let selection = self.models.inspector.selected_clip;
+        let mut inspector_visibility_changed = false;
+        let mut inspector_presentation_changed = false;
+        self.models.inspector.refresh_parameter_presentation(state, preview, |change| {
+            use super::panels::InspectorPresentationChange;
+            inspector_presentation_changed = true;
+            match change {
+                InspectorPresentationChange::GroupVisibility => inspector_visibility_changed = true,
+                InspectorPresentationChange::Property { property, target, enabled_changed } => {
+                    if enabled_changed
+                        && let Some(selection) = selection
+                        && let super::resource_dialog::InspectorPropertyTarget::Effect {
+                            effect_id,
+                            ..
+                        } = target
+                    {
+                        super::panels::replace_inspector_effect_parameter_rows(
+                            &mut self.dock,
+                            &self.localizer,
+                            property,
+                            can_edit,
+                            selection,
+                            effect_id,
+                        );
+                    } else {
+                        super::panels::update_inspector_choice_widget(
+                            &mut self.dock,
+                            property,
+                            target,
+                        );
+                    }
+                }
+                InspectorPresentationChange::Button { owner, button, enabled } => {
+                    super::panels::replace_inspector_button_row(
+                        &mut self.dock,
+                        button,
+                        can_edit && enabled,
+                        owner,
+                    );
+                }
+                InspectorPresentationChange::TransitionProperty {
+                    transition_id,
+                    property,
+                    current_key,
+                } => {
+                    super::panels::replace_inspector_transition_parameter_rows(
+                        &mut self.dock,
+                        &self.localizer,
+                        property,
+                        can_edit,
+                        transition_id,
+                        current_key,
+                    );
+                }
+            }
+        });
+        if inspector_presentation_changed {
+            update_inspector_contents(
+                &mut self.dock,
+                &std::rc::Rc::new(self.models.inspector.clone()),
+                &self.localizer,
+                inspector_visibility_changed,
+            );
+        }
         update_viewer_widgets(&mut self.dock, &self.models.viewer);
         update_scopes_widgets(&mut self.dock, &self.models.scopes);
-        update_timeline_playhead_widgets(&mut self.dock, frame);
+        update_timeline_playhead_widgets(
+            &mut self.dock,
+            frame,
+            &self.models.timeline.effect_markers,
+        );
         preview_waiting
     }
 
@@ -2055,8 +2235,7 @@ impl AppUiAppRoot {
         self.localizer = localizer;
         self.set_models(models);
         if let Some(dialog) = self.modal.as_mut().and_then(ShellModal::as_resource_mut)
-            && let Some(property) =
-                dialog.draft.target.property(dialog.draft.clip_id, &self.models.inspector)
+            && let Some(property) = dialog.draft.target.property(&self.models.inspector)
         {
             dialog.set_locale(locale, property.label.clone());
         }
@@ -2073,6 +2252,7 @@ impl AppUiAppRoot {
                 self.audio_output_device_catalog.clone(),
             );
         let mut preferences_model = preferences_model;
+        preferences_model.audio_output_layout = preferences.audio_output_layout;
         if preferences.locale_preference == self.preferences_model.locale_preference {
             preferences_model.locale_preference = self.preferences_model.locale_preference;
             preferences_model.locale = self.preferences_model.locale;
@@ -2096,6 +2276,10 @@ impl AppUiAppRoot {
     /// Remove expired transient messages without changing authoring state.
     pub(crate) fn expire_notifications(&mut self, now: std::time::Instant) -> bool {
         self.status_bar.expire_notifications(now)
+    }
+
+    pub(crate) fn sync_current_notifications(&mut self, state: &AppState) {
+        self.sync_notifications(state, self.preferences_model.locale);
     }
 
     fn sync_notifications(
@@ -2338,6 +2522,32 @@ impl AppUiAppRoot {
                             dock_drop_area(payload.area),
                         );
                     }
+                }
+                Ok(None)
+            }
+            Action::Custom { namespace, name, payload }
+                if namespace == APP_SHELL_NAMESPACE
+                    && name == super::panels::inspector_groups::TOGGLE_EFFECT_GROUP =>
+            {
+                if let Ok(toggle) = serde_json::from_value(payload)
+                    && self.models.inspector.toggle_effect_group(&toggle)
+                {
+                    self.set_models(self.models.clone());
+                }
+                Ok(None)
+            }
+            Action::Custom { namespace, name, payload }
+                if namespace == APP_SHELL_NAMESPACE
+                    && name == super::panels::parametric_editor::SELECT_POINT =>
+            {
+                use super::panels::parametric_editor::SelectPoint;
+                let selection: SelectPoint = serde_json::from_value(payload)
+                    .map_err(|error| app_shell_action_error(&name, error))?;
+                if let Some(property) = selection.target.property_mut(&mut self.models.inspector)
+                    && let mondrian_core::PropertyValue::ParametricCurves(curves) = &property.value
+                {
+                    property.parametric_selection = selection.selection.bounded(curves);
+                    self.set_models(self.models.clone());
                 }
                 Ok(None)
             }
@@ -2594,6 +2804,50 @@ impl AppUiAppRoot {
                 }
                 Ok(None)
             }
+            Action::Custom { namespace, name, payload }
+                if namespace == APP_SHELL_NAMESPACE
+                    && name == super::effect_image_inputs_dialog::OPEN =>
+            {
+                let target = serde_json::from_value(payload)
+                    .map_err(|error| app_shell_action_error(&name, error))?;
+                if let Some(dialog) = self.active_sequence.as_ref().and_then(|sequence| {
+                    super::effect_image_inputs_dialog::EffectImageInputsDialog::new(
+                        sequence,
+                        target,
+                        self.preferences_model.locale,
+                    )
+                }) {
+                    self.show_modal(ShellModal::EffectImageInputs(Box::new(dialog)));
+                    if self.bounds.width > 0.0 && self.bounds.height > 0.0 {
+                        self.layout(self.bounds);
+                    }
+                }
+                Ok(None)
+            }
+            Action::Custom { namespace, name, payload }
+                if namespace == APP_SHELL_NAMESPACE
+                    && name == super::effect_image_inputs_dialog::UPDATE =>
+            {
+                let update = serde_json::from_value(payload)
+                    .map_err(|error| app_shell_action_error(&name, error))?;
+                if let Some(ShellModal::EffectImageInputs(dialog)) = &mut self.modal {
+                    dialog.update(update);
+                }
+                Ok(None)
+            }
+            Action::Custom { namespace, name, .. }
+                if namespace == APP_SHELL_NAMESPACE
+                    && name == super::effect_image_inputs_dialog::APPLY =>
+            {
+                let Some(ShellModal::EffectImageInputs(dialog)) = &mut self.modal else {
+                    return Ok(None);
+                };
+                let action = dialog.apply(self.active_sequence.as_ref());
+                if action.is_some() {
+                    self.modal = None;
+                }
+                Ok(action)
+            }
             Action::Custom { namespace, name, .. }
                 if namespace == APP_SHELL_NAMESPACE
                     && name == crate::app::ui_actions::APP_SHELL_MUSICAL_TIME =>
@@ -2834,16 +3088,21 @@ fn is_panel_active_in_widget(widget: &dyn Widget, target: PanelKind) -> bool {
     })
 }
 
-fn update_timeline_playhead_widgets(widget: &mut dyn Widget, frame: i64) -> bool {
+fn update_timeline_playhead_widgets(
+    widget: &mut dyn Widget,
+    frame: i64,
+    effect_markers: &[f64],
+) -> bool {
     if let Some(timeline) = widget.as_any_mut().and_then(|any| any.downcast_mut::<TimelineView>()) {
         timeline.set_playhead_frame(frame);
+        timeline.set_effect_markers(effect_markers);
         return true;
     }
 
     let mut updated = false;
     for index in 0..widget.child_count() {
         if let Some(child) = widget.child_mut(index) {
-            updated |= update_timeline_playhead_widgets(child, frame);
+            updated |= update_timeline_playhead_widgets(child, frame, effect_markers);
         }
     }
     updated
@@ -2882,6 +3141,40 @@ fn update_scopes_widgets(widget: &mut dyn Widget, model: &ScopesPanelModel) -> b
     }
     (0..widget.child_count()).fold(false, |updated, index| {
         updated | widget.child_mut(index).is_some_and(|child| update_scopes_widgets(child, model))
+    })
+}
+
+pub(crate) fn find_viewer_surface(widget: &dyn Widget) -> Option<&ViewerSurface> {
+    if let Some(viewer) = widget.as_any().and_then(|any| any.downcast_ref::<ViewerSurface>()) {
+        return Some(viewer);
+    }
+    (0..widget.child_count()).find_map(|index| widget.child(index).and_then(find_viewer_surface))
+}
+
+fn restore_viewer_keyboard_identity(widget: &mut dyn Widget, previous: &ViewerSurface) -> bool {
+    if let Some(viewer) = widget.as_any_mut().and_then(|any| any.downcast_mut::<ViewerSurface>()) {
+        viewer.restore_keyboard_identity(previous);
+        return true;
+    }
+    (0..widget.child_count()).any(|index| {
+        widget
+            .child_mut(index)
+            .is_some_and(|child| restore_viewer_keyboard_identity(child, previous))
+    })
+}
+
+pub(crate) fn set_viewer_canvas_overlay(
+    widget: &mut dyn Widget,
+    overlay: &mut Option<Box<dyn mondrian_ui_widgets::ViewerCanvasOverlay>>,
+) -> bool {
+    if let Some(viewer) = widget.as_any_mut().and_then(|any| any.downcast_mut::<ViewerSurface>()) {
+        viewer.set_canvas_overlay(overlay.take());
+        return true;
+    }
+    (0..widget.child_count()).any(|index| {
+        widget
+            .child_mut(index)
+            .is_some_and(|child| set_viewer_canvas_overlay(child, overlay))
     })
 }
 
@@ -3221,6 +3514,51 @@ fn restore_timeline_view_state(widget: &mut dyn Widget, state: &Option<TimelineV
     for index in 0..widget.child_count() {
         if let Some(child) = widget.child_mut(index) {
             restore_timeline_view_state(child, state);
+        }
+    }
+}
+
+fn update_inspector_contents(
+    widget: &mut dyn Widget,
+    inspector: &std::rc::Rc<super::panels::InspectorPanelModel>,
+    localizer: &Localizer,
+    replace_active_contents: bool,
+) {
+    if let Some(panel) = widget.as_any_mut().and_then(|any| any.downcast_mut::<DockPanel>()) {
+        if !panel.tab_kinds().contains(&PanelKind::Inspector) {
+            return;
+        }
+        let model = std::rc::Rc::clone(inspector);
+        let locale = localizer.locale();
+        panel.set_tab_content_factory(PanelKind::Inspector, move || {
+            let labels = Localizer::new(locale).expect("bundled UI catalogs must be valid");
+            Box::new(ScrollView::new(Some(Box::new(
+                super::panels::inspector_panel(&model, &labels),
+            ))))
+        });
+        if replace_active_contents
+            && panel.active_panel_kind() == PanelKind::Inspector
+            && let Some(slot) = panel.child_mut(1)
+        {
+            let controls = collect_control_inspection_state(slot);
+            let curves = collect_curve_view_state(slot);
+            if let Some(scroll) = slot
+                .child_mut(0)
+                .and_then(|child| child.as_any_mut())
+                .and_then(|any| any.downcast_mut::<ScrollView>())
+            {
+                scroll.replace_child(Box::new(super::panels::inspector_panel(
+                    inspector, localizer,
+                )));
+            }
+            restore_curve_view_state(slot, &curves);
+            restore_control_inspection_state(slot, &controls);
+        }
+        return;
+    }
+    for index in 0..widget.child_count() {
+        if let Some(child) = widget.child_mut(index) {
+            update_inspector_contents(child, inspector, localizer, replace_active_contents);
         }
     }
 }
@@ -5066,6 +5404,187 @@ mod tests {
     }
 
     #[test]
+    fn named_image_input_dialog_applies_one_complete_edit_and_refuses_stale_owners() {
+        use crate::app::product_action::VisualEffectTargetPayload;
+        use crate::app_ui::effect_image_inputs_dialog::{
+            open_action, shell_action, Update, APPLY, UPDATE,
+        };
+        use mondrian_core::{AssetId, Color, TimelineTime};
+        use mondrian_effects::{
+            register_effect_definition, EffectColorDomainContract, EffectDefinition,
+            EffectGraphBuildError, EffectImageInputDeclaration, EffectNode, EffectType,
+        };
+        use mondrian_timeline::{Clip, EffectImageInputSource, Track};
+        use std::sync::Arc;
+
+        let platform = FakePlatform::default();
+        let kind = EffectType::External(format!(
+            "fixture.image-dialog.{}",
+            mondrian_core::EffectId::new()
+        ));
+        register_effect_definition(
+            EffectDefinition::new(
+                kind.key(),
+                "Test image effect",
+                Default::default(),
+                EffectColorDomainContract::SCENE_LINEAR,
+            )
+            .with_image_input_processor_factory(
+                [("A", false), ("B", false), ("Mask", true)]
+                    .map(|(name, optional)| EffectImageInputDeclaration {
+                        name: name.into(),
+                        optional,
+                    })
+                    .into(),
+                Arc::new(|_, _, _| Ok(None)),
+                Arc::new(|_| {
+                    Err(EffectGraphBuildError::InvalidExecutionContract {
+                        reason: "the UI fixture does not evaluate images".into(),
+                    })
+                }),
+                0,
+            ),
+        )
+        .unwrap();
+
+        let mut sequence = Sequence::new("Image inputs");
+        let duration = TimelineTime::new(1, 1).unwrap();
+        let solid = || {
+            Clip::new_solid_color(AssetId::new(), Color::BLACK, TimelineTime::ZERO, duration)
+                .unwrap()
+        };
+        let mut owner = solid();
+        let target = VisualEffectTargetPayload {
+            clip_id: owner.id,
+            effect_id: owner.add_effect_node(EffectNode::new(kind)),
+        };
+        let hidden = solid();
+        let picture = hidden.id;
+        let mut track = Track::new_video("Mask source");
+        track.add_clip(hidden).unwrap();
+        let mut dependent = solid();
+        let dependent_id = dependent.id;
+        let effect = dependent.add_effect_node(EffectNode::new(EffectType::External(
+            "fixture.downstream".into(),
+        )));
+        dependent
+            .set_effect_image_inputs(
+                effect,
+                Some(vec![mondrian_timeline::EffectImageInput {
+                    port: "Source".into(),
+                    source: EffectImageInputSource::ClipImage { clip_id: owner.id },
+                }]),
+            )
+            .unwrap();
+        let mut dependent_track = Track::new_video("Other effect");
+        dependent_track.add_clip(dependent).unwrap();
+        sequence.video_tracks[0].add_clip(owner).unwrap();
+        sequence.video_tracks.extend([track, dependent_track]);
+
+        let mut state = AppState::new();
+        state.test_set_sequence(Some(sequence));
+        let original = state.active_sequence().unwrap().clone();
+        let mut root = AppUiAppRoot::from_app_state(&state);
+        root.layout(Rect::new(0.0, 0.0, 1280.0, 720.0));
+        let handle =
+            |root: &mut AppUiAppRoot, action| root.handle_shell_action(action, &platform, None);
+        assert_eq!(handle(&mut root, open_action(target)), None);
+        assert!(matches!(root.modal, Some(ShellModal::EffectImageInputs(_))));
+        let choose =
+            |port, source| shell_action(UPDATE, Update::Source { port, source: Some(source) });
+        let apply = || shell_action(APPLY, ());
+        let first_source = root.modal.as_ref().unwrap().child(1).unwrap();
+        let point = (0..720)
+            .flat_map(|y| {
+                (0..1280).step_by(4).map(move |x| Point::new(x as f32 + 0.5, y as f32 + 0.5))
+            })
+            .find(|point| first_source.hit_test(*point))
+            .expect("laid-out Source dropdown");
+        let mut router = mondrian_ui_events::EventRouter::new(root.id());
+        let actions = std::cell::RefCell::new(Vec::new());
+        for event in [
+            UiEvent::MouseDown {
+                position: point,
+                button: MouseButton::Left,
+                modifiers: Modifiers::none(),
+            },
+            UiEvent::MouseUp {
+                position: point,
+                button: MouseButton::Left,
+                modifiers: Modifiers::none(),
+            },
+            UiEvent::KeyDown { key: KeyCode::Enter, modifiers: Modifiers::none() },
+        ] {
+            router.route(event, &mut WidgetTreeView::new(&mut root), &|action| {
+                actions.borrow_mut().push(action)
+            });
+        }
+        let [first] = actions.into_inner().try_into().expect("one real menu action");
+        assert_eq!(first, choose(0, EffectImageInputSource::Upstream));
+        assert_eq!(handle(&mut root, first), None);
+        assert_eq!(
+            handle(&mut root, shell_action(UPDATE, Update::Port(1))),
+            None
+        );
+        assert_eq!(
+            handle(
+                &mut root,
+                choose(
+                    1,
+                    EffectImageInputSource::ClipImage { clip_id: dependent_id }
+                )
+            ),
+            None
+        );
+        assert_eq!(
+            handle(&mut root, apply()),
+            None,
+            "a cyclic source leaves the second required port unset"
+        );
+        assert_eq!(*state.active_sequence().unwrap(), original);
+        handle(
+            &mut root,
+            choose(1, EffectImageInputSource::ClipImage { clip_id: picture }),
+        );
+        let action = handle(&mut root, apply()).expect("both required ports are bound");
+        assert!(root.modal.is_none());
+        state.dispatch_action(action).unwrap();
+        let actual = state
+            .active_sequence()
+            .unwrap()
+            .find_clip(target.clip_id)
+            .unwrap()
+            .image_inputs_for_effect(target.effect_id)
+            .unwrap();
+        assert_eq!(
+            actual.iter().map(|value| value.port.as_str()).collect::<Vec<_>>(),
+            ["A", "B"]
+        );
+        assert_eq!(
+            actual[1].source,
+            EffectImageInputSource::ClipImage { clip_id: picture }
+        );
+        assert!(state.undo_timeline().unwrap());
+        assert_eq!(
+            state
+                .active_sequence()
+                .unwrap()
+                .find_clip(target.clip_id)
+                .unwrap()
+                .image_inputs_for_effect(target.effect_id),
+            None
+        );
+
+        handle(&mut root, open_action(target));
+        handle(&mut root, choose(0, EffectImageInputSource::Upstream));
+        handle(&mut root, shell_action(UPDATE, Update::Port(1)));
+        handle(&mut root, choose(1, EffectImageInputSource::Upstream));
+        root.active_sequence.as_mut().unwrap().video_tracks[0].is_locked = true;
+        assert_eq!(handle(&mut root, apply()), None);
+        assert!(matches!(root.modal, Some(ShellModal::EffectImageInputs(_))));
+    }
+
+    #[test]
     fn musical_time_dialog_drafts_then_dispatches_one_undoable_sequence_transaction() {
         use crate::app::ui_actions::{
             app_shell_confirm_musical_time_action, app_shell_musical_time_action,
@@ -5120,35 +5639,71 @@ mod tests {
             &platform,
             None,
         );
+        for update in [
+            MusicalTimeDraftUpdate::ChangeTime("-1/7".into()),
+            MusicalTimeDraftUpdate::ChangeTempo("90".into()),
+        ] {
+            assert_eq!(
+                root.handle_shell_action(
+                    app_shell_musical_time_draft_changed_action(update),
+                    &platform,
+                    None
+                ),
+                None
+            );
+        }
+        assert_eq!(
+            root.handle_shell_action(app_shell_confirm_musical_time_action(), &platform, None),
+            None
+        );
+        assert_eq!(
+            root.handle_shell_action(
+                app_shell_musical_time_draft_changed_action(
+                    MusicalTimeDraftUpdate::SaveMusicalChange
+                ),
+                &platform,
+                None,
+            ),
+            None
+        );
+        assert_eq!(state.project_author_generation(), generation);
         let action = root
             .handle_shell_action(app_shell_confirm_musical_time_action(), &platform, None)
             .expect("one forwarded public Action");
         assert!(root.modal.is_none());
         state.dispatch_action(action).unwrap();
         assert_eq!(state.project_author_generation(), generation + 1);
-        let reference =
-            state.active_sequence().unwrap().audio_program.musical_time_reference.unwrap();
+        let timeline =
+            state.active_sequence().unwrap().audio_program.musical_timeline.clone().unwrap();
         assert_eq!(
-            reference.quarter_note_duration(),
+            timeline.initial_quarter_note_duration(),
             mondrian_core::TimelineTime::new(200, 267).unwrap()
         );
         assert_eq!(
-            reference.quarter_note_zero(),
+            timeline.quarter_note_zero(),
             mondrian_core::TimelineTime::new(-1, 3).unwrap()
         );
         assert_eq!(
-            reference.time_signature(),
+            timeline.time_signature(),
             Some(mondrian_core::MusicalTimeSignature::new(7, 8).unwrap())
+        );
+        assert_eq!(
+            timeline.tempo_changes(),
+            [mondrian_core::MusicalTempoChange::new(
+                mondrian_core::TimelineTime::new(-1, 7).unwrap(),
+                mondrian_core::TimelineTime::new(2, 3).unwrap(),
+            )
+            .unwrap()],
         );
         assert!(state.undo_timeline().unwrap());
         assert_eq!(
-            state.active_sequence().unwrap().audio_program.musical_time_reference,
+            state.active_sequence().unwrap().audio_program.musical_timeline,
             None
         );
         assert!(state.redo_timeline().unwrap());
         assert_eq!(
-            state.active_sequence().unwrap().audio_program.musical_time_reference,
-            Some(reference)
+            state.active_sequence().unwrap().audio_program.musical_timeline,
+            Some(timeline)
         );
     }
 
@@ -5196,7 +5751,7 @@ mod tests {
         assert!(root.modal.is_none());
         assert_eq!(state.project_author_generation(), generation);
         assert_eq!(
-            state.active_sequence().unwrap().audio_program.musical_time_reference,
+            state.active_sequence().unwrap().audio_program.musical_time_reference(),
             None
         );
     }
@@ -5211,7 +5766,7 @@ mod tests {
             mondrian_core::TimelineTime::new(1, i64::MAX).unwrap(),
         )
         .unwrap();
-        sequence.audio_program.musical_time_reference = Some(reference);
+        sequence.audio_program.set_constant_musical_time_reference(Some(reference));
         let mut state = AppState::new();
         state.test_set_sequence(Some(sequence));
         for locale in [AppUiLocale::ZhCn, AppUiLocale::EnUs, AppUiLocale::Pseudo] {
@@ -5239,7 +5794,7 @@ mod tests {
                     .payload()
                     .unwrap()
                     .reference,
-                Some(reference)
+                Some(reference.into())
             );
         }
     }
@@ -6482,10 +7037,7 @@ mod tests {
         );
         register_effect_definition(builder.build()).expect("definition");
         let effect = instantiate_effect_node(kind).expect("effect");
-        let target = crate::app_ui::resource_dialog::InspectorPropertyTarget::Effect {
-            effect_id: effect.id,
-            parameter: effect.properties.property("path").expect("path").address(),
-        };
+
         let mut clip = mondrian_timeline::Clip::new_basic_title(
             "Title",
             "Arial",
@@ -6494,6 +7046,11 @@ mod tests {
         )
         .expect("clip");
         let id = clip.id;
+        let target = crate::app_ui::resource_dialog::InspectorPropertyTarget::Effect {
+            clip_id: id,
+            effect_id: effect.id,
+            parameter: effect.properties.property("path").expect("path").address(),
+        };
         clip.add_effect_node(effect);
         let mut sequence = mondrian_timeline::Sequence::new("Async resource");
         sequence.video_tracks[0].add_clip(clip).expect("clip");
@@ -6512,7 +7069,7 @@ mod tests {
         use crate::resource_inspection::PathInspectionOutcome;
         use mondrian_core::{ParameterResourceReference, PropertyValue};
         let _guard = crate::app_ui::test_utils::theme_test_guard();
-        let (mut state, clip_id, target) = async_resource_fixture();
+        let (mut state, _, target) = async_resource_fixture();
         let project_directory = state
             .current_project_path()
             .expect("saved authoring owner")
@@ -6524,7 +7081,7 @@ mod tests {
         let mut root = AppUiAppRoot::from_app_state(&state);
         let platform = FakePlatform::default();
         root.try_handle_resource_action(
-            &ResourceEditorAction::Open { clip_id, target: target.clone() }.action(),
+            &ResourceEditorAction::Open { target: target.clone() }.action(),
             &state,
             &platform,
         )
@@ -6561,10 +7118,10 @@ mod tests {
             .expect("accepted new path");
         state.dispatch_action(action).expect("one author transaction");
         let property = target
-            .property(
-                clip_id,
-                &InspectorPanelModel::from_app_state(&state, &root.localizer),
-            )
+            .property(&InspectorPanelModel::from_app_state(
+                &state,
+                &root.localizer,
+            ))
             .expect("resource property")
             .value
             .clone();
@@ -6583,17 +7140,17 @@ mod tests {
         state.dispatch_action(Action::Redo).expect("Redo");
         assert_eq!(
             target
-                .property(
-                    clip_id,
-                    &InspectorPanelModel::from_app_state(&state, &root.localizer)
-                )
+                .property(&InspectorPanelModel::from_app_state(
+                    &state,
+                    &root.localizer
+                ))
                 .expect("resource after Redo")
                 .value,
             property,
         );
         let direct_relative = PathBuf::from("direct-author").join("resource.cube");
         state
-            .dispatch_action(target.write_action(clip_id, |parameter| {
+            .dispatch_action(target.write_action(|parameter| {
                 mondrian_core::automation::ParameterValueWrite::Value {
                     parameter,
                     value: PropertyValue::Resource(ParameterResourceReference::ExternalFile {
@@ -6604,10 +7161,10 @@ mod tests {
             .expect("direct typed author action uses the same owner");
         assert_eq!(
             target
-                .property(
-                    clip_id,
-                    &InspectorPanelModel::from_app_state(&state, &root.localizer)
-                )
+                .property(&InspectorPanelModel::from_app_state(
+                    &state,
+                    &root.localizer
+                ))
                 .expect("direct resource")
                 .value,
             PropertyValue::Resource(ParameterResourceReference::ExternalFile {
@@ -6623,12 +7180,12 @@ mod tests {
         };
         use crate::resource_inspection::PathInspectionOutcome;
         let _guard = crate::app_ui::test_utils::theme_test_guard();
-        let (mut state, clip_id, target) = async_resource_fixture();
+        let (mut state, _, target) = async_resource_fixture();
         let session = state.authoring_session_id();
         let mut root = AppUiAppRoot::from_app_state(&state);
         let platform = FakePlatform::default();
         root.try_handle_resource_action(
-            &ResourceEditorAction::Open { clip_id, target }.action(),
+            &ResourceEditorAction::Open { target }.action(),
             &state,
             &platform,
         )
@@ -6686,7 +7243,7 @@ mod tests {
         use mondrian_ui_core::{FocusManager, TreeWalker, WidgetTree};
         use mondrian_ui_events::EventRouter;
         let _guard = crate::app_ui::test_utils::theme_test_guard();
-        let (state, clip_id, target) = async_resource_fixture();
+        let (state, _, target) = async_resource_fixture();
         let revision = state.active_sequence().expect("sequence").revision;
         let mut root = AppUiAppRoot::from_app_state(&state);
         let bounds = Rect::new(0.0, 0.0, 1280.0, 720.0);
@@ -6699,7 +7256,7 @@ mod tests {
         router.focus_manager_mut().set_focused_widget(Some(background), None);
         let platform = FakePlatform::default();
         root.try_handle_resource_action(
-            &ResourceEditorAction::Open { clip_id, target }.action(),
+            &ResourceEditorAction::Open { target }.action(),
             &state,
             &platform,
         )
@@ -6840,11 +7397,11 @@ mod tests {
         };
         use crate::resource_inspection::PathInspectionOutcome;
         let _guard = crate::app_ui::test_utils::theme_test_guard();
-        let (mut state, clip_id, target) = async_resource_fixture();
+        let (mut state, _, target) = async_resource_fixture();
         let mut root = AppUiAppRoot::from_app_state(&state);
         root.layout(Rect::new(0.0, 0.0, 1280.0, 720.0));
         let platform = FakePlatform::default();
-        let open = ResourceEditorAction::Open { clip_id, target };
+        let open = ResourceEditorAction::Open { target };
         let prepare = |root: &mut AppUiAppRoot, state: &AppState| {
             root.try_handle_resource_action(&open.clone().action(), state, &platform)
                 .expect("open");
@@ -6990,7 +7547,7 @@ mod tests {
         use crate::app_ui::host::AppUiHost;
         use crate::app_ui::resource_dialog::{ResourceEditorAction, ResourceKind, ResourceUpdate};
         let _guard = crate::app_ui::test_utils::theme_test_guard();
-        let (state, clip_id, target) = async_resource_fixture();
+        let (state, _, target) = async_resource_fixture();
         let temp = tempfile::tempdir().expect("workspace");
         let destination = temp.path().join("新目录").join("输出🙂.cube");
         let helper =
@@ -7004,7 +7561,7 @@ mod tests {
         let pending = PendingUiActions::default();
         let bounds = Rect::new(0.0, 0.0, 1280.0, 720.0);
         let platform = FakePlatform::default();
-        pending.push(ResourceEditorAction::Open { clip_id, target }.action());
+        pending.push(ResourceEditorAction::Open { target }.action());
         host.drain_pending_actions(&pending, bounds, &platform);
         let id = host
             .root()
@@ -7101,10 +7658,7 @@ mod tests {
         );
         register_effect_definition(builder.build()).expect("definition");
         let effect = instantiate_effect_node(kind).expect("effect");
-        let target = InspectorPropertyTarget::Effect {
-            effect_id: effect.id,
-            parameter: effect.properties.property("asset").expect("resource").address(),
-        };
+
         let mut clip = mondrian_timeline::Clip::new_basic_title(
             "Title",
             "Arial",
@@ -7113,6 +7667,11 @@ mod tests {
         )
         .expect("clip");
         let clip_id = clip.id;
+        let target = InspectorPropertyTarget::Effect {
+            clip_id,
+            effect_id: effect.id,
+            parameter: effect.properties.property("asset").expect("resource").address(),
+        };
         clip.add_effect_node(effect);
         state.active_sequence_mut_uncommitted().expect("sequence").video_tracks[0]
             .add_clip(clip)
@@ -7126,7 +7685,7 @@ mod tests {
         TreeWalker::layout(host.active_root_mut(), bounds);
         let pending = PendingUiActions::default();
         let platform = FakePlatform::default();
-        pending.push(ResourceEditorAction::Open { clip_id, target }.action());
+        pending.push(ResourceEditorAction::Open { target }.action());
         host.drain_pending_actions(&pending, bounds, &platform);
         let (draft_id, input, point) = {
             let dialog =
@@ -7629,8 +8188,11 @@ mod tests {
         let mut root = AppUiAppRoot::from_app_state(&state);
         root.layout(Rect::new(0.0, 0.0, 1280.0, 720.0));
         let open = ResourceEditorAction::Open {
-            clip_id,
-            target: InspectorPropertyTarget::Effect { effect_id, parameter: parameter.clone() },
+            target: InspectorPropertyTarget::Effect {
+                clip_id,
+                effect_id,
+                parameter: parameter.clone(),
+            },
         };
         let route = |root: &mut AppUiAppRoot,
                      state: &AppState,
@@ -7869,8 +8431,11 @@ mod tests {
         let mut root = AppUiAppRoot::from_app_state(&reopened);
         root.layout(Rect::new(0.0, 0.0, 1280.0, 720.0));
         let open = ResourceEditorAction::Open {
-            clip_id,
-            target: InspectorPropertyTarget::Effect { effect_id, parameter: parameter.clone() },
+            target: InspectorPropertyTarget::Effect {
+                clip_id,
+                effect_id,
+                parameter: parameter.clone(),
+            },
         };
         assert!(route(&mut root, &reopened, open, &picker).is_none());
         let id = root.modal.as_ref().and_then(ShellModal::as_resource).expect("draft").draft.id;
@@ -7959,12 +8524,13 @@ mod tests {
         };
         let mut router = EventRouter::new(root.id());
         router.focus_manager_mut().set_focused_widget(Some(background), None);
-        let target = InspectorPropertyTarget::Effect { effect_id, parameter: parameter.clone() };
+        let target =
+            InspectorPropertyTarget::Effect { clip_id, effect_id, parameter: parameter.clone() };
         let platform = FakePlatform {
             open_paths: Some(vec![cube.clone()]),
             ..FakePlatform::default()
         };
-        let open = ResourceEditorAction::Open { clip_id, target: target.clone() };
+        let open = ResourceEditorAction::Open { target: target.clone() };
         let route =
             |root: &mut AppUiAppRoot, state: &AppState, event: ResourceEditorAction| match root
                 .try_handle_resource_action(&event.action(), state, &platform)
@@ -8468,6 +9034,31 @@ mod tests {
     }
 
     #[test]
+    fn openfx_retimer_picker_preserves_context_and_cancels_cleanly() {
+        let request = crate::app::ui_actions::app_shell_install_openfx_retimer_dialog_action();
+        assert!(
+            resolve_app_shell_action(request.clone(), &FakePlatform::default(), None).is_none()
+        );
+        let path = std::env::temp_dir().join("Retimer.ofx.bundle");
+        let platform = FakePlatform {
+            open_folder: Some(path.clone()),
+            ..FakePlatform::default()
+        };
+        let action = resolve_app_shell_action(request, &platform, None).unwrap();
+        assert_eq!(
+            ProductAction::decode_external(&action).unwrap(),
+            Some(ProductAction::VisualEffect(
+                VisualEffectProductAction::InstallOpenFxBundle(
+                    VisualEffectInstallOpenFxBundlePayload {
+                        path,
+                        context: crate::openfx_host::OpenFxContext::Retimer,
+                    }
+                )
+            ))
+        );
+    }
+
+    #[test]
     fn openfx_generator_picker_preserves_explicit_context_and_refuses_unknown_requests() {
         let request = crate::app::ui_actions::app_shell_install_openfx_generator_dialog_action();
         assert!(
@@ -8491,7 +9082,7 @@ mod tests {
             ))
         );
         for payload in [
-            serde_json::json!({"context":"retimer"}),
+            serde_json::json!({"context":"unrecognized_context"}),
             serde_json::json!({"context":"generator","unknown":true}),
         ] {
             assert!(resolve_app_shell_action(
@@ -8505,6 +9096,36 @@ mod tests {
             )
             .is_none());
         }
+    }
+
+    #[test]
+    fn openfx_general_picker_preserves_selection_before_catalog_recipe_admission() {
+        let path = std::env::temp_dir().join("General.ofx.bundle");
+        let platform = FakePlatform {
+            open_folder: Some(path.clone()),
+            ..FakePlatform::default()
+        };
+        let action = resolve_app_shell_action(
+            Action::Custom {
+                namespace: APP_SHELL_NAMESPACE.to_owned(),
+                name: APP_SHELL_INSTALL_OPENFX_BUNDLE_DIALOG.to_owned(),
+                payload: serde_json::json!({"context":"general"}),
+            },
+            &platform,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            ProductAction::decode_external(&action).unwrap(),
+            Some(ProductAction::VisualEffect(
+                VisualEffectProductAction::InstallOpenFxBundle(
+                    VisualEffectInstallOpenFxBundlePayload {
+                        path,
+                        context: crate::openfx_host::OpenFxContext::General,
+                    }
+                )
+            ))
+        );
     }
 
     #[test]

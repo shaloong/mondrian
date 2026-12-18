@@ -257,7 +257,7 @@ impl HeadlessAvPictureCompletion {
                 active_callback_consumed_frames: output.active_callback_consumed_frames,
                 active_duration_ns: output.active_duration.map(|value| value.as_nanos()),
                 callback_count: output.callback_count,
-                underrun_frames: output.underrun_frames,
+                underrun_frames: output.underrun_frames(),
                 last_callback_frames: output.last_callback_frames,
                 last_callback_playback_delay_ns: output
                     .last_callback_playback_delay
@@ -326,6 +326,7 @@ mod tests {
             grade: AudioClockObservationGrade::CallbackConsumptionEstimate,
             estimated_latency_frames: 100,
             uncertainty_frames: 480,
+            clock_offset_ns: None,
             underrun_frames: 0,
             state: AudioDeviceClockState::Running,
         });
@@ -359,12 +360,15 @@ mod tests {
             },
             callback_consumed_frames: 1_440,
             active_callback_consumed_frames: 1_440,
+            inactive_callback_frames: 0,
             active_duration: Some(Duration::from_millis(30)),
             callback_count: 3,
-            underrun_frames: 0,
+            stream_sample_rate: 48_000,
+            stream_underrun_frames: 0,
             last_callback_frames: 480,
             last_callback_playback_delay: Some(Duration::from_millis(10)),
             last_callback_playback_delay_uncertainty: Some(Duration::from_millis(10)),
+            last_callback_clock_offset_ns: None,
             last_callback_age: Some(Duration::from_millis(1)),
             buffered_frames: 5_760,
             stream_failed: false,

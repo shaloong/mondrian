@@ -86,8 +86,13 @@ fn metadata_from_probe(value: &Value) -> CapturedProbe {
             ],
         );
     }
-    let result: CapturedProbe =
-        serde_json::from_value(probe.clone()).expect("complete captured probe");
+    // The original fixture captured read-only metadata before modulation was
+    // observed. Keep its exact JSON gate and admit no extra capability.
+    let mut captured = probe.clone();
+    for parameter in captured["parameters"].as_array_mut().unwrap() {
+        parameter["per_note_modulation"] = false.into();
+    }
+    let result: CapturedProbe = serde_json::from_value(captured).expect("complete captured probe");
     assert!(
         !result.plugin_id.is_empty()
             && result.plugin_id.len() <= 256
@@ -503,6 +508,7 @@ fn owned_author(metadata: &CapturedProbe) -> AudioProcessorInstance {
         definition: AudioProcessorDefinitionRef::Clap {
             plugin_id: metadata.plugin_id.clone(),
             schema_version: 1,
+            audio_port_config: None,
             binary_sha256: Some([3; 32]),
         },
         bypassed: false,
@@ -517,7 +523,7 @@ fn owned_resolver(metadata: &CapturedProbe) -> ClapAudioProcessorSpecResolver {
         path.clone(),
         [ClapPluginRegistration {
             auxiliary_outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
-            main_audio_output_id: 0,
+            main_audio_output_id: Some(0),
             main_audio_input: super::ClapMainAudioInput::Present,
             plugin_id: metadata.plugin_id.clone(),
             library_path: path,
@@ -694,12 +700,14 @@ fn readonly_worker_lane_refusal_precedes_library_access() {
         assert!(!library.exists());
         let payload=serde_json::to_vec(&json!({
             "library_path":library,"plugin_id":metadata.plugin_id,"binary_sha256":vec![3_u8;32],
-            "state":metadata.captured_state,"parameters":metadata.parameters,"parameter_ids":[descriptor.id],
-            "main_audio_input":ClapMainAudioInput::Present,
+            "state":metadata.captured_state.as_deref().map(crate::processor_isolation::native_state_json::StateBytes),
+            "parameters":metadata.parameters,"parameter_ids":[descriptor.id],
+            "main_audio_input":ClapMainAudioInput::Present, "generated_outputs":[],
             "main_audio_output_id":0,"auxiliary_outputs":[],
         })).expect("forged native lane payload");
         let prepared = IsolatedAudioProcessorWorkerPrepareRequest {
-            musical_time_reference: None,
+            generated_note_capacity: 0,
+            prepared_musical_timeline: None,
             auxiliary_outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
             note_input_contract: crate::AudioProcessorNoteInputContract::default(),
             native_lane: factory
@@ -716,6 +724,7 @@ fn readonly_worker_lane_refusal_precedes_library_access() {
             )
             .expect("explicit state-entry contract"),
             auxiliary_inputs: AudioProcessorAuxiliaryInputContract::default(),
+            parameter_event_capacity: render().max_block_frames,
             parameter_ids: vec![descriptor.parameter_id().expect("RO canonical ID")],
             render_contract: render(),
         };

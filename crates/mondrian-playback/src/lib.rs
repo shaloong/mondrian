@@ -3,7 +3,10 @@
 //! This crate owns transport semantics but deliberately knows nothing about UI,
 //! codecs, GPU resources, audio devices, or concrete timeline models.
 
-use mondrian_core::{AudioSamplePosition, AudioSampleRate, FramePosition, Rational, SequenceId};
+use mondrian_core::{
+    AudioSampleLoop, AudioSamplePosition, AudioSampleRate, AudioSampleRounding, FramePosition,
+    Rational, SequenceId, TimelineTime,
+};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use thiserror::Error;
@@ -376,6 +379,10 @@ pub struct AudioDeviceClockObservation {
     pub estimated_latency_frames: u32,
     /// Upper-bound uncertainty in device frames.
     pub uncertainty_frames: u32,
+    /// Signed offset between the device position and its correlated monotonic
+    /// time. The absolute origin is backend-specific and only changes within
+    /// the same stream are comparable.
+    pub clock_offset_ns: Option<i64>,
     /// Cumulative callback frames rendered as silence because PCM was unavailable.
     pub underrun_frames: u64,
     /// Current output stream state.
@@ -484,9 +491,19 @@ pub struct VideoPrerollObservation {
     /// Whether the next distinct physical source within the bounded cold-open
     /// horizon is already resident, or no such activation exists.
     pub bounded_cold_activation_ready: bool,
-    /// Whether the exact immediate successor is physically prepared, or no
-    /// successor exists for this transport coordinate.
-    pub presentation_successor_ready: bool,
+    /// Disposition of the exact immediate successor for this transport coordinate.
+    pub presentation_successor: VideoPrerollSuccessor,
+}
+
+/// Work readiness does not confer current-frame presentation authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoPrerollSuccessor {
+    /// The Adapter has not reached a terminal observation.
+    Pending,
+    /// The exact successor is physically prepared, or no successor exists.
+    Ready,
+    /// The successor cannot supply a picture within the original work horizon.
+    Unavailable,
 }
 
 impl FrameDeliveryCandidate {
@@ -590,6 +607,7 @@ pub struct FrameDeliveryApplication {
     snapshot: PlaybackSnapshot,
     demand: Option<FrameDemand>,
     clock_phase: Option<PlaybackClockPhaseObservation>,
+    presentation_reference_ns: Option<i128>,
 }
 
 impl FrameDeliveryApplication {
@@ -622,6 +640,10 @@ impl FrameDeliveryApplication {
     /// Clock phase at the same completion instant, when a Clock Master exists.
     pub const fn clock_phase(&self) -> Option<PlaybackClockPhaseObservation> {
         self.clock_phase
+    }
+
+    pub(crate) const fn presentation_reference_ns(&self) -> Option<i128> {
+        self.presentation_reference_ns
     }
 }
 
@@ -741,11 +763,30 @@ pub enum AudioClockFallbackReason {
     DeviceLost,
 }
 
+/// Disposition of the optional frozen callback at a confirmed device loss.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinalAudioObservationStatus {
+    /// No sample was submitted.
+    Absent,
+    /// The device no longer owned the transport clock.
+    NoAudioMaster,
+    /// The retired stream, sample and current audio anchor did not agree.
+    DifferentStream,
+    /// The sample predates the latest committed transport timestamp.
+    Stale,
+    /// The sample is later than the loss notification.
+    AfterLoss,
+    /// The observation failed validation without changing the active clock.
+    Invalid(PlaybackError),
+    /// The engine incorporated the observation before handing off.
+    Applied,
+}
+
 /// Atomic result of retiring one physical audio stream generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioDeviceLossApplication {
     snapshot: PlaybackSnapshot,
-    final_observation_applied: bool,
+    final_observation: FinalAudioObservationStatus,
 }
 
 impl AudioDeviceLossApplication {
@@ -755,10 +796,15 @@ impl AudioDeviceLossApplication {
         self.snapshot
     }
 
+    /// How the engine handled the final sample before the mandatory handoff.
+    pub const fn final_observation(self) -> FinalAudioObservationStatus {
+        self.final_observation
+    }
+
     /// Whether a valid final callback observation from the exact authoritative
     /// stream generation contributed to the handoff phase.
     pub const fn final_observation_applied(self) -> bool {
-        self.final_observation_applied
+        matches!(self.final_observation, FinalAudioObservationStatus::Applied)
     }
 }
 
@@ -817,6 +863,9 @@ pub enum PlaybackError {
     /// Audio sample coordinates from different rates cannot be combined.
     #[error("audio sample rate does not match the active output anchor")]
     MismatchedAudioSampleRate,
+    /// The loop or its initial playhead falls outside the playable extent.
+    #[error("playback loop exceeds the timeline extent or starts behind the playhead")]
+    InvalidPlaybackLoop,
     /// A transport position was expressed on a different grid than its binding.
     #[error("transport position time base does not match its timeline binding")]
     MismatchedTimelineTimeBase,
@@ -867,6 +916,40 @@ struct AudioDeviceClockAnchor {
     /// Holds the previously published phase only until the device catches up.
     phase_floor_ns: Option<i128>,
     last_uncertainty_frames: u32,
+    last_clock_offset_ns: Option<i64>,
+}
+
+struct AudioClockComparisonBounds {
+    advance_ns: u128,
+    regression_ns: u128,
+}
+
+impl AudioDeviceClockAnchor {
+    fn comparison_bounds(
+        self,
+        next: AudioDeviceClockObservation,
+        rate: AudioSampleRate,
+        maximum_uncertainty: Duration,
+    ) -> Result<Option<AudioClockComparisonBounds>, PlaybackError> {
+        // Each observation has its own measurement error. Compare the native
+        // correlations from those exact two observations to account for the
+        // deviation from nominal motion across their entire interval.
+        let endpoint_ns = sample_frames_ns_ceil(
+            u64::from(self.last_uncertainty_frames) + u64::from(next.uncertainty_frames),
+            rate,
+        )?;
+        let variation_ns = match (self.last_clock_offset_ns, next.clock_offset_ns) {
+            (Some(before), Some(after)) => i128::from(after) - i128::from(before),
+            _ => 0,
+        };
+        if variation_ns.unsigned_abs() > maximum_uncertainty.as_nanos() {
+            return Ok(None);
+        }
+        Ok(Some(AudioClockComparisonBounds {
+            advance_ns: endpoint_ns + variation_ns.max(0) as u128,
+            regression_ns: endpoint_ns + (-variation_ns).max(0) as u128,
+        }))
+    }
 }
 
 /// Deep, headless Module owning a Playback Session and its realtime invariants.
@@ -880,6 +963,8 @@ pub struct PlaybackEngine {
     position: FramePosition,
     rate: PlaybackRate,
     end_frame: i64,
+    loop_binding: Option<PlaybackLoop>,
+    loop_iteration: i128,
     clock_master: Option<ClockMaster>,
     clock_anchor: ClockAnchor,
     last_timestamp: MonotonicTimestamp,
@@ -900,6 +985,7 @@ pub struct PlaybackEngine {
     terminal_delivery: Option<(PlaybackEpoch, u64, FrameDemandSequence)>,
     priming_current_presentable: bool,
     video_preroll_observation: Option<VideoPrerollObservation>,
+    awaiting_audio_source: bool,
     audio_device_anchor: Option<AudioDeviceClockAnchor>,
     last_audio_observation: Option<AudioDeviceClockObservation>,
     last_audio_handoff: Option<AudioClockHandoffEvidence>,
@@ -940,6 +1026,8 @@ impl PlaybackEngine {
             position,
             rate: PlaybackRate::FORWARD_1X,
             end_frame: 0,
+            loop_binding: None,
+            loop_iteration: 0,
             clock_master: None,
             clock_anchor: ClockAnchor { phase_ns: 0, monotonic: MonotonicTimestamp::ZERO },
             last_timestamp: MonotonicTimestamp::ZERO,
@@ -955,6 +1043,7 @@ impl PlaybackEngine {
             terminal_delivery: None,
             priming_current_presentable: false,
             video_preroll_observation: None,
+            awaiting_audio_source: false,
             audio_device_anchor: None,
             last_audio_observation: None,
             last_audio_handoff: None,
@@ -973,7 +1062,21 @@ impl PlaybackEngine {
         now: MonotonicTimestamp,
     ) -> Result<PlaybackSnapshot, PlaybackError> {
         self.commit_candidate(move |candidate| {
-            candidate.play_timeline_in_place(binding, position, now)
+            candidate.play_timeline_in_place(binding, position, None, now)
+        })
+    }
+
+    /// Begin playback with the same immutable sample-domain loop as the PCM source.
+    /// The output clock stays unwrapped for this Playback Epoch.
+    pub fn play_timeline_with_loop(
+        &mut self,
+        binding: PlaybackTimelineBinding,
+        position: FramePosition,
+        sample_loop: AudioSampleLoop,
+        now: MonotonicTimestamp,
+    ) -> Result<PlaybackSnapshot, PlaybackError> {
+        self.commit_candidate(move |candidate| {
+            candidate.play_timeline_in_place(binding, position, Some(sample_loop), now)
         })
     }
 
@@ -981,9 +1084,13 @@ impl PlaybackEngine {
         &mut self,
         binding: PlaybackTimelineBinding,
         position: FramePosition,
+        sample_loop: Option<AudioSampleLoop>,
         now: MonotonicTimestamp,
     ) -> Result<PlaybackSnapshot, PlaybackError> {
         binding.validate_position(position)?;
+        let loop_binding = sample_loop
+            .map(|samples| PlaybackLoop::bind(samples, position, binding.end_frame))
+            .transpose()?;
         self.accept_timestamp(now)?;
         self.apply_timeline_binding(binding);
         self.position = position;
@@ -991,6 +1098,7 @@ impl PlaybackEngine {
             self.position.frame = 0;
         }
         self.bump_epoch()?;
+        self.loop_binding = loop_binding;
         self.rate = PlaybackRate::FORWARD_1X;
         self.state = TransportState::Priming;
         self.clock_master = Some(ClockMaster::Synthetic);
@@ -1029,7 +1137,7 @@ impl PlaybackEngine {
         binding.validate_position(position)?;
         let was_running = self.transport_intends_playback();
         let phase_ns = if was_running {
-            self.clock_phase_reference_ns(now)?
+            self.project_phase(self.clock_phase_reference_ns(now)?)?.position_ns
         } else {
             timeline_frame_boundary_ns(position)?
         };
@@ -1076,6 +1184,46 @@ impl PlaybackEngine {
         })
     }
 
+    /// Seek while a fresh audio source is being prepared. A running seek's
+    /// video demand remains eligible for delivery, but only completion for
+    /// the new epoch can release the audio prerequisite.
+    pub fn seek_timeline_awaiting_audio_source(
+        &mut self,
+        binding: PlaybackTimelineBinding,
+        position: FramePosition,
+        now: MonotonicTimestamp,
+    ) -> Result<PlaybackSnapshot, PlaybackError> {
+        self.commit_candidate(move |candidate| {
+            let snapshot = candidate.seek_timeline_in_place(binding, position, now)?;
+            candidate.awaiting_audio_source = snapshot.state == TransportState::Priming
+                && snapshot.rate.supports_realtime_audio();
+            Ok(snapshot)
+        })
+    }
+
+    /// Admit an installed source for the exact pending seek epoch. The
+    /// synthetic clock cannot start before this observation, including when
+    /// the original video deadline expired while audio was being prepared.
+    pub fn audio_source_prepared(
+        &mut self,
+        epoch: PlaybackEpoch,
+        now: MonotonicTimestamp,
+    ) -> Result<bool, PlaybackError> {
+        self.commit_candidate(move |candidate| {
+            if candidate.epoch != epoch
+                || candidate.state != TransportState::Priming
+                || !candidate.awaiting_audio_source
+            {
+                return Ok(false);
+            }
+            candidate.accept_timestamp(now)?;
+            candidate.awaiting_audio_source = false;
+            candidate.reanchor_at_phase(now, candidate.clock_anchor.phase_ns);
+            candidate.try_complete_observed_priming(now)?;
+            Ok(true)
+        })
+    }
+
     /// Bind committed author content without restarting transport.
     ///
     /// The caller supplies the same Sequence and evaluation grid. A new demand
@@ -1097,6 +1245,9 @@ impl PlaybackEngine {
             }
             if candidate.position.frame > binding.end_frame {
                 return Err(PlaybackError::InvalidTimelineExtent);
+            }
+            if let Some(loop_binding) = candidate.loop_binding {
+                PlaybackLoop::bind(loop_binding.samples, candidate.position, binding.end_frame)?;
             }
             candidate.accept_timestamp(now)?;
             candidate.apply_timeline_binding(binding);
@@ -1127,8 +1278,14 @@ impl PlaybackEngine {
         binding.validate_position(position)?;
         self.accept_timestamp(now)?;
         let was_running = self.transport_intends_playback();
+        let loop_binding = self.loop_binding.filter(|_| {
+            binding.sequence_id == self.sequence_id && position.time_base == self.position.time_base
+        });
+        if let Some(loop_binding) = loop_binding {
+            PlaybackLoop::bind(loop_binding.samples, position, binding.end_frame)?;
+        }
         self.apply_timeline_binding(binding);
-        self.seek_after_timestamp(position, was_running, now)
+        self.seek_after_timestamp(position, loop_binding, was_running, now)
     }
 
     #[cfg(test)]
@@ -1170,7 +1327,7 @@ impl PlaybackEngine {
         now: MonotonicTimestamp,
     ) -> Result<PlaybackSnapshot, PlaybackError> {
         self.accept_timestamp(now)?;
-        if self.state == TransportState::Priming {
+        if self.state == TransportState::Priming && !self.awaiting_audio_source {
             let priming_phase_ns = self.clock_anchor.phase_ns;
             if master == ClockMaster::AudioDevice {
                 if !self.rate.supports_realtime_audio() {
@@ -1216,10 +1373,17 @@ impl PlaybackEngine {
         }
         self.advance_position(now)?;
         if self.state != TransportState::Ended {
+            let loop_phase =
+                self.loop_binding.map(|_| self.clock_phase_reference_ns(now)).transpose()?;
             self.state = TransportState::Paused;
             self.native_audio_control_hold = None;
+            self.awaiting_audio_source = false;
             self.clock_master = None;
-            self.reanchor(now)?;
+            if let Some(phase_ns) = loop_phase {
+                self.reanchor_at_phase(now, phase_ns);
+            } else {
+                self.reanchor(now)?;
+            }
         }
         self.ensure_pending_untimed_frame_demand()?;
         Ok(self.snapshot())
@@ -1258,16 +1422,18 @@ impl PlaybackEngine {
             return Err(PlaybackError::NegativeTimelinePosition);
         }
         let was_running = self.transport_intends_playback();
-        self.seek_after_timestamp(position, was_running, now)
+        self.seek_after_timestamp(position, None, was_running, now)
     }
 
     fn seek_after_timestamp(
         &mut self,
         position: FramePosition,
+        loop_binding: Option<PlaybackLoop>,
         was_running: bool,
         now: MonotonicTimestamp,
     ) -> Result<PlaybackSnapshot, PlaybackError> {
         self.bump_epoch()?;
+        self.loop_binding = loop_binding;
         self.position = position;
         self.state = if was_running {
             TransportState::Priming
@@ -1296,6 +1462,7 @@ impl PlaybackEngine {
     ) -> Result<PlaybackSnapshot, PlaybackError> {
         self.accept_timestamp(now)?;
         if self.state == TransportState::Priming
+            && !self.awaiting_audio_source
             && let Some(deadline) = self
                 .active_demand
                 .and_then(|demand| demand.deadline)
@@ -1304,7 +1471,10 @@ impl PlaybackEngine {
         {
             self.state = TransportState::Playing;
             self.clock_master = Some(ClockMaster::Synthetic);
-            self.reanchor_at_phase(deadline, self.clock_anchor.phase_ns);
+            self.reanchor_at_phase(
+                deadline.max(self.clock_anchor.monotonic),
+                self.clock_anchor.phase_ns,
+            );
         }
         self.advance_position(now)?;
         match self.state {
@@ -1358,6 +1528,10 @@ impl PlaybackEngine {
             );
         }
         if self.state == TransportState::Priming {
+            if self.awaiting_audio_source {
+                // Audio preparation completion owns the next clock wake.
+                return Ok(None);
+            }
             let Some(deadline) = self.active_demand.and_then(|demand| demand.deadline) else {
                 return Ok(None);
             };
@@ -1399,7 +1573,12 @@ impl PlaybackEngine {
                 reason: PlaybackWakeReason::PresentationDeadline,
             });
         let phase_ns = self.clock_phase_reference_ns(now)?;
-        let remaining_phase_ns = self.phase_ns_until_next_frame_change(phase_ns)?;
+        let project = self.project_phase(phase_ns)?;
+        let remaining_phase_ns = if project.iteration == self.loop_iteration {
+            self.phase_ns_until_next_frame_change(project)?
+        } else {
+            0
+        };
         let frame_boundary_wake = runtime_duration_for_phase_delta(remaining_phase_ns, self.rate)?;
         let clock_wake = if self.clock_master == Some(ClockMaster::AudioDevice) {
             // Callback publication can move the physical Audio Device Clock
@@ -1477,23 +1656,27 @@ impl PlaybackEngine {
             .audio_device_anchor
             .filter(|_| self.clock_master == Some(ClockMaster::AudioDevice))
             .map(|anchor| anchor.stream_generation);
-        let mut final_observation_applied = false;
-        if authoritative_generation == Some(stream_generation)
-            && let Some(observation) = final_observation.filter(|observation| {
-                observation.epoch == self.epoch
-                    && observation.stream_generation == stream_generation
-                    && observation.observed_at >= self.last_timestamp
-                    && observation.observed_at <= observed_at
-            })
-        {
-            let mut observed_candidate = self.clone();
-            if observed_candidate.observe_audio_device_clock_in_place(observation).is_ok() {
-                *self = observed_candidate;
-                final_observation_applied = true;
+        use FinalAudioObservationStatus as Status;
+        let final_observation = match (final_observation, authoritative_generation) {
+            (None, _) => Status::Absent,
+            (Some(_), None) => Status::NoAudioMaster,
+            (Some(sample), Some(active))
+                if active != stream_generation || sample.stream_generation != active =>
+            {
+                Status::DifferentStream
             }
-        }
+            (Some(sample), _) if sample.epoch != self.epoch => {
+                Status::Invalid(PlaybackError::MismatchedPlaybackEpoch)
+            }
+            (Some(sample), _) if sample.observed_at < self.last_timestamp => Status::Stale,
+            (Some(sample), _) if sample.observed_at > observed_at => Status::AfterLoss,
+            (Some(sample), _) => match self.observe_audio_device_clock(sample) {
+                Ok(_) => Status::Applied,
+                Err(error) => Status::Invalid(error),
+            },
+        };
         let snapshot = self.audio_device_lost_in_place(observed_at)?;
-        Ok(AudioDeviceLossApplication { snapshot, final_observation_applied })
+        Ok(AudioDeviceLossApplication { snapshot, final_observation })
     }
 
     fn audio_device_lost_in_place(
@@ -1533,7 +1716,9 @@ impl PlaybackEngine {
         }
         let observation_rate = AudioSampleRate::new(observation.sample_rate)
             .map_err(|_| PlaybackError::InvalidAudioSampleRate)?;
-        if observation.media_anchor.rate() != observation_rate {
+        if observation.media_anchor.rate() != observation_rate
+            || self.sample_loop().is_some_and(|range| range.start().rate() != observation_rate)
+        {
             return Err(PlaybackError::MismatchedAudioSampleRate);
         }
         if observation.media_anchor.sample() < 0 {
@@ -1694,9 +1879,13 @@ impl PlaybackEngine {
                 last_media_position_ns: candidate_ns,
                 phase_floor_ns: (handoff_correction_ns > 0).then_some(handoff_phase_ns),
                 last_uncertainty_frames: handoff_uncertainty_frames,
+                last_clock_offset_ns: observation.clock_offset_ns,
             });
             self.clock_master = Some(ClockMaster::AudioDevice);
             self.reanchor_at_phase(observation.observed_at, handoff_phase_ns);
+            if self.loop_binding.is_some() {
+                self.update_loop_position(handoff_phase_ns)?;
+            }
             self.refresh_frame_demand_for_clock_handoff(observation.observed_at)?;
             return Ok(self.snapshot());
         };
@@ -1709,26 +1898,37 @@ impl PlaybackEngine {
         // not. Preserve the last proven point while the adjacent uncertainty
         // intervals overlap; a larger regression still takes the fail-closed
         // Synthetic handoff above/below.
-        let adjacent_uncertainty_frames = u64::from(anchor.last_uncertainty_frames)
-            .checked_add(u64::from(observation.uncertainty_frames))
-            .ok_or(PlaybackError::TransportArithmeticOverflow)?;
-        let effective_consumed =
-            if measured_effective_consumed < anchor.last_effective_consumed_frames {
-                let regression = anchor
-                    .last_effective_consumed_frames
-                    .checked_sub(measured_effective_consumed)
-                    .ok_or(PlaybackError::InvalidAudioClockPosition)?;
-                if regression > adjacent_uncertainty_frames {
-                    self.fallback_audio_clock(
-                        AudioClockFallbackReason::EffectivePositionRegression,
-                        observation.observed_at,
-                    )?;
-                    return Ok(self.snapshot());
-                }
-                anchor.last_effective_consumed_frames
-            } else {
-                measured_effective_consumed
-            };
+        let Some(bounds) = anchor.comparison_bounds(
+            observation,
+            observation_rate,
+            self.policy.max_audio_clock_uncertainty,
+        )?
+        else {
+            self.fallback_audio_clock(
+                AudioClockFallbackReason::UncertaintyLimitExceeded,
+                observation.observed_at,
+            )?;
+            return Ok(self.snapshot());
+        };
+        let effective_consumed = if measured_effective_consumed
+            < anchor.last_effective_consumed_frames
+        {
+            let regression = anchor
+                .last_effective_consumed_frames
+                .checked_sub(measured_effective_consumed)
+                .ok_or(PlaybackError::InvalidAudioClockPosition)?;
+            if sample_frames_exceed_duration_ns(regression, observation_rate, bounds.regression_ns)?
+            {
+                self.fallback_audio_clock(
+                    AudioClockFallbackReason::EffectivePositionRegression,
+                    observation.observed_at,
+                )?;
+                return Ok(self.snapshot());
+            }
+            anchor.last_effective_consumed_frames
+        } else {
+            measured_effective_consumed
+        };
 
         let observed_elapsed =
             observation.observed_at.checked_elapsed_since(anchor.last_observed_at)?;
@@ -1737,10 +1937,7 @@ impl PlaybackEngine {
             .ok_or(PlaybackError::InvalidAudioClockPosition)?;
         let allowed_elapsed_ns = observed_elapsed
             .as_nanos()
-            .checked_add(sample_frames_ns_ceil(
-                adjacent_uncertainty_frames,
-                observation_rate,
-            )?)
+            .checked_add(bounds.advance_ns)
             .ok_or(PlaybackError::TransportArithmeticOverflow)?;
         if sample_frames_exceed_duration_ns(consumed_delta, observation_rate, allowed_elapsed_ns)? {
             self.fallback_audio_clock(
@@ -1764,8 +1961,7 @@ impl PlaybackEngine {
             .max(0);
         let phase_regression_ns = u128::try_from(phase_regression_ns)
             .map_err(|_| PlaybackError::TransportArithmeticOverflow)?;
-        let allowed_phase_regression_ns =
-            sample_frames_ns_ceil(adjacent_uncertainty_frames, observation_rate)?;
+        let allowed_phase_regression_ns = bounds.regression_ns;
         if phase_regression_ns > allowed_phase_regression_ns {
             self.fallback_audio_clock(
                 AudioClockFallbackReason::PhaseRegression {
@@ -1799,8 +1995,12 @@ impl PlaybackEngine {
             return Ok(self.snapshot());
         }
         let media_position_ns = measured_media_position_ns.max(prior_phase_ns);
-        let target = timeline_frame_at_ns(media_position_ns, self.position.time_base)?;
-        self.position.frame = self.position.frame.max(target).min(self.end_frame);
+        if self.loop_binding.is_some() {
+            self.update_loop_position(media_position_ns)?;
+        } else {
+            let target = timeline_frame_at_ns(media_position_ns, self.position.time_base)?;
+            self.position.frame = self.position.frame.max(target).min(self.end_frame);
+        }
         self.audio_device_anchor = Some(AudioDeviceClockAnchor {
             stream_generation: anchor.stream_generation,
             media_anchor: anchor.media_anchor,
@@ -1810,9 +2010,10 @@ impl PlaybackEngine {
             last_media_position_ns: measured_media_position_ns,
             phase_floor_ns: (phase_regression_ns > 0).then_some(media_position_ns),
             last_uncertainty_frames: corrected_uncertainty_frames,
+            last_clock_offset_ns: observation.clock_offset_ns,
         });
         self.clock_master = Some(ClockMaster::AudioDevice);
-        if self.position.frame >= self.end_frame {
+        if self.loop_binding.is_none() && self.position.frame >= self.end_frame {
             self.state = TransportState::Ended;
             self.clock_master = None;
             self.audio_device_anchor = None;
@@ -1838,6 +2039,17 @@ impl PlaybackEngine {
         if demand.identity() != ticket.identity() {
             return Ok(None);
         }
+        if demand.kind == FrameDemandKind::TimedPlayback
+            && let Some(frames) = self.frame_loop()
+        {
+            let phase = self.project_phase(self.clock_phase_reference_ns(completed_at)?)?;
+            if phase.iteration != self.loop_iteration
+                || frames.frame_at_projected_phase(phase, demand.target.time_base)?
+                    != demand.target.frame
+            {
+                return Ok(Some(FrameDeliveryKind::Late));
+            }
+        }
         let carried_kind = ticket.delivery_kind_at(completed_at);
         if carried_kind == FrameDeliveryKind::Late {
             return Ok(Some(carried_kind));
@@ -1848,7 +2060,7 @@ impl PlaybackEngine {
         if phase.master() != ClockMaster::AudioDevice {
             return Ok(Some(carried_kind));
         }
-        let target_ns = timeline_position_ns_floor(demand.target)?;
+        let target_ns = self.video_presentation_reference_ns(demand.target, demand.kind)?;
         let point_error_ns = phase
             .phase_ns()
             .checked_sub(target_ns)
@@ -1892,6 +2104,7 @@ impl PlaybackEngine {
                 snapshot: self.snapshot(),
                 demand: None,
                 clock_phase: None,
+                presentation_reference_ns: None,
             });
         }
         let terminal_identity = (identity.epoch, identity.quality_revision, identity.sequence);
@@ -1903,6 +2116,7 @@ impl PlaybackEngine {
                 snapshot: self.snapshot(),
                 demand: None,
                 clock_phase: None,
+                presentation_reference_ns: None,
             });
         }
         let Some(active_demand) =
@@ -1915,6 +2129,7 @@ impl PlaybackEngine {
                 snapshot: self.snapshot(),
                 demand: None,
                 clock_phase: None,
+                presentation_reference_ns: None,
             });
         };
         if active_demand.target.frame != identity.target_frame {
@@ -1933,6 +2148,7 @@ impl PlaybackEngine {
                 snapshot: self.snapshot(),
                 demand: Some(active_demand),
                 clock_phase: None,
+                presentation_reference_ns: None,
             });
         }
 
@@ -1977,24 +2193,22 @@ impl PlaybackEngine {
             && self.state == TransportState::Recovering
             && self.consecutive_healthy >= self.policy.healthy_deliveries_to_recover
         {
-            self.preview_scale = match self.preview_scale {
+            let raised = match self.preview_scale {
                 PreviewResolutionScale::Quarter => PreviewResolutionScale::Half,
                 PreviewResolutionScale::Half | PreviewResolutionScale::Full => {
                     PreviewResolutionScale::Full
                 }
             };
-            self.quality_revision = self
-                .quality_revision
-                .checked_add(1)
-                .ok_or(PlaybackError::TransportArithmeticOverflow)?;
+            self.begin_quality_revision(raised)?;
             self.quality_change_awaiting_delivery = true;
-            self.quality_change_missed_demands = 0;
-            self.consecutive_healthy = 0;
             if self.preview_scale == PreviewResolutionScale::Full {
                 self.state = TransportState::Playing;
             }
         }
         let clock_phase = self.playback_clock_phase_observation_at(completed_at)?;
+        let presentation_reference_ns = clock_phase
+            .map(|_| self.video_presentation_reference_ns(active_demand.target, active_demand.kind))
+            .transpose()?;
         Ok(FrameDeliveryApplication {
             delivery,
             accepted: true,
@@ -2002,6 +2216,7 @@ impl PlaybackEngine {
             snapshot: self.snapshot(),
             demand: Some(active_demand),
             clock_phase,
+            presentation_reference_ns,
         })
     }
 
@@ -2044,8 +2259,17 @@ impl PlaybackEngine {
             .map_or(observation, |previous| VideoPrerollObservation {
                 bounded_cold_activation_ready: previous.bounded_cold_activation_ready
                     || observation.bounded_cold_activation_ready,
-                presentation_successor_ready: previous.presentation_successor_ready
-                    || observation.presentation_successor_ready,
+                presentation_successor: match (
+                    previous.presentation_successor,
+                    observation.presentation_successor,
+                ) {
+                    (VideoPrerollSuccessor::Ready, _) | (_, VideoPrerollSuccessor::Ready) => {
+                        VideoPrerollSuccessor::Ready
+                    }
+                    (VideoPrerollSuccessor::Unavailable, _)
+                    | (_, VideoPrerollSuccessor::Unavailable) => VideoPrerollSuccessor::Unavailable,
+                    _ => VideoPrerollSuccessor::Pending,
+                },
                 ..observation
             });
         if self.video_preroll_observation == Some(observation) {
@@ -2102,6 +2326,32 @@ impl PlaybackEngine {
     /// collectors observe it but never advance it.
     pub const fn monotonic_high_water(&self) -> MonotonicTimestamp {
         self.last_timestamp
+    }
+
+    /// Project the running synthetic clock for speculative work only. An audio
+    /// device needs a fresh observation and priming has no moving horizon.
+    /// This neither issues a demand nor changes the accepted timestamp.
+    pub fn projected_synthetic_frame_at(
+        &self,
+        now: MonotonicTimestamp,
+    ) -> Result<Option<i64>, PlaybackError> {
+        if self.clock_master != Some(ClockMaster::Synthetic)
+            || !matches!(
+                self.state,
+                TransportState::Playing | TransportState::Recovering
+            )
+        {
+            return Ok(None);
+        }
+        now.checked_elapsed_since(self.last_timestamp)?;
+        let phase_ns = self.synthetic_phase_ns_at(now)?;
+        let frame = if let Some(frames) = self.frame_loop() {
+            frames
+                .frame_at_projected_phase(self.project_phase(phase_ns)?, self.position.time_base)?
+        } else {
+            self.non_loop_position(phase_ns)?.0
+        };
+        Ok(Some(frame))
     }
 
     /// Return the active frame demand of any lifecycle class.
@@ -2244,6 +2494,9 @@ impl PlaybackEngine {
             return Err(PlaybackError::MismatchedPlaybackEpoch);
         }
         observed_at.checked_elapsed_since(self.last_timestamp)?;
+        if self.sample_loop().is_some_and(|range| range.start().rate() != sample_rate) {
+            return Err(PlaybackError::MismatchedAudioSampleRate);
+        }
         if self.clock_master == Some(ClockMaster::AudioDevice) {
             let anchor =
                 self.audio_device_anchor.ok_or(PlaybackError::InvalidAudioClockPosition)?;
@@ -2258,6 +2511,22 @@ impl PlaybackEngine {
     /// Timeline revision currently associated with the session.
     pub const fn timeline_revision(&self) -> u64 {
         self.timeline_revision
+    }
+
+    /// Sample-domain loop bound to the current Playback Epoch.
+    pub const fn sample_loop(&self) -> Option<AudioSampleLoop> {
+        match self.loop_binding {
+            Some(binding) => Some(binding.samples),
+            None => None,
+        }
+    }
+
+    /// Picture traversal derived from the same half-open sample-domain loop.
+    pub const fn frame_loop(&self) -> Option<PlaybackFrameLoop> {
+        match self.loop_binding {
+            Some(binding) => Some(binding.frames),
+            None => None,
+        }
     }
 
     /// Sequence currently associated with the session.
@@ -2288,23 +2557,31 @@ impl PlaybackEngine {
         } else {
             self.synthetic_phase_ns_at(now)?
         };
+        if self.loop_binding.is_some() {
+            return self.update_loop_position(phase_ns);
+        }
+        let (frame, reached_boundary) = self.non_loop_position(phase_ns)?;
+        self.position.frame = frame;
+        if reached_boundary {
+            self.state = TransportState::Ended;
+            self.clock_master = None;
+        }
+        Ok(())
+    }
+
+    fn non_loop_position(&self, phase_ns: i128) -> Result<(i64, bool), PlaybackError> {
         let terminal_phase_ns = timeline_frame_boundary_ns(FramePosition::new(
             self.end_frame,
             self.position.time_base,
         ))?;
         let bounded_phase_ns = phase_ns.clamp(0, terminal_phase_ns);
         let target = timeline_frame_at_ns(bounded_phase_ns, self.position.time_base)?;
-        self.position.frame = target.min(self.end_frame);
         let reached_boundary = if self.rate.is_forward() {
             phase_ns >= terminal_phase_ns
         } else {
             phase_ns <= 0
         };
-        if reached_boundary {
-            self.state = TransportState::Ended;
-            self.clock_master = None;
-        }
-        Ok(())
+        Ok((target.min(self.end_frame), reached_boundary))
     }
 
     fn clock_phase_reference_ns(&self, now: MonotonicTimestamp) -> Result<i128, PlaybackError> {
@@ -2336,6 +2613,31 @@ impl PlaybackEngine {
         timeline_frame_boundary_ns(self.position)
     }
 
+    fn project_phase(&self, phase_ns: i128) -> Result<ProjectedPhase, PlaybackError> {
+        if let Some(binding) = self.loop_binding {
+            return project_loop_phase(binding.samples, phase_ns);
+        }
+        Ok(ProjectedPhase {
+            position_ns: phase_ns,
+            iteration: 0,
+            until_wrap_ns: i128::MAX,
+        })
+    }
+
+    fn update_loop_position(&mut self, phase_ns: i128) -> Result<(), PlaybackError> {
+        let phase = self.project_phase(phase_ns)?;
+        let frames = self.frame_loop().ok_or(PlaybackError::InvalidPlaybackLoop)?;
+        self.position.frame = frames.frame_at_projected_phase(phase, self.position.time_base)?;
+        if phase.iteration != self.loop_iteration {
+            self.loop_iteration = phase.iteration;
+            // Even if an entire cycle elapsed between observations and the
+            // requested frame is the same, the previous delivery window is over.
+            self.active_demand = None;
+            self.terminal_delivery = None;
+        }
+        Ok(())
+    }
+
     fn playback_clock_phase_observation_at(
         &self,
         observed_at: MonotonicTimestamp,
@@ -2343,7 +2645,7 @@ impl PlaybackEngine {
         let Some(master) = self.clock_master else {
             return Ok(None);
         };
-        let phase_ns = self.clock_phase_reference_ns(observed_at)?;
+        let phase_ns = self.project_phase(self.clock_phase_reference_ns(observed_at)?)?.position_ns;
         let uncertainty_ns = match master {
             ClockMaster::Synthetic => 0,
             ClockMaster::AudioDevice => self.audio_clock_uncertainty_ns_at(observed_at)?,
@@ -2410,18 +2712,25 @@ impl PlaybackEngine {
             .ok_or(PlaybackError::TransportArithmeticOverflow)
     }
 
-    fn phase_ns_until_next_frame_change(&self, phase_ns: i128) -> Result<i128, PlaybackError> {
+    fn phase_ns_until_next_frame_change(
+        &self,
+        phase: ProjectedPhase,
+    ) -> Result<i128, PlaybackError> {
+        let phase_ns = phase.position_ns;
         if self.rate.is_forward() {
             let successor = self
                 .position
                 .frame
                 .checked_add(1)
                 .ok_or(PlaybackError::TransportArithmeticOverflow)?;
+            if self.frame_loop().is_some_and(|range| self.position.frame == range.last) {
+                return Ok(phase.until_wrap_ns);
+            }
             let boundary_ns =
                 timeline_frame_boundary_ns(FramePosition::new(successor, self.position.time_base))?;
             boundary_ns
                 .checked_sub(phase_ns)
-                .map(|remaining| remaining.max(0))
+                .map(|remaining| remaining.max(0).min(phase.until_wrap_ns))
                 .ok_or(PlaybackError::TransportArithmeticOverflow)
         } else {
             let boundary_ns = timeline_position_ns_floor(FramePosition::new(
@@ -2459,6 +2768,9 @@ impl PlaybackEngine {
 
     fn bump_epoch(&mut self) -> Result<(), PlaybackError> {
         self.native_audio_control_hold = None;
+        self.awaiting_audio_source = false;
+        self.loop_binding = None;
+        self.loop_iteration = 0;
         self.epoch = PlaybackEpoch(
             self.epoch.0.checked_add(1).ok_or(PlaybackError::TransportArithmeticOverflow)?,
         );
@@ -2495,8 +2807,12 @@ impl PlaybackEngine {
             } else {
                 timeline_frame_boundary_ns(self.position)?
             };
-            self.position.frame =
-                timeline_frame_at_ns(phase_ns, self.position.time_base)?.min(self.end_frame);
+            if self.loop_binding.is_some() {
+                self.update_loop_position(phase_ns)?;
+            } else {
+                self.position.frame =
+                    timeline_frame_at_ns(phase_ns, self.position.time_base)?.min(self.end_frame);
+            }
             self.clock_master = Some(ClockMaster::Synthetic);
             self.reanchor_at_phase(now, phase_ns);
         }
@@ -2514,16 +2830,26 @@ impl PlaybackEngine {
         Ok(())
     }
 
-    fn reset_runtime_policy(&mut self) -> Result<(), PlaybackError> {
-        self.preview_scale = PreviewResolutionScale::Full;
+    // The delivery closing a pressure window still belongs to the old scale.
+    // Neither its healthy streak nor its window can qualify the next revision.
+    fn begin_quality_revision(
+        &mut self,
+        scale: PreviewResolutionScale,
+    ) -> Result<(), PlaybackError> {
         self.quality_revision = self
             .quality_revision
             .checked_add(1)
             .ok_or(PlaybackError::TransportArithmeticOverflow)?;
+        self.preview_scale = scale;
         self.recent_pressure.clear();
         self.consecutive_healthy = 0;
-        self.quality_change_awaiting_delivery = false;
         self.quality_change_missed_demands = 0;
+        Ok(())
+    }
+
+    fn reset_runtime_policy(&mut self) -> Result<(), PlaybackError> {
+        self.begin_quality_revision(PreviewResolutionScale::Full)?;
+        self.quality_change_awaiting_delivery = false;
         self.active_demand = None;
         self.terminal_delivery = None;
         self.priming_current_presentable = false;
@@ -2540,7 +2866,10 @@ impl PlaybackEngine {
         &mut self,
         observed_at: MonotonicTimestamp,
     ) -> Result<bool, PlaybackError> {
-        if self.state != TransportState::Priming || !self.priming_current_presentable {
+        if self.state != TransportState::Priming
+            || self.awaiting_audio_source
+            || !self.priming_current_presentable
+        {
             return Ok(false);
         }
         let preroll_satisfied = if self.policy.minimum_video_preroll_frames == 0 {
@@ -2556,9 +2885,16 @@ impl PlaybackEngine {
             })
         };
         let presentation_preroll_satisfied = self.policy.minimum_video_preroll_frames == 0
-            || self
-                .video_preroll_observation
-                .is_some_and(|observation| observation.presentation_successor_ready);
+            || self.video_preroll_observation.is_some_and(|observation| {
+                match observation.presentation_successor {
+                    VideoPrerollSuccessor::Pending => false,
+                    VideoPrerollSuccessor::Ready => true,
+                    VideoPrerollSuccessor::Unavailable => self
+                        .active_demand
+                        .and_then(|demand| demand.deadline)
+                        .is_some_and(|deadline| observed_at >= deadline),
+                }
+            });
         if !preroll_satisfied || !presentation_preroll_satisfied {
             return Ok(false);
         }
@@ -2578,7 +2914,7 @@ impl PlaybackEngine {
                     .min(observation.preservable_media_frames);
                 observation.ready_media_frames < required
                     || !observation.bounded_cold_activation_ready
-                    || !observation.presentation_successor_ready
+                    || observation.presentation_successor == VideoPrerollSuccessor::Pending
             })
     }
 
@@ -2665,15 +3001,11 @@ impl PlaybackEngine {
         let lowered = self.preview_scale.lower();
         let quality_changed = lowered != self.preview_scale;
         if quality_changed {
-            self.preview_scale = lowered;
-            self.quality_revision = self
-                .quality_revision
-                .checked_add(1)
-                .ok_or(PlaybackError::TransportArithmeticOverflow)?;
+            self.begin_quality_revision(lowered)?;
             self.quality_change_awaiting_delivery = true;
-            self.quality_change_missed_demands = 0;
+        } else {
+            self.recent_pressure.clear();
         }
-        self.recent_pressure.clear();
         Ok((true, quality_changed))
     }
 
@@ -2735,13 +3067,32 @@ impl PlaybackEngine {
         now: MonotonicTimestamp,
     ) -> Result<MonotonicTimestamp, PlaybackError> {
         let phase_ns = self.clock_phase_reference_ns(now)?;
-        let remaining_phase_ns = self.phase_ns_until_next_frame_change(phase_ns)?;
+        let project = self.project_phase(phase_ns)?;
+        let remaining_phase_ns = self.phase_ns_until_next_frame_change(project)?;
         let frame_boundary_deadline = checked_timestamp_add(
             now,
             runtime_duration_for_phase_delta(remaining_phase_ns, self.rate)?,
         )?;
-        let phase_deadline = self.video_presentation_phase_deadline(now, phase_ns)?;
+        let phase_deadline = self.video_presentation_phase_deadline(now, project.position_ns)?;
         Ok(frame_boundary_deadline.min(phase_deadline))
+    }
+
+    fn video_presentation_reference_ns(
+        &self,
+        target: FramePosition,
+        kind: FrameDemandKind,
+    ) -> Result<i128, PlaybackError> {
+        let nominal = timeline_position_ns_floor(target)?;
+        if kind == FrameDemandKind::TimedPlayback
+            && self.loop_iteration > 0
+            && let Some(binding) = self.loop_binding
+            && target.frame == binding.frames.first
+        {
+            // The opening picture begins at the loop's first owned sample
+            // after a wrap. The initial traversal can still use its full span.
+            return Ok(nominal.max(audio_sample_position_ns_ceil(binding.samples.start())?));
+        }
+        Ok(nominal)
     }
 
     fn video_presentation_phase_deadline(
@@ -2749,7 +3100,8 @@ impl PlaybackEngine {
         now: MonotonicTimestamp,
         phase_ns: i128,
     ) -> Result<MonotonicTimestamp, PlaybackError> {
-        let target_ns = timeline_position_ns_floor(self.position)?;
+        let target_ns =
+            self.video_presentation_reference_ns(self.position, FrameDemandKind::TimedPlayback)?;
         let point_error_ns = phase_ns
             .checked_sub(target_ns)
             .ok_or(PlaybackError::TransportArithmeticOverflow)?
@@ -2984,6 +3336,151 @@ fn audio_sample_position_ns_floor(position: AudioSamplePosition) -> Result<i128,
         .checked_mul(1_000_000_000)
         .ok_or(PlaybackError::TransportArithmeticOverflow)
         .map(|numerator| numerator.div_euclid(i128::from(position.rate().hz())))
+}
+
+fn audio_sample_position_ns_ceil(position: AudioSamplePosition) -> Result<i128, PlaybackError> {
+    let sample =
+        u64::try_from(position.sample()).map_err(|_| PlaybackError::InvalidAudioClockPosition)?;
+    i128::try_from(sample_frames_ns_ceil(sample, position.rate())?)
+        .map_err(|_| PlaybackError::TransportArithmeticOverflow)
+}
+
+#[derive(Clone, Copy)]
+struct ProjectedPhase {
+    position_ns: i128,
+    iteration: i128,
+    until_wrap_ns: i128,
+}
+
+/// The inclusive picture range owned by the samples inside a playback loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaybackFrameLoop {
+    first: i64,
+    last: i64,
+}
+
+impl PlaybackFrameLoop {
+    fn frame_at_projected_phase(
+        self,
+        phase: ProjectedPhase,
+        time_base: Rational,
+    ) -> Result<i64, PlaybackError> {
+        Ok(timeline_frame_at_ns(phase.position_ns, time_base)?.min(self.last))
+    }
+
+    /// Traverse in forward playback order, including an initial prefix before
+    /// the first wrap. The caller supplies a bounded lookahead offset.
+    pub fn frame_at_offset(self, current_frame: i64, offset: usize) -> Option<i64> {
+        let frame = i128::from(current_frame) + i128::try_from(offset).ok()?;
+        let last = i128::from(self.last);
+        let first = i128::from(self.first);
+        if frame <= last {
+            i64::try_from(frame).ok()
+        } else {
+            i64::try_from(first + (frame - last - 1) % (last - first + 1)).ok()
+        }
+    }
+
+    /// Distance to the next visit to a distinct picture in traversal order.
+    pub fn offset_to_frame(self, current: i64, target: i64) -> Option<usize> {
+        if target > self.last || current > self.last || target == current {
+            return None;
+        }
+        let direct = i128::from(target) - i128::from(current);
+        if direct > 0 {
+            usize::try_from(direct).ok()
+        } else if target >= self.first {
+            let span = i128::from(self.last) - i128::from(self.first) + 1;
+            usize::try_from(span + direct).ok()
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PlaybackLoop {
+    samples: AudioSampleLoop,
+    frames: PlaybackFrameLoop,
+}
+
+impl PlaybackLoop {
+    fn bind(
+        samples: AudioSampleLoop,
+        position: FramePosition,
+        end_frame: i64,
+    ) -> Result<Self, PlaybackError> {
+        let rate = samples.start().rate();
+        let grid = position.time_base;
+        let terminal = TimelineTime::from_frame_position(FramePosition::new(end_frame, grid))
+            .map_err(|_| PlaybackError::TransportArithmeticOverflow)?;
+        let output_end =
+            AudioSamplePosition::from_timeline_time(terminal, rate, AudioSampleRounding::Ceil)
+                .map_err(|_| PlaybackError::TransportArithmeticOverflow)?;
+        let initial =
+            audio_sample_position_at_phase_ns(timeline_frame_boundary_ns(position)?, rate)?;
+        if samples.end().sample() > output_end.sample()
+            || initial.sample() >= samples.end().sample()
+        {
+            return Err(PlaybackError::InvalidPlaybackLoop);
+        }
+        let frame_for_sample = |sample| {
+            let numerator = i128::from(sample) * i128::from(grid.den);
+            let denominator = i128::from(rate.hz()) * i128::from(grid.num);
+            i64::try_from(numerator / denominator)
+                .map_err(|_| PlaybackError::TransportArithmeticOverflow)
+        };
+        let frames = PlaybackFrameLoop {
+            first: frame_for_sample(samples.start().sample())?,
+            last: frame_for_sample(samples.end().sample() - 1)?,
+        };
+        if position.frame > frames.last {
+            return Err(PlaybackError::InvalidPlaybackLoop);
+        }
+        Ok(Self { samples, frames })
+    }
+}
+
+fn project_loop_phase(
+    range: AudioSampleLoop,
+    phase_ns: i128,
+) -> Result<ProjectedPhase, PlaybackError> {
+    const NS_PER_SECOND: i128 = 1_000_000_000;
+    let start = i128::from(range.start().sample());
+    let end = i128::from(range.end().sample());
+    let rate = i128::from(range.start().rate().hz());
+    let first_wrap_ns = end * NS_PER_SECOND / rate;
+    if phase_ns < first_wrap_ns {
+        return Ok(ProjectedPhase {
+            position_ns: phase_ns,
+            iteration: 0,
+            until_wrap_ns: first_wrap_ns - phase_ns,
+        });
+    }
+
+    // Device observations use floor(sample * ns / rate). Invert that grid
+    // at the right edge of the represented nanosecond to include a sample
+    // exactly at its published timestamp.
+    let output_sample = phase_ns
+        .checked_add(1)
+        .and_then(|ns| ns.checked_mul(rate))
+        .map(|numerator| (numerator - 1) / NS_PER_SECOND)
+        .and_then(|sample| i64::try_from(sample).ok())
+        .ok_or(PlaybackError::TransportArithmeticOverflow)?;
+    let segment = range.segment_at(output_sample);
+    let cycle_start = i128::from(output_sample) - (i128::from(segment.project_start) - start);
+    let elapsed_ns = phase_ns - cycle_start * NS_PER_SECOND / rate;
+    let cycle_length = end - start;
+    let next_wrap_sample = i128::from(output_sample) + i128::from(segment.frames_until_wrap);
+    let next_wrap_ns = next_wrap_sample * NS_PER_SECOND / rate;
+    // An exact rational sample boundary belongs to the new video frame,
+    // including when its ideal time lies between integral nanoseconds.
+    let project_start_ns = audio_sample_position_ns_ceil(range.start())?;
+    Ok(ProjectedPhase {
+        position_ns: project_start_ns + elapsed_ns,
+        iteration: 1 + (cycle_start - end) / cycle_length,
+        until_wrap_ns: next_wrap_ns - phase_ns,
+    })
 }
 
 fn audio_sample_position_at_phase_ns(

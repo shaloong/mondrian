@@ -5,12 +5,20 @@ use mondrian_core::{ColorFrameAlpha, ImageSampling};
 
 mod exact_over;
 
+const BLEND_CHECKPOINT_PIXELS: usize = 4096;
+
 /// Failure to materialize or consume one exact Float image representation.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EffectFloatFrameError {
     /// The frame extent cannot be represented in this process.
     #[error("Float frame extent cannot be represented")]
     ExtentOverflow,
+    /// A borrowed raster does not have the allocation declared by its layout.
+    #[error("Float raster extent {actual:?} differs from layout {expected:?}")]
+    RasterLayoutMismatch {
+        expected: Option<EffectFrameExtent>,
+        actual: EffectFrameExtent,
+    },
     /// The requested materialization cannot acquire its exact storage.
     #[error("Float frame cannot allocate {required_bytes} bytes")]
     AllocationUnavailable {
@@ -168,12 +176,20 @@ impl<'a> EffectFloatFrameView<'a> {
     }
     /// Materialize this complete value in one newly owned raster.
     pub fn to_owned(self) -> Result<EffectFloatFrame, EffectFloatFrameError> {
-        EffectFloatFrame::from_samples(
-            self.extent,
-            self.format,
-            self.sampling,
-            self.pixels.iter().copied(),
-        )
+        let Self { extent, format, sampling, pixels: source } = self;
+        require_float32(format)?;
+        let expected = pixel_count(extent)?;
+        if source.len() != expected {
+            return Err(EffectFloatFrameError::ExtentMismatch { expected, actual: source.len() });
+        }
+        let mut pixels = reserve_raster(expected)?;
+        // Keep the validated source block hot for the copy. A full raster
+        // validation followed by a second pass rereads large frames from RAM.
+        for block in source.chunks(1024) {
+            validate_block(block, format.alpha(), pixels.len())?;
+            pixels.extend_from_slice(block);
+        }
+        Ok(EffectFloatFrame { extent, format, sampling, pixels })
     }
 }
 impl std::ops::Deref for EffectFloatFrameView<'_> {
@@ -222,6 +238,35 @@ impl EffectFloatFrame {
         validate_float32_frame_storage_controlled(extent, format.alpha(), &pixels, checkpoint)?;
         Ok(Self { extent, format, sampling, pixels })
     }
+    /// Validate one repeated sample and initialize an owned raster in bounded blocks.
+    pub fn from_uniform_sample_controlled<E: From<EffectFloatFrameError>>(
+        extent: EffectFrameExtent,
+        format: EffectValueFormat,
+        sampling: ImageSampling,
+        sample: [f32; 4],
+        checkpoint: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Self, E> {
+        const FILL_BLOCK_PIXELS: usize = 4_096;
+        require_float32(format)?;
+        let expected = pixel_count(extent)?;
+        let required_bytes = expected
+            .checked_mul(std::mem::size_of::<[f32; 4]>())
+            .ok_or(EffectFloatFrameError::ExtentOverflow)?;
+        if expected != 0 {
+            validate_sample(sample, format.alpha(), 0)?;
+        }
+        checkpoint()?;
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(expected)
+            .map_err(|_| EffectFloatFrameError::AllocationUnavailable { required_bytes })?;
+        while pixels.len() < expected {
+            let end = (pixels.len() + FILL_BLOCK_PIXELS).min(expected);
+            pixels.resize(end, sample);
+            checkpoint()?;
+        }
+        Ok(Self { extent, format, sampling, pixels })
+    }
     /// Build an output while validating its samples in the same collection pass.
     pub fn from_samples(
         extent: EffectFrameExtent,
@@ -231,13 +276,7 @@ impl EffectFloatFrame {
     ) -> Result<Self, EffectFloatFrameError> {
         require_float32(format)?;
         let expected = pixel_count(extent)?;
-        let required_bytes = expected
-            .checked_mul(std::mem::size_of::<[f32; 4]>())
-            .ok_or(EffectFloatFrameError::ExtentOverflow)?;
-        let mut pixels = Vec::new();
-        pixels
-            .try_reserve_exact(expected)
-            .map_err(|_| EffectFloatFrameError::AllocationUnavailable { required_bytes })?;
+        let mut pixels = reserve_raster(expected)?;
         for (index, sample) in samples.into_iter().enumerate() {
             if index >= expected {
                 return Err(EffectFloatFrameError::ExtentMismatch {
@@ -262,13 +301,7 @@ impl EffectFloatFrame {
     ) -> Result<Self, E> {
         require_float32(format)?;
         let expected = pixel_count(extent)?;
-        let required_bytes = expected
-            .checked_mul(std::mem::size_of::<[f32; 4]>())
-            .ok_or(EffectFloatFrameError::ExtentOverflow)?;
-        let mut pixels = Vec::new();
-        pixels
-            .try_reserve_exact(expected)
-            .map_err(|_| EffectFloatFrameError::AllocationUnavailable { required_bytes })?;
+        let mut pixels = reserve_raster(expected)?;
         for (index, sample) in samples.into_iter().enumerate() {
             if index >= expected {
                 return Err(EffectFloatFrameError::ExtentMismatch {
@@ -351,8 +384,13 @@ impl EffectFloatFrame {
             return Ok(self);
         }
         let from = self.alpha();
-        for sample in &mut self.pixels {
-            *sample = convert_alpha_sample(*sample, from, alpha)?;
+        for block in self.pixels.chunks_mut(ALPHA_BLOCK_PIXELS) {
+            if alpha_conversion_is_identity(block, from, alpha) {
+                continue;
+            }
+            for sample in block {
+                *sample = convert_alpha_sample(*sample, from, alpha)?;
+            }
         }
         self.format = self.format.with_alpha(alpha);
         Ok(self)
@@ -510,84 +548,214 @@ pub fn blend_float_frames_controlled<E: From<EffectFloatFrameError>>(
         }
         .into());
     }
-    source.validate()?;
-    base.validate()?;
+    source.validate_controlled(checkpoint)?;
+    base.view().validate_controlled(checkpoint)?;
+    let base_alpha = base.alpha();
+    let source_alpha = source.format().alpha();
+    let checked_over = mode == mondrian_core::types::BlendMode::Normal
+        && !uses_normalized_coverage_over(base_alpha, source_alpha);
+    let output = if checked_over && opacity == 1.0 {
+        let output = normal_over_output_alpha(base_alpha, source_alpha, opacity)?;
+        for (base, source) in base
+            .pixels_mut()
+            .chunks_mut(BLEND_CHECKPOINT_PIXELS)
+            .zip(source.pixels().chunks(BLEND_CHECKPOINT_PIXELS))
+        {
+            checkpoint()?;
+            if source.iter().all(|pixel| pixel[3] == 1.0) {
+                // Full coverage at unit opacity removes the base term and
+                // makes association an identity. Exact Over canonicalizes zero.
+                for (destination, pixel) in base.iter_mut().zip(source) {
+                    *destination = pixel.map(|channel| {
+                        if channel.to_bits() == (-0.0_f32).to_bits() {
+                            0.0
+                        } else {
+                            channel
+                        }
+                    });
+                }
+            } else {
+                blend_float_samples_impl::<true, E>(
+                    base,
+                    base_alpha,
+                    source_alpha,
+                    opacity,
+                    mode,
+                    |index| (source[index], 0),
+                    checkpoint,
+                )?;
+            }
+        }
+        output
+    } else {
+        blend_float_samples_impl::<true, E>(
+            base.pixels_mut(),
+            base_alpha,
+            source_alpha,
+            opacity,
+            mode,
+            |index| {
+                (
+                    source.pixels()[index],
+                    crate::execution::effect_graph_dither_seed(index as u32, frame_seed),
+                )
+            },
+            checkpoint,
+        )?
+    };
+    base.set_format_after_write(base.format().with_alpha(output));
+    if checked_over {
+        // Extended Over checks finiteness and any required alpha conversion
+        // before each write. Full-coverage blocks copy the validated source
+        // and preserve its domain; zero opacity retains the validated base.
+        checkpoint()
+    } else {
+        base.view().validate_controlled(checkpoint)
+    }
+}
+
+/// The same association algebra for aligned frames and signed complete-image
+/// joins. Samples from generated coordinates are checked by the extended Over
+/// path before compositing.
+#[allow(clippy::too_many_arguments)]
+pub fn blend_float_samples_controlled<E: From<EffectFloatFrameError>>(
+    base: &mut [[f32; 4]],
+    base_alpha: ColorFrameAlpha,
+    source_alpha: ColorFrameAlpha,
+    opacity: f32,
+    mode: mondrian_core::types::BlendMode,
+    source: impl FnMut(usize) -> ([f32; 4], u32),
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<ColorFrameAlpha, E> {
+    blend_float_samples_impl::<false, E>(
+        base,
+        base_alpha,
+        source_alpha,
+        opacity,
+        mode,
+        source,
+        checkpoint,
+    )
+}
+
+fn uses_normalized_coverage_over(base: ColorFrameAlpha, source: ColorFrameAlpha) -> bool {
+    base.is_coverage()
+        && base.is_straight_compatible()
+        && source.is_coverage()
+        && source.is_straight_compatible()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blend_float_samples_impl<const INPUTS_VALIDATED: bool, E: From<EffectFloatFrameError>>(
+    base: &mut [[f32; 4]],
+    base_alpha: ColorFrameAlpha,
+    source_alpha: ColorFrameAlpha,
+    opacity: f32,
+    mode: mondrian_core::types::BlendMode,
+    mut source: impl FnMut(usize) -> ([f32; 4], u32),
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<ColorFrameAlpha, E> {
     let output = if mode == mondrian_core::types::BlendMode::Normal {
-        normal_over_output_alpha(base.alpha(), source.format().alpha(), opacity)?
+        normal_over_output_alpha(base_alpha, source_alpha, opacity)?
     } else {
         if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
             return Err(EffectFloatFrameError::InvalidOpacity.into());
         }
         // Artistic modes use independent normalized coverage color. Their
         // finite Float extension remains an explicit product-design boundary.
-        if !base.alpha().is_coverage() || !base.alpha().is_straight_compatible() {
+        if !base_alpha.is_coverage() || !base_alpha.is_straight_compatible() {
             return Err(EffectFloatFrameError::ConsumerNotAdmitted {
                 consumer: EffectAlphaConsumer::ArtisticBlend(mode),
-                alpha: base.alpha(),
+                alpha: base_alpha,
             }
             .into());
         }
-        if !source.format().alpha().is_coverage()
-            || !source.format().alpha().is_straight_compatible()
-        {
+        if !source_alpha.is_coverage() || !source_alpha.is_straight_compatible() {
             return Err(EffectFloatFrameError::ConsumerNotAdmitted {
                 consumer: EffectAlphaConsumer::ArtisticBlend(mode),
-                alpha: source.format().alpha(),
+                alpha: source_alpha,
             }
             .into());
         }
         ColorFrameAlpha::StraightCoverage
     };
     if opacity == 0.0 {
-        return Ok(());
+        return Ok(base_alpha);
     }
-    let base_alpha = base.alpha();
     // Existing normalized independent-color graphs retain their canonical
     // coverage primitive. Complete Float/associated values use the extended
     // finite polynomial; there is no second raster interpretation.
     let coverage_normal = mode == mondrian_core::types::BlendMode::Normal
-        && base_alpha.is_coverage()
-        && base_alpha.is_straight_compatible()
-        && source.format().alpha().is_coverage()
-        && source.format().alpha().is_straight_compatible();
-    for (index, (destination, source_pixel)) in
-        base.pixels_mut().iter_mut().zip(source.pixels()).enumerate()
-    {
-        if index % 4096 == 0 {
+        && uses_normalized_coverage_over(base_alpha, source_alpha);
+    for (index, destination) in base.iter_mut().enumerate() {
+        let (source_pixel, seed) = source(index);
+        if index % BLEND_CHECKPOINT_PIXELS == 0 {
             checkpoint()?;
         }
         *destination = if coverage_normal {
             let mut pixel =
-                crate::blend_rgba_f32_pixel_seeded(*destination, *source_pixel, opacity, mode, 0);
+                crate::blend_rgba_f32_pixel_seeded(*destination, source_pixel, opacity, mode, 0);
             if output == ColorFrameAlpha::Opaque {
                 pixel[3] = 1.0;
             }
             pixel
         } else if mode == mondrian_core::types::BlendMode::Normal {
-            convert_alpha_sample(
+            let associated = if INPUTS_VALIDATED {
+                over_validated_sample(
+                    *destination,
+                    base_alpha,
+                    source_pixel,
+                    source_alpha,
+                    opacity,
+                )?
+            } else {
                 over_float_sample(
                     *destination,
                     base_alpha,
-                    *source_pixel,
-                    source.format().alpha(),
+                    source_pixel,
+                    source_alpha,
                     opacity,
-                )?,
-                ColorFrameAlpha::PremultipliedFloat,
-                output,
-            )?
+                )?
+            };
+            if output == ColorFrameAlpha::PremultipliedFloat {
+                // Over has already checked finiteness. This representation
+                // accepts the associated value without another conversion.
+                associated
+            } else {
+                convert_alpha_sample(associated, ColorFrameAlpha::PremultipliedFloat, output)?
+            }
         } else {
-            crate::blend_rgba_f32_pixel_seeded(
-                *destination,
-                *source_pixel,
-                opacity,
-                mode,
-                crate::execution::effect_graph_dither_seed(index as u32, frame_seed),
-            )
+            crate::blend_rgba_f32_pixel_seeded(*destination, source_pixel, opacity, mode, seed)
         };
     }
-    base.set_format_after_write(base.format().with_alpha(output));
-    base.validate()?;
-    checkpoint()
+    checkpoint()?;
+    Ok(output)
+}
+
+const ALPHA_BLOCK_PIXELS: usize = 4096;
+
+// Changing association preserves every finite channel at unit alpha.
+// Otherwise matching association only needs the narrower numeric domain.
+// Check actual storage, since owners can mutate samples after admission.
+fn alpha_conversion_is_identity(
+    block: &[[f32; 4]],
+    from: ColorFrameAlpha,
+    to: ColorFrameAlpha,
+) -> bool {
+    let proof = if from.is_premultiplied() != to.is_premultiplied()
+        || from == ColorFrameAlpha::Opaque
+        || to == ColorFrameAlpha::Opaque
+    {
+        if block.first().is_some_and(|p| p[3] != 1.0) {
+            return false;
+        }
+        ColorFrameAlpha::Opaque
+    } else if from.is_coverage() {
+        from
+    } else {
+        to
+    };
+    proof.admits_rgba_f32(block)
 }
 
 /// Materialize one concrete route frontier as exact normalized straight RGBA.
@@ -601,20 +769,36 @@ pub fn materialize_finite_coverage_controlled<E: From<EffectFloatFrameError>>(
 ) -> Result<EffectFloatFrame, E> {
     checkpoint()?;
     let incoming = frame.alpha();
-    for (index, sample) in frame.pixels_mut().iter_mut().enumerate() {
-        if index % 4096 == 0 {
-            checkpoint()?;
+    for block in frame.pixels_mut().chunks_mut(ALPHA_BLOCK_PIXELS) {
+        checkpoint()?;
+        if alpha_conversion_is_identity(block, incoming, ColorFrameAlpha::StraightCoverage) {
+            continue;
         }
-        if !(0.0..=1.0).contains(&sample[3]) {
-            return Err(
-                EffectFloatFrameError::ConsumerNotAdmitted { consumer, alpha: incoming }.into(),
-            );
+        for sample in block {
+            if !(0.0..=1.0).contains(&sample[3]) {
+                return Err(EffectFloatFrameError::ConsumerNotAdmitted {
+                    consumer,
+                    alpha: incoming,
+                }
+                .into());
+            }
+            *sample = convert_alpha_sample(*sample, incoming, ColorFrameAlpha::StraightCoverage)?;
         }
-        *sample = convert_alpha_sample(*sample, incoming, ColorFrameAlpha::StraightCoverage)?;
     }
     frame.set_format_after_write(frame.format().with_alpha(ColorFrameAlpha::StraightCoverage));
     checkpoint()?;
     Ok(frame)
+}
+
+fn reserve_raster(count: usize) -> Result<Vec<[f32; 4]>, EffectFloatFrameError> {
+    let required_bytes = count
+        .checked_mul(std::mem::size_of::<[f32; 4]>())
+        .ok_or(EffectFloatFrameError::ExtentOverflow)?;
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(count)
+        .map_err(|_| EffectFloatFrameError::AllocationUnavailable { required_bytes })?;
+    Ok(pixels)
 }
 
 fn pixel_count(extent: EffectFrameExtent) -> Result<usize, EffectFloatFrameError> {
@@ -671,11 +855,23 @@ fn validate_float32_frame_storage_controlled<E: From<EffectFloatFrameError>>(
     }
     for (block_index, block) in pixels.chunks(65_536).enumerate() {
         checkpoint()?;
-        for (local_index, sample) in block.iter().copied().enumerate() {
-            validate_sample(sample, alpha, block_index * 65_536 + local_index)?;
-        }
+        validate_block(block, alpha, block_index * 65_536)?;
     }
     checkpoint()
+}
+
+fn validate_block(
+    block: &[[f32; 4]],
+    alpha: ColorFrameAlpha,
+    offset: usize,
+) -> Result<(), EffectFloatFrameError> {
+    if !alpha.admits_rgba_f32(block) {
+        // Keep the original first failing pixel in the diagnostic.
+        for (local_index, sample) in block.iter().copied().enumerate() {
+            validate_sample(sample, alpha, offset + local_index)?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_storage(
@@ -744,6 +940,16 @@ pub fn over_float_sample(
     }
     validate_sample(base, base_alpha, 0)?;
     validate_sample(source, source_alpha, 0)?;
+    over_validated_sample(base, base_alpha, source, source_alpha, opacity)
+}
+
+fn over_validated_sample(
+    base: [f32; 4],
+    base_alpha: ColorFrameAlpha,
+    source: [f32; 4],
+    source_alpha: ColorFrameAlpha,
+    opacity: f32,
+) -> Result<[f32; 4], EffectFloatFrameError> {
     // The sample primitive delivers associated RGB even at zero opacity;
     // the frame compositor owns its no-op identity path. Its exact dyadic
     // polynomial has one final nearest-even Float32 rounding, including
@@ -762,6 +968,191 @@ pub fn over_float_sample(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_materialization_preserves_bits_and_reports_absolute_pixel_errors() {
+        let mut pixels = vec![[-0.0, f32::from_bits(1), -4.5, 0.5]; 65_539];
+        let extent = EffectFrameExtent::new(pixels.len() as u32, 1);
+        let alpha = ColorFrameAlpha::StraightCoverage;
+        let format = EffectValueFormat::new(
+            EffectWorkingPrecision::Float32,
+            crate::EffectColorDomain::SceneLinearRgb,
+            alpha,
+        );
+        let sampling = mondrian_core::ImageSampling::UNIT_SQUARE;
+        let own = |data: &[[f32; 4]]| {
+            EffectFloatFrameView::new(extent, format, sampling, data).to_owned()
+        };
+        let last = pixels.len() - 1;
+        pixels[last] = [f32::MAX, 1.5, -0.25, -0.0];
+        let frame = own(&pixels).unwrap();
+        assert_eq!(frame.view().format(), format);
+        assert_eq!(frame.len(), pixels.len());
+        for (src, dst) in pixels.iter().zip(frame.view().pixels()) {
+            assert_eq!(src.map(f32::to_bits), dst.map(f32::to_bits));
+        }
+        assert!(matches!(
+            own(&pixels[..last]),
+            Err(EffectFloatFrameError::ExtentMismatch { expected, actual })
+                if expected == pixels.len() && actual == last
+        ));
+        for (index, lane, value) in [
+            (last, 3, 1.5),
+            (last - 1, 0, f32::NAN),
+            (1024, 1, f32::INFINITY),
+        ] {
+            pixels[index][lane] = value;
+            assert!(matches!(
+                own(&pixels),
+                Err(EffectFloatFrameError::InvalidSample { index: bad, alpha: a })
+                    if bad == index && a == alpha
+            ));
+        }
+    }
+
+    #[test]
+    fn aligned_normal_over_matches_checked_pixels_for_every_alpha_pair() {
+        use mondrian_core::types::BlendMode;
+
+        let extent = EffectFrameExtent::new(3, 1);
+        let sampling = mondrian_core::ImageSampling::UNIT_SQUARE;
+        let modes = [
+            ColorFrameAlpha::Opaque,
+            ColorFrameAlpha::StraightCoverage,
+            ColorFrameAlpha::PremultipliedCoverage,
+            ColorFrameAlpha::StraightFloat,
+            ColorFrameAlpha::PremultipliedFloat,
+        ];
+        let format = |alpha| {
+            EffectValueFormat::new(
+                EffectWorkingPrecision::Float32,
+                crate::EffectColorDomain::SceneLinearRgb,
+                alpha,
+            )
+        };
+        let samples = |alpha: ColorFrameAlpha| {
+            let coverage = if alpha == ColorFrameAlpha::Opaque {
+                [1.0; 3]
+            } else if alpha.is_coverage() {
+                [0.0, 0.25, 1.0]
+            } else {
+                [-0.25, 0.0, 1.25]
+            };
+            [[-4.0, -0.0, 10.0], [2.0, -6.0, 1.5], [8.0, 4.0, -2.0]]
+                .into_iter()
+                .zip(coverage)
+                .map(|([r, g, b], a)| [r, g, b, a])
+                .collect::<Vec<_>>()
+        };
+        for base_alpha in modes {
+            for source_alpha in modes {
+                let source = samples(source_alpha);
+                let view =
+                    EffectFloatFrameView::new(extent, format(source_alpha), sampling, &source);
+                for opacity in [0.0, 0.375, 1.0] {
+                    let mode = BlendMode::Normal;
+                    let mut expected = samples(base_alpha);
+                    let alpha = blend_float_samples_controlled(
+                        &mut expected,
+                        base_alpha,
+                        source_alpha,
+                        opacity,
+                        mode,
+                        |index| (source[index], 0),
+                        &mut || Ok::<(), EffectFloatFrameError>(()),
+                    );
+                    let mut frame = EffectFloatFrame::from_samples(
+                        extent,
+                        format(base_alpha),
+                        sampling,
+                        samples(base_alpha),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        blend_float_frames_in_place(&mut frame, view, opacity, mode, 0)
+                            .map(|()| frame.alpha()),
+                        alpha,
+                    );
+                    frame.validate().unwrap();
+                    for (actual, expected) in frame.pixels().iter().zip(expected) {
+                        assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aligned_normal_over_preserves_float_bits_across_mixed_coverage_blocks() {
+        let extent = EffectFrameExtent::new((BLEND_CHECKPOINT_PIXELS + 1) as u32, 1);
+        let format = EffectValueFormat::new(
+            EffectWorkingPrecision::Float32,
+            crate::EffectColorDomain::SceneLinearRgb,
+            ColorFrameAlpha::PremultipliedFloat,
+        );
+        let sampling = ImageSampling::UNIT_SQUARE;
+        let base_pixel = [2.0, -1.0, 0.25, 0.5];
+        let fully_covered = [-0.0, f32::from_bits(0x8000_0001), f32::MAX, 1.0];
+        let partial = [1.0, -2.0, 0.0, 0.25];
+        let mut source = vec![fully_covered; BLEND_CHECKPOINT_PIXELS];
+        source.push(partial);
+        let mut base = EffectFloatFrame::from_samples(
+            extent,
+            format,
+            sampling,
+            vec![base_pixel; source.len()],
+        )
+        .unwrap();
+        let source = EffectFloatFrameView::new(extent, format, sampling, &source);
+
+        let original = base.clone();
+        let mut checkpoints = 0;
+        blend_float_frames_controlled(
+            &mut base,
+            source,
+            1.0,
+            mondrian_core::types::BlendMode::Normal,
+            0,
+            &mut || {
+                checkpoints += 1;
+                Ok::<(), crate::EffectFloatExecutionError>(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(base.format(), format);
+        base.validate().unwrap();
+        for (actual, &input) in base.pixels().iter().zip(source.pixels()) {
+            let expected =
+                over_float_sample(base_pixel, format.alpha(), input, format.alpha(), 1.0).unwrap();
+            assert_eq!(actual.map(f32::to_bits), expected.map(f32::to_bits));
+        }
+
+        let mut stopped = original;
+        let mut remaining = checkpoints;
+        let cancelled = crate::EffectFloatExecutionError::Stopped {
+            reason: crate::EffectProcessorStopReason::Canceled,
+        };
+        assert_eq!(
+            blend_float_frames_controlled(
+                &mut stopped,
+                source,
+                1.0,
+                mondrian_core::types::BlendMode::Normal,
+                0,
+                &mut || {
+                    remaining -= 1;
+                    if remaining == 0 {
+                        Err(cancelled.clone())
+                    } else {
+                        Ok(())
+                    }
+                },
+            ),
+            Err(cancelled),
+        );
+        assert_eq!(stopped, base);
+    }
 
     #[test]
     fn gpu_storage_admission_preserves_exact_borrowed_float_bits_and_alpha_domain() {
@@ -871,6 +1262,142 @@ mod controlled_storage_tests {
     }
 
     #[test]
+    fn alpha_blocks_preserve_bits_errors_and_cancellation_at_the_tail() {
+        use ColorFrameAlpha::*;
+        let extent = EffectFrameExtent::new((ALPHA_BLOCK_PIXELS + 1) as u32, 1);
+        let pixel = [-0.0, f32::from_bits(1), f32::MAX, 1.0];
+        let make = |alpha| {
+            EffectFloatFrame::from_pixels(
+                extent,
+                EffectValueFormat::new(
+                    EffectWorkingPrecision::Float32,
+                    crate::EffectColorDomain::SceneLinearRgb,
+                    alpha,
+                ),
+                ImageSampling::UNIT_SQUARE,
+                vec![pixel; ALPHA_BLOCK_PIXELS + 1],
+            )
+            .unwrap()
+        };
+        let consumer = EffectAlphaConsumer::ColorDomainTransition;
+        let controlled = |frame| {
+            materialize_finite_coverage_controlled(frame, consumer, &mut || Ok::<_, Stop>(()))
+        };
+        for alpha in [
+            Opaque,
+            StraightCoverage,
+            StraightFloat,
+            PremultipliedCoverage,
+            PremultipliedFloat,
+        ] {
+            let output = controlled(make(alpha)).unwrap();
+            assert_eq!(output.alpha(), StraightCoverage);
+            assert!(output.iter().all(|p| p.map(f32::to_bits) == pixel.map(f32::to_bits)));
+        }
+        let mut frame = make(PremultipliedFloat);
+        let tail = ALPHA_BLOCK_PIXELS;
+        frame[tail] = [0.25, -0.5, 2.0, 0.5];
+        for output in [
+            controlled(frame.clone()).unwrap(),
+            frame.clone().into_alpha(StraightCoverage).unwrap(),
+        ] {
+            assert_eq!(output[tail], [0.5, -1.0, 4.0, 0.5]);
+        }
+        for (bad, reason) in [
+            (
+                [1.0, 0.0, 0.0, 0.0],
+                EffectAlphaConversionFailure::ZeroAlphaEmission,
+            ),
+            (
+                [f32::INFINITY, 0.0, 0.0, 1.0],
+                EffectAlphaConversionFailure::Nonfinite,
+            ),
+            (
+                [f32::MAX, 0.0, 0.0, 0.5],
+                EffectAlphaConversionFailure::NumericOverflow,
+            ),
+        ] {
+            frame[tail - 1] = bad;
+            assert!(matches!(controlled(frame.clone()), Err(Stop::Frame(
+                EffectFloatFrameError::AlphaConversion { reason: actual, .. }
+            )) if actual == reason));
+        }
+        let mut invalid = make(StraightFloat);
+        invalid[tail - 1][3] = 1.5;
+        assert!(matches!(
+            controlled(invalid),
+            Err(Stop::Frame(
+                EffectFloatFrameError::ConsumerNotAdmitted { .. }
+            ))
+        ));
+        let mut checks = 0;
+        let result = materialize_finite_coverage_controlled(make(Opaque), consumer, &mut || {
+            checks += 1;
+            if checks == 3 {
+                Err(Stop::Canceled)
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(result, Err(Stop::Canceled)));
+    }
+
+    #[test]
+    fn uniform_fill_preserves_sample_bits_and_refuses_invalid_alpha_or_cancellation() {
+        let extent = EffectFrameExtent::new(97, 97);
+        let format = EffectValueFormat::new(
+            EffectWorkingPrecision::Float32,
+            crate::EffectColorDomain::SceneLinearRgb,
+            ColorFrameAlpha::Opaque,
+        );
+        let sampling = ImageSampling::UNIT_SQUARE;
+        let sample = [-0.0_f32, -2.0, 16.0, 1.0];
+        let frame = EffectFloatFrame::from_uniform_sample_controlled(
+            extent,
+            format,
+            sampling,
+            sample,
+            &mut || Ok::<_, Stop>(()),
+        )
+        .unwrap();
+        assert_eq!(frame.pixels().len(), 97 * 97);
+        let expected = sample.map(f32::to_bits);
+        assert!(frame.pixels().iter().all(|pixel| pixel.map(f32::to_bits) == expected));
+
+        let invalid = EffectFloatFrame::from_uniform_sample_controlled(
+            extent,
+            format,
+            sampling,
+            [-0.0, -2.0, 16.0, 0.5],
+            &mut || Ok::<_, Stop>(()),
+        );
+        assert!(matches!(
+            invalid,
+            Err(Stop::Frame(EffectFloatFrameError::InvalidSample {
+                index: 0,
+                alpha: ColorFrameAlpha::Opaque,
+            }))
+        ));
+
+        let mut checkpoints = 0;
+        let stopped = EffectFloatFrame::from_uniform_sample_controlled(
+            extent,
+            format,
+            sampling,
+            sample,
+            &mut || {
+                checkpoints += 1;
+                if checkpoints == 2 {
+                    Err(Stop::Canceled)
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(stopped.unwrap_err(), Stop::Canceled);
+    }
+
+    #[test]
     fn controlled_frame_admission_keeps_one_owned_allocation_and_raw_bits() {
         let extent = EffectFrameExtent::new(1, 1);
         let format = EffectValueFormat::new(
@@ -927,7 +1454,9 @@ mod controlled_storage_tests {
             assert_eq!(calls, stop_at);
         }
         let mut pixels = vec![[0.25, -2.0, 8.0, 1.5]; 1024 * 65];
-        pixels[65_536][2] = f32::INFINITY;
+        let first_bad = 65_536 + 3;
+        pixels[first_bad][2] = f32::INFINITY;
+        pixels[first_bad + 1][0] = f32::NAN;
         assert!(matches!(
             EffectFloatFrame::from_pixels_controlled(
                 extent,
@@ -937,10 +1466,66 @@ mod controlled_storage_tests {
                 &mut || Ok::<(), Stop>(())
             ),
             Err(Stop::Frame(EffectFloatFrameError::InvalidSample {
-                index: 65_536,
+                 index,
                 alpha: ColorFrameAlpha::StraightFloat
-            }))
+             })) if index == first_bad
         ));
+    }
+
+    #[test]
+    fn aligned_blend_checks_cancellation_during_source_validation_before_mutation() {
+        let count = 65_537;
+        let extent = EffectFrameExtent::new(count as u32, 1);
+        let alpha = ColorFrameAlpha::StraightFloat;
+        let format = EffectValueFormat::new(
+            EffectWorkingPrecision::Float32,
+            crate::EffectColorDomain::SceneLinearRgb,
+            alpha,
+        );
+        let sampling = ImageSampling::UNIT_SQUARE;
+        let mut base = EffectFloatFrame::from_pixels(
+            extent,
+            format,
+            sampling,
+            vec![[0.25, -2.0, 8.0, 1.5]; count],
+        )
+        .unwrap();
+        let original = base.clone();
+        let mut pixels = vec![[0.5, 0.0, -4.0, 1.0]; count];
+        pixels[count - 1][1] = f32::NEG_INFINITY;
+        let source = EffectFloatFrameView::new(extent, format, sampling, &pixels);
+        let mut calls = 0;
+        let result = blend_float_frames_controlled(
+            &mut base,
+            source,
+            1.0,
+            mondrian_core::BlendMode::Normal,
+            0,
+            &mut || {
+                calls += 1;
+                // After entry and the first source block, before reading the malformed tail.
+                if calls == 3 {
+                    Err(Stop::Canceled)
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(result, Err(Stop::Canceled));
+        assert_eq!(base, original);
+
+        let result = blend_float_frames_in_place(
+            &mut base,
+            source,
+            1.0,
+            mondrian_core::BlendMode::Normal,
+            0,
+        );
+        assert_eq!(
+            result,
+            Err(EffectFloatFrameError::InvalidSample { index: count - 1, alpha })
+        );
+        assert_eq!(base, original);
     }
 
     #[test]

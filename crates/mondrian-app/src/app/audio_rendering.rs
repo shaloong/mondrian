@@ -21,6 +21,7 @@ pub(super) struct TimelineAudioPcmRenderer {
     author_snapshot:
         parking_lot::RwLock<Option<Arc<mondrian_editor_state::AuthorExecutionSnapshot>>>,
     audition: AudioAuditionOverlay,
+    root_sequence_id: mondrian_core::SequenceId,
     meter_metadata: parking_lot::RwLock<AudioMeterObserver>,
     delivery_metadata: AudioDeliveryEvidence,
     continuity_model: AudioPcmContinuityModel,
@@ -31,13 +32,65 @@ pub(super) struct TimelineAudioPcmRenderer {
 struct TimelineAudioRenderState {
     delivery: AudioProgramDeliveryRuntime,
     generation: Option<AudioPcmRenderGeneration>,
+    entry_epoch: Option<u64>,
+    editor_open: Option<mondrian_audio::NativeAudioEditorContinuation>,
     // Drop after Delivery and all its retained Sessions. Every strong renderer
     // alias therefore retains the same observation scope, without another lock.
     // This App payload is outside the Audio Runtime's Session resource grant.
     native_child_settlement: Option<mondrian_core::NativeChildSettlementRegistrar>,
 }
 
+fn native_editor_control_error(
+    error: mondrian_audio::AudioNativeOwnerError,
+) -> mondrian_core::MondrianError {
+    audio_render_error("native_audio_editor_control", error.to_string())
+}
+
 impl TimelineAudioPcmRenderer {
+    fn finish_native_editor_step(
+        &self,
+        state: &mut TimelineAudioRenderState,
+        progress: mondrian_audio::NativeAudioEditorControlProgress,
+        opening: bool,
+    ) -> mondrian_core::Result<Option<mondrian_core::NativeAudioEditorControlOutcome>> {
+        use mondrian_audio::NativeAudioEditorControlProgress as Progress;
+        use mondrian_core::{
+            NativeAudioEditorControlIntent as Intent, NativeAudioEditorControlOutcome as Outcome,
+            NativeAudioEditorControlRefusal as Refusal,
+        };
+        let outcome = match progress {
+            Progress::Pending(continuation) => {
+                state.editor_open = Some(continuation);
+                return Ok(None);
+            }
+            Progress::Settled(outcome) => outcome,
+        };
+        if opening && !self.native_author_snapshot_current() {
+            if let Outcome::Opened { target, .. } = outcome {
+                let cleanup = state
+                    .delivery
+                    .control_native_editor(
+                        Intent::Close { target },
+                        &ExecutionCancellationToken::new(),
+                    )
+                    .map_err(native_editor_control_error)?;
+                if matches!(cleanup, Outcome::ClosePending { .. }) {
+                    return Ok(Some(cleanup));
+                }
+                if !matches!(cleanup, Outcome::Closed { .. }) {
+                    return Err(audio_render_error(
+                        "native_audio_editor_control",
+                        "stale editor cleanup refused",
+                    ));
+                }
+            } else if matches!(outcome, Outcome::ClosePending { .. }) {
+                return Ok(Some(outcome));
+            }
+            return Ok(Some(Outcome::Refused(Refusal::OwnerChanged)));
+        }
+        Ok(Some(outcome))
+    }
+
     /// Prepare the canonical public Program without audition or channel remapping.
     #[cfg(any(test, feature = "validation"))]
     pub(super) fn new_public_program(
@@ -168,9 +221,12 @@ impl TimelineAudioPcmRenderer {
             delivery_metadata: delivery.evidence(),
             author_snapshot: parking_lot::RwLock::new(None),
             audition: captured_audition,
+            root_sequence_id: sequence.id,
             state: Mutex::new(TimelineAudioRenderState {
                 delivery,
+                editor_open: None,
                 generation: None,
+                entry_epoch: None,
                 native_child_settlement,
             }),
             continuity_model,
@@ -194,7 +250,7 @@ impl TimelineAudioPcmRenderer {
     }
 
     /// Test-only observations of the existing delivery owner; no mutable callback.
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     pub(in crate::app) fn with_delivery_observation_for_test<R>(
         &self,
         observe: impl FnOnce(&AudioProgramDeliveryRuntime) -> R,
@@ -289,17 +345,26 @@ impl AudioPcmRenderer for TimelineAudioPcmRenderer {
     fn validate_native_author_source_closed(
         &self,
         cancel: &ExecutionCancellationToken,
-    ) -> mondrian_core::Result<()> {
+    ) -> mondrian_core::Result<mondrian_media::AudioPcmSourceCloseVerification> {
         // Media's serial SourceClosed operation orders earlier callbacks before
         // this check. An external alias may still hold the Runtime: refuse it
         // without an unbounded mutex wait or an atomic late-callback seal claim.
         let mut state = self.state.try_lock().ok_or_else(|| {
             audio_render_error("project_audio_handoff", "Timeline audio Runtime is busy")
         })?;
-        state
-            .delivery
-            .validate_native_author_source_closed(cancel)
-            .map_err(|error| audio_render_error("project_audio_handoff", error.to_string()))
+        use mondrian_audio::{NativeAudioAuthorAdmissionError, NativeAudioAuthorHoldReason};
+        use mondrian_media::AudioPcmSourceCloseVerification as Verification;
+        match state.delivery.validate_native_author_source_closed(cancel) {
+            Ok(()) => Ok(Verification::Closed),
+            Err(NativeAudioAuthorAdmissionError::Pending {
+                reason: NativeAudioAuthorHoldReason::PendingCallbacks,
+                ..
+            }) => Ok(Verification::PendingCallbacks),
+            Err(error) => Err(audio_render_error(
+                "project_audio_handoff",
+                error.to_string(),
+            )),
+        }
     }
 
     fn bind_native_child_settlement(
@@ -318,8 +383,7 @@ impl AudioPcmRenderer for TimelineAudioPcmRenderer {
             // panicking bind. Observation failure never grants native work.
             state.native_child_settlement = Some(registrar.try_fork()?);
         }
-        let TimelineAudioRenderState { delivery, generation: _, native_child_settlement } =
-            &mut *state;
+        let TimelineAudioRenderState { delivery, native_child_settlement, .. } = &mut *state;
         let Some(root) = native_child_settlement.as_ref() else {
             registrar.mark_unavailable();
             return Err(mondrian_core::NativeChildSettlementError::Unavailable);
@@ -333,12 +397,13 @@ impl AudioPcmRenderer for TimelineAudioPcmRenderer {
 
     fn poll_native_observations(
         &self,
+        priority: Option<&mondrian_core::NativeAudioEditorTarget>,
         cancellation: &ExecutionCancellationToken,
     ) -> mondrian_core::Result<Option<mondrian_core::NativeAudioObservationBatch>> {
         self.state
             .lock()
             .delivery
-            .poll_native_observations(cancellation)
+            .poll_native_observations(priority, cancellation)
             .map_err(|error| audio_render_error("native_audio_diagnostics", error.to_string()))
     }
 
@@ -377,6 +442,53 @@ impl AudioPcmRenderer for TimelineAudioPcmRenderer {
                 error.to_string(),
             )),
         }
+    }
+
+    fn query_native_port_names(
+        &self,
+        query: mondrian_core::NativeAudioPortNamesQuery,
+        cancellation: &ExecutionCancellationToken,
+    ) -> mondrian_core::Result<Option<mondrian_core::NativeAudioPortNamesObservation>> {
+        use mondrian_audio::AudioNativeOwnerError;
+        if cancellation.is_canceled() || !self.native_author_snapshot_current() {
+            return Ok(None);
+        }
+        let observation = (|| {
+            let mut state = self.state.lock();
+            let Some(lease) = state.delivery.native_owner_lease_for_locator(query.locator)? else {
+                return Ok(None);
+            };
+            let target = lease.editor_target();
+            let after = query
+                .known
+                .filter(|(owner, _)| *owner == target)
+                .map_or(0, |(_, revision)| revision.get());
+            let update = state.delivery.query_native_port_names(lease, after, cancellation)?;
+            Ok(Some(mondrian_core::NativeAudioPortNamesObservation {
+                target,
+                update,
+            }))
+        })();
+        let observation = match observation {
+            Ok(value) => value,
+            Err(
+                AudioNativeOwnerError::Cancelled
+                | AudioNativeOwnerError::Installation(_)
+                | AudioNativeOwnerError::OwnerUnavailable
+                | AudioNativeOwnerError::UnregisteredRuntime
+                | AudioNativeOwnerError::ContinuityUnavailable,
+            ) => return Ok(None),
+            Err(error) => {
+                return Err(audio_render_error(
+                    "native_audio_input_names",
+                    error.to_string(),
+                ))
+            }
+        };
+        if cancellation.is_canceled() || !self.native_author_snapshot_current() {
+            return Ok(None);
+        }
+        Ok(observation)
     }
 
     fn query_native_parameter(
@@ -428,27 +540,77 @@ impl AudioPcmRenderer for TimelineAudioPcmRenderer {
             return Ok(Outcome::Refused(Refusal::OwnerChanged));
         }
         let mut state = self.state.lock();
-        let outcome =
-            state.delivery.control_native_editor(intent, cancellation).map_err(|error| {
-                audio_render_error("native_audio_editor_control", error.to_string())
-            })?;
-        // Admission guards never span SDK/window work. If canonical publication
-        // raced attach, clean up only the exact returned target on this worker.
-        if opening && !self.native_author_snapshot_current() {
-            if let Outcome::Opened { target, .. } = outcome {
-                let cleanup = state
-                    .delivery
-                    .control_native_editor(Intent::Close { target }, cancellation)
-                    .map_err(|error| {
-                        audio_render_error("native_audio_editor_control", error.to_string())
-                    })?;
-                if matches!(cleanup, Outcome::ClosePending { .. }) {
-                    return Ok(cleanup);
-                }
-            }
-            return Ok(Outcome::Refused(Refusal::OwnerChanged));
+        if state.editor_open.is_some() {
+            return Ok(Outcome::Refused(Refusal::ConfigurationPending));
         }
-        Ok(outcome)
+        let outcome = state
+            .delivery
+            .control_native_editor(intent, cancellation)
+            .map_err(native_editor_control_error)?;
+        self.finish_native_editor_step(
+            &mut state,
+            mondrian_audio::NativeAudioEditorControlProgress::Settled(outcome),
+            opening,
+        )?
+        .ok_or_else(|| {
+            audio_render_error(
+                "native_audio_editor_control",
+                "synchronous editor returned pending",
+            )
+        })
+    }
+
+    fn begin_native_editor_control(
+        &self,
+        intent: mondrian_core::NativeAudioEditorControlIntent,
+        cancellation: &ExecutionCancellationToken,
+    ) -> mondrian_core::Result<Option<mondrian_core::NativeAudioEditorControlOutcome>> {
+        use mondrian_core::{
+            NativeAudioEditorControlIntent as Intent, NativeAudioEditorControlOutcome as Outcome,
+            NativeAudioEditorControlRefusal as Refusal,
+        };
+        let opening = matches!(intent, Intent::Open { .. } | Intent::ResolveAndOpen { .. });
+        if opening && !self.native_author_snapshot_current() {
+            return Ok(Some(Outcome::Refused(Refusal::OwnerChanged)));
+        }
+        let mut state = self.state.lock();
+        if state.editor_open.is_some() {
+            return Ok(Some(Outcome::Refused(Refusal::ConfigurationPending)));
+        }
+        let progress = state
+            .delivery
+            .start_native_editor_control(intent, cancellation)
+            .map_err(native_editor_control_error)?;
+        self.finish_native_editor_step(&mut state, progress, opening)
+    }
+
+    fn poll_native_editor_control(
+        &self,
+        cancellation: &ExecutionCancellationToken,
+    ) -> mondrian_core::Result<Option<mondrian_core::NativeAudioEditorControlOutcome>> {
+        let mut state = self.state.lock();
+        let continuation = state.editor_open.take().ok_or_else(|| {
+            audio_render_error(
+                "native_audio_editor_control",
+                "editor poll has no accepted open",
+            )
+        })?;
+        // A stale App execution snapshot cannot publish an attachment. Signal
+        // cleanup to this exact Runtime without revoking unrelated PCM work.
+        let stale;
+        let cancellation = if !cancellation.is_canceled() && !self.native_author_snapshot_current()
+        {
+            stale = ExecutionCancellationToken::new();
+            stale.cancel();
+            &stale
+        } else {
+            cancellation
+        };
+        let progress = state
+            .delivery
+            .poll_native_editor_control(continuation, cancellation)
+            .map_err(native_editor_control_error)?;
+        self.finish_native_editor_step(&mut state, progress, true)
     }
 
     fn render(
@@ -486,17 +648,48 @@ impl AudioPcmRenderer for TimelineAudioPcmRenderer {
             .ok_or_else(|| {
                 audio_render_error("timeline_audio_sample_range", "audio window is too large")
             })?;
-        let _end_sample = request
-            .start_sample
-            .checked_add(i64::try_from(request.frame_count).map_err(|_| {
-                audio_render_error("timeline_audio_sample_range", "audio window is too large")
-            })?)
-            .ok_or_else(|| {
-                audio_render_error("timeline_audio_sample_range", "audio window is too large")
-            })?;
-        let mut output = vec![0.0; samples];
+        let frame_count = i64::try_from(request.frame_count).map_err(|_| {
+            audio_render_error("timeline_audio_sample_range", "audio window is too large")
+        })?;
+        request.start_sample.checked_add(frame_count).ok_or_else(|| {
+            audio_render_error("timeline_audio_sample_range", "audio window is too large")
+        })?;
+        if let Some(position) = request.loop_position {
+            let segment = position.range.segment_at(position.output_start_sample);
+            if position.range.start().rate().hz() != request.sample_rate
+                || position.output_start_sample < 0
+                || position.output_start_sample.checked_add(frame_count).is_none()
+                || request.start_sample != segment.project_start
+                || frame_count as u64 > segment.frames_until_wrap
+                || match request.continuity {
+                    AudioPcmContinuity::Enter(_) => false,
+                    AudioPcmContinuity::Continue(_) => segment.starts_iteration,
+                    AudioPcmContinuity::Wrap(_) => !segment.starts_iteration,
+                }
+            {
+                return Err(audio_render_error(
+                    "timeline_audio_continuity",
+                    "PCM window does not match its playback loop",
+                ));
+            }
+        } else if matches!(request.continuity, AudioPcmContinuity::Wrap(_)) {
+            return Err(audio_render_error(
+                "timeline_audio_continuity",
+                "PCM wrap has no output clock",
+            ));
+        }
         let generation = request.continuity.generation();
-        match request.continuity {
+        let incoming_loop = request.loop_position.map(|position| position.range);
+        let retained_loop = state.delivery.retained_playback_loop();
+        if !matches!(request.continuity, AudioPcmContinuity::Enter(_))
+            && incoming_loop != retained_loop
+        {
+            return Err(audio_render_error(
+                "timeline_audio_continuity",
+                "PCM request changed the playback generation's loop range",
+            ));
+        }
+        let entering = match request.continuity {
             AudioPcmContinuity::Enter(_) => {
                 if state.generation == Some(generation) {
                     return Err(audio_render_error(
@@ -507,34 +700,9 @@ impl AudioPcmRenderer for TimelineAudioPcmRenderer {
                         ),
                     ));
                 }
-                if let Err(error) = state.delivery.enter_state_cancellable(
-                    AudioContinuityEpoch::new(generation.get()),
-                    request.start_sample,
-                    cancellation,
-                ) {
-                    return match error {
-                        mondrian_audio::AudioDeliveryError::ProgramExecution(
-                            mondrian_audio::AudioExecutionError::ReprepareRequired(ticket),
-                        ) => Ok(AudioPcmRenderOutcome::DeferredForReprepare(
-                            ticket.product_notice(),
-                        )),
-                        mondrian_audio::AudioDeliveryError::ProgramExecution(
-                            mondrian_audio::AudioExecutionError::NativeAuthorPending(hold),
-                        ) => Ok(AudioPcmRenderOutcome::DeferredForNativeAuthor(Box::new(
-                            hold.target,
-                        ))),
-                        mondrian_audio::AudioDeliveryError::ProgramExecution(
-                            mondrian_audio::AudioExecutionError::EditorCleanupRequired(target),
-                        ) => Ok(AudioPcmRenderOutcome::DeferredForEditorCleanup(*target)),
-                        error => Err(audio_render_error(
-                            "timeline_audio_state_entry",
-                            error.to_string(),
-                        )),
-                    };
-                }
-                state.generation = Some(generation);
+                true
             }
-            AudioPcmContinuity::Continue(_) if state.generation != Some(generation) => {
+            _ if state.generation != Some(generation) => {
                 return Err(audio_render_error(
                     "timeline_audio_continuity",
                     format!(
@@ -543,15 +711,70 @@ impl AudioPcmRenderer for TimelineAudioPcmRenderer {
                     ),
                 ));
             }
-            AudioPcmContinuity::Continue(_) => {}
+            AudioPcmContinuity::Wrap(_) | AudioPcmContinuity::Continue(_) => false,
+        };
+        if entering {
+            let epoch = state
+                .entry_epoch
+                .map_or(Some(generation.get()), |epoch| {
+                    epoch.checked_add(1).map(|next| next.max(generation.get()))
+                })
+                .ok_or_else(|| {
+                    audio_render_error("timeline_audio_continuity", "audio entry epoch overflowed")
+                })?;
+            let entry_epoch = AudioContinuityEpoch::new(epoch);
+            let result = if let Some(range) = incoming_loop {
+                state.delivery.enter_playback_loop_cancellable(
+                    entry_epoch,
+                    request.output_start_sample(),
+                    range,
+                    cancellation,
+                )
+            } else {
+                state.delivery.enter_state_cancellable(
+                    entry_epoch,
+                    request.start_sample,
+                    cancellation,
+                )
+            };
+            if let Err(error) = result {
+                return match error {
+                    mondrian_audio::AudioDeliveryError::ProgramExecution(
+                        mondrian_audio::AudioExecutionError::ReprepareRequired(ticket),
+                    ) => Ok(AudioPcmRenderOutcome::DeferredForReprepare(
+                        ticket.product_notice(),
+                    )),
+                    mondrian_audio::AudioDeliveryError::ProgramExecution(
+                        mondrian_audio::AudioExecutionError::NativeAuthorPending(hold),
+                    ) => Ok(AudioPcmRenderOutcome::DeferredForNativeAuthor {
+                        target: Box::new(hold.target),
+                        entry_pending: true,
+                    }),
+                    mondrian_audio::AudioDeliveryError::ProgramExecution(
+                        mondrian_audio::AudioExecutionError::EditorCleanupRequired(target),
+                    ) => Ok(AudioPcmRenderOutcome::DeferredForEditorCleanup(*target)),
+                    error => Err(audio_render_error(
+                        "timeline_audio_state_entry",
+                        error.to_string(),
+                    )),
+                };
+            }
+            state.generation = Some(generation);
+            state.entry_epoch = Some(epoch);
         }
         // Audio Delivery checks the submitted-window sequence after the SAME
         // whole-root native preflight, independently of private DSP history.
         // A queued later window must retain the typed native hold.
+        let mut output = vec![0.0; samples];
+        let start_sample = if state.delivery.retained_playback_loop().is_some() {
+            request.output_start_sample()
+        } else {
+            request.start_sample
+        };
         if let Err(error) = state.delivery.render_into_cancellable(
             AudioRenderRequest {
                 transport_activity: request.transport_activity,
-                start_sample: request.start_sample,
+                start_sample,
                 frames: request.frame_count,
             },
             &mut output,
@@ -565,9 +788,10 @@ impl AudioPcmRenderer for TimelineAudioPcmRenderer {
                 )),
                 mondrian_audio::AudioDeliveryError::ProgramExecution(
                     mondrian_audio::AudioExecutionError::NativeAuthorPending(hold),
-                ) => Ok(AudioPcmRenderOutcome::DeferredForNativeAuthor(Box::new(
-                    hold.target,
-                ))),
+                ) => Ok(AudioPcmRenderOutcome::DeferredForNativeAuthor {
+                    target: Box::new(hold.target),
+                    entry_pending: false,
+                }),
                 mondrian_audio::AudioDeliveryError::ProgramExecution(
                     mondrian_audio::AudioExecutionError::EditorCleanupRequired(target),
                 ) => Ok(AudioPcmRenderOutcome::DeferredForEditorCleanup(*target)),
@@ -682,9 +906,14 @@ struct NativeAudioAuthorHandoffRequest {
 impl TimelineAudioPcmRenderer {
     pub(super) fn native_author_compile_request(
         &self,
+        authored: mondrian_core::SequenceId,
         output_id: mondrian_core::ProgramOutputId,
     ) -> AudioCompileRequest {
-        AudioCompileRequest { output_id, audition: self.audition.clone() }
+        if authored == self.root_sequence_id {
+            AudioCompileRequest { output_id, audition: self.audition.clone() }
+        } else {
+            AudioCompileRequest::program(output_id)
+        }
     }
 
     /// Original producer owns the complete preparation across canonical publication.
@@ -725,6 +954,7 @@ fn native_handoff_refusal(
 ) -> mondrian_media::AudioPcmNativeAuthorHandoffRefusal {
     use mondrian_audio::NativeAudioParameterHandoffError as Error;
     use mondrian_media::AudioPcmNativeAuthorHandoffRefusal as Refusal;
+    tracing::debug!(%error, "native audio author handoff deferred");
     match error {
         Error::Resources(_) => Refusal::ResourceAdmission,
         Error::Admission(mondrian_audio::NativeAudioAuthorAdmissionError::Cancelled) => {
@@ -1068,8 +1298,12 @@ impl mondrian_media::AudioPcmNativeReprepareHandoff for NativeAudioReprepareHand
 }
 
 #[cfg(test)]
+pub(super) use tests::capture_cold_preroll_pcm;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    pub(in crate::app) use playing_host_fader_continuity::capture_cold_preroll_pcm;
 
     mod host_output_fader_publication_contracts;
     mod playing_host_fader_continuity;
@@ -1335,6 +1569,7 @@ mod tests {
         let cancellation = ExecutionCancellationToken::new();
         let request = |continuity, start_sample, frame_count| AudioPcmRenderRequest {
             transport_activity: None,
+            loop_position: None,
             continuity,
             start_sample,
             frame_count,
@@ -1406,8 +1641,12 @@ mod tests {
             }
             fn note_input_contract(&self) -> mondrian_audio::AudioProcessorNoteInputContract {
                 mondrian_audio::AudioProcessorNoteInputContract {
-                    completion: mondrian_audio::AudioNoteCompletionPolicy::NativeEnd,
                     ports: vec![mondrian_audio::AudioProcessorNoteInputPort {
+                        completion: mondrian_audio::AudioNoteCompletionPolicy::NativeEnd,
+                        supports_pressure: true,
+                        supports_choke: true,
+                        channel_input: mondrian_audio::AudioChannelInput::Unsupported,
+                        tuning_channels: u16::MAX,
                         channel_count: 16,
                         port_key: "clap.note-input.0".to_owned(),
                         native_id: 0,
@@ -1462,6 +1701,7 @@ mod tests {
             definition: AudioProcessorDefinitionRef::Clap {
                 plugin_id: "test.owned.origin".to_owned(),
                 schema_version: 1,
+                audio_port_config: None,
                 binary_sha256: Some([7; 32]),
             },
             bypassed: false,
@@ -1494,6 +1734,11 @@ mod tests {
                 key: 60,
                 on_velocity: 1.0,
                 off_velocity: 0.0,
+                initial_pressure: None,
+                pressure_points: None,
+                initial_tuning: None,
+                parameter_modulations: None,
+                tuning_points: None,
             }]),
         });
         let root = std::env::temp_dir().join(format!(
@@ -1546,8 +1791,22 @@ mod tests {
         .expect("stateless renderer");
         let cancellation = ExecutionCancellationToken::new();
         let generation = AudioPcmRenderGeneration::new(7);
+        let rate = mondrian_core::AudioSampleRate::new(48_000).unwrap();
+        let range = mondrian_core::AudioSampleLoop::from_timeline(
+            mondrian_core::TimelineTimeRange::new(
+                TimelineTime::ZERO,
+                TimelineTime::new(8, i64::from(rate.hz())).unwrap(),
+            )
+            .unwrap(),
+            rate,
+        )
+        .unwrap();
         let request = |continuity, start_sample| AudioPcmRenderRequest {
             transport_activity: None,
+            loop_position: Some(mondrian_media::AudioPcmLoopPosition {
+                range,
+                output_start_sample: start_sample,
+            }),
             start_sample,
             frame_count: 4,
             sample_rate: 48_000,
@@ -1575,7 +1834,13 @@ mod tests {
             .expect("continuation");
         assert!(renderer
             .render(
-                request(AudioPcmContinuity::Continue(generation), 9),
+                AudioPcmRenderRequest {
+                    loop_position: Some(mondrian_media::AudioPcmLoopPosition {
+                        range,
+                        output_start_sample: 12,
+                    }),
+                    ..request(AudioPcmContinuity::Continue(generation), 4)
+                },
                 &cancellation,
             )
             .is_err());
@@ -1586,13 +1851,93 @@ mod tests {
             )
             .is_err());
 
+        let boundary = AudioPcmContinuity::Wrap(generation);
+        assert!(renderer
+            .render(
+                AudioPcmRenderRequest { loop_position: None, ..request(boundary, 0) },
+                &cancellation,
+            )
+            .is_err());
+        assert_eq!(renderer.state.lock().entry_epoch, Some(generation.get()));
+        let wrap = AudioPcmRenderRequest {
+            loop_position: Some(mondrian_media::AudioPcmLoopPosition {
+                range,
+                output_start_sample: 8,
+            }),
+            ..request(boundary, 0)
+        };
+        assert!(renderer
+            .render(
+                AudioPcmRenderRequest { start_sample: 1, ..wrap },
+                &cancellation
+            )
+            .is_err());
+        assert!(renderer
+            .render(
+                AudioPcmRenderRequest { frame_count: 9, ..wrap },
+                &cancellation
+            )
+            .is_err());
+        assert_eq!(renderer.state.lock().entry_epoch, Some(generation.get()));
+        renderer.render(wrap, &cancellation).expect("retained loop continuation");
+        let wrap_epoch = renderer.state.lock().entry_epoch.unwrap();
+        assert_eq!(wrap_epoch, generation.get());
+        assert!(renderer.render(wrap, &cancellation).is_err());
+        assert_eq!(renderer.state.lock().entry_epoch, Some(wrap_epoch));
+        renderer
+            .render(
+                AudioPcmRenderRequest {
+                    loop_position: Some(mondrian_media::AudioPcmLoopPosition {
+                        range,
+                        output_start_sample: 12,
+                    }),
+                    ..request(AudioPcmContinuity::Continue(generation), 4)
+                },
+                &cancellation,
+            )
+            .expect("same generation after wrap");
+
         let next_generation = AudioPcmRenderGeneration::new(8);
         renderer
             .render(
-                request(AudioPcmContinuity::Enter(next_generation), 9),
+                AudioPcmRenderRequest {
+                    loop_position: Some(mondrian_media::AudioPcmLoopPosition {
+                        range,
+                        output_start_sample: 27,
+                    }),
+                    ..request(AudioPcmContinuity::Enter(next_generation), 3)
+                },
                 &cancellation,
             )
-            .expect("fresh generation entry");
+            .expect("fresh generation enters at the projected position of a later loop");
+        assert!(renderer.state.lock().entry_epoch.unwrap() > wrap_epoch);
+        renderer
+            .render(
+                AudioPcmRenderRequest {
+                    frame_count: 1,
+                    loop_position: Some(mondrian_media::AudioPcmLoopPosition {
+                        range,
+                        output_start_sample: 31,
+                    }),
+                    ..request(AudioPcmContinuity::Continue(next_generation), 7)
+                },
+                &cancellation,
+            )
+            .expect("new generation continues from its rebased entry");
+        let device_wrap = AudioPcmRenderRequest {
+            loop_position: Some(mondrian_media::AudioPcmLoopPosition {
+                range,
+                output_start_sample: 32,
+            }),
+            ..request(AudioPcmContinuity::Wrap(next_generation), 0)
+        };
+        renderer
+            .render(device_wrap, &cancellation)
+            .expect("new generation retains through the seam");
+        assert_eq!(
+            renderer.state.lock().entry_epoch,
+            Some(next_generation.get())
+        );
         drop(renderer);
         let _ = std::fs::remove_dir_all(root);
     }
@@ -1619,6 +1964,7 @@ mod tests {
         let generation = AudioPcmRenderGeneration::new(7);
         let request = |continuity, start_sample| AudioPcmRenderRequest {
             transport_activity: None,
+            loop_position: None,
             start_sample,
             frame_count: 4,
             sample_rate: 48_000,
@@ -1686,6 +2032,7 @@ mod tests {
             .render(
                 AudioPcmRenderRequest {
                     transport_activity: None,
+                    loop_position: None,
                     start_sample: 0,
                     frame_count: 4,
                     sample_rate: 48_000,
@@ -1832,6 +2179,7 @@ mod tests {
             .render(
                 AudioPcmRenderRequest {
                     transport_activity: None,
+                    loop_position: None,
                     start_sample: 0,
                     frame_count: 64,
                     sample_rate: 48_000,
@@ -2390,7 +2738,12 @@ mod tests {
             .iter()
             .any(|name| name.bus_key == bus_key && name.name == "压缩探测 🙂"));
         let connection = crate::app_ui::test_utils::native_sidechain_source_action(
-            &state, query, source, bus_key, None,
+            &state,
+            query,
+            source,
+            bus_key,
+            None,
+            ("压缩探测 🙂", Some("Main")),
         );
         assert_eq!(
             state.project_author_generation(),
@@ -2454,6 +2807,7 @@ mod tests {
             replacement_source.clone(),
             bus_key,
             Some(route_id),
+            ("压缩探测 🙂", Some("Main")),
         );
         let generation = state.project_author_generation();
         let history = state.authoring_history().expect("history").diagnostics();

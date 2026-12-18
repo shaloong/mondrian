@@ -42,6 +42,8 @@ public:
   // also covers legal foreign-thread callbacks before the borrow is cleared.
   void bindControl(const MondrianOpenFxInvocationControl*);
   int abort(void*);
+  bool ownsEffect(void*);
+  bool ownsInstance(void*);
   bool hasInteractiveControl();
   bool hasUserEditedControl();
   OfxStatus bindInteractive(void*, bool);

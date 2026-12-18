@@ -9,9 +9,9 @@ use mondrian_core::{
     ProgramOutputId, TrackId,
 };
 use mondrian_timeline::audio::{
-    AudioChannelStrip, AudioChannelStripOutputPort, AudioComponentSource, AudioProcessorRack,
-    AudioProcessorSidechainRoute, AudioProgramOutput, AudioRouteDestination, AudioRouteSource,
-    ProgramOutputMainSource,
+    AudioChannelStrip, AudioChannelStripOutputPort, AudioChannelStripOwner, AudioComponentSource,
+    AudioProcessorRack, AudioProcessorSidechainRoute, AudioProgramOutput, AudioRouteDestination,
+    AudioRouteSource, ProgramOutputMainSource,
 };
 use mondrian_timeline::{AudioAuthoringError, Sequence};
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,29 +37,42 @@ fn compiled_note_payload_bytes(
 fn requested_compiled_note_payload<'a>(
     mut lanes: impl Iterator<Item = &'a mondrian_timeline::audio::AudioNoteLane>,
 ) -> Result<CompiledNoteStorageRequest, AudioCompileError> {
-    let (count, note_bytes, key_bytes, events) = lanes.try_fold(
-        (0_usize, 0_usize, 0_usize, 0_usize),
-        |(count, notes, keys, events), lane| {
-            Ok::<_, AudioCompileError>((
-                count.checked_add(1).ok_or(AudioCompileError::NoteEventCountOverflow)?,
-                notes
-                    .checked_add(compiled_note_array_bytes::<
-                        mondrian_timeline::audio::AudioNote,
-                    >(lane.notes.len())?)
-                    .ok_or(AudioCompileError::NoteEventCountOverflow)?,
-                keys.checked_add(lane.target.input_port_key.len())
-                    .ok_or(AudioCompileError::NoteEventCountOverflow)?,
-                lane.notes
-                    .len()
-                    .checked_mul(2)
-                    .and_then(|count| events.checked_add(count))
-                    .ok_or(AudioCompileError::NoteEventCountOverflow)?,
-            ))
-        },
-    )?;
+    let (count, note_bytes, key_bytes, events, expression_points, modulation_curves) = lanes
+        .try_fold(
+            (0_usize, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize),
+            |(count, notes, keys, events, expression_points, modulation_curves), lane| {
+                let (points, curves, expression_bytes) =
+                    crate::plan::note_expression_extent(&lane.notes)
+                        .ok_or(AudioCompileError::NoteEventCountOverflow)?;
+                Ok::<_, AudioCompileError>((
+                    count.checked_add(1).ok_or(AudioCompileError::NoteEventCountOverflow)?,
+                    notes
+                        .checked_add(compiled_note_array_bytes::<
+                            mondrian_timeline::audio::AudioNote,
+                        >(lane.notes.len())?)
+                        .and_then(|bytes| bytes.checked_add(expression_bytes))
+                        .ok_or(AudioCompileError::NoteEventCountOverflow)?,
+                    keys.checked_add(lane.target.input_port_key.len())
+                        .ok_or(AudioCompileError::NoteEventCountOverflow)?,
+                    lane.notes
+                        .len()
+                        .checked_mul(2)
+                        .and_then(|count| events.checked_add(count))
+                        .ok_or(AudioCompileError::NoteEventCountOverflow)?,
+                    expression_points
+                        .checked_add(points)
+                        .ok_or(AudioCompileError::NoteEventCountOverflow)?,
+                    modulation_curves
+                        .checked_add(curves)
+                        .ok_or(AudioCompileError::NoteEventCountOverflow)?,
+                ))
+            },
+        )?;
     Ok(CompiledNoteStorageRequest {
         lanes: count,
         events,
+        expression_points,
+        modulation_curves,
         key_bytes,
         compiler_bytes: compiled_note_payload_bytes(count, note_bytes, key_bytes)?,
     })
@@ -119,55 +132,6 @@ pub(crate) fn compile_audio_program_with_note_admission<R, E>(
 where
     E: From<AudioCompileError>,
 {
-    match compile_audio_program_inner(sequence, request, admit, None)? {
-        AudioCompileStep::Program(program, receipt) => Ok((program, receipt)),
-        AudioCompileStep::GraphVisited => unreachable!("no graph visitor supplied"),
-    }
-}
-
-// This control result never publishes a graph with silently omitted Notes.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Cold compilation returns the existing Program by value; boxing would add a new heap owner."
-)]
-enum AudioCompileStep<R> {
-    Program(CompiledAudioProgram, Option<R>),
-    GraphVisited,
-}
-
-type AudioGraphVisitor<'visitor, E> =
-    dyn for<'graph> FnMut(CompiledAudioGraph<'graph>) -> Result<(), E> + 'visitor;
-
-/// Borrow the exact common non-Note projection before Note extent requests or
-/// ownership. Only cold dependency refusal uses this continuation; it creates
-/// no complete Program, grant, persistent cache or alternate routing model.
-pub(crate) fn visit_audio_program_graph<E>(
-    sequence: &Sequence,
-    request: AudioCompileRequest,
-    visitor: &mut AudioGraphVisitor<'_, E>,
-) -> Result<(), E>
-where
-    E: From<AudioCompileError>,
-{
-    match compile_audio_program_inner(sequence, request, |_, _| Ok(()), Some(visitor))? {
-        AudioCompileStep::GraphVisited => Ok(()),
-        AudioCompileStep::Program(_, _) => {
-            unreachable!("graph visitor always returns before Notes")
-        }
-    }
-}
-
-fn compile_audio_program_inner<R, E>(
-    sequence: &Sequence,
-    request: AudioCompileRequest,
-    admit: impl FnOnce(CompiledAudioGraph<'_>, CompiledNoteStorageRequest) -> Result<R, E>,
-    graph_visitor: Option<&mut AudioGraphVisitor<'_, E>>,
-) -> Result<AudioCompileStep<R>, E>
-where
-    E: From<AudioCompileError>,
-{
-    crate::processor::musical_tempo(sequence.audio_program.musical_time_reference)
-        .map_err(|error| AudioCompileError::InvalidPreparedGraph(error.to_string()))?;
     sequence
         .audio_program
         .validate(
@@ -192,6 +156,19 @@ where
         .filter(|track| track.is_muted)
         .map(|track| track.id)
         .collect::<BTreeSet<_>>();
+    let program = &sequence.audio_program;
+    let note_sources = program
+        .note_routes
+        .iter()
+        .filter(|route| route.enabled)
+        .map(|route| {
+            let (owner, tap) = program
+                .processor_source_channel(route.source_id)
+                .expect("Note sources passed complete author validation");
+            (route, owner, tap)
+        })
+        .collect::<Vec<_>>();
+    let mut note_dependencies = NoteRouteDependencies::default();
     let mut sidechain_source_buses = BTreeSet::new();
     let mut sidechain_source_tracks = BTreeSet::new();
     let mut selected_sidechain_ids = BTreeSet::new();
@@ -199,22 +176,25 @@ where
         let (routes, mut required_tracks, required_buses) = resolve_signal_closure(
             &sequence.audio_program,
             request.output_id,
-            &sidechain_source_buses,
+            sidechain_source_buses.iter().chain(&note_dependencies.buses).copied(),
             &muted_tracks,
         );
         required_tracks.extend(sidechain_source_tracks.iter().copied());
-        let post_fader_tracks = post_fader_tracks(
+        required_tracks.extend(note_dependencies.tracks.iter().copied());
+        let mut post_fader_tracks = post_fader_tracks(
             &sequence.audio_program,
             &routes,
             &sequence.audio_program.sidechain_routes,
             &selected_sidechain_ids,
         );
-        let post_fader_buses = post_fader_buses(
+        let mut post_fader_buses = post_fader_buses(
             &sequence.audio_program,
             &routes,
             &sequence.audio_program.sidechain_routes,
             &selected_sidechain_ids,
         );
+        post_fader_tracks.extend(note_dependencies.post_fader_tracks.iter().copied());
+        post_fader_buses.extend(note_dependencies.post_fader_buses.iter().copied());
         let active_processors = active_author_processor_ids(
             sequence,
             output,
@@ -264,21 +244,57 @@ where
                 },
             )
             .collect::<BTreeSet<_>>();
-        if selected == selected_sidechain_ids
+        let next_notes = if note_sources.is_empty() {
+            NoteRouteDependencies::default()
+        } else {
+            let soloed = &request.audition.soloed_tracks;
+            let audition_targets = (!soloed.is_empty()).then(|| {
+                // A Note-only dependency can run in solo, but a pruned post rack
+                // cannot become a Note target solely through its removed PCM route.
+                let tracks = required_tracks
+                    .iter()
+                    .copied()
+                    .filter(|id| soloed.contains(id) || note_dependencies.tracks.contains(id))
+                    .collect();
+                post_fader_tracks.retain(|id| {
+                    soloed.contains(id) || note_dependencies.post_fader_tracks.contains(id)
+                });
+                active_author_processor_ids(
+                    sequence,
+                    output,
+                    &tracks,
+                    &required_buses,
+                    &post_fader_tracks,
+                    &post_fader_buses,
+                )
+            });
+            NoteRouteDependencies::select(
+                &note_sources,
+                audition_targets.as_ref().unwrap_or(&active_processors),
+            )
+        };
+        if next_notes == note_dependencies
+            && selected == selected_sidechain_ids
             && next_source_buses == sidechain_source_buses
             && next_source_tracks == sidechain_source_tracks
         {
             break (routes, required_tracks, required_buses);
         }
+        note_dependencies = next_notes;
         selected_sidechain_ids = selected;
         sidechain_source_buses = next_source_buses;
         sidechain_source_tracks = next_source_tracks;
     };
     if !request.audition.soloed_tracks.is_empty() {
-        required_tracks.retain(|track| request.audition.soloed_tracks.contains(track));
+        required_tracks.retain(|track| {
+            request.audition.soloed_tracks.contains(track)
+                || note_dependencies.tracks.contains(track)
+        });
         routes.retain(
             |route| match channel_source(&sequence.audio_program, &route.source) {
-                AudioRouteSource::Track { track_id, .. } => required_tracks.contains(&track_id),
+                AudioRouteSource::Track { track_id, .. } => {
+                    request.audition.soloed_tracks.contains(&track_id)
+                }
                 _ => true,
             },
         );
@@ -291,25 +307,28 @@ where
                 .is_some_and(
                     |route| match channel_source(&sequence.audio_program, &route.source) {
                         AudioRouteSource::Track { track_id, .. } => {
-                            required_tracks.contains(&track_id)
+                            request.audition.soloed_tracks.contains(&track_id)
                         }
                         _ => true,
                     },
                 )
         });
     }
-    let post_fader_tracks = post_fader_tracks(
+    let mut post_fader_tracks = post_fader_tracks(
         &sequence.audio_program,
         &routes,
         &sequence.audio_program.sidechain_routes,
         &selected_sidechain_ids,
     );
-    let post_fader_buses = post_fader_buses(
+    let mut post_fader_buses = post_fader_buses(
         &sequence.audio_program,
         &routes,
         &sequence.audio_program.sidechain_routes,
         &selected_sidechain_ids,
     );
+
+    post_fader_tracks.extend(note_dependencies.post_fader_tracks.iter().copied());
+    post_fader_buses.extend(note_dependencies.post_fader_buses.iter().copied());
 
     for source in routes.iter().map(|route| &route.source).chain(
         sequence
@@ -509,51 +528,42 @@ where
         })
         .collect::<Vec<_>>();
     sidechain_routes.sort_by_key(|route| route.id);
-
-    if let Some(visitor) = graph_visitor {
-        visitor(CompiledAudioGraph {
-            contributions: &contributions,
-            processing_scopes: &processing_scopes,
-            transitions: &transitions,
-            track_channels: &track_channels,
-            buses: &buses,
-            bus_order: &bus_order,
-            output: &compiled_output,
-            routes: &routes,
-            sidechain_routes: &sidechain_routes,
-        })?;
-        return Ok(AudioCompileStep::GraphVisited);
+    let mut note_routes = Vec::new();
+    for (route, _, _) in note_sources {
+        if note_dependencies.routes.contains(&route.id)
+            && active_processor_ids.contains(&route.target_id)
+        {
+            if !active_processor_ids.contains(&route.source_id) {
+                return Err(AudioCompileError::BypassedProcessorOutput(route.source_id).into());
+            }
+            note_routes.push(route.clone());
+        }
     }
+    note_routes.sort_unstable_by_key(|route| route.id);
 
+    let graph = CompiledAudioGraph {
+        musical_timeline: sequence.audio_program.musical_timeline.as_ref(),
+        contributions: &contributions,
+        processing_scopes: &processing_scopes,
+        transitions: &transitions,
+        track_channels: &track_channels,
+        buses: &buses,
+        bus_order: &bus_order,
+        output: &compiled_output,
+        routes: &routes,
+        sidechain_routes: &sidechain_routes,
+        note_routes: &note_routes,
+    };
     // Only the selected active Track rack is a Note consumer. Required Track
     // presence alone does not retain a pruned post-fader or bypassed processor.
     let selected_note_lane = |lane: &mondrian_timeline::audio::AudioNoteLane| {
-        !lane.notes.is_empty()
-            && track_channels.get(&lane.target.track_id).is_some_and(|channel| {
-                [&channel.strip.pre_fader, &channel.strip.post_fader]
-                    .into_iter()
-                    .flat_map(|rack| &rack.processors)
-                    .any(|processor| processor.instance_id == lane.target.processor_id)
-            })
+        !lane.notes.is_empty() && graph.note_target_processor(&lane.target).is_some()
     };
     let note_request = requested_compiled_note_payload(
         sequence.audio_program.note_lanes.iter().filter(|lane| selected_note_lane(lane)),
     )?;
     let reservation = if note_request.lanes != 0 {
-        Some(admit(
-            CompiledAudioGraph {
-                contributions: &contributions,
-                processing_scopes: &processing_scopes,
-                transitions: &transitions,
-                track_channels: &track_channels,
-                buses: &buses,
-                bus_order: &bus_order,
-                output: &compiled_output,
-                routes: &routes,
-                sidechain_routes: &sidechain_routes,
-            },
-            note_request,
-        )?)
+        Some(admit(graph, note_request)?)
     } else {
         None
     };
@@ -581,7 +591,7 @@ where
     note_materialization_tests::observe_owners(&note_lanes);
 
     let program = CompiledAudioProgram {
-        musical_time_reference: sequence.audio_program.musical_time_reference,
+        musical_timeline: sequence.audio_program.musical_timeline.clone(),
         output_id: request.output_id,
         contributions,
         processing_scopes,
@@ -592,13 +602,14 @@ where
         output: compiled_output,
         routes,
         sidechain_routes,
+        note_routes,
         note_lanes,
     };
     let actual_payload = program
         .compiled_note_payload_bytes()
         .map_err(|_| AudioCompileError::NoteEventCountOverflow)?;
     require_compiled_note_payload(actual_payload, requested_payload)?;
-    Ok(AudioCompileStep::Program(program, reservation))
+    Ok((program, reservation))
 }
 
 fn compile_scope(
@@ -721,6 +732,53 @@ fn active_author_processor_ids(
     active
 }
 
+#[derive(Default, PartialEq, Eq)]
+struct NoteRouteDependencies {
+    routes: BTreeSet<mondrian_core::AudioRouteId>,
+    tracks: BTreeSet<TrackId>,
+    buses: BTreeSet<MixBusId>,
+    post_fader_tracks: BTreeSet<TrackId>,
+    post_fader_buses: BTreeSet<MixBusId>,
+}
+
+impl NoteRouteDependencies {
+    fn select(
+        sources: &[(
+            &mondrian_timeline::audio::AudioProcessorNoteRoute,
+            AudioChannelStripOwner,
+            AudioChannelStripOutputPort,
+        )],
+        active_targets: &BTreeSet<AudioProcessorInstanceId>,
+    ) -> Self {
+        let mut dependencies = Self::default();
+        for &(route, owner, tap) in sources {
+            if !active_targets.contains(&route.target_id) {
+                continue;
+            }
+            dependencies.routes.insert(route.id);
+            let post = tap != AudioChannelStripOutputPort::PreFader;
+            match owner {
+                AudioChannelStripOwner::Track { track_id } => {
+                    dependencies.tracks.insert(track_id);
+                    if post {
+                        dependencies.post_fader_tracks.insert(track_id);
+                    }
+                }
+                AudioChannelStripOwner::Bus { bus_id } => {
+                    dependencies.buses.insert(bus_id);
+                    if post {
+                        dependencies.post_fader_buses.insert(bus_id);
+                    }
+                }
+                AudioChannelStripOwner::ProgramOutput { .. } => {
+                    unreachable!("Note route sources belong to Track or Bus racks");
+                }
+            }
+        }
+        dependencies
+    }
+}
+
 fn channel_source(
     program: &mondrian_timeline::audio::AudioProgram,
     source: &AudioRouteSource,
@@ -793,14 +851,14 @@ fn post_fader_buses(
 fn resolve_signal_closure(
     program: &mondrian_timeline::audio::AudioProgram,
     output_id: ProgramOutputId,
-    additional_bus_destinations: &BTreeSet<MixBusId>,
+    additional_bus_destinations: impl Iterator<Item = MixBusId>,
     muted_tracks: &BTreeSet<TrackId>,
 ) -> (Vec<CompiledRoute>, BTreeSet<TrackId>, BTreeSet<MixBusId>) {
-    let mut required_buses = additional_bus_destinations.clone();
+    let mut required_buses = additional_bus_destinations.collect::<BTreeSet<_>>();
     let mut required_tracks = BTreeSet::new();
     let mut selected = Vec::new();
     let mut pending_destinations = std::iter::once(AudioRouteDestination::Output(output_id))
-        .chain(additional_bus_destinations.iter().copied().map(AudioRouteDestination::Bus))
+        .chain(required_buses.iter().copied().map(AudioRouteDestination::Bus))
         .collect::<Vec<_>>();
     while let Some(destination) = pending_destinations.pop() {
         for route in program.routes.iter().filter(|route| {

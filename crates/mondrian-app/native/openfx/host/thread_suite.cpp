@@ -1,6 +1,7 @@
 // Copyright Mondrian contributors.
 // SPDX-License-Identifier: BSD-3-Clause
 #include "thread_suite.h"
+#include <algorithm>
 #include <atomic>
 #include <array>
 #include <condition_variable>
@@ -21,6 +22,7 @@ namespace MondrianOpenFx {
 namespace {
 constexpr std::size_t CALLBACK_STACK_BYTES = 8 * 1024 * 1024;
 thread_local const void* callbackOwner = nullptr;
+thread_local unsigned callbackIndex = 0;
 
 std::size_t pageBytes() noexcept {
 #ifdef _WIN32
@@ -111,22 +113,37 @@ struct MutexState {
 }
 
 struct ThreadSuite::State {
+  const unsigned limit;
+  std::atomic<unsigned> actionWidth;
   std::mutex gate;
   std::condition_variable ready, completed;
-  bool started = false, stopped = false, jobReady = false, jobBusy = false, jobCompleted = false;
+  bool stopped = false, jobBusy = false, scanningSource = false;
+  unsigned active = 0, remaining = 0, started = 0;
+  std::uint64_t generation = 0;
   OfxThreadFunctionV1* function = nullptr;
   void* argument = nullptr;
   OfxStatus result = kOfxStatFailed;
+  struct Worker {
+    State* state = nullptr;
+    unsigned index = 0;
 #ifdef _WIN32
-  HANDLE thread = nullptr;
+    HANDLE thread = nullptr;
+#else
+    pthread_t thread{};
+#endif
+  };
+  std::array<Worker, maxWorkers> workers;
+  explicit State(unsigned workerLimit) : limit(workerLimit), actionWidth(workerLimit) {}
+#ifdef _WIN32
   static unsigned __stdcall entry(void* owner) noexcept {
-    static_cast<State*>(owner)->work();
+    auto& worker = *static_cast<Worker*>(owner);
+    worker.state->work(worker.index);
     return 0;
   }
 #else
-  pthread_t thread{};
   static void* entry(void* owner) noexcept {
-    static_cast<State*>(owner)->work();
+    auto& worker = *static_cast<Worker*>(owner);
+    worker.state->work(worker.index);
     return nullptr;
   }
 #endif
@@ -138,47 +155,48 @@ struct ThreadSuite::State {
     if ((token >> MUTEX_SLOT_BITS) == 0) { return nullptr; }
     return &mutexes[token & MUTEX_SLOT_MASK];
   }
-  bool start() noexcept {
+  bool start(unsigned index) noexcept {
     const auto page = pageBytes();
     if (page == 0 || CALLBACK_STACK_BYTES % page != 0) { return false; }
+    auto& worker = workers[index];
+    worker.state = this;
+    worker.index = index;
 #ifdef _WIN32
-    thread = reinterpret_cast<HANDLE>(_beginthreadex(nullptr,
-        static_cast<unsigned>(CALLBACK_STACK_BYTES), entry, this,
+    worker.thread = reinterpret_cast<HANDLE>(_beginthreadex(nullptr,
+        static_cast<unsigned>(CALLBACK_STACK_BYTES), entry, &worker,
         STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr));
-    return thread != nullptr;
+    return worker.thread != nullptr;
 #else
     pthread_attr_t attributes;
     if (pthread_attr_init(&attributes) != 0) { return false; }
     const int stackStatus = pthread_attr_setstacksize(&attributes, CALLBACK_STACK_BYTES);
     const int guardStatus = pthread_attr_setguardsize(&attributes, page);
     const int launch = stackStatus == 0 && guardStatus == 0
-        ? pthread_create(&thread, &attributes, entry, this) : -1;
+        ? pthread_create(&worker.thread, &attributes, entry, &worker) : -1;
     pthread_attr_destroy(&attributes);
     return launch == 0;
 #endif
   }
-  void work() noexcept {
+  void work(unsigned index) noexcept {
     try {
       std::unique_lock<std::mutex> lock(gate);
+      std::uint64_t observed = 0;
       for (;;) {
-        ready.wait(lock, [&] { return stopped || jobReady; });
+        ready.wait(lock, [&] { return stopped || (index < active && generation != observed); });
         if (stopped) { return; }
+        observed = generation;
         auto* run = function;
         void* data = argument;
-        jobReady = false;
+        const auto width = active;
         lock.unlock();
         callbackOwner = this;
+        callbackIndex = index;
         OfxStatus status = kOfxStatOK;
-        try { run(0, 1, data); } catch (...) { status = kOfxStatFailed; }
+        try { run(index, width, data); } catch (...) { status = kOfxStatFailed; }
         callbackOwner = nullptr;
         lock.lock();
-        result = status;
-        function = nullptr;
-        argument = nullptr;
-        // Only the accepted caller may release this reservation after consuming
-        // its own result. A second caller cannot replace that result meanwhile.
-        jobCompleted = true;
-        completed.notify_all();
+        if (status != kOfxStatOK) { result = status; }
+        if (--remaining == 0) { completed.notify_all(); }
       }
     } catch (...) {
       // The supervised process owns recovery; never publish a false completion
@@ -192,46 +210,80 @@ struct ThreadSuite::State {
     {
       std::lock_guard<std::mutex> lock(gate);
       stopped = true;
-      ready.notify_one();
+      ready.notify_all();
     }
+    for (unsigned i = 0; i < started; ++i) {
+      const auto thread = workers[i].thread;
 #ifdef _WIN32
-    if (WaitForSingleObject(thread, INFINITE) != WAIT_OBJECT_0) { std::terminate(); }
-    CloseHandle(thread);
+      if (WaitForSingleObject(thread, INFINITE) != WAIT_OBJECT_0) { std::terminate(); }
+      CloseHandle(thread);
 #else
-    if (pthread_join(thread, nullptr) != 0) { std::terminate(); }
+      if (pthread_join(thread, nullptr) != 0) { std::terminate(); }
 #endif
+    }
   }
 };
 
-ThreadSuite::ThreadSuite() : _state(std::make_unique<State>()) {}
-ThreadSuite::~ThreadSuite() = default;
-std::size_t ThreadSuite::residentBytes() noexcept {
-  const auto page = pageBytes();
-  if (page == 0 || CALLBACK_STACK_BYTES % page != 0) { return 0; }
-  return CALLBACK_STACK_BYTES + page + sizeof(State) + sizeof(ThreadSuite);
+ThreadSuite::ThreadSuite(unsigned workers) : _state(std::make_unique<State>(workers)) {
+  if (workers == 0 || workers > maxWorkers) { std::terminate(); }
 }
-OfxStatus ThreadSuite::run(OfxThreadFunctionV1* function, unsigned requested, void* argument) noexcept {
+ThreadSuite::~ThreadSuite() = default;
+std::size_t ThreadSuite::residentBytes(unsigned workers) noexcept {
+  const auto page = pageBytes();
+  if (workers == 0 || workers > maxWorkers ||
+      page == 0 || CALLBACK_STACK_BYTES % page != 0) { return 0; }
+  return workers * (CALLBACK_STACK_BYTES + page) + sizeof(State) + sizeof(ThreadSuite);
+}
+unsigned ThreadSuite::exchangeActionWidth(unsigned workers) noexcept {
+  try {
+    std::lock_guard<std::mutex> lock(_state->gate);
+    if (_state->jobBusy || workers > _state->limit) { return 0; }
+    return _state->actionWidth.exchange(workers == 0 ? _state->limit : workers,
+                                        std::memory_order_relaxed);
+  } catch (...) { return 0; }
+}
+OfxStatus ThreadSuite::run(OfxThreadFunctionV1* function, unsigned requested, void* argument,
+                           bool sourceScan) noexcept {
   if (callbackOwner == _state.get()) { return kOfxStatErrExists; }
   if (!function || requested == 0) { return kOfxStatFailed; }
   bool published = false;
   try {
     std::unique_lock<std::mutex> lock(_state->gate);
-    if (_state->stopped || _state->jobBusy) { return kOfxStatFailed; }
-    if (!_state->started) {
-      if (!_state->start()) { return kOfxStatFailed; }
-      _state->started = true;
+    // A plugin request must not observe a busy suite solely because the
+    // host is scanning one chunk. Scanners read immutable pixels only,
+    // never enter plugin code and never wait on the action or its locks.
+    if (!sourceScan && _state->scanningSource) {
+      _state->completed.wait(lock, [&] { return !_state->scanningSource; });
+    }
+    if (_state->stopped || _state->jobBusy ||
+        _state->generation == std::numeric_limits<std::uint64_t>::max()) { return kOfxStatFailed; }
+    const auto width = std::min(requested, _state->actionWidth.load(std::memory_order_relaxed));
+    if (sourceScan && width < 2) { return kOfxStatFailed; }
+    while (_state->started < width) {
+      if (!_state->start(_state->started)) { return kOfxStatFailed; }
+      ++_state->started;
     }
     _state->function = function;
     _state->argument = argument;
-    _state->jobReady = true;
+    _state->active = width;
+    _state->remaining = width;
+    _state->result = kOfxStatOK;
     _state->jobBusy = true;
-    _state->jobCompleted = false;
+    _state->scanningSource = sourceScan;
+    ++_state->generation;
     published = true;
-    _state->ready.notify_one();
-    _state->completed.wait(lock, [&] { return _state->jobCompleted; });
+    _state->ready.notify_all();
+    _state->completed.wait(lock, [&] { return _state->remaining == 0; });
     const auto result = _state->result;
-    _state->jobCompleted = false;
+    // Only the original caller releases the batch and its borrowed data.
+    _state->active = 0;
+    _state->function = nullptr;
+    _state->argument = nullptr;
     _state->jobBusy = false;
+    if (sourceScan) {
+      _state->scanningSource = false;
+      _state->completed.notify_all();
+    }
     return result;
   } catch (...) {
     // Accepted work owns the caller's borrowed frame/parameter lifetime until
@@ -243,12 +295,12 @@ OfxStatus ThreadSuite::run(OfxThreadFunctionV1* function, unsigned requested, vo
 }
 OfxStatus ThreadSuite::numCPUs(unsigned* output) const noexcept {
   if (!output) { return kOfxStatFailed; }
-  *output = 1;
+  *output = _state->actionWidth.load(std::memory_order_relaxed);
   return kOfxStatOK;
 }
 OfxStatus ThreadSuite::index(unsigned* output) const noexcept {
   if (!output) { return kOfxStatFailed; }
-  *output = 0;
+  *output = callbackOwner == _state.get() ? callbackIndex : 0;
   return kOfxStatOK;
 }
 int ThreadSuite::isSpawned() const noexcept { return callbackOwner == _state.get() ? 1 : 0; }
@@ -291,6 +343,6 @@ OfxStatus ThreadSuite::tryMutex(OfxMutexHandle handle) noexcept {
 }
 }
 
-extern "C" std::size_t mondrian_openfx_thread_resident_bytes() noexcept {
-  return MondrianOpenFx::ThreadSuite::residentBytes();
+extern "C" std::size_t mondrian_openfx_thread_resident_bytes(std::uint32_t workers) noexcept {
+  return MondrianOpenFx::ThreadSuite::residentBytes(workers);
 }

@@ -38,6 +38,7 @@ pub struct ClapParameterSourceSnapshot {
     pub pending_author_output: u32,
     /// Main controls retained until their exact delivered prefix is accepted.
     pub pending_controls: u32,
+    pub(super) pending_state_dirty: u32,
     /// Real unmatched native starts, retained across prefix retirement.
     pub open_parameter_gestures: u32,
     /// Sticky incomplete-source bits indexed by ClapParameterSourceFailure.
@@ -60,6 +61,7 @@ pub struct ClapParameterSource {
     pending_output: AtomicU32,
     pending_author_output: AtomicU32,
     pending_controls: AtomicU32,
+    pending_state_dirty: AtomicU32,
     open_gestures: AtomicU32,
     failure: AtomicU16,
 }
@@ -82,6 +84,7 @@ impl ClapParameterSource {
             pending_output: AtomicU32::new(0),
             pending_author_output: AtomicU32::new(0),
             pending_controls: AtomicU32::new(0),
+            pending_state_dirty: AtomicU32::new(0),
             open_gestures: AtomicU32::new(0),
             failure: AtomicU16::new(0),
         }
@@ -95,6 +98,7 @@ impl ClapParameterSource {
             pending_output: 0,
             pending_author_output: 0,
             pending_controls: 0,
+            pending_state_dirty: 0,
             open_parameter_gestures: 0,
             incomplete: 0,
             publishing_output: true,
@@ -106,6 +110,7 @@ impl ClapParameterSource {
             snapshot.pending_output = self.pending_output.load(Ordering::Acquire);
             snapshot.pending_author_output = self.pending_author_output.load(Ordering::Acquire);
             snapshot.pending_controls = self.pending_controls.load(Ordering::Acquire);
+            snapshot.pending_state_dirty = self.pending_state_dirty.load(Ordering::Acquire);
             snapshot.open_parameter_gestures = self.open_gestures.load(Ordering::Acquire);
             snapshot.incomplete = self.failure.load(Ordering::Acquire);
             let after = self.output_epoch.load(Ordering::Acquire);
@@ -326,6 +331,9 @@ impl<'a> ClapParameterControlSource<'a> {
         self.records.set(records);
         self.count.set(count + 1);
         source.pending_controls.store((count + 1) as u32, Ordering::Release);
+        if kind == ClapParameterControlKind::StateDirty {
+            source.pending_state_dirty.fetch_add(1, Ordering::Release);
+        }
         slot.commit();
         true
     }
@@ -357,6 +365,16 @@ impl<'a> ClapParameterControlSource<'a> {
     pub(super) fn retire_prevalidated(&self, expected_count: usize) {
         let count = self.count.get();
         let mut records = self.records.get();
+        let retired_state_dirty = records[..expected_count]
+            .iter()
+            .flatten()
+            .filter(|record| record.kind == ClapParameterControlKind::StateDirty)
+            .count() as u32;
+        if retired_state_dirty != 0 {
+            self.source
+                .pending_state_dirty
+                .fetch_sub(retired_state_dirty, Ordering::Release);
+        }
         records.copy_within(expected_count..count, 0);
         records[count - expected_count..count].fill(None);
         self.records.set(records);
@@ -404,6 +422,9 @@ mod qualification {
         );
         assert_eq!(order.snapshot().revision, 4);
         assert_eq!(order.snapshot().pending_controls, 1);
+        assert_eq!(order.snapshot().pending_state_dirty, 1);
+        assert!(source.acknowledge(4, 1));
+        assert_eq!(order.snapshot().pending_state_dirty, 0);
     }
     #[test]
     fn void_overflow_remains_incomplete_after_exact_ack() {

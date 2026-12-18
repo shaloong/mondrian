@@ -6,6 +6,8 @@
 
 #include "frame_state.h"
 #include "aux_suite.h"
+#include "viewer_overlay.h"
+#include <memory>
 
 namespace MondrianOpenFx {
 
@@ -14,16 +16,49 @@ namespace MondrianOpenFx {
     FrameState& _frameState;
   public:
     const FrameState& frameState() const { return _frameState; }
+    // One descriptor authority for cold metadata and live native instances.
+    static bool prepareContextParameters(OFX::Host::ImageEffect::Descriptor& descriptor,
+                                         const std::string& context);
+    bool hostControlsParameter(const std::string& name) const;
+    bool permitsParameterWrite(const std::string& name) const;
     int abort() override { return auxiliary().abort(getHandle()); }
     // A real current host editor, not Render timing metadata, opens the same
     // native instance. Matching End precedes SDK destruction/owner eviction.
     OfxStatus setInterfaceOpen(bool open);
     bool isInterfaceOpen() const { return _interfaceOpen; }
     OfxStatus closeInterface() noexcept;
+    // Serialized on the existing effect owner. Canvas paint is read-only and
+    // uses the geometry of the currently retained effect frame.
+    OfxStatus drawViewerOverlay(const OverlayView&, const OverlayDrawSink*, bool& redraw) noexcept;
+    OfxStatus inputViewerOverlay(const OverlayView&, const MondrianOpenFxOverlayInput&,
+        void*, MondrianOpenFxOverlayEditEmit, MondrianOpenFxBytesEditEmit,
+        MondrianOpenFxOverlayLabelEmit, bool captureKeyframes, bool& redraw, int& keyEditGroup) noexcept;
+    OfxStatus closeViewerOverlay() noexcept;
+#ifdef OFX_SUPPORTS_PARAMETRIC
+    OfxStatus drawParametricBackground(std::string_view, const ParametricBackgroundView&,
+        std::uint8_t*, std::size_t, bool&) noexcept;
+#endif
+    void prepareViewerParameterFrame(const MondrianOpenFxFrameInfo& info) noexcept;
+    bool hasViewerOverlay() const noexcept { return static_cast<bool>(_viewerOverlay); }
     ~FilterEffectInstance() override;
   private:
     bool _interfaceOpen = false;
+    std::unique_ptr<ViewerOverlay> _viewerOverlay;
+    std::unique_ptr<OverlayParameterEdits> _overlayEdits;
+    uint64_t _viewerGesture = 0;
+    OfxTime _viewerGestureTime = 0;
+    OfxPointD _viewerGestureScale{};
+    std::string _viewerEditLabel;
+    bool _viewerEditGroupOpen = false;
+    bool _viewerKeyGesture = false;
+    void retireViewerGesture() noexcept;
+    bool canSyncPrivateData(PrivateParameterSync mode, bool captureBytes = false);
+    OfxStatus syncPrivateData(OverlayParameterEdits&, PrivateParameterSync mode);
+    OfxStatus pressButton(std::string_view name, OverlayParameterEdits& edits);
   public:
+    OfxStatus capturePrivateState(void* context, MondrianOpenFxOverlayEditEmit emit,
+                                  MondrianOpenFxBytesEditEmit emitBytes,
+                                  std::string_view button = {}) noexcept;
     FilterEffectInstance(OFX::Host::ImageEffect::ImageEffectPlugin* plugin,
                      OFX::Host::ImageEffect::Descriptor& desc,
                      const std::string& context, FrameState& frameState, AuxSuite& auxiliary);
@@ -35,8 +70,14 @@ namespace MondrianOpenFx {
     ////////////////////////////////////////////////////////////////////////////////
     // overridden for ImageEffect::Instance
 
+    void setDefaultClipPreferences() override;
     void setCustomOutArgs(const std::string& action, OFX::Host::Property::Set& outArgs) override;
     OfxRectD outputRegionOfDefinition(OfxTime time);
+    OfxRangeD defaultTimeDomain() const;
+    OfxRangeD outputTimeDomain() const;
+    OfxStatus getTimeDomainAction(OfxRangeD& range) override;
+    bool privateDataNeedsSync();
+    static void markPrivateDataSynced(OFX::Host::ImageEffect::Instance& instance);
     OfxStatus mainEntry(const char* action, const void* handle,
                         OFX::Host::Property::Set* inArgs,
                         OFX::Host::Property::Set* outArgs) override;

@@ -74,6 +74,7 @@ fn refusal_tag(value: NativeAudioAuthorRefusal) -> u32 {
         NativeAudioAuthorRefusal::ConfigurationUnavailable => 10,
         NativeAudioAuthorRefusal::ResourceLimit => 11,
         NativeAudioAuthorRefusal::StaleDelivery => 12,
+        NativeAudioAuthorRefusal::ControllerSynchronizationPending => 13,
     }
 }
 fn refusal(value: u32) -> io::Result<NativeAudioAuthorRefusal> {
@@ -90,6 +91,7 @@ fn refusal(value: u32) -> io::Result<NativeAudioAuthorRefusal> {
         10 => NativeAudioAuthorRefusal::ConfigurationUnavailable,
         11 => NativeAudioAuthorRefusal::ResourceLimit,
         12 => NativeAudioAuthorRefusal::StaleDelivery,
+        13 => NativeAudioAuthorRefusal::ControllerSynchronizationPending,
         _ => return Err(invalid("native author refusal tag")),
     })
 }
@@ -350,7 +352,7 @@ pub(super) fn write_author(
     }
     writer.write_all(&[
         u8::from(source.parameter_flush_pending),
-        u8::from(source.publishing),
+        u8::from(source.publishing) | (u8::from(source.pending_state_dirty_only) << 1),
     ])?;
     let tag: u32 = match &observation.delivery {
         NativeAudioAuthorDeliveryState::Preserved => 0,
@@ -475,19 +477,32 @@ pub(super) fn read_author(
         1 => {}
         _ => return Err(invalid("native author source presence")),
     }
-    let source = NativeAudioAuthorSourceStatus {
-        revision: u64_read(reader)?,
-        pending_events: u32_read(reader)?,
-        pending_parameter_observations: u32_read(reader)?,
-        pending_dsp_feedback_values: u32_read(reader)?,
-        open_parameter_edits: u32_read(reader)?,
-        group_depth: u32_read(reader)?,
-        failure: source_failure(u32_read(reader)?)?,
-        parameter_flush_pending: source_boolean(reader)?,
-        publishing: source_boolean(reader)?,
+    // Revision, six source words, two flag bytes and the delivery tag are present
+    // for every author observation. Variable delivery data follows this header.
+    let mut prefix = [0_u8; 8 + 6 * 4 + 2 + 4];
+    reader.read_exact(&mut prefix)?;
+    let mut header = prefix.as_slice();
+    let mut source = NativeAudioAuthorSourceStatus {
+        revision: u64_read(&mut header)?,
+        pending_events: u32_read(&mut header)?,
+        pending_parameter_observations: u32_read(&mut header)?,
+        pending_dsp_feedback_values: u32_read(&mut header)?,
+        open_parameter_edits: u32_read(&mut header)?,
+        group_depth: u32_read(&mut header)?,
+        failure: source_failure(u32_read(&mut header)?)?,
+        parameter_flush_pending: source_boolean(&mut header)?,
+        publishing: false,
+        pending_state_dirty_only: false,
     };
+    let mut publication_flags = [0];
+    header.read_exact(&mut publication_flags)?;
+    if publication_flags[0] & !3 != 0 {
+        return Err(invalid("native author publication flags"));
+    }
+    source.publishing = publication_flags[0] & 1 != 0;
+    source.pending_state_dirty_only = publication_flags[0] & 2 != 0;
     source.validate().map_err(|_| invalid("native author source extent"))?;
-    let delivery = match u32_read(reader)? {
+    let delivery = match u32_read(&mut header)? {
         0 => NativeAudioAuthorDeliveryState::Preserved,
         1 => {
             let binding = super::native_audio_object_wire::read_bind_request(reader)?;
@@ -696,7 +711,7 @@ mod native_author_wire_contracts {
             open_parameter_edits: 0,
             group_depth: 0,
             failure: None,
-
+            pending_state_dirty_only: false,
             pending_parameter_observations: 0,
         }
     }
@@ -759,6 +774,35 @@ mod native_author_wire_contracts {
             "field decoder consumes the exact declared extent"
         );
         actual
+    }
+
+    #[test]
+    fn controller_mirror_pending_roundtrips_without_inventing_author_callbacks_or_dsp_input() {
+        let expected = NativeAudioAuthorObservation {
+            source: closed_source(),
+            delivery: NativeAudioAuthorDeliveryState::Refused(
+                NativeAudioAuthorRefusal::ControllerSynchronizationPending,
+            ),
+        };
+        assert!(expected.source.closed_empty());
+        let actual = roundtrip(&expected);
+        assert_eq!(actual, expected);
+        assert!(matches!(
+            crate::native_audio_author_runtime::closed_source(Some(&actual), false),
+            Err(crate::NativeAudioAuthorHoldReason::DeliveryRefused(
+                NativeAudioAuthorRefusal::ControllerSynchronizationPending
+            ))
+        ));
+        let mut bytes = Vec::new();
+        write_author(&mut bytes, Some(&expected), Some(object())).unwrap();
+        assert_eq!(
+            &bytes[bytes.len() - 4..],
+            &13_u32.to_le_bytes(),
+            "explicit author refusal wire identity"
+        );
+        let last = bytes.len() - 4;
+        bytes[last..].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(read_author(&mut Cursor::new(bytes), Some(object())).is_err());
     }
 
     #[test]
@@ -1278,6 +1322,7 @@ mod observation_status_wire_contracts {
         let status = NativeAudioAuthorSourceStatus {
             revision: 7,
             pending_events: 0,
+            pending_state_dirty_only: false,
             pending_parameter_observations: 2,
             pending_dsp_feedback_values: 0,
             open_parameter_edits: 0,

@@ -46,6 +46,7 @@ impl AppState {
             self.last_timeline_seek_source,
             demand,
         )
+        .with_frame_loop(self.playback_engine.frame_loop())
         .with_frame_period(self.playback_engine.frame_period().ok())
         .with_priming_work_deadline(self.playback_priming_work_deadline_at(sampled_at));
         PreviewExecutionSnapshot::new(authoring, transport, &self.viewer_display_management)
@@ -64,7 +65,16 @@ impl AppState {
         &self,
         sampled_at: Instant,
     ) -> Option<PreviewFrameExecutionRequest<'_>> {
-        PreviewFrameExecutionRequest::successor(self.preview_execution_snapshot(sampled_at), self)
+        let projected = self
+            .playback_timestamp_for_observation(sampled_at)
+            .and_then(|now| self.playback_engine.projected_synthetic_frame_at(now))
+            .ok()
+            .flatten();
+        PreviewFrameExecutionRequest::successor(
+            self.preview_execution_snapshot(sampled_at),
+            self,
+            projected,
+        )
     }
 
     /// Capture ticketless CPU preparation for a bounded future playback frame.

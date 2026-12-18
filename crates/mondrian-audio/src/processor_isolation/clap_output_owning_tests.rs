@@ -28,7 +28,8 @@ fn assert_callback_refusal(mode: AudioProcessingMode) {
         .expect("owned CLAP entry");
     let render = render(mode);
     let request = IsolatedAudioProcessorWorkerPrepareRequest {
-        musical_time_reference: None,
+        generated_note_capacity: 0,
+        prepared_musical_timeline: None,
         auxiliary_outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
         note_input_contract: crate::AudioProcessorNoteInputContract::default(),
         native_lane: None,
@@ -43,6 +44,7 @@ fn assert_callback_refusal(mode: AudioProcessingMode) {
         )
         .expect("native probe contract"),
         auxiliary_inputs: AudioProcessorAuxiliaryInputContract::default(),
+        parameter_event_capacity: 0,
         parameter_ids: Vec::new(),
         render_contract: render,
     };
@@ -140,9 +142,11 @@ fn clap_output_owning_actual_isolated_child_does_not_accept_and_discard_unsuppor
             library_path: registration.library_path,
             plugin_id: registration.plugin_id,
             binary_sha256: registration.binary_sha256,
+            audio_port_config: None,
             state: None,
             parameters: registration.parameters,
             parameter_ids: Vec::new(),
+            generated_outputs: Vec::new(),
         })
         .expect("actual codec");
         let spec = super::super::IsolatedAudioProcessorWorkerSpec::new(

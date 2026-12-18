@@ -1,15 +1,33 @@
+#[cfg(test)]
+use crate::processor_isolation::protocol::TEST_VERSION_BYTES as V;
 use crate::{
-    AudioNoteEndEvent, AudioNoteEvent, AudioNoteEventKind, AudioProcessingMode,
+    AudioNoteEndEvent, AudioNoteEvent, AudioNoteInputPayload, AudioProcessingMode,
     AudioProcessorAuxiliaryInputBusContract, AudioProcessorAuxiliaryInputContract,
     AudioProcessorExecutionContract, AudioProcessorHostError, AudioProcessorNoteInputContract,
     AudioProcessorTail, AUDIO_NOTE_ENDS_PER_BLOCK, AUDIO_NOTE_EVENTS_PER_BLOCK,
 };
+
 use bytemuck::{Pod, Zeroable};
 use mondrian_core::{AudioChannelLayout, ParameterId};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
-pub(super) const PROTOCOL_VERSION: u32 = 25;
+pub(super) const PROTOCOL_VERSION: u32 = 59;
+const MAX_AUXILIARY_OUTPUT_BUSES: usize = 31;
+const MAX_AUXILIARY_OUTPUT_CHANNELS: usize =
+    MAX_AUXILIARY_OUTPUT_BUSES * mondrian_core::audio_layout::MAX_AUDIO_CHANNELS as usize;
+// Wire oracles independently pin magic/tags/extents and field order. Only the
+// current version word follows its authority, without calling an encoder.
+#[cfg(test)]
+pub(super) const TEST_VERSION_BYTES: [u8; 4] = PROTOCOL_VERSION.to_le_bytes();
+
+// Version rejection is common to every outer carrier. Keep its test corpus
+// complete as the protocol advances; exact current wire bytes remain separate
+// independent oracles in the carrier tests.
+#[cfg(test)]
+pub(super) fn unsupported_protocol_versions() -> impl Iterator<Item = u32> {
+    (0..PROTOCOL_VERSION).chain([PROTOCOL_VERSION + 1, u32::MAX])
+}
 pub(super) const MAX_CONTROL_FRAME_BYTES: usize = 1024 * 1024;
 pub(super) const MAX_PREPARATION_PAYLOAD_BYTES: usize = MAX_CONTROL_FRAME_BYTES / 2;
 
@@ -97,13 +115,15 @@ pub(super) struct PrepareWire {
     pub native_lane: super::native_worker_lane_wire::NativeWorkerLaneWire,
     pub nonce: String,
     pub payload_bytes: u64,
-    #[serde(deserialize_with = "required_musical_reference")]
-    pub musical_time_reference: Option<mondrian_core::MusicalTimeReference>,
+    #[serde(deserialize_with = "required_optional")]
+    pub prepared_musical_timeline: Option<mondrian_core::PreparedMusicalTimeline>,
     pub execution_contract: ExecutionContractWire,
     pub auxiliary_buses: Vec<AuxiliaryBusWire>,
     pub auxiliary_outputs: Vec<AuxiliaryBusWire>,
     pub note_input_contract: AudioProcessorNoteInputContract,
+    pub generated_note_capacity: u32,
     pub parameter_ids: Vec<ParameterId>,
+    pub parameter_event_capacity: u64,
     pub sample_rate: u32,
     pub channel_layout: AudioChannelLayout,
     pub max_block_frames: u64,
@@ -123,13 +143,13 @@ pub(super) struct ReadyWire {
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum ReadyResultWire {
     Ready {
-        #[serde(deserialize_with = "required_musical_reference")]
-        musical_time_reference: Option<mondrian_core::MusicalTimeReference>,
+        #[serde(deserialize_with = "required_optional")]
+        prepared_musical_timeline: Option<Box<mondrian_core::PreparedMusicalTimeline>>,
         execution_contract: ExecutionContractWire,
         auxiliary_buses: Vec<AuxiliaryBusWire>,
         auxiliary_outputs: Vec<AuxiliaryBusWire>,
         note_input_contract: AudioProcessorNoteInputContract,
-        input_names: Vec<crate::AudioProcessorInputName>,
+        input_names: Vec<crate::AudioProcessorPortName>,
     },
     Rejected {
         detail: String,
@@ -138,9 +158,9 @@ pub(super) enum ReadyResultWire {
 
 // A nullable value is required on the wire. Plain serde Option would silently
 // accept a missing field, losing the prepared author clock.
-fn required_musical_reference<'de, D: serde::Deserializer<'de>>(
+fn required_optional<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
-) -> Result<Option<mondrian_core::MusicalTimeReference>, D::Error> {
+) -> Result<Option<T>, D::Error> {
     Option::deserialize(deserializer)
 }
 
@@ -240,11 +260,19 @@ pub(super) fn read_json_frame<T: for<'de> Deserialize<'de>>(
 pub(super) enum CommandKind {
     EnterState,
     Process,
+    ProcessAt {
+        execution_start_sample: i64,
+    },
+    ProcessLoop {
+        execution_start_sample: i64,
+        loop_samples: [i64; 2],
+    },
     Shutdown,
     PollPending,
     ServiceConfiguration,
-    StageClapAudioInputBuffers,
-    StageClapAudioInputMapping,
+    StageNativeAudioPortBuffers,
+    StageClapNoteInputs,
+    StageNativeAudioPortMapping,
     PollConfigurationCohort,
     StageConfigurationSeed,
     CommitConfigurationSeed,
@@ -254,7 +282,20 @@ pub(super) enum CommandKind {
     EditorClose,
     PrepareAuthorStateEntry,
     QueryParameter,
+    QueryPortNames,
     EditorOpenWithStaticParameters,
+    BeginEditorOpen,
+    BeginEditorOpenWithStaticParameters,
+    PollEditorOpen,
+}
+
+impl CommandKind {
+    pub(super) const fn is_process(self) -> bool {
+        matches!(
+            self,
+            Self::Process | Self::ProcessAt { .. } | Self::ProcessLoop { .. }
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,9 +309,20 @@ pub(super) struct WorkerCommand {
 }
 
 impl WorkerCommand {
+    pub(super) const WIRE_BYTES: usize = 32;
+    pub(super) const MAX_HEADER_BYTES: usize = Self::WIRE_BYTES + 3 * std::mem::size_of::<i64>();
+
+    pub(super) const fn execution_start_sample(self) -> i64 {
+        match self.kind {
+            CommandKind::ProcessAt { execution_start_sample }
+            | CommandKind::ProcessLoop { execution_start_sample, .. } => execution_start_sample,
+            _ => self.start_sample,
+        }
+    }
+
     pub(super) fn write_to(self, writer: &mut impl Write) -> io::Result<()> {
         validate_note_count(self.kind, self.note_count)?;
-        if self.kind != CommandKind::Process && self.transport_activity.is_some() {
+        if !self.kind.is_process() && self.transport_activity.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "transport activity belongs only to a signal Process command",
@@ -286,12 +338,23 @@ impl WorkerCommand {
                 Some(mondrian_core::TimelineTransportActivity::Stopped) => 17,
                 Some(mondrian_core::TimelineTransportActivity::Playing) => 18,
             },
+            CommandKind::ProcessAt { .. } => match self.transport_activity {
+                None => 26,
+                Some(mondrian_core::TimelineTransportActivity::Stopped) => 27,
+                Some(mondrian_core::TimelineTransportActivity::Playing) => 28,
+            },
+            CommandKind::ProcessLoop { .. } => match self.transport_activity {
+                None => 29,
+                Some(mondrian_core::TimelineTransportActivity::Stopped) => 30,
+                Some(mondrian_core::TimelineTransportActivity::Playing) => 31,
+            },
             CommandKind::Shutdown => 3,
             CommandKind::PollPending => 4,
             // Tag 5 was the dense all-constant body and must not decode as Option lanes.
             CommandKind::ServiceConfiguration => 14,
-            CommandKind::StageClapAudioInputBuffers => 19,
-            CommandKind::StageClapAudioInputMapping => 20,
+            CommandKind::StageNativeAudioPortBuffers => 19,
+            CommandKind::StageClapNoteInputs => 25,
+            CommandKind::StageNativeAudioPortMapping => 20,
             CommandKind::PollConfigurationCohort => 6,
             CommandKind::StageConfigurationSeed => 7,
             CommandKind::CommitConfigurationSeed => 8,
@@ -302,8 +365,12 @@ impl WorkerCommand {
             CommandKind::PrepareAuthorStateEntry => 13,
             CommandKind::QueryParameter => 15,
             CommandKind::EditorOpenWithStaticParameters => 16,
+            CommandKind::QueryPortNames => 21,
+            CommandKind::BeginEditorOpen => 22,
+            CommandKind::BeginEditorOpenWithStaticParameters => 24,
+            CommandKind::PollEditorOpen => 23,
         };
-        let mut bytes = [0_u8; 32];
+        let mut bytes = [0_u8; Self::MAX_HEADER_BYTES];
         bytes[0..4].copy_from_slice(&COMMAND_MAGIC.to_le_bytes());
         bytes[4..8].copy_from_slice(&PROTOCOL_VERSION.to_le_bytes());
         bytes[8..12].copy_from_slice(&kind.to_le_bytes());
@@ -311,12 +378,25 @@ impl WorkerCommand {
         bytes[16..24].copy_from_slice(&self.start_sample.to_le_bytes());
         bytes[24..28].copy_from_slice(&self.event_count.to_le_bytes());
         bytes[28..32].copy_from_slice(&self.note_count.to_le_bytes());
-        writer.write_all(&bytes)?;
+        let len = match self.kind {
+            CommandKind::ProcessAt { execution_start_sample } => {
+                bytes[32..40].copy_from_slice(&execution_start_sample.to_le_bytes());
+                40
+            }
+            CommandKind::ProcessLoop { execution_start_sample, loop_samples } => {
+                bytes[32..40].copy_from_slice(&execution_start_sample.to_le_bytes());
+                bytes[40..48].copy_from_slice(&loop_samples[0].to_le_bytes());
+                bytes[48..56].copy_from_slice(&loop_samples[1].to_le_bytes());
+                56
+            }
+            _ => Self::WIRE_BYTES,
+        };
+        writer.write_all(&bytes[..len])?;
         writer.flush()
     }
 
     pub(super) fn read_from(reader: &mut impl Read) -> io::Result<Self> {
-        let mut bytes = [0_u8; 32];
+        let mut bytes = [0_u8; Self::WIRE_BYTES];
         reader.read_exact(&mut bytes)?;
         if u32::from_le_bytes(bytes[0..4].try_into().map_err(invalid_slice)?) != COMMAND_MAGIC
             || u32::from_le_bytes(bytes[4..8].try_into().map_err(invalid_slice)?)
@@ -327,14 +407,34 @@ impl WorkerCommand {
                 "invalid audio Worker command header",
             ));
         }
-        let kind = match u32::from_le_bytes(bytes[8..12].try_into().map_err(invalid_slice)?) {
+        let tag = u32::from_le_bytes(bytes[8..12].try_into().map_err(invalid_slice)?);
+        let kind = match tag {
             1 => CommandKind::EnterState,
             2 | 17 | 18 => CommandKind::Process,
+            26..=28 => {
+                let mut sample = [0; 8];
+                reader.read_exact(&mut sample)?;
+                CommandKind::ProcessAt { execution_start_sample: i64::from_le_bytes(sample) }
+            }
+            29..=31 => {
+                let mut samples = [0; 24];
+                reader.read_exact(&mut samples)?;
+                CommandKind::ProcessLoop {
+                    execution_start_sample: i64::from_le_bytes(
+                        samples[..8].try_into().map_err(invalid_slice)?,
+                    ),
+                    loop_samples: [
+                        i64::from_le_bytes(samples[8..16].try_into().map_err(invalid_slice)?),
+                        i64::from_le_bytes(samples[16..24].try_into().map_err(invalid_slice)?),
+                    ],
+                }
+            }
             3 => CommandKind::Shutdown,
             4 => CommandKind::PollPending,
             14 => CommandKind::ServiceConfiguration,
-            19 => CommandKind::StageClapAudioInputBuffers,
-            20 => CommandKind::StageClapAudioInputMapping,
+            19 => CommandKind::StageNativeAudioPortBuffers,
+            25 => CommandKind::StageClapNoteInputs,
+            20 => CommandKind::StageNativeAudioPortMapping,
             6 => CommandKind::PollConfigurationCohort,
             7 => CommandKind::StageConfigurationSeed,
             8 => CommandKind::CommitConfigurationSeed,
@@ -345,6 +445,10 @@ impl WorkerCommand {
             13 => CommandKind::PrepareAuthorStateEntry,
             15 => CommandKind::QueryParameter,
             16 => CommandKind::EditorOpenWithStaticParameters,
+            21 => CommandKind::QueryPortNames,
+            22 => CommandKind::BeginEditorOpen,
+            24 => CommandKind::BeginEditorOpenWithStaticParameters,
+            23 => CommandKind::PollEditorOpen,
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -353,11 +457,9 @@ impl WorkerCommand {
             }
         };
         let command = Self {
-            transport_activity: match u32::from_le_bytes(
-                bytes[8..12].try_into().map_err(invalid_slice)?,
-            ) {
-                17 => Some(mondrian_core::TimelineTransportActivity::Stopped),
-                18 => Some(mondrian_core::TimelineTransportActivity::Playing),
+            transport_activity: match tag {
+                17 | 27 | 30 => Some(mondrian_core::TimelineTransportActivity::Stopped),
+                18 | 28 | 31 => Some(mondrian_core::TimelineTransportActivity::Playing),
                 _ => None,
             },
             kind,
@@ -371,16 +473,21 @@ impl WorkerCommand {
             command.kind,
             CommandKind::PollPending
                 | CommandKind::ServiceConfiguration
-                | CommandKind::StageClapAudioInputBuffers
-                | CommandKind::StageClapAudioInputMapping
+                | CommandKind::StageClapNoteInputs
+                | CommandKind::StageNativeAudioPortBuffers
+                | CommandKind::StageNativeAudioPortMapping
                 | CommandKind::PollConfigurationCohort
                 | CommandKind::PollNativeObservations
                 | CommandKind::BindNativeObject
                 | CommandKind::EditorOpen
                 | CommandKind::EditorOpenWithStaticParameters
+                | CommandKind::BeginEditorOpen
+                | CommandKind::BeginEditorOpenWithStaticParameters
+                | CommandKind::PollEditorOpen
                 | CommandKind::EditorClose
                 | CommandKind::PrepareAuthorStateEntry
                 | CommandKind::QueryParameter
+                | CommandKind::QueryPortNames
         ) && (command.start_sample != 0 || command.frames != 0 || command.event_count != 0)
         {
             return Err(io::Error::new(
@@ -400,17 +507,27 @@ pub(super) enum WorkerResponse {
         note_end_count: u32,
         pending: Option<crate::NativeObservedRequest>,
     },
+    TailChanged {
+        tail: AudioProcessorTail,
+        note_end_count: Option<u32>,
+        pending: Option<crate::NativeObservedRequest>,
+    },
     DeferredForConfiguration(crate::NativeObservedRequest),
     Failed(String),
 }
 
 impl WorkerResponse {
     pub(super) fn write_to(self, writer: &mut impl Write) -> io::Result<()> {
-        let (status, payload) = match &self {
-            Self::Completed => (0_u32, None),
-            Self::Failed(_) => (1, None),
+        // A note-capable layout replies on every block, including zero Note
+        // Ends. Submit each fixed reply in one write_all, keeping variable
+        // failure text out of the processing buffer.
+        const HEADER: usize = 16;
+        let mut frame = [0_u8; HEADER + 24];
+        let (header, bytes) = frame.split_at_mut(HEADER);
+        let (status, inline_len) = match &self {
+            Self::Completed => (0_u32, 0),
+            Self::Failed(_) => (1, 0),
             Self::CompletedWithPending(request) | Self::DeferredForConfiguration(request) => {
-                let mut bytes = [0_u8; 20];
                 bytes[..16].copy_from_slice(
                     &super::native_configuration_wire::encode_observed_request(Some(*request))?,
                 );
@@ -420,7 +537,7 @@ impl WorkerResponse {
                     } else {
                         2
                     },
-                    Some((bytes, 16)),
+                    16,
                 )
             }
             Self::NotesCompleted { note_end_count, pending } => {
@@ -430,33 +547,45 @@ impl WorkerResponse {
                         "Note End count exceeds protocol bound",
                     ));
                 }
-                let mut bytes = [0_u8; 20];
                 bytes[..4].copy_from_slice(&note_end_count.to_le_bytes());
-                bytes[4..].copy_from_slice(
+                bytes[4..20].copy_from_slice(
                     &super::native_configuration_wire::encode_observed_request(*pending)?,
                 );
-                (4, Some((bytes, 20)))
+                (4, 20)
+            }
+            Self::TailChanged { tail, note_end_count, pending } => {
+                let note_count = note_end_count.unwrap_or(u32::MAX);
+                if note_end_count.is_some_and(|count| count as usize > AUDIO_NOTE_ENDS_PER_BLOCK) {
+                    return Err(invalid_tail_completion());
+                }
+                let raw: u32 = match tail {
+                    AudioProcessorTail::None => 0,
+                    AudioProcessorTail::Infinite => i32::MAX as u32,
+                    AudioProcessorTail::Finite(n) if (1..i32::MAX as usize).contains(n) => {
+                        *n as u32
+                    }
+                    AudioProcessorTail::Finite(_) => return Err(invalid_tail_completion()),
+                };
+                bytes[..4].copy_from_slice(&note_count.to_le_bytes());
+                bytes[4..8].copy_from_slice(&raw.to_le_bytes());
+                bytes[8..].copy_from_slice(
+                    &super::native_configuration_wire::encode_observed_request(*pending)?,
+                );
+                (5, 24)
             }
         };
         let detail = match self {
             Self::Failed(detail) => Some(bounded_detail(detail)),
             _ => None,
         };
-        let length = payload.as_ref().map_or_else(
-            || detail.as_ref().map_or(0, String::len),
-            |(_, length)| *length,
-        );
+        let length = detail.as_ref().map_or(inline_len, String::len);
         let response_len = u32::try_from(length)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Worker detail too large"))?;
-        let mut header = [0_u8; 16];
         header[0..4].copy_from_slice(&RESPONSE_MAGIC.to_le_bytes());
         header[4..8].copy_from_slice(&PROTOCOL_VERSION.to_le_bytes());
         header[8..12].copy_from_slice(&status.to_le_bytes());
         header[12..16].copy_from_slice(&response_len.to_le_bytes());
-        writer.write_all(&header)?;
-        if let Some((bytes, length)) = payload {
-            writer.write_all(&bytes[..length])?;
-        }
+        writer.write_all(&frame[..HEADER + inline_len])?;
         if let Some(detail) = detail {
             writer.write_all(detail.as_bytes())?;
         }
@@ -505,6 +634,27 @@ impl WorkerResponse {
             let pending = super::native_configuration_wire::read_observed_request(reader)?;
             return Ok(Self::NotesCompleted { note_end_count: count, pending });
         }
+        if status == 5 {
+            if detail_len != 24 {
+                return Err(invalid_tail_completion());
+            }
+            let mut prefix = [0_u8; 8];
+            reader.read_exact(&mut prefix)?;
+            let note_end_count =
+                match u32::from_le_bytes(prefix[..4].try_into().map_err(invalid_slice)?) {
+                    u32::MAX => None,
+                    count if count as usize <= AUDIO_NOTE_ENDS_PER_BLOCK => Some(count),
+                    _ => return Err(invalid_tail_completion()),
+                };
+            let tail = match u32::from_le_bytes(prefix[4..].try_into().map_err(invalid_slice)?) {
+                0 => AudioProcessorTail::None,
+                n if n < i32::MAX as u32 => AudioProcessorTail::Finite(n as usize),
+                n if n == i32::MAX as u32 => AudioProcessorTail::Infinite,
+                _ => return Err(invalid_tail_completion()),
+            };
+            let pending = super::native_configuration_wire::read_observed_request(reader)?;
+            return Ok(Self::TailChanged { tail, note_end_count, pending });
+        }
         if status == 2 || status == 3 {
             if detail_len != 16 {
                 return Err(io::Error::new(
@@ -540,6 +690,13 @@ impl WorkerResponse {
     }
 }
 
+fn invalid_tail_completion() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "invalid audio Worker tail completion",
+    )
+}
+
 fn bounded_detail(mut detail: String) -> String {
     if detail.len() <= MAX_WORKER_DETAIL_BYTES {
         return detail;
@@ -557,9 +714,7 @@ fn invalid_slice(_: std::array::TryFromSliceError) -> io::Error {
 }
 
 fn validate_note_count(kind: CommandKind, count: u32) -> io::Result<()> {
-    if (count as usize) > AUDIO_NOTE_EVENTS_PER_BLOCK
-        || (kind != CommandKind::Process && count != 0)
-    {
+    if (count as usize) > AUDIO_NOTE_EVENTS_PER_BLOCK || (!kind.is_process() && count != 0) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid Note command count",
@@ -586,13 +741,47 @@ pub(super) struct SharedNoteEvent {
     pub sample_offset: u32,
     pub native_id: i32,
     pub port_index: i16,
-    pub channel: i16,
-    pub key: i16,
-    pub kind: u16,
-    pub velocity: f64,
+    pub channel: u8,
+    pub key: u8,
+    pub kind: u8,
+    pub ump_group: u8,
+    pub modulation_lane: u16,
+    pub value: f64,
+    pub onset_semitones: f64,
 }
 
 impl SharedNoteEvent {
+    pub(super) fn capture_event(
+        event: crate::AudioProcessorEvent,
+        frames: usize,
+        ports: usize,
+    ) -> Result<Self, AudioProcessorHostError> {
+        use crate::AudioProcessorEvent;
+        if !event.valid(frames, ports) {
+            return Err(invalid_contract("invalid processor performance event"));
+        }
+        match event {
+            AudioProcessorEvent::Note(note) => Self::capture(note, frames, ports),
+            AudioProcessorEvent::Channel(event) => {
+                let (kind, key, value) = super::channel_event_wire::encode(event.payload)?;
+                Ok(Self {
+                    sample_offset: event.sample_offset,
+                    native_id: -1,
+                    port_index: i16::try_from(event.port_index).map_err(|_| {
+                        invalid_contract("channel input port is not protocol-representable")
+                    })?,
+                    channel: event.channel,
+                    key,
+                    kind,
+                    ump_group: event.ump_group,
+                    modulation_lane: 0,
+                    value,
+                    onset_semitones: 0.0,
+                })
+            }
+        }
+    }
+
     pub(super) fn capture(
         event: AudioNoteEvent,
         frames: usize,
@@ -601,45 +790,120 @@ impl SharedNoteEvent {
         if !event.valid(frames, ports) {
             return Err(invalid_contract("invalid input Note event"));
         }
+        let (kind, modulation_lane) = match event.payload {
+            AudioNoteInputPayload::Off(_) => (0, 0),
+            AudioNoteInputPayload::On(_) => (1, 0),
+            AudioNoteInputPayload::Pressure(_) => (2, 0),
+            AudioNoteInputPayload::Tuning(_) => (3, 0),
+            AudioNoteInputPayload::ParameterModulation { lane, .. } => (4, lane),
+            AudioNoteInputPayload::OnTuned { .. } => (5, 0),
+            AudioNoteInputPayload::TuningFromOnset { .. } => (6, 0),
+            AudioNoteInputPayload::Choke => (7, 0),
+        };
         Ok(Self {
             sample_offset: event.sample_offset,
             native_id: event.native_note_id,
             port_index: i16::try_from(event.port_index)
                 .map_err(|_| invalid_contract("Note input port is not protocol-representable"))?,
-            channel: i16::from(event.channel),
-            key: i16::from(event.key),
-            kind: match event.kind {
-                AudioNoteEventKind::Off => 0,
-                AudioNoteEventKind::On => 1,
-            },
-            velocity: event.velocity,
+            channel: event.channel,
+            key: event.key,
+            kind,
+            ump_group: event.ump_group,
+            modulation_lane,
+            value: event.payload.value(),
+            onset_semitones: event.payload.onset_semitones(),
         })
     }
 
+    #[cfg(test)]
     pub(super) fn realize(
         self,
         frames: usize,
         ports: usize,
     ) -> Result<AudioNoteEvent, AudioProcessorHostError> {
-        let event = AudioNoteEvent {
-            sample_offset: self.sample_offset,
-            native_note_id: self.native_id,
-            port_index: u16::try_from(self.port_index)
-                .map_err(|_| invalid_contract("invalid input Note port"))?,
-            channel: u8::try_from(self.channel)
-                .map_err(|_| invalid_contract("invalid input Note channel"))?,
-            key: u8::try_from(self.key).map_err(|_| invalid_contract("invalid input Note key"))?,
-            kind: match self.kind {
-                0 => AudioNoteEventKind::Off,
-                1 => AudioNoteEventKind::On,
-                _ => return Err(invalid_contract("invalid input Note phase")),
-            },
-            velocity: self.velocity,
-        };
+        let event = self.decode()?;
         if !event.valid(frames, ports) {
             return Err(invalid_contract("invalid input Note event"));
         }
         Ok(event)
+    }
+
+    pub(super) fn realize_event(
+        self,
+        frames: usize,
+        ports: usize,
+    ) -> Result<crate::AudioProcessorEvent, AudioProcessorHostError> {
+        let event = self.decode_event()?;
+        if !event.valid(frames, ports) {
+            return Err(invalid_contract("invalid processor performance event"));
+        }
+        Ok(event)
+    }
+
+    pub(super) fn decode_event(
+        self,
+    ) -> Result<crate::AudioProcessorEvent, AudioProcessorHostError> {
+        if self.kind < 8 {
+            return self.decode().map(crate::AudioProcessorEvent::Note);
+        }
+        if self.native_id != -1 || self.modulation_lane != 0 || self.onset_semitones != 0.0 {
+            return Err(invalid_contract("channel input carries Note-only fields"));
+        }
+        Ok(crate::AudioProcessorEvent::Channel(
+            crate::AudioChannelEvent {
+                sample_offset: self.sample_offset,
+                port_index: u16::try_from(self.port_index)
+                    .map_err(|_| invalid_contract("invalid channel input port"))?,
+                channel: self.channel,
+                ump_group: self.ump_group,
+                payload: super::channel_event_wire::decode(self.kind, self.key, self.value)?,
+            },
+        ))
+    }
+
+    /// Decode the wire representation. Block-relative admission belongs to
+    /// `realize` and must run before the event slice reaches a native adapter.
+    pub(super) fn decode(self) -> Result<AudioNoteEvent, AudioProcessorHostError> {
+        if self.kind != 4 && self.modulation_lane != 0 {
+            return Err(invalid_contract(
+                "non-modulation Note event carries a parameter lane",
+            ));
+        }
+        if !matches!(self.kind, 5 | 6) && self.onset_semitones != 0.0 {
+            return Err(invalid_contract("input Note carries an unused onset pitch"));
+        }
+        if self.kind == 7 && self.value != 0.0 {
+            return Err(invalid_contract("Note Choke carries an unused value"));
+        }
+        Ok(AudioNoteEvent {
+            sample_offset: self.sample_offset,
+            native_note_id: self.native_id,
+            port_index: u16::try_from(self.port_index)
+                .map_err(|_| invalid_contract("invalid input Note port"))?,
+            ump_group: self.ump_group,
+            channel: self.channel,
+            key: self.key,
+            payload: match self.kind {
+                0 => AudioNoteInputPayload::Off(self.value),
+                1 => AudioNoteInputPayload::On(self.value),
+                2 => AudioNoteInputPayload::Pressure(self.value),
+                3 => AudioNoteInputPayload::Tuning(self.value),
+                4 => AudioNoteInputPayload::ParameterModulation {
+                    lane: self.modulation_lane,
+                    amount: self.value,
+                },
+                5 => AudioNoteInputPayload::OnTuned {
+                    velocity: self.value,
+                    semitones: self.onset_semitones,
+                },
+                6 => AudioNoteInputPayload::TuningFromOnset {
+                    semitones: self.value,
+                    onset_semitones: self.onset_semitones,
+                },
+                7 => AudioNoteInputPayload::Choke,
+                _ => return Err(invalid_contract("invalid input Note phase")),
+            },
+        })
     }
 }
 
@@ -704,6 +968,46 @@ pub(super) fn auxiliary_input_samples(
     })
 }
 
+pub(super) fn validate_auxiliary_outputs(
+    outputs: &crate::AudioProcessorAuxiliaryOutputContract,
+) -> Result<(), AudioProcessorHostError> {
+    if outputs.buses.len() > MAX_AUXILIARY_OUTPUT_BUSES {
+        return Err(invalid_contract(
+            "isolated output contract exceeds 31 auxiliary ports",
+        ));
+    }
+    outputs.validate_keys()
+}
+
+pub(super) fn auxiliary_output_ranges(
+    outputs: &crate::AudioProcessorAuxiliaryOutputContract,
+    frames: usize,
+) -> impl Iterator<
+    Item = (
+        &crate::AudioProcessorAuxiliaryOutputBusContract,
+        std::ops::Range<usize>,
+    ),
+> {
+    // Both owners check the full frames * total channels extent before exposing these views.
+    outputs.buses.iter().scan(0, move |offset, bus| {
+        let start = *offset;
+        *offset += frames * bus.channel_layout.channel_count();
+        Some((bus, start..*offset))
+    })
+}
+
+pub(super) fn auxiliary_output_samples(
+    frames: usize,
+    channels: usize,
+) -> Result<usize, AudioProcessorHostError> {
+    if channels > MAX_AUXILIARY_OUTPUT_CHANNELS {
+        return Err(invalid_contract("invalid isolated output channel capacity"));
+    }
+    frames
+        .checked_mul(channels)
+        .ok_or_else(|| invalid_contract("isolated output sample extent overflowed"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct SharedBlockLayout {
     pub main_offset: usize,
@@ -718,21 +1022,71 @@ pub(super) struct SharedBlockLayout {
     pub note_event_capacity: usize,
     pub note_ends_offset: usize,
     pub note_end_capacity: usize,
+    pub generated_notes_offset: usize,
+    pub generated_note_capacity: usize,
     pub total_bytes: usize,
 }
 
 impl SharedBlockLayout {
+    /// Repack the PCM ranges without changing installed parameter and Note capacities.
+    pub(super) fn with_replaced_auxiliary_pcm(
+        self,
+        render: crate::AudioRenderContract,
+        auxiliary_samples: usize,
+        auxiliary_output_channels: usize,
+    ) -> Result<Self, AudioProcessorHostError> {
+        self.with_replaced_ports(render, auxiliary_samples, auxiliary_output_channels, None)
+    }
+
+    pub(super) fn with_replaced_ports(
+        self,
+        render: crate::AudioRenderContract,
+        auxiliary_samples: usize,
+        auxiliary_output_channels: usize,
+        notes: Option<crate::AudioNoteExecutionLimits>,
+    ) -> Result<Self, AudioProcessorHostError> {
+        let frames = render.max_block_frames;
+        let channels = render.channel_layout.channel_count();
+        if frames == 0 || frames.checked_mul(channels) != Some(self.main_samples) {
+            return Err(invalid_contract("isolated main-bus geometry changed"));
+        }
+        Self::with_auxiliary_samples(frames, channels, auxiliary_samples, self.event_capacity)?
+            .with_auxiliary_outputs(frames, auxiliary_output_channels)?
+            .with_notes(
+                notes.map_or(self.note_event_capacity, |limits| limits.input_events),
+                notes.map_or(self.note_end_capacity, |limits| limits.output_ends),
+            )?
+            .with_generated_notes(self.generated_note_capacity)
+    }
+
+    #[cfg(test)]
     pub(super) fn new(
         max_block_frames: usize,
         channel_count: usize,
         auxiliary_inputs: &AudioProcessorAuxiliaryInputContract,
         parameter_lane_count: usize,
     ) -> Result<Self, AudioProcessorHostError> {
+        Self::with_parameter_event_capacity(
+            max_block_frames,
+            channel_count,
+            auxiliary_inputs,
+            max_block_frames
+                .checked_mul(parameter_lane_count)
+                .ok_or_else(|| invalid_contract("isolated parameter-event capacity overflowed"))?,
+        )
+    }
+
+    pub(super) fn with_parameter_event_capacity(
+        max_block_frames: usize,
+        channel_count: usize,
+        auxiliary_inputs: &AudioProcessorAuxiliaryInputContract,
+        parameter_event_capacity: usize,
+    ) -> Result<Self, AudioProcessorHostError> {
         Self::with_auxiliary_samples(
             max_block_frames,
             channel_count,
             auxiliary_input_samples(auxiliary_inputs, max_block_frames)?,
-            parameter_lane_count,
+            parameter_event_capacity,
         )
     }
 
@@ -753,7 +1107,9 @@ impl SharedBlockLayout {
             max_block_frames,
             channel_count,
             auxiliary_samples,
-            parameter_lane_count,
+            max_block_frames
+                .checked_mul(parameter_lane_count)
+                .ok_or_else(|| invalid_contract("isolated parameter-event capacity overflowed"))?,
         )
     }
 
@@ -761,14 +1117,11 @@ impl SharedBlockLayout {
         max_block_frames: usize,
         channel_count: usize,
         auxiliary_samples: usize,
-        parameter_lane_count: usize,
+        event_capacity: usize,
     ) -> Result<Self, AudioProcessorHostError> {
         let main_samples = max_block_frames
             .checked_mul(channel_count)
             .ok_or_else(|| invalid_contract("isolated main-bus capacity overflowed"))?;
-        let event_capacity = max_block_frames
-            .checked_mul(parameter_lane_count)
-            .ok_or_else(|| invalid_contract("isolated parameter-event capacity overflowed"))?;
         let main_bytes = main_samples
             .checked_mul(size_of::<f32>())
             .ok_or_else(|| invalid_contract("isolated main-bus bytes overflowed"))?;
@@ -802,6 +1155,8 @@ impl SharedBlockLayout {
             note_events_offset: total_bytes,
             note_event_capacity: 0,
             note_ends_offset: total_bytes,
+            generated_notes_offset: total_bytes,
+            generated_note_capacity: 0,
             note_end_capacity: 0,
             total_bytes,
         })
@@ -809,10 +1164,10 @@ impl SharedBlockLayout {
 
     pub(super) fn with_auxiliary_outputs(
         mut self,
-        bus_count: usize,
+        max_block_frames: usize,
+        channels: usize,
     ) -> Result<Self, AudioProcessorHostError> {
-        if bus_count > 31
-            || self.auxiliary_outputs_samples != 0
+        if self.auxiliary_outputs_samples != 0
             || self.note_event_capacity != 0
             || self.note_end_capacity != 0
         {
@@ -820,10 +1175,7 @@ impl SharedBlockLayout {
                 "invalid or repeated isolated output capacity",
             ));
         }
-        let samples = self
-            .main_samples
-            .checked_mul(bus_count)
-            .ok_or_else(|| invalid_contract("isolated output sample extent overflowed"))?;
+        let samples = auxiliary_output_samples(max_block_frames, channels)?;
         let bytes = samples
             .checked_mul(size_of::<f32>())
             .ok_or_else(|| invalid_contract("isolated output byte extent overflowed"))?;
@@ -844,6 +1196,7 @@ impl SharedBlockLayout {
             .ok_or_else(|| invalid_contract("isolated shared output storage overflowed"))?;
         self.note_events_offset = self.total_bytes;
         self.note_ends_offset = self.total_bytes;
+        self.generated_notes_offset = self.total_bytes;
         Ok(self)
     }
 
@@ -883,6 +1236,26 @@ impl SharedBlockLayout {
             .ok_or_else(|| invalid_contract("isolated Note storage overflowed"))?;
         self.note_event_capacity = input_capacity;
         self.note_end_capacity = end_capacity;
+        self.generated_notes_offset = self.total_bytes;
+        Ok(self)
+    }
+
+    pub(super) fn with_generated_notes(
+        mut self,
+        capacity: usize,
+    ) -> Result<Self, AudioProcessorHostError> {
+        use super::generated_note_wire::{SharedGeneratedNote, HEADER_BYTES};
+        if capacity > crate::AUDIO_GENERATED_NOTES_PER_BLOCK || self.generated_note_capacity != 0 {
+            return Err(invalid_contract("invalid generated Note capacity"));
+        }
+        if capacity != 0 {
+            self.generated_notes_offset = align_up(self.total_bytes, align_of::<u64>())?;
+            self.total_bytes = self
+                .generated_notes_offset
+                .checked_add(HEADER_BYTES + capacity * size_of::<SharedGeneratedNote>())
+                .ok_or_else(|| invalid_contract("generated Note storage overflowed"))?;
+            self.generated_note_capacity = capacity;
+        }
         Ok(self)
     }
 }
@@ -960,17 +1333,18 @@ mod response_write_qualification {
         }
     }
 
-    // Independent protocol-v25 wire bytes: MAPR, version=25, success=0, detail=0.
-    const COMPLETED_WIRE: [u8; 16] = [77, 65, 80, 82, 25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    // Independent MAPR/tag/extent bytes with the current version word.
+    const COMPLETED_WIRE: [u8; 16] = [
+        77, 65, 80, 82, V[0], V[1], V[2], V[3], 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
 
     #[test]
     fn native_response_wire_completed_has_one_nonempty_header_write() -> io::Result<()> {
         let mut writer = RecordedWriter::new(usize::MAX);
         WorkerResponse::Completed.write_to(&mut writer)?;
         assert_eq!(writer.written(), COMPLETED_WIRE);
-        for version in [
-            8_u32, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26,
-        ] {
+        let expected_version = u32::from_le_bytes(COMPLETED_WIRE[4..8].try_into().unwrap());
+        for version in (0..expected_version).chain([expected_version + 1, u32::MAX]) {
             let mut old = COMPLETED_WIRE;
             old[4..8].copy_from_slice(&version.to_le_bytes());
             assert!(WorkerResponse::read_from(&mut old.as_slice()).is_err());
@@ -985,11 +1359,46 @@ mod response_write_qualification {
     }
 
     #[test]
+    fn native_response_wire_fixed_payloads_use_one_write_and_survive_short_writes() -> io::Result<()>
+    {
+        let pending = crate::NativeObservedRequest::RequestOnly(
+            mondrian_core::NativeAudioReprepareRequest::ClapRestart,
+        );
+        for reply in [
+            WorkerResponse::CompletedWithPending(pending),
+            WorkerResponse::DeferredForConfiguration(pending),
+            WorkerResponse::NotesCompleted { note_end_count: 0, pending: None },
+            WorkerResponse::NotesCompleted { note_end_count: 1, pending: Some(pending) },
+            WorkerResponse::TailChanged {
+                tail: AudioProcessorTail::Infinite,
+                note_end_count: Some(0),
+                pending: None,
+            },
+        ] {
+            let mut full = RecordedWriter::new(usize::MAX);
+            reply.clone().write_to(&mut full)?;
+            assert_eq!(full.nonempty_writes, 1, "{reply:?}");
+            assert_eq!(full.flushes, 1);
+
+            let mut split = RecordedWriter::new(3);
+            split.interrupts = 1;
+            reply.clone().write_to(&mut split)?;
+            assert_eq!(split.flushes, 1);
+            assert_eq!(split.written(), full.written());
+            let mut input = split.written();
+            assert_eq!(WorkerResponse::read_from(&mut input)?, reply);
+            assert!(input.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn native_response_wire_failed_has_one_header_and_one_body_write() -> io::Result<()> {
         let mut writer = RecordedWriter::new(usize::MAX);
         WorkerResponse::Failed("bad-λ".to_owned()).write_to(&mut writer)?;
         let expected = [
-            77, 65, 80, 82, 25, 0, 0, 0, 1, 0, 0, 0, 6, 0, 0, 0, 98, 97, 100, 45, 206, 187,
+            77, 65, 80, 82, V[0], V[1], V[2], V[3], 1, 0, 0, 0, 6, 0, 0, 0, 98, 97, 100, 45, 206,
+            187,
         ];
         assert_eq!(writer.written(), expected);
         assert_eq!(writer.nonempty_writes, 2);
@@ -1006,7 +1415,8 @@ mod response_write_qualification {
         let mut writer = RecordedWriter::new(3);
         WorkerResponse::Failed("bad-λ".to_owned()).write_to(&mut writer)?;
         let expected = [
-            77, 65, 80, 82, 25, 0, 0, 0, 1, 0, 0, 0, 6, 0, 0, 0, 98, 97, 100, 45, 206, 187,
+            77, 65, 80, 82, V[0], V[1], V[2], V[3], 1, 0, 0, 0, 6, 0, 0, 0, 98, 97, 100, 45, 206,
+            187,
         ];
         assert_eq!(writer.written(), expected);
         assert_eq!(writer.nonempty_writes, 8);
@@ -1101,6 +1511,16 @@ mod pending_tests {
             ),
             (
                 Observed::Cohort(
+                    NativeRequestCohort::new(
+                        7,
+                        NativeAudioReprepareRequest::Vst3ObservedLatencyChange,
+                    )
+                    .unwrap(),
+                ),
+                [2, 7, 3, 0],
+            ),
+            (
+                Observed::Cohort(
                     NativeRequestCohort::new(u32::MAX, NativeAudioReprepareRequest::ClapRestart)
                         .unwrap(),
                 ),
@@ -1118,7 +1538,7 @@ mod pending_tests {
                     32,
                     "fixed header plus exact sixteen-byte carrier"
                 );
-                assert_eq!(&encoded[..8], &[77, 65, 80, 82, 25, 0, 0, 0]);
+                assert_eq!(&encoded[..8], &[77, 65, 80, 82, V[0], V[1], V[2], V[3]]);
                 let status = if matches!(response, WorkerResponse::DeferredForConfiguration(_)) {
                     3_u32
                 } else {
@@ -1166,21 +1586,10 @@ mod pending_tests {
         WorkerResponse::CompletedWithPending(RequestOnly(NativeAudioReprepareRequest::ClapRestart))
             .write_to(&mut canonical)
             .unwrap();
-        for (offset, value) in [
-            (12, 0_u32),
-            (16, 9),
-            (20, 1),
-            (24, 9),
-            (28, 1),
-            (4, 17),
-            (4, 18),
-            (4, 19),
-            (4, 20),
-            (4, 21),
-            (4, 22),
-            (4, 23),
-            (4, 26),
-        ] {
+        for (offset, value) in [(12, 0_u32), (16, 9), (20, 1), (24, 9), (28, 1)]
+            .into_iter()
+            .chain(unsupported_protocol_versions().map(|version| (4, version)))
+        {
             let mut invalid = canonical.clone();
             invalid[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
             assert!(WorkerResponse::read_from(&mut invalid.as_slice()).is_err());
@@ -1200,27 +1609,30 @@ mod note_protocol_tests {
 
     fn event() -> AudioNoteEvent {
         AudioNoteEvent {
+            ump_group: 0,
             sample_offset: 1,
-            kind: AudioNoteEventKind::On,
             port_index: 0,
             channel: 15,
             key: 127,
             native_note_id: i32::MAX,
-            velocity: f64::from_bits(0x3fd3_3333_3333_3335),
+            payload: AudioNoteInputPayload::On(f64::from_bits(0x3fd3_3333_3333_3335)),
         }
     }
 
     #[test]
     fn note_pod_has_exact_field_offsets_and_preserves_original_velocity_bits() {
-        assert_eq!(size_of::<SharedNoteEvent>(), 24);
+        assert_eq!(size_of::<SharedNoteEvent>(), 32);
         assert_eq!(align_of::<SharedNoteEvent>(), 8);
         assert_eq!(std::mem::offset_of!(SharedNoteEvent, sample_offset), 0);
         assert_eq!(std::mem::offset_of!(SharedNoteEvent, native_id), 4);
         assert_eq!(std::mem::offset_of!(SharedNoteEvent, port_index), 8);
         assert_eq!(std::mem::offset_of!(SharedNoteEvent, channel), 10);
-        assert_eq!(std::mem::offset_of!(SharedNoteEvent, key), 12);
-        assert_eq!(std::mem::offset_of!(SharedNoteEvent, kind), 14);
-        assert_eq!(std::mem::offset_of!(SharedNoteEvent, velocity), 16);
+        assert_eq!(std::mem::offset_of!(SharedNoteEvent, key), 11);
+        assert_eq!(std::mem::offset_of!(SharedNoteEvent, kind), 12);
+        assert_eq!(std::mem::offset_of!(SharedNoteEvent, modulation_lane), 14);
+        assert_eq!(std::mem::offset_of!(SharedNoteEvent, ump_group), 13);
+        assert_eq!(std::mem::offset_of!(SharedNoteEvent, value), 16);
+        assert_eq!(std::mem::offset_of!(SharedNoteEvent, onset_semitones), 24);
         assert_eq!(size_of::<SharedNoteEnd>(), 16);
         assert_eq!(align_of::<SharedNoteEnd>(), 4);
         assert_eq!(std::mem::offset_of!(SharedNoteEnd, reserved), 10);
@@ -1229,11 +1641,42 @@ mod note_protocol_tests {
         let packed = SharedNoteEvent::capture(original, 2, 1).unwrap();
         let restored = packed.realize(2, 1).unwrap();
         assert_eq!(restored, original);
-        assert_eq!(restored.velocity.to_bits(), 0x3fd3_3333_3333_3335);
-        let zero_on = AudioNoteEvent { velocity: -0.0, ..original };
+        assert_eq!(restored.payload.value().to_bits(), 0x3fd3_3333_3333_3335);
+        let grouped = AudioNoteEvent { ump_group: 15, ..original };
+        assert_eq!(
+            SharedNoteEvent::capture(grouped, 2, 1).unwrap().realize(2, 1).unwrap(),
+            grouped
+        );
+        let tuned = AudioNoteEvent {
+            payload: AudioNoteInputPayload::OnTuned { velocity: 0.0, semitones: 323.0 / 512.0 },
+            ..grouped
+        };
+        assert_eq!(
+            SharedNoteEvent::capture(tuned, 2, 1).unwrap().realize(2, 1).unwrap(),
+            tuned
+        );
+        let expression = AudioNoteEvent {
+            payload: AudioNoteInputPayload::TuningFromOnset {
+                semitones: -1.0,
+                onset_semitones: 323.0 / 512.0,
+            },
+            ..tuned
+        };
+        assert_eq!(
+            SharedNoteEvent::capture(expression, 2, 1).unwrap().realize(2, 1).unwrap(),
+            expression
+        );
+        let zero_on = AudioNoteEvent {
+            payload: AudioNoteInputPayload::On(-0.0),
+            ..original
+        };
         let restored = SharedNoteEvent::capture(zero_on, 2, 1).unwrap().realize(2, 1).unwrap();
-        assert_eq!(restored.kind, AudioNoteEventKind::On);
-        assert_eq!(restored.velocity.to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(restored.payload, AudioNoteInputPayload::On(-0.0));
+        assert_eq!(restored.payload.value().to_bits(), (-0.0_f64).to_bits());
+        let choke = AudioNoteEvent { payload: AudioNoteInputPayload::Choke, ..original };
+        let encoded = SharedNoteEvent::capture(choke, 2, 1).unwrap();
+        assert_eq!(encoded.realize(2, 1).unwrap(), choke);
+        assert!(SharedNoteEvent { value: 0.25, ..encoded }.realize(2, 1).is_err());
     }
 
     #[test]
@@ -1269,10 +1712,13 @@ mod note_protocol_tests {
                 notes.note_ends_offset,
                 notes.total_bytes
             ),
-            (144, 168, 184)
+            (144, 176, 192)
         );
         let max = old.with_notes(4096, 4096).unwrap();
-        assert_eq!(max.total_bytes, 144 + 4096 * 24 + 4096 * 16);
+        assert_eq!(
+            max.total_bytes,
+            144 + 4096 * (size_of::<SharedNoteEvent>() + size_of::<SharedNoteEnd>())
+        );
         assert!(old.with_notes(4097, 1).is_err());
         assert!(old.with_notes(1, 4097).is_err());
         assert!(notes.with_notes(1, 1).is_err());
@@ -1301,7 +1747,7 @@ mod note_protocol_tests {
         };
         let layout = SharedBlockLayout::new(3, 2, &inputs, 2)
             .unwrap()
-            .with_auxiliary_outputs(2)
+            .with_auxiliary_outputs(3, 4)
             .unwrap()
             .with_notes(1, 1)
             .unwrap();
@@ -1324,7 +1770,11 @@ mod note_protocol_tests {
                 layout.note_ends_offset,
                 layout.total_bytes
             ),
-            (216, 240, 256)
+            (
+                216,
+                216 + size_of::<SharedNoteEvent>(),
+                216 + size_of::<SharedNoteEvent>() + size_of::<SharedNoteEnd>(),
+            )
         );
         assert_eq!(auxiliary_input_samples(&inputs, 1).unwrap(), 4);
         assert!(auxiliary_input_samples(&inputs, usize::MAX).is_err());
@@ -1356,9 +1806,7 @@ mod note_protocol_tests {
             WorkerCommand::read_from(&mut bytes.as_slice()).unwrap(),
             command
         );
-        for version in [
-            8_u32, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26,
-        ] {
+        for version in crate::processor_isolation::protocol::unsupported_protocol_versions() {
             let mut old = bytes.clone();
             old[4..8].copy_from_slice(&version.to_le_bytes());
             assert!(WorkerCommand::read_from(&mut old.as_slice()).is_err());
@@ -1376,6 +1824,48 @@ mod note_protocol_tests {
         }
         bytes[8..12].copy_from_slice(&1_u32.to_le_bytes());
         assert!(WorkerCommand::read_from(&mut bytes.as_slice()).is_err());
+    }
+
+    #[test]
+    fn projected_process_frame_keeps_both_coordinates_and_refuses_truncation() {
+        let command = WorkerCommand {
+            transport_activity: Some(mondrian_core::TimelineTransportActivity::Playing),
+            kind: CommandKind::ProcessAt { execution_start_sample: 97 },
+            start_sample: -11,
+            frames: 6,
+            event_count: 1,
+            note_count: 1,
+        };
+        let mut frame = Vec::new();
+        command.write_to(&mut frame).unwrap();
+        assert_eq!(frame.len(), WorkerCommand::WIRE_BYTES + 8);
+        assert_eq!(
+            WorkerCommand::read_from(&mut frame.as_slice()).unwrap(),
+            command
+        );
+        assert!(WorkerCommand::read_from(&mut &frame[..frame.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn loop_process_frame_keeps_endpoints_and_both_clock_coordinates() {
+        let command = WorkerCommand {
+            transport_activity: Some(mondrian_core::TimelineTransportActivity::Playing),
+            kind: CommandKind::ProcessLoop { execution_start_sample: 97, loop_samples: [7, 37] },
+            start_sample: 7,
+            frames: 6,
+            event_count: 1,
+            note_count: 1,
+        };
+        let mut frame = Vec::new();
+        command.write_to(&mut frame).unwrap();
+        assert_eq!(frame.len(), WorkerCommand::WIRE_BYTES + 24);
+        assert_eq!(
+            WorkerCommand::read_from(&mut frame.as_slice()).unwrap(),
+            command
+        );
+        for bytes in WorkerCommand::WIRE_BYTES..frame.len() {
+            assert!(WorkerCommand::read_from(&mut &frame[..bytes]).is_err());
+        }
     }
 
     #[test]
@@ -1429,6 +1919,44 @@ mod note_protocol_tests {
     }
 
     #[test]
+    fn tail_completion_preserves_note_and_configuration_metadata() {
+        let pending = Some(crate::NativeObservedRequest::RequestOnly(
+            NativeAudioReprepareRequest::ClapRestart,
+        ));
+        for (tail, raw, note_end_count) in [
+            (AudioProcessorTail::None, 0_u32, None),
+            (AudioProcessorTail::Finite(7), 7, Some(0_u32)),
+            (AudioProcessorTail::Infinite, 2_147_483_647, Some(1)),
+        ] {
+            let response = WorkerResponse::TailChanged { tail, note_end_count, pending };
+            let mut bytes = Vec::new();
+            response.clone().write_to(&mut bytes).unwrap();
+            let mut expected = vec![
+                77, 65, 80, 82, V[0], V[1], V[2], V[3], 5, 0, 0, 0, 24, 0, 0, 0,
+            ];
+            expected.extend_from_slice(&note_end_count.unwrap_or(u32::MAX).to_le_bytes());
+            expected.extend_from_slice(&raw.to_le_bytes());
+            expected.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(bytes, expected);
+            assert_eq!(
+                WorkerResponse::read_from(&mut bytes.as_slice()).unwrap(),
+                response
+            );
+            for (offset, replacement) in [
+                (12, 20_u32),
+                (16, AUDIO_NOTE_ENDS_PER_BLOCK as u32 + 1),
+                (20, 2_147_483_648),
+                (24, 0),
+            ] {
+                let mut invalid = bytes.clone();
+                invalid[offset..offset + 4].copy_from_slice(&replacement.to_le_bytes());
+                assert!(WorkerResponse::read_from(&mut invalid.as_slice()).is_err());
+            }
+            assert!(WorkerResponse::read_from(&mut &bytes[..bytes.len() - 1]).is_err());
+        }
+    }
+
+    #[test]
     fn notes_completed_fixed_bytes_preserve_none_clap_and_raw_vst_pending() {
         use crate::{NativeObservedRequest as Observed, NativeRequestCohort};
         for (pending, words) in [
@@ -1469,7 +1997,7 @@ mod note_protocol_tests {
             assert_eq!(bytes.len(), 36);
             assert_eq!(
                 &bytes[..16],
-                &[77, 65, 80, 82, 25, 0, 0, 0, 4, 0, 0, 0, 20, 0, 0, 0]
+                &[77, 65, 80, 82, V[0], V[1], V[2], V[3], 4, 0, 0, 0, 20, 0, 0, 0]
             );
             assert_eq!(&bytes[16..20], &4096_u32.to_le_bytes());
             for (index, word) in words.into_iter().enumerate() {
@@ -1496,26 +2024,10 @@ mod note_protocol_tests {
         WorkerResponse::NotesCompleted { note_end_count: 1, pending: None }
             .write_to(&mut bytes)
             .unwrap();
-        for (offset, value) in [
-            (4, 8_u32),
-            (4, 9),
-            (4, 10),
-            (4, 11),
-            (4, 17),
-            (4, 18),
-            (4, 19),
-            (4, 20),
-            (4, 21),
-            (4, 22),
-            (4, 23),
-            (4, 26),
-            (12, 12),
-            (16, 4097),
-            (20, 3),
-            (24, 1),
-            (28, 1),
-            (32, 1),
-        ] {
+        for (offset, value) in [(12, 12_u32), (16, 4097), (20, 3), (24, 1), (28, 1), (32, 1)]
+            .into_iter()
+            .chain(unsupported_protocol_versions().map(|version| (4, version)))
+        {
             let mut invalid = bytes.clone();
             invalid[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
             assert!(WorkerResponse::read_from(&mut invalid.as_slice()).is_err());
@@ -1550,13 +2062,23 @@ mod note_protocol_tests {
             SharedNoteEvent { native_id: -1, ..canonical },
             SharedNoteEvent { port_index: -1, ..canonical },
             SharedNoteEvent { channel: 16, ..canonical },
+            SharedNoteEvent { ump_group: 16, ..canonical },
             SharedNoteEvent { key: 128, ..canonical },
-            SharedNoteEvent { kind: 2, ..canonical },
-            SharedNoteEvent { velocity: f64::NAN, ..canonical },
-            SharedNoteEvent { velocity: 1.01, ..canonical },
+            SharedNoteEvent { kind: u8::MAX, ..canonical },
+            SharedNoteEvent { modulation_lane: 1, ..canonical },
+            SharedNoteEvent { onset_semitones: 0.25, ..canonical },
+            SharedNoteEvent { value: f64::NAN, ..canonical },
+            SharedNoteEvent { value: 1.01, ..canonical },
         ] {
             assert!(invalid.realize(2, 1).is_err());
         }
+        let event = AudioNoteEvent {
+            payload: AudioNoteInputPayload::ParameterModulation { lane: 101, amount: -8.5 },
+            ..event()
+        };
+        let packed = SharedNoteEvent::capture(event, 2, 1).unwrap();
+        assert_eq!(packed.realize(2, 1).unwrap(), event);
+        assert!(SharedNoteEvent { value: f64::INFINITY, ..packed }.realize(2, 1).is_err());
         let end = AudioNoteEndEvent {
             native_note_id: i32::MAX,
             port_index: -1,
@@ -1575,14 +2097,38 @@ mod note_protocol_tests {
     #[test]
     fn auxiliary_output_regions_are_disjoint_bounded_and_included_before_events_and_notes() {
         let old = SharedBlockLayout::uniform(7, 2, 2, 1).unwrap();
-        let layout = old.with_auxiliary_outputs(2).unwrap().with_notes(3, 2).unwrap();
+        let outputs = crate::AudioProcessorAuxiliaryOutputContract {
+            buses: [AudioChannelLayout::Mono, AudioChannelLayout::Stereo]
+                .into_iter()
+                .enumerate()
+                .map(
+                    |(index, channel_layout)| crate::AudioProcessorAuxiliaryOutputBusContract {
+                        bus_key: format!("output.{index}"),
+                        channel_layout,
+                    },
+                )
+                .collect(),
+        };
+        let layout = old
+            .with_auxiliary_outputs(7, outputs.channel_count())
+            .unwrap()
+            .with_notes(3, 2)
+            .unwrap();
+        assert_eq!(
+            auxiliary_output_ranges(&outputs, 4).map(|(_, range)| range).collect::<Vec<_>>(),
+            [0..4, 4..12]
+        );
         assert_eq!(layout.main_offset, 0);
         assert_eq!(layout.auxiliary_offset, old.auxiliary_offset);
         assert_eq!(layout.auxiliary_outputs_offset, old.events_offset);
-        assert_eq!(layout.auxiliary_outputs_samples, 28);
+        assert_eq!(layout.auxiliary_outputs_samples, 21);
         assert_eq!(
             layout.events_offset,
-            old.events_offset + 28 * size_of::<f32>()
+            align_up(
+                old.events_offset + 21 * size_of::<f32>(),
+                align_of::<SharedParameterEvent>()
+            )
+            .unwrap()
         );
         assert!(
             layout.note_events_offset
@@ -1595,21 +2141,25 @@ mod note_protocol_tests {
             layout.total_bytes,
             layout.note_ends_offset + 2 * size_of::<SharedNoteEnd>()
         );
-        assert!(old.with_auxiliary_outputs(32).is_err());
-        assert!(old.with_auxiliary_outputs(1).unwrap().with_auxiliary_outputs(1).is_err());
-        assert!(old.with_notes(1, 1).unwrap().with_auxiliary_outputs(1).is_err());
+        assert!(old.with_auxiliary_outputs(7, usize::MAX).is_err());
+        assert!(old.with_auxiliary_outputs(7, 1).unwrap().with_auxiliary_outputs(7, 1).is_err());
+        assert!(old.with_notes(1, 1).unwrap().with_auxiliary_outputs(7, 1).is_err());
+        let too_many = crate::AudioProcessorAuxiliaryOutputContract {
+            buses: vec![outputs.buses[0].clone(); MAX_AUXILIARY_OUTPUT_BUSES + 1],
+        };
+        assert!(validate_auxiliary_outputs(&too_many).is_err());
         assert!(SharedBlockLayout::uniform(usize::MAX / 16, 2, 0, 0)
             .unwrap()
-            .with_auxiliary_outputs(31)
+            .with_auxiliary_outputs(usize::MAX / 16, 62)
             .is_err());
     }
 
     #[test]
     fn current_protocol_note_contract_is_mandatory_in_prepare_and_ready_json() {
         let ready = ReadyWire {
-            schema_version: 25,
+            schema_version: crate::processor_isolation::protocol::PROTOCOL_VERSION,
             result: ReadyResultWire::Ready {
-                musical_time_reference: None,
+                prepared_musical_timeline: None,
                 auxiliary_outputs: Vec::new(),
                 execution_contract: ExecutionContractWire::capture(
                     AudioProcessorExecutionContract::new(
@@ -1639,9 +2189,9 @@ mod note_protocol_tests {
             ready
         );
         let prepare = PrepareWire {
-            musical_time_reference: None,
+            prepared_musical_timeline: None,
             auxiliary_outputs: Vec::new(),
-            schema_version: 25,
+            schema_version: crate::processor_isolation::protocol::PROTOCOL_VERSION,
             native_lane: super::super::native_worker_lane_wire::NativeWorkerLaneWire::capture(None)
                 .unwrap(),
             nonce: "typed-only-test".to_owned(),
@@ -1660,7 +2210,9 @@ mod note_protocol_tests {
             .unwrap(),
             auxiliary_buses: Vec::new(),
             note_input_contract: AudioProcessorNoteInputContract::default(),
+            generated_note_capacity: 0,
             parameter_ids: Vec::new(),
+            parameter_event_capacity: 0,
             sample_rate: 48_000,
             channel_layout: AudioChannelLayout::Mono,
             max_block_frames: 2,

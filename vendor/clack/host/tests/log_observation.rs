@@ -97,6 +97,7 @@ impl<'a> PluginMainThread<'a, EmitterShared<'a>> for EmitterMain<'a> {
         }
         .cast::<clap_sys::ext::log::clap_host_log>();
         assert!(!table.is_null());
+        // SAFETY: The matching log extension table remains live with this host.
         let callback = unsafe { (*table).log }.expect("official log callback");
         for severity in 0..7 {
             // SAFETY: Both owner and exact nul-terminated static string are live.

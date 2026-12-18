@@ -1,8 +1,12 @@
 //! Internal VST3 plugin implementation
+use crate::internal::sdk_enum_i32;
 
 use crate::{
-    audio::{AudioBuffers, AudioBusBuffer, AudioBusConfig, AudioBusLayout, BusAudioBuffers},
-    error::{Error, MusicalTimeError, NativeEventError, Result},
+    audio::{
+        AudioBuffers, AudioBusBuffer, AudioBusConfig, AudioBusLayout, BusAudioBuffers,
+        ProcessMusicalReference, ProcessTempoChange,
+    },
+    error::{Error, MusicalTimeError, NativeEventError, NativeParameterError, Result},
     midi::{MidiChannel, MidiEvent, PluginEvent},
     parameters::{Parameter, ParameterChange},
     plugin::{
@@ -64,12 +68,12 @@ const MAX_OUTPUT_MIDI: usize = 4096;
 /// real polyphony, and bounds a caller that starts notes it never releases.
 const MAX_TRACKED_NOTES: usize = 1024;
 
-/// Cap on parameter changes queued for the next block (see `PluginImpl::pending_param_changes`).
+/// Default pending parameter capacity and maximum legacy editor replay size.
 /// The queue's only drain is `process()`, which returns early while the plugin isn't processing —
 /// so a host whose stream keeps running after `stop_processing`, or one automating parameters
 /// before playback starts, would otherwise grow it forever and then flood a single block with the
 /// whole backlog. The sibling of `MAX_QUEUED_EVENTS` on the MIDI side: pre-reserved so the audio
-/// path never reallocates, and changes past the cap are dropped (and counted).
+/// path never reallocates. Changes past the cap refuse before controller mutation.
 const MAX_PENDING_PARAM_CHANGES: usize = 4096;
 const MIDI_CONTROLLER_COUNT: usize = ControllerNumbers_::kCtrlProgramChange as usize + 1;
 const MIDI_CHANNEL_COUNT: usize = 16;
@@ -82,11 +86,46 @@ const MAX_OUTPUT_PARAMETER_FEEDBACK: usize = 4096;
 /// every other plugin-sized host buffer.
 const MAX_MIDI_MAPPING_BUSES: usize = 32;
 
-/// Cap on parameter values waiting to be mirrored into `IEditController` (see
+/// Default capacity for parameter values waiting to be mirrored into `IEditController` (see
 /// `PluginImpl::deferred_controller_sync`). Bounded so a host that never services the plugin
-/// cannot grow it; when full the oldest value is dropped, because the newest value for a
-/// parameter is the one worth applying.
+/// cannot grow it. Backpressure refuses new input; an earlier accepted value may
+/// belong to a different parameter and must never be evicted.
 const MAX_DEFERRED_CONTROLLER_SYNC: usize = 4096;
+
+fn admit_parameter_change(
+    pending_count: usize,
+    capacity: usize,
+    id: u32,
+    value: f64,
+    sample_offset: i32,
+) -> Result<ParameterChange> {
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return Err(Error::NativeParameter(NativeParameterError::InvalidValue));
+    }
+    if sample_offset < 0 {
+        return Err(Error::NativeParameter(
+            NativeParameterError::InvalidSampleOffset,
+        ));
+    }
+    if pending_count >= capacity {
+        return Err(Error::NativeParameter(NativeParameterError::InputCapacity));
+    }
+    Ok(ParameterChange {
+        id,
+        value,
+        sample_offset,
+    })
+}
+
+pub(crate) fn parameter_staging_growth_bytes(events: usize) -> Result<usize> {
+    use crate::audio::processing_resources::{add, array};
+    let vector = array::<ParameterChange>(events.saturating_sub(MAX_PENDING_PARAM_CHANGES))?;
+    let queue = ArrayQueue::<(u32, f64)>::buffer_layout_for_capacity(
+        events.saturating_sub(MAX_DEFERRED_CONTROLLER_SYNC),
+    )
+    .map_err(|_| Error::NativeParameter(NativeParameterError::ControllerCapacity))?;
+    add(vector, queue.size())
+}
 
 #[derive(Default)]
 struct MidiMappingCache {
@@ -126,12 +165,7 @@ fn midi_mapping_bus_count(reported: i32) -> usize {
     (reported.max(0) as usize).min(MAX_MIDI_MAPPING_BUSES)
 }
 
-#[derive(Clone, Copy)]
-struct ProgramChangeMapping {
-    unit_id: i32,
-    param_id: u32,
-    program_count: i32,
-}
+mod program_routing;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProcessingSampleSize {
@@ -142,8 +176,8 @@ enum ProcessingSampleSize {
 impl ProcessingSampleSize {
     fn symbolic(self) -> i32 {
         match self {
-            Self::F32 => SymbolicSampleSizes_::kSample32 as i32,
-            Self::F64 => SymbolicSampleSizes_::kSample64 as i32,
+            Self::F32 => sdk_enum_i32(SymbolicSampleSizes_::kSample32),
+            Self::F64 => sdk_enum_i32(SymbolicSampleSizes_::kSample64),
         }
     }
 }
@@ -216,7 +250,6 @@ pub struct PluginImpl {
     // Controller-derived routing tables. Both are built outside process() and only read from
     // the callback; `restartComponent` merely records invalidation flags atomically.
     midi_mapping_cache: MidiMappingCache,
-    program_change_cache: Vec<ProgramChangeMapping>,
     dirty_caches: DirtyCaches,
     unit_cache: Mutex<Option<Vec<crate::plugin::PluginUnit>>>,
 
@@ -230,12 +263,8 @@ pub struct PluginImpl {
     // Parameter changes queued by the host (set_parameter / automation) to be fed into the
     // processor's input parameter queue at the start of the next process() block. Serialized
     // with process() by the caller's &mut access, so a plain Vec (no lock) is sufficient.
-    // Pre-reserved to MAX_PENDING_PARAM_CHANGES and capped there — see the constant.
+    // Pre-reserved to the installed automation bound or the standalone default.
     pending_param_changes: Vec<ParameterChange>,
-    // How many parameter changes have been dropped because the queue was full. Reported in the
-    // warning so a host sees a running total rather than one line per lost change.
-    dropped_param_changes: u64,
-
     // Parameter edits the plugin's *own editor* reported via `IComponentHandler::performEdit`,
     // after `process()` has routed them into the processor's input queue. Drained by the host
     // via `get_parameter_changes()` to update its UI. Separate from the raw performEdit sink
@@ -247,7 +276,7 @@ pub struct PluginImpl {
     output_param_feedback: Arc<ArrayQueue<(u32, f64)>>,
     // Parameter values that reached the processor queue from a thread that must not call
     // `IEditController` (the audio callback, via the playback handles). Bounded, lock-free and
-    // drop-oldest; the control-thread service paths drain it into setParamNormalized so the
+    // backpressured; the control-thread service paths drain it into setParamNormalized so the
     // plugin's own editor, get_parameter/format_parameter and saved state track the DSP.
     deferred_controller_sync: ArrayQueue<(u32, f64)>,
 
@@ -313,7 +342,8 @@ struct HostProcessData {
     musical_reference: Option<crate::audio::ProcessMusicalReference>,
     active_note_events: ComWrapper<ActiveNoteEventList>,
     input_param_changes: ComWrapper<ParameterChanges>,
-    output_param_changes: ComWrapper<ParameterChanges>,
+    automation_input: Option<ComWrapper<super::automation_input::AutomationInput>>,
+    output_param_changes: super::automation_output::NativeParameterOutput,
     // Preallocated channel-pointer arrays, built once in prepare_buffers. The audio buffers'
     // addresses are stable after allocation, so process() reuses these instead of rebuilding
     // them every block — keeping the steady-state audio path allocation-free.
@@ -346,6 +376,49 @@ impl<T> TypedSampleBuffers<T> {
 }
 
 impl HostProcessData {
+    fn bind_audio_io(&mut self) {
+        fn rows_ptr<T>(rows: &mut [T]) -> *mut T {
+            if rows.is_empty() {
+                ptr::null_mut()
+            } else {
+                rows.as_mut_ptr()
+            }
+        }
+
+        self.process_data.numInputs = self.input_bus_buffers.len() as i32;
+        self.process_data.numOutputs = self.output_bus_buffers.len() as i32;
+        self.process_data.inputs = rows_ptr(&mut self.input_bus_buffers);
+        self.process_data.outputs = rows_ptr(&mut self.output_bus_buffers);
+        let rows = self
+            .input_bus_buffers
+            .iter_mut()
+            .chain(&mut self.output_bus_buffers);
+        match &mut self.sample_buffers {
+            HostSampleBuffers::F32(samples) => {
+                for (bus, pointers) in rows.zip(
+                    samples
+                        .input_channel_ptrs
+                        .0
+                        .iter_mut()
+                        .chain(&mut samples.output_channel_ptrs.0),
+                ) {
+                    bus.__field0.channelBuffers32 = rows_ptr(pointers);
+                }
+            }
+            HostSampleBuffers::F64(samples) => {
+                for (bus, pointers) in rows.zip(
+                    samples
+                        .input_channel_ptrs
+                        .0
+                        .iter_mut()
+                        .chain(&mut samples.output_channel_ptrs.0),
+                ) {
+                    bus.__field0.channelBuffers64 = rows_ptr(pointers);
+                }
+            }
+        }
+    }
+
     fn visit_owned_storage(
         &self,
         visitor: &mut dyn crate::host_storage::HostStorageVisitor,
@@ -359,7 +432,10 @@ impl HostProcessData {
         }
         visitor.visit(HostStorageRef::com(&self.input_param_changes))?;
         self.input_param_changes.visit_owned_storage(visitor)?;
-        visitor.visit(HostStorageRef::com(&self.output_param_changes))?;
+        if let Some(input) = &self.automation_input {
+            visitor.visit(HostStorageRef::com(input))?;
+            input.visit_owned_storage(visitor)?;
+        }
         self.output_param_changes.visit_owned_storage(visitor)?;
         visitor.visit(HostStorageRef::com(&self.active_note_events))?;
         self.active_note_events.visit_owned_storage(visitor)
@@ -664,16 +740,17 @@ impl HostSampleBuffers {
         }
     }
 
-    fn clear_outputs(&mut self) {
+    fn clear_outputs(&mut self, frames: usize) {
+        // Each native call owns only the prefix described by numSamples.
         match self {
             Self::F32(samples) => {
                 for channel in &mut samples.outputs {
-                    channel.fill(0.0);
+                    channel[..frames].fill(0.0);
                 }
             }
             Self::F64(samples) => {
                 for channel in &mut samples.outputs {
-                    channel.fill(0.0);
+                    channel[..frames].fill(0.0);
                 }
             }
         }
@@ -687,32 +764,12 @@ impl HostSampleBuffers {
     ) {
         match self {
             Self::F32(samples) => {
-                update_bus_silence_flags(&samples.inputs, buses, active, frames, false, |sample| {
+                update_bus_silence_flags(&samples.inputs, buses, active, frames, |sample| {
                     sample.to_bits() == 0
                 })
             }
             Self::F64(samples) => {
-                update_bus_silence_flags(&samples.inputs, buses, active, frames, false, |sample| {
-                    sample.to_bits() == 0
-                })
-            }
-        }
-    }
-
-    fn update_output_silence_flags(
-        &self,
-        buses: &mut [AudioBusBuffers],
-        active: &[bool],
-        frames: usize,
-    ) {
-        match self {
-            Self::F32(samples) => {
-                update_bus_silence_flags(&samples.outputs, buses, active, frames, true, |sample| {
-                    sample.to_bits() == 0
-                })
-            }
-            Self::F64(samples) => {
-                update_bus_silence_flags(&samples.outputs, buses, active, frames, true, |sample| {
+                update_bus_silence_flags(&samples.inputs, buses, active, frames, |sample| {
                     sample.to_bits() == 0
                 })
             }
@@ -858,9 +915,7 @@ fn copy_bus_outputs_to_buses<T: Copy>(
             let count = source
                 .map(|source| clear_count.min(source.len()))
                 .unwrap_or(0);
-            if channel < 64 && bus.silenceFlags & (1u64 << channel) != 0 {
-                destination[start..start + count].fill(0.0);
-            } else if let Some(source) = source {
+            if let Some(source) = source {
                 for (to, from) in destination[start..start + count]
                     .iter_mut()
                     .zip(&source[..count])
@@ -889,12 +944,9 @@ fn update_bus_silence_flags<T>(
     buses: &mut [AudioBusBuffers],
     active: &[bool],
     frames: usize,
-    preserve_plugin_flags: bool,
     is_positive_zero: impl Fn(&T) -> bool,
 ) {
-    // Silence hints are optional. Inferring them only from positive-zero bits
-    // preserves signed-zero samples that native or host silence optimizations
-    // would otherwise replace with +0. Plugin-declared flags remain authoritative.
+    // Only positive zero is equivalent to a channel supplied as silence.
     let mut sample_index = 0usize;
     for (bus_index, bus) in buses.iter_mut().enumerate() {
         let channel_count = bus.numChannels.max(0) as usize;
@@ -913,11 +965,7 @@ fn update_bus_silence_flags<T>(
                 computed |= 1u64 << channel;
             }
         }
-        bus.silenceFlags = if preserve_plugin_flags {
-            (bus.silenceFlags | computed) & channel_mask(bus.numChannels)
-        } else {
-            computed
-        };
+        bus.silenceFlags = computed;
         sample_index += channel_count;
     }
 }
@@ -960,9 +1008,7 @@ fn copy_bus_outputs_to<T: Copy>(
                         .min(destination.len().saturating_sub(start))
                 })
                 .unwrap_or(0);
-            if channel < 64 && bus.silenceFlags & (1u64 << channel) != 0 {
-                destination[start..start + count].fill(0.0);
-            } else if let Some(source) = source {
+            if let Some(source) = source {
                 for (to, from) in destination[start..start + count]
                     .iter_mut()
                     .zip(&source[..count])
@@ -1167,10 +1213,8 @@ impl PluginImpl {
     /// the raw performEdit sink so edits aren't lost.)
     pub fn get_parameter_changes(&self) -> Vec<(u32, f64)> {
         self.drain_deferred_controller_sync();
-        let mut changes = Vec::new();
-        while let Some(change) = self.output_param_feedback.pop() {
-            changes.push(change);
-        }
+        let mut changes: Vec<_> =
+            crate::plugin::queued_output_prefix(&self.output_param_feedback).collect();
         // Both drains take the elements in place rather than `mem::take`-ing the `Vec`: taking it
         // would leave a zero-capacity buffer behind, so the next block's `append` would
         // reallocate — on the audio thread, for the stash.
@@ -1191,41 +1235,22 @@ impl PluginImpl {
         changes
     }
 
-    /// Push a value to the edit controller, tolerating the result codes real plugins return.
-    ///
-    /// The SDK's reference `EditController` answers `kResultTrue` on success and `kResultFalse`
-    /// for an id it doesn't own, which makes the code look like a usable success signal — but
-    /// shipping plugins don't honour it. Dexed (JUCE) returns `kResultFalse` for parameter ids
-    /// 0/1/2 that it then applies correctly, so refusing to apply on a false would break
-    /// automation on real plugins. Log it and carry on; `log` skips the formatting entirely when
-    /// the level is disabled.
-    fn apply_controller_parameter(&self, id: u32, value: f64) {
-        apply_controller_value(&self.controller, id, value)
-    }
-
-    /// Keep `IEditController` in step with a value queued for the processor.
-    ///
-    /// Controller calls belong to the main-thread domain, so a value arriving from the audio
-    /// callback is parked in a bounded queue instead and applied by the next control-thread
-    /// service call. The queue drops its oldest entry when full: the newest value for a
-    /// parameter is the one worth showing.
-    fn mirror_parameter_to_controller(&self, id: u32, value: f64) {
-        if thread::current().id() == self.control_thread {
-            self.apply_controller_parameter(id, value);
-        } else {
-            self.deferred_controller_sync.force_push((id, value));
-        }
-    }
-
     /// Apply parameter values that were queued off the control thread to `IEditController`.
     /// A no-op anywhere but the control thread, so the audio path never reaches the controller.
     fn drain_deferred_controller_sync(&self) {
         if thread::current().id() != self.control_thread {
             return;
         }
-        while let Some((id, value)) = self.deferred_controller_sync.pop() {
-            self.apply_controller_parameter(id, value);
+        service_controller_parameter_prefix(&self.controller, &self.deferred_controller_sync);
+    }
+
+    fn ensure_controller_parameters_ready(&self) -> Result<()> {
+        if !self.deferred_controller_sync.is_empty() {
+            return Err(Error::NativeParameter(
+                NativeParameterError::ControllerPending,
+            ));
         }
+        Ok(())
     }
 
     /// Rebuild whichever controller-derived caches were marked stale off the control thread,
@@ -1246,7 +1271,11 @@ impl PluginImpl {
         if self
             ._host_app
             .consumes_plugin_interface(crate::PluginInterface::UnitInfo)
-            && std::mem::take(&mut self.dirty_caches.program_change)
+            && (std::mem::take(&mut self.dirty_caches.program_change)
+                || self
+                    .component_handler
+                    .as_ref()
+                    .is_some_and(|handler| !handler.program_routes_observed()))
         {
             self.refresh_program_change_cache();
         }
@@ -1260,20 +1289,27 @@ impl PluginImpl {
             return;
         }
         let buses = unsafe {
-            midi_mapping_bus_count(self.component.getBusCount(kEvent as i32, kInput as i32))
-        };
-        let mut cache = MidiMappingCache {
-            buses,
-            assignments: vec![None; buses * MIDI_CHANNEL_COUNT * MIDI_CONTROLLER_COUNT],
+            midi_mapping_bus_count(
+                self.component
+                    .getBusCount(sdk_enum_i32(kEvent), sdk_enum_i32(kInput)),
+            )
         };
         let Some(mapping) = self
             .controller
             .as_ref()
             .and_then(|controller| controller.cast::<IMidiMapping>())
         else {
-            self.midi_mapping_cache = cache;
+            self.midi_mapping_cache = MidiMappingCache::default();
             return;
         };
+        let cache = &mut self.midi_mapping_cache;
+        cache.buses = buses;
+        let count = buses * MIDI_CHANNEL_COUNT * MIDI_CONTROLLER_COUNT;
+        cache
+            .assignments
+            .reserve_exact(count.saturating_sub(cache.assignments.len()));
+        cache.assignments.resize(count, None);
+        cache.assignments.fill(None);
         unsafe {
             for bus in 0..buses {
                 for channel in 0..MIDI_CHANNEL_COUNT {
@@ -1295,71 +1331,33 @@ impl PluginImpl {
                 }
             }
         }
-        self.midi_mapping_cache = cache;
     }
 
-    fn refresh_program_change_cache(&mut self) {
+    fn refresh_program_change_cache(&mut self) -> bool {
         if !self
             ._host_app
             .consumes_plugin_interface(crate::PluginInterface::UnitInfo)
         {
-            return;
+            return true;
         }
-        self.program_change_cache.clear();
-        let Some(controller) = self.controller.as_ref() else {
-            return;
+        let Some(handler) = self.component_handler.as_ref() else {
+            return false;
         };
-        let Some(unit_info) = controller.cast::<IUnitInfo>() else {
-            return;
-        };
-        unsafe {
-            let mut unit_lists = Vec::new();
-            for index in 0..unit_info.getUnitCount() {
-                let mut unit: UnitInfo = std::mem::zeroed();
-                if unit_info.getUnitInfo(index, &mut unit) == kResultOk {
-                    unit_lists.push((unit.id, unit.programListId));
-                }
-            }
-            let mut list_counts = Vec::new();
-            for index in 0..unit_info.getProgramListCount() {
-                let mut list: ProgramListInfo = std::mem::zeroed();
-                if unit_info.getProgramListInfo(index, &mut list) == kResultOk {
-                    list_counts.push((list.id, list.programCount));
-                }
-            }
-            for index in 0..controller.getParameterCount() {
-                let mut parameter: ParameterInfo = std::mem::zeroed();
-                if controller.getParameterInfo(index, &mut parameter) != kResultOk
-                    || parameter.flags & ParameterInfo_::ParameterFlags_::kIsProgramChange == 0
-                {
-                    continue;
-                }
-                let Some((_, list_id)) = unit_lists
-                    .iter()
-                    .find(|(unit_id, _)| *unit_id == parameter.unitId)
-                else {
-                    continue;
-                };
-                let Some((_, program_count)) = list_counts.iter().find(|(id, _)| id == list_id)
-                else {
-                    continue;
-                };
-                if *program_count > 0 {
-                    self.program_change_cache.push(ProgramChangeMapping {
-                        unit_id: parameter.unitId,
-                        param_id: parameter.id,
-                        program_count: *program_count,
-                    });
-                }
+        *self
+            .unit_cache
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = None;
+        match program_routing::refresh(
+            handler,
+            self.controller.as_ref(),
+            &self.bus_activation.event_inputs,
+        ) {
+            Ok(_) => true,
+            Err(error) => {
+                log::warn!("VST3 program routing observation failed: {error}");
+                false
             }
         }
-    }
-
-    fn cached_program_change(&self, unit_id: i32) -> Option<ProgramChangeMapping> {
-        self.program_change_cache
-            .iter()
-            .copied()
-            .find(|mapping| mapping.unit_id == unit_id)
     }
 
     fn bounded_audio_bus_layout(
@@ -1415,7 +1413,7 @@ impl PluginImpl {
                 .getBusArrangement(direction, index, &mut arrangement)
         };
         if status != kResultOk {
-            let direction = if direction == kInput as i32 {
+            let direction = if direction == sdk_enum_i32(kInput) {
                 "input"
             } else {
                 "output"
@@ -1432,7 +1430,7 @@ impl PluginImpl {
         bounds: crate::audio::ProcessingResourceBounds,
     ) -> Result<crate::audio::BusArrangements> {
         let side = |direction: i32| -> Result<Vec<crate::audio::SpeakerArrangement>> {
-            let count = unsafe { self.component.getBusCount(kAudio as i32, direction) };
+            let count = unsafe { self.component.getBusCount(sdk_enum_i32(kAudio), direction) };
             let mut result =
                 crate::audio::processing_resources::vector(bounds.native_buses(count)?)?;
             for index in 0..count {
@@ -1441,8 +1439,8 @@ impl PluginImpl {
             Ok(result)
         };
         Ok(crate::audio::BusArrangements {
-            inputs: side(kInput as i32)?,
-            outputs: side(kOutput as i32)?,
+            inputs: side(sdk_enum_i32(kInput))?,
+            outputs: side(sdk_enum_i32(kOutput))?,
         })
     }
 
@@ -1777,28 +1775,12 @@ impl PluginImpl {
             // Extract plugin info from the factory and component. Keyed on the class that was
             // actually instantiated, so a multi-class factory reports the uid the host can
             // reload (or respawn under isolation) to get this same component back.
-            let info = Self::extract_plugin_info(path, &factory, &component, class_index)?;
-
-            let has_gui = controller.is_some() && {
-                if let Some(ref ctrl) = controller {
-                    let view_type = c"editor".as_ptr();
-                    let view_ptr = ctrl.createView(view_type);
-                    if !view_ptr.is_null() {
-                        // Release the probe view; never call `removed()` on it — that pairs with
-                        // `attached()`, and an unmatched `removed()` crashes some plugins that
-                        // initialize their close state only on attach.
-                        let _ = ComPtr::<IPlugView>::from_raw(view_ptr);
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            };
-
-            let mut updated_info = info;
-            updated_info.has_gui = has_gui;
+            let mut updated_info =
+                Self::extract_plugin_info(path, &factory, &component, class_index)?;
+            // A deferred processor load owns no editor. Creating a probe view
+            // can install UI callbacks on the live processor before state is restored.
+            updated_info.has_gui = preparation == crate::host::PluginLoadPreparation::Eager
+                && probe_editor_view(&controller);
 
             host_app.configure_data_exchange(
                 processor.as_ptr(),
@@ -1842,20 +1824,28 @@ impl PluginImpl {
                 active_notes: Vec::with_capacity(MAX_TRACKED_NOTES),
                 ordinary_note_counts: [0; MIDI_CHANNEL_COUNT * 128],
                 midi_mapping_cache: MidiMappingCache::default(),
-                program_change_cache: Vec::new(),
                 dirty_caches: DirtyCaches::default(),
                 unit_cache: Mutex::new(None),
                 process_data: None,
                 processing_resource_bounds: bounds,
                 load_preparation: preparation,
                 component_handler: Some(component_handler),
-                pending_param_changes: Vec::with_capacity(MAX_PENDING_PARAM_CHANGES),
-                dropped_param_changes: 0,
+                pending_param_changes: Vec::with_capacity(
+                    bounds
+                        .and_then(|value| value.automation)
+                        .map_or(MAX_PENDING_PARAM_CHANGES, |automation| automation.events),
+                ),
                 gui_param_changes_for_host: Arc::new(Mutex::new(Vec::with_capacity(
                     MAX_EDITOR_FEEDBACK,
                 ))),
                 output_param_feedback: Arc::new(ArrayQueue::new(MAX_OUTPUT_PARAMETER_FEEDBACK)),
-                deferred_controller_sync: ArrayQueue::new(MAX_DEFERRED_CONTROLLER_SYNC),
+                deferred_controller_sync: ArrayQueue::new(
+                    bounds
+                        .and_then(|value| value.automation)
+                        .map_or(MAX_DEFERRED_CONTROLLER_SYNC, |automation| {
+                            automation.events.max(MAX_DEFERRED_CONTROLLER_SYNC)
+                        }),
+                ),
                 input_events,
                 output_events,
                 chunk_events: Vec::with_capacity(MAX_QUEUED_EVENTS),
@@ -1964,8 +1954,10 @@ impl PluginImpl {
             let uid = crate::internal::utils::format_class_uid(&class_info.cid);
 
             // Count audio buses
-            let audio_inputs = component.getBusCount(kAudio as i32, kInput as i32) as u32;
-            let audio_outputs = component.getBusCount(kAudio as i32, kOutput as i32) as u32;
+            let audio_inputs =
+                component.getBusCount(sdk_enum_i32(kAudio), sdk_enum_i32(kInput)) as u32;
+            let audio_outputs =
+                component.getBusCount(sdk_enum_i32(kAudio), sdk_enum_i32(kOutput)) as u32;
 
             // Real version + sub-categories via IPluginFactory2 when the factory
             // provides it; left empty (honest) rather than faked when it doesn't.
@@ -2014,8 +2006,10 @@ impl PluginImpl {
             }
 
             // MIDI capability from the presence of event buses, not a guess.
-            let has_midi_input = component.getBusCount(kEvent as i32, kInput as i32) > 0;
-            let has_midi_output = component.getBusCount(kEvent as i32, kOutput as i32) > 0;
+            let has_midi_input =
+                component.getBusCount(sdk_enum_i32(kEvent), sdk_enum_i32(kInput)) > 0;
+            let has_midi_output =
+                component.getBusCount(sdk_enum_i32(kEvent), sdk_enum_i32(kOutput)) > 0;
 
             Ok(PluginInfo {
                 path: path.to_path_buf(),
@@ -2079,9 +2073,9 @@ impl PluginImpl {
     /// Map the configured [`ProcessMode`](crate::plugin::ProcessMode) to the VST3 enum value.
     fn vst_process_mode(&self) -> i32 {
         match self.process_mode {
-            crate::plugin::ProcessMode::Offline => ProcessModes_::kOffline as i32,
-            crate::plugin::ProcessMode::Prefetch => ProcessModes_::kPrefetch as i32,
-            crate::plugin::ProcessMode::Realtime => ProcessModes_::kRealtime as i32,
+            crate::plugin::ProcessMode::Offline => sdk_enum_i32(ProcessModes_::kOffline),
+            crate::plugin::ProcessMode::Prefetch => sdk_enum_i32(ProcessModes_::kPrefetch),
+            crate::plugin::ProcessMode::Realtime => sdk_enum_i32(ProcessModes_::kRealtime),
         }
     }
 
@@ -2117,11 +2111,11 @@ impl PluginImpl {
     unsafe fn select_sample_size(
         processor: &ComPtr<IAudioProcessor>,
     ) -> Result<ProcessingSampleSize> {
-        let sample32 = SymbolicSampleSizes_::kSample32 as i32;
+        let sample32 = sdk_enum_i32(SymbolicSampleSizes_::kSample32);
         if processor.canProcessSampleSize(sample32) == kResultOk {
             return Ok(ProcessingSampleSize::F32);
         }
-        let sample64 = SymbolicSampleSizes_::kSample64 as i32;
+        let sample64 = sdk_enum_i32(SymbolicSampleSizes_::kSample64);
         if processor.canProcessSampleSize(sample64) == kResultOk {
             return Ok(ProcessingSampleSize::F64);
         }
@@ -2227,6 +2221,7 @@ impl PluginImpl {
                     let (inputs, outputs) = Self::activate_default_event_buses(&self.component)?;
                     self.bus_activation.event_inputs = inputs;
                     self.bus_activation.event_outputs = outputs;
+                    self.refresh_program_change_cache();
                 }
                 if let Some(bounds) = self.processing_resource_bounds {
                     reconcile_audio_bus_activation_with_bounds(
@@ -2279,7 +2274,15 @@ impl PluginImpl {
                 musical_reference: None,
                 active_note_events: ComWrapper::new(ActiveNoteEventList::new()),
                 input_param_changes: ComWrapper::new(ParameterChanges::default()),
-                output_param_changes: ComWrapper::new(ParameterChanges::default()),
+                automation_input: self
+                    .processing_resource_bounds
+                    .and_then(|bounds| bounds.automation)
+                    .map(super::automation_input::AutomationInput::new)
+                    .transpose()?,
+                output_param_changes: super::automation_output::NativeParameterOutput::new(
+                    self.processing_resource_bounds
+                        .and_then(|bounds| bounds.automation_output),
+                )?,
             });
 
             // Initialize process context
@@ -2344,11 +2347,7 @@ impl PluginImpl {
                 .as_com_ref::<IParameterChanges>()
                 .map(|ptr| ptr.as_ptr())
                 .unwrap_or(ptr::null_mut());
-            data.process_data.outputParameterChanges = data
-                .output_param_changes
-                .as_com_ref::<IParameterChanges>()
-                .map(|ptr| ptr.as_ptr())
-                .unwrap_or(ptr::null_mut());
+            data.process_data.outputParameterChanges = data.output_param_changes.as_ptr();
 
             // Prepare buffers
             self.prepare_buffers(&mut data)?;
@@ -2360,8 +2359,12 @@ impl PluginImpl {
 
     /// Prepare audio buffers based on plugin bus configuration
     unsafe fn prepare_buffers(&mut self, data: &mut HostProcessData) -> Result<()> {
-        let input_bus_count = self.component.getBusCount(kAudio as i32, kInput as i32);
-        let output_bus_count = self.component.getBusCount(kAudio as i32, kOutput as i32);
+        let input_bus_count = self
+            .component
+            .getBusCount(sdk_enum_i32(kAudio), sdk_enum_i32(kInput));
+        let output_bus_count = self
+            .component
+            .getBusCount(sdk_enum_i32(kAudio), sdk_enum_i32(kOutput));
         data.input_bus_buffers.clear();
         data.output_bus_buffers.clear();
         if let Some(bounds) = self.processing_resource_bounds {
@@ -2376,7 +2379,7 @@ impl PluginImpl {
             let mut bus_info: BusInfo = std::mem::zeroed();
             if self
                 .component
-                .getBusInfo(kAudio as i32, direction, bus_idx, &mut bus_info)
+                .getBusInfo(sdk_enum_i32(kAudio), direction, bus_idx, &mut bus_info)
                 == kResultOk
             {
                 return bus_info.channelCount.max(0);
@@ -2397,7 +2400,7 @@ impl PluginImpl {
 
         for bus_idx in 0..input_bus_count {
             let mut bus: AudioBusBuffers = std::mem::zeroed();
-            bus.numChannels = channel_count(kInput as i32, bus_idx);
+            bus.numChannels = channel_count(sdk_enum_i32(kInput), bus_idx);
             if let Some(bounds) = self.processing_resource_bounds {
                 let count = bus.numChannels.max(0) as usize;
                 bounds.channels(count)?;
@@ -2408,7 +2411,7 @@ impl PluginImpl {
         }
         for bus_idx in 0..output_bus_count {
             let mut bus: AudioBusBuffers = std::mem::zeroed();
-            bus.numChannels = channel_count(kOutput as i32, bus_idx);
+            bus.numChannels = channel_count(sdk_enum_i32(kOutput), bus_idx);
             if let Some(bounds) = self.processing_resource_bounds {
                 let count = bus.numChannels.max(0) as usize;
                 bounds.channels(count)?;
@@ -2417,9 +2420,6 @@ impl PluginImpl {
             }
             data.output_bus_buffers.push(bus);
         }
-
-        data.process_data.numInputs = data.input_bus_buffers.len() as i32;
-        data.process_data.numOutputs = data.output_bus_buffers.len() as i32;
 
         match &mut data.sample_buffers {
             HostSampleBuffers::F32(samples) => {
@@ -2441,28 +2441,6 @@ impl PluginImpl {
                         &self.bus_activation.audio_outputs,
                     )
                 };
-                for (bus, pointers) in data
-                    .input_bus_buffers
-                    .iter_mut()
-                    .zip(&mut samples.input_channel_ptrs.0)
-                {
-                    bus.__field0.channelBuffers32 = if pointers.is_empty() {
-                        ptr::null_mut()
-                    } else {
-                        pointers.as_mut_ptr()
-                    };
-                }
-                for (bus, pointers) in data
-                    .output_bus_buffers
-                    .iter_mut()
-                    .zip(&mut samples.output_channel_ptrs.0)
-                {
-                    bus.__field0.channelBuffers32 = if pointers.is_empty() {
-                        ptr::null_mut()
-                    } else {
-                        pointers.as_mut_ptr()
-                    };
-                }
             }
             HostSampleBuffers::F64(samples) => {
                 *samples = if let Some(bounds) = self.processing_resource_bounds {
@@ -2483,41 +2461,9 @@ impl PluginImpl {
                         &self.bus_activation.audio_outputs,
                     )
                 };
-                for (bus, pointers) in data
-                    .input_bus_buffers
-                    .iter_mut()
-                    .zip(&mut samples.input_channel_ptrs.0)
-                {
-                    bus.__field0.channelBuffers64 = if pointers.is_empty() {
-                        ptr::null_mut()
-                    } else {
-                        pointers.as_mut_ptr()
-                    };
-                }
-                for (bus, pointers) in data
-                    .output_bus_buffers
-                    .iter_mut()
-                    .zip(&mut samples.output_channel_ptrs.0)
-                {
-                    bus.__field0.channelBuffers64 = if pointers.is_empty() {
-                        ptr::null_mut()
-                    } else {
-                        pointers.as_mut_ptr()
-                    };
-                }
             }
         }
-
-        data.process_data.inputs = if data.input_bus_buffers.is_empty() {
-            ptr::null_mut()
-        } else {
-            data.input_bus_buffers.as_mut_ptr()
-        };
-        data.process_data.outputs = if data.output_bus_buffers.is_empty() {
-            ptr::null_mut()
-        } else {
-            data.output_bus_buffers.as_mut_ptr()
-        };
+        data.bind_audio_io();
 
         log::debug!(
             "Prepared buffers: {} input buses, {} output buses, {} input channels, {} output channels",
@@ -2553,6 +2499,9 @@ impl PluginImpl {
             .map_err(|_| CaptureError::PoisonedBuffer)?
         {
             return Err(CaptureError::PendingParameterDelivery);
+        }
+        if !self.deferred_controller_sync.is_empty() {
+            return Err(CaptureError::PendingControllerSynchronization);
         }
         let header = crate::plugin::STATE_SNAPSHOT_HEADER_SIZE;
         if !(header..=crate::plugin::MAX_STATE_SNAPSHOT_BYTES).contains(&state_limit) {
@@ -2639,6 +2588,9 @@ impl PluginImpl {
                 });
             }
         }
+        if !self.deferred_controller_sync.is_empty() {
+            return Err(CaptureError::PendingControllerSynchronization);
+        }
         crate::plugin::encode_configuration_capture_into(
             &mut output,
             &component_stream,
@@ -2711,7 +2663,6 @@ impl PluginInternal for PluginImpl {
         visitor.visit(HostStorageRef::vector(
             &self.midi_mapping_cache.assignments,
         )?)?;
-        visitor.visit(HostStorageRef::vector(&self.program_change_cache)?)?;
         visitor.visit(HostStorageRef::vector(&self.pending_param_changes)?)?;
         let units = self
             .unit_cache
@@ -2804,12 +2755,14 @@ impl PluginInternal for PluginImpl {
         let editor = PluginEditorFields {
             controller: &self.controller,
             component_handler: &self.component_handler,
+            event_inputs: &self.bus_activation.event_inputs,
             native_editor_owner: self.native_editor_owner,
             plugin_view: &mut self.plugin_view,
             editor_scale_factor: &mut self.editor_scale_factor,
             plug_frame: &self.plug_frame,
             editor_resize: &self.editor_resize,
             deferred_controller_sync: &self.deferred_controller_sync,
+            output_param_feedback: &self.output_param_feedback,
             host_app: &self._host_app,
             control_thread: self.control_thread,
             #[cfg(target_os = "linux")]
@@ -2819,6 +2772,7 @@ impl PluginInternal for PluginImpl {
         };
         let processor = PluginProcessFields {
             processor: &self.processor,
+            midi_mapping: &self.midi_mapping_cache,
             is_active: self.is_active,
             is_processing: self.is_processing,
             sample_rate: self.sample_rate,
@@ -2858,6 +2812,10 @@ impl PluginInternal for PluginImpl {
             .install_musical_timeline_context(context, reference)
     }
 
+    fn set_process_cycle(&mut self, music: Option<[f64; 2]>) -> Result<()> {
+        self.process_fields().install_process_cycle(music)
+    }
+
     fn set_parameter(&mut self, id: u32, value: f64) -> Result<()> {
         self.set_parameter_at(id, value, 0)
     }
@@ -2882,26 +2840,21 @@ impl PluginInternal for PluginImpl {
         // through `AudioHandle`/`RtControl` (or a mapped MIDI controller) is reflected by the
         // plugin's own editor, `get_parameter`, `format_parameter` and saved state — deferred
         // to the control thread when it arrives from the audio callback.
-        self.mirror_parameter_to_controller(id, value);
-        if self.pending_param_changes.len() >= MAX_PENDING_PARAM_CHANGES {
-            // Only reachable when nothing is draining the queue (the plugin isn't
-            // processing), so the dropped change would have arrived as part of a stale flood
-            // anyway. The controller half above still ran, so the plugin's own display
-            // stays correct.
-            self.dropped_param_changes += 1;
-            log::warn!(
-                "dropping parameter change for {id}, queue full at \
-                     {MAX_PENDING_PARAM_CHANGES} (is the plugin processing?); \
-                     {} dropped so far",
-                self.dropped_param_changes
-            );
-            return Ok(());
-        }
-        self.pending_param_changes.push(ParameterChange {
+        let change = admit_parameter_change(
+            self.pending_param_changes.len(),
+            self.pending_param_changes.capacity(),
             id,
             value,
             sample_offset,
-        });
+        )?;
+        // Reserve both existing inputs before any native setter. Main-thread
+        // values enter the same FIFO, so reentrant suffixes cannot overwrite
+        // a newer direct edit with an older mirror after this call returns.
+        self.deferred_controller_sync
+            .push((id, value))
+            .map_err(|_| Error::NativeParameter(NativeParameterError::ControllerCapacity))?;
+        self.pending_param_changes.push(change);
+        self.drain_deferred_controller_sync();
         Ok(())
     }
 
@@ -2937,9 +2890,13 @@ impl PluginInternal for PluginImpl {
     }
 
     fn get_parameter(&self, id: u32) -> Result<f64> {
+        self.ensure_control_thread("controller parameter query")?;
         self.drain_deferred_controller_sync();
+        self.ensure_controller_parameters_ready()?;
         if let Some(ref controller) = self.controller {
-            unsafe { Ok(controller.getParamNormalized(id)) }
+            let value = unsafe { controller.getParamNormalized(id) };
+            self.ensure_controller_parameters_ready()?;
+            Ok(value)
         } else {
             Err(Error::InterfaceError("No controller available".to_string()))
         }
@@ -3004,6 +2961,7 @@ impl PluginInternal for PluginImpl {
     ) -> Result<usize> {
         self.ensure_control_thread("bounded parameter metadata")?;
         self.drain_deferred_controller_sync();
+        self.ensure_controller_parameters_ready()?;
         let Some(controller) = self.controller.as_ref() else {
             return Ok(0);
         };
@@ -3029,12 +2987,15 @@ impl PluginInternal for PluginImpl {
                 visitor(dense, frame.observation());
                 dense += 1;
             }
+            self.ensure_controller_parameters_ready()?;
             Ok(dense)
         }
     }
 
     fn get_all_parameters(&self) -> Result<Vec<Parameter>> {
+        self.ensure_control_thread("controller parameter census")?;
         self.drain_deferred_controller_sync();
+        self.ensure_controller_parameters_ready()?;
         let mut params = Vec::new();
 
         if let Some(ref controller) = self.controller {
@@ -3069,15 +3030,19 @@ impl PluginInternal for PluginImpl {
             }
         }
 
+        self.ensure_controller_parameters_ready()?;
         Ok(params)
     }
 
     fn format_parameter(&self, id: u32, normalized: f64) -> Result<String> {
+        self.ensure_control_thread("controller parameter formatting")?;
         self.drain_deferred_controller_sync();
+        self.ensure_controller_parameters_ready()?;
         if let Some(ref controller) = self.controller {
             unsafe {
                 let mut buf: String128 = std::mem::zeroed();
                 if controller.getParamStringByValue(id, normalized, &mut buf) == kResultOk {
+                    self.ensure_controller_parameters_ready()?;
                     return Ok(crate::internal::utils::vst_string_to_string(&buf));
                 }
             }
@@ -3097,27 +3062,35 @@ impl PluginInternal for PluginImpl {
     fn observe_audio_buses_bounded<'a>(
         &self,
         frame: &'a mut crate::audio::AudioBusQueryFrame,
+        mut titles: Option<&mut crate::audio::AudioBusTitleVisitor<'_>>,
     ) -> std::result::Result<
         crate::audio::AudioBusObservationRef<'a>,
         crate::audio::AudioBusObservationError,
     > {
         use crate::audio::{
-            AudioBusObservationError as Stage, AudioBusRole, NativeAudioBusConstraint,
-            SpeakerArrangement, MAX_OBSERVED_AUDIO_BUSES,
+            AudioBusObservationError as Stage, AudioBusRole, BusDirection,
+            NativeAudioBusConstraint, SpeakerArrangement, MAX_OBSERVED_AUDIO_BUSES,
         };
-        if self.is_processing {
+        if self.is_processing && titles.is_none() {
             return Err(Stage::Metadata(Error::Other(
                 "cannot query native bus metadata while processing".to_owned(),
             )));
         }
         self.ensure_control_thread("native audio-bus metadata")
             .map_err(Stage::Metadata)?;
-        let metadata = |direction: i32,
-                        info: &mut BusInfo,
-                        rows: &mut [NativeAudioBusConstraint; MAX_OBSERVED_AUDIO_BUSES]|
+        let mut metadata = |direction: BusDirection,
+                            info: &mut BusInfo,
+                            rows: &mut [NativeAudioBusConstraint; MAX_OBSERVED_AUDIO_BUSES]|
          -> Result<usize> {
+            let native_direction = match direction {
+                BusDirection::Input => sdk_enum_i32(kInput),
+                BusDirection::Output => sdk_enum_i32(kOutput),
+            };
             // SAFETY: live control-owner component and direction-local native index.
-            let count = unsafe { self.component.getBusCount(kAudio as i32, direction) };
+            let count = unsafe {
+                self.component
+                    .getBusCount(sdk_enum_i32(kAudio), native_direction)
+            };
             if !(0..=MAX_OBSERVED_AUDIO_BUSES as i32).contains(&count) {
                 return Err(Error::InterfaceError(
                     "native audio-bus count exceeds the limit".to_owned(),
@@ -3128,11 +3101,11 @@ impl PluginInternal for PluginImpl {
                 *info = unsafe { std::mem::zeroed() };
                 let status = unsafe {
                     self.component
-                        .getBusInfo(kAudio as i32, direction, index, info)
+                        .getBusInfo(sdk_enum_i32(kAudio), native_direction, index, info)
                 };
                 if status != kResultOk
-                    || info.mediaType != kAudio as i32
-                    || info.direction != direction
+                    || info.mediaType != sdk_enum_i32(kAudio)
+                    || info.direction != native_direction
                     || info.channelCount <= 0
                 {
                     return Err(Error::InterfaceError(format!(
@@ -3140,8 +3113,8 @@ impl PluginInternal for PluginImpl {
                     )));
                 }
                 let role = match info.busType {
-                    value if value == BusTypes_::kMain as i32 => AudioBusRole::Main,
-                    value if value == BusTypes_::kAux as i32 => AudioBusRole::Auxiliary,
+                    value if value == sdk_enum_i32(BusTypes_::kMain) => AudioBusRole::Main,
+                    value if value == sdk_enum_i32(BusTypes_::kAux) => AudioBusRole::Auxiliary,
                     _ => {
                         return Err(Error::InterfaceError(
                             "unknown native audio-bus role".to_owned(),
@@ -3152,17 +3125,24 @@ impl PluginInternal for PluginImpl {
                     role,
                     channel_count: info.channelCount as usize,
                 };
-                // Names/default-active flags have no retained constraint consumer.
-                // Omitting their local conversion changes no native call or error.
+                if let Some(visitor) = titles.as_deref_mut() {
+                    visitor(direction, index as usize, &info.name);
+                }
             }
             Ok(count as usize)
         };
-        frame.native_input_count =
-            metadata(kInput as i32, &mut frame.info, &mut frame.native_inputs)
-                .map_err(Stage::Metadata)?;
-        frame.native_output_count =
-            metadata(kOutput as i32, &mut frame.info, &mut frame.native_outputs)
-                .map_err(Stage::Metadata)?;
+        frame.native_input_count = metadata(
+            BusDirection::Input,
+            &mut frame.info,
+            &mut frame.native_inputs,
+        )
+        .map_err(Stage::Metadata)?;
+        frame.native_output_count = metadata(
+            BusDirection::Output,
+            &mut frame.info,
+            &mut frame.native_outputs,
+        )
+        .map_err(Stage::Metadata)?;
 
         // The second stage is exactly the current ProcessData and retained ACKs;
         // it must not issue another native count, Info or activation call.
@@ -3203,7 +3183,7 @@ impl PluginInternal for PluginImpl {
                             rows: &mut [SpeakerArrangement; MAX_OBSERVED_AUDIO_BUSES]|
          -> Result<usize> {
             // This is the original fresh census, independent of both earlier extents.
-            let count = unsafe { self.component.getBusCount(kAudio as i32, direction) };
+            let count = unsafe { self.component.getBusCount(sdk_enum_i32(kAudio), direction) };
             if !(0..=MAX_OBSERVED_AUDIO_BUSES as i32).contains(&count) {
                 return Err(Error::InterfaceError(
                     "audio-bus arrangement count exceeds the limit".to_owned(),
@@ -3214,10 +3194,11 @@ impl PluginInternal for PluginImpl {
             }
             Ok(count as usize)
         };
-        frame.input_arrangement_count = arrangements(kInput as i32, &mut frame.input_arrangements)
-            .map_err(Stage::Arrangements)?;
+        frame.input_arrangement_count =
+            arrangements(sdk_enum_i32(kInput), &mut frame.input_arrangements)
+                .map_err(Stage::Arrangements)?;
         frame.output_arrangement_count =
-            arrangements(kOutput as i32, &mut frame.output_arrangements)
+            arrangements(sdk_enum_i32(kOutput), &mut frame.output_arrangements)
                 .map_err(Stage::Arrangements)?;
         Ok(frame.observation())
     }
@@ -3232,10 +3213,14 @@ impl PluginInternal for PluginImpl {
         }
         self.ensure_control_thread("native audio-bus metadata")?;
         let component = &self.component;
+        // Before setup, these scalar widths describe what we may need to negotiate.
+        // Bus counts still bound the inventory. Buffer construction checks the
+        // negotiated widths independently before allocating sample storage.
+        let prepared_bounds = self.applied_setup.and(self.processing_resource_bounds);
         let mut total = 0;
         let mut side = |direction: i32| -> Result<Vec<NativeAudioBusInfo>> {
             // SAFETY: live owning-thread component; output storage is valid for the SDK call.
-            let count = unsafe { component.getBusCount(kAudio as i32, direction) };
+            let count = unsafe { component.getBusCount(sdk_enum_i32(kAudio), direction) };
             if let Some(bounds) = self.processing_resource_bounds {
                 bounds.native_buses(count)?;
             }
@@ -3249,10 +3234,11 @@ impl PluginInternal for PluginImpl {
                 // SAFETY: BusInfo is an SDK POD output structure.
                 let mut info: BusInfo = unsafe { std::mem::zeroed() };
                 // SAFETY: bounded native index and valid BusInfo output pointer.
-                let status =
-                    unsafe { component.getBusInfo(kAudio as i32, direction, index, &mut info) };
+                let status = unsafe {
+                    component.getBusInfo(sdk_enum_i32(kAudio), direction, index, &mut info)
+                };
                 if status != kResultOk
-                    || info.mediaType != kAudio as i32
+                    || info.mediaType != sdk_enum_i32(kAudio)
                     || info.direction != direction
                     || info.channelCount <= 0
                 {
@@ -3261,15 +3247,15 @@ impl PluginInternal for PluginImpl {
                     )));
                 }
                 let role = match info.busType {
-                    value if value == BusTypes_::kMain as i32 => AudioBusRole::Main,
-                    value if value == BusTypes_::kAux as i32 => AudioBusRole::Auxiliary,
+                    value if value == sdk_enum_i32(BusTypes_::kMain) => AudioBusRole::Main,
+                    value if value == sdk_enum_i32(BusTypes_::kAux) => AudioBusRole::Auxiliary,
                     _ => {
                         return Err(Error::InterfaceError(
                             "unknown native audio-bus role".to_string(),
                         ))
                     }
                 };
-                if let Some(bounds) = self.processing_resource_bounds {
+                if let Some(bounds) = prepared_bounds {
                     let channels = info.channelCount as usize;
                     bounds.channels(channels)?;
                     total = crate::audio::processing_resources::add(total, channels)?;
@@ -3285,8 +3271,8 @@ impl PluginInternal for PluginImpl {
             Ok(result)
         };
         Ok(NativeAudioBusInfoSet {
-            inputs: side(kInput as i32)?,
-            outputs: side(kOutput as i32)?,
+            inputs: side(sdk_enum_i32(kInput))?,
+            outputs: side(sdk_enum_i32(kOutput))?,
         })
     }
 
@@ -3326,7 +3312,28 @@ impl PluginInternal for PluginImpl {
         events: &[PluginEvent],
     ) -> Result<()> {
         self.process_fields()
-            .process_checked_note_buffers(buffers, events)
+            .process_checked_note_buffers(buffers, events, &[], None)
+    }
+
+    fn process_bus_audio_with_tempo_changes(
+        &mut self,
+        buffers: &mut BusAudioBuffers,
+        notes: Option<&[PluginEvent]>,
+        changes: &[ProcessTempoChange],
+    ) -> Result<()> {
+        self.process_fields()
+            .process_tempo_buffers(buffers, notes, changes, None)
+    }
+
+    fn process_bus_audio_visiting_output_events(
+        &mut self,
+        buffers: &mut BusAudioBuffers,
+        notes: Option<&[PluginEvent]>,
+        changes: &[ProcessTempoChange],
+        output: &mut dyn FnMut(PluginEvent) -> bool,
+    ) -> Result<()> {
+        self.process_fields()
+            .process_tempo_buffers(buffers, notes, changes, Some(output))
     }
 
     fn audio_bus_layout(&self) -> Result<AudioBusLayout> {
@@ -3437,7 +3444,7 @@ impl PluginInternal for PluginImpl {
         use crate::audio::SpeakerArrangement;
         unsafe {
             let read = |dir: i32| -> Result<Vec<SpeakerArrangement>> {
-                let count = self.component.getBusCount(kAudio as i32, dir);
+                let count = self.component.getBusCount(sdk_enum_i32(kAudio), dir);
                 let mut arrangements = Vec::with_capacity(count.max(0) as usize);
                 for index in 0..count {
                     arrangements.push(self.query_audio_bus_arrangement(dir, index)?);
@@ -3445,8 +3452,8 @@ impl PluginInternal for PluginImpl {
                 Ok(arrangements)
             };
             Ok(crate::audio::BusArrangements {
-                inputs: read(kInput as i32)?,
-                outputs: read(kOutput as i32)?,
+                inputs: read(sdk_enum_i32(kInput))?,
+                outputs: read(sdk_enum_i32(kOutput))?,
             })
         }
     }
@@ -3557,7 +3564,7 @@ impl PluginInternal for PluginImpl {
             if thread::current().id() != self.control_thread {
                 return Err(Error::NativeEvent(NativeEventError::WrongThread));
             }
-            return activate_checked_event_bus(
+            activate_checked_event_bus(
                 &self.component,
                 &self._host_app,
                 &mut self.bus_activation,
@@ -3565,16 +3572,20 @@ impl PluginInternal for PluginImpl {
                 direction,
                 bus_index,
                 active,
-            );
+            )?;
+            if direction == BusDirection::Input {
+                self.refresh_program_change_cache();
+            }
+            return Ok(());
         }
         // VST3 bus activation requires the component inactive (it's a setup-time operation).
         let media = match media_type {
-            MediaType::Audio => kAudio as i32,
-            MediaType::Event => kEvent as i32,
+            MediaType::Audio => sdk_enum_i32(kAudio),
+            MediaType::Event => sdk_enum_i32(kEvent),
         };
         let dir = match direction {
-            BusDirection::Input => kInput as i32,
-            BusDirection::Output => kOutput as i32,
+            BusDirection::Input => sdk_enum_i32(kInput),
+            BusDirection::Output => sdk_enum_i32(kOutput),
         };
         unsafe {
             let count = self.component.getBusCount(media, dir);
@@ -3743,22 +3754,17 @@ impl PluginInternal for PluginImpl {
                         );
                     }
 
-                    // Otherwise use the root unit's IUnitInfo program-change parameter. A MIDI
-                    // channel cannot be mapped to a unit generically, so this compatibility path
-                    // targets the conventional root unit regardless of channel.
-                    if let Some(mapping) = units.then(|| self.cached_program_change(0)).flatten() {
-                        let index = program as i32;
-                        if index < mapping.program_count {
-                            let value = if mapping.program_count > 1 {
-                                index as f64 / (mapping.program_count - 1) as f64
-                            } else {
-                                0.0
-                            };
-                            self.queue_processor_parameter_at(
-                                mapping.param_id,
-                                value,
-                                sample_offset,
-                            )?;
+                    if units {
+                        let routes = self.program_change_routes()?;
+                        if let Some((id, value)) = routes
+                            .target(0, channel.as_index() as i16)
+                            .and_then(|target| {
+                                target
+                                    .normalized(u32::from(program))
+                                    .map(|value| (target.param_id, value))
+                            })
+                        {
+                            self.queue_processor_parameter_at(id, value, sample_offset)?;
                         }
                     }
                     return Ok(());
@@ -3930,12 +3936,32 @@ impl PluginInternal for PluginImpl {
         })
     }
 
+    fn pending_controller_parameter_input(&self) -> Result<bool> {
+        self.ensure_control_thread("controller input observation")?;
+        Ok(!self.deferred_controller_sync.is_empty())
+    }
+
+    fn initial_parameter_source(
+        &self,
+        cohort: crate::plugin::RestartCohort,
+        saved_references_absent: bool,
+    ) -> std::result::Result<
+        crate::plugin::NativeEditorEventSourceStatus,
+        crate::initial_parameter_input::InitialParameterHandoffError,
+    > {
+        self.component_handler
+            .as_ref()
+            .ok_or(crate::initial_parameter_input::InitialParameterHandoffError::Unsupported)?
+            .initial_parameter_source(cohort, saved_references_absent)
+    }
+
     fn handoff_initial_parameter_input(
         &mut self,
         cohort: crate::plugin::RestartCohort,
         source: crate::plugin::NativeEditorEventSourceStatus,
         values: &[crate::initial_parameter_input::InitialParameterValue],
         grant: crate::initial_parameter_input::InitialParameterStorage,
+        saved_references_absent: bool,
     ) -> std::result::Result<(), crate::initial_parameter_input::InitialParameterHandoffError> {
         use crate::initial_parameter_input::InitialParameterHandoffError as Failure;
         if thread::current().id() != self.control_thread {
@@ -3944,21 +3970,21 @@ impl PluginInternal for PluginImpl {
         if !self.pending_param_changes.is_empty() {
             return Err(Failure::InputPending);
         }
-        if cohort.flags().bits() & 16 != 0
-            && (self
-                ._host_app
-                .consumes_plugin_interface(crate::PluginInterface::MidiMapping)
-                || self
-                    ._host_app
-                    .consumes_plugin_interface(crate::PluginInterface::UnitInfo))
-        {
+        if cohort.flags().param_titles_changed() && !self.refresh_program_change_cache() {
             return Err(Failure::CohortChanged);
         }
         let data = self.process_data.as_ref().ok_or(Failure::Unsupported)?;
         self.component_handler
             .as_ref()
             .ok_or(Failure::Unsupported)?
-            .handoff_initial_parameters(&data.input_param_changes, cohort, source, values, grant)
+            .handoff_initial_parameters_with_reference_policy(
+                &data.input_param_changes,
+                cohort,
+                source,
+                values,
+                grant,
+                saved_references_absent,
+            )
     }
 
     fn observe_editor_source_bounded(
@@ -4039,6 +4065,23 @@ impl PluginInternal for PluginImpl {
             .map(|handler| handler.pending_restart_cohort())
     }
 
+    fn audio_bus_title_revision(&self) -> Option<u64> {
+        Some(self.component_handler.as_ref()?.audio_bus_title_revision())
+    }
+
+    fn note_expression_revision(&self) -> Result<Option<u64>> {
+        let revision = self
+            .component_handler
+            .as_ref()
+            .map(|handler| handler.note_expression_revision());
+        if revision == Some(u64::MAX) {
+            return Err(Error::Other(
+                "VST3 Note Expression revision exhausted".into(),
+            ));
+        }
+        Ok(revision)
+    }
+
     fn capture_restart_source_witness(
         &self,
     ) -> std::result::Result<crate::plugin::RestartSourceWitness, crate::plugin::RestartSourceError>
@@ -4052,18 +4095,8 @@ impl PluginInternal for PluginImpl {
             .as_ref()
             .ok_or(Failure::Unsupported)?
             .capture_restart_source_witness(self.native_editor_owner)?;
-        // Gate the actual captured kind, not an earlier racy raw-cohort peek.
-        // These consumers require their original cache invalidation service.
-        if witness.cohort().flags().bits() == 16
-            && (self
-                ._host_app
-                .consumes_plugin_interface(crate::PluginInterface::MidiMapping)
-                || self
-                    ._host_app
-                    .consumes_plugin_interface(crate::PluginInterface::UnitInfo))
-        {
-            return Err(Failure::Unsupported);
-        }
+        // The mutable settlement verifies the current program directory before
+        // retiring a title/parameter-information cohort.
         Ok(witness)
     }
 
@@ -4081,15 +4114,7 @@ impl PluginInternal for PluginImpl {
         if witness.owner() != self.native_editor_owner {
             return Err(Failure::Conflict);
         }
-        // No retirement may bypass enabled MIDI/program-unit cache consumers.
-        if witness.cohort().flags().bits() == 16
-            && (self
-                ._host_app
-                .consumes_plugin_interface(crate::PluginInterface::MidiMapping)
-                || self
-                    ._host_app
-                    .consumes_plugin_interface(crate::PluginInterface::UnitInfo))
-        {
+        if witness.cohort().flags().param_titles_changed() && !self.refresh_program_change_cache() {
             return Err(Failure::Unsupported);
         }
         self.component_handler
@@ -4100,6 +4125,25 @@ impl PluginInternal for PluginImpl {
 
     fn retire_restart_cohort(&mut self, expected: crate::plugin::RestartCohort) -> Result<bool> {
         self.ensure_control_thread("native restart cohort retirement")?;
+        if self.pending_restart_cohort() != Some(expected) {
+            return Ok(false);
+        }
+        let flags = expected.flags();
+        if flags.midi_cc_assignment_changed()
+            || flags.param_id_mapping_changed()
+            || flags.io_changed()
+        {
+            self.refresh_midi_mapping_cache();
+        }
+        if (flags.midi_cc_assignment_changed()
+            || flags.param_id_mapping_changed()
+            || flags.param_titles_changed()
+            || flags.io_changed())
+            && !self.refresh_program_change_cache()
+        {
+            return Ok(false);
+        }
+        // A callback during enumeration represents a new cohort and cannot be retired here.
         Ok(self
             .component_handler
             .as_ref()
@@ -4120,16 +4164,19 @@ impl PluginInternal for PluginImpl {
             .as_ref()
             .map(|h| h.take_restart_flags())
             .unwrap_or_default();
-        let bits = flags.bits();
         // `restartComponent` can arrive on any thread, and rebuilding these tables is a burst of
-        // main-thread-domain controller calls (the MIDI map alone is buses × 16 × 130 of them).
+        // main-thread-domain controller calls (including the MIDI assignment table).
         // So record what went stale and let the control thread rebuild.
-        if bits & RestartFlags_::kMidiCCAssignmentChanged != 0 {
-            self.dirty_caches.midi_mapping = true;
-        }
-        if bits & (RestartFlags_::kParamIDMappingChanged | RestartFlags_::kParamTitlesChanged) != 0
+        if flags.midi_cc_assignment_changed()
+            || flags.param_id_mapping_changed()
+            || flags.io_changed()
         {
             self.dirty_caches.midi_mapping = true;
+        }
+        if flags.midi_cc_assignment_changed()
+            || flags.param_id_mapping_changed()
+            || flags.param_titles_changed()
+        {
             self.dirty_caches.program_change = true;
         }
         self.service_control_thread_caches();
@@ -4226,11 +4273,7 @@ impl PluginInternal for PluginImpl {
     }
 
     fn take_output_events(&self) -> Vec<PluginEvent> {
-        let mut out = Vec::new();
-        while let Some(event) = self.output_events_owned.pop() {
-            out.push(event);
-        }
-        out
+        crate::plugin::queued_output_prefix(&self.output_events_owned).collect()
     }
 
     fn output_midi_handle(&self) -> Option<crate::plugin::OutputMidiConsumer> {
@@ -4262,6 +4305,15 @@ impl PluginInternal for PluginImpl {
         self.checked_midi_cc_to_parameter(bus, channel, cc)
             .ok()
             .flatten()
+    }
+    fn program_change_routes(&mut self) -> Result<crate::plugin::ProgramChangeRoutes> {
+        self._host_app
+            .require_plugin_interface(crate::PluginInterface::UnitInfo)?;
+        self.service_control_thread_caches();
+        self.component_handler
+            .as_ref()
+            .ok_or_else(|| Error::Other("component handler is unavailable".into()))?
+            .snapshot_program_routes()
     }
     fn checked_midi_cc_to_parameter(&self, bus: i32, channel: i16, cc: u16) -> Result<Option<u32>> {
         self._host_app
@@ -4360,39 +4412,19 @@ impl PluginInternal for PluginImpl {
     ) -> Result<Vec<crate::midi::NoteExpressionInfo>> {
         self._host_app
             .require_plugin_interface(crate::PluginInterface::NoteExpressionController)?;
-        use crate::midi::{NoteExpressionInfo, NoteExpressionType};
-        let Some(ctrl) = self
-            .controller
-            .as_ref()
-            .and_then(|c| c.cast::<INoteExpressionController>())
-        else {
-            return Ok(Vec::new());
-        };
-        unsafe {
-            let count = ctrl.getNoteExpressionCount(bus, channel);
-            let mut out = Vec::with_capacity(count.max(0) as usize);
-            for i in 0..count {
-                let mut info: NoteExpressionTypeInfo = std::mem::zeroed();
-                if ctrl.getNoteExpressionInfo(bus, channel, i, &mut info) == kResultOk {
-                    use NoteExpressionTypeInfo_::NoteExpressionTypeFlags_ as Flags;
-                    let flags = info.flags;
-                    out.push(NoteExpressionInfo {
-                        kind: NoteExpressionType::from_type_id(info.typeId),
-                        title: crate::internal::utils::vst_string_to_string(&info.title),
-                        short_title: crate::internal::utils::vst_string_to_string(&info.shortTitle),
-                        units: crate::internal::utils::vst_string_to_string(&info.units),
-                        default_value: info.valueDesc.defaultValue,
-                        min: info.valueDesc.minimum,
-                        max: info.valueDesc.maximum,
-                        step_count: info.valueDesc.stepCount,
-                        is_bipolar: flags & Flags::kIsBipolar as i32 != 0,
-                        is_one_shot: flags & Flags::kIsOneShot as i32 != 0,
-                        is_absolute: flags & Flags::kIsAbsolute as i32 != 0,
-                    });
-                }
-            }
-            Ok(out)
+        if thread::current().id() != self.control_thread {
+            return Err(Error::NativeEvent(NativeEventError::WrongThread));
         }
+        if self.is_processing {
+            return Err(Error::NativeEvent(NativeEventError::QueryWhileProcessing));
+        }
+        query_note_expressions(
+            self.controller.as_ref(),
+            self.component_handler.as_ref(),
+            &self.bus_activation.event_inputs,
+            bus,
+            channel,
+        )
     }
 
     fn get_units(&self) -> Result<Vec<crate::plugin::PluginUnit>> {
@@ -4471,31 +4503,34 @@ impl PluginInternal for PluginImpl {
         self._host_app
             .require_plugin_interface(crate::PluginInterface::UnitInfo)?;
         self.service_control_thread_caches();
-        if self.cached_program_change(unit_id).is_none()
-            && thread::current().id() == self.control_thread
-        {
-            self.refresh_program_change_cache();
-        }
-        let mapping = self.cached_program_change(unit_id).ok_or_else(|| {
-            Error::InvalidParameter(format!(
-                "unknown unit {unit_id} or no program-change parameter"
-            ))
-        })?;
-        let param_id = mapping.param_id;
-        let program_count = mapping.program_count;
-        if program_index < 0 || program_index >= program_count {
-            return Err(Error::InvalidParameter(format!(
-                "program index {program_index} out of range for unit {unit_id} \
-                 ({program_count} programs)"
-            )));
-        }
-        // VST3 maps a discrete program list onto the program-change parameter's normalized
-        // 0..1 range: index N of a count-C list is N / (C-1). A single-program list maps to 0.
-        let normalized = if program_count > 1 {
-            program_index as f64 / (program_count - 1) as f64
-        } else {
-            0.0
-        };
+        self.ensure_control_thread("select native program")?;
+        let handler = self
+            .component_handler
+            .as_ref()
+            .ok_or_else(|| Error::Other("component handler is unavailable".into()))?;
+        let mappings = program_routing::refresh(
+            handler,
+            self.controller.as_ref(),
+            &self.bus_activation.event_inputs,
+        )?;
+        let target = mappings
+            .iter()
+            .find(|mapping| mapping.unit_id == unit_id)
+            .ok_or_else(|| {
+                Error::InvalidParameter(format!(
+                    "unknown unit {unit_id} or no program-change parameter"
+                ))
+            })?
+            .target();
+        let normalized = u32::try_from(program_index)
+            .ok()
+            .and_then(|index| target.normalized(index))
+            .ok_or_else(|| {
+                Error::InvalidParameter(format!(
+                    "program index {program_index} out of range for unit {unit_id}"
+                ))
+            })?;
+        let param_id = target.param_id;
         // Drive both halves (controller for display, processor queue for the DSP), exactly as
         // set_parameter does — a program change is just a parameter change in VST3.
         self.set_parameter_at(param_id, normalized, 0)
@@ -4919,7 +4954,9 @@ impl PluginInternal for PluginImpl {
 
     fn output_channel_count(&self) -> usize {
         unsafe {
-            let bus_count = self.component.getBusCount(kAudio as i32, kOutput as i32);
+            let bus_count = self
+                .component
+                .getBusCount(sdk_enum_i32(kAudio), sdk_enum_i32(kOutput));
             let mut total = 0usize;
             for i in 0..bus_count {
                 if !self
@@ -4932,17 +4969,19 @@ impl PluginInternal for PluginImpl {
                     continue;
                 }
                 let mut info: BusInfo = std::mem::zeroed();
-                if self
-                    .component
-                    .getBusInfo(kAudio as i32, kOutput as i32, i, &mut info)
-                    == kResultOk
+                if self.component.getBusInfo(
+                    sdk_enum_i32(kAudio),
+                    sdk_enum_i32(kOutput),
+                    i,
+                    &mut info,
+                ) == kResultOk
                 {
                     total += info.channelCount.max(0) as usize;
                 } else {
                     let mut arrangement = 0u64;
                     if self
                         .processor
-                        .getBusArrangement(kOutput as i32, i, &mut arrangement)
+                        .getBusArrangement(sdk_enum_i32(kOutput), i, &mut arrangement)
                         == kResultOk
                     {
                         total += arrangement.count_ones() as usize;
@@ -4953,7 +4992,7 @@ impl PluginInternal for PluginImpl {
         }
     }
 
-    fn reactivate_configuration_stopped(
+    fn deactivate_configuration_stopped(
         &mut self,
     ) -> std::result::Result<(), crate::configuration_capture::ConfigurationCaptureError> {
         use crate::configuration_capture::{
@@ -4968,9 +5007,8 @@ impl PluginInternal for PluginImpl {
         {
             return Err(CaptureError::PendingParameterDelivery);
         }
-        // This slice only admits a latency request at the already applied setup.
-        // setupProcessing while active is forbidden, and device/mode changes
-        // require a separately admitted complete configuration transaction.
+        // Device, sample format, block size and process mode belong to the
+        // prepared processing contract.
         if self.applied_setup != Some(self.current_setup()) {
             return Err(CaptureError::ChangedSetup);
         }
@@ -4994,6 +5032,24 @@ impl PluginInternal for PluginImpl {
             }
             self.is_active = false;
         }
+        Ok(())
+    }
+
+    fn activate_configuration_stopped(
+        &mut self,
+    ) -> std::result::Result<(), crate::configuration_capture::ConfigurationCaptureError> {
+        use crate::configuration_capture::{
+            ConfigurationCaptureError as CaptureError, ConfigurationLifecyclePhase as Phase,
+        };
+        if thread::current().id() != self.control_thread {
+            return Err(CaptureError::WrongThread);
+        }
+        if self.is_processing {
+            return Err(CaptureError::StillProcessing);
+        }
+        if self.is_active || self.applied_setup != Some(self.current_setup()) {
+            return Err(CaptureError::ChangedSetup);
+        }
         let result = self.set_component_active(true);
         if result != kResultOk {
             return Err(CaptureError::LifecycleFailure {
@@ -5005,6 +5061,209 @@ impl PluginInternal for PluginImpl {
         // Old note state is no longer an admitted continuation of this component.
         self.active_notes.clear();
         Ok(())
+    }
+
+    fn confirm_retained_bus_arrangements(
+        &mut self,
+        inputs: &[crate::audio::SpeakerArrangement],
+        outputs: &[crate::audio::SpeakerArrangement],
+    ) -> Result<()> {
+        use crate::audio::MAX_OBSERVED_AUDIO_BUSES as MAX_BUSES;
+        self.ensure_control_thread("retained audio bus negotiation")?;
+        if self.is_active || self.is_processing || self.applied_setup != Some(self.current_setup())
+        {
+            return Err(Error::Other(
+                "retained audio bus negotiation requires an inactive setup".into(),
+            ));
+        }
+        let data = self
+            .process_data
+            .as_ref()
+            .ok_or_else(|| Error::Other("Process data not initialized".into()))?;
+        let mut input_masks = [0; MAX_BUSES];
+        let mut output_masks = [0; MAX_BUSES];
+        for (arrangements, buffers, masks) in [
+            (inputs, data.input_bus_buffers.as_slice(), &mut input_masks),
+            (
+                outputs,
+                data.output_bus_buffers.as_slice(),
+                &mut output_masks,
+            ),
+        ] {
+            if arrangements.len() > MAX_BUSES
+                || arrangements.len() != buffers.len()
+                || arrangements
+                    .iter()
+                    .zip(buffers)
+                    .any(|(row, bus)| i32::try_from(row.channel_count()) != Ok(bus.numChannels))
+            {
+                return Err(Error::InvalidParameter(
+                    "speaker arrangements exceed the retained process buffer geometry".into(),
+                ));
+            }
+            for (mask, row) in masks.iter_mut().zip(arrangements) {
+                *mask = row.raw();
+            }
+        }
+        // SAFETY: the component is inactive on its owner thread. Both fixed
+        // arrays cover the checked counts for the duration of the call.
+        let result = unsafe {
+            self.processor.setBusArrangements(
+                input_masks.as_mut_ptr(),
+                inputs.len() as i32,
+                output_masks.as_mut_ptr(),
+                outputs.len() as i32,
+            )
+        };
+        if result != kResultOk && result != kResultFalse {
+            return Err(Error::InterfaceError(format!(
+                "retained setBusArrangements failed: {result:#x}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn replace_stopped_audio_buffers(
+        &mut self,
+        caller: &mut BusAudioBuffers,
+        inputs: &[crate::audio::SpeakerArrangement],
+        outputs: &[crate::audio::SpeakerArrangement],
+        replacement_grant: usize,
+    ) -> Result<usize> {
+        use crate::audio::processing_resources::{caller_buffers, vector};
+        use crate::audio::ProcessingResourceBounds;
+        use crate::audio::{AudioBusObservationError, AudioBusQueryFrame};
+        use crate::error::ProcessingResourceError as Refusal;
+
+        self.ensure_control_thread("retained audio buffer replacement")?;
+        if self.is_active || self.is_processing || self.applied_setup != Some(self.current_setup())
+        {
+            return Err(Error::Other(
+                "retained audio buffer replacement requires an inactive setup".into(),
+            ));
+        }
+        let bounds = self
+            .processing_resource_bounds
+            .ok_or(Error::ProcessingResources(Refusal::UnsupportedBackend))?;
+        let required = bounds.stopped_audio_replacement_bytes(inputs, outputs, self.block_size)?;
+        if required > replacement_grant {
+            return Err(Error::ProcessingResources(Refusal::ReplacementGrant));
+        }
+        if self.pending_processor_parameter_input()? {
+            return Err(Error::PendingParameterDelivery);
+        }
+        validate_process_bus_buffers(&self.process_data, &self.bus_activation, caller)?;
+
+        let mut frame = AudioBusQueryFrame::default();
+        let live =
+            self.observe_audio_buses_bounded(&mut frame, None)
+                .map_err(|stage| match stage {
+                    AudioBusObservationError::Metadata(error)
+                    | AudioBusObservationError::Layout(error)
+                    | AudioBusObservationError::Arrangements(error) => error,
+                })?;
+        for (approved, native, retained, actual) in [
+            (
+                inputs,
+                live.native_inputs,
+                live.layout_inputs,
+                live.input_arrangements,
+            ),
+            (
+                outputs,
+                live.native_outputs,
+                live.layout_outputs,
+                live.output_arrangements,
+            ),
+        ] {
+            if approved != actual
+                || approved.len() != native.len()
+                || approved.len() != retained.len()
+                || approved
+                    .iter()
+                    .zip(native)
+                    .any(|(mask, row)| mask.channel_count() != row.channel_count)
+            {
+                return Err(Error::InvalidParameter(
+                    "current native audio buses differ from the approved retained indices or masks"
+                        .into(),
+                ));
+            }
+        }
+
+        let data = self
+            .process_data
+            .as_mut()
+            .ok_or_else(|| Error::Other("Process data not initialized".into()))?;
+        // The direction-local slots and their activation ACKs remain owned by
+        // this instance. Only the PCM geometry of those slots changes here.
+        let input_layout = &mut frame.layout_inputs[..inputs.len()];
+        let output_layout = &mut frame.layout_outputs[..outputs.len()];
+        let descriptors = |layout: &mut [AudioBusConfig],
+                           masks: &[crate::audio::SpeakerArrangement]| {
+            let mut rows = vector(layout.len())?;
+            for (bus, mask) in layout.iter_mut().zip(masks) {
+                bus.channel_count = mask.channel_count();
+                // SAFETY: AudioBusBuffers is SDK POD with a nullable pointer union.
+                let mut row: AudioBusBuffers = unsafe { std::mem::zeroed() };
+                row.numChannels = bus.channel_count as i32;
+                rows.push(row);
+            }
+            Ok::<_, Error>(rows)
+        };
+        let input_rows = descriptors(input_layout, inputs)?;
+        let output_rows = descriptors(output_layout, outputs)?;
+        let samples = match self.sample_size {
+            ProcessingSampleSize::F32 => {
+                HostSampleBuffers::F32(build_typed_sample_buffers_bounded(
+                    bounds,
+                    self.block_size,
+                    &input_rows,
+                    &self.bus_activation.audio_inputs,
+                    &output_rows,
+                    &self.bus_activation.audio_outputs,
+                )?)
+            }
+            ProcessingSampleSize::F64 => {
+                HostSampleBuffers::F64(build_typed_sample_buffers_bounded(
+                    bounds,
+                    self.block_size,
+                    &input_rows,
+                    &self.bus_activation.audio_inputs,
+                    &output_rows,
+                    &self.bus_activation.audio_outputs,
+                )?)
+            }
+        };
+        // Capacity is exact because every nested owner used the checked vector builder.
+        let bytes = match self.sample_size {
+            ProcessingSampleSize::F32 => ProcessingResourceBounds::replaced_audio_bytes::<f32>(
+                input_layout,
+                output_layout,
+                self.block_size,
+            )?,
+            ProcessingSampleSize::F64 => ProcessingResourceBounds::replaced_audio_bytes::<f64>(
+                input_layout,
+                output_layout,
+                self.block_size,
+            )?,
+        };
+        let new_caller = caller_buffers(
+            bounds,
+            input_layout,
+            output_layout,
+            self.block_size,
+            self.sample_rate,
+        )?;
+
+        // No native call or fallible work after publishing the new pointers.
+        // Reuse the stable ProcessData owner, context, events and parameter queues.
+        data.input_bus_buffers = input_rows;
+        data.output_bus_buffers = output_rows;
+        data.sample_buffers = samples;
+        data.bind_audio_io();
+        *caller = new_caller;
+        Ok(bytes)
     }
 
     fn save_state_bounded(
@@ -5044,6 +5303,7 @@ impl PluginInternal for PluginImpl {
         }
 
         self.drain_deferred_controller_sync();
+        self.ensure_controller_parameters_ready()?;
         unsafe {
             let component_stream =
                 create_memory_stream_with_metadata(None, StreamStateType::Project);
@@ -5084,6 +5344,7 @@ impl PluginInternal for PluginImpl {
                 None
             };
 
+            self.ensure_controller_parameters_ready()?;
             encode_state_snapshot(&StateSnapshot {
                 component: component_stream.to_vec(),
                 controller,
@@ -5095,6 +5356,7 @@ impl PluginInternal for PluginImpl {
         if self.pending_processor_parameter_input()? {
             return Err(Error::PendingParameterDelivery);
         }
+        self.ensure_controller_parameters_ready()?;
 
         let snapshot = decode_state_snapshot(data)?;
         self.bus_activation.event_readiness = None;
@@ -5186,6 +5448,12 @@ impl PluginInternal for PluginImpl {
                 self.refresh_program_change_cache();
                 Ok(())
             })();
+
+            if self.load_preparation == crate::host::PluginLoadPreparation::Deferred
+                && self.process_data.is_none()
+            {
+                return apply_result;
+            }
 
             let restore_result = (|| -> Result<()> {
                 // setState can change audio buses even at an unchanged rate/block size.
@@ -5361,8 +5629,8 @@ impl PluginImpl {
             Ok(states)
         };
 
-        let audio_inputs = read_and_activate(kAudio as i32, kInput as i32)?;
-        let audio_outputs = read_and_activate(kAudio as i32, kOutput as i32)?;
+        let audio_inputs = read_and_activate(sdk_enum_i32(kAudio), sdk_enum_i32(kInput))?;
+        let audio_outputs = read_and_activate(sdk_enum_i32(kAudio), sdk_enum_i32(kOutput))?;
         let (event_inputs, event_outputs) = Self::activate_default_event_buses(component)?;
         Ok(BusActivationState {
             audio_inputs,
@@ -5381,7 +5649,7 @@ impl PluginImpl {
                 let native_direction = event_direction(direction);
                 let count = bounded_event_count(
                     direction,
-                    component.getBusCount(kEvent as i32, native_direction),
+                    component.getBusCount(sdk_enum_i32(kEvent), native_direction),
                 )?;
                 let mut states = Vec::new();
                 states
@@ -5390,7 +5658,7 @@ impl PluginImpl {
                 for index in 0..count {
                     let mut info: BusInfo = std::mem::zeroed();
                     let status = component.getBusInfo(
-                        kEvent as i32,
+                        sdk_enum_i32(kEvent),
                         native_direction,
                         index as i32,
                         &mut info,
@@ -5399,8 +5667,12 @@ impl PluginImpl {
                         checked_event_bus_info(direction, index as i32, status, &info)?;
                     let active = info.flags & sdk_flag_bits::DEFAULT_BUS_ACTIVE != 0;
                     if active {
-                        let status =
-                            component.activateBus(kEvent as i32, native_direction, index as i32, 1);
+                        let status = component.activateBus(
+                            sdk_enum_i32(kEvent),
+                            native_direction,
+                            index as i32,
+                            1,
+                        );
                         if status != kResultOk {
                             return Err(Error::NativeEvent(NativeEventError::BusMetadata {
                                 direction,
@@ -5519,7 +5791,7 @@ fn reconcile_audio_bus_activation_with_bounds(
 ) -> Result<()> {
     let side = |direction: i32, retained: &[bool]| -> Result<Vec<bool>> {
         // SAFETY: caller owns the live component and enforces inactive/stopped setup.
-        let native_count = unsafe { component.getBusCount(kAudio as i32, direction) };
+        let native_count = unsafe { component.getBusCount(sdk_enum_i32(kAudio), direction) };
         let count = if let Some(bounds) = bounds {
             bounds.native_buses(native_count)?
         } else {
@@ -5544,8 +5816,9 @@ fn reconcile_audio_bus_activation_with_bounds(
                 // unreadable BusInfo means inactive. Channel/arrangement validation
                 // remains with its existing consumers, including prepare_buffers' fallback.
                 let mut info: BusInfo = unsafe { std::mem::zeroed() };
-                let status =
-                    unsafe { component.getBusInfo(kAudio as i32, direction, index, &mut info) };
+                let status = unsafe {
+                    component.getBusInfo(sdk_enum_i32(kAudio), direction, index, &mut info)
+                };
                 if let Some(bounds) = bounds {
                     if status == kResultOk {
                         bounds.channels(info.channelCount.max(0) as usize)?;
@@ -5555,8 +5828,9 @@ fn reconcile_audio_bus_activation_with_bounds(
             };
             // Both true and false policies need a fresh ACK: restoring state may
             // have changed native activation. Never infer an ACK by resizing.
-            let result =
-                unsafe { component.activateBus(kAudio as i32, direction, index, u8::from(active)) };
+            let result = unsafe {
+                component.activateBus(sdk_enum_i32(kAudio), direction, index, u8::from(active))
+            };
             if result != kResultOk {
                 return Err(Error::InterfaceError(format!(
                     "activateBus failed while preparing audio bus ({direction}, {index}): {result:#x}"
@@ -5566,8 +5840,8 @@ fn reconcile_audio_bus_activation_with_bounds(
         }
         Ok(states)
     };
-    let inputs = side(kInput as i32, &activation.audio_inputs)?;
-    let outputs = side(kOutput as i32, &activation.audio_outputs)?;
+    let inputs = side(sdk_enum_i32(kInput), &activation.audio_inputs)?;
+    let outputs = side(sdk_enum_i32(kOutput), &activation.audio_outputs)?;
     activation.audio_inputs = inputs;
     activation.audio_outputs = outputs;
     Ok(())
@@ -5592,7 +5866,7 @@ fn walk_native_event_bus_direction<T>(
 ) -> Result<T> {
     let native_direction = event_direction(direction);
     // SAFETY: same live component; the original caller owns its thread/lifecycle boundary.
-    let count = unsafe { component.getBusCount(kEvent as i32, native_direction) };
+    let count = unsafe { component.getBusCount(sdk_enum_i32(kEvent), native_direction) };
     let count = bounded_event_count(direction, count)?;
     if retained.len() != count {
         return Err(Error::NativeEvent(NativeEventError::TopologyChanged {
@@ -5605,7 +5879,12 @@ fn walk_native_event_bus_direction<T>(
         // SAFETY: the validated count bounds this direction-local index; BusInfo
         // is initialized SDK output storage, borrowed only during this callback.
         let status = unsafe {
-            component.getBusInfo(kEvent as i32, native_direction, index as i32, &mut info)
+            component.getBusInfo(
+                sdk_enum_i32(kEvent),
+                native_direction,
+                index as i32,
+                &mut info,
+            )
         };
         let (role, channel_count) = checked_event_bus_info(direction, index as i32, status, &info)?;
         if role != retained.role || channel_count != retained.channel_count {
@@ -5665,6 +5944,90 @@ fn walk_native_event_bus_constraints(
         )?;
     }
     Ok(())
+}
+
+fn query_note_expressions(
+    controller: Option<&ComPtr<IEditController>>,
+    handler: Option<&ComWrapper<ComponentHandler>>,
+    inputs: &[EventBusActivation],
+    bus: i32,
+    channel: i16,
+) -> Result<Vec<crate::midi::NoteExpressionInfo>> {
+    let Some(controller) =
+        controller.and_then(|controller| controller.cast::<INoteExpressionController>())
+    else {
+        return Ok(Vec::new());
+    };
+    let event_bus = usize::try_from(bus)
+        .ok()
+        .and_then(|index| inputs.get(index))
+        .ok_or(Error::NativeEvent(NativeEventError::BusIndex {
+            direction: crate::audio::BusDirection::Input,
+            index: bus,
+            count: inputs.len(),
+        }))?;
+    if !usize::try_from(channel).is_ok_and(|index| index < event_bus.channel_count) {
+        return Err(Error::Other(format!(
+            "invalid Note Expression channel {channel} on event input bus {bus}"
+        )));
+    }
+    let revision = || handler.map(|handler| handler.note_expression_revision());
+    let begin = revision();
+    let expressions = read_note_expressions(&controller, bus, channel)?;
+    if revision() != begin {
+        return Err(Error::Other(
+            "VST3 Note Expression declarations changed during the query".into(),
+        ));
+    }
+    Ok(expressions)
+}
+
+fn read_note_expressions(
+    controller: &ComPtr<INoteExpressionController>,
+    bus: i32,
+    channel: i16,
+) -> Result<Vec<crate::midi::NoteExpressionInfo>> {
+    use crate::midi::{
+        validate_note_expression_rows, NoteExpressionInfo, NoteExpressionType,
+        MAX_NOTE_EXPRESSIONS_PER_CHANNEL,
+    };
+    use NoteExpressionTypeInfo_::NoteExpressionTypeFlags_ as Flags;
+
+    // The caller owns the connected controller and runs on its control thread.
+    let count = unsafe { controller.getNoteExpressionCount(bus, channel) };
+    let capacity = usize::try_from(count)
+        .ok()
+        .filter(|&count| count <= MAX_NOTE_EXPRESSIONS_PER_CHANNEL)
+        .ok_or_else(|| Error::Other(format!("invalid Note Expression count {count}")))?;
+    let mut expressions = Vec::new();
+    expressions
+        .try_reserve_exact(capacity)
+        .map_err(|_| Error::NativeEvent(NativeEventError::Allocation))?;
+    for index in 0..count {
+        // SDK output contains only integers, floats, and fixed UTF-16 arrays.
+        let mut info: NoteExpressionTypeInfo = unsafe { std::mem::zeroed() };
+        let result = unsafe { controller.getNoteExpressionInfo(bus, channel, index, &mut info) };
+        if result != kResultOk {
+            return Err(Error::Other(format!(
+                "could not read Note Expression {index} on bus {bus}, channel {channel}: {result}"
+            )));
+        }
+        expressions.push(NoteExpressionInfo {
+            kind: NoteExpressionType::from_type_id(info.typeId),
+            title: crate::internal::utils::vst_string_to_string(&info.title),
+            short_title: crate::internal::utils::vst_string_to_string(&info.shortTitle),
+            units: crate::internal::utils::vst_string_to_string(&info.units),
+            default_value: info.valueDesc.defaultValue,
+            min: info.valueDesc.minimum,
+            max: info.valueDesc.maximum,
+            step_count: info.valueDesc.stepCount,
+            is_bipolar: info.flags & sdk_enum_i32(Flags::kIsBipolar) != 0,
+            is_one_shot: info.flags & sdk_enum_i32(Flags::kIsOneShot) != 0,
+            is_absolute: info.flags & sdk_enum_i32(Flags::kIsAbsolute) != 0,
+        });
+    }
+    validate_note_expression_rows(&expressions)?;
+    Ok(expressions)
 }
 
 fn census_native_event_buses(
@@ -5764,7 +6127,7 @@ fn activate_checked_event_bus(
     // SAFETY: index is bounded by the validated same-owner topology; component is inactive.
     let result = unsafe {
         component.activateBus(
-            kEvent as i32,
+            sdk_enum_i32(kEvent),
             event_direction(direction),
             index,
             u8::from(active),
@@ -5800,8 +6163,8 @@ fn activate_checked_event_bus(
 
 fn event_direction(direction: crate::audio::BusDirection) -> i32 {
     match direction {
-        crate::audio::BusDirection::Input => kInput as i32,
-        crate::audio::BusDirection::Output => kOutput as i32,
+        crate::audio::BusDirection::Input => sdk_enum_i32(kInput),
+        crate::audio::BusDirection::Output => sdk_enum_i32(kOutput),
     }
 }
 
@@ -5823,12 +6186,12 @@ fn checked_event_bus_info(
 ) -> Result<(crate::audio::NativeEventBusRole, usize)> {
     use crate::audio::NativeEventBusRole;
     let role = match info.busType {
-        value if value == BusTypes_::kMain as i32 => Some(NativeEventBusRole::Main),
-        value if value == BusTypes_::kAux as i32 => Some(NativeEventBusRole::Auxiliary),
+        value if value == sdk_enum_i32(BusTypes_::kMain) => Some(NativeEventBusRole::Main),
+        value if value == sdk_enum_i32(BusTypes_::kAux) => Some(NativeEventBusRole::Auxiliary),
         _ => None,
     };
     if result != kResultOk
-        || info.mediaType != kEvent as i32
+        || info.mediaType != sdk_enum_i32(kEvent)
         || info.direction != event_direction(direction)
         || info.channelCount < 0
         || role.is_none()
@@ -6085,8 +6448,11 @@ fn process_context_state(requirements: Option<u32>, playing: bool, available: u3
         .iter()
         .filter(|(required, valid)| requirements & required != 0 && available & valid != 0)
         .fold(0, |state, (_, valid)| state | valid);
-    if playing && requirements & R::kNeedTransportState as u32 != 0 {
-        state |= S::kPlaying as u32;
+    if requirements & R::kNeedTransportState as u32 != 0 {
+        state |= available & S::kCycleActive as u32;
+        if playing {
+            state |= S::kPlaying as u32;
+        }
     }
     state
 }
@@ -6096,6 +6462,35 @@ fn current_system_time_nanos() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos().min(i64::MAX as u128) as i64)
         .unwrap_or_default()
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn update_cycle_context(
+    context: &mut ProcessContext,
+    requirements: Option<u32>,
+    music: Option<[f64; 2]>,
+) -> Result<()> {
+    use ProcessContext_::StatesAndFlags_ as S;
+    if music.is_some_and(|[start, end]| !start.is_finite() || !end.is_finite() || start >= end) {
+        return Err(Error::InvalidParameter(
+            "invalid VST3 cycle music bounds".to_owned(),
+        ));
+    }
+    let cycle_bits = (S::kCycleActive | S::kCycleValid) as u32;
+    let available = S::kCycleActive as u32
+        | if music.is_some() {
+            S::kCycleValid as u32
+        } else {
+            0
+        };
+    let facts = process_context_state(requirements, false, available);
+    let [start, end] = music
+        .filter(|_| facts & S::kCycleValid as u32 != 0)
+        .unwrap_or_default();
+    context.cycleStartMusic = start;
+    context.cycleEndMusic = end;
+    context.state = (context.state & !cycle_bits) | facts;
+    Ok(())
 }
 
 /// Prove the complete half-open sample window before consuming any process input.
@@ -6119,14 +6514,83 @@ fn checked_process_sample_end(ctx: &ProcessContext, frames: usize) -> Result<(i6
     Ok((project, continuous))
 }
 
+#[derive(Clone, Copy)]
+struct ProcessTempoWindow<'a> {
+    initial: Option<ProcessMusicalReference>,
+    changes: &'a [ProcessTempoChange],
+}
+
+impl<'a> ProcessTempoWindow<'a> {
+    fn new(
+        initial: Option<ProcessMusicalReference>,
+        changes: &'a [ProcessTempoChange],
+        frames: usize,
+    ) -> Result<Self> {
+        if !changes.is_empty() && initial.is_none() {
+            return Err(Error::MusicalTime(
+                MusicalTimeError::MissingInitialReference,
+            ));
+        }
+        let mut previous = 0;
+        for (index, change) in changes.iter().enumerate() {
+            let offset = change.sample_offset as usize;
+            if offset <= previous || offset >= frames {
+                return Err(Error::MusicalTime(MusicalTimeError::InvalidChangeOffset {
+                    index,
+                }));
+            }
+            previous = offset;
+        }
+        Ok(Self { initial, changes })
+    }
+
+    fn reference_at(self, offset: u32) -> Option<ProcessMusicalReference> {
+        let count = self
+            .changes
+            .partition_point(|change| change.sample_offset <= offset);
+        if count == 0 {
+            self.initial
+        } else {
+            Some(self.changes[count - 1].reference)
+        }
+    }
+
+    fn chunks(
+        self,
+        frames: usize,
+        prepared_block: usize,
+    ) -> impl Iterator<Item = (usize, usize, Option<ProcessMusicalReference>)> + 'a {
+        let maximum = prepared_block.max(1);
+        let mut offset = 0;
+        let mut reference = self.initial;
+        let mut changes = self.changes.iter().peekable();
+        std::iter::from_fn(move || {
+            if offset >= frames {
+                return None;
+            }
+            if let Some(change) = changes.next_if(|change| change.sample_offset as usize == offset)
+            {
+                reference = Some(change.reference);
+            }
+            let end = changes
+                .peek()
+                .map_or(frames, |change| change.sample_offset as usize);
+            let count = (end - offset).min(maximum);
+            let chunk = (offset, count, reference);
+            offset += count;
+            Some(chunk)
+        })
+    }
+}
+
 fn preflight_musical_window(
     context: &ProcessContext,
-    reference: Option<crate::audio::ProcessMusicalReference>,
+    timeline: ProcessTempoWindow<'_>,
     prepared_rate: f64,
     frames: usize,
     prepared_block: usize,
 ) -> Result<()> {
-    let Some(reference) = reference else {
+    let Some(initial) = timeline.initial else {
         return Ok(());
     };
     if !prepared_rate.is_finite()
@@ -6137,34 +6601,53 @@ fn preflight_musical_window(
         return Err(Error::MusicalTime(MusicalTimeError::SampleRate));
     }
     let rate = prepared_rate as u32;
-    let step = prepared_block.max(1);
-    let mut offset = 0;
-    loop {
-        let start = context
-            .projectTimeSamples
-            .checked_add(
-                i64::try_from(offset)
-                    .map_err(|_| Error::NativeEvent(NativeEventError::InvalidFrames))?,
-            )
-            .ok_or(Error::NativeEvent(NativeEventError::InvalidFrames))?;
+    if frames == 0 {
+        initial
+            .quarter_notes_at(context.projectTimeSamples, rate)
+            .map_err(Error::MusicalTime)?;
+    }
+    // The caller has checked the complete signed extent. Every chunk is a
+    // subrange of that extent, including the last exclusive sample.
+    for (offset, count, reference) in timeline.chunks(frames, prepared_block) {
+        let reference = reference.expect("anchored tempo window");
+        let start = context.projectTimeSamples + offset as i64;
         reference
             .quarter_notes_at(start, rate)
             .map_err(Error::MusicalTime)?;
-        let chunk = (frames - offset).min(step);
-        let end = start
-            .checked_add(
-                i64::try_from(chunk)
-                    .map_err(|_| Error::NativeEvent(NativeEventError::InvalidFrames))?,
-            )
-            .ok_or(Error::NativeEvent(NativeEventError::InvalidFrames))?;
         reference
-            .quarter_notes_at(end, rate)
+            .quarter_notes_at(start + count as i64, rate)
             .map_err(Error::MusicalTime)?;
-        offset += chunk;
-        if offset == frames {
-            return Ok(());
-        }
     }
+    Ok(())
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn update_musical_context(
+    context: &mut ProcessContext,
+    requirements: Option<u32>,
+    reference: ProcessMusicalReference,
+    rate: u32,
+) -> Result<()> {
+    use ProcessContext_::StatesAndFlags_ as S;
+    let beat = reference
+        .quarter_notes_at(context.projectTimeSamples, rate)
+        .map_err(Error::MusicalTime)?;
+    let bar = reference
+        .bar_start_at(context.projectTimeSamples, rate)
+        .map_err(Error::MusicalTime)?;
+    let (numerator, denominator) = reference.time_signature().unwrap_or_default();
+    let tempo_fields = (S::kProjectTimeMusicValid | S::kTempoValid) as u32;
+    let meter_fields = (S::kBarPositionValid | S::kTimeSigValid) as u32;
+    let available = tempo_fields | if bar.is_some() { meter_fields } else { 0 };
+
+    context.projectTimeMusic = beat;
+    context.tempo = reference.tempo_bpm();
+    context.barPositionMusic = bar.unwrap_or_default();
+    context.timeSigNumerator = i32::from(numerator);
+    context.timeSigDenominator = i32::from(denominator);
+    context.state = (context.state & !(tempo_fields | meter_fields))
+        | process_context_state(requirements, false, available);
+    Ok(())
 }
 
 /// Advance the transport in a `ProcessContext` by `frames` samples after a processed block.
@@ -6348,7 +6831,7 @@ mod process_buffer_tests {
     }
 
     #[test]
-    fn plugin_output_silence_flags_zero_only_the_declared_channels() {
+    fn output_samples_survive_incorrect_plugin_silence_flags() {
         let mut storage = HostSampleBuffers::F32(build_typed_sample_buffers(
             4,
             &[],
@@ -6363,17 +6846,15 @@ mod process_buffer_tests {
         samples.outputs[1].copy_from_slice(&[0.25, 0.25, 0.25, 0.25]);
         let mut output_buses = buses(&[2]);
         output_buses[0].silenceFlags = 0b01;
-        storage.update_output_silence_flags(&mut output_buses, &[true], 4);
-        assert_eq!(output_buses[0].silenceFlags, 0b01);
 
         let mut outputs = vec![vec![9.0; 4], vec![9.0; 4]];
         storage.copy_outputs_to(&mut outputs, 0, 4, &output_buses, &[true]);
-        assert_eq!(outputs[0], [0.0; 4]);
+        assert_eq!(outputs[0], [0.5; 4]);
         assert_eq!(outputs[1], [0.25; 4]);
     }
 
     #[test]
-    fn actually_zero_output_is_marked_silent_even_when_plugin_omits_the_flag() {
+    fn unwritten_output_is_silent_when_audio_windows_change_size() {
         let mut storage = HostSampleBuffers::F64(build_typed_sample_buffers(
             4,
             &[],
@@ -6384,12 +6865,17 @@ mod process_buffer_tests {
         let HostSampleBuffers::F64(samples) = &mut storage else {
             unreachable!()
         };
-        samples.outputs[0].fill(0.0);
-        samples.outputs[1].fill(1.0);
         let mut output_buses = buses(&[2]);
         prepare_output_silence_flags(&mut output_buses, &[true]);
-        storage.update_output_silence_flags(&mut output_buses, &[true], 4);
-        assert_eq!(output_buses[0].silenceFlags, 0b01);
+        samples.outputs[0].fill(0.5);
+        samples.outputs[1].fill(0.25);
+        let mut outputs = vec![vec![9.0; 4]; 2];
+        storage.clear_outputs(2);
+        storage.copy_outputs_to(&mut outputs, 1, 2, &output_buses, &[true]);
+        assert_eq!(outputs, [[9.0, 0.0, 0.0, 9.0]; 2]);
+        storage.clear_outputs(4);
+        storage.copy_outputs_to(&mut outputs, 0, 4, &output_buses, &[true]);
+        assert_eq!(outputs, [[0.0; 4]; 2]);
     }
 
     #[test]
@@ -6438,10 +6924,9 @@ mod process_buffer_tests {
                 }
             }
             let mut output_buses = buses(&[5, 1]);
-            prepare_output_silence_flags(&mut output_buses, &active);
-            storage.update_output_silence_flags(&mut output_buses, &active, 2);
-            assert_eq!(output_buses[0].silenceFlags, 0b00001, "f64={use_f64}");
-            assert_eq!(output_buses[1].silenceFlags, 1);
+            // A plugin can report silence for a channel it populated. Both
+            // output APIs must retain the exact PCM in that case.
+            output_buses[0].silenceFlags = 0b10010;
 
             let mut flat = vec![vec![9.0; 4]; 5];
             storage.copy_outputs_to(&mut flat, 1, 2, &output_buses, &active);
@@ -6455,8 +6940,13 @@ mod process_buffer_tests {
                 }
             }
             storage.copy_outputs_to_buses(&mut routed, 1, 2, &output_buses, &active);
-            for (channel, expected) in input.iter().enumerate().take(3) {
+            for (channel, expected) in input.iter().enumerate() {
                 for (sample, expected) in expected.iter().take(2).enumerate() {
+                    let expected = if use_f64 && (channel, sample) == (3, 0) {
+                        0.0
+                    } else {
+                        *expected
+                    };
                     assert_eq!(flat[channel][sample + 1].to_bits(), expected.to_bits());
                     assert_eq!(
                         routed[0].channels[channel][sample + 1].to_bits(),
@@ -6467,18 +6957,11 @@ mod process_buffer_tests {
                 assert_eq!(flat[channel][3], 9.0);
             }
             assert_eq!(routed[1].channels[0], [9.0, 0.0, 0.0, 9.0]);
-
-            // Native-declared silence remains authoritative, including for -0.
-            output_buses[0].silenceFlags |= 0b00010;
-            storage.update_output_silence_flags(&mut output_buses, &active, 2);
-            storage.copy_outputs_to(&mut flat, 1, 2, &output_buses, &active);
-            assert_eq!(flat[1][1].to_bits(), 0);
-            assert_eq!(flat[1][2].to_bits(), 0);
         }
     }
 
     #[test]
-    fn absent_sample_storage_keeps_silent_channel_hints() {
+    fn absent_input_storage_keeps_silent_channel_hints() {
         for storage in [
             HostSampleBuffers::F32(build_typed_sample_buffers(2, &[], &[], &[], &[])),
             HostSampleBuffers::F64(build_typed_sample_buffers(2, &[], &[], &[], &[])),
@@ -6486,9 +6969,6 @@ mod process_buffer_tests {
             let mut input = buses(&[1]);
             storage.update_input_silence_flags(&mut input, &[true], 2);
             assert_eq!(input[0].silenceFlags, 1);
-            let mut output = buses(&[1]);
-            storage.update_output_silence_flags(&mut output, &[true], 2);
-            assert_eq!(output[0].silenceFlags, 1);
         }
     }
 
@@ -6524,6 +7004,36 @@ mod transport_tests {
 
     #[test]
     #[allow(clippy::unnecessary_cast)] // `as u32` needed where the constants are i32 (Windows)
+    fn cycle_activity_and_musical_bounds_have_independent_requirements() {
+        use IProcessContextRequirements_::Flags_ as R;
+        use ProcessContext_::StatesAndFlags_ as S;
+        let active = S::kCycleActive as u32;
+        let valid = S::kCycleValid as u32;
+        for (requirements, expected) in [
+            (None, active | valid),
+            (Some(R::kNeedTransportState as u32), active),
+            (Some(R::kNeedCycleMusic as u32), valid),
+            (Some(0), 0),
+        ] {
+            let mut context: ProcessContext = unsafe { std::mem::zeroed() };
+            update_cycle_context(&mut context, requirements, Some([2.0, 3.0])).unwrap();
+            context.state = process_context_state(requirements, true, context.state);
+            assert_eq!(context.state & (active | valid), expected);
+            assert_eq!(
+                [context.cycleStartMusic, context.cycleEndMusic],
+                if expected & valid != 0 {
+                    [2.0, 3.0]
+                } else {
+                    [0.0; 2]
+                },
+            );
+            update_cycle_context(&mut context, requirements, None).unwrap();
+            assert_eq!(context.state & (active | valid), expected & active);
+            assert_eq!([context.cycleStartMusic, context.cycleEndMusic], [0.0; 2]);
+        }
+    }
+
+    #[test]
     fn process_context_state_advertises_playhead_validity() {
         // The advancing continous/musical playhead is only honored by conformant plugins if
         // its validity flags are set.
@@ -6993,6 +7503,22 @@ mod editor_scale_tests {
     }
 }
 
+fn service_controller_parameter_prefix(
+    controller: &Option<ComPtr<IEditController>>,
+    pending: &ArrayQueue<(u32, f64)>,
+) {
+    // Bounded storage is not bounded work when another producer or a native
+    // callback replenishes it. Admit only the entry prefix, without a lock,
+    // allocation, or draining any callbacks/author source on the side.
+    let count = pending.len();
+    for _ in 0..count {
+        let Some((id, value)) = pending.pop() else {
+            break;
+        };
+        apply_controller_value(controller, id, value);
+    }
+}
+
 fn apply_controller_value(controller: &Option<ComPtr<IEditController>>, id: u32, value: f64) {
     let Some(controller) = controller.as_ref() else {
         return;
@@ -7081,7 +7607,7 @@ fn validate_process_bus_buffers(
     )
 }
 
-fn validate_checked_note_buffers(
+fn validate_checked_bus_window(
     data: &Option<Box<HostProcessData>>,
     activation: &BusActivationState,
     sample_rate: f64,
@@ -7132,6 +7658,7 @@ fn validate_checked_note_events(
     events: &[PluginEvent],
     frames: usize,
     inputs: &[EventBusActivation],
+    allow_note_expressions: bool,
 ) -> Result<()> {
     use crate::midi::PluginEventData;
     if events.len() > MAX_QUEUED_EVENTS {
@@ -7155,39 +7682,64 @@ fn validate_checked_note_events(
         if !bus.active {
             return Err(invalid());
         }
-        let (channel, pitch, tuning, velocity, id) = match &event.data {
+        match &event.data {
+            PluginEventData::NoteOn { length, .. } if *length < 0 => return Err(invalid()),
             PluginEventData::NoteOn {
                 channel,
                 pitch,
                 tuning,
                 velocity,
-                length,
                 note_id,
-            } => {
-                if *length < 0 {
-                    return Err(invalid());
-                }
-                (*channel, *pitch, *tuning, *velocity, *note_id)
+                ..
             }
-            PluginEventData::NoteOff {
+            | PluginEventData::NoteOff {
                 channel,
                 pitch,
                 tuning,
                 velocity,
                 note_id,
-            } => (*channel, *pitch, *tuning, *velocity, *note_id),
+            } => {
+                // -1 IDs are standard-defined, but outside this exact-address path.
+                if !(0..=15).contains(channel)
+                    || *channel as usize >= bus.channel_count
+                    || !(0..=127).contains(pitch)
+                    || *note_id < 0
+                    || !(0.0..=1.0).contains(velocity)
+                    || !tuning.is_finite()
+                {
+                    return Err(invalid());
+                }
+            }
+            PluginEventData::PolyPressure {
+                channel,
+                pitch,
+                pressure,
+                note_id,
+            } => {
+                if !(0..=15).contains(channel)
+                    || *channel as usize >= bus.channel_count
+                    || !(0..=127).contains(pitch)
+                    || *note_id < 0
+                    || !(0.0..=1.0).contains(pressure)
+                {
+                    return Err(invalid());
+                }
+            }
+            PluginEventData::NoteExpressionValue {
+                type_id,
+                note_id,
+                value,
+            } => {
+                if !allow_note_expressions {
+                    return Err(Error::InterfaceNotConsumed(
+                        crate::PluginInterface::NoteExpressionController,
+                    ));
+                }
+                if *type_id == u32::MAX || *note_id < 0 || !(0.0..=1.0).contains(value) {
+                    return Err(invalid());
+                }
+            }
             _ => return Err(invalid()),
-        };
-        // -1 IDs are standard-defined, but intentionally outside this capability.
-        if !(0..=15).contains(&channel)
-            || channel as usize >= bus.channel_count
-            || !(0..=127).contains(&pitch)
-            || id < 0
-            || !velocity.is_finite()
-            || !(0.0..=1.0).contains(&velocity)
-            || !tuning.is_finite()
-        {
-            return Err(invalid());
         }
         if previous.is_some_and(|offset| offset > event.sample_offset) {
             return Err(Error::NativeEvent(NativeEventError::EventOrder { index }));
@@ -7201,6 +7753,7 @@ fn validate_checked_note_events(
 /// No controller/component lifecycle or IPlugView capability reaches this role.
 struct PluginProcessFields<'a> {
     processor: &'a ComPtr<IAudioProcessor>,
+    midi_mapping: &'a MidiMappingCache,
     is_active: bool,
     is_processing: bool,
     sample_rate: f64,
@@ -7223,12 +7776,14 @@ struct PluginProcessFields<'a> {
 struct PluginEditorFields<'a> {
     controller: &'a Option<ComPtr<IEditController>>,
     component_handler: &'a Option<ComWrapper<ComponentHandler>>,
+    event_inputs: &'a [EventBusActivation],
     native_editor_owner: crate::plugin::NativeEditorAttachmentOwner,
     plugin_view: &'a mut EditorAttachment,
     editor_scale_factor: &'a mut f32,
     plug_frame: &'a ComWrapper<HostPlugFrame>,
     editor_resize: &'a Arc<Mutex<Option<(i32, i32)>>>,
     deferred_controller_sync: &'a ArrayQueue<(u32, f64)>,
+    output_param_feedback: &'a ArrayQueue<(u32, f64)>,
     host_app: &'a HostApplication,
     control_thread: ThreadId,
     #[cfg(target_os = "linux")]
@@ -7241,6 +7796,7 @@ impl PluginImpl {
     fn process_fields(&mut self) -> PluginProcessFields<'_> {
         PluginProcessFields {
             processor: &self.processor,
+            midi_mapping: &self.midi_mapping_cache,
             is_active: self.is_active,
             is_processing: self.is_processing,
             sample_rate: self.sample_rate,
@@ -7264,12 +7820,14 @@ impl PluginImpl {
         PluginEditorFields {
             controller: &self.controller,
             component_handler: &self.component_handler,
+            event_inputs: &self.bus_activation.event_inputs,
             native_editor_owner: self.native_editor_owner,
             plugin_view: &mut self.plugin_view,
             editor_scale_factor: &mut self.editor_scale_factor,
             plug_frame: &self.plug_frame,
             editor_resize: &self.editor_resize,
             deferred_controller_sync: &self.deferred_controller_sync,
+            output_param_feedback: &self.output_param_feedback,
             host_app: &self._host_app,
             control_thread: self.control_thread,
             #[cfg(target_os = "linux")]
@@ -7299,7 +7857,14 @@ fn pending_flush_output_refusal(
         Error::Pending => Failure::ExistingOutput,
         Error::StorageBusy => Failure::StorageBusy,
         Error::StoragePoisoned => Failure::StoragePoisoned,
-        Error::InvalidOwner => Failure::InvalidSource,
+        Error::ParameterCapacity => Failure::StorageCapacity,
+        Error::InvalidOwner
+        | Error::EventOffsetOverflow
+        | Error::EventOffsetOutOfBlock { .. }
+        | Error::EventBusNotActive { .. }
+        | Error::EventCapacity
+        | Error::EventRejected
+        | Error::ParameterRejected => Failure::InvalidSource,
     }
 }
 
@@ -7312,15 +7877,28 @@ fn invoke_native_process(processor: &ComPtr<IAudioProcessor>, data: &mut Process
 }
 
 fn collect_process_output(
-    parameters: &ParameterChanges,
+    parameters: &super::automation_output::NativeParameterOutput,
     events: &HostEventList,
     feedback: &ArrayQueue<(u32, f64)>,
     emitted: &ArrayQueue<PluginEvent>,
+    chunk_start: usize,
+    frames: usize,
+    buses: &[EventBusActivation],
+    publish_parameters: bool,
+    block_output: &mut Option<&mut dyn FnMut(PluginEvent) -> bool>,
 ) -> Result<()> {
     // Attempt both independent output collections. On error, unread owners
     // remain visible to the common processing entrance's fail-closed guard.
-    let parameters = parameters.collect_process_output(feedback);
-    let events = events.collect_process_output(emitted);
+    let is_active_bus = |index| {
+        usize::try_from(index)
+            .ok()
+            .and_then(|index| buses.get(index))
+            .is_some_and(|bus| bus.active)
+    };
+    let events =
+        events.collect_process_output(emitted, chunk_start, frames, is_active_bus, block_output);
+    let parameters =
+        parameters.collect_process_output(feedback, publish_parameters && events.is_ok());
     parameters.map_err(Error::NativeOutput)?;
     events.map_err(Error::NativeOutput)
 }
@@ -7351,20 +7929,15 @@ impl PluginProcessFields<'_> {
                 || context.sampleRate != self.sample_rate
                 || data.process_data.processContext != ptr::from_ref(context).cast_mut()
                 || !matches!(data.process_data.symbolicSampleSize,
-                    value if value == SymbolicSampleSizes_::kSample32 as i32
-                        || value == SymbolicSampleSizes_::kSample64 as i32)
+                    value if value == sdk_enum_i32(SymbolicSampleSizes_::kSample32)
+                        || value == sdk_enum_i32(SymbolicSampleSizes_::kSample64))
                 || data.process_data.inputParameterChanges
                     != data
                         .input_param_changes
                         .as_com_ref::<IParameterChanges>()
                         .unwrap()
                         .as_ptr()
-                || data.process_data.outputParameterChanges
-                    != data
-                        .output_param_changes
-                        .as_com_ref::<IParameterChanges>()
-                        .unwrap()
-                        .as_ptr()
+                || data.process_data.outputParameterChanges != data.output_param_changes.as_ptr()
                 || data.process_data.outputEvents
                     != self
                         .output_events
@@ -7399,7 +7972,6 @@ impl PluginProcessFields<'_> {
             data.input_param_changes
                 .require_empty_pending_flush_input(self.component_handler.as_deref())?;
             if self.pending_param_changes.len() > MAX_PENDING_PARAM_CHANGES
-                || self.pending_param_changes.capacity() > MAX_PENDING_PARAM_CHANGES
                 || self.pending_param_changes.iter().any(|change| {
                     change.sample_offset != 0
                         || !change.value.is_finite()
@@ -7448,6 +8020,9 @@ impl PluginProcessFields<'_> {
         if let Err(reason) = ready {
             return Ok(Outcome::Refused(reason));
         }
+        if let Err(reason) = data.output_param_changes.prepare(0) {
+            return Ok(Outcome::Refused(pending_flush_output_refusal(reason)));
+        }
         let saved_data = data.process_data;
         let saved_context = data.process_context;
         let admitted = match input {
@@ -7476,9 +8051,11 @@ impl PluginProcessFields<'_> {
         data.process_data.outputs = ptr::null_mut();
         data.process_data.inputEvents = ptr::null_mut();
         self.host_app.enter_data_exchange_process();
+        data.output_param_changes.open();
         // SAFETY: the same stable ProcessData, context and COM owners remain
         // alive; all batch validation preceded the sole publication above.
         let native_result = invoke_native_process(self.processor, &mut data.process_data);
+        data.output_param_changes.close();
         data.process_data = saved_data;
         data.process_context = saved_context;
         self.host_app.leave_data_exchange_process();
@@ -7491,6 +8068,11 @@ impl PluginProcessFields<'_> {
             self.output_events,
             self.output_param_feedback,
             self.output_events_owned,
+            0,
+            0,
+            &self.bus_activation.event_outputs,
+            native_result == kResultOk,
+            &mut None,
         );
         if native_result != kResultOk {
             return Err(Error::ProcessFailed(native_result));
@@ -7499,6 +8081,7 @@ impl PluginProcessFields<'_> {
         Ok(Outcome::Flushed)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn process_chunk(
         &mut self,
         buffers: &mut CallerAudioBuffers<'_>,
@@ -7507,27 +8090,37 @@ impl PluginProcessFields<'_> {
         is_last: bool,
         anchored: bool,
         active_notes: bool,
+        block_output: &mut Option<&mut dyn FnMut(PluginEvent) -> bool>,
     ) -> Result<()> {
         let result = if let Some(data) = self.process_data.as_mut() {
             {
                 // Clear output events only - input events should be preserved for processing
                 self.output_events.clear();
 
-                // Clear the output parameter queue too. VST3's ProcessData::outputParameterChanges
-                // describes changes for the *current* processing block only (see
-                // Steinberg::Vst::ProcessData / IParameterChanges docs); the reference
-                // ParameterChanges host helper exposes clearQueue() for exactly this reset.
-                // Without this, addParameterData()/addPoint() would keep appending to queues
-                // from prior blocks, mixing stale points into new ones, growing point storage
-                // unbounded, and risking a reallocation on the audio thread long after warm-up.
-                data.output_param_changes.clear_all();
-
                 // VST3 allows numSamples to vary up to the maximum given to setupProcessing; the
                 // caller's block may be shorter (BufferSize::Default gives variable sizes) or, if
                 // it was longer, `process` has already split it into chunks of at most that
                 // maximum.
                 let frames = frames.min(self.block_size);
+                data.output_param_changes
+                    .prepare(frames)
+                    .map_err(Error::NativeOutput)?;
                 data.process_data.numSamples = frames as i32;
+
+                let automation = data.automation_input.as_ref().filter(|_| frames != 0);
+                let mut staged = automation.map(|input| input.begin()).transpose()?;
+                if let Some(staged) = &mut staged {
+                    data.input_param_changes
+                        .visit_active_input(|id, offset, value| staged.push(id, offset, value))?;
+                }
+                let mut enqueue = |id, offset, value| {
+                    if let Some(staged) = &mut staged {
+                        staged.push(id, offset, value)
+                    } else {
+                        data.input_param_changes.enqueue(id, offset, value);
+                        Ok(())
+                    }
+                };
 
                 // Feed the queued parameter changes that belong to this chunk into the
                 // processor's input queue, rebased to the chunk — the same routing the events
@@ -7536,7 +8129,7 @@ impl PluginProcessFields<'_> {
                 for pc in self.pending_param_changes.iter() {
                     if let Some(off) = chunk_offset(pc.sample_offset, frame_offset, frames, is_last)
                     {
-                        data.input_param_changes.enqueue(pc.id, off, pc.value);
+                        enqueue(pc.id, off, pc.value)?;
                     }
                 }
 
@@ -7547,28 +8140,43 @@ impl PluginProcessFields<'_> {
                 // it unconditionally; a plugin that also self-relays just gets the same value
                 // twice in the same block, which is idempotent.) Drained here at offset 0 and
                 // stashed for the host's display poll (get_parameter_changes).
-                if let Some(ref handler) = self.component_handler {
-                    if let Ok(mut gui_changes) = handler.parameter_changes.lock() {
-                        if !gui_changes.is_empty() {
-                            for &(id, value) in gui_changes.iter() {
-                                data.input_param_changes.enqueue(id, 0, value);
-                            }
-                            if let Ok(mut stash) = self.gui_param_changes_for_host.lock() {
-                                // Bounded: nothing drains the stash unless the host polls
-                                // `get_parameter_changes`, and the realtime runner never does, so
-                                // an unbounded append here would grow forever and reallocate on
-                                // the audio thread. Both buffers are pre-reserved to the cap, so
-                                // the steady-state append allocates nothing.
-                                let room = MAX_EDITOR_FEEDBACK.saturating_sub(stash.len());
-                                if room >= gui_changes.len() {
-                                    stash.append(&mut gui_changes);
-                                } else {
-                                    stash.extend(gui_changes.drain(..room));
-                                    gui_changes.clear();
-                                }
+                let gui_changes = self
+                    .component_handler
+                    .as_ref()
+                    .and_then(|handler| handler.parameter_changes.lock().ok());
+                if let Some(gui_changes) = &gui_changes {
+                    for &(id, value) in gui_changes.iter() {
+                        enqueue(id, 0, value)?;
+                    }
+                }
+                let saved_parameter_input = if let Some(staged) = staged {
+                    staged.publish()?;
+                    let pointer = automation
+                        .unwrap()
+                        .as_com_ref::<IParameterChanges>()
+                        .unwrap()
+                        .as_ptr();
+                    Some(std::mem::replace(
+                        &mut data.process_data.inputParameterChanges,
+                        pointer,
+                    ))
+                } else {
+                    None
+                };
+                if let Some(mut gui_changes) = gui_changes {
+                    if !gui_changes.is_empty() {
+                        if let Ok(mut stash) = self.gui_param_changes_for_host.lock() {
+                            // Both queues are reserved to the editor cap. When the consumer
+                            // has not drained the stash, retain only the still-admissible prefix.
+                            let room = MAX_EDITOR_FEEDBACK.saturating_sub(stash.len());
+                            if room >= gui_changes.len() {
+                                stash.append(&mut gui_changes);
                             } else {
+                                stash.extend(gui_changes.drain(..room));
                                 gui_changes.clear();
                             }
+                        } else {
+                            gui_changes.clear();
                         }
                     }
                 }
@@ -7588,7 +8196,7 @@ impl PluginProcessFields<'_> {
                         )
                     }
                 }
-                data.sample_buffers.clear_outputs();
+                data.sample_buffers.clear_outputs(frames);
                 data.sample_buffers.update_input_silence_flags(
                     &mut data.input_bus_buffers,
                     &self.bus_activation.audio_inputs,
@@ -7624,7 +8232,13 @@ impl PluginProcessFields<'_> {
                 if active_notes {
                     data.active_note_events.open();
                 }
+                data.output_param_changes.open();
                 let process_result = invoke_native_process(self.processor, &mut data.process_data);
+                data.output_param_changes.close();
+                if let Some(pointer) = saved_parameter_input {
+                    automation.unwrap().close();
+                    data.process_data.inputParameterChanges = pointer;
+                }
                 // Close exposure before pointer restoration/cleanup. Retained
                 // references remain live COM owners but see no stale window.
                 data.active_note_events.close();
@@ -7669,6 +8283,11 @@ impl PluginProcessFields<'_> {
                     self.output_events,
                     self.output_param_feedback,
                     self.output_events_owned,
+                    frame_offset,
+                    frames,
+                    &self.bus_activation.event_outputs,
+                    process_result == kResultOk,
+                    block_output,
                 );
 
                 if process_result != kResultOk {
@@ -7685,11 +8304,8 @@ impl PluginProcessFields<'_> {
                         .require_quiescent()
                         .map_err(Error::NativeEvent)?;
                     advance_result?;
-                    data.sample_buffers.update_output_silence_flags(
-                        &mut data.output_bus_buffers,
-                        &self.bus_activation.audio_outputs,
-                        frames,
-                    );
+                    // Output silence flags are optional hints. The pre-cleared
+                    // samples preserve both untouched silence and any PCM written.
                     match buffers {
                         CallerAudioBuffers::Flat(buffers) => data.sample_buffers.copy_outputs_to(
                             &mut buffers.outputs,
@@ -7723,22 +8339,19 @@ impl PluginProcessFields<'_> {
         buffers: &mut CallerAudioBuffers<'_>,
         total: usize,
         checked_notes: bool,
-        anchored: bool,
+        timeline: ProcessTempoWindow<'_>,
         active_notes: bool,
+        block_output: &mut Option<&mut dyn FnMut(PluginEvent) -> bool>,
     ) -> Result<()> {
-        // `.max(1)`: a zero block size would make every chunk empty and never advance `offset`,
-        // spinning forever on the audio thread. `Vst3HostBuilder::build` rejects 0, but
-        // `block_size` is plain state and this loop must terminate regardless.
-        let step = self.block_size.max(1);
-        let mut offset = 0;
-        while offset < total {
-            let frames = (total - offset).min(step);
-            let is_last = offset + frames >= total;
+        let anchored = timeline.initial.is_some();
+        for (offset, frames, reference) in timeline.chunks(total, self.block_size) {
+            let is_last = offset + frames == total;
+            let data = self
+                .process_data
+                .as_mut()
+                .expect("preflight checked process data");
             if active_notes {
-                self.process_data
-                    .as_ref()
-                    .unwrap()
-                    .active_note_events
+                data.active_note_events
                     .expose_chunk(offset, frames)
                     .map_err(Error::NativeEvent)?;
             } else if !anchored {
@@ -7756,8 +8369,26 @@ impl PluginProcessFields<'_> {
                     );
                 }
             }
-            self.process_chunk(buffers, offset, frames, is_last, anchored, active_notes)?;
-            offset += frames;
+            if let Some(reference) =
+                reference.filter(|value| Some(*value) != data.musical_reference)
+            {
+                update_musical_context(
+                    &mut data.process_context,
+                    data.process_context_requirements,
+                    reference,
+                    self.sample_rate as u32,
+                )?;
+                data.musical_reference = Some(reference);
+            }
+            self.process_chunk(
+                buffers,
+                offset,
+                frames,
+                is_last,
+                anchored,
+                active_notes,
+                block_output,
+            )?;
         }
         Ok(())
     }
@@ -7766,6 +8397,8 @@ impl PluginProcessFields<'_> {
         &mut self,
         buffers: &mut BusAudioBuffers,
         events: &[PluginEvent],
+        changes: &[ProcessTempoChange],
+        block_output: Option<&mut dyn FnMut(PluginEvent) -> bool>,
     ) -> Result<()> {
         if !self.is_active || !self.is_processing {
             return Err(Error::NotProcessing);
@@ -7780,7 +8413,7 @@ impl PluginProcessFields<'_> {
         }) {
             return Err(Error::NativeEvent(NativeEventError::PreparationRequired));
         }
-        validate_checked_note_buffers(
+        validate_checked_bus_window(
             self.process_data,
             self.bus_activation,
             self.sample_rate,
@@ -7791,18 +8424,52 @@ impl PluginProcessFields<'_> {
             events,
             buffers.block_size,
             &self.bus_activation.event_inputs,
+            self.host_app
+                .consumes_plugin_interface(crate::PluginInterface::NoteExpressionController),
         )?;
-        self.process_buffer_view_inner(&mut CallerAudioBuffers::Buses(buffers), Some(events))
+        self.process_buffer_view_inner(
+            &mut CallerAudioBuffers::Buses(buffers),
+            Some(events),
+            changes,
+            block_output,
+        )
+    }
+
+    fn process_tempo_buffers(
+        &mut self,
+        buffers: &mut BusAudioBuffers,
+        notes: Option<&[PluginEvent]>,
+        changes: &[ProcessTempoChange],
+        block_output: Option<&mut dyn FnMut(PluginEvent) -> bool>,
+    ) -> Result<()> {
+        if let Some(events) = notes {
+            return self.process_checked_note_buffers(buffers, events, changes, block_output);
+        }
+        validate_checked_bus_window(
+            self.process_data,
+            self.bus_activation,
+            self.sample_rate,
+            self.block_size,
+            buffers,
+        )?;
+        self.process_buffer_view_inner(
+            &mut CallerAudioBuffers::Buses(buffers),
+            None,
+            changes,
+            block_output,
+        )
     }
 
     fn process_buffer_view(&mut self, buffers: &mut CallerAudioBuffers<'_>) -> Result<()> {
-        self.process_buffer_view_inner(buffers, None)
+        self.process_buffer_view_inner(buffers, None, &[], None)
     }
 
     fn process_buffer_view_inner(
         &mut self,
         buffers: &mut CallerAudioBuffers<'_>,
         notes: Option<&[PluginEvent]>,
+        changes: &[ProcessTempoChange],
+        mut block_output: Option<&mut dyn FnMut(PluginEvent) -> bool>,
     ) -> Result<()> {
         if !self.is_active || !self.is_processing {
             return Err(Error::NotProcessing);
@@ -7814,9 +8481,10 @@ impl PluginProcessFields<'_> {
             .as_ref()
             .ok_or_else(|| Error::Other("Process data not initialized".to_owned()))?;
         checked_process_sample_end(&data.process_context, total)?;
+        let timeline = ProcessTempoWindow::new(data.musical_reference, changes, total)?;
         preflight_musical_window(
             &data.process_context,
-            data.musical_reference,
+            timeline,
             self.sample_rate,
             total,
             self.block_size,
@@ -7834,21 +8502,23 @@ impl PluginProcessFields<'_> {
         self.output_events
             .require_collected_output()
             .map_err(Error::NativeOutput)?;
-        let anchored = data.musical_reference.is_some();
+        let anchored = timeline.initial.is_some();
         let active_notes = anchored && notes.is_some_and(|events| !events.is_empty());
-        if let Some(reference) = data.musical_reference {
+        if anchored {
             self.input_events
                 .require_empty_anchored_ingress(self.chunk_events)
                 .map_err(Error::NativeEvent)?;
             if active_notes {
+                let start = data.process_context.projectTimeSamples;
+                let rate = self.sample_rate as u32;
                 data.active_note_events
-                    .begin(
-                        self.chunk_events,
-                        notes.unwrap(),
-                        reference,
-                        data.process_context.projectTimeSamples,
-                        self.sample_rate as u32,
-                    )
+                    .begin(self.chunk_events, notes.unwrap(), |offset| {
+                        let sample = start.checked_add(i64::from(offset))?;
+                        timeline
+                            .reference_at(u32::try_from(offset).ok()?)?
+                            .quarter_notes_at(sample, rate)
+                            .ok()
+                    })
                     .map_err(Error::NativeEvent)?;
             }
         }
@@ -7869,9 +8539,24 @@ impl PluginProcessFields<'_> {
             if !anchored {
                 stage_chunk_events(self.chunk_events, self.input_events, 0, 0, true);
             }
-            self.process_chunk(buffers, 0, 0, true, anchored, active_notes)
+            self.process_chunk(
+                buffers,
+                0,
+                0,
+                true,
+                anchored,
+                active_notes,
+                &mut block_output,
+            )
         } else {
-            self.process_chunks(buffers, total, notes.is_some(), anchored, active_notes)
+            self.process_chunks(
+                buffers,
+                total,
+                notes.is_some(),
+                timeline,
+                active_notes,
+                &mut block_output,
+            )
         };
         let cleanup = if active_notes {
             self.process_data
@@ -7920,6 +8605,18 @@ impl PluginProcessFields<'_> {
         Ok(())
     }
 
+    fn install_process_cycle(&mut self, music: Option<[f64; 2]>) -> Result<()> {
+        if !self.is_processing {
+            return Err(Error::NotProcessing);
+        }
+        let data = self.process_data.as_mut().ok_or(Error::NotProcessing)?;
+        update_cycle_context(
+            &mut data.process_context,
+            data.process_context_requirements,
+            music,
+        )
+    }
+
     #[allow(clippy::unnecessary_cast)]
     fn install_musical_timeline_context(
         &mut self,
@@ -7932,41 +8629,18 @@ impl PluginProcessFields<'_> {
         if context.sample_rate == 0 || f64::from(context.sample_rate) != self.sample_rate {
             return Err(Error::MusicalTime(MusicalTimeError::SampleRate));
         }
-        let position = reference
-            .quarter_notes_at(context.sample_position, context.sample_rate)
-            .map_err(Error::MusicalTime)?;
-        let tempo = reference.tempo_bpm();
-        let bar_start = reference
-            .bar_start_at(context.sample_position, context.sample_rate)
-            .map_err(Error::MusicalTime)?;
         let data = self.process_data.as_mut().ok_or(Error::NotProcessing)?;
         // All validation/projection precedes publication. The assignment keeps
         // the ProcessData pointer to this same retained field stable.
         let mut next: ProcessContext = unsafe { std::mem::zeroed() };
         next.sampleRate = f64::from(context.sample_rate);
         next.projectTimeSamples = context.sample_position;
-        next.projectTimeMusic = position;
-        next.tempo = tempo;
-        if let (Some(start), Some((numerator, denominator))) =
-            (bar_start, reference.time_signature())
-        {
-            next.barPositionMusic = start;
-            next.timeSigNumerator = i32::from(numerator);
-            next.timeSigDenominator = i32::from(denominator);
-        }
-        next.state = process_context_state(
+        update_musical_context(
+            &mut next,
             data.process_context_requirements,
-            false,
-            (ProcessContext_::StatesAndFlags_::kProjectTimeMusicValid
-                | ProcessContext_::StatesAndFlags_::kTempoValid) as u32
-                | if bar_start.is_some() {
-                    (ProcessContext_::StatesAndFlags_::kBarPositionValid
-                        | ProcessContext_::StatesAndFlags_::kTimeSigValid)
-                        as u32
-                } else {
-                    0
-                },
-        );
+            reference,
+            context.sample_rate,
+        )?;
         data.process_context = next;
         data.musical_reference = Some(reference);
         Ok(())
@@ -8188,36 +8862,17 @@ fn has_editor_view(
     plugin_view: &EditorAttachment,
     controller: &Option<ComPtr<IEditController>>,
 ) -> bool {
-    // First check our cached value
-    if info_has_gui {
-        return true;
-    }
+    // An attached view is proof enough. Some plugins allow one live view.
+    info_has_gui || plugin_view.is_present() || probe_editor_view(controller)
+}
 
-    // An open editor is proof enough, and probing for a second view while one is attached
-    // upsets plugins that assume a single live view.
-    if plugin_view.is_present() {
-        return true;
-    }
-
-    // Otherwise do a runtime check
-    if let Some(ref controller) = controller {
-        unsafe {
-            // Check if controller can create an editor view
-            let view_type = c"editor".as_ptr();
-            let view_ptr = controller.createView(view_type);
-            if !view_ptr.is_null() {
-                // Release the probe view; never call `removed()` on it — that pairs with
-                // `attached()`, and an unmatched `removed()` crashes some plugins that
-                // initialize their close state only on attach.
-                let _ = ComPtr::<IPlugView>::from_raw(view_ptr);
-                true
-            } else {
-                false
-            }
-        }
-    } else {
-        false
-    }
+fn probe_editor_view(controller: &Option<ComPtr<IEditController>>) -> bool {
+    let Some(controller) = controller else {
+        return false;
+    };
+    // SAFETY: The live controller is owned on its native control thread. A
+    // returned view carries one reference, with no attached/removed pair yet.
+    unsafe { ComPtr::<IPlugView>::from_raw(controller.createView(c"editor".as_ptr())).is_some() }
 }
 
 fn query_editor_size(
@@ -8315,6 +8970,36 @@ impl crate::plugin::PluginEditorRole for PluginEditorFields<'_> {
         self.ensure_control_thread()?;
         Ok(self.native_editor_owner)
     }
+    fn note_expression_revision(&self) -> Result<Option<u64>> {
+        self.ensure_control_thread()?;
+        Ok(self
+            .component_handler
+            .as_ref()
+            .map(|handler| handler.note_expression_revision()))
+    }
+    fn retain_note_expression_restart(&self, revision: u64) -> Result<bool> {
+        self.ensure_control_thread()?;
+        Ok(self
+            .component_handler
+            .as_ref()
+            .is_some_and(|handler| handler.retain_note_expression_restart(revision)))
+    }
+    fn note_expressions(
+        &self,
+        bus: i32,
+        channel: i16,
+    ) -> Result<Vec<crate::midi::NoteExpressionInfo>> {
+        self.ensure_control_thread()?;
+        self.host_app
+            .require_plugin_interface(crate::PluginInterface::NoteExpressionController)?;
+        query_note_expressions(
+            self.controller.as_ref(),
+            self.component_handler.as_ref(),
+            self.event_inputs,
+            bus,
+            channel,
+        )
+    }
     fn open_editor(&mut self, parent: *mut std::ffi::c_void) -> Result<()> {
         self.ensure_control_thread()?;
         PluginEditorFields::open_editor(self, parent)
@@ -8374,11 +9059,51 @@ impl crate::plugin::PluginEditorRole for PluginEditorFields<'_> {
     }
     fn service_controller(&mut self) -> Result<()> {
         self.ensure_control_thread()?;
-        while let Some((id, value)) = self.deferred_controller_sync.pop() {
-            apply_controller_value(self.controller, id, value);
+        service_controller_parameter_prefix(self.controller, self.deferred_controller_sync);
+        if self
+            .host_app
+            .consumes_plugin_interface(crate::PluginInterface::UnitInfo)
+        {
+            if let Some(handler) = self
+                .component_handler
+                .as_ref()
+                .filter(|handler| !handler.program_routes_observed())
+            {
+                if let Err(error) =
+                    program_routing::refresh(handler, self.controller.as_ref(), self.event_inputs)
+                {
+                    log::warn!("VST3 program routing observation failed: {error}");
+                }
+            }
         }
         self.host_app.service_main_thread_data_exchange();
         Ok(())
+    }
+    fn service_output_parameter_feedback(&mut self) -> Result<()> {
+        self.ensure_control_thread()?;
+        // Display feedback needs the latest value per ID, not each intermediate
+        // point from every DSP block since the last main-thread turn.
+        let mut values = std::collections::BTreeMap::new();
+        for (id, value) in crate::plugin::queued_output_prefix(self.output_param_feedback) {
+            if value.is_finite() && (0.0..=1.0).contains(&value) {
+                values.insert(id, value);
+            }
+        }
+        for (id, value) in values {
+            apply_controller_value(self.controller, id, value);
+        }
+        Ok(())
+    }
+    fn acknowledge_observed_unit_notifications(&self) -> Result<()> {
+        self.ensure_control_thread()?;
+        if let Some(handler) = self.component_handler.as_ref() {
+            handler.acknowledge_observed_unit_notifications();
+        }
+        Ok(())
+    }
+    fn pending_controller_parameter_input(&self) -> Result<bool> {
+        self.ensure_control_thread()?;
+        Ok(!self.deferred_controller_sync.is_empty())
     }
     fn project_controller_parameter(
         &mut self,
@@ -8518,11 +9243,22 @@ impl crate::plugin::PluginEditorRole for PluginEditorFields<'_> {
     }
     fn parameter(&self, id: u32) -> Result<f64> {
         self.ensure_control_thread()?;
+        if !self.deferred_controller_sync.is_empty() {
+            return Err(Error::NativeParameter(
+                NativeParameterError::ControllerPending,
+            ));
+        }
         let controller = self
             .controller
             .as_ref()
             .ok_or_else(|| Error::InterfaceError("No controller available".to_string()))?;
-        Ok(unsafe { controller.getParamNormalized(id) })
+        let value = unsafe { controller.getParamNormalized(id) };
+        if !self.deferred_controller_sync.is_empty() {
+            return Err(Error::NativeParameter(
+                NativeParameterError::ControllerPending,
+            ));
+        }
+        Ok(value)
     }
     fn take_editor_resize_request(&self) -> Result<Option<(i32, i32)>> {
         self.ensure_control_thread()?;
@@ -8540,6 +9276,44 @@ impl crate::plugin::PluginEditorRole for PluginEditorFields<'_> {
 }
 
 impl crate::plugin::PluginProcessingRole for PluginProcessFields<'_> {
+    fn program_change_routes(&self) -> Result<crate::plugin::ProgramChangeRoutes> {
+        self.host_app
+            .require_plugin_interface(crate::PluginInterface::UnitInfo)?;
+        self.component_handler
+            .as_ref()
+            .ok_or_else(|| Error::Other("component handler is unavailable".into()))?
+            .snapshot_program_routes()
+    }
+    fn checked_midi_cc_to_parameter(&self, bus: i32, channel: i16, cc: u16) -> Result<Option<u32>> {
+        self.host_app
+            .require_plugin_interface(crate::PluginInterface::MidiMapping)?;
+        Ok(self.midi_mapping.get(bus, channel, cc))
+    }
+    fn note_expression_revision(&self) -> Option<u64> {
+        self.component_handler
+            .as_ref()
+            .map(|handler| handler.note_expression_revision())
+            .filter(|&revision| revision != u64::MAX)
+    }
+    fn try_controller_source_snapshot(
+        &self,
+    ) -> Result<Option<crate::plugin::NativeControllerSourceSnapshot>> {
+        let handler = self
+            .component_handler
+            .as_ref()
+            .ok_or_else(|| Error::Other("component handler is unavailable".to_owned()))?;
+        Ok(handler.try_editor_event_source_status()?.map(|source| {
+            crate::plugin::NativeControllerSourceSnapshot {
+                source,
+                controller_sync_pending: !self.deferred_controller_sync.is_empty(),
+            }
+        }))
+    }
+    fn pending_restart_cohort(&self) -> Option<crate::plugin::RestartCohort> {
+        self.component_handler
+            .as_ref()
+            .map(|handler| handler.pending_restart_cohort())
+    }
     fn set_process_timeline_context(
         &mut self,
         context: crate::audio::ProcessTimelineContext,
@@ -8567,23 +9341,21 @@ impl crate::plugin::PluginProcessingRole for PluginProcessFields<'_> {
         );
         Ok(())
     }
+    fn set_process_cycle(&mut self, music: Option<[f64; 2]>) -> Result<()> {
+        self.install_process_cycle(music)
+    }
     fn queue_parameter_at(&mut self, id: u32, value: f64, sample_offset: i32) -> Result<()> {
-        if !value.is_finite() || !(0.0..=1.0).contains(&value) || sample_offset < 0 {
-            return Err(Error::InvalidParameter(
-                "normalized processor parameter or sample offset is invalid".to_string(),
-            ));
-        }
-        if self.pending_param_changes.len() >= MAX_PENDING_PARAM_CHANGES {
-            return Err(Error::Other(
-                "processor parameter queue is full".to_string(),
-            ));
-        }
-        self.pending_param_changes.push(ParameterChange {
+        let change = admit_parameter_change(
+            self.pending_param_changes.len(),
+            self.pending_param_changes.capacity(),
             id,
             value,
             sample_offset,
-        });
-        self.deferred_controller_sync.force_push((id, value));
+        )?;
+        self.deferred_controller_sync
+            .push((id, value))
+            .map_err(|_| Error::NativeParameter(NativeParameterError::ControllerCapacity))?;
+        self.pending_param_changes.push(change);
         Ok(())
     }
     fn flush_pending_parameter_changes(
@@ -8604,8 +9376,9 @@ impl crate::plugin::PluginProcessingRole for PluginProcessFields<'_> {
             .as_ref()
             .ok_or_else(|| Error::Other("component handler is unavailable".to_string()))?;
         let values = &mut self.pending_param_changes;
+        let capacity = values.capacity().min(MAX_PENDING_PARAM_CHANGES);
         let accepted = handler.visit_unconsumed_editor_values(|id, value| {
-            if values.len() >= MAX_PENDING_PARAM_CHANGES {
+            if values.len() >= capacity {
                 return false;
             }
             values.push(ParameterChange {
@@ -8632,7 +9405,17 @@ impl crate::plugin::PluginProcessingRole for PluginProcessFields<'_> {
         buffers: &mut BusAudioBuffers,
         events: &[PluginEvent],
     ) -> Result<()> {
-        self.process_checked_note_buffers(buffers, events)
+        self.process_checked_note_buffers(buffers, events, &[], None)
+    }
+
+    fn process_bus_audio_with_tempo_changes(
+        &mut self,
+        buffers: &mut BusAudioBuffers,
+        notes: Option<&[PluginEvent]>,
+        changes: &[ProcessTempoChange],
+        output: Option<&mut dyn FnMut(PluginEvent) -> bool>,
+    ) -> Result<()> {
+        self.process_tempo_buffers(buffers, notes, changes, output)
     }
 }
 
@@ -8727,6 +9510,7 @@ mod editor_detach_failure_tests {
         frame: ComWrapper<HostPlugFrame>,
         resize: Arc<Mutex<Option<(i32, i32)>>>,
         deferred: ArrayQueue<(u32, f64)>,
+        output_feedback: ArrayQueue<(u32, f64)>,
         host: HostApplication,
         #[cfg(target_os = "linux")]
         run_loop: Arc<Mutex<RunLoopRegistry>>,
@@ -8776,6 +9560,7 @@ mod editor_detach_failure_tests {
                 frame,
                 resize,
                 deferred: ArrayQueue::new(4),
+                output_feedback: ArrayQueue::new(4),
                 host: HostApplication::default(),
                 #[cfg(target_os = "linux")]
                 run_loop,
@@ -8789,12 +9574,14 @@ mod editor_detach_failure_tests {
             PluginEditorFields {
                 controller: &self.controller,
                 component_handler: &self.handler,
+                event_inputs: &[],
                 native_editor_owner: self.native_editor_owner,
                 plugin_view: &mut self.view,
                 editor_scale_factor: &mut self.scale,
                 plug_frame: &self.frame,
                 editor_resize: &self.resize,
                 deferred_controller_sync: &self.deferred,
+                output_param_feedback: &self.output_feedback,
                 host_app: &self.host,
                 control_thread: thread::current().id(),
                 #[cfg(target_os = "linux")]
@@ -9471,6 +10258,8 @@ fn native_anchored_musical_context_rejects_independent_tempo_and_keeps_explicit_
     use crate::audio::{ProcessMusicalReference, ProcessTimelineContext};
     use IProcessContextRequirements_::Flags_ as R;
     use ProcessContext_::StatesAndFlags_ as S;
+    let flag =
+        |value| super::utils::checked_sdk_enum_u32(value).expect("SDK context flag fits u32");
     let path = std::path::PathBuf::from(
         std::env::var_os("MONDRIAN_VST3_NOTE_ORACLE_PLUGIN").expect("existing owned SDK DLL"),
     );
@@ -9540,7 +10329,7 @@ fn native_anchored_musical_context_rejects_independent_tempo_and_keeps_explicit_
     );
     if process_context_needs(
         data.process_context_requirements,
-        R::kNeedTimeSignature as u32,
+        flag(R::kNeedTimeSignature),
     ) {
         assert_eq!(
             (
@@ -9549,17 +10338,17 @@ fn native_anchored_musical_context_rejects_independent_tempo_and_keeps_explicit_
             ),
             (7, 8)
         );
-        assert_ne!(data.process_context.state & S::kTimeSigValid as u32, 0);
+        assert_ne!(data.process_context.state & flag(S::kTimeSigValid), 0);
     }
     assert_eq!(
-        data.process_context.state & S::kPlaying as u32 != 0,
+        data.process_context.state & flag(S::kPlaying) != 0,
         process_context_needs(
             data.process_context_requirements,
-            R::kNeedTransportState as u32
+            flag(R::kNeedTransportState)
         )
     );
     assert_eq!(data.process_context.barPositionMusic, 0.0);
-    assert_eq!(data.process_context.state & S::kBarPositionValid as u32, 0);
+    assert_eq!(data.process_context.state & flag(S::kBarPositionValid), 0);
     let metered = ProcessMusicalReference::new(0, 1, 1, 2)
         .unwrap()
         .with_time_signature(7, 8)
@@ -9970,6 +10759,120 @@ fn native_anchored_musical_context_reaches_sidechain_dsp_with_literal_bits() {
 #[cfg(test)]
 mod cache_policy_tests;
 
+#[test]
+#[ignore = "requires the owned VST3 sidechain binary with step tempo mode 12"]
+fn native_tempo_changes_reach_sidechain_dsp_and_automation() {
+    use crate::audio::{BusDirection, MediaType, ProcessTimelineContext};
+    use crate::Vst3Host;
+
+    let path = std::path::PathBuf::from(
+        std::env::var_os("MONDRIAN_VST3_SIDECHAIN_TEST_PLUGIN")
+            .expect("rebuilt step tempo fixture"),
+    );
+    assert!(path.is_absolute() && path.is_file());
+    let rate = 48_000;
+    let initial = ProcessMusicalReference::new(67, 288_000, 1, 2).unwrap();
+    let changes = [
+        ProcessTempoChange {
+            sample_offset: 2,
+            reference: ProcessMusicalReference::new(9, i64::from(rate), 1, 4).unwrap(),
+        },
+        ProcessTempoChange {
+            sample_offset: 7,
+            reference: ProcessMusicalReference::new(3, i64::from(rate), 3, 4).unwrap(),
+        },
+    ];
+    let mut host = Vst3Host::builder()
+        .sample_rate(f64::from(rate))
+        .block_size(4)
+        .input_channels(2)
+        .output_channels(2)
+        .build()
+        .unwrap();
+    for scoped in [false, true] {
+        let mut plugin = host
+            .load_plugin_class(&path, "7486AF22234A480B9DF13173F12EB620")
+            .unwrap();
+        let mut configuration = b"MSS1".to_vec();
+        configuration.extend_from_slice(&1_u32.to_le_bytes());
+        configuration.extend_from_slice(&0.5_f64.to_le_bytes());
+        configuration.extend_from_slice(&12_u32.to_le_bytes());
+        plugin
+            .load_state(
+                &encode_state_snapshot(&StateSnapshot {
+                    component: configuration.clone(),
+                    controller: Some(configuration),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        for index in 0..3 {
+            plugin
+                .set_bus_active(MediaType::Audio, BusDirection::Input, index, true)
+                .unwrap();
+        }
+        plugin
+            .set_bus_active(MediaType::Audio, BusDirection::Output, 0, true)
+            .unwrap();
+        let latency = plugin.latency_samples() as usize;
+        assert_eq!(latency, 3);
+        plugin.start_processing().unwrap();
+        plugin
+            .set_process_musical_timeline_context(
+                ProcessTimelineContext {
+                    sample_position: 5,
+                    sample_rate: rate,
+                },
+                initial,
+            )
+            .unwrap();
+        plugin.set_playing(true).unwrap();
+        for (offset, value) in [(1, 0.25), (2, 0.75), (7, 0.125)] {
+            plugin.set_parameter_at(0, value, offset).unwrap();
+        }
+        let mut buffers = plugin.create_bus_audio_buffers(12).unwrap();
+        buffers.inputs[0].channels[0].fill(1.0);
+        buffers.inputs[0].channels[1].fill(-0.5);
+        if scoped {
+            let mut processor = plugin.split_editor_processing().unwrap().processor;
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        processor.process_bus_audio_with_tempo_changes(&mut buffers, None, &changes)
+                    })
+                    .join()
+                    .unwrap()
+                    .unwrap();
+            });
+        } else {
+            plugin
+                .process_bus_audio_with_tempo_changes(&mut buffers, None, &changes)
+                .unwrap();
+        }
+        for (frame, actual) in buffers.outputs[0].channels[0].iter().copied().enumerate() {
+            let expected = frame.checked_sub(latency).map_or(0.0, |signal| {
+                let gain = match signal {
+                    // The first point is at sample 1. The fixture interpolates
+                    // from the restored value at the preceding sample.
+                    0 => 0.375,
+                    1 => 0.25,
+                    2..=6 => 0.75,
+                    _ => 0.125,
+                };
+                let tempo = match signal {
+                    0..=1 => 120.0,
+                    2..=6 => 240.0,
+                    _ => 80.0,
+                };
+                2.0 * (gain + (5 + signal) as f32 / 1024.0 + tempo / 1024.0 + 0.125)
+            });
+            assert_eq!(actual, expected, "scoped={scoped} frame={frame}");
+            assert_eq!(buffers.outputs[0].channels[1][frame], -0.5 * expected);
+        }
+        plugin.stop_processing().unwrap();
+    }
+}
+
 #[cfg(test)]
 mod initial_parameter_input_tests;
 
@@ -9996,10 +10899,12 @@ mod checked_native_note_tests {
     use vst3::{Class, ComRef};
 
     type Received = (i32, i32, i32, i16, i16, u32);
+    type ReceivedExpression = (i32, i32, u32, i32, u64);
     #[derive(Default)]
     struct Observations {
         calls: usize,
         received: Vec<Vec<Received>>,
+        received_expressions: Vec<Vec<ReceivedExpression>>,
         frames: Vec<i32>,
         positions: Vec<(i64, i64, u32)>,
         musical: Vec<[u64; 5]>,
@@ -10070,6 +10975,7 @@ mod checked_native_note_tests {
             }
             let mut received = Vec::new();
             let mut event_ppq = Vec::new();
+            let mut expressions = Vec::new();
             if self.active_busy.swap(false, Ordering::Relaxed) {
                 self.active_notes.test_busy_query();
             }
@@ -10090,6 +10996,17 @@ mod checked_native_note_tests {
                     value if value == kNoteOffEvent as u32 => {
                         let note = unsafe { event.__field0.noteOff };
                         (note.noteId, note.channel, note.pitch, note.velocity)
+                    }
+                    value if value == kNoteExpressionValueEvent as u32 => {
+                        let expression = unsafe { event.__field0.noteExpressionValue };
+                        expressions.push((
+                            event.sampleOffset,
+                            event.busIndex,
+                            expression.typeId,
+                            expression.noteId,
+                            expression.value.to_bits(),
+                        ));
+                        continue;
                     }
                     _ => panic!("only the admitted scalar Note subset"),
                 };
@@ -10126,6 +11043,7 @@ mod checked_native_note_tests {
             observed.calls += 1;
             let call = observed.calls;
             observed.received.push(received);
+            observed.received_expressions.push(expressions);
             observed.event_ppq.push(event_ppq);
             observed.frames.push(data.numSamples);
             observed.parameters.push(parameters);
@@ -10171,7 +11089,7 @@ mod checked_native_note_tests {
                 samples.fill(call as f32 * 0.25);
             }
             let fault = self.flush_fault.load(Ordering::Relaxed);
-            if matches!(fault, 1..=3) {
+            if matches!(fault, 1..=3 | 5..=12) {
                 let changes = unsafe { ComRef::from_raw(data.outputParameterChanges) }.unwrap();
                 let id = 77;
                 let mut index = -1;
@@ -10193,6 +11111,23 @@ mod checked_native_note_tests {
                 };
                 let events = unsafe { ComRef::from_raw(data.outputEvents) }.unwrap();
                 assert_eq!(unsafe { events.addEvent(&mut event) }, kResultOk);
+                if fault == 12 {
+                    assert_eq!(unsafe { events.addEvent(ptr::null_mut()) }, kResultFalse);
+                }
+                if let Some((offset, bus)) = match fault {
+                    5 => Some((-1, 0)),
+                    6 => Some((data.numSamples, 0)),
+                    7 => Some((data.numSamples - 1, 0)),
+                    8 => Some((0, -1)),
+                    9 => Some((0, 1)),
+                    10 => Some((0, 3)),
+                    11 => Some((0, 2)),
+                    _ => None,
+                } {
+                    event.sampleOffset = offset;
+                    event.busIndex = bus;
+                    assert_eq!(unsafe { events.addEvent(&mut event) }, kResultOk);
+                }
             }
             if fault == 2 {
                 assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -10246,6 +11181,7 @@ mod checked_native_note_tests {
         emitted: Arc<ArrayQueue<PluginEvent>>,
         deferred: ArrayQueue<(u32, f64)>,
         host: ComWrapper<HostApplication>,
+        midi_mapping: MidiMappingCache,
     }
     impl Fixture {
         fn new() -> Self {
@@ -10291,7 +11227,11 @@ mod checked_native_note_tests {
                 musical_reference: None,
                 active_note_events: active_notes,
                 input_param_changes: ComWrapper::new(ParameterChanges::default()),
-                output_param_changes: output_parameters,
+                automation_input: None,
+                output_param_changes:
+                    crate::internal::automation_output::NativeParameterOutput::Legacy(
+                        output_parameters,
+                    ),
             });
             data.process_context.sampleRate = 48_000.0;
             data.process_data.numOutputs = 1;
@@ -10304,11 +11244,7 @@ mod checked_native_note_tests {
                 .as_com_ref::<IParameterChanges>()
                 .unwrap()
                 .as_ptr();
-            data.process_data.outputParameterChanges = data
-                .output_param_changes
-                .as_com_ref::<IParameterChanges>()
-                .unwrap()
-                .as_ptr();
+            data.process_data.outputParameterChanges = data.output_param_changes.as_ptr();
             data.process_data.processContext = &mut data.process_context;
             Self {
                 processor,
@@ -10333,6 +11269,18 @@ mod checked_native_note_tests {
                             active: true,
                         },
                     ],
+                    event_outputs: [
+                        (NativeEventBusRole::Main, true),
+                        (NativeEventBusRole::Auxiliary, false),
+                        (NativeEventBusRole::Auxiliary, true),
+                    ]
+                    .into_iter()
+                    .map(|(role, active)| EventBusActivation {
+                        role,
+                        channel_count: 16,
+                        active,
+                    })
+                    .collect(),
                     event_readiness: Some(Ok(())),
                     ..BusActivationState::default()
                 },
@@ -10346,11 +11294,13 @@ mod checked_native_note_tests {
                 emitted: Arc::new(ArrayQueue::new(16)),
                 deferred: ArrayQueue::new(16),
                 host: super::super::com_implementations::create_host_application(),
+                midi_mapping: MidiMappingCache::default(),
             }
         }
         fn fields(&mut self) -> PluginProcessFields<'_> {
             PluginProcessFields {
                 processor: &self.processor,
+                midi_mapping: &self.midi_mapping,
                 is_active: true,
                 is_processing: true,
                 sample_rate: 48_000.0,
@@ -10987,7 +11937,12 @@ mod checked_native_note_tests {
             }
             assert!(
                 matches!(
-                    validate_checked_note_events(&[event], 9, &fixture.activation.event_inputs),
+                    validate_checked_note_events(
+                        &[event],
+                        9,
+                        &fixture.activation.event_inputs,
+                        false,
+                    ),
                     Err(Error::NativeEvent(NativeEventError::InvalidEvent {
                         index: 0
                     }))
@@ -10999,14 +11954,109 @@ mod checked_native_note_tests {
             validate_checked_note_events(
                 &[on(3, 1), off(2, 1)],
                 9,
-                &fixture.activation.event_inputs
+                &fixture.activation.event_inputs,
+                false,
             ),
             Err(Error::NativeEvent(NativeEventError::EventOrder {
                 index: 1
             }))
         ));
-        validate_checked_note_events(&[on(0, 1), off(0, 1)], 9, &fixture.activation.event_inputs)
+        validate_checked_note_events(
+            &[on(0, 1), off(0, 1)],
+            9,
+            &fixture.activation.event_inputs,
+            false,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn checked_scalar_expression_batch_requires_exact_ids_and_admitted_values() {
+        let fixture = Fixture::new();
+        let expression = |offset, type_id, note_id, value| PluginEvent {
+            sample_offset: offset,
+            data: PluginEventData::NoteExpressionValue {
+                type_id,
+                note_id,
+                value,
+            },
+            ..on(offset, note_id)
+        };
+        let inputs = &fixture.activation.event_inputs;
+        let tuning = crate::midi::NoteExpressionType::Tuning.type_id();
+        let valid = expression(4, tuning, 71, 0.5);
+        validate_checked_note_events(&[on(4, 71), valid.clone(), off(5, 71)], 9, inputs, true)
             .unwrap();
+        assert!(matches!(
+            validate_checked_note_events(&[valid.clone()], 9, inputs, false),
+            Err(Error::InterfaceNotConsumed(
+                crate::PluginInterface::NoteExpressionController
+            ))
+        ));
+        assert!(matches!(
+            validate_checked_note_events(&[valid, expression(3, tuning, 71, 0.5)], 9, inputs, true,),
+            Err(Error::NativeEvent(NativeEventError::EventOrder {
+                index: 1
+            }))
+        ));
+        for invalid in [
+            expression(4, u32::MAX, 71, 0.5),
+            expression(4, tuning, -1, 0.5),
+            expression(4, tuning, 71, f64::NAN),
+            expression(4, tuning, 71, -0.01),
+            expression(4, tuning, 71, 1.01),
+        ] {
+            assert!(matches!(
+                validate_checked_note_events(&[on(0, 71), invalid], 9, inputs, true),
+                Err(Error::NativeEvent(NativeEventError::InvalidEvent {
+                    index: 1
+                }))
+            ));
+        }
+    }
+
+    #[test]
+    fn checked_scalar_expression_keeps_its_native_chunk_offset_with_or_without_ppq() {
+        for anchored in [false, true] {
+            let mut fixture = Fixture::new();
+            let reference = crate::audio::ProcessMusicalReference::new(0, 1, 1, 2).unwrap();
+            if anchored {
+                fixture
+                    .fields()
+                    .install_musical_timeline_context(
+                        crate::audio::ProcessTimelineContext {
+                            sample_position: -12,
+                            sample_rate: 48_000,
+                        },
+                        reference,
+                    )
+                    .unwrap();
+            }
+            let type_id = crate::midi::NoteExpressionType::Tuning.type_id();
+            let value = 0.527;
+            let expression = PluginEvent {
+                data: PluginEventData::NoteExpressionValue {
+                    type_id,
+                    note_id: 71,
+                    value,
+                },
+                ..on(5, 71)
+            };
+            fixture
+                .run(&mut buffers(9), &[on(0, 71), expression])
+                .unwrap();
+            let observed = fixture.observed.lock().unwrap();
+            assert_eq!(
+                observed.received_expressions,
+                [vec![], vec![(1, 0, type_id, 71, value.to_bits())], vec![]],
+            );
+            let ppq = if anchored {
+                reference.quarter_notes_at(-7, 48_000).unwrap()
+            } else {
+                on(5, 71).ppq_position
+            };
+            assert_eq!(observed.event_ppq[1], [ppq.to_bits()]);
+        }
     }
 
     #[derive(Default)]
@@ -11396,12 +12446,12 @@ mod checked_native_note_tests {
         assert_eq!(info.inputs.len(), 2);
         assert_eq!(info.inputs[0].channel_count, 0);
         assert!(matches!(
-            validate_checked_note_events(&[on(0, 1)], 4, &fixture.activation.event_inputs),
+            validate_checked_note_events(&[on(0, 1)], 4, &fixture.activation.event_inputs, false),
             Err(Error::NativeEvent(NativeEventError::InvalidEvent {
                 index: 0
             }))
         ));
-        validate_checked_note_events(&[], 4, &fixture.activation.event_inputs).unwrap();
+        validate_checked_note_events(&[], 4, &fixture.activation.event_inputs, false).unwrap();
     }
 
     #[test]
@@ -11409,7 +12459,7 @@ mod checked_native_note_tests {
         let fixture = Fixture::new();
         let oversized = vec![on(99, 1); 4097];
         assert!(matches!(
-            validate_checked_note_events(&oversized, 4, &fixture.activation.event_inputs),
+            validate_checked_note_events(&oversized, 4, &fixture.activation.event_inputs, false),
             Err(Error::NativeEvent(NativeEventError::Capacity))
         ));
     }
@@ -11496,6 +12546,434 @@ mod checked_native_note_tests {
                 ); // 10/36000
             }
         }
+    }
+
+    #[test]
+    fn native_chunk_output_events_use_the_callers_block_offsets() {
+        let mut fixture = Fixture::new();
+        fixture.flush_fault.store(1, Ordering::Relaxed);
+        fixture.fields().process_bus_audio(&mut buffers(9)).unwrap();
+
+        assert_eq!(fixture.observed.lock().unwrap().frames, [4, 4, 1]);
+        let emitted: Vec<_> = std::iter::from_fn(|| fixture.emitted.pop())
+            .map(|event| event.sample_offset)
+            .collect();
+        assert_eq!(emitted, [0, 4, 8]);
+
+        fixture.output.reset_with([on(0, 1), on(1, 2)]);
+        assert_eq!(
+            fixture.output.collect_process_output(
+                &fixture.emitted,
+                i32::MAX as usize,
+                2,
+                |_| true,
+                &mut None
+            ),
+            Err(crate::error::NativeOutputError::EventOffsetOverflow)
+        );
+        assert!(fixture.emitted.is_empty());
+        fixture.output.require_collected_output().unwrap();
+    }
+
+    #[test]
+    fn rejected_native_event_window_does_not_publish_prepared_parameter_feedback() {
+        use crate::internal::automation_output::{
+            AutomationOutput, NativeParameterOutput, OutputBounds,
+        };
+        let fixture = Fixture::new();
+        let parameters = NativeParameterOutput::Prepared(
+            AutomationOutput::new(OutputBounds::new(1, 1, 4).unwrap()).unwrap(),
+        );
+        parameters.prepare(4).unwrap();
+        parameters.open();
+        unsafe {
+            let changes = vst3::ComRef::<IParameterChanges>::from_raw(parameters.as_ptr()).unwrap();
+            let queue = vst3::ComRef::<IParamValueQueue>::from_raw(
+                changes.addParameterData(&7, std::ptr::null_mut()),
+            )
+            .unwrap();
+            assert_eq!(queue.addPoint(0, 0.75, std::ptr::null_mut()), kResultOk);
+        }
+        parameters.close();
+        fixture.output.reset_with([on(4, 1)]);
+        assert!(matches!(
+            collect_process_output(
+                &parameters,
+                &fixture.output,
+                &fixture.feedback,
+                &fixture.emitted,
+                0,
+                4,
+                &fixture.activation.event_outputs,
+                true,
+                &mut None,
+            ),
+            Err(Error::NativeOutput(
+                crate::error::NativeOutputError::EventOffsetOutOfBlock { .. }
+            ))
+        ));
+        assert!(fixture.feedback.is_empty());
+        parameters.require_collected_output().unwrap();
+    }
+
+    #[test]
+    fn native_output_event_batch_must_fit_its_own_chunk() {
+        use crate::error::NativeOutputError;
+        for (mode, offset) in [(5, -1), (6, 4)] {
+            let mut fixture = Fixture::new();
+            fixture.flush_fault.store(mode, Ordering::Relaxed);
+            assert!(matches!(
+                fixture.fields().process_bus_audio(&mut buffers(9)),
+                Err(Error::NativeOutput(NativeOutputError::EventOffsetOutOfBlock {
+                    offset: actual,
+                    frames: 4,
+                })) if actual == offset
+            ));
+            assert_eq!(fixture.observed.lock().unwrap().frames, [4]);
+            assert!(fixture.emitted.is_empty());
+            fixture.output.require_collected_output().unwrap();
+        }
+        let mut fixture = Fixture::new();
+        fixture.flush_fault.store(7, Ordering::Relaxed);
+        fixture.fields().process_bus_audio(&mut buffers(9)).unwrap();
+        let emitted: Vec<_> = std::iter::from_fn(|| fixture.emitted.pop())
+            .map(|event| event.sample_offset)
+            .collect();
+        assert_eq!(emitted, [0, 3, 4, 7, 8, 8]);
+    }
+
+    #[test]
+    fn native_event_output_rejects_absent_and_inactive_buses_without_renumbering() {
+        use crate::error::NativeOutputError;
+        for (mode, index) in [(8, -1), (9, 1), (10, 3)] {
+            let mut fixture = Fixture::new();
+            fixture.flush_fault.store(mode, Ordering::Relaxed);
+            assert!(matches!(
+                fixture.fields().process_bus_audio(&mut buffers(4)),
+                Err(Error::NativeOutput(NativeOutputError::EventBusNotActive { bus_index })) if bus_index == index
+            ));
+            assert!(fixture.emitted.is_empty());
+            fixture.output.require_collected_output().unwrap();
+        }
+        let mut fixture = Fixture::new();
+        fixture.flush_fault.store(11, Ordering::Relaxed);
+        fixture.fields().process_bus_audio(&mut buffers(4)).unwrap();
+        let emitted: Vec<_> = std::iter::from_fn(|| fixture.emitted.pop())
+            .map(|event| event.bus_index)
+            .collect();
+        assert_eq!(emitted, [0, 2]);
+    }
+
+    #[test]
+    fn exact_event_output_retires_failed_batches_and_never_reaches_the_polling_queue() {
+        use crate::error::NativeOutputError;
+        let mut fixture = Fixture::new();
+        let process = |fixture: &mut Fixture, frames| {
+            let mut output = Vec::with_capacity(1);
+            let result = fixture.fields().process_tempo_buffers(
+                &mut buffers(frames),
+                None,
+                &[],
+                Some(&mut |event| {
+                    if output.len() == output.capacity() {
+                        return false;
+                    }
+                    output.push(event);
+                    true
+                }),
+            );
+            (result, output)
+        };
+        fixture.flush_fault.store(1, Ordering::Relaxed);
+        let (result, provisional) = process(&mut fixture, 9);
+        assert_eq!(provisional.len(), 1);
+        assert!(matches!(
+            result,
+            Err(Error::NativeOutput(NativeOutputError::EventCapacity))
+        ));
+        assert_eq!(fixture.observed.lock().unwrap().frames, [4, 4]);
+        fixture.flush_fault.store(12, Ordering::Relaxed);
+        let (result, rejected) = process(&mut fixture, 4);
+        assert!(matches!(
+            result,
+            Err(Error::NativeOutput(NativeOutputError::EventRejected))
+        ));
+        assert!(rejected.is_empty());
+
+        fixture.flush_fault.store(1, Ordering::Relaxed);
+        let (result, output) = process(&mut fixture, 4);
+        result.unwrap();
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].sample_offset, 0);
+        assert!(fixture.emitted.is_empty());
+    }
+
+    #[test]
+    fn meter_anchor_preserves_native_note_ppq_and_automation_at_the_split() {
+        use crate::audio::ProcessTimelineContext;
+        use ProcessContext_::StatesAndFlags_ as S;
+
+        let tempo = ProcessMusicalReference::new(0, 1, 1, 48_000).unwrap();
+        let initial = tempo.with_time_signature(4, 4).unwrap();
+        let changed = tempo.with_meter_anchor(7, 8, (9, 2)).unwrap();
+        let changes = [ProcessTempoChange {
+            sample_offset: 2,
+            reference: changed,
+        }];
+        let mut fixture = Fixture::new();
+        fixture
+            .fields()
+            .set_process_musical_timeline_context(
+                ProcessTimelineContext {
+                    sample_position: 3,
+                    sample_rate: 48_000,
+                },
+                initial,
+            )
+            .unwrap();
+
+        for (offset, value) in [(1, 0.25), (2, 0.5), (5, 0.75)] {
+            fixture
+                .fields()
+                .queue_parameter_at(7, value, offset)
+                .unwrap();
+        }
+        let mut pcm = buffers(6);
+        let notes = [on(1, 10), off(2, 10), on(5, 11)];
+        std::thread::scope(|scope| {
+            let mut role = fixture.fields();
+            let pcm = &mut pcm;
+            scope
+                .spawn(move || {
+                    role.process_bus_audio_with_tempo_changes(pcm, Some(&notes), &changes, None)
+                })
+                .join()
+                .unwrap()
+                .unwrap();
+        });
+
+        let observed = fixture.observed.lock().unwrap();
+        assert_eq!(observed.frames, [2, 4]);
+        let valid =
+            (S::kProjectTimeMusicValid | S::kTempoValid | S::kBarPositionValid | S::kTimeSigValid)
+                as u32;
+        assert_eq!(observed.positions, [(3, 0, valid), (5, 0, valid)]);
+        let bpm = initial.tempo_bpm().to_bits();
+        assert_eq!(
+            observed.musical,
+            [
+                [3.0_f64.to_bits(), bpm, 0, 4, 4],
+                [5.0_f64.to_bits(), bpm, 4.5_f64.to_bits(), 7, 8]
+            ]
+        );
+        assert_eq!(
+            observed.event_ppq,
+            [
+                vec![4.0_f64.to_bits()],
+                vec![5.0_f64.to_bits(), 8.0_f64.to_bits()]
+            ]
+        );
+        assert_eq!(
+            observed.parameters,
+            [
+                vec![(7, 1, 0.25_f64.to_bits())],
+                vec![(7, 0, 0.5_f64.to_bits()), (7, 3, 0.75_f64.to_bits())],
+            ],
+        );
+    }
+
+    #[test]
+    fn tempo_changes_partition_native_context_note_ppq_and_parameter_offsets() {
+        use crate::audio::ProcessTimelineContext;
+        use ProcessContext_::StatesAndFlags_ as S;
+
+        let reference = |zero, denominator, duration, divisor| {
+            ProcessMusicalReference::new(zero, denominator, duration, divisor)
+                .unwrap()
+                .with_time_signature(7, 8)
+                .unwrap()
+        };
+        let initial = reference(67, 288_000, 1, 2);
+        let changes = [
+            // Author changes at samples 6.5 and 6.75 have both taken effect at 7.
+            ProcessTempoChange {
+                sample_offset: 2,
+                reference: reference(9, 48_000, 1, 4),
+            },
+            ProcessTempoChange {
+                sample_offset: 7,
+                reference: reference(3, 48_000, 3, 4),
+            },
+        ];
+        let mut fixture = Fixture::new();
+        fixture
+            .fields()
+            .set_process_musical_timeline_context(
+                ProcessTimelineContext {
+                    sample_position: 5,
+                    sample_rate: 48_000,
+                },
+                initial,
+            )
+            .unwrap();
+        fixture.fields().set_process_playing(true).unwrap();
+        fixture.flush_fault.store(1, Ordering::Relaxed);
+        for (offset, value) in [(1, 0.25), (2, 0.5), (7, 0.75)] {
+            fixture
+                .fields()
+                .queue_parameter_at(7, value, offset)
+                .unwrap();
+        }
+        let notes = [on(1, 10), off(2, 10), on(2, 11), off(7, 11)];
+        let mut pcm = buffers(10);
+        std::thread::scope(|scope| {
+            let mut role = fixture.fields();
+            let pcm = &mut pcm;
+            scope
+                .spawn(move || {
+                    role.process_bus_audio_with_tempo_changes(pcm, Some(&notes), &changes, None)
+                })
+                .join()
+                .unwrap()
+                .unwrap();
+        });
+
+        let valid = (S::kProjectTimeMusicValid
+            | S::kTempoValid
+            | S::kBarPositionValid
+            | S::kTimeSigValid
+            | S::kPlaying) as u32;
+        let observed = fixture.observed.lock().unwrap();
+        assert_eq!(observed.frames, [2, 4, 1, 3]);
+        assert_eq!(
+            observed.positions,
+            [(5, 0, valid), (7, 0, valid), (11, 0, valid), (12, 0, valid)]
+        );
+        let expected = [
+            (-37.0 / 144_000.0, 120.0_f64, -3.5_f64),
+            (-1.0 / 6_000.0, 240.0, -3.5),
+            (1.0 / 6_000.0, 240.0, 0.0),
+            (1.0 / 4_000.0, 80.0, 0.0),
+        ];
+        for (row, (beat, tempo, bar)) in observed.musical.iter().zip(expected) {
+            assert_eq!(
+                *row,
+                [f64::to_bits(beat), tempo.to_bits(), bar.to_bits(), 7, 8]
+            );
+        }
+        let notes: Vec<Vec<_>> = observed
+            .received
+            .iter()
+            .map(|batch| batch.iter().map(|row| (row.0, row.2)).collect())
+            .collect();
+        assert_eq!(
+            notes,
+            [vec![(1, 10)], vec![(0, 10), (0, 11)], vec![], vec![(0, 11)]]
+        );
+        assert_eq!(
+            observed.event_ppq,
+            [
+                vec![(-31.0_f64 / 144_000.0).to_bits()],
+                vec![(-1.0_f64 / 6_000.0).to_bits(); 2],
+                vec![],
+                vec![(1.0_f64 / 4_000.0).to_bits()],
+            ]
+        );
+        assert_eq!(
+            observed.parameters,
+            [
+                vec![(7, 1, 0.25_f64.to_bits())],
+                vec![(7, 0, 0.5_f64.to_bits())],
+                vec![],
+                vec![(7, 0, 0.75_f64.to_bits())],
+            ]
+        );
+        drop(observed);
+        assert_eq!(
+            pcm.outputs[0].channels[0],
+            [0.25, 0.25, 0.5, 0.5, 0.5, 0.5, 0.75, 1.0, 1.0, 1.0]
+        );
+        let offsets: Vec<_> = std::iter::from_fn(|| fixture.emitted.pop())
+            .map(|event| event.sample_offset)
+            .collect();
+        assert_eq!(offsets, [0, 2, 6, 7]);
+        let data = fixture.data.as_ref().unwrap();
+        assert_eq!(data.musical_reference, Some(changes[1].reference));
+        assert_eq!(data.process_context.projectTimeSamples, 15);
+        assert_eq!(
+            data.process_context.projectTimeMusic.to_bits(),
+            (1.0_f64 / 3_000.0).to_bits()
+        );
+    }
+
+    #[test]
+    fn invalid_tempo_window_refuses_before_consuming_pcm_events_or_parameters() {
+        use crate::audio::ProcessTimelineContext;
+
+        let mut fixture = Fixture::new();
+        let reference = ProcessMusicalReference::new(0, 1, 1, 2).unwrap();
+        let change = |sample_offset| ProcessTempoChange {
+            sample_offset,
+            reference,
+        };
+        let notes = [on(1, 8)];
+        let mut pcm = buffers(4);
+        pcm.outputs[0].channels[0].fill(42.0);
+        fixture.fields().queue_parameter_at(7, 0.5, 1).unwrap();
+        assert!(matches!(
+            fixture.fields().process_bus_audio_with_tempo_changes(
+                &mut pcm,
+                Some(&notes),
+                &[change(1)],
+                None,
+            ),
+            Err(Error::MusicalTime(
+                MusicalTimeError::MissingInitialReference
+            ))
+        ));
+        fixture
+            .fields()
+            .set_process_musical_timeline_context(
+                ProcessTimelineContext {
+                    sample_position: -3,
+                    sample_rate: 48_000,
+                },
+                reference,
+            )
+            .unwrap();
+        for (offsets, index) in [
+            (vec![0], 0),
+            (vec![1, 1], 1),
+            (vec![2, 1], 1),
+            (vec![1, 4], 1),
+        ] {
+            let changes: Vec<_> = offsets.into_iter().map(change).collect();
+            assert!(matches!(
+                fixture.fields().process_bus_audio_with_tempo_changes(&mut pcm, Some(&notes), &changes, None),
+                Err(Error::MusicalTime(MusicalTimeError::InvalidChangeOffset { index: actual })) if actual == index
+            ));
+        }
+        assert_eq!(fixture.observed.lock().unwrap().calls, 0);
+        assert_eq!(
+            fixture
+                .data
+                .as_ref()
+                .unwrap()
+                .process_context
+                .projectTimeSamples,
+            -3
+        );
+        assert_eq!(pcm.outputs[0].channels[0], [42.0; 4]);
+        assert!(fixture.chunks.is_empty());
+        assert_eq!(fixture.parameters.len(), 1);
+        fixture
+            .fields()
+            .process_bus_audio_with_tempo_changes(&mut pcm, Some(&notes), &[change(1)], None)
+            .unwrap();
+        let observed = fixture.observed.lock().unwrap();
+        assert_eq!(observed.frames, [1, 3]);
+        assert_eq!(observed.received[1][0].0, 0);
+        assert_eq!(observed.parameters[1], [(7, 0, 0.5_f64.to_bits())]);
     }
 
     #[test]
@@ -12335,14 +13813,11 @@ mod checked_native_note_tests {
         let mut fixture = Fixture::new();
         let active = fixture.data.as_ref().unwrap().active_note_events.clone();
         let backing = (fixture.chunks.as_ptr(), fixture.chunks.capacity());
+        let reference = ProcessMusicalReference::new(0, 1, 1, 2).unwrap();
         active
-            .begin(
-                &mut fixture.chunks,
-                &[on(0, 71)],
-                ProcessMusicalReference::new(0, 1, 1, 2).unwrap(),
-                0,
-                48_000,
-            )
+            .begin(&mut fixture.chunks, &[on(0, 71)], |offset| {
+                reference.quarter_notes_at(i64::from(offset), 48_000).ok()
+            })
             .unwrap();
         assert_eq!(
             active.test_finish_while_busy(&mut fixture.chunks),
@@ -12992,7 +14467,13 @@ mod checked_native_note_tests {
             let handler = ComWrapper::new(ComponentHandler::new(Arc::new(Mutex::new(Vec::new()))));
             f.handler = Some(handler.clone());
             let input = f.data.as_ref().unwrap().input_param_changes.clone();
-            let output = f.data.as_ref().unwrap().output_param_changes.clone();
+            let output = f
+                .data
+                .as_ref()
+                .unwrap()
+                .output_param_changes
+                .legacy()
+                .clone();
             let expected = match case {
                 "busy" | "output_busy" => Refusal::StorageBusy,
                 "poison" => Refusal::StoragePoisoned,
@@ -13174,7 +14655,15 @@ mod checked_native_note_tests {
                 // Recover guards only to inspect retained evidence, never to
                 // clear or resume the production output owner.
                 if fault == 2 {
-                    let queues = match f.data.as_ref().unwrap().output_param_changes.queues.lock() {
+                    let queues = match f
+                        .data
+                        .as_ref()
+                        .unwrap()
+                        .output_param_changes
+                        .legacy()
+                        .queues
+                        .lock()
+                    {
                         Err(error) => error.into_inner(),
                         Ok(_) => panic!("actual poison retained"),
                     };
@@ -13299,6 +14788,7 @@ mod restored_audio_activation_tests {
         restored_audio_channels: Option<i32>,
         setups: usize,
         dsp_calls: usize,
+        copy_main_audio: bool,
         active: bool,
         processing: bool,
     }
@@ -13462,9 +14952,14 @@ mod restored_audio_activation_tests {
             kResultOk
         }
         unsafe fn getBusArrangement(&self, _: i32, _: i32, arrangement: *mut u64) -> tresult {
-            self.0.lock().unwrap().arrangement_queries += 1;
+            let mut p = self.0.lock().unwrap();
+            p.arrangement_queries += 1;
             unsafe {
-                *arrangement = 3;
+                *arrangement = if p.audio_channels == 1 {
+                    crate::audio::SpeakerArrangement::MONO.raw()
+                } else {
+                    crate::audio::SpeakerArrangement::STEREO.raw()
+                };
             }
             kResultOk
         }
@@ -13506,6 +15001,34 @@ mod restored_audio_activation_tests {
             assert_eq!(data.numInputs as usize, p.inputs.len());
             if p.inputs.is_empty() {
                 assert!(data.inputs.is_null());
+            }
+            if p.copy_main_audio {
+                // SAFETY: the host passed live main buses for this fixture.
+                // Check the descriptor widths before following the channel rows.
+                let input = unsafe { &*data.inputs };
+                let output = unsafe { &mut *data.outputs };
+                if input.numChannels != p.audio_channels || output.numChannels != p.audio_channels {
+                    return kResultFalse;
+                }
+                for channel in 0..p.audio_channels as usize {
+                    let frames = data.numSamples as usize;
+                    unsafe {
+                        if data.symbolicSampleSize == ProcessingSampleSize::F64.symbolic() {
+                            ptr::copy_nonoverlapping(
+                                *input.__field0.channelBuffers64.add(channel),
+                                *output.__field0.channelBuffers64.add(channel),
+                                frames,
+                            );
+                        } else {
+                            ptr::copy_nonoverlapping(
+                                *input.__field0.channelBuffers32.add(channel),
+                                *output.__field0.channelBuffers32.add(channel),
+                                frames,
+                            );
+                        }
+                    }
+                }
+                output.silenceFlags = 0;
             }
             p.dsp_calls += 1;
             kResultOk
@@ -13765,6 +15288,131 @@ mod restored_audio_activation_tests {
         plugin: PluginImpl,
         probe: Arc<Mutex<Probe>>,
     }
+    #[test]
+    fn stopped_audio_replacement_preserves_com_owners_and_bounds_overlapping_pcm() {
+        use super::super::data_exchange::{
+            measure_host_allocator_operations_for_test, visit_host_allocator_events_for_test,
+        };
+        use crate::audio::{ProcessingResourceBounds, SpeakerArrangement};
+        use crate::error::ProcessingResourceError;
+
+        let bounds = ProcessingResourceBounds::new(2, 2, 6, 16).unwrap();
+        for (sample_size, second_input_active) in [
+            (ProcessingSampleSize::F32, false),
+            (ProcessingSampleSize::F64, true),
+        ] {
+            let mut f = Fixture::with_preparation(
+                vec![true, second_input_active],
+                vec![true],
+                crate::host::PluginLoadPreparation::Deferred,
+                Some(bounds),
+            );
+            f.plugin.bus_activation.audio_inputs = vec![true, second_input_active];
+            f.plugin.bus_activation.audio_outputs = vec![true];
+            f.plugin.sample_size = sample_size;
+            f.plugin.setup_processing().unwrap();
+            let mut caller = f.buffers();
+            let owners = |plugin: &PluginImpl| {
+                let data = plugin.process_data.as_ref().unwrap();
+                (
+                    &data.process_data as *const ProcessData,
+                    &data.process_context as *const ProcessContext,
+                    data.input_param_changes
+                        .as_com_ref::<IParameterChanges>()
+                        .unwrap()
+                        .as_ptr(),
+                    data.output_param_changes.as_ptr(),
+                    data.active_note_events
+                        .as_com_ref::<IEventList>()
+                        .unwrap()
+                        .as_ptr(),
+                )
+            };
+            let original_owners = owners(&f.plugin);
+            let original_inputs = f.plugin.process_data.as_ref().unwrap().process_data.inputs;
+            let original_caller = caller.inputs[0].channels[0].as_ptr();
+            let inputs = [SpeakerArrangement::MONO; 2];
+            let outputs = [SpeakerArrangement::MONO];
+            let quote = bounds
+                .stopped_audio_replacement_bytes(&inputs, &outputs, f.plugin.block_size)
+                .unwrap();
+            let (denied, ops) = measure_host_allocator_operations_for_test(|| {
+                f.plugin
+                    .replace_stopped_audio_buffers(&mut caller, &inputs, &outputs, quote - 1)
+            });
+            assert!(matches!(
+                denied,
+                Err(Error::ProcessingResources(
+                    ProcessingResourceError::ReplacementGrant
+                ))
+            ));
+            assert_eq!(ops, 0);
+            // The component still exposes stereo. A valid grant does not authorize
+            // allocation for a different mask or changes to either retained owner.
+            assert!(f
+                .plugin
+                .replace_stopped_audio_buffers(&mut caller, &inputs, &outputs, quote)
+                .is_err());
+            assert_eq!(owners(&f.plugin), original_owners);
+            assert_eq!(
+                f.plugin.process_data.as_ref().unwrap().process_data.inputs,
+                original_inputs
+            );
+            assert_eq!(caller.inputs[0].channels[0].as_ptr(), original_caller);
+            f.probe.lock().unwrap().audio_channels = 1;
+            let mut new_bytes = 0;
+            let mut retired = false;
+            let receipt = visit_host_allocator_events_for_test(
+                || {
+                    f.plugin
+                        .replace_stopped_audio_buffers(&mut caller, &inputs, &outputs, quote)
+                },
+                |operation, _, bytes, _| match operation {
+                    1 => {
+                        assert!(
+                            !retired,
+                            "all new audio storage is staged before retirement"
+                        );
+                        new_bytes += bytes;
+                    }
+                    2 => retired = true,
+                    _ => panic!("unexpected audio replacement allocator operation {operation}"),
+                },
+            )
+            .unwrap();
+            assert!(retired && new_bytes > 0 && new_bytes <= quote);
+            assert_eq!(receipt, new_bytes);
+            if sample_size == ProcessingSampleSize::F64 {
+                assert_eq!(new_bytes, quote, "all f64 channels active");
+            }
+            assert_eq!(owners(&f.plugin), original_owners);
+            assert_ne!(
+                f.plugin.process_data.as_ref().unwrap().process_data.inputs,
+                original_inputs
+            );
+            assert_ne!(caller.inputs[0].channels[0].as_ptr(), original_caller);
+            assert_eq!(caller.inputs[0].channels.len(), 1);
+            assert_eq!(caller.inputs[1].active, second_input_active);
+            assert_eq!(caller.outputs[0].channels.len(), 1);
+
+            f.probe.lock().unwrap().copy_main_audio = true;
+            f.plugin.activate_configuration_stopped().unwrap();
+            assert!(f
+                .plugin
+                .replace_stopped_audio_buffers(&mut caller, &inputs, &outputs, quote)
+                .is_err());
+            f.plugin.start_processing().unwrap();
+            caller.inputs[0].channels[0].fill(0.375);
+            f.plugin.process_buses(&mut caller).unwrap();
+            assert!(caller.outputs[0].channels[0]
+                .iter()
+                .all(|&sample| sample == 0.375));
+            let probe = f.probe.lock().unwrap();
+            assert_eq!(probe.setups, 1);
+            assert_eq!(probe.dsp_calls, 1);
+        }
+    }
+
     impl Fixture {
         fn new(inputs: Vec<bool>, outputs: Vec<bool>) -> Self {
             Self::with_preparation(
@@ -13829,6 +15477,7 @@ mod restored_audio_activation_tests {
                 restored_audio_channels: None,
                 setups: 0,
                 dsp_calls: 0,
+                copy_main_audio: false,
                 active: false,
                 processing: false,
             }));
@@ -13877,7 +15526,6 @@ mod restored_audio_activation_tests {
                 active_notes: Vec::new(),
                 ordinary_note_counts: [0; MIDI_CHANNEL_COUNT * 128],
                 midi_mapping_cache: MidiMappingCache::default(),
-                program_change_cache: vec![],
                 dirty_caches: DirtyCaches::default(),
                 unit_cache: Mutex::new(None),
                 process_data: None,
@@ -13886,7 +15534,6 @@ mod restored_audio_activation_tests {
                 component_handler: None,
                 connection: None,
                 pending_param_changes: Vec::new(),
-                dropped_param_changes: 0,
                 gui_param_changes_for_host: Arc::new(Mutex::new(Vec::new())),
                 output_param_feedback: Arc::new(ArrayQueue::new(4)),
                 deferred_controller_sync: ArrayQueue::new(4),
@@ -14441,14 +16088,11 @@ mod restored_audio_activation_tests {
             assert!(f.probe.lock().unwrap().lifecycle.is_empty());
             assert!(f.plugin.process_data.is_none());
             f.restore(vec![true], vec![true]).unwrap();
-            assert_eq!(f.probe.lock().unwrap().setup_modes, [native_mode]);
+            assert!(f.probe.lock().unwrap().setup_modes.is_empty());
             assert_eq!(f.plugin.process_mode, mode);
             assert!(!f.plugin.is_active && !f.plugin.is_processing);
             f.plugin.set_process_mode(mode).unwrap();
-            assert_eq!(
-                f.probe.lock().unwrap().setup_modes,
-                [native_mode, native_mode]
-            );
+            assert_eq!(f.probe.lock().unwrap().setup_modes, [native_mode]);
             assert_eq!(f.probe.lock().unwrap().dsp_calls, 0);
         }
         let f =
@@ -14548,6 +16192,9 @@ mod restored_audio_activation_tests {
         f.probe.lock().unwrap().restored_audio_channels = Some(2);
         f.restore(vec![true], vec![true]).unwrap();
         assert_eq!(f.plugin.component.as_ptr(), original);
+        assert_eq!(f.probe.lock().unwrap().lifecycle, [("set_state", 0)]);
+        assert_eq!(f.plugin.prepared_meter_channels(), Some(None));
+        f.plugin.setup_processing().unwrap();
         assert_eq!(
             f.probe.lock().unwrap().lifecycle,
             [
@@ -14595,11 +16242,13 @@ mod restored_audio_activation_tests {
                 controller: None,
             })
             .unwrap();
-            let result = if restore {
-                plugin.load_state(&state)
-            } else {
-                plugin.start_processing()
-            };
+            if restore {
+                plugin.load_state(&state).unwrap();
+                assert_eq!(probe.lock().unwrap().setups, 0);
+            }
+            let declared = plugin.native_audio_bus_info().unwrap();
+            assert_eq!(declared.inputs[0].channel_count, 3);
+            let result = plugin.start_processing();
             assert!(matches!(
                 result,
                 Err(Error::ProcessingResources(
@@ -14723,6 +16372,50 @@ mod restored_audio_activation_tests {
     fn compatible_parameter_metadata_bounds_actual_count_without_allocating_rows() {
         let mut f = Fixture::new(vec![true], vec![true]);
         super::parameter_metadata_tests::bounds_and_allocations(&mut f.plugin);
+    }
+    #[test]
+    fn parameter_input_refuses_without_changing_dsp_or_controller() {
+        let mut f = Fixture::new(vec![true], vec![true]);
+        super::parameter_metadata_tests::input_refusals_and_boundary_acceptance(&mut f.plugin);
+        assert_eq!(f.probe.lock().unwrap().dsp_calls, 0);
+    }
+    #[test]
+    fn controller_owner_service_leaves_concurrent_mirrors_for_later_turns() {
+        let mut f = Fixture::new(vec![true], vec![true]);
+        super::parameter_metadata_tests::owner_service_leaves_concurrent_mirrors_for_later_turns(
+            &mut f.plugin,
+        );
+        assert_eq!(f.probe.lock().unwrap().dsp_calls, 0);
+    }
+    #[test]
+    fn deferred_parameter_input_preserves_backpressure_and_fifo() {
+        let mut f = Fixture::new(vec![true], vec![true]);
+        super::parameter_metadata_tests::deferred_input_backpressure_and_order(&mut f.plugin);
+        assert_eq!(f.probe.lock().unwrap().dsp_calls, 0);
+    }
+    #[test]
+    fn coherent_queries_refuse_replenished_controller_input() {
+        let mut f = Fixture::new(vec![true], vec![true]);
+        super::parameter_metadata_tests::coherent_queries_refuse_replenished_controller_input(
+            &mut f.plugin,
+        );
+        assert_eq!(f.probe.lock().unwrap().dsp_calls, 0);
+    }
+    #[test]
+    fn capture_and_restore_preserve_pending_controller_input() {
+        let mut f = Fixture::new(vec![true], vec![true]);
+        super::parameter_metadata_tests::capture_and_restore_preserve_pending_controller_input(
+            &mut f.plugin,
+        );
+        assert_eq!(f.probe.lock().unwrap().dsp_calls, 0);
+    }
+    #[test]
+    fn full_owner_pending_query_preserves_source_and_storage() {
+        let mut f = Fixture::new(vec![true], vec![true]);
+        super::parameter_metadata_tests::full_owner_pending_query_preserves_source_and_storage(
+            &mut f.plugin,
+        );
+        assert_eq!(f.probe.lock().unwrap().dsp_calls, 0);
     }
     #[test]
     fn original_bounded_value_query_does_not_gain_presentation_calls_or_drain() {

@@ -31,8 +31,8 @@ use super::headless_viewer_gpu::{
 };
 use super::native_video_import::resolve_playback_hardware_decode_admission;
 use super::playback_preview::{
-    observe_playback_video_preroll_with_presentation_readiness, pump_playback_preview,
-    PlaybackPreviewAdapter, PlaybackPreviewPumpOutcome,
+    observe_playback_video_preroll_with_successor, pump_playback_preview, PlaybackPreviewAdapter,
+    PlaybackPreviewPumpOutcome,
 };
 use super::preview_work_notification::{PreviewWorkRevision, PreviewWorkWatch};
 use super::AppState;
@@ -59,6 +59,26 @@ pub(crate) trait HeadlessGpuExecutionObserver {
     );
 
     fn successor_preparation(&mut self, ready: bool);
+
+    #[cfg(test)]
+    fn av_activation_readiness(&mut self, _pcm_ready: bool, _video_ready: bool) {}
+
+    /// Separate the clock tick that enters Ended from the final still delivery.
+    #[cfg(test)]
+    fn video_clock_ended(
+        &mut self,
+        _observed_at: Instant,
+        _settled_at: Instant,
+        _preview: &HeadlessPreviewRuntime,
+    ) {
+    }
+
+    #[cfg(test)]
+    fn gpu_candidate_started(&mut self, _preview: &HeadlessPreviewRuntime) {}
+
+    /// Semantic publication can precede the physical submission callback.
+    #[cfg(test)]
+    fn gpu_demand_presented(&mut self, _demand: mondrian_playback::FrameDemandIdentity) {}
 }
 
 /// Physical disposition of one completed Headless GPU execution.
@@ -301,14 +321,17 @@ pub(crate) fn headless_candidate_is_ready_for_sample(
         && output_binding_matches
 }
 
-pub(crate) fn headless_candidate_may_prepare_successor(status: HeadlessGpuCandidateStatus) -> bool {
+pub(crate) fn headless_candidate_may_prepare_successor(
+    status: HeadlessGpuCandidateStatus,
+    can_prepare_after_late: impl FnOnce() -> bool,
+) -> bool {
     matches!(
         status,
         HeadlessGpuCandidateStatus::Ready
             | HeadlessGpuCandidateStatus::QueuedReady
             | HeadlessGpuCandidateStatus::PresentedDegraded
             | HeadlessGpuCandidateStatus::InFlight
-    )
+    ) || (status == HeadlessGpuCandidateStatus::DroppedLate && can_prepare_after_late())
 }
 
 pub(crate) fn should_attempt_headless_gpu_candidate(
@@ -1682,6 +1705,12 @@ impl HeadlessRealtimePlaybackSession {
         });
         let completion_deadline = HeadlessGpuCompletionDeadline::at(deadline);
         let work_watch = self.preview.work_watch();
+        let _pcm_wake = match (require_audio, &state.audio_playback) {
+            (true, super::playback::AppAudioPlayback::Available(playback)) => {
+                Some(playback.subscribe_pcm_completions(work_watch.progress_signal()))
+            }
+            _ => None,
+        };
         let mut target_intent = HeadlessGpuCandidateIntent::from_state(state);
         let original_intent = target_intent;
         let mut original_picture_proven = false;
@@ -1703,6 +1732,8 @@ impl HeadlessRealtimePlaybackSession {
             );
             let drain_target_revision = work_watch.revision();
             let before_audio = HeadlessGpuCandidateIntent::from_state(state);
+            let pcm_ready_before =
+                require_audio && state.audio_playback_snapshot().activation_preroll_satisfied;
             original_picture_proven |= before_audio.epoch == original_intent.epoch
                 && before_audio.frame == original_intent.frame
                 && before_audio.quality_revision == original_intent.quality_revision
@@ -1712,8 +1743,6 @@ impl HeadlessRealtimePlaybackSession {
                         if self.gpu.has_current_physical_output_for_key(key))
                 && self.gpu.device_generation_terminal().is_none();
             if headless_av_requires_successor_gate(require_audio, original_picture_proven) {
-                let audio_preroll_ready =
-                    state.audio_playback_snapshot().activation_preroll_satisfied;
                 let successor_ready = prepare_headless_realtime_successor(
                     &self.preview,
                     state,
@@ -1722,8 +1751,10 @@ impl HeadlessRealtimePlaybackSession {
                     completion_deadline,
                     driver,
                     &mut recovery_timing,
-                    audio_preroll_ready,
+                    pcm_ready_before,
                 )?;
+                #[cfg(test)]
+                observer.av_activation_readiness(pcm_ready_before, successor_ready);
                 match headless_av_audio_pump_mode(state.playback_clock_master(), successor_ready) {
                     HeadlessAvAudioPumpMode::PrerollWithoutClockCommit => {
                         // Priming owns an inactive physical output. Keep its
@@ -1740,12 +1771,18 @@ impl HeadlessRealtimePlaybackSession {
                         pump_headless_realtime_audio(state, true, &mut recovery_timing)?;
                     }
                 }
-                // Successor resolution is driven by the Preview result pump
-                // below. The closed gate still permits inactive Audio preroll,
-                // so independent video preparation cannot strand a fresh Audio
-                // generation with no PCM admission or wake source.
+            } else if require_audio && state.is_playback_priming() {
+                // Priming forbids device consumption. Fill the fresh PCM
+                // generation while the initial picture is still in flight,
+                // with the same clock restriction as the successor gate.
+                pump_headless_realtime_audio_before_picture(state, true, &mut recovery_timing)?;
             }
             if require_audio {
+                #[cfg(test)]
+                observer.av_activation_readiness(
+                    state.audio_playback_snapshot().activation_preroll_satisfied,
+                    false,
+                );
                 let current = HeadlessGpuCandidateIntent::from_state(state);
                 if current.frame != target_intent.frame {
                     anyhow::ensure!(
@@ -1773,7 +1810,9 @@ impl HeadlessRealtimePlaybackSession {
                 }
                 anyhow::ensure!(
                     current.epoch == target_intent.epoch && current.frame == target_intent.frame,
-                    "Audio handoff changed the exact recovery epoch/frame"
+                    "Audio handoff changed the exact recovery epoch/frame: target={target_intent:?}, current={current:?}, transport={:?}, audio={:?}",
+                    state.playback_engine.snapshot(),
+                    state.audio_playback_snapshot()
                 );
                 let observed_at = Instant::now();
                 anyhow::ensure!(
@@ -1874,13 +1913,14 @@ impl HeadlessRealtimePlaybackSession {
             if let Some(status) = accepted_terminal {
                 driver.candidate_status = status;
             }
+            let mut activation_made_progress = false;
             if require_audio
                 && state.playback_clock_master()
                     != Some(mondrian_playback::ClockMaster::AudioDevice)
             {
                 let audio_preroll_ready =
                     state.audio_playback_snapshot().activation_preroll_satisfied;
-                let _ = prepare_headless_realtime_successor(
+                let successor_ready = prepare_headless_realtime_successor(
                     &self.preview,
                     state,
                     &mut self.gpu,
@@ -1890,6 +1930,12 @@ impl HeadlessRealtimePlaybackSession {
                     &mut recovery_timing,
                     audio_preroll_ready,
                 )?;
+                // Publishing the audio-ready video gate made activation actionable
+                // on this thread. No Preview worker will wake us for that change.
+                activation_made_progress = original_picture_proven
+                    && !pcm_ready_before
+                    && audio_preroll_ready
+                    && successor_ready;
             }
             let sampled_intent = HeadlessGpuCandidateIntent::from_state(state);
             let sample = driver.sample(sampled_intent, &self.preview);
@@ -2013,8 +2059,9 @@ impl HeadlessRealtimePlaybackSession {
                 } else {
                     deadline
                 },
-                pump_outcome.needs_follow_up_poll
-                    && !driver.candidate_status.requires_bounded_wait(),
+                activation_made_progress
+                    || (pump_outcome.needs_follow_up_poll
+                        && !driver.candidate_status.requires_bounded_wait()),
             );
         }
     }
@@ -2716,10 +2763,14 @@ fn run_headless_realtime_interval<O: HeadlessGpuExecutionObserver>(
         let now = Instant::now();
         if state.playback_epoch() == sampled_epoch && state.current_frame() == sampled_frame {
             let clock_started = Instant::now();
-            state.advance_playback_clock_at(now);
+            let _advance = state.advance_playback_clock_at(now);
             interval_timing
                 .clock_advance
                 .observe(clock_started.elapsed(), interval_timing.frame_period_ns);
+            #[cfg(test)]
+            if _advance.status == super::playback::PlaybackAdvanceStatus::ReachedEnd {
+                observer.video_clock_ended(now, Instant::now(), preview_service);
+            }
         }
         let coordinate_changed =
             state.playback_epoch() != sampled_epoch || state.current_frame() != sampled_frame;
@@ -3103,7 +3154,18 @@ fn prepare_headless_realtime_successor<O: HeadlessGpuExecutionObserver>(
     timing: &mut HeadlessRealtimeIntervalTiming,
     publish_preroll_readiness: bool,
 ) -> anyhow::Result<bool> {
-    if headless_candidate_may_prepare_successor(driver.candidate_status) {
+    if headless_candidate_may_prepare_successor(driver.candidate_status, || {
+        use mondrian_playback::TransportState;
+
+        // Like Window Viewer preparation, check for a pending obligation.
+        // Playback retains its active ticket even after accepting a terminal
+        // delivery. The previous picture remains visible while we prepare.
+        matches!(
+            state.playback_engine.snapshot().state,
+            TransportState::Playing | TransportState::Recovering
+        ) && state.pending_playback_frame_demand_identity().is_none()
+            && preview_service.has_retained_gpu_output()
+    }) {
         // Callback-cleanup owners can fill the bounded submission lifecycle
         // even though their GPU work is already complete. Reconcile one through
         // the ordinary presentation path before deciding that the immediate
@@ -3195,10 +3257,10 @@ fn prepare_headless_realtime_successor<O: HeadlessGpuExecutionObserver>(
         // original active Priming demand even after its Ready delivery has
         // consumed terminal presentation authority.
         if successor_prepared && publish_preroll_readiness {
-            observe_playback_video_preroll_with_presentation_readiness(
+            observe_playback_video_preroll_with_successor(
                 state,
                 preview_service,
-                true,
+                mondrian_playback::VideoPrerollSuccessor::Ready,
             );
         }
         let cold_activation_media_ready = preview_service
@@ -3293,6 +3355,8 @@ fn execute_headless_gpu_candidate_after_completion_drain<O: HeadlessGpuExecution
 ) -> anyhow::Result<HeadlessGpuCandidateAttempt> {
     let attempted_intent = HeadlessGpuCandidateIntent::from_state(state);
     let submission_was_in_flight = gpu_adapter.has_submission_in_flight();
+    #[cfg(test)]
+    observer.gpu_candidate_started(preview_service);
     let candidate = if already_visible_at.is_some() {
         present_headless_preview_candidate_at(
             preview_service,
@@ -3388,6 +3452,18 @@ fn execute_headless_gpu_candidate_after_completion_drain<O: HeadlessGpuExecution
                 ),
             };
             let status = headless_published_candidate_status(status, completed_presentation);
+            // A queued publication can return its receipt again at retirement.
+            // Only the attempt that consumed the pending ticket presented it.
+            #[cfg(test)]
+            if let Some(demand) = completed_demand
+                && attempted_intent.pending_demand == Some(demand)
+                && matches!(
+                    output_binding,
+                    HeadlessGpuCandidateOutputBindingUpdate::Gpu(_)
+                )
+            {
+                observer.gpu_demand_presented(demand);
+            }
             Ok(HeadlessGpuCandidateAttempt { status, binding, output_binding, completed_demand })
         }
         HeadlessPreviewCandidate::CompletedGpu { execution, disposition } => {
@@ -4042,7 +4118,7 @@ mod tests {
             0,
             0,
             true,
-            true,
+            mondrian_playback::VideoPrerollSuccessor::Ready,
             state.playback_observation_instant_anchor,
         ));
         state.playback_observation_instant_anchor = Instant::now() - Duration::from_millis(100);

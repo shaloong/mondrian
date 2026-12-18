@@ -336,21 +336,36 @@ pub(crate) fn apply_custom_render_op_f32(
     )
 }
 
-pub(crate) fn apply_custom_source_op_f32(
+pub(crate) fn apply_custom_source_op_f32_on_bank(
     output: &mut crate::EffectFloatFrame,
     op: &EffectRenderOp,
     frame_seed: i64,
-    session: &mut crate::EffectExecutionSession,
+    scope: &mut crate::processor_residency::FloatProcessorExecution<'_>,
     caller_owned_bytes: usize,
     control: &mut crate::EffectProcessorControl<'_>,
 ) -> Result<usize, EffectExecutionError> {
-    let mut scope = session.processor_execution();
+    let input_role = match op {
+        EffectRenderOp::Custom { processor: Some(binding), .. }
+            if binding.image_source_contract().is_some() =>
+        {
+            binding.input_role()
+        }
+        EffectRenderOp::Custom { key, .. } => {
+            return Err(EffectExecutionError::CustomProcessorUnavailable { key: key.clone() });
+        }
+        _ => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "custom",
+                parameter: "operation",
+            })
+        }
+    };
     apply_custom_render_op_f32_for_role(
         output,
-        crate::EffectFloatProcessorInputRole::NoImage,
+        input_role,
         op,
         frame_seed,
-        Some(&mut scope),
+        Some(scope),
         caller_owned_bytes,
         control,
     )
@@ -381,7 +396,7 @@ fn apply_custom_render_op_f32_for_role(
     input_role: crate::EffectFloatProcessorInputRole,
     op: &EffectRenderOp,
     frame_seed: i64,
-    mut execution: Option<&mut crate::processor_residency::FloatProcessorExecution<'_>>,
+    execution: Option<&mut crate::processor_residency::FloatProcessorExecution<'_>>,
     caller_owned_bytes: usize,
     control: &mut crate::EffectProcessorControl<'_>,
 ) -> Result<usize, EffectExecutionError> {
@@ -394,12 +409,57 @@ fn apply_custom_render_op_f32_for_role(
     let Some(processor) = processor else {
         return Err(EffectExecutionError::CustomProcessorUnavailable { key: key.clone() });
     };
+    apply_bound_float_processor_for_role(
+        working,
+        input_role,
+        key,
+        params,
+        processor,
+        frame_seed,
+        execution,
+        caller_owned_bytes,
+        control,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_bound_float_processor_for_role(
+    working: &mut crate::EffectFloatFrame,
+    input_role: crate::EffectFloatProcessorInputRole,
+    key: &str,
+    params: &serde_json::Value,
+    processor: &crate::CustomEffectProcessorBinding,
+    frame_seed: i64,
+    mut execution: Option<&mut crate::processor_residency::FloatProcessorExecution<'_>>,
+    caller_owned_bytes: usize,
+    control: &mut crate::EffectProcessorControl<'_>,
+) -> Result<usize, EffectExecutionError> {
     if processor.input_role() != input_role || !processor.factory_contract_matches() {
-        return Err(EffectExecutionError::CustomProcessorUnavailable { key: key.clone() });
+        return Err(EffectExecutionError::CustomProcessorUnavailable { key: key.to_owned() });
     }
     control.check().map_err(|_| EffectExecutionError::CustomProcessorStopped {
         reason: control.stop_reason().unwrap_or(crate::EffectProcessorStopReason::Canceled),
     })?;
+    let named_input = if matches!(
+        input_role,
+        crate::EffectFloatProcessorInputRole::NamedImages(_)
+    ) {
+        if !control.uses_input_service() {
+            return Err(EffectExecutionError::InputUnavailable {
+                reason: "no invocation named input service is installed".into(),
+            });
+        }
+        Some(
+            processor
+                .checked_named_inputs()
+                .ok_or_else(|| EffectExecutionError::InputUnavailable {
+                    reason: "processor has no matching compiled named layout".into(),
+                })?
+                .clone(),
+        )
+    } else {
+        None
+    };
     crate::execution::admit_image_scale(processor.image_scale_requirement(), working.sampling())?;
     let available_working_bytes = if processor.float32_factory().is_some() {
         if let Some(owner) = execution.as_deref_mut() {
@@ -414,14 +474,20 @@ fn apply_custom_render_op_f32_for_role(
             let limit = owner.working_bytes;
             let available = limit.checked_sub(occupied).ok_or_else(|| {
                 EffectExecutionError::CustomProcessorBudgetExceeded {
-                    key: key.clone(),
+                    key: key.to_owned(),
                     required_bytes: occupied,
                     budget_bytes: limit,
                 }
             })?;
             // Make room before allocating atomic frame staging. The caller
             // supplies every still-owned pixel/coverage allocation in its DAG.
-            owner.bank.trim_working(available);
+            owner.bank.admit_working(limit, occupied).map_err(|refusal| {
+                EffectExecutionError::CustomProcessorBudgetExceeded {
+                    key: key.to_owned(),
+                    required_bytes: refusal.required_bytes,
+                    budget_bytes: refusal.available_bytes,
+                }
+            })?;
             available
         } else {
             0
@@ -471,28 +537,38 @@ fn apply_custom_render_op_f32_for_role(
         } else if let (Some(factory), Some(owner), Some(effect_id)) = (
             processor.float32_factory(),
             execution.as_deref_mut(),
-            processor.occurrence_id(),
+            processor.author_occurrence_id(),
         ) {
             let (instances, bytes) = owner.retention_limits;
-            owner.bank.process(
-                factory,
-                crate::EffectFloatProcessorPreparation {
-                    project_geometry: processor.project_geometry(),
-                    input_role,
-                    effect_id,
-                    width: extent.width(),
-                    height: extent.height(),
-                    format: input_format,
-                },
-                processor.revision(),
-                instances,
-                bytes,
-                available_working_bytes,
-                &mut staged,
-                params,
-                frame_seed,
-                control,
-            )
+            let mut invoke = |control: &mut crate::EffectProcessorControl<'_>| {
+                owner.bank.process(
+                    factory,
+                    crate::EffectFloatProcessorPreparation {
+                        project_geometry: processor.project_geometry(),
+                        input_role,
+                        occurrence_id: effect_id,
+                        width: extent.width(),
+                        height: extent.height(),
+                        format: input_format,
+                    },
+                    processor.revision(),
+                    instances,
+                    bytes,
+                    available_working_bytes,
+                    &mut staged,
+                    crate::processor_residency::FloatProcessorParameters {
+                        json: params,
+                        binary: processor.binary_parameters(),
+                    },
+                    frame_seed,
+                    control,
+                )
+            };
+            if let Some(input) = &named_input {
+                control.with_named_input_binding(input.clone(), invoke)
+            } else {
+                invoke(control)
+            }
         } else {
             Err(mondrian_core::MondrianError::WorkflowStepFailed {
                 step_id: "effect_processor_owner".to_owned(),
@@ -515,19 +591,49 @@ fn apply_custom_render_op_f32_for_role(
         Ok(processor_bytes)
     }))
     .map_err(crate::processor_residency::release_known_processor_panic);
-    if control.check().is_err() {
-        if let (Some(owner), Some(effect_id)) = (execution, processor.occurrence_id()) {
-            owner.bank.retire_occurrence(effect_id);
+    let processor_bytes =
+        finish_bound_float_processor_attempt(processor, key, execution, control, result)?;
+    *working = staged;
+    Ok(processor_bytes)
+}
+
+// Every bank action shares the original stop, attribution and quarantine policy.
+pub(crate) fn finish_bound_float_processor_attempt<T>(
+    processor: &crate::CustomEffectProcessorBinding,
+    key: &str,
+    execution: Option<&mut crate::processor_residency::FloatProcessorExecution<'_>>,
+    control: &mut crate::EffectProcessorControl<'_>,
+    result: std::result::Result<
+        std::result::Result<T, crate::processor_residency::FloatProcessorError>,
+        (),
+    >,
+) -> Result<T, EffectExecutionError> {
+    if let Err(reason) = control.checkpoint() {
+        if let (Some(owner), Some(effect_id)) = (execution, processor.author_occurrence_id()) {
+            owner.bank.retire_occurrence_after_stop(effect_id, reason);
         }
-        return Err(EffectExecutionError::CustomProcessorStopped {
-            reason: control.stop_reason().unwrap_or(crate::EffectProcessorStopReason::Canceled),
-        });
+        return Err(EffectExecutionError::CustomProcessorStopped { reason });
     }
     match result {
-        Ok(Ok(processor_bytes)) => {
-            *working = staged;
-            Ok(processor_bytes)
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(crate::processor_residency::FloatProcessorError::InteractiveFrameUnavailable)) => {
+            Err(EffectExecutionError::InteractiveFrameUnavailable { key: key.to_owned() })
         }
+        Ok(Err(crate::processor_residency::FloatProcessorError::Sequential(error))) => {
+            Err(crate::EffectExecutionAdmissionError::from(error).into())
+        }
+        Ok(Err(crate::processor_residency::FloatProcessorError::ImageLayoutUnavailable)) => {
+            Err(EffectExecutionError::ProcessorImageLayoutUnavailable { key: key.to_owned() })
+        }
+        Ok(Err(crate::processor_residency::FloatProcessorError::ImageOutputUnavailable)) => {
+            Err(EffectExecutionError::ProcessorImageOutputUnavailable { key: key.to_owned() })
+        }
+        Ok(Err(crate::processor_residency::FloatProcessorError::PreflightResourceRefused(
+            receipt,
+        ))) => Err(EffectExecutionError::ProcessorPreflightResourceRefused {
+            key: key.to_owned(),
+            receipt: Box::new(receipt),
+        }),
         Ok(Err(crate::processor_residency::FloatProcessorError::InputFailed(error))) => Err(*error),
         Ok(Err(crate::processor_residency::FloatProcessorError::FeedbackCapacity { limit })) => {
             Err(EffectExecutionError::ProcessorFeedbackCapacityExceeded { limit })
@@ -535,30 +641,33 @@ fn apply_custom_render_op_f32_for_role(
         Ok(Err(crate::processor_residency::FloatProcessorError::UserBlocked(receipt))) => {
             // UserBlocked preserves a legal resident according to its bank's
             // original byte/count policy. It never enters plugin quarantine.
-            Err(EffectExecutionError::ProcessorUserBlocked { key: key.clone(), receipt })
+            Err(EffectExecutionError::ProcessorUserBlocked { key: key.to_owned(), receipt })
         }
         Ok(Err(crate::processor_residency::FloatProcessorError::Budget {
             required_bytes,
             budget_bytes,
         })) => Err(EffectExecutionError::CustomProcessorBudgetExceeded {
-            key: key.clone(),
+            key: key.to_owned(),
             required_bytes,
             budget_bytes,
         }),
         Ok(Err(crate::processor_residency::FloatProcessorError::HostResourceRefused(receipt))) => {
             // The bank has already made the only optional-residency decision.
             // This refusal did not advance DSP or commit the staged frame.
-            Err(EffectExecutionError::ProcessorHostResourceRefused { key: key.clone(), receipt })
+            Err(EffectExecutionError::ProcessorHostResourceRefused {
+                key: key.to_owned(),
+                receipt: Box::new(receipt),
+            })
         }
         Ok(Err(error)) => {
             let reason = error.to_string();
             processor.record_runtime_failure(reason.clone());
-            Err(EffectExecutionError::CustomProcessorFailed { key: key.clone(), reason })
+            Err(EffectExecutionError::CustomProcessorFailed { key: key.to_owned(), reason })
         }
         Err(_) => {
             let reason = "custom render processor panicked".to_owned();
             processor.record_runtime_failure(reason.clone());
-            Err(EffectExecutionError::CustomProcessorFailed { key: key.clone(), reason })
+            Err(EffectExecutionError::CustomProcessorFailed { key: key.to_owned(), reason })
         }
     }
 }
@@ -614,15 +723,17 @@ pub(crate) const fn render_op_f32_scratch_frames(op: &EffectRenderOp) -> usize {
 /// Spatially local Effect execution may retain only this region, but
 /// coordinate-dependent operations must still observe the complete frame's
 /// origin and extent. Construction is crate-private because the execution
-/// planner is responsible for proving containment before pixels are supplied.
+/// planner proves containment for a partial viewport region. A complete image
+/// may lie outside that viewport; its signed placement is independent of storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EffectRasterRegion {
     frame_width: u32,
     frame_height: u32,
-    x: u32,
-    y: u32,
+    x: i64,
+    y: i64,
     width: u32,
     height: u32,
+    complete_image: bool,
 }
 
 impl EffectRasterRegion {
@@ -634,6 +745,7 @@ impl EffectRasterRegion {
             y: 0,
             width,
             height,
+            complete_image: true,
         }
     }
 
@@ -645,7 +757,33 @@ impl EffectRasterRegion {
         width: u32,
         height: u32,
     ) -> Self {
-        Self { frame_width, frame_height, x, y, width, height }
+        Self {
+            frame_width,
+            frame_height,
+            x: x as i64,
+            y: y as i64,
+            width,
+            height,
+            complete_image: false,
+        }
+    }
+
+    pub(crate) const fn complete_image(
+        frame_width: u32,
+        frame_height: u32,
+        origin: [i32; 2],
+        width: u32,
+        height: u32,
+    ) -> Self {
+        Self {
+            frame_width,
+            frame_height,
+            x: origin[0] as i64,
+            y: origin[1] as i64,
+            width,
+            height,
+            complete_image: true,
+        }
     }
 
     pub(crate) const fn is_full_frame(self) -> bool {
@@ -668,18 +806,29 @@ impl EffectRasterRegion {
     }
 
     pub(crate) fn global_row_start(self, local_y: usize) -> u64 {
-        (u64::from(self.y) + local_y as u64) * u64::from(self.frame_width) + u64::from(self.x)
+        // Existing seeds are modulo 2^32. Extend that same coordinate law to
+        // signed image positions without debug-build overflow or recentering.
+        self.y
+            .wrapping_add(local_y as i64)
+            .wrapping_mul(i64::from(self.frame_width))
+            .wrapping_add(self.x) as u64
     }
 
     pub(crate) fn is_valid_for(self, pixel_count: usize) -> bool {
-        let right = u64::from(self.x) + u64::from(self.width);
-        let bottom = u64::from(self.y) + u64::from(self.height);
+        let right = self.x.checked_add(i64::from(self.width));
+        let bottom = self.y.checked_add(i64::from(self.height));
         let expected = usize::try_from(self.width).ok().and_then(|width| {
             usize::try_from(self.height).ok().and_then(|height| width.checked_mul(height))
         });
-        right <= u64::from(self.frame_width)
-            && bottom <= u64::from(self.frame_height)
-            && expected == Some(pixel_count)
+        let coordinates_valid = if self.complete_image {
+            right.is_some() && bottom.is_some()
+        } else {
+            self.x >= 0
+                && self.y >= 0
+                && right.is_some_and(|right| right <= i64::from(self.frame_width))
+                && bottom.is_some_and(|bottom| bottom <= i64::from(self.frame_height))
+        };
+        coordinates_valid && expected == Some(pixel_count)
     }
 }
 
@@ -845,18 +994,13 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
             Ok(true)
         }
         EffectRenderOp::ChromaticAberration { amount } => {
-            if !region.is_full_frame() {
+            if !region.complete_image && !region.is_full_frame() {
                 return Ok(false);
             }
             let amount = amount.clamp(0.0, 1.0);
             if amount > 1.0e-4 {
-                *working = apply_chromatic_aberration_f32_controlled(
-                    working,
-                    width as usize,
-                    height as usize,
-                    amount,
-                    checkpoint,
-                )?;
+                *working =
+                    apply_chromatic_aberration_f32_controlled(working, region, amount, checkpoint)?;
             }
             Ok(true)
         }
@@ -1258,20 +1402,24 @@ fn apply_primary_color_adjustments_f32_controlled<E>(
     for chunk in buffer.chunks_mut(4_096) {
         checkpoint()?;
         for px in chunk {
-            if !has_positive_coverage(px[3].clamp(0.0, 1.0)) {
+            if !has_positive_coverage(px[3]) {
                 continue;
             }
 
-            let mut rgb = [px[0], px[1], px[2]];
-            for channel in &mut rgb {
+            // A neutral pivot or luma round trip can erase small HDR channels.
+            // Match the GPU point operation, including exact (not epsilon) identity.
+            for channel in &mut px[..3] {
                 *channel *= exposure_scale;
-                *channel = (*channel - CONTRAST_PIVOT) * contrast + CONTRAST_PIVOT;
+                if contrast != 1.0 {
+                    *channel = (*channel - CONTRAST_PIVOT) * contrast + CONTRAST_PIVOT;
+                }
             }
-
-            let luma = dot3(rgb, luma_coefficients);
-            px[0] = luma + (rgb[0] - luma) * saturation;
-            px[1] = luma + (rgb[1] - luma) * saturation;
-            px[2] = luma + (rgb[2] - luma) * saturation;
+            if saturation != 1.0 {
+                let luma = dot3([px[0], px[1], px[2]], luma_coefficients);
+                for channel in &mut px[..3] {
+                    *channel = luma + (*channel - luma) * saturation;
+                }
+            }
         }
     }
     checkpoint()
@@ -1587,15 +1735,16 @@ fn apply_vignette_f32_region_controlled<E>(
 
 fn apply_chromatic_aberration_f32_controlled<E>(
     input: &[[f32; 4]],
-    width: usize,
-    height: usize,
+    region: EffectRasterRegion,
     amount: f32,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<Vec<[f32; 4]>, E> {
     let mut output = input.to_vec();
     checkpoint()?;
-    let center_x = width.saturating_sub(1) as f32 * 0.5;
-    let center_y = height.saturating_sub(1) as f32 * 0.5;
+    let width = region.width as usize;
+    let height = region.height as usize;
+    let center_x = region.frame_width.saturating_sub(1) as f32 * 0.5;
+    let center_y = region.frame_height.saturating_sub(1) as f32 * 0.5;
     let maximum_shift = amount * 5.0;
 
     for y in 0..height {
@@ -1605,8 +1754,8 @@ fn apply_chromatic_aberration_f32_controlled<E>(
             if !has_positive_coverage(input[index][3].clamp(0.0, 1.0)) {
                 continue;
             }
-            let dx = x as f32 - center_x;
-            let dy = y as f32 - center_y;
+            let dx = region.x as f32 + x as f32 - center_x;
+            let dy = region.y as f32 + y as f32 - center_y;
             let distance = ((dx * dx + dy * dy).sqrt() / center_x.max(center_y).max(1.0)).min(1.0);
             let shift = maximum_shift * distance;
             output[index][0] = sample_premultiplied_channel_f32(
@@ -1692,8 +1841,12 @@ fn apply_grain_f32_region_controlled<E>(
             if !has_positive_coverage(pixel[3].clamp(0.0, 1.0)) {
                 continue;
             }
-            let noise =
-                grain_noise(region.x + x as u32, region.y + y as u32, frame_seed) * amount * 0.18;
+            let noise = grain_noise(
+                (region.x + x as i64) as u32,
+                (region.y + y as i64) as u32,
+                frame_seed,
+            ) * amount
+                * 0.18;
             pixel[0] += noise;
             pixel[1] += noise;
             pixel[2] += noise;
@@ -2261,6 +2414,33 @@ mod tests {
         assert_eq!(out[3], 255);
         assert!(out[0] < base[0]);
         assert!(out[0] > 0);
+    }
+
+    #[test]
+    fn neutral_primary_controls_preserve_dark_channels_beside_hdr_highlights() {
+        let source = [1.0 / 16384.0, 4096.0, -1.0 / 32768.0, 0.25];
+        let shadow = [1.0e-10, -1.0e-10, 0.0, 1.0];
+        let hidden = [0.5, 3.0, -1.0, 0.0];
+        for exposure in [0.0_f32, 1.0, -1.0] {
+            let mut pixels = vec![source, shadow, hidden];
+            assert!(apply_render_op_f32(
+                &mut pixels,
+                3,
+                1,
+                &EffectRenderOp::ColorAdjust {
+                    exposure,
+                    contrast: 1.0,
+                    saturation: 1.0,
+                    working_color_space: WorkingColorSpace::LinearRec709,
+                },
+                0,
+            ));
+            let gain = exposure.exp2();
+            for (actual, [r, g, b, a]) in pixels[..2].iter().zip([source, shadow]) {
+                assert_eq!(*actual, [r * gain, g * gain, b * gain, a]);
+            }
+            assert_eq!(pixels[2], hidden);
+        }
     }
 
     #[test]

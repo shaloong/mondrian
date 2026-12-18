@@ -1,4 +1,4 @@
-//! Owned native DLL + canonical DAG controls; no third-party or RT grant.
+//! Owned native binary + canonical DAG controls; no third-party or RT grant.
 use super::*;
 use crate::{
     compile_audio_program, AudioCompileRequest, AudioContinuityEpoch, AudioPcmSource,
@@ -6,7 +6,8 @@ use crate::{
 };
 use mondrian_core::{AssetId, AudioComponentEditId, AudioSourceComponentId, TimelineTime};
 use mondrian_timeline::audio::{
-    AudioChannelStripOutputPort, AudioProcessorSidechainRoute, AudioRouteSource,
+    AudioChannelStripOutputPort, AudioProcessorOutputPort, AudioProcessorSidechainRoute,
+    AudioRoute, AudioRouteDestination, AudioRouteSource,
 };
 use mondrian_timeline::{Clip, Sequence};
 
@@ -38,7 +39,7 @@ impl AudioPcmSource for Source {
 }
 
 #[test]
-#[ignore = "requires matching Product and rebuilt CLAP sidechain modes17/18/23/24 under native Job"]
+#[ignore = "requires matching Product and rebuilt CLAP sidechain modes17/18/23/24/31 under native supervision"]
 fn installed_clap_mixed_inputs_preserve_native_state_layout_and_dag_pcm() {
     let helper = PathBuf::from(std::env::var_os("MONDRIAN_CLAP_TEST_HELPER").unwrap());
     let plugin = PathBuf::from(std::env::var_os("MONDRIAN_CLAP_SIDECHAIN_TEST_PLUGIN").unwrap());
@@ -71,6 +72,14 @@ fn installed_clap_mixed_inputs_preserve_native_state_layout_and_dag_pcm() {
             AudioChannelLayout::Mono,
             [AudioChannelLayout::Stereo, AudioChannelLayout::Mono],
             [2.125, 0.0],
+        ),
+        // Native Stereo Main plus Mono Aux carrying L-R. The program sums
+        // the original Main and the canonical Mono-to-Stereo Aux once.
+        (
+            31,
+            AudioChannelLayout::Stereo,
+            [AudioChannelLayout::Stereo, AudioChannelLayout::Stereo],
+            [-2.0, 2.125],
         ),
     ] {
         for rate in [44_100, 48_000] {
@@ -142,9 +151,37 @@ fn installed_clap_mixed_inputs_preserve_native_state_layout_and_dag_pcm() {
                 .audio_components[0]
                     .id;
                 let processor_id = instance.id;
-                sequence.audio_program.outputs[0].strip.pre_fader.processors.push(instance);
+                let output = sequence.audio_program.outputs[0].id;
+                if port_mode == 31 {
+                    let bus_key = "clap.audio-output.11";
+                    assert_eq!(spec.auxiliary_outputs.buses.len(), 1);
+                    assert_eq!(spec.auxiliary_outputs.buses[0].bus_key, bus_key);
+                    assert_eq!(
+                        spec.auxiliary_outputs.buses[0].channel_layout,
+                        AudioChannelLayout::Mono
+                    );
+                    sequence
+                        .audio_program
+                        .track_channels
+                        .get_mut(&main)
+                        .unwrap()
+                        .strip
+                        .pre_fader
+                        .processors
+                        .push(instance);
+                    sequence.audio_program.routes.push(AudioRoute::new(
+                        AudioRouteSource::ProcessorOutput {
+                            processor_id,
+                            port: AudioProcessorOutputPort::Auxiliary { bus_key: bus_key.into() },
+                        },
+                        AudioRouteDestination::Output(output),
+                    ));
+                } else {
+                    sequence.audio_program.outputs[0].strip.pre_fader.processors.push(instance);
+                }
                 sequence.audio_program.routes.retain(|route|
-                    matches!(route.source, AudioRouteSource::Track { track_id, .. } if track_id == main));
+                    matches!(&route.source, AudioRouteSource::Track { track_id, .. } if *track_id == main)
+                    || matches!(&route.source, AudioRouteSource::ProcessorOutput { processor_id: id, .. } if *id == processor_id));
                 for key in ["clap.audio-input.11", "clap.audio-input.7"] {
                     sequence.audio_program.sidechain_routes.push(
                         AudioProcessorSidechainRoute::new(

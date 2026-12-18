@@ -405,6 +405,136 @@ fn deadline_missed_current_exposes_demand_but_cannot_publish_or_cache() {
     assert!(!finalized.may_cache());
 }
 
+struct ReleaseGateOnDrop(VisualExecutionTestGate);
+impl Drop for ReleaseGateOnDrop {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+fn viewer_overlay_binding(name: &str) -> ViewerOverlayBinding {
+    use super::super::preview_viewer_overlay::{OpenFxViewerLayerProjection, PresentedOpenFxFrame};
+    use crate::openfx_host::OpenFxNativeFrameIdentity;
+    use mondrian_effects::{
+        EffectProcessorExecutionOrigin, EffectProcessorFeedback, EffectProcessorFeedbackSnapshot,
+    };
+    use mondrian_ui_core::types::Rect;
+    use mondrian_ui_widgets::{ViewerExternalTexturePresentation, ViewerPresentationGeometry};
+
+    let feedback = EffectProcessorFeedback {
+        owner: mondrian_core::EffectProcessorOwnerId::new(),
+        origin: EffectProcessorExecutionOrigin::SupervisedChild {
+            process_id: std::process::id().try_into().unwrap(),
+        },
+        snapshot: EffectProcessorFeedbackSnapshot::new(1, 2, 0, None, None, Vec::new()).unwrap(),
+    };
+    ViewerOverlayBinding {
+        occurrence: mondrian_core::EffectId::new().into(),
+        frame: PresentedOpenFxFrame::for_test(
+            super::super::preview_viewer_overlay::ViewerOverlayWorker::VisualExecution,
+            OpenFxNativeFrameIdentity::from_feedback(&feedback).unwrap(),
+            OpenFxViewerLayerProjection::new([20, 10], [1.0, 0.0, 0.0, 0.0, 1.0, 0.0], [20, 10])
+                .unwrap(),
+        ),
+        texture_key: name.to_owned(),
+        presentation: ViewerPresentationGeometry {
+            canvas_rect: Rect::new(0.0, 0.0, 20.0, 10.0),
+            visible_rect: Rect::new(0.0, 0.0, 20.0, 10.0),
+            presentation: ViewerExternalTexturePresentation::full_frame(20, 10).unwrap(),
+        },
+        pixels_per_point: 1.0,
+        palette: [[0.5, 0.5, 0.5, 1.0]; 7],
+    }
+}
+
+#[test]
+fn viewer_overlay_coalesces_and_runs_after_already_queued_frame_work() {
+    let task = VisualExecutionTask::new(
+        ManualClock::new(timestamp(1)),
+        VisualExecutionTaskConfig::new(4, 4, 1),
+    )
+    .unwrap();
+    let first_gate = VisualExecutionTestGate::new();
+    let second_gate = VisualExecutionTestGate::new();
+    let _release_first = ReleaseGateOnDrop(first_gate.clone());
+    let _release_second = ReleaseGateOnDrop(second_gate.clone());
+    assert_queued(task.submit(admission(
+        [41; 32],
+        1,
+        None,
+        payload(&[41]).with_gate(first_gate.clone()),
+    )));
+    first_gate.wait_until_entered();
+
+    assert!(task.submit_overlay_draw(1, viewer_overlay_binding("old")));
+    task.cancel_overlay_draw();
+    assert!(task.overlay.dispatch_delay(Instant::now()).is_none());
+    let current = viewer_overlay_binding("current");
+    assert!(task.submit_overlay_draw(1, current.clone()));
+    assert_queued(task.submit(admission(
+        [42; 32],
+        1,
+        None,
+        payload(&[42]).with_gate(second_gate.clone()),
+    )));
+    first_gate.release();
+    let VisualExecutionTaskResult::PrefixReady(first) = wait_for_result(&task) else {
+        panic!("expected first frame to finish");
+    };
+    assert_eq!(first.key().semantic_fingerprint(), [41; 32]);
+    second_gate.wait_until_entered();
+    // Queueing behind an admitted frame does not spend the native Draw budget.
+    std::thread::sleep(super::super::preview_viewer_overlay::VIEWER_OVERLAY_DRAW_BUDGET);
+    assert!(task.overlay.dispatch_delay(Instant::now()).is_some());
+    assert!(!task.has_overlay_draw(1));
+    const FOCUS: crate::openfx_host::OverlayInput = crate::openfx_host::OverlayInput::GainFocus;
+    let cancelled = task.submit_overlay_input(0, current.clone(), FOCUS).unwrap();
+    assert!(task.submit_overlay_input(1, current.clone(), FOCUS).is_none());
+    task.prune_before(1);
+    assert!(matches!(
+        cancelled.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    ));
+    let reply = task.submit_overlay_input(1, current.clone(), FOCUS).unwrap();
+    assert!(matches!(
+        reply.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+    second_gate.release();
+
+    let input = reply.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    assert_eq!(input.result, crate::openfx_host::OverlayResult::Stale);
+
+    // The second frame fills the sole frame-result slot. A completed Draw
+    // remains available before the UI can drain that slot.
+    wait_until(
+        || task.has_overlay_draw(1),
+        "overlay delivery while frame result is queued",
+    );
+    assert!(task.take_overlay_draw(1, &viewer_overlay_binding("wrong")).is_none());
+    assert!(task.take_overlay_draw(2, &current).is_none());
+    let draw = task.take_overlay_draw(1, &current).expect("current Draw result");
+    assert_eq!(
+        draw.completion.result,
+        crate::openfx_host::OverlayResult::Stale
+    );
+    assert!(draw.projection.is_none());
+    assert!(task.take_overlay_draw(1, &current).is_none());
+    let VisualExecutionTaskResult::PrefixReady(second) = wait_for_result(&task) else {
+        panic!("expected the queued second frame");
+    };
+    assert_eq!(second.key().semantic_fingerprint(), [42; 32]);
+
+    assert!(task.submit_overlay_draw(1, current.clone()));
+    wait_until(|| task.has_overlay_draw(1), "second overlay delivery");
+    task.prune_before(2);
+    assert!(task.take_overlay_draw(1, &current).is_none());
+    assert!(matches!(
+        task.shutdown_and_wait(),
+        PreviewOwnedWorkerShutdown::Terminated
+    ));
+}
+
 #[test]
 fn successful_prefix_keeps_lease_open_until_gpu_completion() {
     let work_notifier = PreviewWorkNotifier::default();
@@ -581,13 +711,6 @@ fn result_disconnect_releases_blocked_and_queued_leases() {
 
 #[test]
 fn ordinary_drop_closes_admission_without_waiting_for_active_execution() {
-    struct ReleaseGateOnDrop(VisualExecutionTestGate);
-    impl Drop for ReleaseGateOnDrop {
-        fn drop(&mut self) {
-            self.0.release();
-        }
-    }
-
     let task = VisualExecutionTask::new(
         ManualClock::new(timestamp(1)),
         VisualExecutionTaskConfig::new(4, 4, 1),

@@ -90,6 +90,7 @@ async fn scope_backpressure_discards_failed_candidate_textures_and_preserves_lea
         output_height: 8,
         output_precision: ViewerGpuOutputPrecision::Encoded8,
         display_calibration: None,
+        presentation_backdrop: None,
         program_scopes: Some(
             GpuProgramScopesRequest::new(ColorSpace::Rec709, WaveformMode::Luma, 256, 512)
                 .expect("exact scope contract"),
@@ -242,6 +243,7 @@ fn counts(
                 output_height: viewport.1,
                 output_precision: precision,
                 display_calibration: None,
+                presentation_backdrop: None,
                 program_scopes: Some(
                     GpuProgramScopesRequest::with_controls(
                         if tap == ProgramScopesTap::ProgramOutput {

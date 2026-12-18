@@ -667,11 +667,11 @@ fn execute(case: &Case, leases: &mut [Lease], deadline: Instant) -> LabResult<()
         directory,
         "actual-inspection.json",
         &json!({
-            "binary_path":inspection.binary_path,"binary_sha256":inspection.binary_sha256,"plugins":inspection.plugins
+            "binary_path":inspection.binary_path,"binary_sha256":inspection.binary_sha256(),"plugins":inspection.plugins
         }),
     )?;
     require(
-        inspection.binary_sha256 == case.module.sha256 && inspection.plugins.len() == 1,
+        inspection.binary_sha256() == case.module.sha256 && inspection.plugins.len() == 1,
         "actual inspection module SHA/sole class",
     )?;
     let selected = &inspection.plugins[0];

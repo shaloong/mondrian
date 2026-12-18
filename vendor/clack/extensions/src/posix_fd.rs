@@ -96,6 +96,20 @@ mod host {
     use clack_host::extensions::prelude::*;
 
     impl PluginPosixFd {
+        /// Validates the required callback while the native instance is initializing.
+        /// No plugin callback is invoked; the matching handle pins the table owner.
+        pub fn has_callback_during_initialization(
+            &self,
+            plugin: &clack_host::prelude::InitializingPluginHandle<'_>,
+        ) -> bool {
+            if self.0.plugin_ptr().as_ptr() != plugin.as_raw_ptr().cast_mut() {
+                return false;
+            }
+            // SAFETY: RawExtension came from this exact still-live instance;
+            // its ABI table remains valid for the matching handle's lifetime.
+            unsafe { self.0.as_ptr().as_ref().on_fd.is_some() }
+        }
+
         /// A callback that gets called for every event on each registered File Descriptor.
         ///
         /// Note this callback is "level-triggered". It means that for instance, a writable File
@@ -140,30 +154,31 @@ mod host {
     unsafe extern "C" fn register_fd<H: HostHandlers>(
         host: *const clap_host,
         fd: i32,
-        flags: clap_posix_fd_flags,
+        flags: clap_posix_fd_flags_t,
     ) -> bool
     where
         for<'a> <H as HostHandlers>::MainThread<'a>: HostPosixFdImpl,
     {
-        HostWrapper::<H>::handle_main_thread(host, |host| {
-            Ok(host.register_fd(fd, FdFlags::from_bits_truncate(flags))?)
-        })
-        .is_some()
+        let Some(flags) = FdFlags::from_bits(flags) else {
+            return false;
+        };
+        HostWrapper::<H>::handle_main_thread(host, |host| Ok(host.register_fd(fd, flags)?))
+            .is_some()
     }
 
     #[allow(clippy::missing_safety_doc)]
     unsafe extern "C" fn modify_fd<H: HostHandlers>(
         host: *const clap_host,
         fd: i32,
-        flags: clap_posix_fd_flags,
+        flags: clap_posix_fd_flags_t,
     ) -> bool
     where
         for<'a> <H as HostHandlers>::MainThread<'a>: HostPosixFdImpl,
     {
-        HostWrapper::<H>::handle_main_thread(host, |host| {
-            Ok(host.modify_fd(fd, FdFlags::from_bits_truncate(flags))?)
-        })
-        .is_some()
+        let Some(flags) = FdFlags::from_bits(flags) else {
+            return false;
+        };
+        HostWrapper::<H>::handle_main_thread(host, |host| Ok(host.modify_fd(fd, flags)?)).is_some()
     }
     #[allow(clippy::missing_safety_doc)]
     unsafe extern "C" fn unregister_fd<H: HostHandlers>(host: *const clap_host, fd: i32) -> bool
@@ -267,7 +282,7 @@ mod plugin {
     }
 
     #[allow(clippy::missing_safety_doc)]
-    unsafe extern "C" fn on_fd<P>(plugin: *const clap_plugin, fd: i32, flags: clap_posix_fd_flags)
+    unsafe extern "C" fn on_fd<P>(plugin: *const clap_plugin, fd: i32, flags: clap_posix_fd_flags_t)
     where
         for<'a> P: Plugin<MainThread<'a>: PluginPosixFdImpl>,
     {

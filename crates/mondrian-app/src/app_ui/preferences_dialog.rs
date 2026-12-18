@@ -24,6 +24,7 @@ use std::path::Path;
 
 use crate::app::ui_actions::{
     app_shell_close_modal_action, app_shell_preferences_audio_output_device_changed_action,
+    app_shell_preferences_audio_output_layout_changed_action,
     app_shell_preferences_display_management_changed_action,
     app_shell_preferences_locale_changed_action,
     app_shell_preferences_refresh_audio_output_devices_action,
@@ -98,6 +99,7 @@ pub struct AppUiPreferencesModel {
     pub audio_output_device_selection: RealtimeAudioOutputDeviceSelection,
     pub audio_output_device_label: String,
     pub audio_output_device_catalog: AudioOutputDeviceCatalogState,
+    pub audio_output_layout: mondrian_core::AudioChannelLayout,
     pub export_range: String,
     pub export_output: String,
     pub runtime_diagnostics: String,
@@ -251,6 +253,7 @@ impl AppUiPreferencesModel {
             audio_output_device_selection,
             audio_output_device_label,
             audio_output_device_catalog,
+            audio_output_layout: super::preferences_store::default_audio_output_layout(),
             export_range: export_range_label(state.export_draft.range).to_owned(),
             export_output: if state.export_draft.output_path.trim().is_empty() {
                 "未选择".to_owned()
@@ -293,6 +296,7 @@ impl Default for AppUiPreferencesModel {
             audio_output_device_selection: RealtimeAudioOutputDeviceSelection::SystemDefault,
             audio_output_device_label: "系统默认".to_owned(),
             audio_output_device_catalog: AudioOutputDeviceCatalogState::Loading,
+            audio_output_layout: super::preferences_store::default_audio_output_layout(),
             export_range: export_range_label(TimelineExportRange::SequenceInOut).to_owned(),
             export_output: "未选择".to_owned(),
             runtime_diagnostics: "跟踪已启用".to_owned(),
@@ -2690,6 +2694,27 @@ fn audio_output_device_items(model: &AppUiPreferencesModel) -> Vec<MenuItem> {
     items.push(MenuItem::new(
         pref_text(model.locale, "preferences-refresh-devices"),
         app_shell_preferences_refresh_audio_output_devices_action(),
+    ));
+    use mondrian_core::AudioChannelLayout as Layout;
+    let layouts = [
+        (Layout::Mono, "sequence-audio-mono"),
+        (Layout::Stereo, "sequence-audio-stereo"),
+        (Layout::Surround51Side, "preferences-monitoring-5-1-side"),
+        (Layout::Surround51Back, "preferences-monitoring-5-1-back"),
+        (Layout::Surround71, "preferences-monitoring-7-1"),
+    ];
+    items.push(MenuItem::submenu(
+        pref_text(model.locale, "preferences-audio-monitoring-layout"),
+        layouts
+            .into_iter()
+            .map(|(layout, label)| {
+                MenuItem::new(
+                    pref_text(model.locale, label),
+                    app_shell_preferences_audio_output_layout_changed_action(layout),
+                )
+                .checked(layout == model.audio_output_layout)
+            })
+            .collect(),
     ));
     items
 }

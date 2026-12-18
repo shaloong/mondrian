@@ -285,7 +285,7 @@ pub(super) fn numeric_curve_edit_from_payload(
         ClipCurveEditPayload::Move { keyframe_id, time, value } => Ok(ClipNumericCurveEdit::Move {
             keyframe_id: *keyframe_id,
             time: *time,
-            value: *value,
+            value: value.clone(),
         }),
         ClipCurveEditPayload::Upsert { keyframe_id, point } => {
             Ok(ClipNumericCurveEdit::Upsert { keyframe_id: *keyframe_id, point: point.clone() })

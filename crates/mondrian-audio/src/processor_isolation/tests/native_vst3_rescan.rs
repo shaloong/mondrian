@@ -27,7 +27,7 @@ fn fixture_state(gain: f64, mode: u32) -> Vec<u8> {
     state
 }
 
-fn block_context(start: i64) -> AudioProcessorProcessContext {
+fn block_context(start: i64) -> AudioProcessorProcessContext<'static> {
     AudioProcessorProcessContext::new(
         AudioRenderRequest {
             transport_activity: None,
@@ -127,7 +127,7 @@ fn installed_vst3_rescan_prefix_crosses_product_ipc_and_ack_keeps_parent_hold() 
         ))
         .expect("original explicit no-Note VST3 spec");
     assert!(spec.note_input_contract.ports.is_empty());
-    assert!(spec.musical_time_reference.is_none());
+    assert!(spec.prepared_musical_timeline.is_none());
     let ids = spec.parameter_ids.clone();
     assert_eq!(ids.len(), 1);
     assert_eq!(ids, [expected_id]);
@@ -419,7 +419,7 @@ fn installed_vst3_initial_input_crosses_product_poll_without_authored_lanes() {
         "no authored lane supplies .75"
     );
     assert!(spec.note_input_contract.ports.is_empty());
-    assert!(spec.musical_time_reference.is_none());
+    assert!(spec.prepared_musical_timeline.is_none());
     let factory = IsolatedAudioProcessorFactory::prepare(spec).unwrap();
     let mut processor = factory.create(None).unwrap();
     let object = processor.native_audio_object_observation().unwrap().unwrap();
@@ -845,7 +845,7 @@ fn installed_vst3_runtime_rescan_handoff_resumes_pcm() {
         let a = runtime
             .find_resource_session(old_root)
             .unwrap()
-            .continuing_rescan_cohort(&proposal, old_root, old_claim.generation())
+            .continuing_author_cohort(&proposal, old_root, old_claim.generation(), None)
             .unwrap()
             .expect("authentic retained prefix's Some cohort, not a later live lookup");
         assert_eq!(

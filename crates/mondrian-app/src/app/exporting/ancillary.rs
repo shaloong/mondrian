@@ -86,7 +86,9 @@ fn caption_format(path: &Path) -> Option<CaptionSourceFormat> {
 impl AppState {
     /// Inexpensive current-draft readiness using Export's shared selection resolver.
     pub fn can_enqueue_export_draft(&self) -> bool {
-        if self.export_draft.output_path.trim().is_empty() {
+        if self.export_authoring_block().is_some()
+            || self.export_draft.output_path.trim().is_empty()
+        {
             return false;
         }
         let Some(sequence) = self

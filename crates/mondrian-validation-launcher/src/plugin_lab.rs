@@ -34,6 +34,18 @@ pub struct TestLaunchPlan {
     pub report_path: std::path::PathBuf,
 }
 
+/// Cumulative Windows Job accounting at settlement, including exited workers.
+/// This includes test setup and teardown and excludes the outer launcher.
+#[derive(Serialize)]
+pub struct ProcessTreeCpu {
+    /// Total processes assigned to this Job, including the test process.
+    pub processes: u32,
+    /// User-mode CPU time in 100 ns units, summed across threads.
+    pub user_100ns: u64,
+    /// Kernel-mode CPU time in 100 ns units, summed across threads.
+    pub kernel_100ns: u64,
+}
+
 /// Raw process-tree outcome, independent of libtest's own assertions.
 #[derive(Serialize)]
 pub struct TestLaunchReport {
@@ -45,6 +57,8 @@ pub struct TestLaunchReport {
     pub descendants_outlived_parent: bool,
     /// Kernel accounting proved no owned native processes remain.
     pub descendants_reaped: bool,
+    /// Absent without a settled, populated Job. Never a success criterion.
+    pub process_tree_cpu: Option<ProcessTreeCpu>,
     /// Admission, observation or termination failures.
     pub errors: Vec<String>,
 }
@@ -108,6 +122,7 @@ pub fn launch(plan: &TestLaunchPlan) -> Result<TestLaunchReport, LaunchError> {
         deadline_exceeded: false,
         descendants_outlived_parent: false,
         descendants_reaped: false,
+        process_tree_cpu: None,
         errors: Vec::new(),
     };
     if let Err(error) = job.assign_and_resume(&child) {
@@ -162,9 +177,21 @@ pub fn launch(plan: &TestLaunchPlan) -> Result<TestLaunchReport, LaunchError> {
                 }
             }
         }
-        match job.active() {
-            Ok(0) if child.try_wait()?.is_some() => {
+        match job.accounting() {
+            Ok(stats) if stats.ActiveProcesses == 0 && child.try_wait()?.is_some() => {
                 report.descendants_reaped = true;
+                if stats.TotalProcesses != 0
+                    && let (Ok(user_100ns), Ok(kernel_100ns)) = (
+                        u64::try_from(stats.TotalUserTime),
+                        u64::try_from(stats.TotalKernelTime),
+                    )
+                {
+                    report.process_tree_cpu = Some(ProcessTreeCpu {
+                        processes: stats.TotalProcesses,
+                        user_100ns,
+                        kernel_100ns,
+                    });
+                }
                 break;
             }
             Ok(_) if Instant::now() < cleanup_deadline => {
@@ -215,6 +242,7 @@ mod tests {
         assert!(!report.deadline_exceeded);
         assert!(!report.descendants_outlived_parent);
         assert!(report.descendants_reaped);
+        assert_eq!(report.process_tree_cpu.unwrap().processes, 1);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
     }
 
@@ -226,6 +254,7 @@ mod tests {
         assert!(!report.deadline_exceeded);
         assert!(report.descendants_outlived_parent);
         assert!(report.descendants_reaped);
+        assert_eq!(report.process_tree_cpu.unwrap().processes, 2);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert!(std::fs::read_to_string(directory.path().join("stdout.log"))
             .expect("log")
@@ -240,6 +269,7 @@ mod tests {
             launch(&plan(directory.path(), "nested_hanging_child", 2_000)).expect("launch");
         assert!(report.deadline_exceeded);
         assert!(report.descendants_reaped);
+        assert_eq!(report.process_tree_cpu.unwrap().processes, 2);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert!(started.elapsed() < Duration::from_secs(8));
         assert!(std::fs::read_to_string(directory.path().join("stdout.log"))

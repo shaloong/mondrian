@@ -18,6 +18,7 @@ type DockGuideQuad = [Point; 4];
 
 /// Function used by [`DockPanel`] to rebuild panel content for the active tab.
 pub type DockPanelContentFactory = dyn FnMut(PanelKind, usize) -> Box<dyn Widget>;
+type DockTabContentFactory = dyn FnMut() -> Box<dyn Widget>;
 
 /// Drop region selected when dragging one dock panel tab over another panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +165,7 @@ pub struct DockPanel {
     tab_bar: DockTabBar,
     content: Box<dyn Widget>,
     content_factory: Box<DockPanelContentFactory>,
+    tab_content_factories: Vec<(PanelKind, Box<DockTabContentFactory>)>,
     on_panel_drop: Option<Rc<DockPanelDropAction>>,
     dock_hover: Option<DockPanelDockHover>,
     bounds: Rect,
@@ -193,6 +195,7 @@ impl DockPanel {
             tab_bar: DockTabBar::new(tabs),
             content,
             content_factory: Box::new(content_factory),
+            tab_content_factories: Vec::new(),
             on_panel_drop: None,
             dock_hover: None,
             bounds: Rect::ZERO,
@@ -244,6 +247,22 @@ impl DockPanel {
         self.sync_active_tab();
     }
 
+    /// Supply fresh content when this tab is next activated. The current
+    /// mounted widget and its input state are left to the caller.
+    pub fn set_tab_content_factory(
+        &mut self,
+        kind: PanelKind,
+        factory: impl FnMut() -> Box<dyn Widget> + 'static,
+    ) {
+        if let Some((_, previous)) =
+            self.tab_content_factories.iter_mut().find(|(tab, _)| *tab == kind)
+        {
+            *previous = Box::new(factory);
+        } else {
+            self.tab_content_factories.push((kind, Box::new(factory)));
+        }
+    }
+
     /// Panel kind carried by the content slot.
     pub fn kind(&self) -> PanelKind {
         self.kind
@@ -257,10 +276,14 @@ impl DockPanel {
 
         self.last_active = active;
         let active_kind = self.active_panel_kind();
-        self.content = Box::new(PanelSlot::new(
-            active_kind,
-            (self.content_factory)(active_kind, active),
-        ));
+        let content = if let Some((_, factory)) =
+            self.tab_content_factories.iter_mut().find(|(tab, _)| *tab == active_kind)
+        {
+            factory()
+        } else {
+            (self.content_factory)(active_kind, active)
+        };
+        self.content = Box::new(PanelSlot::new(active_kind, content));
         if self.bounds.width > 0.0 && self.bounds.height > 0.0 {
             self.layout(self.bounds);
         }
@@ -771,6 +794,44 @@ mod tests {
         assert_eq!(panel.active_index(), 1);
         assert_eq!(build_count.get(), 2);
         assert!(laid_out.get());
+    }
+
+    #[test]
+    fn inactive_tab_uses_latest_content_factory_on_activation() {
+        let original = Rc::new(Cell::new(None));
+        let first_update = Rc::new(Cell::new(None));
+        let latest = Rc::new(Cell::new(None));
+        let probe = |built: Rc<Cell<Option<WidgetId>>>| {
+            let widget = ProbeContent::new(Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
+            built.set(Some(widget.id()));
+            Box::new(widget) as Box<dyn Widget>
+        };
+        let mut panel = DockPanel::new(PanelKind::Assets, panel_tabs(), {
+            let original = Rc::clone(&original);
+            move |_, _| probe(Rc::clone(&original))
+        });
+        let original_id = original.get().unwrap();
+        panel.set_tab_content_factory(PanelKind::Effects, {
+            let first_update = Rc::clone(&first_update);
+            move || probe(Rc::clone(&first_update))
+        });
+        panel.set_tab_content_factory(PanelKind::Effects, {
+            let latest = Rc::clone(&latest);
+            move || probe(Rc::clone(&latest))
+        });
+        assert_eq!(panel.child(1).unwrap().child(0).unwrap().id(), original_id);
+        assert_eq!(latest.get(), None);
+        panel.set_active_index(1);
+        assert_eq!(
+            panel.child(1).unwrap().child(0).unwrap().id(),
+            latest.get().unwrap()
+        );
+        assert_eq!(first_update.get(), None);
+        panel.set_active_index(0);
+        assert_eq!(
+            panel.child(1).unwrap().child(0).unwrap().id(),
+            original.get().unwrap()
+        );
     }
 
     #[test]

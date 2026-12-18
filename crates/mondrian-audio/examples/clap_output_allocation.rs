@@ -2,8 +2,10 @@
 //! This does not measure an audio deadline, OS/third-party heaps or a complete root grant.
 use clack_host::events::event_types::ParamValueEvent;
 use clack_host::prelude::{ClapId, Pckn};
-use mondrian_audio::clap_output_events::*;
-use mondrian_audio::ClapParameterDescriptor;
+use mondrian_audio::{
+    ClapOutputEvents, ClapOutputOrigin, ClapParameterDescriptor, ClapParameterSource,
+    CLAP_OUTPUT_EVENTS,
+};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -68,15 +70,14 @@ fn main() {
         enumeration: false,
         read_only: false,
         hidden: false,
+        per_note_modulation: false,
     }];
     let expected =
         ClapOutputEvents::reservation_bytes(parameters.len()).expect("exact requested owners");
     start();
-    let mut owner = ClapOutputEvents::new(
-        &parameters,
-        std::sync::Arc::new(mondrian_audio::ClapParameterSource::new()),
-    )
-    .expect("preallocated production source");
+    let mut owner =
+        ClapOutputEvents::new(&parameters, std::sync::Arc::new(ClapParameterSource::new()))
+            .expect("preallocated production source");
     let preparation = finish();
     // Definition validation also has its existing BTreeSet owner; compare the
     // actual owner layouts separately instead of pretending all prepare bytes are events.

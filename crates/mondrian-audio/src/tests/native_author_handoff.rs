@@ -47,6 +47,7 @@ struct HandoffProbe {
     closes: usize,
     catchup_pending: Option<u32>,
     catchup_polls: usize,
+    controller_sync_pending: bool,
     source_failure: Option<crate::NativeAudioAuthorSourceFailure>,
     // Independent portable VST ABI controls; the default remains the original
     // CLAP test ABI and has no live request or Ack-side mutation.
@@ -165,6 +166,15 @@ impl AudioProcessor for HandoffProcessor {
         let object = self.object();
         let mut probe = self.probe.lock().expect("fixture owner");
         let delivery = match consumption {
+            NativeAudioObservationConsumption::Preserve
+            | NativeAudioObservationConsumption::DrainAuthor(_)
+            | NativeAudioObservationConsumption::Drain
+                if probe.controller_sync_pending =>
+            {
+                NativeAudioAuthorDeliveryState::Refused(
+                    NativeAudioAuthorRefusal::ControllerSynchronizationPending,
+                )
+            }
             NativeAudioObservationConsumption::DrainAuthor(_)
             | NativeAudioObservationConsumption::Drain
                 if probe.catchup_pending.is_some() =>
@@ -262,7 +272,7 @@ impl AudioProcessor for HandoffProcessor {
 
             parameter_flush_pending: false,
             publishing: false,
-
+            pending_state_dirty_only: false,
             pending_parameter_observations: 0,
         };
         Ok(NativeAudioObservations {
@@ -344,6 +354,7 @@ impl HandoffFixture {
         Self::with_definition(mondrian_timeline::AudioProcessorDefinitionRef::Clap {
             plugin_id: "test.mondrian.handoff".into(),
             schema_version: 1,
+            audio_port_config: None,
             binary_sha256: None,
         })
     }
@@ -902,6 +913,64 @@ fn native_author_terminal_single_strip_installs_coherent_seed_and_continues_with
         Outcome::Closed { .. }
     ));
     assert_eq!(fixture.probe.lock().expect("fixture owner").closes, 1);
+}
+
+#[test]
+fn clap_terminal_author_ack_keeps_exact_restart_and_blocks_old_pcm() {
+    check_clap_edit_before_restart(true);
+}
+
+#[test]
+fn clap_terminal_author_ack_keeps_restart_that_arrived_after_delivery() {
+    check_clap_edit_before_restart(false);
+}
+
+fn check_clap_edit_before_restart(restart_before_delivery: bool) {
+    use mondrian_core::NativeAudioReprepareRequest;
+
+    let mut fixture = HandoffFixture::new();
+    fixture.block(0, 0.5);
+    let open = fixture.value(0.75);
+    fixture.install(&open, 0.75);
+    fixture.ack(&open);
+    fixture.block(1, 0.75);
+
+    let cohort = crate::NativeRequestCohort::new(1, NativeAudioReprepareRequest::ClapRestart)
+        .expect("first exact CLAP restart");
+    let restart = crate::NativeObservedRequest::Cohort(cohort);
+    if restart_before_delivery {
+        let mut probe = fixture.probe.lock().unwrap();
+        probe.request_cohort = Some(cohort);
+        probe.live_request = Some(restart);
+    }
+    let terminal = fixture.terminal();
+    if !restart_before_delivery {
+        fixture.probe.lock().unwrap().live_request = Some(restart);
+    }
+    fixture.install(&terminal, 0.75);
+    fixture.ack(&terminal);
+
+    let probe = fixture.probe.lock().unwrap();
+    assert_eq!(
+        probe.accepted_seed.as_deref(),
+        Some(0.75_f64.to_le_bytes().as_slice())
+    );
+    assert_eq!(probe.live_request, Some(restart));
+    drop(probe);
+    let mut pcm = [91.0];
+    let result = fixture.runtime.render_into(
+        AudioRenderRequest {
+            transport_activity: None,
+            start_sample: 2,
+            frames: 1,
+        },
+        &mut pcm,
+    );
+    assert!(matches!(
+        result,
+        Err(AudioExecutionError::ReprepareRequired(ticket)) if ticket.request == restart
+    ));
+    assert_eq!(pcm, [91.0]);
 }
 
 #[test]
@@ -1740,6 +1809,97 @@ mod scope_native {
 }
 
 #[test]
+fn native_author_pending_controller_mirror_keeps_closed_callbacks_and_original_pcm_request() {
+    let mut fixture = HandoffFixture::new();
+    let gain = 0.5_f64;
+    fixture.block(0, gain);
+    let canonical = fixture.sequence.clone();
+    let before = {
+        let mut p = fixture.probe.lock().unwrap();
+        assert!(p.pending.is_empty());
+        p.controller_sync_pending = true;
+        (
+            p.creates,
+            p.binds,
+            p.entries,
+            p.revision,
+            p.processed.clone(),
+        )
+    };
+    assert!(fixture
+        .runtime
+        .poll_native_observations(&ExecutionCancellationToken::new())
+        .unwrap()
+        .is_none());
+    assert!(matches!(
+        fixture
+            .runtime
+            .validate_native_author_source_closed(&ExecutionCancellationToken::new()),
+        Err(NativeAudioAuthorAdmissionError::Pending {
+            reason: NativeAudioAuthorHoldReason::DeliveryRefused(
+                NativeAudioAuthorRefusal::ControllerSynchronizationPending
+            ),
+            ..
+        })
+    ));
+    let request = AudioRenderRequest {
+        transport_activity: None,
+        start_sample: 1,
+        frames: 1,
+    };
+    let mut output = [91.0];
+    let Err(AudioExecutionError::NativeAuthorPending(hold)) =
+        fixture.runtime.render_into(request, &mut output)
+    else {
+        panic!("pending controller mirror must hold the original PCM request");
+    };
+    assert_eq!(
+        hold.reason,
+        NativeAudioAuthorHoldReason::DeliveryRefused(
+            NativeAudioAuthorRefusal::ControllerSynchronizationPending
+        )
+    );
+    assert_eq!(output, [91.0]);
+    assert_eq!(fixture.sequence, canonical);
+    {
+        let mut p = fixture.probe.lock().unwrap();
+        assert_eq!(
+            (
+                p.creates,
+                p.binds,
+                p.entries,
+                p.revision,
+                p.processed.clone()
+            ),
+            before
+        );
+        assert!(p.pending.is_empty() && p.retained.is_none());
+        assert_eq!((p.ack_attempts, p.accepted_acks), (0, 0));
+        p.controller_sync_pending = false;
+    }
+    assert!(fixture
+        .runtime
+        .poll_native_observations(&ExecutionCancellationToken::new())
+        .unwrap()
+        .is_none());
+    fixture
+        .runtime
+        .validate_native_author_source_closed(&ExecutionCancellationToken::new())
+        .unwrap();
+    // The original unconsumed request succeeds on the same installed owner.
+    fixture.runtime.render_into(request, &mut output).unwrap();
+    assert_eq!(output, [(request.start_sample as f32 + 1.0) * gain as f32]);
+    let p = fixture.probe.lock().unwrap();
+    assert_eq!(
+        (p.creates, p.binds, p.entries, p.revision),
+        (before.0, before.1, before.2, before.3)
+    );
+    assert_eq!(p.processed.len(), before.4.len() + 1);
+    assert_eq!(p.processed.last(), Some(&(request.start_sample, gain)));
+    assert_eq!((p.ack_attempts, p.accepted_acks), (0, 0));
+}
+
+#[test]
 fn native_author_transient_dsp_feedback_retains_exact_source_then_handoff_and_pcm_continue() {
     let mut fixture = HandoffFixture::new();
     fixture.block(0, 0.5);
@@ -2575,9 +2735,11 @@ mod continuing_rescan_controls {
     #[test]
     fn authentic_vst_info_rescan_final_bind_rechecks_source_without_session_ticket() {
         use mondrian_core::NativeAudioParameterRescanKind as Kind;
-        for (flags, kind, refresh_values) in
-            [(4, Kind::Values, true), (16, Kind::NoValueRefresh, false)]
-        {
+        for (flags, kind, refresh_values) in [
+            (4, Kind::Values, true),
+            (16, Kind::NoValueRefresh, false),
+            (4 | 16, Kind::Values, true),
+        ] {
             for case in 0..4 {
                 let mut f = fixture();
                 f.block(0, 0.5);
@@ -2599,7 +2761,8 @@ mod continuing_rescan_controls {
                                 Some(crate::NativeAudioAuthorSourceFailure::WrongThread)
                         }
                         1 => p.reported_request_cohort = Some(None),
-                        2 => p.live_request = Some(observed(cohort(162, 20))),
+                        // A different request kind, including I/O, cannot use this receipt.
+                        2 => p.live_request = Some(observed(cohort(162, 2 | 4 | 16))),
                         _ => p.live_request = None,
                     }
                 }
@@ -2724,7 +2887,7 @@ mod continuing_rescan_controls {
             (16, Kind::Values, true, None),
             (16, Kind::ParameterSetAndValues, true, None),
             (20, Kind::NoValueRefresh, false, None),
-            (20, Kind::Values, true, None),
+            (2 | 4 | 16, Kind::Values, true, None),
             (16, Kind::NoValueRefresh, false, Some(true)),
         ] {
             let mut f = fixture();
@@ -3041,7 +3204,7 @@ mod continuing_rescan_controls {
     }
 
     #[test]
-    fn pending_rescan_permission_requires_coherent_vst_exact_four_prefix() {
+    fn pending_rescan_permission_requires_exact_supported_vst3_prefix() {
         let a = cohort(141, 4);
         for case in 0..5 {
             let mut f = if case == 0 {
@@ -3051,7 +3214,7 @@ mod continuing_rescan_controls {
             };
             f.block(0, 0.5);
             let original = match case {
-                1 => cohort(142, 20),
+                1 => cohort(142, 2 | 4 | 16),
                 2 => cohort(u32::MAX, 4),
                 _ => a,
             };

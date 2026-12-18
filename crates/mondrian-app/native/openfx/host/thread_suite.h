@@ -7,18 +7,21 @@
 #include <memory>
 
 namespace MondrianOpenFx {
-// An exclusive native worker grants one active CPU to this host. Its caller
-// blocks while the owned callback thread computes; no process-global pool is used.
+// One native session owns its bounded callback threads. The calling action
+// lends its function and argument until every callback in the batch returns.
 class ThreadSuite final {
   struct State;
   std::unique_ptr<State> _state;
 public:
-  ThreadSuite();
+  static constexpr unsigned maxWorkers = 4;
+  explicit ThreadSuite(unsigned workers);
   ~ThreadSuite();
   ThreadSuite(const ThreadSuite&) = delete;
   ThreadSuite& operator=(const ThreadSuite&) = delete;
-  static std::size_t residentBytes() noexcept;
-  OfxStatus run(OfxThreadFunctionV1*, unsigned, void*) noexcept;
+  static std::size_t residentBytes(unsigned workers) noexcept;
+  // Return the previous action width, or zero when refused.
+  unsigned exchangeActionWidth(unsigned workers) noexcept;
+  OfxStatus run(OfxThreadFunctionV1*, unsigned, void*, bool sourceScan = false) noexcept;
   OfxStatus numCPUs(unsigned*) const noexcept;
   OfxStatus index(unsigned*) const noexcept;
   int isSpawned() const noexcept;

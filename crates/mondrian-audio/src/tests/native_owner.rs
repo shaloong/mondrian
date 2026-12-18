@@ -24,14 +24,17 @@ struct OwnerProbeState {
     observation_revoke_source:
         std::sync::Mutex<Option<mondrian_core::AudioOwnerInstallationSource>>,
     parameter_queries: AtomicUsize,
+    input_name_queries: AtomicUsize,
     query_revoke_source: std::sync::Mutex<Option<mondrian_core::AudioOwnerInstallationSource>>,
     query_cancel: std::sync::Mutex<Option<ExecutionCancellationToken>>,
     editor_opens: AtomicUsize,
+    editor_open_deferred: AtomicBool,
     editor_closes: AtomicUsize,
     editor_cleanup: AtomicBool,
     snapshot_calls: AtomicUsize,
     pending_queries: AtomicUsize,
     pending_restart: AtomicBool,
+    exact_restart_cohort: AtomicBool,
     native_author: std::sync::Mutex<Option<crate::NativeAudioAuthorObservation>>,
 }
 
@@ -44,6 +47,7 @@ struct OwnerProbeProcessor {
     state: Arc<OwnerProbeState>,
     serial: NonZeroU64,
     binding: Option<NativeAudioObjectBindReceipt>,
+    deferred_editor: Option<(NativeAudioEditorOpenRequest, bool)>,
 }
 
 impl AudioProcessorResolver for OwnerProbeResolver {
@@ -87,6 +91,7 @@ impl AudioProcessorFactory for OwnerProbeFactory {
             state: self.state.clone(),
             serial: next_probe_load(&self.state),
             binding: None,
+            deferred_editor: None,
         }))
     }
 }
@@ -186,13 +191,45 @@ impl AudioProcessor for OwnerProbeProcessor {
         let mut observations =
             self.poll_native_observations(NativeAudioObservationConsumption::Preserve)?;
         observations.pending_reprepare =
-            self.state.pending_restart.load(Ordering::Acquire).then_some(
-                crate::NativeObservedRequest::RequestOnly(
-                    mondrian_core::NativeAudioReprepareRequest::ClapRestart,
-                ),
-            );
+            self.state.pending_restart.load(Ordering::Acquire).then(|| {
+                let request = mondrian_core::NativeAudioReprepareRequest::ClapRestart;
+                if self.state.exact_restart_cohort.load(Ordering::Acquire) {
+                    crate::NativeObservedRequest::Cohort(
+                        crate::NativeRequestCohort::new(1, request).unwrap(),
+                    )
+                } else {
+                    crate::NativeObservedRequest::RequestOnly(request)
+                }
+            });
         Ok(observations)
     }
+    fn query_native_port_names(
+        &mut self,
+        binding: NativeAudioObjectBindRequest,
+        after_revision: u64,
+    ) -> Result<Option<crate::NativeAudioPortNames>, AudioProcessorHostError> {
+        if self.binding.is_none_or(|receipt| {
+            receipt.binding() != binding.binding || receipt.object() != self.object()
+        }) || binding.expected_object != self.object()
+        {
+            return Ok(None);
+        }
+        self.state.input_name_queries.fetch_add(1, Ordering::AcqRel);
+        if let Some(source) = self.state.query_revoke_source.lock().unwrap().take() {
+            source.revoke().unwrap();
+        }
+        if let Some(cancel) = self.state.query_cancel.lock().unwrap().take() {
+            cancel.cancel();
+        }
+        Ok((after_revision < 3).then(|| crate::NativeAudioPortNames {
+            main_input: None,
+            revision: NonZeroU64::new(3).unwrap(),
+            auxiliary_inputs: Vec::new(),
+            main_output: None,
+            auxiliary_outputs: Vec::new(),
+        }))
+    }
+
     fn query_native_parameter(
         &mut self,
         binding: NativeAudioObjectBindRequest,
@@ -249,6 +286,33 @@ impl AudioProcessor for OwnerProbeProcessor {
             height: 160,
         })
     }
+    fn advance_native_audio_editor_open(
+        &mut self,
+        step: crate::NativeAudioEditorOpenStep,
+    ) -> Result<crate::NativeAudioEditorOpenProgress, AudioProcessorHostError> {
+        use crate::{NativeAudioEditorOpenProgress as Progress, NativeAudioEditorOpenStep as Step};
+        match step {
+            Step::Begin(request) if self.state.editor_open_deferred.load(Ordering::Acquire) => {
+                let binding = request.binding();
+                assert!(self.deferred_editor.replace((request, false)).is_none());
+                Ok(Progress::Pending(binding))
+            }
+            Step::Begin(request) => self.open_native_audio_editor(request).map(Progress::Settled),
+            Step::Poll(binding) => {
+                let (request, mut progressed) =
+                    self.deferred_editor.take().expect("one actual pending editor");
+                assert_eq!(binding, request.binding());
+                if !progressed {
+                    progressed = true;
+                    self.deferred_editor = Some((request, progressed));
+                    Ok(Progress::Pending(binding))
+                } else {
+                    self.open_native_audio_editor(request).map(Progress::Settled)
+                }
+            }
+        }
+    }
+
     fn close_native_audio_editor(
         &mut self,
         binding: NativeAudioObjectBindRequest,
@@ -1033,7 +1097,7 @@ fn native_author_probe_source() -> crate::NativeAudioAuthorObservation {
             open_parameter_edits: 0,
             group_depth: 0,
             failure: None,
-
+            pending_state_dirty_only: false,
             pending_parameter_observations: 0,
         },
         delivery: crate::NativeAudioAuthorDeliveryState::Preserved,
@@ -2005,6 +2069,224 @@ fn native_observation_entry_attachment_same_object_target_fact_and_replacement_c
 }
 
 #[test]
+fn retained_restart_waits_for_the_accepted_editor_and_excludes_new_opens() {
+    use crate::NativeAudioEditorControlProgress as Progress;
+    use mondrian_core::{
+        NativeAudioEditorControlIntent as Intent, NativeAudioEditorControlOutcome as Outcome,
+        NativeAudioEditorControlRefusal as Refusal, NativeAudioEditorLocator,
+        NativeAudioEditorTitle,
+    };
+    let state = Arc::new(OwnerProbeState::default());
+    state.editor_open_deferred.store(true, Ordering::Release);
+    state.exact_restart_cohort.store(true, Ordering::Release);
+    let root = sequence_with_parallel_hosted_delay();
+    let mut runtime = owner_probe_runtime(&root, &[], &state);
+    let source = mondrian_core::AudioOwnerInstallationSource::new();
+    let (_, claim) = install_probe_runtime(&mut runtime, &source);
+    runtime
+        .enter_state(AudioStateEntry {
+            epoch: AudioContinuityEpoch::new(90),
+            start_sample: 0,
+        })
+        .unwrap();
+    let target = runtime
+        .native_owner_lease(owner_addresses(&runtime)[0])
+        .unwrap()
+        .editor_target();
+    let token = ExecutionCancellationToken::new();
+    let title = NativeAudioEditorTitle::new("deferred view".into()).unwrap();
+    let Progress::Pending(pending) = runtime
+        .start_native_editor_control(Intent::Open { target, title: title.clone() }, &token)
+        .unwrap()
+    else {
+        panic!("the actual adapter accepted a deferred open");
+    };
+    state.pending_restart.store(true, Ordering::Release);
+    let mut pcm = [23.0];
+    let request = AudioRenderRequest {
+        transport_activity: None,
+        start_sample: 0,
+        frames: 1,
+    };
+    let Err(AudioExecutionError::ReprepareRequired(ticket)) =
+        runtime.render_into(request, &mut pcm)
+    else {
+        panic!("render retains the exact callback cohort");
+    };
+    assert!(matches!(
+        runtime.service_native_reprepare(ticket, &token),
+        Err(crate::NativeAudioReprepareError::Admission(
+            "native editor control must settle before restart"
+        ))
+    ));
+    assert_eq!(
+        source.current_claim().unwrap().unwrap().generation(),
+        claim.generation()
+    );
+    assert_eq!(state.editor_opens.load(Ordering::Acquire), 0);
+    assert_eq!(
+        runtime.render_into(request, &mut pcm),
+        Err(AudioExecutionError::ReprepareRequired(ticket))
+    );
+    assert_eq!(pcm, [23.0]);
+    let Progress::Pending(pending) = runtime.poll_native_editor_control(pending, &token).unwrap()
+    else {
+        panic!("accepted continuation remains owned by the original adapter");
+    };
+    assert!(matches!(
+        runtime.poll_native_editor_control(pending, &token).unwrap(),
+        Progress::Settled(Outcome::Opened { target: actual, .. }) if actual == target
+    ));
+    assert_eq!(
+        runtime.control_native_editor(Intent::Close { target }, &token).unwrap(),
+        Outcome::Closed { target }
+    );
+    assert_eq!(state.editor_opens.load(Ordering::Acquire), 1);
+    assert_eq!(state.editor_closes.load(Ordering::Acquire), 1);
+    // The prior view is closed, so only the retained restart can refuse reopening.
+    for intent in [
+        Intent::Open { target, title: title.clone() },
+        Intent::ResolveAndOpen {
+            locator: NativeAudioEditorLocator {
+                sequence: root.id,
+                instance: target.instance,
+                owner: target.owner,
+                insertion: target.insertion,
+            },
+            title,
+        },
+    ] {
+        assert!(matches!(
+            runtime.start_native_editor_control(intent, &token).unwrap(),
+            Progress::Settled(Outcome::Refused(Refusal::ConfigurationPending))
+        ));
+    }
+    assert_eq!(
+        runtime.render_into(request, &mut pcm),
+        Err(AudioExecutionError::ReprepareRequired(ticket))
+    );
+}
+
+#[test]
+fn deferred_editor_runtime_retains_open_custody_after_cancellation_or_binding_revocation() {
+    use crate::NativeAudioEditorControlProgress as Progress;
+    use mondrian_core::{
+        NativeAudioEditorControlIntent as Intent, NativeAudioEditorControlOutcome as Outcome,
+        NativeAudioEditorControlRefusal as Refusal, NativeAudioEditorTitle,
+    };
+    for (cancel, revoke, expected) in [
+        (false, false, None),
+        (true, false, Some(Refusal::Cancelled)),
+        (false, true, Some(Refusal::OwnerChanged)),
+    ] {
+        let state = Arc::new(OwnerProbeState::default());
+        state.editor_open_deferred.store(true, Ordering::Release);
+        let root = sequence_with_parallel_hosted_delay();
+        let mut runtime = owner_probe_runtime(&root, &[], &state);
+        let source = mondrian_core::AudioOwnerInstallationSource::new();
+        let (_, _) = install_probe_runtime(&mut runtime, &source);
+        let address = owner_addresses(&runtime)[0];
+        let target = runtime.native_owner_lease(address).unwrap().editor_target();
+        let token = ExecutionCancellationToken::new();
+        let open = || Intent::Open {
+            target,
+            title: NativeAudioEditorTitle::new("one actual deferred view".into()).unwrap(),
+        };
+        let Progress::Pending(pending) =
+            runtime.start_native_editor_control(open(), &token).unwrap()
+        else {
+            panic!("one retained operation");
+        };
+        assert!(matches!(
+            runtime.start_native_editor_control(open(), &token).unwrap(),
+            Progress::Settled(Outcome::Refused(Refusal::ConfigurationPending))
+        ));
+        if cancel {
+            token.cancel();
+        }
+        if revoke {
+            source.revoke().unwrap();
+        }
+        let Progress::Pending(pending) =
+            runtime.poll_native_editor_control(pending, &token).unwrap()
+        else {
+            panic!("one pre-terminal observation, even after revocation");
+        };
+        let Progress::Settled(outcome) =
+            runtime.poll_native_editor_control(pending, &token).unwrap()
+        else {
+            panic!("terminal outcome on the original instance");
+        };
+        match expected {
+            Some(reason) => assert_eq!(outcome, Outcome::Refused(reason)),
+            None => assert_eq!(outcome, Outcome::Opened { target, width: 320, height: 160 }),
+        }
+        assert_eq!(state.created.load(Ordering::Acquire), 1);
+        assert_eq!(state.editor_opens.load(Ordering::Acquire), 1);
+        assert_eq!(
+            state.editor_closes.load(Ordering::Acquire),
+            usize::from(expected.is_some())
+        );
+    }
+}
+
+#[test]
+fn native_editor_runtime_reinstall_keeps_actual_attachment_for_observation_and_close() {
+    use mondrian_core::{
+        NativeAudioEditorControlIntent as Intent, NativeAudioEditorControlOutcome as Outcome,
+        NativeAudioEditorTitle,
+    };
+    let state = Arc::new(OwnerProbeState::default());
+    let root = sequence_with_parallel_hosted_delay();
+    let mut runtime = owner_probe_runtime(&root, &[], &state);
+    let source = mondrian_core::AudioOwnerInstallationSource::new();
+    let (verifier, claim) = install_probe_runtime(&mut runtime, &source);
+    let address = owner_addresses(&runtime)[0];
+    let lease = runtime.native_owner_lease(address).unwrap();
+    let object = runtime.observe_native_owner_object(lease).unwrap();
+    let previous = lease.editor_target();
+    let token = ExecutionCancellationToken::new();
+    let outcome = runtime
+        .control_native_editor(
+            Intent::Open {
+                target: previous,
+                title: NativeAudioEditorTitle::new("retained view".into()).unwrap(),
+            },
+            &token,
+        )
+        .unwrap();
+    assert!(matches!(outcome, Outcome::Opened { target, .. } if target == previous));
+
+    let current_claim = source
+        .reserve_install(&verifier.registration(), Some(&claim))
+        .and_then(|reservation| source.begin_commit(reservation))
+        .unwrap()
+        .commit()
+        .unwrap();
+    runtime.install_native_owner_bindings(&current_claim, &token).unwrap();
+    let current = runtime.native_owner_lease(address).unwrap().editor_target();
+    assert_ne!(current.installed_generation, previous.installed_generation);
+    let attachment = runtime
+        .poll_native_observations(&token)
+        .unwrap()
+        .and_then(|batch| batch.attachment)
+        .expect("the actual view survives reinstallation of its Runtime");
+    assert_eq!(
+        (attachment.previous, attachment.current),
+        (previous, current)
+    );
+    assert!(attachment.retained);
+    assert_eq!(attachment.object_serial, object.object_serial());
+
+    assert!(matches!(
+        runtime.control_native_editor(Intent::Close { target: previous }, &token).unwrap(),
+        Outcome::Closed { target } if target == current
+    ));
+    assert_eq!(state.editor_opens.load(Ordering::Acquire), 1);
+    assert_eq!(state.editor_closes.load(Ordering::Acquire), 1);
+}
+
+#[test]
 fn native_observation_entry_gap_cancellation_during_cold_control_bind_revokes_all_without_enter() {
     let state = Arc::new(OwnerProbeState::default());
     let mut root = sequence_with_audio_clip();
@@ -2498,7 +2780,7 @@ fn native_author_rescan_runtime_poll_refuses_missing_scalar_without_fabricating_
 // not a real VST3 binary or GUI. Actual COM query qualification is separate.
 fn parameter_query_probe_runtime(
     state: &Arc<OwnerProbeState>,
-) -> (AudioProgramRuntime, ParameterId) {
+) -> (AudioProgramRuntime, ParameterId, mondrian_core::SequenceId) {
     struct Resolver(Arc<OwnerProbeState>);
     impl AudioProcessorResolver for Resolver {
         fn prepare(
@@ -2552,7 +2834,7 @@ fn parameter_query_probe_runtime(
         None,
     )
     .unwrap();
-    (runtime, id)
+    (runtime, id, root.id)
 }
 
 #[test]
@@ -2562,7 +2844,7 @@ fn explicit_parameter_query_requires_current_target_and_admitted_id_without_auth
         NativeAudioParameterQueryRefusal as Refusal,
     };
     let state = Arc::new(OwnerProbeState::default());
-    let (mut runtime, id) = parameter_query_probe_runtime(&state);
+    let (mut runtime, id, _) = parameter_query_probe_runtime(&state);
     let source = mondrian_core::AudioOwnerInstallationSource::new();
     let (_, claim) = install_probe_runtime(&mut runtime, &source);
     let lease = runtime.native_owner_lease(owner_addresses(&runtime)[0]).unwrap();
@@ -2627,6 +2909,64 @@ fn explicit_parameter_query_requires_current_target_and_admitted_id_without_auth
 }
 
 #[test]
+fn input_names_query_revalidates_exact_source_before_returning_presentation() {
+    for revoke in [false, true] {
+        let state = Arc::new(OwnerProbeState::default());
+        let (mut runtime, _, sequence) = parameter_query_probe_runtime(&state);
+        let source = mondrian_core::AudioOwnerInstallationSource::new();
+        let (_, _claim) = install_probe_runtime(&mut runtime, &source);
+        let lease = runtime.native_owner_lease(owner_addresses(&runtime)[0]).unwrap();
+        let target = lease.editor_target();
+        let locator = mondrian_core::NativeAudioEditorLocator {
+            sequence,
+            instance: target.instance,
+            owner: target.owner,
+            insertion: target.insertion,
+        };
+        assert_eq!(
+            runtime.native_owner_lease_for_locator(locator).unwrap(),
+            Some(lease)
+        );
+        let different_sequence = mondrian_core::NativeAudioEditorLocator {
+            sequence: mondrian_core::SequenceId::new(),
+            ..locator
+        };
+        assert_eq!(
+            runtime.native_owner_lease_for_locator(different_sequence).unwrap(),
+            None
+        );
+        let cancel = ExecutionCancellationToken::new();
+        let first = runtime.query_native_port_names(lease, 0, &cancel).unwrap().unwrap();
+        assert_eq!(
+            runtime.query_native_port_names(lease, first.revision.get(), &cancel).unwrap(),
+            None,
+        );
+        assert_eq!(runtime.native_owner_lease(lease.address()).unwrap(), lease);
+        if revoke {
+            *state.query_revoke_source.lock().unwrap() = Some(source);
+        } else {
+            *state.query_cancel.lock().unwrap() = Some(cancel.clone());
+        }
+        let result = runtime.query_native_port_names(lease, 0, &cancel);
+        if revoke {
+            assert!(matches!(
+                result,
+                Err(AudioNativeOwnerError::Installation(_))
+            ));
+            assert!(matches!(
+                runtime.native_owner_lease_for_locator(locator),
+                Err(AudioNativeOwnerError::Installation(_))
+            ));
+        } else {
+            assert_eq!(result, Err(AudioNativeOwnerError::Cancelled));
+        }
+        assert_eq!(state.input_name_queries.load(Ordering::Acquire), 3);
+        assert_eq!(state.created.load(Ordering::Acquire), 1);
+        assert_eq!(state.processes.load(Ordering::Acquire), 0);
+    }
+}
+
+#[test]
 fn explicit_parameter_query_discards_fact_on_actual_source_revocation_or_cancellation_during_query()
 {
     use mondrian_core::{
@@ -2635,7 +2975,7 @@ fn explicit_parameter_query_discards_fact_on_actual_source_revocation_or_cancell
     };
     for revoke in [false, true] {
         let state = Arc::new(OwnerProbeState::default());
-        let (mut runtime, id) = parameter_query_probe_runtime(&state);
+        let (mut runtime, id, _) = parameter_query_probe_runtime(&state);
         let source = mondrian_core::AudioOwnerInstallationSource::new();
         install_probe_runtime(&mut runtime, &source);
         let lease = runtime.native_owner_lease(owner_addresses(&runtime)[0]).unwrap();

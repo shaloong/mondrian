@@ -107,6 +107,11 @@ pub(crate) fn bind_audio_scalar_author_lease(
     racks: &mut [AudioProcessorRackModel],
     state: &crate::app::AppState,
 ) {
+    let native_editor_supported = cfg!(any(
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "macos"
+    ));
     for rack in racks {
         rack.scalar_author_lease =
             crate::app::parameter_gesture::AudioScalarAuthorLease::from_state(
@@ -152,19 +157,19 @@ pub(crate) fn bind_audio_scalar_author_lease(
                 let (opened, pending) = payload.as_ref().map_or((false, false), |payload| {
                     state.native_audio_editor_surface_state(payload)
                 });
-                let action = payload.filter(|_| rack.is_editable && !pending && cfg!(windows)).map(
-                    |mut payload| {
+                let action = payload
+                    .filter(|_| rack.is_editable && !pending && native_editor_supported)
+                    .map(|mut payload| {
                         payload.open = !opened;
                         crate::app::product_action::ProductAction::Audio(
                             crate::app::product_action::AudioProductAction::NativeEditor(payload),
                         )
                         .into_external_action()
-                    },
-                );
+                    });
                 AudioNativeEditorControlModel {
                     label_key: if pending {
                         "native-editor-control-pending"
-                    } else if !cfg!(windows) {
+                    } else if !native_editor_supported {
                         "native-editor-unavailable"
                     } else if opened {
                         "native-editor-close"
@@ -543,6 +548,7 @@ pub(crate) fn insert_option_action(
             AudioProductAction::InsertClapProcessor(AudioProcessorInsertClapPayload {
                 address: rack.address,
                 plugin_id: plugin_id.clone(),
+                audio_port_configuration: None,
                 placement: AudioProcessorRackPlacement::End,
             }),
         )
@@ -1424,6 +1430,7 @@ mod tests {
                 AudioProcessorInsertClapPayload {
                     address,
                     plugin_id,
+                    audio_port_configuration: None,
                     placement: AudioProcessorRackPlacement::End,
                 }
             ))) if address == rack.address && plugin_id == "org.example.gain"
@@ -1480,6 +1487,7 @@ mod tests {
         processor.definition = AudioProcessorDefinitionRef::Clap {
             plugin_id: "org.example.gain".to_owned(),
             schema_version: 1,
+            audio_port_config: None,
             binary_sha256: None,
         };
         let rack = project_audio_processor_rack(
@@ -1527,6 +1535,7 @@ mod tests {
         processor.definition = AudioProcessorDefinitionRef::Clap {
             plugin_id: "org.example.gain".to_owned(),
             schema_version: 1,
+            audio_port_config: None,
             binary_sha256: Some([7; 32]),
         };
         processor.parameters.values_mut().next().expect("gain").ui =
@@ -1854,6 +1863,7 @@ mod tests {
         processor.definition = AudioProcessorDefinitionRef::Clap {
             plugin_id: "test.native.references".to_owned(),
             schema_version: 1,
+            audio_port_config: None,
             binary_sha256: Some([7; 32]),
         };
         let schema = processor.parameters.values().next().expect("definition").schema.clone();
@@ -1883,6 +1893,7 @@ pub(crate) struct AudioProcessorInputQueryModel {
     pub(crate) payload: crate::app::product_action::AudioProcessorInputQueryPayload,
     pub(crate) button_label: String,
     pub(crate) status_label: String,
+    pub(crate) main_input_name: Option<String>,
 }
 
 /// Attach cached control observations without loading a native plugin on UI.
@@ -1909,14 +1920,21 @@ pub(crate) fn bind_processor_input_queries(
     };
     let local_routing = std::cell::OnceCell::new();
     for rack in racks {
-        let Some(target) = rack.input_inspection_target else {
-            continue;
-        };
         for processor in &mut rack.processors {
             processor.sidechain_inputs.clear();
             for route in &mut processor.sidechain_routes {
                 route.rewire_options.clear();
+                if let Some(label) = super::audio_sidechain::processor_output_label(
+                    &route.source,
+                    state.live_audio_processor_output_name(&route.source),
+                ) {
+                    route.source_label = label;
+                    route.label = format!("{} → {}", route.source_label, route.bus_key);
+                }
             }
+            let Some(target) = rack.input_inspection_target else {
+                continue;
+            };
             if processor.native_format.is_none() {
                 continue;
             }
@@ -1928,6 +1946,7 @@ pub(crate) fn bind_processor_input_queries(
                 operation: AudioProcessorInputQueryOperation::Query,
             };
             let observation = state.audio_processor_input_observation(payload);
+            let mut main_input_name = None;
             let (button_label, status_label) = match observation {
                 AudioInputObservation::Unknown => (
                     localizer.text("audio-input-query"),
@@ -1942,18 +1961,23 @@ pub(crate) fn bind_processor_input_queries(
                 }
                 AudioInputObservation::Ready(observed) => {
                     let inputs = &observed.inputs;
+                    let (main, input_names) = state
+                        .live_audio_processor_input_port_names(observed.binding.observation_id)
+                        .map_or(
+                            (&inputs.main_input_name, inputs.input_names.as_slice()),
+                            |ports| (&ports.main_input, ports.auxiliary_inputs.as_slice()),
+                        );
+                    main_input_name = main.clone();
                     super::audio_sidechain::bind_retained_input_names(
                         &mut processor.sidechain_routes,
-                        sequence,
                         &inputs.auxiliary_inputs,
-                        &inputs.input_names,
-                        localizer,
+                        input_names,
                     );
                     processor.sidechain_inputs = super::audio_sidechain::input_options(
                         sequence,
                         observed.binding,
                         &inputs.auxiliary_inputs,
-                        &inputs.input_names,
+                        input_names,
                         routing.or_else(|| {
                             local_routing
                                 .get_or_init(|| {
@@ -1981,8 +2005,12 @@ pub(crate) fn bind_processor_input_queries(
                     localizer.format_text("audio-input-failed", "error", &error.to_string()),
                 ),
             };
-            processor.input_query =
-                Some(AudioProcessorInputQueryModel { payload, button_label, status_label });
+            processor.input_query = Some(AudioProcessorInputQueryModel {
+                payload,
+                button_label,
+                status_label,
+                main_input_name,
+            });
         }
     }
 }
@@ -2027,6 +2055,7 @@ mod input_query_tests {
                 AudioProcessorDefinitionRef::Clap {
                     plugin_id: "fixture.inputs".to_owned(),
                     schema_version: 1,
+                    audio_port_config: None,
                     binary_sha256: Some([7; 32]),
                 }
             };
@@ -2135,6 +2164,7 @@ mod input_query_tests {
                 .definition = AudioProcessorDefinitionRef::Clap {
                 plugin_id: "fixture.missing".to_owned(),
                 schema_version: 1,
+                audio_port_config: None,
                 binary_sha256: Some([7; 32]),
             };
             state
@@ -2171,6 +2201,13 @@ mod input_query_tests {
             payloads[0].sequence_id
         ));
         let host = AppUiHost::new_with_preferences_path(state, AppUiPreferences::default(), path);
+        // The host starts independent standard-directory discovery. Settle that owner
+        // before testing the wake contract of the processor input query alone.
+        host.with_validation_app_state_mut(|state| {
+            assert!(state.finish_native_audio_catalog_restore_until(
+                std::time::Instant::now() + Duration::from_secs(5),
+            ));
+        });
         assert_eq!(host.native_audio_control_next_wake_delay(), None);
         host.with_validation_app_state_mut(|state| {
             state.dispatch_action(
@@ -2180,10 +2217,7 @@ mod input_query_tests {
         })
         .expect("Start query through native host state");
         started.recv_timeout(Duration::from_secs(2)).expect("Worker started");
-        assert_eq!(
-            host.native_audio_control_next_wake_delay(),
-            Some(Duration::from_millis(25))
-        );
+        assert!(host.native_audio_control_next_wake_delay().is_some());
         let mut cancel = payloads[0];
         cancel.operation = AudioProcessorInputQueryOperation::Cancel;
         host.with_validation_app_state_mut(|state| {

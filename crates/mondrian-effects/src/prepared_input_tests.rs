@@ -472,14 +472,70 @@ fn no_image_factory_has_no_implicit_entering_image() {
         ),
     )
     .unwrap();
+    let source = EffectNode::new(kind);
     let program = PreparedEffectProgram::prepare(
-        &[EffectNode::new(kind)],
+        std::slice::from_ref(&source),
         &[],
         WorkingColorSpace::LinearRec709,
     )
     .unwrap();
     let graph = program.evaluate(TimelineTime::ZERO).unwrap();
     assert!(program.input_for_stage(&graph.stage_bindings()[0]).is_none());
+    assert!(!graph.requires_source_image());
+
+    let replaced = PreparedEffectProgram::prepare(
+        &[exposure(1.0), source.clone()],
+        &[],
+        WorkingColorSpace::LinearRec709,
+    )
+    .unwrap()
+    .evaluate(TimelineTime::ZERO)
+    .unwrap();
+    assert!(
+        !replaced.requires_source_image(),
+        "dead upstream Source paths do not require pixels"
+    );
+
+    let mut disabled = source.clone();
+    disabled.is_enabled = false;
+    let bypass = PreparedEffectProgram::prepare(&[disabled], &[], WorkingColorSpace::LinearRec709)
+        .unwrap()
+        .evaluate(TimelineTime::ZERO)
+        .unwrap();
+    assert!(
+        bypass.requires_source_image(),
+        "a disabled generator leaves the entering image live"
+    );
+
+    let mask = MaskComponent::new(
+        "partial generated output".into(),
+        MaskEvaluation {
+            shape: MaskShape::Rectangle {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+                corner_radius: 0.0,
+            },
+            opacity: 0.5,
+            ..MaskEvaluation::default()
+        },
+    );
+    let masked = PreparedEffectProgram::prepare_hierarchical_with_lut_cache(
+        &[source],
+        &[mask],
+        &[],
+        &[],
+        WorkingColorSpace::LinearRec709,
+        &LutPreparationCache::uncached(),
+    )
+    .unwrap()
+    .evaluate(TimelineTime::ZERO)
+    .unwrap();
+    assert!(
+        masked.requires_source_image(),
+        "a NoImage provider does not erase the complete mask's original image dependency"
+    );
 }
 
 #[test]

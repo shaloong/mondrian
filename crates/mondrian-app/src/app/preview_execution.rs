@@ -6,6 +6,8 @@
 //! candidate identity, and the exact currently registered output.
 
 use super::preview_unavailability::PreviewUnavailability;
+use super::preview_viewer_overlay::{OpenFxViewerLayerProjection, ViewerOverlayWorker};
+use crate::openfx_host::OpenFxNativeFrameIdentity;
 use mondrian_core::types::SequenceId;
 use mondrian_core::{ExecutionCancellationToken, WorkingColorSpace};
 use mondrian_media::{DecodedVideoSurfaceFormat, PreviewDecodeExecutionPath};
@@ -290,6 +292,190 @@ pub(crate) enum PreviewGpuFramePurpose {
     SuccessorPreparation,
 }
 
+/// Native work observed on a candidate's accepted CPU prefix. These are
+/// short-lived display metadata. They participate in neither semantic output
+/// identity nor raster reuse, and they do not own a native effect.
+pub(crate) struct PreviewNativeFrameOrigins {
+    authoring: NativeFrameAuthoring,
+    worker: ViewerOverlayWorker,
+    origins: Vec<(
+        mondrian_effects::EffectProcessorOccurrenceId,
+        OpenFxNativeFrameIdentity,
+        Option<OpenFxViewerLayerProjection>,
+    )>,
+}
+
+/// Provenance for an exact currently presented artifact, issued only after
+/// checking authoring and visibility in the presentation adapter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PresentedOpenFxFrame {
+    worker: ViewerOverlayWorker,
+    origin: OpenFxNativeFrameIdentity,
+    projection: Option<OpenFxViewerLayerProjection>,
+}
+
+impl PresentedOpenFxFrame {
+    pub(crate) fn worker(self) -> ViewerOverlayWorker {
+        self.worker
+    }
+
+    pub(crate) fn origin(self) -> OpenFxNativeFrameIdentity {
+        self.origin
+    }
+
+    pub(crate) fn projection(self) -> Option<OpenFxViewerLayerProjection> {
+        self.projection
+    }
+}
+
+#[cfg(test)]
+impl PresentedOpenFxFrame {
+    pub(crate) fn for_test(
+        worker: ViewerOverlayWorker,
+        origin: OpenFxNativeFrameIdentity,
+        projection: OpenFxViewerLayerProjection,
+    ) -> Self {
+        Self { worker, origin, projection: Some(projection) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NativeFrameAuthoring {
+    session: mondrian_editor_state::AuthoringSessionId,
+    revision: u64,
+    sequence: SequenceId,
+    sequence_revision: mondrian_core::types::SequenceRevision,
+}
+
+impl NativeFrameAuthoring {
+    pub(crate) fn from_snapshot(
+        snapshot: &super::preview_runtime::PreviewExecutionSnapshot<'_>,
+    ) -> Option<Self> {
+        let authoring = snapshot.authoring()?;
+        let sequence = authoring.active_sequence()?;
+        Some(Self {
+            session: authoring.session_id(),
+            revision: authoring.author_generation(),
+            sequence: sequence.id,
+            sequence_revision: sequence.revision,
+        })
+    }
+}
+
+impl PreviewNativeFrameOrigins {
+    pub(crate) fn new(
+        snapshot: &super::preview_runtime::PreviewExecutionSnapshot<'_>,
+    ) -> Option<Self> {
+        Some(Self::from_authoring(
+            NativeFrameAuthoring::from_snapshot(snapshot)?,
+            ViewerOverlayWorker::VisualExecution,
+        ))
+    }
+
+    pub(crate) fn from_authoring(
+        authoring: NativeFrameAuthoring,
+        worker: ViewerOverlayWorker,
+    ) -> Self {
+        Self { authoring, worker, origins: Vec::new() }
+    }
+
+    pub(crate) fn observe_layer<'a>(
+        &mut self,
+        projection: OpenFxViewerLayerProjection,
+        receipts: impl IntoIterator<Item = &'a mondrian_effects::EffectProcessorFeedbackReceipt>,
+    ) {
+        self.origins.extend(receipts.into_iter().filter_map(|receipt| {
+            if !matches!(
+                receipt.occurrence_id(),
+                mondrian_effects::EffectProcessorOccurrenceId::Effect(_)
+            ) || !receipt.frame_output.contributes_to_frame()
+                || receipt.retention != mondrian_effects::EffectProcessorRetention::Retained
+                || [receipt.preparation.width, receipt.preparation.height]
+                    != projection.source_extent
+            {
+                return None;
+            }
+            let origin =
+                crate::openfx_host::OpenFxNativeFrameIdentity::from_feedback(&receipt.feedback)?;
+            Some((receipt.occurrence_id(), origin, Some(projection)))
+        }));
+    }
+
+    pub(crate) fn retain_unique(
+        mut self,
+        merged: &mondrian_effects::EffectProcessorFeedbackBatch,
+    ) -> Option<Self> {
+        // A Sequence Transition contributes pixels to the composite, but has
+        // no single source placement for an Overlay. Its exact invocation is
+        // still available to the Inspector of this same presented artifact.
+        self.origins.extend(merged.iter().filter_map(|receipt| {
+            let occurrence = receipt.occurrence_id();
+            if !matches!(
+                occurrence,
+                mondrian_effects::EffectProcessorOccurrenceId::VideoTransition(_)
+            ) || !receipt.frame_output.contributes_to_frame()
+                || receipt.retention != mondrian_effects::EffectProcessorRetention::Retained
+            {
+                return None;
+            }
+            let origin = OpenFxNativeFrameIdentity::from_feedback(&receipt.feedback)?;
+            Some((occurrence, origin, None))
+        }));
+        // A repeated top-level occurrence is ambiguous even if only one
+        // placement or instance is available. Auxiliary calls have no layer.
+        self.origins.retain(|(occurrence, _, _)| {
+            merged
+                .iter()
+                .filter(|receipt| {
+                    receipt.frame_output.contributes_to_frame()
+                        && receipt.occurrence_id() == *occurrence
+                })
+                .count()
+                == 1
+        });
+        (!self.origins.is_empty()).then_some(self)
+    }
+
+    pub(crate) fn for_current_authoring(
+        &self,
+        snapshot: &super::preview_runtime::PreviewExecutionSnapshot<'_>,
+        occurrence: mondrian_effects::EffectProcessorOccurrenceId,
+    ) -> Option<PresentedOpenFxFrame> {
+        if Some(self.authoring) != NativeFrameAuthoring::from_snapshot(snapshot) {
+            return None;
+        }
+        self.for_occurrence(occurrence)
+    }
+
+    fn for_occurrence(
+        &self,
+        occurrence: mondrian_effects::EffectProcessorOccurrenceId,
+    ) -> Option<PresentedOpenFxFrame> {
+        self.origins
+            .iter()
+            .find(|(id, _, _)| *id == occurrence)
+            .map(|(_, origin, projection)| PresentedOpenFxFrame {
+                worker: self.worker,
+                origin: *origin,
+                projection: *projection,
+            })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        &self,
+        occurrence: mondrian_effects::EffectProcessorOccurrenceId,
+    ) -> Option<PresentedOpenFxFrame> {
+        self.for_occurrence(occurrence)
+    }
+}
+
+struct NativeFramePublication {
+    generation: u64,
+    intent: PreviewPlaybackIntent,
+    origins: std::sync::Arc<PreviewNativeFrameOrigins>,
+}
+
 /// UI-independent Viewer GPU execution contract for one resolved frame.
 pub(crate) struct PreviewGpuFrame {
     pub(crate) output_key: PreviewOutputKey,
@@ -307,6 +493,7 @@ pub(crate) struct PreviewGpuFrame {
     playback_intent: PreviewPlaybackIntent,
     presentation_quality: FramePresentationQuality,
     presentation_ticket: Option<mondrian_playback::FramePresentationTicket>,
+    native_frames: Option<std::sync::Arc<PreviewNativeFrameOrigins>>,
     heterogeneous_execution: Option<PreviewGpuHeterogeneousExecution>,
     // Intentionally unread: dropping the complete submitted frame releases
     // these physical Frame Store leases only after exact GPU completion.
@@ -355,11 +542,22 @@ impl PreviewGpuFrame {
             playback_intent,
             presentation_quality,
             presentation_ticket,
+            native_frames: None,
             heterogeneous_execution,
             _media_residency_guards: media_residency_guards,
             _working_resource: None,
             decode_execution,
         }
+    }
+
+    pub(crate) fn with_native_frame_origins(
+        mut self,
+        origins: Option<PreviewNativeFrameOrigins>,
+    ) -> Self {
+        if !self.is_successor_preparation() {
+            self.native_frames = origins.map(std::sync::Arc::new);
+        }
+        self
     }
 
     /// Stable renderer registration key for this resolved output.
@@ -621,6 +819,10 @@ impl PreviewGpuHeterogeneousExecution {
         if !self.inputs.is_empty() {
             return Err(PreviewGpuHeterogeneousCompletionError::InputsNotRecorded);
         }
+        if let Some(error) = completed.failure() {
+            tracing::debug!(%error, "heterogeneous Viewer native image validation failed");
+            return Err(PreviewGpuHeterogeneousCompletionError::NativeValidationFailed);
+        }
         if completed.len() != self.expectations.len() {
             return Err(
                 PreviewGpuHeterogeneousCompletionError::CompletionCountMismatch {
@@ -691,6 +893,8 @@ pub(crate) enum PreviewGpuHeterogeneousCompletionError {
     InputsNotRecorded,
     #[error("heterogeneous Viewer completion count is {actual}, expected {expected}")]
     CompletionCountMismatch { expected: usize, actual: usize },
+    #[error("heterogeneous Viewer native image validation failed")]
+    NativeValidationFailed,
     #[error("heterogeneous Viewer completion identity differs from its recorded request")]
     CompletionIdentityMismatch,
     #[error("heterogeneous Viewer Broker lease is missing")]
@@ -821,7 +1025,7 @@ pub(crate) struct PreviewExecutionCoordinator<G, K, O> {
     pending: bool,
     presentation_quality: FramePresentationQuality,
     next_candidate_id: u64,
-    current_output: Option<(K, O)>,
+    current_output: Option<(K, O, Option<NativeFramePublication>)>,
     current_output_generation: Option<u64>,
     prepared_successor: Option<(PreviewPlaybackIntent, PreparedPreviewOutput<K, O>)>,
     prepared_successor_generation: Option<u64>,
@@ -971,7 +1175,7 @@ impl<G: PartialEq, K, O> PreviewExecutionCoordinator<G, K, O> {
             };
         };
         if allow_cross_call_reuse
-            && self.current_output.as_ref().is_some_and(|(current, _)| current == key)
+            && self.current_output.as_ref().is_some_and(|(current, _, _)| current == key)
         {
             // Re-resolving the complete output identity proves that a retained
             // stale output is exact under the active generation again.
@@ -984,8 +1188,42 @@ impl<G: PartialEq, K, O> PreviewExecutionCoordinator<G, K, O> {
 
     /// Register the exact output that a presentation Adapter made usable.
     pub(crate) fn register_output(&mut self, key: K, output: O) {
-        self.current_output = Some((key, output));
+        self.current_output = Some((key, output, None));
         self.current_output_generation = Some(self.generation);
+    }
+
+    /// Publish metadata in the same slot as the physical output. Cached
+    /// artifacts can renew pixel validity, but cannot reissue this provenance.
+    pub(crate) fn register_viewer_frame(&mut self, key: K, output: O, frame: &PreviewGpuFrame) {
+        self.register_output(key, output);
+        if frame.generation() == self.generation
+            && let Some(origins) = &frame.native_frames
+            && let Some((_, _, native_frames)) = self.current_output.as_mut()
+        {
+            *native_frames = Some(NativeFramePublication {
+                generation: frame.generation(),
+                intent: frame.playback_intent(),
+                origins: origins.clone(),
+            });
+        }
+    }
+
+    pub(crate) fn native_frame_for_presented_output(
+        &self,
+        snapshot: &super::preview_runtime::PreviewExecutionSnapshot<'_>,
+        occurrence: mondrian_effects::EffectProcessorOccurrenceId,
+        visible_artifact: impl FnOnce(&O) -> bool,
+    ) -> Option<PresentedOpenFxFrame> {
+        let (_, output, native_frames) =
+            self.current_output.as_ref().filter(|_| self.has_exact_current_output())?;
+        let native_frames = native_frames.as_ref()?;
+        if native_frames.generation != self.generation
+            || native_frames.intent != snapshot.transport().playback_intent()
+            || !visible_artifact(output)
+        {
+            return None;
+        }
+        native_frames.origins.for_current_authoring(snapshot, occurrence)
     }
 
     /// Retain one ticketless immediate successor without replacing visibility.
@@ -1018,6 +1256,21 @@ impl<G: PartialEq, K, O> PreviewExecutionCoordinator<G, K, O> {
                 .prepared_successor
                 .as_ref()
                 .is_some_and(|(prepared, _)| *prepared == intent)
+    }
+
+    /// Prove the exact successor is transparent or still has its physical artifact.
+    pub(crate) fn prepared_successor_is_presentable(
+        &self,
+        intent: PreviewPlaybackIntent,
+        matches_artifact: impl FnOnce(&K, &O) -> bool,
+    ) -> bool {
+        if !self.has_prepared_successor_for_intent(intent) {
+            return false;
+        }
+        self.prepared_successor.as_ref().is_some_and(|(_, prepared)| match prepared {
+            PreparedPreviewOutput::Gpu { key, output, .. } => matches_artifact(key, output),
+            PreparedPreviewOutput::Transparent => true,
+        })
     }
 
     /// GPU output identity of the prepared successor proved for the exact
@@ -1055,9 +1308,9 @@ impl<G: PartialEq, K, O> PreviewExecutionCoordinator<G, K, O> {
         self.prepared_successor_generation = None;
         match prepared {
             PreparedPreviewOutput::Gpu { key, output, already_visible } => {
-                self.current_output = Some((key, output));
+                self.current_output = Some((key, output, None));
                 self.current_output_generation = Some(self.generation);
-                self.current_output.as_ref().map(|(key, _)| PreviewPreparedPromotion::Gpu {
+                self.current_output.as_ref().map(|(key, _, _)| PreviewPreparedPromotion::Gpu {
                     key: key.clone(),
                     already_visible,
                 })
@@ -1104,8 +1357,8 @@ impl<G: PartialEq, K, O> PreviewExecutionCoordinator<G, K, O> {
         let Some((current_key, output)) = self
             .current_output
             .as_ref()
-            .filter(|(current_key, _)| current_key == key)
-            .cloned()
+            .filter(|(current_key, _, _)| current_key == key)
+            .map(|(key, output, _)| (key.clone(), output.clone()))
         else {
             return false;
         };
@@ -1131,8 +1384,8 @@ impl<G: PartialEq, K, O> PreviewExecutionCoordinator<G, K, O> {
         let output = self
             .current_output
             .as_ref()
-            .filter(|(current, _)| current == key)
-            .map(|(_, output)| output.clone());
+            .filter(|(current, _, _)| current == key)
+            .map(|(_, output, _)| output.clone());
         if output.is_some() {
             self.current_output_generation = Some(self.generation);
         }
@@ -1141,7 +1394,7 @@ impl<G: PartialEq, K, O> PreviewExecutionCoordinator<G, K, O> {
 
     /// Inspect the one registered output for explicitly scoped stale reuse.
     pub(crate) fn current_output(&self) -> Option<(&K, &O)> {
-        self.current_output.as_ref().map(|(key, output)| (key, output))
+        self.current_output.as_ref().map(|(key, output, _)| (key, output))
     }
 
     /// Inspect the registered output only when it remains proved under the
@@ -1173,7 +1426,7 @@ impl<G: PartialEq, K, O> PreviewExecutionCoordinator<G, K, O> {
     where
         K: PartialEq,
     {
-        if self.current_output.as_ref().is_some_and(|(current, _)| current == key) {
+        if self.current_output.as_ref().is_some_and(|(current, _, _)| current == key) {
             self.current_output_generation = None;
             self.current_output = None;
         }
@@ -1206,7 +1459,7 @@ impl<G: PartialEq, K, O> PreviewExecutionCoordinator<G, K, O> {
         let current_matches = self
             .current_output
             .as_ref()
-            .is_some_and(|(current, output)| current == key && matches_artifact(output));
+            .is_some_and(|(current, output, _)| current == key && matches_artifact(output));
         if current_matches {
             self.current_output_generation = None;
             self.current_output = None;

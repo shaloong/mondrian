@@ -11,13 +11,57 @@ pub(crate) struct ReprepareSelection {
     pub(crate) object: crate::NativeAudioObjectObservation,
     pub(crate) cohort: crate::NativeRequestCohort,
     pub(crate) constants: Vec<Option<f64>>,
-    pub(crate) auxiliary_output_count: usize,
+    pub(crate) auxiliary_output_channels: usize,
+    pub(crate) parameter_event_capacity: Option<usize>,
+    pub(crate) note_limits: crate::AudioNoteExecutionLimits,
+}
+
+/// Check a selected Factory against its admitted replacement ports and return
+/// the exact scratch extent for those ports. The adapter supplies this check.
+pub(crate) type RepreparePortMatch<'a> =
+    &'a dyn Fn(&PreparedProcessorFactoryBinding, &PreparedProcessorFactoryBinding) -> Option<usize>;
+
+impl PreparedProcessorFactoryBinding {
+    pub(crate) fn reprepare_port_scratch(
+        &self,
+        next: &Self,
+        change: Option<RepreparePortMatch<'_>>,
+    ) -> Option<usize> {
+        match change {
+            Some(check) => check(self, next),
+            None => (self.auxiliary_inputs() == next.auxiliary_inputs()
+                && self.auxiliary_outputs() == next.auxiliary_outputs())
+            .then_some(self.contract().session_scratch_bytes()),
+        }
+    }
 }
 
 // One real inline capacity slot per Hosted occurrence. Existing metadata
 // policy remains intact; this new known layout is charged separately once.
 pub(crate) const fn native_reprepare_seed_slot_bytes() -> usize {
     std::mem::size_of::<usize>()
+}
+
+pub(super) fn note_restart_admitted(
+    instance: &HostedProcessorInstance,
+    selected: bool,
+    request: mondrian_core::NativeAudioReprepareRequest,
+) -> bool {
+    instance.notes.as_ref().is_none_or(|state| {
+        if matches!(instance.continuity, HostedProcessorContinuity::Unentered) {
+            // A request before the first EnterState has no delivered voices
+            // or prior native Note origin to retain.
+            return state.admits_cold_restart();
+        }
+        // Only the requesting processor changes configuration. Other entered
+        // note producers still move to the same new root and must prove their
+        // own origin, independent of the requester's plugin format.
+        (!selected
+            || request == mondrian_core::NativeAudioReprepareRequest::ClapRestart
+            || request.includes_vst3_note_expression_change()
+            || request.includes_vst3_midi_assignment_change())
+            && notes::origin(instance).is_ok_and(|origin| state.admits_retained_restart(origin))
+    })
 }
 
 impl PreparedProcessorHost {
@@ -35,7 +79,7 @@ impl PreparedProcessorHost {
         let format = crate::NativeConfigurationFormat::for_retained_restart(cohort.request)
             .filter(|_| cohort.serial != 0 && !cohort.exhausted())
             .ok_or(Error::Admission(
-                "only exact nonexhausted CLAP or VST3 latency restart is supported",
+                "unsupported or exhausted retained native restart request",
             ))?;
         if self.instances.len() != schedule.processors.len() {
             return Err(Error::Admission(
@@ -53,10 +97,24 @@ impl PreparedProcessorHost {
             if cancellation.is_canceled() {
                 return Err(Error::Cancelled);
             }
+            if instance.has_unsettled_native_editor() {
+                return Err(Error::Admission(
+                    "native editor control must settle before restart",
+                ));
+            }
+            let target = instance.occurrence == ticket.occurrence;
+            let matching_continuity = match instance.continuity {
+                HostedProcessorContinuity::Stateless => true,
+                HostedProcessorContinuity::Unentered => ticket.continuity_epoch.is_none(),
+                HostedProcessorContinuity::Active { epoch, .. } => {
+                    ticket.continuity_epoch == Some(epoch)
+                }
+                HostedProcessorContinuity::Pending { .. } | HostedProcessorContinuity::Failed => {
+                    false
+                }
+            };
             if instance.occurrence != prepared.occurrence
-                || instance.notes.is_some()
-                || instance.native_editor_attachment.is_some()
-                || instance.native_editor_detached.is_some()
+                || !note_restart_admitted(instance, target, cohort.request)
                 || instance.native_author_outstanding.is_some()
                 || matches!(
                     instance.occurrence.owner,
@@ -64,18 +122,12 @@ impl PreparedProcessorHost {
                 )
                 || instance.occurrence.insertion == crate::AudioProcessorInsertionPoint::Scope
                 || prepared.parameter_curves.iter().flatten().any(|curve| !curve.is_constant())
-                || matches!(
-                    instance.continuity,
-                    HostedProcessorContinuity::Unentered
-                        | HostedProcessorContinuity::Pending { .. }
-                        | HostedProcessorContinuity::Failed
-                )
+                || !matching_continuity
             {
                 return Err(Error::Admission(
-                    "notes, Scope, editor, author work or nonconstant processing is pending",
+                    "notes, Scope, author work or nonconstant processing is pending",
                 ));
             }
-            let target = instance.occurrence == ticket.occurrence;
             let (lease, object) = match instance.native_binding {
                 NativeHostedBinding::Installed { lease, object }
                     if lease.address().root == root
@@ -178,7 +230,9 @@ impl PreparedProcessorHost {
             object,
             cohort,
             constants,
-            auxiliary_output_count: prepared.factory.auxiliary_outputs.buses.len(),
+            auxiliary_output_channels: prepared.factory.auxiliary_outputs.channel_count(),
+            parameter_event_capacity: prepared.factory.parameter_event_capacity(),
+            note_limits: prepared.factory.note_inputs().limits,
         })
     }
 
@@ -199,7 +253,7 @@ impl PreparedProcessorHost {
             return Err(Error::Admission("restart owner changed before service"));
         }
         Ok(isolate_adapter_call(
-            "retained CLAP restart service",
+            "retained native restart service",
             || {
                 instance.processor.service_native_configuration(
                     crate::NativeConfigurationControlRequest {
@@ -213,11 +267,23 @@ impl PreparedProcessorHost {
             },
         )?)
     }
-    pub(crate) fn stage_native_reprepare_audio_inputs(
+    pub(crate) fn stage_reprepare_clap_note_inputs(
+        &mut self,
+        selection: &ReprepareSelection,
+        proposal: crate::NativeClapNoteInputProposal,
+        grant: usize,
+    ) -> Result<Result<usize, crate::NativeConfigurationRefusal>, Error> {
+        let instance = self.restart_seed_instance(selection)?;
+        Ok(isolate_adapter_call("retained CLAP Note stage", || {
+            instance.processor.stage_clap_note_inputs(proposal, grant)
+        })?)
+    }
+
+    pub(crate) fn stage_native_reprepare_audio_ports(
         &mut self,
         selected: &ReprepareSelection,
-        request: crate::ClapAudioInputBufferRequest,
-    ) -> Result<crate::ClapAudioInputBufferOutcome, Error> {
+        request: crate::NativeAudioPortBufferRequest,
+    ) -> Result<crate::NativeAudioPortBufferOutcome, Error> {
         let instance = self
             .instances
             .get_mut(selected.index)
@@ -228,27 +294,27 @@ impl PreparedProcessorHost {
         {
             return Err(Error::Admission("input stage original owner changed"));
         }
-        Ok(isolate_adapter_call("native input buffer stage", || {
-            instance.processor.stage_clap_audio_input_buffers(request)
+        Ok(isolate_adapter_call("native port buffer stage", || {
+            instance.processor.stage_native_audio_port_buffers(request)
         })?)
     }
-    pub(crate) fn stage_native_reprepare_audio_input_mapping(
+    pub(crate) fn stage_native_reprepare_audio_port_mapping(
         &mut self,
         selected: &ReprepareSelection,
-        request: crate::ClapAudioInputMappingRequest,
-    ) -> Result<crate::ClapAudioInputMappingOutcome, Error> {
+        request: crate::NativeAudioPortMappingRequest,
+    ) -> Result<crate::NativeAudioPortMappingOutcome, Error> {
         let instance = self
             .instances
             .get_mut(selected.index)
             .ok_or(Error::Admission("input stage Hosted index changed"))?;
-        if request.buffers.request.proposal.observed_cohort != selected.cohort
+        if request.basis.identity().0 != selected.cohort
             || !matches!(instance.native_binding, NativeHostedBinding::Installed { lease, object }
                 if lease == selected.lease && object == selected.object)
         {
             return Err(Error::Admission("input stage original owner changed"));
         }
-        Ok(isolate_adapter_call("native input mapping stage", || {
-            instance.processor.stage_clap_audio_input_mapping(request)
+        Ok(isolate_adapter_call("native port mapping stage", || {
+            instance.processor.stage_native_audio_port_mapping(request)
         })?)
     }
 }
@@ -262,7 +328,8 @@ impl PreparedProcessorHost {
         next: &PreparedAudioSchedule,
         selection: &ReprepareSelection,
         expected: crate::AudioProcessorExecutionContract,
-        inputs: Option<&crate::ClapAudioInputProposal>,
+        ports: Option<RepreparePortMatch<'_>>,
+        notes: Option<&crate::AudioProcessorNoteInputContract>,
         cancellation: &ExecutionCancellationToken,
     ) -> Result<(), Error> {
         if self.instances.len() != old.processors.len()
@@ -279,6 +346,17 @@ impl PreparedProcessorHost {
         {
             let a = before.factory.contract();
             let b = after.factory.contract();
+            let change = if index == selection.index {
+                ports
+            } else {
+                None
+            };
+            let port_scratch = before.factory.reprepare_port_scratch(&after.factory, change);
+            let expected_notes = if index == selection.index {
+                notes.unwrap_or(before.factory.note_inputs())
+            } else {
+                before.factory.note_inputs()
+            };
             if instance.occurrence != before.occurrence
                 || before.occurrence != after.occurrence
                 || before.parameter_ids != after.parameter_ids
@@ -294,22 +372,15 @@ impl PreparedProcessorHost {
                     }
                     _ => true,
                 })
-                || if index == selection.index
-                    && let Some(inputs) = inputs
-                {
-                    !inputs.matches_reconfigured_inputs(
-                        before.factory.auxiliary_inputs(),
-                        after.factory.auxiliary_inputs(),
-                    )
-                } else {
-                    before.factory.auxiliary_inputs() != after.factory.auxiliary_inputs()
-                }
-                || before.factory.auxiliary_outputs() != after.factory.auxiliary_outputs()
-                || before.factory.note_inputs() != after.factory.note_inputs()
-                || instance.notes.is_some()
+                || port_scratch.is_none()
+                || expected_notes != after.factory.note_inputs()
+                || !note_restart_admitted(
+                    instance,
+                    index == selection.index,
+                    selection.cohort.request,
+                )
                 || instance.native_author_outstanding.is_some()
-                || instance.native_editor_attachment.is_some()
-                || instance.native_editor_detached.is_some()
+                || instance.has_unsettled_native_editor()
                 || (index != selection.index && a != b)
                 || (index == selection.index
                     && (b.algorithmic_latency_frames() != expected.algorithmic_latency_frames()
@@ -317,21 +388,13 @@ impl PreparedProcessorHost {
                         || a.requires_state_entry() != b.requires_state_entry()
                         || a.realtime_capable() != b.realtime_capable()
                         || a.offline_capable() != b.offline_capable()
-                        || (inputs.is_none()
-                            && a.session_scratch_bytes() != b.session_scratch_bytes())))
+                        || (change.is_none() && port_scratch != Some(b.session_scratch_bytes()))))
             {
                 return Err(Error::Admission(
                     "restart changed non-scheduling contract or owners",
                 ));
             }
-            if index == selection.index
-                && inputs.is_some()
-                && inputs.unwrap().isolated_scratch_bytes(
-                    a.session_scratch_bytes(),
-                    self.render_contract.max_block_frames,
-                    before.factory.auxiliary_inputs(),
-                ) != Some(b.session_scratch_bytes())
-            {
+            if change.is_some() && port_scratch != Some(b.session_scratch_bytes()) {
                 return Err(Error::Admission(
                     "migrated resource model does not match the prepared Factory",
                 ));
@@ -371,8 +434,11 @@ impl PreparedProcessorHost {
             {
                 return Err(Error::Admission("committed restart has new pending work"));
             }
-            crate::native_audio_author_runtime::closed_source(observed.author.as_ref(), false)
-                .map_err(|_| Error::Admission("restart author source is not closed and empty"))?;
+            crate::native_audio_author_runtime::admit_restart_source(
+                observed.author.as_ref(),
+                (index == selection.index).then_some(selection.cohort.request),
+            )
+            .map_err(|_| Error::Admission("restart author source is not closed and empty"))?;
             if index == selection.index {
                 let cohort = isolate_adapter_call("committed restart cohort recheck", || {
                     instance.processor.native_configuration_cohort()
@@ -409,6 +475,7 @@ impl PreparedProcessorHost {
             // Authenticated same-child outcome is retained before any caller
             // postcheck/CAS can fail. This moves with the actual Hosted record.
             instance.native_reprepare_seed_bytes = receipt.child_seed_capacity_bytes;
+            instance.observed_tail = None;
         }
         Ok(outcome)
     }

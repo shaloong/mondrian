@@ -127,6 +127,11 @@ fn note(id: u128, start: i64, end: i64) -> AudioNote {
         key: 60,
         on_velocity: -0.0,
         off_velocity: f64::from_bits(0x3fd3_3333_3333_3335),
+        initial_pressure: None,
+        pressure_points: None,
+        initial_tuning: None,
+        parameter_modulations: None,
+        tuning_points: None,
     }
 }
 fn sequence() -> Sequence {

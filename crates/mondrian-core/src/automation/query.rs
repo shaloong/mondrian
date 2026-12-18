@@ -7,7 +7,7 @@ use super::{
     interpolate_numeric_value, numeric_segment_control, AnimatedProperty, AnimationChannelValue,
     Keyframe, KeyframeInterpolation, PropertyValue, PropertyValueType,
 };
-use crate::{numeric_bezier, TimeScale, TimelineTime};
+use crate::{numeric_bezier, Rational, TimeScale, TimelineTime};
 
 /// Finite coordinate in the prepared snapshot's execution time grid.
 /// This coordinate is never persisted or quantized onto an author grid.
@@ -74,13 +74,18 @@ impl PreparedPropertyQuery {
         if time_scale.numerator() <= 0 {
             return Err(AutomationQueryError::InvalidTimeScale);
         }
-        let factor = TimelineTime::from(time_scale).to_f64();
+        let grid = Rational::new(time_scale.numerator(), time_scale.denominator());
+        // Use the same exact ratio as the timeline when exposing frame times.
+        // Rounding seconds and rate separately can move a hold boundary.
+        let project = |time: TimelineTime| {
+            time.to_frame_coordinate(grid).map_err(|_| AutomationQueryError::TimeResolution)
+        };
         property.validate().map_err(|_| AutomationQueryError::InvalidSource)?;
         let animated = property.is_enabled() && property.is_animated();
-        let fallback = property
-            .value_to_channel_values(property.static_value())
-            .map_err(|_| AutomationQueryError::InvalidSource)?;
-        let channels = if animated {
+        let channels = if animated && !property.uses_exact_hold_channel() {
+            let fallback = property
+                .value_to_channel_values(property.static_value())
+                .map_err(|_| AutomationQueryError::InvalidSource)?;
             property
                 .channels()
                 .iter()
@@ -89,8 +94,8 @@ impl PreparedPropertyQuery {
                     let times = channel
                         .keyframes()
                         .iter()
-                        .map(|key| key.time.to_f64() * factor)
-                        .collect::<Vec<_>>();
+                        .map(|key| project(key.time))
+                        .collect::<Result<Vec<_>, _>>()?;
                     admit_projected_times(&times)?;
                     Ok(PreparedChannel {
                         times,
@@ -115,8 +120,8 @@ impl PreparedPropertyQuery {
             let times = property
                 .keyframe_times()
                 .into_iter()
-                .map(|time| time.to_f64() * factor)
-                .collect::<Vec<_>>();
+                .map(project)
+                .collect::<Result<Vec<_>, _>>()?;
             admit_projected_times(&times)?;
             times
         } else {
@@ -135,21 +140,15 @@ impl PreparedPropertyQuery {
         &self,
         time: AutomationQueryTime,
     ) -> Result<PropertyValue, AutomationQueryError> {
+        if self.property.uses_exact_hold_channel() && !self.key_times.is_empty() {
+            let index = self.held_index(time);
+            return self
+                .property
+                .exact_hold_value_at_index(index)
+                .ok_or(AutomationQueryError::InvalidSource);
+        }
         if self.channels.is_empty() {
             return Ok(self.property.static_value().clone());
-        }
-        if self.property.value_type() == PropertyValueType::Int
-            && self.property.descriptor.schema.allowed_interpolations
-                == [super::ParameterInterpolation::Hold]
-        {
-            let channel = &self.channels[0];
-            let index = channel.times.partition_point(|key| *key <= time.0).saturating_sub(1);
-            if let Some(key) = self.property.channels()[0].keyframes().get(index)
-                && let AnimationChannelValue::Integer(value) = key.value
-            {
-                return Ok(PropertyValue::Int(value));
-            }
-            return Err(AutomationQueryError::InvalidSource);
         }
         let values = self
             .channels
@@ -162,6 +161,33 @@ impl PreparedPropertyQuery {
             return Err(AutomationQueryError::NonFiniteResult);
         }
         Ok(self.property.value_from_channel_values(&values, self.property.static_value()))
+    }
+
+    /// Borrow the complete held transfer shape from this immutable query.
+    pub fn parametric_curves_at(
+        &self,
+        time: AutomationQueryTime,
+    ) -> Result<&super::ParametricCurves, AutomationQueryError> {
+        if self.key_times.is_empty() {
+            return match self.property.static_value() {
+                PropertyValue::ParametricCurves(curves) => Ok(curves),
+                _ => Err(AutomationQueryError::InvalidSource),
+            };
+        }
+        match self
+            .property
+            .channel(0)
+            .and_then(|channel| channel.keyframes().get(self.held_index(time)))
+        {
+            Some(key) if let AnimationChannelValue::ParametricCurves(curves) = &key.value => {
+                Ok(curves)
+            }
+            _ => Err(AutomationQueryError::InvalidSource),
+        }
+    }
+
+    fn held_index(&self, time: AutomationQueryTime) -> usize {
+        self.key_times.partition_point(|key| *key <= time.0).saturating_sub(1)
     }
 
     /// Right-hand derivatives per execution time unit. Before the first key and at/after the
@@ -931,10 +957,14 @@ mod tests {
 
     #[test]
     fn frame_grid_hold_boundaries_follow_native_coordinates_exactly() {
-        let rate = TimeScale::new(24000, 1001).expect("NTSC");
-        let fps = TimelineTime::from(rate).to_f64();
-        for numerator in 1..=128 {
-            let key_time = TimelineTime::new(numerator, 97).expect("author time");
+        let grid = Rational::FPS_23976;
+        let rate = TimeScale::new(grid.num, grid.den).expect("NTSC");
+        let frame_nine = TimelineTime::new(9 * grid.den, grid.num).expect("author time");
+        assert_eq!(frame_nine.to_frame_coordinate(grid).unwrap(), 9.0);
+        let author_keys = (1..=128)
+            .map(|numerator| TimelineTime::new(numerator, 97).expect("author time"))
+            .chain([frame_nine]);
+        for key_time in author_keys {
             let property = property(
                 PropertyValue::Double(0.0),
                 vec![
@@ -951,7 +981,7 @@ mod tests {
                 ],
             );
             let frames = PreparedPropertyQuery::prepare(&property, rate).expect("frame query");
-            let native_key = key_time.to_f64() * fps;
+            let native_key = key_time.to_frame_coordinate(grid).expect("native key");
             assert_eq!(frames.key_times(), [0.0, native_key]);
             assert_eq!(scalar(&frames, native_key.next_down()), 2.0);
             assert_eq!(scalar(&frames, native_key), 5.0);

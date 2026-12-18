@@ -28,7 +28,8 @@ SOURCES = ["Cargo.toml", "Cargo.lock", "crates/mondrian-audio/Cargo.toml", "vend
     "crates/mondrian-effects/Cargo.toml", "crates/mondrian-renderer/Cargo.toml",
     "crates/mondrian-app/src/openfx_adapter.rs", "crates/mondrian-app/src/openfx_effect.rs",
     "crates/mondrian-app/src/openfx_host/curves.rs", "crates/mondrian-app/src/openfx_host/resident.rs",
-    "crates/mondrian-app/tests/openfx_host.rs", "tests/openfx_reference/session_probe.cpp",
+    "crates/mondrian-app/tests/openfx_host.rs", "crates/mondrian-app/examples/openfx_frame_diagnostic.rs",
+    "crates/mondrian-app/tests/support/openfx_resident_performance.rs", "tests/openfx_reference/session_probe.cpp",
     "tests/openfx_reference/CMakeLists.txt", "tests/openfx_reference/README.md"]
 for fixture in ("clap-sidechain", "vst3-sidechain"):
     SOURCES.extend(f"crates/mondrian-audio/tests/fixtures/{fixture}/{leaf}" for leaf in ("Cargo.toml", "Cargo.lock", "src/lib.rs"))
@@ -49,12 +50,16 @@ class ArtifactGroupTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("controlled collector source-byte fixture only\n", encoding="utf-8")
         (self.root / "Cargo.lock").write_text('version = 4\n[[package]]\nname = "clack-host"\nversion = "0.1.0"\n', encoding="utf-8")
-        sdk = self.root / "vendor/vst3-sdk"
-        sdk.mkdir(parents=True, exist_ok=True)
-        (sdk / "receipt-oracle.txt").write_text("controlled collector digest fixture; no SDK implementation\n", encoding="utf-8")
-        (sdk / "PROVENANCE.json").write_text(json.dumps({"scope": "collector-format oracle only", "shipped_files": [
-            {"path": "receipt-oracle.txt", "sha256": digest(sdk / "receipt-oracle.txt")}
-        ]}), encoding="utf-8")
+        for name in ("vst3-sdk", "clack", "clap-sys"):
+            sdk = self.root / "vendor" / name
+            sdk.mkdir(parents=True, exist_ok=True)
+            payload = sdk / "receipt-oracle.txt"
+            payload.write_text("controlled collector digest fixture; no SDK implementation\n", encoding="utf-8")
+            provenance = {
+                "scope": "collector-format oracle only",
+                "shipped_files": [{"path": payload.name, "sha256": digest(payload)}],
+            }
+            (sdk / "PROVENANCE.json").write_text(json.dumps(provenance), encoding="utf-8")
         self.transcript = self.root / "build-fixture.txt"
         self.transcript.write_text("controlled transcript fixture; no compiler was run\n", encoding="utf-8")
         self.artifacts = {}

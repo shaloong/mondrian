@@ -64,7 +64,92 @@ impl Term {
 }
 
 /// Input samples have already passed the complete typed-frame validation.
+#[inline]
 pub(super) fn sample(
+    base: [f32; 4],
+    base_alpha: ColorFrameAlpha,
+    source: [f32; 4],
+    source_alpha: ColorFrameAlpha,
+    opacity: f32,
+) -> [f32; 4] {
+    sample_certified(base, base_alpha, source, source_alpha, opacity)
+        .unwrap_or_else(|| sample_exact(base, base_alpha, source, source_alpha, opacity))
+}
+
+#[inline]
+fn sample_certified(
+    base: [f32; 4],
+    base_alpha: ColorFrameAlpha,
+    source: [f32; 4],
+    source_alpha: ColorFrameAlpha,
+    opacity: f32,
+) -> Option<[f32; 4]> {
+    let base_a = f64::from(base[3]);
+    let source_a = f64::from(source[3]);
+    if opacity == 1.0 && (source_a == 1.0 || (base_a == 0.0 && !base_alpha.is_premultiplied())) {
+        // Full source coverage removes the base term. A transparent straight
+        // base already has zero associated light. In either case full opacity
+        // leaves one exact Float32 product per channel, rounded only on delivery.
+        let factor = if source_alpha.is_premultiplied() {
+            1.0
+        } else {
+            source_a
+        };
+        let mut associated = source;
+        for channel in &mut associated[..3] {
+            let exact = f64::from(*channel) * factor;
+            // The exact sum canonicalizes true zero but preserves the sign when
+            // a nonzero negative result rounds to zero.
+            *channel = (exact + 0.0) as f32;
+        }
+        associated[3] = (source_a + 0.0) as f32;
+        return Some(associated);
+    }
+    let opacity = f64::from(opacity);
+    // Association and transmission each multiply at most two Float32 values.
+    // Their Float64 operands and products are exact over the admitted domain.
+    let transmission = source_a * opacity;
+    let base_factor = if base_alpha.is_premultiplied() {
+        1.0
+    } else {
+        base_a
+    };
+    let source_factor = if source_alpha.is_premultiplied() {
+        1.0
+    } else {
+        source_a
+    };
+    let mut result = [0.0; 4];
+    result[3] = if base_alpha == ColorFrameAlpha::Opaque {
+        1.0
+    } else {
+        over_interval(base_a, transmission, transmission).rounded()?
+    };
+    for (channel, out) in result[..3].iter_mut().enumerate() {
+        let base = f64::from(base[channel]) * base_factor;
+        let contribution = (f64::from(source[channel]) * source_factor) * opacity;
+        *out = over_interval(base, contribution, transmission).rounded()?;
+    }
+    Some(result)
+}
+
+#[inline]
+fn over_interval(base: f64, contribution: f64, transmission: f64) -> DyadicInterval {
+    if base == 0.0 && contribution == 0.0 {
+        // Nonzero Float32 products cannot underflow in Float64 here.
+        return DyadicInterval::point(0.0);
+    }
+    let attenuated = base * transmission;
+    let value = (base + contribution) - attenuated;
+    // We evaluate B + O*S - B*(O*As), with at most three rounded
+    // operations on any monomial. The shared 8u enclosure covers those
+    // operations and the computed scale. All intermediates and the error
+    // radius stay inside Float64's normal range for finite Float32 inputs.
+    let scale = (base.abs() + contribution.abs()) + attenuated.abs();
+    DyadicInterval::enclosing(value, scale)
+}
+
+fn sample_exact(
     base: [f32; 4],
     base_alpha: ColorFrameAlpha,
     source: [f32; 4],
@@ -170,17 +255,26 @@ fn mix_sample_exact(
 /// A closed interval containing the exact dyadic value. Float64 is used only
 /// to enclose the result, never as an alternate rounding interpretation.
 #[derive(Clone, Copy)]
-struct MixInterval {
+struct DyadicInterval {
     lower: f64,
     upper: f64,
 }
 
-impl MixInterval {
+impl DyadicInterval {
     #[inline]
     fn point(value: f64) -> Self {
         // The integer sum makes exact cancellation canonical positive zero.
         let value = if value == 0.0 { 0.0 } else { value };
         Self { lower: value, upper: value }
+    }
+
+    #[inline]
+    fn enclosing(value: f64, accumulated_magnitude: f64) -> Self {
+        let radius = accumulated_magnitude * INTERVAL_RADIUS;
+        Self {
+            lower: (value - radius).next_down(),
+            upper: (value + radius).next_up(),
+        }
     }
 
     #[inline]
@@ -257,21 +351,17 @@ impl MixInterval {
 /// Unit roundoff is 2^-53. This radius is 8u times the computed absolute
 /// scale. Three ordinary rounded operations have error below 4u times the
 /// real scale; the computed scale is at least (1-u)^3 times that scale.
-const MIX_INTERVAL_RADIUS: f64 = 1.0 / 1_125_899_906_842_624.0; // 2^-50
+const INTERVAL_RADIUS: f64 = 1.0 / 1_125_899_906_842_624.0; // 2^-50
 
 #[inline]
-fn mix_interval(base: f64, source: f64, amount: f64) -> MixInterval {
+fn mix_interval(base: f64, source: f64, amount: f64) -> DyadicInterval {
     if base == source {
-        return MixInterval::point(base);
+        return DyadicInterval::point(base);
     }
     let difference = source - base;
     let value = base + amount * difference;
     let scale = base.abs() + amount * (base.abs() + source.abs());
-    let radius = scale * MIX_INTERVAL_RADIUS;
-    MixInterval {
-        lower: (value - radius).next_down(),
-        upper: (value + radius).next_up(),
-    }
+    DyadicInterval::enclosing(value, scale)
 }
 
 /// All inputs to these error-free transformations are finite normal Float64
@@ -299,16 +389,16 @@ fn mix_two_product(value: f64, amount: f64) -> (f64, f64) {
 }
 
 #[inline]
-fn mix_interval_compensated(base: f64, source: f64, amount: f64) -> MixInterval {
+fn mix_interval_compensated(base: f64, source: f64, amount: f64) -> DyadicInterval {
     if base == source {
-        return MixInterval::point(base);
+        return DyadicInterval::point(base);
     }
     let (source_high, source_error) = mix_two_product(source, amount);
     let (base_high, base_error) = mix_two_product(base, amount);
     let (sum, first_error) = mix_two_sum(base, source_high);
     let (value, second_error) = mix_two_sum(sum, -base_high);
     if first_error == 0.0 && second_error == 0.0 && source_error == 0.0 && base_error == 0.0 {
-        return MixInterval::point(value);
+        return DyadicInterval::point(value);
     }
     // Exact target = value + first_error + second_error + source_error -
     // base_error. Enclose the four-term tail with the same 8u proof, then
@@ -316,10 +406,10 @@ fn mix_interval_compensated(base: f64, source: f64, amount: f64) -> MixInterval 
     // only when this actual interval proves the final Float32 rounding.
     let tail = ((first_error + second_error) + source_error) - base_error;
     let scale = ((first_error.abs() + second_error.abs()) + source_error.abs()) + base_error.abs();
-    let radius = scale * MIX_INTERVAL_RADIUS;
+    let radius = scale * INTERVAL_RADIUS;
     let lower_tail = (tail - radius).next_down();
     let upper_tail = (tail + radius).next_up();
-    MixInterval {
+    DyadicInterval {
         lower: (value + lower_tail).next_down(),
         upper: (value + upper_tail).next_up(),
     }
@@ -372,7 +462,7 @@ fn mix_sample_certified(
             Some(reciprocal) => associated.multiply_reciprocal(reciprocal),
             None => Some(associated),
         };
-        *destination = match interval.and_then(MixInterval::rounded) {
+        *destination = match interval.and_then(DyadicInterval::rounded) {
             Some(value) => value,
             None => {
                 let associated = mix_interval_compensated(base, source, amount);
@@ -1017,6 +1107,118 @@ mod mix_exact_division_contracts {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod over_certified_interval_contracts {
+    use super::*;
+
+    #[test]
+    fn certified_over_matches_the_bounded_exact_engine() {
+        use ColorFrameAlpha::*;
+        let formats = [
+            (Opaque, 1.0),
+            (StraightCoverage, 0.625),
+            (PremultipliedCoverage, 0.0),
+            (PremultipliedCoverage, 0.375),
+            (StraightFloat, -1.25),
+            (PremultipliedFloat, 2.5),
+        ];
+        let mut state = 0x23B1_9ED9_u32;
+        let mut channel = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let value = f32::from_bits(state);
+            if value.is_finite() {
+                value
+            } else {
+                f32::from_bits(state & !(1 << 23))
+            }
+        };
+        for (base_format, base_alpha) in formats {
+            for (source_format, source_alpha) in formats {
+                for opacity in [f32::from_bits(1), 0.125, 0.75, 1.0] {
+                    for _ in 0..24 {
+                        let base = [channel(), channel(), channel(), base_alpha];
+                        let source = [channel(), channel(), channel(), source_alpha];
+                        let expected =
+                            sample_exact(base, base_format, source, source_format, opacity);
+                        assert_eq!(
+                            sample(base, base_format, source, source_format, opacity)
+                                .map(f32::to_bits),
+                            expected.map(f32::to_bits),
+                            "{base_format:?} over {source_format:?}, opacity {opacity}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn full_opacity_replacement_matches_exact_over_for_all_source_associations() {
+        use ColorFrameAlpha::*;
+
+        let smallest = f32::from_bits(1);
+        let huge = [f32::MAX, -f32::MAX, -0.0];
+        let sources = [
+            ([huge[0], -smallest, -0.0, 0.5], StraightCoverage),
+            ([huge[0], -smallest, -0.0, 0.0], PremultipliedCoverage),
+            ([huge[0], -smallest, -0.0, -2.0], StraightFloat),
+            ([huge[0], -smallest, -0.0, -0.0], PremultipliedFloat),
+            ([huge[0], -smallest, -0.0, 1.0], Opaque),
+        ];
+        for (mut source, format) in sources {
+            for (base_alpha, base_format) in [(0.0, StraightCoverage), (-0.0, StraightFloat)] {
+                let base = [huge[0], huge[1], huge[2], base_alpha];
+                assert_eq!(
+                    sample_certified(base, base_format, source, format, 1.0)
+                        .unwrap()
+                        .map(f32::to_bits),
+                    sample_exact(base, base_format, source, format, 1.0).map(f32::to_bits)
+                );
+            }
+
+            source[3] = 1.0;
+            let base = [huge[0], huge[1], huge[2], -2.0];
+            assert_eq!(
+                sample_certified(base, PremultipliedFloat, source, format, 1.0)
+                    .unwrap()
+                    .map(f32::to_bits),
+                sample_exact(base, PremultipliedFloat, source, format, 1.0).map(f32::to_bits)
+            );
+        }
+
+        // At zero alpha, an associated base may still emit and must be kept.
+        let base = [0.5, -0.25, 0.0, 0.0];
+        let source = [0.25, 0.0, 0.0, 0.5];
+        for opacity in [1.0_f32.next_down(), 1.0] {
+            assert_eq!(
+                sample(base, PremultipliedFloat, source, StraightFloat, opacity).map(f32::to_bits),
+                sample_exact(base, PremultipliedFloat, source, StraightFloat, opacity)
+                    .map(f32::to_bits)
+            );
+        }
+    }
+
+    #[test]
+    fn certified_over_admits_ordinary_light_and_defers_ambiguous_midpoints() {
+        use ColorFrameAlpha::*;
+        let base = [0.25, -0.25, 0.0, 1.0];
+        let source = [0.75, -0.125, 0.0, 0.0];
+        assert_eq!(
+            sample_certified(base, Opaque, source, PremultipliedFloat, 0.5),
+            Some([0.625, -0.3125, 0.0, 1.0])
+        );
+        let midpoint = [f32::EPSILON * 0.5, -0.0, 0.0, 0.0];
+        let base = [1.0, 0.0, 0.0, 1.0];
+        assert!(sample_certified(base, Opaque, midpoint, PremultipliedFloat, 1.0).is_none());
+        assert_eq!(
+            sample(base, Opaque, midpoint, PremultipliedFloat, 1.0),
+            base
+        );
     }
 }
 
@@ -4579,7 +4781,7 @@ mod mix_certified_interval_contracts {
     fn mix_certified_uncertain_midpoints_zero_sign_and_emission_use_exact_fallback() {
         let midpoint = 1.0 + 2.0_f64.powi(-24);
         assert_eq!(
-            MixInterval {
+            DyadicInterval {
                 lower: midpoint.next_down(),
                 upper: midpoint.next_up()
             }
@@ -4587,15 +4789,15 @@ mod mix_certified_interval_contracts {
             None
         );
         assert_eq!(
-            MixInterval { lower: -f64::from_bits(1), upper: -0.0 }.rounded(),
+            DyadicInterval { lower: -f64::from_bits(1), upper: -0.0 }.rounded(),
             None
         );
         assert_eq!(
-            MixInterval::point(-0.0).rounded().expect("proved exact zero").to_bits(),
+            DyadicInterval::point(-0.0).rounded().expect("proved exact zero").to_bits(),
             0
         );
         assert_eq!(
-            MixInterval { lower: -1.0, upper: 1.0 }.reciprocal().map(|_| ()),
+            DyadicInterval { lower: -1.0, upper: 1.0 }.reciprocal().map(|_| ()),
             None
         );
         let left = [1.0, 0.0, 0.0, 1.0];

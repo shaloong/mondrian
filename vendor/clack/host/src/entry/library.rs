@@ -18,11 +18,15 @@ pub struct LibraryEntry {
 
 const SYMBOL_NAME: &CStr = c"clap_entry";
 impl LibraryEntry {
+    /// Resolve the dynamic library and the path supplied to the entry's
+    /// `init` callback without loading the library. On macOS a directory
+    /// selects the executable declared by its bundle. This is the same
+    /// resolution used by [`PluginEntry::load`](super::PluginEntry::load).
     #[cfg(feature = "libloading")]
-    pub(crate) fn resolve_path(path: &Path) -> Result<(Cow<'_, Path>, CString), PluginEntryError> {
+    pub fn resolve_path(path: &Path) -> Result<(Cow<'_, Path>, CString), PluginEntryError> {
         #[cfg(target_os = "macos")]
         {
-            macos_resolve::resolve_path(path)
+            crate::util::with_native_control_pool(|| macos_resolve::resolve_path(path))
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -46,7 +50,13 @@ impl LibraryEntry {
     ///
     /// Additionally, users
     pub unsafe fn load_from_path(path: impl AsRef<OsStr>) -> Result<Self, PluginEntryError> {
-        let library = Library::new(path).map_err(PluginEntryError::LibraryLoadingError)?;
+        // The returned Library remains live while constructor temporaries drain.
+        let library = crate::util::with_native_control_pool(|| {
+            // SAFETY: The caller accepts executing this library's native
+            // constructors, as required by this unsafe method's contract.
+            unsafe { Library::new(path) }
+        })
+        .map_err(PluginEntryError::LibraryLoadingError)?;
 
         Self::load_from_library(library)
     }

@@ -1,7 +1,38 @@
 //! Internal utility functions
 
 use std::os::raw::c_char;
+use std::path::Path;
 use vst3::Steinberg::{Vst::String128, TUID};
+
+pub(crate) fn has_vst3_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("vst3"))
+}
+
+/// A VST3 executable may itself end in .vst3. Bundle resources are owned by a directory.
+pub(crate) fn bundle_directory(path: &Path) -> Option<&Path> {
+    path.ancestors()
+        .find(|ancestor| has_vst3_extension(ancestor) && ancestor.is_dir())
+}
+
+// The SDK DefaultEnumType is i32 on Windows and u32 elsewhere. Test wire
+// fixtures must check both numeric representations without removing the ABI
+// conversion merely because the current platform's types happen to agree.
+#[cfg(test)]
+pub(super) fn checked_sdk_enum_u32(value: impl Into<i64>) -> Option<u32> {
+    u32::try_from(value.into()).ok()
+}
+
+#[test]
+fn sdk_enum_wire_conversion_checks_signed_unsigned_and_out_of_range_values() {
+    assert_eq!(checked_sdk_enum_u32(0_i32), Some(0));
+    assert_eq!(checked_sdk_enum_u32(0_u32), Some(0));
+    assert_eq!(checked_sdk_enum_u32(i32::MAX), Some(i32::MAX as u32));
+    assert_eq!(checked_sdk_enum_u32(u32::MAX), Some(u32::MAX));
+    assert_eq!(checked_sdk_enum_u32(-1_i32), None);
+    assert_eq!(checked_sdk_enum_u32(i64::from(u32::MAX) + 1), None);
+}
 
 /// Convert a C-style string to Rust String.
 ///

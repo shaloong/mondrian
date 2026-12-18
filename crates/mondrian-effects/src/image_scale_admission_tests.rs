@@ -37,6 +37,7 @@ impl EffectFloatProcessorFactory for Factory {
         match self.role {
             EffectFloatProcessorInputRole::SingleImage => EffectAlphaContract::IDENTITY,
             EffectFloatProcessorInputRole::NoImage => EffectAlphaContract::SOURCE_FLOAT,
+            EffectFloatProcessorInputRole::NamedImages(_) => EffectAlphaContract::NATIVE_FLOAT,
         }
     }
     fn feedback_budget_bytes(&self) -> usize {
@@ -306,6 +307,7 @@ fn any_scale_provider_keeps_reduced_sampling_for_single_image_and_no_image() {
                         &mut EffectProcessorControl::uncancelled(),
                     )
                     .unwrap(),
+                EffectFloatProcessorInputRole::NamedImages(_) => unreachable!("this graph fixture admits only SingleImage/NoImage; named layouts use the owned host entry"),
             };
             assert_eq!(output.sampling(), actual);
         }
@@ -341,8 +343,10 @@ struct Provider {
     copied: usize,
 }
 impl EffectTemporalFrameProvider for Provider {
-    fn source_identity(&self) -> EffectTemporalSourceIdentity {
-        EffectTemporalSourceIdentity::from_complete_semantic_fingerprint([21; 32])
+    fn source_identity(
+        &self,
+    ) -> Result<EffectTemporalSourceIdentity, EffectTemporalFrameProviderError> {
+        Ok(EffectTemporalSourceIdentity::from_complete_semantic_fingerprint([21; 32]))
     }
     fn retained_coverage_bytes(&self) -> usize {
         0
@@ -544,15 +548,16 @@ fn direct_custom_dispatch_refuses_actual_scale_before_staging_or_bank_mutation()
                 )
             }
             EffectFloatProcessorInputRole::NoImage => {
-                crate::adjustment::apply_custom_source_op_f32(
+                crate::adjustment::apply_custom_source_op_f32_on_bank(
                     &mut actual,
                     operation,
                     0,
-                    &mut session,
+                    &mut session.processor_execution(),
                     0,
                     &mut control,
                 )
             }
+            EffectFloatProcessorInputRole::NamedImages(_) => unreachable!("this graph fixture admits only SingleImage/NoImage; named layouts use the owned host entry"),
         };
         assert_eq!(
             result.unwrap_err(),

@@ -751,6 +751,7 @@ fn measure_with_resource_observer(
                 output_height: height,
                 output_precision: ViewerGpuOutputPrecision::EncodedFloat16,
                 display_calibration: None,
+                presentation_backdrop: None,
                 program_scopes: None,
                 signal_monitoring: None,
             },

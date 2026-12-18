@@ -26,6 +26,9 @@ pub enum ConfigurationCaptureError {
     /// Actual input points or pending host parameters have not reached DSP.
     #[error("native processor parameter input is still pending")]
     PendingParameterDelivery,
+    /// Delivered processor parameters have not reached the control-thread mirror.
+    #[error("native controller synchronization is still pending")]
+    PendingControllerSynchronization,
     /// This adapter or native component provides no reusable configuration state.
     #[error("bounded native configuration state is unavailable")]
     Unavailable,

@@ -1,6 +1,7 @@
 //! Linux factory/editor registration scopes and their shared UI-thread dispatcher.
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use vst3::{ComPtr, Steinberg::*};
 
 // --- Linux IRunLoop ------------------------------------------------------
@@ -225,6 +226,20 @@ pub(crate) fn visit_owned_storage(
     Ok(())
 }
 
+// Advance from the scheduled deadline. A late UI turn dispatches once and
+// skips missed periods without shifting every subsequent tick by its lateness.
+fn next_timer_deadline(due: Instant, now: Instant, interval_ms: u64) -> Option<Instant> {
+    let next = due.checked_add(Duration::from_millis(interval_ms))?;
+    if next > now {
+        return Some(next);
+    }
+    // Registration guarantees a nonzero whole-millisecond period.
+    let period = u128::from(interval_ms);
+    let periods = now.duration_since(due).as_millis() / period + 1;
+    let advance_ms = u64::try_from(periods * period).ok()?;
+    due.checked_add(Duration::from_millis(advance_ms))
+}
+
 pub(crate) fn service(registry: &Mutex<RunLoopRegistry>) -> crate::Result<()> {
     use std::sync::atomic::Ordering;
     use vst3::Steinberg::Linux::{IEventHandlerTrait, ITimerHandlerTrait};
@@ -240,9 +255,8 @@ pub(crate) fn service(registry: &Mutex<RunLoopRegistry>) -> crate::Result<()> {
             .map_err(|_| crate::Error::Other("run-loop state is poisoned".to_string()))?;
         for timer in reg.timers.iter_mut() {
             if now >= timer.due {
-                timer.due = now
-                    .checked_add(std::time::Duration::from_millis(timer.interval_ms))
-                    .ok_or_else(|| {
+                timer.due =
+                    next_timer_deadline(timer.due, now, timer.interval_ms).ok_or_else(|| {
                         crate::Error::Other("run-loop timer deadline overflow".to_string())
                     })?;
                 due.push(Arc::clone(&timer.registration));
@@ -295,6 +309,37 @@ pub(crate) fn service(registry: &Mutex<RunLoopRegistry>) -> crate::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_turns_preserve_timer_phase_without_replaying_missed_callbacks() {
+        let origin = Instant::now();
+        let interval_ms = 16;
+        let period = Duration::from_millis(interval_ms);
+        let mut due = origin + period;
+        let mut fired = 0;
+        // A simulated main loop services a 16 ms timer every 10 ms.
+        let ticks = 80;
+        let poll_ms = 10;
+        for tick in 1..=ticks {
+            let now = origin + Duration::from_millis(tick * poll_ms);
+            if now >= due {
+                fired += 1;
+                due = next_timer_deadline(due, now, interval_ms).unwrap();
+                assert!(due > now);
+            }
+        }
+        let expected = ticks * poll_ms / interval_ms;
+        assert_eq!(fired, expected);
+        assert_eq!(due, origin + period * (expected as u32 + 1));
+        let missed = 200;
+        let boundary = due + period * missed;
+        for stalled in [boundary, boundary + Duration::from_nanos(1)] {
+            assert_eq!(
+                next_timer_deadline(due, stalled, interval_ms),
+                Some(boundary + period)
+            );
+        }
+    }
 
     #[test]
     fn poisoned_registration_scope_is_reported_instead_of_silently_skipping_callbacks() {

@@ -2,14 +2,15 @@
 
 use super::product_action::{
     AudioProductAction, ClipEditNumericCurvePayload, ClipProductAction,
-    ClipWriteParameterValuesPayload, ProductAction, VisualEffectEditNumericCurvePayload,
+    ClipWriteParameterValuesPayload, ProductAction, VideoTransitionProductAction,
+    VideoTransitionSetParameterValuePayload, VisualEffectEditNumericCurvePayload,
     VisualEffectProductAction, VisualEffectSetParameterValuePayload, VisualMaskProductAction,
     VisualMaskSetParameterValuePayload,
 };
 use super::AppState;
 use mondrian_core::{
     AnimationParameterAddress, AuthoringGestureId, ClipId, EffectId, MaskId, MondrianError, Result,
-    SequenceId,
+    SequenceId, VideoTransitionId,
 };
 use mondrian_editor_state::{Action, AuthoringSessionId};
 use mondrian_timeline::{
@@ -33,8 +34,10 @@ pub(crate) enum ParameterGestureEdit {
     Clip(ClipWriteParameterValuesPayload),
     Effect(VisualEffectSetParameterValuePayload),
     Mask(VisualMaskSetParameterValuePayload),
+    VideoTransition(VideoTransitionSetParameterValuePayload),
     ClipCurve(ClipEditNumericCurvePayload),
     EffectCurve(VisualEffectEditNumericCurvePayload),
+    VideoTransitionCurve(super::product_action::VideoTransitionEditNumericCurvePayload),
     AudioCurve(AudioAutomationEditRequest),
     AudioScalar(AudioScalarValueEdit),
 }
@@ -219,6 +222,10 @@ pub(crate) enum ParameterCurveGestureTarget {
         effect_id: EffectId,
         parameter: AnimationParameterAddress,
     },
+    VideoTransition {
+        transition_id: VideoTransitionId,
+        parameter: AnimationParameterAddress,
+    },
     Audio {
         target: AudioAutomationTarget,
     },
@@ -226,15 +233,18 @@ pub(crate) enum ParameterCurveGestureTarget {
 
 impl ParameterCurveGestureTarget {
     fn target(&self) -> ParameterGestureTarget {
-        let (clip, owner, parameter) = match self {
-            Self::Clip { clip_id, parameter } => (*clip_id, ParameterOwner::Clip, parameter),
-            Self::Effect { clip_id, effect_id, parameter } => {
-                (*clip_id, ParameterOwner::Effect(*effect_id), parameter)
+        let (owner, parameter) = match self {
+            Self::Clip { clip_id, parameter } => (ParameterOwner::Clip(*clip_id), parameter),
+            Self::Effect { clip_id, effect_id, parameter } => (
+                ParameterOwner::Effect { clip_id: *clip_id, effect_id: *effect_id },
+                parameter,
+            ),
+            Self::VideoTransition { transition_id, parameter } => {
+                (ParameterOwner::VideoTransition(*transition_id), parameter)
             }
             Self::Audio { target } => return ParameterGestureTarget::AudioCurve(target.clone()),
         };
         ParameterGestureTarget::Visual(VisualParameterGestureTarget {
-            clip,
             owner,
             kind: ParameterGestureKind::NumericCurve,
             parameters: vec![(parameter.clone(), None)],
@@ -274,11 +284,18 @@ pub(crate) enum ParameterGestureAction {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ParameterOwner {
-    Clip,
-    Effect(EffectId),
-    Mask(MaskId),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParameterOwner {
+    Clip(ClipId),
+    Effect {
+        clip_id: ClipId,
+        effect_id: EffectId,
+    },
+    Mask {
+        clip_id: ClipId,
+        mask_id: MaskId,
+    },
+    VideoTransition(VideoTransitionId),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParameterGestureKind {
@@ -289,6 +306,10 @@ enum ParameterGestureKind {
 #[derive(Debug, Clone, PartialEq)]
 enum ParameterGestureTarget {
     Visual(VisualParameterGestureTarget),
+    NativeViewer {
+        clip_id: ClipId,
+        effect_id: EffectId,
+    },
     AudioCurve(AudioAutomationTarget),
     AudioScalar(Box<AudioScalarGestureTarget>),
 }
@@ -296,7 +317,6 @@ enum ParameterGestureTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct VisualParameterGestureTarget {
     kind: ParameterGestureKind,
-    clip: ClipId,
     owner: ParameterOwner,
     parameters: Vec<(AnimationParameterAddress, Option<Vec<usize>>)>,
 }
@@ -336,12 +356,18 @@ impl ParameterGestureEdit {
             ProductAction::VisualMask(VisualMaskProductAction::SetParameterValue(edit)) => {
                 Some(Self::Mask(*edit))
             }
+            ProductAction::VideoTransition(VideoTransitionProductAction::SetParameterValue(
+                edit,
+            )) => Some(Self::VideoTransition(*edit)),
             ProductAction::Clip(ClipProductAction::EditNumericCurve(edit)) => {
                 Some(Self::ClipCurve(*edit))
             }
             ProductAction::VisualEffect(VisualEffectProductAction::EditNumericCurve(edit)) => {
                 Some(Self::EffectCurve(*edit))
             }
+            ProductAction::VideoTransition(VideoTransitionProductAction::EditNumericCurve(
+                edit,
+            )) => Some(Self::VideoTransitionCurve(*edit)),
             ProductAction::Audio(AudioProductAction::EditAutomation(edit)) => {
                 Some(Self::AudioCurve(edit))
             }
@@ -381,6 +407,9 @@ impl ParameterGestureEdit {
             Self::EffectCurve(edit) => ProductAction::VisualEffect(
                 VisualEffectProductAction::EditNumericCurve(Box::new(edit)),
             ),
+            Self::VideoTransitionCurve(edit) => ProductAction::VideoTransition(
+                VideoTransitionProductAction::EditNumericCurve(Box::new(edit)),
+            ),
             Self::Clip(edit) => {
                 ProductAction::Clip(ClipProductAction::WriteParameterValues(Box::new(edit)))
             }
@@ -389,6 +418,9 @@ impl ParameterGestureEdit {
             ),
             Self::Mask(edit) => ProductAction::VisualMask(
                 VisualMaskProductAction::SetParameterValue(Box::new(edit)),
+            ),
+            Self::VideoTransition(edit) => ProductAction::VideoTransition(
+                VideoTransitionProductAction::SetParameterValue(Box::new(edit)),
             ),
         }
     }
@@ -402,6 +434,7 @@ impl ParameterGestureEdit {
                         Some(channel_values.iter().map(|(index, _)| *index).collect())
                     }
                     ParameterValueWrite::Value { .. }
+                    | ParameterValueWrite::ParametricPoint { .. }
                     | ParameterValueWrite::ResetToDefault { .. } => None,
                 },
             )
@@ -420,24 +453,33 @@ impl ParameterGestureEdit {
                 parameter: edit.parameter.clone(),
             }
             .target(),
+            Self::VideoTransitionCurve(edit) => ParameterCurveGestureTarget::VideoTransition {
+                transition_id: edit.transition_id,
+                parameter: edit.parameter.clone(),
+            }
+            .target(),
             Self::Clip(edit) => ParameterGestureTarget::Visual(VisualParameterGestureTarget {
                 kind: ParameterGestureKind::Value,
-                clip: edit.clip_id,
-                owner: ParameterOwner::Clip,
+                owner: ParameterOwner::Clip(edit.clip_id),
                 parameters: edit.writes.iter().map(parameter).collect(),
             }),
             Self::Effect(edit) => ParameterGestureTarget::Visual(VisualParameterGestureTarget {
                 kind: ParameterGestureKind::Value,
-                clip: edit.clip_id,
-                owner: ParameterOwner::Effect(edit.effect_id),
+                owner: ParameterOwner::Effect { clip_id: edit.clip_id, effect_id: edit.effect_id },
                 parameters: vec![parameter(&edit.write)],
             }),
             Self::Mask(edit) => ParameterGestureTarget::Visual(VisualParameterGestureTarget {
                 kind: ParameterGestureKind::Value,
-                clip: edit.clip_id,
-                owner: ParameterOwner::Mask(edit.mask_id),
+                owner: ParameterOwner::Mask { clip_id: edit.clip_id, mask_id: edit.mask_id },
                 parameters: vec![parameter(&edit.write)],
             }),
+            Self::VideoTransition(edit) => {
+                ParameterGestureTarget::Visual(VisualParameterGestureTarget {
+                    kind: ParameterGestureKind::Value,
+                    owner: ParameterOwner::VideoTransition(edit.transition_id),
+                    parameters: vec![parameter(&edit.write)],
+                })
+            }
         }
     }
 }
@@ -667,6 +709,15 @@ impl AppState {
     fn parameter_target_is_current(&self, target: &ParameterGestureTarget) -> bool {
         let target = match target {
             ParameterGestureTarget::Visual(target) => target,
+            ParameterGestureTarget::NativeViewer { clip_id, effect_id } => {
+                return !self.is_playing()
+                    && self.primary_selected_effect().is_some_and(|selected| {
+                        selected.clip.clip_id == *clip_id && selected.effect_id == *effect_id
+                    })
+                    && self.active_sequence_id().is_some_and(|sequence| {
+                        self.native_visual_author_view(sequence, *clip_id, *effect_id).is_ok()
+                    });
+            }
             ParameterGestureTarget::AudioScalar(target) => {
                 return self.audio_scalar_target_is_current(target);
             }
@@ -700,28 +751,44 @@ impl AppState {
                 };
             }
         };
+        let clip_id = match &target.owner {
+            ParameterOwner::VideoTransition(id) => {
+                return self
+                    .selected_video_transition()
+                    .is_some_and(|selection| selection.transition_id == *id)
+                    && target.parameters.iter().all(|(address, _)| {
+                        self.video_transition_parameter_edit_available(*id, address)
+                    });
+            }
+            ParameterOwner::Clip(id) => *id,
+            ParameterOwner::Effect { clip_id, .. } | ParameterOwner::Mask { clip_id, .. } => {
+                *clip_id
+            }
+        };
         if self
             .primary_selected_clip()
-            .is_none_or(|selection| selection.clip_id != target.clip)
+            .is_none_or(|selection| selection.clip_id != clip_id)
         {
             return false;
         }
         let Some(sequence) = self.active_sequence() else {
             return false;
         };
-        if sequence
-            .clip_track_location(target.clip)
-            .is_none_or(|location| location.is_locked)
-        {
+        if sequence.clip_track_location(clip_id).is_none_or(|location| location.is_locked) {
             return false;
         }
-        let Some(clip) = sequence.find_clip(target.clip) else {
+        let Some(clip) = sequence.find_clip(clip_id) else {
             return false;
         };
         match target.owner {
-            ParameterOwner::Clip => true,
-            ParameterOwner::Effect(id) => clip.effects.iter().any(|effect| effect.id == id),
-            ParameterOwner::Mask(id) => clip.mask(id).is_some_and(|mask| !mask.locked),
+            ParameterOwner::Clip(_) => true,
+            ParameterOwner::Effect { effect_id, .. } => {
+                clip.effects.iter().any(|effect| effect.id == effect_id)
+            }
+            ParameterOwner::Mask { mask_id, .. } => {
+                clip.mask(mask_id).is_some_and(|mask| !mask.locked)
+            }
+            ParameterOwner::VideoTransition(_) => false, // Returned above; never invent a Clip owner.
         }
     }
 
@@ -737,28 +804,45 @@ impl AppState {
         if let ParameterGestureTarget::Visual(target) = &target
             && target.kind == ParameterGestureKind::NumericCurve
         {
-            let clip = self
-                .active_sequence()
-                .and_then(|sequence| sequence.find_clip(target.clip))
-                .ok_or_else(|| gesture_error("missing curve Clip"))?;
+            let sequence =
+                self.active_sequence().ok_or_else(|| gesture_error("missing curve Sequence"))?;
             let valid = match target.owner {
-                ParameterOwner::Clip => {
+                ParameterOwner::Clip(clip_id) => {
+                    let clip = sequence
+                        .find_clip(clip_id)
+                        .ok_or_else(|| gesture_error("missing curve Clip"))?;
                     let bag = clip.intrinsic_parameter_bag();
                     target.parameters.iter().all(|(address, _)| {
                         bag.property_by_address(address)
                             .is_some_and(|(_, property)| property.descriptor.schema.is_animatable)
                     })
                 }
-                ParameterOwner::Effect(id) => {
-                    clip.effects.iter().find(|effect| effect.id == id).is_some_and(|effect| {
+                ParameterOwner::Effect { clip_id, effect_id } => {
+                    let clip = sequence
+                        .find_clip(clip_id)
+                        .ok_or_else(|| gesture_error("missing curve Clip"))?;
+                    clip.effects.iter().find(|effect| effect.id == effect_id).is_some_and(
+                        |effect| {
+                            target.parameters.iter().all(|(address, _)| {
+                                effect.properties.property_by_address(address).is_some_and(
+                                    |(_, property)| property.descriptor.schema.is_animatable,
+                                )
+                            })
+                        },
+                    )
+                }
+                ParameterOwner::Mask { .. } => false,
+                ParameterOwner::VideoTransition(id) => sequence
+                    .video_transitions
+                    .iter()
+                    .find(|transition| transition.id == id)
+                    .is_some_and(|transition| {
                         target.parameters.iter().all(|(address, _)| {
-                            effect.properties.property_by_address(address).is_some_and(
+                            transition.properties.property_by_address(address).is_some_and(
                                 |(_, property)| property.descriptor.schema.is_animatable,
                             )
                         })
-                    })
-                }
-                ParameterOwner::Mask(_) => false,
+                    }),
             };
             if !valid {
                 return Err(gesture_error("invalid numeric curve parameter owner"));
@@ -795,8 +879,123 @@ impl AppState {
         self.active_parameter_gesture.as_ref().is_some_and(|active| active.id == id)
     }
 
-    /// Seal the active interaction before discarding its UI owner identity.
+    pub(crate) fn visual_parameter_gesture_matching(
+        &self,
+        mut predicate: impl FnMut(ParameterOwner, &AnimationParameterAddress) -> bool,
+    ) -> Option<AuthoringGestureId> {
+        let active = self.active_parameter_gesture.as_ref()?;
+        let ParameterGestureTarget::Visual(target) = &active.target else {
+            return None;
+        };
+        target
+            .parameters
+            .iter()
+            .any(|(address, _)| predicate(target.owner, address))
+            .then_some(active.id)
+    }
+
+    pub(crate) fn native_viewer_parameter_gesture(&self) -> Option<AuthoringGestureId> {
+        self.active_parameter_gesture.as_ref().and_then(|active| {
+            matches!(active.target, ParameterGestureTarget::NativeViewer { .. })
+                .then_some(active.id)
+        })
+    }
+
+    pub(crate) fn begin_native_viewer_parameter_gesture(
+        &mut self,
+        id: AuthoringGestureId,
+        view: &mondrian_editor_state::NativeVisualAuthorView,
+    ) -> Result<bool> {
+        if self.active_parameter_gesture.is_some()
+            || self.project_lifecycle_blocks_actions()
+            || !self.native_visual_author_view_is_current(view)
+        {
+            return Ok(false);
+        }
+        self.begin_parameter_gesture(
+            id,
+            ParameterGestureTarget::NativeViewer {
+                clip_id: view.clip_id(),
+                effect_id: view.effect_id(),
+            },
+        )
+    }
+
+    pub(crate) fn update_native_viewer_parameter_gesture(
+        &mut self,
+        id: AuthoringGestureId,
+        view: &mondrian_editor_state::NativeVisualAuthorView,
+        writes: &[mondrian_core::automation::ParameterValueWrite],
+        keys: &[crate::openfx_host::OpenFxKeyEdit],
+        edit_label: Option<&str>,
+    ) -> Result<bool> {
+        let target = ParameterGestureTarget::NativeViewer {
+            clip_id: view.clip_id(),
+            effect_id: view.effect_id(),
+        };
+        if !self.native_visual_author_view_is_current(view)
+            || !self.parameter_gesture_is_current()
+            || self
+                .active_parameter_gesture
+                .as_ref()
+                .is_none_or(|active| active.id != id || active.target != target)
+        {
+            return Err(gesture_error(
+                "native Viewer parameter owner is no longer current",
+            ));
+        }
+        self.parameter_gesture_command = Some(ParameterGestureCommand::Current(id));
+        let result = self.set_effect_parameter_values_and_keys(
+            view.clip_id(),
+            view.effect_id(),
+            writes,
+            keys,
+            edit_label.unwrap_or("调整特效属性"),
+        );
+        self.parameter_gesture_command = None;
+        result
+    }
+
+    pub(crate) fn settle_native_viewer_parameter_gesture(
+        &mut self,
+        id: AuthoringGestureId,
+        commit: bool,
+    ) -> Result<()> {
+        if self.native_viewer_parameter_gesture() != Some(id) {
+            return Ok(());
+        }
+        let sequence = self.active_parameter_gesture.as_ref().unwrap().sequence;
+        if let Some(session) = self.authoring.as_mut() {
+            if commit || !session.sequence_gesture_is_current(id, sequence) {
+                session.end_sequence_gesture(id)?;
+            } else {
+                let restored = session.cancel_sequence_gesture(id)?;
+                self.active_parameter_gesture = None;
+                if let Some(restored) = restored {
+                    self.consume_authoring_commit(restored)?;
+                }
+                return Ok(());
+            }
+        }
+        self.active_parameter_gesture = None;
+        Ok(())
+    }
+
+    /// Restore the settled authoring state before an unrelated command takes ownership.
+    pub(crate) fn cancel_native_viewer_parameter_gesture(&mut self) -> Result<bool> {
+        let Some(id) = self.native_viewer_parameter_gesture() else {
+            return Ok(false);
+        };
+        self.settle_native_viewer_parameter_gesture(id, false)?;
+        Ok(true)
+    }
+
+    /// Seal widget interactions. Native Viewer capture ends only on its own
+    /// accepted release; an unrelated operation cancels an interrupted edit.
     pub(crate) fn finish_parameter_gesture(&mut self) -> Result<()> {
+        if self.cancel_native_viewer_parameter_gesture()? {
+            return Ok(());
+        }
         let Some((id, owner)) =
             self.active_parameter_gesture.as_ref().map(|active| (active.id, active.session))
         else {
@@ -924,29 +1123,24 @@ impl AppState {
             return Ok(());
         }
         use super::product_action::ClipCurveEditPayload;
-        let positional = match &edit {
-            ParameterGestureEdit::ClipCurve(edit) => matches!(
-                edit.edit,
-                ClipCurveEditPayload::Move { .. }
-                    | ClipCurveEditPayload::TransformMany { .. }
-                    | ClipCurveEditPayload::EditHandle { .. }
-                    | ClipCurveEditPayload::Upsert { keyframe_id: Some(_), .. }
-            ),
-            ParameterGestureEdit::EffectCurve(edit) => matches!(
-                edit.edit,
-                ClipCurveEditPayload::Move { .. }
-                    | ClipCurveEditPayload::TransformMany { .. }
-                    | ClipCurveEditPayload::EditHandle { .. }
-                    | ClipCurveEditPayload::Upsert { keyframe_id: Some(_), .. }
-            ),
-            ParameterGestureEdit::AudioCurve(edit) => matches!(
-                edit.edit,
-                mondrian_timeline::AudioAutomationEdit::EditHandle { .. }
-                    | mondrian_timeline::AudioAutomationEdit::TransformKeyframes { .. }
-                    | mondrian_timeline::AudioAutomationEdit::UpsertKeyframe { .. }
-            ),
-            _ => false,
+        let visual_curve = match &edit {
+            ParameterGestureEdit::ClipCurve(edit) => Some(&edit.edit),
+            ParameterGestureEdit::EffectCurve(edit) => Some(&edit.edit),
+            ParameterGestureEdit::VideoTransitionCurve(edit) => Some(&edit.edit),
+            _ => None,
         };
+        let positional = visual_curve.is_some_and(|edit| {
+            matches!(
+                edit,
+                ClipCurveEditPayload::Move { .. }
+                    | ClipCurveEditPayload::TransformMany { .. }
+                    | ClipCurveEditPayload::EditHandle { .. }
+                    | ClipCurveEditPayload::Upsert { keyframe_id: Some(_), .. }
+            )
+        }) || matches!(&edit, ParameterGestureEdit::AudioCurve(edit) if matches!(edit.edit,
+            mondrian_timeline::AudioAutomationEdit::EditHandle { .. }
+                | mondrian_timeline::AudioAutomationEdit::TransformKeyframes { .. }
+                | mondrian_timeline::AudioAutomationEdit::UpsertKeyframe { .. }));
         self.parameter_gesture_command = Some(if positional {
             ParameterGestureCommand::CurveOrigin(id)
         } else {
@@ -1057,13 +1251,109 @@ mod tests {
         (state, edit)
     }
 
+    #[test]
+    fn clip_snapshots_exclude_provisional_native_viewer_values() {
+        use crate::app::AppClipboard;
+
+        for action in [Action::Copy, Action::Cut, Action::Duplicate] {
+            let (mut state, edit) = fixture(TestOwner::Effect);
+            let ParameterGestureEdit::Effect(edit) = edit else {
+                unreachable!()
+            };
+            state.select_effect_by_id(edit.clip_id, edit.effect_id).unwrap();
+            let sequence = state.active_sequence().unwrap();
+            let original = sequence.find_clip(edit.clip_id).unwrap();
+            let display_name = original.effects[0]
+                .properties
+                .iter()
+                .find(|(_, property)| &property.address() == edit.write.parameter())
+                .unwrap()
+                .1
+                .descriptor
+                .display_name
+                .clone();
+            let value = |clip: &Clip| {
+                clip.effects[0]
+                    .properties
+                    .iter()
+                    .find(|(_, property)| property.descriptor.display_name == display_name)
+                    .unwrap()
+                    .1
+                    .static_value()
+                    .clone()
+            };
+            let settled = value(original);
+            let draft = if settled == PropertyValue::Float(0.2) {
+                0.4
+            } else {
+                0.2
+            };
+            let view = state
+                .native_visual_author_view(sequence.id, edit.clip_id, edit.effect_id)
+                .unwrap();
+            let gesture = AuthoringGestureId::new();
+            assert!(state.begin_native_viewer_parameter_gesture(gesture, &view).unwrap());
+            assert!(state
+                .update_native_viewer_parameter_gesture(
+                    gesture,
+                    &view,
+                    &[ParameterValueWrite::Value {
+                        parameter: edit.write.parameter().clone(),
+                        value: PropertyValue::Float(draft),
+                    },],
+                    &[],
+                    None
+                )
+                .unwrap());
+            assert_eq!(
+                value(state.active_sequence().unwrap().find_clip(edit.clip_id).unwrap()),
+                PropertyValue::Float(draft),
+            );
+
+            let captured = match action {
+                Action::Copy | Action::Cut => {
+                    if matches!(action, Action::Copy) {
+                        assert!(state.copy_selected_clips_to_clipboard().unwrap());
+                        assert_eq!(
+                            value(
+                                state.active_sequence().unwrap().find_clip(edit.clip_id).unwrap()
+                            ),
+                            settled,
+                        );
+                    } else {
+                        assert_eq!(state.cut_selected_clips_to_clipboard().unwrap(), 1);
+                        assert!(state.active_sequence().unwrap().find_clip(edit.clip_id).is_none());
+                    }
+                    let Some(AppClipboard::Clips(clipboard)) = &state.clipboard else {
+                        panic!("expected clip clipboard");
+                    };
+                    let [entry] = clipboard.entries.as_slice() else {
+                        panic!("expected one captured clip");
+                    };
+                    &entry.clip
+                }
+                Action::Duplicate => {
+                    assert_eq!(state.duplicate_selected_clips_after_selection().unwrap(), 1);
+                    let selected = state.primary_selected_clip().unwrap();
+                    assert_ne!(selected.clip_id, edit.clip_id);
+                    state.active_sequence().unwrap().find_clip(selected.clip_id).unwrap()
+                }
+                _ => unreachable!(),
+            };
+            assert_eq!(value(captured), settled, "{action:?}");
+            assert!(state.native_viewer_parameter_gesture().is_none());
+        }
+    }
+
     fn with_value(mut edit: ParameterGestureEdit, value: f32) -> ParameterGestureEdit {
         let write = match &mut edit {
             ParameterGestureEdit::Clip(edit) => &mut edit.writes[0],
             ParameterGestureEdit::Effect(edit) => &mut edit.write,
             ParameterGestureEdit::Mask(edit) => &mut edit.write,
+            ParameterGestureEdit::VideoTransition(edit) => &mut edit.write,
             ParameterGestureEdit::ClipCurve(_)
             | ParameterGestureEdit::EffectCurve(_)
+            | ParameterGestureEdit::VideoTransitionCurve(_)
             | ParameterGestureEdit::AudioCurve(_)
             | ParameterGestureEdit::AudioScalar(_) => {
                 panic!("scalar fixture expected")

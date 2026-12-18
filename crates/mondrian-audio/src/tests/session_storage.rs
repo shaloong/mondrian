@@ -25,7 +25,7 @@ impl AudioProcessorFactory for StorageCountingFactory {
     fn auxiliary_input_contract(&self) -> AudioProcessorAuxiliaryInputContract {
         self.inner.auxiliary_input_contract()
     }
-    fn auxiliary_input_names(&self) -> Vec<AudioProcessorInputName> {
+    fn auxiliary_input_names(&self) -> Vec<AudioProcessorPortName> {
         self.inner.auxiliary_input_names()
     }
     fn visit_host_owned_storage<'a>(

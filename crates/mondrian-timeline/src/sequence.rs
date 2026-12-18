@@ -648,6 +648,43 @@ pub struct ProgramColorContext {
     origin: ProgramColorContextOrigin,
 }
 
+/// Immutable child-color interpretation carried by a prepared visual Program.
+/// It derives a context from the original parent's engine without retaining
+/// authoring settings or introducing another color authority.
+#[derive(Debug, Clone, Copy)]
+pub struct NestedProgramColorContract {
+    working_color_space: WorkingColorSpace,
+    workflow: ColorWorkflow,
+    missing_metadata_policy: MissingColorMetadataPolicy,
+}
+
+impl NestedProgramColorContract {
+    /// Apply the same nested color rules used during ordinary frame planning.
+    pub fn resolve(
+        self,
+        parent: &ProgramColorContext,
+        processing: NestedColorProcessing,
+    ) -> Result<ProgramColorContext, ProgramColorContextError> {
+        let (working_color_space, workflow) = match processing {
+            NestedColorProcessing::PreserveChildWorkingSpace => {
+                (self.working_color_space, self.workflow)
+            }
+            NestedColorProcessing::ForceParentWorkingSpace => {
+                (parent.working_color_space, parent.workflow)
+            }
+        };
+        ProgramColorContext::validate_working_space(working_color_space, &parent.engine)?;
+        Ok(ProgramColorContext {
+            working_color_space,
+            output: ProgramColorOutput::Working(parent.working_color_space),
+            engine: parent.engine.clone(),
+            missing_metadata_policy: self.missing_metadata_policy,
+            workflow,
+            origin: ProgramColorContextOrigin::Nested,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ProgramColorOutput {
     Encoded {
@@ -1194,29 +1231,21 @@ impl SequenceSettings {
         })
     }
 
+    /// Freeze only the child-color facts needed after author capture.
+    pub fn nested_color_contract(&self) -> NestedProgramColorContract {
+        NestedProgramColorContract {
+            working_color_space: self.color.working_color_space,
+            workflow: self.color.program_output.workflow,
+            missing_metadata_policy: self.color.input.missing_metadata_policy,
+        }
+    }
+
     pub fn nested_render_color_context(
         &self,
         parent: &ProgramColorContext,
         processing: NestedColorProcessing,
     ) -> Result<ProgramColorContext, ProgramColorContextError> {
-        let (working_color_space, workflow) = match processing {
-            NestedColorProcessing::PreserveChildWorkingSpace => (
-                self.color.working_color_space,
-                self.color.program_output.workflow,
-            ),
-            NestedColorProcessing::ForceParentWorkingSpace => {
-                (parent.working_color_space, parent.workflow)
-            }
-        };
-        ProgramColorContext::validate_working_space(working_color_space, &parent.engine)?;
-        Ok(ProgramColorContext {
-            working_color_space,
-            output: ProgramColorOutput::Working(parent.working_color_space),
-            engine: parent.engine.clone(),
-            missing_metadata_policy: self.color.input.missing_metadata_policy,
-            workflow,
-            origin: ProgramColorContextOrigin::Nested,
-        })
+        self.nested_color_contract().resolve(parent, processing)
     }
 
     pub fn with_resolution(mut self, width: u32, height: u32) -> Self {
@@ -2198,6 +2227,11 @@ impl Sequence {
                 *processor_id = processor_ids[processor_id];
             }
         }
+        for route in &mut self.audio_program.note_routes {
+            route.id = AudioRouteId::new();
+            route.source_id = processor_ids[&route.source_id];
+            route.target_id = processor_ids[&route.target_id];
+        }
         for transition in &mut self.audio_program.transitions {
             transition.id = AudioTransitionId::new();
             transition.left = edit_ids[&transition.left];
@@ -2257,8 +2291,7 @@ impl Sequence {
                         mondrian_core::GradeGraphNodeKind::Input => {}
                         mondrian_core::GradeGraphNodeKind::Effect { input, effect } => {
                             *input = node_ids[input];
-                            effect.id = EffectId::new();
-                            effect.properties.fork_author_identities();
+                            effect.fork_author_identities();
                         }
                         mondrian_core::GradeGraphNodeKind::Parallel { inputs, .. } => {
                             for input in inputs {
@@ -2317,6 +2350,14 @@ impl Sequence {
             let old_id = clip.id;
             clip.fork_visual_placement_identities();
             clip_ids.insert(old_id, clip.id);
+        }
+        for clip in self
+            .video_tracks
+            .iter_mut()
+            .chain(&mut self.audio_tracks)
+            .flat_map(|track| &mut track.clips)
+        {
+            clip.remap_effect_image_source_clips(&clip_ids);
         }
 
         let old_channels = std::mem::take(&mut self.audio_program.track_channels);
@@ -2579,12 +2620,14 @@ impl Sequence {
         let mut clip_ids = HashSet::new();
         let mut effect_ids = HashSet::new();
         let mut mask_ids = HashSet::new();
+        let mut has_image_inputs = false;
 
         for track in self.video_tracks.iter().chain(&self.audio_tracks) {
             if !track_ids.insert(track.id) {
                 return Err(duplicate_author_identity("Track", track.id));
             }
             for clip in &track.clips {
+                has_image_inputs |= !clip.effect_image_inputs.is_empty();
                 if !clip_ids.insert(clip.id) {
                     return Err(duplicate_author_identity("Clip", clip.id));
                 }
@@ -2613,6 +2656,9 @@ impl Sequence {
             }
         }
 
+        if has_image_inputs {
+            self.validate_effect_image_inputs()?;
+        }
         let mut link_group_counts = HashMap::<ClipLinkGroupId, usize>::new();
         for clip in self
             .video_tracks
@@ -3225,30 +3271,39 @@ pub(crate) fn flatten_visual_transition_with_effect_snapshots(
     right_masks: Arc<[mondrian_core::mask_data::MaskComponent]>,
 ) -> mondrian_core::Result<mondrian_core::timeline_data::FlatVisualItem> {
     use mondrian_core::timeline_data::{
-        FlatTransitionProgress, FlatVideoTransition, FlatVisualItem,
+        FlatTransitionProgress, FlatVideoTransition, FlatVideoTransitionDefinition,
+        FlatVideoTransitionInputs, FlatVisualItem,
     };
 
+    let inputs = match &definition.definition {
+        FlatVideoTransitionDefinition::External { .. } => {
+            FlatVideoTransitionInputs::Deferred { left: left.id, right: right.id }
+        }
+        FlatVideoTransitionDefinition::CrossDissolve => FlatVideoTransitionInputs::Evaluated {
+            left: flatten_visual_clip_with_effect_snapshots(
+                left,
+                track,
+                track_index,
+                track_opacity,
+                time,
+                left_effects,
+                left_masks,
+            )?,
+            right: flatten_visual_clip_with_effect_snapshots(
+                right,
+                track,
+                track_index,
+                track_opacity,
+                time,
+                right_effects,
+                right_masks,
+            )?,
+        },
+    };
     Ok(FlatVisualItem::Transition(Box::new(FlatVideoTransition {
         transition_id,
         definition,
-        left: flatten_visual_clip_with_effect_snapshots(
-            left,
-            track,
-            track_index,
-            track_opacity,
-            time,
-            left_effects,
-            left_masks,
-        )?,
-        right: flatten_visual_clip_with_effect_snapshots(
-            right,
-            track,
-            track_index,
-            track_opacity,
-            time,
-            right_effects,
-            right_masks,
-        )?,
+        inputs,
         progress: FlatTransitionProgress {
             elapsed: time.checked_sub(sequence_range.start)?,
             duration: sequence_range.duration,
@@ -3749,6 +3804,7 @@ mod tests {
         clap.definition = AudioProcessorDefinitionRef::Clap {
             plugin_id: "com.example.clap.saturator".to_owned(),
             schema_version: 2,
+            audio_port_config: None,
             binary_sha256: None,
         };
         sequence
@@ -3825,7 +3881,7 @@ mod tests {
         )
         .unwrap();
         let mut changed = original.clone();
-        changed.audio_program.musical_time_reference = Some(reference);
+        changed.audio_program.set_constant_musical_time_reference(Some(reference));
         assert!(!changed.author_state_eq_ignoring_revision(&original));
         assert!(certificate
             .prepare_replacement(&original, &changed, &environment)
@@ -3837,7 +3893,7 @@ mod tests {
             .prepare_replacement(&original, &changed, &environment)
             .expect("reference follows the existing author revision authority");
         let mut stale_current = original.clone();
-        stale_current.audio_program.musical_time_reference = Some(reference);
+        stale_current.audio_program.set_constant_musical_time_reference(Some(reference));
         let mut future = changed.clone();
         future.revision = future.revision.checked_next().unwrap();
         assert!(certificate
@@ -3850,21 +3906,21 @@ mod tests {
         assert!(revision_only.author_state_eq_ignoring_revision(&changed));
         let mut duplicate = changed.clone();
         assert_eq!(
-            duplicate.audio_program.musical_time_reference,
+            duplicate.audio_program.musical_time_reference(),
             Some(reference)
         );
         duplicate.fork_author_identities_for_sequence_duplicate();
         assert_ne!(duplicate.id, changed.id);
         assert_eq!(duplicate.revision, SequenceRevision::INITIAL);
         assert_eq!(
-            duplicate.audio_program.musical_time_reference,
+            duplicate.audio_program.musical_time_reference(),
             Some(reference)
         );
         assert_eq!(
-            changed.audio_program.musical_time_reference,
+            changed.audio_program.musical_time_reference(),
             Some(reference)
         );
-        assert_eq!(original.audio_program.musical_time_reference, None);
+        assert_eq!(original.audio_program.musical_time_reference(), None);
         let restored: Sequence =
             serde_json::from_slice(&serde_json::to_vec(&duplicate).unwrap()).unwrap();
         assert_eq!(restored, duplicate);
@@ -4081,6 +4137,7 @@ mod tests {
             definition: AudioProcessorDefinitionRef::Clap {
                 plugin_id: "test.mondrian.unavailable-extent-author".to_owned(),
                 schema_version: 1,
+                audio_port_config: None,
                 binary_sha256: None,
             },
             bypassed: false,
@@ -4115,6 +4172,11 @@ mod tests {
                         key: 60,
                         on_velocity: 0.5,
                         off_velocity: 0.0,
+                        initial_pressure: None,
+                        pressure_points: None,
+                        initial_tuning: None,
+                        parameter_modulations: None,
+                        tuning_points: None,
                     })
                     .collect::<Vec<_>>(),
             ),
@@ -4328,6 +4390,11 @@ mod tests {
                 key: 60,
                 on_velocity: 0.5,
                 off_velocity: -0.0,
+                initial_pressure: None,
+                pressure_points: None,
+                initial_tuning: None,
+                parameter_modulations: None,
+                tuning_points: None,
             }]),
         });
         let original_score = original.audio_program.note_lanes.clone();

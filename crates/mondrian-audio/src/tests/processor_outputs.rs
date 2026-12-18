@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub(crate) struct OutputResolver {
     multi_latency: usize,
     after_latency: usize,
+    half_layout: Option<AudioChannelLayout>,
+    detector_layout: Option<AudioChannelLayout>,
     calls: Arc<AtomicUsize>,
     creates: Arc<AtomicUsize>,
     revision: Arc<AtomicUsize>,
@@ -85,9 +87,13 @@ impl AudioProcessorFactory for OutputFactory {
             true,
             true,
             self.latency
-                * self.layout.channel_count()
                 * std::mem::size_of::<f32>()
-                * if self.factor.is_some() { 3 } else { 1 },
+                * if self.factor.is_some() {
+                    2 * self.layout.channel_count()
+                        + self.resolver.half_layout.unwrap_or(self.layout).channel_count()
+                } else {
+                    self.layout.channel_count()
+                },
         )
         .unwrap()
     }
@@ -96,7 +102,7 @@ impl AudioProcessorFactory for OutputFactory {
             buses: if self.detector {
                 vec![AudioProcessorAuxiliaryInputBusContract {
                     bus_key: "side".into(),
-                    channel_layout: self.layout,
+                    channel_layout: self.resolver.detector_layout.unwrap_or(self.layout),
                 }]
             } else {
                 Vec::new()
@@ -113,7 +119,7 @@ impl AudioProcessorFactory for OutputFactory {
         let mut buses = vec![
             AudioProcessorAuxiliaryOutputBusContract {
                 bus_key: if revision == 1 { "changed" } else { "half" }.into(),
-                channel_layout: self.layout,
+                channel_layout: self.resolver.half_layout.unwrap_or(self.layout),
             },
             AudioProcessorAuxiliaryOutputBusContract {
                 bus_key: "quarter".into(),
@@ -124,7 +130,7 @@ impl AudioProcessorFactory for OutputFactory {
             buses[1].bus_key = buses[0].bus_key.clone();
         }
         if revision == 3 {
-            buses[0].channel_layout = AudioChannelLayout::Stereo;
+            buses[0].channel_layout = AudioChannelLayout::discrete(3).unwrap();
         }
         if revision == 4 {
             buses.reverse();
@@ -162,7 +168,12 @@ impl AudioProcessorFactory for OutputFactory {
                     } else {
                         0
                     },
-                    self.layout.channel_count(),
+                    if index == 1 {
+                        self.resolver.half_layout.unwrap_or(self.layout)
+                    } else {
+                        self.layout
+                    }
+                    .channel_count(),
                 )
                 .unwrap()
             }),
@@ -191,7 +202,8 @@ impl AudioProcessor for OutputProcessor {
         if let Some(factor) = self.factor {
             self.resolver.calls.fetch_add(1, Ordering::SeqCst);
             let channels = audio.main_layout().channel_count();
-            let fill = |pcm: &mut [f32], gain: f32| {
+            let fill = |pcm: &mut [f32], channels: usize, gain: f32| {
+                assert_eq!(pcm.len(), context.request().frames * channels);
                 for (sample, value) in pcm.iter_mut().enumerate() {
                     let frame = sample / channels;
                     *value = (context.request().start_sample + frame as i64 + 1) as f32
@@ -200,14 +212,18 @@ impl AudioProcessor for OutputProcessor {
                         * gain;
                 }
             };
-            fill(audio.main_interleaved(), 1.0);
+            fill(audio.main_interleaved(), channels, 1.0);
             self.delays[0].delay_interleaved_in_place(audio.main_interleaved());
             for (index, (key, gain)) in [("half", -0.5), ("quarter", 0.25)].into_iter().enumerate()
             {
                 let output = audio
                     .auxiliary_output(key)
                     .expect("all outputs, including the unconnected output, have actual storage");
-                fill(output.interleaved, gain);
+                fill(
+                    output.interleaved,
+                    output.channel_layout.channel_count(),
+                    gain,
+                );
                 self.delays[index + 1].delay_interleaved_in_place(output.interleaved);
             }
             if !self.resolver.fail_after
@@ -221,10 +237,26 @@ impl AudioProcessor for OutputProcessor {
             if self.detector {
                 let buses =
                     audio.main_and_auxiliary_input("side").expect("actual prepared sidechain");
-                for (main, input) in
-                    buses.main_interleaved.iter_mut().zip(buses.auxiliary.interleaved)
-                {
-                    *main += input;
+                if let Some(layout) = self.resolver.detector_layout {
+                    let channels = layout.channel_count();
+                    assert!(matches!(
+                        layout,
+                        AudioChannelLayout::Surround51Side | AudioChannelLayout::Surround71
+                    ));
+                    for (main, input) in buses
+                        .main_interleaved
+                        .chunks_exact_mut(2)
+                        .zip(buses.auxiliary.interleaved.chunks_exact(channels))
+                    {
+                        main[0] += input[channels - 2];
+                        main[1] += input[channels - 1];
+                    }
+                } else {
+                    for (main, input) in
+                        buses.main_interleaved.iter_mut().zip(buses.auxiliary.interleaved)
+                    {
+                        *main += input;
+                    }
                 }
             } else {
                 for value in audio.main_interleaved() {
@@ -249,6 +281,7 @@ fn instance(id: &str) -> AudioProcessorInstance {
         definition: AudioProcessorDefinitionRef::Clap {
             plugin_id: id.into(),
             schema_version: 1,
+            audio_port_config: None,
             binary_sha256: None,
         },
         bypassed: false,
@@ -435,6 +468,61 @@ fn processor_output_latency_is_the_producer_not_the_rest_of_the_rack() {
             render(&mut runtime, partitions),
             [2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0]
         );
+    }
+}
+
+#[test]
+fn mono_processor_auxiliary_output_feeds_two_stereo_routes_with_pdc() {
+    let sequence = fixture(AudioChannelLayout::Stereo);
+    let resolver = OutputResolver {
+        multi_latency: 2,
+        after_latency: 3,
+        half_layout: Some(AudioChannelLayout::Mono),
+        ..Default::default()
+    };
+    let mixed = plan(&sequence, &resolver).unwrap();
+    let uniform = plan(
+        &sequence,
+        &OutputResolver { half_layout: None, ..resolver.clone() },
+    )
+    .unwrap();
+    assert_eq!(
+        uniform.schedule_summary().processor_output_channels
+            - mixed.schedule_summary().processor_output_channels,
+        1,
+    );
+    let render_bytes = |plan: &PreparedAudioPlan| {
+        plan.session_resource_footprint().unwrap().render_scratch_bytes
+            - plan.schedule.output_metadata_bytes().unwrap()
+    };
+    assert_eq!(
+        render_bytes(&uniform) - render_bytes(&mixed),
+        contract(&sequence, AudioProcessingMode::Offline).max_block_frames
+            * std::mem::size_of::<f32>(),
+        "fanout retains one native-width source slot"
+    );
+    let full = contract(&sequence, AudioProcessingMode::Offline).max_block_frames;
+    let expected: Vec<_> = (1..=full)
+        .flat_map(|frame| {
+            let v = frame as f32;
+            // Wet and raw Main contribute [3v, 6v]. The two mono Aux
+            // routes each contribute [-0.5v, -0.5v] after graph mixing.
+            [2.0 * v, 5.0 * v]
+        })
+        .collect();
+    // A stereo-sized clear fits a mono allocation only up to half a block.
+    for partitions in [&[full][..], &[2, 3, 3][..], &[8][..]] {
+        let mut runtime = AudioProgramRuntime::build_with_processor_resolver(
+            &sequence,
+            &[],
+            &RampResolver,
+            &resolver,
+            contract(&sequence, AudioProcessingMode::Offline),
+            None,
+        )
+        .expect("Stereo Main and Mono Aux must prepare their exact output layouts");
+        let samples = partitions.iter().sum::<usize>() * runtime.render_contract().channel_count();
+        assert_eq!(render(&mut runtime, partitions), expected[..samples]);
     }
 }
 
@@ -792,6 +880,105 @@ fn processor_output_auxiliary_source_feeds_existing_sidechain_and_pdc() {
 }
 
 #[test]
+fn sidechain_preserves_surround_output_between_stereo_processors() {
+    check_identity_surround_sidechain(AudioChannelLayout::Surround51Side, [-2.5, -3.0]);
+    check_identity_surround_sidechain(AudioChannelLayout::Surround71, [-3.5, -4.0]);
+}
+
+fn check_identity_surround_sidechain(layout: AudioChannelLayout, side_gains: [f32; 2]) {
+    let mut sequence = Sequence::new("Native surround across a stereo processor rack");
+    sequence.settings.audio_channel_layout = AudioChannelLayout::Stereo;
+    let producer_track = sequence.audio_tracks[0].id;
+    let detector_track = sequence.add_audio_track();
+    let producer = instance("owned.outputs.1");
+    let detector = instance("owned.outputs.detector");
+    let producer_id = producer.id;
+    let detector_id = detector.id;
+    let program = &mut sequence.audio_program;
+    for (track, processor) in [(producer_track, producer), (detector_track, detector)] {
+        program
+            .track_channels
+            .get_mut(&track)
+            .unwrap()
+            .strip
+            .pre_fader
+            .processors
+            .push(processor);
+    }
+    program.routes.clear();
+    program.routes.push(AudioRoute::new(
+        AudioRouteSource::Track {
+            track_id: detector_track,
+            port: AudioChannelStripOutputPort::PostMute,
+        },
+        AudioRouteDestination::Output(program.outputs[0].id),
+    ));
+    let mut route = AudioProcessorSidechainRoute::new(
+        raw(
+            producer_id,
+            AudioProcessorOutputPort::Auxiliary { bus_key: "half".into() },
+        ),
+        detector_id,
+        "side",
+    );
+    route.gain_automation = Some(route_gain_curve(0.0, 0.0));
+    program.sidechain_routes.push(route);
+    let resolver = OutputResolver {
+        multi_latency: 2,
+        half_layout: Some(layout),
+        detector_layout: Some(layout),
+        ..Default::default()
+    };
+    let prepared = plan(&sequence, &resolver).unwrap();
+    let summary = prepared.schedule_summary();
+    assert_eq!(summary.sidechain_source_channels, layout.channel_count());
+    assert_eq!(summary.maximum_sidechain_mix_channels, 0);
+    let expected: Vec<_> =
+        (1..=8).flat_map(|frame| side_gains.map(|gain| gain * frame as f32)).collect();
+    for partitions in [&[8][..], &[3, 1, 4][..]] {
+        let mut runtime = AudioProgramRuntime::build_with_processor_resolver(
+            &sequence,
+            &[],
+            &RampResolver,
+            &resolver,
+            contract(&sequence, AudioProcessingMode::Offline),
+            None,
+        )
+        .unwrap();
+        assert_eq!(render(&mut runtime, partitions), expected);
+    }
+    if layout == AudioChannelLayout::Surround71 {
+        let mut invalid = sequence.clone();
+        invalid.audio_program.sidechain_routes[0].source =
+            raw(producer_id, AudioProcessorOutputPort::Main);
+        let unsupported = OutputResolver {
+            detector_layout: Some(AudioChannelLayout::Surround51Back),
+            ..resolver.clone()
+        };
+        let creates = resolver.creates.load(Ordering::SeqCst);
+        let error = plan(&invalid, &unsupported).unwrap_err();
+        assert!(
+            error.to_string().contains("Route channel mapping is unavailable"),
+            "{error}"
+        );
+        assert_eq!(resolver.creates.load(Ordering::SeqCst), creates);
+
+        let mut disconnected = sequence;
+        disconnected.audio_program.sidechain_routes.clear();
+        let mut runtime = AudioProgramRuntime::build_with_processor_resolver(
+            &disconnected,
+            &[],
+            &RampResolver,
+            &resolver,
+            contract(&disconnected, AudioProcessingMode::Offline),
+            None,
+        )
+        .unwrap();
+        assert_eq!(render(&mut runtime, &[8]), vec![0.0; expected.len()]);
+    }
+}
+
+#[test]
 fn processor_output_bus_rack_and_post_fader_main_tap_keep_their_actual_positions() {
     let mut sequence = Sequence::new("Bus output tap");
     sequence.settings.audio_channel_layout = AudioChannelLayout::Mono;
@@ -1068,4 +1255,342 @@ fn processor_output_metadata_fee_and_retained_clone_ledger_use_real_capacities()
     )
     .unwrap();
     assert_eq!(exact.resource_footprint(), footprint);
+}
+
+#[test]
+fn selected_output_closure_retains_transitive_note_sources_without_mixing_their_pcm() {
+    use mondrian_core::{AudioRouteId, MixBusId, ProgramOutputId};
+    use mondrian_timeline::audio::{AudioChannelStrip, AudioMixBus, AudioProcessorNoteRoute};
+
+    struct NoteFactory {
+        latency: usize,
+        input: bool,
+        output: Option<crate::AudioProcessorGeneratedNoteContract>,
+    }
+    impl AudioProcessorFactory for NoteFactory {
+        fn execution_contract(&self) -> AudioProcessorExecutionContract {
+            AudioProcessorExecutionContract::new(
+                self.latency,
+                crate::AudioProcessorTail::None,
+                self.latency != 0,
+                true,
+                true,
+                0,
+            )
+            .unwrap()
+        }
+
+        fn note_input_contract(&self) -> crate::AudioProcessorNoteInputContract {
+            if !self.input {
+                return Default::default();
+            }
+            crate::AudioProcessorNoteInputContract {
+                ports: vec![crate::AudioProcessorNoteInputPort {
+                    port_key: "example.in".into(),
+                    native_id: 7,
+                    native_index: 7,
+                    channel_count: 3,
+                    completion: crate::AudioNoteCompletionPolicy::SuccessfulOffBlock,
+                    supports_pressure: false,
+                    supports_choke: false,
+                    channel_input: crate::AudioChannelInput::Unsupported,
+                    tuning_channels: 0,
+                }],
+                limits: crate::AudioNoteExecutionLimits {
+                    input_events: 32,
+                    retained_records: 32,
+                    ..Default::default()
+                },
+            }
+        }
+
+        fn generated_note_output_contract(
+            &self,
+        ) -> Option<&crate::AudioProcessorGeneratedNoteContract> {
+            self.output.as_ref()
+        }
+
+        fn create(
+            &self,
+            _: Option<&mondrian_core::NativeChildSettlementRegistrar>,
+        ) -> Result<Box<dyn AudioProcessor>, AudioProcessorHostError> {
+            Err(AudioProcessorHostError::Unavailable(
+                "preparation-only fixture".into(),
+            ))
+        }
+    }
+    struct NoteResolver;
+    impl AudioProcessorResolver for NoteResolver {
+        fn prepare(
+            &self,
+            request: AudioProcessorPrepareRequest<'_>,
+        ) -> Result<Arc<dyn AudioProcessorFactory>, AudioProcessorHostError> {
+            let latency = match request.definition() {
+                AudioProcessorDefinitionRef::Clap { plugin_id, .. }
+                    if plugin_id.ends_with(".13") =>
+                {
+                    13
+                }
+                AudioProcessorDefinitionRef::Clap { plugin_id, .. }
+                    if plugin_id.ends_with(".31") =>
+                {
+                    31
+                }
+                _ => 0,
+            };
+            let capacity = request.generated_note_capacity();
+            Ok(Arc::new(NoteFactory {
+                latency,
+                input: request.note_input_requested(),
+                output: (capacity != 0).then(|| crate::AudioProcessorGeneratedNoteContract {
+                    capacity,
+                    ports: vec![crate::AudioProcessorGeneratedNotePort {
+                        port_key: "example.out".into(),
+                        native_index: 4,
+                        channel_count: 3,
+                        ump_groups: false,
+                        tuning: false,
+                        pressure: false,
+                        release_selectors: false,
+                        choke_selectors: false,
+                        channel_controls: false,
+                        onset_pitch: false,
+                    }],
+                }),
+            }))
+        }
+    }
+
+    let mut sequence = Sequence::new("generated Note closure");
+    let source_track = sequence.audio_tracks[0].id;
+    let target_track = sequence.audio_tracks[1].id;
+    let output = sequence.audio_program.outputs[0].id;
+    let mut unrelated = sequence.audio_program.outputs[0].clone();
+    unrelated.id = ProgramOutputId::new();
+    let unrelated_output = unrelated.id;
+    sequence.audio_program.outputs.push(unrelated);
+
+    let producer = instance("owned.outputs.1");
+    let source_id = producer.id;
+    sequence
+        .audio_program
+        .track_channels
+        .get_mut(&source_track)
+        .unwrap()
+        .strip
+        .post_fader
+        .processors
+        .push(producer);
+    sequence
+        .audio_program
+        .track_channels
+        .get_mut(&source_track)
+        .unwrap()
+        .strip
+        .post_fader
+        .processors
+        .insert(0, instance("owned.outputs.13"));
+    let target = instance("owned.outputs.2");
+    let target_id = target.id;
+    sequence
+        .audio_program
+        .track_channels
+        .get_mut(&target_track)
+        .unwrap()
+        .strip
+        .pre_fader
+        .processors
+        .push(target);
+    sequence
+        .audio_program
+        .track_channels
+        .get_mut(&target_track)
+        .unwrap()
+        .strip
+        .pre_fader
+        .processors
+        .insert(0, instance("owned.outputs.31"));
+    let plain = instance("owned.outputs.plain");
+    let plain_id = plain.id;
+    sequence
+        .audio_program
+        .track_channels
+        .get_mut(&target_track)
+        .unwrap()
+        .strip
+        .pre_fader
+        .processors
+        .extend([instance("owned.outputs.13"), plain]);
+
+    let relay = instance("owned.outputs.3");
+    let relay_id = relay.id;
+    let relay_bus = MixBusId::new();
+    let mut strip = AudioChannelStrip::default();
+    strip.post_fader.processors.push(relay);
+    sequence.audio_program.buses.push(AudioMixBus {
+        id: relay_bus,
+        name: "Note relay".into(),
+        strip,
+    });
+
+    let author = &mut sequence.audio_program;
+    author.routes.clear();
+    author.routes.push(AudioRoute::new(
+        AudioRouteSource::Track {
+            track_id: target_track,
+            port: AudioChannelStripOutputPort::PostMute,
+        },
+        AudioRouteDestination::Output(output),
+    ));
+    for (source_id, target_id) in [(source_id, relay_id), (relay_id, target_id)] {
+        author.note_routes.push(AudioProcessorNoteRoute {
+            id: AudioRouteId::new(),
+            source_id,
+            output_port_key: "example.out".into(),
+            target_id,
+            input_port_key: "example.in".into(),
+            enabled: true,
+        });
+    }
+
+    let compile = |sequence: &Sequence, request| compile_audio_program(sequence, request).unwrap();
+    let request = AudioCompileRequest::program(output);
+    let compiled = compile(&sequence, request.clone());
+    assert_eq!(compiled.note_routes.len(), 2);
+    assert_eq!(compiled.routes.len(), 1);
+    assert_eq!(
+        compiled.track_channels[&source_track]
+            .strip
+            .post_fader
+            .processors
+            .last()
+            .unwrap()
+            .instance_id,
+        source_id
+    );
+    assert_eq!(
+        compiled.buses[&relay_bus].post_fader.processors[0].instance_id,
+        relay_id
+    );
+    assert!(compiled.bus_order.contains(&relay_bus));
+    let render = contract(&sequence, AudioProcessingMode::Offline);
+    let prepared = PreparedAudioPlan::prepare_with_processor_resolver(
+        Arc::new(compiled.clone()),
+        render,
+        AudioKernelBackend::ScalarReference,
+        &NoteResolver,
+    )
+    .unwrap();
+    let bindings = &prepared.schedule.generated_note_routes;
+    assert_eq!(bindings.len(), 2);
+    let processors = &prepared.schedule.processors;
+    let clock = |slot: usize| processors[slot].input_signal_delay_frames;
+    // Straddle one delayed wrap at a time. A routed source (even without
+    // Note inputs), relay or receiver cuts the graph. The insert downstream
+    // of the receiver cuts only its own in-place window.
+    let range = mondrian_core::AudioSampleLoop::from_timeline(
+        TimelineTimeRange::new(tt(0, 1), tt(1, 1)).unwrap(),
+        mondrian_core::AudioSampleRate::new(render.sample_rate).unwrap(),
+    )
+    .unwrap();
+    for id in [source_id, relay_id, target_id, plain_id] {
+        let insert = processors.iter().find(|p| p.occurrence.instance_id == id).unwrap();
+        let delay = insert.input_signal_delay_frames;
+        let request = AudioRenderRequest {
+            start_sample: range.end().sample() + delay as i64 - 1,
+            frames: 2,
+            transport_activity: None,
+        };
+        let block = crate::render::AudioExecutionBlock::new(request, Some(range));
+        let shared = block.prefix(&prepared.schedule).unwrap();
+        assert_eq!(
+            shared.request.frames,
+            if id == plain_id { request.frames } else { 1 }
+        );
+        assert_eq!(shared.signal_prefix(delay).unwrap().0.frames, 1);
+        assert_eq!(insert.can_split_loop_locally(), id == plain_id);
+    }
+    for edge in bindings {
+        assert_eq!((edge.source_port, edge.target_port), (4, 0));
+        let producer = processors[edge.source_processor].occurrence.instance_id;
+        let consumer = processors[edge.target_processor].occurrence.instance_id;
+        match (producer, consumer) {
+            (a, b) if a == source_id && b == relay_id => {
+                assert_eq!(
+                    (
+                        clock(edge.source_processor),
+                        clock(edge.target_processor),
+                        edge.delay_frames
+                    ),
+                    (13, 13, 0)
+                );
+            }
+            (a, b) if a == relay_id && b == target_id => {
+                assert_eq!(
+                    (
+                        clock(edge.source_processor),
+                        clock(edge.target_processor),
+                        edge.delay_frames
+                    ),
+                    (13, 31, 18)
+                );
+            }
+            _ => panic!("unexpected Note dependency"),
+        }
+    }
+    assert!(matches!(
+        AudioRenderSession::new(Arc::new(prepared)),
+        Err(AudioExecutionError::ProcessorHost(AudioProcessorHostError::Unavailable(reason))) if reason == "preparation-only fixture"
+    ));
+    let mut missing_port = compiled.clone();
+    missing_port.note_routes[0].output_port_key = "missing-port".into();
+    assert!(matches!(
+        PreparedAudioPlan::prepare_with_processor_resolver(
+            Arc::new(missing_port), render, AudioKernelBackend::ScalarReference, &NoteResolver,
+        ),
+        Err(AudioCompileError::InvalidPreparedGraph(reason)) if reason.contains("specified output port is absent")
+    ));
+    let mut bypassed = sequence.clone();
+    bypassed
+        .audio_program
+        .track_channels
+        .get_mut(&source_track)
+        .unwrap()
+        .strip
+        .post_fader
+        .processors
+        .last_mut()
+        .unwrap()
+        .bypassed = true;
+    assert!(matches!(
+        compile_audio_program(&bypassed, request.clone()),
+        Err(AudioCompileError::BypassedProcessorOutput(id)) if id == source_id
+    ));
+
+    let unrelated = compile(&sequence, AudioCompileRequest::program(unrelated_output));
+    assert!(unrelated.note_routes.is_empty());
+    assert!(unrelated.track_channels.is_empty());
+    assert!(unrelated.buses.is_empty());
+    PreparedAudioPlan::prepare(Arc::new(unrelated), render).unwrap();
+
+    let mut solo = request.clone();
+    solo.audition.soloed_tracks.insert(target_track);
+    let mut with_pcm = sequence.clone();
+    with_pcm.audio_program.routes.push(AudioRoute::new(
+        AudioRouteSource::Track {
+            track_id: source_track,
+            port: AudioChannelStripOutputPort::PostMute,
+        },
+        AudioRouteDestination::Output(output),
+    ));
+    let solo = compile(&with_pcm, solo);
+    assert_eq!(solo.note_routes, compiled.note_routes);
+    assert!(solo.track_channels.contains_key(&source_track));
+    assert_eq!(solo.routes, compiled.routes);
+
+    sequence.audio_program.note_routes[1].enabled = false;
+    let disabled = compile(&sequence, request);
+    assert!(disabled.note_routes.is_empty());
+    assert!(!disabled.track_channels.contains_key(&source_track));
+    assert!(!disabled.buses.contains_key(&relay_bus));
 }

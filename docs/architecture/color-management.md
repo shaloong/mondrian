@@ -88,18 +88,20 @@ change. Whole-raster RGB oracles cover tile tails, SDR/P3/HDR views, colorimetri
 routes, dynamic exposure, and a cross-channel custom matrix. This bounded CPU
 layout is independent of GPU pass tiling and introduces no worker pool.
 
-Renderer's private `cpu_quantization` Module owns the shared terminal RGBA8
-conversion for ordinary Program Output and Viewer presentation. It preserves
-the exact `(clamp(channel, 0, 1) * 255).round() as u8` result, including NaN,
-infinities, coverage, and half-code boundaries. On x86_64, baseline SSE2 rounds
-the already-scaled value by comparing it with `trunc(value) + 0.5`; that
-threshold is exact, unlike prematurely adding 0.5 to the scaled value itself.
-Complete 16-channel chunks use unaligned SIMD loads/stores and all tails use
-the canonical scalar expression. Other architectures retain scalar execution.
-The Module allocates only the final byte raster, owns no color interpretation,
-and introduces no worker or full-float scratch. Kernel attribution, final pixel
-parity, and the original complete App first-frame budget are separate tests;
-a Windows kernel measurement is not ARM/macOS/Linux performance qualification.
+Core's `rgba8_quantization` module converts Float32 RGBA to byte storage for
+Program Output, Viewer presentation and negotiated OpenFX Byte RGBA Source.
+The renderer passes encoded pixels after color processing. The OpenFX adapter
+passes source pixels with the clip's existing color and alpha semantics. The
+kernel preserves the exact `(clamp(channel, 0, 1) * 255).round() as u8` result,
+including NaN, infinities, coverage, and half-code boundaries. x86-64 dispatches between
+AVX-512F, AVX2, and baseline SSE2 using runtime feature detection. The x86
+kernels compare the already-scaled value against the exact threshold
+`trunc(value) + 0.5`. AArch64 uses NEON's ties-away conversion instruction.
+The kernels handle complete unaligned chunks and use the canonical scalar
+expression for tails and targets without a SIMD implementation.
+Renderer callers allocate the final byte raster, while OpenFX writes directly
+into its existing Source rows. Kernel attribution, final pixel
+parity, and the complete App first-frame budget each have their own tests.
 
 ## Camera RAW input boundary
 
@@ -1318,8 +1320,13 @@ clamps extended-range RGB. OpenEXR Half/Float32 and TIFF Float32 presets select
 those float contracts with explicit scene-linear Colorimetric targets. They
 reject display Rendering Views, normalized delivery legalization, NaN/Inf,
 out-of-range Half values, and Alpha outside `[0, 1]`; negative and greater-than-
-one RGB remain intact. Integer PNG16/DPX16/TIFF16 use the distinct UNORM16
-single-quantization contract. If GPU output and the renderer-owned
+one RGB remain intact. Alpha-preserving OpenEXR feeds the encoder associated
+Float32 RGB and validates the samples that will actually be stored. The
+serializer associates straight coverage once. A same-space CPU output keeps
+already-associated RGB, including emitted light at zero coverage. The FFmpeg
+adapter uses its supported zero-plane association filter to keep the samples
+unchanged through alpha negotiation.
+Integer PNG16/DPX16/TIFF16 use the distinct UNORM16 single-quantization contract. If GPU output and the renderer-owned
 CPU float boundary both fail, export stops with structured precision-failure
 diagnostics; an RGBA8 boundary is never expanded into a nominally high-bit pipe.
 
@@ -2123,7 +2130,7 @@ CPU payload still requires upload and is never evidence of GPU-resident decode.
 
 ## Canonical Float association boundary
 
-Core working Float frames own actual association. A CPU working-identity request preserves that association; an actual identity change admits finite straight coverage at the canonical Effects materializer before OCIO. CPU Program Output clones the raster once into the canonical Effects frame and materializes finite straight coverage before stock OCIO. Both paths validate finite output after OCIO. Opaque output retains alpha one; raw associated emission or extended alpha must first be explicitly composited to Opaque, or the consumer returns a typed frame error. GPU/color planning retains coverage-only admission. Alpha is never silently clamped by this seam.
+Core working Float frames own actual association. A CPU working-identity request preserves that association; an identity change admits finite straight coverage at the Effects materializer before OCIO. CPU Program Output clones the raster once into the Effects frame. It normally materializes finite straight coverage before OCIO. Alpha-preserving OpenEXR can retain associated RGB for a same-space scene-linear CPU output. Its serializer still requires alpha in [0, 1]. Color transforms requiring straight coverage either receive an earlier opaque composite or refuse associated emission and extended alpha. Both paths validate finite output after OCIO. GPU color planning retains coverage-only admission.
 
 ### Finite OCIO CPU publication
 

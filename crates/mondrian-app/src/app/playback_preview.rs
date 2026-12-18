@@ -4,9 +4,12 @@
 //! ordered application of those facts to [`AppState`], so Window and Headless
 //! consumers cannot drift into different Frame Delivery or preroll policies.
 
-use mondrian_playback::{FrameDeliveryCandidate, FrameDemandIdentity, PlaybackEpoch};
+use mondrian_playback::{
+    FrameDeliveryCandidate, FrameDemandIdentity, PlaybackEpoch, VideoPrerollSuccessor,
+};
 
 use super::preview_runtime::PreviewVideoPrerollRequest;
+use super::preview_unavailability::{PreviewUnavailability, PreviewUnavailabilityDisposition};
 use super::AppState;
 
 /// Completed preview-work facts returned by one bounded Adapter poll.
@@ -29,11 +32,14 @@ pub(crate) struct PreviewWorkPoll {
     /// whole bounded poll batch before applying any candidate to Playback.
     pub(crate) frame_delivery_candidates: Vec<FrameDeliveryCandidate>,
     /// Exact current-work processor state sampled by the production adapter.
-    /// Executing metadata in the same bounded task-result transports.
+    /// Executing metadata sampled from the worker progress slot.
     pub(crate) processor_progress:
         Option<super::preview_processor_feedback::PreviewProcessorProgressUpdate>,
     pub(crate) processor_feedback:
         Option<super::preview_processor_feedback::PreviewProcessorFeedbackUpdate>,
+    /// Accepted native preparation facts whose current composition scope advanced.
+    pub(crate) completed_preparation_feedback:
+        Option<Box<super::preview_processor_feedback::PreviewProcessorFeedbackUpdate>>,
     /// Bank-bound idle GUI action metadata, never a frame-delivery claim.
     pub(crate) native_gui_actions: super::preview_native_gui::NativeVisualGuiActionBatch,
 }
@@ -52,6 +58,9 @@ impl PreviewWorkPoll {
         }
         if other.processor_feedback.is_some() {
             self.processor_feedback = other.processor_feedback;
+        }
+        if other.completed_preparation_feedback.is_some() {
+            self.completed_preparation_feedback = other.completed_preparation_feedback;
         }
     }
 }
@@ -162,11 +171,19 @@ pub(crate) fn pump_playback_preview(
     let processor_progress_changed = poll.processor_progress.take().is_some_and(|update| {
         state.processor_feedback.observe_progress(update, transport_intent.epoch())
     });
+    let preparation_feedback_changed =
+        poll.completed_preparation_feedback.take().is_some_and(|update| {
+            state.processor_feedback.observe_completed_preparation(
+                &update,
+                transport_intent.epoch(),
+                &mut state.notifications,
+            )
+        });
     let processor_feedback_changed = poll.processor_feedback.take().is_some_and(|update| {
         state
             .processor_feedback
             .observe(update, transport_intent.epoch(), &mut state.notifications)
-    });
+    }) || preparation_feedback_changed;
     let mut native_gui_actions_changed = false;
     for delivery in std::mem::take(&mut poll.native_gui_actions) {
         if state.native_visual_author_view_is_current(&delivery.view) {
@@ -212,20 +229,20 @@ pub(crate) fn observe_playback_video_preroll(
     state: &mut AppState,
     adapter: &impl PlaybackPreviewAdapter,
 ) -> bool {
-    let presentation_successor_ready =
-        state.preview_successor_execution_request(std::time::Instant::now()).is_none();
-    observe_playback_video_preroll_with_presentation_readiness(
-        state,
-        adapter,
-        presentation_successor_ready,
-    )
+    let successor =
+        if state.preview_successor_execution_request(std::time::Instant::now()).is_none() {
+            VideoPrerollSuccessor::Ready
+        } else {
+            VideoPrerollSuccessor::Pending
+        };
+    observe_playback_video_preroll_with_successor(state, adapter, successor)
 }
 
-/// Apply media lookahead together with a physically prepared successor fact.
-pub(crate) fn observe_playback_video_preroll_with_presentation_readiness(
+/// Apply media lookahead together with the exact successor's preparation fact.
+pub(crate) fn observe_playback_video_preroll_with_successor(
     state: &mut AppState,
     adapter: &impl PlaybackPreviewAdapter,
-    presentation_successor_ready: bool,
+    successor: VideoPrerollSuccessor,
 ) -> bool {
     // Terminal deliveries may have rotated or stopped the Playback Session.
     // Capture preroll only after those facts were applied; reusing the poll
@@ -240,10 +257,29 @@ pub(crate) fn observe_playback_video_preroll_with_presentation_readiness(
             readiness.ready_media_frames,
             readiness.preservable_media_frames,
             readiness.bounded_cold_activation_ready,
-            presentation_successor_ready,
+            successor,
             observed_at,
         )
     })
+}
+
+/// Only a stopped attempt after the original work horizon discharges the
+/// startup wait. Retryable admission and ordinary pending media stay pending.
+pub(crate) fn observe_stopped_preroll_successor(
+    state: &mut AppState,
+    adapter: &impl PlaybackPreviewAdapter,
+    reason: &PreviewUnavailability,
+) -> bool {
+    let now = std::time::Instant::now();
+    reason.disposition() == PreviewUnavailabilityDisposition::Stopped
+        && state
+            .playback_priming_work_deadline_at(now)
+            .is_some_and(|deadline| now >= deadline)
+        && observe_playback_video_preroll_with_successor(
+            state,
+            adapter,
+            VideoPrerollSuccessor::Unavailable,
+        )
 }
 
 #[cfg(test)]
@@ -305,6 +341,7 @@ mod tests {
                 frame_delivery_candidates: Vec::new(),
                 processor_progress: None,
                 processor_feedback: None,
+                completed_preparation_feedback: None,
                 native_gui_actions: Default::default(),
             })),
             preroll: Cell::new(None),
@@ -401,8 +438,10 @@ mod tests {
         );
         assert!(state.is_playing());
         assert_eq!(adapter.preroll_demand.get(), Some(identity));
-        assert!(observe_playback_video_preroll_with_presentation_readiness(
-            &mut state, &adapter, true
+        assert!(observe_playback_video_preroll_with_successor(
+            &mut state,
+            &adapter,
+            mondrian_playback::VideoPrerollSuccessor::Ready
         ));
     }
 
@@ -432,8 +471,10 @@ mod tests {
             preroll_demand: Cell::new(None),
         };
 
-        assert!(!observe_playback_video_preroll_with_presentation_readiness(
-            &mut state, &adapter, true
+        assert!(!observe_playback_video_preroll_with_successor(
+            &mut state,
+            &adapter,
+            mondrian_playback::VideoPrerollSuccessor::Ready
         ));
         assert_eq!(adapter.preroll_demand.get(), Some(identity));
         adapter.preroll.set(Some(PreviewVideoPreroll {
@@ -443,8 +484,10 @@ mod tests {
             bounded_cold_activation_frame: Some(6),
         }));
 
-        assert!(observe_playback_video_preroll_with_presentation_readiness(
-            &mut state, &adapter, true
+        assert!(observe_playback_video_preroll_with_successor(
+            &mut state,
+            &adapter,
+            mondrian_playback::VideoPrerollSuccessor::Ready
         ));
         assert_eq!(
             state.playback_clock_master(),

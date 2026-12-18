@@ -21,6 +21,8 @@
         "workers_joined": 1,
         "workers_started": 1
       },
+      "clap_port_preset_query_joined": true,
+      "native_audio_discovery_joined": true,
       "thumbnails": {
         "Ok": {
           "active_requests_remaining": 0,

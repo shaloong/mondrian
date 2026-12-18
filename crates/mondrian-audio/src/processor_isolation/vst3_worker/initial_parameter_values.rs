@@ -10,9 +10,11 @@ pub(super) struct InitialParameterFrame {
 }
 impl Vst3Worker {
     pub(super) fn service_first_parameter_values(&mut self) -> bool {
-        if self.initial_signal_phase != InitialSignalPhase::Unserviced {
-            return true;
-        }
+        let stopped = match self.initial_signal_phase {
+            InitialSignalPhase::Unserviced => false,
+            InitialSignalPhase::Reactivated { parameter_source_serviced: false } => true,
+            _ => return true,
+        };
         if self.last_end.is_some()
             || self.prepared_author_entry.is_some()
             || self.last_parameter_values.iter().any(Option::is_some)
@@ -23,7 +25,11 @@ impl Vst3Worker {
             return false;
         }
         // Also closes a zero-work initial window before native GUI is authorized.
-        self.initial_signal_phase = InitialSignalPhase::AwaitingFirstSignal;
+        self.initial_signal_phase = if stopped {
+            InitialSignalPhase::Reactivated { parameter_source_serviced: true }
+        } else {
+            InitialSignalPhase::AwaitingFirstSignal
+        };
         true
     }
 
@@ -59,18 +65,10 @@ impl Vst3Worker {
         let Some(cohort) = plugin.pending_restart_cohort() else {
             return false;
         };
-        if cohort.exhausted() || !matches!(cohort.flags().bits(), 0 | 4 | 20) {
-            return false;
-        }
-        let Ok(source) = plugin.editor_event_source_status() else {
+        let no_saved_references = self.payload.parameter_ids.is_empty();
+        let Ok(source) = plugin.initial_parameter_source(cohort, no_saved_references) else {
             return false;
         };
-        if source.failure().is_some()
-            || source.open_parameter_edits() != 0
-            || source.group_depth() != 0
-        {
-            return false;
-        }
         let admitted = &self.payload.parameters;
         if admitted.len() > MAX_PARAMETERS {
             return false;
@@ -98,14 +96,16 @@ impl Vst3Worker {
         }
         let (vector_bytes, com_payload_bytes) =
             self.native_lane.map_or((0, 0), |profile| profile.processor_input_storage());
-        plugin
-            .handoff_initial_parameter_input(
-                cohort,
-                source,
-                &observations.values[..writable],
-                InitialParameterStorage { vector_bytes, com_payload_bytes },
+        let values = &observations.values[..writable];
+        let grant = InitialParameterStorage { vector_bytes, com_payload_bytes };
+        if no_saved_references {
+            plugin.handoff_initial_parameter_input_without_saved_references(
+                cohort, source, values, grant,
             )
-            .is_ok()
+        } else {
+            plugin.handoff_initial_parameter_input(cohort, source, values, grant)
+        }
+        .is_ok()
     }
 }
 fn invalid_native_parameter() -> vst3_host::Error {
@@ -137,7 +137,7 @@ pub(super) fn visit_admitted_controller_values(
                 )
                 || observed.default_normalized().to_bits() != expected.default_normalized.to_bits()
                 || observed.step_count() != expected.step_count
-                || observed.flags() != expected.flags
+                || !expected.matches_native_flags(observed.flags())
                 || !observed.normalized().is_finite()
                 || !(0.0..=1.0).contains(&observed.normalized())
             {

@@ -581,20 +581,34 @@ fn check_zero_ports(plugin: &LivePlugin<'_>) {
 fn zero_input_variant_constant_carrier_literal_pcm_and_note_end_across_partitions() {
     let _serial = SERIAL.lock().unwrap();
     let before = DROPPED.load(Ordering::Acquire);
-    assert_eq!(unsafe { FACTORY.get_plugin_count.unwrap()(&FACTORY) }, 3);
-    assert_eq!(
-        unsafe { FACTORY.get_plugin_descriptor.unwrap()(&FACTORY, 0) },
-        &DESCRIPTOR as *const clap_plugin_descriptor
-    );
-    assert_eq!(
-        unsafe { FACTORY.get_plugin_descriptor.unwrap()(&FACTORY, 1) },
-        &ZERO_INPUT_DESCRIPTOR as *const clap_plugin_descriptor
-    );
-    assert_eq!(
-        unsafe { FACTORY.get_plugin_descriptor.unwrap()(&FACTORY, 2) },
-        &THREE_OUTPUTS_DESCRIPTOR as *const clap_plugin_descriptor
-    );
-    assert!(unsafe { FACTORY.get_plugin_descriptor.unwrap()(&FACTORY, 3) }.is_null());
+    let expected = [
+        &DESCRIPTOR,
+        &ZERO_INPUT_DESCRIPTOR,
+        &THREE_OUTPUTS_DESCRIPTOR,
+        &RESTART_DESCRIPTOR,
+        &MIXED_NOTE_INPUTS_DESCRIPTOR,
+        &MIDI1_INPUT_DESCRIPTOR,
+        &REMOVE_NOTE_INPUT_DESCRIPTOR,
+        &REORDER_NOTE_INPUTS_DESCRIPTOR,
+        &REPACK_NOTE_AND_AUDIO_PORTS_DESCRIPTOR,
+        &INSERT_UNADMITTED_NOTE_INPUT_DESCRIPTOR,
+        &INSERT_ADMITTED_NOTE_INPUT_DESCRIPTOR,
+        &SWITCH_NOTE_TO_MIDI1_DESCRIPTOR,
+        &INSERT_ADMITTED_NOTE_AND_AUDIO_DESCRIPTOR,
+        &SHRINK_NOTE_ENDS_DESCRIPTOR,
+        &GROW_NOTE_ENDS_DESCRIPTOR,
+        &SHRINK_NOTE_ENDS_ONLY_DESCRIPTOR,
+        &GROW_NOTE_ENDS_ONLY_DESCRIPTOR,
+    ];
+    let count = unsafe { FACTORY.get_plugin_count.unwrap()(&FACTORY) };
+    assert_eq!(count as usize, expected.len());
+    for (index, descriptor) in expected.into_iter().enumerate() {
+        assert_eq!(
+            unsafe { FACTORY.get_plugin_descriptor.unwrap()(&FACTORY, index as u32) },
+            descriptor as *const clap_plugin_descriptor
+        );
+    }
+    assert!(unsafe { FACTORY.get_plugin_descriptor.unwrap()(&FACTORY, count) }.is_null());
     // Independent literals: carrier1, port0 zero-velocity Held weight1/32,
     // gain1/2 and the original Off at2, then four release samples through5.
     let expected = [

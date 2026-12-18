@@ -12,24 +12,25 @@ use super::clap_audio_role::{ClapAudioRole, ClapAudioThreadGuard};
 #[cfg(test)]
 use super::clap_discovery::list_parameters;
 use super::clap_discovery::{
-    fingerprint_clap_binary, inspect_audio_ports, list_parameters_observed,
-    probe_clap_plugin_registration_with_names, probe_clap_plugin_registration_with_state,
-    validate_parameters, ParameterQueryCapture,
+    canonical_clap_binary, fingerprint_clap_binary, list_parameters_observed,
+    probe_clap_plugin_registration_with_names, validate_parameters, ParameterQueryCapture,
 };
+use super::clap_generated_notes::{ClapGeneratedOutputPort, GeneratedOutputRoster};
 use super::clap_main_services::{
     ClapHostMainThread, ClapNativeServicesOwner, ClapNativeServicesShared,
 };
+use super::clap_note_input_contract::NoteProcessingDirections;
 use super::clap_output_events::{ClapOutputEvents, ClapOutputOrigin};
-use super::clap_parameter_events::ClapInputEvents;
-use super::clap_signal_fields::ClapSignalFields;
+use super::clap_parameter_events::{ClapInputEvents, ClapParameterLane};
+use super::clap_project_state::ClapProjectState;
+use super::clap_signal_fields::{ClapProcessingActivity, ClapSignalFields};
 use super::native_request_cohort::{NativeRequestMarker, RecordedRequestCohort};
 #[cfg(test)]
 use super::probe_clap_plugin_registration;
 use super::{
-    scan_clap_library_descriptors, ClapPluginDescriptor, IsolatedAudioProcessorSpecResolver,
-    IsolatedAudioProcessorWorker, IsolatedAudioProcessorWorkerBlock,
-    IsolatedAudioProcessorWorkerFactory, IsolatedAudioProcessorWorkerPrepareRequest,
-    IsolatedAudioProcessorWorkerSpec,
+    ClapPluginDescriptor, IsolatedAudioProcessorSpecResolver, IsolatedAudioProcessorWorker,
+    IsolatedAudioProcessorWorkerBlock, IsolatedAudioProcessorWorkerFactory,
+    IsolatedAudioProcessorWorkerPrepareRequest, IsolatedAudioProcessorWorkerSpec,
 };
 use crate::{
     AudioProcessorAuxiliaryInputContract, AudioProcessorAuxiliaryOutputContract,
@@ -39,7 +40,7 @@ use clack_extensions::latency::PluginLatency;
 use clack_extensions::log::{HostLog, HostLogImpl, HostLogMessage};
 use clack_extensions::render::{PluginRender, RenderMode};
 use clack_extensions::state::PluginState;
-use clack_extensions::tail::{PluginTail, TailLength};
+use clack_extensions::tail::{HostTail, HostTailImpl, PluginTail, TailLength};
 use clack_extensions::thread_check::{HostThreadCheck, HostThreadCheckImpl};
 use clack_host::events::event_types::{ParamValueEvent, TransportEvent, TransportFlags};
 use clack_host::events::{EventFlags, EventHeader};
@@ -48,7 +49,9 @@ use clack_host::prelude::{
     PluginAudioProcessor, PluginEntry, PluginInstance, SharedHandler,
 };
 use clack_host::utils::{BeatTime, SecondsTime};
-use mondrian_core::{AudioProcessorInstanceId, AuthoringMap, ExactAutomationCurve};
+use mondrian_core::{
+    AudioChannelLayout, AudioProcessorInstanceId, AuthoringMap, ExactAutomationCurve,
+};
 use mondrian_timeline::audio::{
     AudioProcessorDefinitionRef, AudioProcessorInstance, AudioProcessorParameter,
     AudioProcessorParameterUiMetadata,
@@ -67,15 +70,19 @@ mod beat_position;
 mod native_author;
 #[path = "clap_worker/parameter_observations.rs"]
 mod parameter_observations;
-#[cfg(windows)]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 #[path = "clap_worker/static_parameters.rs"]
 mod static_parameters;
+
+#[cfg(test)]
+#[path = "clap_worker/parameter_capacity_tests.rs"]
+mod parameter_capacity_tests;
 
 pub(super) struct ClapHost;
 
 #[derive(Clone)]
 pub(super) struct ClapHostShared {
-    pub(super) note_input_enabled: bool,
+    pub(super) note_dialects: u32,
     restart_requested: Arc<NativeRequestMarker>,
     callback_requested: Arc<AtomicBool>,
     main_thread: ThreadId,
@@ -85,16 +92,16 @@ pub(super) struct ClapHostShared {
 
 impl ClapHostShared {
     pub(super) fn new() -> Self {
-        Self::new_mode(false)
+        Self::new_with_note_dialects(0)
     }
 
     pub(super) fn new_with_note_input() -> Self {
-        Self::new_mode(true)
+        Self::new_with_note_dialects(super::clap_note_input_contract::SUPPORTED_DIALECTS)
     }
 
-    fn new_mode(note_input_enabled: bool) -> Self {
+    pub(super) fn new_with_note_dialects(note_dialects: u32) -> Self {
         Self {
-            note_input_enabled,
+            note_dialects,
             restart_requested: Arc::new(NativeRequestMarker::new()),
             callback_requested: Arc::new(AtomicBool::new(false)),
             main_thread: thread::current().id(),
@@ -118,14 +125,14 @@ impl ClapHostShared {
     ) -> Result<(), AudioProcessorHostError> {
         for _ in 0..16 {
             if !self.callback_requested.swap(false, Ordering::AcqRel) {
-                return Ok(());
+                return super::clap_main_services::audio_port_revision(instance).map(|_| ());
             }
             instance.call_on_main_thread_callback();
         }
         // A request made by the last callback remains pending for the next
         // bounded main-thread tick. Continuous requests are legal; yielding
         // must neither consume that request nor classify it as a plugin fault.
-        Ok(())
+        super::clap_main_services::audio_port_revision(instance).map(|_| ())
     }
 
     // Read the existing bounded callback source without retiring requests.
@@ -147,6 +154,14 @@ impl ClapHostShared {
 
     pub(super) fn retire_restart_cohort(&self, expected: RecordedRequestCohort) -> bool {
         self.restart_requested.retire(expected)
+    }
+
+    fn request_restart(&self) {
+        self.restart_requested.record(1);
+    }
+
+    fn request_callback(&self) {
+        self.callback_requested.store(true, Ordering::Release);
     }
 }
 
@@ -183,16 +198,70 @@ pub(super) fn configure_render_mode(
         .map_err(|error| unavailable(format!("CLAP render mode was declined: {error}")))
 }
 
-impl SharedHandler<'_> for ClapHostShared {
-    fn request_restart(&self) {
-        self.restart_requested.record(1);
+/// Activate the observed port geometry and read that activation's latency.
+pub(super) fn activate_clap(
+    instance: &mut PluginInstance<ClapHost>,
+    configuration: PluginAudioConfiguration,
+    port_revision: u64,
+    operation: &str,
+) -> Result<(PluginAudioProcessor<ClapHost>, u32), AudioProcessorHostError> {
+    use super::clap_main_services::audio_port_revision;
+    if audio_port_revision(instance)? != port_revision {
+        return Err(invalid(
+            "CLAP audio ports changed after scan and before activation",
+        ));
     }
-
-    fn request_process(&self) {}
-
-    fn request_callback(&self) {
-        self.callback_requested.store(true, Ordering::Release);
+    instance.access_shared_handler(|host| -> Result<(), AudioProcessorHostError> {
+        host.services.validate_latency_notification()?;
+        host.services.activating.store(true, Ordering::Release);
+        Ok(())
+    })?;
+    let stopped = instance.activate(|_, _| (), configuration);
+    instance.access_shared_handler(|host| {
+        host.services.activating.store(false, Ordering::Release);
+    });
+    let stopped = stopped.map_err(|error| unavailable(format!("{operation} failed: {error}")))?;
+    instance.access_shared_handler(|host| host.services.active.store(true, Ordering::Release));
+    let sealed = (|| {
+        if audio_port_revision(instance)? != port_revision {
+            return Err(invalid("CLAP audio ports changed during activation"));
+        }
+        instance.access_shared_handler(|host| host.services.validate_latency_notification())?;
+        let handle = instance.plugin_handle();
+        let latency = handle
+            .get_extension::<PluginLatency>()
+            .map(|extension| extension.get(&handle))
+            .unwrap_or(0);
+        instance.access_shared_handler(|host| host.services.validate_latency_notification())?;
+        Ok(latency)
+    })();
+    match sealed {
+        Ok(latency) => Ok((stopped.into(), latency)),
+        Err(error) => {
+            drop(stopped);
+            deactivate_clap(instance).map_err(|cleanup| {
+                unavailable(format!("{error}; CLAP deactivate failed: {cleanup}"))
+            })?;
+            Err(error)
+        }
     }
+}
+
+// Note and audio port changes may be reported from deactivate itself.
+// Publishing the inactive state still requires the native transition to finish.
+pub(super) fn deactivate_clap(
+    instance: &mut PluginInstance<ClapHost>,
+) -> Result<(), clack_host::plugin::PluginInstanceError> {
+    instance
+        .access_shared_handler(|host| host.services.deactivating.store(true, Ordering::Release));
+    let result = instance.try_deactivate();
+    instance.access_shared_handler(|host| {
+        if result.is_ok() {
+            host.services.active.store(false, Ordering::Release);
+        }
+        host.services.deactivating.store(false, Ordering::Release);
+    });
+    result
 }
 
 impl HostHandlers for ClapHost {
@@ -201,13 +270,21 @@ impl HostHandlers for ClapHost {
     type AudioProcessor<'a> = ();
 
     fn declare_extensions(builder: &mut HostExtensions<Self>, shared: &Self::Shared<'_>) {
-        builder.register::<HostThreadCheck>().register::<HostLog>();
-        if shared.control.note_input_enabled {
+        builder
+            .register::<HostThreadCheck>()
+            .register::<HostLog>()
+            .register::<super::clap_main_services::ClapHostLatency>()
+            .register::<super::clap_main_services::ClapHostAudioPortRescan>()
+            .register::<super::clap_main_services::ClapHostSurround>();
+        builder.register::<HostTail>();
+        if shared.control.note_dialects != 0 {
             // One same-ID raw/shared table, never also legacy HostNotePorts.
             builder.register::<clack_extensions::note_ports::HostNotePortsRaw>();
         }
-        #[cfg(windows)]
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         builder.register::<clack_extensions::gui::HostGui>();
+        #[cfg(unix)]
+        builder.register::<clack_extensions::posix_fd::HostPosixFd>();
         builder
             .register::<clack_extensions::timer::HostTimer>()
             .register::<clack_extensions::params::HostParams>()
@@ -251,9 +328,12 @@ impl ClapHostShared {
 }
 
 impl<'a> SharedHandler<'a> for ClapNativeHostShared {
+    #[cfg(unix)]
     fn initializing(&self, handle: clack_host::prelude::InitializingPluginHandle<'a>) {
-        self.services.timer_available.store(
-            handle.get_extension::<clack_extensions::timer::PluginTimer>().is_some(),
+        self.services.posix_fd_available.store(
+            handle
+                .get_extension::<clack_extensions::posix_fd::PluginPosixFd>()
+                .is_some_and(|extension| extension.has_callback_during_initialization(&handle)),
             Ordering::Release,
         );
     }
@@ -261,7 +341,7 @@ impl<'a> SharedHandler<'a> for ClapNativeHostShared {
         self.control.request_restart();
     }
     fn request_process(&self) {
-        self.control.request_process();
+        self.services.process_requested.store(true, Ordering::Release);
     }
     fn request_callback(&self) {
         self.control.request_callback();
@@ -273,6 +353,15 @@ impl HostThreadCheckImpl for ClapNativeHostShared {
     }
     fn is_audio_thread(&self) -> bool {
         self.control.is_audio_thread()
+    }
+}
+impl HostTailImpl for ClapNativeHostShared {
+    fn changed(&self) {
+        if self.control.is_audio_thread() && self.services.active.load(Ordering::Acquire) {
+            self.services.tail_changed.store(true, Ordering::Release);
+        } else {
+            self.services.wrong_thread.store(true, Ordering::Release);
+        }
     }
 }
 impl HostLogImpl for ClapNativeHostShared {
@@ -290,14 +379,41 @@ pub struct ClapAudioProcessorWorkerFactory;
 #[serde(rename_all = "snake_case")]
 pub enum ClapMainAudioInput {
     Absent,
+    /// The native Main input has the render layout.
     Present,
+    /// The native Main input receives a standard conversion from the render layout.
+    Converted(AudioChannelLayout),
 }
 
 impl ClapMainAudioInput {
     pub(super) fn port_offset(self) -> usize {
         match self {
             Self::Absent => 0,
-            Self::Present => 1,
+            Self::Present | Self::Converted(_) => 1,
+        }
+    }
+
+    pub(crate) fn from_layout(
+        render: AudioChannelLayout,
+        input: AudioChannelLayout,
+    ) -> Option<Self> {
+        if input == render {
+            Some(Self::Present)
+        } else if matches!(input, AudioChannelLayout::Mono | AudioChannelLayout::Stereo)
+            && mondrian_core::AudioChannelMixMatrix::supports_standard(render, input)
+        {
+            Some(Self::Converted(input))
+        } else {
+            None
+        }
+    }
+
+    /// Exact native Main input layout under the current render contract, if present.
+    pub fn layout(self, render: AudioChannelLayout) -> Option<AudioChannelLayout> {
+        match self {
+            Self::Absent => None,
+            Self::Present => Some(render),
+            Self::Converted(input) => Some(input),
         }
     }
 
@@ -336,8 +452,8 @@ pub struct ClapPluginRegistration {
     pub parameters: Vec<super::ClapParameterDescriptor>,
     /// Actual native main-input presence captured from this restored instance.
     pub main_audio_input: ClapMainAudioInput,
-    /// Stable native identity of output index zero.
-    pub main_audio_output_id: u32,
+    /// Stable native identity of output index zero, absent for a Note-only processor.
+    pub main_audio_output_id: Option<u32>,
     /// Ordered additional native outputs, including currently unrouted ports.
     pub auxiliary_outputs: AudioProcessorAuxiliaryOutputContract,
     /// Ordered auxiliary inputs captured after restoring the occurrence state.
@@ -389,8 +505,27 @@ impl InstalledClapAudioProcessorSpecResolver {
         &self,
         library_path: PathBuf,
     ) -> Result<Vec<ClapPluginDescriptor>, AudioProcessorHostError> {
-        let selected_path = std::fs::canonicalize(&library_path)
-            .map_err(|error| unavailable(format!("CLAP library is unavailable: {error}")))?;
+        self.install(library_path, false, None)
+    }
+
+    /// Publish descriptors from background discovery. A standard-location
+    /// scan keeps existing providers, while explicit restoration uses strict IDs.
+    pub fn install_discovered_library(
+        &self,
+        library_path: PathBuf,
+        keep_existing: bool,
+        cancellation: &mondrian_core::ExecutionCancellationToken,
+    ) -> Result<Vec<ClapPluginDescriptor>, AudioProcessorHostError> {
+        self.install(library_path, keep_existing, Some(cancellation))
+    }
+
+    fn install(
+        &self,
+        library_path: PathBuf,
+        keep_existing: bool,
+        cancellation: Option<&mondrian_core::ExecutionCancellationToken>,
+    ) -> Result<Vec<ClapPluginDescriptor>, AudioProcessorHostError> {
+        let selected_path = canonical_clap_binary(&library_path)?;
         let selected_fingerprint = fingerprint_clap_binary(&selected_path)?;
         let helper_executable = self
             .catalog
@@ -398,25 +533,27 @@ impl InstalledClapAudioProcessorSpecResolver {
             .map_err(|_| unavailable("CLAP catalog lock is poisoned"))?
             .helper_executable
             .clone();
-        let discovered = DiscoveredClapAudioProcessorSpecResolver::discover(
+        let mut discovered = DiscoveredClapAudioProcessorSpecResolver::discover_cancellable(
             helper_executable,
             [selected_path.clone()],
+            cancellation,
         )?;
         if fingerprint_clap_binary(&selected_path)? != selected_fingerprint {
             return Err(unavailable("CLAP binary changed during installation"));
         }
         let mut catalog =
             self.catalog.write().map_err(|_| unavailable("CLAP catalog lock is poisoned"))?;
-        for plugin_id in discovered.plugins.keys() {
-            if catalog
-                .plugins
-                .get(plugin_id)
-                .is_some_and(|(_, path, _)| path != &selected_path)
-            {
-                return Err(invalid(format!(
-                    "CLAP plugin ID {plugin_id} is already supplied by another library"
-                )));
-            }
+        if cancellation.is_some_and(|token| token.is_canceled()) {
+            return Err(unavailable("CLAP discovery canceled"));
+        }
+        let supplied_elsewhere =
+            |id: &str| catalog.plugins.get(id).is_some_and(|(_, path, _)| path != &selected_path);
+        if keep_existing {
+            discovered.plugins.retain(|id, _| !supplied_elsewhere(id));
+        } else if let Some(id) = discovered.plugins.keys().find(|id| supplied_elsewhere(id)) {
+            return Err(invalid(format!(
+                "CLAP plugin ID {id} is already supplied by another library"
+            )));
         }
         catalog.plugins.retain(|_, (_, path, _)| path != &selected_path);
         let descriptors = discovered
@@ -440,6 +577,36 @@ impl InstalledClapAudioProcessorSpecResolver {
             .collect())
     }
 
+    /// Query one chosen plug-in in a supervised child without holding the catalog lock.
+    pub fn audio_port_presets(
+        &self,
+        plugin_id: &str,
+        channel_layout: AudioChannelLayout,
+        cancellation: &mondrian_core::ExecutionCancellationToken,
+    ) -> Result<Vec<super::clap_discovery::ClapAudioPortPreset>, AudioProcessorHostError> {
+        let (helper_executable, library_path, fingerprint) = {
+            let catalog =
+                self.catalog.read().map_err(|_| unavailable("CLAP catalog lock is poisoned"))?;
+            let (_, library_path, fingerprint) = catalog
+                .plugins
+                .get(plugin_id)
+                .ok_or_else(|| unavailable(format!("CLAP plugin {plugin_id} is not installed")))?;
+            (
+                catalog.helper_executable.clone(),
+                library_path.clone(),
+                *fingerprint,
+            )
+        };
+        super::clap_discovery::query_audio_port_presets(
+            &helper_executable,
+            &library_path,
+            plugin_id,
+            fingerprint,
+            channel_layout,
+            cancellation,
+        )
+    }
+
     /// Capture an author instance from one currently selected definition.
     pub fn create_instance(
         &self,
@@ -447,12 +614,28 @@ impl InstalledClapAudioProcessorSpecResolver {
         render_contract: crate::AudioRenderContract,
         state: Option<Vec<u8>>,
     ) -> Result<AudioProcessorInstance, AudioProcessorHostError> {
+        self.create_instance_with_port_configuration(plugin_id, render_contract, state, None)
+    }
+
+    /// Capture an instance using the offered configuration for this binary.
+    pub fn create_instance_with_port_configuration(
+        &self,
+        plugin_id: &str,
+        render_contract: crate::AudioRenderContract,
+        state: Option<Vec<u8>>,
+        selection: Option<mondrian_timeline::audio::ClapAudioPortConfigurationSelection>,
+    ) -> Result<AudioProcessorInstance, AudioProcessorHostError> {
         let snapshot = self
             .catalog
             .read()
             .map_err(|_| unavailable("CLAP catalog lock is poisoned"))?
             .clone();
-        snapshot.create_instance(plugin_id, render_contract, state)
+        snapshot.create_instance_with_port_configuration(
+            plugin_id,
+            render_contract,
+            state,
+            selection,
+        )
     }
 }
 
@@ -483,15 +666,26 @@ impl DiscoveredClapAudioProcessorSpecResolver {
         helper_executable: PathBuf,
         libraries: impl IntoIterator<Item = PathBuf>,
     ) -> Result<Self, AudioProcessorHostError> {
+        Self::discover_cancellable(helper_executable, libraries, None)
+    }
+
+    fn discover_cancellable(
+        helper_executable: PathBuf,
+        libraries: impl IntoIterator<Item = PathBuf>,
+        cancellation: Option<&mondrian_core::ExecutionCancellationToken>,
+    ) -> Result<Self, AudioProcessorHostError> {
         if !helper_executable.is_absolute() {
             return Err(invalid("CLAP helper executable must be absolute"));
         }
         let mut plugins = BTreeMap::new();
         for library in libraries {
-            let path = std::fs::canonicalize(&library)
-                .map_err(|error| unavailable(format!("CLAP library is unavailable: {error}")))?;
+            let path = canonical_clap_binary(&library)?;
             let fingerprint = fingerprint_clap_binary(&path)?;
-            let descriptors = scan_clap_library_descriptors(&helper_executable, &path)?;
+            let descriptors = super::clap_discovery::scan_clap_library_descriptors_cancellable(
+                &helper_executable,
+                &path,
+                cancellation,
+            )?;
             if fingerprint_clap_binary(&path)? != fingerprint {
                 return Err(unavailable(
                     "CLAP binary changed during descriptor discovery",
@@ -529,30 +723,53 @@ impl DiscoveredClapAudioProcessorSpecResolver {
         render_contract: crate::AudioRenderContract,
         state: Option<Vec<u8>>,
     ) -> Result<AudioProcessorInstance, AudioProcessorHostError> {
+        self.create_instance_with_port_configuration(plugin_id, render_contract, state, None)
+    }
+
+    fn create_instance_with_port_configuration(
+        &self,
+        plugin_id: &str,
+        render_contract: crate::AudioRenderContract,
+        state: Option<Vec<u8>>,
+        selection: Option<mondrian_timeline::audio::ClapAudioPortConfigurationSelection>,
+    ) -> Result<AudioProcessorInstance, AudioProcessorHostError> {
         let (_, library_path, fingerprint) = self
             .plugins
             .get(plugin_id)
             .ok_or_else(|| unavailable(format!("CLAP plugin {plugin_id} is not installed")))?;
-        let (registration, captured_state) = probe_clap_plugin_registration_with_state(
+        if selection.is_some_and(|choice| choice.binary_sha256 != *fingerprint) {
+            return Err(invalid(
+                "CLAP configuration belongs to a different binary revision",
+            ));
+        }
+        let audio_port_config = selection.map(|choice| choice.id);
+        let probe = probe_clap_plugin_registration_with_names(
             &self.helper_executable,
             library_path,
             plugin_id,
             render_contract,
             state.as_deref(),
             state.is_none(),
+            selection,
+            None,
         )?;
-        if registration.binary_sha256 != *fingerprint {
+        if probe.registration.binary_sha256 != *fingerprint {
             return Err(unavailable(
                 "CLAP binary changed after descriptor discovery",
             ));
         }
-        author_instance_from_probe(registration, state.or(captured_state))
+        author_instance_from_probe(
+            probe.registration,
+            state.or(probe.captured_state),
+            audio_port_config,
+        )
     }
 }
 
 fn author_instance_from_probe(
     registration: ClapPluginRegistration,
     opaque_state: Option<Vec<u8>>,
+    audio_port_config: Option<u32>,
 ) -> Result<AudioProcessorInstance, AudioProcessorHostError> {
     validate_parameters(&registration.parameters)?;
     let mut parameters = AuthoringMap::new();
@@ -588,6 +805,7 @@ fn author_instance_from_probe(
         definition: AudioProcessorDefinitionRef::Clap {
             plugin_id: registration.plugin_id,
             schema_version: 1,
+            audio_port_config,
             binary_sha256: Some(registration.binary_sha256),
         },
         bypassed: false,
@@ -607,7 +825,10 @@ impl IsolatedAudioProcessorSpecResolver for DiscoveredClapAudioProcessorSpecReso
         &self,
         request: AudioProcessorPrepareRequest<'_>,
     ) -> Result<IsolatedAudioProcessorWorkerSpec, AudioProcessorHostError> {
-        let AudioProcessorDefinitionRef::Clap { plugin_id, .. } = request.definition() else {
+        let AudioProcessorDefinitionRef::Clap {
+            plugin_id, audio_port_config, binary_sha256, ..
+        } = request.definition()
+        else {
             return Err(unavailable(
                 "only CLAP definitions are handled by this resolver",
             ));
@@ -616,13 +837,35 @@ impl IsolatedAudioProcessorSpecResolver for DiscoveredClapAudioProcessorSpecReso
             .plugins
             .get(plugin_id)
             .ok_or_else(|| unavailable(format!("CLAP plugin {plugin_id} is not installed")))?;
-        if request.note_input_requested() {
+        if audio_port_config.is_some() && binary_sha256.as_ref() != Some(fingerprint) {
+            return Err(invalid(
+                "CLAP audio configuration requires the authored binary revision",
+            ));
+        }
+        let selection = audio_port_config.map(|id| {
+            mondrian_timeline::audio::ClapAudioPortConfigurationSelection {
+                id,
+                binary_sha256: *fingerprint,
+            }
+        });
+        let directions = match (
+            request.note_input_requested(),
+            request.generated_note_capacity() != 0,
+        ) {
+            (true, true) => Some(NoteProcessingDirections::Both),
+            (true, false) => Some(NoteProcessingDirections::Input),
+            (false, true) => Some(NoteProcessingDirections::Output),
+            (false, false) => None,
+        };
+        if let Some(directions) = directions {
             let offer = super::clap_discovery::probe_clap_note_processing_offer_with_native_child_settlement(
                 &self.helper_executable,
                 library_path,
                 plugin_id,
                 request.render_contract(),
                 request.opaque_state(),
+                directions,
+                selection,
                 request.native_child_settlement_registrar(),
             )?;
             if offer.notes.binary_sha256 != *fingerprint {
@@ -664,8 +907,9 @@ impl IsolatedAudioProcessorSpecResolver for DiscoveredClapAudioProcessorSpecReso
                 &registration,
                 request,
                 offer.notes.contract,
+                offer.generated_outputs,
             )?
-            .with_native_probe_input_names(offer.input_names);
+            .with_native_probe_input_names(offer.main_input_name, offer.input_names);
         }
         let probe = probe_clap_plugin_registration_with_names(
             &self.helper_executable,
@@ -674,6 +918,7 @@ impl IsolatedAudioProcessorSpecResolver for DiscoveredClapAudioProcessorSpecReso
             request.render_contract(),
             request.opaque_state(),
             false,
+            selection,
             request.native_child_settlement_registrar(),
         )?;
         if probe.registration.binary_sha256 != *fingerprint {
@@ -683,7 +928,7 @@ impl IsolatedAudioProcessorSpecResolver for DiscoveredClapAudioProcessorSpecReso
         }
         ClapAudioProcessorSpecResolver::new(self.helper_executable.clone(), [probe.registration])?
             .resolve(request)?
-            .with_native_probe_input_names(probe.input_names)
+            .with_native_probe_input_names(probe.main_input_name, probe.input_names)
     }
 }
 
@@ -704,17 +949,12 @@ impl ClapAudioProcessorSpecResolver {
                 || plugin.binary_sha256 == [0; 32]
                 || !plugin.execution_contract.requires_state_entry()
                 || validate_parameters(&plugin.parameters).is_err()
-                || plugin.main_audio_input.validate(&plugin.auxiliary_inputs).is_err()
-                || super::clap_discovery::validate_audio_outputs(
+                || super::clap_discovery::validate_audio_geometry(
+                    plugin.main_audio_input,
+                    &plugin.auxiliary_inputs,
                     plugin.main_audio_output_id,
                     &plugin.auxiliary_outputs,
-                    plugin
-                        .auxiliary_outputs
-                        .buses
-                        .first()
-                        .map_or(mondrian_core::AudioChannelLayout::Stereo, |bus| {
-                            bus.channel_layout
-                        }),
+                    plugin.execution_contract.algorithmic_latency_frames(),
                 )
                 .is_err()
                 || by_id.insert(plugin.plugin_id.clone(), plugin).is_some()
@@ -757,6 +997,7 @@ impl IsolatedAudioProcessorSpecResolver for ClapAudioProcessorSpecResolver {
             plugin,
             request,
             crate::AudioProcessorNoteInputContract::default(),
+            Vec::new(),
         )
     }
 }
@@ -768,9 +1009,14 @@ fn resolve_clap_registration(
     plugin: &ClapPluginRegistration,
     request: AudioProcessorPrepareRequest<'_>,
     notes: crate::AudioProcessorNoteInputContract,
+    generated_outputs: Vec<ClapGeneratedOutputPort>,
 ) -> Result<IsolatedAudioProcessorWorkerSpec, AudioProcessorHostError> {
-    let AudioProcessorDefinitionRef::Clap { plugin_id, schema_version, binary_sha256 } =
-        request.definition()
+    let AudioProcessorDefinitionRef::Clap {
+        plugin_id,
+        schema_version,
+        binary_sha256,
+        audio_port_config,
+    } = request.definition()
     else {
         return Err(unavailable(
             "only CLAP definitions are handled by this registry",
@@ -779,12 +1025,25 @@ fn resolve_clap_registration(
     if *schema_version != 1 {
         return Err(unavailable("CLAP definition schema version is unsupported"));
     }
-    super::clap_note_input_contract::validate_clap_contract(&notes)?;
-    plugin.main_audio_input.validate(&plugin.auxiliary_inputs)?;
-    super::clap_discovery::validate_audio_outputs(
+    if request.generated_note_capacity() != 0 && generated_outputs.is_empty() {
+        return Err(unavailable(
+            "CLAP registry has no same-instance Note output offer",
+        ));
+    }
+    let generated_note_output = super::clap_generated_notes::output_contract(
+        &generated_outputs,
+        request.generated_note_capacity(),
+    )?;
+    super::clap_note_input_contract::validate_clap_completion(
+        &notes,
+        plugin.main_audio_output_id.is_none(),
+    )?;
+    super::clap_discovery::validate_audio_geometry(
+        plugin.main_audio_input,
+        &plugin.auxiliary_inputs,
         plugin.main_audio_output_id,
         &plugin.auxiliary_outputs,
-        request.render_contract().channel_layout,
+        plugin.execution_contract.algorithmic_latency_frames(),
     )?;
     if request.note_input_requested() && notes.ports.is_empty() {
         return Err(invalid(
@@ -806,6 +1065,7 @@ fn resolve_clap_registration(
     }
     let mut parameter_ids = Vec::with_capacity(request.parameters().len());
     let mut clap_parameter_ids = Vec::with_capacity(request.parameters().len());
+    let mut note_modulation_lanes = Vec::new();
     for (parameter_id, parameter) in request.parameters() {
         let descriptor = plugin
             .parameters
@@ -817,6 +1077,11 @@ fn resolve_clap_registration(
                 "authored CLAP parameter contract differs from the plugin",
             ));
         }
+        if request.note_input_requested() && descriptor.per_note_modulation {
+            note_modulation_lanes.push(u16::try_from(parameter_ids.len()).map_err(|_| {
+                invalid("CLAP Note modulation lane exceeds the representable extent")
+            })?);
+        }
         parameter_ids.push(parameter_id.clone());
         clap_parameter_ids.push(descriptor.id);
     }
@@ -824,12 +1089,14 @@ fn resolve_clap_registration(
         library_path: plugin.library_path.clone(),
         plugin_id: plugin.plugin_id.clone(),
         binary_sha256: plugin.binary_sha256,
+        audio_port_config: *audio_port_config,
         main_audio_input: plugin.main_audio_input,
         main_audio_output_id: plugin.main_audio_output_id,
         auxiliary_outputs: super::protocol::outputs_to_wire(&plugin.auxiliary_outputs),
         state: request.opaque_state().map(ToOwned::to_owned),
         parameters: plugin.parameters.clone(),
         parameter_ids: clap_parameter_ids,
+        generated_outputs,
     })
     .map_err(|error| invalid(format!("CLAP worker payload encoding failed: {error}")))?;
     let note_owner_reservation = if notes.ports.is_empty() {
@@ -837,20 +1104,27 @@ fn resolve_clap_registration(
     } else {
         note_source_reservation_bytes(plugin.parameters.len(), &notes)?
     };
+    let parameter_event_capacity = parameter_input_capacity(request.parameter_event_capacity()?)?;
+    let transport_event_capacity = request.prepared_musical_timeline().map_or(0, |timeline| {
+        timeline.maximum_interior_changes(request.render_contract().max_block_frames)
+    });
     IsolatedAudioProcessorWorkerSpec::new(
         helper_executable.to_path_buf(),
         payload,
         plugin.execution_contract.with_additional_session_scratch_bytes(
             note_owner_reservation
-                .checked_add(ClapInputEvents::reservation_bytes(
-                    parameter_input_capacity(request.render_contract(), parameter_ids.len())?,
+                .checked_add(ClapInputEvents::reservation_with_transport(
+                    parameter_event_capacity,
                     notes.limits.input_events,
+                    parameter_ids.len(),
+                    transport_event_capacity,
                 )?)
                 .and_then(|bytes| {
                     bytes.checked_add(
                         clap_audio_storage_reservation(
                             request.render_contract(),
                             plugin.main_audio_input,
+                            plugin.main_audio_output_id.is_some(),
                             &plugin.auxiliary_inputs,
                             &plugin.auxiliary_outputs,
                         )
@@ -863,10 +1137,13 @@ fn resolve_clap_registration(
         parameter_ids,
         request.render_contract(),
     )?
-    .with_musical_time_reference(request.musical_time_reference())?
+    .with_parameter_event_capacity(parameter_event_capacity)?
+    .with_prepared_musical_timeline(request.prepared_musical_timeline())?
     .with_auxiliary_output_contract(plugin.auxiliary_outputs.clone())?
     .with_native_worker_lane_resources(clap_native_worker_lane_profile()?)
-    .with_note_input_contract(notes)
+    .with_note_input_contract(notes)?
+    .with_note_modulation_lanes(note_modulation_lanes)
+    .with_generated_note_output(generated_note_output)
 }
 
 // The concrete preparation codec remains the only interpreter for this format.
@@ -875,7 +1152,7 @@ pub(super) fn payload_with_configuration_seed(
     payload: &[u8],
     configuration: &[u8],
 ) -> Result<Vec<u8>, AudioProcessorHostError> {
-    if configuration.len() > super::MAX_CONTROL_FRAME_BYTES / 2 {
+    if configuration.len() > crate::NATIVE_AUDIO_AUTHOR_CONFIGURATION_BYTES {
         return Err(invalid(
             "native configuration seed exceeds the existing state limit",
         ));
@@ -914,17 +1191,32 @@ struct ClapRepreparePayload<'a> {
     plugin_id: &'a serde_json::value::RawValue,
     #[serde(borrow)]
     binary_sha256: &'a serde_json::value::RawValue,
+    #[serde(default)]
+    audio_port_config: Option<u32>,
     #[serde(default, borrow)]
     state: Option<&'a serde_json::value::RawValue>,
     #[serde(borrow)]
     parameters: &'a serde_json::value::RawValue,
     #[serde(borrow)]
     parameter_ids: &'a serde_json::value::RawValue,
+    #[serde(borrow)]
+    generated_outputs: &'a serde_json::value::RawValue,
+}
+
+/// Compare the admitted payload's serialized state without materializing
+/// a second opaque state owner. A malformed or absent state cannot match.
+pub(super) fn payload_matches_configuration(payload: &[u8], configuration: &[u8]) -> bool {
+    let Ok(decoded) = serde_json::from_slice::<ClapRepreparePayload<'_>>(payload) else {
+        return false;
+    };
+    decoded
+        .state
+        .is_some_and(|state| super::native_state_json::matches_json(state, configuration))
 }
 
 // A requested-layout envelope for the pinned serde_json raw scanner's scratch,
 // escaped field keys and cold single-layer Display errors, not heap telemetry.
-// 1024 covers these nine static field names and fixed error prefixes. Raw nested
+// 1024 covers the static field names and fixed error prefixes. Raw nested
 // values are skipped iteratively (including numbers), not decoded to containers.
 pub(super) fn reprepare_codec_bound(payload_bytes: usize) -> Option<usize> {
     if payload_bytes > super::MAX_CONTROL_FRAME_BYTES / 2 {
@@ -936,26 +1228,30 @@ pub(super) fn reprepare_codec_bound(payload_bytes: usize) -> Option<usize> {
 pub(super) fn reprepare_payload_output_bound(
     payload_bytes: usize,
     configuration_bytes: usize,
+    replacement_outputs: usize,
 ) -> Option<usize> {
     reprepare_codec_bound(payload_bytes)?;
-    if configuration_bytes > super::MAX_CONTROL_FRAME_BYTES / 2 {
-        return None;
-    }
-    configuration_bytes
-        .checked_mul(4)?
+    super::native_state_json::encoded_len(configuration_bytes)?
         .checked_add(payload_bytes)?
+        // One canonical key, field names, layout tag and JSON delimiters per output.
+        .checked_add(replacement_outputs.checked_mul(96)?)?
         .checked_add(1024)
 }
 
 pub(super) fn payload_with_reprepare_configuration(
     payload: &[u8],
     configuration: &[u8],
+    outputs: Option<&AudioProcessorAuxiliaryOutputContract>,
     report_peak: &mut dyn FnMut(usize),
 ) -> Result<Vec<u8>, AudioProcessorHostError> {
     let codec = reprepare_codec_bound(payload.len())
         .ok_or_else(|| invalid("retained CLAP metadata exceeds the raw codec bound"))?;
-    reprepare_payload_output_bound(payload.len(), configuration.len())
-        .ok_or_else(|| invalid("retained CLAP configuration exceeds the raw codec bound"))?;
+    reprepare_payload_output_bound(
+        payload.len(),
+        configuration.len(),
+        outputs.map_or(0, |c| c.buses.len()),
+    )
+    .ok_or_else(|| invalid("retained CLAP configuration exceeds the raw codec bound"))?;
     report_peak(codec);
     if payload.iter().copied().find(|b| !matches!(b, b' ' | b'\n' | b'\r' | b'\t')) != Some(b'{') {
         return Err(invalid("retained CLAP metadata must be a JSON object"));
@@ -964,30 +1260,67 @@ pub(super) fn payload_with_reprepare_configuration(
         .map_err(|error| invalid(format!("invalid retained CLAP metadata: {error}")))?;
     // Missing/null old state is allowed by the original schema. Its raw bytes
     // are borrowed only; no old state Vec is decoded just to discard it.
-    let _old_state = view.state;
+    if let Some(old_state) = view.state {
+        super::native_state_json::validate_json(old_state)
+            .map_err(|error| invalid(format!("invalid retained CLAP state: {error}")))?;
+    }
     struct Replacement<'a, 'b> {
         metadata: &'a ClapRepreparePayload<'b>,
         state: &'a [u8],
+        outputs: Option<&'a AudioProcessorAuxiliaryOutputContract>,
+    }
+
+    struct OutputBuses<'a>(&'a AudioProcessorAuxiliaryOutputContract);
+
+    impl Serialize for OutputBuses<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeSeq;
+            #[derive(Serialize)]
+            struct Bus<'a> {
+                bus_key: &'a str,
+                channel_layout: mondrian_core::AudioChannelLayout,
+            }
+            let mut list = serializer.serialize_seq(Some(self.0.buses.len()))?;
+            for bus in &self.0.buses {
+                list.serialize_element(&Bus {
+                    bus_key: &bus.bus_key,
+                    channel_layout: bus.channel_layout,
+                })?;
+            }
+            list.end()
+        }
     }
     impl Serialize for Replacement<'_, '_> {
         fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
             use serde::ser::SerializeStruct;
             let v = self.metadata;
-            let mut object = serializer.serialize_struct("ClapPayload", 9)?;
+            let mut object = serializer.serialize_struct(
+                "ClapPayload",
+                10 + usize::from(v.audio_port_config.is_some()),
+            )?;
             object.serialize_field("main_audio_input", v.main_audio_input)?;
             object.serialize_field("main_audio_output_id", v.main_audio_output_id)?;
-            object.serialize_field("auxiliary_outputs", v.auxiliary_outputs)?;
+            match self.outputs {
+                Some(outputs) => {
+                    object.serialize_field("auxiliary_outputs", &OutputBuses(outputs))?
+                }
+                None => object.serialize_field("auxiliary_outputs", v.auxiliary_outputs)?,
+            }
             object.serialize_field("library_path", v.library_path)?;
             object.serialize_field("plugin_id", v.plugin_id)?;
             object.serialize_field("binary_sha256", v.binary_sha256)?;
-            object.serialize_field("state", &self.state)?;
+            if let Some(id) = v.audio_port_config {
+                object.serialize_field("audio_port_config", &id)?;
+            }
+            object.serialize_field("state", &super::native_state_json::StateBytes(self.state))?;
             object.serialize_field("parameters", v.parameters)?;
             object.serialize_field("parameter_ids", v.parameter_ids)?;
+            object.serialize_field("generated_outputs", v.generated_outputs)?;
             object.end()
         }
     }
     super::encode_native_configuration_payload_observed(
-        &Replacement { metadata: &view, state: configuration },
+        &Replacement { metadata: &view, state: configuration, outputs },
         &mut |capacity| report_peak(codec.saturating_add(capacity)),
     )
 }
@@ -996,15 +1329,19 @@ pub(super) fn payload_with_reprepare_configuration(
 #[serde(deny_unknown_fields)]
 struct ClapPayload {
     main_audio_input: ClapMainAudioInput,
-    main_audio_output_id: u32,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    main_audio_output_id: Option<u32>,
     auxiliary_outputs: Vec<super::protocol::AuxiliaryBusWire>,
     library_path: PathBuf,
     plugin_id: String,
     binary_sha256: [u8; 32],
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audio_port_config: Option<u32>,
+    #[serde(default, with = "super::native_state_json")]
     state: Option<Vec<u8>>,
     parameters: Vec<super::ClapParameterDescriptor>,
     parameter_ids: Vec<u32>,
+    generated_outputs: Vec<ClapGeneratedOutputPort>,
 }
 
 // Context only: this does not attribute the invalid descriptor to its writer.
@@ -1048,12 +1385,13 @@ impl IsolatedAudioProcessorWorkerFactory for ClapAudioProcessorWorkerFactory {
                 "CLAP library path must be absolute and plugin ID nonempty",
             ));
         }
-        payload.main_audio_input.validate(request.auxiliary_inputs())?;
         let outputs = super::protocol::outputs_from_wire(payload.auxiliary_outputs.clone());
-        super::clap_discovery::validate_audio_outputs(
+        super::clap_discovery::validate_audio_geometry(
+            payload.main_audio_input,
+            request.auxiliary_inputs(),
             payload.main_audio_output_id,
             &outputs,
-            request.render_contract().channel_layout,
+            request.plugin_execution_contract().algorithmic_latency_frames(),
         )?;
         if &outputs != request.auxiliary_outputs() {
             return Err(invalid(
@@ -1082,25 +1420,23 @@ impl IsolatedAudioProcessorWorkerFactory for ClapAudioProcessorWorkerFactory {
         }
         let plugin_id = CString::new(payload.plugin_id)
             .map_err(|_| invalid("CLAP plugin ID contains a NUL byte"))?;
-        #[cfg(windows)]
-        let native_main = std::rc::Rc::new(
-            vst3_host::window::WindowsEditorMainThread::initialize().map_err(|error| {
-                unavailable(format!("CLAP native main initialization failed: {error}"))
-            })?,
-        );
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        let native_main = initialize_native_main()?;
         let entry = unsafe { PluginEntry::load(payload.library_path.as_os_str()) }
             .map_err(|error| unavailable(format!("CLAP library load failed: {error}")))?;
         prepare_loaded_on_main(
-            #[cfg(windows)]
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             native_main,
             request,
             entry,
             plugin_id.as_c_str(),
             payload.state.as_deref(),
+            super::clap_audio_config::requested_id(payload.audio_port_config)?,
             payload.main_audio_input,
             payload.main_audio_output_id,
             &payload.parameters,
             &payload.parameter_ids,
+            &payload.generated_outputs,
         )
         .map(|worker| worker as Box<dyn IsolatedAudioProcessorWorker>)
     }
@@ -1114,8 +1450,10 @@ fn output_source_reservation_bytes(
         std::alloc::Layout::array::<parameter_observations::ParameterSignature>(parameter_count)
             .map_err(|_| invalid("CLAP parameter signature reservation overflowed"))?
             .size();
+    let output_bytes = ClapOutputEvents::reservation_bytes(parameter_count)?;
     std::mem::size_of::<ClapWorker>()
-        .checked_add(ClapOutputEvents::reservation_bytes(parameter_count)?)
+        .checked_add(super::clap_main_services::posix_fd_storage_bytes())
+        .and_then(|bytes| bytes.checked_add(output_bytes))
         .and_then(|bytes| bytes.checked_add(signatures))
         .and_then(|bytes| {
             bytes.checked_add(std::mem::size_of::<
@@ -1166,7 +1504,7 @@ fn clap_input_audio_shape(
         .buses
         .iter()
         .try_fold(
-            main_input.port_offset() * main_layout.channel_count(),
+            main_input.layout(main_layout).map_or(0, AudioChannelLayout::channel_count),
             |channels, bus| channels.checked_add(bus.channel_layout.channel_count()),
         )
         .ok_or_else(|| invalid("CLAP input channel count overflowed"))?;
@@ -1176,23 +1514,24 @@ fn clap_input_audio_shape(
 fn clap_audio_storage_reservation(
     render: crate::AudioRenderContract,
     main_input: ClapMainAudioInput,
+    has_main_output: bool,
     inputs: &AudioProcessorAuxiliaryInputContract,
     outputs: &AudioProcessorAuxiliaryOutputContract,
 ) -> Result<usize, AudioProcessorHostError> {
     let (input_ports, input_channels) =
         clap_input_audio_shape(render.channel_layout, main_input, inputs)?;
-    let output_ports = 1usize
+    let output_ports = usize::from(has_main_output)
         .checked_add(outputs.buses.len())
         .ok_or_else(|| invalid("CLAP output count overflowed"))?;
-    let output_channels = output_ports
-        .checked_mul(render.channel_count())
+    let output_channels = (usize::from(has_main_output) * render.channel_count())
+        .checked_add(outputs.channel_count())
         .ok_or_else(|| invalid("CLAP channel count overflowed"))?;
-    let input = super::clap_audio_input_buffers::plane_heap_reservation(
+    let input = super::clap_audio_port_buffers::plane_heap_reservation(
         input_ports,
         input_channels,
         render.max_block_frames,
     );
-    let output = super::clap_audio_input_buffers::plane_heap_reservation(
+    let output = super::clap_audio_port_buffers::plane_heap_reservation(
         output_ports,
         output_channels,
         render.max_block_frames,
@@ -1202,8 +1541,30 @@ fn clap_audio_storage_reservation(
         .len()
         .checked_mul(size_of::<crate::AudioProcessorAuxiliaryOutputBusContract>())
         .and_then(|n| outputs.buses.iter().try_fold(n, |n, bus| n.checked_add(bus.bus_key.len())));
+    let conversion = match main_input {
+        ClapMainAudioInput::Converted(layout) => {
+            if ClapMainAudioInput::from_layout(render.channel_layout, layout) != Some(main_input) {
+                return Err(invalid("CLAP Main input conversion is unsupported"));
+            }
+            render
+                .max_block_frames
+                .checked_mul(layout.channel_count())
+                .and_then(|n| n.checked_mul(size_of::<f32>()))
+                .and_then(|n| {
+                    n.checked_add(
+                        crate::PreparedAudioChannelMixer::coefficient_reservation_bytes(
+                            render.channel_count(),
+                            layout.channel_count(),
+                        )?,
+                    )
+                })
+        }
+        _ => Some(0),
+    };
     input
         .and_then(|n| n.checked_add(output?))
+        .and_then(|n| n.checked_add(conversion?))
+        .and_then(|n| n.checked_add(super::input_contract_bytes(inputs, false)?))
         .and_then(|n| n.checked_add(metadata?))
         .ok_or_else(|| invalid("CLAP audio storage reservation overflowed"))
 }
@@ -1214,22 +1575,24 @@ fn clap_actual_audio_storage(
     outer_port_capacity: usize,
     input_ports: &AudioPorts,
     output_ports: &AudioPorts,
+    inputs: &AudioProcessorAuxiliaryInputContract,
     outputs: &AudioProcessorAuxiliaryOutputContract,
 ) -> Result<usize, AudioProcessorHostError> {
     let mut bytes = outer_port_capacity
         .checked_mul(size_of::<Vec<Vec<f32>>>())
         .and_then(|n| {
-            n.checked_add(super::clap_audio_input_buffers::nested_storage_bytes(
+            n.checked_add(super::clap_audio_port_buffers::nested_storage_bytes(
                 input,
                 input_ports,
             )?)
         })
         .and_then(|n| {
-            n.checked_add(super::clap_audio_input_buffers::nested_storage_bytes(
+            n.checked_add(super::clap_audio_port_buffers::nested_storage_bytes(
                 output,
                 output_ports,
             )?)
         })
+        .and_then(|bytes| bytes.checked_add(super::input_contract_bytes(inputs, true)?))
         .ok_or_else(|| invalid("CLAP audio owner overflowed"))?;
     bytes = bytes
         .checked_add(
@@ -1248,14 +1611,9 @@ fn clap_actual_audio_storage(
     Ok(bytes)
 }
 
-fn parameter_input_capacity(
-    render: crate::AudioRenderContract,
-    parameter_lanes: usize,
-) -> Result<usize, AudioProcessorHostError> {
-    render
-        .max_block_frames
-        .checked_mul(parameter_lanes)
-        .filter(|capacity| *capacity <= 1_048_576)
+fn parameter_input_capacity(capacity: usize) -> Result<usize, AudioProcessorHostError> {
+    (capacity <= 1_048_576)
+        .then_some(capacity)
         .ok_or_else(|| invalid("CLAP parameter event capacity exceeds the supported bound"))
 }
 
@@ -1289,370 +1647,518 @@ fn prepare_loaded_with_audio_input(
     expected_parameters: &[super::ClapParameterDescriptor],
     parameter_ids: &[u32],
 ) -> Result<Box<dyn IsolatedAudioProcessorWorker>, AudioProcessorHostError> {
-    #[cfg(windows)]
-    let native_main = std::rc::Rc::new(
-        vst3_host::window::WindowsEditorMainThread::initialize().map_err(|error| {
-            unavailable(format!(
-                "CLAP owned native main initialization failed: {error}"
-            ))
-        })?,
-    );
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    let native_main = initialize_native_main()?;
     prepare_loaded_on_main(
-        #[cfg(windows)]
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         native_main,
         request,
         entry,
         plugin_id,
         state,
+        None,
         main_audio_input,
-        0,
+        Some(0),
         expected_parameters,
         parameter_ids,
+        &[],
     )
     .map(|worker| worker as Box<dyn IsolatedAudioProcessorWorker>)
 }
 
+/// CLAP's logical main can be a headless control thread. Actual Cocoa views
+/// additionally require process main; never swallow other initialization errors.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+fn initialize_native_main(
+) -> Result<Option<std::rc::Rc<vst3_host::window::NativeEditorMainThread>>, AudioProcessorHostError>
+{
+    #[cfg(target_os = "macos")]
+    if objc2::MainThreadMarker::new().is_none() {
+        return Ok(None);
+    }
+    vst3_host::window::NativeEditorMainThread::initialize()
+        .map(|main| Some(std::rc::Rc::new(main)))
+        .map_err(|error| unavailable(format!("CLAP native main initialization failed: {error}")))
+}
+
 fn prepare_loaded_on_main(
-    #[cfg(windows)] native_main: std::rc::Rc<vst3_host::window::WindowsEditorMainThread>,
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    native_main: Option<std::rc::Rc<vst3_host::window::NativeEditorMainThread>>,
     request: IsolatedAudioProcessorWorkerPrepareRequest,
     entry: PluginEntry,
     plugin_id: &CStr,
     state: Option<&[u8]>,
+    audio_port_config: Option<ClapId>,
     main_audio_input: ClapMainAudioInput,
-    main_audio_output_id: u32,
+    main_audio_output_id: Option<u32>,
     expected_parameters: &[super::ClapParameterDescriptor],
     parameter_ids: &[u32],
+    expected_generated_outputs: &[ClapGeneratedOutputPort],
 ) -> Result<Box<ClapWorker>, AudioProcessorHostError> {
-    let event_capacity = parameter_input_capacity(request.render_contract(), parameter_ids.len())?;
-    super::clap_note_input_contract::validate_clap_contract(request.note_input_contract())?;
-    let notes_enabled = !request.note_input_contract().ports.is_empty();
-    let note_limits = request.note_input_contract().limits;
-    let input_events =
-        ClapInputEvents::try_with_note_capacity(event_capacity, note_limits.input_events)?;
-    if note_source_reservation_bytes(expected_parameters.len(), request.note_input_contract())?
-        .checked_add(input_events.allocated_bytes()?)
-        .ok_or_else(|| invalid("CLAP input/output owner reservation overflowed"))?
-        > request.render_contract().processor_session_scratch_budget_bytes
-    {
+    if matches!(main_audio_input, ClapMainAudioInput::Converted(_)) && audio_port_config.is_none() {
         return Err(invalid(
-            "CLAP output owner exceeds the current Session scratch ceiling",
+            "CLAP Main input conversion requires an explicit audio configuration",
         ));
     }
-    let factory = entry
-        .get_plugin_factory()
-        .ok_or_else(|| unavailable("CLAP library has no plugin factory"))?;
-    super::clap_note_input_metadata::validate_factory_plugin_id(&factory, plugin_id)?;
-    let info = HostInfo::new(
-        "Mondrian",
-        "Mondrian",
-        "https://github.com/shaloong/mondrian",
-        env!("CARGO_PKG_VERSION"),
-    )
-    .map_err(|error| invalid(format!("invalid CLAP host identity: {error}")))?;
-    let shared = if notes_enabled {
-        ClapHostShared::new_with_note_input()
-    } else {
-        ClapHostShared::new()
-    };
-    let mut output_events = ClapOutputEvents::new_with_note_capacity(
-        expected_parameters,
-        Arc::clone(&shared.parameter_source),
-        note_limits.output_ends,
-    )
-    .map_err(|error| parameter_refusal_at_site(error, "expected_output_contract"))?;
-    let native_shared = shared.clone().with_native_logs()?;
-    let mut instance = PluginInstance::<ClapHost>::new(
-        |_| native_shared,
-        |shared| ClapHostMainThread::new(shared),
-        &entry,
-        plugin_id,
-        &info,
-    )
-    .map_err(|error| unavailable(format!("CLAP instance creation failed: {error}")))?;
-    let log_receiver = instance
-        .access_shared_handler(|host| host.logs.claim_receiver())
-        .ok_or_else(|| invalid("CLAP native log receiver already claimed"))?;
-    shared.service_callbacks(&mut instance)?;
-    let inactive = instance
-        .inactive_plugin_handle()
-        .ok_or_else(|| invalid("CLAP cold worker is active"))?;
-    if super::clap_audio_config::negotiate_initial(
-        &inactive,
-        request.render_contract().channel_layout,
-    )? {
-        shared.service_callbacks(&mut instance)?;
-    }
-    if let Some(state) = state {
-        let handle = instance.plugin_handle();
-        let extension = handle
-            .get_extension::<PluginState>()
-            .ok_or_else(|| unavailable("CLAP plugin does not support state restoration"))?;
-        let mut reader = state;
-        extension
-            .load(&handle, &mut reader)
-            .map_err(|error| unavailable(format!("CLAP state restore failed: {error}")))?;
-    }
-
-    shared.service_callbacks(&mut instance)?;
-    configure_render_mode(
-        &instance.plugin_handle(),
-        request.render_contract().processing_mode,
-    )?;
-    shared.service_callbacks(&mut instance)?;
-    let channel_count = request.render_contract().channel_count();
-    let initial_parameter_source = shared.parameter_source.snapshot();
-    {
-        let handle = instance.plugin_handle();
-        // Own the one existing query snapshot only through the original check;
-        // its Vec is dropped before signature/port/activation work as before.
-        let mut capture = ParameterQueryCapture::from_environment();
-        let parameters = list_parameters_observed(&handle, capture.as_mut())
-            .map_err(|error| parameter_refusal_at_site(error, "native_after_state_render_mode"))?;
-        if !same_clap_parameter_structure(&parameters, expected_parameters) {
-            let detail = match capture.as_ref() {
-                Some(capture) => first_clap_parameter_structure_mismatch_observed(
-                    &parameters,
-                    expected_parameters,
-                    Some(capture),
-                ),
-                None => first_clap_parameter_structure_mismatch(&parameters, expected_parameters),
-            }
-            .unwrap_or_else(|| "CLAP parameter metadata changed since contract probe".to_owned());
-            return Err(invalid(detail));
-        }
-        if parameters.iter().zip(expected_parameters).all(|(actual, expected)| {
-            actual.read_only || actual.current_value.to_bits() == expected.current_value.to_bits()
-        }) {
-            // This is the completion of the parent's cold native restore, before
-            // activation or publication of any editor/signal owner. Host curves
-            // remain authoritative; unrelated source work is never cleared.
-            instance.access_handler(|main| {
-                main.acknowledge_initial_parameter_rescans(
-                    initial_parameter_source,
-                    &mut output_events,
-                )
-            });
-        }
-    }
-    let handle = instance.plugin_handle();
-    let parameter_signatures = parameter_observations::capture_signatures(&handle)?;
-    let signature_bytes = std::alloc::Layout::array::<parameter_observations::ParameterSignature>(
-        parameter_signatures.capacity(),
-    )
-    .map_err(|_| invalid("CLAP actual parameter signature allocation overflow"))?
-    .size();
-    if output_events
-        .allocated_bytes()?
-        .checked_add(input_events.allocated_bytes()?)
-        .and_then(|bytes| bytes.checked_add(signature_bytes))
-        .and_then(|bytes| bytes.checked_add(std::mem::size_of::<ClapWorker>()))
-        .and_then(|bytes| {
-            bytes.checked_add(std::mem::size_of::<
-                super::clap_parameter_source::ClapParameterSource,
-            >())
-        })
-        .and_then(|bytes| {
-            bytes.checked_add(std::mem::size_of::<
-                super::clap_parameter_source::ClapParameterControlSource<'static>,
-            >())
-        })
-        .is_none_or(|bytes| {
-            bytes > request.render_contract().processor_session_scratch_budget_bytes
-        })
-    {
-        return Err(invalid(
-            "CLAP source/signature owners exceed current Session scratch ceiling",
-        ));
-    }
-    let audio_metadata = inspect_audio_ports(&handle, request.render_contract().channel_layout)?;
-    let auxiliary_inputs = audio_metadata.contract;
-    main_audio_input.validate(request.auxiliary_inputs())?;
-    if audio_metadata.main_audio_input != main_audio_input
-        || &auxiliary_inputs != request.auxiliary_inputs()
-        || audio_metadata.main_audio_output_id != main_audio_output_id
-        || &audio_metadata.outputs != request.auxiliary_outputs()
-    {
-        return Err(invalid("CLAP audio ports changed since contract probe"));
-    }
-
-    let note_inputs = if notes_enabled {
-        Some(super::clap_note_input_contract::negotiate_restored(
-            &mut instance,
+    // Keep the same initialized entry alive through all constructor/error
+    // cleanup and pool drainage. This is a temporary code-lifetime guard.
+    let _entry_guard = entry.clone();
+    super::worker::with_native_control_pool(|| {
+        let event_capacity = parameter_input_capacity(request.parameter_event_capacity())?;
+        super::clap_note_input_contract::validate_clap_completion(
             request.note_input_contract(),
-        )?)
-    } else {
-        None
-    };
-    if note_inputs.as_ref().map_or(Ok(0), |inputs| inputs.allocated_bytes())?
-        > super::clap_note_input_contract::RestoredNoteInputs::reservation_bytes(
-            request.note_input_contract().ports.len(),
-        )?
-    {
-        return Err(invalid(
-            "CLAP restored Note binding exceeds admitted storage",
-        ));
-    }
+            main_audio_output_id.is_none(),
+        )?;
+        let notes_enabled = !request.note_input_contract().ports.is_empty();
+        let generated_enabled = request.generated_note_capacity() != 0;
+        super::clap_generated_notes::output_contract(
+            expected_generated_outputs,
+            request.generated_note_capacity(),
+        )?;
+        let note_limits = request.note_input_contract().limits;
+        let transport_event_capacity = request.prepared_musical_timeline().map_or(0, |timeline| {
+            timeline.maximum_interior_changes(request.render_contract().max_block_frames)
+        });
+        let input_events = ClapInputEvents::try_with_transport_capacity(
+            event_capacity,
+            note_limits.input_events,
+            parameter_ids.len(),
+            transport_event_capacity,
+        )?;
+        if note_source_reservation_bytes(expected_parameters.len(), request.note_input_contract())?
+            .checked_add(input_events.allocated_bytes()?)
+            .ok_or_else(|| invalid("CLAP input/output owner reservation overflowed"))?
+            > request.render_contract().processor_session_scratch_budget_bytes
+        {
+            return Err(invalid(
+                "CLAP output owner exceeds the current Session scratch ceiling",
+            ));
+        }
+        let factory = entry
+            .get_plugin_factory()
+            .ok_or_else(|| unavailable("CLAP library has no plugin factory"))?;
+        super::clap_note_port_metadata::validate_factory_plugin_id(&factory, plugin_id)?;
+        let info = HostInfo::new(
+            "Mondrian",
+            "Mondrian",
+            "https://github.com/shaloong/mondrian",
+            env!("CARGO_PKG_VERSION"),
+        )
+        .map_err(|error| invalid(format!("invalid CLAP host identity: {error}")))?;
+        let shared = if generated_enabled {
+            ClapHostShared::new_with_note_dialects(super::clap_generated_notes::ROUTABLE_DIALECTS)
+        } else if notes_enabled {
+            ClapHostShared::new_with_note_input()
+        } else {
+            ClapHostShared::new()
+        };
+        let mut output_events = ClapOutputEvents::new_with_note_capacity(
+            expected_parameters,
+            Arc::clone(&shared.parameter_source),
+            note_limits.output_ends,
+        )
+        .map_err(|error| parameter_refusal_at_site(error, "expected_output_contract"))?;
+        let native_shared = shared.clone().with_native_logs()?;
+        let mut instance = PluginInstance::<ClapHost>::new(
+            |_| native_shared,
+            |shared| ClapHostMainThread::new(shared),
+            &entry,
+            plugin_id,
+            &info,
+        )
+        .map_err(|error| unavailable(format!("CLAP instance creation failed: {error}")))?;
+        let log_receiver = instance
+            .access_shared_handler(|host| host.logs.claim_receiver())
+            .ok_or_else(|| invalid("CLAP native log receiver already claimed"))?;
+        shared.service_callbacks(&mut instance)?;
+        let mut inactive = instance
+            .inactive_plugin_handle()
+            .ok_or_else(|| invalid("CLAP cold worker is active"))?;
+        let layout = request.render_contract().channel_layout;
+        let configuration_changed =
+            super::clap_audio_config::negotiate_initial(&mut inactive, layout, audio_port_config)?;
+        let selected_configuration = super::clap_audio_config::SelectedConfiguration::capture(
+            &inactive,
+            layout,
+            audio_port_config,
+        )?;
+        if configuration_changed {
+            shared.service_callbacks(&mut instance)?;
+        }
+        if let Some(state) = state {
+            let handle = instance.plugin_handle();
+            let extension = ClapProjectState::query(&handle)
+                .ok_or_else(|| unavailable("CLAP plugin does not support state restoration"))?;
+            let mut reader = state;
+            extension
+                .load(&handle, &mut reader)
+                .map_err(|error| unavailable(format!("CLAP state restore failed: {error}")))?;
+        }
 
-    let render = request.render_contract();
-    let configuration = PluginAudioConfiguration {
-        sample_rate: f64::from(render.sample_rate),
-        min_frames_count: 1,
-        max_frames_count: u32::try_from(render.max_block_frames)
-            .map_err(|_| invalid("CLAP block size exceeds u32"))?,
-    };
-    let mut processor: PluginAudioProcessor<ClapHost> = instance
-        .activate(|_, _| (), configuration)
-        .map_err(|error| unavailable(format!("CLAP activation failed: {error}")))?
-        .into();
-    instance.access_shared_handler(|host| host.services.active.store(true, Ordering::Release));
-    if let Some(inputs) = &note_inputs
-        && let Err(error) = super::clap_note_input_contract::service_names(&mut instance, inputs)
-    {
-        {
-            let _audio_role = shared.enter_audio_thread();
-            processor.ensure_processing_stopped();
+        shared.service_callbacks(&mut instance)?;
+        configure_render_mode(
+            &instance.plugin_handle(),
+            request.render_contract().processing_mode,
+        )?;
+        shared.service_callbacks(&mut instance)?;
+        let flushed_through = super::clap_main_services::flush_cold_parameter_notifications(
+            &mut instance,
+            &mut output_events,
+        )?;
+        shared.service_callbacks(&mut instance)?;
+        if let Some(configuration) = &selected_configuration {
+            let inactive = instance
+                .inactive_plugin_handle()
+                .ok_or_else(|| invalid("CLAP cold worker is active"))?;
+            configuration.verify(&inactive, layout)?;
         }
-        drop(processor);
-        // ALL is explicitly legal from the native deactivate callback.
-        instance.access_shared_handler(|host| host.services.active.store(false, Ordering::Release));
-        instance.try_deactivate().map_err(|cleanup| {
-            unavailable(format!("CLAP Note activation cleanup failed: {cleanup}"))
-        })?;
-        return Err(error);
-    }
-    let handle = instance.plugin_handle();
-    let latency = handle
-        .get_extension::<PluginLatency>()
-        .map(|extension| extension.get(&handle) as usize)
-        .unwrap_or(0);
-    let tail = {
-        let _audio_role = shared.enter_audio_thread();
-        processor
-            .plugin_handle()
-            .get_extension::<PluginTail>()
-            .map(|extension| extension.get(&processor.plugin_handle()))
-            .unwrap_or(TailLength::Finite(0))
-    };
-    let admitted_tail = match tail {
-        TailLength::Finite(0) => crate::AudioProcessorTail::None,
-        TailLength::Finite(frames) => crate::AudioProcessorTail::Finite(frames as usize),
-        TailLength::Infinite => crate::AudioProcessorTail::Infinite,
-    };
-    if latency != request.plugin_execution_contract().algorithmic_latency_frames()
-        || admitted_tail != request.plugin_execution_contract().tail()
-    {
+        let channel_count = request.render_contract().channel_count();
+        let initial_parameter_source = shared.parameter_source.snapshot();
         {
-            let _audio_role = shared.enter_audio_thread();
-            processor.ensure_processing_stopped();
+            let handle = instance.plugin_handle();
+            // Own the one existing query snapshot only through the original check;
+            // its Vec is dropped before signature/port/activation work as before.
+            let mut capture = ParameterQueryCapture::from_environment();
+            let parameters =
+                list_parameters_observed(&handle, capture.as_mut()).map_err(|error| {
+                    parameter_refusal_at_site(error, "native_after_state_render_mode")
+                })?;
+            if !same_clap_parameter_structure(&parameters, expected_parameters) {
+                let detail = match capture.as_ref() {
+                    Some(capture) => first_clap_parameter_structure_mismatch_observed(
+                        &parameters,
+                        expected_parameters,
+                        Some(capture),
+                    ),
+                    None => {
+                        first_clap_parameter_structure_mismatch(&parameters, expected_parameters)
+                    }
+                }
+                .unwrap_or_else(|| {
+                    "CLAP parameter metadata changed since contract probe".to_owned()
+                });
+                return Err(invalid(detail));
+            }
+            if parameters.iter().zip(expected_parameters).all(|(actual, expected)| {
+                actual.read_only
+                    || actual.current_value.to_bits() == expected.current_value.to_bits()
+            }) {
+                // This is the completion of the parent's cold native restore, before
+                // activation or publication of any editor/signal owner. Host curves
+                // remain authoritative; unrelated source work is never cleared.
+                instance.access_handler(|main| {
+                    main.acknowledge_initial_parameter_rescans(
+                        initial_parameter_source,
+                        flushed_through,
+                    )
+                });
+            }
         }
-        drop(processor);
-        let _ = instance.try_deactivate();
-        return Err(invalid(
-            if latency != request.plugin_execution_contract().algorithmic_latency_frames() {
-                "CLAP latency differs from the admitted execution contract"
-            } else {
-                "CLAP tail differs from the admitted execution contract"
-            },
-        ));
-    }
-    let frames = render.max_block_frames;
-    let parameter_lanes = parameter_ids
-        .iter()
-        .map(|id| {
-            let descriptor = expected_parameters
-                .iter()
-                .find(|parameter| parameter.id == *id)
-                .ok_or_else(|| invalid("CLAP parameter lane is missing"))?;
-            let clap_id = ClapId::from_raw(*id)
-                .ok_or_else(|| invalid("CLAP parameter lane ID is invalid"))?;
-            Ok((
-                clap_id,
-                descriptor.min_value,
-                descriptor.max_value,
-                descriptor.stepped,
-            ))
-        })
-        .collect::<Result<Vec<_>, AudioProcessorHostError>>()?;
-    let (input_port_count, input_channels) =
-        clap_input_audio_shape(render.channel_layout, main_audio_input, &auxiliary_inputs)?;
-    // Allocate only actual native ports, each at its own validated width.
-    let input = (main_audio_input == ClapMainAudioInput::Present)
-        .then_some(render.channel_layout)
-        .into_iter()
-        .chain(auxiliary_inputs.buses.iter().map(|bus| bus.channel_layout))
-        .map(|layout| vec![vec![0.0; frames]; layout.channel_count()])
-        .collect::<Vec<_>>();
-    let output =
-        vec![vec![vec![0.0; frames]; channel_count]; 1 + request.auxiliary_outputs().buses.len()];
-    let input_ports = AudioPorts::with_capacity(input_channels, input_port_count);
-    let output_ports = AudioPorts::with_capacity(channel_count * output.len(), output.len());
-    let auxiliary_outputs = request.auxiliary_outputs().clone();
-    let actual_audio_bytes = clap_actual_audio_storage(
-        &input,
-        &output,
-        input
-            .capacity()
-            .checked_add(output.capacity())
-            .ok_or_else(|| invalid("CLAP outer audio owner overflowed"))?,
-        &input_ports,
-        &output_ports,
-        &auxiliary_outputs,
-    )?;
-    let reserved_audio_bytes = clap_audio_storage_reservation(
-        render,
-        main_audio_input,
-        &auxiliary_inputs,
-        request.auxiliary_outputs(),
-    )?;
-    if actual_audio_bytes > reserved_audio_bytes {
-        return Err(invalid(
-            "CLAP actual audio owners exceed their admitted capacity",
-        ));
-    }
-    let native_object = next_clap_native_object()?;
-    Ok(Box::new(ClapWorker {
-        native_lane: request.native_worker_lane_resources(),
-        native_object,
-        native_binding: None,
-        native_author_delivery: None,
-        parameter_signatures,
-        parameter_observation_revision: None,
-        #[cfg(windows)]
-        gui: super::clap_gui_owner::ClapGuiOwner::new(std::rc::Rc::clone(&native_main)),
-        #[cfg(windows)]
-        _native_main: native_main,
-        render,
-        expected_parameters: expected_parameters.to_vec(),
-        configuration_phase:
-            super::native_configuration_control::NativeConfigurationPhase::Admitted,
-        configuration_seed: None,
-        staged_audio_inputs: None,
-        processor: Some(processor),
-        instance,
-        contract: request.plugin_execution_contract(),
-        input,
-        output,
-        main_audio_input,
-        main_audio_output_id,
-        auxiliary_outputs,
-        auxiliary_inputs,
-        note_inputs,
-        input_names: audio_metadata.names,
-        input_ports,
-        output_ports,
-        parameter_lanes,
-        input_events,
-        output_events,
-        last_end: None,
-        fresh_activation_available: true,
-        log_receiver,
-        shared,
-    }))
+        let handle = instance.plugin_handle();
+        let parameter_signatures = parameter_observations::capture_signatures(&handle)?;
+        let signature_bytes =
+            std::alloc::Layout::array::<parameter_observations::ParameterSignature>(
+                parameter_signatures.capacity(),
+            )
+            .map_err(|_| invalid("CLAP actual parameter signature allocation overflow"))?
+            .size();
+        if output_events
+            .allocated_bytes()?
+            .checked_add(input_events.allocated_bytes()?)
+            .and_then(|bytes| bytes.checked_add(signature_bytes))
+            .and_then(|bytes| bytes.checked_add(std::mem::size_of::<ClapWorker>()))
+            .and_then(|bytes| {
+                bytes.checked_add(super::clap_main_services::posix_fd_storage_bytes())
+            })
+            .and_then(|bytes| {
+                bytes.checked_add(std::mem::size_of::<
+                    super::clap_parameter_source::ClapParameterSource,
+                >())
+            })
+            .and_then(|bytes| {
+                bytes.checked_add(std::mem::size_of::<
+                    super::clap_parameter_source::ClapParameterControlSource<'static>,
+                >())
+            })
+            .is_none_or(|bytes| {
+                bytes > request.render_contract().processor_session_scratch_budget_bytes
+            })
+        {
+            return Err(invalid(
+                "CLAP source/signature owners exceed current Session scratch ceiling",
+            ));
+        }
+        let port_name_notice = super::clap_main_services::audio_port_name_revision(&instance);
+        let mut port_names = super::NativePortNameUpdate::new(std::num::NonZeroU64::MIN);
+        let mut port_scratch = super::clap_metadata::MetadataScanScratch::new();
+        let (port_revision, installed) =
+            super::clap_main_services::scan_audio_port_revision(&mut instance, |handle| {
+                super::clap_metadata::inspect_audio_port_configuration(
+                    handle,
+                    request.render_contract().channel_layout,
+                    main_audio_input,
+                    request.auxiliary_inputs(),
+                    main_audio_output_id,
+                    request.auxiliary_outputs(),
+                    &mut port_scratch,
+                    |is_input, port, name| port_names.push(is_input, port, name),
+                )
+            })?;
+        main_audio_input.validate(request.auxiliary_inputs())?;
+        if !installed.main || !installed.auxiliary_inputs || !installed.auxiliary_outputs {
+            return Err(invalid("CLAP audio ports changed since contract probe"));
+        }
+        let auxiliary_inputs = request.auxiliary_inputs().clone();
+        let input_names = port_names.inputs.realize_for_inputs(&auxiliary_inputs)?;
+
+        let generated_note_outputs = if generated_enabled {
+            let captured =
+                instance.access_shared_handler(|host| host.services.note_ports.snapshot());
+            let actual = super::clap_generated_notes::scan_outputs(&mut instance)?;
+            if actual != super::clap_generated_notes::output_roster(expected_generated_outputs) {
+                return Err(unavailable(
+                    "CLAP restored Note outputs differ from the prepared contract",
+                ));
+            }
+            if !notes_enabled {
+                instance.access_shared_handler(|host| {
+                    host.services.note_ports.retire_scanned(captured)
+                })?;
+            }
+            Some(actual)
+        } else {
+            None
+        };
+        let note_inputs = if notes_enabled {
+            Some(super::clap_note_input_contract::negotiate_restored(
+                &mut instance,
+                request.note_input_contract(),
+                main_audio_output_id.is_none(),
+            )?)
+        } else {
+            None
+        };
+        if note_inputs.as_ref().map_or(Ok(0), |inputs| inputs.allocated_bytes())?
+            > super::clap_note_input_contract::RestoredNoteInputs::reservation_bytes(
+                request.note_input_contract().ports.len(),
+            )?
+        {
+            return Err(invalid(
+                "CLAP restored Note binding exceeds admitted storage",
+            ));
+        }
+
+        let render = request.render_contract();
+        let reserved_audio_bytes = clap_audio_storage_reservation(
+            render,
+            main_audio_input,
+            main_audio_output_id.is_some(),
+            &auxiliary_inputs,
+            request.auxiliary_outputs(),
+        )?;
+        let main_input_conversion = if let ClapMainAudioInput::Converted(destination) =
+            main_audio_input
+        {
+            let matrix =
+                mondrian_core::AudioChannelMixMatrix::standard(render.channel_layout, destination)
+                    .map_err(|error| {
+                        invalid(format!(
+                            "CLAP Main input conversion is unavailable: {error}"
+                        ))
+                    })?;
+            let samples = render
+                .max_block_frames
+                .checked_mul(destination.channel_count())
+                .ok_or_else(|| invalid("CLAP Main input conversion extent overflowed"))?;
+            mondrian_core::float_samples::prepare_realtime_scan();
+            Some(super::clap_signal_fields::ClapMainInputConversion {
+                mixer: crate::PreparedAudioChannelMixer::new(matrix),
+                samples: vec![0.0; samples],
+            })
+        } else {
+            None
+        };
+        let configuration = PluginAudioConfiguration {
+            sample_rate: f64::from(render.sample_rate),
+            min_frames_count: 1,
+            max_frames_count: u32::try_from(render.max_block_frames)
+                .map_err(|_| invalid("CLAP block size exceeds u32"))?,
+        };
+        let (mut processor, latency) = activate_clap(
+            &mut instance,
+            configuration,
+            port_revision,
+            "CLAP activation",
+        )?;
+        if let Err(error) = super::clap_note_input_contract::service_processing_note_names(
+            &mut instance,
+            note_inputs.as_ref(),
+            generated_note_outputs.as_ref(),
+            None,
+        ) {
+            {
+                let _audio_role = shared.enter_audio_thread();
+                processor.ensure_processing_stopped();
+            }
+            drop(processor);
+            deactivate_clap(&mut instance).map_err(|cleanup| {
+                unavailable(format!("CLAP Note activation cleanup failed: {cleanup}"))
+            })?;
+            return Err(error);
+        }
+        let latency = latency as usize;
+        let tail = {
+            let _audio_role = shared.enter_audio_thread();
+            processor
+                .plugin_handle()
+                .get_extension::<PluginTail>()
+                .map(|extension| extension.get(&processor.plugin_handle()))
+                .unwrap_or(TailLength::Finite(0))
+        };
+        let admitted_tail = match tail {
+            TailLength::Finite(0) => crate::AudioProcessorTail::None,
+            TailLength::Finite(frames) => crate::AudioProcessorTail::Finite(frames as usize),
+            TailLength::Infinite => crate::AudioProcessorTail::Infinite,
+        };
+        if latency != request.plugin_execution_contract().algorithmic_latency_frames()
+            || admitted_tail != request.plugin_execution_contract().tail()
+        {
+            {
+                let _audio_role = shared.enter_audio_thread();
+                processor.ensure_processing_stopped();
+            }
+            drop(processor);
+            let _ = deactivate_clap(&mut instance);
+            return Err(invalid(
+                if latency != request.plugin_execution_contract().algorithmic_latency_frames() {
+                    "CLAP latency differs from the admitted execution contract"
+                } else {
+                    "CLAP tail differs from the admitted execution contract"
+                },
+            ));
+        }
+        let frames = render.max_block_frames;
+        let parameter_lanes = parameter_ids
+            .iter()
+            .map(|id| {
+                let descriptor = expected_parameters
+                    .iter()
+                    .find(|parameter| parameter.id == *id)
+                    .ok_or_else(|| invalid("CLAP parameter lane is missing"))?;
+                let clap_id = ClapId::from_raw(*id)
+                    .ok_or_else(|| invalid("CLAP parameter lane ID is invalid"))?;
+                Ok(ClapParameterLane {
+                    id: clap_id,
+                    min: descriptor.min_value,
+                    max: descriptor.max_value,
+                    stepped: descriptor.stepped,
+                    per_note_modulation: descriptor.per_note_modulation,
+                })
+            })
+            .collect::<Result<Vec<_>, AudioProcessorHostError>>()?;
+        let (input_port_count, input_channels) =
+            clap_input_audio_shape(render.channel_layout, main_audio_input, &auxiliary_inputs)?;
+        // Allocate only actual native ports, each at its own validated width.
+        let input = main_audio_input
+            .layout(render.channel_layout)
+            .into_iter()
+            .chain(auxiliary_inputs.buses.iter().map(|bus| bus.channel_layout))
+            .map(|layout| vec![vec![0.0; frames]; layout.channel_count()])
+            .collect::<Vec<_>>();
+        let auxiliary_outputs = request.auxiliary_outputs().clone();
+        let main_output_layout = main_audio_output_id.map(|_| render.channel_layout);
+        let output = main_output_layout
+            .into_iter()
+            .chain(auxiliary_outputs.buses.iter().map(|bus| bus.channel_layout))
+            .map(|layout| vec![vec![0.0; frames]; layout.channel_count()])
+            .collect::<Vec<_>>();
+        let input_ports = AudioPorts::with_capacity(input_channels, input_port_count);
+        let output_ports = AudioPorts::with_capacity(
+            usize::from(main_output_layout.is_some()) * channel_count
+                + auxiliary_outputs.channel_count(),
+            output.len(),
+        );
+        let actual_audio_bytes = clap_actual_audio_storage(
+            &input,
+            &output,
+            input
+                .capacity()
+                .checked_add(output.capacity())
+                .ok_or_else(|| invalid("CLAP outer audio owner overflowed"))?,
+            &input_ports,
+            &output_ports,
+            &auxiliary_inputs,
+            &auxiliary_outputs,
+        )?;
+        let actual_audio_bytes = main_input_conversion
+            .as_ref()
+            .map_or(Some(actual_audio_bytes), |conversion| {
+                let coefficients = conversion.mixer.coefficient_storage().ok()?.layout().size();
+                actual_audio_bytes
+                    .checked_add(coefficients)?
+                    .checked_add(conversion.samples.capacity().checked_mul(size_of::<f32>())?)
+            })
+            .ok_or_else(|| invalid("CLAP Main input conversion storage overflowed"))?;
+        if actual_audio_bytes > reserved_audio_bytes {
+            return Err(invalid(
+                "CLAP actual audio owners exceed their admitted capacity",
+            ));
+        }
+        let native_object = next_clap_native_object()?;
+        Ok(Box::new(ClapWorker {
+            native_lane: request.native_worker_lane_resources(),
+            native_object,
+            native_binding: None,
+            native_author_delivery: None,
+            parameter_signatures,
+            parameter_observation_revision: None,
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+            gui: super::clap_gui_owner::ClapGuiOwner::new(native_main.clone()),
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+            _native_main: native_main,
+            render,
+            expected_parameters: expected_parameters.to_vec(),
+            configuration_phase:
+                super::native_configuration_control::NativeConfigurationPhase::Admitted,
+            configuration_seed: None,
+            staged_audio_ports: None,
+            staged_note_inputs: None,
+            staged_note_ends: None,
+            processor: Some(processor),
+            instance,
+            contract: request.plugin_execution_contract(),
+            input,
+            output,
+            main_audio_input,
+            main_input_conversion,
+            main_audio_output_id,
+            auxiliary_outputs,
+            auxiliary_inputs,
+            note_inputs,
+            input_names,
+            port_names,
+            port_name_notice,
+            lane_orders: installed.lane_orders,
+            input_ports,
+            output_ports,
+            parameter_lanes,
+            input_events,
+            output_events,
+            generated_note_outputs,
+            last_end: None,
+            steady_sample: 0,
+            activity: ClapProcessingActivity::Running,
+            native_tail: admitted_tail,
+            fresh_activation_available: true,
+            log_receiver,
+            shared,
+        }))
+    })
 }
 
 struct ClapWorker {
     note_inputs: Option<super::clap_note_input_contract::RestoredNoteInputs>,
-    #[cfg(windows)]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     gui: super::clap_gui_owner::ClapGuiOwner,
     native_lane: Option<crate::NativeWorkerLaneResourceProfile>,
     native_object: crate::NativeAudioObjectObservation,
@@ -1665,31 +2171,45 @@ struct ClapWorker {
     expected_parameters: Vec<super::ClapParameterDescriptor>,
     configuration_phase: super::native_configuration_control::NativeConfigurationPhase,
     configuration_seed: Option<Vec<u8>>,
-    staged_audio_inputs: Option<Box<super::clap_audio_input_buffers::StagedClapAudioInputs>>,
+    staged_audio_ports: Option<Box<super::clap_audio_port_buffers::StagedClapAudioPorts>>,
+    staged_note_inputs: Option<super::clap_note_input_contract::RestoredNoteInputs>,
+    staged_note_ends: Option<Vec<crate::AudioNoteEndEvent>>,
     processor: Option<PluginAudioProcessor<ClapHost>>,
     instance: PluginInstance<ClapHost>,
     contract: AudioProcessorExecutionContract,
     input: Vec<Vec<Vec<f32>>>,
     main_audio_input: ClapMainAudioInput,
+    main_input_conversion: Option<super::clap_signal_fields::ClapMainInputConversion>,
     auxiliary_inputs: AudioProcessorAuxiliaryInputContract,
-    input_names: Vec<crate::AudioProcessorInputName>,
+    input_names: Vec<crate::AudioProcessorPortName>,
+    // Current geometry's last complete labels. The callback counter governs
+    // permission to re-read while active, independently of delivery revisions.
+    port_names: super::NativePortNameUpdate,
+    port_name_notice: u64,
+    lane_orders: super::clap_speaker_layout::PortLaneOrders,
     output: Vec<Vec<Vec<f32>>>,
-    main_audio_output_id: u32,
+    main_audio_output_id: Option<u32>,
     auxiliary_outputs: AudioProcessorAuxiliaryOutputContract,
     input_ports: AudioPorts,
     output_ports: AudioPorts,
-    parameter_lanes: Vec<(ClapId, f64, f64, bool)>,
+    parameter_lanes: Vec<ClapParameterLane>,
     input_events: ClapInputEvents,
     output_events: ClapOutputEvents,
+    generated_note_outputs: Option<GeneratedOutputRoster>,
     last_end: Option<i64>,
-    // Every successful activation supplies one fresh signal entry. Pending
-    // configuration/Source installation must still be admitted before use.
+    // Instance-relative scheduled samples, including silent windows skipped
+    // during sleep. Project cursor changes leave this counter monotonic.
+    steady_sample: u64,
+    activity: ClapProcessingActivity,
+    native_tail: crate::AudioProcessorTail,
+    // A retained effect may rebind the same fresh entry while a sibling
+    // restarts, until a signal operation consumes it.
     fresh_activation_available: bool,
     log_receiver: super::native_audio_log::NativeAudioLogReceiver,
     shared: ClapHostShared,
     // Last: OLE/main lifetime outlives every native GUI/processor/instance drop.
-    #[cfg(windows)]
-    _native_main: std::rc::Rc<vst3_host::window::WindowsEditorMainThread>,
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    _native_main: Option<std::rc::Rc<vst3_host::window::NativeEditorMainThread>>,
 }
 
 impl ClapWorker {
@@ -1698,12 +2218,14 @@ impl ClapWorker {
         request: &super::NativeConfigurationControlRequest<'_>,
     ) -> Result<(), super::NativeConfigurationRefusal> {
         use super::NativeConfigurationRefusal as Refusal;
-        if request.configuration_limit_bytes == 0 || request.configuration_limit_bytes > 64 * 1024 {
+        if request.configuration_limit_bytes == 0
+            || request.configuration_limit_bytes > crate::NATIVE_AUDIO_AUTHOR_CONFIGURATION_BYTES
+        {
             return Err(Refusal::ConfigurationTooLarge);
         }
         if request.canonical_constant_values.len() != self.parameter_lanes.len()
             || self.parameter_lanes.iter().zip(request.canonical_constant_values).any(
-                |(&(_, min, max, stepped), value)| {
+                |(&ClapParameterLane { min, max, stepped, .. }, value)| {
                     value.is_some_and(|value| {
                         !value.is_finite()
                             || value < min
@@ -1725,7 +2247,7 @@ impl ClapWorker {
         use clack_extensions::params::PluginParams;
         self.shared.service_callbacks(&mut self.instance)?;
         self.input_events.clear();
-        for (&(id, _, _, _), &value) in
+        for (&ClapParameterLane { id, .. }, &value) in
             self.parameter_lanes.iter().zip(request.canonical_constant_values)
         {
             let Some(value) = value else { continue };
@@ -1767,11 +2289,72 @@ impl ClapWorker {
         Ok(())
     }
 
+    fn next_port_names(&self) -> Result<super::NativePortNameUpdate, AudioProcessorHostError> {
+        let revision = self
+            .port_names
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| invalid("CLAP port-name revision exhausted"))?;
+        Ok(super::NativePortNameUpdate::new(revision))
+    }
+
+    fn revalidate_stopped_generated_outputs(
+        &mut self,
+        restart: RecordedRequestCohort,
+    ) -> Result<(), AudioProcessorHostError> {
+        if let Some(outputs) = &self.generated_note_outputs {
+            let captured =
+                self.instance.access_shared_handler(|host| host.services.note_ports.snapshot());
+            super::clap_generated_notes::revalidate_outputs(
+                &mut self.instance,
+                outputs,
+                Some(restart),
+                false,
+            )?;
+            if self.note_inputs.is_none() {
+                self.instance.access_shared_handler(|host| {
+                    host.services.note_ports.retire_scanned(captured)
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn observe_stopped_clap_notes(
+        &mut self,
+        request: &super::NativeConfigurationControlRequest<'_>,
+        audio: Option<super::NativeAudioPortProposal>,
+    ) -> Result<Option<super::NativeConfigurationControlOutcome>, AudioProcessorHostError> {
+        self.revalidate_stopped_generated_outputs(self.shared.restart_cohort())?;
+        let Some(inputs) = &mut self.note_inputs else {
+            return Ok(None);
+        };
+        let notes = super::clap_note_input_contract::revalidate_retained_note_inputs(
+            &mut self.instance,
+            inputs,
+            self.shared.restart_cohort(),
+            request,
+        )?;
+        Ok(notes.map(|notes| {
+            self.configuration_phase =
+                super::native_configuration_control::NativeConfigurationPhase::ClapNoteInputsProposed {
+                    notes,
+                    audio,
+                };
+            super::NativeConfigurationControlOutcome::ClapNoteInputsChanged { notes, audio }
+        }))
+    }
+
     fn activate_and_capture_configuration(
         &mut self,
         request: super::NativeConfigurationControlRequest<'_>,
         mut writer: super::native_configuration_control::FixedConfigurationWriter,
-        inputs: Option<super::ClapAudioInputProposal>,
+        port_revision: u64,
+        lane_orders: super::clap_speaker_layout::PortLaneOrders,
+        ports: Option<(
+            super::NativeAudioPortProposal,
+            super::NativeAudioPortNameRows,
+        )>,
     ) -> Result<super::NativeConfigurationControlOutcome, AudioProcessorHostError> {
         use super::native_configuration_control::{
             observed_contract, NativeConfigurationPhase as Phase,
@@ -1789,6 +2372,22 @@ impl ClapWorker {
         if actual != Some(request.expected_cohort) {
             return Ok(Outcome::StillPending(actual));
         }
+        if self.staged_note_inputs.is_some() {
+            self.revalidate_stopped_generated_outputs(expected_native)?;
+        }
+        if let Some(staged) = &self.staged_note_inputs {
+            if !super::clap_note_input_contract::confirm_staged_note_inputs(
+                &mut self.instance,
+                staged,
+                expected_native,
+            )? {
+                return Ok(Outcome::CapabilityRefused(Refusal::MetadataChanged));
+            }
+        } else if let Some(changed) = self
+            .observe_stopped_clap_notes(&request, ports.as_ref().map(|(proposal, _)| *proposal))?
+        {
+            return Ok(changed);
+        }
         let mut metadata_scratch = super::clap_metadata::MetadataScanScratch::new();
         let configuration = PluginAudioConfiguration {
             sample_rate: f64::from(self.render.sample_rate),
@@ -1796,22 +2395,20 @@ impl ClapWorker {
             max_frames_count: u32::try_from(self.render.max_block_frames)
                 .map_err(|_| invalid("CLAP retained frame extent exceeds u32"))?,
         };
-        let mut processor: PluginAudioProcessor<ClapHost> = self
-            .instance
-            .activate(|_, _| (), configuration)
-            .map_err(|error| unavailable(format!("CLAP configuration activation failed: {error}")))?
-            .into();
-        self.instance
-            .access_shared_handler(|host| host.services.active.store(true, Ordering::Release));
-        let latency = {
-            let handle = self.instance.plugin_handle();
-            handle
-                .get_extension::<PluginLatency>()
-                .map(|extension| extension.get(&handle) as usize)
-                .unwrap_or(0)
-        };
+        let (mut processor, latency) = activate_clap(
+            &mut self.instance,
+            configuration,
+            port_revision,
+            "CLAP configuration activation",
+        )?;
+        let latency = latency as usize;
         let tail = {
             let _audio_role = self.shared.enter_audio_thread();
+            if self.note_inputs.is_some() {
+                // Activation can preserve a plugin's voices. Only reset establishes
+                // the voice cut for a fresh entry on this retained native object.
+                processor.reset();
+            }
             processor
                 .plugin_handle()
                 .get_extension::<PluginTail>()
@@ -1819,32 +2416,44 @@ impl ClapWorker {
                 .unwrap_or(TailLength::Finite(0))
         };
         self.processor = Some(processor);
+        self.lane_orders = lane_orders;
         self.fresh_activation_available = true;
         let tail = match tail {
             TailLength::Finite(0) => crate::AudioProcessorTail::None,
             TailLength::Finite(frames) => crate::AudioProcessorTail::Finite(frames as usize),
             TailLength::Infinite => crate::AudioProcessorTail::Infinite,
         };
-        let mut observed = observed_contract(self.contract, latency, tail)?;
-        if let Some(proposal) = inputs {
-            let bytes = proposal
+        self.native_tail = tail;
+        self.activity = ClapProcessingActivity::Running;
+        let original = self.contract.session_scratch_bytes();
+        let mut bytes = original;
+        if let (Some(current), Some(staged)) = (&self.note_inputs, &self.staged_note_inputs) {
+            bytes =
+                super::replace_clap_note_native_scratch(bytes, &current.contract, &staged.contract)
+                    .ok_or_else(|| invalid("CLAP Note migration scratch extent is invalid"))?;
+        }
+        if let Some((proposal, _)) = &ports {
+            bytes = proposal
                 .native_scratch_bytes(
-                    self.contract.session_scratch_bytes(),
+                    bytes,
                     self.render.max_block_frames,
                     &self.auxiliary_inputs,
+                    &self.auxiliary_outputs,
                 )
-                .ok_or_else(|| {
-                    invalid("input migration requires unchanged native port keys/order")
-                })?;
-            observed = AudioProcessorExecutionContract::new(
+                .ok_or_else(|| invalid("CLAP port migration scratch extent is invalid"))?;
+        }
+        let observed = if bytes == original {
+            observed_contract(self.contract, latency, tail)?
+        } else {
+            AudioProcessorExecutionContract::new(
                 latency,
                 tail,
-                observed.requires_state_entry(),
-                observed.realtime_capable(),
-                observed.offline_capable(),
+                self.contract.requires_state_entry(),
+                self.contract.realtime_capable(),
+                self.contract.offline_capable(),
                 bytes,
-            )?;
-        }
+            )?
+        };
         self.shared.service_callbacks(&mut self.instance)?;
         let handle = self.instance.plugin_handle();
         // CLAP audio-ports may only be scanned while deactivated. The inactive
@@ -1857,7 +2466,7 @@ impl ClapWorker {
         )? {
             return Ok(Outcome::CapabilityRefused(Refusal::MetadataChanged));
         }
-        let Some(state) = handle.get_extension::<PluginState>() else {
+        let Some(state) = ClapProjectState::query(&handle) else {
             return Ok(Outcome::CapabilityRefused(
                 Refusal::ConfigurationUnavailable,
             ));
@@ -1875,9 +2484,19 @@ impl ClapWorker {
             ));
         }
         self.shared.service_callbacks(&mut self.instance)?;
+        super::clap_note_input_contract::service_processing_note_names(
+            &mut self.instance,
+            self.staged_note_inputs.as_ref().or(self.note_inputs.as_ref()),
+            self.generated_note_outputs.as_ref(),
+            Some(expected_native),
+        )?;
         if !self.shared.retire_restart_cohort(expected_native) {
             return Ok(Outcome::StillPending(self.native_configuration_cohort()));
         }
+        let (proposal, input_port_names) = match ports {
+            Some((proposal, names)) => (Some(proposal), Some(names)),
+            None => (None, None),
+        };
         let candidate = Candidate {
             serviced_cohort: request.expected_cohort,
             control_token: request.control_token,
@@ -1890,18 +2509,247 @@ impl ClapWorker {
                 configuration_capacity_bytes: capacity,
             },
             parent_configuration_capacity_bytes: 0,
+            input_port_names,
+            vst3_tuning_channels: None,
         };
-        self.configuration_phase = match inputs {
-            Some(proposal) => Phase::issued_inputs(proposal, &candidate),
+        self.configuration_phase = match proposal {
+            Some(proposal) => Phase::issued_ports(proposal, &candidate),
             None => Phase::issued(&candidate),
         };
         Ok(Outcome::ReadyForInstall(candidate))
     }
 
-    fn staged_input_geometry_matches(
+    // Initial discovery carries inline ABI census and name scratch. Finish this
+    // phase before a later staged request enters activation and state capture.
+    #[inline(never)]
+    fn observe_initial_configuration(
         &mut self,
-        proposal: &super::ClapAudioInputProposal,
-    ) -> Result<bool, AudioProcessorHostError> {
+        request: super::NativeConfigurationControlRequest<'_>,
+    ) -> Result<super::NativeConfigurationControlOutcome, AudioProcessorHostError> {
+        use super::native_configuration_control::{
+            FixedConfigurationWriter, NativeConfigurationPhase as Phase,
+        };
+        use super::{
+            NativeConfigurationControlOutcome as Outcome, NativeConfigurationRefusal as Refusal,
+        };
+        if self.staged_audio_ports.is_some()
+            || self.configuration_phase.ready_token().is_some()
+            || matches!(
+                self.configuration_phase,
+                Phase::AudioPortsProposed(_) | Phase::ClapNoteInputsProposed { .. }
+            )
+        {
+            return Ok(Outcome::CapabilityRefused(Refusal::AwaitingInstallation));
+        }
+        let expected_native = self.shared.restart_cohort();
+        let actual = expected_native.pending().then_some(super::NativeRequestCohort {
+            serial: expected_native.serial(),
+            request: mondrian_core::NativeAudioReprepareRequest::ClapRestart,
+        });
+        if actual != Some(request.expected_cohort) {
+            return Ok(Outcome::StillPending(actual));
+        }
+        self.configuration_phase = Phase::Blocked(request.expected_cohort.request);
+        if request.expected_cohort.exhausted() {
+            return Ok(Outcome::CapabilityRefused(Refusal::SerialExhausted));
+        }
+        if request.expected_cohort.request
+            != mondrian_core::NativeAudioReprepareRequest::ClapRestart
+        {
+            return Err(invalid(
+                "CLAP configuration control received a different ABI cohort",
+            ));
+        }
+        if let Err(refusal) = self.validate_configuration_profile(&request) {
+            return Ok(Outcome::CapabilityRefused(refusal));
+        }
+        // Grant every state byte before entering the native lifecycle/state code.
+        let writer = match FixedConfigurationWriter::new(
+            request.configuration_limit_bytes,
+            request.control_buffer_grant_bytes,
+        ) {
+            Ok(writer) => writer,
+            Err(refusal) => return Ok(Outcome::CapabilityRefused(refusal)),
+        };
+        self.fresh_activation_available = false;
+        if let Some(mut processor) = self.processor.take() {
+            {
+                let _audio_role = self.shared.enter_audio_thread();
+                processor.ensure_processing_stopped();
+            }
+            drop(processor);
+        }
+        // Bracket callbacks from this stopped transition. Any earlier source
+        // controls and any real editor/DSP feedback remain author work.
+        let before = self.shared.parameter_source.snapshot();
+        let expected_parameters = if before.pending_controls == 0
+            && before.pending_output == 0
+            && before.pending_author_output == 0
+            && before.open_parameter_gestures == 0
+            && before.incomplete == 0
+            && !before.publishing_output
+        {
+            self.restart_parameter_facts(Some(request.canonical_constant_values))
+                .filter(|_| self.shared.parameter_source.snapshot() == before)
+        } else {
+            None
+        };
+        deactivate_clap(&mut self.instance).map_err(|error| {
+            unavailable(format!("CLAP configuration deactivation failed: {error}"))
+        })?;
+        self.flush_inactive_configuration(&request)?;
+        let handle = self.instance.plugin_handle();
+        let mut metadata_scratch = super::clap_metadata::MetadataScanScratch::new();
+        // Current values change after a valid flush; structural metadata must not.
+        if !super::clap_metadata::revalidate_parameter_structure(
+            &handle,
+            &self.expected_parameters,
+            &mut metadata_scratch,
+        )? {
+            return Ok(Outcome::CapabilityRefused(Refusal::MetadataChanged));
+        }
+        let observed_parameters = self.shared.parameter_source.snapshot();
+        if observed_parameters.pending_controls != 0
+            && observed_parameters.pending_output == 0
+            && observed_parameters.pending_state_dirty == 0
+            && let Some(expected) = expected_parameters
+            && self.restart_parameter_facts(None) == Some(expected)
+        {
+            use clack_extensions::params::ParamRescanFlags;
+            // The complete definition/value rescan has been observed here. Text
+            // conversion requests and other callbacks still need their own delivery.
+            self.instance.access_handler(|main| {
+                main.acknowledge_verified_parameter_rescans(
+                    observed_parameters,
+                    None,
+                    ParamRescanFlags::ALL | ParamRescanFlags::VALUES | ParamRescanFlags::INFO,
+                )
+            });
+        }
+        let mut proposal =
+            super::NativeAudioPortProposal::new(request.expected_cohort, request.control_token)
+                .map_err(invalid)?;
+        let mut proposal_error = None;
+        let notice = super::clap_main_services::audio_port_name_revision(&self.instance);
+        let mut names = self.next_port_names()?;
+        let (port_revision, installed) =
+            super::clap_main_services::scan_audio_port_revision(&mut self.instance, |handle| {
+                super::clap_metadata::inspect_audio_port_configuration(
+                    handle,
+                    self.render.channel_layout,
+                    self.main_audio_input,
+                    &self.auxiliary_inputs,
+                    self.main_audio_output_id,
+                    &self.auxiliary_outputs,
+                    &mut metadata_scratch,
+                    |is_input, port, name| {
+                        names.push(is_input, port, name);
+                        let pushed = if is_input {
+                            proposal.push(port)
+                        } else {
+                            proposal.push_output(port)
+                        };
+                        if let Err(error) = pushed {
+                            proposal_error.get_or_insert(error);
+                        }
+                    },
+                )
+            })?;
+        if let Some(error) = proposal_error {
+            return Err(invalid(error));
+        }
+        if installed.auxiliary_outputs {
+            proposal.retain_outputs();
+        }
+        if !installed.main {
+            return Ok(Outcome::CapabilityRefused(Refusal::MetadataChanged));
+        }
+        if !installed.auxiliary_inputs || !installed.auxiliary_outputs {
+            // No native plane allocation, activation or cohort retirement. The
+            // existing owner remains stopped; Root must admit and coordinate
+            // the prospective geometry before any further lifecycle action.
+            let actual = self.native_configuration_cohort();
+            if actual != Some(request.expected_cohort) {
+                return Ok(Outcome::StillPending(actual));
+            }
+            if let Some(changed) = self.observe_stopped_clap_notes(&request, Some(proposal))? {
+                return Ok(changed);
+            }
+            self.configuration_phase = Phase::AudioPortsProposed(proposal);
+            return Ok(Outcome::AudioPortsChanged(proposal));
+        }
+        // From this point queries remain fenced until the existing cohort
+        // and configuration admission complete, including activation failure.
+        self.port_names = names;
+        self.port_name_notice = notice;
+        self.activate_and_capture_configuration(
+            request,
+            writer,
+            port_revision,
+            installed.lane_orders,
+            None,
+        )
+    }
+
+    fn capture_staged_note_configuration(
+        &mut self,
+        request: super::NativeConfigurationControlRequest<'_>,
+    ) -> Result<super::NativeConfigurationControlOutcome, AudioProcessorHostError> {
+        use super::native_configuration_control::{
+            FixedConfigurationWriter, NativeConfigurationPhase,
+        };
+        use super::{
+            NativeConfigurationControlOutcome as Outcome, NativeConfigurationRefusal as Refusal,
+        };
+        if let Err(refusal) = self.validate_configuration_profile(&request) {
+            return Ok(Outcome::CapabilityRefused(refusal));
+        }
+        let writer = match FixedConfigurationWriter::new(
+            request.configuration_limit_bytes,
+            request.control_buffer_grant_bytes,
+        ) {
+            Ok(writer) => writer,
+            Err(refusal) => return Ok(Outcome::CapabilityRefused(refusal)),
+        };
+        self.shared.service_callbacks(&mut self.instance)?;
+        let mut scratch = super::clap_metadata::MetadataScanScratch::new();
+        let notice = super::clap_main_services::audio_port_name_revision(&self.instance);
+        let mut names = self.next_port_names()?;
+        let (revision, installed) =
+            super::clap_main_services::scan_audio_port_revision(&mut self.instance, |handle| {
+                super::clap_metadata::inspect_audio_port_configuration(
+                    handle,
+                    self.render.channel_layout,
+                    self.main_audio_input,
+                    &self.auxiliary_inputs,
+                    self.main_audio_output_id,
+                    &self.auxiliary_outputs,
+                    &mut scratch,
+                    |is_input, port, name| names.push(is_input, port, name),
+                )
+            })?;
+        if !installed.main || !installed.auxiliary_inputs || !installed.auxiliary_outputs {
+            return Ok(Outcome::CapabilityRefused(Refusal::MetadataChanged));
+        }
+        self.port_names = names;
+        self.port_name_notice = notice;
+        self.configuration_phase =
+            NativeConfigurationPhase::Blocked(request.expected_cohort.request);
+        self.activate_and_capture_configuration(
+            request,
+            writer,
+            revision,
+            installed.lane_orders,
+            None,
+        )
+    }
+
+    fn staged_port_geometry_matches(
+        &mut self,
+        proposal: &super::NativeAudioPortProposal,
+        mut names: Option<&mut super::NativePortNameUpdate>,
+    ) -> Result<Option<(u64, super::clap_speaker_layout::PortLaneOrders)>, AudioProcessorHostError>
+    {
         let mut scratch = super::clap_metadata::MetadataScanScratch::new();
         let handle = self.instance.plugin_handle();
         if !super::clap_metadata::revalidate_parameter_structure(
@@ -1909,39 +2757,106 @@ impl ClapWorker {
             &self.expected_parameters,
             &mut scratch,
         )? {
-            return Ok(false);
+            return Ok(None);
         }
-        let mut expected = proposal.ports();
-        let mut matches = true;
-        let (_, main_and_outputs_match) = super::clap_metadata::inspect_audio_port_configuration(
-            &handle,
-            self.render.channel_layout,
-            self.main_audio_input,
-            &self.auxiliary_inputs,
-            self.main_audio_output_id,
-            &self.auxiliary_outputs,
-            &mut scratch,
-            |port| {
-                matches &= expected.next() == Some(&port);
-            },
-        )?;
-        Ok(matches && expected.next().is_none() && main_and_outputs_match)
+        let mut expected_inputs = proposal.inputs();
+        let mut expected_outputs = proposal.outputs();
+        let replaces_outputs = expected_outputs.len() != 0;
+        let mut staged_matches = true;
+        let (revision, installed) =
+            super::clap_main_services::scan_audio_port_revision(&mut self.instance, |handle| {
+                super::clap_metadata::inspect_audio_port_configuration(
+                    handle,
+                    self.render.channel_layout,
+                    self.main_audio_input,
+                    &self.auxiliary_inputs,
+                    self.main_audio_output_id,
+                    &self.auxiliary_outputs,
+                    &mut scratch,
+                    |is_input, port, name| {
+                        if is_input {
+                            staged_matches &= expected_inputs.next() == Some(&port);
+                        } else if replaces_outputs {
+                            staged_matches &= expected_outputs.next() == Some(&port);
+                        }
+                        if let Some(names) = names.as_deref_mut() {
+                            names.push(is_input, port, name);
+                        }
+                    },
+                )
+            })?;
+        Ok((staged_matches
+            && expected_inputs.next().is_none()
+            && expected_outputs.next().is_none()
+            && installed.main
+            && (replaces_outputs || installed.auxiliary_outputs))
+            .then_some((revision, installed.lane_orders)))
     }
 
     fn service_note_ports(&mut self) -> Result<(), AudioProcessorHostError> {
-        if let Some(inputs) = &self.note_inputs {
-            super::clap_note_input_contract::service_names(&mut self.instance, inputs)?;
-        }
-        Ok(())
+        super::clap_note_input_contract::service_processing_note_names(
+            &mut self.instance,
+            self.note_inputs.as_ref(),
+            self.generated_note_outputs.as_ref(),
+            None,
+        )
     }
-    #[cfg(windows)]
     fn native_editor_binding_matches(&self, request: crate::NativeAudioObjectBindRequest) -> bool {
-        self.native_binding.is_some_and(|receipt| {
-            receipt.binding() == request.binding
-                && receipt.object() == self.native_object
-                && request.expected_object == self.native_object
-        })
+        clap_editor_binding_matches(self.native_binding, self.native_object, request)
     }
+
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    fn prepare_clap_editor_view(
+        &mut self,
+        binding: crate::NativeAudioObjectBindRequest,
+    ) -> Result<
+        Result<clack_extensions::gui::PluginGui, crate::NativeAudioEditorOutcome>,
+        AudioProcessorHostError,
+    > {
+        use crate::{NativeAudioEditorOutcome as Outcome, NativeAudioEditorRefusal as Refusal};
+        if !self.native_editor_binding_matches(binding) {
+            return Ok(Err(Outcome::Refused(Refusal::OwnerChanged)));
+        }
+        if clap_editor_open_blocked(
+            &self.instance,
+            &self.gui,
+            &self.shared,
+            &self.configuration_phase,
+        )? {
+            return Ok(Err(Outcome::Refused(Refusal::ConfigurationPending)));
+        }
+        let preflight = self.gui.prepare_open(&mut self.instance, binding)?;
+        if matches!(preflight, Err(Outcome::Opened { .. })) {
+            self.parameter_observation_revision = None;
+        }
+        Ok(preflight)
+    }
+}
+
+fn clap_editor_binding_matches(
+    receipt: Option<crate::NativeAudioObjectBindReceipt>,
+    object: crate::NativeAudioObjectObservation,
+    request: crate::NativeAudioObjectBindRequest,
+) -> bool {
+    receipt.is_some_and(|receipt| {
+        receipt.binding() == request.binding
+            && receipt.object() == object
+            && request.expected_object == object
+    })
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+fn clap_editor_open_blocked(
+    instance: &PluginInstance<ClapHost>,
+    gui: &super::clap_gui_owner::ClapGuiOwner,
+    shared: &ClapHostShared,
+    phase: &super::native_configuration_control::NativeConfigurationPhase,
+) -> Result<bool, AudioProcessorHostError> {
+    Ok(clap_native_cohort(shared).is_some()
+        || phase.blocked_request().is_some()
+        || phase.ready_token().is_some()
+        || gui.close_requested()?
+        || instance.access_shared_handler(|host| host.services.close_requested()))
 }
 
 impl IsolatedAudioProcessorWorker for ClapWorker {
@@ -1988,9 +2903,12 @@ impl IsolatedAudioProcessorWorker for ClapWorker {
         }
         Ok(Some(Box::new(ClapMainRole {
             note_inputs: self.note_inputs.as_ref(),
+            generated_note_outputs: self.generated_note_outputs.as_ref(),
             instance: &mut self.instance,
-            #[cfg(windows)]
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             gui: &mut self.gui,
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+            parameter_observation_revision: &mut self.parameter_observation_revision,
             shared: &self.shared,
             phase: &self.configuration_phase,
             object: self.native_object,
@@ -2007,7 +2925,14 @@ impl IsolatedAudioProcessorWorker for ClapWorker {
             self.processor.as_mut().ok_or_else(|| unavailable("CLAP processor is closed"))?;
         let signal = ClapSignalFields {
             configuration_phase: &self.configuration_phase,
+            note_ports: self
+                .note_inputs
+                .as_ref()
+                .map_or_else(Default::default, |inputs| inputs.ports()),
             main_audio_input: self.main_audio_input,
+            main_input_conversion: self.main_input_conversion.as_mut(),
+            has_main_output: self.main_audio_output_id.is_some(),
+            lane_orders: &self.lane_orders,
             input: &mut self.input,
             output: &mut self.output,
             auxiliary_inputs: &self.auxiliary_inputs,
@@ -2017,15 +2942,23 @@ impl IsolatedAudioProcessorWorker for ClapWorker {
             parameter_lanes: &self.parameter_lanes,
             input_events: &mut self.input_events,
             output_events: &mut self.output_events,
+            generated_note_outputs: self.generated_note_outputs.as_ref(),
             last_end: &mut self.last_end,
+            fresh_activation_available: &mut self.fresh_activation_available,
+            steady_sample: &mut self.steady_sample,
+            activity: &mut self.activity,
+            native_tail: &mut self.native_tail,
             shared: &self.shared,
         };
         Ok(super::IsolatedAudioProcessorWorkerSplit {
             main: Box::new(ClapMainRole {
                 note_inputs: self.note_inputs.as_ref(),
+                generated_note_outputs: self.generated_note_outputs.as_ref(),
                 instance: &mut self.instance,
-                #[cfg(windows)]
+                #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
                 gui: &mut self.gui,
+                #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+                parameter_observation_revision: &mut self.parameter_observation_revision,
                 shared: &self.shared,
                 phase: &self.configuration_phase,
                 object: self.native_object,
@@ -2041,6 +2974,58 @@ impl IsolatedAudioProcessorWorker for ClapWorker {
         &self,
     ) -> Result<Option<crate::NativeAudioObjectObservation>, AudioProcessorHostError> {
         Ok(Some(self.native_object))
+    }
+
+    fn query_native_port_names(
+        &mut self,
+        binding: crate::NativeAudioObjectBindRequest,
+        after_revision: u64,
+    ) -> Result<Option<super::NativePortNameUpdate>, AudioProcessorHostError> {
+        use super::clap_main_services::{audio_port_name_revision, audio_port_revision};
+        if !self.native_editor_binding_matches(binding) || self.pending_reprepare().is_some() {
+            return Ok(None);
+        }
+        let structural_revision = audio_port_revision(&self.instance)?;
+        let notice = audio_port_name_revision(&self.instance);
+        if notice == self.port_name_notice {
+            return Ok(
+                (self.port_names.revision.get() > after_revision).then(|| self.port_names.clone())
+            );
+        }
+        let mut names = self.next_port_names()?;
+        if names.revision.get() <= after_revision {
+            return Ok(None);
+        }
+        let mut scratch = super::clap_metadata::MetadataScanScratch::new();
+        // The NAMES notice permits a main-thread presentation scan while active.
+        // Compare the full installed geometry before projecting any label.
+        let installed = super::clap_metadata::inspect_audio_port_configuration(
+            &self.instance.plugin_handle(),
+            self.render.channel_layout,
+            self.main_audio_input,
+            &self.auxiliary_inputs,
+            self.main_audio_output_id,
+            &self.auxiliary_outputs,
+            &mut scratch,
+            |is_input, port, name| names.push(is_input, port, name),
+        )?;
+        if !installed.main
+            || !installed.auxiliary_inputs
+            || !installed.auxiliary_outputs
+            || installed.lane_orders != self.lane_orders
+            || audio_port_revision(&self.instance)? != structural_revision
+        {
+            return Err(invalid(
+                "CLAP changed audio port geometry in a names-only scan",
+            ));
+        }
+        if audio_port_name_revision(&self.instance) != notice || self.pending_reprepare().is_some()
+        {
+            return Ok(None);
+        }
+        self.port_names = names;
+        self.port_name_notice = notice;
+        Ok(Some(self.port_names.clone()))
     }
 
     fn bind_native_audio_object(
@@ -2060,56 +3045,47 @@ impl IsolatedAudioProcessorWorker for ClapWorker {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     fn open_native_audio_editor(
         &mut self,
         request: crate::NativeAudioEditorOpenRequest,
     ) -> Result<crate::NativeAudioEditorOutcome, AudioProcessorHostError> {
-        use crate::{NativeAudioEditorOutcome as Outcome, NativeAudioEditorRefusal as Refusal};
-        let binding = request.binding();
-        if !self.native_editor_binding_matches(binding) {
-            return Ok(Outcome::Refused(Refusal::OwnerChanged));
-        }
-        if self.pending_reprepare().is_some()
-            || self.configuration_phase.ready_token().is_some()
-            || self.gui.close_requested()?
-            || self.instance.access_shared_handler(|host| host.services.close_requested())
-        {
-            return Ok(Outcome::Refused(Refusal::ConfigurationPending));
-        }
-        let preflight = self.gui.prepare_open(&mut self.instance);
-        match preflight {
-            super::clap_gui_owner::ClapGuiOpenPreflight::Unavailable => {
-                return Ok(Outcome::Refused(Refusal::NoEditor));
+        super::worker::with_native_control_pool(|| {
+            let gui = match self.prepare_clap_editor_view(request.binding())? {
+                Ok(gui) => gui,
+                Err(outcome) => return Ok(outcome),
+            };
+            if let Some(refusal) = self.project_idle_static_parameters(&request)? {
+                return Ok(crate::NativeAudioEditorOutcome::Refused(refusal));
             }
-            super::clap_gui_owner::ClapGuiOpenPreflight::Attached(size) => {
-                // Preserve live Open idempotence; this synchronization slice
-                // initializes only a genuinely new surface, never re-flushes it.
+            let projected = !request.static_parameter_values().is_empty();
+            let outcome = self.gui.open_prepared(&mut self.instance, &request, gui, projected)?;
+            if matches!(outcome, crate::NativeAudioEditorOutcome::Opened { .. }) {
                 self.parameter_observation_revision = None;
-                return Ok(Outcome::Opened { binding, width: size.width, height: size.height });
             }
-            super::clap_gui_owner::ClapGuiOpenPreflight::Create(_) => {}
-        }
-        if let Some(refusal) = self.project_idle_static_parameters(&request)? {
-            return Ok(Outcome::Refused(refusal));
-        }
-        let projected = !request.static_parameter_values().is_empty();
-        let Some(size) = self.gui.open_prepared(&mut self.instance, request.title(), preflight)?
-        else {
-            if projected {
-                return Err(invalid(
-                    "CLAP native GUI create failed after static parameter exchange",
-                ));
-            }
-            return Ok(Outcome::Refused(Refusal::NoEditor));
-        };
-        // A newly opened surface gets one actual presentation query even when
-        // no native source callbacks were needed to create its view.
-        self.parameter_observation_revision = None;
-        Ok(Outcome::Opened { binding, width: size.width, height: size.height })
+            Ok(outcome)
+        })
     }
 
-    #[cfg(windows)]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    fn prepare_native_editor_projection(
+        &mut self,
+        request: &crate::NativeAudioEditorOpenRequest,
+    ) -> Result<Option<crate::NativeAudioEditorOutcome>, AudioProcessorHostError> {
+        super::worker::with_native_control_pool(|| {
+            let gui = match self.prepare_clap_editor_view(request.binding())? {
+                Ok(gui) => gui,
+                Err(outcome) => return Ok(Some(outcome)),
+            };
+            if let Some(refusal) = self.project_idle_static_parameters(request)? {
+                return Ok(Some(crate::NativeAudioEditorOutcome::Refused(refusal)));
+            }
+            self.gui.stage_projected_open(request.binding(), gui)?;
+            Ok(None)
+        })
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     fn close_native_audio_editor(
         &mut self,
         binding: crate::NativeAudioObjectBindRequest,
@@ -2122,12 +3098,12 @@ impl IsolatedAudioProcessorWorker for ClapWorker {
         Ok(Outcome::Closed { binding })
     }
 
-    #[cfg(windows)]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     fn close_native_editor_owner(&mut self) -> Result<(), AudioProcessorHostError> {
         self.gui.close(&mut self.instance)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     fn service_native_editor_close_request(
         &mut self,
     ) -> Result<crate::NativeAudioEditorOutcome, AudioProcessorHostError> {
@@ -2147,18 +3123,22 @@ impl IsolatedAudioProcessorWorker for ClapWorker {
         &mut self,
         consumption: crate::NativeAudioObservationConsumption,
     ) -> Result<crate::NativeAudioObservations, AudioProcessorHostError> {
-        // Only the actual child main/control path drains the one receiver.
-        let logs = self.instance.access_shared_handler(|host| {
-            self.log_receiver.observations(&host.logs, consumption)
-        })?;
-        let (author, parameter_revision, parameters) = self.observe_native_author(consumption)?;
-        Ok(crate::NativeAudioObservations {
-            object: Some(self.native_object),
-            logs,
-            author: Some(author),
-            parameter_revision,
-            parameters,
-            ..Default::default()
+        // self retains its original instance/module throughout this control call.
+        super::worker::with_native_control_pool(|| {
+            // Only the actual child main/control path drains the one receiver.
+            let logs = self.instance.access_shared_handler(|host| {
+                self.log_receiver.observations(&host.logs, consumption)
+            })?;
+            let (author, parameter_revision, parameters) =
+                self.observe_native_author(consumption)?;
+            Ok(crate::NativeAudioObservations {
+                object: Some(self.native_object),
+                logs,
+                author: Some(author),
+                parameter_revision,
+                parameters,
+                ..Default::default()
+            })
         })
     }
 
@@ -2170,178 +3150,146 @@ impl IsolatedAudioProcessorWorker for ClapWorker {
         &mut self,
         request: super::NativeConfigurationControlRequest<'_>,
     ) -> Result<super::NativeConfigurationControlOutcome, AudioProcessorHostError> {
-        if self.note_inputs.is_some() {
-            // This slice never reuses a Note binding across native reactivation.
-            // Root's coordinated configuration/contract migration remains an
-            // explicit subsequent consumer; no cohort/marker is cleared here.
-            return Ok(super::NativeConfigurationControlOutcome::CapabilityRefused(
-                super::NativeConfigurationRefusal::UnsupportedAdapter,
-            ));
-        }
-        use super::native_configuration_control::{
-            FixedConfigurationWriter, NativeConfigurationPhase as Phase,
-        };
-        use super::{
-            NativeConfigurationControlOutcome as Outcome, NativeConfigurationRefusal as Refusal,
-        };
-        if self.staged_audio_inputs.is_some()
-            || self.configuration_phase.ready_token().is_some()
-            || matches!(self.configuration_phase, Phase::AudioInputsProposed(_))
-        {
-            return Ok(Outcome::CapabilityRefused(Refusal::AwaitingInstallation));
-        }
-        let expected_native = self.shared.restart_cohort();
-        let actual = expected_native.pending().then_some(super::NativeRequestCohort {
-            serial: expected_native.serial(),
-            request: mondrian_core::NativeAudioReprepareRequest::ClapRestart,
-        });
-        if actual != Some(request.expected_cohort) {
-            return Ok(Outcome::StillPending(actual));
-        }
-        self.configuration_phase = Phase::Blocked(request.expected_cohort.request);
-        if request.expected_cohort.exhausted() {
-            return Ok(Outcome::CapabilityRefused(Refusal::SerialExhausted));
-        }
-        if request.expected_cohort.request
-            != mondrian_core::NativeAudioReprepareRequest::ClapRestart
-        {
-            return Err(invalid(
-                "CLAP configuration control received a different ABI cohort",
-            ));
-        }
-        if let Err(refusal) = self.validate_configuration_profile(&request) {
-            return Ok(Outcome::CapabilityRefused(refusal));
-        }
-        // Grant every state byte before entering the native lifecycle/state code.
-        let writer = match FixedConfigurationWriter::new(
-            request.configuration_limit_bytes,
-            request.control_buffer_grant_bytes,
-        ) {
-            Ok(writer) => writer,
-            Err(refusal) => return Ok(Outcome::CapabilityRefused(refusal)),
-        };
-        self.fresh_activation_available = false;
-        if let Some(mut processor) = self.processor.take() {
+        // self retains its original instance/module throughout this control call.
+        super::worker::with_native_control_pool(|| {
+            use super::native_configuration_control::NativeConfigurationPhase as Phase;
+            if matches!(self.configuration_phase, Phase::ClapNoteInputsProposed { notes, audio: None }
+                if notes.observed_cohort == request.expected_cohort && notes.control_token == request.control_token)
+                && self.staged_note_inputs.is_some()
             {
-                let _audio_role = self.shared.enter_audio_thread();
-                processor.ensure_processing_stopped();
+                return self.capture_staged_note_configuration(request);
             }
-            drop(processor);
-        }
-        self.instance.try_deactivate().map_err(|error| {
-            unavailable(format!("CLAP configuration deactivation failed: {error}"))
-        })?;
-        self.instance
-            .access_shared_handler(|host| host.services.active.store(false, Ordering::Release));
-        self.flush_inactive_configuration(&request)?;
-        let handle = self.instance.plugin_handle();
-        let mut metadata_scratch = super::clap_metadata::MetadataScanScratch::new();
-        // Current values change after a valid flush; structural metadata must not.
-        if !super::clap_metadata::revalidate_parameter_structure(
-            &handle,
-            &self.expected_parameters,
-            &mut metadata_scratch,
-        )? {
-            return Ok(Outcome::CapabilityRefused(Refusal::MetadataChanged));
-        }
-        let mut proposal =
-            super::ClapAudioInputProposal::new(request.expected_cohort, request.control_token)
-                .map_err(invalid)?;
-        let mut proposal_error = None;
-        let (inputs_match, main_and_outputs_match) =
-            super::clap_metadata::inspect_audio_port_configuration(
-                &handle,
-                self.render.channel_layout,
-                self.main_audio_input,
-                &self.auxiliary_inputs,
-                self.main_audio_output_id,
-                &self.auxiliary_outputs,
-                &mut metadata_scratch,
-                |port| {
-                    if let Err(error) = proposal.push(port) {
-                        proposal_error.get_or_insert(error);
-                    }
-                },
-            )?;
-        if let Some(error) = proposal_error {
-            return Err(invalid(error));
-        }
-        if !main_and_outputs_match {
-            return Ok(Outcome::CapabilityRefused(Refusal::MetadataChanged));
-        }
-        if !inputs_match {
-            // No native plane allocation, activation or cohort retirement. The
-            // existing owner remains stopped; Root must admit and coordinate
-            // the prospective geometry before any further lifecycle action.
+            self.observe_initial_configuration(request)
+        })
+    }
+    fn capture_native_audio_port_configuration(
+        &mut self,
+        mapping: super::NativeAudioPortMappingRequest,
+        request: super::NativeConfigurationControlRequest<'_>,
+    ) -> Result<super::NativeConfigurationControlOutcome, AudioProcessorHostError> {
+        // self retains its original instance/module throughout this control call.
+        super::worker::with_native_control_pool(|| {
+            use super::native_configuration_control::{
+                FixedConfigurationWriter, NativeConfigurationPhase as Phase,
+            };
+            use super::{
+                NativeConfigurationControlOutcome as Outcome, NativeConfigurationRefusal as Refusal,
+            };
+            if self.configuration_phase.ready_token().is_some()
+                || matches!(
+                    self.configuration_phase,
+                    Phase::ClapNoteInputsProposed { .. }
+                )
+            {
+                return Ok(Outcome::CapabilityRefused(Refusal::AwaitingInstallation));
+            }
+            let super::NativeAudioPortMappingBasis::Pcm(buffers) = mapping.basis else {
+                return Ok(Outcome::CapabilityRefused(Refusal::UnsupportedRequest));
+            };
+            if self.staged_native_audio_port_buffers() != Some(buffers)
+                || request.expected_cohort != buffers.request.proposal.observed_cohort
+                || request.control_token != buffers.request.proposal.control_token
+            {
+                return Ok(Outcome::CapabilityRefused(Refusal::MetadataChanged));
+            }
             let actual = self.native_configuration_cohort();
             if actual != Some(request.expected_cohort) {
                 return Ok(Outcome::StillPending(actual));
             }
-            self.configuration_phase = Phase::AudioInputsProposed(proposal);
-            return Ok(Outcome::ClapAudioInputsChanged(proposal));
-        }
-        self.activate_and_capture_configuration(request, writer, None)
-    }
-    fn capture_clap_audio_input_configuration(
-        &mut self,
-        mapping: super::ClapAudioInputMappingRequest,
-        request: super::NativeConfigurationControlRequest<'_>,
-    ) -> Result<super::NativeConfigurationControlOutcome, AudioProcessorHostError> {
-        use super::native_configuration_control::{
-            FixedConfigurationWriter, NativeConfigurationPhase as Phase,
-        };
-        use super::{
-            NativeConfigurationControlOutcome as Outcome, NativeConfigurationRefusal as Refusal,
-        };
-        if !mapping
-            .buffers
-            .request
-            .proposal
-            .preserves_auxiliary_keys(&self.auxiliary_inputs)
-        {
-            return Ok(Outcome::CapabilityRefused(Refusal::UnsupportedRequest));
-        }
-        if self.configuration_phase.ready_token().is_some() {
-            return Ok(Outcome::CapabilityRefused(Refusal::AwaitingInstallation));
-        }
-        if self.staged_clap_audio_input_buffers() != Some(mapping.buffers)
-            || request.expected_cohort != mapping.buffers.request.proposal.observed_cohort
-            || request.control_token != mapping.buffers.request.proposal.control_token
-        {
-            return Ok(Outcome::CapabilityRefused(Refusal::MetadataChanged));
-        }
-        let actual = self.native_configuration_cohort();
-        if actual != Some(request.expected_cohort) {
-            return Ok(Outcome::StillPending(actual));
-        }
-        if let Err(refusal) = self.validate_configuration_profile(&request) {
-            return Ok(Outcome::CapabilityRefused(refusal));
-        }
-        let writer = match FixedConfigurationWriter::new(
-            request.configuration_limit_bytes,
-            request.control_buffer_grant_bytes,
-        ) {
-            Ok(writer) => writer,
-            Err(refusal) => return Ok(Outcome::CapabilityRefused(refusal)),
-        };
-        // After this point an error is a held attempt, never permission to redo
-        // destructive native work. Both input geometries and maps stay retained.
-        self.configuration_phase = Phase::Blocked(request.expected_cohort.request);
-        self.flush_inactive_configuration(&request)?;
-        if !self.staged_input_geometry_matches(&mapping.buffers.request.proposal)? {
-            return Ok(Outcome::CapabilityRefused(Refusal::MetadataChanged));
-        }
-        self.activate_and_capture_configuration(
-            request,
-            writer,
-            Some(mapping.buffers.request.proposal),
-        )
+            if let Err(refusal) = self.validate_configuration_profile(&request) {
+                return Ok(Outcome::CapabilityRefused(refusal));
+            }
+            let writer = match FixedConfigurationWriter::new(
+                request.configuration_limit_bytes,
+                request.control_buffer_grant_bytes,
+            ) {
+                Ok(writer) => writer,
+                Err(refusal) => return Ok(Outcome::CapabilityRefused(refusal)),
+            };
+            // After this point an error is a held attempt, never permission to redo
+            // destructive native work. Both port geometries and maps stay retained.
+            self.configuration_phase = Phase::Blocked(request.expected_cohort.request);
+            self.flush_inactive_configuration(&request)?;
+            let proposal = buffers.request.proposal;
+            let notice = super::clap_main_services::audio_port_name_revision(&self.instance);
+            let mut names = self.next_port_names()?;
+            let Some((port_revision, lane_orders)) =
+                self.staged_port_geometry_matches(&proposal, Some(&mut names))?
+            else {
+                return Ok(Outcome::CapabilityRefused(Refusal::MetadataChanged));
+            };
+            let input_names = names.inputs.clone();
+            self.port_names = names;
+            self.port_name_notice = notice;
+            self.activate_and_capture_configuration(
+                request,
+                writer,
+                port_revision,
+                lane_orders,
+                Some((proposal, input_names)),
+            )
+        })
     }
 
-    fn staged_clap_audio_input_buffers(&mut self) -> Option<super::ClapAudioInputBufferReceipt> {
+    fn stage_clap_note_inputs(
+        &mut self,
+        request: super::NativeClapNoteInputProposal,
+        grant: usize,
+    ) -> Result<Result<usize, super::NativeConfigurationRefusal>, AudioProcessorHostError> {
         use super::native_configuration_control::NativeConfigurationPhase as Phase;
-        let staged = self.staged_audio_inputs.as_ref()?;
-        if !matches!(&self.configuration_phase, Phase::AudioInputsStaged(p) if *p == staged.receipt.request.proposal)
+        use super::NativeConfigurationRefusal as Refusal;
+        if self.staged_note_inputs.is_some() {
+            return Ok(Err(Refusal::AwaitingInstallation));
+        }
+        if !matches!(self.configuration_phase, Phase::ClapNoteInputsProposed { notes, .. } if notes == request)
+            || self.native_configuration_cohort() != Some(request.observed_cohort)
+        {
+            return Ok(Err(Refusal::MetadataChanged));
+        }
+        let Some(current) = &self.note_inputs else {
+            return Ok(Err(Refusal::UnsupportedRequest));
+        };
+        let old_ends = current.contract.limits.output_ends;
+        let bound = request.contract_storage_bound()?;
+        if bound > grant {
+            return Ok(Err(Refusal::BufferGrantExceeded));
+        }
+        let staged = super::worker::with_native_control_pool(|| {
+            super::clap_note_input_contract::stage_stopped_note_inputs(
+                &mut self.instance,
+                current,
+                self.shared.restart_cohort(),
+                request,
+            )
+        })?;
+        let Some(staged) = staged else {
+            return Ok(Err(Refusal::MetadataChanged));
+        };
+        let actual = staged.allocated_bytes()?;
+        if actual > bound {
+            return Ok(Err(Refusal::BufferGrantExceeded));
+        }
+        let capacity = staged.contract.limits.output_ends;
+        let ends_bytes = if old_ends != capacity {
+            super::clap_note_end_storage_bytes(capacity)
+                .ok_or_else(|| invalid("CLAP NoteEnd replacement storage overflowed"))?
+        } else {
+            0
+        };
+        if grant - bound < ends_bytes {
+            return Ok(Err(Refusal::BufferGrantExceeded));
+        }
+        if old_ends != capacity {
+            self.staged_note_ends = Some(ClapOutputEvents::reserve_note_ends(capacity)?);
+        }
+        self.staged_note_inputs = Some(staged);
+        Ok(Ok(actual + ends_bytes))
+    }
+
+    fn staged_native_audio_port_buffers(&mut self) -> Option<super::NativeAudioPortBufferReceipt> {
+        use super::native_configuration_control::NativeConfigurationPhase as Phase;
+        let staged = self.staged_audio_ports.as_ref()?;
+        if !matches!(&self.configuration_phase, Phase::AudioPortsStaged(receipt) if *receipt == staged.receipt)
             || self.processor.is_some()
             || self.instance.inactive_plugin_handle().is_none()
         {
@@ -2350,25 +3298,32 @@ impl IsolatedAudioProcessorWorker for ClapWorker {
         Some(staged.receipt)
     }
 
-    fn stage_clap_audio_input_buffers(
+    fn stage_native_audio_port_buffers(
         &mut self,
-        request: super::ClapAudioInputBufferRequest,
-    ) -> Result<super::ClapAudioInputBufferOutcome, AudioProcessorHostError> {
+        request: super::NativeAudioPortBufferRequest,
+    ) -> Result<super::NativeAudioPortBufferOutcome, AudioProcessorHostError> {
         use super::native_configuration_control::NativeConfigurationPhase as Phase;
         use super::{
-            ClapAudioInputBufferOutcome as Outcome, NativeConfigurationRefusal as Refusal,
+            NativeAudioPortBufferOutcome as Outcome, NativeConfigurationRefusal as Refusal,
         };
-        if self.staged_audio_inputs.is_some() {
+        if self.staged_audio_ports.is_some() {
             return Ok(Outcome::Refused(Refusal::AwaitingInstallation));
         }
-        if !matches!(&self.configuration_phase, Phase::AudioInputsProposed(proposal) if *proposal == request.proposal)
+        let proposed = match &self.configuration_phase {
+            Phase::AudioPortsProposed(proposal) => Some(proposal),
+            Phase::ClapNoteInputsProposed { audio, .. } if self.staged_note_inputs.is_some() => {
+                audio.as_ref()
+            }
+            _ => None,
+        };
+        if proposed != Some(&request.proposal)
             || request.max_block_frames != self.render.max_block_frames
             || self.processor.is_some()
             || self.instance.inactive_plugin_handle().is_none()
         {
             return Ok(Outcome::Refused(Refusal::UnsupportedRequest));
         }
-        let Some(bound) = super::clap_audio_input_buffers::reservation(
+        let Some(bound) = super::clap_audio_port_buffers::reservation(
             &request.proposal,
             request.max_block_frames,
         ) else {
@@ -2380,44 +3335,44 @@ impl IsolatedAudioProcessorWorker for ClapWorker {
         if self.native_configuration_cohort() != Some(request.proposal.observed_cohort) {
             return Ok(Outcome::Refused(Refusal::MetadataChanged));
         }
-        if !self.staged_input_geometry_matches(&request.proposal)? {
+        if self.staged_port_geometry_matches(&request.proposal, None)?.is_none() {
             return Ok(Outcome::Refused(Refusal::MetadataChanged));
         }
-        let staged = match super::clap_audio_input_buffers::StagedClapAudioInputs::prepare(request)
-        {
+        let staged = match super::clap_audio_port_buffers::StagedClapAudioPorts::prepare(request) {
             Ok(staged) => staged,
             Err(refusal) => return Ok(Outcome::Refused(refusal)),
         };
         let receipt = staged.receipt;
         // Adopt before the final callback check. A stale request must not expose
         // either geometry or accidentally credit still-retained resource owners.
-        self.staged_audio_inputs = Some(staged);
+        self.staged_audio_ports = Some(staged);
         if self.native_configuration_cohort() != Some(request.proposal.observed_cohort) {
             self.configuration_phase = Phase::Blocked(request.proposal.observed_cohort.request);
             return Ok(Outcome::Refused(Refusal::MetadataChanged));
         }
-        self.configuration_phase = Phase::AudioInputsStaged(request.proposal);
+        self.configuration_phase = Phase::AudioPortsStaged(receipt);
         Ok(Outcome::Staged(receipt))
     }
 
-    fn arm_clap_audio_input_installation(
+    fn arm_native_audio_port_installation(
         &mut self,
-        mapping: super::ClapAudioInputMappingRequest,
+        mapping: super::NativeAudioPortMappingRequest,
         ticket: super::NativeConfigurationSeedTicket,
     ) -> Result<bool, AudioProcessorHostError> {
-        let Some(staged) = &self.staged_audio_inputs else {
+        let Some(staged) = &self.staged_audio_ports else {
             return Ok(false);
         };
-        if staged.receipt != mapping.buffers
-            || !staged.receipt.request.proposal.preserves_auxiliary_keys(&self.auxiliary_inputs)
-        {
+        let super::NativeAudioPortMappingBasis::Pcm(buffers) = mapping.basis else {
+            return Ok(false);
+        };
+        if staged.receipt != buffers {
             return Ok(false);
         }
         let cohort = self.shared.restart_cohort();
         if cohort.pending() || cohort.serial() != ticket.serviced_cohort.serial {
             return Ok(false);
         }
-        Ok(self.configuration_phase.arm_inputs(mapping.buffers.request.proposal, ticket))
+        Ok(self.configuration_phase.arm_ports(buffers.request.proposal, ticket))
     }
 
     fn stage_native_configuration_seed(
@@ -2454,25 +3409,29 @@ impl IsolatedAudioProcessorWorker for ClapWorker {
         };
         // The legally activated stopped component already has this configuration.
         // Retain the seed owner for this installed candidate without reloading or
-        // pretending it is private DSP history. The next Enter consumes the fresh
-        // activation; resetting it again can immediately request another restart.
+        // pretending it is private DSP history. The next Enter can use the fresh
+        // activation. Resetting it again can immediately request another restart.
         let previous = self.configuration_seed.replace(seed);
-        if let Some(mut staged) = self.staged_audio_inputs.take() {
-            // Arm checked exact stable IDs/order; no allocation or native call
-            // separates these moves from installing the matching contract.
-            for (bus, port) in self
-                .auxiliary_inputs
-                .buses
-                .iter_mut()
-                .zip(staged.receipt.request.proposal.ports().filter(|p| !p.is_main))
-            {
-                bus.channel_layout = port.channel_layout;
+        if let Some(mut staged) = self.staged_audio_ports.take() {
+            // The Root resolved route IDs before buffers were staged. The tables
+            // and SDK buffers move together without allocation or native calls.
+            std::mem::swap(&mut self.auxiliary_inputs, &mut staged.input_contract);
+            std::mem::swap(&mut self.input, &mut staged.input.pcm);
+            std::mem::swap(&mut self.input_ports, &mut staged.input.sdk);
+            if let Some((output, ports)) = &mut staged.output {
+                std::mem::swap(&mut self.auxiliary_outputs, ports);
+                std::mem::swap(&mut self.output, &mut output.pcm);
+                std::mem::swap(&mut self.output_ports, &mut output.sdk);
             }
-            std::mem::swap(&mut self.input, &mut staged.input);
-            std::mem::swap(&mut self.input_ports, &mut staged.ports);
             // Old processing scope joined before this command; old planes/SDK
             // owners retire here. Root retains their fee until graph retirement.
             drop(staged);
+        }
+        if let Some(notes) = self.staged_note_inputs.take() {
+            if let Some(ends) = self.staged_note_ends.take() {
+                self.output_events.install_note_ends(ends, notes.contract.limits.output_ends);
+            }
+            self.note_inputs = Some(notes);
         }
         self.contract = ticket.observed_contract;
         self.last_end = None;
@@ -2503,8 +3462,8 @@ impl IsolatedAudioProcessorWorker for ClapWorker {
         self.auxiliary_outputs.clone()
     }
 
-    fn auxiliary_input_names(&self) -> Vec<crate::AudioProcessorInputName> {
-        self.input_names.clone()
+    fn take_startup_input_names(&mut self) -> Vec<crate::AudioProcessorPortName> {
+        std::mem::take(&mut self.input_names)
     }
 
     fn enter_state(&mut self, start_sample: i64) -> Result<(), AudioProcessorHostError> {
@@ -2512,11 +3471,18 @@ impl IsolatedAudioProcessorWorker for ClapWorker {
             return Err(AudioProcessorHostError::ReprepareRequired(request));
         }
         self.native_binding = None;
-        if self.fresh_activation_available {
-            self.fresh_activation_available = false;
+        self.activity = ClapProcessingActivity::Running;
+        if self.fresh_activation_available && self.last_end.is_none_or(|end| end == start_sample) {
+            // A sibling can request a restart from reset before the graph
+            // processes its first sample. Resetting this newly activated
+            // effect again can make the two owners restart each other.
+            self.fresh_activation_available = self.configuration_seed.is_some()
+                && self.note_inputs.is_none()
+                && !matches!(self.main_audio_input, ClapMainAudioInput::Absent);
             self.last_end = Some(start_sample);
             return Ok(());
         }
+        self.fresh_activation_available = false;
         let _audio_role = self.shared.enter_audio_thread();
         self.processor
             .as_mut()
@@ -2538,7 +3504,14 @@ impl IsolatedAudioProcessorWorker for ClapWorker {
         })?;
         let mut signal = ClapSignalFields {
             configuration_phase: &self.configuration_phase,
+            note_ports: self
+                .note_inputs
+                .as_ref()
+                .map_or_else(Default::default, |inputs| inputs.ports()),
             main_audio_input: self.main_audio_input,
+            main_input_conversion: self.main_input_conversion.as_mut(),
+            has_main_output: self.main_audio_output_id.is_some(),
+            lane_orders: &self.lane_orders,
             input: &mut self.input,
             output: &mut self.output,
             auxiliary_inputs: &self.auxiliary_inputs,
@@ -2548,7 +3521,12 @@ impl IsolatedAudioProcessorWorker for ClapWorker {
             parameter_lanes: &self.parameter_lanes,
             input_events: &mut self.input_events,
             output_events: &mut self.output_events,
+            generated_note_outputs: self.generated_note_outputs.as_ref(),
             last_end: &mut self.last_end,
+            fresh_activation_available: &mut self.fresh_activation_available,
+            steady_sample: &mut self.steady_sample,
+            activity: &mut self.activity,
+            native_tail: &mut self.native_tail,
             shared: &self.shared,
         };
         signal.process(processor, block)?;
@@ -2636,7 +3614,7 @@ fn first_clap_parameter_structure_mismatch_observed(
 
 impl Drop for ClapWorker {
     fn drop(&mut self) {
-        #[cfg(windows)]
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         if self.gui.close(&mut self.instance).is_err() {
             // An attached/indeterminate foreign GUI must not outlive its DLL.
             // The parent supervised connection observes this isolated retirement.
@@ -2649,9 +3627,7 @@ impl Drop for ClapWorker {
             }
             drop(processor);
         }
-        self.instance
-            .access_shared_handler(|host| host.services.active.store(false, Ordering::Release));
-        let _ = self.instance.try_deactivate();
+        let _ = deactivate_clap(&mut self.instance);
     }
 }
 
@@ -2682,6 +3658,45 @@ fn clap_seconds_position(
         )
     })?;
     Ok(SecondsTime::from_bits(bits))
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ClapPlaybackCycle {
+    seconds: [SecondsTime; 2],
+    beats: Option<[BeatTime; 2]>,
+}
+
+impl ClapPlaybackCycle {
+    pub(super) fn new(
+        cycle: super::WorkerPlaybackCycle,
+        rate: u32,
+    ) -> Result<Self, AudioProcessorHostError> {
+        let [start, end] = cycle.samples;
+        let seconds = [
+            clap_seconds_position(start, rate)?,
+            clap_seconds_position(end, rate)?,
+        ];
+        let beats = cycle
+            .musical_references
+            .map(|[first, last]| {
+                let position = |sample, reference| {
+                    beat_position::position(sample, rate, reference).map_err(|_| {
+                        invalid("CLAP playback loop beats are outside the transport representation")
+                    })
+                };
+                Ok::<_, AudioProcessorHostError>([position(start, first)?, position(end, last)?])
+            })
+            .transpose()?;
+        Ok(Self { seconds, beats })
+    }
+
+    pub(super) fn apply(self, event: &mut TransportEvent) {
+        event.flags |= TransportFlags::IS_LOOP_ACTIVE;
+        [event.loop_start_seconds, event.loop_end_seconds] = self.seconds;
+        if let Some(beats) = self.beats {
+            [event.loop_start_beats, event.loop_end_beats] = beats;
+        }
+    }
 }
 
 pub(super) fn clap_transport(
@@ -2767,7 +3782,7 @@ mod tests {
         AudioPortFlags, AudioPortInfo, AudioPortInfoWriter, AudioPortType, PluginAudioPorts,
         PluginAudioPortsImpl,
     };
-    use clack_extensions::latency::{PluginLatency, PluginLatencyImpl};
+    use clack_extensions::latency::{HostLatency, PluginLatency, PluginLatencyImpl};
     use clack_extensions::params::{
         ParamDisplayWriter, ParamInfo, ParamInfoFlags, ParamInfoWriter, PluginAudioProcessorParams,
         PluginMainThreadParams, PluginParams,
@@ -3070,6 +4085,58 @@ mod tests {
     }
 
     #[test]
+    fn clap_cycle_has_seconds_without_music_and_uses_each_endpoint_reference() {
+        use mondrian_core::{MusicalTimeReference, TimelineTime};
+        let rate = 48_000;
+        let cycle = super::super::WorkerPlaybackCycle {
+            samples: [i64::from(rate), i64::from(rate) * 3],
+            musical_references: None,
+        };
+        let mut unscored = clap_transport(cycle.samples[0], rate, None, None).unwrap();
+        ClapPlaybackCycle::new(cycle, rate).unwrap().apply(&mut unscored);
+        assert_eq!(
+            unscored.flags,
+            TransportFlags::HAS_SECONDS_TIMELINE | TransportFlags::IS_LOOP_ACTIVE
+        );
+        assert_eq!(
+            [
+                unscored.loop_start_seconds.to_bits(),
+                unscored.loop_end_seconds.to_bits()
+            ],
+            [1_i64 << 31, 3_i64 << 31]
+        );
+        assert_eq!(
+            [
+                unscored.loop_start_beats.to_bits(),
+                unscored.loop_end_beats.to_bits()
+            ],
+            [0, 0]
+        );
+
+        let first = MusicalTimeReference::new(TimelineTime::ZERO, TimelineTime::new(1, 2).unwrap())
+            .unwrap();
+        let last = MusicalTimeReference::new(TimelineTime::ZERO, TimelineTime::new(1, 1).unwrap())
+            .unwrap();
+        let mut scored = clap_transport(cycle.samples[0], rate, Some(first), None).unwrap();
+        ClapPlaybackCycle::new(
+            super::super::WorkerPlaybackCycle { musical_references: Some([first, last]), ..cycle },
+            rate,
+        )
+        .unwrap()
+        .apply(&mut scored);
+        assert!(scored
+            .flags
+            .contains(TransportFlags::HAS_BEATS_TIMELINE | TransportFlags::IS_LOOP_ACTIVE));
+        assert_eq!(
+            [
+                scored.loop_start_beats.to_bits(),
+                scored.loop_end_beats.to_bits()
+            ],
+            [2_i64 << 31, 3_i64 << 31]
+        );
+    }
+
+    #[test]
     fn clap_transport_delivers_only_authored_meter_and_exact_negative_bar() {
         use mondrian_core::{MusicalTimeReference, MusicalTimeSignature, TimelineTime};
         let plain = MusicalTimeReference::new(TimelineTime::ZERO, TimelineTime::new(1, 2).unwrap())
@@ -3186,9 +4253,93 @@ mod tests {
 
     struct SidechainPlugin<const CASE: u8>;
     struct SidechainShared(AtomicBool, bool, usize);
-    struct SidechainMain<'a, const CASE: u8>(&'a SidechainShared);
-    struct SidechainProcessor<'a>(&'a SidechainShared);
+    struct SidechainMain<'a, const CASE: u8>(&'a SidechainShared, HostMainThreadHandle<'a>);
+    struct SidechainProcessor<'a>(&'a SidechainShared, HostAudioProcessorHandle<'a>);
     static LATENCY_DEACTIVATIONS: AtomicUsize = AtomicUsize::new(0);
+    static INVALID_LATENCY_DEACTIVATIONS: AtomicUsize = AtomicUsize::new(0);
+    const RESCAN_IN_PROCESS: u8 = 28;
+    const RESCAN_IN_STOP: u8 = 29;
+    const SURROUND_SIDE: u8 = 30;
+    const SURROUND_BACK: u8 = 31;
+    const SURROUND_71: u8 = 32;
+    const SURROUND_AUX: u8 = 33;
+    const SURROUND_AUX_71: u8 = 34;
+    const RESCAN_WITH_UNKNOWN_FLAG: u8 = 35;
+
+    fn auxiliary_surround_case(case: u8) -> bool {
+        matches!(case, SURROUND_AUX | SURROUND_AUX_71)
+    }
+
+    fn fixture_port_layout(case: u8, index: u32) -> Option<u8> {
+        match (case, index) {
+            (SURROUND_AUX, 1 | 2) => Some(SURROUND_SIDE),
+            (SURROUND_AUX_71, 0..=2) => Some(SURROUND_71),
+            (SURROUND_SIDE | SURROUND_BACK | SURROUND_71, 0) => Some(case),
+            _ => None,
+        }
+    }
+
+    use clack_extensions::surround::{
+        HostSurround, PluginSurround, PluginSurroundImpl, SurroundChannel, SurroundChannels,
+        SurroundMapWriter,
+    };
+
+    fn surround_channels(case: u8, is_input: bool) -> impl Iterator<Item = SurroundChannel> {
+        use SurroundChannel::*;
+        let mut channels = [
+            FrontLeft,
+            FrontRight,
+            FrontCenter,
+            LowFrequency,
+            BackLeft,
+            BackRight,
+            SideLeft,
+            SideRight,
+        ];
+        if case == SURROUND_SIDE {
+            channels.swap(4, 6);
+            channels.swap(5, 7);
+        }
+        let width = if case == SURROUND_71 { 8 } else { 6 };
+        if is_input {
+            channels[..width].rotate_left(3);
+        } else {
+            channels[..width].reverse();
+        }
+        channels.into_iter().take(width)
+    }
+
+    impl<const CASE: u8> PluginSurroundImpl for SidechainMain<'_, CASE> {
+        fn is_channel_mask_supported(&self, mask: SurroundChannels) -> bool {
+            (0..=2)
+                .filter_map(|index| fixture_port_layout(CASE, index))
+                .any(|layout| mask == surround_channels(layout, false).collect())
+        }
+
+        fn get_channel_map(&self, is_input: bool, index: u32, writer: &mut SurroundMapWriter) {
+            if let Some(layout) = fixture_port_layout(CASE, index) {
+                writer.set(surround_channels(layout, is_input ^ (index == 2)));
+            }
+        }
+    }
+
+    impl SidechainProcessor<'_> {
+        fn notify_audio_port_list(&self, extra_flags: u32) {
+            use clap_sys::ext::audio_ports::{
+                clap_host_audio_ports, CLAP_AUDIO_PORTS_RESCAN_LIST, CLAP_EXT_AUDIO_PORTS,
+            };
+            let host = self.1.as_raw();
+            // SAFETY: The fixture borrows its own live host's registered
+            // callback. The test controls its timing and raw flag mask.
+            unsafe {
+                let extension = host.get_extension.unwrap()(host, CLAP_EXT_AUDIO_PORTS.as_ptr())
+                    .cast::<clap_host_audio_ports>()
+                    .as_ref()
+                    .unwrap();
+                extension.rescan.unwrap()(host, CLAP_AUDIO_PORTS_RESCAN_LIST as u32 | extra_flags);
+            }
+        }
+    }
 
     impl PluginShared<'_> for SidechainShared {}
 
@@ -3202,7 +4353,10 @@ mod tests {
             _shared: Option<&SidechainShared>,
         ) {
             builder.register::<PluginAudioPorts>();
-            if CASE == 6 {
+            if fixture_port_layout(CASE, 0).is_some() || auxiliary_surround_case(CASE) {
+                builder.register::<PluginSurround>();
+            }
+            if matches!(CASE, 6 | 26) {
                 builder.register::<PluginLatency>();
             }
         }
@@ -3228,10 +4382,15 @@ mod tests {
         }
 
         fn new_main_thread<'a>(
-            _host: HostMainThreadHandle<'a>,
+            host: HostMainThreadHandle<'a>,
             shared: &'a SidechainShared,
         ) -> Result<SidechainMain<'a, CASE>, PluginError> {
-            Ok(SidechainMain(shared))
+            if CASE == 6 {
+                host.get_extension::<HostLatency>()
+                    .ok_or(PluginError::Message("host latency extension unavailable"))?
+                    .changed(&host);
+            }
+            Ok(SidechainMain(shared, host))
         }
     }
 
@@ -3239,6 +4398,9 @@ mod tests {
 
     impl<const CASE: u8> clack_extensions::latency::PluginLatencyImpl for SidechainMain<'_, CASE> {
         fn get(&self) -> u32 {
+            if CASE == 26 {
+                self.1.get_extension::<HostLatency>().unwrap().changed(&self.1);
+            }
             if self.0 .0.load(Ordering::Relaxed) {
                 3
             } else {
@@ -3265,7 +4427,7 @@ mod tests {
                 33
             } else if CASE == 14 {
                 0
-            } else if matches!(CASE, 11 | 15..=21) {
+            } else if matches!(CASE, 11 | 15..=21) || auxiliary_surround_case(CASE) {
                 3
             } else {
                 1
@@ -3274,6 +4436,21 @@ mod tests {
 
         fn get(&self, index: u32, is_input: bool, writer: &mut AudioPortInfoWriter) {
             if index >= self.count(is_input) || (CASE == 5 && index == 2) {
+                return;
+            }
+            if let Some(layout) = fixture_port_layout(CASE, index) {
+                writer.set(&AudioPortInfo {
+                    id: ClapId::new([0, 11, 7][index as usize]),
+                    name: b"Surround fixture port",
+                    channel_count: surround_channels(layout, is_input).count() as u32,
+                    flags: if index == 0 {
+                        AudioPortFlags::IS_MAIN
+                    } else {
+                        AudioPortFlags::empty()
+                    },
+                    port_type: Some(AudioPortType::SURROUND),
+                    in_place_pair: None,
+                });
                 return;
             }
             let id = if is_input && CASE == 10 {
@@ -3339,8 +4516,8 @@ mod tests {
         for SidechainProcessor<'a>
     {
         fn activate(
-            _host: HostAudioProcessorHandle<'a>,
-            _main: &SidechainMain<'a, CASE>,
+            host: HostAudioProcessorHandle<'a>,
+            main: &SidechainMain<'a, CASE>,
             shared: &'a SidechainShared,
             config: PluginConfig,
         ) -> Result<Self, PluginError> {
@@ -3348,7 +4525,13 @@ mod tests {
                 return Err(PluginError::Message("fixture block limit"));
             }
             shared.0.store(true, Ordering::Relaxed);
-            Ok(Self(shared))
+            if CASE == 6 {
+                main.1
+                    .get_extension::<HostLatency>()
+                    .ok_or(PluginError::Message("host latency extension unavailable"))?
+                    .changed(&main.1);
+            }
+            Ok(Self(shared, host))
         }
 
         fn process(
@@ -3357,6 +4540,56 @@ mod tests {
             mut audio: Audio,
             _events: Events,
         ) -> Result<ProcessStatus, PluginError> {
+            if fixture_port_layout(CASE, 0).is_some() || auxiliary_surround_case(CASE) {
+                for port in 0..=2 {
+                    let Some(layout) = fixture_port_layout(CASE, port as u32) else {
+                        continue;
+                    };
+                    let mut pair =
+                        audio.port_pair(port).ok_or(PluginError::Message("surround port"))?;
+                    let mut channels =
+                        pair.channels()?.into_f32().ok_or(PluginError::Message("f32 surround"))?;
+                    // Derive the gain and source by speaker ID.
+                    let mut speaker_frames = [[0.0; 4]; 20];
+                    for (pair, speaker) in
+                        channels.iter_mut().zip(surround_channels(layout, port != 2))
+                    {
+                        let ChannelPair::InputOutput(input, _) = pair else {
+                            return Err(PluginError::Message("separate planes required"));
+                        };
+                        speaker_frames[speaker.to_raw() as usize][..input.len()]
+                            .copy_from_slice(input);
+                    }
+                    for (pair, speaker) in
+                        channels.iter_mut().zip(surround_channels(layout, port == 2))
+                    {
+                        let ChannelPair::InputOutput(_, output) = pair else {
+                            return Err(PluginError::Message("separate planes required"));
+                        };
+                        for (target, source) in
+                            output.iter_mut().zip(speaker_frames[speaker.to_raw() as usize])
+                        {
+                            *target = source * f32::from(speaker.to_raw() + 1);
+                        }
+                    }
+                }
+                return Ok(ProcessStatus::Continue);
+            }
+            if CASE == 27 {
+                use clap_sys::ext::latency::{clap_host_latency, CLAP_EXT_LATENCY};
+                let host = self.1.as_raw();
+                // SAFETY: The fixture uses the actual live host and registered
+                // ABI table. The invalid callback phase is the test stimulus.
+                let changed = unsafe {
+                    host.get_extension.unwrap()(host, CLAP_EXT_LATENCY.as_ptr())
+                        .cast::<clap_host_latency>()
+                        .as_ref()
+                        .and_then(|extension| extension.changed)
+                }
+                .ok_or(PluginError::Message("host latency callback unavailable"))?;
+                // SAFETY: The callback belongs to this live host's extension.
+                unsafe { changed(host) };
+            }
             if matches!(CASE, 19..=21) {
                 if audio.input_port_count() != 3 || audio.output_port_count() != 3 {
                     return Err(PluginError::Message("wrong multi-output test extent"));
@@ -3385,7 +4618,7 @@ mod tests {
                     "fixture received the wrong native port counts",
                 ));
             }
-            let mut expected = if self.0 .1 {
+            let mut expected = if self.0 .1 || CASE == RESCAN_IN_STOP {
                 [[0.375; 4], [-0.125; 4]]
             } else {
                 [[0.0; 4]; 2]
@@ -3408,19 +4641,42 @@ mod tests {
                     *target = sample;
                 }
             }
-            Ok(ProcessStatus::Continue)
+            match CASE {
+                RESCAN_IN_PROCESS => self.notify_audio_port_list(0),
+                RESCAN_WITH_UNKNOWN_FLAG => self.notify_audio_port_list(1 << 31),
+                _ => {}
+            }
+            Ok(if CASE == RESCAN_IN_STOP {
+                ProcessStatus::Sleep
+            } else {
+                ProcessStatus::Continue
+            })
         }
-        fn deactivate(self, _main: &SidechainMain<'a, CASE>) {
+        fn stop_processing(&mut self) {
+            if CASE == RESCAN_IN_STOP {
+                self.notify_audio_port_list(0);
+            }
+        }
+        fn deactivate(self, main: &SidechainMain<'a, CASE>) {
             self.0 .0.store(false, Ordering::Relaxed);
+            if matches!(CASE, SURROUND_SIDE | SURROUND_BACK | SURROUND_71)
+                && let Some(host) = main.1.get_extension::<HostSurround>()
+            {
+                host.changed(&main.1);
+            }
             if CASE == 6 {
                 LATENCY_DEACTIVATIONS.fetch_add(1, TestOrdering::SeqCst);
+            }
+            if CASE == 26 {
+                INVALID_LATENCY_DEACTIVATIONS.fetch_add(1, TestOrdering::SeqCst);
             }
         }
     }
 
     fn sidechain_request() -> IsolatedAudioProcessorWorkerPrepareRequest {
         IsolatedAudioProcessorWorkerPrepareRequest {
-            musical_time_reference: None,
+            generated_note_capacity: 0,
+            prepared_musical_timeline: None,
             auxiliary_outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
             note_input_contract: crate::AudioProcessorNoteInputContract::default(),
             native_lane: None,
@@ -3434,6 +4690,7 @@ mod tests {
                     })
                     .to_vec(),
             },
+            parameter_event_capacity: 0,
             parameter_ids: Vec::new(),
             render_contract: AudioRenderContract {
                 sample_rate: 48_000,
@@ -3445,6 +4702,203 @@ mod tests {
                 compensation_delay_scratch_budget_bytes: 1024 * 1024,
             },
         }
+    }
+
+    #[test]
+    fn clap_main_surround_routes_distinct_speakers_in_both_processing_modes() {
+        use AudioChannelLayout as Layout;
+        check_clap_surround::<SURROUND_SIDE>(Layout::Surround51Side, &[1, 2, 3, 4, 10, 11]);
+        check_clap_surround::<SURROUND_BACK>(Layout::Surround51Back, &[1, 2, 3, 4, 5, 6]);
+        check_clap_surround::<SURROUND_71>(Layout::Surround71, &[1, 2, 3, 4, 5, 6, 10, 11]);
+    }
+
+    #[test]
+    fn clap_surround_auxiliary_buses_keep_independent_layouts_and_native_orders() {
+        use AudioChannelLayout as Layout;
+        check_clap_surround_auxiliary::<SURROUND_AUX>(
+            Layout::Stereo,
+            Layout::Surround51Side,
+            &[1, 2, 3, 4, 10, 11],
+        );
+        check_clap_surround_auxiliary::<SURROUND_AUX_71>(
+            Layout::Surround71,
+            Layout::Surround71,
+            &[1, 2, 3, 4, 5, 6, 10, 11],
+        );
+    }
+
+    fn check_clap_surround_auxiliary<const CASE: u8>(
+        main_layout: AudioChannelLayout,
+        auxiliary_layout: AudioChannelLayout,
+        gains: &[u8],
+    ) {
+        for mode in [AudioProcessingMode::Realtime, AudioProcessingMode::Offline] {
+            let entry = output_metadata_entry::<CASE>();
+            let mut request = sidechain_request();
+            request.render_contract.processing_mode = mode;
+            request.render_contract.channel_layout = main_layout;
+            let render = request.render_contract();
+            for bus in &mut request.auxiliary_inputs.buses {
+                bus.channel_layout = auxiliary_layout;
+            }
+            request.auxiliary_outputs.buses = [11, 7]
+                .into_iter()
+                .map(|id| crate::AudioProcessorAuxiliaryOutputBusContract {
+                    bus_key: format!("clap.audio-output.{id}"),
+                    channel_layout: auxiliary_layout,
+                })
+                .collect();
+            let probe = super::super::clap_discovery::probe_loaded(
+                &entry,
+                "org.mondrian.test.sidechain",
+                render,
+                None,
+                false,
+            )
+            .unwrap();
+            let inputs = request.auxiliary_inputs.clone();
+            let outputs = request.auxiliary_outputs.clone();
+            assert_eq!(
+                super::super::protocol::auxiliary_from_wire(probe.auxiliary_buses),
+                inputs
+            );
+            assert_eq!(
+                super::super::protocol::outputs_from_wire(probe.auxiliary_outputs),
+                outputs
+            );
+            let mut worker = prepare_loaded(
+                request,
+                entry,
+                c"org.mondrian.test.sidechain",
+                None,
+                &[],
+                &[],
+            )
+            .unwrap();
+            worker.enter_state(0).unwrap();
+            let mut start = 0;
+            for frames in [1, render.max_block_frames, render.max_block_frames - 1] {
+                assert_eq!(gains.len(), auxiliary_layout.channel_count());
+                let extent = auxiliary_layout.channel_count() * inputs.buses.len() * frames;
+                let aux: Vec<_> = (1..=extent).map(|index| index as f32 / 256.0).collect();
+                let expected: Vec<_> = aux
+                    .iter()
+                    .zip(gains.iter().cycle())
+                    .map(|(sample, gain)| sample * f32::from(*gain))
+                    .collect();
+                let mut main = vec![0.125; frames * main_layout.channel_count()];
+                let expected_main = if main_layout == AudioChannelLayout::Stereo {
+                    vec![0.0; main.len()]
+                } else {
+                    gains
+                        .iter()
+                        .cycle()
+                        .take(main.len())
+                        .map(|gain| 0.125 * f32::from(*gain))
+                        .collect()
+                };
+                let mut output = vec![-1.0; extent];
+                let block = IsolatedAudioProcessorWorkerBlock::new(
+                    start,
+                    frames,
+                    render,
+                    &mut main,
+                    &inputs,
+                    &aux,
+                    &[],
+                    &[],
+                )
+                .with_auxiliary_outputs(&outputs, &mut output);
+                worker.process(block).unwrap();
+                assert_eq!(output, expected, "{mode:?} frames {frames}");
+                assert_eq!(main, expected_main);
+                start += frames as i64;
+            }
+        }
+    }
+
+    fn check_clap_surround<const CASE: u8>(layout: AudioChannelLayout, gains: &[u8]) {
+        for mode in [AudioProcessingMode::Realtime, AudioProcessingMode::Offline] {
+            let entry = PluginEntry::load_from_clack::<SinglePluginEntry<SidechainPlugin<CASE>>>(
+                c"/test/surround-speaker-order",
+            )
+            .unwrap();
+            let mut request = sidechain_request();
+            request.render_contract.channel_layout = layout;
+            request.render_contract.processing_mode = mode;
+            let render = request.render_contract();
+            assert_eq!(render.channel_layout.channel_count(), gains.len());
+            let auxiliary = request.auxiliary_inputs().clone();
+            let mut worker = prepare_loaded(
+                request,
+                entry,
+                c"org.mondrian.test.sidechain",
+                None,
+                &[],
+                &[],
+            )
+            .unwrap();
+            worker.enter_state(0).unwrap();
+            let mut start = 0;
+            for frames in [1, render.max_block_frames, render.max_block_frames - 1] {
+                let mut pcm: Vec<_> =
+                    (0..frames * gains.len()).map(|index| (index + 1) as f32 / 256.0).collect();
+                let expected: Vec<_> = pcm
+                    .iter()
+                    .zip(gains.iter().cycle())
+                    .map(|(sample, gain)| sample * f32::from(*gain))
+                    .collect();
+                worker
+                    .process(IsolatedAudioProcessorWorkerBlock::new(
+                        start,
+                        frames,
+                        render,
+                        &mut pcm,
+                        &auxiliary,
+                        &vec![0.0; frames * 4],
+                        &[],
+                        &[],
+                    ))
+                    .unwrap();
+                assert_eq!(pcm, expected, "{layout:?} {mode:?}");
+                start += frames as i64;
+            }
+        }
+    }
+
+    #[test]
+    fn clap_surround_revision_accepts_the_native_deactivate_notice() {
+        use super::super::clap_main_services::audio_port_revision;
+        let entry =
+            PluginEntry::load_from_clack::<SinglePluginEntry<SidechainPlugin<SURROUND_SIDE>>>(
+                c"/test/surround-deactivate",
+            )
+            .unwrap();
+        let shared = ClapHostShared::new().with_native_logs().unwrap();
+        let info = HostInfo::new("Test", "Mondrian", "https://example.com", "1").unwrap();
+        let mut instance = PluginInstance::<ClapHost>::new(
+            |_| shared,
+            |shared| ClapHostMainThread::new(shared),
+            &entry,
+            c"org.mondrian.test.sidechain",
+            &info,
+        )
+        .unwrap();
+        let before = audio_port_revision(&instance).unwrap();
+        let (processor, _) = activate_clap(
+            &mut instance,
+            PluginAudioConfiguration {
+                sample_rate: 48_000.0,
+                min_frames_count: 1,
+                max_frames_count: 4,
+            },
+            before,
+            "test activation",
+        )
+        .unwrap();
+        drop(processor);
+        deactivate_clap(&mut instance).unwrap();
+        assert_eq!(audio_port_revision(&instance).unwrap(), before + 1);
     }
 
     #[test]
@@ -3546,14 +5000,20 @@ mod tests {
     fn raw_reprepare_payload() -> Vec<u8> {
         serde_json::to_vec(&ClapPayload {
             main_audio_input: ClapMainAudioInput::Present,
-            main_audio_output_id: 0,
+            main_audio_output_id: Some(0),
             auxiliary_outputs: Vec::new(),
             library_path: std::path::PathBuf::from("unchanged.clap"),
             plugin_id: "unchanged".to_owned(),
             binary_sha256: [7; 32],
+            audio_port_config: Some(7),
             state: Some(vec![1, 2, 3]),
             parameters: Vec::new(),
             parameter_ids: Vec::new(),
+            generated_outputs: vec![ClapGeneratedOutputPort {
+                native_id: 4,
+                native_index: 0,
+                dialects: super::super::clap_generated_notes::MIDI1_DIALECT,
+            }],
         })
         .unwrap()
     }
@@ -3568,20 +5028,27 @@ mod tests {
         // skipping raw numbers/containers must not decode their numeric values.
         let before: ClapRepreparePayload<'_> = serde_json::from_str(&payload).unwrap();
         let mut peak = 0;
-        let output =
-            payload_with_reprepare_configuration(payload.as_bytes(), &[255, 0, 9], &mut |bytes| {
-                peak = peak.max(bytes)
-            })
-            .unwrap();
+        let output = payload_with_reprepare_configuration(
+            payload.as_bytes(),
+            &[255, 0, 9],
+            None,
+            &mut |bytes| peak = peak.max(bytes),
+        )
+        .unwrap();
         let after: ClapRepreparePayload<'_> = serde_json::from_slice(&output).unwrap();
         assert_eq!(before.parameters.get(), after.parameters.get());
+        assert_eq!(
+            before.generated_outputs.get(),
+            after.generated_outputs.get()
+        );
         assert_eq!(before.library_path.get(), after.library_path.get());
         assert_eq!(before.binary_sha256.get(), after.binary_sha256.get());
-        assert_eq!(after.state.unwrap().get(), "[255,0,9]");
+        assert_eq!(after.audio_port_config, Some(7));
+        assert_eq!(after.state.unwrap().get(), "\"/wAJ\"");
         assert!(peak >= reprepare_codec_bound(payload.len()).unwrap() + output.capacity());
         assert!(
             peak <= reprepare_codec_bound(payload.len()).unwrap()
-                + reprepare_payload_output_bound(payload.len(), 3).unwrap()
+                + reprepare_payload_output_bound(payload.len(), 3, 0).unwrap()
         );
     }
 
@@ -3594,34 +5061,81 @@ mod tests {
             payload.replace("\"main_audio_output_id\":0,", ""),
             "[]".to_owned(),
         ] {
-            assert!(
-                payload_with_reprepare_configuration(invalid.as_bytes(), &[8], &mut |_| {})
-                    .is_err()
-            );
+            assert!(payload_with_reprepare_configuration(
+                invalid.as_bytes(),
+                &[8],
+                None,
+                &mut |_| {}
+            )
+            .is_err());
         }
-        let absent = payload.replace("\"state\":[1,2,3],", "");
+        let note_only = payload
+            .replace(
+                "\"main_audio_input\":\"present\"",
+                "\"main_audio_input\":\"absent\"",
+            )
+            .replace(
+                "\"main_audio_output_id\":0",
+                "\"main_audio_output_id\":null",
+            );
         let output =
-            payload_with_reprepare_configuration(absent.as_bytes(), &[8], &mut |_| {}).unwrap();
+            payload_with_reprepare_configuration(note_only.as_bytes(), &[8], None, &mut |_| {})
+                .unwrap();
+        let decoded: ClapPayload = serde_json::from_slice(&output).unwrap();
+        assert_eq!(decoded.main_audio_input, ClapMainAudioInput::Absent);
+        assert_eq!(decoded.main_audio_output_id, None);
+
+        let absent = payload.replace("\"state\":\"AQID\",", "");
+        let output =
+            payload_with_reprepare_configuration(absent.as_bytes(), &[8], None, &mut |_| {})
+                .unwrap();
         let decoded: ClapPayload = serde_json::from_slice(&output).unwrap();
         assert_eq!(decoded.state.as_deref(), Some([8].as_slice()));
         assert!(reprepare_codec_bound(super::super::MAX_CONTROL_FRAME_BYTES / 2).is_some());
         assert!(reprepare_codec_bound(super::super::MAX_CONTROL_FRAME_BYTES / 2 + 1).is_none());
-        assert!(reprepare_payload_output_bound(payload.len(), usize::MAX).is_none());
+        assert!(reprepare_payload_output_bound(payload.len(), usize::MAX, 0).is_none());
+    }
+
+    #[test]
+    fn clap_reprepare_accepts_the_complete_author_state_extent() {
+        let original = raw_reprepare_payload();
+        let limit = crate::NATIVE_AUDIO_AUTHOR_CONFIGURATION_BYTES;
+        let state = (0..limit).map(|index| (index as u8).wrapping_mul(37)).collect::<Vec<_>>();
+        let seeded = payload_with_configuration_seed(&original, &state).unwrap();
+        let decoded: ClapPayload = serde_json::from_slice(&seeded).unwrap();
+        assert_eq!(decoded.state.as_deref(), Some(state.as_slice()));
+        assert!(payload_matches_configuration(&seeded, &state));
+        let mut foreign = state.clone();
+        *foreign.last_mut().unwrap() ^= 1;
+        assert!(!payload_matches_configuration(&seeded, &foreign));
+        let replacement =
+            payload_with_reprepare_configuration(&seeded, &foreign, None, &mut |_| {}).unwrap();
+        assert!(payload_matches_configuration(&replacement, &foreign));
+        assert!(replacement.len() <= super::super::MAX_PREPARATION_PAYLOAD_BYTES);
+        assert!(!payload_matches_configuration(&replacement, &state));
+        let oversized = vec![255; limit + 1];
+        assert!(payload_with_configuration_seed(&original, &oversized).is_err());
+        assert!(
+            payload_with_reprepare_configuration(&original, &oversized, None, &mut |_| {},)
+                .is_err()
+        );
     }
 
     #[test]
     fn clap_payload_requires_explicit_shape_and_rejects_legacy_or_unknown_fields() {
         for shape in [ClapMainAudioInput::Absent, ClapMainAudioInput::Present] {
             let payload = ClapPayload {
-                main_audio_output_id: 0,
+                main_audio_output_id: Some(0),
                 auxiliary_outputs: Vec::new(),
                 main_audio_input: shape,
                 library_path: std::env::current_exe().unwrap(),
                 plugin_id: "fixture".to_owned(),
                 binary_sha256: [7; 32],
+                audio_port_config: None,
                 state: None,
                 parameters: Vec::new(),
                 parameter_ids: Vec::new(),
+                generated_outputs: Vec::new(),
             };
             let value = serde_json::to_value(payload).unwrap();
             let parsed: ClapPayload = serde_json::from_value(value.clone()).unwrap();
@@ -3715,7 +5229,7 @@ mod tests {
             assert_eq!(worker.auxiliary_input_contract(), auxiliary);
             assert_eq!(
                 worker
-                    .auxiliary_input_names()
+                    .take_startup_input_names()
                     .iter()
                     .map(|name| name.bus_key.as_str())
                     .collect::<Vec<_>>(),
@@ -3831,7 +5345,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(probe.main_audio_output_id, 0);
+        assert_eq!(probe.main_audio_output_id, Some(0));
         assert_eq!(
             super::super::protocol::outputs_from_wire(probe.auxiliary_outputs)
                 .buses
@@ -3880,15 +5394,17 @@ mod tests {
             request.native_lane = clap_native_worker_lane_profile().unwrap();
             request.auxiliary_inputs = auxiliary.clone();
             request.payload = serde_json::to_vec(&ClapPayload {
-                main_audio_output_id: 0,
+                main_audio_output_id: Some(0),
                 auxiliary_outputs: Vec::new(),
                 main_audio_input: shape,
                 library_path: nonexistent_library.clone(),
                 plugin_id: "org.mondrian.test.sidechain".to_owned(),
                 binary_sha256: [7; 32],
+                audio_port_config: None,
                 state: None,
                 parameters: Vec::new(),
                 parameter_ids: Vec::new(),
+                generated_outputs: Vec::new(),
             })
             .unwrap();
             assert!(
@@ -3900,7 +5416,7 @@ mod tests {
                 std::env::current_exe().unwrap(),
                 [ClapPluginRegistration {
                     auxiliary_outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
-                    main_audio_output_id: 0,
+                    main_audio_output_id: Some(0),
                     plugin_id: "org.mondrian.test.sidechain".to_owned(),
                     library_path: nonexistent_library.clone(),
                     binary_sha256: [7; 32],
@@ -3977,7 +5493,7 @@ mod tests {
                 Some(cohort),
                 "refusal must not consume the actual request"
             );
-            #[cfg(windows)]
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             {
                 let object = worker.native_audio_object_observation().unwrap();
                 assert!(matches!(worker.split_native_processing(),
@@ -4077,6 +5593,119 @@ mod tests {
             before + 3,
             "stale latency refusal deactivates the prepared instance"
         );
+    }
+
+    #[test]
+    fn clap_latency_notification_from_getter_refuses_preparation_and_deactivates() {
+        let entry = PluginEntry::load_from_clack::<SinglePluginEntry<SidechainPlugin<26>>>(
+            c"/test/invalid-activation-latency",
+        )
+        .unwrap();
+        let before = INVALID_LATENCY_DEACTIVATIONS.load(TestOrdering::SeqCst);
+        let mut request = sidechain_request();
+        request.plugin_execution_contract =
+            AudioProcessorExecutionContract::new(3, AudioProcessorTail::None, true, true, true, 0)
+                .unwrap();
+        let result = prepare_loaded(
+            request,
+            entry,
+            c"org.mondrian.test.sidechain",
+            None,
+            &[],
+            &[],
+        );
+        assert!(matches!(
+            result,
+            Err(AudioProcessorHostError::InvalidContract(detail))
+                if detail == "CLAP latency.changed requires main-thread activation"
+        ));
+        assert_eq!(
+            INVALID_LATENCY_DEACTIVATIONS.load(TestOrdering::SeqCst),
+            before + 1
+        );
+    }
+
+    #[test]
+    fn clap_latency_notification_during_process_refuses_pcm() {
+        let entry = PluginEntry::load_from_clack::<SinglePluginEntry<SidechainPlugin<27>>>(
+            c"/test/invalid-processing-latency",
+        )
+        .unwrap();
+        let request = sidechain_request();
+        let render = request.render_contract();
+        let auxiliary = request.auxiliary_inputs().clone();
+        let mut worker = prepare_loaded(
+            request,
+            entry,
+            c"org.mondrian.test.sidechain",
+            None,
+            &[],
+            &[],
+        )
+        .unwrap();
+        worker.enter_state(0).unwrap();
+        let input = [0.25, -0.5];
+        let mut pcm = input;
+        let result = worker.process(IsolatedAudioProcessorWorkerBlock::new(
+            0,
+            1,
+            render,
+            &mut pcm,
+            &auxiliary,
+            &[0.0; 4],
+            &[],
+            &[],
+        ));
+        assert!(matches!(
+            result,
+            Err(AudioProcessorHostError::InvalidContract(detail))
+                if detail == "CLAP latency.changed requires main-thread activation"
+        ));
+        assert_eq!(pcm, input);
+    }
+
+    #[test]
+    fn clap_active_audio_port_list_rescan_refuses_pcm() {
+        assert_active_audio_port_list_rescan::<RESCAN_IN_PROCESS>([0.25, -0.5]);
+        assert_active_audio_port_list_rescan::<RESCAN_IN_STOP>([-0.0, 0.0]);
+        assert_active_audio_port_list_rescan::<RESCAN_WITH_UNKNOWN_FLAG>([0.25, -0.5]);
+    }
+
+    fn assert_active_audio_port_list_rescan<const CASE: u8>(input: [f32; 2]) {
+        let entry = PluginEntry::load_from_clack::<SinglePluginEntry<SidechainPlugin<CASE>>>(
+            c"/test/active-port-list-rescan",
+        )
+        .unwrap();
+        let request = sidechain_request();
+        let render = request.render_contract();
+        let auxiliary = request.auxiliary_inputs().clone();
+        let mut worker = prepare_loaded(
+            request,
+            entry,
+            c"org.mondrian.test.sidechain",
+            None,
+            &[],
+            &[],
+        )
+        .unwrap();
+        worker.enter_state(0).unwrap();
+        let mut pcm = input;
+        let result = worker.process(IsolatedAudioProcessorWorkerBlock::new(
+            0,
+            1,
+            render,
+            &mut pcm,
+            &auxiliary,
+            &[0.0; 4],
+            &[],
+            &[],
+        ));
+        assert!(matches!(
+            result,
+            Err(AudioProcessorHostError::InvalidContract(detail))
+                if detail.contains("audio port rescan")
+        ));
+        assert_eq!(pcm.map(f32::to_bits), input.map(f32::to_bits));
     }
 
     #[test]
@@ -4191,10 +5820,12 @@ mod tests {
                 input.capacity() + output.capacity(),
                 &input_ports,
                 &output_ports,
+                &inputs,
                 &outputs,
             )
             .unwrap();
-            let declared = clap_audio_storage_reservation(render, main, &inputs, &outputs).unwrap();
+            let declared =
+                clap_audio_storage_reservation(render, main, true, &inputs, &outputs).unwrap();
             assert_eq!(actual, declared);
         }
     }
@@ -4406,6 +6037,7 @@ mod tests {
                 default_value: 0.5,
                 current_value: 0.25,
                 automatable: true,
+                per_note_modulation: false,
                 stepped: false,
                 enumeration: false,
                 read_only,
@@ -4413,7 +6045,7 @@ mod tests {
             };
         let registration = ClapPluginRegistration {
             auxiliary_outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
-            main_audio_output_id: 0,
+            main_audio_output_id: Some(0),
             main_audio_input: ClapMainAudioInput::Present,
             plugin_id: "org.example.gain".to_owned(),
             library_path: std::env::current_exe().expect("test executable path"),
@@ -4431,7 +6063,7 @@ mod tests {
         };
         for opaque_state in [Some(vec![7, 8]), Some(Vec::new()), None] {
             let mut instance =
-                author_instance_from_probe(registration.clone(), opaque_state.clone())
+                author_instance_from_probe(registration.clone(), opaque_state.clone(), None)
                     .expect("authored CLAP instance");
             assert_eq!(
                 instance.opaque_state.as_deref().map(Vec::as_slice),
@@ -4492,7 +6124,7 @@ mod tests {
         for opaque_state in [Some(Vec::new()), Some(vec![7, 8]), None] {
             let registration = ClapPluginRegistration {
                 auxiliary_outputs: Default::default(),
-                main_audio_output_id: 0,
+                main_audio_output_id: Some(0),
                 main_audio_input: ClapMainAudioInput::Present,
                 plugin_id: "org.example.gain".to_owned(),
                 library_path: std::env::current_exe().unwrap(),
@@ -4511,9 +6143,10 @@ mod tests {
                     enumeration: false,
                     read_only: false,
                     hidden: false,
+                    per_note_modulation: false,
                 }],
             };
-            assert!(author_instance_from_probe(registration, opaque_state).is_err());
+            assert!(author_instance_from_probe(registration, opaque_state, None).is_err());
         }
     }
 
@@ -4522,7 +6155,7 @@ mod tests {
         let helper = std::env::current_exe().expect("test executable path");
         let registration = ClapPluginRegistration {
             auxiliary_outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
-            main_audio_output_id: 0,
+            main_audio_output_id: Some(0),
             main_audio_input: ClapMainAudioInput::Present,
             plugin_id: "org.example.gain".to_owned(),
             library_path: helper.clone(),
@@ -4540,7 +6173,7 @@ mod tests {
             helper,
             [ClapPluginRegistration {
                 auxiliary_outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
-                main_audio_output_id: 0,
+                main_audio_output_id: Some(0),
                 library_path: PathBuf::from("gain.clap"),
                 ..registration
             }],
@@ -4561,7 +6194,7 @@ mod tests {
             helper.clone(),
             [ClapPluginRegistration {
                 auxiliary_outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
-                main_audio_output_id: 0,
+                main_audio_output_id: Some(0),
                 main_audio_input: ClapMainAudioInput::Present,
                 plugin_id: "org.example.gain".to_owned(),
                 library_path: helper,
@@ -4591,6 +6224,7 @@ mod tests {
             let definition = AudioProcessorDefinitionRef::Clap {
                 plugin_id: "org.example.gain".to_owned(),
                 schema_version: 1,
+                audio_port_config: None,
                 binary_sha256: hash,
             };
             resolver.resolve(AudioProcessorPrepareRequest::new(
@@ -4670,6 +6304,7 @@ mod tests {
             enumeration: false,
             read_only: false,
             hidden: false,
+            per_note_modulation: false,
         }
     }
 
@@ -4679,6 +6314,7 @@ mod tests {
         request.parameter_ids = vec![
             mondrian_core::ParameterId::new("clap.param.1").expect("owned parameter identity")
         ];
+        request.parameter_event_capacity = request.render_contract.max_block_frames;
         request
     }
 
@@ -4700,15 +6336,17 @@ mod tests {
         request.native_lane =
             clap_native_worker_lane_profile().expect("actual native lane profile");
         request.payload = serde_json::to_vec(&ClapPayload {
-            main_audio_output_id: 0,
+            main_audio_output_id: Some(0),
             auxiliary_outputs: Vec::new(),
             main_audio_input: ClapMainAudioInput::Present,
             library_path,
             plugin_id: "org.mondrian.test.automated-gain".to_owned(),
             binary_sha256: [0; 32],
+            audio_port_config: None,
             state: None,
             parameters,
             parameter_ids: vec![1],
+            generated_outputs: Vec::new(),
         })
         .expect("finite owned payload");
         request
@@ -4753,9 +6391,10 @@ mod tests {
             c"/test/parameter-site-native",
         )
         .expect("existing owned ABI entry");
-        // Existing fixture state stores these raw f32 bits. Its native get_value
-        // widens them to f64 after load; no diagnostic callback or new query.
-        let restored = f32::from_bits(0x7FC0_0042);
+        // State stores f32 bits and native get_value widens them to f64.
+        // Infinity makes that conversion exact. NaN payloads can differ
+        // between the optimized reference expression and the native call.
+        let restored = f32::NEG_INFINITY;
         let state = restored.to_le_bytes();
         let error = parameter_site_error(prepare_loaded(
             parameter_site_request(),
@@ -4988,13 +6627,15 @@ mod tests {
             compensation_delay_scratch_budget_bytes: 1024 * 1024,
         };
         let request = IsolatedAudioProcessorWorkerPrepareRequest {
-            musical_time_reference: None,
+            generated_note_capacity: 0,
+            prepared_musical_timeline: None,
             auxiliary_outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
             note_input_contract: crate::AudioProcessorNoteInputContract::default(),
             native_lane: None,
             payload: b"not json".to_vec(),
             plugin_execution_contract: contract(),
             auxiliary_inputs: AudioProcessorAuxiliaryInputContract::default(),
+            parameter_event_capacity: 0,
             parameter_ids: Vec::new(),
             render_contract,
         };
@@ -5010,25 +6651,29 @@ mod tests {
         let library = temp.path().join("gain.clap");
         std::fs::write(&library, b"replacement binary").expect("write fake plugin");
         let payload = serde_json::to_vec(&ClapPayload {
-            main_audio_output_id: 0,
+            main_audio_output_id: Some(0),
             auxiliary_outputs: Vec::new(),
             main_audio_input: ClapMainAudioInput::Present,
             library_path: library,
             plugin_id: "org.example.gain".to_owned(),
             binary_sha256: [7; 32],
+            audio_port_config: None,
             state: None,
             parameters: Vec::new(),
             parameter_ids: Vec::new(),
+            generated_outputs: Vec::new(),
         })
         .expect("payload");
         let request = IsolatedAudioProcessorWorkerPrepareRequest {
-            musical_time_reference: None,
+            generated_note_capacity: 0,
+            prepared_musical_timeline: None,
             auxiliary_outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
             note_input_contract: crate::AudioProcessorNoteInputContract::default(),
             native_lane: clap_native_worker_lane_profile().expect("actual native lane profile"),
             payload,
             plugin_execution_contract: contract(),
             auxiliary_inputs: AudioProcessorAuxiliaryInputContract::default(),
+            parameter_event_capacity: 0,
             parameter_ids: Vec::new(),
             render_contract: AudioRenderContract {
                 sample_rate: 48_000,
@@ -5108,13 +6753,15 @@ mod tests {
             compensation_delay_scratch_budget_bytes: 1024 * 1024,
         };
         let request = IsolatedAudioProcessorWorkerPrepareRequest {
-            musical_time_reference: None,
+            generated_note_capacity: 0,
+            prepared_musical_timeline: None,
             auxiliary_outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
             note_input_contract: crate::AudioProcessorNoteInputContract::default(),
             native_lane: None,
             payload: Vec::new(),
             plugin_execution_contract: contract(),
             auxiliary_inputs: AudioProcessorAuxiliaryInputContract::default(),
+            parameter_event_capacity: 0,
             parameter_ids: Vec::new(),
             render_contract,
         };
@@ -5223,23 +6870,24 @@ mod tests {
             .plugins
             .get("org.rust-audio.clack.gain")
             .expect("selected reference plugin");
-        let (restored, _) = probe_clap_plugin_registration_with_state(
-            &resolver.helper_executable,
-            library_path,
-            "org.rust-audio.clack.gain",
-            AudioRenderContract {
-                sample_rate: 48_000,
-                channel_layout: AudioChannelLayout::Stereo,
-                max_block_frames: 512,
-                processing_mode: AudioProcessingMode::Realtime,
-                processor_session_scratch_budget_bytes: 1024 * 1024,
-                public_output_lookahead_budget_frames: 4096,
-                compensation_delay_scratch_budget_bytes: 1024 * 1024,
-            },
-            Some(&state),
-            false,
-        )
-        .expect("query actual current value after native state restore");
+        let (restored, _) =
+            super::super::clap_discovery::probe_clap_plugin_registration_with_state(
+                &resolver.helper_executable,
+                library_path,
+                "org.rust-audio.clack.gain",
+                AudioRenderContract {
+                    sample_rate: 48_000,
+                    channel_layout: AudioChannelLayout::Stereo,
+                    max_block_frames: 512,
+                    processing_mode: AudioProcessingMode::Realtime,
+                    processor_session_scratch_budget_bytes: 1024 * 1024,
+                    public_output_lookahead_budget_frames: 4096,
+                    compensation_delay_scratch_budget_bytes: 1024 * 1024,
+                },
+                Some(&state),
+                false,
+            )
+            .expect("query actual current value after native state restore");
         assert_eq!(restored.parameters.len(), 1);
         assert_eq!(restored.parameters[0].id, 1);
         assert_eq!(restored.parameters[0].current_value, 0.5);
@@ -5304,25 +6952,29 @@ mod tests {
         .expect("probe Clack gain");
         let parameter_ids = vec![ParameterId::new("clap.param.1").expect("stable parameter ID")];
         let payload = serde_json::to_vec(&ClapPayload {
-            main_audio_output_id: 0,
+            main_audio_output_id: Some(0),
             auxiliary_outputs: Vec::new(),
             main_audio_input: ClapMainAudioInput::Present,
             library_path: registration.library_path,
             plugin_id: registration.plugin_id,
             binary_sha256: registration.binary_sha256,
+            audio_port_config: None,
             state: None,
             parameters: registration.parameters,
             parameter_ids: vec![1],
+            generated_outputs: Vec::new(),
         })
         .expect("encode worker payload");
         let request = IsolatedAudioProcessorWorkerPrepareRequest {
-            musical_time_reference: None,
+            generated_note_capacity: 0,
+            prepared_musical_timeline: None,
             auxiliary_outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
             note_input_contract: crate::AudioProcessorNoteInputContract::default(),
             native_lane: None,
             payload,
             plugin_execution_contract: registration.execution_contract,
             auxiliary_inputs: AudioProcessorAuxiliaryInputContract::default(),
+            parameter_event_capacity: render_contract.max_block_frames * parameter_ids.len(),
             parameter_ids: parameter_ids.clone(),
             render_contract,
         };
@@ -5370,13 +7022,15 @@ mod tests {
         };
         let parameter_ids = vec![ParameterId::new("clap.param.1").expect("parameter identity")];
         let request = IsolatedAudioProcessorWorkerPrepareRequest {
-            musical_time_reference: None,
+            generated_note_capacity: 0,
+            prepared_musical_timeline: None,
             auxiliary_outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
             note_input_contract: crate::AudioProcessorNoteInputContract::default(),
             native_lane: None,
             payload: Vec::new(),
             plugin_execution_contract: contract(),
             auxiliary_inputs: AudioProcessorAuxiliaryInputContract::default(),
+            parameter_event_capacity: render_contract.max_block_frames * parameter_ids.len(),
             parameter_ids: parameter_ids.clone(),
             render_contract,
         };
@@ -5392,6 +7046,7 @@ mod tests {
             enumeration: false,
             read_only: false,
             hidden: false,
+            per_note_modulation: false,
         };
         let mut worker = prepare_loaded(
             request,
@@ -5449,6 +7104,7 @@ mod tests {
         activations: AtomicU32,
         configuration_flushes: AtomicU32,
         configuration_events: AtomicU32,
+        steady_sample: std::sync::atomic::AtomicU64,
     }
     impl LifecycleAudit {
         const fn new() -> Self {
@@ -5459,6 +7115,7 @@ mod tests {
                 activations: AtomicU32::new(0),
                 configuration_flushes: AtomicU32::new(0),
                 configuration_events: AtomicU32::new(0),
+                steady_sample: std::sync::atomic::AtomicU64::new(u64::MAX),
             }
         }
         fn clear(&self) {
@@ -5468,9 +7125,10 @@ mod tests {
             self.activations.store(0, TestOrdering::SeqCst);
             self.configuration_flushes.store(0, TestOrdering::SeqCst);
             self.configuration_events.store(0, TestOrdering::SeqCst);
+            self.steady_sample.store(u64::MAX, TestOrdering::SeqCst);
         }
     }
-    static LIFECYCLE_AUDITS: [LifecycleAudit; 14] = [const { LifecycleAudit::new() }; 14];
+    static LIFECYCLE_AUDITS: [LifecycleAudit; 16] = [const { LifecycleAudit::new() }; 16];
     static CALLBACK_COUNTS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
     const INIT: u32 = 1;
     const CALLBACK: u32 = 2;
@@ -5627,11 +7285,14 @@ mod tests {
                 .register::<PluginRender>()
                 .register::<PluginLatency>()
                 .register::<PluginTail>();
-            if matches!(CASE, 8..=10 | 12 | 13) {
+            if matches!(CASE, 8..=10 | 12..=14) {
                 builder.register::<PluginState>();
             }
             if matches!(CASE, 11..=13) {
                 builder.register::<PluginParams>();
+            }
+            if CASE == 14 {
+                builder.register::<clack_extensions::note_ports::PluginNotePorts>();
             }
         }
     }
@@ -5808,6 +7469,31 @@ mod tests {
             Ok(())
         }
     }
+    impl clack_extensions::note_ports::PluginNotePortsImpl for LifecycleMain<'_> {
+        fn count(&self, is_input: bool) -> u32 {
+            self.0.audio_port_query();
+            u32::from(is_input)
+        }
+
+        fn get(
+            &self,
+            index: u32,
+            is_input: bool,
+            writer: &mut clack_extensions::note_ports::NotePortInfoWriter,
+        ) {
+            use clack_extensions::note_ports::{NoteDialect, NoteDialects, NotePortInfo};
+            self.0.audio_port_query();
+            if is_input && index == 0 {
+                writer.set(&NotePortInfo {
+                    id: ClapId::new(31),
+                    name: b"Notes",
+                    preferred_dialect: Some(NoteDialect::Clap),
+                    supported_dialects: NoteDialects::CLAP,
+                });
+            }
+        }
+    }
+
     impl PluginLatencyImpl for LifecycleMain<'_> {
         fn get(&self) -> u32 {
             self.0.check(LATENCY, false);
@@ -5864,11 +7550,16 @@ mod tests {
         }
         fn process(
             &mut self,
-            _process: Process,
+            process: Process,
             mut audio: Audio,
             _events: Events,
         ) -> Result<ProcessStatus, PluginError> {
             self.shared.check(PROCESS, true);
+            if CASE == 15 {
+                let sample = process.steady_time.ok_or(PluginError::Message("no steady clock"))?;
+                LIFECYCLE_AUDITS[CASE].steady_sample.store(sample, TestOrdering::SeqCst);
+                return Ok(ProcessStatus::Sleep);
+            }
             self.shared.host.request_callback();
             if CASE == 5 {
                 return Err(PluginError::Message("fixture process failure"));
@@ -5903,9 +7594,16 @@ mod tests {
         fn stop_processing(&mut self) {
             self.shared.check(STOP, true);
         }
-        fn deactivate(self, _main: &LifecycleMain<'a>) {
+        fn deactivate(self, main: &LifecycleMain<'a>) {
             self.shared.check(DEACTIVATE, false);
             self.shared.active.store(false, TestOrdering::SeqCst);
+            if CASE == 14 {
+                use clack_extensions::note_ports::{HostNotePorts, NotePortRescanFlags};
+                main.1
+                    .get_extension::<HostNotePorts>()
+                    .expect("admitted native Note host")
+                    .rescan(&main.1, NotePortRescanFlags::ALL);
+            }
         }
     }
 
@@ -5926,6 +7624,7 @@ mod tests {
                 enumeration: false,
                 read_only: false,
                 hidden: false,
+                per_note_modulation: false,
             })
             .collect::<Vec<_>>()
     }
@@ -5955,20 +7654,21 @@ mod tests {
             state.extend_from_slice(&(if mode == 4 { 0.125_f64 } else { 0.25 }).to_le_bytes());
             state.extend_from_slice(&0.75_f64.to_le_bytes());
             state.push(mode);
-            #[cfg(windows)]
-            let native_main =
-                std::rc::Rc::new(vst3_host::window::WindowsEditorMainThread::initialize().unwrap());
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+            let native_main = initialize_native_main().unwrap();
             let mut worker = prepare_loaded_on_main(
-                #[cfg(windows)]
+                #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
                 native_main,
                 request,
                 entry,
                 c"org.mondrian.test.render-lifecycle",
                 Some(&state),
+                None,
                 ClapMainAudioInput::Present,
-                0,
+                Some(0),
                 &parameters,
                 &[1, 2],
+                &[],
             )
             .unwrap();
             let observed = worker.shared.parameter_source.snapshot();
@@ -6001,10 +7701,7 @@ mod tests {
                     );
                     assert!(
                         !worker.instance.access_handler(|main| {
-                            main.acknowledge_initial_parameter_rescans(
-                                live,
-                                &mut worker.output_events,
-                            )
+                            main.acknowledge_initial_parameter_rescans(live, None)
                         }),
                         "active objects cannot invoke cold completion"
                     );
@@ -6014,10 +7711,19 @@ mod tests {
                     observed.pending_controls, 2,
                     "mode{mode}: dirty/query-race/clear remains intact"
                 ),
-                4 | 7 => assert_eq!(
+                4 => assert_eq!(
                     observed.pending_controls, 1,
-                    "mode{mode}: unproved value or pending flush remains intact"
+                    "unproved value remains intact"
                 ),
+                7 => {
+                    let audit = &LIFECYCLE_AUDITS[13];
+                    assert_eq!(audit.configuration_flushes.load(TestOrdering::SeqCst), 1);
+                    assert_eq!(audit.configuration_events.load(TestOrdering::SeqCst), 0);
+                    assert_eq!(
+                        observed.pending_controls, 0,
+                        "reread after the actual cold flush"
+                    );
+                }
                 5 => assert_ne!(observed.incomplete, 0, "unknown flag loss stays sticky"),
                 _ => unreachable!(),
             }
@@ -6054,22 +7760,27 @@ mod tests {
             )
             .unwrap();
             let parameters = lifecycle_parameters();
-            #[cfg(windows)]
-            let native_main = std::rc::Rc::new(
-                vst3_host::window::WindowsEditorMainThread::initialize()
-                    .expect("same existing owned native-main initialization"),
-            );
+            request.parameter_ids =
+                parameters.iter().map(|parameter| parameter.parameter_id().unwrap()).collect();
+            // This control owns two selected native lanes, even when their
+            // canonical values are None. Exercise the sparse static allowance.
+            request.parameter_event_capacity = request.parameter_ids.len();
+            let parameter_ids = request.parameter_ids.clone();
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+            let native_main = initialize_native_main().unwrap();
             let mut worker = prepare_loaded_on_main(
-                #[cfg(windows)]
+                #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
                 native_main,
                 request,
                 entry,
                 c"org.mondrian.test.render-lifecycle",
                 None,
+                None,
                 ClapMainAudioInput::Present,
-                0,
+                Some(0),
                 &parameters,
                 &[1, 2],
+                &[],
             )
             .unwrap();
             let current_values = |worker: &mut ClapWorker| {
@@ -6110,8 +7821,8 @@ mod tests {
                 event_count
             );
             // Exercise two real activate/capture/seed cycles on this same object.
-            // Ready alone cannot enter. After Commit, only the first Enter is
-            // supplied by activation; a subsequent Enter must still call reset.
+            // Ready alone cannot enter. After Commit a duplicate binding before
+            // DSP is fresh, but seeking or advancing the signal consumes it.
             let mut candidate = candidate;
             for round in 0..2 {
                 assert!(matches!(
@@ -6136,11 +7847,30 @@ mod tests {
                     super::super::NativeConfigurationSeedOutcome::Accepted(_)
                 ));
                 worker.enter_state(97).unwrap();
+                worker.enter_state(97).unwrap();
                 assert_eq!(
                     LIFECYCLE_AUDITS[12].visited.load(TestOrdering::SeqCst) & RESET,
                     0,
                     "a successful activation already provides the first fresh signal"
                 );
+                if round == 1 {
+                    // End exactly on the next entry. Cursor equality alone
+                    // cannot prove the processor is still fresh.
+                    let render = worker.render;
+                    let mut pcm = [0.25; 8];
+                    worker
+                        .process(IsolatedAudioProcessorWorkerBlock::new(
+                            97,
+                            4,
+                            render,
+                            &mut pcm,
+                            &AudioProcessorAuxiliaryInputContract::default(),
+                            &[],
+                            &parameter_ids,
+                            &[],
+                        ))
+                        .unwrap();
+                }
                 worker.enter_state(101).unwrap();
                 assert_ne!(
                     LIFECYCLE_AUDITS[12].visited.fetch_and(!RESET, TestOrdering::SeqCst) & RESET,
@@ -6169,6 +7899,176 @@ mod tests {
             assert_eq!(LIFECYCLE_AUDITS[12].failures.load(TestOrdering::SeqCst), 0);
         }
     }
+    #[test]
+    fn clap_retained_note_configuration_resets_on_audio_role_before_seed_admission() {
+        use super::super::{
+            NativeConfigurationControlOutcome, NativeConfigurationControlRequest,
+            NativeConfigurationOwnedSeed, NativeConfigurationSeedOutcome,
+            NativeConfigurationSeedTicket,
+        };
+        let audit = &LIFECYCLE_AUDITS[14];
+        audit.clear();
+        let entry = PluginEntry::load_from_clack::<SinglePluginEntry<LifecyclePlugin<14>>>(
+            c"/test/configuration-note",
+        )
+        .unwrap();
+        let mut request = sidechain_request();
+        request.auxiliary_inputs = AudioProcessorAuxiliaryInputContract::default();
+        request.render_contract.max_block_frames = 16;
+        request.plugin_execution_contract = AudioProcessorExecutionContract::new(
+            5,
+            AudioProcessorTail::Finite(5),
+            true,
+            true,
+            true,
+            0,
+        )
+        .unwrap();
+        request.note_input_contract = crate::AudioProcessorNoteInputContract {
+            ports: vec![crate::AudioProcessorNoteInputPort {
+                completion: crate::AudioNoteCompletionPolicy::NativeEnd,
+                supports_pressure: true,
+                supports_choke: true,
+                channel_input: crate::AudioChannelInput::Unsupported,
+                tuning_channels: u16::MAX,
+                port_key: "clap.note-input.31".to_owned(),
+                native_id: 31,
+                native_index: 0,
+                channel_count: 16,
+            }],
+            limits: super::super::clap_note_input_contract::offered_limits(),
+        };
+        let notes = request.note_input_contract.clone();
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        let native_main = initialize_native_main().unwrap();
+        let mut worker = prepare_loaded_on_main(
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+            native_main,
+            request,
+            entry,
+            c"org.mondrian.test.render-lifecycle",
+            None,
+            None,
+            ClapMainAudioInput::Present,
+            Some(0),
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+        worker.enter_state(0).unwrap();
+        assert_eq!(audit.visited.load(TestOrdering::SeqCst) & RESET, 0);
+        worker.shared.request_restart();
+        let cohort = worker.native_configuration_cohort().unwrap();
+        let outcome = worker
+            .service_native_configuration(NativeConfigurationControlRequest {
+                expected_cohort: cohort,
+                control_token: std::num::NonZeroU64::new(1).unwrap(),
+                canonical_constant_values: &[],
+                configuration_limit_bytes: 64,
+                control_buffer_grant_bytes: 128 * 1024,
+            })
+            .unwrap();
+        let NativeConfigurationControlOutcome::ReadyForInstall(candidate) = outcome else {
+            panic!("retained Note candidate: {outcome:?}");
+        };
+        assert_eq!(candidate.serviced_cohort, cohort);
+        assert_eq!(worker.note_input_contract(), notes);
+        assert_ne!(
+            audit.visited.fetch_and(!RESET, TestOrdering::SeqCst) & RESET,
+            0
+        );
+        assert!(matches!(
+            worker.enter_state(99),
+            Err(AudioProcessorHostError::ReprepareRequired(_))
+        ));
+        let ticket = NativeConfigurationSeedTicket::from_candidate(&candidate);
+        assert!(matches!(
+            worker
+                .stage_native_configuration_seed(NativeConfigurationOwnedSeed {
+                    ticket,
+                    configuration: candidate.configuration,
+                    seed_capacity_grant_bytes: 64,
+                })
+                .unwrap(),
+            NativeConfigurationSeedOutcome::Accepted(_)
+        ));
+        assert!(matches!(
+            worker.commit_native_configuration_seed(ticket).unwrap(),
+            NativeConfigurationSeedOutcome::Accepted(_)
+        ));
+        worker.enter_state(99).unwrap();
+        assert_eq!(audit.visited.load(TestOrdering::SeqCst) & RESET, 0);
+        worker.enter_state(99).unwrap();
+        assert_ne!(audit.visited.load(TestOrdering::SeqCst) & RESET, 0);
+        drop(worker);
+        assert_eq!(audit.active_port_queries.load(TestOrdering::SeqCst), 0);
+        assert_eq!(audit.failures.load(TestOrdering::SeqCst), 0);
+    }
+
+    #[test]
+    fn clap_steady_clock_counts_slept_blocks_and_survives_a_backward_entry() {
+        let audit = &LIFECYCLE_AUDITS[15];
+        audit.clear();
+        let entry = PluginEntry::load_from_clack::<SinglePluginEntry<LifecyclePlugin<15>>>(
+            c"/test/steady-clock",
+        )
+        .unwrap();
+        let mut request = sidechain_request();
+        request.auxiliary_inputs = AudioProcessorAuxiliaryInputContract::default();
+        request.render_contract.processing_mode = AudioProcessingMode::Realtime;
+        request.render_contract.max_block_frames = 4;
+        request.plugin_execution_contract = AudioProcessorExecutionContract::new(
+            3,
+            AudioProcessorTail::Finite(3),
+            true,
+            true,
+            false,
+            0,
+        )
+        .unwrap();
+        let render = request.render_contract;
+        let auxiliary = request.auxiliary_inputs.clone();
+        let mut worker = prepare_loaded(
+            request,
+            entry,
+            c"org.mondrian.test.render-lifecycle",
+            None,
+            &[],
+            &[],
+        )
+        .unwrap();
+        let render_at = |worker: &mut dyn IsolatedAudioProcessorWorker, start, frames, signal| {
+            let mut pcm = [signal; 8];
+            worker
+                .process(IsolatedAudioProcessorWorkerBlock::new(
+                    start,
+                    frames,
+                    render,
+                    &mut pcm[..2 * frames],
+                    &auxiliary,
+                    &[],
+                    &[],
+                    &[],
+                ))
+                .unwrap();
+            assert_eq!(pcm[..2 * frames], [0.0; 8][..2 * frames]);
+        };
+        worker.enter_state(100).unwrap();
+        render_at(worker.as_mut(), 100, 3, 0.0);
+        assert_eq!(audit.steady_sample.load(TestOrdering::SeqCst), 0);
+        render_at(worker.as_mut(), 103, 4, 0.0);
+        assert_eq!(audit.steady_sample.load(TestOrdering::SeqCst), 0);
+        render_at(worker.as_mut(), 107, 2, 0.5);
+        assert_eq!(audit.steady_sample.load(TestOrdering::SeqCst), 7);
+        worker.enter_state(2).unwrap();
+        render_at(worker.as_mut(), 2, 1, 0.5);
+        assert_eq!(audit.steady_sample.load(TestOrdering::SeqCst), 9);
+        assert_eq!(audit.activations.load(TestOrdering::SeqCst), 1);
+        drop(worker);
+        assert_eq!(audit.failures.load(TestOrdering::SeqCst), 0);
+    }
+
     #[test]
     fn clap_configuration_service_scans_audio_ports_only_while_deactivated() {
         LIFECYCLE_AUDITS[8].clear();
@@ -6268,13 +8168,15 @@ mod tests {
             )
             .expect("mode facts");
             let request = IsolatedAudioProcessorWorkerPrepareRequest {
-                musical_time_reference: None,
+                generated_note_capacity: 0,
+                prepared_musical_timeline: None,
                 auxiliary_outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
                 note_input_contract: crate::AudioProcessorNoteInputContract::default(),
                 native_lane: None,
                 payload: Vec::new(),
                 plugin_execution_contract: contract,
                 auxiliary_inputs: AudioProcessorAuxiliaryInputContract::default(),
+                parameter_event_capacity: 0,
                 parameter_ids: Vec::new(),
                 render_contract: render,
             };
@@ -6440,7 +8342,8 @@ mod tests {
             compensation_delay_scratch_budget_bytes: 1024 * 1024,
         };
         let request = IsolatedAudioProcessorWorkerPrepareRequest {
-            musical_time_reference: None,
+            generated_note_capacity: 0,
+            prepared_musical_timeline: None,
             auxiliary_outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
             note_input_contract: crate::AudioProcessorNoteInputContract::default(),
             native_lane: None,
@@ -6455,6 +8358,7 @@ mod tests {
             )
             .expect("untrusted mode facts"),
             auxiliary_inputs: AudioProcessorAuxiliaryInputContract::default(),
+            parameter_event_capacity: 0,
             parameter_ids: Vec::new(),
             render_contract: render,
         };
@@ -6489,7 +8393,8 @@ mod tests {
             compensation_delay_scratch_budget_bytes: 1024 * 1024,
         };
         let request = IsolatedAudioProcessorWorkerPrepareRequest {
-            musical_time_reference: None,
+            generated_note_capacity: 0,
+            prepared_musical_timeline: None,
             auxiliary_outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
             note_input_contract: crate::AudioProcessorNoteInputContract::default(),
             native_lane: None,
@@ -6504,6 +8409,7 @@ mod tests {
             )
             .expect("fixture contract"),
             auxiliary_inputs: AudioProcessorAuxiliaryInputContract::default(),
+            parameter_event_capacity: 0,
             parameter_ids: Vec::new(),
             render_contract: render,
         };
@@ -6590,7 +8496,11 @@ mod tests {
         )
         .unwrap();
         let request = IsolatedAudioProcessorWorkerPrepareRequest {
-            musical_time_reference: Some(reference),
+            generated_note_capacity: 0,
+            prepared_musical_timeline: Some(mondrian_core::PreparedMusicalTimeline::constant(
+                mondrian_core::AudioSampleRate::new(render.sample_rate).unwrap(),
+                reference,
+            )),
             auxiliary_outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
             note_input_contract: crate::AudioProcessorNoteInputContract::default(),
             native_lane: None,
@@ -6605,21 +8515,23 @@ mod tests {
             )
             .unwrap(),
             auxiliary_inputs: AudioProcessorAuxiliaryInputContract::default(),
+            parameter_event_capacity: 0,
             parameter_ids: Vec::new(),
             render_contract: render,
         };
-        #[cfg(windows)]
-        let native_main =
-            std::rc::Rc::new(vst3_host::window::WindowsEditorMainThread::initialize().unwrap());
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        let native_main = initialize_native_main().unwrap();
         let mut worker = prepare_loaded_on_main(
-            #[cfg(windows)]
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             native_main,
             request,
             entry,
             c"org.mondrian.test.render-lifecycle",
             None,
+            None,
             ClapMainAudioInput::Present,
-            0,
+            Some(0),
+            &[],
             &[],
             &[],
         )
@@ -6750,7 +8662,7 @@ mod canonical_transport_tests {
 
 #[cfg(test)]
 #[path = "tests/clap_parameter_allocations.rs"]
-mod parameter_allocation_tests;
+pub(super) mod parameter_allocation_tests;
 
 #[cfg(test)]
 #[path = "clap_output_owning_tests.rs"]
@@ -6762,9 +8674,12 @@ mod clap_output_owner_contracts;
 
 struct ClapMainRole<'a> {
     note_inputs: Option<&'a super::clap_note_input_contract::RestoredNoteInputs>,
+    generated_note_outputs: Option<&'a GeneratedOutputRoster>,
     instance: &'a mut PluginInstance<ClapHost>,
-    #[cfg(windows)]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     gui: &'a mut super::clap_gui_owner::ClapGuiOwner,
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    parameter_observation_revision: &'a mut Option<u64>,
     shared: &'a ClapHostShared,
     phase: &'a super::native_configuration_control::NativeConfigurationPhase,
     object: crate::NativeAudioObjectObservation,
@@ -6784,12 +8699,17 @@ impl super::IsolatedAudioProcessorMainRole for ClapMainRole<'_> {
     }
 
     fn service_native_main_thread(&mut self) -> Result<(), AudioProcessorHostError> {
-        if let Some(inputs) = self.note_inputs {
-            super::clap_note_input_contract::service_names(self.instance, inputs)?;
-        }
-        #[cfg(windows)]
-        self.gui.service(self.instance)?;
-        super::clap_main_services::service_main_tick(self.shared, self.instance)
+        super::worker::with_native_control_pool(|| {
+            super::clap_note_input_contract::service_processing_note_names(
+                self.instance,
+                self.note_inputs,
+                self.generated_note_outputs,
+                None,
+            )?;
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+            self.gui.service(self.instance)?;
+            super::clap_main_services::service_main_tick(self.shared, self.instance)
+        })
     }
 
     fn finish_processing_scope(&mut self) -> Result<(), AudioProcessorHostError> {
@@ -6834,10 +8754,7 @@ impl super::IsolatedAudioProcessorMainRole for ClapMainRole<'_> {
             logs,
             author: Some(crate::NativeAudioAuthorObservation {
                 source,
-                delivery: self.author_delivery.as_ref().map_or(
-                    crate::NativeAudioAuthorDeliveryState::Preserved,
-                    native_author::PendingDelivery::projection,
-                ),
+                delivery: self.retained_author_delivery(),
             }),
             ..Default::default()
         })
@@ -6847,19 +8764,97 @@ impl super::IsolatedAudioProcessorMainRole for ClapMainRole<'_> {
         &self,
         request: crate::NativeAudioObjectBindRequest,
     ) -> Result<bool, AudioProcessorHostError> {
-        Ok(self.binding.is_some_and(|receipt| {
-            receipt.binding() == request.binding
-                && receipt.object() == request.expected_object
-                && request.expected_object == self.object
-        }) && self.author_delivery.is_none())
+        Ok(
+            clap_editor_binding_matches(self.binding, self.object, request)
+                && self.author_delivery.is_none(),
+        )
+    }
+
+    fn native_editor_open_delivery(
+        &self,
+        binding: crate::NativeAudioObjectBindRequest,
+    ) -> Result<Option<crate::NativeAudioAuthorDeliveryState>, AudioProcessorHostError> {
+        Ok(
+            clap_editor_binding_matches(self.binding, self.object, binding)
+                .then(|| self.retained_author_delivery()),
+        )
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    fn attached_editor_source(
+        &self,
+    ) -> Result<
+        Option<(
+            crate::NativeAudioObjectObservation,
+            crate::NativeAudioAuthorDeliveryState,
+        )>,
+        AudioProcessorHostError,
+    > {
+        Ok(self.gui.owns_view().then(|| (self.object, self.retained_author_delivery())))
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    fn open_native_editor_view(
+        &mut self,
+        request: &crate::NativeAudioEditorOpenRequest,
+        projected: bool,
+    ) -> Option<Result<crate::NativeAudioEditorOutcome, AudioProcessorHostError>> {
+        if !request.static_parameter_values().is_empty() {
+            return None;
+        }
+        Some(super::worker::with_native_control_pool(|| {
+            use crate::{NativeAudioEditorOutcome as Outcome, NativeAudioEditorRefusal as Refusal};
+            let binding = request.binding();
+            if !clap_editor_binding_matches(self.binding, self.object, binding) {
+                return if projected {
+                    Err(invalid(
+                        "CLAP GUI binding changed after static parameter exchange",
+                    ))
+                } else {
+                    Ok(Outcome::Refused(Refusal::OwnerChanged))
+                };
+            }
+            if clap_editor_open_blocked(self.instance, self.gui, self.shared, self.phase)? {
+                return if projected {
+                    Err(invalid(
+                        "CLAP GUI became unavailable after static parameter exchange",
+                    ))
+                } else {
+                    Ok(Outcome::Refused(Refusal::ConfigurationPending))
+                };
+            }
+            let outcome = if projected {
+                let gui = self.gui.take_projected_open(binding)?;
+                self.gui.open_prepared(self.instance, request, gui, true)?
+            } else {
+                match self.gui.prepare_open(self.instance, binding)? {
+                    Ok(gui) => self.gui.open_prepared(self.instance, request, gui, false)?,
+                    Err(outcome) => outcome,
+                }
+            };
+            if matches!(outcome, Outcome::Opened { .. }) {
+                // The first presentation query must observe the actual new GUI values.
+                *self.parameter_observation_revision = None;
+            }
+            Ok(outcome)
+        }))
     }
 
     fn native_editor_close_requested(&self) -> Result<bool, AudioProcessorHostError> {
-        #[cfg(windows)]
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         if self.gui.close_requested()? {
             return Ok(true);
         }
         Ok(self.instance.access_shared_handler(|host| host.services.close_requested()))
+    }
+}
+
+impl ClapMainRole<'_> {
+    fn retained_author_delivery(&self) -> crate::NativeAudioAuthorDeliveryState {
+        self.author_delivery.as_ref().map_or(
+            crate::NativeAudioAuthorDeliveryState::Preserved,
+            native_author::PendingDelivery::projection,
+        )
     }
 }
 
@@ -6883,6 +8878,35 @@ impl super::IsolatedAudioProcessorProcessingRole for ClapDspRole<'_> {
         self.native.access_shared_handler(|host| host.services.note_ports.check())?;
         self.signal.process(self.native, block)?;
         self.native.access_shared_handler(|host| host.services.note_ports.check())
+    }
+
+    fn pending_reprepare(&self) -> Option<crate::NativeObservedRequest> {
+        self.native
+            .access_shared_handler(|host| clap_native_cohort(&host.control))
+            .map(crate::NativeObservedRequest::Cohort)
+            .or(self
+                .signal
+                .configuration_phase
+                .blocked_request()
+                .map(crate::NativeObservedRequest::RequestOnly))
+    }
+
+    fn try_editor_open_source(
+        &self,
+    ) -> Result<Option<(crate::NativeAudioAuthorSourceStatus, bool)>, AudioProcessorHostError> {
+        Ok(Some((
+            native_author::source_status(
+                self.signal.shared.parameter_source.snapshot(),
+                self.native.access_shared_handler(|host| {
+                    host.services.flush_requested.load(Ordering::Acquire)
+                }),
+            ),
+            false,
+        )))
+    }
+
+    fn editor_open_log_loss_reasons(&self) -> u32 {
+        self.native.access_shared_handler(|host| host.logs.producer_loss_snapshot())
     }
 
     fn idle_service_interval(&self) -> Option<std::time::Duration> {
@@ -6933,6 +8957,22 @@ fn next_clap_native_object() -> Result<crate::NativeAudioObjectObservation, Audi
     Ok(crate::NativeAudioObjectObservation::new(pid, serial))
 }
 
+type ClapMainInline<MetadataScratch = super::clap_metadata::MetadataScanScratch> = (
+    super::native_worker_ingress::NativeCommandIngress<'static>,
+    super::worker::WorkerProcessContext<'static>,
+    super::native_worker_processing::NativeDspDispatch<'static>,
+    crate::NativeAudioObservations,
+    MetadataScratch,
+    Option<super::NativePortNameUpdate>,
+    super::clap_parameter_source::ClapParameterControlSnapshot,
+    clack_extensions::params::ParamInfoBuffer,
+    (
+        sha2::Sha256,
+        Option<[u8; 32]>,
+        [super::clap_parameter_source::ClapParameterSourceSnapshot; 2],
+    ),
+);
+
 pub(super) fn clap_native_worker_lane_profile(
 ) -> Result<Option<crate::NativeWorkerLaneResourceProfile>, AudioProcessorHostError> {
     let owners = crate::NativeWorkerLaneOwnedLayouts {
@@ -6943,15 +8983,7 @@ pub(super) fn clap_native_worker_lane_profile(
         processing_slots: clap_native_layout(std::alloc::Layout::new::<
             super::native_worker_processing::NativeProcessingSlots,
         >()),
-        main_inline: clap_native_layout(std::alloc::Layout::new::<(
-            super::native_worker_ingress::NativeCommandIngress<'static>,
-            super::worker::WorkerProcessContext<'static>,
-            super::native_worker_processing::NativeDspDispatch<'static>,
-            crate::NativeAudioObservations,
-            super::clap_metadata::MetadataScanScratch,
-            super::clap_parameter_source::ClapParameterControlSnapshot,
-            clack_extensions::params::ParamInfoBuffer,
-        )>()),
+        main_inline: clap_native_layout(std::alloc::Layout::new::<ClapMainInline>()),
         runtime_main_role: clap_native_layout(std::alloc::Layout::new::<ClapMainRole<'static>>()),
         runtime_dsp_role: clap_native_layout(std::alloc::Layout::new::<ClapDspRole<'static>>()),
         sdk_main_role: clap_empty_layout(),
@@ -6960,12 +8992,19 @@ pub(super) fn clap_native_worker_lane_profile(
     let bytes = super::MAX_CONTROL_FRAME_BYTES;
     let control = crate::NativeWorkerControlOverlapLayout {
         decoded_input: crate::NativeHostBufferLayout { bytes, alignment: align_of::<f64>() },
-        reply_storage: crate::NativeHostBufferLayout { bytes, alignment: 1 },
+        reply_storage: crate::NativeHostBufferLayout {
+            bytes,
+            alignment: align_of::<crate::NativeAudioLogRecord>(),
+        },
         staged_seed: crate::NativeHostBufferLayout { bytes, alignment: 1 },
     };
     Ok(Some(
-        crate::NativeWorkerLaneResourceProfile::scoped_main_dsp(owners, control)
-            .map_err(AudioProcessorHostError::from)?,
+        crate::NativeWorkerLaneResourceProfile::scoped_main_dsp(owners, control)?
+            .with_editor_open_relay(cfg!(any(
+                target_os = "windows",
+                target_os = "linux",
+                target_os = "macos"
+            )))?,
     ))
 }
 
@@ -6994,6 +9033,7 @@ mod same_call_structure_contracts {
             enumeration: false,
             read_only: false,
             hidden: false,
+            per_note_modulation: false,
         }
     }
 

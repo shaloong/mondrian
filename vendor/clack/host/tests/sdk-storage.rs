@@ -339,10 +339,16 @@ fn sdk_storage_public_arc_payload_probe_covers_alignment_and_dst() {
 
 static INITS: AtomicUsize = AtomicUsize::new(0);
 static DEINITS: AtomicUsize = AtomicUsize::new(0);
+/// # Safety
+/// Called through the static test entry on the entry-loading thread. The path is
+/// intentionally unused, so this fixture does not dereference it.
 unsafe extern "C" fn init(_path: *const std::ffi::c_char) -> bool {
     INITS.fetch_add(1, Ordering::SeqCst);
     true
 }
+/// # Safety
+/// Called after the final test entry handle is released. No native resources
+/// remain to access; the callback only records that the entry was retired.
 unsafe extern "C" fn deinit() {
     DEINITS.fetch_add(1, Ordering::SeqCst);
 }

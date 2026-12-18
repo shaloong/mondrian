@@ -1,9 +1,9 @@
 //! Bounded, versioned Playback Evidence aggregation.
 
 use crate::{
-    timeline_position_ns_floor, ClockMaster, FrameDeliveryApplication, FrameDeliveryKind,
-    FrameDemand, FrameDemandIdentity, FrameDemandKind, MonotonicTimestamp, PlaybackEpoch,
-    PlaybackRate, PlaybackSnapshot, PreviewResolutionScale, TransportState,
+    ClockMaster, FrameDeliveryApplication, FrameDeliveryKind, FrameDemand, FrameDemandIdentity,
+    FrameDemandKind, MonotonicTimestamp, PlaybackEpoch, PlaybackRate, PlaybackSnapshot,
+    PreviewResolutionScale, TransportState,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -1081,7 +1081,7 @@ fn prepare_delivery_clock_phase_evidence(
         return Ok(None);
     }
     let delivery = application.delivery();
-    let demand = application
+    application
         .demand()
         .filter(|demand| demand.identity() == delivery.identity())
         .ok_or(PlaybackEvidenceError::InvalidDeliveryPhaseEvidence)?;
@@ -1096,8 +1096,9 @@ fn prepare_delivery_clock_phase_evidence(
         return Err(PlaybackEvidenceError::InvalidDeliveryPhaseEvidence);
     }
 
-    let target_ns = timeline_position_ns_floor(demand.target)
-        .map_err(|_| PlaybackEvidenceError::InvalidDeliveryPhaseEvidence)?;
+    let target_ns = application
+        .presentation_reference_ns()
+        .ok_or(PlaybackEvidenceError::InvalidDeliveryPhaseEvidence)?;
     let signed_point_error = phase
         .phase_ns()
         .checked_sub(target_ns)
@@ -1126,8 +1127,9 @@ fn ns_to_us_ceil(nanos: u128) -> Result<u64, PlaybackEvidenceError> {
 mod tests {
     use super::*;
     use crate::{
-        AudioDeviceClockObservation, FrameDeliveryCandidate, FrameDemandKind, FrameDemandSequence,
-        PlaybackClockPhaseObservation, PlaybackRate, PlaybackSnapshot,
+        timeline_position_ns_floor, AudioDeviceClockObservation, FrameDeliveryCandidate,
+        FrameDemandKind, FrameDemandSequence, PlaybackClockPhaseObservation, PlaybackRate,
+        PlaybackSnapshot,
     };
     use mondrian_core::{FramePosition, Rational};
     use std::time::Duration;
@@ -1236,6 +1238,8 @@ mod tests {
                 late_presentation_grace_ns: 0,
                 preview_scale: PreviewResolutionScale::Full,
             }),
+            presentation_reference_ns: master_and_phase
+                .map(|_| timeline_position_ns_floor(target).unwrap()),
             clock_phase: master_and_phase.map(|(master, phase_ns, uncertainty_ns)| {
                 PlaybackClockPhaseObservation {
                     epoch,

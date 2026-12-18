@@ -20,6 +20,13 @@ use support::{sample, Census, Signal};
 #[test]
 #[ignore = "requires the matching normal Product, official Ring Out CLAP and its actual -6dB state in MONDRIAN_CLAP_TEST_HELPER / MONDRIAN_CLAP_TEST_PLUGIN / MONDRIAN_CLAP_TEST_STATE"]
 fn ring_out_runtime_restores_state_preserves_pcm_across_seek_and_retires_children() {
+    for mode in [AudioProcessingMode::Offline, AudioProcessingMode::Realtime] {
+        verify_ring_out_mode(mode);
+        println!("portable native mode verified: {mode:?};");
+    }
+}
+
+fn verify_ring_out_mode(processing_mode: AudioProcessingMode) {
     let helper =
         PathBuf::from(std::env::var_os("MONDRIAN_CLAP_TEST_HELPER").expect("normal Product"));
     let plugin = PathBuf::from(
@@ -49,7 +56,7 @@ fn ring_out_runtime_restores_state_preserves_pcm_across_seek_and_retires_childre
             sample_rate: 48_000,
             channel_layout: layout,
             max_block_frames: 64,
-            processing_mode: AudioProcessingMode::Offline,
+            processing_mode,
             processor_session_scratch_budget_bytes: 16 * 1024 * 1024,
             public_output_lookahead_budget_frames: 4096,
             compensation_delay_scratch_budget_bytes: 1024 * 1024,
@@ -223,7 +230,7 @@ fn ring_out_runtime_restores_state_preserves_pcm_across_seek_and_retires_childre
                         let expected = sample(start + (done + frame) as i64, channel)
                             * 10.0_f32.powf(gain_db / 20.0);
                         assert!(actual.is_finite() && (actual - expected).abs() <= 2e-6,
-                            "{layout:?} {gain_db}dB epoch{index} frame{} channel{channel}: {actual} vs {expected}", done + frame);
+                            "{processing_mode:?} {layout:?} {gain_db}dB epoch{index} frame{} channel{channel}: {actual} vs {expected}", done + frame);
                     }
                 }
                 done += frames;

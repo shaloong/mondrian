@@ -14,17 +14,27 @@ fn fixture(placement: PreflightPlacement) -> Fixture {
 
 fn fixture_completion(placement: PreflightPlacement, terminal: bool) -> Fixture {
     let mut spec = preflight_spec(placement);
-    if matches!(placement, PreflightPlacement::Output) {
+    if matches!(
+        placement,
+        PreflightPlacement::Output | PreflightPlacement::Nested
+    ) {
         let rack = &mut spec.canonical.audio_program.outputs[0].strip.pre_fader;
         let mut peer = rack.processors[0].clone();
         peer.id = mondrian_core::AudioProcessorInstanceId::new();
         rack.processors.push(peer);
-        spec.root = spec.canonical.clone();
+        if matches!(placement, PreflightPlacement::Nested) {
+            spec.dependencies[0] = spec.canonical.clone();
+        } else {
+            spec.root = spec.canonical.clone();
+        }
     }
     let mut owned = preflight_build_with_pcm(
         &spec,
         64 * 1024 * 1024,
-        if matches!(placement, PreflightPlacement::Output) {
+        if matches!(
+            placement,
+            PreflightPlacement::Output | PreflightPlacement::Nested
+        ) {
             0.25
         } else {
             1.0
@@ -210,7 +220,16 @@ fn terminal_batch_rejects_incomplete_unowned_and_state_entry_sets_before_bind() 
 
 #[test]
 fn terminal_batch_final_recheck_guard_and_partial_ack_keep_original_custody() {
-    let mut f = fixture(PreflightPlacement::Output);
+    terminal_batch_guard_and_ack(PreflightPlacement::Output);
+}
+
+#[test]
+fn nested_terminal_batch_updates_the_child_plan_and_preserves_the_root_session() {
+    terminal_batch_guard_and_ack(PreflightPlacement::Nested);
+}
+
+fn terminal_batch_guard_and_ack(placement: PreflightPlacement) {
+    let mut f = fixture(placement);
     let (registration, destination) = f.owned.inner.source.register().unwrap();
     let claim = f.owned.inner.source.current_claim().unwrap().unwrap();
     let before = preflight_cursors(&f.owned.inner.runtime);
@@ -337,7 +356,15 @@ fn terminal_batch_final_recheck_guard_and_partial_ack_keep_original_custody() {
     assert_eq!(alive.load(Ordering::Relaxed), 1);
     assert_ne!(installed.claim.generation(), claim.generation());
     for member in &f.members {
-        assert!(prepared.installed_target(member).is_some());
+        let before = member.target();
+        let after = prepared.installed_target(member).unwrap();
+        assert_eq!(after.root_session, before.root_session);
+        assert_eq!(after.local_session, before.local_session);
+        assert_ne!(after.local_plan, before.local_plan);
+        if matches!(placement, PreflightPlacement::Nested) {
+            assert_ne!(before.root_session, before.local_session);
+            assert_eq!(after.root_plan, before.root_plan);
+        }
     }
     assert!(prepared.installed_target(&forged_equal(&f.members[0])).is_none());
     drop(guard);

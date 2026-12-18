@@ -450,6 +450,14 @@ impl<'a> InputAudioBuffers<'a> {
         }
     }
 
+    /// Creates an empty native input port list with an explicit process extent.
+    pub const fn empty_with_frames(frames_count: u32) -> Self {
+        Self {
+            buffers: &[],
+            frames_count: Some(frames_count),
+        }
+    }
+
     /// Shortens the [`frames_count`] of these input buffers.
     ///
     /// This does not actually change the underlying buffers themselves, it only reduces the

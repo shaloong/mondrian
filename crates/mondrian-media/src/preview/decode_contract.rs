@@ -1110,6 +1110,10 @@ const fn native_surface_hint_from_pixel_format(
         | PixelFormat::Gbrap10le
         | PixelFormat::Gbrap12le
         | PixelFormat::Gbrap16le
+        | PixelFormat::Gbrpf16le
+        | PixelFormat::Gbrpf16be
+        | PixelFormat::Gbrapf16le
+        | PixelFormat::Gbrapf16be
         | PixelFormat::Gbrpf32le
         | PixelFormat::Gbrpf32be
         | PixelFormat::Gbrapf32le
@@ -1275,6 +1279,7 @@ mod tests {
             index,
             codec: VideoCodec::H265,
             duration: Some(Duration::from_secs(1)),
+            exact_duration: None,
             codec_profile: VideoCodecProfile::HevcMain10,
             width: 3840,
             height: 2160,

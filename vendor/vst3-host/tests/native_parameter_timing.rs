@@ -265,15 +265,21 @@ fn external_again_parameter_queue_canonical_pcm() {
         );
         let mut mismatches = Vec::new();
         let mut forward_step_mismatches = Vec::new();
-        for index in 0..8 {
-            for channel in 0..2 {
-                let bits = actual[index][channel].to_bits();
+        assert_eq!(actual.len(), case.expected.len());
+        let last_frame = case
+            .expected
+            .len()
+            .checked_sub(1)
+            .expect("nonempty timing oracle");
+        for (index, frame) in actual.iter().enumerate() {
+            for (channel, value) in frame.iter().enumerate() {
+                let bits = value.to_bits();
                 if bits != case.expected[index][channel].to_bits() {
                     mismatches.push(serde_json::json!({"frame":index,"channel":channel,
                         "actual_bits":bits,"expected_bits":case.expected[index][channel].to_bits()}));
                 }
-                if bits != case.expected[(index + 1).min(7)][channel].to_bits() {
-                    forward_step_mismatches.push(index * 2 + channel);
+                if bits != case.expected[(index + 1).min(last_frame)][channel].to_bits() {
+                    forward_step_mismatches.push(index * frame.len() + channel);
                 }
             }
         }

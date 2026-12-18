@@ -150,7 +150,14 @@ impl MacosNativeEditorContainer {
         let parent = self.parent()?;
         objc2::rc::autoreleasepool(|_| {
             if visible {
-                parent.window.makeKeyAndOrderFront(None);
+                if self.main.gui_application()?.isActive() {
+                    parent.window.makeKeyAndOrderFront(None);
+                } else {
+                    // The editing application and the isolated view owner are
+                    // separate processes. Show above the active host without
+                    // transferring keyboard focus until the user clicks.
+                    parent.window.orderFrontRegardless();
+                }
             } else {
                 parent.window.orderOut(None);
             }

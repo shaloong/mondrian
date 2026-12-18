@@ -304,6 +304,7 @@ impl PersistentReferenceOutputPump {
             .render(
                 AudioPcmRenderRequest {
                     transport_activity: None,
+                    loop_position: None,
                     start_sample,
                     frame_count,
                     sample_rate: 48_000,

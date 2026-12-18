@@ -80,6 +80,11 @@ pub struct Dropdown {
 }
 
 impl Dropdown {
+    /// Semantic address even while the menu owns an active interaction.
+    pub fn control_inspection_key(&self) -> Option<&str> {
+        self.inspection_identity.key()
+    }
+
     /// Address this control independently of labels, ordering and current value.
     pub fn with_control_inspection_key(mut self, key: Option<String>) -> Self {
         self.inspection_identity.set_key(key);
@@ -468,6 +473,10 @@ fn apply_menu_activation(activation: MenuItemCommand, ctx: &mut EventContext, co
 }
 
 impl Widget for Dropdown {
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn id(&self) -> WidgetId {
         self.id
     }

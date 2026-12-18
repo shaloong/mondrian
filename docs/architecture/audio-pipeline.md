@@ -6,11 +6,12 @@ Native discovery and processing builders select one immutable, instance-local
 `PluginInterfaceSupport` before factory host-context binding and component/
 controller initialization. This declaration describes plugin interfaces the
 product consumes, separately from the host object's `queryInterface` services.
-Core component/processor/controller, connections and process-context requirements
-are consumed. Windows additionally consumes the native view, content scaling and
-main-thread DataExchange receiver; other platforms do not advertise those product
-consumers. Product note/MIDI, unit/program, note-expression, prefetch and remapping
-consumers remain unavailable. Vendor APIs alone do not qualify them.
+The policy declares the component, processor, edit controller, connection point,
+Note Expression controller and process context requirements. Windows, Linux and
+macOS also declare the native view, content scaling, DataExchange receiver and
+host editing. The audio graph delivers note input through admitted event buses.
+See the native plugin compatibility report for the qualified event types,
+platforms and editor workflows.
 
 The standalone vendored host retains its original default declarations. A custom
 policy with its separate isolation helper is explicitly refused because that
@@ -43,6 +44,21 @@ retains its existing schema. State/mode revalidation scans audio ports only
 while deactivated and refuses changed shape before reactivation. Active
 parameter/latency/tail validation retains its original lifecycle. This adds no
 Graph, author-state or project-format authority and no dynamic-port-rescan claim.
+
+An explicit Rack port preset is a configuration ID bound to the binary
+revision in the authored CLAP definition. Discovery and the worker apply it
+while inactive, before restoring opaque project state. They verify the observed
+port geometry and lane order again after cold setup, and check the reported
+current ID when the configuration-info extension is available. Automatic
+negotiation preserves the existing Main input role. A stale binary binding
+fails preparation before the authored preset can be applied.
+
+An explicit preset may admit a named Mono or Stereo Main input that differs
+from the render layout when the standard mixer has a mapping for the pair.
+The worker reserves the conversion coefficients and PCM scratch in its Session
+budget and prepares both before native activation. Conversion runs at native
+Main ingress. The render contract continues to define the Program and Main
+output layout.
 
 The isolated worker implements CLAP's thread-check extension with one fixed
 main OS-thread identity and an instance-owned symbolic audio-role guard.
@@ -964,16 +980,15 @@ versioned manifest before Storage atomically publishes the complete sibling
 directory. Cancellation, a missing output, or one invalid file rejects the
 whole artifact; no partial stem package is visible at the destination.
 
-All stem Runtimes are retained only after a measurement pass proves their
-aggregate occurrence, fixed-residency, and prepared-plan footprint fits the
-single job grant. PCM execution is block-interleaved across outputs, with blocks
-split at the shared source-cache window boundary, so every output consumes the
-same fingerprinted decode window before bounded LRU pressure can advance to the
-next window. One job-scoped `AudioSourceCache` is reused by ordinary mixdown,
-professional delivery, and every stem; it is never recreated per output. Cache
-entry/byte limits remain hard policy, so an exceptionally undersized grant may
-still evict and re-decode rather than exceeding residency, but normal multi-stem
-execution does not scale source decoding linearly with output count.
+Export measures each stem Runtime before rendering PCM. It groups consecutive
+Outputs in authored order under one job grant for occurrences, fixed residency
+and prepared plans. A batch partitions that grant among its live Runtimes and
+releases them before starting the next batch. Each Output still renders the full
+range in one continuous epoch. PCM blocks interleave within a batch and split at
+source-cache window boundaries. All batches share the job-scoped
+`AudioSourceCache`. Tight grants can cause a later batch to decode evicted
+windows again. The package is published only after every batch passes delivery
+validation.
 
 Offline export enters one fresh epoch at its exact sample-range start. Realtime
 Playback carries its generation on every PCM work request: the first admitted
@@ -1295,6 +1310,12 @@ generations, bounded in-flight work, watermarks, preroll, callback consumption,
 underrun recovery, and device-clock evidence. Every physical-output callback
 touches only a fixed-capacity queue and atomics; it does not allocate, decode,
 compile, log, inspect the Timeline, or lock a Session.
+
+An active Seek retires the current PCM generation and clears its device queue
+before admitting the replacement source. The transport holds the requested
+coordinate during source preparation. After video startup, audio may discard a
+bounded preroll prefix to catch up with the transport, then anchor consumption
+at the resulting coordinate on the same device stream.
 
 `audio_device` is the sole Realtime Audio Output Negotiation Module. Runtime
 selection is an app preference, never Project or Sequence authoring. It is

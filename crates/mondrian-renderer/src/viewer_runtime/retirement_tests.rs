@@ -8,8 +8,14 @@ fn retirement_drop_revokes_escaped_pool_lease_return() {
     use crate::{ColorFrameDescriptor, ColorFrameDomain, GpuColorFrameAllocationPlan, GpuContext};
     use std::time::Duration;
 
-    if !gpu_availability::gpu_is_available("retirement_drop_revokes_escaped_pool_lease_return") {
-        return;
+    // The availability probe creates its own native instance. Release its
+    // permit before GpuContext::new acquires the same exclusive slot.
+    {
+        let _probe = crate::context::TestGpuContextPermit::acquire();
+        if !gpu_availability::gpu_is_available("retirement_drop_revokes_escaped_pool_lease_return")
+        {
+            return;
+        }
     }
     let context = pollster::block_on(GpuContext::new()).expect("available GPU must initialize");
     let runtime = ViewerGpuExecutionRuntime::new(&context.adapter, &context.device, &context.queue)

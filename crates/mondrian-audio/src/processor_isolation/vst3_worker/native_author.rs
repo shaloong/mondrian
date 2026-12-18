@@ -50,7 +50,10 @@ impl PendingDelivery {
     }
 }
 
-pub(super) fn pending_projection(pending: Option<&PendingDelivery>) -> Delivery {
+pub(super) fn pending_projection(
+    pending: Option<&PendingDelivery>,
+    controller_pending: bool,
+) -> Delivery {
     match pending {
         Some(PendingDelivery::Delivered { binding, revision, request_cohort, .. }) => {
             Delivery::AwaitingAcknowledgement {
@@ -60,6 +63,7 @@ pub(super) fn pending_projection(pending: Option<&PendingDelivery>) -> Delivery 
             }
         }
         Some(PendingDelivery::Rejected { reason, .. }) => Delivery::Refused(*reason),
+        None if controller_pending => Delivery::Refused(Refusal::ControllerSynchronizationPending),
         None => Delivery::Preserved,
     }
 }
@@ -76,6 +80,7 @@ pub(super) fn status(
         publishing: false,
         revision: source.revision(),
         pending_events: count(source.pending_events())?,
+        pending_state_dirty_only: false,
         pending_parameter_observations: 0,
         pending_dsp_feedback_values: count(source.pending_dsp_feedback_values())?,
         open_parameter_edits: count(source.open_parameter_edits())?,
@@ -174,7 +179,16 @@ impl Vst3Worker {
             }));
         }
         let Some(binding) = consumption.author_binding() else {
-            let delivery = pending_projection(self.native_author_delivery.as_ref());
+            // Preserve/preflight must observe the same pending queue without
+            // servicing a setter or consuming any author delivery.
+            let controller_pending =
+                plugin.pending_controller_parameter_input().map_err(|error| {
+                    unavailable(format!(
+                        "VST3 preserved controller input observation failed: {error}"
+                    ))
+                })?;
+            let delivery =
+                pending_projection(self.native_author_delivery.as_ref(), controller_pending);
             return Ok(Some(NativeAudioAuthorObservation { source, delivery }));
         };
         if !self.author_binding_current(binding)? {
@@ -230,13 +244,19 @@ impl Vst3Worker {
         })? {
             return Ok(Some(refused(source, Refusal::DspFeedbackPending)));
         }
-        plugin
-            .borrow_editor_control()
-            .map_err(|error| unavailable(format!("VST3 author controller borrow failed: {error}")))?
-            .service_controller()
-            .map_err(|error| {
+        let controller_pending = {
+            let mut editor = plugin.borrow_editor_control().map_err(|error| {
+                unavailable(format!("VST3 author controller borrow failed: {error}"))
+            })?;
+            editor.service_controller().map_err(|error| {
                 unavailable(format!("VST3 author controller service failed: {error}"))
             })?;
+            editor.pending_controller_parameter_input().map_err(|error| {
+                unavailable(format!(
+                    "VST3 author controller input observation failed: {error}"
+                ))
+            })?
+        };
         source = current_source(plugin)?;
         if source.failure.is_some() {
             return Ok(Some(NativeAudioAuthorObservation {
@@ -249,6 +269,12 @@ impl Vst3Worker {
                 source,
                 delivery: Delivery::Refused(Refusal::DspFeedbackPending),
             }));
+        }
+        if controller_pending {
+            return Ok(Some(refused(
+                source,
+                Refusal::ControllerSynchronizationPending,
+            )));
         }
         // This short-lived peek classifies retained markers even if a public
         // raw consumer already retired their cohort. It is gone before query or
@@ -292,7 +318,7 @@ impl Vst3Worker {
             {
                 return Ok(Some(refused(source, Refusal::UnsupportedAdapter)));
             }
-            return self.collect_single_rescan(binding, source, kind, cohort).map(Some);
+            return self.collect_rescan(binding, source, kind, cohort).map(Some);
         }
         if source.pending_events == 0 {
             return Ok(Some(NativeAudioAuthorObservation {
@@ -331,7 +357,15 @@ impl Vst3Worker {
                         | Error::AllocationFailed
                         | Error::AllocationExtent { .. }
                         | Error::ExtentOverflow => Refusal::ResourceLimit,
+                        Error::PendingControllerSynchronization => {
+                            Refusal::ControllerSynchronizationPending
+                        }
                         _ => Refusal::ConfigurationUnavailable,
+                    };
+                    let source = if reason == Refusal::ControllerSynchronizationPending {
+                        current_source(plugin)?
+                    } else {
+                        source
                     };
                     return Ok(Some(NativeAudioAuthorObservation {
                         source,
@@ -542,6 +576,9 @@ impl Vst3Worker {
             // Exactly accepted actual bytes seed future native Enter; no SDK
             // call, state recapture or author change occurs at this receipt.
             self.payload.state = Some(configuration.into_bytes());
+            // Closing a gesture can flush through a zero-sample Process call.
+            // Some VST3 processors update latency only on the next real block.
+            self.recheck_latency_after_author = Some(ack.revision);
         }
         Ok(NativeAudioAuthorObservation {
             source,
@@ -580,12 +617,14 @@ fn current_source(
 enum RescanKind {
     Values,
     ProcessingStableInfo,
+    ValuesAndProcessingStableInfo,
 }
 impl RescanKind {
     fn from_flags(flags: i32) -> Option<Self> {
         match flags {
             4 => Some(Self::Values),
             16 => Some(Self::ProcessingStableInfo),
+            20 => Some(Self::ValuesAndProcessingStableInfo),
             _ => None,
         }
     }
@@ -593,11 +632,14 @@ impl RescanKind {
         match self {
             Self::Values => 4,
             Self::ProcessingStableInfo => 16,
+            Self::ValuesAndProcessingStableInfo => 20,
         }
     }
     fn projection(self) -> mondrian_core::NativeAudioParameterRescanKind {
         match self {
-            Self::Values => mondrian_core::NativeAudioParameterRescanKind::Values,
+            Self::Values | Self::ValuesAndProcessingStableInfo => {
+                mondrian_core::NativeAudioParameterRescanKind::Values
+            }
             Self::ProcessingStableInfo => {
                 mondrian_core::NativeAudioParameterRescanKind::NoValueRefresh
             }
@@ -618,26 +660,42 @@ fn classify_rescan(
     if !has_marker && !parameter_request {
         return Ok(None);
     }
-    let [NativeEditorEvent::ParameterRescanRequested { flags, cohort }] = events else {
-        return Err(Refusal::UnsupportedAdapter);
-    };
-    let kind = RescanKind::from_flags(*flags).ok_or(Refusal::UnsupportedAdapter)?;
+    let cohort = current.ok_or(Refusal::UnsupportedAdapter)?;
+    let kind = RescanKind::from_flags(cohort.flags().bits()).ok_or(Refusal::UnsupportedAdapter)?;
     if !source.boundaries_closed()
         || source.failure.is_some()
         || source.pending_dsp_feedback_values != 0
-        || source.pending_events != 1
-        || cohort.flags().bits() != kind.flags()
-        || cohort.serial() == 0
-        || cohort.exhausted()
-        || current != Some(*cohort)
+        || source.pending_events as usize != events.len()
+        || !matches_rescan_run(events, kind, cohort)
     {
         return Err(Refusal::UnsupportedAdapter);
     }
-    Ok(Some((kind, *cohort)))
+    Ok(Some((kind, cohort)))
+}
+
+/// Consecutive same-kind restart markers invalidate the same controller
+/// facts. The live cohort must cover every marker in the admitted run.
+fn matches_rescan_run(
+    events: &[vst3_host::plugin::NativeEditorEvent],
+    kind: RescanKind,
+    cohort: vst3_host::plugin::RestartCohort,
+) -> bool {
+    use vst3_host::plugin::NativeEditorEvent;
+    let serial = cohort.serial();
+    !events.is_empty()
+        && events.len() <= serial as usize
+        && !cohort.exhausted()
+        && cohort.flags().bits() == kind.flags()
+        && events.iter().rev().zip((1..=serial).rev()).all(|(event, serial)| {
+            matches!(event, NativeEditorEvent::ParameterRescanRequested { flags, cohort: marker }
+                if *flags == kind.flags()
+                    && marker.flags() == cohort.flags()
+                    && marker.serial() == serial)
+        })
 }
 
 impl Vst3Worker {
-    fn collect_single_rescan(
+    fn collect_rescan(
         &mut self,
         binding: crate::NativeAudioObjectBindRequest,
         baseline: NativeAudioAuthorSourceStatus,
@@ -652,7 +710,7 @@ impl Vst3Worker {
             return Ok(refused(baseline, Refusal::ResourceLimit));
         }
         let mut values = Vec::new();
-        if kind == RescanKind::Values
+        if kind != RescanKind::ProcessingStableInfo
             && (values.try_reserve_exact(writable).is_err() || values.capacity() > MAX_PARAMETERS)
         {
             return Ok(refused(baseline, Refusal::ResourceLimit));
@@ -740,22 +798,30 @@ impl Vst3Worker {
         };
         let source = status(coherent)?;
         let count = source.pending_events as usize;
-        let Some(dirty_count) = source.revision.checked_sub(baseline.revision) else {
+        let marker_count = baseline.pending_events as usize;
+        let Some(dirty_count) = source
+            .revision
+            .checked_sub(baseline.revision)
+            .and_then(|count| usize::try_from(count).ok())
+        else {
             return Ok(refused(source, Refusal::SourceChanged));
         };
         if count > crate::NATIVE_AUDIO_AUTHOR_EVENTS
-            || usize::try_from(dirty_count).ok().and_then(|n| n.checked_add(1)) != Some(count)
+            || marker_count.checked_add(dirty_count) != Some(count)
         {
             return Ok(refused(source, Refusal::SourceChanged));
         }
+        // Every marker requests a refresh of the same facts. Project the
+        // final values once and retain the exact native terminal revision.
+        let projected_count = 1 + dirty_count;
         let mut projected = Vec::new();
-        if projected.try_reserve_exact(count).is_err()
+        if projected.try_reserve_exact(projected_count).is_err()
             || projected.capacity() > crate::NATIVE_AUDIO_AUTHOR_EVENTS
         {
             return Ok(refused(source, Refusal::ResourceLimit));
         }
         projected.push(Event::ParameterValuesRescanned { kind: kind.projection(), values });
-        projected.extend((1..count).map(|_| Event::DirtyChanged(false)));
+        projected.extend((0..dirty_count).map(|_| Event::DirtyChanged(false)));
         let request_cohort = Some(crate::NativeRequestCohort {
             serial: witness.cohort().serial(),
             request: mondrian_core::NativeAudioReprepareRequest::Vst3Restart {
@@ -787,7 +853,7 @@ impl Vst3Worker {
             }
         };
         let after = current_source(plugin);
-        let exact = captured_rescan_prefix(&events, count, kind, cohort)
+        let exact = captured_rescan_prefix(&events, marker_count, dirty_count, kind, cohort)
             && plugin.pending_restart_cohort() == Some(cohort);
         let reason = match &after {
             Ok(after)
@@ -826,19 +892,20 @@ impl Vst3Worker {
 
 fn captured_rescan_prefix(
     events: &[vst3_host::plugin::NativeEditorEvent],
-    count: usize,
+    marker_count: usize,
+    dirty_count: usize,
     kind: RescanKind,
     cohort: vst3_host::plugin::RestartCohort,
 ) -> bool {
     use vst3_host::plugin::NativeEditorEvent;
-    count != 0 && events.len() == count && events.iter().enumerate().all(|(index, event)| {
-        if index == 0 {
-            matches!(event, NativeEditorEvent::ParameterRescanRequested { flags, cohort: actual }
-                if *flags == kind.flags() && *actual == cohort)
-        } else {
-            matches!(event, NativeEditorEvent::DirtyChanged(false))
-        }
-    })
+    let Some((markers, suffix)) = events.split_at_checked(marker_count) else {
+        return false;
+    };
+    matches_rescan_run(markers, kind, cohort)
+        && suffix.len() == dirty_count
+        && suffix
+            .iter()
+            .all(|event| matches!(event, NativeEditorEvent::DirtyChanged(false)))
 }
 
 #[cfg(test)]
@@ -858,6 +925,7 @@ mod rescan_tests {
             publishing: false,
             revision: 7,
             pending_events: count as u32,
+            pending_state_dirty_only: false,
             pending_parameter_observations: 0,
             pending_dsp_feedback_values: 0,
             open_parameter_edits: 0,
@@ -870,20 +938,23 @@ mod rescan_tests {
     }
 
     #[test]
-    fn single_rescan_requires_one_current_exact4_marker_before_drain() {
+    fn value_rescan_requires_exact_contiguous_current_markers_before_drain() {
         let exact = cohort(3, 4);
+        let latest = cohort(4, 4);
         assert_eq!(
             classify_rescan(&[marker(exact)], source(1), Some(exact)),
             Ok(Some((RescanKind::Values, exact)))
         );
+        assert_eq!(
+            classify_rescan(&[marker(exact), marker(latest)], source(2), Some(latest)),
+            Ok(Some((RescanKind::Values, latest)))
+        );
         for (events, live) in [
-            (
-                vec![marker(exact), marker(cohort(4, 4))],
-                Some(cohort(4, 4)),
-            ),
+            (vec![marker(cohort(2, 4)), marker(latest)], Some(latest)),
+            (vec![marker(latest), marker(latest)], Some(latest)),
+            (vec![marker(latest), marker(exact)], Some(latest)),
             (vec![marker(exact), Raw::GroupEditStarted], Some(exact)),
             (vec![marker(exact), Raw::DirtyChanged(false)], Some(exact)),
-            (vec![marker(cohort(3, 20))], Some(cohort(3, 20))),
             (vec![marker(cohort(3, 36))], Some(cohort(3, 36))),
             (vec![marker(exact)], Some(cohort(3, 0))),
             (vec![marker(exact)], None),
@@ -906,8 +977,35 @@ mod rescan_tests {
     }
 
     #[test]
-    fn unchanged_info_rescan_is_a_distinct_exact_single_current_kind() {
+    fn combined_values_and_info_rejects_mixed_notification_kinds() {
+        let combined = cohort(4, 20);
+        let kind = RescanKind::ValuesAndProcessingStableInfo;
+        assert_eq!(
+            classify_rescan(&[marker(combined)], source(1), Some(combined)),
+            Ok(Some((kind, combined)))
+        );
+        assert_eq!(
+            kind.projection(),
+            mondrian_core::NativeAudioParameterRescanKind::Values
+        );
+        let separate = [
+            marker(cohort(3, 4)),
+            Raw::ParameterRescanRequested { flags: 16, cohort: combined },
+        ];
+        assert_eq!(
+            classify_rescan(&separate, source(separate.len()), Some(combined)),
+            Err(Refusal::UnsupportedAdapter)
+        );
+        assert_eq!(
+            classify_rescan(&separate[1..], source(1), Some(combined)),
+            Err(Refusal::UnsupportedAdapter)
+        );
+    }
+
+    #[test]
+    fn unchanged_info_rescan_is_a_distinct_current_kind() {
         let info = cohort(3, 16);
+        let latest = cohort(4, 16);
         assert_eq!(
             classify_rescan(&[marker(info)], source(1), Some(info)),
             Ok(Some((RescanKind::ProcessingStableInfo, info)))
@@ -916,11 +1014,11 @@ mod rescan_tests {
             RescanKind::ProcessingStableInfo.projection(),
             mondrian_core::NativeAudioParameterRescanKind::NoValueRefresh
         );
+        assert_eq!(
+            classify_rescan(&[marker(info), marker(latest)], source(2), Some(latest)),
+            Ok(Some((RescanKind::ProcessingStableInfo, latest)))
+        );
         for (events, live) in [
-            (
-                vec![marker(info), marker(cohort(4, 16))],
-                Some(cohort(4, 16)),
-            ),
             (vec![marker(info), Raw::DirtyChanged(false)], Some(info)),
             (vec![marker(info)], Some(cohort(3, 20))),
             (vec![marker(info)], Some(cohort(3, 4))),
@@ -945,19 +1043,22 @@ mod rescan_tests {
         let events = [marker(info), Raw::DirtyChanged(false)];
         assert!(captured_rescan_prefix(
             &events,
-            2,
+            1,
+            1,
             RescanKind::ProcessingStableInfo,
             info
         ));
         assert!(!captured_rescan_prefix(
             &events,
-            2,
+            1,
+            1,
             RescanKind::Values,
             info
         ));
         assert!(!captured_rescan_prefix(
             &events,
             1,
+            0,
             RescanKind::ProcessingStableInfo,
             info
         ));
@@ -969,7 +1070,8 @@ mod rescan_tests {
         ] {
             assert!(!captured_rescan_prefix(
                 &[marker(info), suffix],
-                2,
+                1,
+                1,
                 RescanKind::ProcessingStableInfo,
                 info
             ));
@@ -977,7 +1079,7 @@ mod rescan_tests {
     }
 
     #[test]
-    fn single_rescan_classification_preserves_the_nonrescan_ui_route() {
+    fn rescan_classification_preserves_the_nonrescan_ui_route() {
         let events = [
             Raw::GroupEditStarted,
             Raw::GroupEditFinished,
@@ -992,32 +1094,42 @@ mod rescan_tests {
     }
 
     #[test]
-    fn captured_rescan_prefix_accepts_only_the_original_marker_and_dirty_false_suffix() {
-        let exact = cohort(3, 4);
+    fn captured_rescan_prefix_requires_the_original_run_and_dirty_false_suffix() {
+        let exact = cohort(4, 4);
         let complete = [
+            marker(cohort(3, 4)),
             marker(exact),
             Raw::DirtyChanged(false),
             Raw::DirtyChanged(false),
         ];
         assert!(captured_rescan_prefix(
             &complete,
-            3,
-            RescanKind::Values,
-            exact
-        ));
-        assert!(!captured_rescan_prefix(
-            &complete,
+            2,
             2,
             RescanKind::Values,
             exact
         ));
         assert!(!captured_rescan_prefix(
             &complete,
-            3,
+            2,
+            1,
             RescanKind::Values,
-            cohort(4, 4)
+            exact
         ));
-        assert!(!captured_rescan_prefix(&[], 0, RescanKind::Values, exact));
+        assert!(!captured_rescan_prefix(
+            &complete,
+            2,
+            2,
+            RescanKind::Values,
+            cohort(5, 4)
+        ));
+        assert!(!captured_rescan_prefix(
+            &[],
+            0,
+            0,
+            RescanKind::Values,
+            exact
+        ));
         for suffix in [
             Raw::DirtyChanged(true),
             marker(cohort(4, 4)),
@@ -1025,7 +1137,8 @@ mod rescan_tests {
         ] {
             assert!(!captured_rescan_prefix(
                 &[marker(exact), suffix],
-                2,
+                1,
+                1,
                 RescanKind::Values,
                 exact
             ));

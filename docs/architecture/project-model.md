@@ -1,6 +1,6 @@
 # Project Model
 
-Mondrian uses a Premiere-style lightweight project document. The project file
+Mondrian uses a lightweight project document. The project file
 stores editing decisions, project settings, sequence structure, and asset-library
 metadata. Rebuildable caches, proxies, waveforms, thumbnails, and preview renders
 must live outside `.mdp`.

@@ -1,7 +1,7 @@
-//! Public Note refusal/continuation through canonical Runtime and actual owned B239 DSP.
+//! Public Note refusal and continuation through canonical Runtime and the owned NoteGate DSP.
 //! Explicit owned PCM-input fixture; this does not qualify zero-input instruments.
-#![cfg(windows)]
-
+use super::super::supervisor::RetainedWorkerExits;
+use super::native_clap_public_notes::note_gate_fixture;
 use super::*;
 use crate::{
     AudioContinuityEpoch, AudioDecodedSource, AudioMediaResolver, AudioProgramRuntime,
@@ -16,26 +16,6 @@ use mondrian_core::{
 use mondrian_timeline::audio::{AudioNote, AudioNoteLane, AudioNoteTarget};
 use mondrian_timeline::{Clip, Sequence};
 use std::sync::atomic::{AtomicUsize, Ordering};
-
-const FIXTURE_PATH: &str = "E:/codex-artifact-storage/mondrian-3349-plugin-host-sprint/clap-note-gate-build-target-r2/debug/mondrian_clap_note_gate_fixture.dll";
-const FIXTURE_SHA: &str = "B239C594F9547EE3A9F3FA107622A6FE663AAF73425E11248BDB1E0A0F32AF1D";
-
-fn fixture() -> PathBuf {
-    let path = PathBuf::from(
-        std::env::var_os("MONDRIAN_INTERNAL_NOTE_GATE_DLL")
-            .expect("explicit original B239 owned DLL env"),
-    );
-    assert!(path.is_absolute());
-    assert_eq!(
-        std::fs::canonicalize(&path).unwrap(),
-        std::fs::canonicalize(FIXTURE_PATH).unwrap()
-    );
-    assert_eq!(std::fs::metadata(&path).unwrap().len(), 214_528);
-    let fingerprint = super::super::clap_discovery::fingerprint_clap_binary(&path).unwrap();
-    let hash: String = fingerprint.iter().map(|byte| format!("{byte:02X}")).collect();
-    assert_eq!(hash, FIXTURE_SHA);
-    path
-}
 
 fn time(sample: i64, rate: u32) -> TimelineTime {
     TimelineTime::new(sample, i64::from(rate)).unwrap()
@@ -126,6 +106,11 @@ fn authored(
                 key: 60,
                 on_velocity,
                 off_velocity,
+                initial_pressure: None,
+                pressure_points: None,
+                initial_tuning: None,
+                parameter_modulations: None,
+                tuning_points: None,
             }]),
         });
     }
@@ -260,14 +245,18 @@ fn frozen(
 }
 
 #[test]
-#[ignore = "requires pinned B239 DLL and fresh normal Product; new public Note refusal contracts"]
+#[ignore = "requires current normal Product and owned NoteGate library"]
 fn installed_clap_public_note_refusals_preserve_owner_clock_pcm_and_original_off() {
     let helper = PathBuf::from(std::env::var_os("MONDRIAN_CLAP_TEST_HELPER").unwrap());
     assert!(helper.is_absolute());
     assert!(std::fs::metadata(&helper).unwrap().is_file());
-    let catalog =
-        Arc::new(DiscoveredClapAudioProcessorSpecResolver::discover(helper, [fixture()]).unwrap());
-    let processors = IsolatedAudioProcessorResolver::new(catalog.clone());
+    let library = note_gate_fixture();
+    let catalog = Arc::new(
+        DiscoveredClapAudioProcessorSpecResolver::discover(helper, [library.clone()]).unwrap(),
+    );
+    let exits = RetainedWorkerExits::default();
+    let mut processors = IsolatedAudioProcessorResolver::new(catalog.clone());
+    processors.retained_create_test_hook = Some(exits.hook());
     let render = AudioRenderContract {
         sample_rate: 48_000,
         channel_layout: AudioChannelLayout::Mono,
@@ -356,6 +345,7 @@ fn installed_clap_public_note_refusals_preserve_owner_clock_pcm_and_original_off
             start_sample: 0,
         })
         .unwrap();
+    let object = runtime.observe_native_owner_object(lease(&runtime)).unwrap();
 
     let entered_lease = lease(&runtime);
     let before = frozen(&runtime);
@@ -568,6 +558,11 @@ fn installed_clap_public_note_refusals_preserve_owner_clock_pcm_and_original_off
         )
         .unwrap();
     assert_eq!(silent, [0.0]);
+    assert_eq!(
+        runtime.observe_native_owner_object(lease(&runtime)).unwrap(),
+        object
+    );
     drop(runtime);
-    fixture();
+    exits.take(object.process_id().get()).assert_exit_zero();
+    assert_eq!(note_gate_fixture(), library);
 }

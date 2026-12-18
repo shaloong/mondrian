@@ -57,4 +57,8 @@ The sole new fixed inline query frame is included in Mondrian's existing Windows
 
 ## Conservative host-computed silence hints
 
-The existing f32/f64 input and output sample scans infer silence only for positive-zero bit patterns. Silence is an optional SDK optimization; this conservative hint avoids canonicalizing signed zero through native or host clearing. Native-declared silence remains authoritative and still clears the declared output channels. No bus mapping, buffer ownership, processing call, parameter authority, precision conversion or plugin identity policy changes. The owned signed-zero regression must fail on the preceding implementation and pass after this policy change; the real vendor PCM oracle remains unchanged. This is a fidelity policy, not a demonstrated SDK violation or an unconditional bit-preservation guarantee for plugin-declared silence.
+The host derives input and output silence hints from positive-zero samples
+in the current block. Active output storage is cleared before each call.
+This preserves written samples, including signed zero, when the plug-in
+returns a contradictory output hint. Inactive buses retain their silent
+routing. The policy reuses the existing f32/f64 sample scans.

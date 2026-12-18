@@ -1905,6 +1905,7 @@ struct AppUiWindowSession {
     router: EventRouter,
     ui_runtime: WinitUiRuntime,
     last_cursor: Point,
+    openfx_input: super::openfx_input::OpenFxViewerInput,
     last_window_cursor_icon: Option<winit::window::CursorIcon>,
     current_bounds: std::cell::Cell<Rect>,
     modifiers_state: Modifiers,
@@ -2280,9 +2281,9 @@ struct AppUiSurfaceDeviceReopenTransition {
     shutdown_receipt_sha256: String,
 }
 
-fn request_app_ui_device(
+pub(super) fn request_app_ui_device(
     adapter: &wgpu::Adapter,
-) -> Result<(wgpu::Device, wgpu::Queue), mondrian_core::MondrianError> {
+) -> Result<mondrian_renderer::GpuContext, mondrian_core::MondrianError> {
     let working_texture_features =
         product_gpu_working_texture_device_features(adapter).map_err(|error| {
             mondrian_core::MondrianError::GpuInitFailed { reason: error.to_string() }
@@ -2299,10 +2300,7 @@ fn request_app_ui_device(
             },
         ..wgpu::DeviceDescriptor::default()
     };
-    pollster::block_on(mondrian_renderer::request_device_with_native_video_support(
-        adapter,
-        &descriptor,
-    ))
+    pollster::block_on(mondrian_renderer::GpuContext::open_on(adapter, &descriptor))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2421,8 +2419,10 @@ fn prepare_initial_window_candidate(
             })
             .ok();
 
-        let (device, queue) = request_app_ui_device(&adapter)
+        let context = request_app_ui_device(&adapter)
             .map_err(|error| format!("could not create startup Device/Queue: {error}"))?;
+        let device = (*context.device).clone();
+        let queue = (*context.queue).clone();
         *last_stage = AppUiPreActiveWindowStartupStage::DeviceQueueCreated;
 
         #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -2476,7 +2476,7 @@ fn prepare_initial_window_candidate(
             &device,
             &queue,
             host,
-            Some(startup),
+            Some((startup, &context)),
         )
         .map_err(|error| error.to_string())?;
         *last_stage = AppUiPreActiveWindowStartupStage::WindowPrepared;
@@ -2641,8 +2641,9 @@ fn reopen_window_surface_and_device(
             .create_surface(next_window.clone())
             .map_err(|error| error.to_string())?;
         *stage = AppUiPreActiveWindowStartupStage::SurfaceCreated;
-        let (next_device, next_queue) =
-            request_app_ui_device(adapter).map_err(|error| error.to_string())?;
+        let context = request_app_ui_device(adapter).map_err(|error| error.to_string())?;
+        let next_device = (*context.device).clone();
+        let next_queue = (*context.queue).clone();
         *stage = AppUiPreActiveWindowStartupStage::DeviceQueueCreated;
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         host.observe_viewer_gpu_device_local_bytes(
@@ -2671,7 +2672,7 @@ fn reopen_window_surface_and_device(
             &next_device,
             &next_queue,
             host,
-            Some(startup),
+            Some((startup, &context)),
         )
         .map_err(|error| error.to_string())?;
         *stage = AppUiPreActiveWindowStartupStage::WindowPrepared;
@@ -2911,10 +2912,11 @@ fn advance_surface_device_reopen_validation(
 
 /// Run the app UI Mondrian editor window.
 pub fn run_app_ui() -> Result<(), Box<dyn std::error::Error>> {
-    #[cfg(feature = "validation")]
-    return run_app_ui_with_initial_state(AppState::new(), None, None);
-    #[cfg(not(feature = "validation"))]
-    run_app_ui_with_initial_state(AppState::new())
+    use super::preferences_store::{app_ui_preferences_path, load_app_ui_preferences_from};
+    let path = app_ui_preferences_path();
+    let preferences = load_app_ui_preferences_from(&path);
+    let state = AppState::new_with_audio_output_layout(preferences.audio_output_layout);
+    run_app_ui_with_initial_state(state, (preferences, path))
 }
 
 /// Run the real product Window/modal/router/native Question qualification.
@@ -3013,6 +3015,7 @@ pub fn run_app_ui_native_question_validation_file(
     let run = run_app_ui_with_initial_state_on_event_loop(
         event_loop.event_loop_mut(),
         app,
+        None,
         None,
         Some(Rc::clone(&validation)),
         Some(Rc::clone(&returned_state)),
@@ -3854,6 +3857,7 @@ fn run_app_ui_surface_device_reopen_validation_returning_state_with_deadline(
     let ui_result = run_app_ui_with_initial_state_on_event_loop(
         event_loop,
         initial_state,
+        None,
         Some(validation),
         None,
         Some(Rc::clone(&returned_state)),
@@ -4049,10 +4053,7 @@ fn catch_window_viewer_gpu_shutdown(
 
 fn run_app_ui_with_initial_state(
     initial_state: AppState,
-    #[cfg(feature = "validation")] surface_reopen_validation: Option<
-        AppUiSurfaceDeviceReopenValidation,
-    >,
-    #[cfg(feature = "validation")] validation_return: Option<AppUiValidationReturnSlot>,
+    preferences: (super::preferences_store::AppUiPreferences, PathBuf),
 ) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_os = "macos")]
     mondrian_platform::prepare_macos_application()?;
@@ -4061,18 +4062,20 @@ fn run_app_ui_with_initial_state(
     run_app_ui_with_initial_state_on_event_loop(
         &mut event_loop,
         initial_state,
-        #[cfg(feature = "validation")]
-        surface_reopen_validation,
+        Some(preferences),
         #[cfg(feature = "validation")]
         None,
         #[cfg(feature = "validation")]
-        validation_return,
+        None,
+        #[cfg(feature = "validation")]
+        None,
     )
 }
 
 fn run_app_ui_with_initial_state_on_event_loop(
     event_loop: &mut winit::event_loop::EventLoop<AppUiUserEvent>,
     initial_state: AppState,
+    preferences: Option<(super::preferences_store::AppUiPreferences, PathBuf)>,
     #[cfg(feature = "validation")] mut surface_reopen_validation: Option<
         AppUiSurfaceDeviceReopenValidation,
     >,
@@ -4142,7 +4145,13 @@ fn run_app_ui_with_initial_state_on_event_loop(
         }
     };
     let background_runtime_guard = background_runtime.enter();
-    let host = match AppUiHost::try_new(initial_state) {
+    let host = match preferences {
+        Some((preferences, path)) => {
+            AppUiHost::try_new_with_preferences_path(initial_state, preferences, path)
+        }
+        None => AppUiHost::try_new(initial_state),
+    };
+    let host = match host {
         Ok(host) => host,
         Err(failure) => {
             let primary = failure.diagnostic().clone();
@@ -4381,6 +4390,8 @@ fn run_app_ui_with_initial_state_on_event_loop(
             Event::WindowEvent { window_id, event } if window_id == session.window.id() => {
                 match event {
                     WindowEvent::CloseRequested => {
+                        session.openfx_input.window_blur();
+                        host.cancel_live_openfx_edits();
                         pending_actions.push(native_close_request_action());
                         let should_redraw = drain_actions_and_sync_window_session(
                             &mut host,
@@ -4416,6 +4427,8 @@ fn run_app_ui_with_initial_state_on_event_loop(
                     }
 
                     WindowEvent::Focused(false) => {
+                        session.openfx_input.window_blur();
+                        host.cancel_live_openfx_edits();
                         reset_modifiers_on_window_focus_loss(&mut session.modifiers_state);
                         if should_route_focus_lost_to_ui(session.ui_runtime.is_eyedropper_active())
                         {
@@ -4444,14 +4457,19 @@ fn run_app_ui_with_initial_state_on_event_loop(
                     }
 
                     WindowEvent::KeyboardInput { event: key_event, .. } => {
-                        let result = session.ui_runtime.route_keyboard_input(
-                            &session.window,
-                            &mut session.router,
-                            host.active_root_mut(),
-                            &key_event,
-                            &mut session.modifiers_state,
-                            &dispatch_action,
+                        let plan = super::runtime::KeyboardRoutePlan::from_event(
+                            &key_event, &mut session.modifiers_state,
                         );
+                        let focus = window_openfx_viewer_focus(&mut host, session);
+                        let density = UiWindowCoordinates::from_window(&session.window).pixels_per_point();
+                        let result = if session.openfx_input.offer(&host, focus, density, &key_event, &plan) {
+                            EventResult::Handled
+                        } else {
+                            session.ui_runtime.route_keyboard_plan(
+                                &session.window, &mut session.router, host.active_root_mut(),
+                                plan, &dispatch_action,
+                            )
+                        };
                         drain_actions_and_sync_window_session(
                             &mut host,
                             &pending_actions,
@@ -4552,6 +4570,14 @@ fn run_app_ui_with_initial_state_on_event_loop(
                         if session.role == AppUiWindowRole::Workspace {
                             encoder.draw_rect(b, theme.colors.background, 0.0);
                         }
+                        host.update_selected_openfx_overlay(&theme, pixels_per_point);
+                        if !session.frame_renderer.sync_openfx_overlay_texture(
+                            device, queue, host.selected_openfx_overlay_raster(),
+                        ) {
+                            tracing::warn!("OpenFX legacy overlay exceeds the Viewer texture limit");
+                            host.discard_openfx_overlay_raster();
+                        }
+                        host.update_parametric_backgrounds(b, pixels_per_point);
                         TreeWalker::paint_clipped(host.active_root(), &mut encoder, &theme, b, pixels_per_point);
                         session.ui_runtime.paint_shell_overlays(
                             &mut encoder,
@@ -4818,16 +4844,14 @@ fn run_app_ui_with_initial_state_on_event_loop(
                                 &session.window,
                                 session.last_cursor,
                             );
-                        let _ = session.ui_runtime.route_window_event(
-                            &session.window,
-                            &mut session.router,
-                            host.active_root_mut(),
-                            UiEvent::MouseMove {
-                                position: session.last_cursor,
-                                modifiers: session.modifiers_state,
-                            },
-                            &dispatch_action,
-                        );
+                        let event = UiEvent::MouseMove {
+                            position: session.last_cursor,
+                            modifiers: session.modifiers_state,
+                        };
+                        if offer_window_openfx_pointer(&mut host, session, &event, &dispatch_action) {
+                            return;
+                        }
+                        route_window_widget_pointer(&mut host, session, event, &dispatch_action);
                         // Timeline keeps its widget instance during capture, so
                         // dispatch its live seek actions while the pointer moves.
                         if session.router.captured().is_none() || host.has_transient_interaction() {
@@ -4871,25 +4895,10 @@ fn run_app_ui_with_initial_state_on_event_loop(
                                 modifiers: session.modifiers_state,
                             },
                         };
-                        let is_press =
-                            matches!(evt, UiEvent::MouseDown { button: MouseButton::Left, .. });
-                        if is_press && session.ui_runtime.is_eyedropper_active() {
-                            session.ui_runtime.finish_eyedropper_at_window_point(
-                                &session.window,
-                                &mut session.router,
-                                host.active_root_mut(),
-                                session.last_cursor,
-                                &dispatch_action,
-                            );
-                        } else {
-                            let _ = session.ui_runtime.route_window_event(
-                                &session.window,
-                                &mut session.router,
-                                host.active_root_mut(),
-                                evt,
-                                &dispatch_action,
-                            );
+                        if offer_window_openfx_pointer(&mut host, session, &evt, &dispatch_action) {
+                            return;
                         }
+                        route_window_widget_pointer(&mut host, session, evt, &dispatch_action);
                         drain_actions_and_sync_window_session(
                             &mut host,
                             &pending_actions,
@@ -5040,6 +5049,36 @@ fn run_app_ui_with_initial_state_on_event_loop(
                 if background_tasks.quit_requested {
                     elwt.exit();
                 }
+                let focus = window_openfx_viewer_focus(&mut host, session);
+                let density = UiWindowCoordinates::from_window(&session.window).pixels_per_point();
+                let pointer_preempted = session.openfx_input.has_pointer_scope()
+                    && window_openfx_input_is_preempted(&mut host, session, session.last_cursor);
+                let interaction = session.openfx_input.poll(&mut host, focus, density, pointer_preempted);
+                let replayed = !interaction.replay.is_empty();
+                for event in interaction.replay {
+                    use super::openfx_input::ViewerFallback;
+                    match event {
+                        ViewerFallback::Key(plan) => {
+                            session.ui_runtime.route_keyboard_plan(
+                                &session.window, &mut session.router, host.active_root_mut(), plan, &dispatch_action,
+                            );
+                        }
+                        ViewerFallback::Pointer(event) => {
+                            route_window_widget_pointer(&mut host, session, event, &dispatch_action);
+                        }
+                    }
+                }
+                if interaction.repaint {
+                    session.window.request_redraw();
+                }
+                if replayed {
+                    drain_actions_and_sync_window_session(
+                        &mut host, &pending_actions, &platform, elwt,
+                        instance, adapter, device, session,
+                    );
+                    host.sync_workspace_layout_from_root();
+                    session.window.request_redraw();
+                }
                 if playback_changed || background_tasks.repaint_required {
                     sync_window_session_role(
                         &mut host,
@@ -5107,6 +5146,12 @@ fn run_app_ui_with_initial_state_on_event_loop(
                         elwt.control_flow(),
                         next_wake,
                     ));
+                }
+                if let Some(deadline) = session.openfx_input.next_wake() {
+                    elwt.set_control_flow(control_flow_wake_no_later_than(elwt.control_flow(), deadline));
+                }
+                if let Some(deadline) = host.openfx_control_deadline() {
+                    elwt.set_control_flow(control_flow_wake_no_later_than(elwt.control_flow(), deadline));
                 }
                 if let Some(delay) = host.native_audio_control_next_wake_delay() {
                     elwt.set_control_flow(control_flow_wake_no_later_than(elwt.control_flow(), Instant::now() + delay));
@@ -7373,7 +7418,7 @@ fn retain_completed_window_viewer_gpu_successor(
     session
         .viewer_gpu_output_telemetry
         .record_registered_frame(owner.stage_diagnostics);
-    let _ = host.observe_prepared_viewer_gpu_preroll();
+    observe_window_viewer_gpu_preroll(session, host);
     true
 }
 
@@ -7560,6 +7605,14 @@ fn viewer_program_backend_preparation(
     })
 }
 
+fn observe_window_viewer_gpu_preroll(session: &AppUiWindowSession, host: &AppUiHost) {
+    let _ = host.observe_prepared_viewer_gpu_preroll(|key, output| {
+        session.viewer_gpu_presentation.publications.retains_artifact(key, |artifact| {
+            artifact.texture_key().as_str() == output.key
+        })
+    });
+}
+
 fn prepare_viewer_gpu_preview(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -7592,6 +7645,7 @@ fn prepare_viewer_gpu_preview(
             "Window Viewer GPU device generation is terminal; publication remains disabled until rebuild: {}",
             terminal.reason
         );
+        host.set_effect_frontier_device(None);
         unregister_program_scopes_textures(session);
         if !retire_window_published_gpu_output(session, host) {
             host.clear_external_viewer_frame();
@@ -7608,7 +7662,7 @@ fn prepare_viewer_gpu_preview(
         session.viewer_gpu_output_telemetry.record_unavailable_skip();
         finish_prepare!();
     };
-    let backdrop = session.display_calibration.as_ref().map(|_| {
+    let backdrop = {
         let colors = host
             .preferences()
             .viewer_canvas_background
@@ -7629,12 +7683,12 @@ fn prepare_viewer_gpu_preview(
                     / presentation_geometry.presentation.output_height as f32,
             ],
         }
-    });
+    };
     if let Err(error) = synchronize_viewer_spatial_presentation(
         session,
         host,
         presentation_geometry.presentation,
-        backdrop,
+        Some(backdrop),
     ) {
         tracing::error!(%error, "Window spatial output retirement could not bind a new still ticket");
         finish_prepare!();
@@ -7829,17 +7883,28 @@ fn prepare_viewer_gpu_preview(
                     stage_window_viewer_gpu_lookahead(session, host);
                     frame
                 }
-                PreviewGpuFrameState::Prepared
-                | PreviewGpuFrameState::Current(_)
+                PreviewGpuFrameState::Unavailable(reason) => {
+                    host.observe_stopped_viewer_gpu_preroll(&reason);
+                    stage_window_viewer_gpu_lookahead(session, host);
+                    finish_prepare!()
+                }
+                PreviewGpuFrameState::Prepared => {
+                    observe_window_viewer_gpu_preroll(session, host);
+                    stage_window_viewer_gpu_lookahead(session, host);
+                    finish_prepare!()
+                }
+                PreviewGpuFrameState::Current(_)
                 | PreviewGpuFrameState::Transparent(_)
-                | PreviewGpuFrameState::Loading
-                | PreviewGpuFrameState::Unavailable(_) => {
+                | PreviewGpuFrameState::Loading => {
                     stage_window_viewer_gpu_lookahead(session, host);
                     finish_prepare!()
                 }
             }
         }
         PreviewGpuFrameState::Prepared => {
+            if preparation == ViewerGpuPreparation::Successor {
+                observe_window_viewer_gpu_preroll(session, host);
+            }
             session.viewer_gpu_output_telemetry.record_current_skip();
             finish_prepare!();
         }
@@ -7869,6 +7934,9 @@ fn prepare_viewer_gpu_preview(
             finish_prepare!();
         }
         PreviewGpuFrameState::Unavailable(reason) => {
+            if preparation == ViewerGpuPreparation::Successor {
+                host.observe_stopped_viewer_gpu_preroll(&reason);
+            }
             unregister_program_scopes_textures(session);
             session.program_scopes_refresh_requested = program_scopes_requested;
             session.viewer_gpu_output_telemetry.record_preview_candidate_state(
@@ -7974,7 +8042,7 @@ fn prepare_viewer_gpu_preview(
         "{}:{}:{}",
         frame.external_texture_key(),
         presentation_geometry.presentation.key_suffix(),
-        backdrop.map(|background| background.key_suffix()).unwrap_or_default()
+        backdrop.key_suffix()
     )) else {
         session.viewer_gpu_output_telemetry.record_invalid_texture_key();
         tracing::warn!(
@@ -8213,12 +8281,8 @@ fn prepare_viewer_gpu_preview(
             output_width: presentation_geometry.presentation.output_width,
             output_height: presentation_geometry.presentation.output_height,
             output_precision,
-            display_calibration: display_calibration.map(|lut| {
-                mondrian_renderer::ViewerGpuDisplayCalibration {
-                    lut,
-                    backdrop: backdrop.expect("ICC presentation owns its canvas backdrop"),
-                }
-            }),
+            display_calibration,
+            presentation_backdrop: Some(backdrop),
             program_scopes: viewer_program_scopes_request(
                 program_scopes_requested,
                 frame.program_output_boundary.output_color_space(),
@@ -8352,33 +8416,42 @@ fn prepare_viewer_gpu_preview(
     });
     let heterogeneous_recorded = record.heterogeneous_continuation_count() != 0;
     let stage_diagnostics = record.stage_diagnostics;
-    if let Some(terminal) = session.viewer_gpu_device_progress.generation_terminal() {
-        let reason = format!(
-            "Window Viewer GPU device generation became terminal before queue submission: {}",
-            terminal.reason
-        );
-        drop(record);
-        drop(encoder);
-        if let (Some(profile), Some(token)) = (&mut session.viewer_gpu_profile, timestamp_token)
-            && let Err(error) = profile.abandon_frame(token)
-        {
-            tracing::error!(%error, "Window GPU profiling pre-submit abandonment failed");
+    let submission =
+        if let Some(terminal) = session.viewer_gpu_device_progress.generation_terminal() {
+            drop(encoder);
+            Err(format!(
+                "Window Viewer GPU device generation became terminal before queue submission: {}",
+                terminal.reason
+            ))
+        } else {
+            progress_permit.arm_native_completion_wake(queue);
+            record
+                .submit_commands(queue, encoder.finish())
+                .map_err(|error| error.to_string())
+        };
+    let submission_index = match submission {
+        Ok(submission) => submission,
+        Err(reason) => {
+            drop(record);
+            if let (Some(profile), Some(token)) = (&mut session.viewer_gpu_profile, timestamp_token)
+                && let Err(error) = profile.abandon_frame(token)
+            {
+                tracing::error!(%error, "Window GPU profiling pre-submit abandonment failed");
+            }
+            session.viewer_gpu_execution.clear_frame_resources();
+            drop(progress_permit);
+            fail_viewer_gpu_frame(host, &mut frame);
+            unregister_program_scopes_textures(session);
+            if !retire_window_published_gpu_output(session, host) {
+                host.clear_external_viewer_frame();
+            }
+            host.record_preview_gpu_output_blocker(
+                &PreviewGpuOutputBlocker::CpuFallbackRequested { reason: reason.clone() },
+            );
+            tracing::error!(%reason, "Window Viewer rejected frame submission");
+            finish_prepare!();
         }
-        session.viewer_gpu_execution.clear_frame_resources();
-        drop(progress_permit);
-        fail_viewer_gpu_frame(host, &mut frame);
-        unregister_program_scopes_textures(session);
-        if !retire_window_published_gpu_output(session, host) {
-            host.clear_external_viewer_frame();
-        }
-        host.record_preview_gpu_output_blocker(&PreviewGpuOutputBlocker::CpuFallbackRequested {
-            reason: reason.clone(),
-        });
-        tracing::error!(%reason, "Window Viewer rejected terminal-generation submission");
-        finish_prepare!();
-    }
-    progress_permit.arm_native_completion_wake(queue);
-    let submission_index = queue.submit(std::iter::once(encoder.finish()));
+    };
     if let (Some(profile), Some(token)) = (&mut session.viewer_gpu_profile, timestamp_token) {
         if let Err(error) = profile.after_submit(token) {
             tracing::error!(%error, "Window GPU profiling submission tracking failed");
@@ -8735,7 +8808,7 @@ fn publish_ordinary_window_viewer_gpu_submission(
                 .viewer_gpu_output_telemetry
                 .record_registered_frame(owner.stage_diagnostics);
         }
-        let _ = host.observe_prepared_viewer_gpu_preroll();
+        observe_window_viewer_gpu_preroll(session, host);
         tracing::debug!(
             target: "mondrian_app::viewer_submission",
             submission_id = submission_id.get(),
@@ -9421,7 +9494,10 @@ impl AppUiPreparedWindowSession {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         host: &AppUiHost,
-        viewer_gpu_startup: Option<&mut crate::app::viewer_gpu_startup::ViewerGpuStartupOwner>,
+        viewer_gpu_startup: Option<(
+            &mut crate::app::viewer_gpu_startup::ViewerGpuStartupOwner,
+            &mondrian_renderer::GpuContext,
+        )>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let owns_new_device_generation = viewer_gpu_startup.is_some();
         let surface_generation_id = AppUiSurfaceGenerationId::next()?;
@@ -9486,8 +9562,11 @@ impl AppUiPreparedWindowSession {
             app_ui_surface_output_color_space(display_output_contract.surface_color),
             window_surface_transparency(role, &window, config.alpha_mode),
         )?;
-        if let Some(startup) = viewer_gpu_startup {
-            let mut viewer_runtime = ViewerGpuExecutionRuntime::new(adapter, device, queue)?;
+        if let Some((startup, context)) = viewer_gpu_startup {
+            let mut viewer_runtime = ViewerGpuExecutionRuntime::new_on_context(
+                context,
+                mondrian_renderer::NativeVideoImportGpuTimingPolicy::Disabled,
+            )?;
             match host.active_program_color_context() {
                 Ok(color_context) => {
                     match crate::app::preview_cpu_execution::output_boundary_from_color_context(
@@ -9613,6 +9692,7 @@ impl AppUiPreparedWindowSession {
             ),
             ui_runtime: WinitUiRuntime::new(),
             last_cursor: Point::new(0.0, 0.0),
+            openfx_input: super::openfx_input::OpenFxViewerInput::default(),
             last_window_cursor_icon: None,
             current_bounds: std::cell::Cell::new(bounds),
             modifiers_state: Modifiers::none(),
@@ -9660,6 +9740,7 @@ fn publish_active_window_session(
     host.set_display_output_snapshot(session.display_snapshot.as_ref());
     host.clear_viewer_cpu_fallback();
     if session.viewer_gpu_device_progress.generation_id().is_some() {
+        host.set_effect_frontier_device(session.viewer_gpu_execution.effect_frontier_device());
         host.set_native_decoded_frame_import_support(
             session.viewer_gpu_execution.native_import_support(),
             session.viewer_gpu_execution.native_decode_device_root(),
@@ -10113,6 +10194,11 @@ fn replace_window_session(
             .map(ViewerGpuDeviceGenerationId::get),
         "app UI native window replaced"
     );
+    // The active session must finish any outstanding native reply before it
+    // can offer a press from the replacement window.
+    next_session.openfx_input.window_blur();
+    session.openfx_input = std::mem::take(&mut next_session.openfx_input);
+    host.cancel_live_openfx_edits();
     session.viewer_backend_event_proxy = next_session.viewer_backend_event_proxy.take();
     #[cfg(target_os = "macos")]
     {
@@ -10276,6 +10362,101 @@ fn apply_window_corner_preference(
     preference: WindowCornerPreference,
 ) {
     platform_window_chrome::apply_window_corner_preference(window, preference);
+}
+
+fn route_window_widget_pointer(
+    host: &mut AppUiHost,
+    session: &mut AppUiWindowSession,
+    event: UiEvent,
+    dispatch: &dyn Fn(mondrian_editor_state::Action),
+) {
+    if let UiEvent::MouseDown { position, button: MouseButton::Left, .. } = event
+        && session.ui_runtime.is_eyedropper_active()
+    {
+        session.ui_runtime.finish_eyedropper_at_window_point(
+            &session.window,
+            &mut session.router,
+            host.active_root_mut(),
+            position,
+            dispatch,
+        );
+    } else {
+        let _ = session.ui_runtime.route_window_event(
+            &session.window,
+            &mut session.router,
+            host.active_root_mut(),
+            event,
+            dispatch,
+        );
+    }
+}
+
+fn window_openfx_input_is_preempted(
+    host: &mut AppUiHost,
+    session: &AppUiWindowSession,
+    position: Point,
+) -> bool {
+    use mondrian_ui_core::tree::WidgetTreeView;
+    session.router.captured().is_some()
+        || session.router.active_drag_payload().is_some()
+        || session.ui_runtime.is_eyedropper_active()
+        || mondrian_ui_events::hit_test::overlay_hit_test_deepest(
+            &WidgetTreeView::new(host.active_root_mut()),
+            position,
+        )
+        .is_some()
+}
+
+fn window_openfx_viewer_focus(
+    host: &mut AppUiHost,
+    session: &AppUiWindowSession,
+) -> Option<mondrian_ui_core::types::WidgetId> {
+    use mondrian_ui_core::tree::{WidgetTree, WidgetTreeView};
+    if host.active_root().keyboard_focus_scope().is_some()
+        || session.router.captured().is_some()
+        || session.router.active_drag_payload().is_some()
+        || session.ui_runtime.is_eyedropper_active()
+    {
+        return None;
+    }
+    let focus = session.router.focused()?;
+    let tree = WidgetTreeView::new(host.active_root_mut());
+    tree.get(focus)?
+        .as_any()?
+        .is::<mondrian_ui_widgets::ViewerSurface>()
+        .then_some(focus)
+}
+
+fn offer_window_openfx_pointer(
+    host: &mut AppUiHost,
+    session: &mut AppUiWindowSession,
+    event: &UiEvent,
+    dispatch: &dyn Fn(mondrian_editor_state::Action),
+) -> bool {
+    use mondrian_ui_core::tree::{WidgetTree, WidgetTreeView};
+    let density = UiWindowCoordinates::from_window(&session.window).pixels_per_point();
+    let mut viewer = None;
+    if let UiEvent::MouseDown { position, button: MouseButton::Left, .. } = event
+        && !window_openfx_input_is_preempted(host, session, *position)
+    {
+        let tree = WidgetTreeView::new(host.active_root_mut());
+        viewer = mondrian_ui_events::hit_test::hit_test_deepest(&tree, *position).filter(|&id| {
+            tree.get(id)
+                .and_then(|widget| widget.as_any())
+                .is_some_and(|widget| widget.is::<mondrian_ui_widgets::ViewerSurface>())
+        });
+    }
+    let offered = session.openfx_input.offer_pointer(host, viewer, density, event);
+    if offered && let Some(viewer) = viewer {
+        session.ui_runtime.focus_native_widget(
+            &session.window,
+            &mut session.router,
+            host.active_root_mut(),
+            viewer,
+            dispatch,
+        );
+    }
+    offered
 }
 
 fn update_window_cursor_icon(host: &AppUiHost, session: &mut AppUiWindowSession) {

@@ -5,7 +5,7 @@
 //! floating-point seconds at every chunk boundary can duplicate or omit samples
 //! for fractional video rates and long timelines.
 
-use crate::TimelineTime;
+use crate::{TimelineTime, TimelineTimeRange};
 
 /// Policy used when a timeline position falls between two audio samples.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,9 +87,81 @@ impl AudioSamplePosition {
     }
 }
 
+/// A half-open playback loop projected once onto the output sample grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioSampleLoop {
+    start: i64,
+    end: i64,
+    rate: AudioSampleRate,
+}
+
+/// Projection at one output coordinate, valid until the next loop boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioSampleLoopSegment {
+    /// Project sample corresponding to the requested output coordinate.
+    pub project_start: i64,
+    /// Number of successive samples available before the project cursor wraps.
+    pub frames_until_wrap: u64,
+    /// This coordinate is the first sample of a repeated iteration.
+    pub starts_iteration: bool,
+}
+
+impl AudioSampleLoop {
+    /// Both edges round up so only samples whose start lies in the authored
+    /// half-open interval belong to the loop.
+    pub fn from_timeline(
+        range: TimelineTimeRange,
+        rate: AudioSampleRate,
+    ) -> Result<Self, AudioTimeError> {
+        let end = range.end().map_err(|_| AudioTimeError::PositionOverflow)?;
+        let project = |time| {
+            AudioSamplePosition::from_timeline_time(time, rate, AudioSampleRounding::Ceil)
+                .map(AudioSamplePosition::sample)
+        };
+        let start = project(range.start)?;
+        let end = project(end)?;
+        if range.start.is_negative() || end <= start {
+            return Err(AudioTimeError::InvalidLoop);
+        }
+        Ok(Self { start, end, rate })
+    }
+
+    /// Inclusive project sample selected at every wrap.
+    pub const fn start(self) -> AudioSamplePosition {
+        AudioSamplePosition::new(self.start, self.rate)
+    }
+
+    /// Exclusive project sample. This is also the first unwrapped wrap point.
+    pub const fn end(self) -> AudioSamplePosition {
+        AudioSamplePosition::new(self.end, self.rate)
+    }
+
+    /// Map an unwrapped coordinate to project time in this sample grid.
+    pub const fn project_sample(self, output_sample: i64) -> i64 {
+        if output_sample < self.end {
+            output_sample
+        } else {
+            self.start + (output_sample - self.end) % (self.end - self.start)
+        }
+    }
+
+    /// Resolve the project origin and available contiguous extent together.
+    pub const fn segment_at(self, output_sample: i64) -> AudioSampleLoopSegment {
+        let project_start = self.project_sample(output_sample);
+        AudioSampleLoopSegment {
+            project_start,
+            frames_until_wrap: self.end.abs_diff(project_start),
+            starts_iteration: output_sample >= self.end && project_start == self.start,
+        }
+    }
+}
+
 /// Failures resolving or comparing integer audio sample positions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum AudioTimeError {
+    /// A playback loop must cover at least one nonnegative sample.
+    #[error("audio playback loop must cover at least one nonnegative sample")]
+    InvalidLoop,
     /// A sample timeline cannot have a zero rate.
     #[error("audio sample rate must be positive")]
     ZeroSampleRate,
@@ -135,6 +207,40 @@ fn round_ratio(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loop_segment_carries_the_exact_remaining_extent_and_cycle_edge() {
+        let rate = AudioSampleRate::new(1_000).unwrap();
+        let range = TimelineTimeRange::new(
+            TimelineTime::new(21, 2_000).unwrap(),
+            TimelineTime::new(7, 1_000).unwrap(),
+        )
+        .unwrap();
+        let range = AudioSampleLoop::from_timeline(range, rate).unwrap();
+        for (output, project, extent, wraps) in [
+            (10, 10, 8, false),
+            (11, 11, 7, false),
+            (17, 17, 1, false),
+            (18, 11, 7, true),
+            (19, 12, 6, false),
+            (25, 11, 7, true),
+        ] {
+            assert_eq!(
+                range.segment_at(output),
+                AudioSampleLoopSegment {
+                    project_start: project,
+                    frames_until_wrap: extent,
+                    starts_iteration: wraps,
+                }
+            );
+        }
+        assert_eq!(
+            range.segment_at(i64::MIN).frames_until_wrap,
+            i64::MIN.abs_diff(18)
+        );
+        assert!(range.segment_at(i64::MAX).frames_until_wrap <= 7);
+    }
+
     #[test]
     fn fractional_video_rate_resolves_to_one_stable_sample_boundary() {
         let rate = AudioSampleRate::new(48_000).expect("rate");

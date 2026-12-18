@@ -357,6 +357,41 @@ pub enum ColorMatrixCoefficients {
     Unspecified,
 }
 
+/// CIE xy coordinates for red, green, blue and white, in that order.
+/// Stored as exact IEEE Float32 bits so file declarations can survive probe
+/// persistence without changing the sampler's interpretation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RgbChromaticities([[u32; 2]; 4]);
+
+impl RgbChromaticities {
+    /// Capture a file's on-disk coordinates without rounding them again.
+    pub fn from_xy(coordinates: [[f32; 2]; 4]) -> Self {
+        Self(coordinates.map(|xy| xy.map(f32::to_bits)))
+    }
+
+    /// Return the coordinates in red, green, blue and white order.
+    pub fn xy(self) -> [[f32; 2]; 4] {
+        self.0.map(|xy| xy.map(f32::from_bits))
+    }
+
+    /// Resolve a supported linear RGB identity from all eight coordinates.
+    pub fn scene_linear_color_space(self) -> Option<ColorSpace> {
+        // The tolerance covers decimal rounding in authored headers. All
+        // standard candidates, including ACES white, are compared together.
+        const TOLERANCE: f32 = 0.0001;
+        let xy = self.xy();
+        ColorSpace::ALL.into_iter().find(|space| {
+            space.scene_linear_chromaticities().is_some_and(|reference| {
+                xy.into_iter()
+                    .flatten()
+                    .zip(reference.xy().into_iter().flatten())
+                    .all(|(actual, expected)| (actual - expected).abs() <= TOLERANCE)
+            })
+        })
+    }
+}
+
 /// Canonical encoding metadata for a Mondrian color space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ColorEncodingSpec {
@@ -1329,6 +1364,21 @@ impl ColorSpace {
     /// Whether this color space is valid as a sequence presentation destination.
     pub fn is_display_referred(self) -> bool {
         self.encoding().is_display_referred()
+    }
+
+    /// Standard CIE chromaticities for the supported scene-linear RGB spaces.
+    pub fn scene_linear_chromaticities(self) -> Option<RgbChromaticities> {
+        let d65 = [0.3127, 0.3290];
+        let aces_white = [0.32168, 0.33767];
+        let xy = match self {
+            Self::LinearRec709 => [[0.640, 0.330], [0.300, 0.600], [0.150, 0.060], d65],
+            Self::LinearRec2020 => [[0.708, 0.292], [0.170, 0.797], [0.131, 0.046], d65],
+            Self::LinearP3D65 => [[0.680, 0.320], [0.265, 0.690], [0.150, 0.060], d65],
+            Self::Aces2065_1 => [[0.7347, 0.2653], [0.0, 1.0], [0.0001, -0.077], aces_white],
+            Self::AcesCg => [[0.713, 0.293], [0.165, 0.830], [0.128, 0.044], aces_white],
+            _ => return None,
+        };
+        Some(RgbChromaticities::from_xy(xy))
     }
 
     /// Whether this source identity carries scene-linear samples.

@@ -167,12 +167,14 @@ enum PropertyRowHeight {
 
 /// One labeled control row in a [`PropertySection`].
 pub struct PropertyRow {
+    key: Option<String>,
     label: Label,
     control: Box<dyn Widget>,
     height: PropertyRowHeight,
     bounds: Rect,
     control_bounds: Rect,
     label_position: Point,
+    label_indent: f32,
 }
 
 impl PropertyRow {
@@ -180,6 +182,7 @@ impl PropertyRow {
     pub fn new(label: impl Into<String>, control: Box<dyn Widget>) -> Self {
         let visual = PropertyPanelVisualTokens::default();
         Self {
+            key: None,
             label: Label::new(label.into())
                 .muted()
                 .with_font_size(visual.row_label_font_size)
@@ -189,7 +192,20 @@ impl PropertyRow {
             bounds: Rect::ZERO,
             control_bounds: Rect::ZERO,
             label_position: Point::ZERO,
+            label_indent: 0.0,
         }
+    }
+
+    /// Indent a nested row label while keeping the control column aligned.
+    pub fn with_label_indent(mut self, pixels: f32) -> Self {
+        self.label_indent = pixels.max(0.0);
+        self
+    }
+
+    /// Address this row for targeted content replacement.
+    pub fn with_key(mut self, key: String) -> Self {
+        self.key = Some(key);
+        self
     }
 
     /// Set an explicit row height for taller controls.
@@ -455,6 +471,26 @@ impl PropertyPanel {
         None
     }
 
+    /// Replace the control in one keyed row, keeping its label and layout.
+    pub fn replace_row_control(
+        &mut self,
+        key: &str,
+        replacement: impl FnOnce() -> PropertyRow,
+    ) -> bool {
+        let Some(row) = self
+            .sections
+            .iter_mut()
+            .flat_map(|section| &mut section.rows)
+            .find(|row| row.key.as_deref() == Some(key))
+        else {
+            return false;
+        };
+        let mut control = replacement().control;
+        control.layout(row.control_bounds);
+        row.control = control;
+        true
+    }
+
     fn row_at_child_index_mut(&mut self, index: usize) -> Option<&mut PropertyRow> {
         let mut remaining = index;
         for section in &mut self.sections {
@@ -468,6 +504,9 @@ impl PropertyPanel {
 }
 
 impl Widget for PropertyPanel {
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
     fn id(&self) -> WidgetId {
         self.id
     }
@@ -613,8 +652,15 @@ impl Widget for PropertyPanel {
                 );
                 row.bounds = rects.row;
                 row.control_bounds = rects.control;
-                row.label_position = rects.label.min();
-                row.label.layout(rects.label);
+                let indent = row.label_indent.min(rects.label.width);
+                let label_bounds = Rect::new(
+                    rects.label.x + indent,
+                    rects.label.y,
+                    rects.label.width - indent,
+                    rects.label.height,
+                );
+                row.label_position = label_bounds.min();
+                row.label.layout(label_bounds);
                 row.control.layout(rects.control);
                 y += row_h;
             }

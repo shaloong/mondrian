@@ -17,6 +17,7 @@ const MOMENTARY_STEPS: usize = 4;
 const SHORT_TERM_STEPS: usize = 30;
 const TRUE_PEAK_FACTOR: usize = 4;
 const TRUE_PEAK_HALF_TAPS: isize = 12;
+const TRUE_PEAK_TAPS: usize = (TRUE_PEAK_HALF_TAPS * 2) as usize;
 
 /// Final standards-oriented Program observation.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -128,6 +129,28 @@ impl AudioLoudnessAnalyzer {
                 channels,
             });
         }
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx") {
+            // SAFETY: the runtime check includes OS support for the AVX registers.
+            return unsafe { self.observe_frames_avx(pcm, channels) };
+        }
+        self.observe_frames(pcm, channels)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx")]
+    unsafe fn observe_frames_avx(
+        &mut self,
+        pcm: &[f32],
+        channels: usize,
+    ) -> Result<(), AudioLoudnessError> {
+        self.observe_frames(pcm, channels)
+    }
+
+    // Inline the same arithmetic in both builds so the four FIR phases can use
+    // one 256-bit register in the AVX build.
+    #[inline(always)]
+    fn observe_frames(&mut self, pcm: &[f32], channels: usize) -> Result<(), AudioLoudnessError> {
         for frame in pcm.chunks_exact(channels) {
             let mut weighted_energy = 0.0;
             for (channel, sample) in frame.iter().copied().enumerate() {
@@ -200,6 +223,8 @@ fn channel_weights(layout: AudioChannelLayout) -> Result<Vec<f64>, AudioLoudness
         layout,
         AudioChannelLayout::Mono
             | AudioChannelLayout::Stereo
+            | AudioChannelLayout::Front30
+            | AudioChannelLayout::Front31
             | AudioChannelLayout::Surround51Side
             | AudioChannelLayout::Surround51Back
             | AudioChannelLayout::Surround71
@@ -352,44 +377,71 @@ fn high_pass(sample_rate: f64, frequency: f64, q: f64) -> Biquad {
     }
 }
 
+struct TruePeakHistory {
+    // Each sample is mirrored so every chronological window has a contiguous
+    // fixed-size view, including when the ring wraps.
+    samples: [f64; 2 * TRUE_PEAK_TAPS],
+    next: usize,
+    leading_samples_needed: usize,
+}
+
+impl TruePeakHistory {
+    fn new() -> Self {
+        let leading_padding = (TRUE_PEAK_HALF_TAPS - 1) as usize;
+        Self {
+            samples: [0.0; 2 * TRUE_PEAK_TAPS],
+            next: leading_padding,
+            leading_samples_needed: TRUE_PEAK_TAPS - leading_padding,
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, sample: f64) -> Option<&[f64; TRUE_PEAK_TAPS]> {
+        self.samples[self.next] = sample;
+        self.samples[self.next + TRUE_PEAK_TAPS] = sample;
+        self.next += 1;
+        if self.next == TRUE_PEAK_TAPS {
+            self.next = 0;
+        }
+        if self.leading_samples_needed != 0 {
+            self.leading_samples_needed -= 1;
+            if self.leading_samples_needed != 0 {
+                return None;
+            }
+        }
+        Some(self.samples[self.next..].first_chunk::<TRUE_PEAK_TAPS>().unwrap())
+    }
+}
+
 struct TruePeakAnalyzer {
-    histories: Vec<VecDeque<f64>>,
-    coefficients: [Vec<f64>; TRUE_PEAK_FACTOR],
+    histories: Vec<TruePeakHistory>,
+    coefficients: [[f64; TRUE_PEAK_FACTOR]; TRUE_PEAK_TAPS],
     maximum: f64,
 }
 
 impl TruePeakAnalyzer {
     fn new(channels: usize) -> Self {
-        let histories = (0..channels)
-            .map(|_| {
-                let mut history = VecDeque::with_capacity((TRUE_PEAK_HALF_TAPS * 2) as usize);
-                history.extend(std::iter::repeat_n(0.0, (TRUE_PEAK_HALF_TAPS - 1) as usize));
-                history
-            })
-            .collect();
-        Self {
-            histories,
-            coefficients: std::array::from_fn(true_peak_coefficients),
-            maximum: 0.0,
-        }
+        let histories = (0..channels).map(|_| TruePeakHistory::new()).collect();
+        let phases: [_; TRUE_PEAK_FACTOR] = std::array::from_fn(true_peak_coefficients);
+        let coefficients = std::array::from_fn(|tap| phases.map(|phase| phase[tap]));
+        Self { histories, coefficients, maximum: 0.0 }
     }
 
+    #[inline(always)]
     fn push(&mut self, channel: usize, sample: f64) {
-        let history = &mut self.histories[channel];
-        history.push_back(sample);
-        let taps = (TRUE_PEAK_HALF_TAPS * 2) as usize;
-        if history.len() > taps {
-            history.pop_front();
-        }
-        if history.len() == taps {
-            for coefficients in &self.coefficients {
-                let reconstructed = history
-                    .iter()
-                    .zip(coefficients)
-                    .map(|(sample, coefficient)| sample * coefficient)
-                    .sum::<f64>();
-                self.maximum = self.maximum.max(reconstructed.abs());
+        let Some(window) = self.histories[channel].push(sample) else {
+            return;
+        };
+        // Keep each phase's oldest-to-newest tap order and round every product
+        // before adding it to the sum.
+        let mut reconstructed = [-0.0; TRUE_PEAK_FACTOR];
+        for (&sample, coefficients) in window.iter().zip(&self.coefficients) {
+            for (sum, &coefficient) in reconstructed.iter_mut().zip(coefficients) {
+                *sum += sample * coefficient;
             }
+        }
+        for peak in reconstructed {
+            self.maximum = self.maximum.max(peak.abs());
         }
     }
 
@@ -406,23 +458,20 @@ impl TruePeakAnalyzer {
     }
 }
 
-fn true_peak_coefficients(phase: usize) -> Vec<f64> {
+fn true_peak_coefficients(phase: usize) -> [f64; TRUE_PEAK_TAPS] {
     let fractional = phase as f64 / TRUE_PEAK_FACTOR as f64;
-    let taps = TRUE_PEAK_HALF_TAPS * 2;
-    let mut coefficients = (-TRUE_PEAK_HALF_TAPS + 1..=TRUE_PEAK_HALF_TAPS)
-        .map(|offset| {
-            let x = offset as f64 - fractional;
-            let sinc = if x.abs() < f64::EPSILON {
-                1.0
-            } else {
-                (PI * x).sin() / (PI * x)
-            };
-            let index = offset + TRUE_PEAK_HALF_TAPS - 1;
-            let window = 0.42 - 0.5 * (2.0 * PI * index as f64 / (taps - 1) as f64).cos()
-                + 0.08 * (4.0 * PI * index as f64 / (taps - 1) as f64).cos();
-            sinc * window
-        })
-        .collect::<Vec<_>>();
+    let mut coefficients = std::array::from_fn(|index| {
+        let offset = index as isize - TRUE_PEAK_HALF_TAPS + 1;
+        let x = offset as f64 - fractional;
+        let sinc = if x.abs() < f64::EPSILON {
+            1.0
+        } else {
+            (PI * x).sin() / (PI * x)
+        };
+        let window = 0.42 - 0.5 * (2.0 * PI * index as f64 / (TRUE_PEAK_TAPS - 1) as f64).cos()
+            + 0.08 * (4.0 * PI * index as f64 / (TRUE_PEAK_TAPS - 1) as f64).cos();
+        sinc * window
+    });
     let normalization = coefficients.iter().sum::<f64>();
     for coefficient in &mut coefficients {
         *coefficient /= normalization;
@@ -463,16 +512,27 @@ mod tests {
         assert_eq!(report.integrated_lufs, None);
         assert_eq!(report.true_peak_dbtp, None);
 
-        let mut lfe = AudioLoudnessAnalyzer::new(sample_rate, AudioChannelLayout::Surround51Side)
-            .expect("analyzer");
-        let mut lfe_pcm = vec![0.0; frames * 6];
-        for frame in lfe_pcm.chunks_exact_mut(6) {
-            frame[3] = 0.5;
+        for layout in [
+            AudioChannelLayout::Front31,
+            AudioChannelLayout::Surround51Side,
+        ] {
+            let channels = layout.channel_count();
+            let lfe_channel = (0..channels)
+                .find(|&index| {
+                    layout.channel_position(index)
+                        == Some(AudioChannelPosition::LowFrequencyEffects)
+                })
+                .expect("layout has LFE");
+            let mut analyzer = AudioLoudnessAnalyzer::new(sample_rate, layout).expect("analyzer");
+            let mut pcm = vec![0.0; frames * channels];
+            for frame in pcm.chunks_exact_mut(channels) {
+                frame[lfe_channel] = 0.5;
+            }
+            analyzer.observe_interleaved(&pcm).expect("LFE signal");
+            let report = analyzer.finish().expect("report");
+            assert_eq!(report.integrated_lufs, None);
+            assert!(report.true_peak_linear >= 0.49);
         }
-        lfe.observe_interleaved(&lfe_pcm).expect("LFE signal");
-        let report = lfe.finish().expect("report");
-        assert_eq!(report.integrated_lufs, None);
-        assert!(report.true_peak_linear >= 0.49);
     }
 
     #[test]
@@ -490,6 +550,40 @@ mod tests {
         let report = analyzer.finish().expect("report");
         assert!(sample_peak < 0.71);
         assert!(report.true_peak_linear > 0.98, "{report:?}");
+    }
+
+    #[test]
+    fn true_peak_matches_phase_by_phase_reference_with_padding_and_split_blocks() {
+        let phases: [_; TRUE_PEAK_FACTOR] = std::array::from_fn(true_peak_coefficients);
+        let layout = AudioChannelLayout::Stereo;
+        let channels = layout.channel_count();
+        for frames in [0, 1, TRUE_PEAK_TAPS - 1, TRUE_PEAK_TAPS * 5 + 3] {
+            let pcm: Vec<_> = (0..frames * channels)
+                .map(|index| ((index * 73 % 257) as f32 - 128.0) / 128.0)
+                .collect();
+            let mut expected = 0.0_f64;
+            for channel in 0..channels {
+                let mut padded = vec![0.0; (TRUE_PEAK_HALF_TAPS - 1) as usize];
+                padded.extend(pcm.iter().skip(channel).step_by(channels).copied().map(f64::from));
+                padded.resize(padded.len() + TRUE_PEAK_HALF_TAPS as usize, 0.0);
+                for window in padded.windows(TRUE_PEAK_TAPS) {
+                    for coefficients in &phases {
+                        let value =
+                            window.iter().zip(coefficients).map(|(x, c)| x * c).sum::<f64>();
+                        expected = expected.max(value.abs());
+                    }
+                }
+            }
+            let mut dispatched = AudioLoudnessAnalyzer::new(48_000, layout).unwrap();
+            let mut portable = AudioLoudnessAnalyzer::new(48_000, layout).unwrap();
+            for block in pcm.chunks(7 * channels) {
+                dispatched.observe_interleaved(block).unwrap();
+                portable.observe_frames(block, channels).unwrap();
+            }
+            let report = dispatched.finish().unwrap();
+            assert_eq!(report.true_peak_linear.to_bits(), expected.to_bits());
+            assert_eq!(report, portable.finish().unwrap());
+        }
     }
 
     #[test]

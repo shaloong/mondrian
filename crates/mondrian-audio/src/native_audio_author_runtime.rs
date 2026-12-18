@@ -55,6 +55,25 @@ pub(crate) fn closed_source(
     author: Option<&crate::NativeAudioAuthorObservation>,
     outstanding: bool,
 ) -> Result<(), NativeAudioAuthorHoldReason> {
+    admit_source(author, outstanding, false)
+}
+
+/// State-dirty notices can survive a same-object CLAP restart because its
+/// callback owner moves with it. Feedback, gestures and all other callbacks
+/// retain the ordinary closed-source requirement. This never drains a notice.
+pub(crate) fn admit_restart_source(
+    author: Option<&crate::NativeAudioAuthorObservation>,
+    request: Option<mondrian_core::NativeAudioReprepareRequest>,
+) -> Result<(), NativeAudioAuthorHoldReason> {
+    let allow_dirty = request == Some(mondrian_core::NativeAudioReprepareRequest::ClapRestart);
+    admit_source(author, false, allow_dirty)
+}
+
+fn admit_source(
+    author: Option<&crate::NativeAudioAuthorObservation>,
+    outstanding: bool,
+    allow_dirty: bool,
+) -> Result<(), NativeAudioAuthorHoldReason> {
     use crate::NativeAudioAuthorDeliveryState as Delivery;
     use NativeAudioAuthorHoldReason as Reason;
     let author = author.ok_or(Reason::UnsupportedSource)?;
@@ -84,7 +103,9 @@ pub(crate) fn closed_source(
     if author.source.open_parameter_edits() != 0 || author.source.group_depth() != 0 {
         return Err(Reason::OpenBoundary);
     }
-    if author.source.pending_events() != 0 {
+    if author.source.pending_events() != 0
+        && !(allow_dirty && author.source.pending_state_dirty_only)
+    {
         return Err(Reason::PendingCallbacks);
     }
     if author.source.pending_parameter_observations() != 0 {

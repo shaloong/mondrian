@@ -54,7 +54,10 @@ fn key_selection(
         .map(|keyframe| keyframe.id)
         .expect("keyframe");
     AnimationKeyframeSelection {
-        property: AnimationPropertySelection { clip_id, property },
+        property: AnimationPropertySelection {
+            owner: crate::app::AnimationOwner::Clip(clip_id),
+            property,
+        },
         keyframe_id,
     }
 }
@@ -64,7 +67,7 @@ fn switching_active_animation_clip_clears_selection_and_bubble_host() {
     let (mut state, _track_id, clip_ids, _tb) = create_state_with_video_clips(2);
     let selected = AnimationKeyframeSelection {
         property: AnimationPropertySelection {
-            clip_id: clip_ids[0],
+            owner: crate::app::AnimationOwner::Clip(clip_ids[0]),
             property: property_address(&state, clip_ids[0], Transform2D::OPACITY_PATH),
         },
         keyframe_id: KeyframeId::new(),
@@ -82,8 +85,8 @@ fn switching_active_animation_clip_clears_selection_and_bubble_host() {
             .animation_selection
             .active_property
             .as_ref()
-            .map(|selection| selection.clip_id),
-        Some(clip_ids[1])
+            .map(|selection| selection.owner),
+        Some(crate::app::AnimationOwner::Clip(clip_ids[1]))
     );
 }
 
@@ -92,7 +95,7 @@ fn switching_active_animation_property_within_clip_preserves_selection_and_bubbl
     let (mut state, _track_id, clip_ids, _tb) = create_state_with_video_clips(1);
     let selected = AnimationKeyframeSelection {
         property: AnimationPropertySelection {
-            clip_id: clip_ids[0],
+            owner: crate::app::AnimationOwner::Clip(clip_ids[0]),
             property: property_address(&state, clip_ids[0], Transform2D::OPACITY_PATH),
         },
         keyframe_id: KeyframeId::new(),

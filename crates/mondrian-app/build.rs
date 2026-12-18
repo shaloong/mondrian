@@ -34,18 +34,40 @@ fn emit_windows_optional_graphics_link_policy() {
     // WGL backend checks LoadLibrary before creating a context, but its static
     // WGL imports otherwise load OpenGL even for headless helper invocations.
     // Keep that backend available while deferring the import until actual use.
-    // Only the Product binary receives MSVC's standard delay-import helper.
     println!("cargo:rustc-link-arg-bin=mondrian=/DELAYLOAD:opengl32.dll");
     println!("cargo:rustc-link-arg-bin=mondrian=delayimp.lib");
+
+    // CPU sessions share the worker with legacy WGL overlays and OpenCL
+    // interop. Only those graphics paths need the native function imports.
+    for library in ["opengl32.dll", "dxgi.dll", "d3d11.dll"] {
+        println!("cargo:rustc-link-arg-bin=mondrian-openfx-worker=/DELAYLOAD:{library}");
+    }
+    println!("cargo:rustc-link-arg-bin=mondrian-openfx-worker=delayimp.lib");
 }
 
 fn build_openfx_host() {
+    // The native header also builds in the standalone C++ probes.
+    let raster_axis: u16 = include_str!("native/openfx/host/raster_limits.h")
+        .lines()
+        .find_map(|line| line.strip_prefix("#define MONDRIAN_OPENFX_MAX_RASTER_AXIS "))
+        .expect("OpenFX raster axis definition")
+        .parse()
+        .expect("OpenFX raster axis must be an integer");
+    let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
+    std::fs::write(
+        out_dir.join("openfx_raster_limits.rs"),
+        format!("const MAX_FRAME_AXIS: u32 = {raster_axis};\n"),
+    )
+    .expect("write OpenFX raster limits");
+
     let vendor = std::path::Path::new("native/openfx/vendor");
     let mut build = cc::Build::new();
     build
         .cpp(true)
         .std("c++17")
         .define("NOMINMAX", None)
+        .define("MONDRIAN_OPENFX_RUST_FLOAT_SCAN", None)
+        .define("OFX_SUPPORTS_PARAMETRIC", None)
         .define("OFX_SUPPORTS_MULTITHREAD", None);
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         // SDK callbacks throw structured status exceptions; unwind their native
@@ -54,6 +76,8 @@ fn build_openfx_host() {
     }
     build.include(vendor.join("include"));
     build.include(vendor.join("host/include"));
+    build.include("native/openfx/host");
+    build.include(vendor.join("opencl"));
     for name in [
         "ofxhBinary",
         "ofxhClip",
@@ -72,17 +96,58 @@ fn build_openfx_host() {
     }
     for name in [
         "render",
+        "opencl_buffers",
+        "opencl_gl_bridge",
+        "opencl_dx12_bridge",
         "image_clip",
         "effect_instance",
         "host_descriptor",
         "parameter_instance",
+        "parametric_parameter",
         "thread_suite",
         "aux_suite",
+        "viewer_overlay",
+        "legacy_gl_surface",
+        "parametric_background",
     ] {
         build.file(format!("native/openfx/host/{name}.cpp"));
     }
     println!("cargo:rerun-if-changed=native/openfx");
+    let metal = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
+    if metal {
+        build.define("MONDRIAN_OPENFX_METAL", None);
+        if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
+            build.file("native/openfx/host/binary_sha256.cpp");
+        }
+    }
     build.compile("mondrian_openfx_host");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        for library in ["opengl32", "gdi32", "user32", "d3d11", "dxgi"] {
+            println!("cargo:rustc-link-lib={library}");
+        }
+    }
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo:rustc-link-lib=dl");
+    }
+    if metal {
+        cc::Build::new()
+            .cpp(true)
+            .std("c++17")
+            .flag("-fobjc-arc")
+            .file("native/openfx/host/metal_buffers.mm")
+            .compile("mondrian_openfx_metal");
+        cc::Build::new()
+            .cpp(true)
+            .std("c++17")
+            .file("native/openfx/host/source_transfer.cpp")
+            .compile("mondrian_openfx_source_transfer");
+        println!("cargo:rustc-link-lib=bsm");
+        println!("cargo:rustc-link-lib=framework=Metal");
+        println!("cargo:rustc-link-lib=framework=OpenGL");
+        println!("cargo:rustc-link-lib=framework=Foundation");
+        println!("cargo:rustc-link-lib=framework=IOSurface");
+        println!("cargo:rustc-link-lib=framework=CoreFoundation");
+    }
 }
 
 #[cfg(target_os = "linux")]

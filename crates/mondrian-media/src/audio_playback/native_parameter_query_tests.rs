@@ -138,6 +138,30 @@ impl AudioPcmRenderer for QueryRenderer {
             .unwrap(),
         )))
     }
+    fn query_native_port_names(
+        &self,
+        query: mondrian_core::NativeAudioPortNamesQuery,
+        _: &ExecutionCancellationToken,
+    ) -> mondrian_core::Result<Option<mondrian_core::NativeAudioPortNamesObservation>> {
+        let mut target = self.query().target;
+        target.instance = query.locator.instance;
+        target.owner = query.locator.owner;
+        target.insertion = query.locator.insertion;
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        self.threads.lock().push(thread::current().id());
+        self.entered.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while self.gated.load(Ordering::Acquire)
+            && !self.release.load(Ordering::Acquire)
+            && Instant::now() < deadline
+        {
+            thread::yield_now();
+        }
+        // Deliberately return a real success after cancellation. Media must
+        // reject a superseded completion independently of adapter cooperation.
+        Ok(Some(mondrian_core::NativeAudioPortNamesObservation { target, update: None }))
+    }
+
     fn render(
         &self,
         _: AudioPcmRenderRequest,
@@ -501,4 +525,68 @@ fn native_parameter_query_media_control_hold_pre_refuses_without_getter() {
     );
     assert_eq!(renderer.calls.load(Ordering::Acquire), 0);
     assert!(playback.native_parameter_query_pending.is_none());
+}
+
+#[test]
+fn native_port_names_media_discards_a_success_from_replaced_source() {
+    let (mut playback, _) = playback_with_buffered_frames(0);
+    let old = QueryRenderer::new();
+    playback.prepare(
+        sample_position(0), old.clone(), AudioPcmContinuityModel::GenerationState,
+    ).unwrap();
+    settle_native_installation(&mut playback);
+    let old_source = playback.native_port_names_source().unwrap();
+    let target = old.query().target;
+    let query = mondrian_core::NativeAudioPortNamesQuery {
+        locator: mondrian_core::NativeAudioEditorLocator {
+            sequence: mondrian_core::SequenceId::new(),
+            instance: target.instance,
+            owner: target.owner,
+            insertion: target.insertion,
+        },
+        known: None,
+    };
+    old.gated.store(true, Ordering::Release);
+    assert!(playback.request_native_port_names(query));
+    assert!(!playback.request_native_port_names(query));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !old.entered.load(Ordering::Acquire) && Instant::now() < deadline {
+        thread::yield_now();
+    }
+    assert!(old.entered.load(Ordering::Acquire));
+    let stale_before = playback.stale_completion_count;
+    let new = QueryRenderer::new();
+    playback.prepare(
+        sample_position(0), new.clone(), AudioPcmContinuityModel::GenerationState,
+    ).unwrap();
+    old.release.store(true, Ordering::Release);
+    let mut events = settle_native_installation(&mut playback);
+    let current = playback.native_port_names_source().unwrap();
+    assert_ne!(old_source, current);
+    let old_locator = query.locator;
+    let query = mondrian_core::NativeAudioPortNamesQuery {
+        locator: mondrian_core::NativeAudioEditorLocator {
+            instance: mondrian_core::AudioProcessorInstanceId::new(), ..old_locator
+        },
+        ..query
+    };
+    assert!(playback.request_native_port_names(query));
+    events.extend(wait_event(&mut playback, |e| {
+        matches!(e, AudioPlaybackEvent::NativePortNamesObserved { locator, .. }
+            if *locator == query.locator)
+    }));
+    assert!(!events.iter().any(|e| {
+        matches!(e, AudioPlaybackEvent::NativePortNamesObserved { locator, .. }
+            if *locator == old_locator)
+    }));
+    assert!(events.iter().any(|e| matches!(e,
+        AudioPlaybackEvent::NativePortNamesObserved { source, locator, observation: Some(observation) }
+        if *source == current && *locator == query.locator
+            && query.locator.matches_target(observation.target)
+    )));
+    assert!(playback.stale_completion_count > stale_before);
+    assert_eq!(old.calls.load(Ordering::Acquire), 1);
+    assert_eq!(new.calls.load(Ordering::Acquire), 1);
+    assert_eq!(*old.threads.lock(), *new.threads.lock());
+    assert_ne!(new.threads.lock()[0], thread::current().id());
 }

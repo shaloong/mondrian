@@ -35,6 +35,25 @@ pub enum PreparedTimelinePreviewEffectRoute {
 }
 
 impl PreparedTimelinePreviewEffectRoute {
+    /// Bind the actual original title crop after production, before executing
+    /// its prepared CPU prefix. Route selection and dispatch stay unchanged.
+    pub fn bind_title_raster(
+        &mut self,
+        raster: &crate::BasicTitleRasterFrame,
+        producer_resolution: mondrian_core::Resolution,
+    ) -> Result<(), crate::TimelineTemporalPreparationError> {
+        let Some(plan) = self.processor_input_plan() else {
+            return Ok(());
+        };
+        let plan = Arc::new(plan.as_ref().clone().with_title_raster(raster, producer_resolution)?);
+        match self {
+            Self::Cpu { processor_input } => *processor_input = Some(plan),
+            Self::Heterogeneous(route) => route.bind_clip_input(plan),
+            Self::Gpu => {}
+        }
+        Ok(())
+    }
+
     pub fn processor_input_plan(&self) -> Option<&Arc<crate::PreparedTimelineClipInputPlan>> {
         match self {
             Self::Gpu => None,
@@ -61,7 +80,6 @@ impl PreparedTimelinePreviewEffectRoute {
 struct PreparedTimelinePreviewEffectRouteEntry {
     placement: TimelineClipExecutionRef,
     graph_fingerprint: [u8; 32],
-    source: TimelinePreviewEffectSource,
     requires_input_service: bool,
     route: PreparedTimelinePreviewEffectRoute,
 }
@@ -100,13 +118,42 @@ impl TimelinePreviewEffectSource {
 
 /// Immutable per-Sequence route ledger prepared before source
 /// materialization.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PreparedTimelinePreviewEffectRoutes {
     entries: Arc<[PreparedTimelinePreviewEffectRouteEntry]>,
     cpu_compositor_blocker: Option<Arc<str>>,
+    interactive_approximation: bool,
 }
 
 impl PreparedTimelinePreviewEffectRoutes {
+    /// Route every placement through the complete CPU compositor for ordered
+    /// work. Keep graph admission and the route selection tied to the same node.
+    pub fn prepare_ordered(
+        node: &crate::PreparedVisualFrameNode<()>,
+        scratch: &TimelineCompositeScratch,
+        preflight: Option<&mut mondrian_effects::EffectSequentialRenderPreflight>,
+    ) -> Result<Self, TimelinePreviewEffectRouteError> {
+        node.admit_cpu_compositing(scratch, preflight).map_err(|error| {
+            TimelinePreviewEffectRouteError::OrderedCpu(error.to_string().into())
+        })?;
+        let mut entries = Vec::new();
+        visit_plan_graphs(node.evaluation().plan(), &mut |placement, graph, _| {
+            entries.push(PreparedTimelinePreviewEffectRouteEntry {
+                placement,
+                graph_fingerprint: graph.semantic_fingerprint(),
+                requires_input_service: graph.requires_processor_input_service(),
+                route: PreparedTimelinePreviewEffectRoute::Cpu { processor_input: None },
+            });
+            Ok(())
+        })?;
+        Self {
+            entries: entries.into(),
+            cpu_compositor_blocker: None,
+            interactive_approximation: false,
+        }
+        .bind_clip_processor_inputs(node.program(), node.evaluation().execution_request())
+    }
+
     /// Carry original Clip input semantics through the route's actual CPU job.
     /// Scheduling authority is supplied only when that job starts.
     pub fn bind_clip_processor_inputs(
@@ -115,9 +162,7 @@ impl PreparedTimelinePreviewEffectRoutes {
         owner: &crate::TimelineFrameExecutionRequest,
     ) -> Result<Self, TimelinePreviewEffectRouteError> {
         for entry in Arc::make_mut(&mut self.entries) {
-            if !entry.requires_input_service
-                || entry.source == TimelinePreviewEffectSource::CompositedAccumulator
-            {
+            if !entry.requires_input_service {
                 continue;
             }
             let plan = Arc::new(
@@ -148,18 +193,65 @@ impl PreparedTimelinePreviewEffectRoutes {
         node_extent: EffectFrameExtent,
         heterogeneous_budget: EffectGraphExecutionBudget,
         scratch: &mut TimelineCompositeScratch,
+        nested_extent: impl FnMut(TimelineClipExecutionRef) -> Option<EffectFrameExtent>,
+    ) -> Result<Self, TimelinePreviewEffectRouteError> {
+        Self::prepare_with_interaction(
+            plan,
+            node_extent,
+            heterogeneous_budget,
+            scratch,
+            false,
+            nested_extent,
+        )
+    }
+
+    /// Prepare a current Viewer node during a user seek. If this node
+    /// contains an eligible stateful stage, the complete CPU route is used.
+    pub fn prepare_interactive(
+        plan: &TimelineRenderPlan,
+        node_extent: EffectFrameExtent,
+        heterogeneous_budget: EffectGraphExecutionBudget,
+        scratch: &mut TimelineCompositeScratch,
+        nested_extent: impl FnMut(TimelineClipExecutionRef) -> Option<EffectFrameExtent>,
+    ) -> Result<Self, TimelinePreviewEffectRouteError> {
+        Self::prepare_with_interaction(
+            plan,
+            node_extent,
+            heterogeneous_budget,
+            scratch,
+            true,
+            nested_extent,
+        )
+    }
+
+    fn prepare_with_interaction(
+        plan: &TimelineRenderPlan,
+        node_extent: EffectFrameExtent,
+        heterogeneous_budget: EffectGraphExecutionBudget,
+        scratch: &mut TimelineCompositeScratch,
+        allow_interactive_approximation: bool,
         mut nested_extent: impl FnMut(TimelineClipExecutionRef) -> Option<EffectFrameExtent>,
     ) -> Result<Self, TimelinePreviewEffectRouteError> {
-        let cpu_compositor_blocker =
-            admit_timeline_render_plan_for_cpu_compositor(plan).err().map(|error| {
-                let detail: Arc<str> = error.to_string().into();
-                detail
-            });
+        let mut needs_continuity = false;
+        if allow_interactive_approximation {
+            visit_plan_graphs(plan, &mut |_, graph, _| {
+                needs_continuity |= graph.execution_envelope().requires_continuity_session();
+                Ok(())
+            })?;
+        }
+        let cpu_admission = if needs_continuity {
+            crate::timeline_composite::admit_timeline_interactive_preview(plan)
+        } else {
+            admit_timeline_render_plan_for_cpu_compositor(plan)
+        };
+        let interactive_approximation = needs_continuity && cpu_admission.is_ok();
+        let cpu_compositor_blocker = cpu_admission.err().map(|error| Arc::from(error.to_string()));
         let mut entries = Vec::new();
         visit_plan_graphs(plan, &mut |placement, graph, source| {
-            let route = if source == TimelinePreviewEffectSource::MediaCpuWorkingFrame
-                && graph.image_scale_requirement()
-                    == mondrian_effects::EffectImageScaleRequirement::Unit
+            let route = if interactive_approximation
+                || (source == TimelinePreviewEffectSource::MediaCpuWorkingFrame
+                    && graph.image_scale_requirement()
+                        == mondrian_effects::EffectImageScaleRequirement::Unit)
             {
                 // A Full media raster is independent of the node canvas. The current
                 // heterogeneous ledger is sized to that canvas, so keep the complete
@@ -183,13 +275,21 @@ impl PreparedTimelinePreviewEffectRoutes {
             entries.push(PreparedTimelinePreviewEffectRouteEntry {
                 placement,
                 graph_fingerprint: graph.semantic_fingerprint(),
-                source,
                 requires_input_service: graph.requires_processor_input_service(),
                 route,
             });
             Ok(())
         })?;
-        Ok(Self { entries: entries.into(), cpu_compositor_blocker })
+        Ok(Self {
+            entries: entries.into(),
+            cpu_compositor_blocker,
+            interactive_approximation,
+        })
+    }
+
+    /// This current node requires interactive CPU work and degraded presentation.
+    pub const fn uses_interactive_approximation(&self) -> bool {
+        self.interactive_approximation
     }
 
     /// Prove that the root Sequence has one complete Effect execution route.
@@ -268,6 +368,9 @@ impl PreparedTimelinePreviewEffectRoutes {
 /// Fail-closed route-ledger validation error.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum TimelinePreviewEffectRouteError {
+    /// A required complete-image graph could not be admitted at this sample.
+    #[error("ordered CPU compositor admission failed: {0}")]
+    OrderedCpu(Arc<str>),
     /// Clip input semantics did not belong to this frame's original program.
     #[error("Timeline processor input binding failed: {0}")]
     ProcessorInput(crate::TimelineTemporalPreparationError),
@@ -364,7 +467,9 @@ fn visit_plan_graphs(
                 visit_transition_graph(&transition.left, visitor)?;
                 visit_transition_graph(&transition.right, visitor)?;
             }
-            TimelineRenderPlanElement::TimelineGrade(_) => {}
+            // The named provider owns a two-input operation, not a Clip graph.
+            TimelineRenderPlanElement::TimelineGrade(_)
+            | TimelineRenderPlanElement::RegisteredTransition(_) => {}
         }
     }
     Ok(())

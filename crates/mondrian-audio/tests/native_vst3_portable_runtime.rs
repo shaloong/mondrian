@@ -21,6 +21,13 @@ use support::{sample, Census, Signal};
 #[test]
 #[ignore = "requires matching Product and official SDK3.8.0 ADelay in MONDRIAN_VST3_TEST_HELPER / MONDRIAN_VST3_TEST_PLUGIN"]
 fn adelay_runtime_restores_state_processes_delayed_pcm_across_seek_and_retires_children() {
+    for mode in [AudioProcessingMode::Offline, AudioProcessingMode::Realtime] {
+        verify_adelay_mode(mode);
+        println!("portable native mode verified: {mode:?};");
+    }
+}
+
+fn verify_adelay_mode(processing_mode: AudioProcessingMode) {
     let helper =
         PathBuf::from(std::env::var_os("MONDRIAN_VST3_TEST_HELPER").expect("normal Product"));
     let plugin =
@@ -36,7 +43,7 @@ fn adelay_runtime_restores_state_processes_delayed_pcm_across_seek_and_retires_c
         sample_rate: 48_000,
         channel_layout: AudioChannelLayout::Stereo,
         max_block_frames: 64,
-        processing_mode: AudioProcessingMode::Offline,
+        processing_mode,
         processor_session_scratch_budget_bytes: 16 * 1024 * 1024,
         public_output_lookahead_budget_frames: 4096,
         compensation_delay_scratch_budget_bytes: 1024 * 1024,
@@ -183,7 +190,7 @@ fn adelay_runtime_restores_state_processes_delayed_pcm_across_seek_and_retires_c
                         };
                         audible |= expected != 0.0;
                         assert!(actual.is_finite() && (actual - expected).abs() <= 2e-6,
-                            "delay{normalized} epoch{epoch} frame{relative} channel{channel}: {actual} vs {expected}");
+                            "{processing_mode:?} delay{normalized} epoch{epoch} frame{relative} channel{channel}: {actual} vs {expected}");
                     }
                 }
                 done += frames;

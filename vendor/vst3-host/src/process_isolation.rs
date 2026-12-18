@@ -627,6 +627,8 @@ pub enum HostCommand {
         /// Channel index.
         channel: i16,
     },
+    /// Read the loaded controller's Note Expression metadata generation.
+    NoteExpressionRevision,
     /// Select a program in a unit's program list (`IUnitInfo`).
     SelectProgram {
         /// Unit id (the root unit is `0`).
@@ -885,6 +887,11 @@ pub enum HostResponse {
         /// The advertised note-expression dimensions.
         expressions: Vec<crate::midi::NoteExpressionInfo>,
     },
+    /// Reply to a Note Expression metadata generation query.
+    NoteExpressionRevision {
+        /// The component-handler generation, when available.
+        revision: Option<u64>,
+    },
     /// Native author source reply to TakeEditorEvents; never a truncated
     /// vector disguised as a successful completed gesture.
     EditorEvents {
@@ -1042,6 +1049,29 @@ impl Write for ProtocolChannel {
     }
 }
 
+#[derive(Clone)]
+enum HelperProgram {
+    Executable(std::path::PathBuf),
+    #[cfg(all(test, unix))]
+    ShellFixture(std::path::PathBuf),
+}
+
+impl HelperProgram {
+    fn command(&self) -> Command {
+        match self {
+            Self::Executable(path) => Command::new(path),
+            #[cfg(all(test, unix))]
+            Self::ShellFixture(script) => {
+                // A concurrent fork can still hold a temporary script's writable
+                // fd until exec. Reading it avoids Linux ETXTBSY on that inode.
+                let mut shell = Command::new("/bin/sh");
+                shell.arg(script);
+                shell
+            }
+        }
+    }
+}
+
 /// Manages a plugin running in an isolated process.
 ///
 /// Responses are read on a background thread and delivered over a channel, so
@@ -1073,7 +1103,7 @@ pub struct PluginHostProcess {
     /// The helper binary this child was spawned from, kept so [`Self::send_command`] can put a
     /// fresh one in its place when a load kills it. Resolved once by [`Self::new`], so a
     /// respawn cannot pick a different binary than the original search did.
-    helper_path: std::path::PathBuf,
+    program: HelperProgram,
 }
 
 /// How many times a `LoadPlugin` that killed the helper is replayed against a freshly spawned
@@ -1191,7 +1221,7 @@ impl PluginHostProcess {
                     p.display()
                 ));
             }
-            return Self::spawn(p, timeout);
+            return Self::spawn(HelperProgram::Executable(p), timeout);
         }
 
         // Get the path to our helper executable
@@ -1263,12 +1293,21 @@ impl PluginHostProcess {
         let helper_path = helper_path
             .ok_or_else(|| format!("Helper executable not found. Searched in {:?} and parent directories. Make sure to build with --bins flag.", exe_dir))?;
 
-        Self::spawn(helper_path, timeout)
+        Self::spawn(HelperProgram::Executable(helper_path), timeout)
     }
 
-    /// Spawn the helper at `helper_path` and wire up the response reader thread.
-    fn spawn(helper_path: std::path::PathBuf, timeout: Duration) -> Result<Self, String> {
-        let mut child = Command::new(&helper_path)
+    #[cfg(all(test, unix))]
+    pub(crate) fn spawn_shell_fixture(
+        script: std::path::PathBuf,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        Self::spawn(HelperProgram::ShellFixture(script), timeout)
+    }
+
+    /// Start the configured helper and wire up the response reader thread.
+    fn spawn(program: HelperProgram, timeout: Duration) -> Result<Self, String> {
+        let mut child = program
+            .command()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -1332,21 +1371,26 @@ impl PluginHostProcess {
             timeout,
             slow_timeout: DEFAULT_SLOW_COMMAND_TIMEOUT.max(timeout),
             dead: false,
-            helper_path,
+            program,
         })
+    }
+
+    /// Start another copy of the original helper with its current deadlines.
+    pub(crate) fn spawn_replacement(&self) -> Result<Self, String> {
+        let mut replacement = Self::spawn(self.program.clone(), self.timeout)?;
+        replacement.slow_timeout = self.slow_timeout;
+        Ok(replacement)
     }
 
     /// Put a freshly spawned helper in place of the current (dead) child, keeping the
     /// deadlines and the diagnostic counters this handle has accumulated.
     fn respawn(&mut self) -> Result<(), String> {
         self.shutdown();
-        let slow_timeout = self.slow_timeout;
         let unparsed_lines = self.unparsed_lines;
         let discarded = self.discarded_by_reader.load(Ordering::Relaxed);
 
-        *self = Self::spawn(self.helper_path.clone(), self.timeout)?;
+        *self = self.spawn_replacement()?;
 
-        self.slow_timeout = slow_timeout;
         self.unparsed_lines = unparsed_lines;
         self.discarded_by_reader
             .fetch_add(discarded, Ordering::Relaxed);
@@ -2186,6 +2230,7 @@ mod wire_tests {
             HostCommand::DismissContextMenu { menu_id: 20 },
             HostCommand::TakeRestartFlags,
             HostCommand::ServiceHostRequests,
+            HostCommand::NoteExpressionRevision,
         ] {
             let json = serde_json::to_string(&command).expect("serialize host request");
             let decoded = serde_json::from_str::<HostCommand>(&json).expect("deserialize");
@@ -2306,6 +2351,15 @@ mod wire_tests {
             }
             other => panic!("NoteExpressions round-trip changed the variant: {other:?}"),
         }
+        // A metadata generation goes over the wire as a Rust integer, including values
+        // that cannot be represented exactly in an IEEE 754 double.
+        let revision = Some(u64::MAX - 1);
+        let response = HostResponse::NoteExpressionRevision { revision };
+        let encoded = serde_json::to_vec(&response).unwrap();
+        assert!(matches!(
+            serde_json::from_slice(&encoded).unwrap(),
+            HostResponse::NoteExpressionRevision { revision: value } if value == revision
+        ));
     }
 
     #[test]
@@ -2583,7 +2637,6 @@ mod wire_tests {
     #[test]
     fn hung_helper_times_out_and_is_killed_not_blocking() {
         use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
         use std::time::{Duration, Instant};
 
         // Fake helper: read nothing, write nothing, just sleep — i.e. hang forever.
@@ -2595,10 +2648,10 @@ mod wire_tests {
         // pipe); killing the helper then closes the pipe and ends the reader thread promptly.
         writeln!(f, "#!/bin/sh\nexec sleep 30").unwrap();
         drop(f);
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let mut proc =
-            PluginHostProcess::spawn(fake.clone(), Duration::from_millis(200)).expect("spawn");
+            PluginHostProcess::spawn_shell_fixture(fake.clone(), Duration::from_millis(200))
+                .expect("spawn");
         let started = Instant::now();
         let res = proc.send_command(HostCommand::Shutdown);
         let elapsed = started.elapsed();
@@ -2631,7 +2684,6 @@ mod wire_tests {
     impl FlakyLoadHelper {
         fn new(name: &str, crashing_loads: u32) -> Self {
             use std::io::Write;
-            use std::os::unix::fs::PermissionsExt;
 
             let dir = std::env::temp_dir().join(format!(
                 "vst3_flaky_{name}_{}_{:?}",
@@ -2666,8 +2718,6 @@ mod wire_tests {
             )
             .expect("write script");
             drop(f);
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod");
             Self {
                 dir,
                 script,
@@ -2709,8 +2759,14 @@ mod wire_tests {
     #[test]
     fn a_load_that_kills_the_helper_is_replayed_against_a_fresh_one() {
         let fake = FlakyLoadHelper::new("recovers", 1);
-        let mut proc = PluginHostProcess::spawn(fake.script.clone(), Duration::from_secs(5))
-            .expect("spawn flaky helper");
+        // Model a concurrent process retaining the fixture's writable handle.
+        let _writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&fake.script)
+            .expect("open fixture without modifying it");
+        let mut proc =
+            PluginHostProcess::spawn_shell_fixture(fake.script.clone(), Duration::from_secs(5))
+                .expect("spawn flaky helper");
         let first_pid = proc.helper_pid().expect("helper pid");
 
         let response = proc
@@ -2732,8 +2788,9 @@ mod wire_tests {
     #[test]
     fn a_load_that_always_crashes_gives_up_after_one_retry() {
         let fake = FlakyLoadHelper::new("always", 99);
-        let mut proc = PluginHostProcess::spawn(fake.script.clone(), Duration::from_secs(5))
-            .expect("spawn flaky helper");
+        let mut proc =
+            PluginHostProcess::spawn_shell_fixture(fake.script.clone(), Duration::from_secs(5))
+                .expect("spawn flaky helper");
 
         let error = proc
             .send_command(FlakyLoadHelper::load_command())
@@ -2756,8 +2813,9 @@ mod wire_tests {
     #[test]
     fn a_crash_on_any_other_command_is_reported_not_retried() {
         let fake = FlakyLoadHelper::new("other", 0);
-        let mut proc = PluginHostProcess::spawn(fake.script.clone(), Duration::from_secs(5))
-            .expect("spawn flaky helper");
+        let mut proc =
+            PluginHostProcess::spawn_shell_fixture(fake.script.clone(), Duration::from_secs(5))
+                .expect("spawn flaky helper");
         let pid = proc.helper_pid().expect("helper pid");
 
         assert!(

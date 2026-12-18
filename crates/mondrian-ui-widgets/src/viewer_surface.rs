@@ -220,6 +220,16 @@ impl ViewerExternalTexturePresentation {
     }
 }
 
+/// An application-owned drawing for the currently displayed live picture.
+pub trait ViewerCanvasOverlay {
+    fn paint(
+        &self,
+        ctx: &mut PaintContext<'_>,
+        texture_key: &str,
+        geometry: ViewerPresentationGeometry,
+    );
+}
+
 /// Current pixel-aligned Viewer presentation geometry.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ViewerPresentationGeometry {
@@ -273,6 +283,8 @@ pub enum ViewerStatusTone {
     Neutral,
     /// Active playback or focused preview state.
     Accent,
+    /// In-flight work reported with a progress label.
+    Progress,
     /// Successful/healthy state.
     Success,
     /// Attention-needed preview state.
@@ -360,6 +372,7 @@ pub struct ViewerSurface {
     enabled: bool,
     frame_content: Option<ViewerFrameContent>,
     comparison_reference: Option<ViewerComparisonReference>,
+    canvas_overlay: Option<Box<dyn ViewerCanvasOverlay>>,
     canvas_background: ViewerCanvasBackground,
     empty_message: Option<String>,
     hovered_control: Option<ViewerControl>,
@@ -387,6 +400,11 @@ pub struct ViewerSurface {
 }
 
 impl ViewerSurface {
+    /// Replace the external paint layer for this live canvas.
+    pub fn set_canvas_overlay(&mut self, overlay: Option<Box<dyn ViewerCanvasOverlay>>) {
+        self.canvas_overlay = overlay;
+    }
+
     /// Create a viewer surface with a title and source dimensions.
     pub fn new(title: impl Into<String>, source_width: u32, source_height: u32) -> Self {
         Self {
@@ -409,6 +427,7 @@ impl ViewerSurface {
             enabled: true,
             frame_content: None,
             comparison_reference: None,
+            canvas_overlay: None,
             canvas_background: ViewerCanvasBackground::default(),
             empty_message: None,
             hovered_control: None,
@@ -729,7 +748,7 @@ impl ViewerSurface {
     fn should_paint_status_badge(&self) -> bool {
         matches!(
             self.status_tone,
-            ViewerStatusTone::Warning | ViewerStatusTone::Error
+            ViewerStatusTone::Progress | ViewerStatusTone::Warning | ViewerStatusTone::Error
         ) && !self.status.is_empty()
     }
 
@@ -826,6 +845,13 @@ impl ViewerSurface {
         self.control_icons
             .iter()
             .find_map(|(candidate, icon)| (*candidate == control).then_some(icon))
+    }
+
+    /// Retain the widget's routing identity when the shell rebuilds the same Viewer panel.
+    pub fn restore_keyboard_identity(&mut self, previous: &Self) {
+        self.id = previous.id;
+        self.focused = previous.focused;
+        self.focus_visible = previous.focus_visible;
     }
 
     fn focus_from_pointer(&mut self, ctx: &mut EventContext) {
@@ -1166,30 +1192,6 @@ impl Widget for ViewerSurface {
         if self.focus_visible {
             paint_focus_ring(ctx, self.bounds.inset(2.0, 2.0), spacing.radius_lg);
         }
-        if self.should_paint_status_badge() {
-            let status_width = (measure_single_line(&self.status, typography.small.font_size).0
-                + 24.0)
-                .clamp(64.0, (self.bounds.width - 32.0).max(64.0));
-            let badge = Rect::new(
-                self.bounds.x + self.bounds.width - status_width - 16.0,
-                self.bounds.y + 9.0,
-                status_width,
-                24.0,
-            );
-            let (badge_fill, badge_text) = status_badge_colors(self, ctx);
-            ctx.encoder.draw_rect(badge, soft_border(colors.border), spacing.radius_sm);
-            ctx.encoder
-                .draw_rect(badge.inset(1.0, 1.0), badge_fill, spacing.radius_sm - 1.0);
-            ctx.push_clip(badge.inset(4.0, 0.0));
-            ctx.encoder.draw_text(
-                &self.status,
-                typography.small.font_size,
-                Point::new(badge.x + 8.0, badge.y + 5.0),
-                badge_text,
-            );
-            ctx.pop_clip();
-        }
-
         ctx.push_clip(viewport);
         ctx.encoder.draw_rect(viewport, colors.viewer_stage, 0.0);
         ctx.push_clip(canvas);
@@ -1200,6 +1202,8 @@ impl Widget for ViewerSurface {
                 ViewerCanvasBackground::Black => ctx.encoder.draw_rect(canvas, Color::BLACK, 0.0),
             }
             if let Some(frame) = &self.frame_content {
+                let overlay =
+                    self.canvas_overlay.as_ref().filter(|_| self.comparison_reference.is_none());
                 match frame {
                     ViewerFrameContent::Raster(frame) => {
                         ctx.encoder.draw_raster_image(
@@ -1211,6 +1215,11 @@ impl Widget for ViewerSurface {
                             Arc::clone(&frame.rgba),
                             Color::WHITE,
                         );
+                        if let Some(overlay) = overlay
+                            && let Some(geometry) = self.presentation_geometry(ctx.pixels_per_point)
+                        {
+                            overlay.paint(ctx, &frame.key, geometry);
+                        }
                     }
                     ViewerFrameContent::ExternalTexture(frame) => match frame.presentation {
                         Some(presentation) => {
@@ -1224,6 +1233,9 @@ impl Widget for ViewerSurface {
                                     Rect::new(0.0, 0.0, 1.0, 1.0),
                                     Color::WHITE,
                                 );
+                                if let Some(overlay) = overlay {
+                                    overlay.paint(ctx, &frame.key, geometry);
+                                }
                             }
                         }
                         None => ctx.encoder.draw_external_texture(
@@ -1327,6 +1339,31 @@ impl Widget for ViewerSurface {
         ctx.pop_clip();
         ctx.pop_clip();
 
+        // Status is Viewer chrome. The overlapping viewport must be painted first.
+        if self.should_paint_status_badge() {
+            let status_width = (measure_single_line(&self.status, typography.small.font_size).0
+                + 24.0)
+                .clamp(64.0, (self.bounds.width - 32.0).max(64.0));
+            let badge = Rect::new(
+                self.bounds.x + self.bounds.width - status_width - 16.0,
+                self.bounds.y + 9.0,
+                status_width,
+                24.0,
+            );
+            let (badge_fill, badge_text) = status_badge_colors(self, ctx);
+            ctx.encoder.draw_rect(badge, soft_border(colors.border), spacing.radius_sm);
+            ctx.encoder
+                .draw_rect(badge.inset(1.0, 1.0), badge_fill, spacing.radius_sm - 1.0);
+            ctx.push_clip(badge.inset(4.0, 0.0));
+            ctx.encoder.draw_text(
+                &self.status,
+                typography.small.font_size,
+                Point::new(badge.x + 8.0, badge.y + 5.0),
+                badge_text,
+            );
+            ctx.pop_clip();
+        }
+
         self.paint_transport_controls(ctx);
 
         let metadata = self.metadata_text();
@@ -1409,7 +1446,7 @@ impl Widget for ViewerSurface {
                 .with_value(AccessibilityValue::Viewer {
                     source_width: self.source_width,
                     source_height: self.source_height,
-                    has_frame: self.frame_content.is_some(),
+                    frame_size: self.frame_content.as_ref().map(ViewerFrameContent::dimensions),
                     zoom_scale: self.zoom_scale,
                 }),
         )
@@ -1741,6 +1778,7 @@ mod tests {
         triangles: usize,
         texts: Vec<String>,
         text_positions: Vec<Point>,
+        rect_counts_at_text: Vec<usize>,
         raster_images: Vec<(String, Rect, u32, u32)>,
         external_textures: Vec<(String, Rect, Rect)>,
         clips: Vec<Rect>,
@@ -1768,6 +1806,7 @@ mod tests {
         fn draw_text(&mut self, text: &str, _font_size: f32, position: Point, _color: Color) {
             self.texts.push(text.into());
             self.text_positions.push(position);
+            self.rect_counts_at_text.push(self.rects.len());
         }
         fn draw_text_box(
             &mut self,
@@ -1779,6 +1818,7 @@ mod tests {
         ) {
             self.texts.push(text.into());
             self.text_positions.push(position);
+            self.rect_counts_at_text.push(self.rects.len());
         }
         fn draw_raster_image(
             &mut self,
@@ -1808,6 +1848,69 @@ mod tests {
 
     fn has_rect(rects: &[Rect], wanted: Rect) -> bool {
         rects.iter().copied().any(|candidate| rect_approx_eq(candidate, wanted))
+    }
+
+    #[test]
+    fn canvas_overlay_paints_only_with_the_matching_live_texture_layout() {
+        struct Overlay(std::rc::Rc<Cell<u32>>);
+        impl ViewerCanvasOverlay for Overlay {
+            fn paint(
+                &self,
+                _ctx: &mut PaintContext<'_>,
+                key: &str,
+                geometry: ViewerPresentationGeometry,
+            ) {
+                assert_eq!(key, "overlay-picture");
+                assert!(geometry.visible_rect.width > 0.0);
+                self.0.set(self.0.get() + 1);
+            }
+        }
+
+        let mut viewer = ViewerSurface::new("Demo", 1920, 1080).with_zoom_scale(Some(1.0));
+        let bounds = Rect::new(0.0, 0.0, 500.0, 320.0);
+        viewer.layout(bounds);
+        let geometry = viewer.presentation_geometry(1.0).unwrap();
+        let frame = ViewerExternalTextureFrame::new_spatial(
+            "overlay-picture",
+            1920,
+            1080,
+            geometry.presentation,
+        )
+        .unwrap();
+        viewer = viewer.with_frame_content(ViewerFrameContent::ExternalTexture(frame));
+        let calls = std::rc::Rc::new(Cell::new(0));
+        viewer.set_canvas_overlay(Some(Box::new(Overlay(calls.clone()))));
+
+        let mut encoder = RecordingEncoder::default();
+        let theme = mondrian_ui_theme::current_theme();
+        let mut ctx = PaintContext {
+            encoder: &mut encoder,
+            theme: &theme,
+            clip_rect: bounds,
+            pixels_per_point: 1.0,
+        };
+        viewer.paint(&mut ctx);
+        assert_eq!(calls.get(), 1);
+
+        ctx.pixels_per_point = 2.0;
+        viewer.paint(&mut ctx);
+        assert_eq!(calls.get(), 1);
+        ctx.pixels_per_point = 1.0;
+        let raster = ViewerFrameImage::new(
+            "overlay-picture",
+            4,
+            4,
+            mondrian_ui_core::RasterImageColorSpace::Srgb,
+            Arc::<[u8]>::from([255; 4 * 4 * 4]),
+        )
+        .unwrap();
+        viewer = viewer.with_frame_content(ViewerFrameContent::Raster(raster));
+        viewer.paint(&mut ctx);
+        assert_eq!(calls.get(), 2);
+
+        viewer.set_canvas_overlay(None);
+        viewer.paint(&mut ctx);
+        assert_eq!(calls.get(), 2);
     }
 
     #[test]
@@ -1952,6 +2055,10 @@ mod tests {
             None,
         );
         assert_eq!(viewer.metadata_text(), "F698");
+        assert!(matches!(
+            viewer.accessibility().and_then(|node| node.value),
+            Some(AccessibilityValue::Viewer { frame_size: Some((3840, 2160)), .. })
+        ));
         viewer.set_playback_frame_content_state(
             "Waiting",
             ViewerStatusTone::Neutral,
@@ -1961,6 +2068,10 @@ mod tests {
             None,
         );
         assert_eq!(viewer.metadata_text(), "F699");
+        assert!(matches!(
+            viewer.accessibility().and_then(|node| node.value),
+            Some(AccessibilityValue::Viewer { frame_size: None, .. })
+        ));
     }
 
     #[test]
@@ -1981,6 +2092,47 @@ mod tests {
         viewer.paint(&mut ctx);
 
         assert!(encoder.texts.iter().any(|text| text == "Offline"));
+    }
+
+    #[test]
+    fn active_progress_paints_in_the_viewer_until_its_status_is_replaced() {
+        let progress = "Processing effect · 38%";
+        let bounds = Rect::new(0.0, 0.0, 500.0, 320.0);
+        let theme = ThemePreset::Dark.build();
+        let mut viewer = ViewerSurface::new("Viewer", 16, 9)
+            .with_status(progress)
+            .with_status_tone(ViewerStatusTone::Progress);
+        viewer.layout(bounds);
+
+        let paint_viewer = |viewer: &ViewerSurface| {
+            let mut encoder = RecordingEncoder::default();
+            viewer.paint(&mut PaintContext {
+                pixels_per_point: 1.0,
+                encoder: &mut encoder,
+                theme: &theme,
+                clip_rect: bounds,
+            });
+            encoder
+        };
+        let painted = paint_viewer(&viewer);
+        let progress_text = painted.texts.iter().position(|text| text == progress).unwrap();
+        let stage = painted
+            .rects
+            .iter()
+            .position(|rect| *rect == viewer.canvas_viewport_rect())
+            .unwrap();
+        assert!(stage < painted.rect_counts_at_text[progress_text]);
+
+        viewer.set_playback_frame_state(
+            "Ready",
+            ViewerStatusTone::Neutral,
+            "F1",
+            false,
+            None,
+            None,
+        );
+        let ready = paint_viewer(&viewer);
+        assert!(!ready.texts.iter().any(|text| text == progress || text == "Ready"));
     }
 
     #[test]
@@ -2113,7 +2265,7 @@ mod tests {
             Some(AccessibilityValue::Viewer {
                 source_width: 1920,
                 source_height: 1080,
-                has_frame: true,
+                frame_size: Some((1, 1)),
                 zoom_scale: Some(0.5),
             })
         );
@@ -2133,7 +2285,7 @@ mod tests {
             Some(AccessibilityValue::Viewer {
                 source_width: 1920,
                 source_height: 1080,
-                has_frame: false,
+                frame_size: None,
                 zoom_scale: None,
             })
         );

@@ -37,7 +37,12 @@ impl PreviewPlaybackRing {
         let mut best_index = None;
         let mut best_start = i64::MIN;
         for (index, entry) in self.entries.iter().enumerate() {
-            if entry.extent.covers(target_pts) && entry.extent.start_pts >= best_start {
+            // A frame may have entered the ring at its exact start before
+            // the next PTS was known. Never extrapolate a packet duration.
+            if entry.extent.start_pts >= best_start
+                && entry.extent.covers(target_pts)
+                && (entry.extent.start_pts == target_pts || entry.extent.source.confirms_interval())
+            {
                 best_start = entry.extent.start_pts;
                 best_index = Some(index);
             }
@@ -49,6 +54,41 @@ impl PreviewPlaybackRing {
         let extent = entry.extent;
         self.entries.push_front(entry);
         Some((extent, frame))
+    }
+
+    /// The decoder just proved which picture covers a subframe. Match the
+    /// whole observed interval, never an estimated duration or just the PTS.
+    /// The caller will reinsert the result, so don't promote this entry here.
+    pub(super) fn confirmed_pixels(
+        &self,
+        selected: DecodedTemporalExtent,
+    ) -> Option<PreviewDecodedFramePayload> {
+        if selected.source != PreviewTemporalExtentSource::SuccessorBoundary {
+            return None;
+        }
+        let mut frame = self.entries.iter().find(|entry| entry.extent == selected)?.frame.clone();
+        // The ring holds materialization results before request diagnostics.
+        // Keep the pixel contract, but charge no conversion to this request.
+        let diagnostics = match &mut frame {
+            PreviewDecodedFramePayload::CpuRgba(frame) => &mut frame.diagnostics,
+            PreviewDecodedFramePayload::CpuFloat(frame) => &mut frame.diagnostics,
+            PreviewDecodedFramePayload::CpuUnorm16(frame) => &mut frame.diagnostics,
+            PreviewDecodedFramePayload::CpuYuv(frame) => &mut frame.diagnostics,
+            PreviewDecodedFramePayload::NativeGpu(_) => return None,
+        };
+        diagnostics.stage_durations = PreviewDecodeStageDurations::default();
+        Some(frame)
+    }
+
+    /// A scaled picture can be cached before the decoder sees its successor.
+    /// Refresh its interval without treating the observation as a cache use.
+    pub(super) fn confirm_extent(&mut self, extent: DecodedTemporalExtent) {
+        if extent.source == PreviewTemporalExtentSource::SuccessorBoundary
+            && let Some(entry) =
+                self.entries.iter_mut().find(|entry| entry.extent.start_pts == extent.start_pts)
+        {
+            entry.extent = extent;
+        }
     }
 
     pub(super) fn put(

@@ -41,10 +41,23 @@ pub enum ClipKind {
 /// How to interpret alpha channel in media assets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum AlphaInterpretation {
+    /// Use the decoded association when available, otherwise use straight Alpha.
     #[default]
+    Auto,
+    /// Interpret RGB and Alpha as independent channels.
     Straight,
+    /// Interpret stored RGB as associated with Alpha.
     Premultiplied,
+    /// Treat Alpha as fully opaque.
     Ignore,
+}
+
+impl AlphaInterpretation {
+    /// Whether the author explicitly requested source alpha conversion.
+    /// Native and compact decode routes can retain Auto or Straight as-is.
+    pub const fn requires_alpha_override(self) -> bool {
+        matches!(self, Self::Premultiplied | Self::Ignore)
+    }
 }
 
 /// User-selected color interpretation mode for a media asset.
@@ -221,6 +234,18 @@ pub struct MediaInterpretation {
 }
 
 impl MediaInterpretation {
+    /// Resolve the original sample ownership onto an explicit interpretation grid.
+    /// Without a frame-rate override, retain the exact source target unchanged.
+    pub fn resolve_source_sample(&self, sample: SourceSampleTarget) -> Result<SourceSampleTarget> {
+        Ok(if let Some(rate) = self.frame_rate_override {
+            SourceSampleTarget::covering(TimelineTime::from_frame_position(
+                sample.to_frame_position(rate)?,
+            )?)
+        } else {
+            sample
+        })
+    }
+
     /// Closed picture-geometry override projection for execution Adapters.
     pub const fn picture_overrides(&self) -> crate::PictureInterpretationOverrides {
         crate::PictureInterpretationOverrides {
@@ -661,16 +686,100 @@ pub struct FlatTransitionProgress {
 }
 
 impl FlatTransitionProgress {
-    /// Project exact author time to the normalized execution coefficient.
+    /// Project exact author time for Float32 interpolation kernels.
     pub fn normalized(self) -> Option<f32> {
+        self.normalized_f64().map(|value| value as f32)
+    }
+
+    /// Project the same exact author time without narrowing a Double adapter's
+    /// coefficient through Float32. The rational coordinates remain authority.
+    pub fn normalized_f64(self) -> Option<f64> {
         if self.duration <= TimelineTime::ZERO
             || self.elapsed.is_negative()
             || self.elapsed > self.duration
         {
             return None;
         }
-        let normalized = self.elapsed.to_f64() / self.duration.to_f64();
-        normalized.is_finite().then_some(normalized as f32)
+        // Widen both i64 factors before multiplication. Dividing separately
+        // rounded seconds can reverse two nearly equal rational times and
+        // project a valid progress above one. The exact products retain their
+        // ordering through the single final Float64 division; no clamp is used.
+        let numerator =
+            i128::from(self.elapsed.numerator()) * i128::from(self.duration.denominator());
+        let denominator =
+            i128::from(self.elapsed.denominator()) * i128::from(self.duration.numerator());
+        let normalized = numerator as f64 / denominator as f64;
+        normalized.is_finite().then_some(normalized)
+    }
+}
+
+#[cfg(test)]
+mod transition_progress_tests {
+    use super::*;
+
+    #[test]
+    fn double_projection_preserves_rational_order_near_the_endpoint() {
+        let boundary = 1_i64 << f64::MANTISSA_DIGITS;
+        let progress = FlatTransitionProgress {
+            elapsed: TimelineTime::new(boundary + 11, boundary + 2).expect("elapsed"),
+            duration: TimelineTime::new(boundary + 10, boundary + 1).expect("duration"),
+        };
+        assert!(progress.elapsed < progress.duration);
+        assert!(
+            progress.elapsed.to_f64() / progress.duration.to_f64() > 1.0,
+            "fixture separates exact ratio from independently rounded seconds"
+        );
+        assert_eq!(progress.normalized_f64(), Some(1.0));
+        assert_eq!(progress.normalized(), Some(1.0));
+    }
+
+    #[test]
+    fn both_projections_refuse_invalid_coordinates_without_clamping() {
+        let time = |n| TimelineTime::new(n, 7).expect("exact time");
+        for (elapsed, duration) in [(0, 0), (0, -1), (-1, 7), (8, 7)] {
+            let progress =
+                FlatTransitionProgress { elapsed: time(elapsed), duration: time(duration) };
+            assert!(progress.normalized_f64().is_none());
+            assert!(progress.normalized().is_none());
+        }
+        for elapsed in [0, 1, 3, 7] {
+            let progress = FlatTransitionProgress { elapsed: time(elapsed), duration: time(7) };
+            assert_eq!(progress.normalized_f64(), Some(elapsed as f64 / 7.0));
+            assert_eq!(progress.normalized(), Some(elapsed as f32 / 7.0));
+        }
+    }
+}
+
+/// Input evaluation state of one flattened Transition. Deferred identities are
+/// original editorial endpoints, not absent images or substitute current data.
+#[derive(Debug, Clone)]
+// FlatVisualItem::Transition already boxes its payload. Inline evaluated Clips
+// retain the existing single allocation for the built-in path.
+#[allow(clippy::large_enum_variant)]
+pub enum FlatVideoTransitionInputs {
+    Evaluated {
+        left: FlatActiveClip,
+        right: FlatActiveClip,
+    },
+    Deferred {
+        left: ClipId,
+        right: ClipId,
+    },
+}
+
+impl FlatVideoTransitionInputs {
+    pub fn clip_ids(&self) -> [ClipId; 2] {
+        match self {
+            Self::Evaluated { left, right } => [left.clip_id, right.clip_id],
+            Self::Deferred { left, right } => [*left, *right],
+        }
+    }
+
+    pub fn evaluated(&self) -> Option<(&FlatActiveClip, &FlatActiveClip)> {
+        match self {
+            Self::Evaluated { left, right } => Some((left, right)),
+            Self::Deferred { .. } => None,
+        }
     }
 }
 
@@ -681,10 +790,8 @@ pub struct FlatVideoTransition {
     pub transition_id: VideoTransitionId,
     /// Shared immutable definition and parameter snapshot.
     pub definition: Arc<FlatVideoTransitionDefinitionSnapshot>,
-    /// Earlier edit endpoint evaluated at the requested Sequence time.
-    pub left: FlatActiveClip,
-    /// Later edit endpoint evaluated at the requested Sequence time.
-    pub right: FlatActiveClip,
+    /// Built-in current inputs or identities resolved by a named consumer.
+    pub inputs: FlatVideoTransitionInputs,
     /// Exact normalized-progress source coordinates.
     pub progress: FlatTransitionProgress,
 }

@@ -1,7 +1,10 @@
 // Copyright Mondrian contributors.
 // SPDX-License-Identifier: BSD-3-Clause
 // Owned cold Catalog fixture. Never used as third-party compatibility evidence.
+#include "ofxDrawSuite.h"
 #include "ofxImageEffect.h"
+#include "ofxInteract.h"
+#include "ofxParam.h"
 #include "ofxPixels.h"
 #include <cstdlib>
 #include <cstring>
@@ -25,6 +28,35 @@ bool mode(const char* expected) {
   return actual && std::strcmp(actual, expected) == 0;
 }
 bool versionedMode() { return mode("versions") || mode("swap_version") || mode("throw_set_host"); }
+
+template<int Version>
+OfxStatus unexpectedOverlay(const char*, const void*, OfxPropertySetHandle, OfxPropertySetHandle) {
+  std::ofstream log(
+      std::filesystem::u8path(std::getenv("MONDRIAN_OPENFX_CATALOG_PROBE_LOG")),
+      std::ios::binary | std::ios::app);
+  log << "unexpected_overlay_action_v" << Version << '\n';
+  return kOfxStatFailed;
+}
+
+bool overlayEntries(OfxPropertySetHandle props, int index, bool describe) {
+  const char* names[] = {kOfxImageEffectPluginPropOverlayInteractV1,
+                         kOfxImageEffectPluginPropOverlayInteractV2};
+  void* entries[] = {reinterpret_cast<void*>(&unexpectedOverlay<1>),
+                     reinterpret_cast<void*>(&unexpectedOverlay<2>)};
+  for (int i = 0; i < 2; ++i) {
+    void* expected = (index & (1 << i)) ? entries[i] : nullptr;
+    void* actual = nullptr;
+    if (properties->propGetPointer(props, names[i], 0, &actual) != kOfxStatOK ||
+        actual != (describe ? nullptr : expected)) {
+      return false;
+    }
+    if (describe && expected && properties->propSetPointer(props, names[i], 0, expected) != kOfxStatOK) {
+      return false;
+    }
+  }
+  return true;
+}
+
 template<class T, class Get, class GetN>
 bool readBounds(OfxPropertySetHandle set, const char* name, int dimension,
                 Get get, GetN getN, T sentinel) {
@@ -75,13 +107,35 @@ OfxStatus dispatch(int index, const char* action, const void* handle, OfxPropert
     if (!host || !host->host || !host->fetchSuite) return kOfxStatErrMissingHostFeature;
     properties = static_cast<const OfxPropertySuiteV1*>(host->fetchSuite(host->host, kOfxPropertySuite, 1));
     images = static_cast<const OfxImageEffectSuiteV1*>(host->fetchSuite(host->host, kOfxImageEffectSuite, 1));
-    return properties && images ? kOfxStatOK : kOfxStatErrMissingHostFeature;
+    if (!properties || !images) return kOfxStatErrMissingHostFeature;
+    int overlays = 0, customParameters = 0;
+    if (properties->propGetInt(host->host, kOfxImageEffectPropSupportsOverlays, 0, &overlays) != kOfxStatOK ||
+        properties->propGetInt(host->host, kOfxParamHostPropSupportsCustomInteract, 0, &customParameters) != kOfxStatOK) {
+      return kOfxStatFailed;
+    }
+    const bool interactSuiteAvailable = host->fetchSuite(host->host, kOfxInteractSuite, 1) != nullptr;
+    const bool drawSuiteAvailable = host->fetchSuite(host->host, kOfxDrawSuite, 1) != nullptr;
+    int apiMinor = 0;
+    if (properties->propGetInt(host->host, kOfxPropAPIVersion, 1, &apiMinor) != kOfxStatOK ||
+        interactSuiteAvailable != (overlays != 0 || customParameters != 0) ||
+        drawSuiteAvailable != (overlays != 0) ||
+        (mode("versions") && (overlays != 1 || customParameters != 0 || apiMinor != 5))) {
+      std::ofstream log(std::filesystem::u8path(path), std::ios::binary | std::ios::app);
+      log << "interact_suite_disagrees_with_host_capabilities\n";
+      return kOfxStatFailed;
+    }
+    return kOfxStatOK;
   }
   if (!properties || !images) return kOfxStatErrMissingHostFeature;
   auto effect = static_cast<OfxImageEffectHandle>(const_cast<void*>(handle));
   if (std::strcmp(action, kOfxActionDescribe) == 0) {
     OfxPropertySetHandle props = nullptr;
     if (images->getPropertySet(effect, &props) != kOfxStatOK) return kOfxStatFailed;
+    if (mode("versions") && !overlayEntries(props, index, true)) {
+      std::ofstream log(std::filesystem::u8path(path), std::ios::binary | std::ios::app);
+      log << "overlay_entry_declaration_failed\n";
+      return kOfxStatFailed;
+    }
     if (properties->propSetString(props, kOfxPropLabel, 0, "Catalog Probe") != kOfxStatOK ||
         properties->propSetString(props, kOfxImageEffectPropSupportedContexts, 0, kOfxImageEffectContextGenerator) != kOfxStatOK ||
         properties->propSetString(props, kOfxImageEffectPropSupportedPixelDepths, 0, kOfxBitDepthFloat) != kOfxStatOK ||
@@ -98,10 +152,27 @@ OfxStatus dispatch(int index, const char* action, const void* handle, OfxPropert
   }
   if (std::strcmp(action, kOfxImageEffectActionDescribeInContext) == 0) {
     char* context = nullptr; OfxPropertySetHandle output = nullptr;
+    OfxPropertySetHandle props = nullptr;
+    if (mode("versions") &&
+        (images->getPropertySet(effect, &props) != kOfxStatOK || !overlayEntries(props, index, false))) {
+      std::ofstream log(std::filesystem::u8path(path), std::ios::binary | std::ios::app);
+      log << "overlay_entry_context_copy_failed\n";
+      return kOfxStatFailed;
+    }
     if (!in || properties->propGetString(in, kOfxImageEffectPropContext, 0, &context) != kOfxStatOK ||
         !context || std::strcmp(context, kOfxImageEffectContextGenerator) != 0 ||
         images->clipDefine(effect, kOfxImageEffectOutputClipName, &output) != kOfxStatOK ||
         properties->propSetString(output, kOfxImageEffectPropSupportedComponents, 0, kOfxImageComponentRGBA) != kOfxStatOK) return kOfxStatFailed;
+    if (index == 1 && mode("invalid_numeric_middle")) {
+      const auto* params = static_cast<const OfxParameterSuiteV1*>(
+          host->fetchSuite(host->host, kOfxParameterSuite, 1));
+      OfxParamSetHandle set = nullptr;
+      OfxPropertySetHandle parameter = nullptr;
+      if (!params || images->getParamSet(effect, &set) != kOfxStatOK ||
+          params->paramDefine(set, kOfxParamTypeDouble, "reversedBounds", &parameter) != kOfxStatOK ||
+          properties->propSetDouble(parameter, kOfxParamPropMin, 0, 0.0) != kOfxStatOK ||
+          properties->propSetDouble(parameter, kOfxParamPropMax, 0, -1.0) != kOfxStatOK) return kOfxStatFailed;
+    }
     return kOfxStatOK;
   }
   if (std::strcmp(action, kOfxActionUnload) == 0) {

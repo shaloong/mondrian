@@ -872,6 +872,25 @@ fn render_encode_package_and_validation_are_cancellable_before_publication() {
 }
 
 #[test]
+fn render_boundary_settles_issued_work_before_yielding() {
+    let queue = RenderQueue::new_with_executor(GateExecutor::new([]));
+    queue.set_dispatch_enabled(false);
+    let id = queue.enqueue(RenderJob::new(dummy_config("pending-drain.mp4"))).unwrap();
+    let generation = queue.inner.state.lock().jobs[0].snapshot.generation;
+    let policy = ExportExecutionResourcePolicy::default();
+    let gate = ExportExecutionGate::for_attempt(queue.inner.clone(), id, generation, policy);
+    let cancel = ExecutionCancellationToken::new();
+    let outcome =
+        gate.wait_at_boundary_before_yield(ExportProgressPhase::Rendering, &cancel, || {
+            assert!(!queue.inner.state.lock().jobs[0].execution_yielded);
+            Err(JobExecutionResult::Failed("issued frame failed".to_owned()))
+        });
+    assert!(matches!(outcome, Err(JobExecutionResult::Failed(error))
+        if error == "issued frame failed"));
+    assert!(!queue.inner.state.lock().jobs[0].execution_yielded);
+}
+
+#[test]
 fn exhausted_generation_space_rejects_without_aliasing_attempts() {
     let queue = RenderQueue::new_with_executor(GateExecutor::new([]));
     queue.inner.state.lock().next_generation = u64::MAX;

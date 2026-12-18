@@ -258,6 +258,8 @@ pub enum VideoCodec {
     Cineform,
     /// Uncompressed/raw video.
     Raw,
+    /// OpenEXR picture samples.
+    OpenExr,
     /// Codec not represented by this product version.
     Other(String),
 }
@@ -408,6 +410,14 @@ pub enum PixelFormat {
     Gbrap12le,
     /// Planar GBRA, 16-bit little-endian.
     Gbrap16le,
+    /// Planar GBR IEEE Float16, little-endian.
+    Gbrpf16le,
+    /// Planar GBR IEEE Float16, big-endian.
+    Gbrpf16be,
+    /// Planar GBRA IEEE Float16, little-endian.
+    Gbrapf16le,
+    /// Planar GBRA IEEE Float16, big-endian.
+    Gbrapf16be,
     /// Planar GBR IEEE Float32, little-endian.
     Gbrpf32le,
     /// Planar GBR IEEE Float32, big-endian.
@@ -463,6 +473,10 @@ impl PixelFormat {
             | Self::Yuv444p16le
             | Self::Gbrp16le
             | Self::Gbrap16le
+            | Self::Gbrpf16le
+            | Self::Gbrpf16be
+            | Self::Gbrapf16le
+            | Self::Gbrapf16be
             | Self::Rgba64le
             | Self::P016 => 16,
             _ => 8,
@@ -481,6 +495,8 @@ impl PixelFormat {
                 | Self::Gbrap10le
                 | Self::Gbrap12le
                 | Self::Gbrap16le
+                | Self::Gbrapf16le
+                | Self::Gbrapf16be
                 | Self::Gbrapf32le
                 | Self::Gbrapf32be
                 | Self::Yuva444p12le
@@ -504,6 +520,25 @@ impl PixelFormat {
                 | Self::Gbrap10le
                 | Self::Gbrap12le
                 | Self::Gbrap16le
+                | Self::Gbrpf16le
+                | Self::Gbrpf16be
+                | Self::Gbrpf32le
+                | Self::Gbrpf32be
+                | Self::Gbrapf16le
+                | Self::Gbrapf16be
+                | Self::Gbrapf32le
+                | Self::Gbrapf32be
+        )
+    }
+
+    /// Four- or three-plane IEEE floating-point RGB storage.
+    pub const fn is_planar_float_rgb(self) -> bool {
+        matches!(
+            self,
+            Self::Gbrpf16le
+                | Self::Gbrpf16be
+                | Self::Gbrapf16le
+                | Self::Gbrapf16be
                 | Self::Gbrpf32le
                 | Self::Gbrpf32be
                 | Self::Gbrapf32le
@@ -577,6 +612,8 @@ pub enum VideoColorDetectionMethod {
     IccProfile,
     /// Complete or compatible CICP tags.
     CicpTags,
+    /// OpenEXR header chromaticities or the format-defined default.
+    OpenExrHeader,
     /// No usable metadata.
     MissingMetadata,
     /// Present but unsupported CICP tags.
@@ -942,6 +979,11 @@ pub enum VideoColorInterpretationEvidence {
         /// Closed probe-time authority classification.
         authority: VideoColorMetadataHintAuthority,
     },
+    /// Raw chromaticities from a verified single-part OpenEXR header.
+    OpenExrChromaticities {
+        /// None means this header omitted the optional attribute.
+        value: Option<crate::RgbChromaticities>,
+    },
     /// Complete CICP tags identified the input.
     ExactCicpTags {
         /// Color primaries.
@@ -1168,6 +1210,7 @@ impl DetectedColorInterpretation {
                     && exact_cicp_evidence_matches_raw(&self.evidence, metadata, candidate)
             }
             VideoColorDetectionMethod::IccProfile
+            | VideoColorDetectionMethod::OpenExrHeader
             | VideoColorDetectionMethod::MissingMetadata
             | VideoColorDetectionMethod::UnsupportedCicpTags
             | VideoColorDetectionMethod::DecoderUnavailable => false,
@@ -1250,7 +1293,8 @@ fn exact_cicp_evidence_matches_raw(
                 exact_evidence_found = true;
             }
             VideoColorInterpretationEvidence::PartialCicpTags { .. }
-            | VideoColorInterpretationEvidence::UnsupportedCicpTags { .. } => return false,
+            | VideoColorInterpretationEvidence::UnsupportedCicpTags { .. }
+            | VideoColorInterpretationEvidence::OpenExrChromaticities { .. } => return false,
             VideoColorInterpretationEvidence::MetadataHint { .. }
             | VideoColorInterpretationEvidence::DecoderUnavailable
             | VideoColorInterpretationEvidence::IccProfile { .. }
@@ -1461,9 +1505,15 @@ pub struct VideoStreamInfo {
     pub index: u32,
     /// Encoded codec.
     pub codec: VideoCodec,
-    /// Stream-local declared duration.
+    /// Nanosecond projection of the stream-local declared duration for display
+    /// and legacy snapshots. Exact picture boundaries use `exact_duration`.
     #[serde(default)]
     pub duration: Option<Duration>,
+    /// Exact selected-stream duration from its native ticks and time base.
+    /// Unknown or unrepresentable evidence remains absent; frame count,
+    /// container duration and the rounded legacy duration do not prove it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_duration: Option<crate::TimelineTime>,
     /// Decoder-proven codec profile.
     #[serde(default)]
     pub codec_profile: VideoCodecProfile,
@@ -1523,11 +1573,37 @@ impl VideoStreamInfo {
             return (raw.has_color_matrix && raw.has_as_shot_neutral)
                 .then_some(ColorSpace::LinearRec709);
         }
+        if self.color_interpretation.method == VideoColorDetectionMethod::OpenExrHeader {
+            return self.executable_openexr_color_space();
+        }
         self.color_interpretation.executable_color_space_from_probe(
             self.proven_sampling(),
             self.color_metadata.as_ref(),
             &self.color_metadata_hints,
         )
+    }
+
+    fn executable_openexr_color_space(&self) -> Option<ColorSpace> {
+        if self.codec != VideoCodec::OpenExr
+            || self.color_interpretation.source != VideoColorSpaceSource::Metadata
+            || !self.proven_sampling()?.pixel_format.is_planar_float_rgb()
+        {
+            return None;
+        }
+        let mut headers =
+            self.color_interpretation.evidence.iter().filter_map(|evidence| match evidence {
+                VideoColorInterpretationEvidence::OpenExrChromaticities { value } => Some(*value),
+                _ => None,
+            });
+        let value = headers.next()?;
+        if headers.next().is_some() {
+            return None;
+        }
+        let color_space = value.map_or(Some(ColorSpace::LinearRec709), |xy| {
+            xy.scene_linear_color_space()
+        })?;
+        (self.color_interpretation.candidate_color_space == Some(color_space))
+            .then_some(color_space)
     }
 
     /// Return exact sampling evidence only when every persisted fact is proven
@@ -1705,6 +1781,7 @@ mod tests {
             index: 0,
             codec: VideoCodec::H265,
             duration: Some(Duration::from_secs(1)),
+            exact_duration: None,
             codec_profile: VideoCodecProfile::HevcMain10,
             width: 3840,
             height: 2160,
@@ -1724,6 +1801,30 @@ mod tests {
             avg_bitrate: 20_000_000,
             total_frames: Some(25),
         }
+    }
+
+    #[test]
+    fn exact_video_duration_round_trips_without_promoting_legacy_duration() {
+        let mut stream = video_stream(true, 10, false);
+        let exact = crate::TimelineTime::new(1, 3).unwrap();
+        stream.exact_duration = Some(exact);
+        stream.duration = Some(Duration::from_nanos(333_333_333));
+        let mut value = serde_json::to_value(&stream).unwrap();
+        let restored: VideoStreamInfo = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(restored.exact_duration, Some(exact));
+        assert_eq!(restored.duration, stream.duration);
+
+        value.as_object_mut().unwrap().remove("exact_duration");
+        let legacy: VideoStreamInfo = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            legacy.exact_duration, None,
+            "rounded duration cannot prove native time"
+        );
+        assert_eq!(
+            legacy.duration, stream.duration,
+            "old snapshot remains readable"
+        );
+        assert!(serde_json::to_value(legacy).unwrap().get("exact_duration").is_none());
     }
 
     fn declared_color_hint() -> VideoColorMetadataHint {

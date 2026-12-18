@@ -13,20 +13,16 @@ use crate::processor_isolation::{
 use crate::{
     AudioCompileRequest, AudioContinuityEpoch, AudioMediaResolver, AudioProcessingMode,
     AudioProcessorCursorState, AudioProgramRuntime, AudioRenderContract, AudioRenderRequest,
-    AudioRuntimeResourceGrant, AudioStateEntry, NativeAudioAuthorProgram,
-    NativeAudioParameterHandoffContinuity, ResolvedAudioSource,
+    AudioRuntimeResourceGrant, AudioStateEntry, ResolvedAudioSource,
 };
 use mondrian_core::{
     AssetId, AudioChannelLayout, AudioNoteId, AudioNoteLaneId, AudioOwnerInstallationSource,
     AudioSourceComponentId, AuthoringList, ExecutionCancellationToken, MusicalTimeReference,
-    NativeAudioAuthorCallback, NativeAudioAuthorCompletion, TimelineTime,
+    TimelineTime,
 };
-use mondrian_timeline::audio::{AudioChannelStripOwner, AudioNote, AudioNoteLane, AudioNoteTarget};
+use mondrian_timeline::audio::{AudioNote, AudioNoteLane, AudioNoteTarget};
 use mondrian_timeline::{
-    apply_audio_processor_rack_edit, AudioChannelStripRack, AudioProcessorOutputPort,
-    AudioProcessorRackAddress, AudioProcessorRackEdit, AudioProcessorRackEditRequest, AudioRoute,
-    AudioRouteDestination, AudioRouteSource, NativeAudioAuthorUpdate, NativeAudioParameterWrite,
-    NativeAudioParameterWriteMode, Sequence,
+    AudioProcessorOutputPort, AudioRoute, AudioRouteDestination, AudioRouteSource, Sequence,
 };
 use serde_json::json;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -59,283 +55,7 @@ impl AudioMediaResolver for NoMedia {
     }
 }
 
-// The App's Rescan policy, applied through the original canonical transaction
-// and Source installation. A copied proposal never supplies its own Ack.
-pub(super) fn accept_actual_rescans(
-    runtime: &mut AudioProgramRuntime,
-    sequence: &mut Sequence,
-    source: &AudioOwnerInstallationSource,
-    expected_object: crate::NativeAudioObjectObservation,
-    reference: Option<MusicalTimeReference>,
-    max_rescan_values: usize,
-    max_state_bytes: usize,
-) -> (usize, usize) {
-    let cancel = ExecutionCancellationToken::new();
-    assert_eq!(sequence.audio_program.musical_time_reference, reference);
-    assert_eq!(
-        runtime
-            .find_resource_session(runtime.resource_root_identity())
-            .unwrap()
-            .resource_plan()
-            .program()
-            .musical_time_reference(),
-        reference
-    );
-    let track = sequence.audio_tracks[0].id;
-    let output = sequence.audio_program.outputs[0].id;
-    let score = sequence.audio_program.note_lanes.clone();
-    let routes = sequence.audio_program.routes.clone();
-    let mut rescan_handoffs = 0;
-    for handoffs in 0..4 {
-        let lease = owner(runtime);
-        let target = lease.editor_target();
-        assert_eq!(
-            runtime.observe_native_owner_object(lease).unwrap(),
-            expected_object
-        );
-        let batch = runtime.poll_native_observations(&cancel).expect("actual bounded native poll");
-        let current = &sequence.audio_program.track_channels[&track].strip.pre_fader.processors[0];
-        assert_eq!(target.instance, current.id);
-        assert_eq!(
-            target.owner,
-            mondrian_core::NativeAudioEditorOccurrenceOwner::Track(track)
-        );
-        assert_eq!(
-            target.insertion,
-            mondrian_core::NativeAudioEditorInsertion::PreFader
-        );
-        if let Some(batch) = &batch {
-            if let Some(parameters) = &batch.parameters {
-                assert_eq!(parameters.target(), target);
-                assert_eq!(parameters.process_id(), expected_object.process_id());
-                assert_eq!(parameters.object_serial(), expected_object.object_serial());
-                assert!(parameters.facts().len() <= mondrian_core::NATIVE_AUDIO_PARAMETER_FACTS);
-                for fact in parameters.facts() {
-                    fact.validate().expect("bounded actual parameter presentation");
-                    assert!(fact.revision <= parameters.source_revision());
-                    assert!(
-                        current.parameters.contains_key(&fact.parameter),
-                        "unknown parameter fact"
-                    );
-                }
-            }
-            if let Some(logs) = &batch.diagnostics {
-                assert!(
-                    !logs.loss().incomplete(),
-                    "native diagnostic loss cannot be ignored"
-                );
-                let actual = logs.source();
-                assert_eq!(actual.process_id, expected_object.process_id());
-                assert_eq!(
-                    (actual.root_plan, actual.root_session),
-                    (target.root_plan, target.root_session)
-                );
-                assert_eq!(
-                    (actual.local_plan, actual.local_session),
-                    (target.local_plan, target.local_session)
-                );
-                assert_eq!(actual.instance, target.instance);
-                assert_eq!(
-                    actual.location,
-                    mondrian_core::NativeAudioDiagnosticLocation::Track(track)
-                );
-                assert_eq!(
-                    actual.insertion,
-                    mondrian_core::NativeAudioDiagnosticInsertion::PreFader
-                );
-                for record in logs.records() {
-                    assert_eq!(
-                        record.facts(),
-                        mondrian_core::NativeAudioDiagnosticMessageFacts::default(),
-                        "incomplete diagnostic record"
-                    );
-                }
-            }
-        }
-        let Some(proposal) = batch.and_then(|batch| batch.author) else {
-            runtime
-                .validate_native_author_source_closed(&cancel)
-                .expect("no proposal is not proof of a closed Source");
-            assert_eq!(
-                runtime.observe_native_owner_object(owner(runtime)).unwrap(),
-                expected_object
-            );
-            return (handoffs, rescan_handoffs);
-        };
-        assert_eq!(proposal.target(), target);
-        assert_eq!(proposal.sequence(), sequence.id);
-        assert!(proposal.revision() > 0);
-        assert!(!proposal.callbacks().is_empty());
-        assert!(proposal.callbacks().len() <= mondrian_core::NATIVE_AUDIO_AUTHOR_CALLBACKS);
-        assert_eq!(proposal.open_parameter_edits(), 0);
-        assert_eq!(proposal.group_depth(), 0);
-        assert_eq!(
-            proposal.completion(),
-            NativeAudioAuthorCompletion::CoherentConfiguration
-        );
-        let state = proposal.state().expect("closed actual rescan requires coherent state");
-        assert!(
-            !state.is_empty() && state.len() <= max_state_bytes,
-            "actual bounded coherent state"
-        );
-        let mut writes = Vec::new();
-        let mut scanned = 0usize;
-        for callback in proposal.callbacks() {
-            match callback {
-                NativeAudioAuthorCallback::ParameterValuesRescanned { kind, values } => {
-                    scanned = scanned.checked_add(values.len()).expect("bounded rescan sum");
-                    assert!(
-                        scanned <= max_rescan_values,
-                        "explicit actual rescan value bound"
-                    );
-                    assert!(kind.refreshes_values() || values.is_empty());
-                    for (id, bits) in values {
-                        let parameter = current.parameters.get(id).expect("unknown rescan schema");
-                        let value = f64::from_bits(*bits);
-                        assert!(value.is_finite());
-                        // Match the App: absent references stay absent; keyed
-                        // automation stays sole authority. Unknown IDs refuse.
-                        if kind.refreshes_values()
-                            && parameter
-                                .automation
-                                .as_ref()
-                                .is_some_and(|curve| curve.keyframes.is_empty())
-                        {
-                            writes.push(
-                                NativeAudioParameterWrite {
-                                    schema: Box::new(parameter.schema.clone()),
-                                    value,
-                                    mode: NativeAudioParameterWriteMode::Unkeyed,
-                                }
-                                .into(),
-                            );
-                        }
-                    }
-                }
-                NativeAudioAuthorCallback::DirtyChanged(_) => {}
-                other => panic!("no canonical policy for actual callback: {other:?}"),
-            }
-        }
-        let request = AudioProcessorRackEditRequest {
-            address: AudioProcessorRackAddress::ChannelStrip {
-                owner: AudioChannelStripOwner::Track { track_id: track },
-                rack: AudioChannelStripRack::PreFader,
-            },
-            edit: AudioProcessorRackEdit::SetNativeAuthorState {
-                processor_id: current.id,
-                expected_definition: current.definition.clone(),
-                update: NativeAudioAuthorUpdate {
-                    parameters: writes,
-                    opaque_state: Some(state.clone()),
-                },
-            },
-        };
-        apply_audio_processor_rack_edit(sequence, &request)
-            .expect("atomic actual Track native-author transaction");
-        assert_eq!(sequence.audio_program.musical_time_reference, reference);
-        assert_eq!(sequence.audio_program.note_lanes, score);
-        assert_eq!(sequence.audio_program.routes, routes);
-        assert!(sequence.audio_program.sidechain_routes.is_empty());
-        let programs = [NativeAudioAuthorProgram {
-            sequence: sequence.id,
-            program: Arc::new(
-                crate::compile_audio_program(sequence, AudioCompileRequest::program(output))
-                    .expect("same canonical output and Note score"),
-            ),
-        }];
-        assert_eq!(programs[0].program.musical_time_reference(), reference);
-        let mut before = Cursors::default();
-        runtime.visit_continuity_evidence(&mut before).unwrap();
-        let (registration, destination) = source.register().expect("same Source registration");
-        let current_claim = source.current_claim().unwrap().expect("actual installed Source claim");
-        let reservation = source.reserve_install(&registration, Some(&current_claim)).unwrap();
-        let mut authorization = source.authorize_runtime_installation(reservation).unwrap();
-        let mut prepared = runtime
-            .prepare_native_author_parameter_handoff(&programs, &proposal, destination, &cancel)
-            .expect("original grant and exact native-author handoff");
-        let installed = runtime
-            .install_native_author_parameter_handoff(&mut prepared, &mut authorization, &cancel)
-            .expect("actual Plan/Source installation");
-        assert_eq!(
-            runtime
-                .find_resource_session(runtime.resource_root_identity())
-                .unwrap()
-                .resource_plan()
-                .program()
-                .musical_time_reference(),
-            reference
-        );
-        assert_eq!(
-            installed.continuity,
-            NativeAudioParameterHandoffContinuity::Preserved
-        );
-        assert_eq!(installed.target.continuity_epoch, target.continuity_epoch);
-        assert!(installed.claim.generation() > current_claim.generation());
-        assert_eq!(
-            source.current_claim().unwrap().unwrap().generation(),
-            installed.claim.generation()
-        );
-        drop(prepared);
-        let acknowledged = runtime
-            .acknowledge_native_author_parameter_handoff(&proposal, &cancel)
-            .expect("Ack only after actual canonical installation");
-        assert_eq!(
-            acknowledged.continuity,
-            NativeAudioParameterHandoffContinuity::Preserved
-        );
-        assert_eq!(acknowledged.target, installed.target);
-        assert_eq!(
-            runtime
-                .find_resource_session(runtime.resource_root_identity())
-                .unwrap()
-                .resource_plan()
-                .program()
-                .musical_time_reference(),
-            reference
-        );
-        assert_eq!(
-            acknowledged.claim.generation(),
-            installed.claim.generation()
-        );
-        let fresh = owner(runtime);
-        assert_eq!(fresh.editor_target(), acknowledged.target);
-        assert_eq!(
-            acknowledged.target.continuity_epoch,
-            target.continuity_epoch
-        );
-        assert_eq!(
-            runtime.observe_native_owner_object(fresh).unwrap(),
-            expected_object
-        );
-        let mut after = Cursors::default();
-        runtime.visit_continuity_evidence(&mut after).unwrap();
-        assert_eq!(before.sessions.len(), after.sessions.len());
-        assert_eq!(before.processors.len(), after.processors.len());
-        for (before, after) in before.sessions.iter().zip(&after.sessions) {
-            assert_eq!(
-                before.state, after.state,
-                "handoff must not Enter or advance Session"
-            );
-            assert_eq!(before.sample_rate, after.sample_rate);
-            assert_eq!(
-                before.public_output_lookahead_frames,
-                after.public_output_lookahead_frames
-            );
-        }
-        for (before, after) in before.processors.iter().zip(&after.processors) {
-            assert_eq!(before.occurrence, after.occurrence);
-            assert_eq!(
-                before.state, after.state,
-                "handoff must preserve the actual native input prefix"
-            );
-        }
-        assert_eq!(runtime.resource_footprint().media_window_bytes, 0);
-        if scanned > 0 {
-            rescan_handoffs += 1;
-        }
-    }
-    panic!("native Source did not close within four actual proposal polls");
-}
+use super::super::native_rescan_author::{accept_actual_rescans, RescanPolicy};
 
 #[test]
 #[ignore = "requires actual outer owner Job, current normal MONDRIAN_CLAP_TEST_HELPER and real MONDRIAN_SURGE_XT_CLAP_DLL"]
@@ -428,10 +148,10 @@ fn run_captured_state_notes_main_runtime(reference: Option<MusicalTimeReference>
     }
     let offer = probe_clap_note_processing_offer(&helper, &library, ID, render, Some(&state))
         .expect("same restored-instance NoteOffer5, no inferred Note dialect or port");
-    assert_eq!(offer.schema_version, 6);
-    assert_eq!(offer.notes.schema_version, 2);
+    assert_eq!(offer.schema_version, 8);
+    assert_eq!(offer.notes.schema_version, 4);
     assert_eq!(
-        offer.notes.contract.completion,
+        offer.notes.contract.ports[0].completion,
         crate::AudioNoteCompletionPolicy::NativeEnd
     );
     assert!(offer.notes.contract.ports.iter().all(|port| port.channel_count == 16));
@@ -497,7 +217,7 @@ fn run_captured_state_notes_main_runtime(reference: Option<MusicalTimeReference>
     let processor_id = instance.id;
     let mut sequence = Sequence::new("real Surge XT Note/Main Runtime control");
     sequence.settings.audio_channel_layout = AudioChannelLayout::Stereo;
-    sequence.audio_program.musical_time_reference = reference;
+    sequence.audio_program.set_constant_musical_time_reference(reference);
     let track = sequence.audio_tracks[0].id;
     sequence
         .audio_program
@@ -526,6 +246,11 @@ fn run_captured_state_notes_main_runtime(reference: Option<MusicalTimeReference>
             key: 60,
             on_velocity: 0.75,
             off_velocity: 0.25,
+            initial_pressure: None,
+            pressure_points: None,
+            initial_tuning: None,
+            parameter_modulations: None,
+            tuning_points: None,
         }]),
     });
     let output = sequence.audio_program.outputs[0].id;
@@ -551,7 +276,9 @@ fn run_captured_state_notes_main_runtime(reference: Option<MusicalTimeReference>
     }
     drop(selected);
     let media_resolves = Arc::new(AtomicUsize::new(0));
-    let processors = IsolatedAudioProcessorResolver::new(catalog);
+    let exits = crate::processor_isolation::supervisor::RetainedWorkerExits::default();
+    let mut processors = IsolatedAudioProcessorResolver::new(catalog);
+    processors.retained_create_test_hook = Some(exits.hook());
     let mut runtime = AudioProgramRuntime::build_with_processor_resolver_and_resource_grant(
         &sequence,
         &[],
@@ -624,9 +351,12 @@ fn run_captured_state_notes_main_runtime(reference: Option<MusicalTimeReference>
         &mut sequence,
         &source,
         cold,
-        reference,
-        1024,
-        64 * 1024,
+        RescanPolicy {
+            max_values: 1024,
+            max_state_bytes: 64 * 1024,
+            allow_nonterminal: false,
+            max_handoffs: 3,
+        },
     );
     let mut energy = 0.0_f64;
     let mut peak = 0.0_f32;
@@ -719,9 +449,12 @@ fn run_captured_state_notes_main_runtime(reference: Option<MusicalTimeReference>
             &mut sequence,
             &source,
             cold,
-            reference,
-            1024,
-            64 * 1024,
+            RescanPolicy {
+                max_values: 1024,
+                max_state_bytes: 64 * 1024,
+                allow_nonterminal: false,
+                max_handoffs: 3,
+            },
         );
         author_handoffs += handoffs;
         rescan_handoffs += rescans;
@@ -773,9 +506,11 @@ fn run_captured_state_notes_main_runtime(reference: Option<MusicalTimeReference>
     let settled = unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), 0) };
     let mut exit_code = 0;
     let queried = unsafe { GetExitCodeProcess(handle.as_raw_handle().cast(), &mut exit_code) };
+    let (ack, exit) = exits.take(pid).shutdown.graceful_spans();
     println!(
         "{}",
-        json!({"case":"surge-xt-clap-main-runtime", "stage":"completed", "musical_reference":reference, "plugin_id":descriptor.plugin_id, "plugin_name":descriptor.name, "plugin_version":descriptor.version, "state_bytes":state_bytes, "rate":render.sample_rate, "block":BLOCK, "frames":TOTAL, "author_handoffs":author_handoffs, "nonempty_rescan_handoffs":rescan_handoffs, "channels":2, "mode":"Offline", "note_on":ON, "note_off":OFF, "next_input_signal_sample":processed_through, "main_energy":energy, "main_peak":peak, "media_resolves":media_resolves.load(Ordering::SeqCst), "native_pid":pid, "post_drop_wait_status":settled, "exit_query_succeeded":queried!=0, "exit_code":exit_code, "explicit_unbounded_runtime_grant":true, "auxiliary_output_sound_qualified":false, "algorithm_or_note_release_qualified":false, "terminal_off_qualified":false, "graceful_ack_qualified":false, "realtime_qualified":false})
+        json!({"case":"surge-xt-clap-main-runtime", "stage":"completed", "musical_reference":reference, "plugin_id":descriptor.plugin_id, "plugin_name":descriptor.name, "plugin_version":descriptor.version, "state_bytes":state_bytes, "rate":render.sample_rate, "block":BLOCK, "frames":TOTAL, "author_handoffs":author_handoffs, "nonempty_rescan_handoffs":rescan_handoffs, "channels":2, "mode":"Offline", "note_on":ON, "note_off":OFF, "next_input_signal_sample":processed_through, "main_energy":energy, "main_peak":peak, "media_resolves":media_resolves.load(Ordering::SeqCst), "native_pid":pid, "post_drop_wait_status":settled, "exit_query_succeeded":queried!=0, "exit_code":exit_code, "explicit_unbounded_runtime_grant":true, "auxiliary_output_sound_qualified":false, "algorithm_or_note_release_qualified":false, "terminal_off_qualified":false,
+            "graceful_ack_qualified":true, "shutdown_ack_us":ack.as_micros(), "shutdown_exit_observation_us":exit.as_micros(), "realtime_qualified":false})
     );
     assert_eq!(
         settled, WAIT_OBJECT_0,

@@ -7,7 +7,7 @@ use mondrian_core::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-/// Resolve-style group processing around a Clip's own processing.
+/// Group processing before and after a Clip's own grade.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GradeGroup {

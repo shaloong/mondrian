@@ -4,7 +4,7 @@
 //! frame, or an opaque native decoder surface. Conversion is centralized here
 //! so schedulers and presentation code cannot invent a second color path.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use mondrian_core::types::{ColorSpace, Resolution};
 use mondrian_core::{compose_picture_affine, ResolvedPictureGeometry};
@@ -17,13 +17,14 @@ use mondrian_playback::FramePresentationQuality;
 #[cfg(test)]
 use mondrian_renderer::CpuSourceColorFrame;
 use mondrian_renderer::{
-    color::RenderColorStageDiagnostics, project_affine_to_sampled_extents, CpuColorFrame,
-    PreparedSourceFrame, RenderColorTransformDiagnostics, RenderColorTransformError,
-    RenderCpuColorExecutionSession, RenderInputTransform, ViewerGpuCpuYuvSource,
-    ViewerGpuMediaSource, ViewerGpuNativeSource,
+    color::RenderColorStageDiagnostics, project_affine_to_sampled_extents,
+    CachedPreparedSourceFrame, CpuColorFrame, PreparedSourceFrame, PreparedSourceFrameExecution,
+    RenderColorTransformError, RenderCpuColorExecutionSession, RenderInputTransform,
+    ViewerGpuCpuYuvSource, ViewerGpuMediaSource, ViewerGpuNativeSource,
 };
 
 use super::preview_execution::{PreviewDecodeExecutionSummary, PreviewSemanticIdentity};
+use super::preview_media_task::{media_preview_frame_identity, MediaPreviewDecodedFrameEvidence};
 
 use super::preview_media_residency::PreviewMediaResidencyGuard;
 
@@ -41,8 +42,15 @@ pub(crate) struct MediaPreviewFrame {
     cross_call_reusable: bool,
     presentation_quality: FramePresentationQuality,
     decode_execution: PreviewDecodeExecutionSummary,
+    decoded_picture: Option<Arc<DecodedPicture>>,
     residency_resource: Option<mondrian_playback::MediaFrameResourceLease>,
     residency_protection: Option<mondrian_playback::MediaFrameProtectionLease>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DecodedPicture {
+    evidence: MediaPreviewDecodedFrameEvidence,
+    selection: PreviewDecodeTemporalSelection,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +93,7 @@ impl MediaPreviewFrame {
             cross_call_reusable: true,
             presentation_quality,
             decode_execution,
+            decoded_picture: None,
             residency_resource: None,
             residency_protection: None,
         }
@@ -97,7 +106,7 @@ impl MediaPreviewFrame {
         presentation_quality: FramePresentationQuality,
         decode_execution: PreviewDecodeExecutionSummary,
     ) -> Self {
-        let (width, height) = source.prepared_source.extent();
+        let (width, height) = source.prepared_source.source().extent();
         Self {
             payload: MediaPreviewPayload::Source(Box::new(source)),
             source_key: None,
@@ -109,6 +118,7 @@ impl MediaPreviewFrame {
             cross_call_reusable: true,
             presentation_quality,
             decode_execution,
+            decoded_picture: None,
             residency_resource: None,
             residency_protection: None,
         }
@@ -133,6 +143,7 @@ impl MediaPreviewFrame {
             cross_call_reusable: true,
             presentation_quality,
             decode_execution,
+            decoded_picture: None,
             residency_resource: None,
             residency_protection: None,
         }
@@ -157,12 +168,24 @@ impl MediaPreviewFrame {
             cross_call_reusable: true,
             presentation_quality,
             decode_execution,
+            decoded_picture: None,
             residency_resource: None,
             residency_protection: None,
         }
     }
+    pub(crate) fn with_decoded_picture(
+        mut self,
+        evidence: MediaPreviewDecodedFrameEvidence,
+        diagnostics: &PreviewDecodeDiagnostics,
+    ) -> Self {
+        self.decoded_picture = diagnostics
+            .temporal_selection()
+            .map(|selection| Arc::new(DecodedPicture { evidence, selection }));
+        self
+    }
+
     /// Exact decoder extent lookup without cloning pixels, surfaces or leases.
-    pub(crate) fn native_target_selection(
+    pub(crate) fn decoded_target_selection(
         &self,
         target: mondrian_core::SourceSampleTarget,
     ) -> Option<PreviewDecodeTemporalSelection> {
@@ -170,38 +193,60 @@ impl MediaPreviewFrame {
         {
             return None;
         }
-        let MediaPreviewPayload::Native(source) = &self.payload else {
-            return None;
-        };
-        source.temporal_selection.as_deref()?.covering_target(target)
+        self.decoded_picture.as_ref()?.selection.covering_target(target)
     }
 
-    /// Reuse one native picture only for a decoder-proved exact covering target.
-    /// The physical surface and its Store allocation remain shared by clones.
-    pub(crate) fn for_native_target(
+    /// The Store and a worker borrowing an already-resolved input must agree
+    /// on both the physical decode recipe and the exact presentation interval.
+    pub(crate) fn covers_decoded_key(
+        &self,
+        key: &super::preview_access_mode::MediaPreviewKey,
+    ) -> bool {
+        let Some(original) = self.source_key() else {
+            return false;
+        };
+        if original.asset_id != key.asset_id
+            || !original.decode.same_configuration(&key.decode)
+            || self.decoded_target_selection(key.source_sample()).is_none()
+        {
+            return false;
+        }
+        let mut retargeted = original.clone();
+        retargeted.decode = key.decode.clone();
+        retargeted == *key
+    }
+
+    /// Borrow only a Store-owned CPU input. Its original demand may differ
+    /// from this one, so carry the allocation but reacquire Current protection.
+    pub(crate) fn borrow_decoded_target(
+        &self,
+        key: &super::preview_access_mode::MediaPreviewKey,
+        intent: super::preview_access_mode::MediaPreviewRequestIntent,
+    ) -> Option<Self> {
+        use super::preview_access_mode::MediaPreviewRequestIntent;
+        self.residency_resource.as_ref()?;
+        if self.requires_gpu_for_working_pixels() || !self.covers_decoded_key(key) {
+            return None;
+        }
+        let mut frame = self.for_decoded_target(key)?;
+        frame.residency_protection = None;
+        match intent {
+            MediaPreviewRequestIntent::Current(id) => frame.protect_for_demand(id).ok(),
+            MediaPreviewRequestIntent::Prefetch => Some(frame),
+        }
+    }
+
+    /// Reuse one picture only for a decoder-proved exact covering target.
+    /// The decoded payload and its Store allocation remain shared by clones.
+    pub(crate) fn for_decoded_target(
         &self,
         key: &super::preview_access_mode::MediaPreviewKey,
     ) -> Option<Self> {
-        let selection = self.native_target_selection(key.source_sample())?;
-        let MediaPreviewPayload::Native(source) = &self.payload else {
-            return None;
-        };
-        let native = &source.native_frame;
-        let evidence = super::preview_media_task::MediaPreviewDecodedFrameEvidence::NativeGpu {
-            width: native.width,
-            height: native.height,
-            selected_pts: Some(selection.selected_pts),
-            surface_format: native.surface_format,
-            sampling: native.diagnostics.decoded_video_sampling,
-            handle_kind: native.handle_kind(),
-            execution: native.diagnostics.execution_path(),
-        };
+        let selection = self.decoded_target_selection(key.source_sample())?;
+        let evidence = self.decoded_picture.as_ref()?.evidence;
         let mut frame = self.clone();
-        let MediaPreviewPayload::Native(source) = &mut frame.payload else {
-            unreachable!();
-        };
-        source.temporal_selection = Some(Arc::new(selection));
-        frame.identity = super::preview_media_task::media_preview_frame_identity(key, evidence);
+        frame.decoded_picture = Some(Arc::new(DecodedPicture { evidence, selection }));
+        frame.identity = media_preview_frame_identity(key, evidence);
         frame.source_key = Some(Arc::new(key.clone()));
         frame.render_cache_source_fingerprint = Some(Arc::new(
             super::preview_render_cache_identity::canonical_media_source_fingerprint(key).ok()?,
@@ -219,7 +264,11 @@ impl MediaPreviewFrame {
                     .saturating_mul(self.sampled_resolution.height as usize)
                     .saturating_mul(4)
                     .saturating_mul(std::mem::size_of::<f32>());
-                source.prepared_source.retained_bytes().saturating_add(working_reservation)
+                source
+                    .prepared_source
+                    .source()
+                    .retained_bytes()
+                    .saturating_add(working_reservation)
             }
             MediaPreviewPayload::CpuYuv(source) => source.frame.retained_bytes(),
             MediaPreviewPayload::Native(_) => 0,
@@ -328,8 +377,8 @@ impl MediaPreviewFrame {
                 (payload.width, payload.height, payload.sampling)
             }
             MediaPreviewPayload::Source(source) => {
-                let (width, height) = source.prepared_source.extent();
-                (width, height, source.prepared_source.sampling())
+                let (width, height) = source.prepared_source.source().extent();
+                (width, height, source.prepared_source.source().sampling())
             }
             MediaPreviewPayload::CpuYuv(_) | MediaPreviewPayload::Native(_) => return None,
         };
@@ -378,8 +427,18 @@ impl MediaPreviewFrame {
     pub(crate) fn working_payload(&self) -> Option<CpuColorFrame> {
         match &self.payload {
             MediaPreviewPayload::Working(frame) => Some(frame.clone()),
-            MediaPreviewPayload::Source(source) => source.prepared_source.data_texture_frame(),
+            MediaPreviewPayload::Source(source) => {
+                source.prepared_source.source().data_texture_frame()
+            }
             MediaPreviewPayload::CpuYuv(_) | MediaPreviewPayload::Native(_) => None,
+        }
+    }
+
+    /// Borrow decoded pixels and their original color transform for worker-side conversion.
+    pub(crate) fn prepared_cpu_source(&self) -> Option<CachedPreparedSourceFrame> {
+        match &self.payload {
+            MediaPreviewPayload::Source(source) => Some(source.prepared_source.clone()),
+            _ => None,
         }
     }
 
@@ -387,7 +446,7 @@ impl MediaPreviewFrame {
         match &self.payload {
             MediaPreviewPayload::Working(frame) => frame.descriptor().color_space.working(),
             MediaPreviewPayload::Source(source) => {
-                Some(source.prepared_source.working_color_space())
+                Some(source.prepared_source.source().working_color_space())
             }
             MediaPreviewPayload::CpuYuv(source) => Some(source.input_transform.working_color_space),
             MediaPreviewPayload::Native(source) => Some(source.input_transform.working_color_space),
@@ -399,7 +458,7 @@ impl MediaPreviewFrame {
     pub(crate) fn is_data_texture(&self) -> bool {
         matches!(
             &self.payload,
-            MediaPreviewPayload::Source(source) if source.prepared_source.is_data_texture()
+            MediaPreviewPayload::Source(source) if source.prepared_source.source().is_data_texture()
         )
     }
 
@@ -424,19 +483,15 @@ impl MediaPreviewFrame {
     /// Physical PTS interval selected by the decoder for this media payload.
     #[cfg(any(test, feature = "validation"))]
     pub(crate) fn temporal_selection(&self) -> Option<PreviewDecodeTemporalSelection> {
-        match &self.payload {
-            MediaPreviewPayload::Working(_) => None,
-            MediaPreviewPayload::Source(source) => source.temporal_selection.as_deref().copied(),
-            MediaPreviewPayload::CpuYuv(source) => source.temporal_selection.as_deref().copied(),
-            MediaPreviewPayload::Native(source) => source.temporal_selection.as_deref().copied(),
-        }
+        self.decoded_picture.as_ref().map(|picture| picture.selection)
     }
 
     pub(crate) fn gpu_source(&self) -> Option<ViewerGpuMediaSource> {
         let MediaPreviewPayload::Source(source) = &self.payload else {
             return None;
         };
-        let (source_frame, input_transform) = source.prepared_source.color_managed_gpu_input()?;
+        let (source_frame, input_transform) =
+            source.prepared_source.source().color_managed_gpu_input()?;
         Some(ViewerGpuMediaSource {
             source: source_frame,
             input_transform,
@@ -472,6 +527,27 @@ impl MediaPreviewFrame {
         })
     }
 
+    pub(crate) fn requires_gpu_for_working_pixels(&self) -> bool {
+        matches!(
+            self.payload,
+            MediaPreviewPayload::Native(_) | MediaPreviewPayload::CpuYuv(_)
+        )
+    }
+
+    pub(crate) fn requires_exact_alpha_composition(&self) -> bool {
+        let alpha = match &self.payload {
+            MediaPreviewPayload::Working(frame) => frame.descriptor().alpha,
+            MediaPreviewPayload::Source(source) => {
+                let Some(frame) = source.prepared_source.source().color_managed_source() else {
+                    return false;
+                };
+                frame.descriptor().alpha
+            }
+            MediaPreviewPayload::Native(_) | MediaPreviewPayload::CpuYuv(_) => return false,
+        };
+        !alpha.is_coverage() || !alpha.is_straight_compatible()
+    }
+
     pub(crate) fn working_frame_with_session(
         &self,
         color_session: &mut RenderCpuColorExecutionSession,
@@ -489,41 +565,10 @@ impl MediaPreviewFrame {
                 })
             }
             MediaPreviewPayload::CpuYuv(_) => Err(MediaPreviewWorkingFrameError::CpuYuvRequiresGpu),
-            MediaPreviewPayload::Source(source) => {
-                let cached_before = source.working_cache.get().is_some();
-                let entry = source
-                    .working_cache
-                    .get_or_init(|| {
-                        source
-                            .prepared_source
-                            .execute_cpu_with_session(color_session)
-                            .map(|output| MediaPreviewWorkingFrameCacheEntry {
-                                frame: output.frame,
-                                color_diagnostics: output.color_diagnostics,
-                                stage_diagnostics: output.stage_diagnostics,
-                            })
-                            .map_err(Arc::new)
-                    })
-                    .as_ref()
-                    .map_err(
-                        |source| MediaPreviewWorkingFrameError::InputColorTransform {
-                            source: Arc::clone(source),
-                        },
-                    )?;
-                Ok(MediaPreviewWorkingFrame {
-                    frame: entry.frame.clone(),
-                    color_diagnostics: if cached_before {
-                        None
-                    } else {
-                        entry.color_diagnostics
-                    },
-                    stage_diagnostics: if cached_before {
-                        RenderColorStageDiagnostics::default()
-                    } else {
-                        entry.stage_diagnostics
-                    },
-                })
-            }
+            MediaPreviewPayload::Source(source) => source
+                .prepared_source
+                .working_frame(color_session)
+                .map_err(|source| MediaPreviewWorkingFrameError::InputColorTransform { source }),
         }
     }
 
@@ -552,11 +597,7 @@ pub(crate) fn project_preview_media_transform(
     )
 }
 
-pub(crate) struct MediaPreviewWorkingFrame {
-    pub(crate) frame: CpuColorFrame,
-    pub(crate) color_diagnostics: Option<RenderColorTransformDiagnostics>,
-    pub(crate) stage_diagnostics: RenderColorStageDiagnostics,
-}
+pub(crate) type MediaPreviewWorkingFrame = PreparedSourceFrameExecution;
 
 /// Failure to adapt a decoded Preview payload into a CPU working frame.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -579,15 +620,11 @@ pub(crate) enum MediaPreviewWorkingFrameError {
 
 #[derive(Debug, Clone)]
 pub(crate) struct MediaPreviewGpuSourceFrame {
-    pub(crate) prepared_source: PreparedSourceFrame,
+    prepared_source: CachedPreparedSourceFrame,
     pub(crate) decoder_residency: DecodedFrameResidency,
     pub(crate) decoder_handle_kind: Option<DecodedGpuFrameHandleKind>,
     pub(crate) decoded_surface_format: DecodedVideoSurfaceFormat,
     pub(crate) decoded_video_sampling: DecodedVideoSampling,
-    #[cfg(any(test, feature = "validation"))]
-    temporal_selection: Option<Arc<PreviewDecodeTemporalSelection>>,
-    working_cache:
-        Arc<OnceLock<Result<MediaPreviewWorkingFrameCacheEntry, Arc<RenderColorTransformError>>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -595,27 +632,17 @@ pub(crate) struct MediaPreviewNativeSourceFrame {
     pub(crate) source_color_space: ColorSpace,
     pub(crate) input_transform: RenderInputTransform,
     pub(crate) native_frame: Arc<PreviewNativeDecodedFrame>,
-    temporal_selection: Option<Arc<PreviewDecodeTemporalSelection>>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct MediaPreviewCpuYuvSourceFrame {
     pub(crate) frame: Arc<CpuYuvFrame>,
     pub(crate) input_transform: RenderInputTransform,
-    #[cfg(any(test, feature = "validation"))]
-    temporal_selection: Option<Arc<PreviewDecodeTemporalSelection>>,
 }
 
 impl MediaPreviewCpuYuvSourceFrame {
     pub(crate) fn from_decode(frame: CpuYuvFrame, input_transform: RenderInputTransform) -> Self {
-        #[cfg(any(test, feature = "validation"))]
-        let temporal_selection = frame.diagnostics.temporal_selection().map(Arc::new);
-        Self {
-            frame: Arc::new(frame),
-            input_transform,
-            #[cfg(any(test, feature = "validation"))]
-            temporal_selection,
-        }
+        Self { frame: Arc::new(frame), input_transform }
     }
 }
 
@@ -625,12 +652,10 @@ impl MediaPreviewNativeSourceFrame {
         source_color_space: ColorSpace,
         input_transform: RenderInputTransform,
     ) -> Self {
-        let temporal_selection = native_frame.diagnostics.temporal_selection().map(Arc::new);
         Self {
             source_color_space,
             input_transform,
             native_frame: Arc::new(native_frame),
-            temporal_selection,
         }
     }
 }
@@ -642,18 +667,17 @@ impl MediaPreviewGpuSourceFrame {
         input_transform: RenderInputTransform,
     ) -> Self {
         Self {
-            prepared_source: PreparedSourceFrame::from_typed_source(
-                source,
-                input_transform,
-                mondrian_core::ImageSampling::UNIT_SQUARE,
+            prepared_source: CachedPreparedSourceFrame::new(
+                PreparedSourceFrame::from_typed_source(
+                    source,
+                    input_transform,
+                    mondrian_core::ImageSampling::UNIT_SQUARE,
+                ),
             ),
             decoder_residency: DecodedFrameResidency::CpuRgba,
             decoder_handle_kind: None,
             decoded_surface_format: DecodedVideoSurfaceFormat::Unknown,
             decoded_video_sampling: DecodedVideoSampling::default(),
-            #[cfg(any(test, feature = "validation"))]
-            temporal_selection: None,
-            working_cache: Arc::new(OnceLock::new()),
         }
     }
 
@@ -663,14 +687,14 @@ impl MediaPreviewGpuSourceFrame {
         working_color_space: mondrian_core::WorkingColorSpace,
     ) -> Self {
         Self {
-            prepared_source: PreparedSourceFrame::DataTexture { frame, working_color_space },
+            prepared_source: CachedPreparedSourceFrame::new(PreparedSourceFrame::DataTexture {
+                frame,
+                working_color_space,
+            }),
             decoder_residency: DecodedFrameResidency::CpuRgba,
             decoder_handle_kind: None,
             decoded_surface_format: DecodedVideoSurfaceFormat::Unknown,
             decoded_video_sampling: DecodedVideoSampling::default(),
-            #[cfg(any(test, feature = "validation"))]
-            temporal_selection: None,
-            working_cache: Arc::new(OnceLock::new()),
         }
     }
 
@@ -678,26 +702,14 @@ impl MediaPreviewGpuSourceFrame {
         prepared_source: PreparedSourceFrame,
         diagnostics: PreviewDecodeDiagnostics,
     ) -> Self {
-        #[cfg(any(test, feature = "validation"))]
-        let temporal_selection = diagnostics.temporal_selection().map(Arc::new);
         Self {
-            prepared_source,
+            prepared_source: CachedPreparedSourceFrame::new(prepared_source),
             decoder_residency: diagnostics.decoded_frame_residency,
             decoder_handle_kind: diagnostics.gpu_frame_handle_kind,
             decoded_surface_format: diagnostics.decoded_surface_format,
             decoded_video_sampling: diagnostics.decoded_video_sampling,
-            #[cfg(any(test, feature = "validation"))]
-            temporal_selection,
-            working_cache: Arc::new(OnceLock::new()),
         }
     }
-}
-
-#[derive(Debug, Clone)]
-struct MediaPreviewWorkingFrameCacheEntry {
-    frame: CpuColorFrame,
-    color_diagnostics: Option<RenderColorTransformDiagnostics>,
-    stage_diagnostics: RenderColorStageDiagnostics,
 }
 
 #[cfg(test)]
@@ -730,8 +742,9 @@ mod sampling_tests {
             mondrian_core::ColorEngine::mondrian_standard(),
         );
         let mut source = MediaPreviewGpuSourceFrame::new(encoded.clone(), transform.clone());
-        source.prepared_source =
-            PreparedSourceFrame::from_typed_source(encoded, transform, sampling);
+        source.prepared_source = CachedPreparedSourceFrame::new(
+            PreparedSourceFrame::from_typed_source(encoded, transform, sampling),
+        );
         let frame = MediaPreviewFrame::from_source(
             source,
             geometry.encoded_resolution(),
@@ -759,5 +772,52 @@ mod sampling_tests {
             "the original lazy cache retains the same working value"
         );
         assert_eq!(first.frame.rgba_f32().data.len(), 15);
+    }
+
+    #[test]
+    fn shared_working_frame_reports_conversion_once() {
+        let (width, height) = (257, 129);
+        let encoded = mondrian_renderer::CpuEncodedColorFrame::source_rgba8(
+            width,
+            height,
+            ColorSpace::Rec709,
+            [64, 128, 192, 255].repeat((width * height) as usize),
+        );
+        let transform = RenderInputTransform::to_working(
+            mondrian_core::WorkingColorSpace::LinearRec709,
+            false,
+            mondrian_core::ColorEngine::mondrian_standard(),
+        );
+        let frame = MediaPreviewFrame::from_source(
+            MediaPreviewGpuSourceFrame::new(encoded, transform),
+            Resolution { width, height },
+            PreviewSemanticIdentity::from_complete_fingerprint([23; 32]),
+            FramePresentationQuality::Ready,
+            PreviewDecodeExecutionSummary::default(),
+        );
+        let other = frame.clone();
+        let start = std::sync::Barrier::new(2);
+        let (a, b) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                start.wait();
+                frame.working_frame().unwrap()
+            });
+            start.wait();
+            let second = other.working_frame().unwrap();
+            (first.join().unwrap(), second)
+        });
+        assert!(std::ptr::eq(a.frame.rgba_f32(), b.frame.rgba_f32()));
+        let (converted, reused) = if a.color_diagnostics.is_some() {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        assert!(converted.color_diagnostics.is_some());
+        assert!(converted.stage_diagnostics.cpu_input_stages > 0);
+        assert!(reused.color_diagnostics.is_none());
+        assert_eq!(
+            reused.stage_diagnostics,
+            RenderColorStageDiagnostics::default()
+        );
     }
 }

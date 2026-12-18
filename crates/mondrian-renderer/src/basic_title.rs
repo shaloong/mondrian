@@ -23,6 +23,9 @@ use sha2::{Digest, Sha256};
 
 use crate::CpuColorFrame;
 
+mod image_domain;
+pub use image_domain::BasicTitleImageDomain;
+
 const DEFAULT_CACHE_ENTRIES: usize = 64;
 const DEFAULT_CACHE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_RASTER_PIXELS: u64 = 16 * 1024 * 1024;
@@ -246,13 +249,60 @@ pub struct BasicTitleRasterDiagnostics {
 pub struct BasicTitleRasterFrame {
     /// Straight-alpha working-linear pixels.
     frame: CpuColorFrame,
-    /// Affine mapping from sampled raster pixels to full-resolution title
-    /// author coordinates.
-    sampled_source_to_author: [f32; 6],
+    // Exact crop origin in the executed sampled title plane. It may be negative
+    // or outside the author canvas; later Clip transforms can make it visible.
+    sampled_origin: [i32; 2],
+    // Executed uniform density, retained before its affine projection rounds.
+    sampled_scale: f32,
     /// Session-stable semantic and resolved-font identity.
     identity: BasicTitleRasterIdentity,
     /// Font/raster execution evidence.
     diagnostics: BasicTitleRasterDiagnostics,
+}
+
+/// Actual producer geometry and font binding without working-pixel ownership.
+/// This is measured by the same font/layout path as a raster request; it is not
+/// inferred from canvas dimensions, font advances or a rounded affine.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BasicTitleRasterMetadata {
+    extent: mondrian_effects::EffectFrameExtent,
+    sampled_origin: [i32; 2],
+    sampled_scale: f32,
+    sampling: mondrian_core::ImageSampling,
+    working_color_space: WorkingColorSpace,
+    identity: BasicTitleRasterIdentity,
+    face_fingerprint: [u8; 32],
+}
+
+impl BasicTitleRasterMetadata {
+    pub const fn extent(self) -> mondrian_effects::EffectFrameExtent {
+        self.extent
+    }
+    pub const fn sampled_origin(self) -> [i32; 2] {
+        self.sampled_origin
+    }
+    pub const fn sampling(self) -> mondrian_core::ImageSampling {
+        self.sampling
+    }
+    pub const fn working_color_space(self) -> WorkingColorSpace {
+        self.working_color_space
+    }
+    pub const fn identity(self) -> BasicTitleRasterIdentity {
+        self.identity
+    }
+    pub const fn face_fingerprint(self) -> [u8; 32] {
+        self.face_fingerprint
+    }
+
+    /// Prove the exact original semantic request as well as its resolved face.
+    pub fn matches_request(self, request: BasicTitleRasterRequestIdentity) -> bool {
+        self.identity == title_raster_identity(request, self.face_fingerprint)
+    }
+}
+
+enum TitleProduction {
+    Metadata(BasicTitleRasterMetadata),
+    Pixels(BasicTitleRasterFrame),
 }
 
 /// Complete strong identity of one font-independent Basic Title raster request.
@@ -261,6 +311,13 @@ pub struct BasicTitleRasterFrame {
 /// be used as equality authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BasicTitleRasterRequestIdentity([u8; 32]);
+
+impl BasicTitleRasterRequestIdentity {
+    /// Full request identity for existing source/cache identity composition.
+    pub const fn digest(self) -> [u8; 32] {
+        self.0
+    }
+}
 
 impl std::fmt::Display for BasicTitleRasterRequestIdentity {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -289,19 +346,52 @@ impl std::fmt::Display for BasicTitleRasterIdentity {
 }
 
 impl BasicTitleRasterFrame {
+    /// Borrow no pixel backing when projecting this actual producer result.
+    pub fn metadata(&self) -> BasicTitleRasterMetadata {
+        let pixels = self.frame.rgba_f32();
+        BasicTitleRasterMetadata {
+            extent: mondrian_effects::EffectFrameExtent::new(pixels.width, pixels.height),
+            sampled_origin: self.sampled_origin,
+            sampled_scale: self.sampled_scale,
+            sampling: pixels.sampling,
+            working_color_space: pixels.color_space,
+            identity: self.identity,
+            face_fingerprint: self.diagnostics.face_fingerprint,
+        }
+    }
     /// Borrow the generated working-linear frame.
     pub fn frame(&self) -> &CpuColorFrame {
         &self.frame
     }
 
+    /// Exact crop origin in the sampled title plane, before Clip transforms.
+    /// Glyphs outside the author canvas are retained, so either value may be
+    /// negative and the crop need not fit inside that canvas.
+    pub const fn sampled_origin(&self) -> [i32; 2] {
+        self.sampled_origin
+    }
+
     /// Mapping from sampled raster pixels to title author coordinates.
+    /// Preserve the producer's original division order for existing consumers.
     pub const fn sampled_source_to_author(&self) -> [f32; 6] {
-        self.sampled_source_to_author
+        [
+            1.0 / self.sampled_scale,
+            0.0,
+            self.sampled_origin[0] as f32 / self.sampled_scale,
+            0.0,
+            1.0 / self.sampled_scale,
+            self.sampled_origin[1] as f32 / self.sampled_scale,
+        ]
     }
 
     /// Complete semantic and resolved-font identity.
     pub const fn identity(&self) -> BasicTitleRasterIdentity {
         self.identity
+    }
+
+    /// Prove this result belongs to an exact request and its resolved font.
+    pub fn matches_request(&self, request: BasicTitleRasterRequestIdentity) -> bool {
+        self.identity == title_raster_identity(request, self.diagnostics.face_fingerprint)
     }
 
     /// Borrow font and raster execution evidence.
@@ -323,6 +413,9 @@ impl BasicTitleRasterFrame {
 /// Fail-closed Basic Title generation error.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BasicTitleRasterError {
+    /// Producer crops cannot share the requested source plane.
+    #[error("Basic Title source image domain is invalid: {reason}")]
+    InvalidImageDomain { reason: &'static str },
     /// The actual rasterization density cannot be represented exactly.
     #[error(transparent)]
     Sampling(#[from] mondrian_core::ImageSamplingError),
@@ -520,6 +613,92 @@ impl BasicTitleRasterizer {
         working_color_space: WorkingColorSpace,
         owner_sample_aspect_ratio: mondrian_core::SampleAspectRatio,
     ) -> Result<BasicTitleRasterFrame, BasicTitleRasterError> {
+        self.rasterize_with_admission(
+            title,
+            author_resolution,
+            title_safe_margin,
+            sampled_resolution,
+            working_color_space,
+            owner_sample_aspect_ratio,
+            |_| Ok(()),
+        )
+    }
+
+    /// Generate an original title source after its consumer admits the exact
+    /// cropped pixel bytes. Admission also precedes lending a cached frame;
+    /// cached pixels remain Arc-shared under this rasterizer's existing owner.
+    /// Font/shaping/cache storage keeps its original bounded ownership.
+    /// The consumer's error type preserves budget refusal and cancellation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rasterize_with_admission<E: From<BasicTitleRasterError>>(
+        &mut self,
+        title: &EvaluatedBasicTitle,
+        author_resolution: Resolution,
+        title_safe_margin: f32,
+        sampled_resolution: Resolution,
+        working_color_space: WorkingColorSpace,
+        owner_sample_aspect_ratio: mondrian_core::SampleAspectRatio,
+        admit: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<BasicTitleRasterFrame, E> {
+        match self.produce_with_admission(
+            title,
+            author_resolution,
+            title_safe_margin,
+            sampled_resolution,
+            working_color_space,
+            owner_sample_aspect_ratio,
+            true,
+            admit,
+        )? {
+            TitleProduction::Pixels(frame) => Ok(frame),
+            TitleProduction::Metadata(_) => unreachable!("pixel production returns pixels"),
+        }
+    }
+
+    /// Measure exact ink geometry without allocating, copying or lending a
+    /// working RGBA image. Font/shaping/glyph caches keep their original bounded
+    /// owner. The consumer receives zero-byte checkpoints for refusal/cancel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn metadata_with_admission<E: From<BasicTitleRasterError>>(
+        &mut self,
+        title: &EvaluatedBasicTitle,
+        author_resolution: Resolution,
+        title_safe_margin: f32,
+        sampled_resolution: Resolution,
+        working_color_space: WorkingColorSpace,
+        owner_sample_aspect_ratio: mondrian_core::SampleAspectRatio,
+        admit: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<BasicTitleRasterMetadata, E> {
+        match self.produce_with_admission(
+            title,
+            author_resolution,
+            title_safe_margin,
+            sampled_resolution,
+            working_color_space,
+            owner_sample_aspect_ratio,
+            false,
+            admit,
+        )? {
+            TitleProduction::Metadata(metadata) => Ok(metadata),
+            TitleProduction::Pixels(_) => unreachable!("metadata production retains no pixels"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn produce_with_admission<E: From<BasicTitleRasterError>>(
+        &mut self,
+        title: &EvaluatedBasicTitle,
+        author_resolution: Resolution,
+        title_safe_margin: f32,
+        sampled_resolution: Resolution,
+        working_color_space: WorkingColorSpace,
+        owner_sample_aspect_ratio: mondrian_core::SampleAspectRatio,
+        with_pixels: bool,
+        mut admit: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<TitleProduction, E> {
+        if !with_pixels {
+            admit(0)?;
+        }
         validate_canvas(author_resolution, sampled_resolution)?;
         validate_title_safe_margin(title_safe_margin)?;
         let font_system = self.font_system.get_or_insert_with(FontSystem::new);
@@ -547,9 +726,14 @@ impl BasicTitleRasterizer {
         );
         let identity = title_raster_identity(request_identity, face_fingerprint);
         if let Some(cached) = self.cache.get(&identity) {
+            if !with_pixels {
+                admit(0)?;
+                return Ok(TitleProduction::Metadata(cached.metadata()));
+            }
+            admit(cached.retained_bytes())?;
             let mut cached = cached.clone();
             cached.diagnostics.cache_hit = true;
-            return Ok(cached);
+            return Ok(TitleProduction::Pixels(cached));
         }
 
         let uniform_scale = (sampled_resolution.width as f32 / author_resolution.width as f32)
@@ -557,7 +741,8 @@ impl BasicTitleRasterizer {
         let sampling = mondrian_core::ImageSampling::from_uniform_f32(
             owner_sample_aspect_ratio,
             uniform_scale,
-        )?;
+        )
+        .map_err(BasicTitleRasterError::from)?;
         let sampled_font_size = title.font_size * uniform_scale;
         let sampled_line_height = sampled_font_size * title.line_height;
         let safe_margin_per_side = title_safe_margin * 0.5;
@@ -601,7 +786,8 @@ impl BasicTitleRasterizer {
                     return Err(BasicTitleRasterError::UndeclaredFontFallback {
                         requested_family: title.font_family.clone(),
                         fallback_postscript_name: fallback,
-                    });
+                    }
+                    .into());
                 }
             }
         }
@@ -639,10 +825,32 @@ impl BasicTitleRasterizer {
         );
 
         let (crop_x, crop_y, width, height) = bounds.extent()?.unwrap_or((0, 0, 1, 1));
+        if !with_pixels {
+            validate_face_binding(
+                font_system,
+                primary_id,
+                &resolved_postscript_name,
+                face_fingerprint,
+            )?;
+            admit(0)?;
+            return Ok(TitleProduction::Metadata(BasicTitleRasterMetadata {
+                extent: mondrian_effects::EffectFrameExtent::new(width, height),
+                sampled_origin: [crop_x, crop_y],
+                sampled_scale: uniform_scale,
+                sampling,
+                working_color_space,
+                identity,
+                face_fingerprint,
+            }));
+        }
         admit_raster(width, height)?;
         let pixel_count = (width as usize)
             .checked_mul(height as usize)
             .ok_or(BasicTitleRasterError::RasterSizeOverflow)?;
+        let pixel_bytes = pixel_count
+            .checked_mul(std::mem::size_of::<[f32; 4]>())
+            .ok_or(BasicTitleRasterError::RasterSizeOverflow)?;
+        admit(pixel_bytes)?;
         let mut pixels = vec![[0.0f32; 4]; pixel_count];
         buffer.draw(
             font_system,
@@ -671,18 +879,12 @@ impl BasicTitleRasterizer {
             self.max_cache_bytes,
             self.max_glyph_cache_entries,
         );
-        let completed_fingerprint = fingerprint_face(font_system, primary_id).ok_or_else(|| {
-            BasicTitleRasterError::FontFaceUnavailable {
-                postscript_name: resolved_postscript_name.clone(),
-            }
-        })?;
-        if completed_fingerprint != face_fingerprint {
-            return Err(BasicTitleRasterError::FontDependencyChanged {
-                postscript_name: resolved_postscript_name.clone(),
-                expected: face_fingerprint,
-                actual: completed_fingerprint,
-            });
-        }
+        validate_face_binding(
+            font_system,
+            primary_id,
+            &resolved_postscript_name,
+            face_fingerprint,
+        )?;
 
         let frame = BasicTitleRasterFrame {
             frame: CpuColorFrame::working(WorkingRgbaF32Frame {
@@ -693,14 +895,8 @@ impl BasicTitleRasterizer {
                 data: pixels,
                 color_space: working_color_space,
             }),
-            sampled_source_to_author: [
-                1.0 / uniform_scale,
-                0.0,
-                crop_x as f32 / uniform_scale,
-                0.0,
-                1.0 / uniform_scale,
-                crop_y as f32 / uniform_scale,
-            ],
+            sampled_origin: [crop_x, crop_y],
+            sampled_scale: uniform_scale,
             identity,
             diagnostics: BasicTitleRasterDiagnostics {
                 requested_family: title.font_family.clone(),
@@ -712,7 +908,7 @@ impl BasicTitleRasterizer {
             },
         };
         self.insert_cache(identity, frame.clone());
-        Ok(frame)
+        Ok(TitleProduction::Pixels(frame))
     }
 
     fn insert_cache(&mut self, key: BasicTitleRasterIdentity, frame: BasicTitleRasterFrame) {
@@ -937,6 +1133,25 @@ fn cosmic_align(align: BasicTitleHorizontalAlign) -> Align {
         BasicTitleHorizontalAlign::Center => Align::Center,
         BasicTitleHorizontalAlign::Right => Align::Right,
     }
+}
+
+fn validate_face_binding(
+    font_system: &FontSystem,
+    id: FontFaceId,
+    postscript_name: &str,
+    expected: [u8; 32],
+) -> Result<(), BasicTitleRasterError> {
+    let actual = fingerprint_face(font_system, id).ok_or_else(|| {
+        BasicTitleRasterError::FontFaceUnavailable { postscript_name: postscript_name.into() }
+    })?;
+    if actual != expected {
+        return Err(BasicTitleRasterError::FontDependencyChanged {
+            postscript_name: postscript_name.into(),
+            expected,
+            actual,
+        });
+    }
+    Ok(())
 }
 
 fn fingerprint_face(font_system: &FontSystem, id: FontFaceId) -> Option<[u8; 32]> {
@@ -1184,6 +1399,99 @@ mod tests {
     }
 
     #[test]
+    fn title_metadata_uses_exact_producer_geometry_without_working_pixels() {
+        let mut rasterizer = BasicTitleRasterizer::with_cache_budget(4, 8 * 1024 * 1024);
+        let mut title = evaluated(&"Off-canvas ink ".repeat(4));
+        title.font_size = 36.;
+        title.horizontal_align = BasicTitleHorizontalAlign::Right;
+        title.vertical_align = BasicTitleVerticalAlign::Bottom;
+        title.fill = mondrian_core::Color { r: 2., g: -0.25, b: 1.5, a: 0.6 };
+        let author = Resolution { width: 317, height: 179 };
+        let sampled = Resolution { width: 159, height: 90 };
+        let par = mondrian_core::SampleAspectRatio::new(4, 3).unwrap();
+        let space = WorkingColorSpace::LinearRec2020;
+        let metadata = rasterizer
+            .metadata_with_admission(&title, author, 0.2, sampled, space, par, |bytes| {
+                assert_eq!(bytes, 0, "geometry cannot lend or allocate working pixels");
+                Ok::<_, BasicTitleRasterError>(())
+            })
+            .unwrap();
+        assert!(
+            rasterizer.cache.is_empty(),
+            "metadata creates no raster-cache entry"
+        );
+        assert_eq!(rasterizer.cache_bytes, 0);
+        let origin = metadata.sampled_origin();
+        assert!(
+            origin.iter().any(|value| *value < 0)
+                || i64::from(origin[0]) + i64::from(metadata.extent().width())
+                    > i64::from(sampled.width)
+                || i64::from(origin[1]) + i64::from(metadata.extent().height())
+                    > i64::from(sampled.height),
+            "retain actual ink outside the canvas: {metadata:?}"
+        );
+        let request = basic_title_raster_request_identity(&title, author, 0.2, sampled, space, par);
+        assert!(metadata.matches_request(request));
+        let mut pixel_bytes = 0;
+        let raster = rasterizer
+            .rasterize_with_admission(&title, author, 0.2, sampled, space, par, |bytes| {
+                pixel_bytes = bytes;
+                Ok::<_, BasicTitleRasterError>(())
+            })
+            .unwrap();
+        assert!(pixel_bytes > 0);
+        assert_eq!(metadata, raster.metadata());
+        assert_eq!(
+            BasicTitleImageDomain::from_metadata([metadata]).unwrap(),
+            BasicTitleImageDomain::from_rasters([&raster]).unwrap()
+        );
+        let cached = rasterizer
+            .metadata_with_admission(&title, author, 0.2, sampled, space, par, |bytes| {
+                assert_eq!(bytes, 0, "cached metadata does not lend its pixel Arc");
+                Ok::<_, BasicTitleRasterError>(())
+            })
+            .unwrap();
+        assert_eq!(metadata, cached);
+        let mut changed = title.clone();
+        changed.fill.a = 0.25;
+        assert!(
+            !metadata.matches_request(basic_title_raster_request_identity(
+                &changed, author, 0.2, sampled, space, par
+            ))
+        );
+    }
+
+    #[test]
+    fn title_metadata_preserves_typed_refusal_before_font_work() {
+        #[derive(Debug, PartialEq)]
+        enum Refusal {
+            Raster,
+            Canceled,
+        }
+        impl From<BasicTitleRasterError> for Refusal {
+            fn from(_: BasicTitleRasterError) -> Self {
+                Self::Raster
+            }
+        }
+        let mut rasterizer = BasicTitleRasterizer::new();
+        let result = rasterizer.metadata_with_admission(
+            &evaluated("Canceled geometry"),
+            Resolution::FHD,
+            0.2,
+            Resolution::HD,
+            WorkingColorSpace::LinearRec709,
+            mondrian_core::SampleAspectRatio::SQUARE,
+            |bytes| {
+                assert_eq!(bytes, 0);
+                Err::<(), _>(Refusal::Canceled)
+            },
+        );
+        assert_eq!(result.unwrap_err(), Refusal::Canceled);
+        assert!(rasterizer.font_system.is_none());
+        assert_eq!(rasterizer.retained_cache_bytes(), 0);
+    }
+
+    #[test]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn platform_default_title_renders_authored_chinese_without_undeclared_fallback() {
         let mut rasterizer = BasicTitleRasterizer::new();
@@ -1222,6 +1530,84 @@ mod tests {
         );
         assert!(output.frame.rgba_f32().data.iter().any(|pixel| pixel[3] > 0.0));
         assert!(!output.diagnostics.cache_hit);
+    }
+
+    #[test]
+    fn title_crop_origin_tracks_canvas_alignment_without_changing_source_pixels() {
+        let mut rasterizer = BasicTitleRasterizer::new();
+        let mut title = evaluated("Glyph");
+        title.font_size = 32.0;
+        title.fill = mondrian_core::Color { r: 1.0, g: 0.25, b: 0.5, a: 0.75 };
+        title.horizontal_align = BasicTitleHorizontalAlign::Right;
+        title.vertical_align = BasicTitleVerticalAlign::Top;
+        let first_canvas = Resolution { width: 512, height: 96 };
+        let shift = 127;
+        let second_canvas = Resolution { width: first_canvas.width + shift, ..first_canvas };
+        let mut render = |canvas| {
+            rasterizer
+                .rasterize(
+                    &title,
+                    canvas,
+                    0.0,
+                    canvas,
+                    WorkingColorSpace::LinearRec709,
+                    mondrian_core::SampleAspectRatio::SQUARE,
+                )
+                .unwrap()
+        };
+        let first = render(first_canvas);
+        let second = render(second_canvas);
+        let again = render(first_canvas);
+        assert_eq!(
+            second.sampled_origin()[0] - first.sampled_origin()[0],
+            shift as i32
+        );
+        assert_eq!(second.sampled_origin()[1], first.sampled_origin()[1]);
+        assert_eq!(
+            second.frame().rgba_f32().data,
+            first.frame().rgba_f32().data
+        );
+        assert_eq!(again.sampled_origin(), first.sampled_origin());
+        assert_eq!(
+            again.sampled_source_to_author(),
+            first.sampled_source_to_author()
+        );
+        assert!(again.diagnostics().cache_hit);
+    }
+
+    #[test]
+    fn title_crop_retains_visible_glyph_pixels_outside_the_author_canvas() {
+        let mut rasterizer = BasicTitleRasterizer::new();
+        let mut title = evaluated(&"Mondrian ".repeat(16));
+        title.font_size = 48.0;
+        title.fill = mondrian_core::Color { r: 1.0, g: 0.25, b: 0.5, a: 0.75 };
+        title.horizontal_align = BasicTitleHorizontalAlign::Left;
+        title.vertical_align = BasicTitleVerticalAlign::Top;
+        let canvas = Resolution { width: 32, height: 24 };
+        let raster = rasterizer
+            .rasterize(
+                &title,
+                canvas,
+                0.0,
+                canvas,
+                WorkingColorSpace::LinearRec709,
+                mondrian_core::SampleAspectRatio::SQUARE,
+            )
+            .unwrap();
+        let source = raster.frame().rgba_f32();
+        let origin = raster.sampled_origin();
+        assert!(
+            source.data.iter().enumerate().any(|(index, pixel)| {
+                let x = i64::from(origin[0]) + (index % source.width as usize) as i64;
+                let y = i64::from(origin[1]) + (index / source.width as usize) as i64;
+                pixel[3] > 0.0
+                    && (x < 0
+                        || y < 0
+                        || x >= i64::from(canvas.width)
+                        || y >= i64::from(canvas.height))
+            }),
+            "cropping to the canvas would discard glyphs that a later Clip transform can reveal"
+        );
     }
 
     #[test]
@@ -1286,6 +1672,7 @@ mod tests {
         assert!(!second.diagnostics().cache_hit);
         assert!(again.diagnostics().cache_hit);
         assert_eq!(again.identity(), first.identity());
+        assert_eq!(again.sampled_origin(), first.sampled_origin());
         assert_eq!(again.frame.rgba_f32().sampling, expected);
         assert_ne!(
             basic_title_raster_request_identity(
@@ -1377,6 +1764,71 @@ mod tests {
             error,
             BasicTitleRasterError::PreparedFontByteBudgetExceeded { limit: 0, .. }
         ));
+    }
+
+    #[test]
+    fn consumer_admission_preserves_typed_refusal_cropped_pixels_and_shared_cache() {
+        #[derive(Debug)]
+        enum SourceError {
+            Raster(BasicTitleRasterError),
+            Canceled,
+        }
+        impl From<BasicTitleRasterError> for SourceError {
+            fn from(error: BasicTitleRasterError) -> Self {
+                Self::Raster(error)
+            }
+        }
+        let mut title = evaluated("Admission");
+        title.font_size = 37.0;
+        let author = Resolution { width: 517, height: 283 };
+        let sampled = Resolution { width: 259, height: 142 };
+        let margin = 0.2;
+        let space = WorkingColorSpace::LinearRec709;
+        let par = mondrian_core::SampleAspectRatio::SQUARE;
+        let expected = BasicTitleRasterizer::new()
+            .rasterize(&title, author, margin, sampled, space, par)
+            .unwrap();
+        for warm in [false, true] {
+            let mut rasterizer = BasicTitleRasterizer::new();
+            let cached = warm.then(|| {
+                rasterizer.rasterize(&title, author, margin, sampled, space, par).unwrap()
+            });
+            let previous_cache_bytes = rasterizer.cache_bytes;
+            let mut requested = Vec::new();
+            let error = rasterizer
+                .rasterize_with_admission(&title, author, margin, sampled, space, par, |bytes| {
+                    requested.push(bytes);
+                    Err(SourceError::Canceled)
+                })
+                .unwrap_err();
+            match error {
+                SourceError::Canceled => {}
+                SourceError::Raster(error) => panic!("unexpected producer failure: {error}"),
+            }
+            assert_eq!(requested, [expected.retained_bytes()]);
+            assert_eq!(
+                rasterizer.cache_bytes, previous_cache_bytes,
+                "refusal must not publish new raster pixels"
+            );
+            let actual = rasterizer
+                .rasterize_with_admission(&title, author, margin, sampled, space, par, |bytes| {
+                    assert_eq!(bytes, expected.retained_bytes());
+                    Ok::<(), SourceError>(())
+                })
+                .unwrap();
+            assert_eq!(actual.frame(), expected.frame());
+            assert_eq!(
+                actual.sampled_source_to_author(),
+                expected.sampled_source_to_author()
+            );
+            assert_eq!(actual.identity(), expected.identity());
+            if let Some(cached) = cached {
+                assert!(
+                    actual.frame().shares_storage_with(cached.frame()),
+                    "a cache hit lends the original immutable pixels"
+                );
+            }
+        }
     }
 
     #[test]

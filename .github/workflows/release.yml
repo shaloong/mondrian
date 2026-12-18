@@ -187,7 +187,7 @@ jobs:
             nasm libx264-dev libx265-dev libaom-dev libdav1d-dev \
             libopenjp2-7-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev \
             libass-dev libssl-dev zlib1g-dev \
-            libasound2-dev pkg-config patchelf pax-utils
+            libasound2-dev libegl-dev libgl-dev pkg-config patchelf pax-utils
           ffmpeg_prefix="$RUNNER_TEMP/mondrian-ffmpeg"
           bash scripts/build-linux-ffmpeg.sh "$RUNNER_TEMP/mondrian-ffmpeg-build" "$ffmpeg_prefix" 2
           echo "MONDRIAN_FFMPEG_SOURCE_DIR=$ffmpeg_prefix/share/mondrian-ffmpeg-source" >> "$GITHUB_ENV"
@@ -435,6 +435,10 @@ jobs:
 
           # 将主程序与 FFmpeg 运行时 DLL 打包到同一目录，确保开箱即用。
           Copy-Item $env:BIN_PATH -Destination $stageDir -Force
+          $audioWorker = Join-Path (Split-Path -Parent $env:BIN_PATH) 'mondrian-audio-worker.exe'
+          Copy-Item -LiteralPath $audioWorker -Destination $stageDir -ErrorAction Stop
+          $openfxWorker = Join-Path (Split-Path -Parent $env:BIN_PATH) 'mondrian-openfx-worker.exe'
+          Copy-Item -LiteralPath $openfxWorker -Destination $stageDir -ErrorAction Stop
           $dllSource = 'C:\vcpkg\installed\x64-windows\bin'
           $toolSource = 'C:\vcpkg\installed\x64-windows\tools\ffmpeg'
           $dlls = Get-ChildItem -Path $dllSource -Filter '*.dll' -ErrorAction Stop
@@ -496,6 +500,8 @@ jobs:
           stage_dir="$PACKAGE_NAME"
           mkdir -p "$stage_dir/lib"
           cp "$BIN_PATH" "$stage_dir/mondrian"
+          cp "$(dirname "$BIN_PATH")/mondrian-audio-worker" "$stage_dir/mondrian-audio-worker"
+          cp "$(dirname "$BIN_PATH")/mondrian-openfx-worker" "$stage_dir/mondrian-openfx-worker"
           cp -L "$(command -v ffmpeg)" "$stage_dir/ffmpeg"
           cp -L "$(command -v ffprobe)" "$stage_dir/ffprobe"
           cp LICENSE "$stage_dir/LICENSE"
@@ -503,7 +509,9 @@ jobs:
           cp RELEASE_PROVENANCE.json "$stage_dir/RELEASE_PROVENANCE.json"
           cp -R "$MONDRIAN_FFMPEG_SOURCE_DIR" "$stage_dir/FFMPEG_SOURCE"
 
-          for executable in "$stage_dir/mondrian" "$stage_dir/ffmpeg" "$stage_dir/ffprobe"; do
+          for executable in "$stage_dir/mondrian" "$stage_dir/mondrian-audio-worker" \
+              "$stage_dir/mondrian-openfx-worker" \
+              "$stage_dir/ffmpeg" "$stage_dir/ffprobe"; do
             while IFS= read -r dependency; do
               [ -f "$dependency" ] || continue
               [ "$dependency" = "$executable" ] && continue
@@ -528,7 +536,9 @@ jobs:
           # closure resolves back into this staged package.
           unset LD_LIBRARY_PATH LD_PRELOAD
           stage_root="$(realpath "$stage_dir")"
-          for executable in "$stage_dir/mondrian" "$stage_dir/ffmpeg" "$stage_dir/ffprobe"; do
+          for executable in "$stage_dir/mondrian" "$stage_dir/mondrian-audio-worker" \
+              "$stage_dir/mondrian-openfx-worker" \
+              "$stage_dir/ffmpeg" "$stage_dir/ffprobe"; do
             if ldd "$executable" | grep -q 'not found'; then
               ldd "$executable"
               exit 1

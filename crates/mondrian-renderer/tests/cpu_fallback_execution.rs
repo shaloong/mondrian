@@ -142,6 +142,7 @@ fn preview_export_cpu_seam_proves_parallel_simd_reuse_and_owned_adjustment() {
         &[
             media(&green, 1.0),
             TimelineCompositeElement::Adjustment(TimelineAdjustmentLayer {
+                processor_input_plan: None,
                 effect_graph: adjustment_graph(),
                 opacity: 0.75,
                 blend_policy: mondrian_effects::EffectPassBlendPolicy::Blend(BlendMode::Normal),

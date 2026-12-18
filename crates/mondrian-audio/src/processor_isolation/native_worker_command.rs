@@ -2,6 +2,9 @@
 //! Inline native adapters use it directly; native objects stay with the sole
 //! owner dispatcher. This module adds no reader thread or editor authority.
 
+#[cfg(test)]
+use crate::processor_isolation::protocol::TEST_VERSION_BYTES as V;
+
 use super::native_configuration_seed_wire::{self as seed_wire, DecodedStage};
 use super::native_configuration_wire::{self as control_wire, OwnedControlRequest};
 use super::protocol::{CommandKind, WorkerCommand};
@@ -12,14 +15,18 @@ use std::io::Read;
 pub(super) enum NativeCommand {
     Plain(WorkerCommand),
     Configuration(OwnedControlRequest),
-    StageClapAudioInputBuffers(super::ClapAudioInputBufferRequest),
-    StageClapAudioInputMapping(super::clap_audio_input_mapping::wire::OwnedRequest),
+    StageNativeAudioPortBuffers(super::NativeAudioPortBufferRequest),
+    StageClapNoteInputs(super::NativeClapNoteInputProposal, usize),
+    StageNativeAudioPortMapping(super::native_audio_port_mapping::wire::OwnedRequest),
     StageSeed(DecodedStage),
     CommitSeed(NativeConfigurationSeedTicket),
     BindObject(crate::NativeAudioObjectBindRequest),
     QueryParameter(crate::NativeAudioObjectBindRequest, u32),
+    QueryPortNames(crate::NativeAudioObjectBindRequest, u64),
     PollObservations(crate::NativeAudioObservationConsumption),
     EditorOpen(crate::NativeAudioEditorOpenRequest),
+    BeginEditorOpen(crate::NativeAudioEditorOpenRequest),
+    PollEditorOpen(crate::NativeAudioObjectBindRequest),
     EditorClose(crate::NativeAudioObjectBindRequest),
     AuthorStateEntry(super::native_audio_author_state_entry_wire::OwnedStateEntry),
 }
@@ -37,11 +44,11 @@ impl NativeCommand {
                     .map_err(|error| failed("configuration request capacity", error))?,
                 align_of::<Option<f64>>(),
             ),
-            Self::StageClapAudioInputMapping(request) => (request.path.capacity(), 1),
+            Self::StageNativeAudioPortMapping(request) => (request.path.capacity(), 1),
             Self::StageSeed(DecodedStage::Owned(seed)) => {
                 (seed.configuration.capacity(), align_of::<u8>())
             }
-            Self::EditorOpen(request) => {
+            Self::EditorOpen(request) | Self::BeginEditorOpen(request) => {
                 let layout = request.owned_layout()?;
                 (layout.bytes, layout.alignment)
             }
@@ -49,7 +56,18 @@ impl NativeCommand {
                 let layout = request.owned_layout();
                 (layout.bytes, layout.alignment)
             }
-            _ => (0, 1),
+            // New commands must explicitly account for any out-of-line owner.
+            Self::Plain(_)
+            | Self::StageNativeAudioPortBuffers(_)
+            | Self::StageClapNoteInputs(..)
+            | Self::StageSeed(DecodedStage::Refused(_))
+            | Self::CommitSeed(_)
+            | Self::BindObject(_)
+            | Self::QueryParameter(..)
+            | Self::QueryPortNames(..)
+            | Self::PollObservations(_)
+            | Self::PollEditorOpen(_)
+            | Self::EditorClose(_) => (0, 1),
         };
         Ok(crate::NativeHostBufferLayout { bytes, alignment })
     }
@@ -65,15 +83,18 @@ pub(super) fn decode(
         CommandKind::ServiceConfiguration => control_wire::read_request(stream, parameter_lanes)
             .map(NativeCommand::Configuration)
             .map_err(|error| failed("configuration request", error)),
-        CommandKind::StageClapAudioInputBuffers => {
-            super::clap_audio_input_buffers::wire::read_request(stream)
-                .map(NativeCommand::StageClapAudioInputBuffers)
-                .map_err(|error| failed("CLAP input buffer stage request", error))
+        CommandKind::StageClapNoteInputs => control_wire::read_note_stage_request(stream)
+            .map(|(proposal, grant)| NativeCommand::StageClapNoteInputs(proposal, grant))
+            .map_err(|error| failed("CLAP Note stage request", error)),
+        CommandKind::StageNativeAudioPortBuffers => {
+            super::clap_audio_port_buffers::wire::read_request(stream)
+                .map(NativeCommand::StageNativeAudioPortBuffers)
+                .map_err(|error| failed("native port buffer stage request", error))
         }
-        CommandKind::StageClapAudioInputMapping => {
-            super::clap_audio_input_mapping::wire::read_request(stream)
-                .map(NativeCommand::StageClapAudioInputMapping)
-                .map_err(|error| failed("CLAP input mapping request", error))
+        CommandKind::StageNativeAudioPortMapping => {
+            super::native_audio_port_mapping::wire::read_request(stream)
+                .map(NativeCommand::StageNativeAudioPortMapping)
+                .map_err(|error| failed("native port mapping request", error))
         }
         CommandKind::StageConfigurationSeed => seed_wire::read_stage(stream)
             .map(NativeCommand::StageSeed)
@@ -89,6 +110,11 @@ pub(super) fn decode(
         CommandKind::BindNativeObject => super::native_audio_object_wire::read_bind_request(stream)
             .map(NativeCommand::BindObject)
             .map_err(|error| failed("native bind request", error)),
+        CommandKind::QueryPortNames => {
+            super::native_audio_port_names::query_wire::read_request(stream)
+                .map(|(binding, after)| NativeCommand::QueryPortNames(binding, after))
+                .map_err(|error| failed("native input names query request", error))
+        }
         CommandKind::QueryParameter => {
             super::native_audio_parameter_query_wire::read_request(stream)
                 .map(|(binding, id)| NativeCommand::QueryParameter(binding, id))
@@ -97,6 +123,17 @@ pub(super) fn decode(
         CommandKind::EditorOpen => super::native_audio_editor_wire::read_open_request(stream)
             .map(NativeCommand::EditorOpen)
             .map_err(|error| failed("native editor open request", error)),
+        CommandKind::BeginEditorOpen => super::native_audio_editor_wire::read_open_request(stream)
+            .map(NativeCommand::BeginEditorOpen)
+            .map_err(|error| failed("native deferred editor open request", error)),
+        CommandKind::BeginEditorOpenWithStaticParameters => {
+            super::native_audio_editor_wire::read_projected_open_request(stream)
+                .map(NativeCommand::BeginEditorOpen)
+                .map_err(|error| failed("native deferred projected editor open request", error))
+        }
+        CommandKind::PollEditorOpen => super::native_audio_object_wire::read_bind_request(stream)
+            .map(NativeCommand::PollEditorOpen)
+            .map_err(|error| failed("native deferred editor open poll", error)),
         CommandKind::EditorOpenWithStaticParameters => {
             super::native_audio_editor_wire::read_projected_open_request(stream)
                 .map(NativeCommand::EditorOpen)
@@ -175,6 +212,7 @@ mod inline_command_contracts {
             format: NativeConfigurationFormat::ClapState,
             configuration_bytes: bytes.len(),
             configuration_sha256: Sha256::digest(bytes).into(),
+            vst3_tuning_channels: None,
         }
     }
 
@@ -248,9 +286,7 @@ mod inline_command_contracts {
         paired_socket(|parent, child| {
             let bytes = [3, 5, 7];
             let seed = ticket(&bytes);
-            for version in [
-                8_u32, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26,
-            ] {
+            for version in crate::processor_isolation::protocol::unsupported_protocol_versions() {
                 let mut old = Vec::new();
                 header(1).write_to(&mut old).expect("one complete old command");
                 old[4..8].copy_from_slice(&version.to_le_bytes());
@@ -267,7 +303,7 @@ mod inline_command_contracts {
                 command.write_to(&mut wire).expect("existing command codec");
                 assert_eq!(
                     &wire[4..12],
-                    &[25, 0, 0, 0, tag as u8, 0, 0, 0],
+                    &[V[0], V[1], V[2], V[3], tag as u8, 0, 0, 0],
                     "independent version/tag contract"
                 );
                 use std::io::Write;
@@ -321,18 +357,25 @@ mod inline_command_contracts {
                         assert_eq!(observed, seed);
                     }
                     NativeCommand::StageSeed(_) => panic!("admitted body cannot become refusal"),
-                    NativeCommand::StageClapAudioInputBuffers(_)
-                    | NativeCommand::StageClapAudioInputMapping(_) => {
+                    NativeCommand::StageNativeAudioPortBuffers(_)
+                    | NativeCommand::StageNativeAudioPortMapping(_)
+                    | NativeCommand::StageClapNoteInputs(_, _) => {
                         panic!("old tag cannot become input buffer staging")
                     }
                     NativeCommand::BindObject(_) => panic!("old tag cannot decode as bind object"),
                     NativeCommand::QueryParameter(_, _) => {
                         panic!("old tag cannot decode as parameter query")
                     }
+                    NativeCommand::QueryPortNames(_, _) => {
+                        panic!("old tag cannot decode as input names query")
+                    }
                     NativeCommand::AuthorStateEntry(_) => {
                         panic!("old command cannot become state-entry")
                     }
-                    NativeCommand::EditorOpen(_) | NativeCommand::EditorClose(_) => {
+                    NativeCommand::EditorOpen(_)
+                    | NativeCommand::EditorClose(_)
+                    | NativeCommand::BeginEditorOpen(_)
+                    | NativeCommand::PollEditorOpen(_) => {
                         panic!("old tag cannot decode as editor control")
                     }
                     NativeCommand::PollObservations(_) => {

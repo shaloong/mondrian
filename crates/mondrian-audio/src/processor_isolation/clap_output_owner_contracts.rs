@@ -22,6 +22,7 @@ fn parameters() -> Vec<ClapParameterDescriptor> {
             enumeration: false,
             read_only,
             hidden: false,
+            per_note_modulation: false,
         })
         .collect()
 }
@@ -204,6 +205,48 @@ fn clap_output_owner_rejects_unknown_pervoice_modulation_invalid_values_and_keep
     assert!(owner.refused(ClapOutputRefusal::UnknownParameter));
     assert!(owner.refused(ClapOutputRefusal::InvalidValue));
     assert_eq!(owner.events().len(), 1);
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+#[test]
+fn clap_addressed_output_refusal_stays_separate_from_scalar_exchange() {
+    let source =
+        std::sync::Arc::new(super::super::clap_parameter_source::ClapParameterSource::new());
+    let mut owner = ClapOutputEvents::new(&parameters(), source.clone()).unwrap();
+    let before = source.snapshot();
+
+    {
+        let mut writer = owner.writer(process_origin(0)).unwrap();
+        let mut output = writer.as_output();
+        for address in [
+            Pckn::new(0u16, 0u16, 0u16, 0u32),
+            Pckn::new(0u16, 3u16, 60u16, 4u32),
+        ] {
+            let addressed = ParamValueEvent::new(0, ClapId::new(17), address, 0.25);
+            assert!(output.try_push(addressed).is_err());
+        }
+    }
+
+    assert!(owner.refused(ClapOutputRefusal::PerVoiceParameter));
+    assert!(!owner.has_scalar_output_refusals());
+    assert!(owner.events().is_empty());
+    assert_eq!(source.snapshot(), before);
+
+    {
+        let mut writer = owner.writer(process_origin(4)).unwrap();
+        let mut output = writer.as_output();
+        let invalid = ParamValueEvent::new(
+            0,
+            ClapId::new(17),
+            Pckn::new(0u16, 16u16, 60u16, 4u32),
+            0.25,
+        );
+        assert!(output.try_push(invalid).is_err());
+    }
+
+    assert!(owner.refused(ClapOutputRefusal::InvalidParameterAddress));
+    assert!(owner.has_scalar_output_refusals());
+    assert!(owner.events().is_empty());
 }
 
 #[test]

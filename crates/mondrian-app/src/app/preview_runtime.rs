@@ -45,8 +45,8 @@ use crate::app::preview_cpu_execution::{
     PreviewCpuExecutionDurations, PreviewWorkingCompositeOutput,
 };
 use crate::app::preview_cpu_fallback_task::{
-    PreviewCpuFallbackRequest, PreviewCpuFallbackResult, PreviewCpuFallbackSubmission,
-    PreviewCpuFallbackTask,
+    PreviewCpuFallbackCompletion, PreviewCpuFallbackRequest, PreviewCpuFallbackResult,
+    PreviewCpuFallbackSubmission, PreviewCpuFallbackTask, PreviewCpuOutputTarget,
 };
 use crate::app::preview_decode_residency::{
     PreviewDecodeResidencyCoordinator, PreviewDecodeResidencyFamily,
@@ -357,12 +357,14 @@ pub struct PreviewProductionRuntime<O: Clone> {
     applied_resource_decision:
         Cell<Option<crate::app::execution_resource_coordination::PreviewExecutionDecision>>,
     applied_resource_trim: Cell<crate::app::execution_resource_coordination::ResourceTrimRequest>,
+    effect_frontier_device: RefCell<Option<mondrian_renderer::NativeEffectFrontier>>,
     heterogeneous_effect_decision: Cell<
         crate::app::execution_resource_coordination::PreviewHeterogeneousEffectExecutionDecision,
     >,
     scheduler: MediaPreviewScheduler,
     title_task: RefCell<PreviewTitleTask>,
     visual_execution: Option<VisualExecutionTask>,
+    viewer_edit_confirmation: Cell<Option<super::preview_viewer_overlay::ViewerEditConfirmation>>,
     visual_execution_start_failure: Option<String>,
     visual_execution_health_failed: Cell<bool>,
     cpu_fallback_task: Option<PreviewCpuFallbackTask>,
@@ -389,8 +391,15 @@ pub struct PreviewProductionRuntime<O: Clone> {
         RefCell<Vec<super::preview_processor_sources::PreviewProcessorSourceRequest>>,
     current_processor_feedback_scope:
         Cell<Option<super::preview_processor_feedback::PreviewProcessorFeedbackScope>>,
+    // Candidate selection can drain a prefix completion before the App poll.
+    pending_visual_progress_end:
+        Cell<Option<super::preview_processor_feedback::PreviewProcessorFeedbackScope>>,
     pending_processor_feedback:
         RefCell<Option<super::preview_processor_feedback::PreviewProcessorFeedbackUpdate>>,
+    // One accepted preparation completion can precede a different current
+    // composition scope. Keep its actual receipts until the same Viewer poll.
+    completed_preparation_feedback:
+        RefCell<Option<Box<super::preview_processor_feedback::PreviewProcessorFeedbackUpdate>>>,
     media_execution_failures: RefCell<HashMap<MediaPreviewKey, (u64, MediaPreviewFailureReason)>>,
     media_worker_start_failure: Option<String>,
     media_worker_health_failed: Cell<bool>,
@@ -400,6 +409,7 @@ pub struct PreviewProductionRuntime<O: Clone> {
     visual_program_authoring_session: Cell<Option<AuthoringSessionId>>,
     visual_programs: RefCell<mondrian_renderer::PreparedVisualProgramCache>,
     future_media_window: RefCell<request_scheduler::FutureMediaWindowCache>,
+    still_affinity: RefCell<request_scheduler::StillDemandAffinity>,
     visual_dependencies: PreviewVisualDependencyObserver,
     visual_dependency_health_failed: Cell<bool>,
     scratch: RefCell<TimelineCompositeScratch>,
@@ -443,11 +453,12 @@ pub(crate) enum PreviewPresentationCarrier {
 impl<O: Clone> PreviewProductionRuntime<O> {
     /// A Root section-backed projection. This cannot manufacture native owners,
     /// current author snapshots or a GUI claim from an author display address.
+    /// Returns whether this change retired the paused picture generation.
     pub(crate) fn set_native_visual_gui_registry(
         &self,
         registry: Arc<super::preview_native_gui::PreviewNativeGuiRegistry>,
         active_panel: bool,
-    ) {
+    ) -> bool {
         registry.set_panel_active(active_panel);
         let revision = registry.revision();
         let changed_owner = self
@@ -461,11 +472,13 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         if changed && let Some(task) = &self.visual_execution {
             task.reconcile_native_guis();
         }
-        if changed && !self.transport_playing.get() {
+        let replaced_still_generation = changed && !self.transport_playing.get();
+        if replaced_still_generation {
             self.invalidate_preview_generation();
             self.pending_native_visual_gui_refresh.set(active_panel.then_some(revision));
             self.work_notifier.retry_became_actionable();
         }
+        replaced_still_generation
     }
 
     fn native_visual_gui_work(
@@ -583,14 +596,33 @@ impl<O: Clone> PreviewProductionRuntime<O> {
     }
 
     fn retire_cpu_fallback_pending(&self) {
-        let pending = self.cpu_fallback_in_flight.borrow_mut().take();
-        if let Some(pending) = pending
-            && pending.completed
-            && !pending.attempt.reusable
-        {
-            self.frame_store
-                .borrow_mut()
-                .detach_viewer_working_frame(&pending.attempt.output_key);
+        self.stop_cpu_fallback_pending(None);
+    }
+
+    fn stop_cpu_fallback_pending(
+        &self,
+        replacement: Option<&super::preview_cpu_fallback_task::PreviewCpuFallbackAttempt>,
+    ) {
+        let Some(pending) = self.cpu_fallback_in_flight.borrow_mut().take() else {
+            return;
+        };
+        let old = &pending.attempt;
+        if replacement.is_some_and(|next| {
+            old.generation == next.generation
+                && old.epoch == next.epoch
+                && old.target == next.target
+                && old.intent.quality_revision == next.intent.quality_revision
+                && old.intent.frame != next.intent.frame
+                && old.semantic_key.sequence_id == next.semantic_key.sequence_id
+                && (old.semantic_key.width, old.semantic_key.height)
+                    == (next.semantic_key.width, next.semantic_key.height)
+        }) {
+            pending.cancellation.replace_frame();
+        } else {
+            pending.cancellation.cancel();
+        }
+        if pending.completion.is_some() && !pending.attempt.reusable {
+            self.frame_store.borrow_mut().forget_viewer_frame(&pending.attempt.output_key);
         }
     }
 
@@ -613,6 +645,24 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             .execution_scale(snapshot.transport().runtime_scale())
     }
 
+    fn viewer_cpu_fallback_display_unavailability(
+        &self,
+        snapshot: &PreviewExecutionSnapshot<'_>,
+    ) -> Option<PreviewUnavailability> {
+        if snapshot.viewer_display() == &mondrian_core::DisplayManagementPolicy::default() {
+            return None;
+        }
+        let blocker = PreviewGpuOutputBlocker::UnsupportedFeature {
+            feature: "cpu_viewer_display_policy_carrier".to_owned(),
+            reason: "bounded CPU Viewer fallback uses the fixed sRGB UI atlas and cannot execute a non-default monitor/HDR/ICC policy".to_owned(),
+        };
+        self.record_preview_gpu_output_blocker(&blocker);
+        Some(PreviewUnavailability::blocked(
+            PreviewOutputStage::DisplayContract,
+            blocker.description(),
+        ))
+    }
+
     fn schedule_cpu_fallback(
         &self,
         snapshot: &PreviewExecutionSnapshot<'_>,
@@ -623,7 +673,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         target: super::preview_cpu_fallback_task::PreviewCpuOutputTarget,
     ) -> PreviewGpuFrameState {
         use super::preview_cpu_fallback_task::{
-            PreviewCpuFallbackAttempt, PreviewCpuFallbackPending, PreviewCpuOutputTarget,
+            PreviewCpuFallbackAttempt, PreviewCpuFallbackPending,
         };
         let semantic_key = match target {
             PreviewCpuOutputTarget::Raster => &resolved.cpu_cache_key,
@@ -643,7 +693,8 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         }
         let ready = match target {
             PreviewCpuOutputTarget::Raster => {
-                self.frame_store.borrow_mut().viewer_frame(semantic_key).is_some()
+                resolved.cache_reusable
+                    && self.frame_store.borrow_mut().viewer_frame(semantic_key).is_some()
             }
             PreviewCpuOutputTarget::WorkingGpu => {
                 resolved.cache_reusable
@@ -657,6 +708,9 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                 PreviewGpuFrameState::Loading
             };
         }
+        self.cpu_fallback_failure
+            .borrow_mut()
+            .take_if(|(_, reason)| reason.retry_is_ready());
         if let Some((_, reason)) = self
             .cpu_fallback_failure
             .borrow()
@@ -664,7 +718,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             .filter(|(key, _)| key == semantic_key)
         {
             return self.unavailable_gpu_candidate_with_retention(
-                if reason.blocked.is_some() {
+                if reason.blocked.is_some() || reason.native_wait.is_some() {
                     PreviewUnavailability::blocked(
                         PreviewOutputStage::TimelineComposite,
                         reason.detail.clone(),
@@ -678,6 +732,45 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                 preserve_current_output,
             );
         }
+        // Polls on either side of a clock tick can otherwise start a native
+        // render just before a different current frame takes the CPU slot.
+        if snapshot.transport().should_defer_successor_cpu_work() {
+            return PreviewGpuFrameState::Loading;
+        }
+        let source_policy = self.media_source_work_policy(snapshot);
+        let speculative = snapshot.transport().is_speculative_preparation();
+        // A new job would fail its first worker checkpoint, but admission
+        // would already have displaced the owner of a different picture.
+        // Keep ready hits and matching jobs above authoritative.
+        if source_policy.demand_identity.is_some()
+            && self.report_expired_cpu_demand(snapshot.transport(), Instant::now())
+        {
+            return PreviewGpuFrameState::Loading;
+        }
+        if speculative && source_policy.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            // Ticketless CPU work has no current-frame delivery to carry a
+            // late result. Report the original work horizon before retrying.
+            return self.unavailable_gpu_candidate_with_retention(
+                PreviewUnavailability::stopped(
+                    PreviewOutputStage::TimelineComposite,
+                    "CPU fallback missed its original preparation deadline",
+                ),
+                preserve_current_output,
+            );
+        }
+        if speculative
+            && self.cpu_fallback_in_flight.borrow().as_ref().is_some_and(|pending| {
+                pending.attempt.generation == generation
+                    && pending.attempt.epoch == epoch
+                    && (!pending.attempt.speculative || pending.completion.is_none())
+            })
+        {
+            // Queue space does not release active work's source replies or a
+            // current frame's completion. Only a current demand may interrupt
+            // an unrelated speculative attempt.
+            return PreviewGpuFrameState::Loading;
+        }
         let Some(task) = self.cpu_fallback_task.as_ref() else {
             return self.unavailable_gpu_candidate_with_retention(
                 PreviewUnavailability::failed(
@@ -689,14 +782,17 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                 preserve_current_output,
             );
         };
-        let cached_working = resolved
-            .cache_reusable
-            .then(|| {
+        let cached_working =
+            resolved.working.as_ref().map(|owned| (**owned).clone()).or_else(|| {
                 resolved
-                    .render_cache_identity
-                    .and_then(|identity| self.timeline_render_cache.borrow().ready_frame(identity))
-            })
-            .flatten();
+                    .cache_reusable
+                    .then(|| {
+                        resolved.render_cache_identity.and_then(|identity| {
+                            self.timeline_render_cache.borrow().ready_frame(identity)
+                        })
+                    })
+                    .flatten()
+            });
         if let Err(error) = self.scratch.borrow().admit_cpu_active_working_set(
             resolved.cpu_materialization_active_bytes,
             mondrian_renderer::TimelineCpuCompositePrecision::Float32,
@@ -737,6 +833,10 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             None
         };
         let (output_key, candidate_id) = match target {
+            PreviewCpuOutputTarget::Raster if !resolved.cache_reusable => {
+                let id = self.execution.borrow_mut().issue_candidate_id();
+                (semantic_key.with_execution_nonce(id), Some(id))
+            }
             PreviewCpuOutputTarget::Raster => (semantic_key.clone(), None),
             PreviewCpuOutputTarget::WorkingGpu => {
                 let id = self.execution.borrow_mut().issue_candidate_id();
@@ -762,23 +862,36 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             target,
             candidate_id,
             reusable: resolved.cache_reusable,
+            speculative,
         };
+        // Retiring the tracked slot cancels this attempt without invalidating
+        // its replacement, other Preview workers, or the execution generation.
+        let cancellation = mondrian_core::ExecutionCancellationToken::new();
         let request = PreviewCpuFallbackRequest {
-            source_work: Some(
-                super::preview_processor_sources::PreviewProcessorSourceWork::from_elements(
-                    self.media_source_work_policy(snapshot),
-                    &resolved.elements,
-                ),
+            start_deadline: snapshot
+                .transport()
+                .demand()
+                .filter(|_| !snapshot.transport().is_priming())
+                .and_then(PreviewFrameDemandSnapshot::start_deadline),
+            source_work: Some(resolved.processor_source_work(source_policy)),
+            native_frame_authoring: (!snapshot.transport().is_speculative_preparation()
+                && (target == PreviewCpuOutputTarget::WorkingGpu || !resolved.cache_reusable))
+                .then(|| super::preview_execution::NativeFrameAuthoring::from_snapshot(snapshot))
+                .flatten(),
+            viewer_edit_confirmation: self.viewer_edit_confirmation_for(
+                snapshot,
+                super::preview_viewer_overlay::ViewerOverlayWorker::CpuFallback,
             ),
             attempt: Some(attempt.clone()),
             working_reservation,
             output_target: target,
-            native_gui_work: self.native_visual_gui_work(
-                snapshot,
-                resolved.cpu_cache_key.sequence_id,
-                scope,
-            ),
-            cancellation: self.execution.borrow().generation_cancellation(),
+            interactive_approximation: resolved.approximation.needs_root_cpu(),
+            native_gui_work: if resolved.approximation.is_interactive() {
+                None
+            } else {
+                self.native_visual_gui_work(snapshot, resolved.cpu_cache_key.sequence_id, scope)
+            },
+            cancellation: cancellation.clone(),
             cpu_materialization_active_bytes: resolved.cpu_materialization_active_bytes,
             cpu_working_set_grant: self.scratch.borrow().cpu_working_set_diagnostics().grant,
             effect_session_config: self
@@ -804,17 +917,23 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                 if !snapshot.transport().is_speculative_preparation() {
                     self.bind_current_processor_feedback_scope(scope);
                 }
-                self.pending_native_visual_gui_refresh.set(None);
-                self.retire_cpu_fallback_pending();
+                if !resolved.approximation.is_interactive() {
+                    self.pending_native_visual_gui_refresh.set(None);
+                }
+                self.stop_cpu_fallback_pending(Some(&attempt));
                 self.cpu_fallback_in_flight.borrow_mut().replace(PreviewCpuFallbackPending {
+                    deferred_stop: None,
                     attempt,
-                    completed: false,
-                    completed_resource: None,
+                    cancellation,
+                    completion: None,
                 });
                 self.execution.borrow_mut().set_pending(true);
                 PreviewGpuFrameState::Loading
             }
-            PreviewCpuFallbackSubmission::Busy => PreviewGpuFrameState::Loading,
+            PreviewCpuFallbackSubmission::Busy => {
+                self.execution.borrow_mut().set_pending(true);
+                PreviewGpuFrameState::Loading
+            }
             PreviewCpuFallbackSubmission::Disconnected => self
                 .unavailable_gpu_candidate_with_retention(
                     PreviewUnavailability::failed(
@@ -1351,9 +1470,9 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         let evaluation_us = app_duration_us(evaluation_started.elapsed());
         let resolved = match resolution {
             FrameResolutionOutcome::Ready(evaluation) => {
-                self.execution.borrow_mut().set_presentation_quality(
-                    resolved_preview_presentation_quality(&evaluation.elements),
-                );
+                self.execution
+                    .borrow_mut()
+                    .set_presentation_quality(evaluation.presentation_quality());
                 // The GPU output identity overlays the monitor adaptation on
                 // the evaluation's plan identity; the shared evaluation stays
                 // display-independent.
@@ -1435,18 +1554,14 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                         ),
                     );
                 }
-                ResolvedPlanView {
-                    sampling: evaluation.sampling,
-                    cpu_materialization_active_bytes: evaluation.cpu_materialization_active_bytes,
-                    elements: Arc::clone(&evaluation.elements),
+                ResolvedPlanView::from_evaluation(
+                    &evaluation,
                     cache_key,
-                    cpu_cache_key: evaluation
+                    evaluation
                         .output_key
                         .with_signal_monitoring(monitoring_tap, monitoring_settings),
                     cache_reusable,
-                    color_context: evaluation.color_context.clone(),
-                    render_cache_identity: evaluation.render_cache_identity,
-                }
+                )
             }
             FrameResolutionOutcome::Empty => {
                 if transport.is_lookahead_preparation() {
@@ -1541,17 +1656,9 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             }
         };
         if self.viewer_cpu_fallback_active.get() {
-            if snapshot.viewer_display() != &mondrian_core::DisplayManagementPolicy::default() {
-                let blocker = PreviewGpuOutputBlocker::UnsupportedFeature {
-                    feature: "cpu_viewer_display_policy_carrier".to_owned(),
-                    reason: "bounded CPU Viewer fallback uses the fixed sRGB UI atlas and cannot execute a non-default monitor/HDR/ICC policy".to_owned(),
-                };
-                self.record_preview_gpu_output_blocker(&blocker);
+            if let Some(reason) = self.viewer_cpu_fallback_display_unavailability(snapshot) {
                 self.scheduler.prune_obsolete();
-                return unavailable_gpu_candidate(PreviewUnavailability::blocked(
-                    PreviewOutputStage::DisplayContract,
-                    blocker.description(),
-                ));
+                return unavailable_gpu_candidate(reason);
             }
             let state = self.schedule_cpu_fallback(
                 snapshot,
@@ -1565,28 +1672,58 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             self.scheduler.prune_obsolete();
             return state;
         }
-        let mut media_residency_guards = resolved_preview_media_residency(&resolved.elements);
-        let completed_attempt = self
-            .cpu_fallback_in_flight
-            .borrow()
-            .as_ref()
-            .filter(|pending| {
-                pending.completed
-                    && pending.attempt.target
-                        == super::preview_cpu_fallback_task::PreviewCpuOutputTarget::WorkingGpu
+        let completed_attempt = {
+            let in_flight = self.cpu_fallback_in_flight.borrow();
+            let matching = in_flight.as_ref().filter(|pending| {
+                pending.attempt.target
+                    == super::preview_cpu_fallback_task::PreviewCpuOutputTarget::WorkingGpu
                     && pending.attempt.generation == generation
                     && pending.attempt.epoch == transport.epoch()
                     && pending.attempt.semantic_key == resolved.cache_key
                     && pending.attempt.intent == playback_intent
-            })
-            .map(|pending| pending.attempt.clone());
+            });
+            match matching {
+                Some(pending) if pending.completion.is_some() => Some(pending.attempt.clone()),
+                Some(_) => {
+                    // The exact candidate already selected the scalar route. Its
+                    // CPU owner will publish the working frame into this slot.
+                    drop(in_flight);
+                    self.schedule_media_prefetches(
+                        snapshot,
+                        proxy_demands,
+                        sequence,
+                        frame,
+                        width,
+                        height,
+                    );
+                    self.scheduler.prune_obsolete();
+                    return PreviewGpuFrameState::Loading;
+                }
+                None => None,
+            }
+        };
+        if let Some(attempt) = &completed_attempt
+            && self.defer_expired_cpu_preparation(attempt, transport, Instant::now())
+        {
+            return PreviewGpuFrameState::Loading;
+        }
+        let mut media_residency_guards = resolved_preview_media_residency(&resolved.elements);
+        let mut native_frame_origins = None;
         let owned_working = if let Some(attempt) = &completed_attempt {
             let frame = if attempt.reusable {
                 self.frame_store.borrow_mut().viewer_working_frame(&attempt.output_key)
             } else {
                 self.frame_store.borrow_mut().detach_viewer_working_frame(&attempt.output_key)
             };
-            self.cpu_fallback_in_flight.borrow_mut().take();
+            native_frame_origins =
+                self.cpu_fallback_in_flight.borrow_mut().take().and_then(|pending| {
+                    match pending.completion? {
+                        PreviewCpuFallbackCompletion::WorkingGpu { native_frames, .. } => {
+                            native_frames
+                        }
+                        PreviewCpuFallbackCompletion::Raster { .. } => None,
+                    }
+                });
             if frame.is_none() {
                 return self.unavailable_gpu_candidate_with_retention(
                     PreviewUnavailability::failed(
@@ -1597,6 +1734,8 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                 );
             }
             frame
+        } else if let Some(working) = &resolved.working {
+            Some(working.clone())
         } else if resolved.cache_reusable {
             self.frame_store.borrow_mut().viewer_working_frame(&resolved.cache_key)
         } else {
@@ -1652,6 +1791,18 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     }
                 }
             };
+        let owned_working = match owned_working
+            .map(|owned| self.frame_store.borrow_mut().prepare_working_for_presentation(owned))
+            .transpose()
+        {
+            Ok(owned) => owned,
+            Err(reason) => {
+                return self.unavailable_gpu_candidate_with_retention(
+                    reason,
+                    transport.is_speculative_preparation(),
+                );
+            }
+        };
         if owned_working.is_some() {
             media_residency_guards.clear();
         }
@@ -1675,6 +1826,10 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                 Some(owned) => gpu_layer_for_cached_working((**owned).clone(), &mut scratch)
                     .map(|layer| PreparedPreviewViewerGpuLayers::Ordinary { layers: vec![layer] })
                     .map_err(|reason| (Some(reason), format!("cached working frame: {reason:?}"))),
+                None if resolved.approximation.needs_root_cpu() => Err((
+                    Some(GpuCompositingBlockerReason::EffectRequiresCpu),
+                    "interactive effect approximation uses the complete CPU image route".into(),
+                )),
                 None => prepare_gpu_composite_layers_with_heterogeneous_effects(
                     &resolved.elements,
                     resolved.color_context.working_color_space(),
@@ -1682,6 +1837,18 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     &mut scratch,
                     heterogeneous_decision.cpu_prefix_grant(),
                 )
+                .and_then(|prepared| {
+                    let layers = match &prepared {
+                        PreparedPreviewViewerGpuLayers::Ordinary { layers }
+                        | PreparedPreviewViewerGpuLayers::Heterogeneous { layers, .. } => layers,
+                    };
+                    if let Some(reason) =
+                        mondrian_renderer::viewer_gpu_alpha_composite_blocker(layers, width, height)
+                    {
+                        return Err(PreviewViewerGpuLayerPreparationError::Compositing { reason });
+                    }
+                    Ok(prepared)
+                })
                 .map_err(|error| {
                     let blocker = match &error {
                         PreviewViewerGpuLayerPreparationError::Compositing { reason } => {
@@ -1695,7 +1862,19 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         };
         let prepared_gpu_layers = match prepared_gpu_layers {
             Ok(prepared) => prepared,
-            Err((Some(GpuCompositingBlockerReason::EffectRequiresCpu), _)) => {
+            Err((
+                Some(
+                    reason @ (GpuCompositingBlockerReason::EffectRequiresCpu
+                    | GpuCompositingBlockerReason::AlphaRequiresCpu),
+                ),
+                _,
+            )) => {
+                if reason == GpuCompositingBlockerReason::AlphaRequiresCpu {
+                    self.record_gpu_compositing(GpuCompositingDiagnostics {
+                        first_blocker: Some(reason),
+                        ..GpuCompositingDiagnostics::default()
+                    });
+                }
                 let state = self.schedule_cpu_fallback(
                     snapshot,
                     &resolved,
@@ -1789,8 +1968,14 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                         "Preview visual execution worker terminated",
                     ));
                 }
-                if let Some(failure) = self.visual_failures.borrow().get(&visual_key).cloned() {
-                    let is_user_blocked = failure.blocked.is_some();
+                if let Some(failure) = self
+                    .visual_failures
+                    .borrow()
+                    .get(&visual_key)
+                    .filter(|failure| !failure.retry_is_ready())
+                    .cloned()
+                {
+                    let is_blocked = failure.blocked.is_some() || failure.native_wait.is_some();
                     if !transport.is_speculative_preparation()
                         && let Some(receipt) = failure.blocked
                     {
@@ -1813,7 +1998,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                         height,
                     );
                     self.scheduler.prune_obsolete();
-                    return unavailable_gpu_candidate(if is_user_blocked {
+                    return unavailable_gpu_candidate(if is_blocked {
                         PreviewUnavailability::blocked(
                             PreviewOutputStage::GpuComposite,
                             failure.detail,
@@ -1830,7 +2015,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                 let ready = ready.filter(|ready| {
                     ready.generation() == generation && ready.epoch() == transport.epoch()
                 });
-                let Some(mut ready) = ready else {
+                let Some(ready) = ready else {
                     let decision = heterogeneous_decision;
                     let access_intent = media_preview_viewer_access_intent(
                         transport.is_playing(),
@@ -1894,30 +2079,39 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     let deadline = demand
                         .and_then(|demand| demand.adapter_deadline())
                         .map(|deadline| task.project_adapter_deadline(deadline, sampled_at));
-                    let admission =
-                        VisualExecutionAdmission::new(
-                            visual_key,
-                            generation,
-                            if transport.is_speculative_preparation() {
-                                mondrian_playback::FrameWorkPriority::Prefetch
-                            } else {
-                                mondrian_playback::FrameWorkPriority::Current
-                            },
-                            work_class,
-                            demand.map(|demand| demand.identity()),
-                            deadline,
-                            VisualExecutionTaskPayload::heterogeneous_cpu_prefix_batch(
-                                transport.epoch(),
-                                cpu_prefix,
+                    let admission = VisualExecutionAdmission::new(
+                        visual_key,
+                        generation,
+                        if transport.is_speculative_preparation() {
+                            mondrian_playback::FrameWorkPriority::Prefetch
+                        } else {
+                            mondrian_playback::FrameWorkPriority::Current
+                        },
+                        work_class,
+                        demand.map(|demand| demand.identity()),
+                        deadline,
+                        VisualExecutionTaskPayload::heterogeneous_cpu_prefix_batch(
+                            transport.epoch(),
+                            cpu_prefix.with_native_frontier(
+                                self.effect_frontier_device.borrow().clone(),
                                 gpu_grant,
-                                std::mem::take(&mut media_residency_guards),
-                            )
-                            .with_processor_sources(super::preview_processor_sources::PreviewProcessorSourceWork::from_elements(
-                                self.media_source_work_policy(snapshot), &resolved.elements))
-                            .with_native_gui_work(
-                                self.native_visual_gui_work(snapshot, sequence.id, processor_scope),
                             ),
-                        );
+                            gpu_grant,
+                            std::mem::take(&mut media_residency_guards),
+                        )
+                        .with_processor_sources(
+                            resolved.processor_source_work(self.media_source_work_policy(snapshot)),
+                        )
+                        .with_viewer_edit_confirmation(self.viewer_edit_confirmation_for(
+                            snapshot,
+                            super::preview_viewer_overlay::ViewerOverlayWorker::VisualExecution,
+                        ))
+                        .with_native_gui_work(self.native_visual_gui_work(
+                            snapshot,
+                            sequence.id,
+                            processor_scope,
+                        )),
+                    );
                     let submission = task.submit(admission);
                     if matches!(
                         submission,
@@ -1979,22 +2173,13 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     };
                 };
 
-                if !transport.is_speculative_preparation()
-                    && ready.feedback_observation_is_active()
-                    && let Ok(feedback) = ready.take_processor_feedback()
-                {
-                    *self.pending_processor_feedback.borrow_mut() = Some(
-                        super::preview_processor_feedback::PreviewProcessorFeedbackUpdate {
-                            scope: processor_scope,
-                            feedback,
-                        },
-                    );
-                }
+                let observe_feedback = !transport.is_speculative_preparation()
+                    && ready.feedback_observation_is_active();
                 let (output, lease) = ready.into_parts();
-                let (output, gpu_grant, async_media_residency_guards) =
+                let (mut output, gpu_grant, async_media_residency_guards) =
                     output.into_heterogeneous_cpu_prefix_batch();
                 media_residency_guards.extend(async_media_residency_guards);
-                let completions = output.into_completions().into_vec();
+                let completions = output.completions();
                 if completions.len() != continuations.len()
                     || completions.iter().zip(continuations.iter()).any(
                         |(completion, continuation)| completion.address() != continuation.address(),
@@ -2016,7 +2201,33 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                         "heterogeneous CPU completions do not match Viewer continuation addresses",
                     ));
                 }
-                let inputs = completions
+                if observe_feedback {
+                    let mut origins =
+                        super::preview_execution::PreviewNativeFrameOrigins::new(snapshot);
+                    let mut placements = continuations.iter();
+                    if let Ok(feedback) = output.take_processor_feedback(|address, source| {
+                        let placement =
+                            placements.next().expect("validated CPU continuation count");
+                        debug_assert_eq!(placement.address(), address);
+                        if let Some(origins) = &mut origins
+                            && let Some(projection) = placement.layer_projection([width, height])
+                        {
+                            origins.observe_layer(projection, source.iter());
+                        }
+                    }) {
+                        native_frame_origins =
+                            origins.and_then(|origins| origins.retain_unique(&feedback));
+                        *self.pending_processor_feedback.borrow_mut() = Some(
+                            super::preview_processor_feedback::PreviewProcessorFeedbackUpdate {
+                                scope: processor_scope,
+                                feedback,
+                            },
+                        );
+                    }
+                }
+                let inputs = output
+                    .into_completions()
+                    .into_vec()
                     .into_iter()
                     .zip(continuations.into_vec())
                     .map(|(completion, continuation)| {
@@ -2152,6 +2363,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                 heterogeneous_execution,
                 media_residency_guards,
             )
+            .with_native_frame_origins(native_frame_origins)
             .retain_working_resource(owned_working.as_ref().map(|owned| owned.resource().clone())),
         ))
     }
@@ -2284,9 +2496,226 @@ impl<O: Clone> PreviewProductionRuntime<O> {
     /// particular, it must not prune work or release decoded-media residency;
     /// the Adapter performs that maintenance only after presentation
     /// finalization returns `Presented` or `NoDemand`.
+    #[cfg(any(test, feature = "validation"))]
     pub(crate) fn register_gpu_output(&self, output_key: PreviewOutputKey, output: O) {
         self.execution.borrow_mut().register_output(output_key, output);
         bump(&self.metrics.gpu_preview_external_frames_registered);
+    }
+
+    /// Register a Window presentation and its original native prefix work in
+    /// the same authoritative output slot, after Playback accepts publication.
+    pub(crate) fn register_viewer_gpu_frame(&self, frame: &PreviewGpuFrame, output: O) {
+        self.execution
+            .borrow_mut()
+            .register_viewer_frame(frame.output_key.clone(), output, frame);
+        bump(&self.metrics.gpu_preview_external_frames_registered);
+    }
+
+    pub(crate) fn presented_native_frame(
+        &self,
+        snapshot: &PreviewExecutionSnapshot<'_>,
+        occurrence: mondrian_effects::EffectProcessorOccurrenceId,
+        visible_artifact: impl FnOnce(&O) -> bool,
+    ) -> Option<super::preview_viewer_overlay::PresentedOpenFxFrame> {
+        self.execution.borrow().native_frame_for_presented_output(
+            snapshot,
+            occurrence,
+            visible_artifact,
+        )
+    }
+
+    pub(crate) fn presented_raster_native_frame(
+        &self,
+        snapshot: &PreviewExecutionSnapshot<'_>,
+        occurrence: mondrian_effects::EffectProcessorOccurrenceId,
+        visible_picture_key: &str,
+    ) -> Option<super::preview_viewer_overlay::PresentedOpenFxFrame> {
+        if !self.viewer_cpu_fallback_active.get() {
+            return None;
+        }
+        let pending = self.cpu_fallback_in_flight.borrow();
+        let pending = pending.as_ref()?;
+        let transport = snapshot.transport();
+        if pending.attempt.generation != self.execution.borrow().generation()
+            || pending.attempt.epoch != transport.epoch()
+            || pending.attempt.intent != transport.playback_intent()
+        {
+            return None;
+        }
+        let PreviewCpuFallbackCompletion::Raster {
+            native_frames: Some((picture_key, native_frames)),
+        } = pending.completion.as_ref()?
+        else {
+            return None;
+        };
+        if picture_key != visible_picture_key {
+            return None;
+        }
+        native_frames.for_current_authoring(snapshot, occurrence)
+    }
+
+    pub(crate) fn confirm_viewer_overlay_edit(
+        &self,
+        snapshot: &PreviewExecutionSnapshot<'_>,
+        binding: &super::preview_viewer_overlay::ViewerOverlayBinding,
+        action_sequence: u64,
+    ) {
+        self.confirm_native_parameter_edit(
+            snapshot,
+            binding.occurrence,
+            binding.frame,
+            super::preview_viewer_overlay::OpenFxParameterCompletion::Viewer(action_sequence),
+        );
+    }
+
+    pub(crate) fn confirm_native_parameter_edit(
+        &self,
+        snapshot: &PreviewExecutionSnapshot<'_>,
+        occurrence: mondrian_effects::EffectProcessorOccurrenceId,
+        frame: super::preview_viewer_overlay::PresentedOpenFxFrame,
+        completion: super::preview_viewer_overlay::OpenFxParameterCompletion,
+    ) {
+        self.viewer_edit_confirmation.set(
+            super::preview_execution::NativeFrameAuthoring::from_snapshot(snapshot).map(
+                |authoring| super::preview_viewer_overlay::ViewerEditConfirmation {
+                    authoring,
+                    worker: frame.worker(),
+                    occurrence,
+                    origin: frame.origin(),
+                    completion,
+                },
+            ),
+        );
+    }
+
+    fn viewer_edit_confirmation_for(
+        &self,
+        snapshot: &PreviewExecutionSnapshot<'_>,
+        worker: super::preview_viewer_overlay::ViewerOverlayWorker,
+    ) -> Option<super::preview_viewer_overlay::ViewerEditConfirmation> {
+        if snapshot.transport().is_speculative_preparation() {
+            return None;
+        }
+        let confirmation = self.viewer_edit_confirmation.get()?;
+        let authoring = super::preview_execution::NativeFrameAuthoring::from_snapshot(snapshot);
+        if authoring != Some(confirmation.authoring) {
+            self.viewer_edit_confirmation.set(None);
+            return None;
+        }
+        (worker == confirmation.worker).then_some(confirmation)
+    }
+
+    pub(crate) fn submit_viewer_overlay_input(
+        &self,
+        binding: super::preview_viewer_overlay::ViewerOverlayBinding,
+        input: crate::openfx_host::OverlayInput,
+    ) -> Option<super::preview_viewer_overlay::ViewerOverlayInputReply> {
+        use super::preview_viewer_overlay::ViewerOverlayWorker;
+        let generation = self.execution.borrow().generation();
+        match binding.frame.worker() {
+            ViewerOverlayWorker::VisualExecution => {
+                self.visual_execution.as_ref()?.submit_overlay_input(generation, binding, input)
+            }
+            ViewerOverlayWorker::CpuFallback => self
+                .cpu_fallback_task
+                .as_ref()?
+                .submit_overlay_input(generation, binding, input),
+        }
+    }
+
+    pub(crate) fn submit_private_state(
+        &self,
+        occurrence: mondrian_effects::EffectProcessorOccurrenceId,
+        frame: super::preview_viewer_overlay::PresentedOpenFxFrame,
+        deadline: Instant,
+        button: Option<String>,
+    ) -> Option<super::preview_viewer_overlay::PrivateStateReply> {
+        use super::preview_viewer_overlay::ViewerOverlayWorker;
+        let generation = self.execution.borrow().generation();
+        match frame.worker() {
+            ViewerOverlayWorker::VisualExecution => self
+                .visual_execution
+                .as_ref()?
+                .submit_private_state(generation, occurrence, frame, deadline, button),
+            ViewerOverlayWorker::CpuFallback => self
+                .cpu_fallback_task
+                .as_ref()?
+                .submit_private_state(generation, occurrence, frame, deadline, button),
+        }
+    }
+
+    pub(crate) fn submit_viewer_overlay_draw(
+        &self,
+        binding: super::preview_viewer_overlay::ViewerOverlayBinding,
+    ) -> bool {
+        use super::preview_viewer_overlay::ViewerOverlayWorker;
+        let generation = self.execution.borrow().generation();
+        match binding.frame.worker() {
+            ViewerOverlayWorker::VisualExecution => self
+                .visual_execution
+                .as_ref()
+                .is_some_and(|task| task.submit_overlay_draw(generation, binding)),
+            ViewerOverlayWorker::CpuFallback => self
+                .cpu_fallback_task
+                .as_ref()
+                .is_some_and(|task| task.submit_overlay_draw(generation, binding)),
+        }
+    }
+
+    pub(crate) fn submit_parametric_background(
+        &self,
+        binding: super::preview_viewer_overlay::ParametricBackgroundBinding,
+    ) -> Option<super::preview_viewer_overlay::ParametricBackgroundReply> {
+        use super::preview_viewer_overlay::ViewerOverlayWorker;
+        let generation = self.execution.borrow().generation();
+        match binding.frame.worker() {
+            ViewerOverlayWorker::VisualExecution => self
+                .visual_execution
+                .as_ref()?
+                .submit_parametric_background(generation, binding),
+            ViewerOverlayWorker::CpuFallback => self
+                .cpu_fallback_task
+                .as_ref()?
+                .submit_parametric_background(generation, binding),
+        }
+    }
+
+    pub(crate) fn cancel_viewer_overlay_draw(&self) {
+        if let Some(task) = &self.visual_execution {
+            task.cancel_overlay_draw();
+        }
+        if let Some(task) = &self.cpu_fallback_task {
+            task.cancel_overlay_draw();
+        }
+    }
+
+    /// A Draw can request a repaint of the accepted picture without scheduling
+    /// another picture or forcing the Viewer to choose another presentation.
+    pub(crate) fn has_viewer_overlay_draw(&self) -> bool {
+        let generation = self.execution.borrow().generation();
+        self.visual_execution
+            .as_ref()
+            .is_some_and(|task| task.has_overlay_draw(generation))
+            || self
+                .cpu_fallback_task
+                .as_ref()
+                .is_some_and(|task| task.has_overlay_draw(generation))
+    }
+
+    pub(crate) fn take_viewer_overlay_draw(
+        &self,
+        binding: &super::preview_viewer_overlay::ViewerOverlayBinding,
+    ) -> Option<super::preview_viewer_overlay::OpenFxViewerDraw> {
+        use super::preview_viewer_overlay::ViewerOverlayWorker;
+        let generation = self.execution.borrow().generation();
+        match binding.frame.worker() {
+            ViewerOverlayWorker::VisualExecution => {
+                self.visual_execution.as_ref()?.take_overlay_draw(generation, binding)
+            }
+            ViewerOverlayWorker::CpuFallback => {
+                self.cpu_fallback_task.as_ref()?.take_overlay_draw(generation, binding)
+            }
+        }
     }
 
     /// Retain one ticketless immediate-successor GPU output for later promotion.
@@ -2317,6 +2746,16 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         playback_intent: crate::app::preview_execution::PreviewPlaybackIntent,
     ) -> bool {
         self.execution.borrow().has_prepared_successor_for_intent(playback_intent)
+    }
+
+    pub(crate) fn prepared_successor_is_presentable(
+        &self,
+        intent: PreviewPlaybackIntent,
+        matches_artifact: impl FnOnce(&PreviewOutputKey, &O) -> bool,
+    ) -> bool {
+        self.execution
+            .borrow()
+            .prepared_successor_is_presentable(intent, matches_artifact)
     }
 
     /// Whether the coordinator retains any physically usable GPU output,
@@ -2534,25 +2973,62 @@ impl<O: Clone> PreviewProductionRuntime<O> {
     fn queue_visual_terminal_candidate(
         &self,
         candidate: mondrian_playback::FrameDeliveryCandidate,
-    ) {
+    ) -> bool {
         let mut candidates = self.visual_terminal_candidates.borrow_mut();
-        if !candidates.iter().any(|existing| existing.identity() == candidate.identity()) {
-            candidates.push(candidate);
+        if candidates.iter().any(|existing| existing.identity() == candidate.identity()) {
+            return false;
         }
+        candidates.push(candidate);
+        true
+    }
+
+    /// A ticketless result belongs to an exact Preview intent. Reject an
+    /// expired current demand before moving its pixels into that demand's
+    /// candidate. The original pending slot remains its sole owner.
+    fn defer_expired_cpu_preparation(
+        &self,
+        attempt: &super::preview_cpu_fallback_task::PreviewCpuFallbackAttempt,
+        transport: PreviewTransportSnapshot,
+        now: Instant,
+    ) -> bool {
+        attempt.speculative && self.report_expired_cpu_demand(transport, now)
+    }
+
+    fn report_expired_cpu_demand(&self, transport: PreviewTransportSnapshot, now: Instant) -> bool {
+        if let Some(demand) = transport.demand()
+            && demand.adapter_deadline().is_some_and(|deadline| now > deadline)
+        {
+            if self.queue_visual_terminal_candidate(
+                mondrian_playback::FrameDeliveryCandidate::for_demand(
+                    demand.identity(),
+                    mondrian_playback::FrameDeliveryKind::Late,
+                ),
+            ) {
+                self.work_notifier.result_became_pollable();
+            }
+            return true;
+        }
+        false
     }
 
     fn retire_processor_feedback_view(&self) {
+        self.pending_visual_progress_end.set(None);
         if let Some(presentation) = self.pending_native_visual_question.borrow_mut().take() {
             presentation.dismiss();
         }
         let Some(epoch) = self.transport_epoch.get() else {
             self.current_processor_feedback_scope.set(None);
             self.pending_processor_feedback.borrow_mut().take();
+            self.completed_preparation_feedback.borrow_mut().take();
             return;
         };
+        let generation = self.execution.borrow().generation();
+        self.completed_preparation_feedback
+            .borrow_mut()
+            .take_if(|update| update.scope.generation != generation || update.scope.epoch != epoch);
         let scope = super::preview_processor_feedback::PreviewProcessorFeedbackScope {
             key: None,
-            generation: self.execution.borrow().generation(),
+            generation,
             epoch,
         };
         self.current_processor_feedback_scope.set(Some(scope));
@@ -2569,6 +3045,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         scope: super::preview_processor_feedback::PreviewProcessorFeedbackScope,
     ) {
         if self.current_processor_feedback_scope.get() != Some(scope) {
+            self.pending_visual_progress_end.set(None);
             self.current_processor_feedback_scope.set(Some(scope));
             *self.pending_processor_feedback.borrow_mut() = Some(
                 super::preview_processor_feedback::PreviewProcessorFeedbackUpdate {
@@ -2594,9 +3071,9 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         self.visual_ready
             .borrow_mut()
             .retain(|_, ready| ready.preparation_owner_is_active());
-        self.visual_failures
-            .borrow_mut()
-            .retain(|_, failure| failure.preparation_owner_is_active());
+        self.visual_failures.borrow_mut().retain(|_, failure| {
+            failure.preparation_owner_is_active() && !failure.retry_is_ready()
+        });
         let active_generation = self.execution.borrow().generation();
         let active_epoch = self.transport_epoch.get();
         let mut outcome = PreviewWorkPoll::default();
@@ -2630,14 +3107,6 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                         active_epoch,
                     );
                 }
-                VisualExecutionTaskResult::Progress(update) => {
-                    if self.current_processor_feedback_scope.get() == Some(update.scope)
-                        && update.scope.generation == active_generation
-                        && active_epoch == Some(update.scope.epoch)
-                    {
-                        outcome.processor_progress = Some(update);
-                    }
-                }
                 VisualExecutionTaskResult::PrefixReady(ready) => {
                     let scope = super::preview_processor_feedback::PreviewProcessorFeedbackScope {
                         key: Some(
@@ -2648,14 +3117,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                         generation: ready.generation(),
                         epoch: ready.epoch(),
                     };
-                    if self.current_processor_feedback_scope.get() == Some(scope) {
-                        outcome.processor_progress = Some(
-                            super::preview_processor_feedback::PreviewProcessorProgressUpdate {
-                                scope,
-                                receipt: None,
-                            },
-                        );
-                    }
+                    self.record_visual_progress_end(scope);
                     if ready.generation() == active_generation
                         && active_epoch == Some(ready.epoch())
                         && ready.preparation_owner_is_active()
@@ -2680,14 +3142,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                         generation: failed.generation(),
                         epoch: failed.epoch(),
                     };
-                    if self.current_processor_feedback_scope.get() == Some(scope) {
-                        outcome.processor_progress = Some(
-                            super::preview_processor_feedback::PreviewProcessorProgressUpdate {
-                                scope,
-                                receipt: None,
-                            },
-                        );
-                    }
+                    self.record_visual_progress_end(scope);
                     self.observe_visual_execution_failure(&failed, active_generation, active_epoch);
                     outcome.visible_change |= failed.generation() == active_generation
                         && active_epoch == Some(failed.epoch());
@@ -2699,6 +3154,38 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         // the native event sampled its final work-watch revision.
         outcome.needs_follow_up_poll |= visual_execution_drain_needs_follow_up(drained);
         outcome
+    }
+
+    fn record_visual_progress_end(
+        &self,
+        scope: super::preview_processor_feedback::PreviewProcessorFeedbackScope,
+    ) {
+        if self.current_processor_feedback_scope.get() == Some(scope) {
+            self.pending_visual_progress_end.set(Some(scope));
+        }
+    }
+
+    fn take_visual_processor_progress(
+        &self,
+    ) -> Option<super::preview_processor_feedback::PreviewProcessorProgressUpdate> {
+        let latest = self.visual_execution.as_ref().and_then(|task| task.take_progress());
+        let current = self.current_processor_feedback_scope.get()?;
+        if current.generation != self.execution.borrow().generation()
+            || Some(current.epoch) != self.transport_epoch.get()
+        {
+            return None;
+        }
+        if self.pending_visual_progress_end.take() == Some(current) {
+            // A worker publishes all its progress before posting completion.
+            // Sampling once after draining results prevents stale resurrection.
+            return Some(
+                super::preview_processor_feedback::PreviewProcessorProgressUpdate {
+                    scope: current,
+                    receipt: None,
+                },
+            );
+        }
+        latest.filter(|update| update.scope == current)
     }
 
     fn processor_source_scope_is_active(
@@ -2734,6 +3221,12 @@ impl<O: Clone> PreviewProductionRuntime<O> {
 
     fn pump_processor_source_requests(&self) -> PreviewWorkPoll {
         let mut outcome = PreviewWorkPoll::default();
+        // Observe title completion before servicing dependent source waits.
+        // A background lookup cannot consume a current candidate's retry pulse.
+        let title_poll = self.title_task.borrow_mut().poll_finished();
+        outcome.candidate_retry_required |=
+            title_poll.candidate_retry_required(self.execution.borrow().is_pending());
+        outcome.needs_follow_up_poll |= title_poll.needs_follow_up_poll;
         // Admission can observe a producer failure and retire the generation.
         // Never keep a queue borrow across that production callback.
         let pending = std::mem::take(&mut *self.pending_processor_sources.borrow_mut());
@@ -2741,8 +3234,20 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             if !self.processor_source_scope_is_active(&request) {
                 continue;
             }
-            let done = request
-                .poll(|key, policy| self.media_frame_for_frozen_key(key.clone(), policy, true));
+            let done = request.poll(
+                |key, policy| self.media_frame_for_frozen_key(key.clone(), policy, true),
+                |request| {
+                    self.title_task
+                        .borrow_mut()
+                        .resolve_polled(std::borrow::Cow::Borrowed(request))
+                        .into()
+                },
+                |request| {
+                    self.title_task
+                        .borrow_mut()
+                        .resolve_metadata_polled(std::borrow::Cow::Borrowed(request))
+                },
+            );
             if !done && self.processor_source_scope_is_active(&request) {
                 outcome.needs_follow_up_poll |= request.needs_admission_retry();
                 let mut queue = self.pending_processor_sources.borrow_mut();
@@ -2756,7 +3261,8 @@ impl<O: Clone> PreviewProductionRuntime<O> {
 
     fn observe_cpu_fallback_stopped(
         &self,
-        stopped: super::preview_cpu_fallback_task::PreviewCpuFallbackStopped,
+        stopped: Box<super::preview_cpu_fallback_task::PreviewCpuFallbackStopped>,
+        now: Instant,
     ) -> PreviewWorkPoll {
         let mut outcome = PreviewWorkPoll::default();
         let is_current = stopped.generation == self.execution.borrow().generation()
@@ -2768,6 +3274,23 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     && pending.attempt.output_key == stopped.output_key
             });
         if !is_current {
+            // A retired attempt can free the worker's bounded request slot
+            // after admission of a newer candidate encountered backpressure.
+            // Only request a fresh evaluation. This receipt has no authority
+            // to consume the current demand or displace a scheduled attempt.
+            outcome.candidate_retry_required = self.cpu_fallback_in_flight.borrow().is_none()
+                && self.execution.borrow().is_pending();
+            return outcome;
+        }
+        // The worker has already released its inputs and working grant. An
+        // admission stop cannot consume Late before presentation grace ends.
+        if stopped.reason == mondrian_effects::EffectProcessorStopReason::DeadlineExpired
+            && stopped.delivery_deadline.is_some_and(|end| now <= end)
+        {
+            // A demand with grace already has a Playback wake. Asking for an
+            // immediate follow-up here would spin the UI until that wake.
+            self.cpu_fallback_in_flight.borrow_mut().as_mut().unwrap().deferred_stop =
+                Some(stopped);
             return outcome;
         }
         let pending = self.cpu_fallback_in_flight.borrow_mut().take().unwrap();
@@ -2804,13 +3327,33 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         outcome
     }
 
+    fn poll_deferred_cpu_stop(&self, now: impl FnOnce() -> Instant) -> Option<PreviewWorkPoll> {
+        let receipt = self.cpu_fallback_in_flight.borrow_mut().as_mut()?.deferred_stop.take()?;
+        Some(self.observe_cpu_fallback_stopped(receipt, now()))
+    }
+
     fn pump_cpu_fallback_results(&self) -> PreviewWorkPoll {
         let Some(task) = self.cpu_fallback_task.as_ref() else {
             return PreviewWorkPoll::default();
         };
         let active_generation = self.execution.borrow().generation();
         let active_epoch = self.transport_epoch.get();
-        let mut outcome = PreviewWorkPoll::default();
+        let processor_progress = task.take_progress().filter(|update| {
+            self.current_processor_feedback_scope.get() == Some(update.scope)
+                && update.scope.generation == active_generation
+                && active_epoch == Some(update.scope.epoch)
+                && self.cpu_fallback_in_flight.borrow().as_ref().is_some_and(|pending| {
+                    super::preview_processor_feedback::PreviewProcessorFeedbackScope::scalar(
+                        &pending.attempt.output_key,
+                        pending.attempt.generation,
+                        pending.attempt.epoch,
+                    ) == update.scope
+                })
+        });
+        let mut outcome = PreviewWorkPoll { processor_progress, ..Default::default() };
+        if let Some(terminal) = self.poll_deferred_cpu_stop(Instant::now) {
+            outcome.merge(terminal);
+        }
         while let Some(result) = task.try_poll() {
             match result {
                 PreviewCpuFallbackResult::SourceRequest(request) => {
@@ -2821,7 +3364,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     // This is an idle bank-owned action, with no current frame
                     // generation or fabricated completion scope. Main App
                     // independently verifies current author and actual owner.
-                    let _ = self.pending_native_visual_actions.borrow_mut().push(action);
+                    let _ = self.pending_native_visual_actions.borrow_mut().push(*action);
                 }
                 PreviewCpuFallbackResult::NativeQuestion(presentation) => {
                     self.observe_native_visual_question(
@@ -2829,21 +3372,6 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                         active_generation,
                         active_epoch,
                     );
-                }
-                PreviewCpuFallbackResult::Progress(update) => {
-                    if self.current_processor_feedback_scope.get() == Some(update.scope)
-                        && update.scope.generation == active_generation
-                        && active_epoch == Some(update.scope.epoch)
-                        && self.cpu_fallback_in_flight.borrow().as_ref().is_some_and(
-                            |pending| {
-                                super::preview_processor_feedback::PreviewProcessorFeedbackScope::scalar(
-                                    &pending.attempt.output_key, pending.attempt.generation, pending.attempt.epoch
-                                ) == update.scope
-                            },
-                        )
-                    {
-                        outcome.processor_progress = Some(update);
-                    }
                 }
                 PreviewCpuFallbackResult::Ready(mut ready) => {
                     let scope =
@@ -2924,25 +3452,55 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                         self.record_render_stage_durations(total_duration_us, stage_durations);
                         let admitted = match ready.frame {
                             super::preview_frame_store::PreviewViewerCpuFrame::Raster(frame) => {
-                                self.cpu_fallback_in_flight.borrow_mut().take();
-                                self.frame_store
+                                let native_frames = ready
+                                    .execution
+                                    .native_frames
+                                    .take()
+                                    .map(|origins| (frame.resource_key.clone(), origins));
+                                let admitted = self
+                                    .frame_store
                                     .borrow_mut()
-                                    .insert_viewer_frame(ready.output_key.clone(), frame)
+                                    .insert_viewer_frame(ready.output_key.clone(), frame);
+                                if admitted {
+                                    let mut pending = self.cpu_fallback_in_flight.borrow_mut();
+                                    if let Some(attempt) = pending.as_mut()
+                                        && attempt.attempt.candidate_id.is_some()
+                                    {
+                                        attempt.completion =
+                                            Some(PreviewCpuFallbackCompletion::Raster {
+                                                native_frames,
+                                            });
+                                    } else {
+                                        pending.take();
+                                    }
+                                }
+                                admitted
                             }
                             super::preview_frame_store::PreviewViewerCpuFrame::Working(frame) => {
                                 match ready.working_resource.take() {
                                     Some(resource) => {
-                                        if let Some(pending) =
-                                            self.cpu_fallback_in_flight.borrow_mut().as_mut()
+                                        let admitted = self
+                                            .frame_store
+                                            .borrow_mut()
+                                            .insert_admitted_working_frame(
+                                                ready.output_key.clone(),
+                                                frame,
+                                                resource.clone(),
+                                            );
+                                        if admitted
+                                            && let Some(pending) =
+                                                self.cpu_fallback_in_flight.borrow_mut().as_mut()
                                         {
-                                            pending.completed = true;
-                                            pending.completed_resource = Some(resource.clone());
+                                            pending.completion =
+                                                Some(PreviewCpuFallbackCompletion::WorkingGpu {
+                                                    _resource: resource,
+                                                    native_frames: ready
+                                                        .execution
+                                                        .native_frames
+                                                        .take(),
+                                                });
                                         }
-                                        self.frame_store.borrow_mut().insert_admitted_working_frame(
-                                            ready.output_key.clone(),
-                                            frame,
-                                            resource,
-                                        )
+                                        admitted
                                     }
                                     None => false,
                                 }
@@ -2960,6 +3518,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                                     detail: "Viewer CPU result exceeds its residency grant"
                                         .to_owned(),
                                     blocked: None,
+                                    native_wait: None,
                                     preparation_interest: None,
                                 },
                             ));
@@ -2969,7 +3528,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                     }
                 }
                 PreviewCpuFallbackResult::Stopped(stopped) => {
-                    outcome.merge(self.observe_cpu_fallback_stopped(*stopped));
+                    outcome.merge(self.observe_cpu_fallback_stopped(stopped, Instant::now()));
                 }
                 PreviewCpuFallbackResult::Failed(failed) => {
                     let scope =
@@ -3007,6 +3566,8 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                             VisualExecutionFailureView {
                                 detail: failed.reason,
                                 blocked: failed.blocked.clone(),
+                                native_wait: self
+                                    .subscribe_to_instance_release(failed.exclusive_instance_wait),
                                 preparation_interest: None,
                             },
                         ));
@@ -3108,7 +3669,8 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         }
         if failed.owns_terminal_binding()
             && (failed.terminal_evidence().is_some()
-                || failed.failure().processor_blocked().is_some())
+                || failed.failure().processor_blocked().is_some()
+                || failed.failure().exclusive_instance_wait().is_some())
             && failed.generation() == active_generation
             && active_epoch == Some(failed.epoch())
         {
@@ -3117,6 +3679,8 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                 VisualExecutionFailureView {
                     detail: failed.failure().to_string(),
                     blocked: failed.failure().processor_blocked().map(std::sync::Arc::clone),
+                    native_wait: self
+                        .subscribe_to_instance_release(failed.failure().exclusive_instance_wait()),
                     preparation_interest: failed.preparation_interest().cloned(),
                 },
             );
@@ -3124,7 +3688,9 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         let Some(identity) = failed.demand_identity() else {
             return;
         };
-        let kind = if failed.failure().processor_blocked().is_some() {
+        let kind = if failed.failure().processor_blocked().is_some()
+            || failed.failure().exclusive_instance_wait().is_some()
+        {
             Some(mondrian_playback::FrameDeliveryKind::Blocked)
         } else {
             match failed.failure() {
@@ -3153,6 +3719,18 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         self.queue_visual_terminal_candidate(
             mondrian_playback::FrameDeliveryCandidate::for_demand(identity, kind),
         );
+    }
+
+    fn subscribe_to_instance_release(
+        &self,
+        origin: Option<mondrian_core::EffectProcessorOwnerId>,
+    ) -> Option<Arc<crate::openfx_host::OpenFxInstanceWait>> {
+        origin.map(|origin| {
+            crate::openfx_host::OpenFxInstanceWait::subscribe(
+                origin,
+                std::task::Waker::from(Arc::new(self.work_notifier.clone())),
+            )
+        })
     }
 
     fn take_visual_terminal_candidates(
@@ -3203,14 +3781,23 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         let next_identity = snapshot.map(DisplayOutputSnapshot::contract_identity);
 
         if previous_identity != next_identity {
-            self.clear_cached_frames_for_display_change();
+            self.invalidate_viewer_frames();
         }
 
         self.display_snapshot.replace(snapshot.cloned());
         self.display_snapshot_identity.set(next_identity);
     }
 
-    fn clear_cached_frames_for_display_change(&self) {
+    pub(crate) fn set_effect_frontier_device(
+        &self,
+        device: Option<mondrian_renderer::NativeEffectFrontier>,
+    ) {
+        if self.effect_frontier_device.replace(device.clone()) != device {
+            self.invalidate_viewer_frames();
+        }
+    }
+
+    pub(crate) fn invalidate_viewer_frames(&self) {
         self.frame_store.borrow_mut().clear_viewer_frames();
         self.execution.borrow_mut().clear_output();
         self.invalidate_preview_generation();
@@ -3322,6 +3909,9 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             if let Some(task) = &self.visual_execution {
                 task.prune_before(generation);
             }
+            if let Some(task) = &self.cpu_fallback_task {
+                task.prune_overlay_before(generation);
+            }
             self.pending_processor_sources.borrow_mut().clear();
             self.visual_ready.borrow_mut().clear();
             self.visual_failures.borrow_mut().clear();
@@ -3346,6 +3936,9 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             self.execution.borrow_mut().invalidate(|| self.scheduler.begin_generation());
         if let Some(task) = &self.visual_execution {
             task.prune_before(generation);
+        }
+        if let Some(task) = &self.cpu_fallback_task {
+            task.prune_overlay_before(generation);
         }
         // Publish cancellation in both original execution domains before
         // retiring their reply capabilities and partially acquired sources.
@@ -3435,14 +4028,57 @@ fn join_preview_workers_until(
 /// evaluation itself becomes the single authoritative construction point
 /// (output key, elements, color context, reuse policy).
 struct ResolvedPlanView {
+    processor_sources: Option<super::preview_processor_sources::PreviewProcessorSourceWork>,
+    working: Option<super::preview_frame_store::PreviewOwnedWorkingFrame>,
     sampling: mondrian_core::ImageSampling,
     cpu_materialization_active_bytes: u64,
     elements: Arc<[ResolvedPreviewElement]>,
     cache_key: PreviewOutputKey,
     cpu_cache_key: PreviewOutputKey,
     cache_reusable: bool,
+    approximation: super::preview_timeline_execution::PreviewEffectApproximation,
     color_context: ProgramColorContext,
     render_cache_identity: Option<mondrian_render_cache::TimelineRenderCacheIdentity>,
+}
+
+impl ResolvedPlanView {
+    fn processor_source_work(
+        &self,
+        policy: super::preview_access_mode::PreviewMediaWorkPolicy,
+    ) -> super::preview_processor_sources::PreviewProcessorSourceWork {
+        self.processor_sources.clone().map_or_else(
+            || {
+                super::preview_processor_sources::PreviewProcessorSourceWork::from_elements(
+                    policy,
+                    &self.elements,
+                )
+            },
+            |sources| sources.with_policy(policy),
+        )
+    }
+
+    /// Project immutable frame authority once. Only existing consumer keys and
+    /// reuse admission differ between presentation requests and working output.
+    fn from_evaluation(
+        evaluation: &ResolvedFrameEvaluation,
+        cache_key: PreviewOutputKey,
+        cpu_cache_key: PreviewOutputKey,
+        cache_reusable: bool,
+    ) -> Self {
+        Self {
+            processor_sources: evaluation.processor_sources.clone(),
+            working: evaluation.working.clone(),
+            sampling: evaluation.sampling,
+            cpu_materialization_active_bytes: evaluation.cpu_materialization_active_bytes,
+            elements: Arc::clone(&evaluation.elements),
+            cache_key,
+            cpu_cache_key,
+            cache_reusable,
+            approximation: evaluation.approximation,
+            color_context: evaluation.color_context.clone(),
+            render_cache_identity: evaluation.render_cache_identity,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3594,6 +4230,7 @@ impl<O: Clone> PlaybackPreviewAdapter for PreviewProductionRuntime<O> {
             }
         }
         outcome.merge(self.pump_visual_execution_results(pending_demand));
+        outcome.processor_progress = self.take_visual_processor_progress();
         outcome.merge(self.pump_timeline_render_cache_results());
         outcome.merge(self.pump_cpu_fallback_results());
         outcome.merge(self.pump_processor_source_requests());
@@ -3606,10 +4243,6 @@ impl<O: Clone> PlaybackPreviewAdapter for PreviewProductionRuntime<O> {
                 outcome.frame_delivery_candidates.push(candidate);
             }
         }
-        let title_poll = self.title_task.borrow_mut().poll_finished();
-        outcome.candidate_retry_required |=
-            title_poll.candidate_retry_required(self.execution.borrow().is_pending());
-        outcome.needs_follow_up_poll |= title_poll.needs_follow_up_poll;
         if transport_intent.allows_playback_stall_expiration() {
             outcome.merge(self.expire_stalled_realtime_current(pending_demand));
         }
@@ -3617,12 +4250,35 @@ impl<O: Clone> PlaybackPreviewAdapter for PreviewProductionRuntime<O> {
         self.try_release_settled_transport_media_residency();
         outcome.native_gui_actions =
             std::mem::take(&mut *self.pending_native_visual_actions.borrow_mut());
-        outcome.processor_feedback =
-            self.pending_processor_feedback.borrow_mut().take().filter(|update| {
-                self.current_processor_feedback_scope.get() == Some(update.scope)
-                    && update.scope.generation == self.execution.borrow().generation()
-                    && self.transport_epoch.get() == Some(update.scope.epoch)
-            });
+        let generation = self.execution.borrow().generation();
+        let epoch = self.transport_epoch.get();
+        let scope = self.current_processor_feedback_scope.get();
+        let belongs_to_transport =
+            |update: &super::preview_processor_feedback::PreviewProcessorFeedbackUpdate| {
+                update.scope.generation == generation && epoch == Some(update.scope.epoch)
+            };
+        outcome.processor_feedback = self
+            .pending_processor_feedback
+            .borrow_mut()
+            .take()
+            .filter(|update| scope == Some(update.scope) && belongs_to_transport(update));
+        if let Some(prepared) = self
+            .completed_preparation_feedback
+            .borrow_mut()
+            .take()
+            .filter(|update| belongs_to_transport(update))
+        {
+            if scope == Some(prepared.scope)
+                && outcome
+                    .processor_feedback
+                    .as_ref()
+                    .is_none_or(|update| update.feedback.is_empty())
+            {
+                outcome.processor_feedback = Some(*prepared);
+            } else {
+                outcome.completed_preparation_feedback = Some(prepared);
+            }
+        }
         outcome
     }
 
@@ -4233,11 +4889,16 @@ mod tests;
 struct VisualExecutionFailureView {
     detail: String,
     blocked: Option<std::sync::Arc<mondrian_effects::EffectProcessorFeedbackReceipt>>,
+    native_wait: Option<Arc<crate::openfx_host::OpenFxInstanceWait>>,
     preparation_interest:
         Option<std::sync::Weak<super::preview_timeline_execution::PreviewTimelineWorkInterest>>,
 }
 
 impl VisualExecutionFailureView {
+    fn retry_is_ready(&self) -> bool {
+        self.native_wait.as_ref().is_some_and(|wait| wait.is_ready())
+    }
+
     fn preparation_owner_is_active(&self) -> bool {
         self.preparation_interest
             .as_ref()

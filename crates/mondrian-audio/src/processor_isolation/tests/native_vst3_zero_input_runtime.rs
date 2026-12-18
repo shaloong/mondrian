@@ -85,7 +85,9 @@ impl Materials {
         let processor_id = instance.id;
         let mut sequence = Sequence::new("actual restored VST3 zero-input Note Runtime");
         sequence.settings.audio_channel_layout = AudioChannelLayout::Stereo;
-        sequence.audio_program.musical_time_reference = Some(reference(render.sample_rate));
+        sequence
+            .audio_program
+            .set_constant_musical_time_reference(Some(reference(render.sample_rate)));
         let track = sequence.audio_tracks[0].id;
         sequence
             .audio_program
@@ -115,6 +117,11 @@ impl Materials {
                         key: 61,
                         on_velocity: velocity,
                         off_velocity: 0.125,
+                        initial_pressure: None,
+                        pressure_points: None,
+                        initial_tuning: None,
+                        parameter_modulations: None,
+                        tuning_points: None,
                     })
                     .collect::<Vec<_>>(),
             ),
@@ -425,7 +432,7 @@ fn installed_vst3_zero_input_factory_rejects_actual_ready_shape_drift() {
         .expect("real fresh probe evidence, not a manually fabricated snapshot");
     let factory = IsolatedAudioProcessorFactory::prepare(spec).unwrap();
     assert_eq!(
-        factory.note_input_contract().completion,
+        factory.note_input_contract().ports[0].completion,
         AudioNoteCompletionPolicy::SuccessfulOffBlock
     );
     let mut original = factory.create(None).expect("actual original MNE6 Ready owner");

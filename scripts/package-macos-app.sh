@@ -11,9 +11,11 @@ binary=$1
 app_dir=$2
 version=$3
 shift 3
-if [[ ! -f "$binary" || -e "$app_dir" || -L "$app_dir" ||
+audio_worker="$(dirname "$binary")/mondrian-audio-worker"
+openfx_worker="$(dirname "$binary")/mondrian-openfx-worker"
+if [[ ! -f "$binary" || ! -f "$audio_worker" || ! -f "$openfx_worker" || -e "$app_dir" || -L "$app_dir" ||
       ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "An existing binary, a new app directory and a numeric bundle version are required" >&2
+  echo "The editor, audio and OpenFX workers, a new app directory and a numeric bundle version are required" >&2
   exit 2
 fi
 search_args=()
@@ -28,6 +30,8 @@ executable_dir="$app_dir/Contents/MacOS"
 frameworks_dir="$app_dir/Contents/Frameworks"
 mkdir -p "$executable_dir" "$frameworks_dir"
 cp "$binary" "$executable_dir/mondrian"
+cp "$audio_worker" "$executable_dir/mondrian-audio-worker"
+cp "$openfx_worker" "$executable_dir/mondrian-openfx-worker"
 cp -L "$(command -v ffmpeg)" "$executable_dir/ffmpeg"
 cp -L "$(command -v ffprobe)" "$executable_dir/ffprobe"
 cat > "$app_dir/Contents/Info.plist" <<PLIST
@@ -46,10 +50,12 @@ cat > "$app_dir/Contents/Info.plist" <<PLIST
 PLIST
 plutil -lint "$app_dir/Contents/Info.plist"
 
-# -od recreates the destination: all three executables must share one invocation.
+# -od recreates the destination, so bundle every executable in one invocation.
 # An unresolved dependency must abort, never wait for interactive input in CI.
 printf 'quit\n' | dylibbundler -od -b \
-  -x "$executable_dir/mondrian" -x "$executable_dir/ffmpeg" \
+  -x "$executable_dir/mondrian" -x "$executable_dir/mondrian-audio-worker" \
+  -x "$executable_dir/mondrian-openfx-worker" \
+  -x "$executable_dir/ffmpeg" \
   -x "$executable_dir/ffprobe" -d "$frameworks_dir" \
   -p '@executable_path/../Frameworks/' ${search_args[@]+"${search_args[@]}"}
 
@@ -96,7 +102,8 @@ while IFS= read -r image; do
       --sign - "$image"
   fi
   codesign --verify --strict "$image"
-done < <(printf '%s\n' "$executable_dir/mondrian" \
+done < <(printf '%s\n' "$executable_dir/mondrian" "$executable_dir/mondrian-audio-worker" \
+  "$executable_dir/mondrian-openfx-worker" \
   "$executable_dir/ffmpeg" "$executable_dir/ffprobe"; \
   find "$frameworks_dir" -type f -print)
 codesign --force --preserve-metadata=entitlements,requirements,flags,runtime \

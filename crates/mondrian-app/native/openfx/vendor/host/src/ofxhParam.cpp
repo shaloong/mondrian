@@ -6,6 +6,7 @@
 #include "ofxImageEffect.h"
 #ifdef OFX_SUPPORTS_PARAMETRIC
 #include "ofxParametricParam.h"
+#include "parametric_parameter.h"
 #endif
 
 // ofx host
@@ -19,7 +20,11 @@
 #include <assert.h>
 #include <float.h>
 #include <limits.h>
+#include <atomic>
+#include <cmath>
+#include <cstring>
 #include <memory>
+#include <new>
 #include <stdarg.h>
 
 namespace OFX {
@@ -27,6 +32,139 @@ namespace OFX {
   namespace Host {
 
     namespace Param {
+
+      class BytesStorageBudget {
+        const std::size_t _limit;
+        std::atomic<std::size_t> _reserved{0};
+
+      public:
+        explicit BytesStorageBudget(std::size_t limit) : _limit(limit) {}
+
+        void reserve(std::size_t bytes) {
+          auto used = _reserved.load(std::memory_order_relaxed);
+          do {
+            if (bytes > _limit - used) throw Property::Exception(kOfxStatErrMemory);
+          } while (!_reserved.compare_exchange_weak(used, used + bytes,
+                                                   std::memory_order_relaxed));
+        }
+
+        void release(std::size_t bytes) { _reserved.fetch_sub(bytes, std::memory_order_relaxed); }
+
+        std::size_t reserved() const noexcept { return _reserved.load(std::memory_order_relaxed); }
+      };
+
+      class BytesStorage {
+        struct Allocation {
+          struct Reservation {
+            const std::shared_ptr<BytesStorageBudget> budget;
+            const std::size_t bytes;
+
+            Reservation(const std::shared_ptr<BytesStorageBudget>& grant, std::size_t length)
+                : budget(grant), bytes(length) { budget->reserve(bytes); }
+            ~Reservation() { budget->release(bytes); }
+            Reservation(const Reservation&) = delete;
+            Reservation& operator=(const Reservation&) = delete;
+          };
+
+          // Release the grant only after freeing the associated storage.
+          Reservation reservation;
+          std::vector<unsigned char> bytes;
+
+          Allocation(const std::shared_ptr<BytesStorageBudget>& grant, const OfxBytes& source)
+              : reservation(grant, source.length) {
+            if (source.length) bytes.assign(source.data, source.data + source.length);
+          }
+        };
+
+        const std::shared_ptr<BytesStorageBudget> _budget;
+        std::shared_ptr<const Allocation> _allocation;
+
+      public:
+        explicit BytesStorage(const std::shared_ptr<BytesStorageBudget>& budget) : _budget(budget) {}
+
+        OfxBytes view() const noexcept {
+          return _allocation && !_allocation->bytes.empty()
+              ? OfxBytes{_allocation->bytes.data(), _allocation->bytes.size()} : OfxBytes{};
+        }
+
+        bool hasValue() const noexcept { return static_cast<bool>(_allocation); }
+
+        void clear() noexcept { _allocation.reset(); }
+
+        void commit(const BytesStorage& candidate) noexcept {
+          assert(_budget == candidate._budget);
+          _allocation = candidate._allocation;
+        }
+
+        void assign(const OfxBytes& source) {
+          if (source.length && !source.data) throw Property::Exception(kOfxStatErrValue);
+          if (!_allocation || source.data != _allocation->bytes.data() ||
+              source.length != _allocation->bytes.size()) {
+            // Acquire, copy and validate before replacing the live value.
+            try {
+              _allocation = std::make_shared<Allocation>(_budget, source);
+            } catch (const std::bad_alloc&) {
+              throw Property::Exception(kOfxStatErrMemory);
+            }
+          }
+        }
+      };
+
+      namespace {
+        class BytesDefaultProperty final : public Property::Pointer {
+          BytesStorage _storage;
+          OfxBytes _view{};
+
+          void bindView() noexcept {
+            _view = _storage.view();
+            _value[0] = _storage.hasValue() ? &_view : nullptr;
+          }
+
+          void assign(const void* value) {
+            if (value) {
+              _storage.assign(*static_cast<const OfxBytes*>(value));
+            } else {
+              _storage.clear();
+            }
+            bindView();
+          }
+
+        public:
+          explicit BytesDefaultProperty(const std::shared_ptr<BytesStorageBudget>& budget)
+              : OFX::Host::Property::Pointer(kOfxParamPropDefault, 1, false, nullptr),
+                _storage(budget) {}
+
+          const BytesStorage& storage() const noexcept { return _storage; }
+
+          std::unique_ptr<OFX::Host::Property::Property> deepCopy() const override {
+            auto copy = std::make_unique<BytesDefaultProperty>(*this);
+            copy->bindView();
+            return copy;
+          }
+
+          void setValue(void* const& value, int index) override {
+            if (index != 0) throw OFX::Host::Property::Exception(kOfxStatErrBadIndex);
+            assign(value);
+            notify(true, index);
+          }
+
+          void setValueN(void* const* values, int count) override {
+            if (count == 1) {
+              if (!values) throw OFX::Host::Property::Exception(kOfxStatErrValue);
+              assign(values[0]);
+              notify(false, count);
+            } else {
+              OFX::Host::Property::Pointer::setValueN(values, count);
+            }
+          }
+
+          void reset() override {
+            _storage.clear();
+            _view = {};
+            OFX::Host::Property::Pointer::reset();
+          }
+        };
+      }
 
       //
       // Base
@@ -187,6 +325,7 @@ namespace OFX {
         { kOfxParamTypeInteger3D, Property::eInt,    3 },
         { kOfxParamTypeString,    Property::eString, 1 },
         { kOfxParamTypeCustom,    Property::eString, 1 },
+        { kOfxParamTypeBytes,     Property::ePointer, 1 },
         { kOfxParamTypeGroup,     Property::eNone,   0 },
         { kOfxParamTypePage,      Property::eNone,   0 },
         { kOfxParamTypePushButton,Property::eNone,   0 },
@@ -293,6 +432,7 @@ namespace OFX {
 #       ifdef OFX_SUPPORTS_PARAMETRIC
         static const Property::PropSpec allParametric[] = {
           { kOfxParamPropParametricDimension,         Property::eInt,     1,  false, "1" },
+          { kOfxParamPropDimensionLabel,              Property::eString,  0,  false, ""  },
           { kOfxParamPropParametricUIColour,          Property::eDouble,  0,  false, ""  },
           { kOfxParamPropParametricInteractBackground,Property::ePointer, 1,  false, 0   },
           { kOfxParamPropParametricRange,             Property::eDouble,  2,  false, "0" },
@@ -386,7 +526,9 @@ namespace OFX {
         /// - kOfxParamTypeChoice
         /// If host doesn't support animation on them, then setting kOfxParamPropIsAnimating to 0 or 1 doesn't matter
         /// so just set the kOfxParamPropIsAnimating property to 0 for all those "extra animating" params.
-        bool animates = type != kOfxParamTypeCustom && type != kOfxParamTypeString && type != kOfxParamTypeBoolean && type != kOfxParamTypeChoice && type != kOfxParamTypeStrChoice;
+        const bool animates = type != kOfxParamTypeBytes && type != kOfxParamTypeCustom &&
+            type != kOfxParamTypeString && type != kOfxParamTypeBoolean &&
+            type != kOfxParamTypeChoice && type != kOfxParamTypeStrChoice;
 
         Property::PropSpec variantProps[] = {
           { kOfxParamPropAnimates,    Property::eInt, 1,       false, animates ? "1" : "0" },
@@ -410,16 +552,14 @@ namespace OFX {
                                      isColourParam(type) ? 1.0 : DBL_MAX,
                                      -DBL_MAX, DBL_MAX};
           for (int index = 0; index < 4; ++index) {
-            auto property = std::make_unique<Property::Double>(names[index], dim, false, defaults[index]);
-            _properties.addProperty(property.get());
-            property.release();
+            _properties.addProperty(
+                std::make_unique<Property::Double>(names[index], dim, false, defaults[index]));
           }
         } else {
           const int defaults[] = {INT_MIN, INT_MAX, INT_MIN, INT_MAX};
           for (int index = 0; index < 4; ++index) {
-            auto property = std::make_unique<Property::Int>(names[index], dim, false, defaults[index]);
-            _properties.addProperty(property.get());
-            property.release();
+            _properties.addProperty(
+                std::make_unique<Property::Int>(names[index], dim, false, defaults[index]));
           }
         }
         static const Property::PropSpec interpolation[] = {
@@ -458,11 +598,7 @@ namespace OFX {
         }
 
         /// if a multi dimensional param
-        if ((isDoubleParam(type) || isIntParam(type)) && (dim == 2 || dim == 3
-#ifdef OFX_SUPPORTS_PARAMETRIC
-                                    || dim == 0
-#endif
-                                    )) {
+        if ((isDoubleParam(type) || isIntParam(type)) && (dim == 2 || dim == 3)) {
           static const Property::PropSpec all2D3D[] = {
             { kOfxParamPropDimensionLabel,  Property::eString, dim, false, "" },
             Property::propSpecEnd
@@ -528,20 +664,56 @@ namespace OFX {
 
       void SetDescriptor::addParam(const std::string &name, Descriptor *p) {
         _paramList.push_back(p);
-        _paramMap[name] = p;
+        try {
+          _paramMap.insert_or_assign(name, p);
+        } catch (...) {
+          _paramList.pop_back();
+          throw;
+        }
+      }
+
+      std::shared_ptr<BytesStorageBudget> SetDescriptor::makeBytesStorageBudget(std::size_t payloadBytes) {
+        if (!payloadBytes) throw Property::Exception(kOfxStatErrValue);
+        return std::make_shared<BytesStorageBudget>(payloadBytes);
+      }
+
+      std::size_t SetDescriptor::reservedBytes(const BytesStorageBudget* budget) noexcept {
+        return budget ? budget->reserved() : 0;
+      }
+
+      void SetDescriptor::offerBytesStorage(std::shared_ptr<BytesStorageBudget> budget) {
+        if (!budget || _bytesStorageBudget || !_paramList.empty()) {
+          throw Property::Exception(kOfxStatErrValue);
+        }
+        _bytesStorageBudget = std::move(budget);
+      }
+
+      void SetDescriptor::offerBytesStorage(std::size_t payloadBytes) {
+        offerBytesStorage(makeBytesStorageBudget(payloadBytes));
       }
 
       /// define a param on this effect
       Descriptor *SetDescriptor::paramDefine(const char *paramType,
                                              const char *name)
       {
-        if(!isStandardType(paramType))
-          return NULL; /// << EEK! This is bad.
+        const bool bytes = std::strcmp(paramType, kOfxParamTypeBytes) == 0;
+        if (!isStandardType(paramType) || (bytes && !_bytesStorageBudget)) return nullptr;
 
-        Descriptor *desc = new Descriptor(paramType, name);
+        std::unique_ptr<Descriptor> desc;
+#ifdef OFX_SUPPORTS_PARAMETRIC
+        if (std::strcmp(paramType, kOfxParamTypeParametric) == 0) {
+          desc = std::make_unique<MondrianOpenFx::ParametricDescriptor>(name);
+        } else
+#endif
+        {
+          desc = std::make_unique<Descriptor>(paramType, name);
+        }
         desc->addStandardParamProps(paramType);
-        addParam(name, desc);
-        return desc;
+        if (bytes) {
+          desc->getProperties().addProperty(std::make_unique<BytesDefaultProperty>(_bytesStorageBudget));
+        }
+        addParam(name, desc.get());
+        return desc.release();
       }
 
       ////////////////////////////////////////////////////////////////////////////////
@@ -1584,12 +1756,20 @@ namespace OFX {
 
       ////////////////////////////////////////////////////////////////////////////////
       // string param
+      // Value strings remain valid until the calling thread's next suite
+      // call. Readers of the same parameter must not share writable storage.
+      static std::string& stringParameterResult() {
+        static thread_local std::string result;
+        return result;
+      }
+
       OfxStatus StringInstance::getV(va_list arg)
       {
         const char **value = va_arg(arg, const char **);
 
-        OfxStatus stat = get(_returnValue); // I so don't like this, temp storage should be delegated to the implementation
-        if (stat == kOfxStatOK) { *value = _returnValue.c_str(); }
+        auto& result = stringParameterResult();
+        OfxStatus stat = get(result);
+        if (stat == kOfxStatOK) { *value = result.c_str(); }
 #       ifdef OFX_DEBUG_PARAMETERS
         if (stat == kOfxStatOK) {
           std::cout << ' ' << *value;
@@ -1603,8 +1783,9 @@ namespace OFX {
       {
         const char **value = va_arg(arg, const char **);
 
-        OfxStatus stat = get(time, _returnValue); // I so don't like this, temp storage should be delegated to the implementation
-        if (stat == kOfxStatOK) { *value = _returnValue.c_str(); }
+        auto& result = stringParameterResult();
+        OfxStatus stat = get(time, result);
+        if (stat == kOfxStatOK) { *value = result.c_str(); }
 #       ifdef OFX_DEBUG_PARAMETERS
         if (stat == kOfxStatOK) {
           std::cout << ' ' << *value;
@@ -1631,6 +1812,97 @@ namespace OFX {
         std::cout << value;
 #       endif
         return set(time, value);
+      }
+
+      BytesInstance::BytesInstance(Descriptor& descriptor, SetInstance& instance)
+          : Instance(descriptor, &instance) {
+        const auto* initial = dynamic_cast<const BytesDefaultProperty*>(
+            descriptor.getProperties().fetchProperty(kOfxParamPropDefault, false));
+        if (!initial) throw Property::Exception(kOfxStatErrValue);
+        _storage = std::make_unique<BytesStorage>(initial->storage());
+      }
+
+      BytesInstance::BytesInstance(Descriptor& descriptor, SetInstance& instance,
+                                   const std::shared_ptr<BytesStorageBudget>& budget)
+          : Instance(descriptor, &instance) {
+        if (!budget) throw Property::Exception(kOfxStatErrUnsupported);
+        _storage = std::make_unique<BytesStorage>(budget);
+        const auto& text = descriptor.getProperties().getStringProperty(kOfxParamPropDefault);
+        _storage->assign({reinterpret_cast<const unsigned char*>(text.data()), text.size()});
+      }
+
+      BytesInstance::~BytesInstance() = default;
+
+      OfxBytes BytesInstance::value() const noexcept {
+        return _storage->view();
+      }
+
+      OfxStatus BytesInstance::set(const OfxBytes& source) {
+        if (!permitsBytesWrite()) return kOfxStatErrUnsupported;
+        try {
+          _storage->assign(source);
+          return kOfxStatOK;
+        } catch (const Property::Exception& error) {
+          return error.getStatus();
+        }
+      }
+
+      OfxStatus BytesInstance::stageHostValue(
+          const OfxBytes& source, std::shared_ptr<const BytesStorage>& candidate,
+          size_t candidateLimit, bool keepEqualValue) const {
+        candidate.reset();
+        if (source.length && !source.data) return kOfxStatErrValue;
+        const auto current = _storage->view();
+        if (!keepEqualValue && source.length == current.length &&
+            (!source.length || source.data == current.data ||
+             std::memcmp(source.data, current.data, source.length) == 0)) {
+          return kOfxStatOK;
+        }
+        if (source.length > candidateLimit) return kOfxStatErrMemory;
+        try {
+          auto prepared = std::make_shared<BytesStorage>(*_storage);
+          prepared->assign(source);
+          candidate = std::move(prepared);
+          return kOfxStatOK;
+        } catch (const Property::Exception& error) {
+          return error.getStatus();
+        } catch (const std::bad_alloc&) {
+          return kOfxStatErrMemory;
+        }
+      }
+
+      OfxBytes BytesInstance::stagedValue(const BytesStorage& candidate) noexcept {
+        return candidate.view();
+      }
+
+      void BytesInstance::commitHostValue(const BytesStorage& candidate) noexcept {
+        _storage->commit(candidate);
+      }
+
+      OfxStatus BytesInstance::getV(va_list arg) {
+        auto* destination = va_arg(arg, OfxBytes*);
+        if (!destination) return kOfxStatErrValue;
+        *destination = value();
+        return kOfxStatOK;
+      }
+
+      OfxStatus BytesInstance::getV(OfxTime time, va_list arg) {
+        if (!std::isfinite(time)) return kOfxStatErrValue;
+        return getV(arg);
+      }
+
+      OfxStatus BytesInstance::setV(va_list arg) {
+        const auto* source = va_arg(arg, const OfxBytes*);
+        return source ? set(*source) : kOfxStatErrValue;
+      }
+
+      OfxStatus BytesInstance::setV(OfxTime, va_list) {
+        return kOfxStatErrUnsupported;
+      }
+
+      OfxStatus BytesInstance::getNumKeys(unsigned int& count) const {
+        count = 0;
+        return kOfxStatOK;
       }
 
       //////////////////////////////////////////////////////////////////////////////////
@@ -1694,7 +1966,17 @@ namespace OFX {
           return kOfxStatErrBadHandle;
         }
 
-        Descriptor *desc = paramSetDescriptor->paramDefine(paramType, name);
+        if (!paramType || !name) return kOfxStatErrValue;
+        Descriptor *desc = nullptr;
+        try {
+          desc = paramSetDescriptor->paramDefine(paramType, name);
+        } catch (const Property::Exception& error) {
+          return error.getStatus();
+        } catch (const std::bad_alloc&) {
+          return kOfxStatErrMemory;
+        } catch (...) {
+          return kOfxStatFailed;
+        }
 
         if(desc) {
           if (propertySet)
@@ -2245,7 +2527,7 @@ namespace OFX {
       static OfxStatus paramEditBegin(OfxParamSetHandle paramSet, const char *name)
       {
 #       ifdef OFX_DEBUG_PARAMETERS
-        std::cout << "OFX: paramEditBegin - " << paramSet << ' ' << name << " ...";
+        std::cout << "OFX: paramEditBegin - " << paramSet << " ...";
 #       endif
         SetInstance *setInstance = reinterpret_cast<SetInstance*>(paramSet);
         if(!setInstance) {
@@ -2254,7 +2536,19 @@ namespace OFX {
 #         endif
           return kOfxStatErrBadHandle;
         }
-        OfxStatus stat = setInstance->editBegin(std::string(name));
+        if (!name) return kOfxStatErrValue;
+        constexpr std::size_t maxLabelBytes = 256;
+        std::size_t length = 0;
+        while (length <= maxLabelBytes && name[length] != '\0') ++length;
+        if (length > maxLabelBytes) return kOfxStatErrValue;
+        OfxStatus stat;
+        try {
+          stat = setInstance->editBegin(std::string(name, length));
+        } catch (const std::bad_alloc&) {
+          return kOfxStatErrMemory;
+        } catch (...) {
+          return kOfxStatFailed;
+        }
 #       ifdef OFX_DEBUG_PARAMETERS
         std::cout << ' ' << StatStr(stat) << std::endl;
 #       endif

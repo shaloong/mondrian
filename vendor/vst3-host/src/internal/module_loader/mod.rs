@@ -30,6 +30,7 @@ pub trait VstModule: Send {
 }
 
 /// Trait for platform-specific module loaders
+#[cfg(not(target_os = "macos"))]
 pub trait ModuleLoader {
     /// Load a VST3 module from the given path
     fn load(path: &Path) -> Result<Box<dyn VstModule>>;
@@ -71,17 +72,18 @@ mod factory_context;
 fn load_native_module(path: &Path) -> Result<Box<dyn VstModule>> {
     #[cfg(target_os = "macos")]
     {
-        if requires_private_namespace(path) {
+        let (bundle, executable) = macos::resolve_bundle(path)?;
+        if requires_private_namespace(&executable) {
             // Use private namespace loading for both Objective-C and C symbol conflicts
             log::info!(
                 "Using private namespace loader for symbol isolation: {}",
                 path.display()
             );
-            private_namespace::PrivateNamespaceModuleLoader::load(path)
+            private_namespace::PrivateNamespaceModule::load(bundle, executable)
         } else {
             // Use standard CFBundle loader for plugins without conflicts
             log::debug!("Using standard CFBundle loader: {}", path.display());
-            macos::MacOSModuleLoader::load(path)
+            macos::MacOSModule::load(bundle, executable)
         }
     }
 

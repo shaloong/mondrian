@@ -379,6 +379,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "84d7ced0ae9557296835c32bf1b1e02b44c746701f898460fb000d7eaa84f00a"
 
 [[package]]
+name = "blake3"
+version = "1.8.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6d9e454fc11f76977dc803893aff6304ed33d6a26efae8696573bea74baa27ae"
+dependencies = [
+ "arrayvec",
+ "cc",
+ "cfg-if",
+ "constant_time_eq 0.4.2",
+ "cpufeatures 0.3.1",
+]
+
+[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -615,6 +628,7 @@ dependencies = [
  "clack-plugin",
  "clap-sys",
  "libloading",
+ "objc2 0.6.4",
  "objc2-foundation 0.3.2",
 ]
 
@@ -729,6 +743,12 @@ name = "const-oid"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
+
+[[package]]
+name = "constant_time_eq"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
 name = "constant_time_eq"
@@ -2353,6 +2373,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "02bd0af71c67b473010cbbc60715ee815645a4dc942899111f494b4b737d6fda"
 dependencies = [
  "libc",
+ "log",
  "wasi",
  "windows-sys 0.61.2",
 ]
@@ -2377,16 +2398,22 @@ dependencies = [
  "accesskit",
  "accesskit_winit",
  "anyhow",
+ "blake3",
  "bytemuck",
  "cc",
  "chrono",
+ "exr",
  "fluent-bundle",
  "fluent-syntax",
+ "fontdb",
  "glam",
+ "half",
  "image",
  "libc",
  "libloading",
+ "linux-raw-sys 0.12.1",
  "memmap2",
+ "mio",
  "mondrian-assets",
  "mondrian-audio",
  "mondrian-broadcast",
@@ -2418,6 +2445,7 @@ dependencies = [
  "raw-window-handle",
  "resvg",
  "rfd",
+ "rustix 1.1.4",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -2432,6 +2460,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "ttf-parser",
  "unic-langid",
  "url",
  "usvg",
@@ -2464,7 +2493,9 @@ dependencies = [
 name = "mondrian-audio"
 version = "0.2.0"
 dependencies = [
+ "arrayvec",
  "base64",
+ "blake3",
  "bytemuck",
  "clack-extensions",
  "clack-host",
@@ -2478,6 +2509,7 @@ dependencies = [
  "mondrian-core",
  "mondrian-media",
  "mondrian-timeline",
+ "objc2 0.6.4",
  "pulp",
  "serde",
  "serde_json",
@@ -2496,6 +2528,7 @@ dependencies = [
 name = "mondrian-audio-scheduling"
 version = "0.2.0"
 dependencies = [
+ "libc",
  "thiserror 1.0.69",
  "windows-sys 0.61.2",
 ]
@@ -2626,6 +2659,7 @@ dependencies = [
 name = "mondrian-media"
 version = "0.2.0"
 dependencies = [
+ "alsa-sys",
  "anyhow",
  "async-trait",
  "cpal",
@@ -2633,8 +2667,10 @@ dependencies = [
  "crossbeam-channel",
  "crossbeam-queue",
  "dashmap",
+ "exr",
  "ffmpeg-next",
  "futures",
+ "half",
  "libc",
  "lru",
  "mondrian-audio-scheduling",
@@ -2752,6 +2788,7 @@ dependencies = [
  "anyhow",
  "ash",
  "async-trait",
+ "blake3",
  "block2 0.6.2",
  "bytemuck",
  "cosmic-text",
@@ -2772,6 +2809,7 @@ dependencies = [
  "objc2 0.6.4",
  "objc2-core-foundation",
  "objc2-core-video",
+ "objc2-io-surface",
  "objc2-metal 0.3.2",
  "parking_lot",
  "pollster",
@@ -3483,6 +3521,7 @@ dependencies = [
  "block2 0.6.2",
  "objc2 0.6.4",
  "objc2-foundation 0.3.2",
+ "objc2-io-surface",
 ]
 
 [[package]]
@@ -4492,6 +4531,16 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
  "digest 0.10.7",
+ "sha2-asm",
+]
+
+[[package]]
+name = "sha2-asm"
+version = "0.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b845214d6175804686b2bd482bcffe96651bb2d1200742b712003504a2dac1ab"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -6590,7 +6639,7 @@ checksum = "1156b39d142a34b999c2310a50455e0cb3760bf7efad0122f796d813bee26ccb"
 dependencies = [
  "aes",
  "bzip2",
- "constant_time_eq",
+ "constant_time_eq 0.6.1",
  "crc32fast",
  "flate2",
  "getrandom 0.4.2",

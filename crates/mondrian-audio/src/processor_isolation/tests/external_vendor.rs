@@ -2,6 +2,7 @@
 //! No vendor identity, opaque-state fabrication, timeout override or product API.
 //! Root's frozen outer Job is required to bound native cleanup and retain logs.
 
+use super::native_runtime_owner;
 use super::*;
 use crate as audio;
 #[path = "../../../tests/support/external_vendor_support.rs"]

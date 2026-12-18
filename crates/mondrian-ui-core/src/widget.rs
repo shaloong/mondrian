@@ -163,7 +163,8 @@ pub enum AccessibilityValue {
     Viewer {
         source_width: u32,
         source_height: u32,
-        has_frame: bool,
+        /// Raster dimensions of the visible frame before any Viewer crop.
+        frame_size: Option<(u32, u32)>,
         zoom_scale: Option<f32>,
     },
 }

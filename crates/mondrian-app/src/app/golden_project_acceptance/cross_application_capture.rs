@@ -289,8 +289,8 @@ fn author_stimulus(
             .find(|c| c.id == clip)
             .context("trimmed clip")?;
         ensure!(
-            matches!(&clip.content, ClipContent::Media { interpretation, .. } if interpretation.alpha == AlphaInterpretation::Straight),
-            "stimulus clip must retain straight alpha interpretation"
+            matches!(&clip.content, ClipContent::Media { interpretation, .. } if interpretation.alpha == AlphaInterpretation::Auto),
+            "stimulus clip must retain automatic alpha interpretation"
         );
         ensure!(
             clip.position == expected_position

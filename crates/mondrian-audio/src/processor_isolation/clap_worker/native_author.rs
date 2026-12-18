@@ -83,6 +83,9 @@ pub(super) fn source_status(
     NativeAudioAuthorSourceStatus {
         revision: actual.revision,
         pending_events: actual.pending_author_output + actual.pending_controls,
+        pending_state_dirty_only: actual.pending_controls != 0
+            && actual.pending_author_output == 0
+            && actual.pending_controls == actual.pending_state_dirty,
         pending_parameter_observations: pending_observations,
         pending_dsp_feedback_values: 0,
         open_parameter_edits: actual.open_parameter_gestures,
@@ -211,7 +214,7 @@ impl ClapWorker {
     ) -> Result<Option<NativeAudioAuthorConfiguration>, Refusal> {
         use super::super::native_configuration_control::FixedConfigurationWriter;
         let handle = self.instance.plugin_handle();
-        let Some(extension) = handle.get_extension::<PluginState>() else {
+        let Some(extension) = ClapProjectState::query(&handle) else {
             return Ok(None);
         };
         let limit = crate::NATIVE_AUDIO_AUTHOR_CONFIGURATION_BYTES;
@@ -507,6 +510,7 @@ mod observation_closure_contracts {
             enumeration: false,
             read_only,
             hidden: false,
+            per_note_modulation: false,
         }
     }
     pub(super) fn push(output: &mut ClapOutputEvents, flags: EventFlags, value: f64) {

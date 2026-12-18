@@ -68,7 +68,9 @@ pub(crate) fn assemble_interlaced_program_frame(
             second,
             destination,
         ),
-        ExportFrameContract::FloatMasterRgba16 | ExportFrameContract::FloatMasterRgba32 => {
+        ExportFrameContract::FloatMasterRgba16
+        | ExportFrameContract::FloatMasterRgba32
+        | ExportFrameContract::FloatMasterRgb32 => {
             return Err(InterlacedDeliveryError::FloatMasterUnsupported)
         }
     }

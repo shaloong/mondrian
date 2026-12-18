@@ -36,6 +36,38 @@ pub enum AudioProcessorInputInspectionTarget {
     },
 }
 
+impl AudioProcessorInputInspectionTarget {
+    /// Address only the authored occurrence selected by this inspection.
+    pub fn native_locator(
+        self,
+        sequence: mondrian_core::SequenceId,
+        instance: mondrian_core::AudioProcessorInstanceId,
+    ) -> mondrian_core::NativeAudioEditorLocator {
+        use mondrian_core::{
+            NativeAudioEditorInsertion as Insertion, NativeAudioEditorOccurrenceOwner as Owner,
+        };
+        let (owner, insertion) = match self {
+            Self::ChannelStrip { owner, rack } => {
+                let owner = match owner {
+                    AudioChannelStripOwner::Track { track_id } => Owner::Track(track_id),
+                    AudioChannelStripOwner::Bus { bus_id } => Owner::Bus(bus_id),
+                    AudioChannelStripOwner::ProgramOutput { output_id } => Owner::Output(output_id),
+                };
+                let insertion = match rack {
+                    AudioChannelStripRack::PreFader => Insertion::PreFader,
+                    AudioChannelStripRack::PostFader => Insertion::PostFader,
+                };
+                (owner, insertion)
+            }
+            Self::ProcessingScope { scope_id, occurrence } => (
+                Owner::Contribution { edit_id: occurrence.edit_id, scope_id },
+                Insertion::Scope,
+            ),
+        };
+        mondrian_core::NativeAudioEditorLocator { sequence, instance, owner, insertion }
+    }
+}
+
 /// Immutable inputs for one non-realtime processor inspection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioProcessorInputInspectionRequest {
@@ -60,8 +92,10 @@ pub struct AudioProcessorInputInspection {
     pub render_contract: AudioRenderContract,
     /// Ordered stable auxiliary input keys and exact layouts.
     pub auxiliary_inputs: AudioProcessorAuxiliaryInputContract,
+    /// Optional display label for the processor's main input.
+    pub main_input_name: Option<String>,
     /// Optional native display names associated with admitted input keys.
-    pub input_names: Vec<crate::AudioProcessorInputName>,
+    pub input_names: Vec<crate::AudioProcessorPortName>,
     /// Mode, latency, tail and private scratch facts of the prepared factory.
     pub execution_contract: AudioProcessorExecutionContract,
 }
@@ -171,6 +205,7 @@ pub fn inspect_audio_processor_inputs(
         occurrence,
         render_contract: request.render_contract,
         auxiliary_inputs: factory.auxiliary_inputs().clone(),
+        main_input_name: factory.main_input_name()?,
         input_names: factory.input_names()?,
         execution_contract: factory.contract(),
     })

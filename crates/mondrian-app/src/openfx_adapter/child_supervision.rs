@@ -1,9 +1,27 @@
 //! Settlement of direct native children belongs to the invoking worker.
 
 use std::io;
-use std::process::{Child, ExitStatus};
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Discovery, description and resident workers use private transports.
+/// A resident may replace stdin with its descriptor channel before spawn.
+pub(crate) fn worker_command(helper: &Path) -> Command {
+    let mut command = Command::new(helper);
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        // A console host can outlive even a successfully waited worker.
+        // Detach from the console while keeping the supervising Job.
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        command.creation_flags(DETACHED_PROCESS);
+    }
+    command
+}
 
 #[derive(Debug)]
 pub(crate) enum ChildWaitError<E> {
@@ -84,7 +102,6 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::PathBuf;
-    use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -107,7 +124,7 @@ mod tests {
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
-            let child = Command::new(std::env::current_exe().expect("test executable"))
+            let child = worker_command(&std::env::current_exe().expect("test executable"))
                 .args([
                     "--ignored",
                     "--exact",
@@ -115,9 +132,6 @@ mod tests {
                     "--nocapture",
                 ])
                 .env(READY, &ready)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
                 .spawn()
                 .expect("direct child");
             let mut probe = Self { child, ready };
@@ -198,6 +212,9 @@ mod tests {
     #[test]
     #[ignore = "direct-child exit fixture"]
     fn exiting_child() {
+        if let Some(ready) = std::env::var_os(READY) {
+            fs::write(ready, b"entered").expect("exit fixture readiness");
+        }
         std::process::exit(
             std::env::var("MONDRIAN_CHILD_TEST_EXIT").expect("exit").parse().expect("code"),
         );
@@ -206,21 +223,39 @@ mod tests {
     #[test]
     fn successful_and_failed_child_exit_are_observed_and_reaped() {
         for code in [0, 7] {
-            let mut child = Command::new(std::env::current_exe().expect("test executable"))
+            let ready = std::env::temp_dir().join(format!(
+                "mondrian-child-exit-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed),
+            ));
+            let mut child = worker_command(&std::env::current_exe().expect("test executable"))
                 .args(["--ignored", "--exact", &fixture_name("exiting_child")])
                 .env("MONDRIAN_CHILD_TEST_EXIT", code.to_string())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .env(READY, &ready)
                 .spawn()
                 .expect("exit child");
-            let status = wait_for_child(
-                &mut child,
-                Instant::now() + Duration::from_secs(5),
-                &mut || Ok::<_, ()>(()),
-            )
-            .expect("exit observed");
+            let pid = child.id();
+            let started = Instant::now();
+            let result = wait_for_child(&mut child, started + Duration::from_secs(5), &mut || {
+                Ok::<_, ()>(())
+            });
+            let entered = ready.is_file();
+            let observed = child.try_wait();
+            let _ = fs::remove_file(&ready);
+            let status = result.unwrap_or_else(|error| {
+                panic!(
+                    "exit observation failed: code={code} pid={pid} entered={entered} elapsed={:?} observed={observed:?} error={error:?}",
+                    started.elapsed(),
+                )
+            });
+            // A zero-test harness can exit successfully without executing the
+            // requested fixture. Exit status alone cannot prove the test ran.
+            assert!(
+                entered,
+                "exit fixture must enter before its status is accepted"
+            );
             assert_eq!(status.code(), Some(code));
-            assert_eq!(child.try_wait().expect("reaped child"), Some(status));
+            assert_eq!(observed.expect("reaped child"), Some(status));
         }
     }
 }

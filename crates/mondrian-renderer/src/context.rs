@@ -3,87 +3,145 @@
 use mondrian_core::Result;
 use std::sync::Arc;
 
-/// Create the production device, retaining wgpu's feature/limit validation.
-/// On NVIDIA Vulkan, add only enumerated external-memory/semaphore FD extensions
-/// needed by the CUDA Adapter. Every other platform uses ordinary wgpu creation.
-pub async fn request_device_with_native_video_support(
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod vulkan_external;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) use vulkan_external::VulkanShaderAcquire;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub use vulkan_external::{
+    vulkan_opaque_buffer_export, VulkanOpaqueBufferExport, VulkanOpaqueBufferExportUnavailable,
+    VulkanOpaqueHandleKind, VulkanOpaqueStorage, VulkanOpaqueStorageAllocator,
+    VulkanOpaqueStorageError, VulkanOpaqueStoragePlan, VulkanReleasedStorage,
+    VulkanStorageReleaseQueue, VulkanStorageReleaseReservation,
+};
+
+struct OpenedRenderDevice {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    vulkan_release: Option<Arc<VulkanStorageReleaseQueue>>,
+}
+
+async fn request_render_device(
     adapter: &wgpu::Adapter,
     descriptor: &wgpu::DeviceDescriptor<'_>,
-) -> Result<(wgpu::Device, wgpu::Queue)> {
-    #[cfg(target_os = "linux")]
+) -> Result<OpenedRenderDevice> {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     if adapter.get_info().backend == wgpu::Backend::Vulkan
-        && adapter.get_info().vendor == 0x10de
         && !descriptor.required_features.intersects(wgpu::Features::all_experimental_mask())
         && adapter.features().contains(descriptor.required_features)
         && descriptor.required_limits.check_limits(&adapter.limits())
     {
         let opened = {
-            // SAFETY: the HAL borrow belongs to this exact public adapter.
+            // SAFETY: the HAL guard borrows this exact adapter.
             let hal = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() };
-            if let Some(hal) = hal {
-                let instance = hal.shared_instance().raw_instance();
-                let extensions = unsafe {
-                    instance.enumerate_device_extension_properties(hal.raw_physical_device())
+            hal.and_then(|hal| {
+                let shared = hal.shared_instance();
+                let physical = hal.raw_physical_device();
+                // SAFETY: both handles come from this live adapter guard.
+                if !unsafe { vulkan_external::supports_external_queries(shared, physical) } {
+                    return None;
                 }
-                .map_err(|error| mondrian_core::MondrianError::GpuInitFailed {
-                    reason: error.to_string(),
-                })?;
-                let extra = [
-                    ash::khr::external_memory_fd::NAME,
-                    ash::khr::external_semaphore_fd::NAME,
-                ];
-                let supported = extra.iter().all(|name| {
+                // SAFETY: the physical device belongs to this live instance.
+                let extensions = match unsafe {
+                    shared.raw_instance().enumerate_device_extension_properties(physical)
+                } {
+                    Ok(extensions) => extensions,
+                    Err(error) => {
+                        tracing::warn!(%error, "could not query optional Vulkan external extensions");
+                        return None;
+                    }
+                };
+                let extra = vulkan_external::OPAQUE_EXTENSIONS;
+                if !extra.iter().all(|name| {
                     extensions.iter().any(|extension| {
-                        // Vulkan guarantees a null-terminated extension name.
+                        // SAFETY: Vulkan guarantees a null-terminated extension name.
                         (unsafe { std::ffi::CStr::from_ptr(extension.extension_name.as_ptr()) })
                             == *name
                     })
-                });
-                if supported {
-                    // SAFETY: only physically enumerated extensions are added;
-                    // wgpu's requested features, limits and queues are preserved.
-                    Some(
-                        unsafe {
-                            hal.open_with_callback(
-                                descriptor.required_features,
-                                &descriptor.required_limits,
-                                &descriptor.memory_hints,
-                                Some(Box::new(move |args| {
-                                    for name in extra {
-                                        if !args.extensions.contains(&name) {
-                                            args.extensions.push(name);
-                                        }
-                                    }
-                                })),
-                            )
-                        }
-                        .map_err(|error| {
-                            mondrian_core::MondrianError::GpuInitFailed {
-                                reason: error.to_string(),
-                            }
-                        })?,
-                    )
-                } else {
-                    None
+                }) {
+                    return None;
                 }
-            } else {
-                None
-            }
+
+                // SAFETY: the physical device belongs to this live instance.
+                let families = unsafe {
+                    shared.raw_instance().get_physical_device_queue_family_properties(physical)
+                };
+                let open = |reserve_queue: bool| {
+                    let reserved = std::cell::Cell::new(None);
+                    // SAFETY: features and limits were validated. Only advertised extensions
+                    // and at most one extra queue within the requested family's capacity are added.
+                    let opened = unsafe {
+                        hal.open_with_callback(
+                            descriptor.required_features,
+                            &descriptor.required_limits,
+                            &descriptor.memory_hints,
+                            Some(Box::new(|args| {
+                                for name in extra {
+                                    if !args.extensions.contains(&name) {
+                                        args.extensions.push(name);
+                                    }
+                                }
+                                if reserve_queue
+                                    && let [queue] = args.queue_create_infos.as_mut_slice()
+                                    && queue.queue_count == 1
+                                    && queue.flags.is_empty()
+                                    && families.get(queue.queue_family_index as usize)
+                                        .is_some_and(|family| family.queue_count >= 2)
+                                {
+                                    *queue = queue.queue_priorities(&[1.0, 1.0]);
+                                    reserved.set(Some(queue.queue_family_index));
+                                }
+                            })),
+                        )
+                    };
+                    (opened, reserved.into_inner())
+                };
+                let (mut opened, mut reserved) = open(true);
+                if opened.is_err() && reserved.take().is_some() {
+                    tracing::warn!("could not reserve a Vulkan external release queue");
+                    (opened, _) = open(false);
+                }
+                match opened {
+                    Ok(opened) => Some((opened, reserved)),
+                    Err(error) => {
+                        tracing::warn!(%error, "could not open Vulkan with optional external extensions");
+                        None
+                    }
+                }
+            })
         };
-        if let Some(opened) = opened {
-            // SAFETY: opened above from this exact adapter and descriptor.
-            return unsafe {
+        if let Some((opened, reserved)) = opened {
+            // SAFETY: opened above on this exact adapter with this descriptor.
+            let (device, queue) = unsafe {
                 adapter.create_device_from_hal::<wgpu::hal::api::Vulkan>(opened, descriptor)
             }
             .map_err(|error| mondrian_core::MondrianError::GpuInitFailed {
                 reason: error.to_string(),
+            })?;
+            let vulkan_release = reserved.and_then(|family| {
+                // SAFETY: the successful callback reserved index 1 in this family.
+                // wgpu holds only index 0, and no other code receives index 1.
+                match unsafe { VulkanStorageReleaseQueue::new(&device, family) } {
+                    Ok(queue) => Some(Arc::new(queue)),
+                    Err(error) => {
+                        tracing::debug!(%error, "Vulkan external release capability unavailable");
+                        None
+                    }
+                }
             });
+            return Ok(OpenedRenderDevice { device, queue, vulkan_release });
         }
     }
-    adapter
-        .request_device(descriptor)
-        .await
-        .map_err(|error| mondrian_core::MondrianError::GpuInitFailed { reason: error.to_string() })
+    let (device, queue) = adapter.request_device(descriptor).await.map_err(|error| {
+        mondrian_core::MondrianError::GpuInitFailed { reason: error.to_string() }
+    })?;
+    Ok(OpenedRenderDevice {
+        device,
+        queue,
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        vulkan_release: None,
+    })
 }
 
 #[cfg(test)]
@@ -93,7 +151,8 @@ const TEST_GPU_CONTEXT_CAPACITY: usize = 1;
 static TEST_GPU_CONTEXT_ADMISSION: (std::sync::Mutex<usize>, std::sync::Condvar) =
     (std::sync::Mutex::new(0), std::sync::Condvar::new());
 
-/// Process-local admission for unit tests that own independent native devices.
+/// Process-local admission for unit tests that own independent native instances.
+/// Acquire before creating the instance, including adapter-only probes.
 ///
 /// The Rust test harness otherwise provisions dozens of native devices at
 /// once. That is not representative of product execution, which owns one
@@ -196,6 +255,9 @@ pub async fn request_adapter_with_native_video_preference(
                     .compatible_surface
                     .is_none_or(|surface| adapter.is_surface_supported(surface))
             })
+            // Preserve the platform enumeration order on equal ranks.
+            // max_by_key selects the last equal element.
+            .rev()
             .max_by_key(|adapter| {
                 let info = adapter.get_info();
                 native_video_adapter_priority(
@@ -250,15 +312,162 @@ fn native_video_adapter_priority(
 }
 use wgpu;
 
+/// Borrowable native output authority for one logical render device.
+#[derive(Clone)]
+pub struct NativeEffectFrontier {
+    device: mondrian_effects::EffectGpuFrameDevice,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    storage: Arc<dyn std::any::Any + Send + Sync>,
+}
+
+impl NativeEffectFrontier {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn metal(registry_id: std::num::NonZeroU64) -> Self {
+        Self {
+            device: mondrian_effects::EffectGpuFrameDevice::Metal(registry_id),
+        }
+    }
+
+    pub(crate) fn device(&self) -> mondrian_effects::EffectGpuFrameDevice {
+        self.device
+    }
+
+    pub(crate) fn storage(&self) -> Option<Arc<dyn std::any::Any + Send + Sync>> {
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        return Some(self.storage.clone());
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        None
+    }
+}
+
+impl std::fmt::Debug for NativeEffectFrontier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeEffectFrontier")
+            .field("device", &self.device)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for NativeEffectFrontier {
+    fn eq(&self, other: &Self) -> bool {
+        if self.device != other.device {
+            return false;
+        }
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        return Arc::ptr_eq(&self.storage, &other.storage);
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        true
+    }
+}
+
 pub struct GpuContext {
     pub device: Arc<wgpu::Device>,
     pub queue: Arc<wgpu::Queue>,
     pub adapter: wgpu::Adapter,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    vulkan_release: Option<Arc<VulkanStorageReleaseQueue>>,
+    #[cfg(target_os = "windows")]
+    dx12_output: std::sync::OnceLock<Option<Arc<crate::dx12_shared_output::Dx12OutputAllocator>>>,
     #[cfg(test)]
     _test_permit: Option<TestGpuContextPermit>,
 }
 
 impl GpuContext {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub fn vulkan_storage_release(&self) -> Option<&VulkanStorageReleaseQueue> {
+        self.vulkan_release.as_deref()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub fn vulkan_storage_release_owner(&self) -> Option<Arc<VulkanStorageReleaseQueue>> {
+        self.vulkan_release.clone()
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn dx12_output_allocator(
+        &self,
+    ) -> Option<Arc<crate::dx12_shared_output::Dx12OutputAllocator>> {
+        if self.adapter.get_info().backend != wgpu::Backend::Dx12 {
+            return None;
+        }
+        self.dx12_output
+            .get_or_init(|| {
+                match crate::dx12_shared_output::Dx12OutputAllocator::new(
+                    &self.device,
+                    &self.adapter,
+                ) {
+                    Ok(allocator) => Some(Arc::new(allocator)),
+                    Err(error) => {
+                        tracing::debug!(%error, "DX12 effect output sharing unavailable");
+                        None
+                    }
+                }
+            })
+            .clone()
+    }
+
+    pub(crate) fn effect_frontier(&self) -> Option<NativeEffectFrontier> {
+        let device = self.effect_frontier_device()?;
+        #[cfg(target_os = "windows")]
+        if matches!(device, mondrian_effects::EffectGpuFrameDevice::Dx12 { .. }) {
+            return Some(NativeEffectFrontier { device, storage: self.dx12_output_allocator()? });
+        }
+        Some(NativeEffectFrontier {
+            device,
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            storage: self.vulkan_storage_release_owner()?,
+        })
+    }
+
+    /// Open the render device on the caller's actual adapter and reserve a
+    /// Vulkan release queue when supported.
+    pub async fn open_on(
+        adapter: &wgpu::Adapter,
+        descriptor: &wgpu::DeviceDescriptor<'_>,
+    ) -> Result<Self> {
+        let OpenedRenderDevice {
+            device,
+            queue,
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            vulkan_release,
+        } = request_render_device(adapter, descriptor).await?;
+        Ok(Self {
+            device: Arc::new(device),
+            queue: Arc::new(queue),
+            adapter: adapter.clone(),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            vulkan_release,
+            #[cfg(target_os = "windows")]
+            dx12_output: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            _test_permit: None,
+        })
+    }
+
+    /// Identify the native frontier accepted by this render context.
+    pub fn effect_frontier_device(&self) -> Option<mondrian_effects::EffectGpuFrameDevice> {
+        #[cfg(target_os = "macos")]
+        return metal_device_registry_id(&self.device)
+            .map(mondrian_effects::EffectGpuFrameDevice::Metal);
+        #[cfg(target_os = "windows")]
+        if self.adapter.get_info().backend == wgpu::Backend::Dx12 {
+            let allocator = self.dx12_output_allocator()?;
+            return Some(mondrian_effects::EffectGpuFrameDevice::Dx12 {
+                adapter_luid: allocator.adapter_luid(),
+            });
+        }
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            let capability = self.vulkan_storage_release()?.allocator().capability();
+            Some(mondrian_effects::EffectGpuFrameDevice::Vulkan {
+                device_uuid: capability.device_uuid,
+                driver_uuid: capability.driver_uuid?,
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        None
+    }
+
     /// Create a GpuContext from an existing wgpu device and queue.
     /// Used when sharing the eframe-created device.
     pub fn from_device_queue(
@@ -270,6 +479,10 @@ impl GpuContext {
             device,
             queue,
             adapter,
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            vulkan_release: None,
+            #[cfg(target_os = "windows")]
+            dx12_output: std::sync::OnceLock::new(),
             #[cfg(test)]
             _test_permit: None,
         })
@@ -311,24 +524,20 @@ impl GpuContext {
                 | working_texture_features,
             ..wgpu::DeviceDescriptor::default()
         };
-        let (device, queue) =
-            request_device_with_native_video_support(&adapter, &device_descriptor).await?;
+        #[allow(unused_mut)]
+        let mut context = Self::open_on(&adapter, &device_descriptor).await?;
         #[cfg(test)]
-        eprintln!(
-            "wgpu test context: test={:?} adapter={:?} enabled_features={:?} dx12_compiler_policy={:?}",
-            std::thread::current().name(),
-            adapter.get_info(),
-            device.features(),
-            wgpu::Dx12Compiler::from_env().unwrap_or_default(),
-        );
-
-        Ok(Arc::new(Self {
-            device: Arc::new(device),
-            queue: Arc::new(queue),
-            adapter,
-            #[cfg(test)]
-            _test_permit: Some(test_permit),
-        }))
+        {
+            eprintln!(
+                "wgpu test context: test={:?} adapter={:?} enabled_features={:?} dx12_compiler_policy={:?}",
+                std::thread::current().name(),
+                adapter.get_info(),
+                context.device.features(),
+                wgpu::Dx12Compiler::from_env().unwrap_or_default(),
+            );
+            context._test_permit = Some(test_permit);
+        }
+        Ok(Arc::new(context))
     }
 }
 
@@ -440,6 +649,7 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[tokio::test]
     async fn real_adapter_selection_uses_dx12_when_native_video_formats_are_available() {
+        let _gpu_permit = super::TestGpuContextPermit::acquire();
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let has_native_dx12 = instance
@@ -471,4 +681,13 @@ mod tests {
             ));
         }
     }
+}
+
+/// The physical registry identity of the actual Metal renderer device.
+#[cfg(target_os = "macos")]
+pub fn metal_device_registry_id(device: &wgpu::Device) -> Option<std::num::NonZeroU64> {
+    use objc2_metal::MTLDevice;
+    // SAFETY: only query immutable device identity while the HAL guard is live.
+    let hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }?;
+    std::num::NonZeroU64::new(hal.raw_device().registryID())
 }

@@ -14,6 +14,7 @@ use mondrian_ui_widgets::menu::{Dropdown, DropdownTriggerStyle, MenuItem, MenuIt
 
 use crate::app::ui_actions::app_shell_install_openfx_bundle_dialog_action;
 use crate::app::ui_actions::app_shell_install_openfx_generator_dialog_action;
+use crate::app::ui_actions::app_shell_install_openfx_retimer_dialog_action;
 use crate::app::AppState;
 use crate::app_ui::action_availability::app_state_action_enabled;
 use crate::app_ui::commands::command_by_id;
@@ -119,6 +120,11 @@ pub fn default_menu_items() -> Vec<(&'static str, Vec<MenuItem>)> {
                     app_shell_install_openfx_generator_dialog_action(),
                 )
                 .with_message_id("menu-install-openfx-generator"),
+                MenuItem::new(
+                    "安装 OpenFX 时间重映射效果…",
+                    app_shell_install_openfx_retimer_dialog_action(),
+                )
+                .with_message_id("menu-install-openfx-retimer"),
             ],
         ),
         // ── Window ──────────────────────────────────────────────────────
@@ -1414,7 +1420,7 @@ mod tests {
             .expect("opacity key identity");
         state.set_animation_keyframe_selection(vec![crate::app::AnimationKeyframeSelection {
             property: crate::app::AnimationPropertySelection {
-                clip_id: selection.clip_id,
+                owner: crate::app::AnimationOwner::Clip(selection.clip_id),
                 property,
             },
             keyframe_id,

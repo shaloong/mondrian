@@ -32,6 +32,7 @@ struct CloseRenderer {
     close_latch: Mutex<Option<Latch>>,
     timed_out: AtomicBool,
     pending_prefix: AtomicBool,
+    pending_callbacks: AtomicBool,
     query_error: Mutex<Option<mondrian_core::MondrianError>>,
     getters: AtomicUsize,
     polls: AtomicUsize,
@@ -48,6 +49,7 @@ impl CloseRenderer {
             close_latch: Mutex::new(None),
             timed_out: AtomicBool::new(false),
             pending_prefix: AtomicBool::new(false),
+            pending_callbacks: AtomicBool::new(false),
             query_error: Mutex::new(None),
             getters: AtomicUsize::new(0),
             polls: AtomicUsize::new(0),
@@ -106,18 +108,20 @@ impl AudioPcmRenderer for CloseRenderer {
 
     fn poll_native_observations(
         &self,
+        _priority: Option<&mondrian_core::NativeAudioEditorTarget>,
         _cancellation: &ExecutionCancellationToken,
     ) -> mondrian_core::Result<Option<mondrian_core::NativeAudioObservationBatch>> {
         let _runtime = self.runtime.lock();
         self.polls.fetch_add(1, Ordering::AcqRel);
         self.wait(&self.poll_latch);
+        self.pending_callbacks.store(false, Ordering::Release);
         Ok(None)
     }
 
     fn validate_native_author_source_closed(
         &self,
         _cancellation: &ExecutionCancellationToken,
-    ) -> mondrian_core::Result<()> {
+    ) -> mondrian_core::Result<AudioPcmSourceCloseVerification> {
         let _runtime = self.runtime.lock();
         self.queries.lock().push(thread::current().id());
         self.wait(&self.close_latch);
@@ -126,8 +130,10 @@ impl AudioPcmRenderer for CloseRenderer {
         }
         if self.pending_prefix.load(Ordering::Acquire) {
             Err(source_close::refusal("preceding author prefix is retained"))
+        } else if self.pending_callbacks.load(Ordering::Acquire) {
+            Ok(AudioPcmSourceCloseVerification::PendingCallbacks)
         } else {
-            Ok(())
+            Ok(AudioPcmSourceCloseVerification::Closed)
         }
     }
 
@@ -245,7 +251,7 @@ fn source_close_waits_behind_actual_worker_without_a_caller_runtime_getter() {
         renderer: erased.clone(),
         cancellation: playback.generation_cancellation.clone(),
         installation_generation: Some(claim.generation()),
-        operation: NativeObservationOperation::Poll,
+        operation: NativeObservationOperation::Poll(None),
     });
     match playback.render_queue.push(extra) {
         Ok(()) => panic!("SourceClosed must not add another observation slot"),
@@ -311,6 +317,84 @@ fn source_close_refused_prefix_keeps_claim_and_cancel_never_resumes_pcm() {
     assert_eq!(renderer.queries.lock().len(), 1);
     assert!(renderer.pending_prefix.load(Ordering::Acquire));
     playback.clear_source(sample_position(0)).unwrap();
+    drop(erased);
+    drop(renderer);
+    assert!(playback.shutdown_and_wait().all_workers_terminated());
+}
+
+#[test]
+fn pending_callbacks_require_a_new_proof_after_the_original_source_is_polled() {
+    let (mut playback, renderer, erased) = prepare_close_renderer();
+    let (gate, entered, release) = latch();
+    // Finish any earlier observation, then let a callback arrive when the
+    // serial close query runs. Polling stays gated until admission is cancelled.
+    let (close_gate, closing, release_close) = latch();
+    *renderer.close_latch.lock() = Some(close_gate);
+    let first = playback.request_source_close(&erased, sample_position(0)).unwrap();
+    closing.recv_timeout(Duration::from_secs(2)).unwrap();
+    renderer.pending_callbacks.store(true, Ordering::Release);
+    *renderer.poll_latch.lock() = Some(gate);
+    drop(release_close);
+    wait_close(&mut playback, &first);
+    assert!(matches!(
+        playback.source_close_status(&first),
+        Ok(AudioPcmSourceCloseStatus::PendingCallbacks)
+    ));
+    assert_eq!(
+        playback.finish_source_close(&first, sample_position(0)),
+        Err(AudioPlaybackError::SourceCloseNotClosed)
+    );
+
+    playback.cancel_source_close(&first).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !playback.source_close_author_poll_in_flight(&first).unwrap() {
+        assert!(
+            Instant::now() < deadline,
+            "original source was never polled"
+        );
+        playback.poll(AudioPlaybackMode::Idle, sample_position(0)).unwrap();
+        thread::yield_now();
+    }
+    entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(playback.matches_source(&erased));
+    assert!(playback.render_blocked);
+    drop(release);
+    while playback.source_close_author_poll_in_flight(&first).unwrap() {
+        assert!(
+            Instant::now() < deadline,
+            "original author poll did not finish"
+        );
+        playback.poll(AudioPlaybackMode::Idle, sample_position(0)).unwrap();
+        thread::yield_now();
+    }
+
+    // The ordinary author handoff may publish a fresh installation claim
+    // without replacing this renderer. Only a new close proof can retire it.
+    let verifier = renderer.installed.verifier();
+    let initial_claim = verifier.current_claim().unwrap();
+    let registration = verifier.registration();
+    let reservation = playback
+        .owner_installation
+        .reserve_install(&registration, Some(&initial_claim))
+        .unwrap();
+    let advanced = playback
+        .owner_installation
+        .begin_commit(reservation)
+        .unwrap()
+        .commit()
+        .unwrap();
+    assert_ne!(advanced.generation(), initial_claim.generation());
+    assert!(!playback.source_close_author_poll_in_flight(&first).unwrap());
+
+    let next = playback.request_source_close(&erased, sample_position(0)).unwrap();
+    wait_close(&mut playback, &next);
+    assert_eq!(
+        playback.finish_source_close(&first, sample_position(0)),
+        Err(AudioPlaybackError::SourceCloseSuperseded)
+    );
+    playback.finish_source_close(&next, sample_position(0)).unwrap();
+    assert!(!playback.matches_source(&erased));
+    assert_eq!(renderer.renders.load(Ordering::Acquire), 0);
     drop(erased);
     drop(renderer);
     assert!(playback.shutdown_and_wait().all_workers_terminated());

@@ -13,7 +13,7 @@ const MAX_REPORT: usize = 4 * 1024 * 1024;
 const PHASES: [&str; 5] = [
     "after_load",
     "after_restore",
-    "after_set_process_mode",
+    "after_prepare_audio",
     "after_validate",
     "after_start_processing",
 ];
@@ -517,14 +517,18 @@ fn native_startup_metadata_phase_observation() {
         compensation_delay_scratch_budget_bytes: usize::MAX,
     };
     let auxiliary_inputs = super::super::protocol::auxiliary_from_wire(auxiliary_buses);
+    let parameter_event_capacity = render.max_block_frames * lanes.len();
     let request = IsolatedAudioProcessorWorkerPrepareRequest {
-        musical_time_reference: None,
+        generated_note_capacity: 0,
+        prepared_musical_timeline: None,
         auxiliary_outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
         native_lane: native_worker_lane_profile_for_preparation(
             &parameters,
+            parameter_event_capacity,
             &crate::AudioProcessorNoteInputContract::default(),
             render,
             &auxiliary_inputs,
+            &crate::AudioProcessorAuxiliaryOutputContract::default(),
         )
         .expect("known native lane layout"),
         payload: serde_json::to_vec(&Vst3Payload {
@@ -545,6 +549,7 @@ fn native_startup_metadata_phase_observation() {
         plugin_execution_contract: contract,
         auxiliary_inputs,
         note_input_contract: crate::AudioProcessorNoteInputContract::default(),
+        parameter_event_capacity,
         parameter_ids: lanes.keys().cloned().collect(),
         render_contract: render,
     };

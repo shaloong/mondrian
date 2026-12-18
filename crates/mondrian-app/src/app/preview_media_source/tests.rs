@@ -233,6 +233,7 @@ fn video_asset_with_picture(
             index: stream_index,
             codec: VideoCodec::H265,
             duration: Some(Duration::from_secs(2)),
+            exact_duration: None,
             codec_profile: VideoCodecProfile::HevcMain10,
             width: 3840,
             height: 2160,
@@ -299,6 +300,14 @@ fn static_decode_slot_follows_frozen_asset_kind_not_path_extension() {
             resolved.key.decode.source().is_still_image(),
             kind == AssetKind::StillImage
         );
+        let picture = resolved.key.original_picture.expect("admitted original source");
+        assert_eq!(picture.fingerprint, asset.source_fingerprint().unwrap());
+        assert_eq!(
+            picture.extent,
+            (kind == AssetKind::StillImage)
+                .then_some(mondrian_timeline::PictureSourceExtent::Still),
+            "a moving picture's rounded probe duration does not prove its exact extent"
+        );
         if kind == AssetKind::StillImage {
             assert_eq!(
                 resolved.key.decode.representation(),
@@ -307,6 +316,104 @@ fn static_decode_slot_follows_frozen_asset_kind_not_path_extension() {
         }
     }
     std::fs::remove_dir_all(root).expect("remove fixture");
+}
+
+#[test]
+fn preview_picture_source_freezes_exact_original_stream_evidence_through_proxy() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source.mp4");
+    std::fs::write(&source, b"original picture revision").unwrap();
+    let asset = video_asset_with_physical_stream(
+        source.clone(),
+        Some(ColorSpace::Rec709),
+        7,
+        PixelFormat::Nv12,
+        true,
+        8,
+        false,
+    );
+    let fingerprint = asset.source_fingerprint().unwrap();
+    let config = proxy_config(root.path().join("proxy"));
+    let generator = ProxyGenerator::new(config.clone());
+    let proxy_color = proxy_color_for_stream(7, 8);
+    let proxy = generator.proxy_path(&source, proxy_color).unwrap();
+    std::fs::create_dir_all(proxy.parent().unwrap()).unwrap();
+    std::fs::write(&proxy, b"proxy").unwrap();
+    install_proxy_manifest(&generator, &source, &proxy, proxy_color);
+    let library = AssetLibrary::open(root.path().join("asset-library")).unwrap();
+    let context = color_context();
+    let exact_end = TimelineTime::new(1, 3).unwrap();
+    let expected_extent = mondrian_timeline::PictureSourceExtent::TimelineRange(
+        mondrian_core::TimelineTimeRange::new(TimelineTime::ZERO, exact_end).unwrap(),
+    );
+    let mut frozen_key = None;
+    for exact_duration in [
+        Some(exact_end),
+        None,
+        Some(TimelineTime::ZERO),
+        Some(TimelineTime::new(-1, 3).unwrap()),
+    ] {
+        let mut probe = asset.media_probe().unwrap().clone();
+        let video = &mut probe.video_streams[0];
+        video.exact_duration = exact_duration;
+        video.duration = Some(Duration::from_nanos(333_333_333));
+        video.total_frames = Some(1);
+        let candidate = AssetMediaProbeCandidate::new(
+            asset.file_path().unwrap().to_path_buf(),
+            fingerprint,
+            probe,
+        )
+        .unwrap();
+        let id = library.commit_media_probe(candidate, None).unwrap();
+        assert_eq!(id, asset.id);
+        let current_asset = library.get_asset(id).unwrap().unwrap();
+        let PreviewMediaSourceOutcome::Ready(resolved) =
+            resolve_preview_media_source(PreviewMediaSourceRequest {
+                asset: &current_asset,
+                color_space_override: None,
+                alpha_interpretation: AlphaInterpretation::Straight,
+                picture_overrides: Default::default(),
+                source_sample: mondrian_core::SourceSampleTarget::covering(TimelineTime::ZERO),
+                input_color: &context,
+                prefer_proxy: true,
+                request_missing_proxy_generation: false,
+                proxy_config: &config,
+                proxy_color: Some(proxy_color),
+                hardware_admission: PreviewHardwareDecodeAdmissionState::default(),
+                cpu_working_required: true,
+                representation_quality: mondrian_media::PreviewRepresentationQuality::Full,
+            })
+        else {
+            panic!("admitted proxy must resolve");
+        };
+        assert_eq!(
+            resolved.path_resolution,
+            PreviewMediaDecodePathResolution::Proxy
+        );
+        assert_eq!(resolved.key.decode.source().video_stream_index(), 0);
+        assert_ne!(resolved.key.decode.source().fingerprint(), fingerprint);
+        assert_eq!(
+            resolved.key.original_picture,
+            Some(PreviewPictureSource {
+                fingerprint,
+                video_stream_index: 7,
+                extent: (exact_duration == Some(exact_end)).then_some(expected_extent),
+            })
+        );
+        if let Some(frozen) = &frozen_key {
+            assert_ne!(
+                &resolved.key, frozen,
+                "new unknown evidence cannot alias the exact recipe"
+            );
+        } else {
+            frozen_key = Some(resolved.key);
+        }
+    }
+    assert_eq!(
+        frozen_key.unwrap().original_picture.unwrap().extent,
+        Some(expected_extent),
+        "later Asset probe commits cannot rewrite an already-admitted request"
+    );
 }
 
 #[test]

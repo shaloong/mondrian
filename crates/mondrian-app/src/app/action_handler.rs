@@ -30,7 +30,7 @@ use crate::app::AppMessage;
 use crate::app::SelectedClipRef;
 use crate::app::{AppClipboardKind, AppState, ClipOverlapMode, ClipSelectionMode};
 use mondrian_assets::AssetKind;
-use mondrian_core::automation::PropertyHost;
+use mondrian_core::automation::{ParameterValueWrite, PropertyHost};
 #[cfg(test)]
 use mondrian_core::automation::{PropertyMutation, PropertyValue};
 use mondrian_core::events::AppEvent;
@@ -73,6 +73,9 @@ impl AppState {
             });
         }
 
+        if self.cancel_native_viewer_parameter_gesture()? && matches!(action, Action::Undo) {
+            return Ok(());
+        }
         if let Some(gesture) = super::parameter_gesture::ParameterGestureAction::decode(&action)? {
             return self.dispatch_parameter_gesture(gesture);
         }
@@ -317,22 +320,33 @@ impl AppState {
                 reason,
             });
         }
-        let display_path = super::ensure_project_extension(path.clone());
-        self.request_project_save_as(path).map_err(|err| {
-            let reason = err.to_string();
-            self.set_status_hint(
-                AppMessage::new("status-save-as-failed")
-                    .with_message("reason", AppMessage::from_anyhow(&err)),
-                true,
-            );
-            MondrianError::WorkflowStepFailed { step_id: "save_project_as".to_string(), reason }
-        })?;
+        let target =
+            Self::confirm_project_save_as(path).map_err(|err| self.save_project_as_failure(err))?;
+        self.save_confirmed_project_as_from_action(target)
+    }
+
+    pub(crate) fn save_confirmed_project_as_from_action(
+        &mut self,
+        target: super::ConfirmedProjectSaveAs,
+    ) -> Result<()> {
+        let display_path = target.target_file.display().to_string();
+        self.submit_confirmed_project_save_as(target)
+            .map_err(|err| self.save_project_as_failure(err))?;
         self.set_status_hint(
-            AppMessage::new("status-save-as-started")
-                .with_text("path", (display_path.display()).to_string()),
+            AppMessage::new("status-save-as-started").with_text("path", display_path),
             false,
         );
         Ok(())
+    }
+
+    fn save_project_as_failure(&mut self, err: anyhow::Error) -> MondrianError {
+        let reason = err.to_string();
+        self.set_status_hint(
+            AppMessage::new("status-save-as-failed")
+                .with_message("reason", AppMessage::from_anyhow(&err)),
+            true,
+        );
+        MondrianError::WorkflowStepFailed { step_id: "save_project_as".to_string(), reason }
     }
 
     fn create_project_from_ui(&mut self, payload: ProjectCreateWithSettingsPayload) -> Result<()> {
@@ -1339,6 +1353,70 @@ impl AppState {
                     }
                 }
             }
+            VideoTransitionProductAction::CreateRegistered(payload) => {
+                match self.create_registered_video_transition(payload) {
+                    Ok(outcome) => {
+                        self.select_video_transition_by_id(outcome.transition_id);
+                        self.set_status_hint(AppMessage::new("status-transition-created"), false);
+                        Ok(())
+                    }
+                    Err(error) => {
+                        self.set_status_hint(
+                            AppMessage::new("status-transition-create-failed")
+                                .with_text("error", error.to_string()),
+                            true,
+                        );
+                        Err(error)
+                    }
+                }
+            }
+            VideoTransitionProductAction::SetParameterValue(payload) => {
+                let changed = self.set_video_transition_parameter_value(*payload)?;
+                require_action_executed(
+                    changed,
+                    "video_transition_set_parameter_value",
+                    "Transition parameter already has the requested author value",
+                )
+            }
+            VideoTransitionProductAction::PressButton(_) => {
+                Err(MondrianError::WorkflowStepFailed {
+                    step_id: "video_transition_press_button".into(),
+                    reason: "an OpenFX Transition button requires its presented native instance"
+                        .into(),
+                })
+            }
+            VideoTransitionProductAction::CurveClipboard(payload) => self
+                .dispatch_visual_curve_clipboard(
+                    crate::app::AnimationOwner::VideoTransition(payload.transition_id),
+                    payload.parameter,
+                    payload.operation,
+                ),
+            VideoTransitionProductAction::EditNumericCurve(payload) => {
+                let edit = super::clip_authoring::numeric_curve_edit_from_payload(&payload.edit)?;
+                let outcome = self.edit_video_transition_numeric_curve(
+                    payload.transition_id,
+                    payload.parameter.clone(),
+                    edit,
+                )?;
+                if !outcome.changed && self.parameter_gesture_command.is_some() {
+                    return Ok(());
+                }
+                require_action_executed(
+                    outcome.changed,
+                    "video_transition_edit_numeric_curve",
+                    "Transition curve already contains the requested key state",
+                )?;
+                self.update_numeric_curve_selection(
+                    crate::app::AnimationOwner::VideoTransition(payload.transition_id),
+                    payload.parameter,
+                    &payload.edit,
+                    outcome.keyframe_id,
+                );
+                Ok(())
+            }
+            VideoTransitionProductAction::ToggleCurrentKey(payload) => {
+                self.toggle_video_transition_current_key(payload)
+            }
             VideoTransitionProductAction::SetRange(payload) => {
                 match self.set_video_transition_range(
                     payload.transition_id,
@@ -1514,6 +1592,19 @@ impl AppState {
                 "visual_effect_set_enabled",
                 "Effect already has the requested enabled state",
             ),
+            VisualEffectProductAction::PressButton(_) => Err(MondrianError::WorkflowStepFailed {
+                step_id: "visual_effect_press_button".to_owned(),
+                reason: "the effect button requires a presented native instance".to_owned(),
+            }),
+            VisualEffectProductAction::SetImageInputs(payload) => require_action_executed(
+                self.set_clip_effect_image_inputs(
+                    payload.clip_id,
+                    payload.effect_id,
+                    payload.inputs,
+                )?,
+                "visual_effect_set_image_inputs",
+                "Effect already has the requested image inputs",
+            ),
             VisualEffectProductAction::Remove(payload) => require_action_executed(
                 self.remove_effect_from_clip(payload.clip_id, payload.effect_id)?,
                 "visual_effect_remove",
@@ -1540,12 +1631,7 @@ impl AppState {
                 let edit = super::clip_authoring::numeric_curve_edit_from_payload(&payload.edit)?;
                 let clip_id = payload.clip_id;
                 let property = payload.parameter.clone();
-                let retained_keys =
-                    payload.edit.retained_group_keyframe_ids().map(|ids| ids.to_vec());
-                let removed_keys = payload
-                    .edit
-                    .removed_keyframe_ids()
-                    .map(|ids| ids.iter().copied().collect::<std::collections::HashSet<_>>());
+                let selection_edit = payload.edit.clone();
                 let outcome = self.edit_effect_numeric_curve(
                     payload.clip_id,
                     payload.effect_id,
@@ -1560,31 +1646,12 @@ impl AppState {
                     "visual_effect_edit_numeric_curve",
                     "Effect curve already contains the requested key state",
                 )?;
-                let key_selection = crate::app::AnimationKeyframeSelection {
-                    property: crate::app::AnimationPropertySelection {
-                        clip_id,
-                        property: property.clone(),
-                    },
-                    keyframe_id: outcome.keyframe_id,
-                };
-                if let Some(removed_keys) = removed_keys {
-                    self.animation_selection.selected_keyframes.retain(|selected| {
-                        selected.property != key_selection.property
-                            || !removed_keys.contains(&selected.keyframe_id)
-                    });
-                    self.set_active_animation_property(clip_id, property);
-                } else if let Some(ids) = retained_keys {
-                    self.set_animation_keyframe_selection(
-                        ids.into_iter()
-                            .map(|keyframe_id| crate::app::AnimationKeyframeSelection {
-                                property: key_selection.property.clone(),
-                                keyframe_id,
-                            })
-                            .collect(),
-                    );
-                } else {
-                    self.select_animation_keyframe_only(key_selection);
-                }
+                self.update_numeric_curve_selection(
+                    crate::app::AnimationOwner::Clip(clip_id),
+                    property,
+                    &selection_edit,
+                    outcome.keyframe_id,
+                );
                 Ok(())
             }
             VisualEffectProductAction::ToggleCurrentKey(payload) => require_action_executed(
@@ -1719,12 +1786,7 @@ impl AppState {
             ClipProductAction::EditNumericCurve(payload) => {
                 let clip_id = payload.clip_id;
                 let property = payload.parameter.clone();
-                let retained_keys =
-                    payload.edit.retained_group_keyframe_ids().map(|ids| ids.to_vec());
-                let removed_keys = payload
-                    .edit
-                    .removed_keyframe_ids()
-                    .map(|ids| ids.iter().copied().collect::<std::collections::HashSet<_>>());
+                let selection_edit = payload.edit.clone();
                 let outcome = self.edit_clip_numeric_curve_payload(*payload)?;
                 if !outcome.changed && self.parameter_gesture_command.is_some() {
                     return Ok(());
@@ -1734,31 +1796,12 @@ impl AppState {
                     "clip_edit_numeric_curve",
                     "Numeric curve already contains the requested key state",
                 )?;
-                let key_selection = crate::app::AnimationKeyframeSelection {
-                    property: crate::app::AnimationPropertySelection {
-                        clip_id,
-                        property: property.clone(),
-                    },
-                    keyframe_id: outcome.keyframe_id,
-                };
-                if let Some(removed_keys) = removed_keys {
-                    self.animation_selection.selected_keyframes.retain(|selected| {
-                        selected.property != key_selection.property
-                            || !removed_keys.contains(&selected.keyframe_id)
-                    });
-                    self.set_active_animation_property(clip_id, property);
-                } else if let Some(ids) = retained_keys {
-                    self.set_animation_keyframe_selection(
-                        ids.into_iter()
-                            .map(|keyframe_id| crate::app::AnimationKeyframeSelection {
-                                property: key_selection.property.clone(),
-                                keyframe_id,
-                            })
-                            .collect(),
-                    );
-                } else {
-                    self.select_animation_keyframe_only(key_selection);
-                }
+                self.update_numeric_curve_selection(
+                    crate::app::AnimationOwner::Clip(clip_id),
+                    property,
+                    &selection_edit,
+                    outcome.keyframe_id,
+                );
                 Ok(())
             }
         }
@@ -1825,7 +1868,7 @@ impl AppState {
                 payload.sequence_id,
                 "编辑音乐时间参考",
                 |sequence| {
-                    sequence.audio_program.musical_time_reference = payload.reference;
+                    sequence.audio_program.musical_timeline = payload.reference;
                     Ok(())
                 },
             ),
@@ -1966,6 +2009,38 @@ impl AppState {
         payload: VisualEffectSetParameterValuePayload,
     ) -> Result<bool> {
         let VisualEffectSetParameterValuePayload { clip_id, effect_id, write } = payload;
+        self.set_effect_parameter_values(clip_id, effect_id, &[write])
+    }
+
+    /// Commit one final value per distinct effect parameter at the current author time.
+    /// Invalid or stale addresses reject the entire batch before publication.
+    pub(crate) fn set_effect_parameter_values(
+        &mut self,
+        clip_id: ClipId,
+        effect_id: EffectId,
+        writes: &[ParameterValueWrite],
+    ) -> Result<bool> {
+        self.set_effect_parameter_values_described(clip_id, effect_id, writes, "调整特效属性")
+    }
+
+    pub(crate) fn set_effect_parameter_values_described(
+        &mut self,
+        clip_id: ClipId,
+        effect_id: EffectId,
+        writes: &[ParameterValueWrite],
+        description: &str,
+    ) -> Result<bool> {
+        self.set_effect_parameter_values_and_keys(clip_id, effect_id, writes, &[], description)
+    }
+
+    pub(crate) fn set_effect_parameter_values_and_keys(
+        &mut self,
+        clip_id: ClipId,
+        effect_id: EffectId,
+        writes: &[ParameterValueWrite],
+        keys: &[crate::openfx_host::OpenFxKeyEdit],
+        description: &str,
+    ) -> Result<bool> {
         self.ensure_clip_track_unlocked("visual_effect_set_parameter_value", clip_id)?;
         let (_, is_video_track, _) =
             self.clip_action_location("visual_effect_set_parameter_value", clip_id)?;
@@ -1979,8 +2054,7 @@ impl AppState {
         let Some(sequence_id) = self.active_sequence_id() else {
             return Err(missing_sequence_error("visual_effect_set_parameter_value"));
         };
-        let write = self.resolve_resource_parameter_write(&write)?;
-        let mutation = {
+        let mutations = {
             let sequence = self
                 .active_sequence()
                 .ok_or_else(|| missing_sequence_error("visual_effect_set_parameter_value"))?;
@@ -1996,26 +2070,54 @@ impl AppState {
                         reason: format!("Effect {effect_id} does not belong to Clip {clip_id}"),
                     }
                 })?;
-            effect.properties.prepare_parameter_write(&write, author_time)?
+            let mut targets = std::collections::HashSet::new();
+            let mut mutations = Vec::with_capacity(writes.len());
+            for write in writes {
+                if writes.len() > 1 && !targets.insert(write.parameter()) {
+                    return Err(MondrianError::WorkflowStepFailed {
+                        step_id: "visual_effect_set_parameter_value".to_owned(),
+                        reason: "an effect parameter may occur only once in a value batch"
+                            .to_owned(),
+                    });
+                }
+                let write = self.resolve_resource_parameter_write(write)?;
+                if let Some(mutation) =
+                    effect.properties.prepare_parameter_write(&write, author_time)?
+                {
+                    mutations.push(mutation);
+                }
+            }
+            if !keys.is_empty() {
+                mutations.extend(crate::openfx_effect::lower_native_key_edits(
+                    effect,
+                    sequence.settings.frame_rate,
+                    author_time,
+                    keys,
+                )?);
+            }
+            mutations
         };
-        let Some(mutation) = mutation else {
+        if mutations.is_empty() {
             return Ok(false);
-        };
-        let _sequence_id =
-            self.commit_sequence_edit(sequence_id, "调整特效属性", |sequence| {
-                let clip = sequence.find_clip_mut(clip_id).ok_or_else(|| {
-                    missing_clip_error("visual_effect_set_parameter_value", clip_id)
+        }
+        let _sequence_id = self.commit_sequence_edit(sequence_id, description, |sequence| {
+            let rate = sequence.settings.frame_rate;
+            let clip = sequence
+                .find_clip_mut(clip_id)
+                .ok_or_else(|| missing_clip_error("visual_effect_set_parameter_value", clip_id))?;
+            let effect =
+                clip.effects.iter_mut().find(|effect| effect.id == effect_id).ok_or_else(|| {
+                    MondrianError::WorkflowStepFailed {
+                        step_id: "visual_effect_set_parameter_value".to_owned(),
+                        reason: format!("Effect {effect_id} does not belong to Clip {clip_id}"),
+                    }
                 })?;
-                let effect =
-                    clip.effects.iter_mut().find(|effect| effect.id == effect_id).ok_or_else(
-                        || MondrianError::WorkflowStepFailed {
-                            step_id: "visual_effect_set_parameter_value".to_owned(),
-                            reason: format!("Effect {effect_id} does not belong to Clip {clip_id}"),
-                        },
-                    )?;
-                effect.apply_property_mutation(mutation)?;
-                Ok(sequence.id)
-            })?;
+            effect.apply_property_mutations(mutations)?;
+            if !keys.is_empty() {
+                crate::openfx_effect::validate_authored_bytes(&effect.properties, rate)?;
+            }
+            Ok(sequence.id)
+        })?;
         Ok(true)
     }
 
@@ -2480,7 +2582,7 @@ mod tests {
         clip_id: ClipId,
     ) -> crate::app::AnimationPropertySelection {
         crate::app::AnimationPropertySelection {
-            clip_id,
+            owner: crate::app::AnimationOwner::Clip(clip_id),
             property: opacity_parameter_address(state, clip_id),
         }
     }
@@ -2571,6 +2673,17 @@ mod tests {
                     mondrian_core::NormalizedCurve::new(points).expect("changed test curve"),
                 )
             }
+            PropertyValue::ParametricCurves(value) => {
+                let mut channels = value.channels().to_vec();
+                if channels[0].pop().is_none() {
+                    channels[0]
+                        .push(mondrian_core::ParametricPoint { x: value.domain()[0], y: 0.0 });
+                }
+                PropertyValue::ParametricCurves(
+                    mondrian_core::ParametricCurves::new(value.domain(), channels)
+                        .expect("changed parametric test curve"),
+                )
+            }
             PropertyValue::QualifierSamples(value) => {
                 let mut samples = value.samples().to_vec();
                 samples.push(mondrian_core::automation::QualifierSample::new(
@@ -2604,6 +2717,7 @@ mod tests {
                 ),
             },
             PropertyValue::Text(value) => PropertyValue::Text(format!("{value} edited")),
+            PropertyValue::Bytes(value) => PropertyValue::Bytes(value.clone()),
         }
     }
 

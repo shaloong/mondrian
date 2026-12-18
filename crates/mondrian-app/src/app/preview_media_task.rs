@@ -1214,6 +1214,7 @@ fn media_preview_cpu_result(
         presentation_quality,
         PreviewDecodeExecutionSummary::from_path(execution),
     )
+    .with_decoded_picture(evidence, &diagnostics)
     .with_render_cache_source_fingerprint(render_cache_source_fingerprint)
     .with_picture_geometry(job.key.picture_geometry)
     .with_cross_call_reuse(diagnostics.selected_pts.is_some());
@@ -1307,17 +1308,15 @@ fn decode_media_preview_inner(
                         );
                     }
                 };
-            let frame_identity = media_preview_frame_identity(
-                &job.key,
-                MediaPreviewDecodedFrameEvidence::CpuYuv {
-                    width: frame.width,
-                    height: frame.height,
-                    selected_pts: decode_diagnostics.selected_pts,
-                    surface_format: decode_diagnostics.decoded_surface_format,
-                    sampling: frame.video_sampling,
-                    execution: decode_execution,
-                },
-            );
+            let evidence = MediaPreviewDecodedFrameEvidence::CpuYuv {
+                width: frame.width,
+                height: frame.height,
+                selected_pts: decode_diagnostics.selected_pts,
+                surface_format: decode_diagnostics.decoded_surface_format,
+                sampling: frame.video_sampling,
+                execution: decode_execution,
+            };
+            let frame_identity = media_preview_frame_identity(&job.key, evidence);
             let sampled_resolution = job
                 .key
                 .decode
@@ -1345,6 +1344,7 @@ fn decode_media_preview_inner(
                         presentation_quality,
                         PreviewDecodeExecutionSummary::from_path(decode_execution),
                     )
+                    .with_decoded_picture(evidence, &decode_diagnostics)
                     .with_render_cache_source_fingerprint(render_cache_source_fingerprint)
                     .with_picture_geometry(picture_geometry)
                     .with_cross_call_reuse(decode_diagnostics.selected_pts.is_some()),
@@ -1399,18 +1399,16 @@ fn decode_media_preview_inner(
                         );
                     }
                 };
-            let frame_identity = media_preview_frame_identity(
-                &job.key,
-                MediaPreviewDecodedFrameEvidence::NativeGpu {
-                    width: frame.width,
-                    height: frame.height,
-                    selected_pts: decode_diagnostics.selected_pts,
-                    surface_format: frame.surface_format,
-                    sampling: decode_diagnostics.decoded_video_sampling,
-                    handle_kind: frame.handle_kind(),
-                    execution: decode_execution,
-                },
-            );
+            let evidence = MediaPreviewDecodedFrameEvidence::NativeGpu {
+                width: frame.width,
+                height: frame.height,
+                selected_pts: decode_diagnostics.selected_pts,
+                surface_format: frame.surface_format,
+                sampling: decode_diagnostics.decoded_video_sampling,
+                handle_kind: frame.handle_kind(),
+                execution: decode_execution,
+            };
+            let frame_identity = media_preview_frame_identity(&job.key, evidence);
             let Some(input_transform) = job.key.preparation_intent.color_transform().cloned()
             else {
                 return media_preview_alpha_failure(
@@ -1452,6 +1450,7 @@ fn decode_media_preview_inner(
                         presentation_quality,
                         PreviewDecodeExecutionSummary::from_path(decode_execution),
                     )
+                    .with_decoded_picture(evidence, &decode_diagnostics)
                     .with_render_cache_source_fingerprint(render_cache_source_fingerprint)
                     .with_picture_geometry(picture_geometry)
                     .with_cross_call_reuse(decode_diagnostics.selected_pts.is_some()),

@@ -2,18 +2,40 @@
 
 use super::*;
 use mondrian_effects::{EffectProcessorNotice, EffectProcessorNoticeKind};
+use std::ffi::CStr;
 
 mod catalog;
-pub(crate) use catalog::observe_openfx_catalog_with_checkpoint;
+pub(super) mod clips;
+mod default_bytes;
+pub(super) mod group_layout;
+pub(crate) use catalog::{observe_openfx_catalog_with_declarations, OpenFxDeclaredCpuContexts};
 pub use catalog::{run_openfx_catalog_describe_worker, OPENFX_CATALOG_DESCRIBE_WORKER_ARGUMENT};
+pub use clips::{OpenFxClipComponent, OpenFxClipDescription};
 
-pub(super) const DESCRIBE_SCHEMA: u32 = 5;
+pub(super) const DESCRIBE_SCHEMA: u32 = 22;
+// Matches MONDRIAN_OPENFX_DEVICE_PROFILE_UNAVAILABLE in render.h.
+const DEVICE_PROFILE_UNAVAILABLE: c_int = 14;
+
+fn preferred_backend(context: OpenFxContext) -> OpenFxRenderBackend {
+    let preferred = match std::env::var("MONDRIAN_OPENFX_BACKEND").as_deref() {
+        Ok("metal") => OpenFxRenderBackend::MetalBuffers,
+        Ok("opencl") => OpenFxRenderBackend::OpenClBuffers,
+        _ => OpenFxRenderBackend::Cpu,
+    };
+    if preferred.supports_profile(context, false) {
+        preferred
+    } else {
+        OpenFxRenderBackend::Cpu
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DescribeRequest {
     pub(super) schema_version: u32,
     pub(super) context: OpenFxContext,
+    pub(super) advertise_overlay_v2: bool,
+    pub(super) preferred_backend: OpenFxRenderBackend,
     pub(super) binary_path: PathBuf,
     pub(super) bundle_path: PathBuf,
     pub(super) binary_sha256: String,
@@ -55,10 +77,10 @@ impl DescribeNoticeReport {
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum DescribeResponse {
+pub(super) enum DescribeResponse<Bytes = mondrian_core::ParameterBytes> {
     Success {
         schema_version: u32,
-        description: OpenFxFilterDescription,
+        description: OpenFxFilterDescription<Bytes>,
         notices: DescribeNoticeReport,
     },
     Rejected {
@@ -83,6 +105,49 @@ pub(crate) struct OpenFxDescribeNotices {
 pub(crate) struct OpenFxDescriptionObservation {
     pub outcome: Result<OpenFxFilterDescription, OpenFxHostError>,
     pub notices: OpenFxDescribeNotices,
+}
+
+// Matches MondrianOpenFxDescribeNumericIssue in render.h.
+#[repr(C)]
+pub(super) struct NativeDescribeNumericIssue {
+    kind: u32,
+    component: u32,
+    name_length: u32,
+    name: [u8; MAX_PARAMETER_NAME_BYTES],
+}
+
+impl NativeDescribeNumericIssue {
+    fn new() -> Self {
+        Self {
+            kind: 0,
+            component: 0,
+            name_length: 0,
+            name: [0; MAX_PARAMETER_NAME_BYTES],
+        }
+    }
+
+    fn reason(&self) -> Option<String> {
+        let detail = match self.kind {
+            1 => "the default value or a bound is non-finite",
+            2 => "the minimum exceeds the maximum",
+            3 => "the display minimum exceeds the display maximum",
+            4 => "the default is outside its bounds",
+            _ => return None,
+        };
+        let component = match self.component {
+            index @ 0..=3 => index + 1,
+            _ => return None,
+        };
+        let name = self
+            .name
+            .get(..self.name_length as usize)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .filter(|name| valid_parameter_name(name));
+        Some(match name {
+            Some(name) => format!("OpenFX numeric parameter {name:?}, component {component}, was refused because {detail}"),
+            None => format!("OpenFX numeric parameter component {component} was refused because {detail}"),
+        })
+    }
 }
 
 #[repr(C)]
@@ -236,6 +301,24 @@ pub(crate) fn observe_selected_openfx_with_checkpoint(
     context: OpenFxContext,
     checkpoint: &mut impl FnMut() -> Result<(), OpenFxHostError>,
 ) -> Result<OpenFxDescriptionObservation, OpenFxHostError> {
+    observe_selected_openfx_with_profile(
+        helper_executable,
+        inspection,
+        plugin,
+        context,
+        OpenFxOverlayMode::EFFECT_SCHEMA,
+        checkpoint,
+    )
+}
+
+pub(crate) fn observe_selected_openfx_with_profile(
+    helper_executable: &Path,
+    inspection: &OpenFxBinaryInspection,
+    plugin: &OpenFxPluginDescriptor,
+    context: OpenFxContext,
+    overlay: OpenFxOverlayMode,
+    checkpoint: &mut impl FnMut() -> Result<(), OpenFxHostError>,
+) -> Result<OpenFxDescriptionObservation, OpenFxHostError> {
     checkpoint()?;
     let bundle = verified_plugin_selection(inspection, plugin, checkpoint)?;
     let staging = tempfile::tempdir()
@@ -243,22 +326,28 @@ pub(crate) fn observe_selected_openfx_with_checkpoint(
     let request = DescribeRequest {
         schema_version: DESCRIBE_SCHEMA,
         context,
+        advertise_overlay_v2: overlay.advertises_v2(),
+        preferred_backend: preferred_backend(context),
         binary_path: inspection.binary_path.clone(),
         bundle_path: bundle,
-        binary_sha256: inspection.binary_sha256.clone(),
+        binary_sha256: inspection.binary_sha256().to_owned(),
         plugin: plugin.clone(),
     };
-    let response: DescribeResponse = invoke_worker(
+    let mut defaults = default_bytes::reserve(staging.path())?;
+    let response: DescribeResponse<default_bytes::BytesSpan> = invoke_worker(
         helper_executable,
         OPENFX_DESCRIBE_WORKER_ARGUMENT,
         staging.path(),
         &request,
         checkpoint,
     )?;
-    if sha256_file_with_checkpoint(&inspection.binary_path, checkpoint)? != inspection.binary_sha256
+    if !inspection
+        .binary_content()
+        .matches_with_checkpoint(&inspection.binary_path, checkpoint)?
     {
         return Err(invalid("OpenFX binary changed during description"));
     }
+    let response = default_bytes::read(&mut defaults, response, checkpoint)?;
     let observed = accept_response_for_plugin(response, inspection, plugin)?;
     checkpoint()?;
     Ok(observed)
@@ -319,7 +408,7 @@ fn accept_response_for_plugin(
         outcome,
         notices: OpenFxDescribeNotices {
             binary_path: inspection.binary_path.clone(),
-            binary_sha256: inspection.binary_sha256.clone(),
+            binary_sha256: inspection.binary_sha256().to_owned(),
             requested_plugin: plugin.clone(),
             complete: report.complete,
             fatal: report.fatal,
@@ -332,13 +421,23 @@ fn accept_response_for_plugin(
 pub fn run_openfx_describe_worker() -> Result<(), OpenFxHostError> {
     let (request, response_path): (DescribeRequest, PathBuf) =
         read_worker_request(OPENFX_DESCRIBE_WORKER_ARGUMENT)?;
-    let response = describe_in_worker(&request)?;
+    let directory = response_path
+        .parent()
+        .ok_or_else(|| invalid("description staging has no parent"))?;
+    let mut defaults = default_bytes::open_for_worker(directory)?;
+    let response = default_bytes::write(&mut defaults, describe_in_worker(&request)?)?;
     write_worker_response(&response_path, &response)
 }
 
 pub(super) fn describe_in_worker(
     request: &DescribeRequest,
 ) -> Result<DescribeResponse, OpenFxHostError> {
+    describe_in_worker_with_declaration(request).map(|(response, _)| response)
+}
+
+fn describe_in_worker_with_declaration(
+    request: &DescribeRequest,
+) -> Result<(DescribeResponse, Option<u8>), OpenFxHostError> {
     if request.schema_version != DESCRIBE_SCHEMA {
         return Err(invalid("unsupported OpenFX Describe request schema"));
     }
@@ -352,14 +451,93 @@ pub(super) fn describe_in_worker(
     let bundle = native_string(&request.bundle_path)?;
     let identifier = CString::new(request.plugin.identifier.as_str())
         .map_err(|_| invalid("plugin identifier contains a null byte"))?;
-    let mut sink = ParameterSink::default();
+    let mut single_source_cpu_contexts = None;
+    let mut run = |backend| {
+        describe_profile(
+            request,
+            &binary,
+            &bundle,
+            &identifier,
+            backend,
+            &mut single_source_cpu_contexts,
+        )
+    };
+    let preferred = run(request.preferred_backend)?;
+    match preferred {
+        DescribeResponse::Rejected { status: DEVICE_PROFILE_UNAVAILABLE, notices, .. }
+            if request.preferred_backend != OpenFxRenderBackend::Cpu
+                && notices.refusal().is_none() =>
+        {
+            // Metadata can depend on the Host properties. Discard the failed
+            // profile's schema, retain its notices and obtain a fresh CPU one.
+            let mut fallback = run(OpenFxRenderBackend::Cpu)?;
+            let accepted = matches!(&fallback, DescribeResponse::Success { .. });
+            let report = match &mut fallback {
+                DescribeResponse::Success { notices, .. }
+                | DescribeResponse::Rejected { notices, .. } => notices,
+            };
+            let mut initial = notices.notices;
+            if initial.len() + report.notices.len() > NATIVE_NOTICE_SLOTS {
+                report.complete = false;
+            }
+            let remaining = NATIVE_NOTICE_SLOTS - initial.len();
+            initial.extend(report.notices.drain(..).take(remaining));
+            report.notices = initial;
+            if accepted && !report.complete {
+                return Ok((
+                    DescribeResponse::Rejected {
+                        schema_version: DESCRIBE_SCHEMA,
+                        status: 0,
+                        reason: Some("backend selection exceeded metadata notice capacity".into()),
+                        notices: DescribeNoticeReport {
+                            complete: false,
+                            fatal: false,
+                            notices: std::mem::take(&mut report.notices),
+                        },
+                    },
+                    None,
+                ));
+            }
+            let declaration = single_source_cpu_contexts.filter(|_| report.refusal().is_none());
+            Ok((fallback, declaration))
+        }
+        _ => Ok((preferred, single_source_cpu_contexts)),
+    }
+}
+
+#[repr(C)]
+pub(super) struct NativeDescribeInstancePolicy {
+    single: c_int,
+    exclusive_render: c_int,
+}
+
+impl NativeDescribeInstancePolicy {
+    fn decode(self) -> Result<OpenFxInstancePolicy, OpenFxHostError> {
+        OpenFxInstancePolicy::from_native(self.single, self.exclusive_render)
+            .ok_or_else(|| invalid("malformed OpenFX instance policy"))
+    }
+}
+
+fn describe_profile(
+    request: &DescribeRequest,
+    binary: &CStr,
+    bundle: &CStr,
+    identifier: &CStr,
+    backend: OpenFxRenderBackend,
+    single_source_cpu_contexts: &mut Option<u8>,
+) -> Result<DescribeResponse, OpenFxHostError> {
+    let mut sink = DescriptionSink::default();
     let mut label = [0_u8; 256];
     let mut label_length = 0_usize;
+    let mut frame_order = -1;
+    let mut native_contexts = -1;
+    let mut instance_policy = NativeDescribeInstancePolicy { single: -1, exclusive_render: -1 };
+    let mut numeric_issue = NativeDescribeNumericIssue::new();
     let mut notices = Box::new(NativeDescribeNotices::default());
     // SAFETY: All output storage and the sink live through this synchronous,
     // supervised call; the C ABI owns no pointers after returning.
     let status = unsafe {
-        mondrian_openfx_describe(
+        mondrian_openfx_describe_with_clips(
             binary.as_ptr(),
             bundle.as_ptr(),
             identifier.as_ptr(),
@@ -370,17 +548,33 @@ pub(super) fn describe_in_worker(
             label.len(),
             &mut label_length,
             collect_native_parameter,
-            (&mut sink as *mut ParameterSink).cast(),
+            clips::collect_native_clip,
+            (&mut sink as *mut DescriptionSink).cast(),
             &mut *notices,
+            &mut frame_order,
+            request.advertise_overlay_v2.into(),
+            backend as c_int,
+            mondrian_core::MAX_PARAMETER_BYTES,
+            &mut numeric_issue,
+            &mut native_contexts,
+            &mut instance_policy,
         )
     };
     let notices = notices.decode()?;
+    *single_source_cpu_contexts = match native_contexts {
+        -1 => None,
+        0..=7 => notices.refusal().is_none().then_some(native_contexts as u8),
+        _ => return Err(invalid("malformed native CPU context declarations")),
+    };
     let refusal = notices.refusal().map(str::to_owned);
     if status != 0 || refusal.is_some() {
         return Ok(DescribeResponse::Rejected {
             schema_version: DESCRIBE_SCHEMA,
             status,
-            reason: sink.error.or(refusal),
+            reason: sink.error.or_else(|| numeric_issue.reason()).or(refusal).or_else(|| {
+                (status == super::NATIVE_GPU_REQUIRED)
+                    .then(|| super::NATIVE_GPU_REQUIRED_REASON.to_owned())
+            }),
             notices,
         });
     }
@@ -390,6 +584,10 @@ pub(super) fn describe_in_worker(
             .ok_or_else(|| invalid("OpenFX display name exceeds its bound"))?;
         let label =
             std::str::from_utf8(label).map_err(|_| invalid("OpenFX display name is not UTF-8"))?;
+        let has_hierarchy = sink
+            .group_layout
+            .iter()
+            .any(|entry| entry.group.is_some() || entry.parent.is_some());
         let description = OpenFxFilterDescription {
             identifier: request.plugin.identifier.clone(),
             label: if label.is_empty() {
@@ -398,6 +596,25 @@ pub(super) fn describe_in_worker(
                 label.to_owned()
             },
             parameters: sink.parameters,
+            buttons: sink.buttons,
+            group_layout: if has_hierarchy {
+                sink.group_layout
+            } else {
+                Vec::new()
+            },
+            clips: sink.clips,
+            backend,
+            instance_policy: instance_policy.decode()?,
+            frame_order: match frame_order {
+                0 => OpenFxFrameOrder::Independent,
+                1 => OpenFxFrameOrder::Required,
+                2 => OpenFxFrameOrder::Preferred,
+                _ => {
+                    return Err(invalid(
+                        "OpenFX description has an invalid frame-order declaration",
+                    ))
+                }
+            },
         };
         validate_description(&description, &request.plugin.identifier)?;
         Ok(description)
@@ -422,16 +639,104 @@ mod tests {
     use super::*;
     use crate::openfx_adapter::OpenFxPluginDescriptor;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires the normal Product, Blackmagic Gain and Natron Invert with Metal preferred"]
+    fn selected_and_catalog_describe_negotiate_the_same_render_profile() {
+        assert_eq!(
+            preferred_backend(OpenFxContext::Filter),
+            OpenFxRenderBackend::MetalBuffers
+        );
+        let product = PathBuf::from(std::env::var_os("MONDRIAN_OPENFX_PRODUCT_BINARY").unwrap());
+        for (path, identifier, metal) in [
+            (
+                "MONDRIAN_OPENFX_METAL_GAIN_BINARY",
+                "com.OpenFXSample.Gain",
+                true,
+            ),
+            (
+                "MONDRIAN_OPENFX_INVERT_BINARY",
+                "net.sf.openfx.Invert",
+                false,
+            ),
+        ] {
+            let binary = PathBuf::from(std::env::var_os(path).unwrap());
+            let inspection =
+                crate::openfx_adapter::inspect_openfx_binary(&product, &binary).unwrap();
+            let plugin = inspection.plugins.iter().find(|p| p.identifier == identifier).unwrap();
+            let context = OpenFxContext::Filter;
+            let selected =
+                describe_openfx_selected(&product, &inspection, plugin, context).unwrap();
+            assert_eq!(selected.backend == OpenFxRenderBackend::MetalBuffers, metal);
+            let mut matched = false;
+            observe_openfx_catalog_with_declarations(
+                &product,
+                &inspection,
+                context,
+                &mut || Ok(()),
+                &mut |class, observed, _| {
+                    if class == plugin {
+                        assert!(!matched);
+                        let described = observed?.outcome?;
+                        assert_eq!(described, selected);
+                        matched = true;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(matched);
+            if !metal {
+                let request = DescribeRequest {
+                    schema_version: DESCRIBE_SCHEMA,
+                    context,
+                    advertise_overlay_v2: OpenFxOverlayMode::EFFECT_SCHEMA.advertises_v2(),
+                    preferred_backend: OpenFxRenderBackend::Cpu,
+                    binary_path: inspection.binary_path.clone(),
+                    bundle_path: verified_plugin_selection(&inspection, plugin, &mut || Ok(()))
+                        .unwrap(),
+                    binary_sha256: inspection.binary_sha256().to_owned(),
+                    plugin: plugin.clone(),
+                };
+                let DescribeResponse::Success { description: cpu, .. } =
+                    describe_in_worker(&request).unwrap()
+                else {
+                    panic!("the CPU-only plugin must describe with the CPU host profile");
+                };
+                assert_eq!(cpu, selected);
+            }
+        }
+    }
+
     fn inspection() -> OpenFxBinaryInspection {
-        OpenFxBinaryInspection {
-            binary_path: PathBuf::from("request-context.ofx"),
-            binary_sha256: "a".repeat(64),
-            plugins: vec![OpenFxPluginDescriptor {
+        OpenFxBinaryInspection::metadata_fixture(
+            PathBuf::from("request-context.ofx"),
+            "a".repeat(64),
+            vec![OpenFxPluginDescriptor {
                 identifier: "test.requested.class".into(),
                 api_version: 1,
                 version_major: 1,
                 version_minor: 0,
             }],
+        )
+    }
+
+    #[test]
+    fn native_instance_policy_requires_two_exact_flags() {
+        for single in [0, 1] {
+            for exclusive_render in [0, 1] {
+                let policy =
+                    NativeDescribeInstancePolicy { single, exclusive_render }.decode().unwrap();
+                assert_eq!(policy.single, single == 1);
+                assert_eq!(policy.exclusive_render, exclusive_render == 1);
+                assert_eq!(
+                    policy.permits_concurrent_instances(),
+                    single == 0 && exclusive_render == 0
+                );
+            }
+        }
+        for (single, exclusive_render) in [(-1, 0), (0, -1), (2, 0), (0, 2)] {
+            assert!(NativeDescribeInstancePolicy { single, exclusive_render }.decode().is_err());
         }
     }
 
@@ -450,6 +755,12 @@ mod tests {
 
     fn description() -> OpenFxFilterDescription {
         OpenFxFilterDescription {
+            backend: OpenFxRenderBackend::Cpu,
+            frame_order: crate::openfx_host::OpenFxFrameOrder::Independent,
+            instance_policy: crate::openfx_host::OpenFxInstancePolicy::MULTI_INSTANCE_FIXTURE,
+            buttons: Vec::new(),
+            group_layout: Vec::new(),
+            clips: crate::openfx_host::openfx_description_clips_fixture(),
             identifier: "test.requested.class".into(),
             label: "Metadata".into(),
             parameters: Vec::new(),
@@ -458,7 +769,7 @@ mod tests {
 
     #[test]
     fn describe_schema_rejects_old_wrong_and_unknown_requests_and_responses() {
-        let mut request = serde_json::json!({"schema_version":DESCRIBE_SCHEMA,"context":"filter","binary_path":"none","bundle_path":"none","binary_sha256":"a","plugin":{"identifier":"test","api_version":1,"version_major":1,"version_minor":0}});
+        let mut request = serde_json::json!({"schema_version":DESCRIBE_SCHEMA,"context":"filter","advertise_overlay_v2":false,"preferred_backend":"cpu","binary_path":"none","bundle_path":"none","binary_sha256":"a","plugin":{"identifier":"test","api_version":1,"version_major":1,"version_minor":0}});
         assert!(serde_json::from_value::<DescribeRequest>(request.clone()).is_ok());
         for field in [
             "version_major",
@@ -475,7 +786,7 @@ mod tests {
         }
         request.as_object_mut().unwrap().remove("schema_version");
         assert!(serde_json::from_value::<DescribeRequest>(request.clone()).is_err());
-        for stale in [1, 2, 3, 4] {
+        for stale in (0..DESCRIBE_SCHEMA).chain([u32::MAX]) {
             request["schema_version"] = serde_json::json!(stale);
             let wrong = serde_json::from_value::<DescribeRequest>(request.clone()).unwrap();
             assert!(
@@ -548,7 +859,7 @@ mod tests {
         };
         assert_eq!(old_description, description());
         assert!(serde_json::from_value::<DescribeResponse>(old).is_err());
-        let new = serde_json::to_value(DescribeResponse::Rejected {
+        let new = serde_json::to_value::<DescribeResponse>(DescribeResponse::Rejected {
             schema_version: DESCRIBE_SCHEMA,
             status: 7,
             reason: Some("native".into()),
@@ -587,7 +898,7 @@ mod tests {
         assert!(!observed.notices.fatal);
         assert_eq!(observed.notices.notices, report().notices);
         assert_eq!(observed.notices.binary_path, inspection().binary_path);
-        assert_eq!(observed.notices.binary_sha256, inspection().binary_sha256);
+        assert_eq!(observed.notices.binary_sha256, inspection().binary_sha256());
         assert_eq!(
             observed.notices.requested_plugin.identifier,
             "test.requested.class"
@@ -633,7 +944,6 @@ mod tests {
         assert!(serde_json::from_value::<DescribeNoticeReport>(value).is_err());
     }
 
-    #[cfg(windows)]
     fn native_observation() -> OpenFxDescriptionObservation {
         let helper = PathBuf::from(
             std::env::var_os("MONDRIAN_OPENFX_TEST_HELPER").expect("current product"),
@@ -647,6 +957,43 @@ mod tests {
         assert!(inspection.plugins.iter().any(|plugin| plugin.identifier == identifier));
         observe_openfx_filter_with_checkpoint(&helper, &inspection, identifier, &mut || Ok(()))
             .expect("trusted Describe response")
+    }
+
+    #[test]
+    #[ignore = "requires current Product and SessionProbe describe_inverted_* mode"]
+    fn native_describe_names_the_refused_numeric_parameter() {
+        let detail = match std::env::var("MONDRIAN_OPENFX_SESSION_PROBE_MODE").unwrap().as_str() {
+            "describe_inverted_bounds" => "the minimum exceeds the maximum",
+            "describe_inverted_display_bounds" => "the display minimum exceeds the display maximum",
+            mode => panic!("unexpected mode {mode}"),
+        };
+        let observed = native_observation();
+        let Err(OpenFxHostError::WorkerFailed(reason)) = observed.outcome else {
+            panic!("the unordered bounds must be refused");
+        };
+        assert_eq!(
+            reason,
+            format!("native status 7: OpenFX numeric parameter \"badBounds\", component 2, was refused because {detail}")
+        );
+        assert!(observed.notices.complete && !observed.notices.fatal);
+        assert!(observed.notices.notices.is_empty());
+    }
+
+    #[test]
+    fn numeric_refusal_only_names_bounded_valid_identifiers() {
+        let mut issue = NativeDescribeNumericIssue::new();
+        assert!(issue.reason().is_none());
+        issue.kind = 2;
+        issue.name_length = (issue.name.len() + 1) as u32;
+        assert_eq!(
+            issue.reason().as_deref(),
+            Some("OpenFX numeric parameter component 1 was refused because the minimum exceeds the maximum")
+        );
+        issue.name_length = 1;
+        issue.name[0] = b'\n';
+        assert!(!issue.reason().unwrap().contains('\n'));
+        issue.component = 4;
+        assert!(issue.reason().is_none());
     }
 
     #[cfg(windows)]

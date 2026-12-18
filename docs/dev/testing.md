@@ -66,7 +66,8 @@ with zero failures/ignored tests plus a successful native-owner report. Existing
 evidence directories and duplicate group IDs are refused. Failed, timed-out or
 unproved settlement cannot qualify a group. Receipts keep full-standard and
 full-performance qualification false; group elapsed time is not a plugin benchmark.
-See [the sprint record](plugin-host-sprint.md) for actual controls and boundaries.
+See [native qualification](native-plugin-compatibility.md) for executed
+controls and the [sprint index](plugin-host-sprint.md) for the capability matrices.
 
 If the native runner itself hangs, the PowerShell controller preserves the
 original failure and uses one two-second observation budget after requesting
