@@ -119,6 +119,7 @@ pub use blend::{
     BLEND_MAX_LAYER, BLEND_MIN_LAYER, DEFAULT_BLEND_WITH_ORIGINAL,
 };
 pub mod box_blur;
+pub mod crop;
 pub mod gaussian_blur;
 mod grain_color_match;
 pub use grain_color_match::GrainColorMatchMode;
@@ -471,6 +472,7 @@ pub use color_emboss::{
     ColorEmbossError, ColorEmbossGrade, COLOR_EMBOSS_HALO_PIXELS,
     COLOR_EMBOSS_MAX_CONTRAST_PERCENT, COLOR_EMBOSS_MAX_RELIEF,
 };
+pub use crop::{CropError, CropGrade, CROP_AUTHOR_MAX_FEATHER_PIXELS};
 pub use fractal::{
     apply_inversion, fractal_atan_turns, fractal_frame_f32, fractal_hue_rgb, FractalBudget,
     FractalControls, FractalEquation, FractalError, FractalGrade, FractalOversampleMethod,

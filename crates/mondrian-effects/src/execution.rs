@@ -3576,6 +3576,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::DropShadow { .. } => "drop_shadow",
         EffectRenderOp::UnsharpMask { .. } => "unsharp_mask",
         EffectRenderOp::Crop { .. } => "crop",
+        EffectRenderOp::CropControlled { .. } => "crop_controlled",
         EffectRenderOp::SelectiveColor { .. } => "selective_color",
         EffectRenderOp::ParticleSystem { .. } => "particle_system",
         EffectRenderOp::MaskPathStroke { .. } => "mask_path_stroke",

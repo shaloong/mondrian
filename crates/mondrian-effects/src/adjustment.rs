@@ -1154,6 +1154,12 @@ pub(crate) fn apply_render_op(
             };
             apply_crop_rgba8(working, width, bounds);
         }
+        EffectRenderOp::CropControlled { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "crop_controlled",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::TemporalFrameBlend { .. }
         | EffectRenderOp::TemporalFrameResample { .. }
         | EffectRenderOp::TemporalGrain { .. } => {
@@ -1539,6 +1545,8 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::GaussianBlur { .. }
         | EffectRenderOp::GaussianBlurControlled { .. }
         | EffectRenderOp::Qualifier { .. } => 1,
+        // Controlled Crop builds one output plane before copying it back.
+        EffectRenderOp::CropControlled { .. } => 1,
         EffectRenderOp::BoxBlur { .. } => 1,
         EffectRenderOp::UnsharpMask { .. } => 1,
         EffectRenderOp::Flip { .. } => 0,
@@ -3537,6 +3545,20 @@ fn apply_render_op_f32_region_impl<E>(
                 return Ok(false);
             };
             apply_crop_rgba_f32_region_controlled(working, region, bounds, checkpoint)?;
+            Ok(true)
+        }
+        EffectRenderOp::CropControlled { grade } => {
+            // Zoom resamples the whole kept rectangle into the output frame,
+            // so a partial output region cannot produce complete pixels.
+            if grade.zoom() && !region.is_full_frame() {
+                return Ok(false);
+            }
+            crate::crop::apply_crop_f32_controlled(
+                working.as_mut_slice(),
+                region,
+                *grade,
+                checkpoint,
+            )?;
             Ok(true)
         }
         EffectRenderOp::TemporalFrameBlend { .. }
@@ -6144,6 +6166,155 @@ mod tests {
             error,
             EffectExecutionError::InvalidRenderParameter { op: "crop", parameter: "insets" }
         ));
+    }
+
+    #[test]
+    fn crop_controlled_rgba8_is_rejected_and_requires_float32() {
+        let grade =
+            crate::CropGrade::new(0.25, 0.25, 0.25, 0.25, true, 5.0).expect("valid CropGrade");
+        let error = apply_render_op(
+            &mut vec![255, 255, 255, 255],
+            1,
+            1,
+            &EffectRenderOp::CropControlled { grade },
+            0,
+        )
+        .expect_err("RGBA8 must not execute controlled Crop");
+
+        assert!(matches!(
+            error,
+            EffectExecutionError::InvalidRenderParameter {
+                op: "crop_controlled",
+                parameter: "requires_float32",
+            }
+        ));
+    }
+
+    #[test]
+    fn crop_controlled_zoom_refuses_partial_regions_without_writing() {
+        let grade =
+            crate::CropGrade::new(0.25, 0.25, 0.25, 0.25, true, 5.0).expect("valid CropGrade");
+        let source = vec![[0.2, 0.4, 0.6, 1.0]; 4];
+        let mut region_pixels = source.clone();
+
+        let supported = apply_render_op_f32_region_controlled(
+            &mut region_pixels,
+            EffectRasterRegion::new(4, 4, 1, 1, 2, 2),
+            mondrian_core::ImageSampling::UNIT_SQUARE,
+            &EffectRenderOp::CropControlled { grade },
+            0,
+            &mut || Ok::<(), Infallible>(()),
+        )
+        .expect("refuse partial-region zoom Crop");
+
+        assert!(!supported);
+        assert_eq!(region_pixels, source);
+    }
+
+    #[test]
+    fn crop_controlled_partial_feather_uses_complete_frame_edges() {
+        let grade = crate::CropGrade::new(0.0, 0.0, 0.0, 0.0, false, 3.0).expect("valid CropGrade");
+        let op = EffectRenderOp::CropControlled { grade };
+        let source = (0..16)
+            .map(|index| {
+                let x = (index % 4) as f32;
+                let y = (index / 4) as f32;
+                [0.1 + x * 0.05, 0.2 + y * 0.04, 0.3, 0.5]
+            })
+            .collect::<Vec<_>>();
+        let mut whole_frame = source.clone();
+        assert!(apply_render_op_f32_region_controlled(
+            &mut whole_frame,
+            EffectRasterRegion::new(4, 4, 0, 0, 4, 4),
+            mondrian_core::ImageSampling::UNIT_SQUARE,
+            &op,
+            0,
+            &mut || Ok::<(), Infallible>(()),
+        )
+        .expect("whole-frame feathered Crop"));
+        let mut region = source[5..7].to_vec();
+        region.extend_from_slice(&source[9..11]);
+        let supported = apply_render_op_f32_region_controlled(
+            &mut region,
+            EffectRasterRegion::new(4, 4, 1, 1, 2, 2),
+            mondrian_core::ImageSampling::UNIT_SQUARE,
+            &op,
+            0,
+            &mut || Ok::<(), Infallible>(()),
+        )
+        .expect("partial-region feathered Crop");
+
+        assert!(supported);
+        for (index, pixel) in region.iter().enumerate() {
+            let source_index = 5 + (index / 2) * 4 + (index % 2);
+            assert_eq!(pixel[..3], source[source_index][..3]);
+            assert_eq!(*pixel, whole_frame[source_index]);
+            assert!((pixel[3] - 0.25).abs() <= 1.0e-6);
+        }
+    }
+
+    #[test]
+    fn crop_controlled_checkpoints_cover_dispatch_entry_and_each_output_row() {
+        let grade = crate::CropGrade::new(0.0, 0.0, 0.0, 0.0, true, 2.0).expect("valid CropGrade");
+        let mut pixels = vec![[0.3, 0.5, 0.7, 1.0]; 12];
+        let mut checkpoints = 0;
+        let mut checkpoint = || {
+            checkpoints += 1;
+            Ok::<(), Infallible>(())
+        };
+
+        let supported = apply_render_op_f32_region_controlled(
+            &mut pixels,
+            EffectRasterRegion::new(4, 3, 0, 0, 4, 3),
+            mondrian_core::ImageSampling::UNIT_SQUARE,
+            &EffectRenderOp::CropControlled { grade },
+            0,
+            &mut checkpoint,
+        )
+        .expect("checkpointed Crop");
+
+        assert!(supported);
+        // One dispatcher entry check, one kernel planning check, then one
+        // cooperative check per output row.
+        assert_eq!(checkpoints, 1 + 1 + 3);
+    }
+
+    #[test]
+    fn crop_controlled_zero_controls_match_legacy_f32_crop() {
+        fn apply(pixels: &mut Vec<[f32; 4]>, op: &EffectRenderOp) -> bool {
+            apply_render_op_f32_region_controlled(
+                pixels,
+                EffectRasterRegion::new(4, 4, 0, 0, 4, 4),
+                mondrian_core::ImageSampling::UNIT_SQUARE,
+                op,
+                0,
+                &mut || Ok::<(), Infallible>(()),
+            )
+            .expect("execute f32 Crop")
+        }
+
+        let legacy = EffectRenderOp::Crop { left: 0.25, top: 0.25, right: 0.25, bottom: 0.25 };
+        let grade =
+            crate::CropGrade::new(0.25, 0.25, 0.25, 0.25, false, 0.0).expect("valid CropGrade");
+        let controlled = EffectRenderOp::CropControlled { grade };
+        let source = (0..16)
+            .map(|index| {
+                let x = (index % 4) as f32;
+                let y = (index / 4) as f32;
+                [0.05 + x * 0.07, 0.11 + y * 0.09, 0.2 + (x + y) * 0.05, 1.0]
+            })
+            .collect::<Vec<_>>();
+        let mut legacy_pixels = source.clone();
+        let mut controlled_pixels = source;
+
+        assert!(apply(&mut legacy_pixels, &legacy));
+        assert!(apply(&mut controlled_pixels, &controlled));
+
+        assert_eq!(legacy_pixels, controlled_pixels);
+        assert_eq!(
+            legacy_pixels.iter().filter(|pixel| pixel[3] == 1.0).count(),
+            4
+        );
     }
 }
 

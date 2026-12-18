@@ -2811,6 +2811,39 @@ impl EffectGraphBuilderState {
         Ok(())
     }
 
+    /// Crop's authored controls select between its CPU/GPU hard crop and its
+    /// CPU-Float32 controlled resample, so its definition contract is the
+    /// union of those backends rather than the requirements of every emitted
+    /// node. The per-node admission intersects each emitted node's
+    /// requirements with the declared modes and returns that narrowed contract
+    /// for the compiled stage, so a legacy hard crop keeps its PixelLocal ROI
+    /// and GPU admission instead of inheriting the definition's FullFrame
+    /// union envelope. Other contract fields still go through the strict
+    /// validator. All other definitions use the strict validator directly.
+    pub(crate) fn crop_execution_contract_since(
+        &self,
+        checkpoint: EffectGraphBuilderCheckpoint,
+        declared: EffectExecutionContract,
+    ) -> Result<EffectExecutionContract, EffectExecutionContractViolation> {
+        let requirements = self.implementation_requirements_since(checkpoint);
+        let admitted = declared.execution_modes.intersection(requirements.execution_modes);
+        if admitted == EffectExecutionModes::NONE {
+            return Err(
+                EffectExecutionContractViolation::ExecutionModesTooOptimistic {
+                    declared: declared.execution_modes,
+                    implemented: requirements.execution_modes,
+                },
+            );
+        }
+        let narrowed = EffectExecutionContract {
+            execution_modes: admitted,
+            roi_propagation: requirements.roi_from_effect_input,
+            ..declared
+        };
+        self.validate_execution_contract_since(checkpoint, narrowed)?;
+        Ok(narrowed)
+    }
+
     fn implementation_requirements_since(
         &self,
         checkpoint: EffectGraphBuilderCheckpoint,
@@ -3430,6 +3463,18 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         | EffectRenderOp::Vignette { .. }
         | EffectRenderOp::Crop { .. } => EffectImplementationRequirements {
             execution_modes: cpu_float.execution_modes.union(EffectExecutionModes::GPU_F32),
+            ..cpu_float
+        },
+        // Controlled Crop is a CPU Float32-only operation. Zoom samples the
+        // whole kept rectangle back across the output frame, so it requires a
+        // full-frame ROI; the output-local edge feather can stay pixel-local.
+        EffectRenderOp::CropControlled { grade } => EffectImplementationRequirements {
+            execution_modes: EffectExecutionModes::CPU_F32,
+            roi_from_effect_input: if grade.zoom() {
+                EffectRoiPropagation::FullFrame
+            } else {
+                EffectRoiPropagation::PixelLocal
+            },
             ..cpu_float
         },
         EffectRenderOp::HueSaturationLightness { .. } => EffectImplementationRequirements {

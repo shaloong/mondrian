@@ -464,6 +464,8 @@ pub(crate) fn validate_effect_schema_in_project(
         let reason = if effect.effect_type == crate::EffectType::GaussianBlur {
             crate::gaussian_blur::authored_validation_reason(effect)
                 .unwrap_or_else(|| error.to_string())
+        } else if effect.effect_type == crate::EffectType::Crop {
+            crate::crop::authored_validation_reason(effect).unwrap_or_else(|| error.to_string())
         } else {
             error.to_string()
         };
@@ -857,21 +859,24 @@ fn evaluate_instance_into_builder(
                     effect_id: instance.effect.id,
                 });
             }
-            staged
-                .validate_execution_contract_since(
-                    checkpoint,
-                    instance.definition.execution_contract(),
-                )
-                .map_err(
-                    |violation| EffectGraphBuildError::ExecutionContractViolation {
-                        effect_key: effect_key.clone(),
-                        effect_id: instance.effect.id,
-                        violation: Box::new(violation),
-                    },
-                )?;
+            let contract = instance.definition.execution_contract();
+            let binding_contract = if instance.effect.effect_type == crate::EffectType::Crop {
+                staged.crop_execution_contract_since(checkpoint, contract)
+            } else {
+                staged
+                    .validate_execution_contract_since(checkpoint, contract)
+                    .map(|()| contract)
+            }
+            .map_err(|violation| {
+                EffectGraphBuildError::ExecutionContractViolation {
+                    effect_key: effect_key.clone(),
+                    effect_id: instance.effect.id,
+                    violation: Box::new(violation),
+                }
+            })?;
             let binding = CompiledEffectStageBinding::new(
                 stage_index,
-                instance.definition.execution_contract(),
+                binding_contract,
                 input_value,
                 staged.current_output(),
                 staged.node_ids_since(checkpoint),

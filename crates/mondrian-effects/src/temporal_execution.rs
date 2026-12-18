@@ -4305,6 +4305,7 @@ fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::DropShadow { .. } => "drop_shadow",
         crate::EffectRenderOp::UnsharpMask { .. } => "unsharp_mask",
         crate::EffectRenderOp::Crop { .. } => "crop",
+        crate::EffectRenderOp::CropControlled { .. } => "crop_controlled",
         crate::EffectRenderOp::SelectiveColor { .. } => "selective_color",
         crate::EffectRenderOp::ParticleSystem { .. } => "particle_system",
         crate::EffectRenderOp::MaskPathStroke { .. } => "mask_path_stroke",

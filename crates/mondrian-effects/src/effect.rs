@@ -1222,6 +1222,15 @@ pub enum EffectRenderOp {
         right: f32,
         bottom: f32,
     },
+    /// Builtin Crop with at least one of the 缩放 zoom or 羽化边缘 edge
+    /// feather controls changing the result.
+    ///
+    /// CPU Float32 only. Zoom maps the kept rectangle back across the full
+    /// output frame with premultiplied bilinear sampling; feather is an inward
+    /// straight-alpha ramp of `0..=100` output pixels applied after the crop.
+    CropControlled {
+        grade: crate::CropGrade,
+    },
     /// Deterministic finite temporal-sample proof processor.
     ///
     /// The output coverage-correctly mixes the current upstream frame and the
@@ -1773,6 +1782,9 @@ impl std::fmt::Debug for EffectRenderOp {
             }
             Self::GaussianBlurControlled { grade } => {
                 formatter.debug_struct("GaussianBlurControlled").field("grade", grade).finish()
+            }
+            Self::CropControlled { grade } => {
+                formatter.debug_struct("CropControlled").field("grade", grade).finish()
             }
             Self::Sharpen { amount } => {
                 formatter.debug_struct("Sharpen").field("amount", amount).finish()
@@ -2607,6 +2619,10 @@ impl EffectRenderOp {
             }
             EffectRenderOp::GaussianBlurControlled { grade } => {
                 183u8.hash(state);
+                grade.hash_controls(state);
+            }
+            EffectRenderOp::CropControlled { grade } => {
+                185u8.hash(state);
                 grade.hash_controls(state);
             }
             EffectRenderOp::Sharpen { amount } => {
@@ -3786,6 +3802,7 @@ impl EffectRenderOp {
             EffectRenderOp::Vignette { .. } => 1,
             EffectRenderOp::Grain { .. } => 2,
             EffectRenderOp::Crop { .. } => 1,
+            EffectRenderOp::CropControlled { .. } => 2,
             EffectRenderOp::Invert { .. } => 1,
             EffectRenderOp::BoxBlur { .. } => 4,
             EffectRenderOp::BlackAndWhite { .. } => 2,
@@ -5421,6 +5438,28 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                     Some(0.1),
                 );
             }
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "zoom",
+                "裁切",
+                "缩放",
+                PropertyValue::Bool(false),
+                None,
+                None,
+                None,
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "feather",
+                "裁切",
+                "羽化边缘",
+                PropertyValue::Float(0.0),
+                Some(0.0),
+                Some(crate::CROP_AUTHOR_MAX_FEATHER_PIXELS as f64),
+                Some(0.1),
+            );
         }
         EffectType::GaussianBlur => {
             define_builtin_property(
@@ -19921,6 +19960,7 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         }
         (EffectType::Qualifier, "blur_radius" | "denoise_radius") => ParameterUnit::Pixels,
         (EffectType::Crop, "left" | "top" | "right" | "bottom") => ParameterUnit::Percent,
+        (EffectType::Crop, "feather") => ParameterUnit::Pixels,
         (EffectType::GaussianBlur, "radius") => ParameterUnit::Pixels,
         (EffectType::Invert, "blend_with_original") => ParameterUnit::Percent,
         (EffectType::BoxBlur, "radius") => ParameterUnit::Pixels,
@@ -20480,8 +20520,7 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         | EffectType::GamutCompression
         | EffectType::HighlightRecovery
         | EffectType::Qualifier
-        | EffectType::Vignette
-        | EffectType::Crop => EffectExecutionContract {
+        | EffectType::Vignette => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
             roi_propagation: if matches!(effect_type, EffectType::Qualifier) {
                 EffectRoiPropagation::Expand {
@@ -20498,6 +20537,16 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
             } else {
                 cpu_linear.topology
             },
+            ..cpu_linear
+        },
+        // Crop's authored envelope allows both backends and the full frame:
+        // legacy hard crop keeps its CPU+GPU PixelLocal kernel, while zoom and
+        // feather route to the CPU-only controlled kernel (FullFrame when
+        // zooming, PixelLocal otherwise). Per-node requirements narrow each
+        // authored instance from this envelope.
+        EffectType::Crop => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
         },
         EffectType::Grain => EffectExecutionContract {
@@ -22054,13 +22103,43 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
             let top_id = builtin_parameter_id(effect_type, "top");
             let right_id = builtin_parameter_id(effect_type, "right");
             let bottom_id = builtin_parameter_id(effect_type, "bottom");
+            let zoom_id = builtin_parameter_id(effect_type, "zoom");
+            let feather_id = builtin_parameter_id(effect_type, "feather");
             Some(Arc::new(move |effect, context, graph| {
                 let left = effect.evaluate_f32_parameter(&left_id, context.time, 0.0) / 100.0;
                 let top = effect.evaluate_f32_parameter(&top_id, context.time, 0.0) / 100.0;
                 let right = effect.evaluate_f32_parameter(&right_id, context.time, 0.0) / 100.0;
                 let bottom = effect.evaluate_f32_parameter(&bottom_id, context.time, 0.0) / 100.0;
-                if [left, top, right, bottom].into_iter().any(|inset| inset > 1.0e-6) {
-                    graph.append_unary(EffectRenderOp::Crop { left, top, right, bottom });
+                // A missing zoom toggle is the legacy off state; any other
+                // non-boolean author value is rejected by author-state
+                // validation before this builder runs.
+                let zoom = matches!(
+                    effect.evaluate_parameter(&zoom_id, context.time),
+                    Some(PropertyValue::Bool(true))
+                );
+                let feather = match effect.evaluate_parameter(&feather_id, context.time) {
+                    Some(PropertyValue::Float(feather)) => feather,
+                    Some(_) => {
+                        return Err(EffectGraphBuildError::InvalidAuthorState {
+                            effect_key: effect.effect_type.key(),
+                            effect_id: effect.id,
+                            reason: "crop edge feather must be a number".to_owned(),
+                        });
+                    }
+                    None => 0.0,
+                };
+                let grade = crate::CropGrade::new(left, top, right, bottom, zoom, feather)
+                    .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: error.to_string(),
+                    })?;
+                if !zoom && feather == 0.0 {
+                    if [left, top, right, bottom].into_iter().any(|inset| inset > 1.0e-6) {
+                        graph.append_unary(EffectRenderOp::Crop { left, top, right, bottom });
+                    }
+                } else {
+                    graph.append_unary(EffectRenderOp::CropControlled { grade });
                 }
                 Ok(())
             }))
@@ -57743,5 +57822,516 @@ mod gaussian_blur_render_tests {
         let count = signatures.len();
         signatures.dedup();
         assert_eq!(signatures.len(), count);
+    }
+
+    fn crop_for_test(
+        left: f32,
+        top: f32,
+        right: f32,
+        bottom: f32,
+        zoom: Option<bool>,
+        feather: Option<f32>,
+    ) -> EffectNode {
+        let mut effect = instantiate_effect_node(EffectType::Crop).expect("registered Crop");
+        for (parameter, value) in [
+            ("left", PropertyValue::Float(left)),
+            ("top", PropertyValue::Float(top)),
+            ("right", PropertyValue::Float(right)),
+            ("bottom", PropertyValue::Float(bottom)),
+        ] {
+            effect
+                .apply_property_mutation(PropertyMutation::SetStaticValue {
+                    path: EffectType::Crop.property_path(parameter),
+                    value,
+                })
+                .expect("valid Crop inset");
+        }
+        if let Some(zoom) = zoom {
+            effect
+                .apply_property_mutation(PropertyMutation::SetStaticValue {
+                    path: EffectType::Crop.property_path("zoom"),
+                    value: PropertyValue::Bool(zoom),
+                })
+                .expect("valid Crop zoom");
+        }
+        if let Some(feather) = feather {
+            effect
+                .apply_property_mutation(PropertyMutation::SetStaticValue {
+                    path: EffectType::Crop.property_path("feather"),
+                    value: PropertyValue::Float(feather),
+                })
+                .expect("valid Crop feather");
+        }
+        effect
+    }
+
+    fn crop_render_op(graph: &EffectRenderGraph) -> Option<EffectRenderOp> {
+        graph.nodes.iter().find_map(|node| {
+            let op = match &node.kind {
+                EffectGraphNodeKind::UnaryEffect { op, .. }
+                | EffectGraphNodeKind::DomainEffect { op, .. } => op,
+                _ => return None,
+            };
+            match op {
+                op @ EffectRenderOp::Crop { .. } | op @ EffectRenderOp::CropControlled { .. } => {
+                    Some(op.clone())
+                }
+                _ => None,
+            }
+        })
+    }
+
+    fn crop_tamper(parameter: &str, replacement: serde_json::Value) -> EffectGraphBuildError {
+        let effect = instantiate_effect_node(EffectType::Crop).expect("registered Crop");
+        let mut document = serde_json::to_value(effect).expect("serialize Crop");
+        overwrite_static_value(
+            &mut document,
+            &EffectType::Crop.property_path(parameter),
+            replacement,
+        );
+        let tampered: EffectNode = serde_json::from_value(document).expect("reopen tampered Crop");
+        build_effect_render_graph(&[tampered], tt(0), TEST_WORKING_SPACE)
+            .expect_err("tampered Crop controls must be rejected")
+    }
+
+    #[test]
+    fn crop_schema_exposes_six_controls_with_units_bounds_and_defaults() {
+        let definition = effect_definition(&EffectType::Crop).expect("Crop definition");
+        let properties = definition.default_properties();
+        let property = |parameter: &str| {
+            let id = builtin_parameter_id(&EffectType::Crop, parameter);
+            properties
+                .iter()
+                .find(|(_, property)| property.descriptor.parameter_id() == &id)
+                .map(|(_, property)| property)
+                .expect("Crop parameter")
+        };
+        assert_eq!(properties.iter().count(), 6);
+
+        for (parameter, name) in [
+            ("left", "左侧"),
+            ("top", "顶部"),
+            ("right", "右侧"),
+            ("bottom", "底部"),
+        ] {
+            let inset = property(parameter);
+            assert_eq!(inset.static_value(), &PropertyValue::Float(0.0));
+            assert_eq!(inset.descriptor.display_name, name);
+            assert_eq!(
+                inset.descriptor.schema.value_type,
+                mondrian_core::automation::PropertyValueType::Float
+            );
+            assert!(inset.descriptor.schema.is_animatable);
+            assert_eq!(inset.descriptor.schema.unit, ParameterUnit::Percent);
+            assert_eq!(
+                inset.descriptor.ui_metadata.group_name.as_deref(),
+                Some("裁切")
+            );
+            let numeric = inset
+                .descriptor
+                .schema
+                .numeric
+                .as_ref()
+                .and_then(|contracts| contracts.first())
+                .copied()
+                .expect("Crop inset numeric contract");
+            assert_eq!(numeric.hard_range.min, 0.0);
+            assert_eq!(numeric.hard_range.max, 100.0);
+            assert_eq!(numeric.soft_range.min, 0.0);
+            assert_eq!(numeric.soft_range.max, 100.0);
+            assert_eq!(numeric.step, Some(0.1));
+        }
+
+        let zoom = property("zoom");
+        assert_eq!(zoom.static_value(), &PropertyValue::Bool(false));
+        assert_eq!(zoom.descriptor.display_name, "缩放");
+        assert_eq!(
+            zoom.descriptor.schema.value_type,
+            mondrian_core::automation::PropertyValueType::Bool
+        );
+        assert_eq!(zoom.descriptor.schema.unit, ParameterUnit::Unitless);
+        assert_eq!(
+            zoom.descriptor.ui_metadata.group_name.as_deref(),
+            Some("裁切")
+        );
+        assert!(zoom.descriptor.schema.is_animatable);
+        assert!(zoom.descriptor.schema.numeric.is_none());
+
+        let feather = property("feather");
+        assert_eq!(feather.static_value(), &PropertyValue::Float(0.0));
+        assert_eq!(feather.descriptor.display_name, "羽化边缘");
+        assert_eq!(
+            feather.descriptor.schema.value_type,
+            mondrian_core::automation::PropertyValueType::Float
+        );
+        assert!(feather.descriptor.schema.is_animatable);
+        assert_eq!(feather.descriptor.schema.unit, ParameterUnit::Pixels);
+        assert_eq!(
+            feather.descriptor.ui_metadata.group_name.as_deref(),
+            Some("裁切")
+        );
+        let feather_numeric = feather
+            .descriptor
+            .schema
+            .numeric
+            .as_ref()
+            .and_then(|contracts| contracts.first())
+            .copied()
+            .expect("Crop feather numeric contract");
+        assert_eq!(feather_numeric.hard_range.min, 0.0);
+        assert_eq!(feather_numeric.hard_range.max, 100.0);
+        assert_eq!(feather_numeric.soft_range.min, 0.0);
+        assert_eq!(feather_numeric.soft_range.max, 100.0);
+        assert_eq!(feather_numeric.step, Some(0.1));
+    }
+
+    #[test]
+    fn crop_builder_keeps_legacy_routing_and_emits_controlled_controls() {
+        let default_effect = instantiate_effect_node(EffectType::Crop).expect("Crop default");
+        let default_graph = build_effect_render_graph(&[default_effect], tt(0), TEST_WORKING_SPACE)
+            .expect("default Crop graph");
+        assert!(default_graph.is_identity());
+        assert!(crop_render_op(&default_graph).is_none());
+
+        for (zoom, feather) in [
+            (None, None),
+            (Some(false), None),
+            (Some(false), Some(0.0)),
+            (Some(false), Some(-0.0)),
+        ] {
+            let graph = build_effect_render_graph(
+                &[crop_for_test(10.0, 20.0, 30.0, 40.0, zoom, feather)],
+                tt(0),
+                TEST_WORKING_SPACE,
+            )
+            .expect("legacy Crop graph");
+            match crop_render_op(&graph) {
+                Some(EffectRenderOp::Crop { left, top, right, bottom }) => {
+                    assert_eq!(left.to_bits(), (10.0_f32 / 100.0).to_bits());
+                    assert_eq!(top.to_bits(), (20.0_f32 / 100.0).to_bits());
+                    assert_eq!(right.to_bits(), (30.0_f32 / 100.0).to_bits());
+                    assert_eq!(bottom.to_bits(), (40.0_f32 / 100.0).to_bits());
+                }
+                other => panic!("legacy Crop controls must keep the legacy op: {other:?}"),
+            }
+        }
+
+        // Insets at or below the legacy 1e-6 threshold with no other control
+        // remain an identity, exactly as the old builder rounded them away.
+        let tiny_graph = build_effect_render_graph(
+            &[crop_for_test(0.00001, 0.0, 0.0, 0.0, None, None)],
+            tt(0),
+            TEST_WORKING_SPACE,
+        )
+        .expect("tiny inset Crop graph");
+        assert!(tiny_graph.is_identity());
+        assert!(crop_render_op(&tiny_graph).is_none());
+
+        for (left, top, right, bottom, zoom, feather) in [
+            (0.0_f32, 0.0, 0.0, 0.0, Some(true), None),
+            (0.0, 0.0, 0.0, 0.0, Some(false), Some(7.5)),
+            (10.0, 20.0, 30.0, 40.0, Some(false), Some(7.5)),
+            (10.0, 20.0, 30.0, 40.0, Some(true), Some(7.5)),
+        ] {
+            let graph = build_effect_render_graph(
+                &[crop_for_test(left, top, right, bottom, zoom, feather)],
+                tt(0),
+                TEST_WORKING_SPACE,
+            )
+            .expect("controlled Crop graph");
+            match crop_render_op(&graph) {
+                Some(EffectRenderOp::CropControlled { grade }) => {
+                    assert_eq!(grade.left().to_bits(), (left / 100.0).to_bits());
+                    assert_eq!(grade.top().to_bits(), (top / 100.0).to_bits());
+                    assert_eq!(grade.right().to_bits(), (right / 100.0).to_bits());
+                    assert_eq!(grade.bottom().to_bits(), (bottom / 100.0).to_bits());
+                    assert_eq!(grade.zoom(), zoom == Some(true));
+                    assert_eq!(grade.feather().to_bits(), feather.unwrap_or(0.0).to_bits());
+                }
+                other => panic!("authored zoom or feather must use the controlled op: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn crop_builder_rejects_invalid_or_tampered_controls_with_identifiable_reasons() {
+        for parameter in ["left", "top", "right", "bottom"] {
+            for inset in [-0.001_f32, 100.001] {
+                let error = crop_tamper(parameter, serde_json::json!({"Float": inset}));
+                assert!(
+                    matches!(
+                        &error,
+                        EffectGraphBuildError::InvalidAuthorState { reason, .. }
+                            if reason.contains("crop inset")
+                    ),
+                    "unexpected inset error for {parameter}={inset}: {error:?}"
+                );
+            }
+            let error = crop_tamper(parameter, serde_json::json!({"Bool": false}));
+            assert!(
+                matches!(
+                    &error,
+                    EffectGraphBuildError::InvalidAuthorState { reason, .. }
+                        if reason.contains(&format!("crop {parameter} inset must be a number"))
+                ),
+                "unexpected inset type error for {parameter}: {error:?}"
+            );
+        }
+
+        let error = crop_tamper("zoom", serde_json::json!({"Float": 1.0}));
+        assert!(
+            matches!(
+                &error,
+                EffectGraphBuildError::InvalidAuthorState { reason, .. }
+                    if reason.contains("crop zoom must be a boolean")
+            ),
+            "unexpected zoom error: {error:?}"
+        );
+        for (parameter, replacement, expected_reason) in [
+            (
+                "feather",
+                serde_json::json!({"Float": -0.01}),
+                "crop edge feather",
+            ),
+            (
+                "feather",
+                serde_json::json!({"Float": 100.001}),
+                "crop edge feather",
+            ),
+            (
+                "feather",
+                serde_json::json!({"Bool": false}),
+                "crop edge feather must be a number",
+            ),
+        ] {
+            let error = crop_tamper(parameter, replacement);
+            assert!(
+                matches!(
+                    &error,
+                    EffectGraphBuildError::InvalidAuthorState { reason, .. }
+                        if reason.contains(expected_reason)
+                ),
+                "unexpected feather error: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn crop_builder_rejects_a_non_finite_feather_from_a_reopened_node() {
+        let mut effect = crop_for_test(0.0, 0.0, 0.0, 0.0, Some(true), None);
+        let path = EffectType::Crop.property_path("feather");
+        let mut descriptor =
+            effect.properties.property(&path).expect("feather property").descriptor.clone();
+        descriptor.schema.default_value = PropertyValue::Float(f32::NAN);
+        effect
+            .properties
+            .upsert(mondrian_core::automation::AnimatedProperty::from_descriptor(descriptor));
+        let error = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)
+            .expect_err("non-finite feather must be rejected before any op is emitted");
+        assert!(
+            matches!(
+                &error,
+                EffectGraphBuildError::InvalidAuthorState { reason, .. }
+                    if reason.contains("crop edge feather")
+            ),
+            "unexpected non-finite feather error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn crop_controlled_has_its_own_hash_shape_requirements_and_cost() {
+        use crate::{heterogeneous_execution::effect_operation_shape_tag, CropGrade};
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        fn signature(op: &EffectRenderOp) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            op.hash_signature(&mut hasher);
+            hasher.finish()
+        }
+
+        let grade = CropGrade::new(0.125, 0.25, 0.0625, 0.5, true, 1.5).unwrap();
+        let op = EffectRenderOp::CropControlled { grade };
+        let mut expected = DefaultHasher::new();
+        185_u8.hash(&mut expected);
+        0.125_f32.to_bits().hash(&mut expected);
+        0.25_f32.to_bits().hash(&mut expected);
+        0.0625_f32.to_bits().hash(&mut expected);
+        0.5_f32.to_bits().hash(&mut expected);
+        true.hash(&mut expected);
+        1.5_f32.to_bits().hash(&mut expected);
+        assert_eq!(signature(&op), expected.finish());
+        assert_eq!(effect_operation_shape_tag(&op), 185);
+        assert_eq!(op.estimated_cost(), 2);
+        assert_eq!(
+            crate::adjustment::render_op_f32_scratch_frames(&op),
+            1,
+            "controlled Crop allocates one output scratch plane"
+        );
+        assert_eq!(
+            signature(&op),
+            signature(&EffectRenderOp::CropControlled { grade })
+        );
+
+        let zoom_requirements = crate::graph::render_op_requirements(&op);
+        assert!(zoom_requirements.execution_modes.contains(
+            crate::EffectProcessingBackend::Cpu,
+            crate::EffectWorkingPrecision::Float32,
+        ));
+        assert!(!zoom_requirements.execution_modes.contains(
+            crate::EffectProcessingBackend::Cpu,
+            crate::EffectWorkingPrecision::NormalizedU8,
+        ));
+        assert!(!zoom_requirements.execution_modes.contains(
+            crate::EffectProcessingBackend::Gpu,
+            crate::EffectWorkingPrecision::Float32,
+        ));
+        assert_eq!(
+            zoom_requirements.roi_from_effect_input,
+            crate::EffectRoiPropagation::FullFrame
+        );
+
+        let feather_only = EffectRenderOp::CropControlled {
+            grade: CropGrade::new(0.125, 0.25, 0.0625, 0.5, false, 1.5).unwrap(),
+        };
+        let feather_requirements = crate::graph::render_op_requirements(&feather_only);
+        assert!(feather_requirements.execution_modes.contains(
+            crate::EffectProcessingBackend::Cpu,
+            crate::EffectWorkingPrecision::Float32,
+        ));
+        assert!(!feather_requirements.execution_modes.contains(
+            crate::EffectProcessingBackend::Gpu,
+            crate::EffectWorkingPrecision::Float32,
+        ));
+        assert_eq!(
+            feather_requirements.roi_from_effect_input,
+            crate::EffectRoiPropagation::PixelLocal
+        );
+
+        let mut grades = vec![
+            grade,
+            CropGrade::new(0.25, 0.25, 0.0625, 0.5, true, 1.5).unwrap(),
+            CropGrade::new(0.125, 0.125, 0.0625, 0.5, true, 1.5).unwrap(),
+            CropGrade::new(0.125, 0.25, 0.125, 0.5, true, 1.5).unwrap(),
+            CropGrade::new(0.125, 0.25, 0.0625, 0.25, true, 1.5).unwrap(),
+            CropGrade::new(0.125, 0.25, 0.0625, 0.5, false, 1.5).unwrap(),
+            CropGrade::new(0.125, 0.25, 0.0625, 0.5, true, 1.25).unwrap(),
+        ];
+        grades.push(CropGrade::new(0.125, 0.25, 0.0625, 0.5, true, 1.5).unwrap());
+        let mut signatures = grades
+            .into_iter()
+            .map(|grade| signature(&EffectRenderOp::CropControlled { grade }))
+            .collect::<Vec<_>>();
+        signatures.push(signature(&EffectRenderOp::Crop {
+            left: 0.125,
+            top: 0.25,
+            right: 0.0625,
+            bottom: 0.5,
+        }));
+        signatures.sort_unstable();
+        let count = signatures.len();
+        signatures.dedup();
+        // The list intentionally contains one repeated controlled grade; the
+        // legacy hard crop must not collide with any controlled signature.
+        assert_eq!(signatures.len(), count - 1);
+    }
+
+    #[test]
+    fn crop_definition_envelope_admits_authored_legacy_gpu_but_not_controlled_gpu() {
+        use crate::EffectExecutionModes;
+        use crate::EffectGraphNodeKind;
+        use crate::EffectProcessingBackend::{Cpu, Gpu};
+        use crate::EffectRoiPropagation;
+        use crate::EffectWorkingPrecision::{Float32, NormalizedU8};
+
+        let contract = builtin_effect_execution_contract(&EffectType::Crop);
+        assert_eq!(
+            contract.execution_modes,
+            EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32)
+        );
+        assert_eq!(contract.roi_propagation, EffectRoiPropagation::FullFrame);
+
+        let compiled_modes = |effect: &EffectNode| {
+            let prepared = crate::prepared::PreparedEffectProgram::prepare(
+                std::slice::from_ref(effect),
+                &[],
+                TEST_WORKING_SPACE,
+            )
+            .expect("authored Crop graph");
+            let compiled = prepared.evaluate(tt(0)).expect("compiled authored Crop");
+            let node = compiled
+                .graph()
+                .nodes
+                .iter()
+                .find(|node| {
+                    let op = match &node.kind {
+                        EffectGraphNodeKind::UnaryEffect { op, .. }
+                        | EffectGraphNodeKind::DomainEffect { op, .. } => op,
+                        _ => return false,
+                    };
+                    matches!(
+                        op,
+                        EffectRenderOp::Crop { .. } | EffectRenderOp::CropControlled { .. }
+                    )
+                })
+                .expect("compiled Crop render node");
+            let op = crop_render_op(compiled.graph()).expect("Crop render op");
+            (
+                op,
+                compiled.node_execution_modes(node.id).expect("Crop node execution modes"),
+                compiled.execution_envelope().aggregate().roi_propagation,
+            )
+        };
+
+        let (legacy_op, legacy_modes, legacy_roi) = compiled_modes(&crop_for_test(
+            10.0,
+            20.0,
+            30.0,
+            40.0,
+            Some(false),
+            Some(0.0),
+        ));
+        assert!(matches!(legacy_op, EffectRenderOp::Crop { .. }));
+        assert!(legacy_modes.contains(Cpu, Float32));
+        assert!(legacy_modes.contains(Gpu, Float32));
+        assert!(!legacy_modes.contains(Cpu, NormalizedU8));
+        assert_eq!(legacy_roi, EffectRoiPropagation::PixelLocal);
+        assert_eq!(
+            crate::graph::render_op_requirements(&legacy_op).roi_from_effect_input,
+            EffectRoiPropagation::PixelLocal
+        );
+
+        for (zoom, feather) in [(true, 0.0), (false, 5.0), (true, 5.0)] {
+            let (controlled_op, controlled_modes, controlled_roi) = compiled_modes(&crop_for_test(
+                10.0,
+                20.0,
+                30.0,
+                40.0,
+                Some(zoom),
+                Some(feather),
+            ));
+            assert!(matches!(
+                controlled_op,
+                EffectRenderOp::CropControlled { .. }
+            ));
+            assert_eq!(controlled_modes, EffectExecutionModes::CPU_F32);
+            assert!(!controlled_modes.contains(Gpu, Float32));
+            assert_eq!(
+                controlled_roi,
+                if zoom {
+                    EffectRoiPropagation::FullFrame
+                } else {
+                    EffectRoiPropagation::PixelLocal
+                }
+            );
+            assert_eq!(
+                crate::graph::render_op_requirements(&controlled_op).roi_from_effect_input,
+                if zoom {
+                    EffectRoiPropagation::FullFrame
+                } else {
+                    EffectRoiPropagation::PixelLocal
+                }
+            );
+        }
     }
 }
