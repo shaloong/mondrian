@@ -11,8 +11,10 @@ use super::headless_viewer_gpu::{
     HeadlessViewerGpuError, HeadlessViewerGpuExecution, HeadlessViewerGpuOutput,
 };
 use super::playback::FramePresentationCompletion;
+#[cfg(any(test, feature = "validation"))]
+use super::playback_preview::observe_stopped_preroll_successor;
 use super::playback_preview::{
-    observe_playback_video_preroll, observe_playback_video_preroll_with_presentation_readiness,
+    observe_playback_video_preroll, observe_playback_video_preroll_with_successor,
     pump_playback_preview, PlaybackPreviewAdapter,
 };
 use super::preview_execution::{PreviewGpuFrameState, PreviewOutputKey};
@@ -620,6 +622,7 @@ pub(crate) fn apply_headless_gpu_resource_facts(
     state: &AppState,
     gpu: &mut HeadlessViewerGpuAdapter,
 ) -> anyhow::Result<()> {
+    preview.set_effect_frontier_device(gpu.effect_frontier_device());
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     let decision = state.observe_viewer_gpu_device_local_bytes(gpu.device_local_memory_bytes());
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -670,7 +673,11 @@ pub(crate) fn prepare_headless_preview_successor(
     match candidate {
         PreviewGpuFrameState::Prepared => {
             if publish_preroll_readiness {
-                observe_playback_video_preroll_with_presentation_readiness(state, preview, true);
+                observe_playback_video_preroll_with_successor(
+                    state,
+                    preview,
+                    mondrian_playback::VideoPrerollSuccessor::Ready,
+                );
             }
             Ok(Some(playback_intent))
         }
@@ -717,14 +724,22 @@ pub(crate) fn prepare_headless_preview_successor(
                 );
             }
             if publish_preroll_readiness {
-                observe_playback_video_preroll_with_presentation_readiness(state, preview, true);
+                observe_playback_video_preroll_with_successor(
+                    state,
+                    preview,
+                    mondrian_playback::VideoPrerollSuccessor::Ready,
+                );
             }
             Ok(Some(playback_intent))
         }
         PreviewGpuFrameState::Current(_)
         | PreviewGpuFrameState::Transparent(_)
-        | PreviewGpuFrameState::Loading
-        | PreviewGpuFrameState::Unavailable(_) => Ok(None),
+        | PreviewGpuFrameState::Loading => Ok(None),
+        PreviewGpuFrameState::Unavailable(reason) => {
+            // This reports the end of a wait, never a ready video horizon.
+            observe_stopped_preroll_successor(state, preview, &reason);
+            Ok(None)
+        }
     }
 }
 
@@ -1256,8 +1271,10 @@ pub(crate) fn drive_headless_gpu_submission(
                             );
                         },
                     )?;
-                    observe_playback_video_preroll_with_presentation_readiness(
-                        state, preview, true,
+                    observe_playback_video_preroll_with_successor(
+                        state,
+                        preview,
+                        mondrian_playback::VideoPrerollSuccessor::Ready,
                     );
                     Ok(Some(HeadlessPreviewCandidate::CompletedGpu {
                         execution: Box::new(completed.execution),

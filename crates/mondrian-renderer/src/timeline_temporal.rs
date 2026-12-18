@@ -22,10 +22,30 @@ use mondrian_effects::{
     identity_compiled_effect_graph, CompiledEffectGraph, EffectExecutionContinuity,
     EffectExecutionSession, EffectFrameExtent, EffectPixelRoi, EffectTemporalExecutionError,
     EffectTemporalExecutionOutput, EffectTemporalExecutionRequest, EffectTemporalFrameDemandBatch,
-    EffectTemporalFrameRequest, EffectTemporalSpan, PreparedEffectTemporalExecution,
-    PreparedTemporalFrameSet,
+    EffectTemporalFrameProviderError, EffectTemporalFrameRequest, EffectTemporalSpan,
+    PreparedEffectTemporalExecution, PreparedTemporalFrameSet,
 };
 use std::sync::Arc;
+
+const SOURCE_PIXEL_BATCH: usize = 4096;
+
+fn hash_source_pixels(
+    identity: &mut blake3::Hasher,
+    pixels: &[[f32; 4]],
+    control: &mut mondrian_effects::EffectProcessorControl<'_>,
+) -> Result<(), EffectTemporalExecutionError> {
+    for block in pixels.chunks(SOURCE_PIXEL_BATCH) {
+        control.check().map_err(|_| EffectTemporalExecutionError::Canceled)?;
+        // Preserve the existing stream of little-endian Float32 bit patterns.
+        #[cfg(target_endian = "little")]
+        identity.update(bytemuck::cast_slice::<[f32; 4], u8>(block));
+        #[cfg(target_endian = "big")]
+        for value in block.iter().flatten() {
+            identity.update(&value.to_bits().to_le_bytes());
+        }
+    }
+    Ok(())
+}
 
 /// One concrete source value required before temporal Effect execution.
 #[derive(Debug, Clone)]
@@ -73,6 +93,11 @@ pub enum TimelineTemporalSource {
         /// Authored color value.
         color: Color,
     },
+    /// Original title semantics evaluated at the exact requested Clip author time.
+    BasicTitle {
+        /// Immutable value; physical crop geometry remains producer-owned.
+        title: Arc<mondrian_core::EvaluatedBasicTitle>,
+    },
 }
 
 /// One graph plus its immutable source-demand batch.
@@ -81,6 +106,225 @@ pub struct TimelineTemporalDemandBatch {
     placement: TimelineClipExecutionRef,
     execution: PreparedEffectTemporalExecution,
     source_demands: Arc<[TimelineTemporalSourceDemand]>,
+    title_domain: Option<TimelineTemporalTitleImageDomain>,
+    role: TemporalBatchRole,
+}
+
+/// Producer work for a complete named picture before Timeline placement.
+pub enum TimelinePictureSource {
+    /// The Clip's current prefix still needs to run over this original source.
+    Raw(crate::TimelineCompositeInputSource),
+    /// The original time-expanded Clip on its producer's actual raster.
+    Temporal {
+        /// Complete unplaced output layout, including producer support.
+        layout: mondrian_effects::EffectFloatImageLayout,
+        /// Deterministic seed on the producing Clip's author clock.
+        seed: i64,
+        /// Scoped execution with admitted source coverage for a pixel request.
+        work: Option<Box<mondrian_effects::PreparedEffectProcessorInput>>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TemporalBatchRole {
+    CompleteClip,
+    ProcessorInput,
+    RawSourceTransfer,
+}
+
+/// Actual title source plane and the original canvas used to shape its crops.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TimelineTemporalTitleImageDomain {
+    image: crate::BasicTitleImageDomain,
+    producer_resolution: mondrian_core::Resolution,
+    font_binding: [u8; 32],
+}
+
+impl TimelineTemporalTitleImageDomain {
+    /// Exact static face selected by the original producer for this source wave.
+    pub const fn font_fingerprint(self) -> [u8; 32] {
+        self.font_binding
+    }
+    pub const fn image(self) -> crate::BasicTitleImageDomain {
+        self.image
+    }
+    pub const fn producer_resolution(self) -> mondrian_core::Resolution {
+        self.producer_resolution
+    }
+}
+
+/// One frozen title time program, before actual raster crops bind its image domain.
+#[derive(Debug, Clone)]
+pub struct PreparedTimelineTemporalTitleInput {
+    title: TimelineBasicTitlePlan,
+    input: FrozenTimelineTemporalInput,
+    materialization: crate::PreparedVisualMaterializationContract,
+    producer_resolution: mondrian_core::Resolution,
+}
+
+impl PreparedTimelineTemporalTitleInput {
+    /// Freeze one original endpoint's finite title work without executing DSP.
+    /// The caller retains its actual source-loan/Control/CPU ownership.
+    pub fn prepare(
+        program: &PreparedVisualProgram,
+        title: &TimelineBasicTitlePlan,
+        owner: &TimelineFrameExecutionRequest,
+    ) -> Result<Option<Self>, TimelineTemporalPreparationError> {
+        if !clip_inputs::needs_time_expansion(&title.effect_graph) {
+            return Ok(None);
+        }
+        let (input, _) = FrozenTimelineTemporalInput::prepare(
+            program,
+            title.placement,
+            title.frame_seed,
+            owner,
+            owner.evaluation().position.time_base,
+            None,
+        )?;
+        Ok(Some(Self {
+            title: title.clone(),
+            input,
+            materialization: program.materialization_contract(),
+            producer_resolution: mondrian_core::Resolution {
+                width: owner.frame_extent().width(),
+                height: owner.frame_extent().height(),
+            },
+        }))
+    }
+
+    /// Bind the actual crops on the caller's original execution authority. No
+    /// raster or native processor is retained by this resulting semantic batch.
+    pub fn bind_images(
+        &self,
+        owner: &TimelineFrameExecutionRequest,
+        rasters: &[crate::BasicTitleRasterFrame],
+        space: mondrian_core::WorkingColorSpace,
+    ) -> Result<TimelineTemporalDemandBatch, TimelineTemporalPreparationError> {
+        self.bind_metadata(
+            owner,
+            rasters.iter().map(crate::BasicTitleRasterFrame::metadata),
+            space,
+        )
+    }
+
+    /// Bind the same temporal title plane using geometry alone.
+    pub(crate) fn bind_metadata(
+        &self,
+        owner: &TimelineFrameExecutionRequest,
+        metadata: impl ExactSizeIterator<Item = crate::BasicTitleRasterMetadata> + Clone,
+        space: mondrian_core::WorkingColorSpace,
+    ) -> Result<TimelineTemporalDemandBatch, TimelineTemporalPreparationError> {
+        let domain = if self.input.sources.is_empty() {
+            if metadata.len() != 0 {
+                return Err(TimelineTemporalPreparationError::SourceSampling {
+                    clip_id: self.title.placement.clip_id,
+                    reason: "source-free title work received unexpected geometry".into(),
+                });
+            }
+            None
+        } else {
+            Some(self.bind_crops(metadata, space)?)
+        };
+        let (extent, sampling) = if let Some(domain) = domain {
+            (domain.image.extent(), domain.image.sampling())
+        } else {
+            (
+                owner.frame_extent(),
+                self.materialization.image_sampling(self.producer_resolution)?,
+            )
+        };
+        let context = EffectTemporalExecutionRequest::new(
+            owner.generation(),
+            owner.continuity(),
+            self.title.placement.clip_time,
+            extent,
+            sampling,
+            extent.full_frame_roi(),
+            owner.cancellation().clone(),
+        )
+        .with_output_frame_seed(self.title.frame_seed);
+        let mut batch = self.input.bind(self.title.placement, &context)?;
+        batch.title_domain = domain;
+        Ok(batch)
+    }
+
+    pub const fn title(&self) -> &TimelineBasicTitlePlan {
+        &self.title
+    }
+    pub const fn materialization_contract(&self) -> crate::PreparedVisualMaterializationContract {
+        self.materialization
+    }
+    pub const fn producer_resolution(&self) -> mondrian_core::Resolution {
+        self.producer_resolution
+    }
+
+    /// Source values are frozen from the original Program, not current pixels.
+    pub fn source_samples(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (TimelineTime, &mondrian_core::EvaluatedBasicTitle)> {
+        self.input
+            .program
+            .source_times()
+            .iter()
+            .copied()
+            .zip(self.input.sources.iter())
+            .map(|(time, source)| {
+                let TimelineTemporalSource::BasicTitle { title } = source else {
+                    unreachable!("original title source algebra")
+                };
+                (time, title.as_ref())
+            })
+    }
+
+    fn bind_crops(
+        &self,
+        metadata: impl ExactSizeIterator<Item = crate::BasicTitleRasterMetadata> + Clone,
+        space: mondrian_core::WorkingColorSpace,
+    ) -> Result<TimelineTemporalTitleImageDomain, TimelineTemporalPreparationError> {
+        let fail = |reason: &str| TimelineTemporalPreparationError::SourceSampling {
+            clip_id: self.title.placement.clip_id,
+            reason: reason.into(),
+        };
+        if metadata.len() != self.input.sources.len() {
+            return Err(fail("title replies do not cover the frozen source set"));
+        }
+        let font_binding = metadata
+            .clone()
+            .next()
+            .ok_or_else(|| fail("title source wave has no font binding"))?
+            .face_fingerprint();
+        for ((_, title), crop) in self.source_samples().zip(metadata.clone()) {
+            if crop.face_fingerprint() != font_binding {
+                return Err(fail(
+                    "title replies changed the original static font binding",
+                ));
+            }
+            let request = crate::basic_title_raster_request_identity(
+                title,
+                self.materialization.author_resolution(),
+                self.materialization.title_safe_margin(),
+                self.producer_resolution,
+                space,
+                self.materialization.sample_aspect_ratio(),
+            );
+            if !crop.matches_request(request) {
+                return Err(fail(
+                    "title raster changed its frozen request or font binding",
+                ));
+            }
+        }
+        let image = crate::BasicTitleImageDomain::from_metadata(metadata).map_err(|error| {
+            TimelineTemporalPreparationError::SourceSampling {
+                clip_id: self.title.placement.clip_id,
+                reason: error.to_string(),
+            }
+        })?;
+        Ok(TimelineTemporalTitleImageDomain {
+            image,
+            producer_resolution: self.producer_resolution,
+            font_binding,
+        })
+    }
 }
 
 /// Frozen file-input time program and source interpretation, before the
@@ -88,11 +332,183 @@ pub struct TimelineTemporalDemandBatch {
 #[derive(Debug, Clone)]
 pub struct PreparedTimelineTemporalMediaInput {
     media: TimelineMediaPlan,
+    input: FrozenTimelineTemporalInput,
+}
+
+/// The frozen time program and its mapped source samples form one invariant.
+/// Producers bind only geometry later; they cannot evaluate or remap time again.
+#[derive(Debug, Clone)]
+struct FrozenTimelineTemporalInput {
     program: mondrian_effects::PreparedEffectTemporalProgram,
     sources: Arc<[TimelineTemporalSource]>,
 }
 
+#[derive(Debug, Clone)]
+struct PreparedTimelineTemporalNestedInput {
+    nested: TimelineNestedSequencePlan,
+    input: FrozenTimelineTemporalInput,
+}
+
+impl FrozenTimelineTemporalInput {
+    fn prepare(
+        program: &PreparedVisualProgram,
+        placement: TimelineClipExecutionRef,
+        frame_seed: i64,
+        owner: &TimelineFrameExecutionRequest,
+        grid: mondrian_core::Rational,
+        session: Option<&mut EffectExecutionSession>,
+    ) -> Result<(Self, EffectTemporalExecutionRequest), TimelineTemporalPreparationError> {
+        // The output context supplies time/seed/authority only. Source geometry
+        // is not known until its actual producer binds the frozen program.
+        let extent = owner.frame_extent();
+        let context = EffectTemporalExecutionRequest::new(
+            owner.generation(),
+            owner.continuity(),
+            placement.clip_time,
+            extent,
+            program.materialization_contract().image_sampling(mondrian_core::Resolution {
+                width: extent.width(),
+                height: extent.height(),
+            })?,
+            owner.output_roi(),
+            owner.cancellation().clone(),
+        )
+        .with_output_frame_seed(frame_seed);
+        let frozen = program
+            .prepare_clip_temporal_program(placement, &context, grid, session)
+            .map_err(|error| TimelineTemporalPreparationError::EffectDemand {
+                clip_id: placement.clip_id,
+                reason: error.to_string(),
+            })?;
+        let sources = frozen
+            .source_times()
+            .iter()
+            .map(|&time| program.temporal_source_at(placement, time))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((Self { program: frozen, sources: sources.into() }, context))
+    }
+
+    fn bind(
+        &self,
+        placement: TimelineClipExecutionRef,
+        request: &EffectTemporalExecutionRequest,
+    ) -> Result<TimelineTemporalDemandBatch, TimelineTemporalPreparationError> {
+        self.bind_for(placement, request, TemporalBatchRole::CompleteClip)
+    }
+
+    fn bind_complete_raster(
+        &self,
+        placement: TimelineClipExecutionRef,
+        frame_seed: i64,
+        owner: &TimelineFrameExecutionRequest,
+        (extent, sampling): (EffectFrameExtent, mondrian_core::ImageSampling),
+    ) -> Result<TimelineTemporalDemandBatch, TimelineTemporalPreparationError> {
+        let request = EffectTemporalExecutionRequest::new(
+            owner.generation(),
+            owner.continuity(),
+            placement.clip_time,
+            extent,
+            sampling,
+            extent.full_frame_roi(),
+            owner.cancellation().clone(),
+        )
+        .with_output_frame_seed(frame_seed);
+        self.bind(placement, &request)
+    }
+
+    fn bind_for(
+        &self,
+        placement: TimelineClipExecutionRef,
+        request: &EffectTemporalExecutionRequest,
+        role: TemporalBatchRole,
+    ) -> Result<TimelineTemporalDemandBatch, TimelineTemporalPreparationError> {
+        let extent = request.frame_extent();
+        if !self.sources.is_empty() && (extent.width() == 0 || extent.height() == 0) {
+            return Err(TimelineTemporalPreparationError::SourceSampling {
+                clip_id: placement.clip_id,
+                reason: "actual temporal source image has an empty domain".into(),
+            });
+        }
+        if !self.sources.is_empty()
+            && self.program.image_scale_requirement()
+                == mondrian_effects::EffectImageScaleRequirement::Unit
+            && !request.sampling().is_unit_scale()
+        {
+            return Err(TimelineTemporalPreparationError::SourceSampling {
+                clip_id: placement.clip_id,
+                reason: "temporal source requires unit-scale source sampling".into(),
+            });
+        }
+        let execution = self.program.bind_image_domain(request).map_err(|error| {
+            TimelineTemporalPreparationError::EffectDemand {
+                clip_id: placement.clip_id,
+                reason: error.to_string(),
+            }
+        })?;
+        let demands = execution.demands().requests();
+        if (!request.output_roi().is_empty() && demands.len() != self.sources.len())
+            || demands
+                .iter()
+                .zip(self.program.source_times())
+                .any(|(demand, time)| demand.time() != *time)
+        {
+            return Err(TimelineTemporalPreparationError::SourceSampling {
+                clip_id: placement.clip_id,
+                reason: "image binding changed the frozen temporal source set".into(),
+            });
+        }
+        let source_demands = demands
+            .iter()
+            .copied()
+            .zip(self.sources.iter().cloned())
+            .map(|(effect_request, source)| TimelineTemporalSourceDemand {
+                effect_request,
+                placement,
+                source,
+            })
+            .collect::<Vec<_>>();
+        Ok(TimelineTemporalDemandBatch {
+            placement,
+            execution,
+            source_demands: source_demands.into(),
+            title_domain: None,
+            role,
+        })
+    }
+}
+
 impl PreparedTimelineTemporalMediaInput {
+    /// Freeze an unplaced Media Clip's complete time program in its original
+    /// frame authority. The source producer binds the sampled raster later.
+    pub fn prepare(
+        program: &PreparedVisualProgram,
+        media: &TimelineMediaPlan,
+        owner: &TimelineFrameExecutionRequest,
+    ) -> Result<Option<Self>, TimelineTemporalPreparationError> {
+        if !clip_inputs::needs_time_expansion(&media.effect_graph) {
+            return Ok(None);
+        }
+        let (input, _) = FrozenTimelineTemporalInput::prepare(
+            program,
+            media.placement,
+            media.frame_seed,
+            owner,
+            owner.evaluation().position.time_base,
+            None,
+        )?;
+        Ok(Some(Self { media: media.clone(), input }))
+    }
+
+    /// Bind the producer's actual raster without reevaluating any Clip time.
+    pub fn bind_image_domain(
+        &self,
+        owner: &TimelineFrameExecutionRequest,
+        domain: (EffectFrameExtent, mondrian_core::ImageSampling),
+    ) -> Result<TimelineTemporalDemandBatch, TimelineTemporalPreparationError> {
+        self.input
+            .bind_complete_raster(self.media.placement, self.media.frame_seed, owner, domain)
+    }
+
     /// Original Clip plan, before backend graph lowering.
     pub const fn media(&self) -> &TimelineMediaPlan {
         &self.media
@@ -102,7 +518,7 @@ impl PreparedTimelineTemporalMediaInput {
     pub fn source_samples(
         &self,
     ) -> impl ExactSizeIterator<Item = (TimelineTime, &TimelineTemporalSource)> {
-        self.program.source_times().iter().copied().zip(self.sources.iter())
+        self.input.program.source_times().iter().copied().zip(self.input.sources.iter())
     }
 }
 
@@ -118,6 +534,8 @@ pub struct PreparedTimelineFrameExecution {
     execution_plan: TimelineRenderPlan,
     batches: Vec<TimelineTemporalDemandBatch>,
     temporal_media_inputs: Vec<PreparedTimelineTemporalMediaInput>,
+    temporal_nested_inputs: Vec<PreparedTimelineTemporalNestedInput>,
+    temporal_title_inputs: Vec<PreparedTimelineTemporalTitleInput>,
     source_coverage_bytes: u64,
 }
 
@@ -215,77 +633,202 @@ impl TimelineFrameExecutionRequest {
 }
 
 /// Immutable Clip input semantics carried through a resolved frame and into
-/// its actual CPU job. It owns no retired generation's cancellation token.
+/// its actual CPU job. Reusable plans carry no dispatched authority. Deferred
+/// invocation work may attach node facts, but `bind` always uses the actual
+/// current job's authority, never authority retained by that descriptor.
 #[derive(Debug, Clone)]
 pub struct PreparedTimelineClipInputPlan {
     program: Arc<PreparedVisualProgram>,
     placement: TimelineClipExecutionRef,
     evaluation: crate::TimelineEvaluationRequest,
+    // Exact value coordinate; the original dispatched evaluation remains the
+    // authority even for off-grid or negative historical image requests.
+    sequence_time: TimelineTime,
     frame_extent: EffectFrameExtent,
     output_roi: EffectPixelRoi,
+    source_context: Option<Arc<crate::PreparedVisualFrameSourceContext>>,
+    // Initialization of the compositor pass that actually owns an Adjustment.
+    composite_background: crate::TimelineCompositeBackground,
+    // The actual entering title plane, which may be a finite-history union.
+    // It is not the owner canvas or a rounded source-to-display transform.
+    title_domain: Option<TimelineTemporalTitleImageDomain>,
 }
 
-type TimelineProcessorSourceResolver<'a> = dyn FnMut(
-        &PreparedTimelineClipInputPlan,
-        &TimelineTemporalDemandBatch,
-        Option<&crate::CpuColorFrame>,
-        mondrian_core::WorkingColorSpace,
-        &mut dyn FnMut(usize) -> Result<(), EffectTemporalExecutionError>,
-        &mut mondrian_effects::EffectProcessorControl<'_>,
-    ) -> Result<PreparedTemporalFrameSet, EffectTemporalExecutionError>
-    + 'a;
-
-/// One CPU job's source-materialization seam. Semantic plans may be reused;
-/// this authority and callback live only for the actual dispatched operation.
-pub struct TimelineProcessorInputExecution<'a> {
-    authority: TimelineFrameExecutionAuthority,
-    resolve: &'a mut TimelineProcessorSourceResolver<'a>,
-}
-
-impl<'a> TimelineProcessorInputExecution<'a> {
-    pub fn new(
-        authority: TimelineFrameExecutionAuthority,
-        resolve: &'a mut TimelineProcessorSourceResolver<'a>,
-    ) -> Self {
-        Self { authority, resolve }
-    }
-
-    pub const fn authority(&self) -> &TimelineFrameExecutionAuthority {
-        &self.authority
-    }
-
-    pub fn with_clip_inputs<T>(
-        &mut self,
-        plan: &PreparedTimelineClipInputPlan,
-        current: Option<&crate::CpuColorFrame>,
-        working_space: mondrian_core::WorkingColorSpace,
-        control: &mut mondrian_effects::EffectProcessorControl<'_>,
-        run: impl FnOnce(&mut mondrian_effects::EffectProcessorControl<'_>) -> T,
-    ) -> Result<T, TimelineTemporalPreparationError> {
-        let resolve = &mut self.resolve;
-        let mut fetch =
-            |batch: &TimelineTemporalDemandBatch,
-             admit: &mut dyn FnMut(usize) -> Result<(), EffectTemporalExecutionError>,
-             control: &mut mondrian_effects::EffectProcessorControl<'_>| {
-                resolve(plan, batch, current, working_space, admit, control)
-            };
-        plan.with_input_service(&self.authority, &mut fetch, control, run)
-    }
-}
+mod clip_inputs;
+mod processor_inputs;
+pub use processor_inputs::{TimelineProcessorInputExecution, TimelineProcessorSources};
 
 impl PreparedTimelineClipInputPlan {
+    pub(crate) fn program(&self) -> &Arc<PreparedVisualProgram> {
+        &self.program
+    }
+
+    pub(crate) const fn composite_background(&self) -> crate::TimelineCompositeBackground {
+        self.composite_background
+    }
+
+    pub(crate) fn with_composite_background(
+        mut self,
+        background: crate::TimelineCompositeBackground,
+    ) -> Self {
+        self.composite_background = background;
+        self
+    }
+    /// Original source-production contract from this exact frozen Program.
+    /// Procedural title jobs need no decoder inventory or child-frame closure.
+    pub fn materialization_contract(&self) -> crate::PreparedVisualMaterializationContract {
+        self.program.materialization_contract()
+    }
+
+    pub const fn title_image_domain(&self) -> Option<TimelineTemporalTitleImageDomain> {
+        self.title_domain
+    }
+
+    /// Attach the original producer's current crop before the Clip graph runs.
+    pub fn with_title_raster(
+        self,
+        raster: &crate::BasicTitleRasterFrame,
+        producer_resolution: mondrian_core::Resolution,
+    ) -> Result<Self, TimelineTemporalPreparationError> {
+        self.with_title_metadata(raster.metadata(), producer_resolution)
+    }
+
+    pub fn with_title_metadata(
+        self,
+        metadata: crate::BasicTitleRasterMetadata,
+        producer_resolution: mondrian_core::Resolution,
+    ) -> Result<Self, TimelineTemporalPreparationError> {
+        let fail = |reason: String| TimelineTemporalPreparationError::SourceSampling {
+            clip_id: self.placement.clip_id,
+            reason,
+        };
+        let TimelineTemporalSource::BasicTitle { title } = self.current_source()? else {
+            return Err(fail(
+                "title geometry belongs to another source family".into(),
+            ));
+        };
+        let contract = self.program.materialization_contract();
+        let identity = crate::basic_title_raster_request_identity(
+            &title,
+            contract.author_resolution(),
+            contract.title_safe_margin(),
+            producer_resolution,
+            metadata.working_color_space(),
+            contract.sample_aspect_ratio(),
+        );
+        if !metadata.matches_request(identity) {
+            return Err(fail(
+                "title crop changed its original source request".into(),
+            ));
+        }
+        let image = crate::BasicTitleImageDomain::from_metadata([metadata])
+            .map_err(|error| fail(error.to_string()))?;
+        self.with_title_image_domain(TimelineTemporalTitleImageDomain {
+            image,
+            producer_resolution,
+            font_binding: metadata.face_fingerprint(),
+        })
+    }
+
+    /// Preserve the certified plane of complete finite title work. Geometry
+    /// changes only the value scope; Program, clocks and dispatch remain owned
+    /// by this original plan.
+    pub fn with_title_image_domain(
+        mut self,
+        domain: TimelineTemporalTitleImageDomain,
+    ) -> Result<Self, TimelineTemporalPreparationError> {
+        let contract = self.program.materialization_contract();
+        if !matches!(
+            self.current_source()?,
+            TimelineTemporalSource::BasicTitle { .. }
+        ) || domain.producer_resolution
+            != (mondrian_core::Resolution {
+                width: self.frame_extent.width(),
+                height: self.frame_extent.height(),
+            })
+            || domain.image.sampling().sample_aspect_ratio() != contract.sample_aspect_ratio()
+        {
+            return Err(TimelineTemporalPreparationError::SourceSampling {
+                clip_id: self.placement.clip_id,
+                reason: "title plane changed its original producer or sampling".into(),
+            });
+        }
+        self.title_domain = Some(domain);
+        Ok(self)
+    }
+
+    /// Invocation-local frame facts; reusable author plans leave this empty.
+    pub fn source_context(&self) -> Option<&Arc<crate::PreparedVisualFrameSourceContext>> {
+        self.source_context.as_ref()
+    }
+
+    pub(crate) fn with_source_context(
+        mut self,
+        context: Arc<crate::PreparedVisualFrameSourceContext>,
+    ) -> Self {
+        self.source_context = Some(context);
+        self
+    }
+
     /// Match the exact frozen input occurrence, excluding later task authority.
     /// A placement reused at another evaluation/raster must not borrow its key.
     pub fn matches_semantics(&self, other: &Self) -> bool {
+        self.shares_source_origin(other)
+            && self.placement.clip_time == other.placement.clip_time
+            && self.sequence_time == other.sequence_time
+            && self.title_domain == other.title_domain
+            && self.composite_background == other.composite_background
+    }
+
+    /// Prove one frozen Clip/endpoint and original dispatched evaluation/raster,
+    /// allowing different exact image instants. This is not pixel or cache
+    /// equality. A producer must still validate the raw source interpretation
+    /// and retain its original physical decode contract and attempt authority.
+    pub fn shares_source_origin(&self, other: &Self) -> bool {
+        self.shares_clip_source_origin(other) && self.shares_frame_origin(other)
+    }
+
+    /// Match a frozen Clip/endpoint and image scope across dispatched frames.
+    /// This alone does not admit another frame or prove its physical recipe.
+    pub fn shares_clip_source_origin(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.program, &other.program)
-            && self.placement == other.placement
+            && self.placement.sequence_id == other.placement.sequence_id
+            && self.placement.sequence_revision == other.placement.sequence_revision
+            && self.placement.clip_id == other.placement.clip_id
+            && self.placement.endpoint == other.placement.endpoint
+            && self.frame_extent == other.frame_extent
+            && self.output_roi == other.output_roi
+    }
+
+    /// Match the original dispatched program/evaluation/raster independently
+    /// of the Clip whose exact historical image is requested.
+    pub fn shares_frame_origin(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.program, &other.program)
             && self.evaluation == other.evaluation
             && self.frame_extent == other.frame_extent
             && self.output_roi == other.output_roi
     }
 
+    /// Test semantic membership in an existing prepared frame. Scheduling
+    /// authority still belongs to the caller's original job and Control.
+    pub fn belongs_to_frame(
+        &self,
+        program: &Arc<PreparedVisualProgram>,
+        request: &TimelineFrameExecutionRequest,
+    ) -> bool {
+        Arc::ptr_eq(&self.program, program)
+            && self.evaluation == *request.evaluation()
+            && self.frame_extent == request.frame_extent()
+            && self.output_roi == request.output_roi()
+    }
+
     pub const fn placement(&self) -> TimelineClipExecutionRef {
         self.placement
+    }
+
+    /// Exact image coordinate in this frozen program, independent of dispatch.
+    pub const fn sequence_time(&self) -> TimelineTime {
+        self.sequence_time
     }
 
     /// Original raw source at this placement's bound instant, including its
@@ -368,7 +911,8 @@ impl PreparedTimelineClipInputPlan {
             match demand.source {
                 TimelineTemporalSource::SolidColor { .. } => {}
                 TimelineTemporalSource::Media { .. }
-                | TimelineTemporalSource::NestedSequence { .. } => {
+                | TimelineTemporalSource::NestedSequence { .. }
+                | TimelineTemporalSource::BasicTitle { .. } => {
                     if demand.source != current_source {
                         return Err(unavailable(
                             "historical image requires the original source scheduler",
@@ -417,7 +961,6 @@ impl PreparedTimelineClipInputPlan {
         admit: &mut dyn FnMut(usize) -> Result<(), EffectTemporalExecutionError>,
         control: &mut mondrian_effects::EffectProcessorControl<'_>,
     ) -> Result<PreparedTemporalFrameSet, EffectTemporalExecutionError> {
-        use sha2::{Digest, Sha256};
         let unavailable = |reason: &str| -> EffectTemporalExecutionError {
             mondrian_effects::EffectExecutionError::InputUnavailable { reason: reason.into() }
                 .into()
@@ -425,18 +968,33 @@ impl PreparedTimelineClipInputPlan {
         control.check().map_err(|_| EffectTemporalExecutionError::Canceled)?;
         self.validate_source_demands(batch)?;
         admit(batch.effect_demands().coverage_bytes())?;
-        let mut identity = Sha256::new();
-        identity.update(b"mondrian.timeline.available-processor-input.v1");
-        identity.update(
-            serde_json::to_vec(&working_space)
-                .map_err(|_| unavailable("source working-space identity is not representable"))?,
-        );
+        // Only complete Clip outputs can enter the Session output cache.
+        // Borrowed processor inputs and raw transfers retain validated tiles
+        // in the original invocation without a cache identity.
+        let mut identity =
+            (batch.role == TemporalBatchRole::CompleteClip).then(blake3::Hasher::new);
+        if let Some(identity) = &mut identity {
+            identity.update(b"mondrian.timeline.available-processor-input.v2");
+            if let Some(title) = batch.title_image_domain() {
+                identity.update(&title.font_fingerprint());
+                for value in title.image().origin() {
+                    identity.update(&value.to_le_bytes());
+                }
+            }
+
+            identity.update(
+                &serde_json::to_vec(&working_space).map_err(|_| {
+                    unavailable("source working-space identity is not representable")
+                })?,
+            );
+        }
         let mut tiles = Vec::with_capacity(batch.source_demands().len());
         for demand in batch.source_demands() {
             let source_frame = match demand.source {
                 TimelineTemporalSource::SolidColor { .. } => None,
                 TimelineTemporalSource::Media { .. }
-                | TimelineTemporalSource::NestedSequence { .. } => {
+                | TimelineTemporalSource::NestedSequence { .. }
+                | TimelineTemporalSource::BasicTitle { .. } => {
                     let frame = resolve(demand, control)?;
                     let payload = frame.rgba_f32();
                     let extent = demand.effect_request.frame_extent();
@@ -463,84 +1021,87 @@ impl PreparedTimelineClipInputPlan {
                     self.evaluation.position.time_base,
                 )
                 .map_err(|_| unavailable("source seed is outside the original evaluation grid"))?;
-            for value in [
-                request.time().numerator(),
-                request.time().denominator(),
-                frame_seed,
-            ] {
-                identity.update(value.to_le_bytes());
-            }
-            for value in [
-                extent.width(),
-                extent.height(),
-                roi.x(),
-                roi.y(),
-                roi.width(),
-                roi.height(),
-                request.sampling().sample_aspect_ratio().numerator(),
-                request.sampling().sample_aspect_ratio().denominator(),
-            ] {
-                identity.update(value.to_le_bytes());
-            }
-            for rate in request.sampling().render_scale() {
-                identity.update(rate.num.to_le_bytes());
-                identity.update(rate.den.to_le_bytes());
-            }
-            let count = (roi.width() as usize)
-                .checked_mul(roi.height() as usize)
-                .ok_or_else(|| unavailable("source ROI storage overflowed"))?;
-            let mut pixels = Vec::with_capacity(count);
-            for y in roi.y()..roi.y() + roi.height() {
-                for x in roi.x()..roi.x() + roi.width() {
-                    if pixels.len() % 4096 == 0 {
-                        control.check().map_err(|_| EffectTemporalExecutionError::Canceled)?;
-                    }
-                    let pixel = match demand.source {
-                        TimelineTemporalSource::SolidColor { color } => {
-                            [color.r, color.g, color.b, color.a]
-                        }
-                        TimelineTemporalSource::Media { .. }
-                        | TimelineTemporalSource::NestedSequence { .. } => {
-                            let frame = source_frame.as_ref().expect("resolved source").rgba_f32();
-                            let sample = frame
-                                .data
-                                .get(y as usize * frame.width as usize + x as usize)
-                                .ok_or_else(|| {
-                                    unavailable("source ROI exceeds the bound current image")
-                                })?;
-                            mondrian_effects::convert_alpha_sample(
-                                *sample,
-                                frame.alpha,
-                                mondrian_core::ColorFrameAlpha::StraightCoverage,
-                            )?
-                        }
-                    };
-                    for value in pixel {
-                        identity.update(value.to_bits().to_le_bytes());
-                    }
-                    pixels.push(pixel);
+            if let Some(identity) = &mut identity {
+                for value in [
+                    request.time().numerator(),
+                    request.time().denominator(),
+                    frame_seed,
+                ] {
+                    identity.update(&value.to_le_bytes());
+                }
+                for value in [
+                    extent.width(),
+                    extent.height(),
+                    roi.x(),
+                    roi.y(),
+                    roi.width(),
+                    roi.height(),
+                    request.sampling().sample_aspect_ratio().numerator(),
+                    request.sampling().sample_aspect_ratio().denominator(),
+                ] {
+                    identity.update(&value.to_le_bytes());
+                }
+                for rate in request.sampling().render_scale() {
+                    identity.update(&rate.num.to_le_bytes());
+                    identity.update(&rate.den.to_le_bytes());
                 }
             }
-            tiles.push((
-                request,
-                mondrian_effects::EffectFrameTileF32::new(
+            let mut checkpoint =
+                || control.check().map_err(|_| EffectTemporalFrameProviderError::Canceled);
+            let tile = if let Some(frame) = source_frame.as_ref() {
+                mondrian_effects::EffectFrameTileF32::from_working_frame(
+                    frame.rgba_f32(),
+                    request,
+                    frame_seed,
+                    &mut checkpoint,
+                )
+            } else {
+                let TimelineTemporalSource::SolidColor { color } = demand.source else {
+                    return Err(unavailable("temporal source has no working image"));
+                };
+                let count = (roi.width() as usize)
+                    .checked_mul(roi.height() as usize)
+                    .ok_or_else(|| unavailable("source ROI storage overflowed"))?;
+                let mut pixels = Vec::with_capacity(count);
+                let sample = [color.r, color.g, color.b, color.a];
+                while pixels.len() < count {
+                    checkpoint().map_err(|_| EffectTemporalExecutionError::Canceled)?;
+                    let block = (count - pixels.len()).min(SOURCE_PIXEL_BATCH);
+                    pixels.resize(pixels.len() + block, sample);
+                }
+                mondrian_effects::EffectFrameTileF32::new_controlled(
                     request.time(),
                     extent,
                     request.sampling(),
                     roi,
                     frame_seed,
                     pixels,
-                )?,
-            ));
+                    &mut checkpoint,
+                )
+            }
+            .map_err(|error| match error {
+                EffectTemporalFrameProviderError::Canceled => {
+                    EffectTemporalExecutionError::Canceled
+                }
+                other => other.into(),
+            })?;
+            if let Some(identity) = &mut identity {
+                hash_source_pixels(identity, tile.pixels(), control)?;
+            }
+            tiles.push((request, tile));
         }
         control.check().map_err(|_| EffectTemporalExecutionError::Canceled)?;
-        PreparedTemporalFrameSet::prepare(
-            mondrian_effects::EffectTemporalSourceIdentity::from_complete_semantic_fingerprint(
-                identity.finalize().into(),
+        let demands = batch.effect_demands().clone();
+        match identity {
+            Some(identity) => PreparedTemporalFrameSet::prepare(
+                mondrian_effects::EffectTemporalSourceIdentity::from_complete_semantic_fingerprint(
+                    *identity.finalize().as_bytes(),
+                ),
+                demands,
+                tiles,
             ),
-            batch.effect_demands().clone(),
-            tiles,
-        )
+            None => PreparedTemporalFrameSet::prepare_uncached(demands, tiles),
+        }
         .map_err(|error| unavailable(&format!("source frame-set validation failed: {error}")))
     }
 
@@ -573,12 +1134,51 @@ impl PreparedTimelineClipInputPlan {
         ) -> Result<PreparedTemporalFrameSet, EffectTemporalExecutionError>,
     {
         let owner = self.bind(authority);
-        let mut service = self.program.clip_processor_inputs(self.placement, &owner, resolve)?;
+        let mut forward =
+            |_: Option<&PreparedTimelineClipInputPlan>,
+             batch: &TimelineTemporalDemandBatch,
+             admit: &mut dyn FnMut(usize) -> Result<(), EffectTemporalExecutionError>,
+             control: &mut mondrian_effects::EffectProcessorControl<'_>| {
+                resolve(batch, admit, control)
+            };
+        let mut service = self.program.clip_processor_inputs_with_scopes(
+            self.placement,
+            &owner,
+            Some(self),
+            &mut forward,
+        )?;
         Ok(control.with_borrowed_input_service(&mut service, run))
     }
 }
 
 impl PreparedTimelineFrameExecution {
+    /// Original title values and their exact source instants, before raster work.
+    pub fn temporal_title_inputs(&self) -> &[PreparedTimelineTemporalTitleInput] {
+        &self.temporal_title_inputs
+    }
+
+    /// Bind actual producer crops transactionally. Pixels are not retained in
+    /// this reusable semantic frame; production ownership stays with the caller.
+    pub fn bind_temporal_title_images(
+        &self,
+        space: mondrian_core::WorkingColorSpace,
+        mut rasters: impl FnMut(
+            &PreparedTimelineTemporalTitleInput,
+        ) -> Result<
+            Vec<crate::BasicTitleRasterFrame>,
+            TimelineTemporalPreparationError,
+        >,
+    ) -> Result<Self, TimelineTemporalPreparationError> {
+        let mut bound = self.clone();
+        for input in &self.temporal_title_inputs {
+            if bound.batches.iter().any(|batch| batch.placement() == input.title.placement) {
+                continue;
+            }
+            bound.batches.push(input.bind_images(&bound.request, &rasters(input)?, space)?);
+        }
+        finish_temporal_image_binding(bound)
+    }
+
     /// Original file inputs and their frozen exact time dependencies. Pixel
     /// domains remain producer-owned; no output canvas is used as an input.
     pub fn temporal_media_inputs(&self) -> &[PreparedTimelineTemporalMediaInput] {
@@ -591,6 +1191,53 @@ impl PreparedTimelineFrameExecution {
         self.temporal_media_inputs.iter().any(|input| {
             !self.batches.iter().any(|batch| batch.placement() == input.media.placement)
         })
+    }
+
+    pub(crate) fn has_unbound_temporal_nested(&self) -> bool {
+        self.temporal_nested_inputs.iter().any(|input| {
+            !self.batches.iter().any(|batch| batch.placement() == input.nested.placement)
+        })
+    }
+
+    pub(crate) fn has_unbound_temporal_sources(&self) -> bool {
+        self.unbound_temporal_source().is_some()
+    }
+
+    fn unbound_temporal_source(&self) -> Option<TimelineClipExecutionRef> {
+        self.temporal_media_inputs
+            .iter()
+            .map(|input| input.media.placement)
+            .chain(self.temporal_nested_inputs.iter().map(|input| input.nested.placement))
+            .chain(self.temporal_title_inputs.iter().map(|input| input.title.placement))
+            .find(|placement| !self.batches.iter().any(|batch| batch.placement() == *placement))
+    }
+
+    /// Bind child Program/policy geometry before sampled child edges exist.
+    /// A failed binding leaves this immutable frame unchanged.
+    pub(crate) fn bind_temporal_nested_image_domains(
+        &self,
+        mut image_domain: impl FnMut(
+            &TimelineNestedSequencePlan,
+        ) -> Result<
+            (EffectFrameExtent, mondrian_core::ImageSampling),
+            TimelineTemporalPreparationError,
+        >,
+    ) -> Result<Self, TimelineTemporalPreparationError> {
+        let mut bound = self.clone();
+        for input in &self.temporal_nested_inputs {
+            let nested = &input.nested;
+            if bound.batches.iter().any(|batch| batch.placement() == nested.placement) {
+                continue;
+            }
+            bind_temporal_image_input(
+                &mut bound,
+                &input.input,
+                nested.placement,
+                nested.frame_seed,
+                image_domain(nested)?,
+            )?;
+        }
+        finish_temporal_image_binding(bound)
     }
 
     /// Bind pixel demands from the same frozen time program, without author
@@ -659,10 +1306,10 @@ impl PreparedTimelineFrameExecution {
         ),
         TimelineTemporalPreparationError,
     > {
-        if self.has_unbound_temporal_media() {
+        if let Some(placement) = self.unbound_temporal_source() {
             return Err(TimelineTemporalPreparationError::SourceSampling {
-                clip_id: self.temporal_media_inputs[0].media.placement.clip_id,
-                reason: "temporal Media image domains have not been bound".into(),
+                clip_id: placement.clip_id,
+                reason: "temporal source image domains have not been bound".into(),
             });
         }
         Ok((self.request, self.execution_plan, self.batches))
@@ -670,6 +1317,15 @@ impl PreparedTimelineFrameExecution {
 }
 
 impl TimelineTemporalDemandBatch {
+    pub(crate) fn is_complete_clip(&self) -> bool {
+        self.role == TemporalBatchRole::CompleteClip
+    }
+
+    /// Common producer domain for generated title history, if present.
+    pub const fn title_image_domain(&self) -> Option<TimelineTemporalTitleImageDomain> {
+        self.title_domain
+    }
+
     /// Execute a processor's upstream input on the waiting invocation's bank,
     /// Control and remaining grant. Source work must already have been resolved
     /// by the original Preview/Export scheduler into `prepared`; no decode or
@@ -719,12 +1375,36 @@ impl PreparedVisualProgram {
         owner: &TimelineFrameExecutionRequest,
     ) -> Result<PreparedTimelineClipInputPlan, TimelineTemporalPreparationError> {
         self.validate_clip_input_owner(placement, owner)?;
+        let sequence_time = self
+            .schedule()
+            .clip_to_sequence_time(placement, placement.clip_time)
+            .map_err(|error| TimelineTemporalPreparationError::SourceSampling {
+            clip_id: placement.clip_id,
+            reason: error.to_string(),
+        })?;
+        self.clip_processor_input_plan_at(placement, owner, sequence_time)
+    }
+
+    /// Bind a dependency image at its exact Sequence time to an original
+    /// dispatched attempt. The Clip map must attest that coordinate; no render
+    /// seed or rounded frame position can substitute for it.
+    pub fn clip_processor_input_plan_at(
+        self: &Arc<Self>,
+        placement: TimelineClipExecutionRef,
+        owner: &TimelineFrameExecutionRequest,
+        sequence_time: TimelineTime,
+    ) -> Result<PreparedTimelineClipInputPlan, TimelineTemporalPreparationError> {
+        self.validate_clip_input_owner_at(placement, owner, Some(sequence_time))?;
         Ok(PreparedTimelineClipInputPlan {
             program: Arc::clone(self),
             placement,
             evaluation: *owner.evaluation(),
+            sequence_time,
             frame_extent: owner.frame_extent(),
             output_roi: owner.output_roi(),
+            source_context: None,
+            composite_background: crate::TimelineCompositeBackground::default(),
+            title_domain: None,
         })
     }
 
@@ -750,14 +1430,60 @@ impl PreparedVisualProgram {
             ) -> Result<PreparedTemporalFrameSet, EffectTemporalExecutionError>
             + 'a,
     {
-        self.validate_clip_input_owner(placement, owner)?;
-        Ok(ClipProcessorInputs { program: self, placement, owner, resolve })
+        // This older callback knows only the original placement. Rebinding to
+        // another scope requires the job's plan-aware resolver above.
+        let forward =
+            move |scope: Option<&PreparedTimelineClipInputPlan>,
+                  batch: &TimelineTemporalDemandBatch,
+                  admit: &mut dyn FnMut(usize) -> Result<(), EffectTemporalExecutionError>,
+                  control: &mut mondrian_effects::EffectProcessorControl<'_>| {
+                if let Some(scope) = scope
+                    && (scope.placement != placement
+                        || scope.evaluation != owner.evaluation
+                        || scope.frame_extent != owner.frame_extent
+                        || scope.output_roi != owner.output_roi)
+                {
+                    return Err(mondrian_effects::EffectExecutionError::InputUnavailable {
+                        reason: "placement-only source callback cannot resolve a different scope"
+                            .into(),
+                    }
+                    .into());
+                }
+                resolve(batch, admit, control)
+            };
+        self.clip_processor_inputs_with_scopes(placement, owner, None, forward)
+    }
+
+    fn clip_processor_inputs_with_scopes<'a, R>(
+        &'a self,
+        placement: TimelineClipExecutionRef,
+        owner: &'a TimelineFrameExecutionRequest,
+        scope: Option<&'a PreparedTimelineClipInputPlan>,
+        resolve: R,
+    ) -> Result<
+        impl mondrian_effects::EffectProcessorInputService + 'a,
+        TimelineTemporalPreparationError,
+    >
+    where
+        R: processor_inputs::ClipSourceResolver + 'a,
+    {
+        self.validate_clip_input_owner_at(placement, owner, scope.map(|p| p.sequence_time))?;
+        Ok(ClipProcessorInputs { program: self, placement, owner, scope, resolve })
     }
 
     fn validate_clip_input_owner(
         &self,
         placement: TimelineClipExecutionRef,
         owner: &TimelineFrameExecutionRequest,
+    ) -> Result<(), TimelineTemporalPreparationError> {
+        self.validate_clip_input_owner_at(placement, owner, None)
+    }
+
+    fn validate_clip_input_owner_at(
+        &self,
+        placement: TimelineClipExecutionRef,
+        owner: &TimelineFrameExecutionRequest,
+        sequence_time: Option<TimelineTime>,
     ) -> Result<(), TimelineTemporalPreparationError> {
         let sampling_error = |e: MondrianError| TimelineTemporalPreparationError::SourceSampling {
             clip_id: placement.clip_id,
@@ -772,7 +1498,7 @@ impl PreparedVisualProgram {
             .schedule()
             .clip_to_sequence_time(placement, placement.clip_time)
             .map_err(sampling_error)?;
-        if actual != expected {
+        if sequence_time.unwrap_or(actual) != expected {
             return Err(TimelineTemporalPreparationError::SourceSampling {
                 clip_id: placement.clip_id,
                 reason: "input service and placement belong to different evaluation instants"
@@ -820,13 +1546,14 @@ impl PreparedVisualProgram {
                 clip_id: placement.clip_id,
                 reason: error.to_string(),
             })?;
-        self.bind_temporal_sources(placement, execution)
+        self.bind_temporal_sources(placement, execution, TemporalBatchRole::ProcessorInput)
     }
 
     fn bind_temporal_sources(
         &self,
         placement: TimelineClipExecutionRef,
         execution: PreparedEffectTemporalExecution,
+        role: TemporalBatchRole,
     ) -> Result<TimelineTemporalDemandBatch, TimelineTemporalPreparationError> {
         let source_demands = execution
             .demands()
@@ -845,6 +1572,8 @@ impl PreparedVisualProgram {
             placement,
             execution,
             source_demands: source_demands.into(),
+            title_domain: None,
+            role,
         })
     }
 
@@ -868,17 +1597,9 @@ impl PreparedVisualProgram {
                 let sample = self
                     .sample_clip_source(placement, time)
                     .map_err(|e| sampling_error(placement.clip_id, e))?;
-                let source_sample = if let Some(rate) = interpretation.frame_rate_override {
-                    let position = sample
-                        .to_frame_position(rate)
-                        .map_err(|e| sampling_error(placement.clip_id, e))?;
-                    SourceSampleTarget::covering(
-                        TimelineTime::from_frame_position(position)
-                            .map_err(|e| sampling_error(placement.clip_id, e))?,
-                    )
-                } else {
-                    sample
-                };
+                let source_sample = interpretation
+                    .resolve_source_sample(sample)
+                    .map_err(|e| sampling_error(placement.clip_id, e))?;
                 TimelineTemporalSource::Media {
                     asset_id: *asset_id,
                     source_sample,
@@ -900,11 +1621,11 @@ impl PreparedVisualProgram {
             ClipContent::SolidColor { color, .. } => {
                 TimelineTemporalSource::SolidColor { color: *color }
             }
-            ClipContent::BasicTitle { .. } => {
-                return Err(TimelineTemporalPreparationError::BasicTitleUnsupported {
-                    clip_id: placement.clip_id,
-                })
-            }
+            ClipContent::BasicTitle { title } => TimelineTemporalSource::BasicTitle {
+                title: Arc::new(
+                    title.evaluate(time).map_err(|e| sampling_error(placement.clip_id, e))?,
+                ),
+            },
             ClipContent::AdjustmentLayer { .. } => {
                 return Err(TimelineTemporalPreparationError::AdjustmentUnsupported {
                     clip_id: placement.clip_id,
@@ -918,71 +1639,8 @@ struct ClipProcessorInputs<'a, R> {
     program: &'a PreparedVisualProgram,
     placement: TimelineClipExecutionRef,
     owner: &'a TimelineFrameExecutionRequest,
-    resolve: &'a mut R,
-}
-
-impl<R> mondrian_effects::EffectProcessorInputService for ClipProcessorInputs<'_, R>
-where
-    R: FnMut(
-        &TimelineTemporalDemandBatch,
-        &mut dyn FnMut(usize) -> Result<(), EffectTemporalExecutionError>,
-        &mut mondrian_effects::EffectProcessorControl<'_>,
-    ) -> Result<PreparedTemporalFrameSet, EffectTemporalExecutionError>,
-{
-    fn prepare_input(
-        &mut self,
-        stage: &mondrian_effects::CompiledEffectStageBinding,
-        input: mondrian_effects::EffectProcessorInputRequest,
-        admit: &mut dyn FnMut(usize) -> Result<(), EffectTemporalExecutionError>,
-        control: &mut mondrian_effects::EffectProcessorControl<'_>,
-    ) -> Result<mondrian_effects::PreparedEffectProcessorInput, EffectTemporalExecutionError> {
-        let coverage = mondrian_effects::EffectValueFormat::new(
-            mondrian_effects::EffectWorkingPrecision::Float32,
-            mondrian_effects::EffectColorDomain::SceneLinearRgb,
-            mondrian_core::ColorFrameAlpha::StraightCoverage,
-        );
-        // This is the existing bounded coverage executor, not an implicit
-        // conversion of native Float alpha or an unresolved RGB domain.
-        if input.format != coverage {
-            return Err(mondrian_effects::EffectFloatFrameError::FormatMismatch {
-                expected: coverage,
-                actual: input.format,
-            }
-            .into());
-        }
-        let request = EffectTemporalExecutionRequest::new(
-            self.owner.generation(),
-            self.owner.continuity(),
-            input.time,
-            input.frame_extent,
-            input.sampling,
-            input.frame_extent.full_frame_roi(),
-            self.owner.cancellation().with_deadline(input.deadline),
-        );
-        let execution = self
-            .program
-            .prepare_clip_bound_input_execution(
-                self.placement,
-                stage,
-                &request,
-                self.owner.evaluation().position.time_base,
-            )
-            .map_err(
-                |e| mondrian_effects::EffectExecutionError::InputUnavailable {
-                    reason: e.to_string(),
-                },
-            )?;
-        let batch = self.program.bind_temporal_sources(self.placement, execution).map_err(|e| {
-            mondrian_effects::EffectExecutionError::InputUnavailable { reason: e.to_string() }
-        })?;
-        admit(batch.effect_demands().coverage_bytes())?;
-        let frames = (self.resolve)(&batch, admit, control)?;
-        Ok(mondrian_effects::PreparedEffectProcessorInput {
-            execution: batch.execution,
-            frames,
-            origin: [0, 0],
-        })
-    }
+    scope: Option<&'a PreparedTimelineClipInputPlan>,
+    resolve: R,
 }
 
 /// Fail-closed Timeline temporal preparation error.
@@ -1007,9 +1665,11 @@ pub enum TimelineTemporalPreparationError {
         /// Exact graph admission or arithmetic failure.
         reason: String,
     },
-    /// A Basic Title snapshot was evaluated only at the current Clip time and
-    /// cannot truthfully supply historical title pixels.
-    #[error("Clip {clip_id} is a Basic Title; historical title evaluation is not yet admitted")]
+    /// Raw processor requests require a producer-bound title image domain.
+    /// Complete finite Clip work uses the separately bound original crop wave.
+    #[error(
+        "Clip {clip_id} is a Basic Title; raw processor input has no bound title image domain"
+    )]
     BasicTitleUnsupported {
         /// Basic Title Clip.
         clip_id: mondrian_core::ClipId,
@@ -1058,8 +1718,20 @@ pub enum TimelineFramePreparationError {
     Temporal(#[from] TimelineTemporalPreparationError),
 }
 
-/// Collect finite temporal demands and remove their already-accounted graphs
-/// from one cloned ordinary compositing plan.
+/// Prepare immutable frame values while the enclosing invocation owns its
+/// execution Session. This uses the same evaluator and temporal lowering as
+/// ordinary preparation; returned work still executes on that original owner.
+pub fn prepare_timeline_frame_execution_uncached(
+    program: &PreparedVisualProgram,
+    request: TimelineFrameExecutionRequest,
+) -> Result<PreparedTimelineFrameExecution, crate::TimelineFramePreparationError> {
+    let plan = crate::evaluate_prepared_visual_program(program, *request.evaluation())
+        .map_err(crate::TimelineFramePreparationError::Evaluation)?;
+    prepare_timeline_temporal_execution_inner(program, &plan, request, None)
+        .map_err(crate::TimelineFramePreparationError::Temporal)
+}
+
+/// Collect finite temporal demands for scalar tests.
 #[allow(clippy::too_many_arguments)]
 #[cfg(test)]
 pub(crate) fn prepare_timeline_temporal_execution(
@@ -1107,6 +1779,8 @@ fn prepare_timeline_temporal_execution_inner(
 ) -> Result<PreparedTimelineFrameExecution, TimelineTemporalPreparationError> {
     let mut execution_plan = plan.clone();
     let mut media_plans = Vec::new();
+    let mut nested_plans = Vec::new();
+    let mut title_plans = Vec::new();
     for element in &plan.elements {
         match element {
             TimelineRenderPlanElement::Media(media) => {
@@ -1114,78 +1788,112 @@ fn prepare_timeline_temporal_execution_inner(
                     media_plans.push(media.clone());
                 }
             }
+            TimelineRenderPlanElement::NestedSequence(nested) => {
+                if graph_requires_temporal(&nested.effect_graph) {
+                    nested_plans.push(nested.clone());
+                }
+            }
+            TimelineRenderPlanElement::BasicTitle(title)
+                if graph_requires_temporal(&title.effect_graph) =>
+            {
+                title_plans.push(title.clone());
+            }
             TimelineRenderPlanElement::CrossDissolve(transition) => {
                 for input in [&transition.left, &transition.right] {
-                    if let TimelineTransitionInputPlan::Media(media) = input
-                        && graph_requires_temporal(&media.effect_graph)
-                    {
-                        media_plans.push(media.clone());
+                    match input {
+                        TimelineTransitionInputPlan::Media(media)
+                            if graph_requires_temporal(&media.effect_graph) =>
+                        {
+                            media_plans.push(media.clone())
+                        }
+                        TimelineTransitionInputPlan::NestedSequence(nested)
+                            if graph_requires_temporal(&nested.effect_graph) =>
+                        {
+                            nested_plans.push(nested.clone())
+                        }
+                        TimelineTransitionInputPlan::BasicTitle(title)
+                            if graph_requires_temporal(&title.effect_graph) =>
+                        {
+                            title_plans.push(title.clone());
+                        }
+                        _ => {}
                     }
                 }
             }
             _ => {}
         }
     }
-    // Only file-backed inputs have a producer-selected raster. Solid and nested
-    // canvas domains remain known here. Do not prepare provisional Media demands:
-    // even their coverage admission would incorrectly charge the output canvas.
-    if !media_plans.is_empty() {
+    // Source producers select image domains; the output canvas is not a provisional input.
+    if !media_plans.is_empty() || !nested_plans.is_empty() || !title_plans.is_empty() {
         let identity = identity_compiled_effect_graph()
             .ok_or(TimelineTemporalPreparationError::IdentityGraphUnavailable)?;
-        for media in &media_plans {
-            replace_effect_graph(&mut execution_plan, media.placement, Arc::clone(&identity))?;
+        for placement in media_plans
+            .iter()
+            .map(|p| p.placement)
+            .chain(nested_plans.iter().map(|p| p.placement))
+            .chain(title_plans.iter().map(|p| p.placement))
+        {
+            replace_effect_graph(
+                &mut execution_plan.elements,
+                placement,
+                Arc::clone(&identity),
+            )?;
         }
     }
     let mut temporal_media_inputs = Vec::with_capacity(media_plans.len());
-    let mut no_source_media_batches = Vec::new();
+    let mut temporal_nested_inputs = Vec::with_capacity(nested_plans.len());
+    let mut temporal_title_inputs = Vec::with_capacity(title_plans.len());
+    let mut no_source_batches = Vec::new();
     for media in media_plans {
-        // This is the known output context, consumed for time/seed/authority
-        // only. No Media ROI, raster demand or coverage is prepared here.
-        let context = EffectTemporalExecutionRequest::new(
-            request.generation(),
-            request.continuity(),
-            media.placement.clip_time,
-            request.frame_extent(),
-            program.materialization_contract().image_sampling(mondrian_core::Resolution {
-                width: request.frame_extent().width(),
-                height: request.frame_extent().height(),
-            })?,
-            request.output_roi(),
-            request.cancellation().clone(),
-        )
-        .with_output_frame_seed(media.frame_seed);
-        let frozen = program
-            .prepare_clip_temporal_program(
-                media.placement,
-                &context,
-                plan.position.time_base,
-                session.as_deref_mut(),
-            )
-            .map_err(|error| TimelineTemporalPreparationError::EffectDemand {
-                clip_id: media.placement.clip_id,
-                reason: error.to_string(),
-            })?;
-        let sources = frozen
-            .source_times()
-            .iter()
-            .map(|&time| program.temporal_source_at(media.placement, time))
-            .collect::<Result<Vec<_>, _>>()?;
-        if sources.is_empty() {
-            // Proven NoImage programs have no producer-selected input domain.
-            // Their explicit owner output target remains the canonical domain.
-            let execution = frozen.bind_image_domain(&context).map_err(|error| {
-                TimelineTemporalPreparationError::EffectDemand {
-                    clip_id: media.placement.clip_id,
-                    reason: error.to_string(),
-                }
-            })?;
-            no_source_media_batches
-                .push(program.bind_temporal_sources(media.placement, execution)?);
+        let (input, context) = FrozenTimelineTemporalInput::prepare(
+            program,
+            media.placement,
+            media.frame_seed,
+            &request,
+            plan.position.time_base,
+            session.as_deref_mut(),
+        )?;
+        if input.sources.is_empty() {
+            no_source_batches.push(input.bind(media.placement, &context)?);
         } else {
-            temporal_media_inputs.push(PreparedTimelineTemporalMediaInput {
-                media,
-                program: frozen,
-                sources: sources.into(),
+            temporal_media_inputs.push(PreparedTimelineTemporalMediaInput { media, input });
+        }
+    }
+    for nested in nested_plans {
+        let (input, context) = FrozenTimelineTemporalInput::prepare(
+            program,
+            nested.placement,
+            nested.frame_seed,
+            &request,
+            plan.position.time_base,
+            session.as_deref_mut(),
+        )?;
+        if input.sources.is_empty() {
+            no_source_batches.push(input.bind(nested.placement, &context)?);
+        } else {
+            temporal_nested_inputs.push(PreparedTimelineTemporalNestedInput { nested, input });
+        }
+    }
+    for title in title_plans {
+        let (input, context) = FrozenTimelineTemporalInput::prepare(
+            program,
+            title.placement,
+            title.frame_seed,
+            &request,
+            plan.position.time_base,
+            session.as_deref_mut(),
+        )?;
+        if input.sources.is_empty() {
+            no_source_batches.push(input.bind(title.placement, &context)?);
+        } else {
+            temporal_title_inputs.push(PreparedTimelineTemporalTitleInput {
+                title,
+                input,
+                materialization: program.materialization_contract(),
+                producer_resolution: mondrian_core::Resolution {
+                    width: request.frame_extent().width(),
+                    height: request.frame_extent().height(),
+                },
             });
         }
     }
@@ -1210,19 +1918,21 @@ fn prepare_timeline_temporal_execution_inner(
             .ok_or(TimelineTemporalPreparationError::IdentityGraphUnavailable)?;
         for batch in &batches {
             replace_effect_graph(
-                &mut execution_plan,
+                &mut execution_plan.elements,
                 batch.placement(),
                 Arc::clone(&identity),
             )?;
         }
     }
-    batches.extend(no_source_media_batches);
+    batches.extend(no_source_batches);
     batches.sort_by_key(|batch| temporal_placement_order(&execution_plan, batch.placement()));
     Ok(PreparedTimelineFrameExecution {
         request,
         execution_plan,
         batches,
         temporal_media_inputs,
+        temporal_nested_inputs,
+        temporal_title_inputs,
         source_coverage_bytes,
     })
 }
@@ -1240,84 +1950,48 @@ fn bind_temporal_media_image_domains(
     >,
 ) -> Result<PreparedTimelineFrameExecution, TimelineTemporalPreparationError> {
     let mut bound = frame.clone();
-    let mut batches = frame.batches.clone();
     for input in &frame.temporal_media_inputs {
         let media = input.media();
-        if batches.iter().any(|batch| batch.placement() == media.placement) {
+        if bound.batches.iter().any(|batch| batch.placement() == media.placement) {
             continue;
         }
-        let (extent, sampling) = image_domain(input)?;
-        let original = frame.request();
-        if extent.width() == 0 || extent.height() == 0 {
-            return Err(TimelineTemporalPreparationError::SourceSampling {
-                clip_id: media.placement.clip_id,
-                reason: "actual temporal source image has an empty domain".into(),
-            });
-        }
-        if media.effect_graph.image_scale_requirement()
-            == mondrian_effects::EffectImageScaleRequirement::Unit
-            && !sampling.is_unit_scale()
-        {
-            return Err(TimelineTemporalPreparationError::SourceSampling {
-                clip_id: media.placement.clip_id,
-                reason: "temporal Media requires unit-scale source sampling".into(),
-            });
-        }
-        let request = EffectTemporalExecutionRequest::new(
-            original.generation(),
-            original.continuity(),
-            media.placement.clip_time,
-            extent,
-            sampling,
-            extent.full_frame_roi(),
-            original.cancellation().clone(),
-        )
-        .with_output_frame_seed(media.frame_seed);
-        let execution = input.program.bind_image_domain(&request).map_err(|error| {
-            TimelineTemporalPreparationError::EffectDemand {
-                clip_id: media.placement.clip_id,
-                reason: error.to_string(),
-            }
-        })?;
-        let demands = execution.demands().requests();
-        if demands.len() != input.sources.len()
-            || demands
-                .iter()
-                .zip(input.program.source_times())
-                .any(|(demand, time)| demand.time() != *time)
-        {
-            return Err(TimelineTemporalPreparationError::SourceSampling {
-                clip_id: media.placement.clip_id,
-                reason: "image binding changed the frozen temporal source set".into(),
-            });
-        }
-        let source_demands = demands
-            .iter()
-            .copied()
-            .zip(input.sources.iter().cloned())
-            .map(|(effect_request, source)| TimelineTemporalSourceDemand {
-                effect_request,
-                placement: media.placement,
-                source,
-            })
-            .collect::<Vec<_>>();
-        batches.push(TimelineTemporalDemandBatch {
-            placement: media.placement,
-            execution,
-            source_demands: source_demands.into(),
-        });
+        bind_temporal_image_input(
+            &mut bound,
+            &input.input,
+            media.placement,
+            media.frame_seed,
+            image_domain(input)?,
+        )?;
     }
-    // Restore author render order after late Media preparation, including the
-    // left/right ordering of transition endpoints.
-    batches.sort_by_key(|batch| temporal_placement_order(&frame.execution_plan, batch.placement()));
-    bound.source_coverage_bytes = batches.iter().try_fold(0_u64, |total, batch| {
+    finish_temporal_image_binding(bound)
+}
+
+fn bind_temporal_image_input(
+    frame: &mut PreparedTimelineFrameExecution,
+    input: &FrozenTimelineTemporalInput,
+    placement: TimelineClipExecutionRef,
+    frame_seed: i64,
+    domain: (EffectFrameExtent, mondrian_core::ImageSampling),
+) -> Result<(), TimelineTemporalPreparationError> {
+    let batch = input.bind_complete_raster(placement, frame_seed, frame.request(), domain)?;
+    frame.batches.push(batch);
+    Ok(())
+}
+
+fn finish_temporal_image_binding(
+    mut frame: PreparedTimelineFrameExecution,
+) -> Result<PreparedTimelineFrameExecution, TimelineTemporalPreparationError> {
+    // Late image binding preserves canonical element/transition-endpoint order.
+    frame
+        .batches
+        .sort_by_key(|batch| temporal_placement_order(&frame.execution_plan, batch.placement()));
+    frame.source_coverage_bytes = frame.batches.iter().try_fold(0_u64, |total, batch| {
         u64::try_from(batch.effect_demands().coverage_bytes())
             .ok()
             .and_then(|bytes| total.checked_add(bytes))
             .ok_or(TimelineTemporalPreparationError::SourceCoverageSizeOverflow)
     })?;
-    bound.batches = batches;
-    Ok(bound)
+    Ok(frame)
 }
 
 fn temporal_placement_order(
@@ -1329,6 +2003,7 @@ fn temporal_placement_order(
             TimelineRenderPlanElement::Media(input) => Some(input.placement),
             TimelineRenderPlanElement::NestedSequence(input) => Some(input.placement),
             TimelineRenderPlanElement::SolidColor(input) => Some(input.placement),
+            TimelineRenderPlanElement::BasicTitle(input) => Some(input.placement),
             _ => None,
         };
         if direct == Some(placement) {
@@ -1340,6 +2015,7 @@ fn temporal_placement_order(
                     TimelineTransitionInputPlan::Media(input) => Some(input.placement),
                     TimelineTransitionInputPlan::NestedSequence(input) => Some(input.placement),
                     TimelineTransitionInputPlan::SolidColor(input) => Some(input.placement),
+                    TimelineTransitionInputPlan::BasicTitle(input) => Some(input.placement),
                     _ => None,
                 };
                 if candidate == Some(placement) {
@@ -1440,6 +2116,9 @@ fn collect_timeline_temporal_demands_inner(
                     return Err(TimelineTemporalPreparationError::TimelineGradeUnsupported);
                 }
             }
+            // Named endpoints are requested from the original invocation's
+            // service, not eagerly frozen at this output frame's Clip time.
+            TimelineRenderPlanElement::RegisteredTransition(_) => {}
             TimelineRenderPlanElement::CrossDissolve(transition) => {
                 for input in [&transition.left, &transition.right] {
                     match input {
@@ -1643,7 +2322,11 @@ fn collect_batch(
         clip_id: placement.clip_id,
         reason: error.to_string(),
     })?;
-    batches.push(program.bind_temporal_sources(placement, prepared)?);
+    batches.push(program.bind_temporal_sources(
+        placement,
+        prepared,
+        TemporalBatchRole::CompleteClip,
+    )?);
     Ok(())
 }
 
@@ -1665,13 +2348,13 @@ fn graph_requires_temporal(graph: &CompiledEffectGraph) -> bool {
         || !matches!(temporal.future, EffectTemporalSpan::None)
 }
 
-fn replace_effect_graph(
-    plan: &mut TimelineRenderPlan,
+pub(crate) fn replace_effect_graph(
+    elements: &mut [TimelineRenderPlanElement],
     placement: TimelineClipExecutionRef,
     replacement: Arc<CompiledEffectGraph>,
 ) -> Result<(), TimelineTemporalPreparationError> {
     let mut matches = 0usize;
-    for element in &mut plan.elements {
+    for element in elements {
         match element {
             TimelineRenderPlanElement::Media(media) if media.placement == placement => {
                 media.effect_graph = Arc::clone(&replacement);
@@ -1735,7 +2418,8 @@ fn replace_effect_graph(
             | TimelineRenderPlanElement::TimelineGrade(_)
             | TimelineRenderPlanElement::SolidColor(_)
             | TimelineRenderPlanElement::BasicTitle(_)
-            | TimelineRenderPlanElement::NestedSequence(_) => {}
+            | TimelineRenderPlanElement::NestedSequence(_)
+            | TimelineRenderPlanElement::RegisteredTransition(_) => {}
         }
     }
     if matches == 1 {
@@ -1768,6 +2452,24 @@ mod tests {
     };
     use mondrian_timeline::{Clip, Sequence, Track};
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn source_pixel_batches_preserve_canonical_digest() {
+        let mut pixels = vec![[-0.0f32, 0.25, 2.0, 1.0]; SOURCE_PIXEL_BATCH + 1];
+        pixels[SOURCE_PIXEL_BATCH] = [0.5, -2.0, 0.75, 0.0];
+        let mut per_sample = blake3::Hasher::new();
+        for value in pixels.iter().flatten() {
+            per_sample.update(&value.to_bits().to_le_bytes());
+        }
+        let mut batched = blake3::Hasher::new();
+        hash_source_pixels(
+            &mut batched,
+            &pixels,
+            &mut mondrian_effects::EffectProcessorControl::uncancelled(),
+        )
+        .unwrap();
+        assert_eq!(batched.finalize(), per_sample.finalize());
+    }
 
     fn temporal_effect(offset: TimelineTime) -> EffectNode {
         temporal_sample_effect(TimelineTime::ZERO.checked_sub(offset).expect("past offset"))
@@ -1941,20 +2643,28 @@ mod tests {
         track.add_clip(clip).expect("add Clip");
         sequence.video_tracks.push(track);
         let program = PreparedVisualProgram::prepare(&sequence).expect("program");
-        let plan = evaluate_prepared_visual_program(
-            &program,
-            crate::TimelineEvaluationRequest::export(FramePosition::new(30, sequence.time_base())),
-        )
-        .expect("plan");
+        let evaluation =
+            crate::TimelineEvaluationRequest::export(FramePosition::new(30, sequence.time_base()));
+        let plan = evaluate_prepared_visual_program(&program, evaluation).expect("plan");
         let extent = EffectFrameExtent::new(4, 2);
+        let roi = EffectPixelRoi::new(1, 0, 3, 2);
+        let cancellation = ExecutionCancellationToken::new();
+        let owner = TimelineFrameExecutionRequest::new(
+            evaluation,
+            42,
+            EffectExecutionContinuity::Discontinuous,
+            extent,
+            roi,
+            cancellation.clone(),
+        );
         let batches = collect_timeline_temporal_demands(
             &program,
             &plan,
             42,
             EffectExecutionContinuity::Discontinuous,
             extent,
-            extent.full_frame_roi(),
-            ExecutionCancellationToken::new(),
+            roi,
+            cancellation,
         )
         .expect("demands");
         assert_eq!(batches.len(), 1);
@@ -1982,6 +2692,61 @@ mod tests {
             assert_eq!(source_sample.time(), expected_time);
             assert_eq!(*color_space_override, Some(ColorSpace::Rec2100Pq));
             assert_eq!(*alpha_interpretation, AlphaInterpretation::Premultiplied);
+        }
+
+        let scope = Arc::new(program).clip_processor_input_plan(batch.placement(), &owner).unwrap();
+        let space = mondrian_core::WorkingColorSpace::LinearRec709;
+        let samples = [
+            [-0.0, 2.0, -0.5, 0.0],
+            [0.125, 0.25, 0.5, 0.5],
+            [0.25, 0.5, 1.0, 0.75],
+            [0.5, 1.0, 2.0, 1.0],
+            [1.0, 2.0, 4.0, 1.0],
+            [2.0, 4.0, 8.0, 0.75],
+            [4.0, 8.0, 16.0, 0.5],
+            [8.0, 16.0, 32.0, -0.0],
+        ];
+        let prepare = |samples: &[[f32; 4]], alpha| {
+            scope.prepare_sources(
+                batch,
+                space,
+                &mut |demand, _| {
+                    let request = demand.effect_request;
+                    Ok(crate::CpuColorFrame::working(
+                        mondrian_core::color::WorkingRgbaF32Frame {
+                            width: extent.width(),
+                            height: extent.height(),
+                            color_space: space,
+                            sampling: request.sampling(),
+                            alpha,
+                            data: samples
+                                .iter()
+                                .copied()
+                                .cycle()
+                                .take((extent.width() * extent.height()) as usize)
+                                .collect(),
+                        },
+                    ))
+                },
+                &mut |_| Ok(()),
+                &mut mondrian_effects::EffectProcessorControl::uncancelled(),
+            )
+        };
+        let coverage = mondrian_core::ColorFrameAlpha::StraightCoverage;
+        for (request, tile) in prepare(&samples, coverage).unwrap().into_frames() {
+            let roi = request.input_roi().region();
+            let expected = (roi.y()..roi.y() + roi.height()).flat_map(|y| {
+                (roi.x()..roi.x() + roi.width())
+                    .map(move |x| samples[(y * extent.width() + x) as usize].map(f32::to_bits))
+            });
+            assert!(tile.pixels().iter().map(|p| p.map(f32::to_bits)).eq(expected));
+        }
+        for invalid in [[f32::NAN, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.25]] {
+            assert!(prepare(&[invalid], coverage).is_err());
+        }
+        let associated = mondrian_core::ColorFrameAlpha::PremultipliedCoverage;
+        for (_, tile) in prepare(&[[0.125, 0.25, 0.5, 0.5]], associated).unwrap().into_frames() {
+            assert!(tile.pixels().iter().all(|p| *p == [0.25, 0.5, 1.0, 0.5]));
         }
     }
 
@@ -2403,6 +3168,402 @@ mod tests {
         );
     }
 
+    fn title_test_font_family() -> &'static str {
+        static FAMILY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        FAMILY
+            .get_or_init(|| {
+                // These ASCII fixtures exercise image ownership and geometry, not
+                // the product's default font or CJK installation requirements.
+                let fonts = cosmic_text::FontSystem::new();
+                for family in ["Arial", "DejaVu Sans", "Liberation Sans", "Helvetica"] {
+                    if fonts
+                        .db()
+                        .query(&cosmic_text::fontdb::Query {
+                            families: &[cosmic_text::fontdb::Family::Name(family)],
+                            ..Default::default()
+                        })
+                        .is_some()
+                    {
+                        return family.to_owned();
+                    }
+                }
+                panic!("temporal title fixtures require an installed Latin outline font");
+            })
+            .as_str()
+    }
+
+    fn prepared_title_history(
+        extent: EffectFrameExtent,
+    ) -> (
+        Arc<PreparedVisualProgram>,
+        TimelineFrameExecutionRequest,
+        PreparedTimelineFrameExecution,
+    ) {
+        use mondrian_core::automation::{PropertyHost, PropertyMutation, PropertyValue};
+        use mondrian_core::{BasicTitle, Keyframe};
+        let mut sequence = Sequence::new("Original title history domain");
+        sequence.settings.frame_rate = Rational::new(4, 1);
+        sequence.settings.color.working_color_space =
+            mondrian_core::WorkingColorSpace::LinearRec709;
+        sequence.settings.resolution = mondrian_core::Resolution { width: 317, height: 179 };
+        sequence.video_tracks.clear();
+        let mut clip = Clip::new_basic_title(
+            "Off-canvas history ".repeat(3),
+            title_test_font_family(),
+            TimelineTime::new(5, 1).unwrap(),
+            TimelineTime::new(3, 1).unwrap(),
+        )
+        .unwrap();
+        for (time, size) in [
+            (TimelineTime::ZERO, 20.0),
+            (TimelineTime::new(2, 1).unwrap(), 44.0),
+        ] {
+            clip.apply_property_mutation(PropertyMutation::SetKeyframe {
+                path: BasicTitle::FONT_SIZE_PATH.into(),
+                keyframe: Keyframe::linear(time, PropertyValue::Float(size)),
+            })
+            .unwrap();
+        }
+        clip.apply_property_mutation(PropertyMutation::SetStaticValue {
+            path: BasicTitle::FILL_PATH.into(),
+            value: PropertyValue::Color(Color { r: 2.0, g: -0.25, b: 1.5, a: 0.6 }),
+        })
+        .unwrap();
+        clip.add_effect_node(temporal_effect(TimelineTime::new(3, 8).unwrap()));
+        let mut track = Track::new_video("Title");
+        track.add_clip(clip).unwrap();
+        sequence.video_tracks.push(track);
+        let program = Arc::new(PreparedVisualProgram::prepare(&sequence).unwrap());
+        let owner = TimelineFrameExecutionRequest::new(
+            crate::TimelineEvaluationRequest::export(FramePosition::new(24, sequence.time_base())),
+            601,
+            EffectExecutionContinuity::Discontinuous,
+            extent,
+            extent.full_frame_roi(),
+            ExecutionCancellationToken::new(),
+        );
+        let prepared = crate::TimelineCompositeScratch::default()
+            .prepare_timeline_frame_execution(&program, owner.clone())
+            .expect("finite title history freezes before actual image binding");
+        (program, owner, prepared)
+    }
+
+    #[test]
+    fn title_processor_scope_keeps_actual_uniform_density_on_rounded_proxy_canvas() {
+        let resolution = mondrian_core::Resolution { width: 159, height: 90 };
+        let (program, owner, prepared) =
+            prepared_title_history(EffectFrameExtent::new(resolution.width, resolution.height));
+        let input = &prepared.temporal_title_inputs()[0];
+        let title = input.source_samples().next().unwrap().1;
+        let contract = program.materialization_contract();
+        let mut rasterizer = crate::BasicTitleRasterizer::new();
+        let raster = rasterizer
+            .rasterize(
+                title,
+                contract.author_resolution(),
+                contract.title_safe_margin(),
+                resolution,
+                mondrian_core::WorkingColorSpace::LinearRec709,
+                contract.sample_aspect_ratio(),
+            )
+            .unwrap();
+        assert_ne!(
+            raster.metadata().sampling(),
+            contract.image_sampling(resolution).unwrap(),
+            "rounded canvas axes differ; title shaping still uses its actual uniform density"
+        );
+        let plan = program.clip_processor_input_plan(input.title().placement, &owner).unwrap();
+        let bound = plan.clone().with_title_raster(&raster, resolution).unwrap();
+        let domain = bound.title_image_domain().unwrap();
+        assert_eq!(domain.image().sampling(), raster.metadata().sampling());
+        assert_eq!(domain.image().origin(), raster.sampled_origin());
+        assert!(bound.shares_source_origin(&plan));
+        assert!(
+            !bound.matches_semantics(&plan),
+            "a different value plane cannot borrow current pixels"
+        );
+        let foreign = rasterizer
+            .rasterize(
+                title,
+                contract.author_resolution(),
+                contract.title_safe_margin(),
+                mondrian_core::Resolution { width: resolution.width + 1, ..resolution },
+                mondrian_core::WorkingColorSpace::LinearRec709,
+                contract.sample_aspect_ratio(),
+            )
+            .unwrap();
+        assert!(plan.with_title_raster(&foreign, resolution).is_err());
+    }
+
+    #[test]
+    fn title_history_freezes_before_producer_image_domain_binding() {
+        let (_, _, prepared) = prepared_title_history(EffectFrameExtent::new(16_384, 8_192));
+        assert!(prepared.has_unbound_temporal_sources());
+        assert!(prepared.batches().is_empty());
+        assert_eq!(prepared.source_coverage_bytes(), 0);
+        assert_eq!(
+            prepared.temporal_title_inputs()[0]
+                .source_samples()
+                .map(|(time, title)| (time, title.font_size))
+                .collect::<Vec<_>>(),
+            [
+                (TimelineTime::ONE, 32.0),
+                (TimelineTime::new(5, 8).unwrap(), 27.5)
+            ],
+            "original Clip author time is independent of Sequence time and its evaluation grid"
+        );
+        assert!(
+            prepared.try_into_parts().is_err(),
+            "unbound title images cannot enter DSP"
+        );
+    }
+
+    #[test]
+    fn title_history_union_executes_original_rasters_without_canvas_clipping() {
+        let space = mondrian_core::WorkingColorSpace::LinearRec709;
+        let (program, owner, prepared) = prepared_title_history(EffectFrameExtent::new(317, 179));
+        let input = &prepared.temporal_title_inputs()[0];
+        let materialization = input.materialization_contract();
+        let mut rasterizer = crate::BasicTitleRasterizer::new();
+        let rasters = input
+            .source_samples()
+            .map(|(_, title)| {
+                rasterizer
+                    .rasterize(
+                        title,
+                        materialization.author_resolution(),
+                        materialization.title_safe_margin(),
+                        input.producer_resolution(),
+                        space,
+                        materialization.sample_aspect_ratio(),
+                    )
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let mut wrong = rasters.clone();
+        wrong.swap(0, 1);
+        assert!(
+            prepared.bind_temporal_title_images(space, |_| Ok(wrong.clone())).is_err(),
+            "another history instant cannot substitute for the requested title"
+        );
+        assert!(
+            prepared.has_unbound_temporal_sources(),
+            "failed binding is transactional"
+        );
+        let bound = prepared.bind_temporal_title_images(space, |_| Ok(rasters.clone())).unwrap();
+        assert!(!bound.has_unbound_temporal_sources());
+        assert_eq!(bound.request().evaluation(), owner.evaluation());
+        let batch = &bound.batches()[0];
+        let domain = batch.title_image_domain().unwrap().image();
+        assert!(
+            rasters.iter().any(|raster| {
+                raster.sampled_origin().iter().any(|origin| *origin < 0)
+                    || i64::from(raster.sampled_origin()[0])
+                        + i64::from(raster.frame().descriptor().width)
+                        > i64::from(materialization.author_resolution().width)
+                    || i64::from(raster.sampled_origin()[1])
+                        + i64::from(raster.frame().descriptor().height)
+                        > i64::from(materialization.author_resolution().height)
+            }),
+            "this workload includes actual ink outside the author canvas"
+        );
+        let scope = program.clip_processor_input_plan(batch.placement(), &owner).unwrap();
+        let mut control = mondrian_effects::EffectProcessorControl::uncancelled();
+        let mut frames = scope
+            .prepare_sources(
+                batch,
+                space,
+                &mut |demand, _| {
+                    let index = batch
+                        .source_demands()
+                        .iter()
+                        .position(|d| d.effect_request == demand.effect_request)
+                        .unwrap();
+                    domain
+                        .materialize(
+                            &rasters[index],
+                            |_| Ok::<_, crate::BasicTitleRasterError>(()),
+                            || Ok(()),
+                        )
+                        .map_err(|error| {
+                            mondrian_effects::EffectExecutionError::InputUnavailable {
+                                reason: error.to_string(),
+                            }
+                            .into()
+                        })
+                },
+                &mut |_| Ok(()),
+                &mut control,
+            )
+            .unwrap();
+        let partial = TimelineTemporalDemandBatch {
+            role: TemporalBatchRole::ProcessorInput,
+            ..batch.clone()
+        };
+        let rejected = crate::TimelineCompositeInputSource::temporal(
+            &partial,
+            frames.clone(),
+            Arc::new(scope.clone()),
+            Sequence::new("Rejected partial work")
+                .settings
+                .root_program_color_context(&mondrian_core::ProjectColorEnvironment::default())
+                .unwrap(),
+            input.producer_resolution(),
+            domain.sampled_source_to_author(),
+            &mut |_| panic!("partial work must fail before source admission"),
+        );
+        assert!(
+            rejected.is_err(),
+            "upstream inputs cannot stand in for complete Clip output"
+        );
+        let mut bank =
+            EffectExecutionSession::new(EffectExecutionSessionConfig::uncached(64 * 1024 * 1024));
+        let output = execute_prepared_timeline_temporal_batch_with_control(
+            &mut bank,
+            batch,
+            &mut frames,
+            &mut control,
+        )
+        .unwrap();
+        assert_eq!(output.tile().frame_extent(), domain.extent());
+        let sample = |raster: &crate::BasicTitleRasterFrame, x: i64, y: i64| {
+            let source = raster.frame().rgba_f32();
+            let x = x - i64::from(raster.sampled_origin()[0]);
+            let y = y - i64::from(raster.sampled_origin()[1]);
+            if x < 0 || y < 0 || x >= i64::from(source.width) || y >= i64::from(source.height) {
+                [0.0; 4]
+            } else {
+                source.data[y as usize * source.width as usize + x as usize]
+            }
+        };
+        for (index, actual) in output.tile().pixels().iter().enumerate() {
+            let x =
+                i64::from(domain.origin()[0]) + (index % domain.extent().width() as usize) as i64;
+            let y =
+                i64::from(domain.origin()[1]) + (index / domain.extent().width() as usize) as i64;
+            let current = sample(&rasters[0], x, y).map(f64::from);
+            let past = sample(&rasters[1], x, y).map(f64::from);
+            let alpha = current[3] * 0.75 + past[3] * 0.25;
+            let mut expected = [0.0; 4];
+            if alpha > 0.0 {
+                for channel in 0..3 {
+                    expected[channel] = (current[channel] * current[3] * 0.75
+                        + past[channel] * past[3] * 0.25)
+                        / alpha;
+                }
+                expected[3] = alpha;
+            }
+            for channel in 0..4 {
+                assert!(
+                    (f64::from(actual[channel]) - expected[channel]).abs() < 2e-6,
+                    "source-plane pixel {index} channel {channel}: {} vs {}",
+                    actual[channel],
+                    expected[channel]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn temporal_title_batches_retain_original_mixed_layer_order() {
+        use mondrian_core::automation::{PropertyHost, PropertyMutation, PropertyValue};
+        for title_first in [false, true] {
+            let mut sequence = Sequence::new("Original mixed temporal order");
+            sequence.settings.frame_rate = Rational::new(4, 1);
+            sequence.settings.resolution = mondrian_core::Resolution { width: 317, height: 179 };
+            sequence.video_tracks.clear();
+            let mut title = Clip::new_basic_title(
+                "Original order",
+                title_test_font_family(),
+                TimelineTime::ZERO,
+                TimelineTime::new(3, 1).unwrap(),
+            )
+            .unwrap();
+            title
+                .apply_property_mutation(PropertyMutation::SetStaticValue {
+                    path: mondrian_core::BasicTitle::FILL_PATH.into(),
+                    value: PropertyValue::Color(mondrian_core::Color {
+                        r: 1.,
+                        g: 0.25,
+                        b: 0.5,
+                        a: 0.75,
+                    }),
+                })
+                .unwrap();
+            let mut solid = Clip::new_solid_color(
+                AssetId::new(),
+                mondrian_core::Color { r: 0.25, g: 0.5, b: 1., a: 1. },
+                TimelineTime::ZERO,
+                TimelineTime::new(3, 1).unwrap(),
+            )
+            .unwrap();
+            for clip in [&mut title, &mut solid] {
+                clip.add_effect_node(temporal_effect(TimelineTime::new(3, 8).unwrap()));
+            }
+            let clips = if title_first {
+                [title, solid]
+            } else {
+                [solid, title]
+            };
+            let expected = clips.iter().map(|clip| clip.id).collect::<Vec<_>>();
+            for clip in clips {
+                let mut track = Track::new_video("Original layer");
+                track.add_clip(clip).unwrap();
+                sequence.video_tracks.push(track);
+            }
+            let program = PreparedVisualProgram::prepare(&sequence).unwrap();
+            let extent = EffectFrameExtent::new(317, 179);
+            let owner = TimelineFrameExecutionRequest::new(
+                crate::TimelineEvaluationRequest::export(FramePosition::new(
+                    4,
+                    sequence.time_base(),
+                )),
+                602,
+                EffectExecutionContinuity::Discontinuous,
+                extent,
+                extent.full_frame_roi(),
+                ExecutionCancellationToken::new(),
+            );
+            let frame = crate::TimelineCompositeScratch::default()
+                .prepare_timeline_frame_execution(&program, owner)
+                .unwrap();
+            let mut rasterizer = crate::BasicTitleRasterizer::new();
+            let space = mondrian_core::WorkingColorSpace::LinearRec709;
+            let bound = frame
+                .bind_temporal_title_images(space, |input| {
+                    let m = input.materialization_contract();
+                    input
+                        .source_samples()
+                        .map(|(_, title)| {
+                            rasterizer
+                                .rasterize(
+                                    title,
+                                    m.author_resolution(),
+                                    m.title_safe_margin(),
+                                    input.producer_resolution(),
+                                    space,
+                                    m.sample_aspect_ratio(),
+                                )
+                                .map_err(|e| TimelineTemporalPreparationError::SourceSampling {
+                                    clip_id: input.title().placement.clip_id,
+                                    reason: e.to_string(),
+                                })
+                        })
+                        .collect()
+                })
+                .unwrap();
+            assert_eq!(
+                bound
+                    .batches()
+                    .iter()
+                    .map(|batch| batch.placement().clip_id)
+                    .collect::<Vec<_>>(),
+                expected,
+                "late title image binding must retain original render order"
+            );
+        }
+    }
+
     #[test]
     fn media_image_domain_binding_precedes_demand_expansion_and_preserves_authority() {
         let mut sequence = Sequence::new("Media input domain");
@@ -2494,7 +3655,7 @@ mod tests {
         assert!(matches!(
             crate::execute_prepared_visual_closure(&closure, &mut NoDsp),
             Err(crate::PreparedVisualExecutionError::Structure(
-                crate::PreparedVisualExecutionStructureError::UnboundTemporalMedia { .. }
+                crate::PreparedVisualExecutionStructureError::UnboundTemporalSource { .. }
             ))
         ));
         closure
@@ -2522,6 +3683,7 @@ mod tests {
             .with_output_frame_seed(batch.execution_request().output_frame_seed() + 1);
         assert!(
             prepared.temporal_media_inputs()[0]
+                .input
                 .program
                 .bind_image_domain(&wrong_seed)
                 .is_err(),

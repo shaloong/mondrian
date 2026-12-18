@@ -49,9 +49,10 @@ Lowering to an integer grid is exact: covering uses `floor(t * rate)`, while
 strict predecessor uses `ceil(t * rate) - 1`. No epsilon, nominal-frame
 subtraction, or nearest rounding is permitted. The declared media, audio, or
 nested-Sequence grid consumes this boundary once; downstream execution carries
-the resolved grid coordinate as a covering target. A zero-rate hold preserves
-the captured target's boundary so VFR media and exact CFR boundaries do not
-shift to an adjacent sample.
+the resolved grid coordinate as a covering target. Frame/field cadence comes
+from the owning evaluation request, never numerical source-time alignment.
+A zero-rate hold preserves the captured target's boundary so VFR media and exact
+CFR boundaries do not shift to an adjacent sample.
 
 Realtime audio prepare, reprime, and device recovery follow the same rule. The
 Playback Engine lowers its authoritative phase at one explicit Playback Epoch

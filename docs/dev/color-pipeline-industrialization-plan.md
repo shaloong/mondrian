@@ -1,11 +1,6 @@
 # Color Pipeline Industrialization Plan
 
-Temporary execution plan for pushing Mondrian's color pipeline toward
-Blender/DaVinci Resolve/Premiere/Final Cut level reliability. Delete this file
-after the color-pipeline industrialization work is complete.
-
-This document is intentionally prescriptive. It is written so a weaker model can
-execute the work without relying on prior conversation memory.
+This plan records reliability requirements and verification steps for the color pipeline.
 
 ## Authority and Baseline
 

@@ -160,8 +160,7 @@ fn lock_runtime_registry(
 /// by an older immutable Program therefore cannot disable the current
 /// Definition that happens to reuse the same persistent effect key.
 pub fn effect_extension_runtime_status(key: &str) -> Option<EffectExtensionRuntimeStatus> {
-    let definition =
-        crate::effect::effect_definition(&mondrian_core::effect_data::EffectType::from_key(key))?;
+    let definition = crate::effect::effect_definition_by_key(key)?;
     let contract = definition.extension_contract()?;
     Some(runtime_status(
         definition.key(),

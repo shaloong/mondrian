@@ -45,6 +45,7 @@ fn idle_state_entry_work(
         gesture: None,
         outstanding: None,
         state_entry_accepted: true,
+        headless_target: None,
     }))
 }
 

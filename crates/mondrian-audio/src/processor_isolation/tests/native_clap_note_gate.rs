@@ -58,11 +58,15 @@ fn render() -> AudioRenderContract {
 
 fn requested_notes() -> AudioProcessorNoteInputContract {
     AudioProcessorNoteInputContract {
-        completion: crate::AudioNoteCompletionPolicy::NativeEnd,
         ports: NOTE_IDS
             .into_iter()
             .enumerate()
             .map(|(index, id)| AudioProcessorNoteInputPort {
+                completion: crate::AudioNoteCompletionPolicy::NativeEnd,
+                supports_pressure: true,
+                supports_choke: true,
+                channel_input: crate::AudioChannelInput::Unsupported,
+                tuning_channels: u16::MAX,
                 channel_count: 16,
                 port_key: format!("clap.note-input.{id}"),
                 native_id: id,
@@ -101,6 +105,7 @@ fn parameter_definitions() -> Vec<super::super::ClapParameterDescriptor> {
             enumeration: false,
             read_only,
             hidden: false,
+            per_note_modulation: false,
         }
     })
     .collect()
@@ -119,7 +124,8 @@ fn prepare_gate() -> Box<dyn IsolatedAudioProcessorWorker> {
     let notes = requested_notes();
     notes.validate().expect("valid requested extent, not native capability");
     let request = IsolatedAudioProcessorWorkerPrepareRequest {
-        musical_time_reference: None,
+        generated_note_capacity: 0,
+        prepared_musical_timeline: None,
         auxiliary_outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
         native_lane: None,
         payload: Vec::new(),
@@ -134,6 +140,7 @@ fn prepare_gate() -> Box<dyn IsolatedAudioProcessorWorker> {
         .expect("fixture lifecycle contract"),
         auxiliary_inputs: AudioProcessorAuxiliaryInputContract::default(),
         note_input_contract: notes.clone(), // protocol candidate's exact request field
+        parameter_event_capacity: render().max_block_frames * 2,
         parameter_ids: vec![
             ParameterId::new("clap.param.17").unwrap(),
             ParameterId::new("clap.param.19").unwrap(),
@@ -146,15 +153,17 @@ fn prepare_gate() -> Box<dyn IsolatedAudioProcessorWorker> {
     let native_main =
         std::rc::Rc::new(vst3_host::window::WindowsEditorMainThread::initialize().unwrap());
     let mut worker = prepare_loaded_on_main(
-        native_main,
+        Some(native_main),
         request,
         entry,
         c"org.mondrian.fixture.note-gate",
         None,
+        None,
         ClapMainAudioInput::Present,
-        0x201, // Actual fixed owned ABI output ID, independent of input ID0x101.
+        Some(0x201), // Actual fixed owned ABI output ID, independent of input ID0x101.
         &parameter_definitions(),
         &[17, 18, 20],
+        &[],
     )
     .expect("BLOCKED until production restored-instance Note contract/capability is implemented");
     assert_eq!(
@@ -274,17 +283,20 @@ fn run_blocks(
                 }
                 Declared::Note { at, kind, port, channel, key, id, velocity } => {
                     notes[note_count] = SharedNoteEvent {
+                        ump_group: 0,
+                        onset_semitones: 0.0,
+                        modulation_lane: 0,
                         sample_offset: at - start,
                         native_id: id,
                         port_index: port,
-                        channel,
-                        key,
+                        channel: channel.try_into().unwrap(),
+                        key: key.try_into().unwrap(),
                         kind: if kind == AudioNoteEventKind::Off {
                             0
                         } else {
                             1
                         },
-                        velocity,
+                        value: velocity,
                     };
                     note_count += 1;
                 }
@@ -665,42 +677,54 @@ fn owned_windows_dynamic_note_gate_early_end_wrong_original_off_is_native_proces
     ];
     let notes = [
         SharedNoteEvent {
+            ump_group: 0,
+            onset_semitones: 0.0,
+            modulation_lane: 0,
             sample_offset: 0,
             native_id: 30,
             port_index: 1,
             channel: 3,
             key: 61,
             kind: 1,
-            velocity: 0.5,
+            value: 0.5,
         },
         // Valid scalar index but not the original On's input port. The fixture
         // retains its early-ended pairing until Off and rejects this native call.
         SharedNoteEvent {
+            ump_group: 0,
+            onset_semitones: 0.0,
+            modulation_lane: 0,
             sample_offset: 4,
             native_id: 30,
             port_index: 0,
             channel: 3,
             key: 61,
             kind: 0,
-            velocity: 0.0,
+            value: 0.0,
         },
         SharedNoteEvent {
+            ump_group: 0,
+            onset_semitones: 0.0,
+            modulation_lane: 0,
             sample_offset: 4,
             native_id: 31,
             port_index: 0,
             channel: 0,
             key: 60,
             kind: 1,
-            velocity: 1.0,
+            value: 1.0,
         },
         SharedNoteEvent {
+            ump_group: 0,
+            onset_semitones: 0.0,
+            modulation_lane: 0,
             sample_offset: 5,
             native_id: 31,
             port_index: 0,
             channel: 0,
             key: 60,
             kind: 0,
-            velocity: 0.0,
+            value: 0.0,
         },
     ];
     let mut pcm = [1.0_f32; 10];
@@ -761,10 +785,10 @@ fn native_owned_note_gate_v2_parent_query_binds_complete_same_instance_facts() {
             path,
             "producer bytes remain accepted after query"
         );
-        assert_eq!(offer.schema_version, 6);
-        assert_eq!(offer.notes.schema_version, 2);
+        assert_eq!(offer.schema_version, 8);
+        assert_eq!(offer.notes.schema_version, 4);
         assert_eq!(
-            offer.notes.contract.completion,
+            offer.notes.contract.ports[0].completion,
             crate::AudioNoteCompletionPolicy::NativeEnd
         );
         assert!(offer.notes.contract.ports.iter().all(|port| port.channel_count == 16));
@@ -775,7 +799,7 @@ fn native_owned_note_gate_v2_parent_query_binds_complete_same_instance_facts() {
         );
         assert_eq!(
             offer.notes.state_sha256,
-            super::super::clap_note_input_metadata::state_digest(opaque)
+            super::super::clap_note_port_metadata::state_digest(opaque)
         );
         assert_eq!(offer.notes.sample_rate, 48_000);
         assert_eq!(offer.notes.channel_layout, AudioChannelLayout::Mono);

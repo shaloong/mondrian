@@ -71,8 +71,12 @@ fn cursors(runtime: &AudioProgramRuntime) -> CursorObservation {
 
 fn offered_model_notes() -> AudioProcessorNoteInputContract {
     AudioProcessorNoteInputContract {
-        completion: crate::AudioNoteCompletionPolicy::NativeEnd,
         ports: vec![AudioProcessorNoteInputPort {
+            completion: crate::AudioNoteCompletionPolicy::NativeEnd,
+            supports_pressure: true,
+            supports_choke: true,
+            channel_input: crate::AudioChannelInput::Unsupported,
+            tuning_channels: u16::MAX,
             channel_count: 16,
             port_key: "clap.note-input.0".to_owned(),
             native_id: 0,
@@ -116,7 +120,7 @@ impl AudioProcessorFactory for NoteModelFactory {
         if self.inner.probe.lock().unwrap().vst_rescan_abi {
             contract.ports[0].port_key = "vst3.note-input.0".to_owned();
         }
-        contract.completion = self.completion;
+        contract.ports[0].completion = self.completion;
         if self.completion == AudioNoteCompletionPolicy::SuccessfulOffBlock {
             contract.limits.output_ends = 0;
             contract.limits.live_voices = 0;
@@ -211,7 +215,8 @@ impl AudioProcessor for NoteModelProcessor {
         {
             let mut calls = self.calls.lock().unwrap();
             calls.processes += 1;
-            for &event in audio.note_events() {
+            for event in audio.performance_events() {
+                let event = event.note().unwrap();
                 assert!(
                     calls.note_count < calls.notes.len(),
                     "owned observation capacity"
@@ -219,7 +224,7 @@ impl AudioProcessor for NoteModelProcessor {
                 let index = calls.note_count;
                 calls.notes[index] = Some(event);
                 calls.note_count += 1;
-                if event.kind == AudioNoteEventKind::Off {
+                if event.payload.edge_kind().unwrap() == AudioNoteEventKind::Off {
                     assert!(off_count < off.len());
                     off[off_count] = Some(event);
                     off_count += 1;
@@ -279,6 +284,7 @@ fn owned_installed_note_same_epoch_nonzero_entry_keeps_old_owner_and_original_of
         definition: mondrian_timeline::AudioProcessorDefinitionRef::Clap {
             plugin_id: "test.mondrian.handoff".to_owned(),
             schema_version: 1,
+            audio_port_config: None,
             binary_sha256: None,
         },
         bypassed: false,
@@ -349,6 +355,11 @@ fn owned_installed_note_same_epoch_nonzero_entry_keeps_old_owner_and_original_of
                     key: 60,
                     on_velocity: -0.0,
                     off_velocity: 0.5,
+                    initial_pressure: None,
+                    pressure_points: None,
+                    initial_tuning: None,
+                    parameter_modulations: None,
+                    tuning_points: None,
                 })
                 .collect::<Vec<_>>(),
         ),
@@ -401,9 +412,9 @@ fn owned_installed_note_same_epoch_nonzero_entry_keeps_old_owner_and_original_of
         .unwrap();
     assert_eq!(pcm, [0.5]);
     let on = calls.lock().unwrap().notes[0].unwrap();
-    assert_eq!(on.kind, AudioNoteEventKind::On);
+    assert_eq!(on.payload.edge_kind().unwrap(), AudioNoteEventKind::On);
     assert_eq!(on.native_note_id, 0);
-    assert_eq!(on.velocity.to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(on.payload.value().to_bits(), (-0.0_f64).to_bits());
     let before_calls = {
         let c = calls.lock().unwrap();
         (c.binds, c.processes, c.note_count, c.ends)
@@ -463,12 +474,12 @@ fn owned_installed_note_same_epoch_nonzero_entry_keeps_old_owner_and_original_of
     let c = calls.lock().unwrap();
     let off = c.notes[1].unwrap();
     let next = c.notes[2].unwrap();
-    assert_eq!(off.kind, AudioNoteEventKind::Off);
+    assert_eq!(off.payload.edge_kind().unwrap(), AudioNoteEventKind::Off);
     assert_eq!(
         (off.native_note_id, off.port_index, off.channel, off.key),
         (on.native_note_id, on.port_index, on.channel, on.key)
     );
-    assert_eq!(next.kind, AudioNoteEventKind::On);
+    assert_eq!(next.payload.edge_kind().unwrap(), AudioNoteEventKind::On);
     assert_eq!(
         next.native_note_id, 1,
         "rejection must not reset or replay the consumed namespace"
@@ -508,8 +519,9 @@ fn installed_note_fixture(
         ..Default::default()
     }));
     if vst_rescan {
-        sequence.audio_program.musical_time_reference =
-            Some(mondrian_core::MusicalTimeReference::new(tt(0, 1), tt(1, 1)).unwrap());
+        sequence.audio_program.set_constant_musical_time_reference(Some(
+            mondrian_core::MusicalTimeReference::new(tt(0, 1), tt(1, 1)).unwrap(),
+        ));
     }
     let track = sequence.audio_tracks[0].id;
     let parameter = ParameterId::new_static("native.gain");
@@ -526,6 +538,7 @@ fn installed_note_fixture(
             mondrian_timeline::AudioProcessorDefinitionRef::Clap {
                 plugin_id: "test.mondrian.handoff".to_owned(),
                 schema_version: 1,
+                audio_port_config: None,
                 binary_sha256: None,
             }
         },
@@ -601,6 +614,11 @@ fn installed_note_fixture(
                     key: 60,
                     on_velocity: -0.0,
                     off_velocity: 0.5,
+                    initial_pressure: None,
+                    pressure_points: None,
+                    initial_tuning: None,
+                    parameter_modulations: None,
+                    tuning_points: None,
                 })
                 .collect::<Vec<_>>(),
         ),
@@ -702,8 +720,8 @@ fn owned_installed_successful_off_retires_only_after_success_and_never_replays_f
                 for pair in 0..3 {
                     let on = c.notes[pair * 2].unwrap();
                     let off = c.notes[pair * 2 + 1].unwrap();
-                    assert_eq!(on.kind, AudioNoteEventKind::On);
-                    assert_eq!(off.kind, AudioNoteEventKind::Off);
+                    assert_eq!(on.payload.edge_kind().unwrap(), AudioNoteEventKind::On);
+                    assert_eq!(off.payload.edge_kind().unwrap(), AudioNoteEventKind::Off);
                     assert_eq!(on.native_note_id, pair as i32);
                     assert_eq!(
                         (off.native_note_id, off.port_index, off.channel, off.key),
@@ -779,7 +797,7 @@ fn owned_vst_rescan_handoff_moves_ledger_origin_once_and_keeps_on_off_ids() {
         .unwrap();
     assert_eq!(pcm, [0.5]);
     let on = calls.lock().unwrap().notes[0].unwrap();
-    assert_eq!(on.kind, AudioNoteEventKind::On);
+    assert_eq!(on.payload.edge_kind().unwrap(), AudioNoteEventKind::On);
     assert_eq!(on.native_note_id, 0);
     let before_cursors = cursors(&f.runtime);
     let before_entries = f.probe.lock().unwrap().entries;
@@ -868,13 +886,13 @@ fn owned_vst_rescan_handoff_moves_ledger_origin_once_and_keeps_on_off_ids() {
     assert_eq!((c.processes, c.note_count, c.ends), (3, 3, 0));
     let off = c.notes[1].unwrap();
     let next = c.notes[2].unwrap();
-    assert_eq!(off.kind, AudioNoteEventKind::Off);
+    assert_eq!(off.payload.edge_kind().unwrap(), AudioNoteEventKind::Off);
     assert_eq!(
         (off.native_note_id, off.port_index, off.channel, off.key),
         (on.native_note_id, on.port_index, on.channel, on.key)
     );
-    assert_eq!(off.velocity.to_bits(), 0.5_f64.to_bits());
-    assert_eq!(next.kind, AudioNoteEventKind::On);
+    assert_eq!(off.payload.value().to_bits(), 0.5_f64.to_bits());
+    assert_eq!(next.payload.edge_kind().unwrap(), AudioNoteEventKind::On);
     assert_eq!(next.native_note_id, 1);
     assert_eq!(
         f.runtime.native_owner_lease(next_address).unwrap(),

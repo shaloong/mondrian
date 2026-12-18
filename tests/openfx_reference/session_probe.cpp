@@ -15,6 +15,8 @@
 #undef OfxGetNumberOfPlugins
 #include <cstdlib>
 #include <atomic>
+#include "ofxDrawSuite.h"
+#include "ofxInteract.h"
 #include "ofxMultiThread.h"
 #include <algorithm>
 #include <chrono>
@@ -24,6 +26,8 @@
 #include <limits>
 #include <cmath>
 #include <array>
+#include <iterator>
+#include <initializer_list>
 #include <mutex>
 #include <cstring>
 #include <cstdint>
@@ -38,28 +42,48 @@ namespace {
 int bootstrapPhase = 0;
 bool cpuDisabled = false;
 
+// Both supported profiles must agree with their advertised and fetchable
+// suites. A direct no-Viewer ABI test still has the original OFX 1.4 profile.
+int expectedHostMinor(const OfxHost* host, const OfxPropertySuiteV1* properties) {
+  int overlays = -1, major = -1, minor = -1;
+  if (properties->propGetInt(host->host, kOfxImageEffectPropSupportsOverlays, 0, &overlays) != kOfxStatOK ||
+      (overlays != 0 && overlays != 1) ||
+      properties->propGetInt(host->host, kOfxPropAPIVersion, 0, &major) != kOfxStatOK || major != 1 ||
+      properties->propGetInt(host->host, kOfxPropAPIVersion, 1, &minor) != kOfxStatOK ||
+      minor != (overlays ? 5 : 4) ||
+      (host->fetchSuite(host->host, kOfxInteractSuite, 1) != nullptr) != (overlays != 0) ||
+      (host->fetchSuite(host->host, kOfxDrawSuite, 1) != nullptr) != (overlays != 0) ||
+      host->fetchSuite(host->host, kOfxDrawSuite, 2)) {
+    return -1;
+  }
+  return minor;
+}
+
 bool honestHostCapabilities(const OfxHost* host) {
   if (!host || !host->host || !host->fetchSuite) { return false; }
   const auto* properties = static_cast<const OfxPropertySuiteV1*>(
       host->fetchSuite(host->host, kOfxPropertySuite, 1));
   if (!properties) { return false; }
-  const char* names[] = {kOfxImageEffectPropSupportedPixelDepths,
-                        kOfxImageEffectPropSupportedComponents,
-                        kOfxImageEffectPropSupportedContexts,
-                        kOfxImageEffectPropCPURenderSupported};
-  const char* expected[] = {kOfxBitDepthFloat, kOfxImageComponentRGBA,
-                           kOfxImageEffectContextFilter, "true"};
-  for (int index = 0; index < 4; ++index) {
+  const auto advertises = [&](const char* name, std::initializer_list<const char*> expected) {
     int dimension = -1;
-    char* value = nullptr;
-    if (properties->propGetDimension(host->host, names[index], &dimension) != kOfxStatOK ||
-        dimension != (index == 2 ? 2 : 1) ||
-        properties->propGetString(host->host, names[index], 0, &value) != kOfxStatOK ||
-        !value || std::string(value) != expected[index]) { return false; }
+    if (properties->propGetDimension(host->host, name, &dimension) != kOfxStatOK ||
+        dimension != static_cast<int>(expected.size())) { return false; }
+    int index = 0;
+    for (const char* token : expected) {
+      char* value = nullptr;
+      if (properties->propGetString(host->host, name, index++, &value) != kOfxStatOK ||
+          !value || std::strcmp(value, token) != 0) { return false; }
+    }
+    return true;
+  };
+  if (!advertises(kOfxImageEffectPropSupportedPixelDepths, {kOfxBitDepthFloat, kOfxBitDepthShort, kOfxBitDepthByte, kOfxBitDepthHalf}) ||
+      !advertises(kOfxImageEffectPropSupportedComponents,
+                  {kOfxImageComponentRGBA, kOfxImageComponentAlpha, kOfxImageComponentRGB}) ||
+      !advertises(kOfxImageEffectPropSupportedContexts,
+                  {kOfxImageEffectContextFilter, kOfxImageEffectContextGenerator, kOfxImageEffectContextRetimer}) ||
+      !advertises(kOfxImageEffectPropCPURenderSupported, {"true"})) {
+    return false;
   }
-  char* generator = nullptr;
-  if (properties->propGetString(host->host, kOfxImageEffectPropSupportedContexts, 1, &generator) != kOfxStatOK ||
-      !generator || std::string(generator) != kOfxImageEffectContextGenerator) { return false; }
   // Native full-RoD images may differ in size/origin (ADR0015). This flag
   // does not grant tiles, upstream RoI scheduling or non-unit render scales.
   int multiResolution = -1;
@@ -68,10 +92,14 @@ bool honestHostCapabilities(const OfxHost* host) {
   int temporal = -1;
   if (properties->propGetInt(host->host, kOfxImageEffectPropTemporalClipAccess,
           0, &temporal) != kOfxStatOK || temporal != 1) { return false; }
-  for (const char* name : {kOfxImageEffectPropSupportsOverlays,
-                           kOfxImageEffectPropSupportsTiles,
-                           kOfxImageEffectPropSupportsMultipleClipDepths,
-                           kOfxImageEffectPropSupportsMultipleClipPARs,
+  int tiles = -1;
+  if (properties->propGetInt(host->host, kOfxImageEffectPropSupportsTiles,
+          0, &tiles) != kOfxStatOK || tiles != 1) { return false; }
+  if (expectedHostMinor(host, properties) < 0) { return false; }
+  int multipleDepths = -1;
+  if (properties->propGetInt(host->host, kOfxImageEffectPropSupportsMultipleClipDepths,
+          0, &multipleDepths) != kOfxStatOK || multipleDepths != 1) { return false; }
+  for (const char* name : {kOfxImageEffectPropSupportsMultipleClipPARs,
                            kOfxParamHostPropSupportsCustomInteract}) {
     int value = -1;
     if (properties->propGetInt(host->host, name, 0, &value) != kOfxStatOK || value != 0) {
@@ -158,7 +186,8 @@ bool readonlyHostProperties(const OfxHost* host) {
   if (!properties) { return false; }
   bool valid = readonlyHostPointer(properties, host->host);
   valid = (host->fetchSuite(host->host, kOfxPropertySuite, 1) == properties) && valid;
-  valid = readonlyHostIntegers(properties, host->host, kOfxPropAPIVersion, {1, 4}) && valid;
+  const int minor = expectedHostMinor(host, properties);
+  valid = minor >= 0 && readonlyHostIntegers(properties, host->host, kOfxPropAPIVersion, {1, minor}) && valid;
   valid = readonlyHostIntegers(properties, host->host, kOfxPropVersion, {1, 0}) && valid;
   valid = readonlyHostString(properties, host->host, kOfxPropType, kOfxTypeImageEffectHost) && valid;
   valid = readonlyHostString(properties, host->host, kOfxPropName, "Mondrian") && valid;
@@ -316,7 +345,7 @@ bool canonicalProgressiveContract(const void* handle, OfxPropertySetHandle in) {
 
 // Independent two-window oracle, separate from the 3x5 Source/Output raster.
 std::map<const void*, std::array<double, 3>> ownerProjects;
-bool ownerProjectContract(const void* handle, OfxPropertySetHandle in) {
+bool ownerProjectContract(const void* handle, OfxPropertySetHandle in, OfxPointD scale = {1, 1}) {
   OfxPropertySetHandle props = nullptr, sourceProps = nullptr;
   OfxImageClipHandle source = nullptr;
   const auto* timeline = static_cast<const OfxTimeLineSuiteV1*>(gHost->fetchSuite(gHost->host, kOfxTimeLineSuite, 1));
@@ -334,7 +363,7 @@ bool ownerProjectContract(const void* handle, OfxPropertySetHandle in) {
       gEffectHost->clipGetHandle((OfxImageEffectHandle)handle, "Source", &source, &sourceProps) != kOfxStatOK ||
       gPropHost->propGetDouble(sourceProps, kOfxImagePropPixelAspectRatio, 0, &imagePar) != kOfxStatOK ||
       gEffectHost->clipGetRegionOfDefinition(source, time, &rod) != kOfxStatOK ||
-      rod.x1 != 0.0 || rod.y1 != 0.0 || rod.x2 != 3.0 * imagePar || rod.y2 != 5.0) { return false; }
+      rod.x1 != 0.0 || rod.y1 != 0.0 || rod.x2 != 3.0 * imagePar / scale.x || rod.y2 != 5.0 / scale.y) { return false; }
   const std::array<double, 3> project{size[0], size[1], par};
   const auto admitted = ownerProjects.emplace(handle, project);
   if (!admitted.second && admitted.first->second != project) { return false; }
@@ -348,8 +377,9 @@ bool ownerProjectContract(const void* handle, OfxPropertySetHandle in) {
 bool ownerProjectOutput(const void* handle, OfxPropertySetHandle in) {
   OfxImageClipHandle output = nullptr;
   OfxPropertySetHandle image = nullptr;
-  double time = 0.0, par = 0.0;
-  if (!ownerProjectContract(handle, in) ||
+  double time = 0.0, par = 0.0, scale[2]{}, imageScale[2]{};
+  if (gPropHost->propGetDoubleN(in, kOfxImageEffectPropRenderScale, 2, scale) != kOfxStatOK ||
+      !ownerProjectContract(handle, in, {scale[0], scale[1]}) ||
       gPropHost->propGetDouble(in, kOfxPropTime, 0, &time) != kOfxStatOK ||
       gEffectHost->clipGetHandle((OfxImageEffectHandle)handle, "Output", &output, nullptr) != kOfxStatOK ||
       gEffectHost->clipGetImage(output, time, nullptr, &image) != kOfxStatOK) { return false; }
@@ -359,6 +389,8 @@ bool ownerProjectOutput(const void* handle, OfxPropertySetHandle in) {
       gPropHost->propGetIntN(image, kOfxImagePropBounds, 4, bounds) == kOfxStatOK &&
       gPropHost->propGetInt(image, kOfxImagePropRowBytes, 0, &stride) == kOfxStatOK &&
       gPropHost->propGetDouble(image, kOfxImagePropPixelAspectRatio, 0, &par) == kOfxStatOK &&
+      gPropHost->propGetDoubleN(image, kOfxImageEffectPropRenderScale, 2, imageScale) == kOfxStatOK &&
+      imageScale[0] == scale[0] && imageScale[1] == scale[1] &&
       bounds[0] == 0 && bounds[1] == 0 && bounds[2] == 3 && bounds[3] == 5;
   if (valid) {
     const auto& project = ownerProjects.at(handle);
@@ -401,8 +433,78 @@ bool canonicalCoordinateOutput(const void* handle, OfxPropertySetHandle in) {
   return gEffectHost->clipReleaseImage(image) == kOfxStatOK && valid;
 }
 
-struct ActionState { bool changing = false; int changes = 0; int renders = 0; int scaleChanges = 0; };
+struct ActionState {
+  bool changing = false;
+  int changes = 0;
+  int renders = 0;
+  int scaleChanges = 0;
+  int pendingSwapMode = -1;
+  enum class Sequence { Pending, Rendering, Closed };
+  Sequence sequence = Sequence::Pending;
+  std::array<double, 2> range{};
+  float accumulatedRed = 0.0f;
+  OfxImageMemoryHandle orderedMemory = nullptr;
+  int bracketReason = 0;
+  std::array<int, 2> parameterReasons{};
+  size_t parameterReasonCount = 0;
+};
 std::map<const void*, ActionState> actions;
+
+int parameterChangeReason(OfxPropertySetHandle in) {
+  char* reason = nullptr;
+  if (gPropHost->propGetString(in, kOfxPropChangeReason, 0, &reason) != kOfxStatOK || !reason) { return 0; }
+  if (std::strcmp(reason, kOfxChangeUserEdited) == 0) { return 1; }
+  if (std::strcmp(reason, kOfxChangeTime) == 0) { return 2; }
+  return 0;
+}
+
+bool accumulateOutput(const void* handle, OfxPropertySetHandle in, ActionState& state,
+                      bool withHistory, bool regionalHistory) {
+  OfxImageClipHandle output = nullptr;
+  OfxPropertySetHandle image = nullptr;
+  double time = 0.0;
+  if (gPropHost->propGetDouble(in, kOfxPropTime, 0, &time) != kOfxStatOK ||
+      gEffectHost->clipGetHandle((OfxImageEffectHandle)handle, "Output", &output, nullptr) != kOfxStatOK ||
+      gEffectHost->clipGetImage(output, time, nullptr, &image) != kOfxStatOK) { return false; }
+  void* data = nullptr;
+  int bounds[4]{}, stride = 0;
+  const bool valid = gPropHost->propGetPointer(image, kOfxImagePropData, 0, &data) == kOfxStatOK && data &&
+      gPropHost->propGetIntN(image, kOfxImagePropBounds, 4, bounds) == kOfxStatOK &&
+      gPropHost->propGetInt(image, kOfxImagePropRowBytes, 0, &stride) == kOfxStatOK &&
+      bounds[0] < bounds[2] && bounds[1] < bounds[3];
+  if (valid) {
+    if (withHistory && time > state.range[0]) {
+      OfxImageClipHandle source = nullptr;
+      OfxPropertySetHandle previous = nullptr;
+      const OfxRectD region{1., 1., 2., 2.};
+      if (gEffectHost->clipGetHandle((OfxImageEffectHandle)handle,
+                                     kOfxImageEffectSimpleSourceClipName, &source, nullptr) != kOfxStatOK ||
+          gEffectHost->clipGetImage(source, time - 1.0, regionalHistory ? &region : nullptr, &previous) != kOfxStatOK || !previous) {
+        gEffectHost->clipReleaseImage(image);
+        return false;
+      }
+      void* previousData = nullptr;
+      int previousBounds[4]{};
+      const bool havePixel =
+          gPropHost->propGetPointer(previous, kOfxImagePropData, 0, &previousData) == kOfxStatOK && previousData &&
+          (!regionalHistory ||
+           (gPropHost->propGetIntN(previous, kOfxImagePropBounds, 4, previousBounds) == kOfxStatOK &&
+            previousBounds[0] == 1 && previousBounds[1] == 1 &&
+            previousBounds[2] == 2 && previousBounds[3] == 2));
+      if (havePixel) { state.accumulatedRed += static_cast<const OfxRGBAColourF*>(previousData)->r; }
+      if (gEffectHost->clipReleaseImage(previous) != kOfxStatOK || !havePixel) {
+        gEffectHost->clipReleaseImage(image);
+        return false;
+      }
+    }
+    state.accumulatedRed += static_cast<OfxRGBAColourF*>(data)->r;
+    for (int y = 0; y < bounds[3] - bounds[1]; ++y) {
+      auto* row = reinterpret_cast<OfxRGBAColourF*>(static_cast<char*>(data) + y * stride);
+      for (int x = 0; x < bounds[2] - bounds[0]; ++x) { row[x].r = state.accumulatedRed; }
+    }
+  }
+  return gEffectHost->clipReleaseImage(image) == kOfxStatOK && valid;
+}
 std::string mode() {
   const char* value = std::getenv("MONDRIAN_OPENFX_SESSION_PROBE_MODE");
   return value ? value : "normal";
@@ -423,15 +525,20 @@ const CompoundParameter compounds[] = {
   {"integer3", kOfxParamTypeInteger3D, 3, true, {-2147483648.0, 0, 2147483647.0}}
 };
 bool defineCompounds(const void* handle) {
+  const auto selected = mode();
+  const bool canonicalCurves = selected == "canonical_curves";
+  const bool animates = canonicalCurves || selected == "compound_constant_animatable" ||
+      selected == "compound_frame_sample";
   OfxParamSetHandle params = nullptr;
   if (gEffectHost->getParamSet((OfxImageEffectHandle)handle, &params) != kOfxStatOK) { return false; }
   for (const auto& parameter : compounds) {
     OfxPropertySetHandle props = nullptr;
     if (gParamHost->paramDefine(params, parameter.type, parameter.name, &props) != kOfxStatOK ||
         gPropHost->propSetString(props, kOfxPropLabel, 0, parameter.name) != kOfxStatOK ||
-        gPropHost->propSetInt(props, kOfxParamPropAnimates, 0, (mode() == "compound_constant_animatable" || mode() == "compound_frame_sample" || mode() == "canonical_curves") ? 1 : 0) != kOfxStatOK) { return false; }
+        gPropHost->propSetInt(props, kOfxParamPropAnimates, 0, animates ? 1 : 0) != kOfxStatOK) { return false; }
     if ((parameter.type == std::string(kOfxParamTypeDouble2D) || parameter.type == std::string(kOfxParamTypeDouble3D)) &&
-        gPropHost->propSetString(props, kOfxParamPropDoubleType, 0, kOfxParamDoubleTypePlain) != kOfxStatOK) { return false; }
+        gPropHost->propSetString(props, kOfxParamPropDoubleType, 0,
+            canonicalCurves ? kOfxParamDoubleTypeAngle : kOfxParamDoubleTypePlain) != kOfxStatOK) { return false; }
     for (int index = 0; index < parameter.dimensions; ++index) {
       if (parameter.integer) {
         const int value = static_cast<int>(parameter.defaults[index]);
@@ -785,7 +892,7 @@ void property(const void* handle, const char* name, int value) {
 // Hold two legal Source image handles simultaneously, release one, then read
 // and release the other. Repeated fetch/release must not consume session pixels
 // or invalidate an independent handle before the Render action completes.
-bool imageLifetimes(const void* handle, OfxPropertySetHandle in, const char* clip) {
+bool imageLifetimes(const void* handle, OfxPropertySetHandle in, const char* clip, const OfxRectD* region = nullptr) {
   OfxImageClipHandle source = nullptr;
   if (gEffectHost->clipGetHandle((OfxImageEffectHandle)handle, clip, &source, nullptr) != kOfxStatOK) {
     return false;
@@ -793,8 +900,8 @@ bool imageLifetimes(const void* handle, OfxPropertySetHandle in, const char* cli
   double time = 0.0;
   if (gPropHost->propGetDouble(in, kOfxPropTime, 0, &time) != kOfxStatOK) { return false; }
   OfxPropertySetHandle first = nullptr, second = nullptr;
-  if (gEffectHost->clipGetImage(source, time, nullptr, &first) != kOfxStatOK) { return false; }
-  if (gEffectHost->clipGetImage(source, time, nullptr, &second) != kOfxStatOK) {
+  if (gEffectHost->clipGetImage(source, time, region, &first) != kOfxStatOK) { return false; }
+  if (gEffectHost->clipGetImage(source, time, region, &second) != kOfxStatOK) {
     gEffectHost->clipReleaseImage(first);
     return false;
   }
@@ -805,6 +912,7 @@ bool imageLifetimes(const void* handle, OfxPropertySetHandle in, const char* cli
                firstData && secondData;
   OfxRGBAColourF saved{};
   if (valid) { saved = *static_cast<OfxRGBAColourF*>(firstData); }
+  if (region) { valid = valid && saved.r == 1.f && saved.b == -2.f && saved.a == 1.5f; }
   valid = gEffectHost->clipReleaseImage(first) == kOfxStatOK && valid;
   if (valid) {
     const auto& pixel = *static_cast<const OfxRGBAColourF*>(secondData);
@@ -848,13 +956,18 @@ bool nestedImageAction(const void* handle, OfxPropertySetHandle in) {
   worker.join();
   return gEffectHost->clipReleaseImage(image) == kOfxStatOK && valid && workerValid;
 }
+bool strChoiceDependencyMode(const std::string& selected) {
+  return selected == "strchoice_changed_domain" || selected == "strchoice_automated_dependency";
+}
+
 bool applyDiscreteGain(const void* handle, OfxPropertySetHandle in, const char* name = "count", bool choice = false) {
   OfxParamSetHandle params = nullptr;
   OfxParamHandle count = nullptr;
+  OfxPropertySetHandle properties = nullptr;
   double time = 0.0;
   int value = 0;
   if (gEffectHost->getParamSet((OfxImageEffectHandle)handle, &params) != kOfxStatOK ||
-      gParamHost->paramGetHandle(params, name, &count, nullptr) != kOfxStatOK ||
+      gParamHost->paramGetHandle(params, name, &count, &properties) != kOfxStatOK ||
       gPropHost->propGetDouble(in, kOfxPropTime, 0, &time) != kOfxStatOK) { return false; }
   if (mode().find("strchoice") == 0 && choice) {
     char* key = nullptr;
@@ -862,8 +975,44 @@ bool applyDiscreteGain(const void* handle, OfxPropertySetHandle in, const char* 
     const std::string selected(key);
     if (selected == "vendor.red") { value = 0; }
     else if (selected == "vendor.green") { value = 1; }
-    else if (selected == "vendor.blue") { value = 2; }
+    else if (selected == "vendor.blue" || selected == "vendor.\xCE\xB2") { value = 2; }
+    else if (selected == "vendor.runtime") { value = 3; }
     else { return false; }
+    if (mode() == "strchoice_automated_dependency") {
+      OfxParamHandle driver = nullptr;
+      int enabled = 0;
+      if (gParamHost->paramGetHandle(params, "swapMode", &driver, nullptr) != kOfxStatOK ||
+          gParamHost->paramGetValueAtTime(driver, time, &enabled) != kOfxStatOK ||
+          selected != (enabled ? "vendor.runtime" : "vendor.green")) { return false; }
+    }
+    if (mode() == "strchoice_hold") {
+      char* firstOption = nullptr;
+      char* firstCaption = nullptr;
+      int firstRank = -1;
+      if (gPropHost->propGetString(properties, kOfxParamPropChoiceEnum, 0, &firstOption) != kOfxStatOK ||
+          !firstOption || std::strcmp(firstOption, "vendor.\xCE\xB2") != 0 ||
+          gPropHost->propGetString(properties, kOfxParamPropChoiceOption, 0, &firstCaption) != kOfxStatOK ||
+          !firstCaption || std::strcmp(firstCaption, "Live beta") != 0 ||
+          gPropHost->propGetInt(properties, kOfxParamPropChoiceOrder, 0, &firstRank) != kOfxStatOK ||
+          firstRank != 0) { return false; }
+      unsigned keyCount = 0;
+      double first = -1.0, last = -1.0;
+      int index = -1;
+      if (gParamHost->paramGetNumKeys(count, &keyCount) != kOfxStatOK || keyCount != 2 ||
+          gParamHost->paramGetKeyTime(count, 0, &first) != kOfxStatOK || first != 0.0 ||
+          gParamHost->paramGetKeyTime(count, 1, &last) != kOfxStatOK || last != 24.0 ||
+          gParamHost->paramGetKeyIndex(count, last, 0, &index) != kOfxStatOK || index != 1 ||
+          gParamHost->paramGetValueAtTime(count, last, &key) != kOfxStatOK || !key ||
+          std::strcmp(key, "vendor.\xCE\xB2") != 0) { return false; }
+      bool otherThreadRead = false;
+      std::thread other([&] {
+        char* otherKey = nullptr;
+        otherThreadRead = gParamHost->paramGetValueAtTime(count, first, &otherKey) == kOfxStatOK &&
+            otherKey && std::strcmp(otherKey, "vendor.green") == 0;
+      });
+      other.join();
+      if (!otherThreadRead || std::strcmp(key, "vendor.\xCE\xB2") != 0) { return false; }
+    }
   } else if (gParamHost->paramGetValueAtTime(count, time, &value) != kOfxStatOK) { return false; }
   // Render reads use the requested time; getValue/setValue belong to change
   // or interact actions, not Render (OfxParameterSuiteV1 contract).
@@ -878,10 +1027,17 @@ bool applyDiscreteGain(const void* handle, OfxPropertySetHandle in, const char* 
       gPropHost->propGetIntN(image, kOfxImagePropBounds, 4, bounds) == kOfxStatOK &&
       gPropHost->propGetInt(image, kOfxImagePropRowBytes, 0, &stride) == kOfxStatOK;
   if (valid) {
+    const auto selected = mode();
+    const bool inspector = selected == "strchoice_inspector_domain" ||
+        selected == "strchoice_automated_dependency" || selected == "choice_instance_inspector_domain";
     for (int y = 0; y < bounds[3] - bounds[1]; ++y) {
       auto* row = reinterpret_cast<OfxRGBAColourF*>(static_cast<char*>(data) + y * stride);
       for (int x = 0; x < bounds[2] - bounds[0]; ++x) {
-        row[x].r *= value; row[x].g *= value; row[x].b *= value; row[x].a *= value;
+        if (inspector) {
+          row[x] = {value * 0.125f, 0.25f, 0.5f, 1.0f};
+        } else {
+          row[x].r *= value; row[x].g *= value; row[x].b *= value; row[x].a *= value;
+        }
       }
     }
   }
@@ -1049,6 +1205,51 @@ bool staticQueries(const void* handle, OfxPropertySetHandle in, bool stringChoic
 bool isCurveLifecycleMode(const std::string& selected) {
   return selected == "curve_lifecycle" || selected == "curve_animation_state";
 }
+
+// A host-derived identity source has no artificial author keys. Read it through
+// the actual varargs suite throughout creation, changes, Render and destruction.
+bool identityTimeQueries(const std::string& operation, const void* handle) {
+  OfxParamSetHandle params = nullptr;
+  OfxParamHandle parameter = nullptr;
+  OfxPropertySetHandle properties = nullptr;
+  if (gEffectHost->getParamSet((OfxImageEffectHandle)handle, &params) != kOfxStatOK ||
+      gParamHost->paramGetHandle(params, "scale", &parameter, &properties) != kOfxStatOK) { return false; }
+  const double frames[] = {0.0, 2.5, -1.25, 2.5, 0.0};
+  const auto found = actions.find(handle);
+  if (operation != kOfxActionCreateInstance && found == actions.end()) { return false; }
+  const size_t phase = operation == kOfxActionCreateInstance ? 0 :
+      std::min<size_t>(found->second.renders, std::size(frames) - 1);
+  double current = -999.0;
+  int animating = -1;
+  if (gParamHost->paramGetValue(parameter, &current) != kOfxStatOK || current != frames[phase] ||
+      gPropHost->propGetInt(properties, kOfxParamPropIsAnimating, 0, &animating) != kOfxStatOK || animating != 1) { return false; }
+  for (double time : {-std::numeric_limits<double>::max(), -3.25, 0.0, 6.5, std::numeric_limits<double>::max()}) {
+    double value = -999.0, slope = -999.0;
+    if (gParamHost->paramGetValueAtTime(parameter, time, &value) != kOfxStatOK || value != time ||
+        gParamHost->paramGetDerivative(parameter, time, &slope) != kOfxStatOK || slope != 1.0) { return false; }
+  }
+  for (const auto& interval : {std::array<double, 3>{0, 2, 2}, {2, 0, -2}, {-3, -1, -4}, {-2, 2, 0}}) {
+    double value = -999.0;
+    if (gParamHost->paramGetIntegral(parameter, interval[0], interval[1], &value) != kOfxStatOK || value != interval[2]) { return false; }
+  }
+  unsigned count = 999;
+  double keyTime = -999.0;
+  if (gParamHost->paramGetNumKeys(parameter, &count) != kOfxStatOK || count != 0 ||
+      gParamHost->paramGetKeyTime(parameter, 0, &keyTime) != kOfxStatErrBadIndex || keyTime != -999.0) { return false; }
+  for (int direction : {-1, 0, 1}) {
+    int index = -999;
+    if (gParamHost->paramGetKeyIndex(parameter, 0.0, direction, &index) != kOfxStatFailed || index != -1) { return false; }
+  }
+  for (double time : {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()}) {
+    double value = -999.0;
+    if (gParamHost->paramGetValueAtTime(parameter, time, &value) != kOfxStatErrValue || value != -999.0 ||
+        gParamHost->paramGetDerivative(parameter, time, &value) != kOfxStatErrValue || value != -999.0) { return false; }
+  }
+  // Test read-only assignment at the actual current frame. Off-frame writes
+  // have a separate unsupported-time contract, independent of source ownership.
+  return gParamHost->paramSetValue(parameter, current) == kOfxStatErrUnsupported &&
+      gParamHost->paramSetValueAtTime(parameter, frames[phase], current) == kOfxStatErrUnsupported;
+}
 void describeActionReceipt(const char* action, const char* point,
                            unsigned attempted, unsigned accepted, int status) noexcept;
 
@@ -1105,7 +1306,7 @@ bool curveSourceLifecycle(const std::string& operation, const void* handle, OfxP
 // angleSource is only an expected-source oracle, not temporal query authority.
 // 0: Constant; 1..4: direct lifecycle; 5: canonical Graph Curve 350 -> 370.
 bool angleMode(const std::string& selected) {
-  return selected == "angle" || selected == "angle_time" || selected == "angle_compound";
+  return selected == "angle" || selected == "angle_time";
 }
 bool defineAngle(const void* handle, const std::string& selected) {
   OfxParamSetHandle params = nullptr;
@@ -1113,13 +1314,16 @@ bool defineAngle(const void* handle, const std::string& selected) {
   OfxPropertySetHandle props = nullptr;
   if (gEffectHost->getParamSet((OfxImageEffectHandle)handle, &params) != kOfxStatOK ||
       gParamHost->paramGetHandle(params, "scale", &parameter, &props) != kOfxStatOK) { return false; }
-  if (selected == "angle_compound" &&
+  // Time is supported on scalar Double. Exercise its mandatory rejection
+  // on a tuple without changing the supported scalar Angle control.
+  const bool compound = selected == "angle_time";
+  if (compound &&
       gParamHost->paramDefine(params, kOfxParamTypeDouble2D, "anglePair", &props) != kOfxStatOK) { return false; }
   if (gPropHost->propSetString(props, kOfxParamPropDoubleType, 0,
         selected == "angle_time" ? kOfxParamDoubleTypeTime : kOfxParamDoubleTypeAngle) != kOfxStatOK ||
       gPropHost->propSetString(props, kOfxPropLabel, 0, "Angle") != kOfxStatOK ||
       gPropHost->propSetInt(props, kOfxParamPropAnimates, 0, 1) != kOfxStatOK) { return false; }
-  for (int channel = 0; channel < (selected == "angle_compound" ? 2 : 1); ++channel) {
+  for (int channel = 0; channel < (compound ? 2 : 1); ++channel) {
     if (gPropHost->propSetDouble(props, kOfxParamPropDefault, channel, 350.0) != kOfxStatOK ||
         gPropHost->propSetDouble(props, kOfxParamPropMin, channel, -1440.0) != kOfxStatOK ||
         gPropHost->propSetDouble(props, kOfxParamPropMax, channel, 1440.0) != kOfxStatOK ||
@@ -1234,14 +1438,15 @@ OfxStatus angleOutput(const void* handle, OfxPropertySetHandle in) {
   return valid ? kOfxStatOK : kOfxStatFailed;
 }
 
-// Bool and numeric-index Choice animation are independent of StrChoice/String.
-bool booleanAnimationCapabilities() {
+// Discrete Hold animation is independent of free-form text.
+bool discreteAnimationCapabilities() {
   for (const char* name : {kOfxParamHostPropSupportsBooleanAnimation,
        kOfxParamHostPropSupportsChoiceAnimation, kOfxParamHostPropSupportsStrChoiceAnimation,
        kOfxParamHostPropSupportsStringAnimation, kOfxParamHostPropSupportsCustomAnimation}) {
     int value = -1;
     const int expected = std::strcmp(name, kOfxParamHostPropSupportsBooleanAnimation) == 0 ||
-        std::strcmp(name, kOfxParamHostPropSupportsChoiceAnimation) == 0 ? 1 : 0;
+        std::strcmp(name, kOfxParamHostPropSupportsChoiceAnimation) == 0 ||
+        std::strcmp(name, kOfxParamHostPropSupportsStrChoiceAnimation) == 0 ? 1 : 0;
     if (gPropHost->propGetInt(gHost->host, name, 0, &value) != kOfxStatOK || value != expected) { return false; }
   }
   return true;
@@ -1333,16 +1538,18 @@ bool defineChoiceHold(const void* handle) {
   }
   return true;
 }
-bool changeChoicePresentation(const void* handle) {
+bool changeChoicePresentation(const void* handle, bool stringChoice = false) {
   OfxParamSetHandle params = nullptr;
   OfxParamHandle parameter = nullptr;
   OfxPropertySetHandle props = nullptr;
-  const char* labels[] = {"Third", "Same", "Same"};
+  const char* labels[] = {stringChoice ? "Live beta" : "Third", "Same", "Same"};
+  const char* keys[] = {"vendor.\xCE\xB2", "vendor.red", "vendor.green"};
   const int ranks[] = {0, 2147483647, -2147483647 - 1};
   return gEffectHost->getParamSet((OfxImageEffectHandle)handle, &params) == kOfxStatOK &&
       gParamHost->paramGetHandle(params, "mode", &parameter, &props) == kOfxStatOK &&
       gPropHost->propSetStringN(props, kOfxParamPropChoiceOption, 3, labels) == kOfxStatOK &&
-      gPropHost->propSetIntN(props, kOfxParamPropChoiceOrder, 3, ranks) == kOfxStatOK;
+      gPropHost->propSetIntN(props, kOfxParamPropChoiceOrder, 3, ranks) == kOfxStatOK &&
+      (!stringChoice || gPropHost->propSetStringN(props, kOfxParamPropChoiceEnum, 3, keys) == kOfxStatOK);
 }
 bool changeAndRestoreChoiceDomain(const void* handle) {
   OfxParamSetHandle params = nullptr;
@@ -1355,6 +1562,30 @@ bool changeAndRestoreChoiceDomain(const void* handle) {
   // ignoring every getter error must not publish pixels from this invocation.
   return gPropHost->propSetStringN(props, kOfxParamPropChoiceOption, 2, labels) == kOfxStatOK &&
       gPropHost->propSetStringN(props, kOfxParamPropChoiceOption, 3, labels) == kOfxStatOK;
+}
+bool defineOrdinalInspectorDriver(const void* handle) {
+  OfxParamSetHandle params = nullptr;
+  OfxPropertySetHandle props = nullptr;
+  return gEffectHost->getParamSet((OfxImageEffectHandle)handle, &params) == kOfxStatOK &&
+      gParamHost->paramDefine(params, kOfxParamTypeBoolean, "expandOrdinal", &props) == kOfxStatOK &&
+      gPropHost->propSetString(props, kOfxPropLabel, 0, "Expand ordinal menu") == kOfxStatOK &&
+      gPropHost->propSetInt(props, kOfxParamPropAnimates, 0, 1) == kOfxStatOK &&
+      gPropHost->propSetInt(props, kOfxParamPropDefault, 0, 0) == kOfxStatOK;
+}
+bool updateOrdinalMenu(const void* handle, const char* driverName) {
+  OfxParamSetHandle params = nullptr;
+  OfxParamHandle driver = nullptr, choice = nullptr;
+  OfxPropertySetHandle menu = nullptr;
+  int expanded = 0;
+  if (gEffectHost->getParamSet((OfxImageEffectHandle)handle, &params) != kOfxStatOK ||
+      gParamHost->paramGetHandle(params, driverName, &driver, nullptr) != kOfxStatOK ||
+      gParamHost->paramGetValue(driver, &expanded) != kOfxStatOK ||
+      gParamHost->paramGetHandle(params, "mode", &choice, &menu) != kOfxStatOK) { return false; }
+  const char* labels[] = {"First ordinal", "Initial ordinal", "Third", "Runtime ordinal"};
+  const int ranks[] = {30, 10, 20, 0};
+  const int count = expanded ? 4 : 3;
+  return gPropHost->propSetStringN(menu, kOfxParamPropChoiceOption, count, labels) == kOfxStatOK &&
+      gPropHost->propSetIntN(menu, kOfxParamPropChoiceOrder, count, ranks) == kOfxStatOK;
 }
 bool choiceHoldQueries(const std::string& operation, const void* handle, OfxPropertySetHandle in) {
   OfxParamSetHandle params = nullptr;
@@ -2862,12 +3093,45 @@ OfxStatus cooperativeProgressRender(const void* handle, OfxPropertySetHandle in)
       progress->progressStart(const_cast<void*>(handle), "Live native render", "live-native") != kOfxStatOK ||
       progress->progressUpdate(const_cast<void*>(handle), 0.375) != kOfxStatOK) { return kOfxStatFailed; }
   while (!std::filesystem::exists(std::filesystem::u8path(release))) {
-    if (gEffectHost->abort((OfxImageEffectHandle)handle)) { return kOfxStatFailed; }
+    if (gEffectHost->abort((OfxImageEffectHandle)handle)) {
+      if (std::getenv("MONDRIAN_OPENFX_COOPERATIVE_ABORTED")) {
+        cooperativeReceipt(handle, in, "MONDRIAN_OPENFX_COOPERATIVE_ABORTED");
+      }
+      return kOfxStatFailed;
+    }
     std::this_thread::yield();
   }
   // Only the actual parent live observation releases this in-flight action.
   // No timeout/sleep automatically completes it, and no output is fabricated.
   return progress->progressEnd(const_cast<void*>(handle));
+}
+
+bool observeRenderConcurrency(OfxImageEffectHandle handle, OfxPropertySetHandle in) {
+  const char* directory = std::getenv("MONDRIAN_OPENFX_RENDER_CONCURRENCY_DIR");
+  double time = 0.0;
+  if (!directory || !*directory ||
+      gPropHost->propGetDouble(in, kOfxPropTime, 0, &time) != kOfxStatOK) {
+    return false;
+  }
+  const auto root = std::filesystem::u8path(directory);
+  if (time == 0.0) {
+    std::ofstream entered(root / "first-entered");
+    entered.close();
+    if (!entered) { return false; }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (!std::filesystem::exists(root / "release-first")) {
+      if (gEffectHost->abort(handle) || std::chrono::steady_clock::now() >= deadline) {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+  } else if (std::filesystem::exists(root / "first-entered") &&
+             !std::filesystem::exists(root / "release-first")) {
+    std::ofstream overlap(root / "overlap");
+    overlap.close();
+    return overlap.good();
+  }
+  return true;
 }
 
 OfxStatus cooperativeAbortRender(const void* handle, OfxPropertySetHandle in) {
@@ -2890,7 +3154,7 @@ OfxStatus cooperativeAbortRender(const void* handle, OfxPropertySetHandle in) {
 
 
 // Independent actual native action receipts, not host-derived render counts.
-bool constructorActionReceipt(const char* environment) {
+bool constructorActionReceipt(const char* environment, const char* stage = nullptr) {
   const char* path = std::getenv(environment);
   if (!path || !*path) { return false; }
   std::ofstream file(std::filesystem::u8path(path), std::ios::binary | std::ios::app);
@@ -2899,6 +3163,7 @@ bool constructorActionReceipt(const char* environment) {
 #else
   const auto process = getpid();
 #endif
+  if (stage) file << stage << ' ';
   file << process << '\n';
   file.flush();
   return process > 0 && file.good();
@@ -2914,11 +3179,67 @@ bool blockCatalogCallback(const OfxHost* host) {
   for (;;) { std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
 }
 
-struct GenericGuiReceipt { int begun = 0, ended = 0, rendered = 0; bool open = false; };
+constexpr size_t kOrderedMemoryBytes = 64 * 1024;
+constexpr unsigned char kOrderedMemoryWitness = 0xC8;
+bool orderedMemoryDestroyed = false;
+
+bool prepareOrderedMemory(const void* handle, ActionState& state) {
+  void* bytes = nullptr;
+  if (gEffectHost->imageMemoryAlloc((OfxImageEffectHandle)handle, kOrderedMemoryBytes,
+                                  &state.orderedMemory) != kOfxStatOK ||
+      gEffectHost->imageMemoryLock(state.orderedMemory, &bytes) != kOfxStatOK || !bytes) {
+    return false;
+  }
+  std::memset(bytes, kOrderedMemoryWitness, kOrderedMemoryBytes);
+  return gEffectHost->imageMemoryUnlock(state.orderedMemory) == kOfxStatOK;
+}
+
+bool observeOrderedMemoryEnd(const void* handle, const ActionState& state) {
+  const bool complete = state.renders == state.range[1] - state.range[0] + 1;
+  OfxImageMemoryHandle scratch = nullptr;
+  const auto status = gEffectHost->imageMemoryAlloc((OfxImageEffectHandle)handle,
+      2 * kOrderedMemoryBytes, &scratch);
+  const bool allocated = scratch != nullptr;
+  const bool freed = !allocated || gEffectHost->imageMemoryFree(scratch) == kOfxStatOK;
+  return state.orderedMemory && freed &&
+      (complete ? status == kOfxStatOK && allocated : status == kOfxStatErrMemory && !allocated) &&
+      constructorActionReceipt("MONDRIAN_OPENFX_ORDERED_MEMORY_RECEIPT",
+                               complete ? "end-admitted" : "end-refused");
+}
+
+bool releaseOrderedMemory(ActionState& state) {
+  const auto memory = state.orderedMemory;
+  void* bytes = nullptr;
+  if (!memory || gEffectHost->imageMemoryLock(memory, &bytes) != kOfxStatOK || !bytes) {
+    return false;
+  }
+  const auto* data = static_cast<const unsigned char*>(bytes);
+  const bool intact = data[0] == kOrderedMemoryWitness &&
+      data[kOrderedMemoryBytes - 1] == kOrderedMemoryWitness;
+  const auto unlocked = gEffectHost->imageMemoryUnlock(memory);
+  const auto freed = gEffectHost->imageMemoryFree(memory);
+  state.orderedMemory = nullptr;
+  return intact && unlocked == kOfxStatOK && freed == kOfxStatOK;
+}
+
+constexpr size_t kGuiIdleMemoryBytes = 256 * 1024;
+constexpr unsigned char kGuiIdleMemoryWitness = 0x6D;
+struct GenericGuiReceipt {
+  int begun = 0, ended = 0, rendered = 0;
+  bool open = false;
+  OfxImageMemoryHandle memory = nullptr;
+};
 GenericGuiReceipt genericGuiReceipt;
 OfxStatus genericGuiProbe(const std::string& action, const void* handle,
                           OfxPropertySetHandle in, const std::string& selected) {
+  const bool metersIdleMemory = selected == "gui_cycle_idle_memory";
+  const bool reportsEnd = metersIdleMemory || selected == "gui_cycle";
   if (action == kOfxActionCreateInstance) { genericGuiReceipt = {}; return kOfxStatOK; }
+  if (action == kOfxActionDestroyInstance && genericGuiReceipt.memory) {
+    const auto status = gEffectHost->imageMemoryFree(genericGuiReceipt.memory);
+    genericGuiReceipt.memory = nullptr;
+    return status;
+  }
   if (action != kOfxActionBeginInstanceEdit && action != kOfxActionEndInstanceEdit &&
       action != kOfxImageEffectActionRender) { return kOfxStatOK; }
   OfxPropertySetHandle properties = nullptr;
@@ -2935,7 +3256,25 @@ OfxStatus genericGuiProbe(const std::string& action, const void* handle,
     if (interactive != 0 || !genericGuiReceipt.open) { return kOfxStatErrValue; }
     genericGuiReceipt.open = false;
     ++genericGuiReceipt.ended;
-    if (selected == "gui_cycle") {
+    if (metersIdleMemory) {
+      auto& memory = genericGuiReceipt.memory;
+      if (genericGuiReceipt.ended == 1) {
+        auto status = gEffectHost->imageMemoryAlloc(
+            (OfxImageEffectHandle)handle, kGuiIdleMemoryBytes, &memory);
+        if (status != kOfxStatOK) { return status; }
+        void* bytes = nullptr;
+        status = gEffectHost->imageMemoryLock(memory, &bytes);
+        if (status != kOfxStatOK || !bytes) { return kOfxStatErrValue; }
+        std::memset(bytes, kGuiIdleMemoryWitness, kGuiIdleMemoryBytes);
+        if (gEffectHost->imageMemoryUnlock(memory) != kOfxStatOK) { return kOfxStatErrValue; }
+      } else {
+        if (!memory || gEffectHost->imageMemoryFree(memory) != kOfxStatOK) {
+          return kOfxStatErrValue;
+        }
+        memory = nullptr;
+      }
+    }
+    if (reportsEnd) {
       const auto* messages = static_cast<const OfxMessageSuiteV2*>(gHost->fetchSuite(gHost->host, kOfxMessageSuite, 2));
       if (!messages || messages->message(const_cast<void*>(handle), kOfxMessageWarning,
           "generic.gui.end", "Actual End %d", genericGuiReceipt.ended) != kOfxStatOK) { return kOfxStatErrValue; }
@@ -2949,6 +3288,17 @@ OfxStatus genericGuiProbe(const std::string& action, const void* handle,
   if (gPropHost->propGetInt(in, kOfxImageEffectPropInteractiveRenderStatus, 0, &interactiveRender) != kOfxStatOK ||
       interactiveRender != 0) { return kOfxStatErrValue; }
   ++genericGuiReceipt.rendered;
+  if (metersIdleMemory && genericGuiReceipt.rendered == 2) {
+    const auto memory = genericGuiReceipt.memory;
+    void* bytes = nullptr;
+    if (!memory || gEffectHost->imageMemoryLock(memory, &bytes) != kOfxStatOK || !bytes) {
+      return kOfxStatErrValue;
+    }
+    const auto* data = static_cast<const unsigned char*>(bytes);
+    const bool intact = data[0] == kGuiIdleMemoryWitness &&
+        data[kGuiIdleMemoryBytes - 1] == kGuiIdleMemoryWitness;
+    if (gEffectHost->imageMemoryUnlock(memory) != kOfxStatOK || !intact) { return kOfxStatErrValue; }
+  }
   const auto* messages = static_cast<const OfxMessageSuiteV2*>(gHost->fetchSuite(gHost->host, kOfxMessageSuite, 2));
   if (!messages) { return kOfxStatFailed; }
   OfxStatus response = kOfxStatFailed;
@@ -2957,7 +3307,7 @@ OfxStatus genericGuiProbe(const std::string& action, const void* handle,
   if (selected == "gui_question_foreign") { std::thread foreign(ask); foreign.join(); }
   else { ask(); }
   const OfxStatus expected = selected == "gui_question_no" ? kOfxStatReplyNo :
-      (selected == "gui_failed_begin" || selected == "gui_question_unavailable" || selected == "gui_cycle" ? kOfxStatFailed : kOfxStatReplyYes);
+      (selected == "gui_failed_begin" || selected == "gui_question_unavailable" || reportsEnd ? kOfxStatFailed : kOfxStatReplyYes);
   return response == expected ? kOfxStatOK : kOfxStatErrValue;
 }
 
@@ -3239,12 +3589,12 @@ bool preferenceStringIs(OfxPropertySetHandle props, const char* name, const char
 OfxStatus clipPreferencesDefault(OfxPropertySetHandle out, const std::string& selected) {
   int multipleDepths = -1;
   if (!out || gPropHost->propGetInt(gHost->host, kOfxImageEffectPropSupportsMultipleClipDepths,
-      0, &multipleDepths) != kOfxStatOK || multipleDepths != 0 ||
+      0, &multipleDepths) != kOfxStatOK || multipleDepths != 1 ||
       !preferenceStringIs(out, kOfxImageEffectPropPreMultiplication, kOfxImageUnPreMultiplied)) {
     return kOfxStatFailed;
   }
-  // Depth is genuinely read-only on this single-depth host. Do not manufacture
-  // writable residuals by changing the host capability or property descriptor.
+  // This plugin declines independent clip depths in these modes. Both depth
+  // properties must remain read-only even on a mixed-depth host.
   unsigned depthAttempts = 0;
   for (const char* name : {"Source", "Output"}) {
     const std::string depth = std::string("OfxImageClipPropDepth_") + name;
@@ -3424,10 +3774,196 @@ bool clipPreferencesRateImages(const void* handle, OfxPropertySetHandle in, cons
   return true;
 }
 
+// Wrap Basic's real CPU processing. The first unsuccessful Render leaves a
+// written pixel and a private cache live until the host performs PurgeCaches.
+struct PurgeRenderState {
+  OfxImageMemoryHandle cache = nullptr;
+  unsigned attempts = 0;
+  bool rendering = false;
+  double time = 0.0;
+};
+std::map<const void*, PurgeRenderState> purgeRenderStates;
+
+OfxStatus purgeRenderProbe(const std::string& action, const void* handle, OfxPropertySetHandle in,
+                          OfxPropertySetHandle out, const std::string& selected) {
+  const auto basic = [&] { return pluginMain(action.c_str(), handle, in, out); };
+  if (selected == "render_purge_source_refused" && action == kOfxActionDescribe) {
+    const auto result = basic();
+    if (result != kOfxStatOK) { return result; }
+    property(handle, kOfxImageEffectPropTemporalClipAccess, 1);
+    return result;
+  }
+  if (action == kOfxActionCreateInstance) {
+    const auto result = basic();
+    if (result == kOfxStatOK || result == kOfxStatReplyDefault) { purgeRenderStates.try_emplace(handle); }
+    return result;
+  }
+  if (action == kOfxActionDestroyInstance) {
+    auto& state = purgeRenderStates.at(handle);
+    if (state.cache) { gEffectHost->imageMemoryFree(state.cache); }
+    purgeRenderStates.erase(handle);
+    return basic();
+  }
+  if (action == kOfxImageEffectActionBeginSequenceRender) {
+    auto& state = purgeRenderStates.at(handle);
+    if (state.rendering) { return kOfxStatErrFatal; }
+    state.rendering = true;
+    return basic();
+  }
+  if (action == kOfxImageEffectActionEndSequenceRender) {
+    auto& state = purgeRenderStates.at(handle);
+    if (!state.rendering) { return kOfxStatErrFatal; }
+    state.rendering = false;
+    return selected == "render_purge_end_failed" ? kOfxStatFailed : basic();
+  }
+  if (action == kOfxActionPurgeCaches) {
+    auto& state = purgeRenderStates.at(handle);
+    OfxImageClipHandle source = nullptr;
+    OfxPropertySetHandle image = nullptr;
+    if (state.rendering || !state.cache || state.attempts != 1 || in || out ||
+        gEffectHost->clipGetHandle((OfxImageEffectHandle)handle, "Source", &source, nullptr) != kOfxStatOK) {
+      return kOfxStatErrFatal;
+    }
+    if (gEffectHost->clipGetImage(source, state.time, nullptr, &image) == kOfxStatOK) {
+      gEffectHost->clipReleaseImage(image);
+      return kOfxStatErrFatal;
+    }
+    if (selected == "render_purge_default") { return kOfxStatReplyDefault; }
+    const auto result = gEffectHost->imageMemoryFree(state.cache);
+    state.cache = nullptr;
+    return result;
+  }
+  if (action != kOfxImageEffectActionRender) { return basic(); }
+
+  auto& state = purgeRenderStates.at(handle);
+  if (!state.rendering || state.cache || state.attempts >= 2 ||
+      gPropHost->propGetDouble(in, kOfxPropTime, 0, &state.time) != kOfxStatOK) { return kOfxStatErrFatal; }
+  if (selected == "render_purge_source_refused") {
+    OfxImageClipHandle source = nullptr;
+    OfxRectD rod{};
+    if (gEffectHost->clipGetHandle((OfxImageEffectHandle)handle, "Source", &source, nullptr) != kOfxStatOK ||
+        gEffectHost->clipGetRegionOfDefinition(source, state.time + 1.0, &rod) != kOfxStatErrMemory) {
+      return kOfxStatErrFatal;
+    }
+    return kOfxStatErrMemory;
+  }
+  OfxImageClipHandle clip = nullptr;
+  OfxPropertySetHandle image = nullptr;
+  if (gEffectHost->clipGetHandle((OfxImageEffectHandle)handle, "Output", &clip, nullptr) != kOfxStatOK ||
+      gEffectHost->clipGetImage(clip, state.time, nullptr, &image) != kOfxStatOK) { return kOfxStatErrFatal; }
+
+  void* data = nullptr;
+  const bool first = ++state.attempts == 1;
+  bool valid = gPropHost->propGetPointer(image, kOfxImagePropData, 0, &data) == kOfxStatOK && data;
+  if (valid) {
+    auto& pixel = *static_cast<OfxRGBAColourF*>(data);
+    valid = pixel.r == 0.0f && pixel.g == 0.0f && pixel.b == 0.0f && pixel.a == 0.0f;
+    if (first) { pixel = {91.0f, 92.0f, 93.0f, 1.0f}; }
+  }
+  if (gEffectHost->clipReleaseImage(image) != kOfxStatOK || !valid) { return kOfxStatErrFatal; }
+  if (first && gEffectHost->imageMemoryAlloc((OfxImageEffectHandle)handle, 64, &state.cache) != kOfxStatOK) {
+    return kOfxStatErrFatal;
+  }
+  if (first || selected == "render_purge_second_failure") { return kOfxStatErrMemory; }
+  return basic();
+}
+
+OfxStatus customStateProbe(const std::string& action, const void* handle,
+                           OfxPropertySetHandle in, OfxPropertySetHandle out) {
+  auto instance = (OfxImageEffectHandle)handle;
+  if (action == kOfxImageEffectActionDescribeInContext) {
+    const auto result = pluginMain(action.c_str(), handle, in, out);
+    if (result != kOfxStatOK) { return result; }
+    OfxParamSetHandle set = nullptr;
+    if (gEffectHost->getParamSet(instance, &set) != kOfxStatOK) { return kOfxStatFailed; }
+    for (const char* name : {"state", "transient"}) {
+      const bool transient = std::strcmp(name, "transient") == 0;
+      OfxPropertySetHandle properties = nullptr;
+      if (gParamHost->paramDefine(set, kOfxParamTypeCustom, name, &properties) != kOfxStatOK ||
+          gPropHost->propSetInt(properties, kOfxParamPropSecret, 0, 1) != kOfxStatOK ||
+          gPropHost->propSetInt(properties, kOfxParamPropPersistant, 0, !transient) != kOfxStatOK ||
+          gPropHost->propSetString(properties, kOfxParamPropDefault, 0,
+                                  transient ? "initial" : "opaque-default") != kOfxStatOK) {
+        return kOfxStatFailed;
+      }
+    }
+    return kOfxStatOK;
+  }
+  if (action != kOfxActionCreateInstance && action != kOfxImageEffectActionRender) {
+    return pluginMain(action.c_str(), handle, in, out);
+  }
+
+  OfxParamSetHandle set = nullptr;
+  OfxParamHandle saved = nullptr, transient = nullptr;
+  if (gEffectHost->getParamSet(instance, &set) != kOfxStatOK ||
+      gParamHost->paramGetHandle(set, "state", &saved, nullptr) != kOfxStatOK ||
+      gParamHost->paramGetHandle(set, "transient", &transient, nullptr) != kOfxStatOK) {
+    return kOfxStatFailed;
+  }
+  if (action == kOfxActionCreateInstance) {
+    const auto result = pluginMain(action.c_str(), handle, in, out);
+    if (result != kOfxStatOK && result != kOfxStatReplyDefault) { return result; }
+    // Bounded private working data must survive from Create to Render without
+    // entering any saved authoring state.
+    return gParamHost->paramSetValue(transient, "live");
+  }
+
+  char* text = nullptr;
+  if (gParamHost->paramGetValue(saved, &text) != kOfxStatOK || !text) { return kOfxStatFailed; }
+  const std::string value(text);
+  if (gParamHost->paramGetValue(transient, &text) != kOfxStatOK ||
+      !text || std::strcmp(text, "live") != 0) { return kOfxStatFailed; }
+  float red = 0.0f;
+  if (value == "opaque-default") { red = 0.125f; }
+  else if (value == "opaque-自定义\nline 2\t✓") { red = 0.75f; }
+  else { return kOfxStatFailed; }
+
+  double time = 0.0;
+  int bounds[4]{}, stride = 0;
+  OfxImageClipHandle clip = nullptr;
+  OfxPropertySetHandle image = nullptr;
+  if (gPropHost->propGetDouble(in, kOfxPropTime, 0, &time) != kOfxStatOK ||
+      gEffectHost->clipGetHandle(instance, "Output", &clip, nullptr) != kOfxStatOK ||
+      gEffectHost->clipGetImage(clip, time, nullptr, &image) != kOfxStatOK) { return kOfxStatFailed; }
+  void* data = nullptr;
+  const bool valid = gPropHost->propGetIntN(image, kOfxImagePropBounds, 4, bounds) == kOfxStatOK &&
+      gPropHost->propGetInt(image, kOfxImagePropRowBytes, 0, &stride) == kOfxStatOK &&
+      gPropHost->propGetPointer(image, kOfxImagePropData, 0, &data) == kOfxStatOK && data;
+  if (valid) {
+    for (int y = 0; y < bounds[3] - bounds[1]; ++y) {
+      auto* row = reinterpret_cast<OfxRGBAColourF*>(static_cast<char*>(data) + y * stride);
+      std::fill_n(row, bounds[2] - bounds[0], OfxRGBAColourF{red, 0.25f, 0.5f, 1.0f});
+    }
+  }
+  return gEffectHost->clipReleaseImage(image) == kOfxStatOK && valid ? kOfxStatOK : kOfxStatFailed;
+}
+
 OfxStatus probeAction(const char* action, const void* handle,
                 OfxPropertySetHandle in, OfxPropertySetHandle out) {
   const std::string operation(action);
   const std::string selected = mode();
+  if (selected.compare(0, 13, "render_purge_") == 0) {
+    return purgeRenderProbe(operation, handle, in, out, selected);
+  }
+  if (selected == "custom_state") { return customStateProbe(operation, handle, in, out); }
+  const bool interactiveSequence = selected == "interactive_sequential";
+  const bool regionalHistory = selected == "ordered_source_region";
+  const bool orderedHistory = selected == "ordered_source_history" || regionalHistory;
+  const bool orderedMemory = selected == "ordered_retirement_memory";
+  const bool ordered = selected == "ordered_accumulation" || orderedMemory || orderedHistory;
+  if (orderedHistory && operation == kOfxImageEffectActionGetFramesNeeded) {
+    double time = 0.0;
+    if (gPropHost->propGetDouble(in, kOfxPropTime, 0, &time) != kOfxStatOK) { return kOfxStatFailed; }
+    const double range[] = {time > 0.0 ? time - 1.0 : time, time};
+    return gPropHost->propSetDoubleN(out, "OfxImageClipPropFrameRange_Source", 2, range);
+  }
+  if (selected == "short_only" && operation == kOfxImageEffectActionGetClipPreferences) {
+    return kOfxStatReplyDefault;
+  }
+  if (interactiveSequence &&
+      (operation == kOfxActionBeginInstanceEdit || operation == kOfxActionEndInstanceEdit)) {
+    return kOfxStatErrFatal;
+  }
   if (selected == "image_action_scope" && operation == kOfxImageEffectActionGetRegionOfDefinition) {
     const bool denied = imageUnavailable(handle, in);
     bool workerDenied = false;
@@ -3463,6 +3999,16 @@ OfxStatus probeAction(const char* action, const void* handle,
       operation == kOfxImageEffectActionDescribeInContext) {
     return defineHostNumericParameterCountProbe(handle, selected == "host_numeric_parameters_4096_plus_group")
         ? kOfxStatOK : kOfxStatFailed;
+  }
+  if (selected == "legacy_priority_roi_failed_error" &&
+      (operation == kOfxImageEffectActionBeginSequenceRender ||
+       operation == kOfxImageEffectActionEndSequenceRender)) {
+    const auto* messages = auxMessageSuite();
+    if (!messages || messages->setPersistentMessage(const_cast<void*>(handle), kOfxMessageError,
+        "render.unexpected_sequence", "%s", "Rejected RoI must not open a render sequence") != kOfxStatOK) {
+      std::abort();
+    }
+    return kOfxStatFailed;
   }
   if (legacyPriorityMode(selected) &&
       (operation == kOfxActionInstanceChanged || operation == kOfxImageEffectActionGetRegionsOfInterest ||
@@ -3553,20 +4099,30 @@ OfxStatus probeAction(const char* action, const void* handle,
   if (selected == "project_geometry" &&
       (operation == kOfxActionCreateInstance || operation == kOfxImageEffectActionRender) &&
       !ownerProjectContract(handle, in)) { return kOfxStatFailed; }
+  const bool samplingAction = operation == kOfxImageEffectActionRender ||
+      operation == kOfxImageEffectActionBeginSequenceRender || operation == kOfxImageEffectActionEndSequenceRender ||
+      operation == kOfxImageEffectActionGetRegionOfDefinition || operation == kOfxImageEffectActionGetRegionsOfInterest ||
+      operation == kOfxImageEffectActionIsIdentity || operation == kOfxActionInstanceChanged;
   if ((selected == "image_sampling" || selected == "image_sampling_media") &&
-      (operation == kOfxActionCreateInstance || operation == kOfxImageEffectActionGetClipPreferences || operation == kOfxImageEffectActionRender)) {
+      (operation == kOfxActionCreateInstance || operation == kOfxImageEffectActionGetClipPreferences || samplingAction)) {
     const bool rendering = operation == kOfxImageEffectActionRender;
-    if (!ownerProjectContract(handle, rendering ? in : nullptr)) { return kOfxStatFailed; }
+    double time = 0;
+    const auto* timeline = static_cast<const OfxTimeLineSuiteV1*>(gHost->fetchSuite(gHost->host, kOfxTimeLineSuite, 1));
+    if (!timeline || timeline->getTime(const_cast<void*>(handle), &time) != kOfxStatOK ||
+        (selected == "image_sampling" && (time < 0 || time > 100 || time != std::floor(time)))) { return kOfxStatFailed; }
+    const OfxPointD scales[] = {{.5, .5}, {.5, .75}, {1, 1}};
+    const auto expected = selected == "image_sampling" ? scales[int(time) % 3] : OfxPointD{1, 1};
+    if (!ownerProjectContract(handle, rendering ? in : nullptr, expected)) { return kOfxStatFailed; }
     OfxImageClipHandle source = nullptr;
     OfxPropertySetHandle sourceProps = nullptr;
     double imagePar = 0.0;
     if (gEffectHost->clipGetHandle((OfxImageEffectHandle)handle, "Source", &source, &sourceProps) != kOfxStatOK ||
         gPropHost->propGetDouble(sourceProps, kOfxImagePropPixelAspectRatio, 0, &imagePar) != kOfxStatOK ||
         (operation == kOfxActionCreateInstance && imagePar != (selected == "image_sampling_media" ? 4.0 / 3.0 : 1.2))) { return kOfxStatFailed; }
-    if (rendering) {
+    if (samplingAction) {
       double scale[2]{};
       if (gPropHost->propGetDoubleN(in, kOfxImageEffectPropRenderScale, 2, scale) != kOfxStatOK ||
-          scale[0] != 1.0 || scale[1] != 1.0) { return kOfxStatFailed; }
+          scale[0] != expected.x || scale[1] != expected.y) { return kOfxStatFailed; }
     }
   }
   if (selected == "canonical_progressive" &&
@@ -3591,7 +4147,7 @@ OfxStatus probeAction(const char* action, const void* handle,
           selected == "curve_group_interpolation_authoring" ? AuthorHistoryEdit::Interpolation :
           selected == "curve_reset_authoring" ? AuthorHistoryEdit::Reset :
           AuthorHistoryEdit::Time)) { return kOfxStatFailed; }
-  if ((selected == "angle_time" || selected == "angle_compound") &&
+  if (selected == "angle_time" &&
       (operation == kOfxActionCreateInstance || operation == kOfxImageEffectActionRender)) { std::abort(); }
   if (selected == "angle" &&
       (operation == kOfxActionCreateInstance || operation == kOfxActionInstanceChanged ||
@@ -3610,6 +4166,11 @@ OfxStatus probeAction(const char* action, const void* handle,
        operation == kOfxActionInstanceChanged || operation == kOfxActionEndInstanceChanged ||
        operation == kOfxImageEffectActionRender || operation == kOfxActionDestroyInstance) &&
       !curveSourceLifecycle(operation, handle, in)) { return kOfxStatFailed; }
+  if (selected == "identity_time" &&
+      (operation == kOfxActionCreateInstance || operation == kOfxActionBeginInstanceChanged ||
+       operation == kOfxActionInstanceChanged || operation == kOfxActionEndInstanceChanged ||
+       operation == kOfxImageEffectActionRender || operation == kOfxActionDestroyInstance) &&
+      !identityTimeQueries(operation, handle)) { return kOfxStatFailed; }
   if ((operation == kOfxActionCreateInstance || operation == kOfxActionDestroyInstance ||
        operation == kOfxActionBeginInstanceChanged ||
        operation == kOfxImageEffectActionBeginSequenceRender ||
@@ -3621,8 +4182,79 @@ OfxStatus probeAction(const char* action, const void* handle,
       operation == kOfxImageEffectActionEndSequenceRender) {
     int sequential = -1;
     if (gPropHost->propGetInt(in, kOfxImageEffectPropSequentialRenderStatus, 0,
-                             &sequential) != kOfxStatOK || sequential != 0) {
+                             &sequential) != kOfxStatOK || sequential != static_cast<int>(ordered)) {
       return kOfxStatFailed;
+    }
+    if (ordered || interactiveSequence) {
+      int interactiveRender = -1;
+      if (gPropHost->propGetInt(in, kOfxImageEffectPropInteractiveRenderStatus, 0,
+                               &interactiveRender) != kOfxStatOK ||
+          interactiveRender != static_cast<int>(interactiveSequence)) { return kOfxStatFailed; }
+      auto& state = actions.at(handle);
+      if (operation == kOfxImageEffectActionRender) {
+        double time = 0.0;
+        OfxPropertySetHandle effectProperties = nullptr;
+        int editorOpen = -1;
+        if (state.sequence != ActionState::Sequence::Rendering ||
+            gPropHost->propGetDouble(in, kOfxPropTime, 0, &time) != kOfxStatOK ||
+            time != state.range[0] + state.renders || time > state.range[1] ||
+            gEffectHost->getPropertySet((OfxImageEffectHandle)handle, &effectProperties) != kOfxStatOK ||
+            gPropHost->propGetInt(effectProperties, kOfxPropIsInteractive, 0, &editorOpen) != kOfxStatOK ||
+            editorOpen != 0 || (interactiveSequence && !auxQuestionRefusal(const_cast<void*>(handle)))) {
+          return kOfxStatFailed;
+        }
+        if (interactiveSequence) {
+          const char* refusedFrame = std::getenv("MONDRIAN_OPENFX_INTERACTIVE_REFUSE_FRAME");
+          if (refusedFrame && time == std::strtod(refusedFrame, nullptr)) {
+            ++state.renders;
+            return kOfxStatFailed;
+          }
+        }
+        if (ordered && time == state.range[0] + 1.0) {
+          const char* arm = std::getenv("MONDRIAN_OPENFX_ORDERED_ABORT_ONCE");
+          if (arm && std::filesystem::remove(std::filesystem::u8path(arm))) {
+            return cooperativeAbortRender(handle, in);
+          }
+        }
+        if (ordered) {
+          const char* arm = std::getenv("MONDRIAN_OPENFX_ORDERED_HOLD_ONCE");
+          if (arm && std::filesystem::remove(std::filesystem::u8path(arm)) &&
+              cooperativeProgressRender(handle, in) != kOfxStatOK) {
+            return kOfxStatFailed;
+          }
+        }
+      } else {
+        std::array<double, 2> range{};
+        double step = 0.0;
+        int interactive = -1;
+        if (gPropHost->propGetDoubleN(in, kOfxImageEffectPropFrameRange, 2, range.data()) != kOfxStatOK ||
+            gPropHost->propGetDouble(in, kOfxImageEffectPropFrameStep, 0, &step) != kOfxStatOK ||
+            gPropHost->propGetInt(in, kOfxPropIsInteractive, 0, &interactive) != kOfxStatOK ||
+            step != 1.0 || interactive != static_cast<int>(interactiveSequence) ||
+            range[0] > range[1]) { return kOfxStatFailed; }
+        if (operation == kOfxImageEffectActionBeginSequenceRender) {
+          if (interactiveSequence) {
+            if (state.sequence == ActionState::Sequence::Rendering || range[0] != range[1]) {
+              return kOfxStatFailed;
+            }
+            state.renders = 0;
+          } else {
+            const char* last = std::getenv("MONDRIAN_OPENFX_ORDERED_LAST");
+            if (state.sequence != ActionState::Sequence::Pending || !last ||
+                range[1] != std::strtod(last, nullptr)) { return kOfxStatFailed; }
+          }
+          state.range = range;
+          state.sequence = ActionState::Sequence::Rendering;
+        } else {
+          if (state.sequence != ActionState::Sequence::Rendering || state.renders == 0 ||
+              (interactiveSequence && state.renders != 1) ||
+              state.range != range || !constructorActionReceipt("MONDRIAN_OPENFX_ORDERED_ENDS")) {
+            return kOfxStatFailed;
+          }
+          state.sequence = ActionState::Sequence::Closed;
+          if (orderedMemory && !observeOrderedMemoryEnd(handle, state)) return kOfxStatFailed;
+        }
+      }
     }
   }
   if (operation == kOfxActionBeginInstanceChanged) {
@@ -3630,23 +4262,53 @@ OfxStatus probeAction(const char* action, const void* handle,
     if (state.changing) { return kOfxStatFailed; }
     state.changing = true;
     state.changes = 0;
+    if (selected == "change_reason" && state.renders != 0) {
+      state.bracketReason = parameterChangeReason(in);
+      if (!state.bracketReason) { return kOfxStatFailed; }
+    }
   } else if (operation == kOfxActionInstanceChanged) {
     auto& state = actions.at(handle);
     if (!state.changing) { return kOfxStatFailed; }
     ++state.changes;
+    if (selected == "change_reason" && state.renders != 0) {
+      const int reason = parameterChangeReason(in);
+      char* name = nullptr;
+      if (reason != state.bracketReason || state.parameterReasonCount >= state.parameterReasons.size() ||
+          gPropHost->propGetString(in, kOfxPropName, 0, &name) != kOfxStatOK || !name) { return kOfxStatFailed; }
+      int event = 0;
+      if (std::strcmp(name, "scaleComponents") == 0 && reason == 1) { event = 1; }
+      if (std::strcmp(name, "scale") == 0) { event = reason == 2 ? 2 : 3; }
+      if (!event) { return kOfxStatFailed; }
+      state.parameterReasons[state.parameterReasonCount++] = event;
+    }
     char* reason = nullptr;
+    const OfxRectD region{-1.0, -1.0, 1.0, 1.0};
+    const auto* requested = std::getenv("MONDRIAN_OPENFX_PREFIX_REGION") ? &region : nullptr;
     if (gPropHost->propGetString(in, kOfxPropChangeReason, 0, &reason) == kOfxStatOK &&
         reason && std::string(reason) == kOfxChangeUserEdited &&
-        !imageLifetimes(handle, in, "Source")) { return kOfxStatFailed; }
+        !imageLifetimes(handle, in, "Source", requested)) { return kOfxStatFailed; }
     if (selected == "image_action_scope" && reason && std::string(reason) == kOfxChangeUserEdited &&
         !nestedImageAction(handle, in)) { return kOfxStatFailed; }
   } else if (operation == kOfxActionEndInstanceChanged) {
     auto& state = actions.at(handle);
     if (!state.changing || state.changes == 0) { return kOfxStatFailed; }
+    if (selected == "change_reason" && state.renders != 0 && parameterChangeReason(in) != state.bracketReason) {
+      return kOfxStatFailed;
+    }
     state.changing = false;
   } else if (operation == kOfxImageEffectActionRender) {
     auto& state = actions.at(handle);
     if (state.changing) { return kOfxStatFailed; }
+    if (selected == "change_reason" && state.renders != 0) {
+      // One mixed frame, one pure sample, one curve replacement, one
+      // unchanged frame, then a sample of the replacement curve.
+      constexpr std::array<std::array<int, 2>, 5> expected{{
+          {1, 2}, {2, 0}, {3, 0}, {0, 0}, {2, 0}}};
+      if (state.renders > static_cast<int>(expected.size()) ||
+          state.parameterReasons != expected[state.renders - 1]) { return kOfxStatFailed; }
+      state.parameterReasons = {};
+      state.parameterReasonCount = 0;
+    }
     if ((selected == "normal" || selected == "optional") && (!imageLifetimes(handle, in, "Source") || !imageLifetimes(handle, in, "Output"))) {
       return kOfxStatFailed;
     }
@@ -3658,6 +4320,9 @@ OfxStatus probeAction(const char* action, const void* handle,
       if (gEffectHost->clipGetHandle((OfxImageEffectHandle)handle, "Source", &source, nullptr) != kOfxStatOK ||
           gEffectHost->clipGetImage(source, time, nullptr, &image) != kOfxStatOK) { return kOfxStatFailed; }
       // Deliberate contract violation: the action must fail before publication.
+    }
+    if (orderedMemory && state.renders == 0 && !prepareOrderedMemory(handle, state)) {
+      return kOfxStatFailed;
     }
     ++state.renders;
     if (selected == "hang") { std::this_thread::sleep_for(std::chrono::seconds(5)); }
@@ -3714,7 +4379,8 @@ OfxStatus probeAction(const char* action, const void* handle,
     int angleSourceKind = 0;
     if (selected == "angle" && !angleSource(handle, angleSourceKind)) { return kOfxStatFailed; }
     const bool angleCurve = selected == "angle" && (angleSourceKind == 2 || angleSourceKind == 3 || angleSourceKind == 5);
-    const bool authorCurve = angleCurve || (selected == "canonical_curves" || isCurveLifecycleMode(selected) ||
+    const bool authorCurve = angleCurve || selected == "identity_time" || (selected == "canonical_curves" || isCurveLifecycleMode(selected) ||
+                              selected == "change_reason" ||
                               selected == "curve_authoring" || isAuthorHistoryMode(selected)) &&
                              !(selected == "curve_reset_authoring" && keyCount == 0);
     if (gParamHost->paramSetValue(scalar, scale) != (authorCurve ? kOfxStatErrUnsupported : kOfxStatOK) ||
@@ -3734,7 +4400,12 @@ OfxStatus probeAction(const char* action, const void* handle,
         char* value = nullptr;
         if (gParamHost->paramGetValue(parameter, &value) != kOfxStatOK || !value) { return kOfxStatFailed; }
         const std::string saved(value);
-        if (gParamHost->paramSetValue(parameter, saved.c_str()) != kOfxStatOK) { return kOfxStatFailed; }
+        // The host installs the author curve before CreateInstance.
+        unsigned keys = 0;
+        if (selected == "strchoice_automated_dependency" &&
+            gParamHost->paramGetNumKeys(parameter, &keys) != kOfxStatOK) { return kOfxStatFailed; }
+        const auto expected = selected == "strchoice_hold" || keys != 0 ? kOfxStatErrUnsupported : kOfxStatOK;
+        if (gParamHost->paramSetValue(parameter, saved.c_str()) != expected) { return kOfxStatFailed; }
       }
     }
   }
@@ -3759,10 +4430,82 @@ OfxStatus probeAction(const char* action, const void* handle,
       !fixedPropertySetCounts(handle)) { return kOfxStatFailed; }
   if (selected == "optional_unmapped" && operation == kOfxImageEffectActionRender &&
       !optionalUnmappedFormat(handle, in)) { return kOfxStatFailed; }
+  auto runBasic = [&] {
+    if (!orderedHistory || operation != kOfxImageEffectActionDescribeInContext) {
+      return pluginMain(action, handle, in, out);
+    }
+    auto* original = gEffectHost;
+    auto suite = *original;
+    // Extend Basic's single Source definition as it is created.
+    suite.clipDefine = [](OfxImageEffectHandle effect, const char* name, OfxPropertySetHandle* props) {
+      const auto* hostSuite = static_cast<const OfxImageEffectSuiteV1*>(
+          gHost->fetchSuite(gHost->host, kOfxImageEffectSuite, 1));
+      const auto status = hostSuite->clipDefine(effect, name, props);
+      return status == kOfxStatOK && std::strcmp(name, kOfxImageEffectSimpleSourceClipName) == 0
+          ? gPropHost->propSetInt(*props, kOfxImageEffectPropTemporalClipAccess, 0, 1) : status;
+    };
+    gEffectHost = &suite;
+    const auto result = pluginMain(action, handle, in, out);
+    gEffectHost = original;
+    return result;
+  };
+  const bool renderConcurrency = selected == "render_unsafe" || selected == "render_fully_safe";
+  if (renderConcurrency && operation == kOfxImageEffectActionBeginSequenceRender) {
+    double range[2]{};
+    const char* directory = std::getenv("MONDRIAN_OPENFX_RENDER_CONCURRENCY_DIR");
+    if (!directory || !*directory ||
+        gPropHost->propGetDoubleN(in, kOfxImageEffectPropFrameRange, 2, range) != kOfxStatOK) {
+      return kOfxStatFailed;
+    }
+    if (range[0] == 1.0) {
+      std::ofstream ready(std::filesystem::u8path(directory) / "second-begin");
+      ready.close();
+      if (!ready) { return kOfxStatFailed; }
+    }
+  }
+  if (renderConcurrency && operation == kOfxImageEffectActionRender &&
+      !observeRenderConcurrency((OfxImageEffectHandle)handle, in)) {
+    return kOfxStatFailed;
+  }
   const OfxStatus result = selected == "fixed_canvas_partial_output" && operation == kOfxImageEffectActionRender
       ? fixedCanvasPartialOutput(handle, in)
       : selected == "angle" && operation == kOfxImageEffectActionRender
-      ? angleOutput(handle, in) : pluginMain(action, handle, in, out);
+      ? angleOutput(handle, in) : runBasic();
+  if (selected == "single_instance" && operation == kOfxActionDescribe && result == kOfxStatOK) {
+    OfxPropertySetHandle props = nullptr;
+    if (gEffectHost->getPropertySet((OfxImageEffectHandle)handle, &props) != kOfxStatOK ||
+        gPropHost->propSetInt(props, kOfxImageEffectPluginPropSingleInstance, 0, 1) != kOfxStatOK) {
+      return kOfxStatFailed;
+    }
+  }
+  if (renderConcurrency && operation == kOfxActionDescribe && result == kOfxStatOK) {
+    OfxPropertySetHandle props = nullptr;
+    if (gEffectHost->getPropertySet((OfxImageEffectHandle)handle, &props) != kOfxStatOK ||
+        gPropHost->propSetString(props, kOfxImageEffectPluginRenderThreadSafety, 0,
+            selected == "render_unsafe" ? kOfxImageEffectRenderUnsafe : kOfxImageEffectRenderFullySafe) != kOfxStatOK) {
+      return kOfxStatFailed;
+    }
+  }
+  if (operation == kOfxActionDescribe && result == kOfxStatOK &&
+      (selected == "short_only" || clipPreferencesDefaultMode(selected))) {
+    OfxPropertySetHandle props = nullptr;
+    if (gEffectHost->getPropertySet((OfxImageEffectHandle)handle, &props) != kOfxStatOK ||
+        gPropHost->propSetInt(props, kOfxImageEffectPropSupportsMultipleClipDepths, 0, 0) != kOfxStatOK) {
+      return kOfxStatFailed;
+    }
+    if (selected == "short_only" &&
+        (gPropHost->propReset(props, kOfxImageEffectPropSupportedPixelDepths) != kOfxStatOK ||
+         gPropHost->propSetString(props, kOfxImageEffectPropSupportedPixelDepths, 0, kOfxBitDepthShort) != kOfxStatOK)) {
+      return kOfxStatFailed;
+    }
+  }
+  if (orderedHistory && operation == kOfxActionDescribe && result == kOfxStatOK) {
+    property(handle, kOfxImageEffectPropTemporalClipAccess, 1);
+  }
+  if (ordered && result == kOfxStatOK && operation == kOfxImageEffectActionRender &&
+      !accumulateOutput(handle, in, actions.at(handle), orderedHistory, regionalHistory)) {
+    return kOfxStatFailed;
+  }
   if (clipPreferencesRateMode(selected) && (result == kOfxStatOK || result == kOfxStatReplyDefault)) {
     if (operation == kOfxImageEffectActionGetClipPreferences) { return clipPreferencesRate(handle, out, selected); }
     if (operation == kOfxImageEffectActionRender && !clipPreferencesRateImages(handle, in, selected)) { return kOfxStatFailed; }
@@ -3851,6 +4594,23 @@ OfxStatus probeAction(const char* action, const void* handle,
     }
   }
 
+  if ((selected == "describe_inverted_bounds" || selected == "describe_inverted_display_bounds") &&
+      operation == kOfxImageEffectActionDescribeInContext && result == kOfxStatOK) {
+    OfxParamSetHandle params = nullptr;
+    OfxPropertySetHandle parameter = nullptr;
+    if (gEffectHost->getParamSet((OfxImageEffectHandle)handle, &params) != kOfxStatOK ||
+        gParamHost->paramDefine(params, kOfxParamTypeDouble2D, "badBounds", &parameter) != kOfxStatOK) {
+      return kOfxStatFailed;
+    }
+    const bool hardBounds = selected == "describe_inverted_bounds";
+    const char* lowerBound = hardBounds ? kOfxParamPropMin : kOfxParamPropDisplayMin;
+    const char* upperBound = hardBounds ? kOfxParamPropMax : kOfxParamPropDisplayMax;
+    if (gPropHost->propSetDouble(parameter, lowerBound, 1, 0.0) != kOfxStatOK ||
+        gPropHost->propSetDouble(parameter, upperBound, 1, -1.0) != kOfxStatOK) {
+      return kOfxStatFailed;
+    }
+  }
+
   if (selected == "source_alpha" && operation == kOfxImageEffectActionDescribeInContext && result == kOfxStatOK && !defineOutputAlpha(handle)) { return kOfxStatFailed; }
   if (selected == "output_alpha") {
     if (operation == kOfxImageEffectActionDescribeInContext && result == kOfxStatOK &&
@@ -3866,6 +4626,63 @@ OfxStatus probeAction(const char* action, const void* handle,
     }
     if (operation == kOfxImageEffectActionRender && result == kOfxStatOK &&
         !negotiatedAlphaOutput(handle, in, true)) { return kOfxStatFailed; }
+  }
+  if (selected == "spatial_capability" &&
+      (operation == kOfxActionDescribe || operation == kOfxImageEffectActionDescribeInContext)) {
+    OfxPropertySetHandle props = nullptr;
+    char* value = nullptr;
+    const auto* key = kOfxImageEffectPropNoSpatialAwareness;
+    const bool root = operation == kOfxActionDescribe;
+    if (gEffectHost->getPropertySet((OfxImageEffectHandle)handle, &props) != kOfxStatOK ||
+        gPropHost->propGetString(props, key, 0, &value) != kOfxStatOK ||
+        !value || std::strcmp(value, root ? "false" : "true") != 0 ||
+        (root && gPropHost->propSetString(props, key, 0, "true") != kOfxStatOK)) {
+      return kOfxStatFailed;
+    }
+  }
+  if (selected.rfind("gpu_", 0) == 0) {
+    const char* const gpuProperties[] = {
+        kOfxImageEffectPropOpenGLRenderSupported,
+        kOfxImageEffectPropCudaRenderSupported,
+        kOfxImageEffectPropCudaStreamSupported,
+        kOfxImageEffectPropMetalRenderSupported,
+        kOfxImageEffectPropOpenCLRenderSupported,
+        kOfxImageEffectPropOpenCLSupported,
+    };
+    if (operation == kOfxActionDescribe) {
+      for (const auto* property : gpuProperties) {
+        char* advertised = nullptr;
+        if (gPropHost->propGetString(gHost->host, property, 0, &advertised) != kOfxStatOK ||
+            !advertised || std::strcmp(advertised, "false") != 0 ||
+            gPropHost->propSetString(gHost->host, property, 0, "true") != kOfxStatErrValue) {
+          return kOfxStatFailed;
+        }
+      }
+      if (gHost->fetchSuite(gHost->host, kOfxOpenGLRenderSuite, 1)) return kOfxStatFailed;
+    }
+    const bool rootRequired = selected == "gpu_required_descriptor";
+    const bool contextRequired = selected == "gpu_required_context";
+    const bool createRequired = selected == "gpu_required_create";
+    const bool changeRequired = selected == "gpu_required_change";
+    const bool optional = selected == "gpu_optional";
+    if ((rootRequired || contextRequired) && operation == kOfxActionCreateInstance) std::abort();
+    if (createRequired && operation == kOfxImageEffectActionRender) std::abort();
+    if ((rootRequired && operation == kOfxActionDescribe) ||
+        (contextRequired && operation == kOfxImageEffectActionDescribeInContext) ||
+        (createRequired && operation == kOfxActionCreateInstance) ||
+        (changeRequired && operation == kOfxActionInstanceChanged) ||
+        (optional && operation == kOfxActionDescribe)) {
+      OfxPropertySetHandle props = nullptr;
+      if (gEffectHost->getPropertySet((OfxImageEffectHandle)handle, &props) != kOfxStatOK) {
+        return kOfxStatFailed;
+      }
+      const auto* backend = std::getenv("MONDRIAN_OPENFX_SESSION_PROBE_GPU_BACKEND");
+      const int index = backend ? std::atoi(backend) : 0;
+      if (index < 0 || index >= 5 ||
+          gPropHost->propSetString(props, gpuProperties[index], 0, optional ? "true" : "needed") != kOfxStatOK) {
+        return kOfxStatFailed;
+      }
+    }
   }
   if ((selected == "cpu_unsupported_descriptor" && operation == kOfxActionDescribe) ||
       (selected == "cpu_unsupported_create" && operation == kOfxActionCreateInstance) ||
@@ -3892,12 +4709,35 @@ OfxStatus probeAction(const char* action, const void* handle,
   if (selected == "boolean_hold" && result == kOfxStatOK) {
     // Basic acquires its suites inside Describe, not Load or setHost. Query
     // capabilities only after that original Describe has succeeded.
-    if (operation == kOfxActionDescribe && !booleanAnimationCapabilities()) { return kOfxStatFailed; }
+    if (operation == kOfxActionDescribe && !discreteAnimationCapabilities()) { return kOfxStatFailed; }
     if (operation == kOfxImageEffectActionDescribeInContext && !defineBooleanHold(handle)) { return kOfxStatFailed; }
     if (operation == kOfxImageEffectActionRender && !applyDiscreteGain(handle, in, "enabled")) { return kOfxStatFailed; }
   }
+  const bool ordinalInspector = selected == "choice_instance_inspector_domain";
+  if (selected == "choice_instance_domain" || ordinalInspector) {
+    const char* driverName = ordinalInspector ? "expandOrdinal" : "scaleComponents";
+    if (operation == kOfxActionDescribe && result == kOfxStatOK && !discreteAnimationCapabilities()) {
+      return kOfxStatFailed;
+    }
+    if (operation == kOfxImageEffectActionDescribeInContext && result == kOfxStatOK &&
+        (!defineChoiceHold(handle) || (ordinalInspector && !defineOrdinalInspectorDriver(handle)))) {
+      return kOfxStatFailed;
+    }
+    if (operation == kOfxActionCreateInstance && result == kOfxStatOK && !updateOrdinalMenu(handle, driverName)) {
+      return kOfxStatFailed;
+    }
+    if (operation == kOfxActionInstanceChanged) {
+      char* name = nullptr;
+      if (gPropHost->propGetString(in, kOfxPropName, 0, &name) == kOfxStatOK &&
+          name && std::strcmp(name, driverName) == 0 && !updateOrdinalMenu(handle, driverName)) {
+        return kOfxStatFailed;
+      }
+    }
+    if (operation == kOfxImageEffectActionRender && result == kOfxStatOK &&
+        !applyDiscreteGain(handle, in, "mode", true)) { return kOfxStatFailed; }
+  }
   if (choiceHoldMode(selected) && result == kOfxStatOK) {
-    if (operation == kOfxActionDescribe && !booleanAnimationCapabilities()) { return kOfxStatFailed; }
+    if (operation == kOfxActionDescribe && !discreteAnimationCapabilities()) { return kOfxStatFailed; }
     if (operation == kOfxImageEffectActionDescribeInContext && !defineChoiceHold(handle)) { return kOfxStatFailed; }
     // Same-count caption/rank edits are UI-only, never ordinal-domain drift.
     if (selected == "choice_hold" && operation == kOfxActionCreateInstance && !changeChoicePresentation(handle)) { return kOfxStatFailed; }
@@ -3909,6 +4749,15 @@ OfxStatus probeAction(const char* action, const void* handle,
   if ((selected == "compound" || selected == "compound_author" || selected == "compound_constant_animatable" || selected == "compound_frame_sample" || selected == "canonical_curves") && result == kOfxStatOK &&
       operation == kOfxImageEffectActionDescribeInContext && !defineCompounds(handle)) {
     return kOfxStatFailed;
+  }
+  if (selected == "identity_time" && result == kOfxStatOK && operation == kOfxImageEffectActionDescribeInContext) {
+    OfxParamSetHandle params = nullptr;
+    OfxParamHandle parameter = nullptr;
+    OfxPropertySetHandle properties = nullptr;
+    if (gEffectHost->getParamSet((OfxImageEffectHandle)handle, &params) != kOfxStatOK ||
+        gParamHost->paramGetHandle(params, "scale", &parameter, &properties) != kOfxStatOK ||
+        gPropHost->propSetDouble(properties, kOfxParamPropMin, 0, -std::numeric_limits<double>::max()) != kOfxStatOK ||
+        gPropHost->propSetDouble(properties, kOfxParamPropMax, 0, std::numeric_limits<double>::max()) != kOfxStatOK) { return kOfxStatFailed; }
   }
   if ((selected == "compound_author" || selected == "canonical_curves") && result == kOfxStatOK &&
       operation == kOfxImageEffectActionRender && !compoundAuthorOutput(handle, in)) {
@@ -3961,15 +4810,34 @@ OfxStatus probeAction(const char* action, const void* handle,
     if (selected == "instance_required") {
       property(handle, kOfxImageEffectInstancePropSequentialRender, 1);
     }
+    if (ordered || interactiveSequence) {
+      int capability = -1;
+      if (gPropHost->propGetInt(gHost->host, kOfxImageEffectInstancePropSequentialRender, 0, &capability) != kOfxStatOK ||
+          capability != 2) { return kOfxStatFailed; }
+    }
   } else if (operation == kOfxActionDestroyInstance) {
     canonicalProjects.erase(handle);
     ownerProjects.erase(handle);
+    if (orderedMemory && actions.at(handle).orderedMemory) {
+      if (!releaseOrderedMemory(actions.at(handle)) ||
+          !constructorActionReceipt("MONDRIAN_OPENFX_ORDERED_MEMORY_RECEIPT", "destroy")) {
+        return kOfxStatFailed;
+      }
+      orderedMemoryDestroyed = true;
+    }
     actions.erase(handle);
+  } else if (operation == kOfxActionUnload && orderedMemory && orderedMemoryDestroyed) {
+    if (!constructorActionReceipt("MONDRIAN_OPENFX_ORDERED_MEMORY_RECEIPT", "unload")) {
+      return kOfxStatFailed;
+    }
+    orderedMemoryDestroyed = false;
   } else if (operation == kOfxImageEffectActionDescribeInContext) {
-    if (selected == "required" || selected == "optional") {
+    if (selected == "required" || selected == "optional" ||
+        ordered || interactiveSequence) {
       property(handle, kOfxImageEffectInstancePropSequentialRender,
-               selected == "required" ? 1 : 2);
-    } else if (selected == "temporal") {
+               selected == "optional" ? 2 : 1);
+    }
+    if (selected == "temporal" || orderedHistory) {
       property(handle, kOfxImageEffectPropTemporalClipAccess, 1);
     }
   } else if (operation == kOfxActionInstanceChanged && selected == "become_required") {
@@ -4026,13 +4894,19 @@ OfxStatus probeAction(const char* action, const void* handle,
       return kOfxStatFailed;
     }
   }
-  if (selected.find("strchoice") == 0 && result == kOfxStatOK) {
+  if (selected.find("strchoice") == 0 &&
+      (result == kOfxStatOK ||
+       (strChoiceDependencyMode(selected) &&
+        (operation == kOfxActionInstanceChanged || operation == kOfxActionEndInstanceChanged) &&
+        result == kOfxStatReplyDefault))) {
     if (operation == kOfxImageEffectActionDescribeInContext) {
       OfxParamSetHandle params = nullptr;
       OfxPropertySetHandle props = nullptr;
       const char* labels[] = { "Same", "Same", "Third" };
       const char* keys[] = { "vendor.red", "vendor.green", "vendor.blue" };
       const int ranks[] = { 2147483647, -2147483647 - 1, 0 };
+      if (selected == "strchoice_inspector_domain") { labels[1] = "Initial choice"; }
+      if (selected == "strchoice_hold") { keys[2] = "vendor.\xCE\xB2"; }
       if (selected == "strchoice_duplicate") { keys[2] = keys[1]; }
       if (selected == "strchoice_gap") { keys[1] = ""; }
       if (gEffectHost->getParamSet((OfxImageEffectHandle)handle, &params) != kOfxStatOK ||
@@ -4041,19 +4915,92 @@ OfxStatus probeAction(const char* action, const void* handle,
           gPropHost->propSetStringN(props, kOfxParamPropChoiceOption, 3, labels) != kOfxStatOK ||
           gPropHost->propSetStringN(props, kOfxParamPropChoiceEnum, selected == "strchoice_missing_enum" ? 2 : 3, keys) != kOfxStatOK ||
           gPropHost->propSetIntN(props, kOfxParamPropChoiceOrder, 3, ranks) != kOfxStatOK) { return kOfxStatFailed; }
+      if ((selected == "strchoice_hold" || selected == "strchoice_runtime_domain" ||
+           selected == "strchoice_automated_dependency") &&
+          (!discreteAnimationCapabilities() ||
+           gPropHost->propSetInt(props, kOfxParamPropAnimates, 0, 1) != kOfxStatOK)) { return kOfxStatFailed; }
       if (selected != "strchoice_default" &&
           gPropHost->propSetString(props, kOfxParamPropDefault, 0, selected == "strchoice_bad_default" ? "vendor.unknown" : "vendor.green") != kOfxStatOK) { return kOfxStatFailed; }
+      if (strChoiceDependencyMode(selected) &&
+          (gParamHost->paramDefine(params, kOfxParamTypeBoolean, "swapMode", &props) != kOfxStatOK ||
+           gPropHost->propSetString(props, kOfxPropLabel, 0, "Swap Mode") != kOfxStatOK ||
+           gPropHost->propSetInt(props, kOfxParamPropAnimates, 0, selected == "strchoice_automated_dependency") != kOfxStatOK ||
+           gPropHost->propSetInt(props, kOfxParamPropDefault, 0, 0) != kOfxStatOK)) { return kOfxStatFailed; }
+    } else if (selected == "strchoice_hold" && operation == kOfxActionCreateInstance) {
+      if (!changeChoicePresentation(handle, true)) { return kOfxStatFailed; }
+    } else if ((selected == "strchoice_runtime_domain" || selected == "strchoice_inspector_domain") &&
+               operation == kOfxActionCreateInstance) {
+      OfxParamSetHandle params = nullptr;
+      OfxParamHandle parameter = nullptr;
+      OfxPropertySetHandle props = nullptr;
+      char* value = nullptr;
+      const bool inspector = selected == "strchoice_inspector_domain";
+      const int replacement = inspector ? 0 : 1;
+      if (gEffectHost->getParamSet((OfxImageEffectHandle)handle, &params) != kOfxStatOK ||
+          gParamHost->paramGetHandle(params, "mode", &parameter, &props) != kOfxStatOK ||
+          gParamHost->paramGetValue(parameter, &value) != kOfxStatOK || !value ||
+          std::strcmp(value, "vendor.green") != 0 ||
+          gPropHost->propSetString(props, kOfxParamPropChoiceEnum, replacement, "vendor.runtime") != kOfxStatOK ||
+          gPropHost->propSetString(props, kOfxParamPropChoiceOption, replacement, "Runtime option") != kOfxStatOK ||
+          (inspector && (gPropHost->propSetInt(props, kOfxParamPropChoiceOrder, 1, -1) != kOfxStatOK ||
+                         gPropHost->propSetInt(props, kOfxParamPropChoiceOrder, 0, -2147483647 - 1) != kOfxStatOK))) {
+        return kOfxStatFailed;
+      }
+    } else if (strChoiceDependencyMode(selected) && operation == kOfxActionEndInstanceChanged) {
+      auto& pending = actions.at(handle).pendingSwapMode;
+      if (pending < 0) { return result; }
+      const bool enabled = pending != 0;
+      pending = -1;
+      OfxParamSetHandle params = nullptr;
+      OfxParamHandle parameter = nullptr;
+      OfxPropertySetHandle props = nullptr;
+      return gEffectHost->getParamSet((OfxImageEffectHandle)handle, &params) == kOfxStatOK &&
+          gParamHost->paramGetHandle(params, "mode", &parameter, &props) == kOfxStatOK &&
+          gPropHost->propSetString(props, kOfxParamPropChoiceEnum, 0, enabled ? "vendor.runtime" : "vendor.red") == kOfxStatOK &&
+          gPropHost->propSetString(props, kOfxParamPropChoiceOption, 0, enabled ? "Runtime option" : "Same") == kOfxStatOK
+          ? kOfxStatOK : kOfxStatFailed;
     } else if (operation == kOfxActionInstanceChanged) {
       OfxParamSetHandle params = nullptr;
       OfxParamHandle parameter = nullptr;
       char* value = nullptr;
+      if (strChoiceDependencyMode(selected)) {
+        char* name = nullptr;
+        if (gPropHost->propGetString(in, kOfxPropName, 0, &name) != kOfxStatOK || !name) { return kOfxStatFailed; }
+        if (std::strcmp(name, "swapMode") == 0) {
+          OfxParamHandle swap = nullptr;
+          int enabled = 0;
+          if (gEffectHost->getParamSet((OfxImageEffectHandle)handle, &params) != kOfxStatOK ||
+              gParamHost->paramGetHandle(params, "swapMode", &swap, nullptr) != kOfxStatOK ||
+              gParamHost->paramGetValue(swap, &enabled) != kOfxStatOK ||
+              gParamHost->paramGetHandle(params, "mode", &parameter, nullptr) != kOfxStatOK ||
+              gParamHost->paramGetValue(parameter, &value) != kOfxStatOK || !value) { return kOfxStatFailed; }
+          actions.at(handle).pendingSwapMode = enabled != 0 ? 1 : 0;
+          return kOfxStatOK;
+        }
+      }
       if (gEffectHost->getParamSet((OfxImageEffectHandle)handle, &params) != kOfxStatOK ||
           gParamHost->paramGetHandle(params, "mode", &parameter, nullptr) != kOfxStatOK ||
           gParamHost->paramGetValue(parameter, &value) != kOfxStatOK || !value) { return kOfxStatFailed; }
       const std::string before(value);
-      if (gParamHost->paramSetValue(parameter, "vendor.unknown") != kOfxStatErrValue ||
+      const auto rejected = selected == "strchoice_hold" || selected == "strchoice_automated_dependency"
+          ? kOfxStatErrUnsupported : kOfxStatErrValue;
+      if (gParamHost->paramSetValue(parameter, "vendor.unknown") != rejected ||
           gParamHost->paramGetValue(parameter, &value) != kOfxStatOK || !value || before != value) { return kOfxStatFailed; }
-    } else if (operation == kOfxImageEffectActionRender && !applyDiscreteGain(handle, in, "mode", true)) { return kOfxStatFailed; }
+    } else if (operation == kOfxImageEffectActionRender) {
+      bool readChoice = true;
+      if (selected == "strchoice_changed_domain") {
+        OfxParamSetHandle params = nullptr;
+        OfxParamHandle swap = nullptr;
+        double time = 0.0;
+        int enabled = 0;
+        if (gEffectHost->getParamSet((OfxImageEffectHandle)handle, &params) != kOfxStatOK ||
+            gParamHost->paramGetHandle(params, "swapMode", &swap, nullptr) != kOfxStatOK ||
+            gPropHost->propGetDouble(in, kOfxPropTime, 0, &time) != kOfxStatOK ||
+            gParamHost->paramGetValueAtTime(swap, time, &enabled) != kOfxStatOK) { return kOfxStatFailed; }
+        readChoice = enabled != 0;
+      }
+      if (readChoice && !applyDiscreteGain(handle, in, "mode", true)) { return kOfxStatFailed; }
+    }
   }
   if ((selected == "choice" || selected.find("strchoice") == 0) && result == kOfxStatOK) {
     if (operation == kOfxImageEffectActionDescribeInContext) {
@@ -4075,13 +5022,33 @@ OfxStatus probeAction(const char* action, const void* handle,
       gPropHost->propSetDouble(props, kOfxParamPropMin, 0, -std::numeric_limits<double>::max());
       gPropHost->propSetDouble(props, kOfxParamPropMax, 0, std::numeric_limits<double>::max());
       gPropHost->propSetInt(props, kOfxParamPropAnimates, 0, 0);
-    } else if (operation == kOfxImageEffectActionRender &&
+    } else if (operation == kOfxImageEffectActionRender && selected != "strchoice_hold" && !strChoiceDependencyMode(selected) &&
                (!staticCalculus(handle, in) || !staticQueries(handle, in, selected != "choice"))) { return kOfxStatFailed; }
   }
   return result;
 }
+// Only a resident instance reaches Destroy. Discovery and Describe must not
+// arm the artificial delay. Static destruction exercises real module release.
+struct LibraryReleaseDelay {
+  std::chrono::milliseconds duration{0};
+
+  void arm() {
+    if (const char* value = std::getenv("MONDRIAN_OPENFX_FIXTURE_LIBRARY_RELEASE_MS")) {
+      char* end = nullptr;
+      const long millis = std::strtol(value, &end, 10);
+      if (end != value && *end == '\0' && millis > 0 && millis <= 1000) {
+        duration = std::chrono::milliseconds(millis);
+      }
+    }
+  }
+
+  ~LibraryReleaseDelay() { std::this_thread::sleep_for(duration); }
+};
+
 OfxStatus probe(const char* action, const void* handle,
                 OfxPropertySetHandle in, OfxPropertySetHandle out) {
+  static LibraryReleaseDelay libraryRelease;
+  if (std::strcmp(action, kOfxActionDestroyInstance) == 0) { libraryRelease.arm(); }
   const char* observed = nullptr;
   for (const char* known : {kOfxActionLoad, kOfxActionDescribe,
        kOfxImageEffectActionDescribeInContext, kOfxActionUnload, kOfxImageEffectActionRender}) {
@@ -4095,6 +5062,11 @@ OfxStatus probe(const char* action, const void* handle,
         (angleMode(mode()) && std::strcmp(action, kOfxActionDestroyInstance) == 0)) { observed = action; }
   }
   if (choiceHoldMode(mode()) && std::strcmp(action, kOfxActionCreateInstance) == 0) { observed = action; }
+  if (mode() == "strchoice_runtime_domain" &&
+      (std::strcmp(action, kOfxActionCreateInstance) == 0 ||
+       std::strcmp(action, kOfxActionDestroyInstance) == 0)) { observed = action; }
+  if (mode() == "identity_time" &&
+      (std::strcmp(action, kOfxActionCreateInstance) == 0 || std::strcmp(action, kOfxActionDestroyInstance) == 0)) { observed = action; }
   // These Describe-only modes must prove that Create was never entered. Keep
   // existing modes' receipt sequences unchanged.
   if (temporalClipAdmissionMode(mode()) && std::strcmp(action, kOfxActionCreateInstance) == 0) {
@@ -4132,6 +5104,14 @@ OfxStatus probe(const char* action, const void* handle,
     observed = std::strcmp(action, kOfxImageEffectActionGetClipPreferences) == 0 ||
         std::strcmp(action, kOfxImageEffectActionRender) == 0 ||
         std::strcmp(action, kOfxActionDestroyInstance) == 0 ? action : nullptr;
+  }
+  if (mode().compare(0, 13, "render_purge_") == 0) {
+    observed = nullptr;
+    for (const char* known : {kOfxActionCreateInstance, kOfxImageEffectActionBeginSequenceRender,
+         kOfxImageEffectActionRender, kOfxImageEffectActionEndSequenceRender,
+         kOfxActionPurgeCaches, kOfxActionDestroyInstance}) {
+      if (std::strcmp(action, known) == 0) { observed = known; break; }
+    }
   }
   const char* directory = std::getenv("MONDRIAN_OPENFX_DESCRIBE_ACTION_RECEIPT_DIRECTORY");
   const bool observing = directory && *directory;

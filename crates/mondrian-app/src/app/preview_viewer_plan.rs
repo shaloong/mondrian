@@ -38,6 +38,11 @@ pub(crate) enum ResolvedPreviewElement {
         prepared_route: Box<PreparedHeterogeneousEffectRoute>,
     },
     Adjustment(TimelineAdjustmentLayer),
+    RegisteredTransition {
+        plan: Box<mondrian_renderer::TimelineRegisteredTransitionPlan>,
+        node: mondrian_renderer::PreparedVisualFrameNodeId,
+        sources: super::preview_processor_sources::PreviewProcessorSourceWork,
+    },
     Media {
         frame: MediaPreviewFrame,
         opacity: f32,
@@ -72,37 +77,40 @@ pub(crate) enum ResolvedPreviewTransitionInput {
     },
 }
 
+/// Borrow the decoded inputs that are already pinned by this evaluation.
+pub(crate) fn resolved_preview_media_frames(
+    elements: &[ResolvedPreviewElement],
+) -> impl Iterator<Item = &MediaPreviewFrame> + Clone {
+    fn transition(input: &ResolvedPreviewTransitionInput) -> Option<&MediaPreviewFrame> {
+        match input {
+            ResolvedPreviewTransitionInput::Media { frame, .. } => Some(frame),
+            ResolvedPreviewTransitionInput::Transparent
+            | ResolvedPreviewTransitionInput::SolidColor(_)
+            | ResolvedPreviewTransitionInput::HeterogeneousSolidColor { .. } => None,
+        }
+    }
+    elements
+        .iter()
+        .flat_map(|element| match element {
+            ResolvedPreviewElement::Media { frame, .. } => [Some(frame), None],
+            ResolvedPreviewElement::CrossDissolve { left, right, .. } => {
+                [transition(left), transition(right)]
+            }
+            ResolvedPreviewElement::SolidColor(_)
+            | ResolvedPreviewElement::HeterogeneousSolidColor { .. }
+            | ResolvedPreviewElement::RegisteredTransition { .. }
+            | ResolvedPreviewElement::Adjustment(_) => [None, None],
+        })
+        .flatten()
+}
+
 /// Retain physical Store leases and any Current protection for one Viewer candidate.
 pub(crate) fn resolved_preview_media_residency(
     elements: &[ResolvedPreviewElement],
 ) -> Vec<PreviewMediaResidencyGuard> {
-    let mut protections = Vec::new();
-    for element in elements {
-        match element {
-            ResolvedPreviewElement::Media { frame, .. } => {
-                protections.extend(frame.residency_guard());
-            }
-            ResolvedPreviewElement::CrossDissolve { left, right, .. } => {
-                protections.extend(transition_input_residency(left));
-                protections.extend(transition_input_residency(right));
-            }
-            ResolvedPreviewElement::SolidColor(_)
-            | ResolvedPreviewElement::HeterogeneousSolidColor { .. }
-            | ResolvedPreviewElement::Adjustment(_) => {}
-        }
-    }
-    protections
-}
-
-fn transition_input_residency(
-    input: &ResolvedPreviewTransitionInput,
-) -> Option<PreviewMediaResidencyGuard> {
-    match input {
-        ResolvedPreviewTransitionInput::Media { frame, .. } => frame.residency_guard(),
-        ResolvedPreviewTransitionInput::Transparent
-        | ResolvedPreviewTransitionInput::SolidColor(_)
-        | ResolvedPreviewTransitionInput::HeterogeneousSolidColor { .. } => None,
-    }
+    resolved_preview_media_frames(elements)
+        .filter_map(MediaPreviewFrame::residency_guard)
+        .collect()
 }
 
 /// Pure Viewer lowering result before any CPU-prefix work is scheduled.
@@ -110,6 +118,10 @@ fn transition_input_residency(
 /// `Ordinary` retains the existing full-GPU path. `Heterogeneous` carries an
 /// immutable renderer batch request plus address metadata; no CPU pixels are
 /// executed and no move-only completion exists at this planning seam.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The transient frame plan moves once. Avoid allocating another box on every heterogeneous preview frame."
+)]
 pub(crate) enum PreparedPreviewViewerGpuLayers {
     Ordinary {
         layers: Vec<ViewerGpuExecutionLayer>,
@@ -123,11 +135,12 @@ pub(crate) enum PreparedPreviewViewerGpuLayers {
 
 /// Immutable address binding retained until a CPU completion can be paired
 /// with its exact GPU continuation request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct PreviewHeterogeneousGpuContinuationMetadata {
     address: u32,
     graph_fingerprint: [u8; 32],
     frame_extent: EffectFrameExtent,
+    source_to_output: [f32; 6],
     frame_seed: i64,
     working_color_space: WorkingColorSpace,
 }
@@ -136,6 +149,17 @@ impl PreviewHeterogeneousGpuContinuationMetadata {
     /// Address shared by the CPU batch and Viewer layer placeholder.
     pub(crate) const fn address(self) -> u32 {
         self.address
+    }
+
+    pub(crate) fn layer_projection(
+        self,
+        output_extent: [u32; 2],
+    ) -> Option<super::preview_viewer_overlay::OpenFxViewerLayerProjection> {
+        super::preview_viewer_overlay::OpenFxViewerLayerProjection::new(
+            [self.frame_extent.width(), self.frame_extent.height()],
+            self.source_to_output,
+            output_extent,
+        )
     }
 
     /// Build the exact renderer continuation binding after the CPU prefix
@@ -170,10 +194,15 @@ pub(crate) enum PreviewViewerGpuLayerPreparationError {
     IdentityGpuPlanUnavailable,
     #[error("heterogeneous CPU-working source address space is exhausted")]
     AddressSpaceExhausted,
-    #[error("heterogeneous source input {address} has no CPU working payload")]
-    MissingCpuWorkingPayload { address: u32 },
+    #[error("heterogeneous source input {address} has no CPU-addressable color payload")]
+    MissingCpuAddressablePayload { address: u32 },
     #[error("heterogeneous source input {address} has no pre-materialization route")]
     MissingPreparedRoute { address: u32 },
+    #[error("heterogeneous source input {address} does not fit the prepared route: {source}")]
+    SourceExtent {
+        address: u32,
+        source: mondrian_effects::PreparedHeterogeneousEffectWorkError,
+    },
     #[error("heterogeneous CPU-prefix batch is invalid: {0}")]
     InvalidCpuPrefixBatch(#[from] HeterogeneousCpuPrefixBatchError),
 }
@@ -246,6 +275,15 @@ pub(crate) fn viewer_preview_cache_key_for_resolved_plan(
                 hash_transition_input(left, &mut builder);
                 hash_transition_input(right, &mut builder);
                 progress.to_bits().hash(&mut builder);
+            }
+            ResolvedPreviewElement::RegisteredTransition { plan, node, sources } => {
+                4u8.hash(&mut builder);
+                plan.evaluator().definition_key().hash(&mut builder);
+                plan.evaluator().binding().revision().hash(&mut builder);
+                plan.sequence_time().hash(&mut builder);
+                plan.frame_seed().hash(&mut builder);
+                plan.parameters().to_string().hash(&mut builder);
+                sources.hash_frozen_node_sources(*node, &mut builder);
             }
         }
     }
@@ -345,6 +383,9 @@ pub(crate) fn viewer_preview_plan_allows_cross_call_reuse(
     }
 
     elements.iter().all(|element| match element {
+        // Like custom Clip processors requiring an input service, arbitrary
+        // invocation-time dependencies do not admit cross-call output reuse.
+        ResolvedPreviewElement::RegisteredTransition { .. } => false,
         ResolvedPreviewElement::SolidColor(layer) => graph_reusable(&layer.effect_graph),
         ResolvedPreviewElement::HeterogeneousSolidColor { layer, .. } => {
             graph_reusable(&layer.effect_graph)
@@ -368,6 +409,9 @@ pub(crate) fn gpu_composite_layers_for_resolved_with_session(
     let mut has_composited_layer = false;
     for element in resolved {
         match element {
+            ResolvedPreviewElement::RegisteredTransition { .. } => {
+                return Err(GpuCompositingBlockerReason::EffectRequiresCpu);
+            }
             ResolvedPreviewElement::Media {
                 frame,
                 opacity,
@@ -495,6 +539,11 @@ pub(crate) fn prepare_gpu_composite_layers_with_heterogeneous_effects(
     let mut has_composited_layer = false;
     for element in resolved {
         match element {
+            ResolvedPreviewElement::RegisteredTransition { .. } => {
+                return Err(PreviewViewerGpuLayerPreparationError::Compositing {
+                    reason: GpuCompositingBlockerReason::EffectRequiresCpu,
+                });
+            }
             ResolvedPreviewElement::Media {
                 frame,
                 opacity,
@@ -672,26 +721,42 @@ impl<'a> HeterogeneousPreviewLayerBuilder<'a> {
 
         let address = u32::try_from(self.items.len())
             .map_err(|_| PreviewViewerGpuLayerPreparationError::AddressSpaceExhausted)?;
-        let input = frame
-            .working_payload()
-            .ok_or(PreviewViewerGpuLayerPreparationError::MissingCpuWorkingPayload { address })?;
         let route = prepared_effect_route
             .and_then(|route| route.heterogeneous())
             .cloned()
-            .ok_or(PreviewViewerGpuLayerPreparationError::MissingPreparedRoute { address })?;
-        let descriptor = input.descriptor();
+            .ok_or(PreviewViewerGpuLayerPreparationError::MissingPreparedRoute { address })?
+            .bind_source_extent(EffectFrameExtent::new(frame.width(), frame.height()))
+            .map_err(
+                |source| PreviewViewerGpuLayerPreparationError::SourceExtent { address, source },
+            )?;
         let identity_effect_plan = self.identity_effect_plan()?;
-        self.items.push(HeterogeneousCpuPrefixBatchItem::new(
-            address,
-            route,
-            input,
-            self.working_color_space,
-            frame_seed,
-        ));
+        let item = if let Some(input) = frame.working_payload() {
+            HeterogeneousCpuPrefixBatchItem::new(
+                address,
+                route,
+                input,
+                self.working_color_space,
+                frame_seed,
+            )
+        } else {
+            let input = frame.prepared_cpu_source().ok_or(
+                PreviewViewerGpuLayerPreparationError::MissingCpuAddressablePayload { address },
+            )?;
+            HeterogeneousCpuPrefixBatchItem::new_prepared_source(
+                address,
+                route,
+                input,
+                self.working_color_space,
+                frame_seed,
+            )
+        };
+        let frame_extent = item.frame_extent();
+        self.items.push(item);
         self.continuations.push(PreviewHeterogeneousGpuContinuationMetadata {
             address,
             graph_fingerprint: effect_graph.semantic_fingerprint(),
-            frame_extent: EffectFrameExtent::new(descriptor.width, descriptor.height),
+            frame_extent,
+            source_to_output: transform,
             frame_seed,
             working_color_space: self.working_color_space,
         });
@@ -737,6 +802,7 @@ impl<'a> HeterogeneousPreviewLayerBuilder<'a> {
             address,
             graph_fingerprint: layer.effect_graph.semantic_fingerprint(),
             frame_extent,
+            source_to_output: layer.transform,
             frame_seed: layer.frame_seed,
             working_color_space: self.working_color_space,
         });
@@ -1016,6 +1082,7 @@ fn resolved_element_is_degraded(element: &ResolvedPreviewElement) -> bool {
         }
         ResolvedPreviewElement::SolidColor(_)
         | ResolvedPreviewElement::HeterogeneousSolidColor { .. }
+        | ResolvedPreviewElement::RegisteredTransition { .. }
         | ResolvedPreviewElement::Adjustment(_) => false,
     }
 }
@@ -1046,6 +1113,7 @@ pub(crate) fn resolved_preview_decode_execution(
             }
             ResolvedPreviewElement::SolidColor(_)
             | ResolvedPreviewElement::HeterogeneousSolidColor { .. }
+            | ResolvedPreviewElement::RegisteredTransition { .. }
             | ResolvedPreviewElement::Adjustment(_) => {}
         }
     }
@@ -1115,6 +1183,7 @@ mod heterogeneous_tests {
             let resolved = [
                 ordinary_solid(Arc::clone(&graph), 3),
                 ResolvedPreviewElement::Adjustment(TimelineAdjustmentLayer {
+                    processor_input_plan: None,
                     effect_graph: Arc::clone(&graph),
                     opacity: 0.5,
                     blend_policy: policy,
@@ -1378,7 +1447,23 @@ mod heterogeneous_tests {
     #[test]
     fn tracer_media_produces_an_addressed_cpu_request_and_gpu_binding_metadata() {
         let graph = tracer_graph();
-        let resolved = [media(Arc::clone(&graph), 7)];
+        let mut resolved = [media(Arc::clone(&graph), 7)];
+        let ResolvedPreviewElement::Media { transform, prepared_effect_route, .. } =
+            &mut resolved[0]
+        else {
+            panic!("expected media fixture");
+        };
+        *transform = [0.5, 0.0, 6.0, 0.0, 0.75, 8.0];
+        // The decoder may deliver a source raster independent of the canvas.
+        let planned = PreparedHeterogeneousEffectRoute::prepare(
+            Arc::clone(&graph),
+            EffectFrameExtent::new(WIDTH + 1, HEIGHT + 1),
+            cpu_grant().graph_execution(),
+        )
+        .unwrap();
+        *prepared_effect_route = Some(Box::new(
+            mondrian_renderer::PreparedTimelinePreviewEffectRoute::Heterogeneous(planned),
+        ));
         let prepared = prepare_gpu_composite_layers_with_heterogeneous_effects(
             &resolved,
             WORKING_SPACE,
@@ -1398,6 +1483,10 @@ mod heterogeneous_tests {
         assert_eq!(cpu_prefix.items()[0].address(), 0);
         assert_eq!(continuations.len(), 1);
         assert_eq!(continuations[0].address(), 0);
+        assert_eq!(
+            continuations[0].source_to_output,
+            [0.5, 0.0, 6.0, 0.0, 0.75, 8.0]
+        );
         let gpu = continuations[0].gpu_continuation_request(
             41,
             HeterogeneousGpuResourceGrant::new(1 << 20, 1 << 20, 64, 0),
@@ -1444,8 +1533,10 @@ mod heterogeneous_tests {
         };
 
         assert_eq!(cpu_prefix.items().len(), 1);
-        assert_eq!(cpu_prefix.items()[0].descriptor().width, WIDTH);
-        assert_eq!(cpu_prefix.items()[0].descriptor().height, HEIGHT);
+        assert_eq!(
+            cpu_prefix.items()[0].frame_extent(),
+            EffectFrameExtent::new(WIDTH, HEIGHT)
+        );
         assert_eq!(
             continuations[0].frame_extent,
             EffectFrameExtent::new(WIDTH, HEIGHT)

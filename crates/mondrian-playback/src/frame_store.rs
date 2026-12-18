@@ -1594,6 +1594,12 @@ where
         Some(result)
     }
 
+    /// Remove the entry for a retired Viewer attempt. External allocation
+    /// leases, if any, remain owned and charged until their holders drop them.
+    pub fn forget_viewer_frame(&mut self, key: &VK) {
+        self.viewer.remove_entry(key);
+    }
+
     /// Consume exactly one completed result; detached owners remain charged.
     pub fn detach_owned_viewer_frame(&mut self, key: &VK) -> Option<(V, ViewerFrameResourceLease)> {
         self.viewer.entries.get(key)?.viewer_resource.as_ref()?;

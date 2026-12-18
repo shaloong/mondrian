@@ -146,7 +146,7 @@ impl AppState {
                     .as_ref()
                     .ok_or_else(|| clap_unavailable("native CLAP helper is unavailable"))?;
                 let processor = catalog
-                    .create_instance(
+                    .create_instance_with_port_configuration(
                         &payload.plugin_id,
                         AudioRenderContract {
                             sample_rate: self.audio_sample_rate,
@@ -158,6 +158,7 @@ impl AppState {
                             compensation_delay_scratch_budget_bytes: AudioRenderContract::DEFAULT_COMPENSATION_DELAY_SCRATCH_BUDGET_BYTES,
                         },
                         None,
+                        payload.audio_port_configuration,
                     )
                     .map_err(|error| clap_unavailable(error.to_string()))?;
                 self.edit_audio_processor_rack(AudioProcessorRackEditRequest {
@@ -212,6 +213,12 @@ impl AppState {
             AudioProductAction::EditChannelStrip(request) => self.edit_audio_channel_strip(request),
             AudioProductAction::EditRouting(request) => self.edit_audio_routing(request),
         }
+    }
+
+    pub(crate) fn clap_catalog_for_preset_query(
+        &self,
+    ) -> Option<std::sync::Arc<mondrian_audio::InstalledClapAudioProcessorSpecResolver>> {
+        self.clap_catalog.clone()
     }
 
     /// Session-visible CLAP definitions for Inspector and Mixer insertion menus.
@@ -314,7 +321,10 @@ impl AppState {
             .find(|processor| processor.id == payload.processor_id)
             .ok_or_else(|| clap_unavailable("目标 CLAP 处理器不存在"))?
             .clone();
-        let AudioProcessorDefinitionRef::Clap { plugin_id, .. } = &old.definition else {
+        let AudioProcessorDefinitionRef::Clap {
+            plugin_id, audio_port_config, binary_sha256, ..
+        } = &old.definition
+        else {
             return Err(clap_unavailable("只能重新绑定 CLAP 处理器"));
         };
         let channel_layout = sequence.settings.audio_channel_layout;
@@ -322,8 +332,11 @@ impl AppState {
             .clap_catalog
             .as_ref()
             .ok_or_else(|| clap_unavailable("native CLAP helper is unavailable"))?;
+        let selection = audio_port_config.zip(*binary_sha256).map(|(id, binary_sha256)| {
+            mondrian_timeline::audio::ClapAudioPortConfigurationSelection { id, binary_sha256 }
+        });
         let candidate = catalog
-            .create_instance(
+            .create_instance_with_port_configuration(
                 plugin_id,
                 AudioRenderContract {
                     sample_rate: self.audio_sample_rate,
@@ -338,6 +351,7 @@ impl AppState {
                         AudioRenderContract::DEFAULT_COMPENSATION_DELAY_SCRATCH_BUDGET_BYTES,
                 },
                 old.opaque_state.as_ref().map(|state| state.iter().copied().collect()),
+                selection,
             )
             .map_err(|error| clap_unavailable(error.to_string()))?;
         if old.parameters.len() != candidate.parameters.len()
@@ -1281,6 +1295,7 @@ mod tests {
             AudioProcessorInsertClapPayload {
                 address,
                 plugin_id: "invalid.plugin".to_owned(),
+                audio_port_configuration: None,
                 placement: AudioProcessorRackPlacement::End,
             },
         ));
@@ -1308,6 +1323,7 @@ mod tests {
         processor.definition = AudioProcessorDefinitionRef::Clap {
             plugin_id: "org.example.gain".to_owned(),
             schema_version: 1,
+            audio_port_config: None,
             binary_sha256: None,
         };
         let processor_id = processor.id;
@@ -1332,6 +1348,7 @@ mod tests {
                 new_definition: AudioProcessorDefinitionRef::Clap {
                     plugin_id: "org.example.gain".to_owned(),
                     schema_version: 1,
+                    audio_port_config: None,
                     binary_sha256: Some([7; 32]),
                 },
             },
@@ -1378,6 +1395,7 @@ mod tests {
                     AudioProcessorInsertClapPayload {
                         address,
                         plugin_id: plugins[0].plugin_id.clone(),
+                        audio_port_configuration: None,
                         placement: AudioProcessorRackPlacement::End,
                     },
                 ))

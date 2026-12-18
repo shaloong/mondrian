@@ -4,7 +4,9 @@
 //! share executable discovery while retaining independent protocols,
 //! lifecycles, cancellation, and evidence.
 
+use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 #[derive(Debug, thiserror::Error)]
@@ -34,11 +36,82 @@ pub(crate) enum PackagedWorkerDiscoveryError {
     },
 }
 
+const AUDIO_WORKER: &str = "mondrian-audio-worker";
+const OPENFX_WORKER: &str = "mondrian-openfx-worker";
+
+fn worker_sibling(product: &Path, name: &str) -> PathBuf {
+    product.with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+}
+
+pub(super) fn select_native_audio_worker(product: PathBuf) -> PathBuf {
+    select_plugin_worker(product, AUDIO_WORKER)
+}
+
+fn select_plugin_worker(product: PathBuf, name: &str) -> PathBuf {
+    let worker = worker_sibling(&product, name);
+    if worker.is_file() {
+        worker
+    } else {
+        // Cargo can build only the editor executable. Its private modes
+        // call the same dispatcher and preserve standalone development runs.
+        tracing::debug!(?worker, "plugin worker absent in standalone build");
+        product
+    }
+}
+
+/// Packaging requires both companions even though standalone builds can
+/// dispatch their private commands through the editor.
+pub fn verify_plugin_workers() -> io::Result<()> {
+    let product = std::env::current_exe()?;
+    // A successful exit alone also accepts swapped or obsolete companions.
+    // Check the processing wire here. Session handshakes still own negotiation.
+    for (name, version) in [
+        (
+            AUDIO_WORKER,
+            mondrian_audio::AUDIO_PROCESSOR_PROTOCOL_VERSION,
+        ),
+        (
+            OPENFX_WORKER,
+            u32::from(crate::openfx_host::OPENFX_RESIDENT_PROTOCOL_VERSION),
+        ),
+    ] {
+        let path = worker_sibling(&product, name);
+        let expected = format!("{name}/{version}");
+        let output = mondrian_media::run_supervised_command(
+            Command::new(&path).args(["--verify-runtime", "--worker"]),
+            None,
+            mondrian_media::SupervisedProcessPolicy {
+                deadline: Some(std::time::Instant::now() + Duration::from_secs(30)),
+                stdout: mondrian_media::SupervisedStreamCapture::Head {
+                    limit_bytes: 128,
+                    reject_excess: true,
+                },
+                ..Default::default()
+            },
+            &mondrian_core::ExecutionCancellationToken::new(),
+        )
+        .map_err(|error| io::Error::other(format!("cannot verify {}: {error}", path.display())))?;
+        if !output.status.success() || output.stdout != expected.as_bytes() {
+            return Err(io::Error::other(format!(
+                "{} returned {} with {:?}, expected {expected}",
+                path.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Maximum product time admitted for one physical media Probe Helper.
 pub(crate) const MEDIA_PROBE_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub(super) fn discover_openfx_worker() -> Result<PathBuf, PackagedWorkerDiscoveryError> {
-    let path = discover_required_packaged_app_worker("MONDRIAN_OPENFX_WORKER_PATH", "OpenFX")?;
+    let path = discover_required_packaged_app_worker(
+        "MONDRIAN_OPENFX_WORKER_PATH",
+        "OpenFX",
+        Some(OPENFX_WORKER),
+    )?;
     if !path.is_absolute() {
         return Err(PackagedWorkerDiscoveryError::ConfiguredPathRelative {
             purpose: "OpenFX",
@@ -52,7 +125,11 @@ pub(crate) fn discover_preview_demux_worker() -> Result<PathBuf, PackagedWorkerD
     if let Some(path) = mondrian_media::qualified_media_helper_path() {
         return Ok(path);
     }
-    discover_required_packaged_app_worker("MONDRIAN_PREVIEW_DEMUX_WORKER_PATH", "Preview demux")
+    discover_required_packaged_app_worker(
+        "MONDRIAN_PREVIEW_DEMUX_WORKER_PATH",
+        "Preview demux",
+        None,
+    )
 }
 
 pub(crate) fn discover_media_probe_worker() -> Option<PathBuf> {
@@ -93,7 +170,10 @@ fn discover_packaged_app_worker(override_environment: &str, purpose: &str) -> Op
 fn discover_required_packaged_app_worker(
     override_environment: &str,
     purpose: &'static str,
+    companion: Option<&str>,
 ) -> Result<PathBuf, PackagedWorkerDiscoveryError> {
+    // An explicitly qualified image or configured helper is an exact path.
+    // Only default product discovery may substitute an installed sibling.
     if let Some(path) = mondrian_media::qualified_media_helper_path() {
         return Ok(path);
     }
@@ -105,10 +185,14 @@ fn discover_required_packaged_app_worker(
             .ok_or(PackagedWorkerDiscoveryError::ConfiguredPathMissing { purpose, path });
     }
 
+    let select = |product| match companion {
+        Some(name) => select_plugin_worker(product, name),
+        None => product,
+    };
     let current = std::env::current_exe()
         .map_err(|source| PackagedWorkerDiscoveryError::CurrentExecutable { purpose, source })?;
     if current.file_stem().is_some_and(|name| name.eq_ignore_ascii_case("mondrian")) {
-        return Ok(current);
+        return Ok(select(current));
     }
 
     let Some(directory) = current.parent() else {
@@ -119,7 +203,7 @@ fn discover_required_packaged_app_worker(
     };
     let profile_directory = executable_profile_directory(directory);
     let candidate = profile_directory.join(format!("mondrian{}", std::env::consts::EXE_SUFFIX));
-    candidate.is_file().then_some(candidate).ok_or(
+    candidate.is_file().then(|| select(candidate)).ok_or(
         PackagedWorkerDiscoveryError::ProductExecutableMissing {
             purpose,
             current_executable: current,
@@ -138,6 +222,36 @@ fn executable_profile_directory(directory: &Path) -> &Path {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_audio_worker_uses_the_installed_sibling_when_present() {
+        let directory = tempfile::tempdir().expect("temporary installation directory");
+        let product = directory.path().join(format!("mondrian{}", std::env::consts::EXE_SUFFIX));
+        let expected = directory.path().join(format!(
+            "mondrian-audio-worker{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        assert_eq!(select_native_audio_worker(product.clone()), product);
+        std::fs::File::create(&expected).expect("installed worker fixture");
+        assert_eq!(select_native_audio_worker(product), expected);
+    }
+
+    #[test]
+    fn openfx_worker_does_not_select_the_audio_companion() {
+        let directory = tempfile::tempdir().unwrap();
+        let product = directory.path().join(format!("mondrian{}", std::env::consts::EXE_SUFFIX));
+        std::fs::File::create(worker_sibling(&product, AUDIO_WORKER)).unwrap();
+        assert_eq!(
+            select_plugin_worker(product.clone(), OPENFX_WORKER),
+            product
+        );
+        let expected = directory.path().join(format!(
+            "mondrian-openfx-worker{}",
+            std::env::consts::EXE_SUFFIX
+        ));
+        std::fs::File::create(&expected).unwrap();
+        assert_eq!(select_plugin_worker(product, OPENFX_WORKER), expected);
+    }
 
     #[test]
     fn cargo_test_and_example_directories_share_the_product_profile_root() {
@@ -175,7 +289,8 @@ mod tests {
         // SAFETY: this unique variable is not observed by another test or any
         // production module.
         unsafe { std::env::set_var(&variable, "definitely/missing/mondrian-worker") };
-        let result = discover_required_packaged_app_worker(&variable, "test worker");
+        let result =
+            discover_required_packaged_app_worker(&variable, "test worker", Some(OPENFX_WORKER));
         // SAFETY: restore the unique process environment key after the test.
         unsafe { std::env::remove_var(variable) };
 

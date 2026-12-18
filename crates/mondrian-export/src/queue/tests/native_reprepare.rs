@@ -8,9 +8,9 @@ use mondrian_audio::{
     DiscoveredVst3AudioProcessorSpecResolver, IsolatedAudioProcessorResolver,
 };
 use mondrian_timeline::audio::{
-    AudioChannelStrip, AudioChannelStripOutputPort, AudioProcessorSidechainRoute,
-    AudioProgramOutput, AudioRoute, AudioRouteDestination, AudioRouteSource,
-    ProgramOutputMainSource,
+    AudioChannelStrip, AudioChannelStripOutputPort, AudioProcessorOutputPort,
+    AudioProcessorSidechainRoute, AudioProgramOutput, AudioRoute, AudioRouteDestination,
+    AudioRouteSource, ProgramOutputMainSource,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,9 +33,63 @@ fn production_queue_clap_reverse_input_width_reprepare_publishes_complete_mono_d
 }
 
 #[test]
+#[ignore = "owned CLAP mode22 restarts on every activation before publication"]
+fn production_queue_clap_repeated_first_window_restart_refuses_publication() {
+    qualify(22, true, Output::Primary);
+}
+
+#[test]
 #[ignore = "current Product, owned CLAP mode21, FFmpeg libx264/PCM24; four successive installs"]
 fn production_queue_clap_repeated_width_reprepare_preserves_every_published_sample() {
     qualify(21, true, Output::Primary);
+}
+
+#[test]
+#[ignore = "normal Product, owned CLAP mode32, FFmpeg libx264/PCM24; actual auxiliary output width changes"]
+fn production_queue_clap_repeated_output_width_reprepare_publishes_every_sample() {
+    qualify(32, true, Output::Primary);
+}
+
+#[test]
+#[ignore = "normal Product, owned CLAP mode34, FFmpeg PCM24; auxiliary insert/remove with original route by ID"]
+fn production_queue_clap_output_topology_reprepare_publishes_two_stems() {
+    qualify(34, true, Output::Stems);
+}
+
+#[test]
+#[ignore = "normal Product and owned CLAP mode37; auxiliary input topology and sidechain PCM"]
+fn production_queue_clap_input_topology_reprepare_publishes_two_stems() {
+    qualify(37, true, Output::Stems);
+}
+
+#[test]
+#[ignore = "normal Product and owned CLAP mode41; inactive HostAudioPorts LIST callback"]
+fn production_queue_clap_input_rescan_preserves_two_stems() {
+    qualify(41, true, Output::Stems);
+}
+
+#[test]
+#[ignore = "normal Product and owned CLAP mode46; inactive FLAGS and IN_PLACE_PAIR rescan"]
+fn production_queue_clap_buffer_hint_rescan_preserves_two_stems() {
+    qualify(46, true, Output::Stems);
+}
+
+#[test]
+#[ignore = "normal Product and owned CLAP mode48; inactive FLAGS rescan removes Main input role"]
+fn production_queue_clap_main_role_rescan_refuses_publication() {
+    qualify(48, true, Output::Primary);
+}
+
+#[test]
+#[ignore = "normal Product and owned CLAP mode39; stops when the sidechain target disappears"]
+fn production_queue_clap_removed_routed_input_refuses_publication() {
+    qualify(39, true, Output::Primary);
+}
+
+#[test]
+#[ignore = "normal Product and owned CLAP mode36; stops when the original route loses its auxiliary port"]
+fn production_queue_clap_removed_routed_output_refuses_publication() {
+    qualify(36, true, Output::Primary);
 }
 
 #[test]
@@ -57,6 +111,43 @@ fn production_queue_vst3_priming_reprepare_preserves_complete_pdc_pcm() {
 }
 
 #[test]
+#[ignore = "current Product, VST3 sidechain fixture and FFmpeg PCM24"]
+fn production_queue_vst3_first_process_latency_notice_preserves_complete_pcm() {
+    // Replacing the component repeats its first-process notification forever.
+    qualify(31, false, Output::Stems);
+}
+
+#[test]
+#[ignore = "current Product and VST3 cold-state sidechain notification; two complete PDC stems"]
+fn production_queue_vst3_cold_state_notice_publishes_two_stems() {
+    qualify(19, false, Output::Stems);
+}
+
+#[test]
+#[ignore = "current Product and VST3 sidechain with negotiable I/O restart; two complete PDC stems"]
+fn production_queue_vst3_io_restart_preserves_the_stereo_routes() {
+    qualify(14, false, Output::Stems);
+}
+
+#[test]
+#[ignore = "current Product and VST3 AUX width restart, FFmpeg PCM24"]
+fn production_queue_vst3_io_restart_replaces_aux_width_and_publishes_two_stems() {
+    qualify(21, false, Output::Stems);
+}
+
+#[test]
+#[ignore = "current Product and VST3 mode24, FFmpeg PCM24"]
+fn production_queue_vst3_io_restart_widens_aux_input_and_output_in_mono_session() {
+    qualify(24, false, Output::Stems);
+}
+
+#[test]
+#[ignore = "current Product and VST3 sidechain with incompatible I/O restart"]
+fn production_queue_vst3_io_restart_refuses_incompatible_routes() {
+    qualify(15, false, Output::Stems);
+}
+
+#[test]
 #[ignore = "current Product, owned CLAP mode19, scoped process TEMP; two complete native stems"]
 fn production_queue_clap_input_width_reprepare_publishes_two_stems() {
     qualify(19, true, Output::Stems);
@@ -72,6 +163,18 @@ fn production_queue_clap_reverse_width_reprepare_publishes_two_stems() {
 #[ignore = "current Product and owned CLAP mode21; four installs in each of two stems"]
 fn production_queue_clap_repeated_width_reprepare_publishes_two_stems() {
     qualify(21, true, Output::Stems);
+}
+
+#[test]
+#[ignore = "normal Product and owned CLAP mode32; forward and reverse output width changes in two routed stems"]
+fn production_queue_clap_output_width_reprepare_publishes_two_stems() {
+    qualify(32, true, Output::Stems);
+}
+
+#[test]
+#[ignore = "normal Product and owned CLAP mode32; output-width overlap does not fit the original stem grant"]
+fn production_queue_clap_output_width_refusal_leaves_no_stems() {
+    qualify(32, true, Output::TightStems);
 }
 
 #[test]
@@ -105,9 +208,47 @@ fn input_sample(frame: usize) -> [f32; 2] {
     ]
 }
 
+const RATE: u32 = 48_000;
+
 fn qualify(mode: u8, clap: bool, output_kind: Output) {
     assert!(ffmpeg_is_available_for_test());
     let stems = output_kind != Output::Primary;
+    let removed_port = match (clap, mode) {
+        (true, 36) => Some("native restart removed routed processor output clap.audio-output.11"),
+        (true, 39) => Some("native restart removed routed processor input clap.audio-input.11"),
+        _ => None,
+    };
+    let incompatible_routes = matches!((clap, mode), (true, 48) | (false, 15));
+    let restart_loop = clap && mode == 22;
+    let expects_failure = output_kind == Output::TightStems
+        || restart_loop
+        || (clap && mode == 8)
+        || removed_port.is_some()
+        || incompatible_routes;
+    let vst3_widening = !clap && mode == 24;
+    let auxiliary_output_key = if vst3_widening {
+        Some("vst3.audio-output.1")
+    } else if clap && matches!(mode, 32 | 34 | 36) {
+        Some("clap.audio-output.11")
+    } else {
+        None
+    };
+    let auxiliary_output_restart = auxiliary_output_key.is_some();
+    let render = AudioRenderContract {
+        channel_layout: if vst3_widening {
+            AudioChannelLayout::Mono
+        } else {
+            AudioChannelLayout::Stereo
+        },
+        ..reference_plugin_export_contract()
+    };
+    let sidechain_key = if clap && !auxiliary_output_restart {
+        Some("clap.audio-input.11")
+    } else if !clap && matches!(mode, 21 | 24) {
+        Some("vst3.audio-input.1")
+    } else {
+        None
+    };
     let temporary = PathBuf::from(
         std::env::var_os("MONDRIAN_EXPORT_TEST_TEMP_ROOT")
             .expect("dedicated process TEMP supplied by the supervised native gate"),
@@ -129,23 +270,24 @@ fn qualify(mode: u8, clap: bool, output_kind: Output) {
         state.extend_from_slice(&0.5_f32.to_le_bytes());
         if matches!(mode, 7 | 8) {
             state.push(0);
+        } else if matches!(mode, 19..=21 | 32 | 34 | 37 | 41 | 46) {
+            // Request midway through the second window of each activation.
+            // An immediate request on every first window must fail (mode 22).
+            let chunk = export_audio_chunk_frames(RATE) as u32;
+            state.extend_from_slice(&(chunk + chunk / 2).to_le_bytes());
         }
         let instance = catalog
             .create_instance(
                 "org.mondrian.fixture.sidechain",
-                reference_plugin_export_contract(),
+                render,
                 Some(state.clone()),
             )
             .unwrap();
-        let second = if stems {
+        let second = if stems && !auxiliary_output_restart {
             state[1..5].copy_from_slice(&0.25_f32.to_le_bytes());
             Some(
                 catalog
-                    .create_instance(
-                        "org.mondrian.fixture.sidechain",
-                        reference_plugin_export_contract(),
-                        Some(state),
-                    )
+                    .create_instance("org.mondrian.fixture.sidechain", render, Some(state))
                     .unwrap(),
             )
         } else {
@@ -171,19 +313,15 @@ fn qualify(mode: u8, clap: bool, output_kind: Output) {
         let instance = catalog
             .create_instance(
                 &catalog.descriptors()[0].class_id,
-                reference_plugin_export_contract(),
+                render,
                 Some(state.clone()),
             )
             .unwrap();
-        let second = if stems {
+        let second = if stems && !auxiliary_output_restart {
             state[8..16].copy_from_slice(&0.25_f64.to_le_bytes());
             Some(
                 catalog
-                    .create_instance(
-                        &catalog.descriptors()[0].class_id,
-                        reference_plugin_export_contract(),
-                        Some(state),
-                    )
+                    .create_instance(&catalog.descriptors()[0].class_id, render, Some(state))
                     .unwrap(),
             )
         } else {
@@ -203,7 +341,23 @@ fn qualify(mode: u8, clap: bool, output_kind: Output) {
     let queue = RenderQueue::new_with_audio_processor_resolver(Arc::clone(&resolver));
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("source.wav");
-    write_source_with_samples(&source, 48_000, 1, input_sample);
+    // Four changes need nine windows. Refusal cases stop at the first
+    // attempted install and keep the original one-second input.
+    let seconds = if !expects_failure && clap && matches!(mode, 21 | 32) {
+        (9 * export_audio_chunk_frames(RATE) as u32).div_ceil(RATE)
+    } else {
+        1
+    };
+    let frames = (RATE * seconds) as usize;
+    let duration = TimelineTime::new(i64::from(seconds), 1).unwrap();
+    write_source_with_samples(&source, RATE, seconds, |frame| {
+        let sample = input_sample(frame);
+        if vst3_widening {
+            [sample[0]; 2]
+        } else {
+            sample
+        }
+    });
     let output = directory.path().join(if stems {
         "output.wavstems"
     } else {
@@ -212,10 +366,12 @@ fn qualify(mode: u8, clap: bool, output_kind: Output) {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut config = dummy_config(&output.to_string_lossy());
         config.timeline.sequence.settings.frame_rate = Rational::FPS_25;
-        config.timeline.sequence.settings.audio_sample_rate = 48_000;
-        config.timeline.sequence.settings.audio_channel_layout = AudioChannelLayout::Stereo;
-        config.timeline.range =
-            TimelineExportRange::WorkArea { start_frame: 0, end_frame_exclusive: 25 };
+        config.timeline.sequence.settings.audio_sample_rate = RATE;
+        config.timeline.sequence.settings.audio_channel_layout = render.channel_layout;
+        config.timeline.range = TimelineExportRange::WorkArea {
+            start_frame: 0,
+            end_frame_exclusive: i64::from(seconds) * Rational::FPS_25.num,
+        };
         let asset = AssetId::new();
         let component = AudioSourceComponentId::primary();
         let track = config.timeline.sequence.audio_tracks[0].id;
@@ -224,28 +380,79 @@ fn qualify(mode: u8, clap: bool, output_kind: Output) {
             .sequence
             .add_media_audio_clip(
                 track,
-                Clip::new(asset, TimelineTime::ZERO, TimelineTime::ONE).unwrap(),
+                Clip::new(asset, TimelineTime::ZERO, duration).unwrap(),
                 component,
             )
             .unwrap();
-        config.timeline.sequence.audio_program.outputs[0]
-            .strip
-            .pre_fader
-            .processors
-            .push(instance);
-        if clap {
+        let sidechain_track = if vst3_widening {
+            let sequence = &mut config.timeline.sequence;
+            let detector = sequence.add_audio_track();
+            sequence
+                .add_media_audio_clip(
+                    detector,
+                    Clip::new(asset, TimelineTime::ZERO, duration).unwrap(),
+                    component,
+                )
+                .unwrap();
+            detector
+        } else {
+            track
+        };
+        let program = &mut config.timeline.sequence.audio_program;
+        if let Some(auxiliary_output_key) = auxiliary_output_key {
+            program
+                .track_channels
+                .get_mut(&track)
+                .unwrap()
+                .strip
+                .pre_fader
+                .processors
+                .push(instance);
+            program.routes.clear();
+            program.routes.push(AudioRoute::new(
+                AudioRouteSource::ProcessorOutput {
+                    processor_id: instance_id,
+                    port: AudioProcessorOutputPort::Auxiliary {
+                        bus_key: auxiliary_output_key.into(),
+                    },
+                },
+                AudioRouteDestination::Output(program.outputs[0].id),
+            ));
+        } else {
+            program.outputs[0].strip.pre_fader.processors.push(instance);
+        }
+        if let Some(sidechain_key) = sidechain_key {
             config.timeline.sequence.audio_program.sidechain_routes.push(
                 AudioProcessorSidechainRoute::new(
                     AudioRouteSource::Track {
-                        track_id: track,
+                        track_id: sidechain_track,
                         port: AudioChannelStripOutputPort::PostMute,
                     },
                     instance_id,
-                    "clap.audio-input.11",
+                    sidechain_key,
                 ),
             );
         }
-        let mut output_ids = vec![config.timeline.sequence.audio_program.outputs[0].id];
+        let program = &mut config.timeline.sequence.audio_program;
+        let mut output_ids = vec![program.outputs[0].id];
+        if stems && auxiliary_output_restart {
+            let id = mondrian_core::ProgramOutputId::new();
+            output_ids.push(id);
+            program.outputs.push(AudioProgramOutput {
+                id,
+                name: "Auxiliary half level".into(),
+                main_source: ProgramOutputMainSource::RoutedInputs,
+                strip: AudioChannelStrip::default(),
+            });
+            // Both immutable output closures share the authored port identity.
+            // Their independent delivery owners must preserve each route level.
+            let mut route = AudioRoute::new(
+                program.routes[0].source.clone(),
+                AudioRouteDestination::Output(id),
+            );
+            route.gain_db = 20.0 * 0.5_f64.log10();
+            program.routes.push(route);
+        }
         if let Some(second) = second {
             let id = mondrian_core::ProgramOutputId::new();
             output_ids.push(id);
@@ -265,7 +472,7 @@ fn qualify(mode: u8, clap: bool, output_kind: Output) {
                 },
                 AudioRouteDestination::Output(id),
             ));
-            if clap {
+            if let Some(sidechain_key) = sidechain_key {
                 config.timeline.sequence.audio_program.sidechain_routes.push(
                     AudioProcessorSidechainRoute::new(
                         AudioRouteSource::Track {
@@ -273,7 +480,7 @@ fn qualify(mode: u8, clap: bool, output_kind: Output) {
                             port: AudioChannelStripOutputPort::PostMute,
                         },
                         instance_id,
-                        "clap.audio-input.11",
+                        sidechain_key,
                     ),
                 );
             }
@@ -320,14 +527,14 @@ fn qualify(mode: u8, clap: bool, output_kind: Output) {
             let mut policy = service::ExportExecutionResourcePolicy::default();
             let mut events = |_| {};
             let mut owner = ExportAudioSourceOwner::new(policy.audio_source_cache, &mut events);
-            let cache = owner.cache(48_000).unwrap();
+            let cache = owner.cache(RATE).unwrap();
             let mut fixed = 0_usize;
             for output in prepared.outputs() {
                 let delivery = prepare_timeline_audio_delivery(
                     &config.timeline,
                     output,
                     range,
-                    48_000,
+                    RATE,
                     AudioChannelLayout::Stereo,
                     &cache,
                     policy.audio_runtime_grant,
@@ -356,23 +563,36 @@ fn qualify(mode: u8, clap: bool, output_kind: Output) {
             "original job deadline"
         );
         let job = queue.list_jobs().into_iter().find(|job| job.id == id).unwrap();
-        if output_kind == Output::TightStems || (clap && mode == 8) {
+        if expects_failure {
             let JobStatus::Failed(failure) = &job.status else {
                 panic!("{job:?}")
             };
-            assert!(
-                failure.detail.contains("native export reprepare capture"),
-                "{failure:?}"
-            );
-            if output_kind == Output::TightStems {
+            if restart_loop {
                 assert!(
-                    job.progress.fraction >= 0.16,
+                    failure.detail.contains("requires reprepare (ClapRestart)"),
+                    "{failure:?}"
+                );
+            } else {
+                assert!(
+                    failure.detail.contains("native export reprepare capture"),
+                    "{failure:?}"
+                );
+            }
+            if let Some(removed_port) = removed_port {
+                assert!(failure.detail.contains(removed_port), "{failure:?}");
+            }
+            if incompatible_routes {
+                assert!(failure.detail.contains("MetadataChanged"), "{failure:?}");
+            }
+            if output_kind == Output::TightStems {
+                let first_chunk = export_audio_chunk_frames(RATE) as f32 / frames as f32;
+                assert!(
+                    job.progress.fraction >= stem_pcm_progress(first_chunk).fraction,
                     "cold PCM must complete before overlap refusal: {job:?}"
                 );
                 assert!(
-                    failure.detail.contains("grant")
-                        || failure.detail.contains("reservation")
-                        || failure.detail.contains("budget"),
+                    failure.detail.contains("FixedResidentBytes overlap")
+                        && failure.detail.contains("grant"),
                     "{failure:?}"
                 );
             }
@@ -394,11 +614,12 @@ fn qualify(mode: u8, clap: bool, output_kind: Output) {
                         &output.join(crate::audio_stems::stem_file_name(index, id)),
                         mode,
                         clap,
+                        frames,
                         if index == 0 { 1.0 } else { 0.5 },
                     );
                 }
             } else {
-                assert_signal(&output, mode, clap, 1.0);
+                assert_signal(&output, mode, clap, frames, 1.0);
             }
         }
         println!(
@@ -427,7 +648,7 @@ fn qualify(mode: u8, clap: bool, output_kind: Output) {
         .collect();
     names.sort();
     let mut expected = vec![std::ffi::OsString::from("source.wav")];
-    if output_kind != Output::TightStems && !(clap && mode == 8) {
+    if !expects_failure {
         expected.push(std::ffi::OsString::from(if stems {
             "output.wavstems"
         } else {
@@ -453,28 +674,57 @@ fn qualify(mode: u8, clap: bool, output_kind: Output) {
     );
 }
 
-fn assert_signal(path: &Path, mode: u8, clap: bool, scale: f32) {
+fn assert_signal(path: &Path, mode: u8, clap: bool, frames: usize, scale: f32) {
     let pcm = decode_output_pcm(path);
+    if !clap && mode == 24 {
+        assert_eq!(pcm.len(), frames * size_of::<f32>());
+        for (frame, bytes) in pcm.chunks_exact(size_of::<f32>()).enumerate() {
+            let [sample, _] = input_sample(frame);
+            // The VST3 fixture requests the wider AUX bus during priming.
+            // Both channels contribute from the first published sample.
+            let actual = f32::from_le_bytes(bytes.try_into().unwrap());
+            assert_eq!(actual, sample * 2.0 * scale, "mono stem frame {frame}");
+        }
+        return;
+    }
     assert_eq!(
         pcm.len(),
-        48_000 * 8,
-        "all samples of the one-second deliverable"
+        frames * 8,
+        "all samples of the stereo deliverable"
     );
     for (frame, bytes) in pcm.chunks_exact(8).enumerate() {
         let [left, right] = input_sample(frame);
-        // Independent fixture oracle; the existing Export boundary is9600
-        // public frames at48k. Native latency is compensated by the graph.
-        let block = frame / 9_600;
+        // VST3 requests the narrower AUX bus during priming, so no PCM
+        // under the old geometry may escape the unpublished window.
+        let block = frame / (2 * export_audio_chunk_frames(RATE));
         let mono = match mode {
-            19 => block == 0,
+            19 if clap => block == 0,
             20 => block != 0,
-            21 => block % 2 == 1,
-            7 => false,
-            5 if !clap => false,
+            21 if clap => block % 2 == 1,
+            21 => true,
+            32 => block.is_multiple_of(2),
+            7 | 34 | 37 | 41 | 46 => false,
+            5 | 14 | 19 | 31 if !clap => false,
             _ => unreachable!(),
         };
-        let expected = if !clap {
+        let expected = if !clap && mode != 21 {
             [left, right]
+        } else if mode == 32 {
+            if mono {
+                [left - right; 2]
+            } else {
+                [left, right]
+            }
+        } else if mode == 34 {
+            if block.is_multiple_of(2) {
+                [left, right]
+            } else {
+                [right, left]
+            }
+        } else if matches!(mode, 37 | 41) && block % 2 == 1 {
+            [3.5 * left, 3.5 * right]
+        } else if mode == 46 && block % 2 == 1 {
+            [1.25 * left, 1.25 * right]
         } else if mono {
             [left + 1.5 * ((left + right) * 0.5), right]
         } else {

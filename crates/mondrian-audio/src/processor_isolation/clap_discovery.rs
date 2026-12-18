@@ -4,7 +4,9 @@
 #[path = "clap_note_processing_offer_wire_tests.rs"]
 mod note_processing_wire_tests;
 
+use super::clap_project_state::ClapProjectState;
 use super::clap_worker::{configure_render_mode, ClapHost, ClapHostShared};
+use super::native_configuration_control::FixedConfigurationWriter;
 use super::protocol::{auxiliary_from_wire, auxiliary_to_wire, AuxiliaryBusWire};
 use super::{ClapMainAudioInput, ClapPluginRegistration};
 use crate::{
@@ -15,12 +17,12 @@ use crate::{
 use clack_extensions::audio_ports::{AudioPortFlags, AudioPortType};
 #[cfg(all(test, windows))]
 use clack_extensions::audio_ports::{AudioPortInfoBuffer, PluginAudioPorts};
-use clack_extensions::latency::PluginLatency;
 use clack_extensions::params::{ParamInfoBuffer, ParamInfoFlags, PluginParams};
+#[cfg(all(test, windows))]
 use clack_extensions::state::PluginState;
 use clack_extensions::tail::{PluginTail, TailLength};
 use clack_host::prelude::{
-    ClapId, HostInfo, PluginAudioConfiguration, PluginAudioProcessor, PluginEntry, PluginInstance,
+    ClapId, HostInfo, PluginAudioConfiguration, PluginEntry, PluginInstance,
 };
 use mondrian_core::automation::{
     ParameterInterpolation, ParameterInvalidValuePolicy, ParameterNumericContract, ParameterSchema,
@@ -38,13 +40,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// Hidden application mode used to inspect one user-installed CLAP binary.
-pub const CLAP_DISCOVERY_WORKER_ARGUMENT: &str = "--internal-clap-discovery-v1";
+pub const CLAP_DISCOVERY_WORKER_ARGUMENT: &str = "--internal-clap-discovery-v2";
 const REQUEST_ENV: &str = "MONDRIAN_INTERNAL_CLAP_DISCOVERY_REQUEST";
 const RESPONSE_ENV: &str = "MONDRIAN_INTERNAL_CLAP_DISCOVERY_RESPONSE";
 const DISCOVERY_DEADLINE: Duration = Duration::from_secs(5);
 const MAX_REQUEST_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: u64 = 512 * 1024;
-const MAX_CAPTURED_STATE_BYTES: usize = 64 * 1024;
+const MAX_CAPTURED_STATE_BYTES: usize = crate::NATIVE_AUDIO_AUTHOR_CONFIGURATION_BYTES;
 pub(super) const MAX_DESCRIPTORS: usize = 4096;
 pub(super) const MAX_PARAMETERS: u32 = 1024;
 pub(super) const MAX_INPUT_PORTS: u32 = 32;
@@ -66,7 +68,8 @@ enum DiscoveryErrorStage {
     BinaryFingerprint,
     LibraryLoad,
     List,
-    NoteInputMetadata,
+    AudioPortPresets,
+    NotePortMetadata,
     NoteInputContract,
     Probe,
     ResponseEncoding,
@@ -204,6 +207,39 @@ fn discovery_failed_status(
     ))
 }
 
+/// The catalog, discovery child and DSP worker all identify an executable.
+/// Resolve a selected package before fingerprinting, without loading it here.
+pub(super) fn canonical_clap_binary(selection: &Path) -> Result<PathBuf, AudioProcessorHostError> {
+    let path = fs::canonicalize(selection)
+        .map_err(|error| unavailable(format!("CLAP library is unavailable: {error}")))?;
+    if path.is_file() {
+        return Ok(path);
+    }
+    if !path.is_dir() || path.extension().is_none_or(|ext| ext != "clap") {
+        return Err(invalid(
+            "CLAP selection must be a library or a .clap bundle",
+        ));
+    }
+    use clack_host::entry::LibraryEntry;
+    let (executable, bundle) = LibraryEntry::resolve_path(&path)
+        .map_err(|error| unavailable(format!("CLAP bundle resolution failed: {error}")))?;
+    let binary = fs::canonicalize(executable.as_ref())
+        .map_err(|error| unavailable(format!("CLAP executable is unavailable: {error}")))?;
+    if !binary.is_file() || !binary.starts_with(&path) {
+        return Err(invalid(
+            "CLAP executable must be a file inside the selected bundle",
+        ));
+    }
+    // The worker loads the fingerprinted file directly. Its entry must still
+    // receive the original bundle, including after resolving file symlinks.
+    let (_, entry_path) = LibraryEntry::resolve_path(&binary)
+        .map_err(|error| unavailable(format!("CLAP entry path resolution failed: {error}")))?;
+    if entry_path != bundle {
+        return Err(invalid("CLAP executable belongs to a different bundle"));
+    }
+    Ok(binary)
+}
+
 pub(super) fn fingerprint_clap_binary(
     library_path: &Path,
 ) -> Result<[u8; 32], AudioProcessorHostError> {
@@ -267,6 +303,8 @@ pub struct ClapParameterDescriptor {
     pub current_value: f64,
     /// Whether the parameter supports host automation.
     pub automatable: bool,
+    /// Whether this parameter accepts modulators addressed by exact note ID.
+    pub per_note_modulation: bool,
     /// Whether values represent integer steps.
     pub stepped: bool,
     /// Whether the parameter is an integer-valued enumeration.
@@ -322,15 +360,25 @@ struct DiscoveryRequest {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum DiscoveryOperation {
     List,
-    NoteInputMetadata(super::clap_note_input_metadata::NoteInputMetadataRequest),
+    AudioPortPresets {
+        plugin_id: String,
+        binary_sha256: [u8; 32],
+        channel_layout: AudioChannelLayout,
+    },
+    NotePortMetadata(super::clap_note_port_metadata::NotePortMetadataRequest),
     ProbeNotes {
         schema_version: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        directions: Option<super::clap_note_input_contract::NoteProcessingDirections>,
         plugin_id: String,
         sample_rate: u32,
         channel_layout: AudioChannelLayout,
         max_block_frames: usize,
         offline: bool,
+        #[serde(default, with = "super::native_state_json")]
         state: Option<Vec<u8>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio_port_config: Option<mondrian_timeline::audio::ClapAudioPortConfigurationSelection>,
     },
     ProbeProcessing {
         schema_version: u32,
@@ -339,8 +387,11 @@ enum DiscoveryOperation {
         channel_layout: AudioChannelLayout,
         max_block_frames: usize,
         offline: bool,
+        #[serde(default, with = "super::native_state_json")]
         state: Option<Vec<u8>>,
         capture_default_state: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio_port_config: Option<mondrian_timeline::audio::ClapAudioPortConfigurationSelection>,
     },
 }
 
@@ -348,23 +399,26 @@ enum DiscoveryOperation {
 #[serde(deny_unknown_fields)]
 struct DiscoveryResponse {
     descriptors: Vec<ClapPluginDescriptor>,
-    probe: Option<NormalProbeResultV4>,
+    probe: Option<NormalProbeResultV5>,
 }
 
 // Ordinary processing discovery owns this envelope only. The same-instance
 // Note offer retains its original Processing3 wire and independent lifecycle.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NormalProbeResultV4 {
+pub(super) struct NormalProbeResultV5 {
     schema_version: u32,
-    processing: ProbeResult,
-    input_names: Vec<crate::AudioProcessorInputName>,
+    pub(super) processing: ProbeResult,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    main_input_name: Option<String>,
+    input_names: Vec<crate::AudioProcessorPortName>,
 }
 
 pub(super) struct ClapProbe {
     pub(super) registration: ClapPluginRegistration,
     pub(super) captured_state: Option<Vec<u8>>,
-    pub(super) input_names: Vec<crate::AudioProcessorInputName>,
+    pub(super) main_input_name: Option<String>,
+    pub(super) input_names: Vec<crate::AudioProcessorPortName>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -372,7 +426,8 @@ pub(super) struct ClapProbe {
 pub(super) struct ProbeResult {
     schema_version: u32,
     pub(super) main_audio_input: ClapMainAudioInput,
-    pub(super) main_audio_output_id: u32,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub(super) main_audio_output_id: Option<u32>,
     pub(super) auxiliary_outputs: Vec<AuxiliaryBusWire>,
     plugin_id: String,
     pub(super) latency_frames: u32,
@@ -380,6 +435,7 @@ pub(super) struct ProbeResult {
     tail: ProbeTail,
     parameters: Vec<ClapParameterDescriptor>,
     pub(super) auxiliary_buses: Vec<AuxiliaryBusWire>,
+    #[serde(default, with = "super::native_state_json")]
     pub(super) captured_state: Option<Vec<u8>>,
 }
 
@@ -398,12 +454,23 @@ pub fn scan_clap_library_descriptors(
     helper_executable: &Path,
     library_path: &Path,
 ) -> Result<Vec<ClapPluginDescriptor>, AudioProcessorHostError> {
-    let (_, response) = request_discovery(
+    scan_clap_library_descriptors_cancellable(helper_executable, library_path, None)
+}
+
+pub(super) fn scan_clap_library_descriptors_cancellable(
+    helper_executable: &Path,
+    library_path: &Path,
+    cancellation: Option<&mondrian_core::ExecutionCancellationToken>,
+) -> Result<Vec<ClapPluginDescriptor>, AudioProcessorHostError> {
+    let (_, bytes, _process) = request_discovery_bytes(
         helper_executable,
         library_path,
         DiscoveryOperation::List,
         None,
+        cancellation,
     )?;
+    let response: DiscoveryResponse = serde_json::from_slice(&bytes)
+        .map_err(|error| invalid(format!("CLAP discovery response is invalid: {error}")))?;
     if response.probe.is_some() {
         return Err(invalid(
             "CLAP descriptor response unexpectedly contains a probe",
@@ -411,6 +478,64 @@ pub fn scan_clap_library_descriptors(
     }
     validate_descriptors(&response.descriptors)?;
     Ok(response.descriptors)
+}
+
+/// Summary of one CLAP configuration compatible with the requested Main layout.
+/// Insertion independently selects it and validates the full native topology.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClapAudioPortPreset {
+    /// Main input shape summarized by the preset. Full geometry is checked on selection.
+    pub main_input: ClapMainAudioInput,
+    pub selection: mondrian_timeline::audio::ClapAudioPortConfigurationSelection,
+    pub name: Option<String>,
+    pub input_ports: u32,
+    pub output_ports: u32,
+}
+
+pub(super) fn query_audio_port_presets(
+    helper_executable: &Path,
+    library_path: &Path,
+    plugin_id: &str,
+    binary_sha256: [u8; 32],
+    channel_layout: AudioChannelLayout,
+    cancellation: &mondrian_core::ExecutionCancellationToken,
+) -> Result<Vec<ClapAudioPortPreset>, AudioProcessorHostError> {
+    super::clap_note_port_metadata::validate_request(plugin_id, None)?;
+    let (path, bytes, _process) = request_discovery_bytes(
+        helper_executable,
+        library_path,
+        DiscoveryOperation::AudioPortPresets {
+            plugin_id: plugin_id.to_owned(),
+            binary_sha256,
+            channel_layout,
+        },
+        None,
+        Some(cancellation),
+    )?;
+    if cancellation.is_canceled() {
+        return Err(unavailable("CLAP audio preset discovery canceled"));
+    }
+    if fingerprint_clap_binary(&path)? != binary_sha256 {
+        return Err(unavailable(
+            "CLAP binary changed during audio preset discovery",
+        ));
+    }
+    let presets: Vec<super::clap_audio_config::PresetMetadata> = serde_json::from_slice(&bytes)
+        .map_err(|error| invalid(format!("CLAP audio preset response is invalid: {error}")))?;
+    super::clap_audio_config::validate_presets(&presets, channel_layout)?;
+    Ok(presets
+        .into_iter()
+        .map(|preset| ClapAudioPortPreset {
+            selection: mondrian_timeline::audio::ClapAudioPortConfigurationSelection {
+                id: preset.id,
+                binary_sha256,
+            },
+            name: preset.name,
+            main_input: preset.main_input,
+            input_ports: preset.input_ports,
+            output_ports: preset.output_ports,
+        })
+        .collect())
 }
 
 /// Probe one selected plugin's exact main-port, latency, and tail contract.
@@ -451,10 +576,12 @@ pub(super) fn probe_clap_plugin_registration_with_state(
         state,
         capture_default_state,
         None,
+        None,
     )
     .map(|probe| (probe.registration, probe.captured_state))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn probe_clap_plugin_registration_with_names(
     helper_executable: &Path,
     library_path: &Path,
@@ -462,17 +589,21 @@ pub(super) fn probe_clap_plugin_registration_with_names(
     render_contract: AudioRenderContract,
     state: Option<&[u8]>,
     capture_default_state: bool,
+    audio_port_config: Option<mondrian_timeline::audio::ClapAudioPortConfigurationSelection>,
     native_child_settlement: Option<&mondrian_core::NativeChildSettlementRegistrar>,
 ) -> Result<ClapProbe, AudioProcessorHostError> {
     if plugin_id.is_empty() || plugin_id.len() > 256 || plugin_id.contains('\0') {
         return Err(invalid("CLAP probe plugin ID is invalid"));
     }
-    let canonical = fs::canonicalize(library_path)
-        .map_err(|error| unavailable(format!("CLAP library is unavailable: {error}")))?;
+    if !library_path.is_absolute() {
+        return Err(invalid("CLAP probe requires an absolute library path"));
+    }
+    let canonical = canonical_clap_binary(library_path)?;
     let fingerprint = fingerprint_clap_binary(&canonical)?;
+    verify_configuration_binary(audio_port_config, fingerprint)?;
     let (library_path, response) = request_discovery(
         helper_executable,
-        library_path,
+        &canonical,
         DiscoveryOperation::ProbeProcessing {
             schema_version: 4,
             plugin_id: plugin_id.to_owned(),
@@ -482,6 +613,7 @@ pub(super) fn probe_clap_plugin_registration_with_names(
             offline: render_contract.processing_mode == AudioProcessingMode::Offline,
             state: state.map(ToOwned::to_owned),
             capture_default_state,
+            audio_port_config,
         },
         native_child_settlement,
     )?;
@@ -498,6 +630,18 @@ pub(super) fn probe_clap_plugin_registration_with_names(
     )
 }
 
+fn verify_configuration_binary(
+    selection: Option<mondrian_timeline::audio::ClapAudioPortConfigurationSelection>,
+    fingerprint: [u8; 32],
+) -> Result<(), AudioProcessorHostError> {
+    if selection.is_some_and(|choice| choice.binary_sha256 != fingerprint) {
+        return Err(unavailable(
+            "CLAP selected audio configuration belongs to a different binary revision",
+        ));
+    }
+    Ok(())
+}
+
 fn realize_normal_probe(
     response: DiscoveryResponse,
     library_path: PathBuf,
@@ -512,12 +656,14 @@ fn realize_normal_probe(
         ));
     }
     let normal = response.probe.ok_or_else(|| invalid("CLAP probe response is missing"))?;
-    if normal.schema_version != 4 {
+    if normal.schema_version != 5 {
         return Err(invalid(
             "unsupported CLAP normal processing probe schema version",
         ));
     }
-    let NormalProbeResultV4 { processing: probe, input_names, .. } = normal;
+    let NormalProbeResultV5 {
+        processing: probe, main_input_name, input_names, ..
+    } = normal;
     if probe.schema_version != 3
         || probe.plugin_id != plugin_id
         || probe.offline != (render_contract.processing_mode == AudioProcessingMode::Offline)
@@ -529,13 +675,15 @@ fn realize_normal_probe(
         return Err(invalid("CLAP probe returned excessive auxiliary ports"));
     }
     let auxiliary_inputs = auxiliary_from_wire(probe.auxiliary_buses);
-    auxiliary_inputs.validate(render_contract.channel_layout)?;
-    crate::AudioProcessorInputName::validate_all(&input_names, &auxiliary_inputs)?;
-    probe.main_audio_input.validate(&auxiliary_inputs)?;
-    validate_audio_outputs(
+    auxiliary_inputs.validate_keys()?;
+    crate::validate_auxiliary_input_names(&input_names, &auxiliary_inputs)?;
+    validate_main_input_name(probe.main_audio_input, main_input_name.as_deref())?;
+    validate_audio_geometry(
+        probe.main_audio_input,
+        &auxiliary_inputs,
         probe.main_audio_output_id,
         &super::protocol::outputs_from_wire(probe.auxiliary_outputs.clone()),
-        render_contract.channel_layout,
+        probe.latency_frames as usize,
     )?;
     if probe
         .captured_state
@@ -570,6 +718,7 @@ fn realize_normal_probe(
             auxiliary_inputs,
         },
         captured_state: probe.captured_state,
+        main_input_name,
         input_names,
     })
 }
@@ -585,6 +734,7 @@ fn request_discovery(
         library_path,
         operation,
         native_child_settlement,
+        None,
     )?;
     let response = serde_json::from_slice(&bytes)
         .map_err(|error| invalid(format!("CLAP discovery response is invalid: {error}")))?;
@@ -597,30 +747,30 @@ fn request_discovery(
 /// helper rejects its unknown operation and yields Unavailable, never empty
 /// metadata. It does not probe/relax audio buses, activate, or register NotePorts
 /// host support. No author state or persistent registry is created.
-pub fn probe_clap_note_input_metadata(
+pub fn probe_clap_note_port_metadata(
     helper_executable: &Path,
     library_path: &Path,
     plugin_id: &str,
     state: Option<&[u8]>,
-) -> Result<super::clap_note_input_metadata::ClapNoteInputMetadata, AudioProcessorHostError> {
-    use super::clap_note_input_metadata as metadata;
+) -> Result<super::clap_note_port_metadata::ClapNotePortMetadata, AudioProcessorHostError> {
+    use super::clap_note_port_metadata as metadata;
     metadata::validate_request(plugin_id, state)?;
     if !helper_executable.is_absolute() || !library_path.is_absolute() {
         return Err(invalid(
             "CLAP note metadata requires absolute helper and library paths",
         ));
     }
-    let canonical = fs::canonicalize(library_path)
-        .map_err(|error| unavailable(format!("CLAP library is unavailable: {error}")))?;
+    let canonical = canonical_clap_binary(library_path)?;
     let fingerprint = fingerprint_clap_binary(&canonical)?;
     let (library_path, bytes, _process) = request_discovery_bytes(
         helper_executable,
         &canonical,
-        DiscoveryOperation::NoteInputMetadata(metadata::NoteInputMetadataRequest {
+        DiscoveryOperation::NotePortMetadata(metadata::NotePortMetadataRequest {
             schema_version: metadata::SCHEMA_VERSION,
             plugin_id: plugin_id.to_owned(),
             state: state.map(ToOwned::to_owned),
         }),
+        None,
         None,
     )?;
     if fingerprint_clap_binary(&library_path)? != fingerprint {
@@ -628,7 +778,7 @@ pub fn probe_clap_note_input_metadata(
             "CLAP binary changed during note metadata inspection",
         ));
     }
-    let response: metadata::ClapNoteInputMetadata = serde_json::from_slice(&bytes)
+    let response: metadata::ClapNotePortMetadata = serde_json::from_slice(&bytes)
         .map_err(|error| invalid(format!("CLAP note metadata response is invalid: {error}")))?;
     metadata::validate_response(
         &response,
@@ -649,7 +799,7 @@ pub fn probe_clap_note_input_contract(
     render: AudioRenderContract,
     state: Option<&[u8]>,
 ) -> Result<super::clap_note_input_contract::ClapNoteInputContractProbe, AudioProcessorHostError> {
-    super::clap_note_input_metadata::validate_request(plugin_id, state)?;
+    super::clap_note_port_metadata::validate_request(plugin_id, state)?;
     if !helper_executable.is_absolute()
         || !library_path.is_absolute()
         || render.sample_rate == 0
@@ -659,21 +809,23 @@ pub fn probe_clap_note_input_contract(
             "CLAP Note contract probe paths/render extent are invalid",
         ));
     }
-    let canonical = fs::canonicalize(library_path)
-        .map_err(|error| unavailable(format!("CLAP library is unavailable: {error}")))?;
+    let canonical = canonical_clap_binary(library_path)?;
     let fingerprint = fingerprint_clap_binary(&canonical)?;
     let (library_path, bytes, _process) = request_discovery_bytes(
         helper_executable,
         &canonical,
         DiscoveryOperation::ProbeNotes {
-            schema_version: 2,
+            schema_version: super::clap_note_input_contract::NOTE_PROBE_VERSION,
+            directions: None,
             plugin_id: plugin_id.to_owned(),
             sample_rate: render.sample_rate,
             channel_layout: render.channel_layout,
             max_block_frames: render.max_block_frames,
             offline: render.processing_mode == AudioProcessingMode::Offline,
             state: state.map(ToOwned::to_owned),
+            audio_port_config: None,
         },
+        None,
         None,
     )?;
     if fingerprint_clap_binary(&library_path)? != fingerprint {
@@ -684,16 +836,17 @@ pub fn probe_clap_note_input_contract(
     let result: super::clap_note_input_contract::ClapNoteInputContractProbe =
         serde_json::from_slice(&bytes)
             .map_err(|error| invalid(format!("CLAP Note contract response is invalid: {error}")))?;
-    if result.schema_version != 2
+    if result.schema_version != super::clap_note_input_contract::NOTE_PROBE_VERSION
         || result.plugin_id != plugin_id
         || result.binary_sha256 != fingerprint
-        || result.state_sha256 != super::clap_note_input_metadata::state_digest(state)
+        || result.state_sha256 != super::clap_note_port_metadata::state_digest(state)
         || result.sample_rate != render.sample_rate
         || result.channel_layout != render.channel_layout
         || result.max_block_frames != render.max_block_frames
         || result.offline != (render.processing_mode == AudioProcessingMode::Offline)
         || result.contract.ports.is_empty()
-        || result.contract.limits != super::clap_note_input_contract::offered_limits()
+        || result.contract.limits
+            != super::clap_note_input_contract::offered_limits_for(&result.contract.ports)
     {
         return Err(invalid(
             "CLAP Note contract response changed identity/render/finite offer",
@@ -719,12 +872,13 @@ pub(super) fn processing_result_for_notes(
     tail: TailLength,
 ) -> Result<ProbeResult, AudioProcessorHostError> {
     validate_parameters(&parameters)?;
-    audio.contract.validate(render.channel_layout)?;
-    audio.main_audio_input.validate(&audio.contract)?;
-    validate_audio_outputs(
+    audio.contract.validate_keys()?;
+    validate_audio_geometry(
+        audio.main_audio_input,
+        &audio.contract,
         audio.main_audio_output_id,
         &audio.outputs,
-        render.channel_layout,
+        latency_frames as usize,
     )?;
     Ok(ProbeResult {
         schema_version: 3,
@@ -762,12 +916,13 @@ fn validate_processing_result_for_notes(
     }
     validate_parameters(&processing.parameters)?;
     let auxiliary_inputs = auxiliary_from_wire(processing.auxiliary_buses.clone());
-    auxiliary_inputs.validate(render.channel_layout)?;
-    processing.main_audio_input.validate(&auxiliary_inputs)?;
-    validate_audio_outputs(
+    auxiliary_inputs.validate_keys()?;
+    validate_audio_geometry(
+        processing.main_audio_input,
+        &auxiliary_inputs,
         processing.main_audio_output_id,
         &super::protocol::outputs_from_wire(processing.auxiliary_outputs.clone()),
-        render.channel_layout,
+        processing.latency_frames as usize,
     )?;
     let tail = match &processing.tail {
         ProbeTail::None => AudioProcessorTail::None,
@@ -832,10 +987,10 @@ pub(super) fn revalidate_processing_metadata_for_notes(
     Ok(())
 }
 
-// Only the v6 full-processing branch uses this bounded pure serializer.
+// Only the full-processing branch uses this bounded pure serializer.
 // Legacy read-only Note metadata keeps its original wire/paths. Both passes serialize owned DTOs after native destruction.
-fn encode_processing_offer_v6(
-    value: &super::clap_note_input_contract::ClapNoteProcessingOfferV6,
+fn encode_processing_offer(
+    value: &super::clap_note_input_contract::ClapNoteProcessingOfferV9,
 ) -> Result<Vec<u8>, AudioProcessorHostError> {
     struct Count(usize);
     impl Write for Count {
@@ -899,26 +1054,31 @@ pub fn probe_clap_note_processing_offer(
     plugin_id: &str,
     render: AudioRenderContract,
     state: Option<&[u8]>,
-) -> Result<super::clap_note_input_contract::ClapNoteProcessingOfferV6, AudioProcessorHostError> {
+) -> Result<super::clap_note_input_contract::ClapNoteProcessingOfferV9, AudioProcessorHostError> {
     probe_clap_note_processing_offer_with_native_child_settlement(
         helper_executable,
         library_path,
         plugin_id,
         render,
         state,
+        super::clap_note_input_contract::NoteProcessingDirections::Input,
+        None,
         None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn probe_clap_note_processing_offer_with_native_child_settlement(
     helper_executable: &Path,
     library_path: &Path,
     plugin_id: &str,
     render: AudioRenderContract,
     state: Option<&[u8]>,
+    directions: super::clap_note_input_contract::NoteProcessingDirections,
+    audio_port_config: Option<mondrian_timeline::audio::ClapAudioPortConfigurationSelection>,
     native_child_settlement: Option<&mondrian_core::NativeChildSettlementRegistrar>,
-) -> Result<super::clap_note_input_contract::ClapNoteProcessingOfferV6, AudioProcessorHostError> {
-    super::clap_note_input_metadata::validate_request(plugin_id, state)?;
+) -> Result<super::clap_note_input_contract::ClapNoteProcessingOfferV9, AudioProcessorHostError> {
+    super::clap_note_port_metadata::validate_request(plugin_id, state)?;
     if !helper_executable.is_absolute()
         || !library_path.is_absolute()
         || render.sample_rate == 0
@@ -928,72 +1088,90 @@ pub(super) fn probe_clap_note_processing_offer_with_native_child_settlement(
             "CLAP Note processing probe paths/render extent are invalid",
         ));
     }
-    let canonical = fs::canonicalize(library_path)
-        .map_err(|error| unavailable(format!("CLAP library is unavailable: {error}")))?;
+    let canonical = canonical_clap_binary(library_path)?;
     let fingerprint = fingerprint_clap_binary(&canonical)?;
+    verify_configuration_binary(audio_port_config, fingerprint)?;
     let (library_path, bytes, _process) = request_discovery_bytes(
         helper_executable,
         &canonical,
         DiscoveryOperation::ProbeNotes {
-            schema_version: 6,
+            schema_version: super::clap_note_input_contract::NOTE_OFFER_VERSION,
+            directions: Some(directions),
             plugin_id: plugin_id.to_owned(),
             sample_rate: render.sample_rate,
             channel_layout: render.channel_layout,
             max_block_frames: render.max_block_frames,
             offline: render.processing_mode == AudioProcessingMode::Offline,
             state: state.map(ToOwned::to_owned),
+            audio_port_config,
         },
         native_child_settlement,
+        None,
     )?;
     if fingerprint_clap_binary(&library_path)? != fingerprint {
         return Err(unavailable(
             "CLAP binary changed during Note processing negotiation",
         ));
     }
-    decode_processing_offer_v6(&bytes, plugin_id, fingerprint, state, render)
+    decode_processing_offer(&bytes, plugin_id, fingerprint, state, render, directions)
 }
 
-fn decode_processing_offer_v6(
+fn decode_processing_offer(
     bytes: &[u8],
     plugin_id: &str,
     fingerprint: [u8; 32],
     state: Option<&[u8]>,
     render: AudioRenderContract,
-) -> Result<super::clap_note_input_contract::ClapNoteProcessingOfferV6, AudioProcessorHostError> {
+    directions: super::clap_note_input_contract::NoteProcessingDirections,
+) -> Result<super::clap_note_input_contract::ClapNoteProcessingOfferV9, AudioProcessorHostError> {
     if bytes.len() as u64 > MAX_RESPONSE_BYTES {
         return Err(invalid(
             "CLAP Note processing response exceeds metadata limit",
         ));
     }
-    let result: super::clap_note_input_contract::ClapNoteProcessingOfferV6 =
+    let result: super::clap_note_input_contract::ClapNoteProcessingOfferV9 =
         serde_json::from_slice(bytes).map_err(|error| {
             invalid(format!("CLAP Note processing response is invalid: {error}"))
         })?;
     let notes = &result.notes;
-    if result.schema_version != 6
-        || notes.schema_version != 2
+    if result.schema_version != super::clap_note_input_contract::NOTE_OFFER_VERSION
+        || notes.schema_version != super::clap_note_input_contract::NOTE_PROBE_VERSION
         || notes.plugin_id != plugin_id
         || notes.binary_sha256 != fingerprint
-        || notes.state_sha256 != super::clap_note_input_metadata::state_digest(state)
+        || notes.state_sha256 != super::clap_note_port_metadata::state_digest(state)
         || notes.sample_rate != render.sample_rate
         || notes.channel_layout != render.channel_layout
         || notes.max_block_frames != render.max_block_frames
         || notes.offline != (render.processing_mode == AudioProcessingMode::Offline)
-        || notes.contract.ports.is_empty()
-        || notes.contract.limits != super::clap_note_input_contract::offered_limits()
+        || notes.contract.ports.is_empty() == directions.input()
+        || result.generated_outputs.is_empty() == directions.output()
+        || directions.input()
+            && notes.contract.limits
+                != super::clap_note_input_contract::offered_limits_for(&notes.contract.ports)
     {
         return Err(invalid(
             "CLAP Note processing response changed requested identity/state/render/offer",
         ));
     }
-    super::clap_note_input_contract::validate_clap_contract(&notes.contract)?;
+    super::clap_note_input_contract::validate_clap_completion(
+        &notes.contract,
+        result.processing.main_audio_output_id.is_none(),
+    )?;
     for port in &notes.contract.ports {
         if port.port_key != format!("clap.note-input.{}", port.native_id) {
             return Err(invalid("CLAP Note processing response changed native key"));
         }
     }
+    super::clap_generated_notes::output_contract(
+        &result.generated_outputs,
+        usize::from(directions.output()),
+    )?;
     validate_processing_result_for_notes(&result.processing, plugin_id, render)?;
-    crate::AudioProcessorInputName::validate_all(
+    validate_main_input_name(
+        result.processing.main_audio_input,
+        result.main_input_name.as_deref(),
+    )?;
+    crate::validate_auxiliary_input_names(
         &result.input_names,
         &auxiliary_from_wire(result.processing.auxiliary_buses.clone()),
     )?;
@@ -1006,17 +1184,17 @@ fn request_discovery_bytes(
     library_path: &Path,
     operation: DiscoveryOperation,
     native_child_settlement: Option<&mondrian_core::NativeChildSettlementRegistrar>,
+    cancellation: Option<&mondrian_core::ExecutionCancellationToken>,
 ) -> Result<(PathBuf, Vec<u8>, super::supervisor::ProcessOwner), AudioProcessorHostError> {
+    if cancellation.is_some_and(mondrian_core::ExecutionCancellationToken::is_canceled) {
+        return Err(unavailable("CLAP discovery canceled"));
+    }
     if !helper_executable.is_absolute() || !library_path.is_absolute() {
         return Err(invalid(
             "CLAP discovery requires absolute helper and library paths",
         ));
     }
-    let library_path = fs::canonicalize(library_path)
-        .map_err(|error| unavailable(format!("CLAP library is unavailable: {error}")))?;
-    if !library_path.is_file() {
-        return Err(unavailable("CLAP library path is not a regular file"));
-    }
+    let library_path = canonical_clap_binary(library_path)?;
     let temp = tempfile::tempdir()
         .map_err(|error| unavailable(format!("CLAP discovery staging failed: {error}")))?;
     let request_path = temp.path().join("request.json");
@@ -1052,6 +1230,9 @@ fn request_discovery_bytes(
     }
     #[cfg(windows)]
     super::supervisor::configure_background_worker_start(&mut command);
+    if cancellation.is_some_and(mondrian_core::ExecutionCancellationToken::is_canceled) {
+        return Err(unavailable("CLAP discovery canceled"));
+    }
     // Adopt the child and staging immediately; every post-spawn failure/unwind
     // uses the same existing OS owner as audio workers, without claiming that
     // permanent OS refusal or a successful-kill wait is kernel-time bounded.
@@ -1066,7 +1247,7 @@ fn request_discovery_bytes(
         // evidence must not replace the original discovery result or cleanup.
         let _ = process.bind_native_child_settlement(registrar);
     }
-    let outcome = wait_for_discovery_worker(&mut process, diagnostic.as_mut());
+    let outcome = wait_for_discovery_worker(&mut process, diagnostic.as_mut(), cancellation);
     drop(diagnostic);
     outcome?;
     let response = read_bounded(&response_path, "response", MAX_RESPONSE_BYTES)?;
@@ -1080,9 +1261,16 @@ fn request_discovery_bytes(
 fn wait_for_discovery_worker(
     process: &mut super::supervisor::ProcessOwner,
     diagnostic: Option<&mut fs::File>,
+    cancellation: Option<&mondrian_core::ExecutionCancellationToken>,
 ) -> Result<(), AudioProcessorHostError> {
     let deadline = Instant::now() + DISCOVERY_DEADLINE;
     loop {
+        if cancellation.is_some_and(mondrian_core::ExecutionCancellationToken::is_canceled) {
+            return Err(retire_discovery_failure(
+                process,
+                unavailable("CLAP discovery canceled"),
+            ));
+        }
         match process.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(status)) => {
@@ -1120,10 +1308,14 @@ fn validate_discovery_schema(
         DiscoveryOperation::ProbeProcessing { schema_version, .. } if *schema_version != 4 => {
             Err(invalid("unsupported CLAP processing probe schema version"))
         }
-        DiscoveryOperation::ProbeNotes { schema_version, .. }
-            if !matches!(*schema_version, 2 | 6) =>
+        DiscoveryOperation::ProbeNotes { schema_version, directions, .. }
+            if !matches!(
+                (*schema_version, directions),
+                (super::clap_note_input_contract::NOTE_PROBE_VERSION, None)
+                    | (super::clap_note_input_contract::NOTE_OFFER_VERSION, Some(_))
+            ) =>
         {
-            Err(invalid("unsupported CLAP Note probe schema version"))
+            Err(invalid("unsupported CLAP Note probe schema or directions"))
         }
         _ => Ok(()),
     }
@@ -1161,32 +1353,48 @@ fn run_clap_discovery_worker_inner(
         return Err(invalid("CLAP discovery library path must be absolute"));
     }
     validate_discovery_schema(&request.operation)?;
-    if let DiscoveryOperation::NoteInputMetadata(query) = &request.operation {
-        if query.schema_version != super::clap_note_input_metadata::SCHEMA_VERSION {
+    if let DiscoveryOperation::AudioPortPresets { plugin_id, binary_sha256, .. } =
+        &request.operation
+    {
+        super::clap_note_port_metadata::validate_request(plugin_id, None)?;
+        *stage = DiscoveryErrorStage::BinaryFingerprint;
+        if fingerprint_clap_binary(&request.library_path)? != *binary_sha256 {
+            return Err(unavailable(
+                "CLAP binary changed before audio preset discovery",
+            ));
+        }
+    }
+    if let DiscoveryOperation::NotePortMetadata(query) = &request.operation {
+        if query.schema_version != super::clap_note_port_metadata::SCHEMA_VERSION {
             return Err(invalid("unsupported CLAP note metadata schema version"));
         }
-        super::clap_note_input_metadata::validate_request(
-            &query.plugin_id,
-            query.state.as_deref(),
-        )?;
+        super::clap_note_port_metadata::validate_request(&query.plugin_id, query.state.as_deref())?;
     }
     if let DiscoveryOperation::ProbeNotes {
         plugin_id, state, sample_rate, max_block_frames, ..
     } = &request.operation
     {
-        super::clap_note_input_metadata::validate_request(plugin_id, state.as_deref())?;
+        super::clap_note_port_metadata::validate_request(plugin_id, state.as_deref())?;
         if *sample_rate == 0
             || u32::try_from(*max_block_frames).ok().is_none_or(|frames| frames == 0)
         {
             return Err(invalid("CLAP Note probe render extent is invalid"));
         }
     }
-    let metadata_fingerprint = if matches!(
-        &request.operation,
-        DiscoveryOperation::NoteInputMetadata(_) | DiscoveryOperation::ProbeNotes { .. }
-    ) {
+    let selection = match &request.operation {
+        DiscoveryOperation::ProbeProcessing { audio_port_config, .. }
+        | DiscoveryOperation::ProbeNotes { audio_port_config, .. } => *audio_port_config,
+        _ => None,
+    };
+    let metadata_fingerprint = if selection.is_some()
+        || matches!(
+            &request.operation,
+            DiscoveryOperation::NotePortMetadata(_) | DiscoveryOperation::ProbeNotes { .. }
+        ) {
         *stage = DiscoveryErrorStage::BinaryFingerprint;
-        Some(fingerprint_clap_binary(&request.library_path)?)
+        let fingerprint = fingerprint_clap_binary(&request.library_path)?;
+        verify_configuration_binary(selection, fingerprint)?;
+        Some(fingerprint)
     } else {
         None
     };
@@ -1194,47 +1402,106 @@ fn run_clap_discovery_worker_inner(
     *stage = DiscoveryErrorStage::LibraryLoad;
     let entry = unsafe { PluginEntry::load(request.library_path.as_os_str()) }
         .map_err(|error| unavailable(format!("CLAP library load failed: {error}")))?;
-    let response = match request.operation {
-        DiscoveryOperation::List => {
-            *stage = DiscoveryErrorStage::List;
-            let descriptors = list_loaded(&entry)?;
-            *stage = DiscoveryErrorStage::ResponseEncoding;
-            serde_json::to_vec(&DiscoveryResponse { descriptors, probe: None })
-        }
-        DiscoveryOperation::NoteInputMetadata(query) => {
-            *stage = DiscoveryErrorStage::NoteInputMetadata;
-            let fingerprint = metadata_fingerprint
-                .ok_or_else(|| invalid("CLAP note metadata fingerprint is missing"))?;
-            let metadata = super::clap_note_input_metadata::inspect_loaded(
-                &entry,
-                &query.plugin_id,
-                fingerprint,
-                query.state.as_deref(),
-            )?;
-            *stage = DiscoveryErrorStage::BinaryFingerprint;
-            if fingerprint_clap_binary(&request.library_path)? != fingerprint {
-                return Err(unavailable(
-                    "CLAP binary changed during native note metadata inspection",
-                ));
+    // The entry stays outside this scope, including all native failure cleanup.
+    let response = super::worker::with_native_control_pool(|| {
+        match request.operation {
+            DiscoveryOperation::List => {
+                *stage = DiscoveryErrorStage::List;
+                let descriptors = list_loaded(&entry)?;
+                *stage = DiscoveryErrorStage::ResponseEncoding;
+                serde_json::to_vec(&DiscoveryResponse { descriptors, probe: None })
             }
-            *stage = DiscoveryErrorStage::ResponseEncoding;
-            serde_json::to_vec(&metadata)
-        }
-        DiscoveryOperation::ProbeProcessing {
-            schema_version: _,
-            plugin_id,
-            sample_rate,
-            channel_layout,
-            max_block_frames,
-            offline,
-            state,
-            capture_default_state,
-        } => {
-            *stage = DiscoveryErrorStage::Probe;
-            let probe = probe_loaded_with_names(
-                &entry,
-                &plugin_id,
-                AudioRenderContract {
+            DiscoveryOperation::AudioPortPresets { plugin_id, binary_sha256, channel_layout } => {
+                *stage = DiscoveryErrorStage::AudioPortPresets;
+                let (mut instance, _) = create_probe_instance(&entry, &plugin_id)?;
+                let handle = instance
+                    .inactive_plugin_handle()
+                    .ok_or_else(|| invalid("CLAP audio preset probe is active"))?;
+                let presets = super::clap_audio_config::list_presets(&handle, channel_layout)?;
+                drop(instance);
+                *stage = DiscoveryErrorStage::BinaryFingerprint;
+                if fingerprint_clap_binary(&request.library_path)? != binary_sha256 {
+                    return Err(unavailable(
+                        "CLAP binary changed during audio preset discovery",
+                    ));
+                }
+                *stage = DiscoveryErrorStage::ResponseEncoding;
+                serde_json::to_vec(&presets)
+            }
+            DiscoveryOperation::NotePortMetadata(query) => {
+                *stage = DiscoveryErrorStage::NotePortMetadata;
+                let fingerprint = metadata_fingerprint
+                    .ok_or_else(|| invalid("CLAP note metadata fingerprint is missing"))?;
+                let metadata = super::clap_note_port_metadata::inspect_loaded(
+                    &entry,
+                    &query.plugin_id,
+                    fingerprint,
+                    query.state.as_deref(),
+                )?;
+                *stage = DiscoveryErrorStage::BinaryFingerprint;
+                if fingerprint_clap_binary(&request.library_path)? != fingerprint {
+                    return Err(unavailable(
+                        "CLAP binary changed during native note metadata inspection",
+                    ));
+                }
+                *stage = DiscoveryErrorStage::ResponseEncoding;
+                serde_json::to_vec(&metadata)
+            }
+            DiscoveryOperation::ProbeProcessing {
+                schema_version: _,
+                plugin_id,
+                sample_rate,
+                channel_layout,
+                max_block_frames,
+                offline,
+                state,
+                capture_default_state,
+                audio_port_config,
+            } => {
+                *stage = DiscoveryErrorStage::Probe;
+                let probe = probe_loaded_with_names(
+                    &entry,
+                    &plugin_id,
+                    AudioRenderContract {
+                        sample_rate,
+                        channel_layout,
+                        max_block_frames,
+                        processing_mode: if offline {
+                            AudioProcessingMode::Offline
+                        } else {
+                            AudioProcessingMode::Realtime
+                        },
+                        processor_session_scratch_budget_bytes: usize::MAX,
+                        public_output_lookahead_budget_frames: usize::MAX,
+                        compensation_delay_scratch_budget_bytes: usize::MAX,
+                    },
+                    state.as_deref(),
+                    capture_default_state,
+                    super::clap_audio_config::requested_id(
+                        audio_port_config.map(|choice| choice.id),
+                    )?,
+                )?;
+                *stage = DiscoveryErrorStage::ResponseEncoding;
+                serde_json::to_vec(&DiscoveryResponse {
+                    descriptors: Vec::new(),
+                    probe: Some(probe),
+                })
+            }
+            DiscoveryOperation::ProbeNotes {
+                directions,
+                plugin_id,
+                sample_rate,
+                channel_layout,
+                max_block_frames,
+                offline,
+                state,
+                audio_port_config,
+                ..
+            } => {
+                *stage = DiscoveryErrorStage::NoteInputContract;
+                let fingerprint = metadata_fingerprint
+                    .ok_or_else(|| invalid("CLAP Note probe fingerprint is missing"))?;
+                let render = AudioRenderContract {
                     sample_rate,
                     channel_layout,
                     max_block_frames,
@@ -1246,77 +1513,56 @@ fn run_clap_discovery_worker_inner(
                     processor_session_scratch_budget_bytes: usize::MAX,
                     public_output_lookahead_budget_frames: usize::MAX,
                     compensation_delay_scratch_budget_bytes: usize::MAX,
-                },
-                state.as_deref(),
-                capture_default_state,
-            )?;
-            *stage = DiscoveryErrorStage::ResponseEncoding;
-            serde_json::to_vec(&DiscoveryResponse { descriptors: Vec::new(), probe: Some(probe) })
-        }
-        DiscoveryOperation::ProbeNotes {
-            schema_version,
-            plugin_id,
-            sample_rate,
-            channel_layout,
-            max_block_frames,
-            offline,
-            state,
-        } => {
-            *stage = DiscoveryErrorStage::NoteInputContract;
-            let fingerprint = metadata_fingerprint
-                .ok_or_else(|| invalid("CLAP Note probe fingerprint is missing"))?;
-            let render = AudioRenderContract {
-                sample_rate,
-                channel_layout,
-                max_block_frames,
-                processing_mode: if offline {
-                    AudioProcessingMode::Offline
+                };
+                if let Some(directions) = directions {
+                    // The complete offer is captured from one actual Notes-enabled
+                    // restored/render-configured/activated instance, then destroyed.
+                    let result = super::clap_note_input_contract::probe_loaded_processing(
+                        &entry,
+                        &plugin_id,
+                        fingerprint,
+                        state.as_deref(),
+                        render,
+                        directions,
+                        super::clap_audio_config::requested_id(
+                            audio_port_config.map(|choice| choice.id),
+                        )?,
+                    )?;
+                    *stage = DiscoveryErrorStage::BinaryFingerprint;
+                    if fingerprint_clap_binary(&request.library_path)? != fingerprint {
+                        return Err(unavailable(
+                            "CLAP binary changed during native Note processing negotiation",
+                        ));
+                    }
+                    *stage = DiscoveryErrorStage::ResponseEncoding;
+                    Ok(encode_processing_offer(&result)?)
                 } else {
-                    AudioProcessingMode::Realtime
-                },
-                processor_session_scratch_budget_bytes: usize::MAX,
-                public_output_lookahead_budget_frames: usize::MAX,
-                compensation_delay_scratch_budget_bytes: usize::MAX,
-            };
-            if schema_version == 2 {
-                // Standalone explicit Note contract, separate from full processing.
-                let result = super::clap_note_input_contract::probe_loaded(
-                    &entry,
-                    &plugin_id,
-                    fingerprint,
-                    state.as_deref(),
-                    render,
-                )?;
-                *stage = DiscoveryErrorStage::BinaryFingerprint;
-                if fingerprint_clap_binary(&request.library_path)? != fingerprint {
-                    return Err(unavailable(
-                        "CLAP binary changed during native Note contract negotiation",
-                    ));
+                    // Standalone explicit Note contract, separate from full processing.
+                    if audio_port_config.is_some() {
+                        return Err(invalid(
+                            "CLAP configuration requires the full Note processing probe",
+                        ));
+                    }
+                    let result = super::clap_note_input_contract::probe_loaded(
+                        &entry,
+                        &plugin_id,
+                        fingerprint,
+                        state.as_deref(),
+                        render,
+                    )?;
+                    *stage = DiscoveryErrorStage::BinaryFingerprint;
+                    if fingerprint_clap_binary(&request.library_path)? != fingerprint {
+                        return Err(unavailable(
+                            "CLAP binary changed during native Note contract negotiation",
+                        ));
+                    }
+                    *stage = DiscoveryErrorStage::ResponseEncoding;
+                    serde_json::to_vec(&result)
                 }
-                *stage = DiscoveryErrorStage::ResponseEncoding;
-                serde_json::to_vec(&result)
-            } else {
-                // The complete offer is captured from one actual Notes-enabled
-                // restored/render-configured/activated instance, then destroyed.
-                let result = super::clap_note_input_contract::probe_loaded_processing_v6(
-                    &entry,
-                    &plugin_id,
-                    fingerprint,
-                    state.as_deref(),
-                    render,
-                )?;
-                *stage = DiscoveryErrorStage::BinaryFingerprint;
-                if fingerprint_clap_binary(&request.library_path)? != fingerprint {
-                    return Err(unavailable(
-                        "CLAP binary changed during native Note processing negotiation",
-                    ));
-                }
-                *stage = DiscoveryErrorStage::ResponseEncoding;
-                Ok(encode_processing_offer_v6(&result)?)
             }
         }
-    }
-    .map_err(|error| invalid(format!("CLAP discovery response encoding failed: {error}")))?;
+        .map_err(|error| invalid(format!("CLAP discovery response encoding failed: {error}")))
+    })?;
     if response.len() as u64 > MAX_RESPONSE_BYTES {
         return Err(invalid(
             "CLAP discovery response exceeds the metadata limit",
@@ -1375,24 +1621,15 @@ pub(super) fn probe_loaded(
         render_contract,
         state,
         capture_default_state,
+        None,
     )
     .map(|normal| normal.processing)
 }
 
-fn probe_loaded_with_names(
+pub(super) fn create_probe_instance(
     entry: &PluginEntry,
     plugin_id: &str,
-    render_contract: AudioRenderContract,
-    state: Option<&[u8]>,
-    capture_default_state: bool,
-) -> Result<NormalProbeResultV4, AudioProcessorHostError> {
-    let max_frames = u32::try_from(render_contract.max_block_frames)
-        .ok()
-        .filter(|frames| *frames > 0)
-        .ok_or_else(|| invalid("CLAP probe block extent is invalid"))?;
-    if render_contract.sample_rate == 0 {
-        return Err(invalid("CLAP probe sample rate is invalid"));
-    }
+) -> Result<(PluginInstance<ClapHost>, ClapHostShared), AudioProcessorHostError> {
     let plugin_c_id =
         CString::new(plugin_id).map_err(|_| invalid("CLAP probe plugin ID contains a NUL byte"))?;
     let factory = entry
@@ -1428,16 +1665,47 @@ fn probe_loaded_with_names(
     )
     .map_err(|error| unavailable(format!("CLAP probe instance failed: {error}")))?;
     shared.service_callbacks(&mut instance)?;
-    let inactive = instance
+    Ok((instance, shared))
+}
+
+pub(super) fn probe_loaded_with_names(
+    entry: &PluginEntry,
+    plugin_id: &str,
+    render_contract: AudioRenderContract,
+    state: Option<&[u8]>,
+    capture_default_state: bool,
+    audio_port_config: Option<clack_host::prelude::ClapId>,
+) -> Result<NormalProbeResultV5, AudioProcessorHostError> {
+    if state.is_some_and(|bytes| bytes.len() > MAX_CAPTURED_STATE_BYTES) {
+        return Err(invalid("CLAP probe state exceeds the capture limit"));
+    }
+    let max_frames = u32::try_from(render_contract.max_block_frames)
+        .ok()
+        .filter(|frames| *frames > 0)
+        .ok_or_else(|| invalid("CLAP probe block extent is invalid"))?;
+    if render_contract.sample_rate == 0 {
+        return Err(invalid("CLAP probe sample rate is invalid"));
+    }
+    let (mut instance, shared) = create_probe_instance(entry, plugin_id)?;
+    let mut inactive = instance
         .inactive_plugin_handle()
         .ok_or_else(|| invalid("CLAP cold probe is active"))?;
-    if super::clap_audio_config::negotiate_initial(&inactive, render_contract.channel_layout)? {
+    let configuration_changed = super::clap_audio_config::negotiate_initial(
+        &mut inactive,
+        render_contract.channel_layout,
+        audio_port_config,
+    )?;
+    let selected_configuration = super::clap_audio_config::SelectedConfiguration::capture(
+        &inactive,
+        render_contract.channel_layout,
+        audio_port_config,
+    )?;
+    if configuration_changed {
         shared.service_callbacks(&mut instance)?;
     }
     if let Some(state) = state {
         let handle = instance.plugin_handle();
-        let extension = handle
-            .get_extension::<PluginState>()
+        let extension = ClapProjectState::query(&handle)
             .ok_or_else(|| unavailable("CLAP plugin does not support state restoration"))?;
         let mut reader = state;
         extension
@@ -1447,44 +1715,50 @@ fn probe_loaded_with_names(
     }
     configure_render_mode(&instance.plugin_handle(), render_contract.processing_mode)?;
     shared.service_callbacks(&mut instance)?;
+    if let Some(configuration) = &selected_configuration {
+        let inactive = instance
+            .inactive_plugin_handle()
+            .ok_or_else(|| invalid("CLAP cold probe is active"))?;
+        configuration.verify(&inactive, render_contract.channel_layout)?;
+    }
     let handle = instance.plugin_handle();
     let parameters = {
         let mut capture = ParameterQueryCapture::from_environment();
         list_parameters_observed(&handle, capture.as_mut())?
     };
     let captured_state = if capture_default_state && state.is_none() {
-        if let Some(extension) = handle.get_extension::<PluginState>() {
-            let mut writer = BoundedStateWriter::default();
+        if let Some(extension) = ClapProjectState::query(&handle) {
+            let mut writer = configuration_writer()?;
             let saved = extension.save(&handle, &mut writer);
-            if writer.exceeded {
-                return Err(invalid("CLAP state exceeds the capture limit"));
-            }
+            let bytes =
+                writer.finish().map_err(|_| invalid("CLAP state exceeds the capture limit"))?;
             saved.map_err(|error| unavailable(format!("CLAP state capture failed: {error}")))?;
-            Some(writer.bytes)
+            Some(bytes)
         } else {
             None
         }
     } else {
         None
     };
-    let audio = inspect_audio_ports(&handle, render_contract.channel_layout)?;
+    let (port_revision, audio) =
+        super::clap_main_services::scan_audio_port_revision(&mut instance, |handle| {
+            inspect_audio_ports(
+                handle,
+                render_contract.channel_layout,
+                audio_port_config.is_some(),
+            )
+        })?;
     let configuration = PluginAudioConfiguration {
         sample_rate: f64::from(render_contract.sample_rate),
         min_frames_count: 1,
         max_frames_count: max_frames,
     };
-    let mut processor: PluginAudioProcessor<ClapHost> = instance
-        .activate(|_, _| (), configuration)
-        .map_err(|error| unavailable(format!("CLAP probe activation failed: {error}")))?
-        .into();
-    instance.access_shared_handler(|host| {
-        host.services.active.store(true, std::sync::atomic::Ordering::Release);
-    });
-    let handle = instance.plugin_handle();
-    let latency_frames = handle
-        .get_extension::<PluginLatency>()
-        .map(|extension| extension.get(&handle))
-        .unwrap_or(0);
+    let (mut processor, latency_frames) = super::clap_worker::activate_clap(
+        &mut instance,
+        configuration,
+        port_revision,
+        "CLAP probe activation",
+    )?;
     let tail = {
         let _audio_role = shared.enter_audio_thread();
         let tail = processor
@@ -1496,20 +1770,22 @@ fn probe_loaded_with_names(
         tail
     };
     drop(processor);
-    instance
-        .try_deactivate()
+    super::clap_worker::deactivate_clap(&mut instance)
         .map_err(|error| unavailable(format!("CLAP probe deactivation failed: {error}")))?;
-    instance.access_shared_handler(|host| {
-        host.services.active.store(false, std::sync::atomic::Ordering::Release);
-    });
     shared.service_callbacks(&mut instance)?;
     let tail = match tail {
         TailLength::Finite(0) => ProbeTail::None,
         TailLength::Finite(frames) => ProbeTail::Finite(frames),
         TailLength::Infinite => ProbeTail::Infinite,
     };
-    let current_audio =
-        inspect_audio_ports(&instance.plugin_handle(), render_contract.channel_layout)?;
+    let (_, current_audio) =
+        super::clap_main_services::scan_audio_port_revision(&mut instance, |handle| {
+            inspect_audio_ports(
+                handle,
+                render_contract.channel_layout,
+                audio_port_config.is_some(),
+            )
+        })?;
     if current_audio.main_audio_input != audio.main_audio_input
         || current_audio.contract != audio.contract
         || current_audio.main_audio_output_id != audio.main_audio_output_id
@@ -1519,8 +1795,15 @@ fn probe_loaded_with_names(
             "CLAP audio input shape changed across activation/deactivation",
         ));
     }
-    Ok(NormalProbeResultV4 {
-        schema_version: 4,
+    validate_audio_geometry(
+        audio.main_audio_input,
+        &audio.contract,
+        audio.main_audio_output_id,
+        &audio.outputs,
+        latency_frames as usize,
+    )?;
+    Ok(NormalProbeResultV5 {
+        schema_version: 5,
         processing: ProbeResult {
             schema_version: 3,
             main_audio_input: audio.main_audio_input,
@@ -1536,22 +1819,37 @@ fn probe_loaded_with_names(
         },
         // This is the restored/render-configured inactive snapshot consumed by
         // the real Worker before activation, not the later deactivation scan.
+        main_input_name: audio.main_input_name,
         input_names: audio.names,
     })
 }
 
-#[derive(Default)]
-struct BoundedStateWriter {
-    bytes: Vec<u8>,
-    exceeded: bool,
+fn configuration_writer() -> Result<FixedConfigurationWriter, AudioProcessorHostError> {
+    FixedConfigurationWriter::new(MAX_CAPTURED_STATE_BYTES, MAX_CAPTURED_STATE_BYTES)
+        .map_err(|error| invalid(format!("CLAP state capture storage refused: {error:?}")))
 }
 
 pub(super) struct ClapAudioPortMetadata {
     pub(super) main_audio_input: ClapMainAudioInput,
+    pub(super) main_input_name: Option<String>,
     pub(super) contract: AudioProcessorAuxiliaryInputContract,
-    pub(super) names: Vec<crate::AudioProcessorInputName>,
-    pub(super) main_audio_output_id: u32,
+    pub(super) names: Vec<crate::AudioProcessorPortName>,
+    pub(super) main_audio_output_id: Option<u32>,
     pub(super) outputs: crate::AudioProcessorAuxiliaryOutputContract,
+}
+
+fn validate_main_input_name(
+    main_input: ClapMainAudioInput,
+    label: Option<&str>,
+) -> Result<(), AudioProcessorHostError> {
+    if let Some(label) = label
+        && (main_input == ClapMainAudioInput::Absent
+            || label.len() > super::native_audio_port_proposal::CLAP_PORT_NAME_BYTES
+            || crate::AudioProcessorPortName::normalized_name(label) != Some(label))
+    {
+        return Err(invalid("invalid CLAP main input label"));
+    }
+    Ok(())
 }
 
 // Only the cold refusal path formats owned facts from this same successful get.
@@ -1563,38 +1861,64 @@ pub(super) fn audio_port_refusal(
     count: u32,
     port: &clack_extensions::audio_ports::AudioPortInfo<'_>,
     expected_channels: usize,
+    expected_type: AudioPortType<'_>,
 ) -> AudioProcessorHostError {
     let direction = if is_input { "input" } else { "output" };
-    let port_type = match port.port_type {
+    let type_name = |port_type| match port_type {
         None => "unspecified",
         Some(value) if value == AudioPortType::MONO => "mono",
         Some(value) if value == AudioPortType::STEREO => "stereo",
+        Some(value) if value == AudioPortType::SURROUND => "surround",
         Some(_) => "other",
     };
-    let expected_type = if expected_channels == 1 {
-        "mono"
-    } else {
-        "stereo"
-    };
+    let port_type = type_name(port.port_type);
+    let expected_type = type_name(Some(expected_type));
     invalid(format!(
         "CLAP audio port identity, role, or layout is invalid; reason={reason} direction={direction} index={index} count={count} id={} known_flags_bits={:08X} main={} channels={} type={port_type} expected_channels={expected_channels} expected_type={expected_type}",
         port.id.get(), port.flags.bits(), port.flags.contains(AudioPortFlags::IS_MAIN), port.channel_count,
     ))
 }
 
-/// Read native ports in ABI order, using stable IDs for author routes.
-/// The plugin must be deactivated: CLAP forbids audio-port scans while active.
+/// Validate one admitted native audio geometry and its effect on the rack signal.
+pub(super) fn validate_audio_geometry(
+    main_input: ClapMainAudioInput,
+    inputs: &AudioProcessorAuxiliaryInputContract,
+    main_output: Option<u32>,
+    outputs: &crate::AudioProcessorAuxiliaryOutputContract,
+    latency_frames: usize,
+) -> Result<(), AudioProcessorHostError> {
+    main_input.validate(inputs)?;
+    if let Some(id) = main_output {
+        return validate_audio_outputs(id, outputs);
+    }
+    if main_input != ClapMainAudioInput::Absent
+        || !inputs.buses.is_empty()
+        || !outputs.buses.is_empty()
+    {
+        return Err(invalid(
+            "CLAP Note-only processing requires zero native PCM ports",
+        ));
+    }
+    if latency_frames != 0 {
+        return Err(invalid(
+            "CLAP Note-only latency cannot be applied to rack PCM",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn validate_audio_outputs(
     main_id: u32,
     outputs: &crate::AudioProcessorAuxiliaryOutputContract,
-    layout: AudioChannelLayout,
 ) -> Result<(), AudioProcessorHostError> {
-    outputs.validate(layout)?;
     if main_id == u32::MAX || outputs.buses.len() >= MAX_OUTPUT_PORTS as usize {
         return Err(invalid("CLAP output identity or port count is invalid"));
     }
     let mut ids = std::collections::BTreeSet::from([main_id]);
     for bus in &outputs.buses {
+        if super::clap_speaker_layout::layout_port_type(bus.channel_layout).is_none() {
+            return Err(invalid("CLAP auxiliary output layout is unsupported"));
+        }
         let id = bus
             .bus_key
             .strip_prefix("clap.audio-output.")
@@ -1610,27 +1934,37 @@ pub(super) fn validate_audio_outputs(
     Ok(())
 }
 
+/// Read native ports in ABI order, using stable IDs for author routes.
+/// The native instance must be deactivated for processing discovery.
 pub(super) fn inspect_audio_ports(
     handle: &clack_host::prelude::PluginMainThreadHandle<'_>,
     channel_layout: AudioChannelLayout,
+    allow_main_input_conversion: bool,
 ) -> Result<ClapAudioPortMetadata, AudioProcessorHostError> {
     let mut auxiliary_inputs = AudioProcessorAuxiliaryInputContract::default();
+    let mut main_input_name = None;
     let mut names = Vec::new();
     let mut outputs = crate::AudioProcessorAuxiliaryOutputContract::default();
     let mut scratch = super::clap_metadata::MetadataScanScratch::new();
-    let (main_audio_input, main_audio_output_id, _, _) = super::clap_metadata::scan_audio_ports(
+    let (main_audio_input, main_audio_output_id, _, _, _) = super::clap_metadata::scan_audio_ports(
         handle,
         channel_layout,
+        allow_main_input_conversion,
         &mut scratch,
         |is_input, index, port, port_layout| {
             if !is_input && index != 0 {
                 outputs.buses.push(crate::AudioProcessorAuxiliaryOutputBusContract {
                     bus_key: format!("clap.audio-output.{}", port.id.get()),
-                    channel_layout,
+                    channel_layout: port_layout,
                 });
-            } else if is_input && !port.flags.contains(AudioPortFlags::IS_MAIN) {
+            } else if is_input && port.flags.contains(AudioPortFlags::IS_MAIN) {
+                main_input_name = std::str::from_utf8(port.name)
+                    .ok()
+                    .and_then(crate::AudioProcessorPortName::normalized_name)
+                    .map(str::to_owned);
+            } else if is_input {
                 if let Ok(name) = std::str::from_utf8(port.name)
-                    && let Some(name) = crate::AudioProcessorInputName::capture(
+                    && let Some(name) = crate::AudioProcessorPortName::capture(
                         format!("clap.audio-input.{}", port.id.get()),
                         name,
                     )
@@ -1644,35 +1978,16 @@ pub(super) fn inspect_audio_ports(
             }
         },
     )?;
-    auxiliary_inputs.validate(channel_layout)?;
+    auxiliary_inputs.validate_keys()?;
     main_audio_input.validate(&auxiliary_inputs)?;
     Ok(ClapAudioPortMetadata {
         main_audio_input,
+        main_input_name,
         contract: auxiliary_inputs,
         names,
         main_audio_output_id,
         outputs,
     })
-}
-
-impl Write for BoundedStateWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self
-            .bytes
-            .len()
-            .checked_add(buf.len())
-            .is_none_or(|len| len > MAX_CAPTURED_STATE_BYTES)
-        {
-            self.exceeded = true;
-            return Err(io::Error::other("CLAP state exceeds the capture limit"));
-        }
-        self.bytes.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 // Private startup diagnostics only. None remains the default query path.
@@ -1808,7 +2123,8 @@ impl ParameterQueryCapture {
                 | ((p.stepped as u8) << 1)
                 | ((p.enumeration as u8) << 2)
                 | ((p.read_only as u8) << 3)
-                | ((p.hidden as u8) << 4);
+                | ((p.hidden as u8) << 4)
+                | ((p.per_note_modulation as u8) << 5);
             let _ = write!(
                 text,
                 " copied={:08X}/{mask:02X}/{:016X}/{:016X}/{:016X}/{:016X}",
@@ -1947,6 +2263,7 @@ pub(super) fn list_parameters_observed(
                 capture.as_deref_mut(),
             )?,
             automatable: info.flags.contains(ParamInfoFlags::IS_AUTOMATABLE),
+            per_note_modulation: info.flags.contains(ParamInfoFlags::IS_MODULATABLE_PER_NOTE_ID),
             stepped: info.flags.contains(ParamInfoFlags::IS_STEPPED),
             enumeration: info.flags.contains(ParamInfoFlags::IS_ENUM),
             read_only: info.flags.contains(ParamInfoFlags::IS_READONLY),
@@ -2484,7 +2801,7 @@ mod tests {
             let child = child_command("error", &path, &ready).0.spawn().unwrap();
             let mut process =
                 super::super::super::supervisor::ProcessOwner::with_staging(child, temp);
-            let error = wait_for_discovery_worker(&mut process, Some(&mut file))
+            let error = wait_for_discovery_worker(&mut process, Some(&mut file), None)
                 .expect_err("native nonzero exit");
             assert_eq!(process.try_wait().unwrap().unwrap(), rejected_status());
             assert_eq!(error, unavailable(format!("CLAP discovery worker failed with status {}; worker stage=RequestValidation: Error: InvalidContract(\"owned child returned business error\")", rejected_status())));
@@ -2500,7 +2817,7 @@ mod tests {
             let mut process =
                 super::super::super::supervisor::ProcessOwner::with_staging(child, temp);
             assert_eq!(
-                wait_for_discovery_worker(&mut process, Some(&mut file)),
+                wait_for_discovery_worker(&mut process, Some(&mut file), None),
                 Err(original_status_error())
             );
             assert_eq!(process.try_wait().unwrap().unwrap(), rejected_status());
@@ -2528,7 +2845,7 @@ mod tests {
             let child_pid = child.id();
             let mut process =
                 super::super::super::supervisor::ProcessOwner::with_staging(child, temp);
-            let result = wait_for_discovery_worker(&mut process, Some(&mut file));
+            let result = wait_for_discovery_worker(&mut process, Some(&mut file), None);
             #[cfg(windows)]
             if let Some(diagnostic) = diagnostic {
                 diagnostic.finish(child_pid, &result, &file);
@@ -2547,6 +2864,33 @@ mod tests {
         }
 
         #[test]
+        fn canceled_preset_discovery_reaps_the_running_child() {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("error.json");
+            let ready = temp.path().join("ready");
+            let _file = held_file(&path);
+            let child = child_command("timeout", &path, &ready).0.spawn().unwrap();
+            let mut process =
+                super::super::super::supervisor::ProcessOwner::with_staging(child, temp);
+            let deadline = Instant::now() + DISCOVERY_DEADLINE;
+            while !ready.is_file() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the fixture enters its native wait"
+                );
+                assert!(process.try_wait().unwrap().is_none());
+                thread::sleep(Duration::from_millis(10));
+            }
+            let cancellation = mondrian_core::ExecutionCancellationToken::new();
+            cancellation.cancel();
+            assert_eq!(
+                wait_for_discovery_worker(&mut process, None, Some(&cancellation)),
+                Err(unavailable("CLAP discovery canceled")),
+            );
+            assert!(process.try_wait().unwrap().is_some());
+        }
+
+        #[test]
         fn owned_timeout_uses_fixed_deadline_and_ignores_written_unsettled_diagnostic() {
             let temp = tempfile::tempdir().unwrap();
             let path = temp.path().join("error.json");
@@ -2557,7 +2901,7 @@ mod tests {
                 super::super::super::supervisor::ProcessOwner::with_staging(child, temp);
             let started = Instant::now();
             assert_eq!(
-                wait_for_discovery_worker(&mut process, Some(&mut file)),
+                wait_for_discovery_worker(&mut process, Some(&mut file), None),
                 Err(AudioProcessorHostError::WorkerDeadlineExceeded {
                     operation: "CLAP discovery"
                 })
@@ -2636,9 +2980,10 @@ mod tests {
                 Vec::new(),
                 &ClapAudioPortMetadata {
                     main_audio_input: shape,
+                    main_input_name: None,
                     contract: AudioProcessorAuxiliaryInputContract::default(),
                     names: Vec::new(),
-                    main_audio_output_id: 0,
+                    main_audio_output_id: Some(0),
                     outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
                 },
                 0,
@@ -2675,16 +3020,16 @@ mod tests {
 
     fn normal_processing_response(
         auxiliary_count: u32,
-        input_names: Vec<crate::AudioProcessorInputName>,
+        input_names: Vec<crate::AudioProcessorPortName>,
     ) -> DiscoveryResponse {
         DiscoveryResponse {
             descriptors: Vec::new(),
-            probe: Some(NormalProbeResultV4 {
-                schema_version: 4,
+            probe: Some(NormalProbeResultV5 {
+                schema_version: 5,
                 processing: ProbeResult {
                     schema_version: 3,
                     main_audio_input: ClapMainAudioInput::Present,
-                    main_audio_output_id: 0,
+                    main_audio_output_id: Some(0),
                     auxiliary_outputs: Vec::new(),
                     plugin_id: "fixture".to_owned(),
                     latency_frames: 0,
@@ -2699,6 +3044,7 @@ mod tests {
                         .collect(),
                     captured_state: None,
                 },
+                main_input_name: None,
                 input_names,
             }),
         }
@@ -2718,14 +3064,19 @@ mod tests {
     }
 
     #[test]
-    fn normal_processing_probe_v4_requires_names_and_keeps_processing_v3_strict() {
+    fn normal_processing_probe_v5_requires_names_and_keeps_processing_v3_strict() {
         let value = serde_json::to_value(normal_processing_response(0, Vec::new())).unwrap();
         let decoded = serde_json::from_value::<DiscoveryResponse>(value.clone()).unwrap();
-        let snapshot = realize_normal_processing_fixture(decoded).expect("normal Probe4 snapshot");
+        let snapshot = realize_normal_processing_fixture(decoded).expect("normal Probe5 snapshot");
         assert!(snapshot.input_names.is_empty());
         assert!(snapshot.captured_state.is_none());
         assert!(snapshot.registration.auxiliary_inputs.buses.is_empty());
-        for field in ["schema_version", "processing", "input_names"] {
+        for field in [
+            "schema_version",
+            "processing",
+            "main_input_name",
+            "input_names",
+        ] {
             let mut missing = value.clone();
             missing["probe"].as_object_mut().unwrap().remove(field);
             assert!(serde_json::from_value::<DiscoveryResponse>(missing).is_err());
@@ -2738,6 +3089,14 @@ mod tests {
         let mut null_names = value.clone();
         null_names["probe"]["input_names"] = serde_json::Value::Null;
         assert!(serde_json::from_value::<DiscoveryResponse>(null_names).is_err());
+        let mut named = value.clone();
+        named["probe"]["main_input_name"] = serde_json::json!("主输入");
+        let decoded = serde_json::from_value::<DiscoveryResponse>(named.clone()).unwrap();
+        let snapshot = realize_normal_processing_fixture(decoded).unwrap();
+        assert_eq!(snapshot.main_input_name.as_deref(), Some("主输入"));
+        named["probe"]["processing"]["main_audio_input"] = serde_json::json!("absent");
+        let decoded = serde_json::from_value::<DiscoveryResponse>(named).unwrap();
+        assert!(realize_normal_processing_fixture(decoded).is_err());
         for depth in 0..3 {
             let mut unknown = value.clone();
             match depth {
@@ -2752,7 +3111,7 @@ mod tests {
             "bus_key":"clap.audio-input.1", "name":"Sidechain", "unexpected":true
         }]);
         assert!(serde_json::from_value::<DiscoveryResponse>(unknown_name).is_err());
-        for version in [0, 1, 2, 3, 5] {
+        for version in [0, 1, 2, 3, 4, 6] {
             let mut wrong = value.clone();
             wrong["probe"]["schema_version"] = version.into();
             let decoded = serde_json::from_value::<DiscoveryResponse>(wrong).unwrap();
@@ -2778,11 +3137,11 @@ mod tests {
     #[test]
     fn normal_processing_probe_names_preserve_reordered_key_sets_and_31_auxiliary_ports() {
         let names = vec![
-            crate::AudioProcessorInputName {
+            crate::AudioProcessorPortName {
                 bus_key: "clap.audio-input.31".to_owned(),
                 name: "Last input".to_owned(),
             },
-            crate::AudioProcessorInputName {
+            crate::AudioProcessorPortName {
                 bus_key: "clap.audio-input.1".to_owned(),
                 name: "First input".to_owned(),
             },
@@ -2806,7 +3165,7 @@ mod tests {
 
     #[test]
     fn normal_processing_probe_names_refuse_duplicate_unknown_keys_and_invalid_text() {
-        let name = |key: &str, text: &str| crate::AudioProcessorInputName {
+        let name = |key: &str, text: &str| crate::AudioProcessorPortName {
             bus_key: key.to_owned(),
             name: text.to_owned(),
         };
@@ -2856,7 +3215,7 @@ mod tests {
     fn note_metadata_legacy_probe_seven_fields_and_additive_operation_are_separate() {
         let response = super::ProbeResult {
             auxiliary_outputs: Vec::new(),
-            main_audio_output_id: 0,
+            main_audio_output_id: Some(0),
             schema_version: 3,
             main_audio_input: ClapMainAudioInput::Present,
             plugin_id: "fixture".to_owned(),
@@ -2871,20 +3230,23 @@ mod tests {
         let legacy = br#"{"plugin_id":"fixture","latency_frames":0,"offline":false,"tail":"None","parameters":[],"auxiliary_buses":[],"captured_state":null}"#;
         assert!(serde_json::from_slice::<super::ProbeResult>(legacy).is_err());
         assert_eq!(serde_json::to_vec(&response).unwrap(), br#"{"schema_version":3,"main_audio_input":"present","main_audio_output_id":0,"auxiliary_outputs":[],"plugin_id":"fixture","latency_frames":0,"offline":false,"tail":"None","parameters":[],"auxiliary_buses":[],"captured_state":null}"#);
-        let query = super::DiscoveryOperation::NoteInputMetadata(
-            super::super::clap_note_input_metadata::NoteInputMetadataRequest {
+        let query = super::DiscoveryOperation::NotePortMetadata(
+            super::super::clap_note_port_metadata::NotePortMetadataRequest {
                 schema_version: 1,
                 plugin_id: "fixture".to_owned(),
                 state: None,
             },
         );
-        assert_eq!(serde_json::to_vec(&query).unwrap(), br#"{"kind":"note_input_metadata","schema_version":1,"plugin_id":"fixture","state":null}"#);
+        assert_eq!(serde_json::to_vec(&query).unwrap(), br#"{"kind":"note_port_metadata","schema_version":1,"plugin_id":"fixture","state":null}"#);
         assert!(serde_json::from_str::<super::DiscoveryOperation>(
-            r#"{"kind":"note_input_metadata","plugin_id":"fixture","state":null}"#
+            r#"{"kind":"note_port_metadata","plugin_id":"fixture","state":null}"#
         )
         .is_err());
-        assert!(serde_json::from_str::<super::DiscoveryOperation>(r#"{"kind":"note_input_metadata","schema_version":1,"plugin_id":"fixture","state":null,"extra":true}"#).is_err());
-        assert!(serde_json::from_str::<super::DiscoveryOperation>(r#"{"kind":"note_input_metadata","schema_version":1,"plugin_id":"fixture","state":null}"#).is_ok());
+        assert!(serde_json::from_str::<super::DiscoveryOperation>(r#"{"kind":"note_port_metadata","schema_version":1,"plugin_id":"fixture","state":null,"extra":true}"#).is_err());
+        assert!(serde_json::from_str::<super::DiscoveryOperation>(
+            r#"{"kind":"note_port_metadata","schema_version":1,"plugin_id":"fixture","state":null}"#
+        )
+        .is_ok());
     }
 
     use super::*;
@@ -3027,7 +3389,7 @@ mod tests {
 
     fn count_probe(entry: &PluginEntry, note: bool) -> Result<(), AudioProcessorHostError> {
         if note {
-            super::super::clap_note_input_metadata::inspect_loaded(entry, "fixture", [7; 32], None)
+            super::super::clap_note_port_metadata::inspect_loaded(entry, "fixture", [7; 32], None)
                 .map(|_| ())
         } else {
             probe_loaded(
@@ -3219,6 +3581,7 @@ mod tests {
             enumeration: false,
             read_only: false,
             hidden: false,
+            per_note_modulation: false,
         }
     }
 
@@ -3516,6 +3879,7 @@ mod tests {
             enumeration: false,
             read_only: false,
             hidden: false,
+            per_note_modulation: false,
         };
         validate_parameters(std::slice::from_ref(&parameter)).expect("valid CLAP parameter");
         let schema = parameter.authoring_schema().expect("authoring schema");
@@ -3567,12 +3931,61 @@ mod tests {
 
     #[test]
     fn captured_state_writer_enforces_limit_across_multiple_writes() {
-        let mut writer = BoundedStateWriter::default();
+        let mut writer = configuration_writer().unwrap();
         writer.write_all(&vec![7; MAX_CAPTURED_STATE_BYTES - 1]).expect("initial state");
         writer.write_all(&[8]).expect("exact limit");
+        assert_eq!(writer.finish().unwrap().len(), MAX_CAPTURED_STATE_BYTES);
+        let mut writer = configuration_writer().unwrap();
+        writer.write_all(&vec![7; MAX_CAPTURED_STATE_BYTES]).unwrap();
         assert!(writer.write_all(&[9]).is_err());
-        assert!(writer.exceeded);
-        assert_eq!(writer.bytes.len(), MAX_CAPTURED_STATE_BYTES);
+        assert!(writer.finish().is_err());
+    }
+
+    #[test]
+    fn clap_selection_keeps_explicit_files_and_rejects_empty_packages() {
+        let temp = tempfile::tempdir().unwrap();
+        let module = temp.path().join("Explicit.clap");
+        fs::write(&module, b"library").unwrap();
+        assert_eq!(
+            canonical_clap_binary(&module).unwrap(),
+            module.canonicalize().unwrap()
+        );
+        let package = temp.path().join("Empty.clap");
+        fs::create_dir(&package).unwrap();
+        assert!(canonical_clap_binary(&package).is_err());
+        assert!(canonical_clap_binary(temp.path()).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn clap_bundle_selects_only_its_declared_executable_within_the_package() {
+        let temp = tempfile::tempdir().unwrap();
+        for escapes in [false, true] {
+            let bundle = temp.path().join(if escapes { "Escape.clap" } else { "Synth.clap" });
+            let folder = bundle.join("Contents/MacOS");
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(
+                bundle.join("Contents/Info.plist"),
+                br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>CFBundlePackageType</key><string>BNDL</string>
+<key>CFBundleExecutable</key><string>Engine</string></dict></plist>"#,
+            )
+            .unwrap();
+            fs::write(folder.join("Helper"), b"other").unwrap();
+            let engine = folder.join("Engine");
+            if escapes {
+                let external = temp.path().join("External");
+                fs::write(&external, b"external").unwrap();
+                std::os::unix::fs::symlink(external, engine).unwrap();
+                assert!(canonical_clap_binary(&bundle).is_err());
+            } else {
+                fs::write(&engine, b"selected").unwrap();
+                assert_eq!(
+                    canonical_clap_binary(&bundle).unwrap(),
+                    engine.canonicalize().unwrap()
+                );
+            }
+        }
     }
 
     #[test]
@@ -4242,7 +4655,7 @@ mod tests {
                 let result =
                     result.expect("host Stereo ordinal mapping accepts two arbitrary lanes");
                 assert_eq!(result.main_audio_input, ClapMainAudioInput::Present);
-                assert_eq!(result.main_audio_output_id, 0);
+                assert_eq!(result.main_audio_output_id, Some(0));
                 assert!(result.auxiliary_buses.is_empty());
                 assert!(result.auxiliary_outputs.is_empty());
                 for direction in 0..2 {
@@ -4282,12 +4695,21 @@ mod tests {
                 in_place_pair: None,
             };
             for reason in ["duplicate_id", "main_role", "port_type", "channel_count"] {
-                let error = audio_port_refusal(reason, false, u32::MAX, u32::MAX, &port, 2);
+                let error = audio_port_refusal(
+                    reason,
+                    false,
+                    u32::MAX,
+                    u32::MAX,
+                    &port,
+                    6,
+                    AudioPortType::SURROUND,
+                );
                 let packet = discovery_error_packet(DiscoveryErrorStage::Probe, &error);
                 assert!(!packet.truncated);
                 assert!(packet.error_debug.is_ascii());
                 assert!(packet.error_debug.starts_with("Error: InvalidContract(\"CLAP audio port identity, role, or layout is invalid;"));
                 assert!(packet.error_debug.contains("index=4294967295 count=4294967295 id=4294967294 known_flags_bits=0000000F main=true channels=4294967295 type=other"));
+                assert!(packet.error_debug.contains("expected_channels=6 expected_type=surround"));
                 assert!(!packet.error_debug.contains("NAME_MUST_NOT_LEAK"));
                 assert!(!packet.error_debug.contains("ZZZ"));
                 let parent_context = format!(
@@ -4484,6 +4906,7 @@ mod tests {
                     enumeration: false,
                     read_only: false,
                     hidden: false,
+                    per_note_modulation: false,
                 };
                 let assert_copied_bits = |parameters: &[ClapParameterDescriptor]| {
                     assert_eq!(parameters, std::slice::from_ref(&expected_descriptor));
@@ -4699,6 +5122,7 @@ mod same_call_consumer_contracts {
             enumeration: false,
             read_only: false,
             hidden: false,
+            per_note_modulation: false,
         }
     }
     fn empty_capture() -> ParameterQueryCapture {
@@ -5274,7 +5698,7 @@ pub(super) mod cold_settlement_probe_controls {
             fingerprint_clap_binary(plugin).unwrap()
         );
         assert_eq!(registration.main_audio_input, ClapMainAudioInput::Present);
-        assert_eq!(registration.main_audio_output_id, 0x201);
+        assert_eq!(registration.main_audio_output_id, Some(0x201));
         assert!(registration.auxiliary_inputs.buses.is_empty());
         assert!(registration.auxiliary_outputs.buses.is_empty());
         assert!(probe.input_names.is_empty());
@@ -5297,7 +5721,7 @@ pub(super) mod cold_settlement_probe_controls {
     fn observed_clap_normal_probe_reports_original_child_settled() {
         let (helper, plugin, render, state) = inputs();
         let (recorder, registrar) = Recorder::registrar(false);
-        // The real decoder requires NormalProbe4/Processing3, not a synthetic response.
+        // The real decoder verifies the presentation envelope and Processing3.
         let probe = probe_clap_plugin_registration_with_names(
             &helper,
             &plugin,
@@ -5305,6 +5729,7 @@ pub(super) mod cold_settlement_probe_controls {
             render,
             Some(&state),
             false,
+            None,
             Some(&registrar),
         )
         .expect("actual observed normal probe");
@@ -5324,11 +5749,13 @@ pub(super) mod cold_settlement_probe_controls {
             NOTE_GATE_ID,
             render,
             Some(&state),
+            super::super::clap_note_input_contract::NoteProcessingDirections::Input,
+            None,
             Some(&registrar),
         )
         .expect("actual observed full Note offer");
-        assert_eq!(offer.schema_version, 6);
-        assert_eq!(offer.notes.schema_version, 2);
+        assert_eq!(offer.schema_version, 9);
+        assert_eq!(offer.notes.schema_version, 4);
         assert_eq!(offer.notes.plugin_id, NOTE_GATE_ID);
         assert_eq!(
             offer.notes.binary_sha256,
@@ -5336,14 +5763,14 @@ pub(super) mod cold_settlement_probe_controls {
         );
         assert_eq!(
             offer.notes.state_sha256,
-            super::super::clap_note_input_metadata::state_digest(Some(&state))
+            super::super::clap_note_port_metadata::state_digest(Some(&state))
         );
         assert_eq!(offer.notes.sample_rate, render.sample_rate);
         assert_eq!(offer.notes.channel_layout, render.channel_layout);
         assert_eq!(offer.notes.max_block_frames, render.max_block_frames);
         assert!(offer.notes.offline);
         assert_eq!(
-            offer.notes.contract.completion,
+            offer.notes.contract.ports[0].completion,
             crate::AudioNoteCompletionPolicy::NativeEnd
         );
         assert_eq!(
@@ -5369,7 +5796,7 @@ pub(super) mod cold_settlement_probe_controls {
             super::super::clap_note_input_contract::offered_limits()
         );
         assert_eq!(offer.main_audio_input(), ClapMainAudioInput::Present);
-        assert_eq!(offer.main_audio_output_id(), 0x201);
+        assert_eq!(offer.main_audio_output_id(), Some(0x201));
         assert_eq!(offer.auxiliary_inputs().len(), 0);
         assert!(offer.auxiliary_outputs().buses.is_empty());
         assert_parameters(offer.parameters());
@@ -5392,6 +5819,7 @@ pub(super) mod cold_settlement_probe_controls {
             render,
             Some(&state),
             false,
+            None,
             Some(&registrar),
         )
         .expect("observation refusal must not become discovery refusal");

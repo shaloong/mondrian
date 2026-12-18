@@ -42,11 +42,10 @@ pub struct EffectExecutionSessionConfig {
     pub max_gpu_plan_entries: usize,
     /// Maximum conservatively estimated bytes retained by GPU planning.
     pub max_gpu_plan_bytes: usize,
-    /// Maximum reusable Float32 processor instances retained by this owner.
+    /// Maximum retained Float32 processor instances, including ordered owners.
     pub max_processor_instances: usize,
-    /// Optional logical backing still owned by reusable processors between calls.
-    /// Temporary and handed-off output owners consume active working admission,
-    /// not this retained ceiling.
+    /// Byte ceiling for optional processor reuse. Required ordered owners use
+    /// the hard working-set grant and still occupy a processor slot.
     pub max_processor_bytes: usize,
 }
 
@@ -201,7 +200,49 @@ impl EffectExecutionSession {
     /// through an existing GUI lifetime. This operation produces no pixels,
     /// author edits, provider quarantine or fabricated frame completion.
     pub fn reconcile_processor_guis(&mut self) -> usize {
-        self.processors.reconcile_gui(self.config.max_working_bytes)
+        self.processors.reconcile_gui((
+            self.config.max_working_bytes,
+            self.config.max_processor_bytes,
+        ))
+    }
+
+    /// Wake the original bank's scheduler when an idle native owner must retire.
+    pub fn bind_idle_processor_wake(&mut self, wake: std::task::Waker) {
+        self.processors.idle_owner_wake = Some(wake);
+    }
+
+    /// Borrow one exact already-retained native instance on its current
+    /// execution owner. The callback receives the unused working budget
+    /// after admission of its fixed temporary bytes. Failure retires the owner.
+    /// If the settled backing exceeds the reuse budget, retire the owner and
+    /// discard the action's result.
+    pub fn invoke_retained_native_idle<T: crate::EffectFloatProcessorInstance, R>(
+        &mut self,
+        occurrence: crate::EffectProcessorOccurrenceId,
+        owner: mondrian_core::EffectProcessorOwnerId,
+        temporary_bytes: usize,
+        invoke: impl FnOnce(&mut T, usize) -> mondrian_core::Result<Option<R>>,
+    ) -> mondrian_core::Result<Option<R>> {
+        self.processors.invoke_retained_native_idle(
+            occurrence,
+            owner,
+            temporary_bytes,
+            (
+                self.config.max_working_bytes,
+                self.config.max_processor_bytes,
+            ),
+            invoke,
+        )
+    }
+
+    /// Rebuild one retained native owner when canonical author state changes
+    /// its saved representation. The next normal execution prepares the owner.
+    pub fn retire_idle_native_owner(
+        &mut self,
+        occurrence: crate::EffectProcessorOccurrenceId,
+        owner: mondrian_core::EffectProcessorOwnerId,
+    ) {
+        self.processors.retire_idle_native_owner(occurrence, owner);
     }
 
     /// Apply a new product resource decision and trim synchronously.
@@ -209,7 +250,10 @@ impl EffectExecutionSession {
     /// The working-set limit affects the next execution only; already-returned
     /// frames are caller-owned and cannot be revoked.
     pub fn reconfigure(&mut self, config: EffectExecutionSessionConfig) {
-        self.processors.trim(config.max_processor_instances, config.max_processor_bytes);
+        if self.config != config {
+            self.processors.abort_sequential();
+            self.processors.trim(config.max_processor_instances, config.max_processor_bytes);
+        }
         self.config = config;
         let partitions = EffectCachePartitions::from_config(config);
         self.encoded_outputs.reconfigure(
@@ -252,6 +296,8 @@ impl EffectExecutionSession {
     /// Observed cancellation, faults and explicit retirement still evict them.
     pub fn bind_generation(&mut self, generation: u64) {
         if self.generation != Some(generation) {
+            self.processors.abort_sequential();
+            self.processors.discard_pending_preparations();
             self.clear_pixel_caches();
             self.generation = Some(generation);
         }
@@ -272,12 +318,49 @@ impl EffectExecutionSession {
         self.processors.clear();
     }
 
+    /// Settle a stopped frame. The bank can keep an authorized independent
+    /// owner after expiry, or an uninvoked preparation after frame replacement.
+    pub fn retire_processor_resources_after_stop(
+        &mut self,
+        reason: crate::EffectProcessorStopReason,
+    ) {
+        self.processors.retire_after_stop(reason);
+    }
+
+    /// Install coverage proven from the actual compiled graphs of this render.
+    pub fn begin_sequential_render(
+        &mut self,
+        plan: crate::EffectSequentialRender,
+    ) -> Result<(), crate::EffectSequentialRenderError> {
+        self.processors.install_sequential(plan)
+    }
+
+    /// Whether an ordered render has been installed and still needs closing.
+    pub fn has_sequential_render(&self) -> bool {
+        self.processors.sequential.is_some()
+    }
+
+    /// Require actual first-to-last execution and release all ordered owners.
+    pub fn finish_sequential_render(&mut self) -> Result<(), crate::EffectSequentialRenderError> {
+        self.processors.finish_sequential()
+    }
+
+    /// Admit a graph to this Session's complete-image route at its next frame.
+    pub fn admit_complete_image_graph(
+        &self,
+        graph: &CompiledEffectGraph,
+        scope: &crate::EffectSequentialRenderScope,
+    ) -> Result<(), crate::EffectExecutionAdmissionError> {
+        self.processors.admit_complete_image_graph(graph, scope)
+    }
+
     /// Current bounded-residency diagnostics.
     pub fn diagnostics(&self) -> EffectExecutionSessionDiagnostics {
+        let (processor_instances, processor_bytes) = self.processors.counts();
         EffectExecutionSessionDiagnostics {
             generation: self.generation,
-            processor_instances: self.processors.counts().0,
-            processor_bytes: self.processors.counts().1,
+            processor_instances,
+            processor_bytes,
             cache_entries: self
                 .encoded_outputs
                 .entries()

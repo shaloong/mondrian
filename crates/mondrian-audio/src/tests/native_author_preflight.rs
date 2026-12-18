@@ -186,6 +186,7 @@ impl AudioProcessor for PreflightProcessor {
 enum PreflightPlacement {
     Output,
     ScopeTwoContributions,
+    Nested,
     NestedTwoPlacements,
 }
 struct PreflightSpec {
@@ -204,6 +205,7 @@ fn preflight_spec(placement: PreflightPlacement) -> PreflightSpec {
         definition: mondrian_timeline::AudioProcessorDefinitionRef::Clap {
             plugin_id: "test.mondrian.handoff".to_owned(),
             schema_version: 1,
+            audio_port_config: None,
             binary_sha256: None,
         },
         bypassed: false,
@@ -255,11 +257,19 @@ fn preflight_spec(placement: PreflightPlacement) -> PreflightSpec {
     } else {
         canonical.audio_program.outputs[0].strip.pre_fader.processors.push(processor);
     }
-    let (root, dependencies) = if matches!(placement, PreflightPlacement::NestedTwoPlacements) {
+    let (root, dependencies) = if matches!(
+        placement,
+        PreflightPlacement::Nested | PreflightPlacement::NestedTwoPlacements
+    ) {
         let mut root = Sequence::new("whole-tree prospective author policy");
         root.settings.audio_channel_layout = AudioChannelLayout::Mono;
         let track = root.audio_tracks[0].id;
-        for name in ["first distinct child", "second distinct child"] {
+        let placements = if matches!(placement, PreflightPlacement::Nested) {
+            1
+        } else {
+            2
+        };
+        for name in ["first distinct child", "second distinct child"].into_iter().take(placements) {
             root.add_nested_audio_clip(
                 track,
                 Clip::new_nested_sequence(

@@ -14,7 +14,7 @@ use std::time::Instant;
 use mondrian_core::{EvaluatedBasicTitle, Resolution, WorkingColorSpace};
 use mondrian_renderer::{
     basic_title_raster_request_identity, BasicTitleRasterError, BasicTitleRasterFrame,
-    BasicTitleRasterRequestIdentity, BasicTitleRasterizer,
+    BasicTitleRasterMetadata, BasicTitleRasterRequestIdentity, BasicTitleRasterizer,
 };
 
 use super::preview_runtime::PreviewOwnedWorkerShutdown;
@@ -55,6 +55,14 @@ pub(crate) enum PreviewTitleRasterOutcome {
     Unavailable(PreviewTitleRasterFailure),
 }
 
+/// Geometry replies lend no working-pixel backing or Viewer authority.
+#[derive(Debug, Clone)]
+pub(crate) enum PreviewTitleMetadataOutcome {
+    Ready(BasicTitleRasterMetadata),
+    Pending,
+    Unavailable(PreviewTitleRasterFailure),
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum PreviewTitleRasterFailure {
     Raster(BasicTitleRasterError),
@@ -91,6 +99,7 @@ impl PreviewTitleTaskPoll {
 enum PreviewTitleCacheState {
     Pending,
     Ready(BasicTitleRasterFrame),
+    Metadata(BasicTitleRasterMetadata),
     Failed(PreviewTitleRasterFailure),
 }
 
@@ -98,16 +107,27 @@ struct PreviewTitleCacheEntry {
     state: PreviewTitleCacheState,
 }
 
-struct PreviewTitleRasterResult {
-    identity: BasicTitleRasterRequestIdentity,
-    result: Result<BasicTitleRasterFrame, BasicTitleRasterError>,
+enum PreviewTitleTaskResult {
+    Pixels {
+        identity: BasicTitleRasterRequestIdentity,
+        result: Result<BasicTitleRasterFrame, BasicTitleRasterError>,
+    },
+    Metadata {
+        identity: BasicTitleRasterRequestIdentity,
+        result: Result<BasicTitleRasterMetadata, BasicTitleRasterError>,
+    },
+}
+
+struct PreviewTitleJob {
+    request: PreviewTitleRasterRequest,
+    with_pixels: bool,
 }
 
 pub(crate) struct PreviewTitleTask {
-    jobs: Option<mpsc::SyncSender<PreviewTitleRasterRequest>>,
-    worker_jobs: Option<mpsc::Receiver<PreviewTitleRasterRequest>>,
-    results: mpsc::Receiver<PreviewTitleRasterResult>,
-    result_sender: Option<mpsc::Sender<PreviewTitleRasterResult>>,
+    jobs: Option<mpsc::SyncSender<PreviewTitleJob>>,
+    worker_jobs: Option<mpsc::Receiver<PreviewTitleJob>>,
+    results: mpsc::Receiver<PreviewTitleTaskResult>,
+    result_sender: Option<mpsc::Sender<PreviewTitleTaskResult>>,
     work_notifier: PreviewWorkNotifier,
     worker: Option<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
@@ -116,6 +136,30 @@ pub(crate) struct PreviewTitleTask {
     completed_order: VecDeque<BasicTitleRasterRequestIdentity>,
     completed_bytes: usize,
     cache_byte_budget: usize,
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for PreviewTitleTask {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let pending = self
+            .cache
+            .values()
+            .filter(|entry| matches!(entry.state, PreviewTitleCacheState::Pending))
+            .count();
+        formatter
+            .debug_struct("PreviewTitleTask")
+            .field("worker_started", &self.worker.is_some())
+            .field(
+                "worker_finished",
+                &self.worker.as_ref().map(JoinHandle::is_finished),
+            )
+            .field("worker_start_failure", &self.worker_start_failure)
+            .field("stopped", &self.stop.load(Ordering::Acquire))
+            .field("pending", &pending)
+            .field("completed", &self.completed_order.len())
+            .field("completed_bytes", &self.completed_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for PreviewTitleTask {
@@ -161,43 +205,88 @@ impl PreviewTitleTask {
         request: PreviewTitleRasterRequest,
     ) -> PreviewTitleRasterOutcome {
         self.poll_finished();
+        self.resolve_polled(std::borrow::Cow::Owned(request))
+    }
+
+    /// Resolve after Runtime has observed completion/retry authority. A
+    /// background source lookup must not privately consume those notifications.
+    /// Borrowed requests clone their payload only when a new job is enqueued.
+    pub(crate) fn resolve_polled(
+        &mut self,
+        request: std::borrow::Cow<'_, PreviewTitleRasterRequest>,
+    ) -> PreviewTitleRasterOutcome {
         let identity = request.identity();
         if let Some(entry) = self.cache.get(&identity) {
-            return match &entry.state {
-                PreviewTitleCacheState::Pending => PreviewTitleRasterOutcome::Pending,
+            match &entry.state {
+                PreviewTitleCacheState::Pending => return PreviewTitleRasterOutcome::Pending,
                 PreviewTitleCacheState::Ready(frame) => {
-                    PreviewTitleRasterOutcome::Ready(frame.clone())
+                    return PreviewTitleRasterOutcome::Ready(frame.clone());
                 }
                 PreviewTitleCacheState::Failed(error) => {
-                    PreviewTitleRasterOutcome::Unavailable(error.clone())
+                    return PreviewTitleRasterOutcome::Unavailable(error.clone());
+                }
+                // Upgrade this same cache identity on the same worker. Geometry
+                // is not a surrogate frame and never satisfies a pixel request.
+                PreviewTitleCacheState::Metadata(_) => {}
+            }
+        }
+        match self.enqueue(request, true) {
+            Ok(()) => PreviewTitleRasterOutcome::Pending,
+            Err(error) => PreviewTitleRasterOutcome::Unavailable(error),
+        }
+    }
+
+    /// Runtime observes completion before background consumers query this cache.
+    /// A cached raster supplies geometry by value, without cloning its pixel Arc.
+    pub(crate) fn resolve_metadata_polled(
+        &mut self,
+        request: std::borrow::Cow<'_, PreviewTitleRasterRequest>,
+    ) -> PreviewTitleMetadataOutcome {
+        if let Some(entry) = self.cache.get(&request.identity()) {
+            return match &entry.state {
+                PreviewTitleCacheState::Pending => PreviewTitleMetadataOutcome::Pending,
+                PreviewTitleCacheState::Ready(frame) => {
+                    PreviewTitleMetadataOutcome::Ready(frame.metadata())
+                }
+                PreviewTitleCacheState::Metadata(metadata) => {
+                    PreviewTitleMetadataOutcome::Ready(*metadata)
+                }
+                PreviewTitleCacheState::Failed(error) => {
+                    PreviewTitleMetadataOutcome::Unavailable(error.clone())
                 }
             };
         }
-
-        if let Err(error) = self.ensure_worker() {
-            return PreviewTitleRasterOutcome::Unavailable(PreviewTitleRasterFailure::Worker(
-                error,
-            ));
+        match self.enqueue(request, false) {
+            Ok(()) => PreviewTitleMetadataOutcome::Pending,
+            Err(error) => PreviewTitleMetadataOutcome::Unavailable(error),
         }
+    }
+
+    fn enqueue(
+        &mut self,
+        request: std::borrow::Cow<'_, PreviewTitleRasterRequest>,
+        with_pixels: bool,
+    ) -> Result<(), PreviewTitleRasterFailure> {
+        let identity = request.identity();
+        self.ensure_worker().map_err(PreviewTitleRasterFailure::Worker)?;
         let Some(jobs) = self.jobs.as_ref() else {
-            return PreviewTitleRasterOutcome::Unavailable(PreviewTitleRasterFailure::Worker(
+            return Err(PreviewTitleRasterFailure::Worker(
                 "Basic Title worker is unavailable".to_owned(),
             ));
         };
-        match jobs.try_send(request) {
+        match jobs.try_send(PreviewTitleJob { request: request.into_owned(), with_pixels }) {
             Ok(()) => {
+                self.completed_order.retain(|cached| *cached != identity);
                 self.cache.insert(
                     identity,
                     PreviewTitleCacheEntry { state: PreviewTitleCacheState::Pending },
                 );
-                PreviewTitleRasterOutcome::Pending
+                Ok(())
             }
-            Err(mpsc::TrySendError::Full(_)) => PreviewTitleRasterOutcome::Pending,
-            Err(mpsc::TrySendError::Disconnected(_)) => {
-                PreviewTitleRasterOutcome::Unavailable(PreviewTitleRasterFailure::Worker(
-                    "Basic Title worker queue disconnected".to_owned(),
-                ))
-            }
+            Err(mpsc::TrySendError::Full(_)) => Ok(()),
+            Err(mpsc::TrySendError::Disconnected(_)) => Err(PreviewTitleRasterFailure::Worker(
+                "Basic Title worker queue disconnected".to_owned(),
+            )),
         }
     }
 
@@ -215,21 +304,31 @@ impl PreviewTitleTask {
                 }
             };
             drained = drained.saturating_add(1);
-            let Some(entry) = self.cache.get_mut(&result.identity) else {
+            let (identity, result) = match result {
+                PreviewTitleTaskResult::Pixels { identity, result } => {
+                    (identity, result.map(PreviewTitleCacheState::Ready))
+                }
+                PreviewTitleTaskResult::Metadata { identity, result } => {
+                    (identity, result.map(PreviewTitleCacheState::Metadata))
+                }
+            };
+            let Some(entry) = self.cache.get_mut(&identity) else {
                 continue;
             };
-            entry.state = match result.result {
-                Ok(frame) => {
-                    self.completed_bytes =
-                        self.completed_bytes.saturating_add(frame.retained_bytes());
-                    PreviewTitleCacheState::Ready(frame)
+            entry.state = match result {
+                Ok(state) => {
+                    if let PreviewTitleCacheState::Ready(frame) = &state {
+                        self.completed_bytes =
+                            self.completed_bytes.saturating_add(frame.retained_bytes());
+                    }
+                    state
                 }
                 Err(error) => {
                     PreviewTitleCacheState::Failed(PreviewTitleRasterFailure::Raster(error))
                 }
             };
-            self.completed_order.retain(|identity| *identity != result.identity);
-            self.completed_order.push_back(result.identity);
+            self.completed_order.retain(|cached| *cached != identity);
+            self.completed_order.push_back(identity);
             poll.candidate_progress = true;
         }
         if worker_disconnected {
@@ -361,8 +460,8 @@ impl Drop for PreviewTitleTask {
 }
 
 fn preview_title_worker(
-    jobs: mpsc::Receiver<PreviewTitleRasterRequest>,
-    results: mpsc::Sender<PreviewTitleRasterResult>,
+    jobs: mpsc::Receiver<PreviewTitleJob>,
+    results: mpsc::Sender<PreviewTitleTaskResult>,
     work_notifier: PreviewWorkNotifier,
     stop: Arc<AtomicBool>,
 ) {
@@ -370,36 +469,59 @@ fn preview_title_worker(
     // The task's result cache already owns the exact same frames. A second
     // rasterizer cache would duplicate up to 128 MiB without adding reuse.
     let mut rasterizer = BasicTitleRasterizer::with_cache_budget(1, 0);
-    while let Ok(request) = jobs.recv() {
+    while let Ok(job) = jobs.recv() {
         if stop.load(Ordering::Acquire) {
             break;
         }
+        let request = job.request;
         let identity = request.identity();
-        let result = rasterizer.rasterize(
-            &request.title,
-            request.author_resolution,
-            request.title_safe_margin,
-            request.sampled_resolution,
-            request.working_color_space,
-            request.sample_aspect_ratio,
-        );
+        let result = if job.with_pixels {
+            PreviewTitleTaskResult::Pixels {
+                identity,
+                result: rasterizer.rasterize(
+                    &request.title,
+                    request.author_resolution,
+                    request.title_safe_margin,
+                    request.sampled_resolution,
+                    request.working_color_space,
+                    request.sample_aspect_ratio,
+                ),
+            }
+        } else {
+            PreviewTitleTaskResult::Metadata {
+                identity,
+                result: rasterizer.metadata_with_admission(
+                    &request.title,
+                    request.author_resolution,
+                    request.title_safe_margin,
+                    request.sampled_resolution,
+                    request.working_color_space,
+                    request.sample_aspect_ratio,
+                    |bytes| {
+                        if bytes == 0 {
+                            Ok(())
+                        } else {
+                            Err(BasicTitleRasterError::InvalidImageDomain {
+                                reason: "metadata production requested working pixels",
+                            })
+                        }
+                    },
+                ),
+            }
+        };
         if stop.load(Ordering::Acquire) {
             break;
         }
-        if !publish_title_result(
-            &results,
-            &work_notifier,
-            PreviewTitleRasterResult { identity, result },
-        ) {
+        if !publish_title_result(&results, &work_notifier, result) {
             break;
         }
     }
 }
 
 fn publish_title_result(
-    results: &mpsc::Sender<PreviewTitleRasterResult>,
+    results: &mpsc::Sender<PreviewTitleTaskResult>,
     work_notifier: &PreviewWorkNotifier,
-    result: PreviewTitleRasterResult,
+    result: PreviewTitleTaskResult,
 ) -> bool {
     if results.send(result).is_err() {
         return false;
@@ -435,6 +557,85 @@ mod tests {
     }
 
     #[test]
+    fn metadata_upgrades_to_pixels_on_original_title_worker() {
+        let mut task = PreviewTitleTask::default();
+        let mut request = request_with_text("Source geometry");
+        request.author_resolution = Resolution { width: 317, height: 179 };
+        request.sampled_resolution = request.author_resolution;
+        request.title.font_size = 36.;
+        request.title.fill = mondrian_core::Color { r: 1.5, g: -0.2, b: 0.5, a: 0.7 };
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let metadata = loop {
+            task.poll_finished();
+            match task.resolve_metadata_polled(std::borrow::Cow::Borrowed(&request)) {
+                PreviewTitleMetadataOutcome::Ready(metadata) => break metadata,
+                PreviewTitleMetadataOutcome::Pending => {}
+                PreviewTitleMetadataOutcome::Unavailable(error) => panic!("{error:?}"),
+            }
+            assert!(Instant::now() < deadline, "title geometry did not complete");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert!(metadata.matches_request(request.identity()));
+        assert_eq!(task.cache.len(), 1);
+        assert_eq!(task.completed_bytes, 0, "geometry retains no working RGBA");
+        let worker = task.worker.as_ref().expect("original title worker").thread().id();
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let frame = loop {
+            task.poll_finished();
+            match task.resolve_polled(std::borrow::Cow::Borrowed(&request)) {
+                PreviewTitleRasterOutcome::Ready(frame) => break frame,
+                PreviewTitleRasterOutcome::Pending => {}
+                PreviewTitleRasterOutcome::Unavailable(error) => panic!("{error:?}"),
+            }
+            assert!(Instant::now() < deadline, "title pixels did not complete");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert_eq!(frame.metadata(), metadata);
+        assert_eq!(task.worker.as_ref().unwrap().thread().id(), worker);
+        assert_eq!(task.cache.len(), 1);
+        assert_eq!(task.completed_bytes, frame.retained_bytes());
+        assert!(matches!(
+            task.resolve_metadata_polled(std::borrow::Cow::Borrowed(&request)),
+            PreviewTitleMetadataOutcome::Ready(cached) if cached == metadata
+        ));
+        assert_eq!(task.completed_bytes, frame.retained_bytes());
+        assert_eq!(
+            task.shutdown_and_wait(),
+            PreviewOwnedWorkerShutdown::Terminated
+        );
+    }
+
+    #[test]
+    fn metadata_lookup_preserves_runtime_completion_authority() {
+        let mut task = PreviewTitleTask::default();
+        let request = request();
+        let identity = request.identity();
+        task.cache.insert(
+            identity,
+            PreviewTitleCacheEntry { state: PreviewTitleCacheState::Pending },
+        );
+        task.result_sender
+            .as_ref()
+            .unwrap()
+            .send(PreviewTitleTaskResult::Metadata {
+                identity,
+                result: Err(BasicTitleRasterError::InvalidImageDomain { reason: "test refusal" }),
+            })
+            .unwrap();
+        assert!(matches!(
+            task.resolve_metadata_polled(std::borrow::Cow::Borrowed(&request)),
+            PreviewTitleMetadataOutcome::Pending
+        ));
+        let poll = task.poll_finished();
+        assert!(poll.candidate_retry_required(true));
+        assert!(!poll.candidate_retry_required(false));
+        assert!(matches!(
+            task.resolve_metadata_polled(std::borrow::Cow::Borrowed(&request)),
+            PreviewTitleMetadataOutcome::Unavailable(PreviewTitleRasterFailure::Raster(_))
+        ));
+    }
+
+    #[test]
     fn pending_title_without_a_result_does_not_request_busy_polling() {
         let mut task = PreviewTitleTask::default();
         let identity = request().identity();
@@ -444,6 +645,44 @@ mod tests {
         );
 
         assert_eq!(task.poll_finished(), PreviewTitleTaskPoll::default());
+    }
+
+    #[test]
+    fn background_lookup_preserves_runtime_completion_and_candidate_retry() {
+        let mut task = PreviewTitleTask::default();
+        let request = request();
+        let identity = request.identity();
+        task.cache.insert(
+            identity,
+            PreviewTitleCacheEntry { state: PreviewTitleCacheState::Pending },
+        );
+        task.result_sender
+            .as_ref()
+            .unwrap()
+            .send(PreviewTitleTaskResult::Pixels {
+                identity,
+                result: Err(BasicTitleRasterError::InvalidCanvas {
+                    author_width: 0,
+                    author_height: 0,
+                    sampled_width: 0,
+                    sampled_height: 0,
+                }),
+            })
+            .unwrap();
+        assert!(
+            matches!(
+                task.resolve_polled(std::borrow::Cow::Borrowed(&request)),
+                PreviewTitleRasterOutcome::Pending
+            ),
+            "background lookup may not consume Runtime's completion"
+        );
+        let poll = task.poll_finished();
+        assert!(poll.candidate_retry_required(true));
+        assert!(!poll.candidate_retry_required(false));
+        assert!(matches!(
+            task.resolve_polled(std::borrow::Cow::Borrowed(&request)),
+            PreviewTitleRasterOutcome::Unavailable(_)
+        ));
     }
 
     #[test]
@@ -461,7 +700,7 @@ mod tests {
             task.result_sender
                 .as_ref()
                 .expect("test result sender")
-                .send(PreviewTitleRasterResult {
+                .send(PreviewTitleTaskResult::Pixels {
                     identity,
                     result: Err(BasicTitleRasterError::InvalidCanvas {
                         author_width: 0,
@@ -543,7 +782,7 @@ mod tests {
         assert!(publish_title_result(
             &result_sender,
             &work_notifier,
-            PreviewTitleRasterResult {
+            PreviewTitleTaskResult::Pixels {
                 identity,
                 result: Err(BasicTitleRasterError::InvalidCanvas {
                     author_width: 0,
@@ -554,7 +793,10 @@ mod tests {
             },
         ));
         assert_eq!(
-            results.try_recv().expect("published title result").identity,
+            match results.try_recv().expect("published title result") {
+                PreviewTitleTaskResult::Pixels { identity, .. }
+                | PreviewTitleTaskResult::Metadata { identity, .. } => identity,
+            },
             identity
         );
         assert_ne!(work_watch.revision(), before);

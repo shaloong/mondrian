@@ -11,17 +11,19 @@ use super::audio::{
 };
 use super::external_vendor_support::*;
 use mondrian_core::{
-    AssetId, AudioChannelLayout, AudioOwnerInstallationSource, AudioSourceComponentId,
-    ExecutionCancellationToken, TimelineTime,
+    AssetId, AudioChannelLayout, AudioOwnerInstallationSource, AudioProcessorPortName,
+    AudioSourceComponentId, ExecutionCancellationToken, TimelineTime,
 };
 use mondrian_timeline::{Clip, Sequence};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fs;
+#[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, WaitForSingleObject};
 
 const RUNTIME_CASE_ENV: &str = "MONDRIAN_EXTERNAL_CLAP_RUNTIME_PCM_CASE";
@@ -68,8 +70,22 @@ fn processing<'a>(value: &'a Value, case: &EffectCase) -> &'a Value {
     exact_keys(value, &["descriptors", "probe"]);
     assert_eq!(value["descriptors"], json!([]));
     let normal = &value["probe"];
-    exact_keys(normal, &["schema_version", "processing", "input_names"]);
-    assert_eq!(normal["schema_version"], 4);
+    exact_keys(
+        normal,
+        &[
+            "schema_version",
+            "processing",
+            "main_input_name",
+            "input_names",
+        ],
+    );
+    assert_eq!(normal["schema_version"], 5);
+    let main_input_name = &normal["main_input_name"];
+    if !main_input_name.is_null() {
+        let label = main_input_name.as_str().expect("main input name is a string or null");
+        assert!(label.len() <= clap_sys::string_sizes::CLAP_NAME_SIZE as usize);
+        assert_eq!(AudioProcessorPortName::normalized_name(label), Some(label));
+    }
     assert_eq!(normal["input_names"], json!([]));
     let p = &normal["processing"];
     exact_keys(
@@ -167,9 +183,8 @@ fn check_cursors(runtime: &AudioProgramRuntime, end: usize) {
                 && next_input_signal_sample.sample() == end as i64));
 }
 
-#[test]
-#[ignore = "hash-bound third-party CLAP case, current normal Product and original outer 180s/2s Job"]
-fn external_clap_effect_runtime_renders_finite_nonzero_pcm() {
+#[cfg(windows)]
+fn require_process_supervisor() {
     let mut in_job = 0;
     // SAFETY: query the current process pseudo-HANDLE and a live BOOL output.
     // Membership is necessary; the original caller authenticates its owner Job.
@@ -187,6 +202,23 @@ fn external_clap_effect_runtime_renders_finite_nonzero_pcm() {
         in_job, 0,
         "original outer owner Job required before any native admission"
     );
+}
+
+#[cfg(unix)]
+fn require_process_supervisor() {
+    // SAFETY: getsid(0) reads the session ID of the calling process.
+    let session = unsafe { libc::getsid(0) };
+    assert_eq!(
+        session,
+        std::process::id() as libc::pid_t,
+        "outer process session required"
+    );
+}
+
+#[test]
+#[ignore = "requires a bound third-party CLAP case, matching normal Product and an outer process supervisor"]
+fn external_clap_effect_runtime_renders_finite_nonzero_pcm() {
+    require_process_supervisor();
     let path = PathBuf::from(std::env::var_os(RUNTIME_CASE_ENV).expect("Runtime case path"));
     let mut case_lease = Lease::open(
         &Binding {
@@ -252,7 +284,7 @@ fn external_clap_effect_runtime_renders_finite_nonzero_pcm() {
     let facts = Facts::Clap(parameters);
     facts.check_native_current(&Facts::Clap(actual.parameters));
     assert_eq!(actual.main_audio_input, ClapMainAudioInput::Present);
-    assert_eq!(actual.main_audio_output_id, 1);
+    assert_eq!(actual.main_audio_output_id, Some(1));
     assert!(actual.auxiliary_inputs.buses.is_empty() && actual.auxiliary_outputs.buses.is_empty());
     assert_eq!(actual.execution_contract.algorithmic_latency_frames(), 0);
     let tail = match actual.execution_contract.tail() {
@@ -310,6 +342,19 @@ fn external_clap_effect_runtime_renders_finite_nonzero_pcm() {
         GRANT,
     )
     .expect("original canonical DAG/Plan/Session under the finite Root grant");
+    #[cfg(unix)]
+    let census = {
+        let census = Arc::new(super::native_child_census::Census::default());
+        let registrar =
+            mondrian_core::NativeChildSettlementRegistrar::try_new(census.clone()).unwrap();
+        runtime.bind_native_child_settlement(&registrar).unwrap();
+        {
+            let counts = census.lock();
+            assert_eq!(counts.children, 1, "observe the actual processing child");
+            assert!(!counts.unavailable);
+        }
+        census
+    };
     assert_eq!(resolver.calls.load(Ordering::Relaxed), 1);
     let scratch = resolver.scratch.load(Ordering::Relaxed);
     assert!(
@@ -345,10 +390,14 @@ fn external_clap_effect_runtime_renders_finite_nonzero_pcm() {
     assert_ne!(pid, std::process::id());
     // SAFETY: the PID comes from the authenticated installed native object.
     // This independent HANDLE has query/synchronize rights only and closes once.
-    let raw = unsafe { OpenProcess(0x0010_0000 | 0x1000, 0, pid) };
-    assert!(!raw.is_null(), "retain actual child observation HANDLE");
-    let handle = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
+    #[cfg(windows)]
+    let handle = {
+        let raw = unsafe { OpenProcess(0x0010_0000 | 0x1000, 0, pid) };
+        assert!(!raw.is_null(), "retain actual child observation HANDLE");
+        unsafe { OwnedHandle::from_raw_handle(raw.cast()) }
+    };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        #[cfg(windows)]
         assert_eq!(
             unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), 0) },
             258
@@ -480,56 +529,70 @@ fn external_clap_effect_runtime_renders_finite_nonzero_pcm() {
         assert_eq!(serde_json::to_vec(&sequence).unwrap(), author_before);
         output
     }));
+    #[cfg(windows)]
     let alive = unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), 0) };
     drop(runtime);
-    let settled = unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), 0) };
-    let mut exit_code = 0;
-    let queried = unsafe { GetExitCodeProcess(handle.as_raw_handle().cast(), &mut exit_code) };
-    let output = match result {
-        Ok(output) => output,
-        Err(panic) => {
-            eprintln!("CLAP Runtime target failure; not cleanup qualification: before_drop_wait={alive}; after_drop_wait={settled}; exit_query_result={queried}; raw_exit_code={exit_code}");
-            std::panic::resume_unwind(panic)
+    #[cfg(windows)]
+    let settlement = {
+        let settled = unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), 0) };
+        let mut exit_code = 0;
+        let queried = unsafe { GetExitCodeProcess(handle.as_raw_handle().cast(), &mut exit_code) };
+        if result.is_err() {
+            eprintln!("CLAP Runtime failed; before_drop_wait={alive}; after_drop_wait={settled}; exit_query_result={queried}; raw_exit_code={exit_code}");
+        } else {
+            assert_eq!(alive, 258);
+            assert_eq!(
+                settled, 0,
+                "original Runtime Drop must settle the exact child"
+            );
+            assert_ne!(queried, 0);
+            assert_eq!(exit_code, 0, "forced/error exit cannot qualify lifecycle");
         }
+        json!({
+            "alive_before_drop_wait": alive, "post_drop_wait": settled,
+            "exit_query_succeeded": queried != 0, "exit_code": exit_code,
+        })
     };
-    assert_eq!(alive, 258);
-    assert_eq!(
-        settled, 0,
-        "original Runtime Drop must settle the exact child"
-    );
-    assert_ne!(queried, 0);
-    assert_eq!(exit_code, 0, "forced/error exit cannot qualify lifecycle");
+    #[cfg(unix)]
+    let settlement = {
+        let counts = census.lock();
+        if result.is_err() {
+            eprintln!("CLAP Runtime failed; child census after Drop: scopes={}, children={}, settled={}, unavailable={}",
+                      counts.scopes, counts.children, counts.settled, counts.unavailable);
+        } else {
+            assert!(!counts.unavailable);
+            assert_eq!((counts.scopes, counts.children, counts.settled), (0, 0, 1));
+        }
+        json!({"native_child_settled": !counts.unavailable && counts.settled == 1})
+    };
+    let output = result.unwrap_or_else(|error| std::panic::resume_unwind(error));
     write_new(&case.evidence_directory, "case.json", &case_bytes);
     write_new(
         &case.evidence_directory,
         "output.f32le",
         &pcm_bytes(&output),
     );
-    write_json(
-        &case.evidence_directory,
-        "result.json",
-        json!({
-            "schema":1, "canonical_runtime_and_output_rack":true, "host_bypassed":false,
-            "plugin_id":case.expected_identity, "case_sha256":case_lease.sha256,
-            "plugin_sha256":plugin.sha256, "state_sha256":seed.sha256, "state_bytes":state.len(),
-            "reference_probe_sha256":reference.sha256, "input_sha256":pcm.sha256,
-            "sample_rate":48000, "channels":2, "mode":"Offline", "max_block_frames":BLOCK,
-            "completed_frames":FRAMES, "runtime_render_calls":FRAMES/BLOCK,
-            "source_reads":reads.load(Ordering::Relaxed), "finite_nonzero_output":true,
-            "same_source_claim_lease_epoch_and_object":true, "native_pid":pid,
-            "native_object_serial":object.object_serial().get(), "continuity_epoch":1,
-            "actual_processor_session_bytes":scratch,
-            "fixed_resident_bytes":footprint.fixed_resident_bytes,
-            "prepared_logical_bytes":footprint.prepared_logical_bytes,
-            "fixed_cap":GRANT.max_fixed_resident_bytes, "logical_cap":GRANT.max_prepared_logical_bytes,
-            "alive_before_drop_wait":alive, "post_drop_wait":settled,
-            "exit_query_succeeded":queried != 0, "exit_code":exit_code,
-            "graceful_ack_qualified":false, "full_physical_heap_qualified":false,
-            "native_note_inventory_qualified":false, "bitexact_bypass_qualified":false,
-            "algorithm_partition_tail_or_realtime_qualified":false,
-            "canonical_project_state_or_ui_qualified":false
-        }),
-    );
+    let mut summary = json!({
+        "schema":1, "canonical_runtime_and_output_rack":true, "host_bypassed":false,
+        "plugin_id":case.expected_identity, "case_sha256":case_lease.sha256,
+        "plugin_sha256":plugin.sha256, "state_sha256":seed.sha256, "state_bytes":state.len(),
+        "reference_probe_sha256":reference.sha256, "input_sha256":pcm.sha256,
+        "sample_rate":48000, "channels":2, "mode":"Offline", "max_block_frames":BLOCK,
+        "completed_frames":FRAMES, "runtime_render_calls":FRAMES/BLOCK,
+        "source_reads":reads.load(Ordering::Relaxed), "finite_nonzero_output":true,
+        "same_source_claim_lease_epoch_and_object":true, "native_pid":pid,
+        "native_object_serial":object.object_serial().get(), "continuity_epoch":1,
+        "actual_processor_session_bytes":scratch,
+        "fixed_resident_bytes":footprint.fixed_resident_bytes,
+        "prepared_logical_bytes":footprint.prepared_logical_bytes,
+        "fixed_cap":GRANT.max_fixed_resident_bytes, "logical_cap":GRANT.max_prepared_logical_bytes,
+        "graceful_ack_qualified":false, "full_physical_heap_qualified":false,
+        "native_note_inventory_qualified":false, "bitexact_bypass_qualified":false,
+        "algorithm_partition_tail_or_realtime_qualified":false,
+        "canonical_project_state_or_ui_qualified":false
+    });
+    summary.as_object_mut().unwrap().extend(settlement.as_object().unwrap().clone());
+    write_json(&case.evidence_directory, "result.json", summary);
     // Leases outlive every original probe, Runtime and actual child Drop.
     drop((case_lease, helper, plugin, seed, reference, pcm));
 }
@@ -541,11 +604,14 @@ fn effect_runtime_case_and_probe_require_current_strict_schemas() {
         "captured_probe_response":binding,"pcm":binding,"expected_identity":"test.effect",
         "expected_parameter_count":14,"evidence_directory":"C:/observations"});
     let case = parse_case(&serde_json::to_vec(&value).unwrap());
-    let normal = json!({"descriptors":[],"probe":{"schema_version":4,"input_names":[],
+    let normal = json!({"descriptors":[],"probe":{"schema_version":5,"main_input_name":null,"input_names":[],
         "processing":{"schema_version":3,"main_audio_input":"present","main_audio_output_id":1,
             "auxiliary_outputs":[],"plugin_id":"test.effect","latency_frames":0,"offline":true,
             "tail":"None","parameters":vec![json!({});14],"auxiliary_buses":[],"captured_state":null}}});
     processing(&normal, &case);
+    let mut named = normal.clone();
+    named["probe"]["main_input_name"] = json!("主输入");
+    processing(&named, &case);
     let mut bad = value.clone();
     bad["unexpected"] = true.into();
     assert!(std::panic::catch_unwind(|| parse_case(&serde_json::to_vec(&bad).unwrap())).is_err());
@@ -553,7 +619,13 @@ fn effect_runtime_case_and_probe_require_current_strict_schemas() {
     bad["expected_parameter_count"] = 13.into();
     assert!(std::panic::catch_unwind(|| parse_case(&serde_json::to_vec(&bad).unwrap())).is_err());
     let mut bad = normal.clone();
-    bad["probe"]["schema_version"] = 3.into();
+    bad["probe"]["schema_version"] = 4.into();
+    assert!(std::panic::catch_unwind(|| processing(&bad, &case)).is_err());
+    let mut bad = normal.clone();
+    bad["probe"].as_object_mut().unwrap().remove("main_input_name");
+    assert!(std::panic::catch_unwind(|| processing(&bad, &case)).is_err());
+    let mut bad = normal.clone();
+    bad["probe"]["main_input_name"] = json!(" ");
     assert!(std::panic::catch_unwind(|| processing(&bad, &case)).is_err());
     let mut bad = normal.clone();
     bad["probe"]["processing"]["schema_version"] = 2.into();

@@ -5,6 +5,7 @@ use crate::schedule::{
     PreparedProcessorAuxiliaryBus, PreparedRack, PreparedRoute, PreparedSidechainBinding,
     PreparedSidechainSource,
 };
+#[cfg(test)]
 use crate::AudioProcessorTail;
 use mondrian_timeline::audio::{AudioChannelSignalStage, AudioChannelStripOutputPort};
 
@@ -33,6 +34,7 @@ pub(crate) struct PreparedLatencyGraph<'a> {
     pub(crate) bindings: &'a mut [PreparedSidechainBinding],
     pub(crate) sources: &'a [PreparedSidechainSource],
     pub(crate) execution_order: &'a [(usize, AudioChannelSignalStage)],
+    pub(crate) note_routes: &'a mut [crate::schedule::PreparedGeneratedNoteRoute],
     pub(crate) output_slot: usize,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +54,11 @@ pub(crate) fn solve_prepared_latency(
     let mut contribution_compensation_frames = vec![0; graph.contributions.len()];
     let mut route_compensation_frames = vec![0; graph.routes.len()];
     let mut maximum_compensation_frames = 0;
+    let mut note_delays = if graph.note_routes.is_empty() {
+        Vec::new()
+    } else {
+        vec![None; graph.processors.len()]
+    };
     for &(slot, stage) in graph.execution_order {
         let node = graph.nodes.get_mut(slot).ok_or("latency stage node is unavailable")?;
         let stage_index = usize::from(stage == AudioChannelSignalStage::PostFader);
@@ -76,26 +83,12 @@ pub(crate) fn solve_prepared_latency(
                             graph.sources,
                             &node_latencies,
                             &published,
+                            graph.note_routes,
+                            &mut note_delays,
                         )?;
-                        let extension = match contribution.scope_rack.tail {
-                            AudioProcessorTail::None => Some(arrival),
-                            AudioProcessorTail::Finite(frames) => Some(
-                                arrival
-                                    .checked_add(frames)
-                                    .ok_or("Scope execution extent overflowed")?,
-                            ),
-                            AudioProcessorTail::Infinite => None,
-                        };
-                        contribution.execution_end_sample = extension
-                            .map(|frames| {
-                                let frames = i64::try_from(frames)
-                                    .map_err(|_| "Scope extent exceeds the sample grid")?;
-                                contribution
-                                    .sequence_end_sample
-                                    .checked_add(frames)
-                                    .ok_or("Scope execution end overflowed")
-                            })
-                            .transpose()?;
+                        contribution
+                            .execution_end(contribution.scope_rack.tail)
+                            .ok_or("Scope execution end overflowed")?;
                         arrivals.push(arrival);
                     }
                     let maximum = arrivals.iter().copied().max().unwrap_or(0);
@@ -157,6 +150,8 @@ pub(crate) fn solve_prepared_latency(
             graph.sources,
             &node_latencies,
             &published,
+            graph.note_routes,
+            &mut note_delays,
         )?;
         if stage_index == 0 {
             node_latencies[slot].input_frames = input;
@@ -231,6 +226,8 @@ fn solve_rack(
     sources: &[PreparedSidechainSource],
     latencies: &[PreparedNodeLatency],
     published: &[[bool; 2]],
+    note_routes: &mut [crate::schedule::PreparedGeneratedNoteRoute],
+    note_delays: &mut [Option<usize>],
 ) -> Result<usize, &'static str> {
     let mut arrival = input;
     if rack.processors.end > processors.len() {
@@ -255,6 +252,27 @@ fn solve_rack(
                     processors,
                 )?);
             }
+        }
+        if !note_routes.is_empty() {
+            let start =
+                note_routes.partition_point(|route| route.target_processor < processor_index);
+            let end =
+                note_routes.partition_point(|route| route.target_processor <= processor_index);
+            let incoming = &mut note_routes[start..end];
+            let producer_delay = |source: usize| {
+                note_delays
+                    .get(source)
+                    .copied()
+                    .flatten()
+                    .ok_or("Note producer has no solved input clock")
+            };
+            for route in incoming.iter() {
+                aligned = aligned.max(producer_delay(route.source_processor)?);
+            }
+            for route in incoming {
+                route.delay_frames = aligned - producer_delay(route.source_processor)?;
+            }
+            note_delays[processor_index] = Some(aligned);
         }
         let latency = processor.factory.contract().algorithmic_latency_frames();
         for bus in buses {
@@ -340,6 +358,7 @@ mod tests {
             definition: AudioProcessorDefinitionRef::Clap {
                 plugin_id: latency.to_string(),
                 schema_version: 1,
+                audio_port_config: None,
                 binary_sha256: None,
             },
             bypassed: false,
@@ -473,6 +492,7 @@ mod tests {
             bindings: &mut s.sidechain_bindings,
             sources: &s.sidechain_sources,
             execution_order: &s.execution_order,
+            note_routes: &mut s.generated_note_routes,
             output_slot: s.output_slot,
         })
     }
@@ -528,6 +548,7 @@ mod tests {
             destination_slot: output,
             source_port: AudioChannelStripOutputPort::PostMute,
             processor_output: None,
+            channel_mixer: None,
             constant_gain: Some(1.0),
             gain_automation: None,
             compensation_delay_frames: 0,

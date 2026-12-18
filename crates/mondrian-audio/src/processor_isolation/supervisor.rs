@@ -1,3 +1,8 @@
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use super::control_stream::unix::LocalListener;
+#[cfg(windows)]
+use super::control_stream::windows::PipeListener;
+use super::control_stream::ControlStream;
 use super::protocol::{
     auxiliary_from_wire, auxiliary_to_wire, mode_is_realtime, read_json_frame, EncodedPrepare,
     ExecutionContractWire, PrepareWire, ReadyResultWire, ReadyWire, SharedBlockLayout,
@@ -8,10 +13,20 @@ use crate::{AudioProcessorHostError, AudioRenderContract};
 use memmap2::{MmapMut, MmapOptions};
 use sha2::Digest;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
+#[cfg(test)]
+use std::net::TcpStream;
+#[cfg(any(test, not(any(windows, target_os = "linux", target_os = "macos"))))]
+use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
 use std::process::{Child, Command, Stdio};
+#[cfg(any(not(windows), test))]
 use std::thread;
 use std::time::{Duration, Instant};
+
+type ProcessReceipt = (
+    Option<crate::NativeObservedRequest>,
+    Option<u32>,
+    Option<crate::AudioProcessorTail>,
+);
 use tempfile::{NamedTempFile, TempDir};
 use uuid::Uuid;
 
@@ -39,24 +54,107 @@ pub(super) fn configure_background_worker_start(command: &mut Command) -> u32 {
 
 pub(super) struct SupervisedAudioWorker {
     process: ProcessOwner,
-    control: TcpStream,
+    control: ControlStream,
     shared: MmapMut,
     _shared_file: NamedTempFile,
     layout: SharedBlockLayout,
     render_contract: AudioRenderContract,
-    staged_audio_input_mapping:
-        Option<Box<super::clap_audio_input_mapping::StagedClapInputMapping>>,
+    parameter_lane_count: usize,
+    staged_audio_port_mapping:
+        Option<Box<super::native_audio_port_mapping::StagedNativePortMapping>>,
     operation_timeout: Duration,
     state_entry_timeout: Duration,
+    editor_open_relay: bool,
+    editor_open_deadline: Option<(crate::NativeAudioObjectBindRequest, Instant)>,
     configured_control_timeout: Option<Duration>,
     #[cfg(test)]
-    before_drop_test_hook: Option<BeforeDropTestHook>,
+    drop_test_hook: Option<DropTestHook>,
     #[cfg(test)]
     discard_seed_commit_reply: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 #[cfg(test)]
-type BeforeDropTestHook = Box<dyn FnOnce(&mut SupervisedAudioWorker) + Send + Sync>;
+enum DropTestHook {
+    #[cfg(windows)]
+    Before(Box<dyn FnOnce(&mut SupervisedAudioWorker) + Send + Sync>),
+    Observe(RetainedWorkerExits),
+}
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(super) struct RetainedWorkerExits(
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u32, RetainedWorkerExit>>>,
+);
+
+#[cfg(test)]
+pub(super) struct RetainedWorkerExit {
+    before: io::Result<Option<std::process::ExitStatus>>,
+    after: io::Result<Option<std::process::ExitStatus>>,
+    #[cfg(windows)]
+    pub(super) shutdown: ShutdownReport,
+}
+
+#[cfg(test)]
+impl RetainedWorkerExits {
+    pub(super) fn hook(&self) -> super::RetainedCreateTestHook {
+        let exits = self.clone();
+        std::sync::Arc::new(move |worker| {
+            assert!(worker.drop_test_hook.is_none());
+            assert!(worker.process.child.try_wait().expect("observe retained Ready").is_none());
+            worker.drop_test_hook = Some(DropTestHook::Observe(exits.clone()));
+            Ok(())
+        })
+    }
+
+    /// Observe native retirement after a Failed reply before the normal
+    /// fallback kills the child and makes its own cleanup unobservable.
+    pub(super) fn observe_natural_exit_hook(&self) -> super::RetainedCreateTestHook {
+        let retain = self.hook();
+        std::sync::Arc::new(move |worker| {
+            retain(worker)?;
+            worker.process.cleanup_hooks = Some((
+                |child| match exit_wait::wait_for_exit(
+                    child,
+                    Instant::now() + TERMINATED_CHILD_WAIT_BUDGET,
+                ) {
+                    exit_wait::ExitWaitOutcome::Exited(status) => Ok(Some(status)),
+                    exit_wait::ExitWaitOutcome::Deadline(_) => Ok(None),
+                    exit_wait::ExitWaitOutcome::Io(error) => Err(error.into_io_error()),
+                },
+                Child::kill,
+                ProcessOwner::wait_after_kill,
+            ));
+            Ok(())
+        })
+    }
+
+    pub(super) fn take(&self, pid: u32) -> RetainedWorkerExit {
+        let exit = self.0.lock().unwrap().remove(&pid);
+        exit.unwrap_or_else(|| panic!("missing Drop observation for retained child {pid}"))
+    }
+}
+
+#[cfg(test)]
+impl RetainedWorkerExit {
+    pub(super) fn settled_status(self) -> std::process::ExitStatus {
+        self.after
+            .expect("read original child's exit status")
+            .expect("owner settled the child")
+    }
+
+    pub(super) fn assert_exit_zero(self) {
+        assert!(
+            matches!(self.before, Ok(None)),
+            "child before shutdown: {:?}",
+            self.before
+        );
+        assert_eq!(
+            self.settled_status().code(),
+            Some(0),
+            "original child exit code"
+        );
+    }
+}
 
 #[cfg(all(test, windows))]
 mod native_playback_closure_tests;
@@ -338,17 +436,29 @@ impl SupervisedAudioWorker {
         spec: &IsolatedAudioProcessorWorkerSpec,
         contract: AudioRenderContract,
         layout: SharedBlockLayout,
-        expected_input_names: Option<&[crate::AudioProcessorInputName]>,
+        expected_input_names: Option<&[crate::AudioProcessorPortName]>,
         native_child_settlement: Option<&mondrian_core::NativeChildSettlementRegistrar>,
-    ) -> Result<(Self, Vec<crate::AudioProcessorInputName>), AudioProcessorHostError> {
-        let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-            .map_err(|error| worker_failed("startup", error))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|error| worker_failed("startup", error))?;
-        let endpoint = listener.local_addr().map_err(|error| worker_failed("startup", error))?;
-        let nonce = Uuid::new_v4().to_string();
+    ) -> Result<(Self, Vec<crate::AudioProcessorPortName>), AudioProcessorHostError> {
+        let listener = ControlListener::bind().map_err(|error| worker_failed("startup", error))?;
+        Self::launch_on(
+            spec,
+            contract,
+            layout,
+            expected_input_names,
+            native_child_settlement,
+            listener,
+        )
+    }
 
+    fn launch_on(
+        spec: &IsolatedAudioProcessorWorkerSpec,
+        contract: AudioRenderContract,
+        layout: SharedBlockLayout,
+        expected_input_names: Option<&[crate::AudioProcessorPortName]>,
+        native_child_settlement: Option<&mondrian_core::NativeChildSettlementRegistrar>,
+        listener: ControlListener,
+    ) -> Result<(Self, Vec<crate::AudioProcessorPortName>), AudioProcessorHostError> {
+        let nonce = Uuid::new_v4().to_string();
         let shared_file = NamedTempFile::new().map_err(|error| worker_failed("startup", error))?;
         shared_file
             .as_file()
@@ -372,7 +482,7 @@ impl SupervisedAudioWorker {
             command.arg(argument);
         }
         command
-            .env(ISOLATED_AUDIO_PROCESSOR_ENDPOINT_ENV, endpoint.to_string())
+            .env(ISOLATED_AUDIO_PROCESSOR_ENDPOINT_ENV, listener.endpoint())
             .env(super::ISOLATED_AUDIO_PROCESSOR_NONCE_ENV, &nonce)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -384,7 +494,7 @@ impl SupervisedAudioWorker {
         // opaque payload survive this block; no payload clone is made.
         let encoded_prepare = {
             let prepare = PrepareWire {
-                musical_time_reference: spec.musical_time_reference,
+                prepared_musical_timeline: spec.prepared_musical_timeline.clone(),
                 schema_version: PROTOCOL_VERSION,
                 native_lane: super::native_worker_lane_wire::NativeWorkerLaneWire::capture(
                     spec.native_lane,
@@ -397,7 +507,11 @@ impl SupervisedAudioWorker {
                 auxiliary_buses: auxiliary_to_wire(&spec.auxiliary_inputs),
                 auxiliary_outputs: super::protocol::outputs_to_wire(&spec.auxiliary_outputs),
                 note_input_contract: spec.note_input_contract.clone(),
+                generated_note_capacity: layout.generated_note_capacity as u32,
                 parameter_ids: spec.parameter_ids.clone(),
+                parameter_event_capacity: u64::try_from(spec.parameter_event_capacity).map_err(
+                    |_| invalid_contract("parameter-event capacity is not protocol-representable"),
+                )?,
                 sample_rate: contract.sample_rate,
                 channel_layout: contract.channel_layout,
                 max_block_frames: u64::try_from(contract.max_block_frames).map_err(|_| {
@@ -421,7 +535,7 @@ impl SupervisedAudioWorker {
         let startup_deadline = Instant::now()
             .checked_add(spec.startup_timeout)
             .ok_or_else(|| invalid_contract("Worker startup deadline overflowed"))?;
-        let mut control = match accept_worker(&listener, &mut process.child, startup_deadline) {
+        let mut control = match listener.accept(&mut process.child, startup_deadline) {
             Ok(control) => control,
             Err(error) => {
                 process.terminate_reported("audio startup failure");
@@ -453,7 +567,7 @@ impl SupervisedAudioWorker {
         }
         let input_names = match ready.result {
             ReadyResultWire::Ready {
-                musical_time_reference,
+                prepared_musical_timeline,
                 execution_contract,
                 auxiliary_buses,
                 auxiliary_outputs,
@@ -468,7 +582,7 @@ impl SupervisedAudioWorker {
                     }
                 };
                 let worker_auxiliary = auxiliary_from_wire(auxiliary_buses);
-                if musical_time_reference != spec.musical_time_reference
+                if prepared_musical_timeline.as_deref() != spec.prepared_musical_timeline.as_ref()
                     || worker_contract != spec.plugin_execution_contract
                     || worker_auxiliary != spec.auxiliary_inputs
                     || super::protocol::outputs_from_wire(auxiliary_outputs)
@@ -482,7 +596,7 @@ impl SupervisedAudioWorker {
                     ));
                 }
                 if let Err(error) =
-                    crate::AudioProcessorInputName::validate_all(&input_names, &worker_auxiliary)
+                    crate::validate_auxiliary_input_names(&input_names, &worker_auxiliary)
                 {
                     process.terminate_reported("audio startup failure");
                     return Err(error);
@@ -520,12 +634,15 @@ impl SupervisedAudioWorker {
                 _shared_file: shared_file,
                 layout,
                 render_contract: contract,
-                staged_audio_input_mapping: None,
+                parameter_lane_count: spec.parameter_ids.len(),
+                staged_audio_port_mapping: None,
                 operation_timeout: spec.operation_timeout,
                 state_entry_timeout: spec.state_entry_timeout,
+                editor_open_relay: spec.native_lane.is_some_and(|lane| lane.editor_open_relay()),
+                editor_open_deadline: None,
                 configured_control_timeout: Some(spec.operation_timeout),
                 #[cfg(test)]
-                before_drop_test_hook: None,
+                drop_test_hook: None,
                 #[cfg(test)]
                 discard_seed_commit_reply: None,
             },
@@ -546,17 +663,17 @@ impl SupervisedAudioWorker {
         operation: &'static str,
         command: WorkerCommand,
     ) -> Result<Option<crate::NativeObservedRequest>, AudioProcessorHostError> {
-        self.request(operation, command, false).map(|(pending, _)| pending)
+        self.request(operation, command, false).map(|(pending, _, _)| pending)
     }
 
     pub(super) fn invoke_process(
         &mut self,
         operation: &'static str,
         command: WorkerCommand,
-    ) -> Result<(Option<crate::NativeObservedRequest>, Option<u32>), AudioProcessorHostError> {
-        if command.kind != super::protocol::CommandKind::Process {
+    ) -> Result<ProcessReceipt, AudioProcessorHostError> {
+        if !command.kind.is_process() {
             return Err(invalid_contract(
-                "only Process may receive Note completion observations",
+                "only Process may receive signal completion observations",
             ));
         }
         self.request(operation, command, self.layout.note_event_capacity != 0)
@@ -567,7 +684,7 @@ impl SupervisedAudioWorker {
         operation: &'static str,
         command: WorkerCommand,
         notes_response: bool,
-    ) -> Result<(Option<crate::NativeObservedRequest>, Option<u32>), AudioProcessorHostError> {
+    ) -> Result<ProcessReceipt, AudioProcessorHostError> {
         if self.process.state != ProcessState::Running {
             return Err(AudioProcessorHostError::PoisonedInstance);
         }
@@ -580,29 +697,42 @@ impl SupervisedAudioWorker {
             self.terminate();
             return Err(worker_failed(operation, error));
         }
+        #[cfg(test)]
+        let timing = wire_timing::start(command.kind);
         let result = (|| -> io::Result<WorkerResponse> {
             command.write_to(&mut self.control)?;
             WorkerResponse::read_from(&mut self.control)
         })();
+        #[cfg(test)]
+        wire_timing::finish(timing);
         match result {
-            Ok(WorkerResponse::Completed) if !notes_response => Ok((None, None)),
+            Ok(WorkerResponse::Completed) if !notes_response => Ok((None, None, None)),
             Ok(WorkerResponse::CompletedWithPending(request)) if !notes_response => {
-                Ok((Some(request), None))
+                Ok((Some(request), None, None))
             }
             Ok(WorkerResponse::NotesCompleted { note_end_count, pending })
                 if notes_response && note_end_count as usize <= self.layout.note_end_capacity =>
             {
-                Ok((pending, Some(note_end_count)))
+                Ok((pending, Some(note_end_count), None))
+            }
+            Ok(WorkerResponse::TailChanged { tail, note_end_count, pending })
+                if command.kind.is_process()
+                    && notes_response == note_end_count.is_some()
+                    && note_end_count
+                        .is_none_or(|n| n as usize <= self.layout.note_end_capacity) =>
+            {
+                Ok((pending, note_end_count, Some(tail)))
             }
             Ok(
                 WorkerResponse::Completed
                 | WorkerResponse::CompletedWithPending(_)
-                | WorkerResponse::NotesCompleted { .. },
+                | WorkerResponse::NotesCompleted { .. }
+                | WorkerResponse::TailChanged { .. },
             ) => {
                 self.terminate();
                 Err(worker_failed_detail(
                     operation,
-                    "Worker completion differs from admitted Note operation",
+                    "Worker completion differs from the admitted operation",
                 ))
             }
             Ok(WorkerResponse::DeferredForConfiguration(request)) => {
@@ -658,10 +788,8 @@ impl SupervisedAudioWorker {
         self.poll_native_observations_with_timeout(consumption, self.state_entry_timeout)
     }
 
-    pub(super) fn preflight_native_observations(
-        &mut self,
-    ) -> Result<crate::NativeAudioObservations, AudioProcessorHostError> {
-        self.poll_native_observations_with_timeout(
+    pub(super) fn begin_preflight(&mut self) -> Result<(), AudioProcessorHostError> {
+        self.send_observation_poll(
             crate::NativeAudioObservationConsumption::Preserve,
             self.operation_timeout,
         )
@@ -672,6 +800,15 @@ impl SupervisedAudioWorker {
         consumption: crate::NativeAudioObservationConsumption,
         timeout: Duration,
     ) -> Result<crate::NativeAudioObservations, AudioProcessorHostError> {
+        self.send_observation_poll(consumption, timeout)?;
+        self.receive_observations(consumption)
+    }
+
+    fn send_observation_poll(
+        &mut self,
+        consumption: crate::NativeAudioObservationConsumption,
+        timeout: Duration,
+    ) -> Result<(), AudioProcessorHostError> {
         let operation = "native observation";
         if self.process.state != ProcessState::Running {
             return Err(AudioProcessorHostError::PoisonedInstance);
@@ -680,22 +817,30 @@ impl SupervisedAudioWorker {
             self.terminate();
             return Err(worker_failed(operation, error));
         }
-        let result = (|| -> io::Result<_> {
-            WorkerCommand {
-                transport_activity: None,
-                kind: super::protocol::CommandKind::PollNativeObservations,
-                start_sample: 0,
-                frames: 0,
-                event_count: 0,
-                note_count: 0,
-            }
-            .write_to(&mut self.control)?;
-            super::native_audio_object_wire::write_observation_request(
-                &mut self.control,
-                consumption,
-            )?;
-            super::native_audio_object_wire::read_observation_reply(&mut self.control)
-        })();
+        #[cfg(test)]
+        let timing = wire_timing::start(super::protocol::CommandKind::PollNativeObservations);
+        let result =
+            super::native_audio_object_wire::write_observation_poll(&mut self.control, consumption);
+        #[cfg(test)]
+        wire_timing::record(timing, 0);
+        result.map_err(|error| {
+            let error = self.classify_operation_io(operation, error);
+            self.terminate();
+            error
+        })
+    }
+
+    pub(super) fn receive_observations(
+        &mut self,
+        consumption: crate::NativeAudioObservationConsumption,
+    ) -> Result<crate::NativeAudioObservations, AudioProcessorHostError> {
+        let operation = "native observation";
+        #[cfg(test)]
+        let timing = wire_timing::start(super::protocol::CommandKind::PollNativeObservations);
+        let result =
+            super::native_audio_object_wire::read_poll_reply(&mut self.control, consumption);
+        #[cfg(test)]
+        wire_timing::finish(timing);
         match result {
             Ok(observations) => {
                 if observations.owner_process_id().map(|pid| pid.get())
@@ -707,6 +852,8 @@ impl SupervisedAudioWorker {
                         "observation belongs to a different supervised child",
                     ));
                 }
+                // The wire decoder already checked any object against the
+                // reply's producer. One check on the retained child covers both.
                 match self.process.child.try_wait() {
                     Ok(None) => {}
                     Ok(_) => {
@@ -720,9 +867,6 @@ impl SupervisedAudioWorker {
                         self.terminate();
                         return Err(worker_failed(operation, error));
                     }
-                }
-                if let Some(object) = observations.object {
-                    self.admit_native_object(object)?;
                 }
                 Ok(observations)
             }
@@ -846,51 +990,134 @@ impl SupervisedAudioWorker {
         &mut self,
         request: crate::NativeAudioEditorOpenRequest,
     ) -> Result<crate::NativeAudioEditorOutcome, AudioProcessorHostError> {
+        let kind = if request.static_parameter_values().is_empty() {
+            super::protocol::CommandKind::EditorOpen
+        } else {
+            super::protocol::CommandKind::EditorOpenWithStaticParameters
+        };
         request.owned_layout()?;
-        self.editor_control(request.binding(), Some(&request))
+        match self.editor_control(kind, request.binding(), Some(&request))? {
+            crate::NativeAudioEditorOpenProgress::Settled(outcome) => Ok(outcome),
+            crate::NativeAudioEditorOpenProgress::Pending(_) => {
+                Err(invalid_contract("synchronous editor open returned pending"))
+            }
+        }
     }
 
     pub(super) fn close_native_audio_editor(
         &mut self,
         binding: crate::NativeAudioObjectBindRequest,
     ) -> Result<crate::NativeAudioEditorOutcome, AudioProcessorHostError> {
-        self.editor_control(binding, None)
+        match self.editor_control(super::protocol::CommandKind::EditorClose, binding, None)? {
+            crate::NativeAudioEditorOpenProgress::Settled(outcome) => Ok(outcome),
+            crate::NativeAudioEditorOpenProgress::Pending(_) => {
+                Err(invalid_contract("editor close returned pending"))
+            }
+        }
+    }
+
+    pub(super) fn advance_native_audio_editor_open(
+        &mut self,
+        step: crate::NativeAudioEditorOpenStep,
+    ) -> Result<crate::NativeAudioEditorOpenProgress, AudioProcessorHostError> {
+        use super::protocol::CommandKind;
+        use crate::{NativeAudioEditorOpenProgress as Progress, NativeAudioEditorOpenStep as Step};
+        match step {
+            Step::Begin(request) if self.editor_open_relay => {
+                request.owned_layout()?;
+                let kind = if request.static_parameter_values().is_empty() {
+                    CommandKind::BeginEditorOpen
+                } else {
+                    CommandKind::BeginEditorOpenWithStaticParameters
+                };
+                let deadline = Instant::now()
+                    .checked_add(self.state_entry_timeout)
+                    .ok_or_else(|| invalid_contract("native editor open deadline overflow"))?;
+                let reply = self.editor_control(kind, request.binding(), Some(&request))?;
+                if let Progress::Pending(binding) = reply {
+                    self.editor_open_deadline = Some((binding, deadline));
+                } else if matches!(
+                    reply,
+                    Progress::Settled(crate::NativeAudioEditorOutcome::Refused(
+                        crate::NativeAudioEditorRefusal::UnsupportedAdapter,
+                    ))
+                ) {
+                    // Begin explicitly refused before any native view work.
+                    // An idle/control-only VST3 owner can still open normally.
+                    return self.open_native_audio_editor(request).map(Progress::Settled);
+                }
+                Ok(reply)
+            }
+            Step::Begin(request) => self.open_native_audio_editor(request).map(Progress::Settled),
+            Step::Poll(binding) if self.editor_open_relay => {
+                if let Some((pending, deadline)) = self.editor_open_deadline
+                    && binding == pending
+                    && Instant::now() >= deadline
+                {
+                    self.editor_open_deadline = None;
+                    self.terminate();
+                    return Err(worker_failed_detail(
+                        "native editor open",
+                        "completion deadline expired",
+                    ));
+                }
+                let reply = self.editor_control(CommandKind::PollEditorOpen, binding, None);
+                if self.editor_open_deadline.is_some_and(|(pending, _)| pending == binding)
+                    && !matches!(reply, Ok(Progress::Pending(_)))
+                {
+                    self.editor_open_deadline = None;
+                }
+                reply
+            }
+            Step::Poll(_) => Ok(Progress::Settled(crate::NativeAudioEditorOutcome::Refused(
+                crate::NativeAudioEditorRefusal::UnsupportedAdapter,
+            ))),
+        }
     }
 
     fn editor_control(
         &mut self,
+        kind: super::protocol::CommandKind,
         binding: crate::NativeAudioObjectBindRequest,
         open: Option<&crate::NativeAudioEditorOpenRequest>,
-    ) -> Result<crate::NativeAudioEditorOutcome, AudioProcessorHostError> {
+    ) -> Result<crate::NativeAudioEditorOpenProgress, AudioProcessorHostError> {
         use super::native_audio_editor_wire::{self as wire, EditorReply};
+        use super::protocol::CommandKind;
+        use crate::NativeAudioEditorOpenProgress as Progress;
         if self.process.state != ProcessState::Running {
             return Err(AudioProcessorHostError::PoisonedInstance);
         }
         if self.process.child.id() != binding.expected_object.process_id().get() {
-            return Ok(crate::NativeAudioEditorOutcome::Refused(
+            return Ok(Progress::Settled(crate::NativeAudioEditorOutcome::Refused(
                 crate::NativeAudioEditorRefusal::OwnerChanged,
-            ));
+            )));
         }
         self.admit_native_object(binding.expected_object)?;
-        let operation = if open.is_some() {
-            "native editor open"
-        } else {
-            "native editor close"
+        let (operation, timeout) = match kind {
+            CommandKind::BeginEditorOpen | CommandKind::BeginEditorOpenWithStaticParameters => {
+                ("native editor begin", self.operation_timeout)
+            }
+            CommandKind::PollEditorOpen => ("native editor poll", self.operation_timeout),
+            CommandKind::EditorClose => ("native editor close", self.state_entry_timeout),
+            CommandKind::EditorOpen | CommandKind::EditorOpenWithStaticParameters => {
+                ("native editor open", self.state_entry_timeout)
+            }
+            _ => return Err(invalid_contract("invalid native editor command")),
         };
-        if let Err(error) = self.configure_control_timeout(self.state_entry_timeout) {
+        if let Err(error) = self.configure_control_timeout(timeout) {
             self.terminate();
             return Err(worker_failed(operation, error));
         }
+        let deferred = matches!(
+            kind,
+            CommandKind::BeginEditorOpen
+                | CommandKind::BeginEditorOpenWithStaticParameters
+                | CommandKind::PollEditorOpen
+        );
         let result = (|| -> io::Result<_> {
             WorkerCommand {
                 transport_activity: None,
-                kind: if open.is_some_and(|request| !request.static_parameter_values().is_empty()) {
-                    super::protocol::CommandKind::EditorOpenWithStaticParameters
-                } else if open.is_some() {
-                    super::protocol::CommandKind::EditorOpen
-                } else {
-                    super::protocol::CommandKind::EditorClose
-                },
+                kind,
                 start_sample: 0,
                 frames: 0,
                 event_count: 0,
@@ -906,12 +1133,27 @@ impl SupervisedAudioWorker {
             } else {
                 super::native_audio_object_wire::write_bind_request(&mut self.control, binding)?;
             }
-            wire::read_reply(&mut self.control, binding, open.is_some())
+            if deferred {
+                wire::read_deferred_open_reply(&mut self.control, binding)
+            } else {
+                wire::read_reply(&mut self.control, binding, open.is_some())
+            }
         })();
         match result {
             Ok(EditorReply::Outcome(outcome)) => {
                 self.admit_native_object(binding.expected_object)?;
-                Ok(outcome)
+                Ok(Progress::Settled(outcome))
+            }
+            Ok(EditorReply::Pending(actual)) if deferred => {
+                self.admit_native_object(actual.expected_object)?;
+                Ok(Progress::Pending(actual))
+            }
+            Ok(EditorReply::Pending(_)) => {
+                self.terminate();
+                Err(worker_failed_detail(
+                    operation,
+                    "unexpected deferred editor reply",
+                ))
             }
             Ok(EditorReply::Failed(detail)) => {
                 self.terminate();
@@ -919,6 +1161,47 @@ impl SupervisedAudioWorker {
             }
             Err(error) => {
                 let classified = self.classify_operation_io(operation, error);
+                self.terminate();
+                Err(classified)
+            }
+        }
+    }
+
+    pub(super) fn query_native_port_names(
+        &mut self,
+        binding: crate::NativeAudioObjectBindRequest,
+        after_revision: u64,
+    ) -> Result<Option<super::NativePortNameUpdate>, AudioProcessorHostError> {
+        use super::native_audio_port_names::query_wire as wire;
+        const OPERATION: &str = "native port names query";
+        if self.process.state != ProcessState::Running {
+            return Err(AudioProcessorHostError::PoisonedInstance);
+        }
+        self.admit_native_object(binding.expected_object)?;
+        if let Err(error) = self.configure_control_timeout(self.state_entry_timeout) {
+            self.terminate();
+            return Err(worker_failed(OPERATION, error));
+        }
+        let result = (|| -> io::Result<_> {
+            WorkerCommand {
+                transport_activity: None,
+                kind: super::protocol::CommandKind::QueryPortNames,
+                start_sample: 0,
+                frames: 0,
+                event_count: 0,
+                note_count: 0,
+            }
+            .write_to(&mut self.control)?;
+            wire::write_request(&mut self.control, binding, after_revision)?;
+            wire::read_reply(&mut self.control, binding, after_revision)
+        })();
+        match result {
+            Ok(update) => {
+                self.admit_native_object(binding.expected_object)?;
+                Ok(update)
+            }
+            Err(error) => {
+                let classified = self.classify_operation_io(OPERATION, error);
                 self.terminate();
                 Err(classified)
             }
@@ -1052,12 +1335,49 @@ impl SupervisedAudioWorker {
         }
     }
 
-    pub(super) fn stage_clap_audio_input_buffers(
+    pub(super) fn stage_clap_note_inputs(
         &mut self,
-        request: super::ClapAudioInputBufferRequest,
-    ) -> Result<super::ClapAudioInputBufferOutcome, AudioProcessorHostError> {
-        use super::clap_audio_input_buffers::wire;
-        let operation = "CLAP input buffer stage";
+        proposal: super::NativeClapNoteInputProposal,
+        grant: usize,
+    ) -> Result<Result<usize, super::NativeConfigurationRefusal>, AudioProcessorHostError> {
+        use super::native_configuration_wire as wire;
+        let operation = "CLAP Note stage";
+        if self.process.state != ProcessState::Running {
+            return Err(AudioProcessorHostError::PoisonedInstance);
+        }
+        if let Err(error) = self.configure_control_timeout(self.state_entry_timeout) {
+            self.terminate();
+            return Err(worker_failed(operation, error));
+        }
+        let result = (|| -> io::Result<_> {
+            WorkerCommand {
+                transport_activity: None,
+                kind: super::protocol::CommandKind::StageClapNoteInputs,
+                start_sample: 0,
+                frames: 0,
+                event_count: 0,
+                note_count: 0,
+            }
+            .write_to(&mut self.control)?;
+            wire::write_note_stage_request(&mut self.control, proposal, grant)?;
+            wire::read_note_stage_reply(&mut self.control, grant)
+        })();
+        match result {
+            Ok(outcome) => Ok(outcome),
+            Err(error) => {
+                let classified = self.classify_operation_io(operation, error);
+                self.terminate();
+                Err(classified)
+            }
+        }
+    }
+
+    pub(super) fn stage_native_audio_port_buffers(
+        &mut self,
+        request: super::NativeAudioPortBufferRequest,
+    ) -> Result<super::NativeAudioPortBufferOutcome, AudioProcessorHostError> {
+        use super::clap_audio_port_buffers::wire;
+        let operation = "native port buffer stage";
         if self.process.state != ProcessState::Running {
             return Err(AudioProcessorHostError::PoisonedInstance);
         }
@@ -1070,7 +1390,7 @@ impl SupervisedAudioWorker {
         let result = (|| -> io::Result<_> {
             WorkerCommand {
                 transport_activity: None,
-                kind: super::protocol::CommandKind::StageClapAudioInputBuffers,
+                kind: super::protocol::CommandKind::StageNativeAudioPortBuffers,
                 start_sample: 0,
                 frames: 0,
                 event_count: 0,
@@ -1090,32 +1410,33 @@ impl SupervisedAudioWorker {
         }
     }
 
-    pub(super) fn stage_clap_audio_input_mapping(
+    pub(super) fn stage_native_audio_port_mapping(
         &mut self,
-        request: super::ClapAudioInputMappingRequest,
-    ) -> Result<super::ClapAudioInputMappingOutcome, AudioProcessorHostError> {
-        use super::clap_audio_input_mapping::{wire, StagedClapInputMapping};
-        use super::{
-            ClapAudioInputMappingOutcome as Outcome, NativeConfigurationRefusal as Refusal,
+        request: super::NativeAudioPortMappingRequest,
+        notes: Option<crate::AudioNoteExecutionLimits>,
+    ) -> Result<super::NativeAudioPortMappingOutcome, AudioProcessorHostError> {
+        use super::native_audio_port_mapping::{
+            matches_installed_transport, wire, StagedNativePortMapping,
         };
-        let operation = "CLAP input mapping stage";
+        use super::{
+            NativeAudioPortMappingOutcome as Outcome, NativeConfigurationRefusal as Refusal,
+        };
+        let operation = "native port mapping stage";
         if self.process.state != ProcessState::Running {
             return Err(AudioProcessorHostError::PoisonedInstance);
         }
-        if self.staged_audio_input_mapping.is_some() {
+        if self.staged_audio_port_mapping.is_some() {
             return Ok(Outcome::Refused(Refusal::AwaitingInstallation));
         }
         // These admitted context facts remain frozen, independently of the
         // caller's proposal. The native owner checks the exact buffer receipt.
-        if request.channel_layout != self.render_contract.channel_layout
-            || request.buffers.request.max_block_frames != self.render_contract.max_block_frames
-            || request.parameter_lane_count.checked_mul(self.render_contract.max_block_frames)
-                != Some(self.layout.event_capacity)
-            || request.auxiliary_output_count.checked_mul(self.layout.main_samples)
-                != Some(self.layout.auxiliary_outputs_samples)
-            || self.layout.note_event_capacity != 0
-            || self.layout.note_end_capacity != 0
-        {
+        if !matches_installed_transport(
+            request,
+            self.render_contract,
+            self.parameter_lane_count,
+            self.layout,
+            notes,
+        ) {
             return Ok(Outcome::Refused(Refusal::MetadataChanged));
         }
         let directory = self
@@ -1123,32 +1444,32 @@ impl SupervisedAudioWorker {
             .path()
             .parent()
             .ok_or_else(|| invalid_contract("original shared directory unavailable"))?;
-        let staged = StagedClapInputMapping::create_parent(request, directory)?;
+        let staged = StagedNativePortMapping::create_parent(request, directory)?;
         let parent_bytes = staged
             .known_bytes()
-            .ok_or_else(|| invalid_contract("input mapping parent extent overflow"))?;
+            .ok_or_else(|| invalid_contract("port mapping parent extent overflow"))?;
         let path = staged
             .path()
             .and_then(|p| p.to_str())
-            .ok_or_else(|| invalid_contract("input mapping path is not UTF-8"))?;
+            .ok_or_else(|| invalid_contract("port mapping path is not UTF-8"))?;
         wire::validate_request(request, path, parent_bytes)
             .map_err(|e| invalid_contract(&e.to_string()))?;
         // Adopt before any command can reach the child. A lost reply never
         // releases these still-live owners or permits an implicit retry.
-        self.staged_audio_input_mapping = Some(staged);
+        self.staged_audio_port_mapping = Some(staged);
         if let Err(error) = self.configure_control_timeout(self.state_entry_timeout) {
             self.terminate();
             return Err(worker_failed(operation, error));
         }
         let result = (|| -> io::Result<_> {
-            let staged = self.staged_audio_input_mapping.as_ref().unwrap();
+            let staged = self.staged_audio_port_mapping.as_ref().unwrap();
             let path = staged
                 .path()
                 .and_then(|p| p.to_str())
                 .ok_or_else(|| io::Error::other("staged path unavailable"))?;
             WorkerCommand {
                 transport_activity: None,
-                kind: super::protocol::CommandKind::StageClapAudioInputMapping,
+                kind: super::protocol::CommandKind::StageNativeAudioPortMapping,
                 start_sample: 0,
                 frames: 0,
                 event_count: 0,
@@ -1162,7 +1483,7 @@ impl SupervisedAudioWorker {
             Ok(outcome) => {
                 if matches!(outcome, Outcome::Staged(_))
                     && let Err(error) =
-                        self.staged_audio_input_mapping.as_mut().unwrap().verify_child_backing()
+                        self.staged_audio_port_mapping.as_mut().unwrap().verify_child_backing()
                 {
                     self.terminate();
                     return Err(error);
@@ -1203,7 +1524,7 @@ impl SupervisedAudioWorker {
     pub(super) fn commit_native_configuration_seed(
         &mut self,
         staged: super::NativeConfigurationSeedReceipt,
-        current_inputs: &super::AudioProcessorAuxiliaryInputContract,
+        current_outputs: &mut super::AudioProcessorAuxiliaryOutputContract,
     ) -> Result<
         (
             super::NativeConfigurationSeedOutcome,
@@ -1211,13 +1532,9 @@ impl SupervisedAudioWorker {
         ),
         AudioProcessorHostError,
     > {
-        if self.staged_audio_input_mapping.as_ref().is_some_and(|mapping| {
-            !mapping
-                .request
-                .buffers
-                .request
-                .proposal
-                .preserves_auxiliary_keys(current_inputs)
+        if self.staged_audio_port_mapping.as_ref().is_some_and(|mapping| {
+            mapping.request.basis.identity()
+                != (staged.ticket.serviced_cohort, staged.ticket.control_token)
         }) {
             return Ok((
                 super::NativeConfigurationSeedOutcome::Refused(
@@ -1234,12 +1551,17 @@ impl SupervisedAudioWorker {
             None,
         )?;
         let inputs = if matches!(outcome, super::NativeConfigurationSeedOutcome::Accepted(_)) {
-            self.staged_audio_input_mapping.take().map(|staged| {
-                let (shared, file, layout, inputs) = staged.into_parent();
+            self.staged_audio_port_mapping.take().and_then(|staged| {
+                let (shared, file, layout, contracts) = staged.into_parent();
                 self.shared = shared;
                 self._shared_file = file;
                 self.layout = layout;
-                inputs
+                contracts.map(|contracts| {
+                    if let Some(outputs) = contracts.outputs {
+                        *current_outputs = outputs;
+                    }
+                    contracts.inputs
+                })
             })
         } else {
             None
@@ -1428,8 +1750,8 @@ impl SupervisedAudioWorker {
         configure_control_timeout(
             &mut self.configured_control_timeout,
             timeout,
-            |timeout| self.control.set_read_timeout(Some(timeout)),
-            |timeout| self.control.set_write_timeout(Some(timeout)),
+            |timeout| self.control.set_read_timeout(timeout),
+            |timeout| self.control.set_write_timeout(timeout),
         )
     }
 
@@ -1460,29 +1782,232 @@ impl SupervisedAudioWorker {
     }
 }
 
-impl Drop for SupervisedAudioWorker {
-    fn drop(&mut self) {
-        #[cfg(test)]
-        if let Some(hook) = self.before_drop_test_hook.take() {
-            hook(self);
+#[cfg(test)]
+pub(super) mod wire_timing {
+    use super::super::protocol::CommandKind;
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    #[derive(Clone, Copy, Default)]
+    pub(in crate::processor_isolation) struct Exchange {
+        pub count: usize,
+        pub elapsed: Duration,
+    }
+
+    #[derive(Clone, Copy, Default)]
+    pub(in crate::processor_isolation) struct Exchanges {
+        pub pending: Exchange,
+        pub observations: Exchange,
+        pub process: Exchange,
+    }
+
+    thread_local! {
+        static CURRENT: Cell<Option<Exchanges>> = const { Cell::new(None) };
+    }
+
+    struct Reset;
+
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CURRENT.set(None);
         }
-        let _ = self.shutdown();
+    }
+
+    pub(in crate::processor_isolation) fn measure<R>(
+        operation: impl FnOnce() -> R,
+    ) -> (R, Duration, Exchanges) {
+        assert!(
+            CURRENT.get().is_none(),
+            "wire timing scopes must not overlap"
+        );
+        CURRENT.set(Some(Exchanges::default()));
+        let _reset = Reset;
+        let started = Instant::now();
+        let result = operation();
+        (result, started.elapsed(), CURRENT.get().unwrap())
+    }
+
+    pub(super) fn start(kind: CommandKind) -> Option<(CommandKind, Instant)> {
+        match kind {
+            CommandKind::PollPending
+            | CommandKind::PollNativeObservations
+            | CommandKind::Process
+            | CommandKind::ProcessAt { .. }
+            | CommandKind::ProcessLoop { .. }
+                if CURRENT.get().is_some() =>
+            {
+                Some((kind, Instant::now()))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn finish(timing: Option<(CommandKind, Instant)>) {
+        record(timing, 1);
+    }
+
+    // Overlapping worker polls charge only parent send and receive time.
+    pub(super) fn record(timing: Option<(CommandKind, Instant)>, completed: usize) {
+        if let Some((kind, started)) = timing {
+            let elapsed = started.elapsed();
+            let mut exchanges = CURRENT.get().unwrap();
+            let exchange = match kind {
+                CommandKind::PollPending => &mut exchanges.pending,
+                CommandKind::PollNativeObservations => &mut exchanges.observations,
+                CommandKind::Process
+                | CommandKind::ProcessAt { .. }
+                | CommandKind::ProcessLoop { .. } => &mut exchanges.process,
+                _ => unreachable!("only timed wire exchanges have a start"),
+            };
+            exchange.count += completed;
+            exchange.elapsed += elapsed;
+            CURRENT.set(Some(exchanges));
+        }
     }
 }
 
+impl Drop for SupervisedAudioWorker {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        let observation = match self.drop_test_hook.take() {
+            #[cfg(windows)]
+            Some(DropTestHook::Before(hook)) => {
+                hook(self);
+                None
+            }
+            Some(DropTestHook::Observe(exits)) => Some((exits, self.process.child.try_wait())),
+            None => None,
+        };
+        #[cfg(not(all(test, windows)))]
+        let _ = self.shutdown();
+        #[cfg(all(test, windows))]
+        let shutdown = self.shutdown_observed();
+        #[cfg(test)]
+        if let Some((exits, before)) = observation {
+            let pid = self.process.child.id();
+            // Read the original Child's cached status only after the owner confirms settlement.
+            let after = if self.process.state == ProcessState::Settled {
+                self.process.child.try_wait()
+            } else {
+                Ok(None)
+            };
+            let previous = exits.0.lock().unwrap().insert(
+                pid,
+                RetainedWorkerExit {
+                    before,
+                    after,
+                    #[cfg(windows)]
+                    shutdown,
+                },
+            );
+            assert!(
+                previous.is_none(),
+                "unconsumed Drop observation for retained child {pid}"
+            );
+        }
+    }
+}
+
+enum ControlListener {
+    #[cfg(any(test, not(any(windows, target_os = "linux", target_os = "macos"))))]
+    Tcp {
+        listener: TcpListener,
+        endpoint: String,
+    },
+    #[cfg(windows)]
+    Pipe(PipeListener),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Unix(LocalListener),
+}
+
+impl ControlListener {
+    fn bind() -> io::Result<Self> {
+        #[cfg(windows)]
+        {
+            PipeListener::bind().map(Self::Pipe)
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            LocalListener::bind().map(Self::Unix)
+        }
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        {
+            Self::tcp()
+        }
+    }
+
+    #[cfg(any(test, not(any(windows, target_os = "linux", target_os = "macos"))))]
+    fn tcp() -> io::Result<Self> {
+        let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))?;
+        listener.set_nonblocking(true)?;
+        let endpoint = listener.local_addr()?.to_string();
+        Ok(Self::Tcp { listener, endpoint })
+    }
+
+    fn endpoint(&self) -> &str {
+        match self {
+            #[cfg(any(test, not(any(windows, target_os = "linux", target_os = "macos"))))]
+            Self::Tcp { endpoint, .. } => endpoint,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Unix(listener) => listener.endpoint(),
+            #[cfg(windows)]
+            Self::Pipe(listener) => listener.endpoint(),
+        }
+    }
+
+    fn accept(
+        self,
+        child: &mut Child,
+        deadline: Instant,
+    ) -> Result<ControlStream, AudioProcessorHostError> {
+        match self {
+            #[cfg(any(test, not(any(windows, target_os = "linux", target_os = "macos"))))]
+            Self::Tcp { listener, .. } => accept_worker(&listener, child, deadline),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Unix(listener) => {
+                let expected = child.id();
+                await_worker_connection(child, deadline, || {
+                    listener
+                        .try_accept(expected)
+                        .map(|stream| stream.map(ControlStream::accept_unix))
+                })
+            }
+            #[cfg(windows)]
+            Self::Pipe(listener) => listener
+                .accept(child, deadline)
+                .map(ControlStream::Pipe)
+                .map_err(|error| classify_io("startup connection", error)),
+        }
+    }
+}
+
+#[cfg(any(test, not(any(windows, target_os = "linux", target_os = "macos"))))]
 fn accept_worker(
     listener: &TcpListener,
     child: &mut Child,
     deadline: Instant,
-) -> Result<TcpStream, AudioProcessorHostError> {
+) -> Result<ControlStream, AudioProcessorHostError> {
+    await_worker_connection(child, deadline, || {
+        let (stream, address) = listener.accept()?;
+        if !address.ip().is_loopback() {
+            return Ok(None);
+        }
+        stream.set_nonblocking(false)?;
+        stream.set_nodelay(true)?;
+        Ok(Some(ControlStream::accept_tcp(stream)))
+    })
+}
+
+#[cfg(any(not(windows), test))]
+fn await_worker_connection(
+    child: &mut Child,
+    deadline: Instant,
+    mut try_accept: impl FnMut() -> io::Result<Option<ControlStream>>,
+) -> Result<ControlStream, AudioProcessorHostError> {
     loop {
-        match listener.accept() {
-            Ok((stream, address)) if address.ip().is_loopback() => {
-                stream.set_nonblocking(false).map_err(|error| worker_failed("startup", error))?;
-                stream.set_nodelay(true).map_err(|error| worker_failed("startup", error))?;
-                return Ok(stream);
-            }
-            Ok(_) => continue,
+        match try_accept() {
+            Ok(Some(stream)) => return Ok(stream),
+            Ok(None) => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
             Err(error) => return Err(worker_failed("startup", error)),
         }
@@ -1505,9 +2030,9 @@ fn accept_worker(
     }
 }
 
-fn set_stream_timeout(stream: &TcpStream, timeout: Duration) -> io::Result<()> {
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))
+fn set_stream_timeout(stream: &ControlStream, timeout: Duration) -> io::Result<()> {
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)
 }
 
 // This state describes successfully installed read AND write budgets, not the
@@ -1835,12 +2360,13 @@ mod control_timeout_worker_lifecycle {
         .with_dispatch_argument(None)
         .with_deadlines(Duration::from_secs(5), operation)?
         .with_state_entry_timeout(enter)?;
-        let (worker, names) = SupervisedAudioWorker::launch(
+        let (worker, names) = SupervisedAudioWorker::launch_on(
             &spec,
             render,
             SharedBlockLayout::uniform(4, 2, 0, 0)?,
             None,
             None,
+            ControlListener::tcp()?,
         )?;
         assert!(names.is_empty());
         Ok(worker)
@@ -1868,9 +2394,15 @@ mod control_timeout_worker_lifecycle {
         let enter = Duration::from_secs(30);
         let mut worker = launch_existing_test_child(operation, enter)?;
         assert_eq!(worker.configured_control_timeout, Some(operation));
-        assert_eq!(worker.control.read_timeout()?, Some(operation));
-        assert_eq!(worker.control.write_timeout()?, Some(operation));
-        assert!(worker.control.nodelay()?);
+        assert_eq!(
+            worker.control.tcp_for_test().read_timeout()?,
+            Some(operation)
+        );
+        assert_eq!(
+            worker.control.tcp_for_test().write_timeout()?,
+            Some(operation)
+        );
+        assert!(worker.control.tcp_for_test().nodelay()?);
 
         assert_eq!(
             worker.invoke(
@@ -1880,8 +2412,8 @@ mod control_timeout_worker_lifecycle {
             None
         );
         assert_eq!(worker.configured_control_timeout, Some(enter));
-        assert_eq!(worker.control.read_timeout()?, Some(enter));
-        assert_eq!(worker.control.write_timeout()?, Some(enter));
+        assert_eq!(worker.control.tcp_for_test().read_timeout()?, Some(enter));
+        assert_eq!(worker.control.tcp_for_test().write_timeout()?, Some(enter));
         for block in 0..8 {
             assert_eq!(
                 worker.invoke(
@@ -1891,9 +2423,15 @@ mod control_timeout_worker_lifecycle {
                 None
             );
             assert_eq!(worker.configured_control_timeout, Some(operation));
-            assert_eq!(worker.control.read_timeout()?, Some(operation));
-            assert_eq!(worker.control.write_timeout()?, Some(operation));
-            assert!(worker.control.nodelay()?);
+            assert_eq!(
+                worker.control.tcp_for_test().read_timeout()?,
+                Some(operation)
+            );
+            assert_eq!(
+                worker.control.tcp_for_test().write_timeout()?,
+                Some(operation)
+            );
+            assert!(worker.control.tcp_for_test().nodelay()?);
         }
         // Switch back to the long state budget before shutdown, exercising its
         // real transition to the existing shorter control budget.
@@ -1911,11 +2449,11 @@ mod control_timeout_worker_lifecycle {
             Some(Duration::from_millis(100))
         );
         assert_eq!(
-            worker.control.read_timeout()?,
+            worker.control.tcp_for_test().read_timeout()?,
             Some(Duration::from_millis(100))
         );
         assert_eq!(
-            worker.control.write_timeout()?,
+            worker.control.tcp_for_test().write_timeout()?,
             Some(Duration::from_millis(100))
         );
         assert!(worker.process.child.try_wait()?.is_some());
@@ -1944,8 +2482,8 @@ mod control_timeout_worker_lifecycle {
         let _completed_gracefully = worker.shutdown();
         assert_eq!(worker.process.state, ProcessState::Settled);
         assert_eq!(worker.configured_control_timeout, Some(budget));
-        assert_eq!(worker.control.read_timeout()?, Some(budget));
-        assert_eq!(worker.control.write_timeout()?, Some(budget));
+        assert_eq!(worker.control.tcp_for_test().read_timeout()?, Some(budget));
+        assert_eq!(worker.control.tcp_for_test().write_timeout()?, Some(budget));
         assert!(worker.process.child.try_wait()?.is_some());
         Ok(())
     }
@@ -1965,7 +2503,7 @@ mod control_timeout_worker_lifecycle {
         // This alias observes connection retirement, not another handle's options.
         // The actual worker handle's shutdown budget is checked above. A clone
         // retained the old timeout on the qualified Windows implementation.
-        let mut observer = worker.control.try_clone()?;
+        let mut observer = worker.control.tcp_for_test().try_clone()?;
         drop(worker);
         // Only set the observer's read budget after the worker has been destroyed.
         observer.set_read_timeout(Some(Duration::from_millis(100)))?;
@@ -1993,6 +2531,10 @@ mod control_timeout_worker_lifecycle {
             .expect("connect actual parent");
         control.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         control.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        if mode.starts_with("deferred_editor") {
+            serve_editor_open_fixture(&mut control, &mode);
+            return;
+        }
         let command = WorkerCommand::read_from(&mut control).expect("original shutdown command");
         assert_eq!(command.kind, super::super::protocol::CommandKind::Shutdown);
         assert_eq!(
@@ -2034,6 +2576,190 @@ mod control_timeout_worker_lifecycle {
         panic!("parent failed to retire its bounded test Child");
     }
 
+    fn serve_editor_open_fixture(control: &mut TcpStream, mode: &str) {
+        use super::super::native_audio_editor_wire::{self as wire, EditorReply};
+        use super::super::native_audio_object_wire::read_bind_request;
+        use super::super::protocol::CommandKind;
+        let begin = WorkerCommand::read_from(control).unwrap();
+        let binding = if mode == "deferred_editor_projected" {
+            assert_eq!(begin.kind, CommandKind::BeginEditorOpenWithStaticParameters);
+            let request = wire::read_projected_open_request(control).unwrap();
+            assert_eq!(
+                request.static_parameter_values(),
+                &[(0, 0.375_f64.to_bits())]
+            );
+            request.binding()
+        } else {
+            assert_eq!(begin.kind, CommandKind::BeginEditorOpen);
+            wire::read_open_request(control).unwrap().binding()
+        };
+        assert_eq!(
+            binding.expected_object.process_id().get(),
+            std::process::id()
+        );
+        if mode == "deferred_editor_invalid_receipt" {
+            wire::write_reply(
+                control,
+                EditorReply::Pending(crate::NativeAudioObjectBindRequest {
+                    binding: mondrian_core::AudioProcessorBindingId::new(),
+                    ..binding
+                }),
+            )
+            .unwrap();
+            return;
+        }
+        wire::write_reply(control, EditorReply::Pending(binding)).unwrap();
+
+        let process = WorkerCommand::read_from(control).unwrap();
+        assert_eq!(process.kind, CommandKind::Process);
+        WorkerResponse::Completed.write_to(control).unwrap();
+
+        for reply in [
+            EditorReply::Pending(binding),
+            EditorReply::Outcome(crate::NativeAudioEditorOutcome::Opened {
+                binding,
+                width: 320,
+                height: 160,
+            }),
+        ] {
+            assert_eq!(
+                WorkerCommand::read_from(control).unwrap().kind,
+                CommandKind::PollEditorOpen
+            );
+            assert_eq!(read_bind_request(control).unwrap(), binding);
+            wire::write_reply(control, reply).unwrap();
+        }
+        assert_eq!(
+            WorkerCommand::read_from(control).unwrap().kind,
+            CommandKind::Shutdown
+        );
+        WorkerResponse::Completed.write_to(control).unwrap();
+    }
+
+    fn editor_fixture_binding(
+        worker: &SupervisedAudioWorker,
+    ) -> crate::NativeAudioObjectBindRequest {
+        crate::NativeAudioObjectBindRequest {
+            binding: mondrian_core::AudioProcessorBindingId::new(),
+            expected_object: crate::NativeAudioObjectObservation::new(
+                std::num::NonZeroU32::new(worker.process.child.id()).unwrap(),
+                std::num::NonZeroU64::new(1).unwrap(),
+            ),
+        }
+    }
+
+    fn editor_fixture_request(
+        binding: crate::NativeAudioObjectBindRequest,
+    ) -> crate::NativeAudioEditorOpenStep {
+        crate::NativeAudioEditorOpenStep::Begin(crate::NativeAudioEditorOpenRequest::new(
+            binding,
+            mondrian_core::NativeAudioEditorTitle::new("owned deferred editor".to_owned()).unwrap(),
+        ))
+    }
+
+    #[test]
+    fn native_editor_supervisor_interleaves_process_between_begin_and_terminal_poll(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{NativeAudioEditorOpenProgress as Progress, NativeAudioEditorOpenStep as Step};
+        let budget = Duration::from_secs(1);
+        let mut worker = launch_shutdown_observation_child("deferred_editor", budget)?;
+        let binding = editor_fixture_binding(&worker);
+        worker.configure_control_timeout(worker.state_entry_timeout)?;
+        assert_eq!(
+            worker.advance_native_audio_editor_open(editor_fixture_request(binding))?,
+            Progress::Pending(binding),
+        );
+        assert_eq!(worker.configured_control_timeout, Some(budget));
+        let wrong_pid = if worker.process.child.id() == 1 { 2 } else { 1 };
+        let wrong = crate::NativeAudioObjectBindRequest {
+            expected_object: crate::NativeAudioObjectObservation::new(
+                std::num::NonZeroU32::new(wrong_pid).unwrap(),
+                binding.expected_object.object_serial(),
+            ),
+            ..binding
+        };
+        assert_eq!(
+            worker.advance_native_audio_editor_open(Step::Poll(wrong))?,
+            Progress::Settled(crate::NativeAudioEditorOutcome::Refused(
+                crate::NativeAudioEditorRefusal::OwnerChanged,
+            )),
+        );
+        assert_eq!(
+            worker.invoke(
+                "qualification process",
+                command(super::super::protocol::CommandKind::Process, 0)
+            )?,
+            None,
+        );
+        assert_eq!(
+            worker.advance_native_audio_editor_open(Step::Poll(binding))?,
+            Progress::Pending(binding)
+        );
+        assert_eq!(
+            worker.advance_native_audio_editor_open(Step::Poll(binding))?,
+            Progress::Settled(crate::NativeAudioEditorOutcome::Opened {
+                binding,
+                width: 320,
+                height: 160
+            }),
+        );
+        assert_eq!(worker.configured_control_timeout, Some(budget));
+        worker.shutdown();
+        assert_eq!(worker.process.state, ProcessState::Settled);
+        Ok(())
+    }
+
+    #[test]
+    fn native_editor_supervisor_projected_begin_keeps_processing_available_after_admission(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{NativeAudioEditorOpenProgress as Progress, NativeAudioEditorOpenStep as Step};
+        let mut worker =
+            launch_shutdown_observation_child("deferred_editor_projected", Duration::from_secs(1))?;
+        let binding = editor_fixture_binding(&worker);
+        let Step::Begin(request) = editor_fixture_request(binding) else {
+            unreachable!()
+        };
+        let request = request.with_static_parameter_values(vec![(0, 0.375_f64.to_bits())])?;
+        assert_eq!(
+            worker.advance_native_audio_editor_open(Step::Begin(request))?,
+            Progress::Pending(binding)
+        );
+        assert_eq!(
+            worker.invoke(
+                "qualification process",
+                command(super::super::protocol::CommandKind::Process, 0)
+            )?,
+            None,
+        );
+        assert_eq!(
+            worker.advance_native_audio_editor_open(Step::Poll(binding))?,
+            Progress::Pending(binding)
+        );
+        assert!(
+            matches!(worker.advance_native_audio_editor_open(Step::Poll(binding))?,
+            Progress::Settled(crate::NativeAudioEditorOutcome::Opened { binding: actual, .. }) if actual == binding)
+        );
+        worker.shutdown();
+        assert_eq!(worker.process.state, ProcessState::Settled);
+        Ok(())
+    }
+
+    #[test]
+    fn native_editor_supervisor_retires_invalid_pending_correlation(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut worker = launch_shutdown_observation_child(
+            "deferred_editor_invalid_receipt",
+            Duration::from_secs(1),
+        )?;
+        let binding = editor_fixture_binding(&worker);
+        assert!(worker
+            .advance_native_audio_editor_open(editor_fixture_request(binding))
+            .is_err());
+        assert_eq!(worker.process.state, ProcessState::Settled);
+        assert!(worker.process.child.try_wait()?.is_some());
+        Ok(())
+    }
+
     fn launch_shutdown_observation_child(
         mode: &str,
         operation: Duration,
@@ -2067,6 +2793,7 @@ mod control_timeout_worker_lifecycle {
             control,
             shared,
             _shared_file: shared_file,
+            parameter_lane_count: 0,
             layout,
             render_contract: AudioRenderContract {
                 sample_rate: 48000,
@@ -2077,11 +2804,13 @@ mod control_timeout_worker_lifecycle {
                 public_output_lookahead_budget_frames: 0,
                 compensation_delay_scratch_budget_bytes: 0,
             },
-            staged_audio_input_mapping: None,
+            staged_audio_port_mapping: None,
             operation_timeout: operation,
             state_entry_timeout: Duration::from_secs(30),
             configured_control_timeout: None,
-            before_drop_test_hook: None,
+            editor_open_relay: mode.starts_with("deferred_editor"),
+            editor_open_deadline: None,
+            drop_test_hook: None,
             #[cfg(test)]
             discard_seed_commit_reply: None,
         })
@@ -2325,7 +3054,7 @@ mod control_timeout_worker_lifecycle {
     fn native_shutdown_observation_closed_writer_does_not_attempt_response_read(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut worker = launch_shutdown_observation_child("no_response", Duration::from_secs(1))?;
-        worker.control.shutdown(std::net::Shutdown::Write)?;
+        worker.control.tcp_for_test().shutdown(std::net::Shutdown::Write)?;
         let report = worker.shutdown_observed();
         assert!(!report.successful());
         assert_eq!(report.primary_failure, Some(ShutdownFailure::CommandWrite));
@@ -2419,8 +3148,8 @@ mod control_timeout_worker_lifecycle {
             assert_eq!(worker.process.state, ProcessState::Retiring);
             assert_eq!(installed, None);
             let before_retry = worker.configured_control_timeout;
-            let read_budget = worker.control.read_timeout()?;
-            let write_budget = worker.control.write_timeout()?;
+            let read_budget = worker.control.tcp_for_test().read_timeout()?;
+            let write_budget = worker.control.tcp_for_test().write_timeout()?;
             worker.process.cleanup_hooks = None;
             let retry = worker.shutdown_observed();
             assert!(
@@ -2437,8 +3166,8 @@ mod control_timeout_worker_lifecycle {
                     && retry.response_read.is_none()
             );
             assert_eq!(worker.configured_control_timeout, before_retry);
-            assert_eq!(worker.control.read_timeout()?, read_budget);
-            assert_eq!(worker.control.write_timeout()?, write_budget);
+            assert_eq!(worker.control.tcp_for_test().read_timeout()?, read_budget);
+            assert_eq!(worker.control.tcp_for_test().write_timeout()?, write_budget);
             assert_eq!(worker.process.state, ProcessState::Settled);
             assert!(worker.shutdown());
         }
@@ -2741,7 +3470,9 @@ mod control_timeout_worker_lifecycle {
             require_actual_job();
             let directory = tempfile::tempdir().expect("exclusive child markers");
             let ready = directory.path().join("ready");
-            let child = Command::new(std::env::current_exe().expect("current libtest executable"))
+            let mut command =
+                Command::new(std::env::current_exe().expect("current libtest executable"));
+            command
                 .args([
                     "--exact",
                     FIXTURE,
@@ -2753,9 +3484,10 @@ mod control_timeout_worker_lifecycle {
                 .env(EXIT_ENV, directory.path().join("exit"))
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("spawn actual inherited-Job child");
+                .stderr(Stdio::null());
+            // Match the product discovery spawn when the test runner has no console.
+            configure_background_worker_start(&mut command);
+            let child = command.spawn().expect("spawn actual inherited-Job child");
             // Wrap immediately: all later assertion/unwind paths use the same
             // production cleanup, never ignored kill followed by unconditional wait.
             let mut owner = ProcessOwner::new(child);
@@ -3362,9 +4094,16 @@ mod control_timeout_worker_lifecycle {
             );
             assert_eq!(worker.process.child.id(), pid);
             assert!(worker.process.child.try_wait().expect("no native command sent").is_none());
-            let installed_read = worker.control.read_timeout().expect("actual control read budget");
-            let installed_write =
-                worker.control.write_timeout().expect("actual control write budget");
+            let installed_read = worker
+                .control
+                .tcp_for_test()
+                .read_timeout()
+                .expect("actual control read budget");
+            let installed_write = worker
+                .control
+                .tcp_for_test()
+                .write_timeout()
+                .expect("actual control write budget");
             assert_eq!(installed_read, Some(Duration::from_secs(1)));
             assert_eq!(installed_write, Some(Duration::from_secs(1)));
             // Closing this writer makes attempted writes fail, but false alone
@@ -3373,6 +4112,7 @@ mod control_timeout_worker_lifecycle {
             // Retiring branch proves zero packet submission by static review.
             worker
                 .control
+                .tcp_for_test()
                 .shutdown(std::net::Shutdown::Write)
                 .expect("close local control writer");
             assert!(
@@ -3381,11 +4121,15 @@ mod control_timeout_worker_lifecycle {
             );
             assert_eq!(worker.configured_control_timeout, installed_timeout);
             assert_eq!(
-                worker.control.read_timeout().expect("post-cleanup read budget"),
+                worker.control.tcp_for_test().read_timeout().expect("post-cleanup read budget"),
                 installed_read
             );
             assert_eq!(
-                worker.control.write_timeout().expect("post-cleanup write budget"),
+                worker
+                    .control
+                    .tcp_for_test()
+                    .write_timeout()
+                    .expect("post-cleanup write budget"),
                 installed_write
             );
             assert_settled_idempotent(&mut worker.process);
@@ -3483,8 +4227,9 @@ mod control_timeout_worker_lifecycle {
             let status = await_exit(&mut owner.child);
             assert_eq!(status.code(), Some(7));
             assert!(path.exists());
-            let result =
-                super::super::super::vst3_discovery::finish_discovery_request(owner, &response);
+            let result = super::super::super::vst3_discovery::finish_discovery_request(
+                owner, &response, None,
+            );
             match result {
                 Err(error) => assert_eq!(
                     error,
@@ -3501,6 +4246,31 @@ mod control_timeout_worker_lifecycle {
         }
 
         #[test]
+        #[ignore = "actual outer Job required; cancellation of a live VST3 discovery child"]
+        fn vst3_discovery_finish_cancellation_reaps_child_and_staging() {
+            let (mut owner, _directory) = sleeping_owner();
+            let observer = retain_process(&owner.child);
+            let staging = tempfile::tempdir().expect("VST3 staging");
+            let path = staging.path().to_owned();
+            let response = path.join("response.json");
+            owner.staging = Some(staging);
+            let cancellation = mondrian_core::ExecutionCancellationToken::new();
+            cancellation.cancel();
+            let result = super::super::super::vst3_discovery::finish_discovery_request(
+                owner,
+                &response,
+                Some(&cancellation),
+            );
+            assert!(matches!(
+                result,
+                Err(AudioProcessorHostError::Unavailable(message))
+                    if message == "VST3 discovery canceled"
+            ));
+            assert_handle_settled(&observer);
+            assert!(!path.exists());
+        }
+
+        #[test]
         #[ignore = "actual outer Job required; VST3 real finish response/cap/decode controls"]
         fn vst3_discovery_finish_holds_staging_through_success_and_decode_refusal() {
             use super::super::super::vst3_discovery::{
@@ -3511,8 +4281,8 @@ mod control_timeout_worker_lifecycle {
                 let path = staging.path().to_owned();
                 let response = path.join("response.json");
                 match case {
-                    0 => std::fs::write(&response, br#"{"kind":"list_v7","schema_version":7,"descriptors":[]}"#).unwrap(),
-                    1 => std::fs::write(&response, br#"{"kind":"probe_v7","schema_version":7,"main_audio_input":"present","audio_output_count":1,"main_audio_output_count":1,"input_names":[],"event_bus_contract":{"schema_version":1,"inputs":[],"outputs":[]},"class_id":"0123456789ABCDEF0123456789ABCDEF","vendor":null,"latency_frames":0,"tail_frames":0,"parameters":[],"current_values":[],"captured_state":null,"auxiliary_buses":[]}"#).unwrap(),
+                    0 => std::fs::write(&response, br#"{"kind":"list_v10","schema_version":10,"descriptors":[]}"#).unwrap(),
+                    1 => std::fs::write(&response, br#"{"kind":"probe_v10","schema_version":10,"main_audio_input":"present","auxiliary_outputs":[],"main_audio_output_count":1,"input_names":[],"event_bus_contract":{"schema_version":1,"inputs":[],"outputs":[]},"tuning_channels":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],"class_id":"0123456789ABCDEF0123456789ABCDEF","vendor":null,"latency_frames":0,"tail_frames":0,"parameters":[],"current_values":[],"captured_state":null,"auxiliary_buses":[]}"#).unwrap(),
                     2 => {},
                     3 => std::fs::write(&response, b"not valid JSON").unwrap(),
                     4 => std::fs::write(&response, vec![b' '; 512 * 1024 + 1]).unwrap(),
@@ -3520,7 +4290,7 @@ mod control_timeout_worker_lifecycle {
                 }
                 assert!(path.exists());
                 let owner = successful_vst3_owner(staging);
-                let result = finish_discovery_request(owner, &response);
+                let result = finish_discovery_request(owner, &response, None);
                 match (case, result) {
                     (0, Ok(DiscoveryResponse::List { descriptors, .. })) => {
                         assert!(descriptors.is_empty())

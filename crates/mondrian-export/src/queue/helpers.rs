@@ -222,12 +222,6 @@ pub(crate) fn apply_export_video_signal_args(
             tags.color_primaries, tags.color_trc, matrix,
         ));
     }
-    if let ResolvedExportArtifactEncoding::ImageSequence { format } = &delivery.artifact
-        && let Some(filter) =
-            crate::image_sequence::image_sequence_alpha_filter(*format, contract.pixel_format)
-    {
-        filters.push(filter.to_owned());
-    }
     filters.push(format!(
         "setsar={}/{}",
         delivery.sample_aspect_ratio.numerator(),

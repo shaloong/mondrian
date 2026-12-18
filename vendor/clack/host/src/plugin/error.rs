@@ -46,6 +46,22 @@ pub enum PluginInstanceError {
     ///
     /// This is a sign of a misbehaving plugin implementation.
     NullActivateFunction,
+    /// The plugin's required `init` callback is null.
+    NullInitFunction,
+    /// The plugin's required `destroy` callback is null.
+    NullDestroyFunction,
+    /// The plugin's required `deactivate` callback is null.
+    NullDeactivateFunction,
+    /// The plugin's required `start_processing` callback is null.
+    NullStartProcessingFunction,
+    /// The plugin's required `stop_processing` callback is null.
+    NullStopProcessingFunction,
+    /// The plugin's required `reset` callback is null.
+    NullResetFunction,
+    /// The plugin's required `get_extension` callback is null.
+    NullGetExtensionFunction,
+    /// The plugin's required `on_main_thread` callback is null.
+    NullOnMainThreadFunction,
 }
 
 impl PluginInstanceError {
@@ -67,6 +83,14 @@ impl PluginInstanceError {
             Self::ProcessingStarted => "Audio Processor is currently started",
             Self::NullProcessFunction => "Plugin's process function is null",
             Self::NullActivateFunction => "Plugin's activate function is null",
+            Self::NullInitFunction => "Plugin's init function is null",
+            Self::NullDestroyFunction => "Plugin's destroy function is null",
+            Self::NullDeactivateFunction => "Plugin's deactivate function is null",
+            Self::NullStartProcessingFunction => "Plugin's start_processing function is null",
+            Self::NullStopProcessingFunction => "Plugin's stop_processing function is null",
+            Self::NullResetFunction => "Plugin's reset function is null",
+            Self::NullGetExtensionFunction => "Plugin's get_extension function is null",
+            Self::NullOnMainThreadFunction => "Plugin's on_main_thread function is null",
             Self::NullFactoryCreatePluginFunction => {
                 "Plugin Factory's create_plugin function is null"
             }

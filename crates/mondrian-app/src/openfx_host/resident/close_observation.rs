@@ -24,6 +24,7 @@ pub(super) enum Stage {
     ParentGracefulEnd,
     ParentSettlementBegin,
     ParentSettlementEnd,
+    // Protocol 78 records the final owner drop after the SDK close receipt.
     NativeDropBegin,
     NativeDropEnd,
     ClosedCommitted,

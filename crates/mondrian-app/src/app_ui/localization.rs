@@ -648,6 +648,8 @@ mod tests {
             "sequence-apply",
             "sequence-audio",
             "sequence-audio-discrete",
+            "sequence-audio-front-30",
+            "sequence-audio-front-31",
             "sequence-audio-milliseconds",
             "sequence-audio-mono",
             "sequence-audio-samples",

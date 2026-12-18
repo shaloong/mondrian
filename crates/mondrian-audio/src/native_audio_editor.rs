@@ -49,6 +49,12 @@ impl NativeAudioEditorOpenRequest {
         self.owned_layout()?;
         Ok(self)
     }
+    /// Drop the projected lane storage before transport can accept another body.
+    pub(crate) fn into_view_only(mut self) -> Self {
+        self.static_parameter_values = Vec::new();
+        self
+    }
+
     pub(crate) fn static_parameter_values(&self) -> &[(u32, u64)] {
         &self.static_parameter_values
     }
@@ -122,6 +128,27 @@ pub enum NativeAudioEditorOutcome {
         stage: NativeAudioEditorCloseStage,
     },
 }
+
+/// One step of an open on a retained, exact native object.
+pub enum NativeAudioEditorOpenStep {
+    /// Submit the original authorized request.
+    Begin(NativeAudioEditorOpenRequest),
+    /// Collect the outstanding reply for the same object and binding.
+    Poll(NativeAudioObjectBindRequest),
+}
+
+/// Result of a single editor open exchange.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NativeAudioEditorOpenProgress {
+    /// The same child accepted the open and still owns its terminal result.
+    Pending(NativeAudioObjectBindRequest),
+    /// The original open returned this terminal outcome.
+    Settled(NativeAudioEditorOutcome),
+}
+
+/// The worker retains one terminal editor reply until its exact owner polls.
+pub(crate) type NativeEditorOpenReceipt =
+    Option<(NativeAudioObjectBindRequest, NativeAudioEditorOutcome)>;
 
 // An Open request has at most the already admitted native parameter census. This is
 // unrelated to selected Fact limits and is not a second parameter directory.

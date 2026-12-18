@@ -2,7 +2,7 @@
 //! Uses the complete native parameter census and the original Source/Ack path.
 //! Fixed musical reference only; no algorithm, release, auxiliary sound or RT oracle.
 
-use super::surge_instrument_runtime::accept_actual_rescans;
+use super::super::native_rescan_author::{accept_actual_rescans, RescanPolicy};
 use super::{owner, Cursors};
 use crate::processor_isolation::vst3_discovery::probe_vst3_plugin_registration_with_state;
 use crate::processor_isolation::{
@@ -161,14 +161,18 @@ fn service_author(
     );
     let old_state = current.opaque_state.clone();
     let old_claim = source.current_claim().unwrap().unwrap();
+    assert_eq!(sequence.audio_program.musical_time_reference(), reference);
     let result = accept_actual_rescans(
         runtime,
         sequence,
         source,
         object,
-        reference,
-        4_096,
-        128 * 1024,
+        RescanPolicy {
+            max_values: 4_096,
+            max_state_bytes: 128 * 1024,
+            allow_nonterminal: false,
+            max_handoffs: 3,
+        },
     );
     let claim = source.current_claim().unwrap().unwrap();
     let verifier = runtime.native_owner_installation_verifier().unwrap();
@@ -224,7 +228,7 @@ fn canonical_note_sequence(
     let processor_id = instance.id;
     let mut sequence = Sequence::new("real Surge XT VST3 Note/Main Runtime control");
     sequence.settings.audio_channel_layout = AudioChannelLayout::Stereo;
-    sequence.audio_program.musical_time_reference = reference;
+    sequence.audio_program.set_constant_musical_time_reference(reference);
     let track = sequence.audio_tracks[0].id;
     sequence
         .audio_program
@@ -253,6 +257,11 @@ fn canonical_note_sequence(
             key: 60,
             on_velocity: 0.75,
             off_velocity: 0.25,
+            initial_pressure: None,
+            pressure_points: None,
+            initial_tuning: None,
+            parameter_modulations: None,
+            tuning_points: None,
         }]),
     });
     let output = sequence.audio_program.outputs[0].id;
@@ -364,7 +373,7 @@ fn run_captured_state_notes_main_runtime(reference: MusicalTimeReference) {
         );
         assert_eq!(
             (
-                registration.audio_output_count,
+                registration.audio_output_count(),
                 registration.main_audio_output_count
             ),
             (3, 3)
@@ -479,7 +488,9 @@ fn run_captured_state_notes_main_runtime(reference: MusicalTimeReference) {
     );
     drop(selected);
     let media_resolves = Arc::new(AtomicUsize::new(0));
-    let processors = IsolatedAudioProcessorResolver::new(catalog);
+    let exits = crate::processor_isolation::supervisor::RetainedWorkerExits::default();
+    let mut processors = IsolatedAudioProcessorResolver::new(catalog);
+    processors.retained_create_test_hook = Some(exits.hook());
     let mut runtime = AudioProgramRuntime::build_with_processor_resolver_and_resource_grant(
         &sequence,
         &[],
@@ -515,7 +526,7 @@ fn run_captured_state_notes_main_runtime(reference: MusicalTimeReference) {
         }
         let notes = processor.factory.note_inputs();
         assert_eq!(
-            notes.completion,
+            notes.ports[0].completion,
             AudioNoteCompletionPolicy::SuccessfulOffBlock
         );
         assert_eq!(notes.ports.len(), 1);
@@ -723,6 +734,7 @@ fn run_captured_state_notes_main_runtime(reference: MusicalTimeReference) {
     let settled = unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), 0) };
     let mut exit = u32::MAX;
     let queried = unsafe { GetExitCodeProcess(handle.as_raw_handle().cast(), &mut exit) };
+    let (ack, exit_observation) = exits.take(pid).shutdown.graceful_spans();
     let mut completed = json!({"case":"surge-xt-vst3-main-runtime","stage":"completed",
         "class":CLASS,"plugin_version":descriptor.version,"state_bytes":state.len(),
         "parameters":PARAMETERS,"automatable":AUTOMATABLE,"nonautomatable":PARAMETERS-AUTOMATABLE,
@@ -738,7 +750,8 @@ fn run_captured_state_notes_main_runtime(reference: MusicalTimeReference) {
         "finite_runtime_grant":true,"complete_heap_qualified":false,
         "auxiliary_output_sound_qualified":false,"algorithm_or_note_release_qualified":false,
         "terminal_off_acoustics_qualified":false,"native_ffi_tuple_qualified":false,
-        "graceful_ack_qualified":false,"realtime_qualified":false});
+        "graceful_ack_qualified":true,"shutdown_ack_us":ack.as_micros(),
+        "shutdown_exit_observation_us":exit_observation.as_micros(),"realtime_qualified":false});
     completed["sustain_window"] = json!([SUSTAIN_START, SUSTAIN_END]);
     completed["sustain_block_frames"] = json!(BLOCK);
     completed["sustain_blocks_measured"] = json!(sustain_blocks_measured);
@@ -1026,6 +1039,29 @@ fn run_surge_cold_entries(
                 handoffs += accepted;
                 rescans += scanned;
                 runtime.validate_native_author_source_closed(&cancel).unwrap();
+                if !nonzero {
+                    // Device reprime publishes a new claim on the same Runtime
+                    // before the next continuity epoch enters.
+                    let prior = owner(&runtime);
+                    let verifier = runtime.native_owner_installation_verifier().unwrap();
+                    let claim = verifier.current_claim().unwrap();
+                    let next_claim = source
+                        .begin_commit(
+                            source.reserve_install(&verifier.registration(), Some(&claim)).unwrap(),
+                        )
+                        .unwrap()
+                        .commit()
+                        .unwrap();
+                    runtime.install_native_owner_bindings(&next_claim, &cancel).unwrap();
+                    let rebound = owner(&runtime);
+                    assert_eq!(rebound.address(), prior.address());
+                    assert_ne!(rebound.binding(), prior.binding());
+                    assert_eq!(
+                        runtime.observe_native_owner_object(rebound).unwrap(),
+                        object
+                    );
+                    assert!(runtime.validate_native_owner(prior).is_err());
+                }
                 let old = owner(&runtime);
                 let old_target = old.editor_target();
                 let retired_object = runtime.observe_native_owner_object(old).unwrap();

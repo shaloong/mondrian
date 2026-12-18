@@ -53,6 +53,18 @@ fn product_default_run_targets_app_ui_main_binary() {
     let bins = manifest.bins;
     let product_bin = bins.iter().find(|bin| bin.name == "mondrian").expect("mondrian product bin");
     assert_eq!(product_bin.path, "src/main.rs");
+    for (name, path) in [
+        ("mondrian-audio-worker", "src/bin/mondrian_audio_worker.rs"),
+        (
+            "mondrian-openfx-worker",
+            "src/bin/mondrian_openfx_worker.rs",
+        ),
+    ] {
+        let worker = bins.iter().find(|bin| bin.name == name).expect("packaged plugin worker");
+        assert_eq!(worker.path, path);
+        assert!(worker.required_features.is_empty());
+        assert!(!worker.test && !worker.bench);
+    }
     let golden_bin = bins
         .iter()
         .find(|bin| bin.name == "mondrian-golden")
@@ -77,6 +89,8 @@ fn product_default_run_targets_app_ui_main_binary() {
 
     let allowed_bins = [
         "mondrian",
+        "mondrian-audio-worker",
+        "mondrian-openfx-worker",
         "mondrian-golden",
         "mondrian-surface-reopen",
         "mondrian-endurance",

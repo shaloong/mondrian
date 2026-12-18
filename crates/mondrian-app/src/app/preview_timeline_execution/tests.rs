@@ -9,6 +9,9 @@ use std::sync::{
 use super::*;
 use crate::app::preview_cpu_execution::composite_resolved_preview_working;
 
+#[path = "processor_sources_tests.rs"]
+mod processor_sources;
+
 fn pending_media_frame() -> PreviewTimelineMediaFrame {
     PreviewTimelineMediaFrame::Pending { wait: PreviewTimelineMediaWait::Producer }
 }
@@ -906,22 +909,52 @@ fn preparation_keeps_ready_media_after_producer_cache_eviction() {
 
 #[test]
 fn preparation_keeps_title_pixels_after_producer_cache_eviction() {
+    assert_title_preparation_survives_eviction(false);
+}
+
+#[test]
+fn temporal_title_preparation_keeps_exact_history_after_cache_eviction() {
+    assert_title_preparation_survives_eviction(true);
+}
+
+fn assert_title_preparation_survives_eviction(temporal: bool) {
     ensure_mondrian_default_ocio_loaded().unwrap();
     let mut root = Sequence::new("two title inputs");
     root.settings.resolution = Resolution { width: 512, height: 128 };
+    root.settings.frame_rate = Rational::new(4, 1);
     let duration = tt(24, root.time_base());
     for (index, text) in ["A", "B"].into_iter().enumerate() {
-        root.video_tracks[index]
-            .add_clip(
-                Clip::new_basic_title(
-                    text,
-                    mondrian_core::default_basic_title_font_family(),
-                    TimelineTime::ZERO,
-                    duration,
-                )
-                .unwrap(),
-            )
+        if temporal && index > 0 {
+            break;
+        }
+        let mut clip = Clip::new_basic_title(
+            text,
+            mondrian_core::default_basic_title_font_family(),
+            TimelineTime::ZERO,
+            duration,
+        )
+        .unwrap();
+        if temporal {
+            use mondrian_core::automation::PropertyHost;
+            use mondrian_core::{BasicTitle, Keyframe, PropertyMutation, PropertyValue};
+            clip.apply_property_mutation(PropertyMutation::SetStaticValue {
+                path: BasicTitle::FILL_PATH.into(),
+                value: PropertyValue::Color(Color { r: 1., g: 0.25, b: 0.5, a: 0.75 }),
+            })
             .unwrap();
+            for (time, size) in [
+                (TimelineTime::ZERO, 20.),
+                (TimelineTime::new(2, 1).unwrap(), 44.),
+            ] {
+                clip.apply_property_mutation(PropertyMutation::SetKeyframe {
+                    path: BasicTitle::FONT_SIZE_PATH.into(),
+                    keyframe: Keyframe::linear(time, PropertyValue::Float(size)),
+                })
+                .unwrap();
+            }
+            clip.add_effect_node(temporal_blend_effect(TimelineTime::new(3, 8).unwrap()));
+        }
+        root.video_tracks[index].add_clip(clip).unwrap();
     }
     let programs = RefCell::new(PreparedVisualProgramCache::default());
     let scratch = RefCell::new(TimelineCompositeScratch::default());
@@ -965,7 +998,7 @@ fn preparation_keeps_title_pixels_after_producer_cache_eviction() {
             PreviewTimelineFrameRequest::new(
                 &root,
                 &[],
-                0,
+                if temporal { 4 } else { 0 },
                 root.settings.resolution,
                 PreviewResolutionScale::Full,
                 color_context(&root),
@@ -1001,7 +1034,7 @@ fn preparation_keeps_title_pixels_after_producer_cache_eviction() {
             let PreviewTimelineResolution::Ready(ready) = result else {
                 panic!("both retained title inputs must be ready")
             };
-            assert_eq!(ready.plan.elements.len(), 2);
+            assert_eq!(ready.plan.elements.len(), if temporal { 1 } else { 2 });
             for element in ready.plan.elements {
                 let ResolvedPreviewElement::Media { frame, .. } = element else {
                     panic!("title source")
@@ -1892,6 +1925,167 @@ fn temporal_nested_history_fails_closed_before_zero_and_recurses_when_valid() {
 }
 
 #[test]
+fn nested_frame_cells_preserve_preview_export_pixels_for_mixed_reverse_and_hold_maps() {
+    use mondrian_timeline::ClipSourceTimeMap;
+    ensure_mondrian_default_ocio_loaded().expect("default OCIO");
+    let resolution = Resolution { width: 2, height: 1 };
+    let mut child = Sequence::new("child cell witnesses");
+    child.settings.frame_rate = Rational::new(3, 1);
+    child.settings.resolution = resolution;
+    child.settings.preview.resolution_scale = 1.0;
+    // Off-grid cuts distinguish real child frames from the old accidental
+    // half-frame evaluations: base frames are red/green/blue; the last half
+    // frame is yellow. These are explicit fixture times, not project defaults.
+    for (start, duration, color) in [
+        (
+            TimelineTime::ZERO,
+            TimelineTime::new(1, 6).expect("first cut"),
+            Color { r: 1., g: 0., b: 0., a: 1. },
+        ),
+        (
+            TimelineTime::new(1, 6).expect("second start"),
+            TimelineTime::ONE_THIRD,
+            Color { r: 0., g: 1., b: 0., a: 1. },
+        ),
+        (
+            TimelineTime::new(1, 2).expect("third start"),
+            TimelineTime::ONE_THIRD,
+            Color { r: 0., g: 0., b: 1., a: 1. },
+        ),
+        (
+            TimelineTime::new(5, 6).expect("last start"),
+            TimelineTime::new(1, 6).expect("last duration"),
+            Color { r: 1., g: 1., b: 0., a: 1. },
+        ),
+    ] {
+        child.video_tracks[0]
+            .add_clip(
+                Clip::new_solid_color(AssetId::new(), color, start, duration)
+                    .expect("child witness"),
+            )
+            .expect("child placement");
+    }
+    let before_end = mondrian_core::SourceSampleTarget::strict_predecessor(TimelineTime::ONE);
+    for (parent_rate, frame, source_map, temporal, expected, child_frame) in [
+        (
+            Rational::new(4, 1),
+            1,
+            ClipSourceTimeMap::identity(TimelineTime::ZERO),
+            false,
+            [1., 0., 0., 1.],
+            0,
+        ),
+        (
+            Rational::new(6, 1),
+            1,
+            ClipSourceTimeMap::identity(TimelineTime::ZERO),
+            false,
+            [1., 0., 0., 1.],
+            0,
+        ),
+        (
+            Rational::new(4, 1),
+            0,
+            ClipSourceTimeMap::constant(
+                TimelineTime::ONE,
+                mondrian_core::TimeScale::new(-1, 1).expect("reverse"),
+            ),
+            false,
+            [0., 0., 1., 1.],
+            2,
+        ),
+        (
+            Rational::new(4, 1),
+            0,
+            ClipSourceTimeMap::hold(before_end),
+            false,
+            [0., 0., 1., 1.],
+            2,
+        ),
+        // The owned temporal fixture mixes .25 history(red) into current(green).
+        (
+            Rational::new(4, 1),
+            2,
+            ClipSourceTimeMap::identity(TimelineTime::ZERO),
+            true,
+            [0.25, 0.75, 0., 1.],
+            1,
+        ),
+    ] {
+        let mut parent = Sequence::new("nested cell pixel parity");
+        parent.settings.frame_rate = parent_rate;
+        parent.settings.resolution = resolution;
+        parent.settings.preview.resolution_scale = 1.0;
+        let mut nested =
+            Clip::new_nested_sequence(child.id, TimelineTime::ZERO, TimelineTime::ONE, None)
+                .expect("nested Clip");
+        nested.replace_source_time_map(source_map).expect("source map");
+        if temporal {
+            nested.add_effect_node(temporal_blend_effect(
+                TimelineTime::new(1, 4).expect("history"),
+            ));
+        }
+        parent.video_tracks[0].add_clip(nested).expect("parent placement");
+        let preview = resolve_preview_timeline(
+            &parent,
+            std::slice::from_ref(&child),
+            frame,
+            resolution,
+            PreviewResolutionScale::Full,
+            color_context(&parent),
+            &mut |_| panic!("procedural child must not decode media"),
+            &mut |_| panic!("procedural child must not rasterize titles"),
+        );
+        let PreviewTimelineResolution::Ready(preview) = preview else {
+            panic!("valid nested cell must resolve: {preview:?}");
+        };
+        let preview_working = composite_resolved_preview_working(
+            resolution.width,
+            resolution.height,
+            &preview.plan.elements,
+            &preview.plan.color_context,
+            mondrian_core::ImageSampling::UNIT_SQUARE,
+            &mut TimelineCompositeScratch::default(),
+            &mut mondrian_effects::EffectProcessorControl::uncancelled(),
+        )
+        .expect("Preview working pixels");
+        let range = mondrian_export::preset::TimelineExportRange::WorkArea {
+            start_frame: frame,
+            end_frame_exclusive: frame + 1,
+        };
+        let prepared = mondrian_export::prepare_timeline_export_dependencies(
+            &parent,
+            std::slice::from_ref(&child),
+            range,
+            false,
+        )
+        .expect("original Export Programs");
+        let snapshot = mondrian_export::preset::TimelineExportSnapshot::captured(
+            mondrian_core::ProjectColorEnvironment::default(),
+            parent,
+            vec![child.clone()],
+            std::collections::HashMap::new(),
+            range,
+            prepared.execution_snapshot().clone(),
+        );
+        let export =
+            mondrian_export::queue::export_visual_frame_validation(&snapshot, frame, resolution)
+                .expect("Export working pixels");
+        assert_eq!(preview.semantic_trace, export.semantic_trace);
+        assert_eq!(preview.semantic_trace.nodes[1].frame, child_frame);
+        assert_eq!(preview_working.frame, export.working_frame);
+        for pixel in &preview_working.frame.rgba_f32().data {
+            for (actual, expected_component) in pixel.iter().zip(expected) {
+                assert!(
+                    (actual - expected_component).abs() < 1e-6,
+                    "pixel {pixel:?}, expected {expected:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn nested_temporal_preview_and_export_share_prepared_semantics_and_pixels() {
     ensure_mondrian_default_ocio_loaded().expect("default OCIO");
     let resolution = Resolution { width: 2, height: 1 };
@@ -2257,6 +2451,70 @@ fn nested_sequence_projects_exact_time_onto_the_child_evaluation_grid() {
 }
 
 #[test]
+fn nested_cpu_composition_requests_working_media_without_changing_root_gpu_candidate() {
+    let mut child = Sequence::new("CPU materialized child");
+    child.settings.frame_rate = Rational::FPS_30;
+    child.settings.resolution = Resolution { width: 224, height: 144 };
+    let asset = AssetId::new();
+    child.video_tracks[0]
+        .add_clip(Clip::new(asset, TimelineTime::ZERO, TimelineTime::new(1, 1).unwrap()).unwrap())
+        .unwrap();
+    let mut parent = Sequence::new("Viewer root");
+    parent.settings.frame_rate = Rational::FPS_50;
+    parent.settings.resolution = Resolution { width: 192, height: 128 };
+    parent.video_tracks[0]
+        .add_clip(
+            Clip::new_nested_sequence(
+                child.id,
+                TimelineTime::ZERO,
+                TimelineTime::new(1, 1).unwrap(),
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let nested = collect_preview_timeline_media_demands(
+        &parent,
+        std::slice::from_ref(&child),
+        0,
+        parent.settings.resolution,
+        PreviewResolutionScale::Full,
+        color_context(&parent),
+    )
+    .unwrap();
+    let [nested] = nested.as_slice() else {
+        panic!("one original child media demand");
+    };
+    assert_eq!(nested.asset_id, asset);
+    assert!(
+        nested.cpu_working_required,
+        "the actual nested CPU consumer cannot consume a compact YUV/native surface"
+    );
+
+    // Opening that same child as the Viewer root has a different consumer.
+    // Its complete GPU graph must retain the ordinary native/source candidate.
+    let root = collect_preview_timeline_media_demands(
+        &child,
+        &[],
+        0,
+        nested.target_resolution,
+        PreviewResolutionScale::Full,
+        color_context(&child),
+    )
+    .unwrap();
+    let [root] = root.as_slice() else {
+        panic!("one original root media demand");
+    };
+    assert_eq!(root.asset_id, nested.asset_id);
+    assert_eq!(root.source_sample, nested.source_sample);
+    assert_eq!(root.target_resolution, nested.target_resolution);
+    assert!(
+        !root.cpu_working_required,
+        "nested requirements cannot become a global CPU policy"
+    );
+}
+
+#[test]
 fn media_pending_and_unavailable_are_distinct_terminal_shapes() {
     let mut sequence = Sequence::new("media");
     let asset_id = AssetId::new();
@@ -2372,6 +2630,132 @@ fn empty_nested_sequence_is_transparent_instead_of_blocking_parent_output() {
     };
     let working = frame.working_frame().expect("transparent working frame");
     assert!(working.frame.rgba_f32().data.iter().all(|pixel| *pixel == [0.0; 4]));
+}
+
+#[test]
+fn temporal_title_preview_and_export_share_exact_glyph_pixels() {
+    use mondrian_core::automation::PropertyHost;
+    use mondrian_core::{BasicTitle, Keyframe, PropertyMutation, PropertyValue};
+    ensure_mondrian_default_ocio_loaded().unwrap();
+    let resolution = Resolution { width: 317, height: 179 };
+    for nested in [false, true] {
+        let mut title_sequence = Sequence::new("Animated original title");
+        title_sequence.settings.frame_rate = Rational::new(4, 1);
+        title_sequence.settings.resolution = resolution;
+        title_sequence.settings.preview.resolution_scale = 1.0;
+        // Keep the selected OCIO package and its pinned working space coherent.
+        title_sequence.settings.color.input.auto_tone_map_media = false;
+        let mut title = Clip::new_basic_title(
+            "Off-canvas history ".repeat(3),
+            mondrian_core::default_basic_title_font_family(),
+            TimelineTime::ZERO,
+            TimelineTime::new(3, 1).unwrap(),
+        )
+        .unwrap();
+        title
+            .apply_property_mutation(PropertyMutation::SetStaticValue {
+                path: BasicTitle::FILL_PATH.into(),
+                value: PropertyValue::Color(Color { r: 2., g: -0.25, b: 1.5, a: 0.6 }),
+            })
+            .unwrap();
+        for (time, size) in [
+            (TimelineTime::ZERO, 20.),
+            (TimelineTime::new(2, 1).unwrap(), 44.),
+        ] {
+            title
+                .apply_property_mutation(PropertyMutation::SetKeyframe {
+                    path: BasicTitle::FONT_SIZE_PATH.into(),
+                    keyframe: Keyframe::linear(time, PropertyValue::Float(size)),
+                })
+                .unwrap();
+        }
+        title.add_effect_node(temporal_blend_effect(TimelineTime::new(3, 8).unwrap()));
+        title_sequence.video_tracks[0].add_clip(title).unwrap();
+        let (root, children) = if nested {
+            let mut root = Sequence::new("Title history parent");
+            root.settings = title_sequence.settings.clone();
+            root.video_tracks[0]
+                .add_clip(
+                    Clip::new_nested_sequence(
+                        title_sequence.id,
+                        TimelineTime::ZERO,
+                        TimelineTime::new(3, 1).unwrap(),
+                        None,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            (root, vec![title_sequence])
+        } else {
+            (title_sequence, vec![])
+        };
+        let mut rasterizer = mondrian_renderer::BasicTitleRasterizer::new();
+        let mut sizes = Vec::new();
+        let result = resolve_preview_timeline(
+            &root,
+            &children,
+            4,
+            resolution,
+            PreviewResolutionScale::Full,
+            color_context(&root),
+            &mut |_| panic!("procedural title must not decode media"),
+            &mut |request: PreviewTimelineTitleRequest| {
+                sizes.push(request.title.font_size);
+                PreviewTimelineTitleFrame::Ready(
+                    rasterizer
+                        .rasterize(
+                            &request.title,
+                            request.author_resolution,
+                            request.title_safe_margin,
+                            request.target_resolution,
+                            request.working_color_space,
+                            request.sample_aspect_ratio,
+                        )
+                        .unwrap(),
+                )
+            },
+        );
+        let PreviewTimelineResolution::Ready(preview) = result else {
+            panic!("finite temporal title must resolve through original producers");
+        };
+        sizes.sort_by(f32::total_cmp);
+        assert_eq!(
+            sizes,
+            [27.5, 32.],
+            "exact Clip instants, including off-grid history"
+        );
+        let working = composite_resolved_preview_working(
+            resolution.width,
+            resolution.height,
+            &preview.plan.elements,
+            &preview.plan.color_context,
+            mondrian_core::ImageSampling::UNIT_SQUARE,
+            &mut TimelineCompositeScratch::default(),
+            &mut mondrian_effects::EffectProcessorControl::uncancelled(),
+        )
+        .unwrap();
+        assert!(working.frame.rgba_f32().data.iter().any(|p| p[3] > 0.));
+        let range = mondrian_export::preset::TimelineExportRange::WorkArea {
+            start_frame: 4,
+            end_frame_exclusive: 5,
+        };
+        let prepared =
+            mondrian_export::prepare_timeline_export_dependencies(&root, &children, range, false)
+                .unwrap();
+        let snapshot = mondrian_export::preset::TimelineExportSnapshot::captured(
+            mondrian_core::ProjectColorEnvironment::default(),
+            root,
+            children,
+            std::collections::HashMap::new(),
+            range,
+            prepared.execution_snapshot().clone(),
+        );
+        let export =
+            mondrian_export::queue::export_visual_frame_validation(&snapshot, 4, resolution)
+                .unwrap();
+        assert_eq!(preview.semantic_trace, export.semantic_trace);
+        assert_eq!(working.frame, export.working_frame);
+    }
 }
 
 #[test]

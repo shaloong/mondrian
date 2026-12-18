@@ -1,5 +1,4 @@
 use super::{AnimationKeyframeSelection, AnimationPropertySelection, AppState};
-use mondrian_core::automation::PropertyHost;
 use mondrian_core::types::{ClipId, EffectId, MaskId, TrackId, VideoTransitionId};
 use mondrian_timeline::{clip_selection_unit, sequence::Sequence};
 use std::collections::{HashMap, HashSet};
@@ -384,14 +383,12 @@ impl AppState {
         self.animation_selection
             .selected_keyframes
             .retain(|selection| animation_keyframe_exists(&sequence, selection));
-        self.animation_selection
-            .remembered_active_properties
-            .retain(|clip_id, property| {
-                animation_property_exists(
-                    &sequence,
-                    &AnimationPropertySelection { clip_id: *clip_id, property: property.clone() },
-                )
-            });
+        self.animation_selection.remembered_active_properties.retain(|owner, property| {
+            animation_property_exists(
+                &sequence,
+                &AnimationPropertySelection { owner: *owner, property: property.clone() },
+            )
+        });
         if self.animation_selection.active_property.is_none()
             && self.animation_selection.selected_keyframes.is_empty()
         {
@@ -401,34 +398,17 @@ impl AppState {
 }
 
 fn animation_property_exists(sequence: &Sequence, selection: &AnimationPropertySelection) -> bool {
-    let Some(clip) = sequence
-        .video_tracks
-        .iter()
-        .chain(&sequence.audio_tracks)
-        .flat_map(|track| &track.clips)
-        .find(|clip| clip.id == selection.clip_id)
-    else {
-        return false;
-    };
-    clip.property_bag()
-        .ok()
-        .is_some_and(|bag| bag.property_by_address(&selection.property).is_some())
+    super::animation_state::animation_owner_properties(sequence, selection.owner)
+        .is_some_and(|properties| properties.property_by_address(&selection.property).is_some())
 }
 
 fn animation_keyframe_exists(sequence: &Sequence, selection: &AnimationKeyframeSelection) -> bool {
-    let Some(clip) = sequence
-        .video_tracks
-        .iter()
-        .chain(&sequence.audio_tracks)
-        .flat_map(|track| &track.clips)
-        .find(|clip| clip.id == selection.property.clip_id)
-    else {
-        return false;
-    };
-    clip.property_bag().ok().is_some_and(|bag| {
-        bag.property_by_address(&selection.property.property)
-            .is_some_and(|(_, property)| property.keyframe_by_id(selection.keyframe_id).is_some())
-    })
+    super::animation_state::animation_owner_properties(sequence, selection.property.owner)
+        .is_some_and(|properties| {
+            properties.property_by_address(&selection.property.property).is_some_and(
+                |(_, property)| property.keyframe_by_id(selection.keyframe_id).is_some(),
+            )
+        })
 }
 
 /// Resolve a track id to its current timeline-track selection reference.

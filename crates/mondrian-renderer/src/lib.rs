@@ -16,14 +16,18 @@ pub mod color_report_vocab;
 mod color_stage;
 pub mod color_transform;
 pub mod context;
-mod cpu_quantization;
 mod cpu_visual_execution;
+pub use cpu_visual_execution::TimelineCpuVisualExecutionLease;
 mod cpu_yuv;
 mod creative_lut_gpu;
 pub mod cross_application_qualification;
 pub mod display_calibration;
 mod display_matte;
 pub use display_matte::GpuDisplayCalibrationBackdrop;
+#[cfg(target_os = "windows")]
+pub mod dx12_shared_frame;
+#[cfg(target_os = "windows")]
+pub mod dx12_shared_output;
 pub mod gpu_command;
 pub mod gpu_completion_wake;
 pub mod gpu_composite_execution;
@@ -34,6 +38,8 @@ pub mod gpu_qualification;
 pub mod gpu_visual_frame;
 mod heterogeneous_cpu;
 pub mod heterogeneous_gpu;
+#[cfg(target_os = "macos")]
+pub mod metal_shared_frame;
 pub mod native_video;
 pub mod ocio_gpu;
 pub mod picture_sampling;
@@ -49,6 +55,8 @@ pub mod realtime_performance;
 pub mod reference_output;
 mod resident_encode;
 mod resolved_visual_identity;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+mod shared_frame_validation;
 pub mod shot_match;
 pub mod signal_monitor;
 pub mod source_frame_preparation;
@@ -63,6 +71,8 @@ pub mod viewer_runtime;
 pub mod viewer_working_set;
 #[cfg(feature = "validation")]
 mod visual_execution_validation;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub mod vulkan_shared_frame;
 pub mod working_float_policy;
 pub use heterogeneous_cpu::{
     HeterogeneousCpuPrefixBatchCompletion, HeterogeneousCpuPrefixBatchError,
@@ -320,11 +330,12 @@ pub use prepared_visual_execution::{
     PreparedVisualExecutionNodeInputs, PreparedVisualExecutionStructureError,
 };
 pub use prepared_visual_frame_closure::{
-    prepare_bound_visual_frame_closure, prepare_visual_frame_closure,
-    PreparedVisualChildCanvasPolicy, PreparedVisualFrameClosure, PreparedVisualFrameClosureError,
-    PreparedVisualFrameClosureRequest, PreparedVisualFrameEvaluation, PreparedVisualFrameNode,
-    PreparedVisualFrameNodeId, PreparedVisualNestedBinding, PreparedVisualNestedInstanceStep,
-    PreparedVisualNestedSample,
+    prepare_bound_visual_frame_closure, prepare_nested_visual_frame_closure,
+    prepare_visual_frame_closure, PreparedVisualChildCanvasPolicy, PreparedVisualFrameClosure,
+    PreparedVisualFrameClosureError, PreparedVisualFrameClosureRequest,
+    PreparedVisualFrameEvaluation, PreparedVisualFrameNode, PreparedVisualFrameNodeId,
+    PreparedVisualFrameSourceContext, PreparedVisualNestedBinding,
+    PreparedVisualNestedInstanceStep, PreparedVisualNestedSample,
 };
 pub use prepared_visual_program::{
     prepared_visual_author_fingerprint, PreparedVisualAuthorFingerprintError,
@@ -336,7 +347,8 @@ pub use prepared_visual_program::{
     PreparedVisualProgramCacheConfig, PreparedVisualProgramCacheDiagnostics,
     PreparedVisualProgramDependencyError, PreparedVisualProgramDiagnostics,
     PreparedVisualProgramError, PreparedVisualRangeReachability, PreparedVisualTransitionBlocker,
-    DEFAULT_PREPARED_VISUAL_PROGRAM_CACHE_BYTES, DEFAULT_PREPARED_VISUAL_PROGRAM_CACHE_CAPACITY,
+    TimelineRegisteredTransitionPlan, DEFAULT_PREPARED_VISUAL_PROGRAM_CACHE_BYTES,
+    DEFAULT_PREPARED_VISUAL_PROGRAM_CACHE_CAPACITY,
 };
 pub use prepared_visual_range_closure::{
     next_bound_prepared_visual_media_demand_frame, next_bound_prepared_visual_new_asset_frame,
@@ -376,44 +388,55 @@ pub use signal_monitor::{
     GpuSignalMonitorRuntimeDiagnostics,
 };
 pub use source_frame_preparation::{
-    prepare_decoded_cpu_source_frame, DecodedCpuSourceFrame, PreparedSourceFrame,
-    PreparedSourceFrameExecution, SourceFramePreparationError, SourceFramePreparationIntent,
+    prepare_decoded_cpu_source_frame, CachedPreparedSourceFrame, DecodedCpuSourceFrame,
+    DecodedCpuSourceReuseToken, PreparedSourceFrame, PreparedSourceFrameExecution,
+    SourceFramePreparationError, SourceFramePreparationIntent,
 };
 pub use timeline_composite::{
     admit_timeline_render_plan_for_cpu_compositor, composite_path_diagnostics,
     composite_timeline_elements, composite_timeline_elements_color_frame,
     composite_timeline_elements_color_frame_with_diagnostics,
     composite_timeline_elements_color_frame_with_inputs, composite_timeline_elements_into,
-    estimate_timeline_cpu_working_set, is_identity_transform, quantize_transform_signature,
-    TimelineAdjustmentLayer, TimelineCompositeBackground, TimelineCompositeColorPath,
-    TimelineCompositeColorPathSummary, TimelineCompositeDiagnostics,
-    TimelineCompositeDomainBlockerBreakdown, TimelineCompositeElement, TimelineCompositeError,
-    TimelineCompositeExecutionDiagnostics, TimelineCompositeFrame,
-    TimelineCompositeLegacyBreakdown, TimelineCompositeOptions, TimelineCompositeScratch,
-    TimelineCpuCompositeAdmission, TimelineCpuCompositePrecision, TimelineCpuExecutionPolicy,
-    TimelineCpuWorkingSetDiagnostics, TimelineCpuWorkingSetError, TimelineCpuWorkingSetEstimate,
-    TimelineCpuWorkingSetGrant, TimelineCrossDissolveLayer, TimelineEffectColorRuntime,
-    TimelineMediaLayer, TimelineSolidColorLayer, TimelineTransitionInput,
+    composite_timeline_input_f32_over_with_resources, composite_timeline_input_f32_with_resources,
+    estimate_timeline_cpu_working_set, is_identity_transform,
+    preflight_timeline_cpu_sequential_render, quantize_transform_signature,
+    timeline_plan_requires_continuity, PreparedTimelineCompositeInput, TimelineAdjustmentLayer,
+    TimelineCompositeBackground, TimelineCompositeColorPath, TimelineCompositeColorPathSummary,
+    TimelineCompositeDiagnostics, TimelineCompositeDomainBlockerBreakdown,
+    TimelineCompositeElement, TimelineCompositeError, TimelineCompositeExecutionDiagnostics,
+    TimelineCompositeFrame, TimelineCompositeInputSource, TimelineCompositeLegacyBreakdown,
+    TimelineCompositeOptions, TimelineCompositeScratch, TimelineCpuCompositeAdmission,
+    TimelineCpuCompositePrecision, TimelineCpuExecutionPolicy, TimelineCpuWorkingSetDiagnostics,
+    TimelineCpuWorkingSetError, TimelineCpuWorkingSetEstimate, TimelineCpuWorkingSetGrant,
+    TimelineCrossDissolveLayer, TimelineEffectColorRuntime, TimelineMediaLayer,
+    TimelineRegisteredTransitionLayer, TimelineSolidColorLayer, TimelineTransitionInput,
+    TimelineTransitionInputScope,
 };
 pub use timeline_effect_routes::{
     PreparedTimelinePreviewEffectRoute, PreparedTimelinePreviewEffectRoutes,
     TimelinePreviewEffectRouteError,
 };
 pub use timeline_render_plan::{
-    evaluate_prepared_visual_program, evaluate_prepared_visual_program_with_session,
-    mat3_to_affine, project_affine_to_sampled_extents, TimelineAdjustmentPlan,
-    TimelineBasicTitlePlan, TimelineColorDiagnostic, TimelineCrossDissolvePlan,
-    TimelineEvaluationDiagnostics, TimelineEvaluationRequest, TimelineGradePlan, TimelineMediaPlan,
-    TimelineNestedSequencePlan, TimelineRenderColorTarget, TimelineRenderIntent,
-    TimelineRenderPlan, TimelineRenderPlanElement, TimelineRenderQuality, TimelineRenderSettings,
-    TimelineSolidColorPlan, TimelineTransitionInputPlan,
+    evaluate_prepared_registered_transition_backdrop_uncached,
+    evaluate_prepared_transition_backdrop_elements_uncached, evaluate_prepared_transition_endpoint,
+    evaluate_prepared_transition_endpoint_uncached, evaluate_prepared_transition_input_elements,
+    evaluate_prepared_transition_input_elements_uncached, evaluate_prepared_visual_program,
+    evaluate_prepared_visual_program_with_session, mat3_to_affine,
+    project_affine_to_sampled_extents, TimelineAdjustmentPlan, TimelineBasicTitlePlan,
+    TimelineColorDiagnostic, TimelineCrossDissolvePlan, TimelineEvaluationDiagnostics,
+    TimelineEvaluationRequest, TimelineGradePlan, TimelineMediaPlan, TimelineNestedSequencePlan,
+    TimelineRenderColorTarget, TimelineRenderIntent, TimelineRenderPlan, TimelineRenderPlanElement,
+    TimelineRenderQuality, TimelineRenderSettings, TimelineSolidColorPlan,
+    TimelineTransitionInputPlan,
 };
 pub use timeline_temporal::{
-    PreparedTimelineClipInputPlan, PreparedTimelineFrameExecution,
-    PreparedTimelineTemporalMediaInput, TimelineFrameExecutionAuthority,
-    TimelineFrameExecutionRequest, TimelineFramePreparationError, TimelineProcessorInputExecution,
-    TimelineTemporalDemandBatch, TimelineTemporalPreparationError, TimelineTemporalSource,
-    TimelineTemporalSourceDemand,
+    prepare_timeline_frame_execution_uncached, PreparedTimelineClipInputPlan,
+    PreparedTimelineFrameExecution, PreparedTimelineTemporalMediaInput,
+    PreparedTimelineTemporalTitleInput, TimelineFrameExecutionAuthority,
+    TimelineFrameExecutionRequest, TimelineFramePreparationError, TimelinePictureSource,
+    TimelineProcessorInputExecution, TimelineProcessorSources, TimelineTemporalDemandBatch,
+    TimelineTemporalPreparationError, TimelineTemporalSource, TimelineTemporalSourceDemand,
+    TimelineTemporalTitleImageDomain,
 };
 pub use viewer_backend_preparation::{
     ViewerBackendPreparationWorkerExit, ViewerGpuBackendPreparation,
@@ -421,20 +444,20 @@ pub use viewer_backend_preparation::{
 };
 pub use viewer_execution::{
     native_source_texture_format_from_decoded, native_video_sampling_from_decoded,
-    NativeVideoImportRuntime, ViewerGpuCpuYuvSource, ViewerGpuCrossDissolveLayer,
-    ViewerGpuExecutionLayer, ViewerGpuMediaSource, ViewerGpuNativeSource, ViewerGpuSourceLayer,
-    ViewerGpuTransitionInput, ViewerHeterogeneousGpuInput,
+    viewer_gpu_alpha_composite_blocker, NativeVideoImportRuntime, ViewerGpuCpuYuvSource,
+    ViewerGpuCrossDissolveLayer, ViewerGpuExecutionLayer, ViewerGpuMediaSource,
+    ViewerGpuNativeSource, ViewerGpuSourceLayer, ViewerGpuTransitionInput,
+    ViewerHeterogeneousGpuInput,
 };
 pub use viewer_retirement::{
     ViewerCpuYuvUploadWorkerExit, ViewerGpuExecutionRetirement, ViewerGpuRetirementReceipt,
 };
 pub use viewer_runtime::{
-    ViewerGpuDisplayCalibration, ViewerGpuExecutionCpuStageTimings, ViewerGpuExecutionError,
-    ViewerGpuExecutionGpuStage, ViewerGpuExecutionRecord, ViewerGpuExecutionRequest,
-    ViewerGpuExecutionResidency, ViewerGpuExecutionRuntime, ViewerGpuExecutionRuntimeCreateError,
-    ViewerGpuExecutionStageMarker, ViewerGpuNativeVideoFacts, ViewerGpuOutputPrecision,
-    ViewerGpuPresentationOutputTakeError, ViewerHeterogeneousGpuCompletedBatch,
-    ViewerHeterogeneousGpuSubmissionBatch,
+    ViewerGpuExecutionCpuStageTimings, ViewerGpuExecutionError, ViewerGpuExecutionGpuStage,
+    ViewerGpuExecutionRecord, ViewerGpuExecutionRequest, ViewerGpuExecutionResidency,
+    ViewerGpuExecutionRuntime, ViewerGpuExecutionRuntimeCreateError, ViewerGpuExecutionStageMarker,
+    ViewerGpuNativeVideoFacts, ViewerGpuOutputPrecision, ViewerGpuPresentationOutputTakeError,
+    ViewerHeterogeneousGpuCompletedBatch, ViewerHeterogeneousGpuSubmissionBatch,
 };
 pub use viewer_spatial::{GpuViewerSpatialRuntimeDiagnostics, ViewerSourceRect};
 pub use viewer_working_set::{
@@ -467,12 +490,13 @@ pub use working_float_policy::{
 mod basic_title;
 pub use basic_title::{
     basic_title_raster_request_identity, project_basic_title_transform, BasicTitleFontQuery,
-    BasicTitleRasterDiagnostics, BasicTitleRasterError, BasicTitleRasterFrame,
-    BasicTitleRasterIdentity, BasicTitleRasterRequestIdentity, BasicTitleRasterizer,
-    PreparedBasicTitleFontFace, PreparedBasicTitleFontSet,
+    BasicTitleImageDomain, BasicTitleRasterDiagnostics, BasicTitleRasterError,
+    BasicTitleRasterFrame, BasicTitleRasterIdentity, BasicTitleRasterMetadata,
+    BasicTitleRasterRequestIdentity, BasicTitleRasterizer, PreparedBasicTitleFontFace,
+    PreparedBasicTitleFontSet,
 };
 
-pub use context::request_device_with_native_video_support;
+pub use context::NativeEffectFrontier;
 
 #[cfg(target_os = "macos")]
 pub use resident_encode::{MetalResidentEncodeAdapter, MetalResidentEncodeAdapterDiagnostics};

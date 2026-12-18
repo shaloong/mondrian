@@ -221,57 +221,7 @@ impl AudioProgramRuntime {
         .ok_or(AudioNativeOwnerError::OwnerUnavailable)?
         .retain_native_author_proposal(proposal, old_root, old_serial)?;
 
-        // Observe complete allocations via their owners, not free byte guesses.
-        // Arc payload and platform-encoded boundaries remain explicit unknowns;
-        // they are never mislabelled complete physical allocations or zero RSS.
-        let mut extra = Vec::new();
-        let mut unresolved = 0usize;
-        extra.push(locals.host_allocation().map_err(AudioRuntimeBuildError::from)?);
-        let mut replacements = Vec::new();
-        for local in &locals {
-            let current = self
-                .find_resource_session(local.current)
-                .ok_or(AudioNativeOwnerError::OwnerUnavailable)?;
-            extra.push(
-                local
-                    .bindings
-                    .resource_owner()
-                    .host_allocation()
-                    .map_err(AudioRuntimeBuildError::from)?,
-            );
-            for plan in std::iter::once(current.resource_plan())
-                .chain(local.plan.iter().map(|plan| plan.next_plan().as_ref()))
-            {
-                plan.visit_native_host_owned_storage(&mut |owner| {
-                    if let Some(owner) = owner.complete_allocation() {
-                        extra.push(owner);
-                    } else {
-                        unresolved = unresolved.checked_add(1).ok_or(
-                            crate::AudioProcessorFactoryStorageError::Owner(
-                                crate::NativeHostLedgerError::ExtentOverflow,
-                            ),
-                        )?;
-                    }
-                    Ok(())
-                })?;
-            }
-            if let Some(plan) = &local.plan {
-                let (events, lanes) = plan.resource_buffers();
-                replacements.push(AudioParameterPlanResourceReplacement::new(
-                    current,
-                    plan.next_plan(),
-                    events,
-                    lanes,
-                ));
-            }
-        }
-        // The caller's replacement Vec is itself a simultaneously live owner.
-        extra.push(replacements.host_allocation().map_err(AudioRuntimeBuildError::from)?);
-        let resources = self
-            .admit_parameter_plan_overlap(&replacements, &extra)?
-            .into_commit(self, &replacements)?;
-        drop(extra);
-        drop(replacements);
+        let (resources, unresolved) = self.admit_native_author_plan_resources(&locals, &[])?;
         let (old_logical, new_logical) = resources.logical_role_weights();
         if new_logical > requested_logical {
             return Err(AudioRuntimeBuildError::InvalidResourceReplacement.into());
@@ -322,6 +272,67 @@ impl AudioProgramRuntime {
         Ok(PreparedNativeAudioParameterHandoff {
             kind: PreparedParameterHandoffKind::Preserved(prepared),
         })
+    }
+
+    fn admit_native_author_plan_resources(
+        &self,
+        locals: &Vec<LocalReplacement>,
+        retained: &[crate::NativeHostAllocationBorrow<'_>],
+    ) -> Result<(crate::AudioParameterPlanResourceCommit, usize), NativeAudioParameterHandoffError>
+    {
+        // Observe complete allocations via their owners, not free byte guesses.
+        // Arc payload and platform-encoded boundaries remain explicit unknowns;
+        // they are never mislabelled complete physical allocations or zero RSS.
+        let mut extra = Vec::new();
+        extra.extend(retained.iter().copied());
+        let mut unresolved = 0usize;
+        extra.push(locals.host_allocation().map_err(AudioRuntimeBuildError::from)?);
+        let mut replacements = Vec::new();
+        for local in locals {
+            let current = self
+                .find_resource_session(local.current)
+                .ok_or(AudioNativeOwnerError::OwnerUnavailable)?;
+            extra.push(
+                local
+                    .bindings
+                    .resource_owner()
+                    .host_allocation()
+                    .map_err(AudioRuntimeBuildError::from)?,
+            );
+            for plan in std::iter::once(current.resource_plan())
+                .chain(local.plan.iter().map(|plan| plan.next_plan().as_ref()))
+            {
+                plan.visit_native_host_owned_storage(&mut |owner| {
+                    if let Some(owner) = owner.complete_allocation() {
+                        extra.push(owner);
+                    } else {
+                        unresolved = unresolved.checked_add(1).ok_or(
+                            crate::AudioProcessorFactoryStorageError::Owner(
+                                crate::NativeHostLedgerError::ExtentOverflow,
+                            ),
+                        )?;
+                    }
+                    Ok(())
+                })?;
+            }
+            if let Some(plan) = &local.plan {
+                let (events, lanes) = plan.resource_buffers();
+                replacements.push(AudioParameterPlanResourceReplacement::new(
+                    current,
+                    plan.next_plan(),
+                    events,
+                    lanes,
+                ));
+            }
+        }
+        // The caller's replacement Vec is itself a simultaneously live owner.
+        extra.push(replacements.host_allocation().map_err(AudioRuntimeBuildError::from)?);
+        let resources = self
+            .admit_parameter_plan_overlap(&replacements, &extra)?
+            .into_commit(self, &replacements)?;
+        drop(extra);
+        drop(replacements);
+        Ok((resources, unresolved))
     }
 
     fn prepare_parameter_locals(
@@ -610,6 +621,37 @@ impl AudioProgramRuntime {
         })
     }
 
+    pub(crate) fn service_frozen_native_parameter_refresh(
+        &mut self,
+        hold: crate::NativeAudioAuthorExecutionHold,
+        cancellation: &ExecutionCancellationToken,
+    ) -> Result<(), NativeAudioAuthorAdmissionError> {
+        if cancellation.is_canceled() {
+            return Err(NativeAudioAuthorAdmissionError::Cancelled);
+        }
+        let target = hold.target;
+        let root = self.session.native_owner_identity();
+        if self.session.contract().processing_mode != crate::AudioProcessingMode::Offline
+            || self.native_reprepare.attempt.is_some()
+            || target.root_session != root.session_id
+            || target.root_plan != root.prepared_plan_id
+            || hold.reason != crate::NativeAudioAuthorHoldReason::PendingCallbacks
+        {
+            return Err(AudioNativeOwnerError::OwnerUnavailable.into());
+        }
+        let serial = self.native_author_installation_serial()?;
+        let local = self
+            .runtime_for_native_session_mut(target.local_session)
+            .ok_or(AudioNativeOwnerError::OwnerUnavailable)?;
+        local.session.service_frozen_native_parameter_refresh(
+            target,
+            root,
+            local.sequence_id,
+            serial,
+            cancellation,
+        )
+    }
+
     fn ack_parameter_author(
         &mut self,
         proposal: &NativeAudioAuthorProposal,
@@ -624,6 +666,7 @@ impl AudioProgramRuntime {
             return Ok(self.session.acknowledge_parameter_native_author(
                 proposal,
                 serial,
+                crate::processor_host::native_author::ParameterAuthorAck::InstalledPlan,
                 cancellation,
             )?);
         }

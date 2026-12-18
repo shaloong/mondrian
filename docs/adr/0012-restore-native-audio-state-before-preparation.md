@@ -25,12 +25,30 @@ default. Deferred loading initializes and connects the same component/controller
 without preparing DSP buffers or activating default audio/event buses. It does
 not resubmit the component's current arrangements as a new host request.
 
-Mondrian restores state and uses its existing configuration operation. The first
-successful native setup precedes actual audio/event bus acknowledgements and
-ProcessData construction. Existing pending-input guards remain authoritative;
-deferred loading grants no permission to discard, replay or flush foreign input.
-No new Ready flag, state inventory, execution scheduler or native owner is added.
-The existing prepared-data/setup facts govern later operations.
+The product probe, cold worker and rebuilt worker use Deferred. Restoring
+before the first setup applies component/controller state only. The restored
+bus declarations guide any request for the render layout on Main input and
+outputs, preserving the declared Auxiliary input masks and bus indices.
+Negotiation runs on the stopped component. Its accepted layout must match the
+request and the resulting buffer geometry must satisfy the processing bounds.
+A wider pre-setup declaration may be read as metadata. It cannot size sample
+planes outside the grant.
+
+The first successful setup precedes audio/event activation acknowledgements and
+ProcessData construction. The metadata probe activates without starting DSP to
+measure latency and tail. Cold and rebuilt workers verify the same admitted facts.
+Pending-input guards and the retained live configuration transaction continue
+to govern their respective boundaries.
+
+An isolated preparation with authored static overrides can apply them in one
+bounded silent block on a disposable DSP instance. If latency or tail changes
+without a new restart request, the control owner captures a bounded execution
+seed and closes that instance. A fresh restore must preserve the negotiated
+ports, event and parameter metadata, unrelated parameter values, and measured
+latency and tail through native start. Only those verified facts and the seed
+enter the prepared factory. The author document retains its original opaque
+state and exact parameter curves. New callbacks remain owned by normal runtime
+restart service.
 
 This follows the [VST3 processor lifecycle](https://steinbergmedia.github.io/vst3_dev_portal/pages/Technical%2BDocumentation/Workflow%2BDiagrams/Audio%2BProcessor%2BCall%2BSequence.html):
 state restoration is permitted before setup, while bus activation belongs after
@@ -66,8 +84,7 @@ introduced, and failed matching remains terminal with the original hold/fees.
 
 The Host's `initial_process_mode` seeds the existing PluginImpl mode in that same
 load body, before preparation. Worker and probe builders use their original
-request mode; Fresh reuses the same Host. The default remains Realtime, and the
-existing later setters remain in place. Explicit non-Realtime Eager loads also
+request mode; Fresh reuses the same Host. The SDK default remains Realtime. Explicit non-Realtime Eager loads also
 receive the builder's actual rate/block size at first setup. Prefetch reuses the
 existing capability check before preparation or Deferred return; the standalone
 SDK helper rejects non-Realtime initial modes rather than dropping this input.

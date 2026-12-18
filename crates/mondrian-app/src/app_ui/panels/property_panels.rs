@@ -355,7 +355,67 @@ pub(super) fn audio_meter_dbfs_label(linear: f64) -> String {
     }
 }
 
-pub(super) fn inspector_panel(model: &InspectorPanelModel, localizer: &Localizer) -> PropertyPanel {
+pub(in crate::app_ui) fn inspector_panel(
+    model: &InspectorPanelModel,
+    localizer: &Localizer,
+) -> PropertyPanel {
+    if let Some(transition) = &model.video_transition {
+        let mut section = PropertySection::new(&transition.label);
+        use inspector_groups::{InspectorEffectOwner, VisibleEffectRow};
+        let owner = Some(InspectorEffectOwner::VideoTransition(
+            transition.transition_id,
+        ));
+        if let Some(groups) = &transition.groups {
+            for (depth, row) in groups.visible_rows() {
+                let indent = inspector_group_indent(depth);
+                match row {
+                    VisibleEffectRow::Group { group, expanded, .. } => {
+                        section.push_row(inspector_group_row(
+                            localizer, group, expanded, owner, indent,
+                        ));
+                    }
+                    VisibleEffectRow::Property(index) => {
+                        push_transition_property_rows(
+                            &mut section,
+                            localizer,
+                            transition,
+                            &transition.properties[index],
+                            model.is_editable,
+                            indent,
+                        );
+                    }
+                    VisibleEffectRow::Button { index, enabled } => {
+                        section.push_row(inspector_button_row(
+                            &transition.buttons[index],
+                            model.is_editable && enabled,
+                            owner,
+                        ));
+                    }
+                }
+            }
+        } else {
+            for button in &transition.buttons {
+                section.push_row(inspector_button_row(button, model.is_editable, owner));
+            }
+            for property in &transition.properties {
+                push_transition_property_rows(
+                    &mut section,
+                    localizer,
+                    transition,
+                    property,
+                    model.is_editable,
+                    0.0,
+                );
+            }
+        }
+        let mut panel = PropertyPanel::new(localizer.text("inspector-title"))
+            .with_embedded_panel_chrome()
+            .with_section(section);
+        if let Some(reason) = &model.edit_disabled_reason {
+            panel = panel.with_subtitle(reason.clone());
+        }
+        return panel;
+    }
     let selected_clip = model.selected_clip;
     let opacity_parameter =
         model.visual_parameters.as_ref().and_then(|targets| targets.opacity.clone());
@@ -1437,68 +1497,82 @@ pub(super) fn inspector_panel(model: &InspectorPanelModel, localizer: &Localizer
                         ),
                     ),
                 ));
-            let mut previous_group = None;
-            for property in &effect.properties {
-                if property.group_name.as_deref() != previous_group {
-                    if let Some(group_name) = &property.group_name {
-                        section = section.with_row(PropertyRow::new(
-                            property.group_label.as_ref().unwrap_or(group_name).clone(),
-                            Box::new(Label::new("")),
-                        ));
-                    }
-                    previous_group = property.group_name.as_deref();
-                }
-                section = section.with_row(effect_property_row(
-                    localizer,
-                    property,
-                    can_edit,
-                    selected_clip,
-                    effect_id,
+            if effect.has_image_inputs {
+                let action = selected_clip.map(|selection| {
+                    crate::app_ui::effect_image_inputs_dialog::open_action(
+                        VisualEffectTargetPayload { clip_id: selection.clip_id, effect_id },
+                    )
+                });
+                section = section.with_row(PropertyRow::new(
+                    localizer.text("effect-image-inputs-title"),
+                    Box::new(
+                        Button::new(localizer.text("effect-image-inputs-edit"))
+                            .enabled(can_edit && action.is_some())
+                            .on_click(action),
+                    ),
                 ));
-                if let Some(curve) = property.numeric_curve.as_ref()
-                    && curve.curve.keys.iter().any(|key| key.keyframe_id.is_some())
-                {
-                    let curve_model = curve.curve.clone();
-                    section = section.with_row(
-                        PropertyRow::new(
-                            localizer.format_text(
-                                "inspector-effect-curve",
-                                "name",
-                                &property.label,
-                            ),
-                            Box::new(numeric_curve_editor(
+            }
+            use inspector_groups::{InspectorEffectOwner, VisibleEffectRow};
+            let owner = selected_clip.map(|selection| InspectorEffectOwner::Effect {
+                clip_id: selection.clip_id,
+                effect_id,
+            });
+            if let Some(groups) = &effect.groups {
+                for (depth, row) in groups.visible_rows() {
+                    let indent = inspector_group_indent(depth);
+                    match row {
+                        VisibleEffectRow::Group { group, expanded, .. } => {
+                            section.push_row(inspector_group_row(
+                                localizer, group, expanded, owner, indent,
+                            ));
+                        }
+                        VisibleEffectRow::Property(index) => {
+                            push_effect_property_rows(
+                                &mut section,
                                 localizer,
-                                selected_clip.map(|selection| {
-                                    ParameterCurveGestureTarget::Effect {
-                                        clip_id: selection.clip_id,
-                                        effect_id,
-                                        parameter: curve_model.property.clone(),
-                                    }
-                                }),
-                                curve_model,
+                                &effect.properties[index],
                                 can_edit,
-                                Some(property.schema.allowed_interpolations.clone()),
-                                move |curve, edit| {
-                                    effect_curve_edit_action(selected_clip, effect_id, curve, edit)
-                                },
-                                move |curve, keyframe_ids, interpolation| {
-                                    selected_clip.map(|selection| {
-                                        visual_effect_edit_numeric_curve_action(
-                                            VisualEffectEditNumericCurvePayload {
-                                                clip_id: selection.clip_id,
-                                                effect_id,
-                                                parameter: curve.property.clone(),
-                                                edit: ClipCurveEditPayload::SetInterpolations {
-                                                    keyframe_ids: keyframe_ids.to_vec(),
-                                                    interpolation,
-                                                },
-                                            },
-                                        )
-                                    })
-                                },
-                            )),
-                        )
-                        .with_height(118.0),
+                                selected_clip,
+                                effect_id,
+                                indent,
+                            );
+                        }
+                        VisibleEffectRow::Button { index, enabled } => {
+                            section.push_row(inspector_button_row(
+                                &effect.buttons[index],
+                                can_edit && effect.enabled && enabled,
+                                owner,
+                            ));
+                        }
+                    }
+                }
+            } else {
+                for button in &effect.buttons {
+                    section.push_row(inspector_button_row(
+                        button,
+                        can_edit && effect.enabled,
+                        owner,
+                    ));
+                }
+                let mut previous_group = None;
+                for property in &effect.properties {
+                    if property.group_name.as_deref() != previous_group {
+                        if let Some(group_name) = &property.group_name {
+                            section.push_row(PropertyRow::new(
+                                property.group_label.as_ref().unwrap_or(group_name).clone(),
+                                Box::new(Label::new("")),
+                            ));
+                        }
+                        previous_group = property.group_name.as_deref();
+                    }
+                    push_effect_property_rows(
+                        &mut section,
+                        localizer,
+                        property,
+                        can_edit,
+                        selected_clip,
+                        effect_id,
+                        0.0,
                     );
                 }
             }
@@ -1511,6 +1585,276 @@ pub(super) fn inspector_panel(model: &InspectorPanelModel, localizer: &Localizer
             PropertyRow::new(localizer.text("inspector-curve"), Box::new(curve)).with_height(118.0),
         ),
     )
+}
+
+fn inspector_group_indent(depth: usize) -> f32 {
+    depth.min(6) as f32 * mondrian_ui_theme::current_theme().spacing.xs
+}
+
+fn inspector_group_row(
+    localizer: &Localizer,
+    group: &mondrian_effects::effect::EffectInspectorGroup,
+    expanded: bool,
+    owner: Option<inspector_groups::InspectorEffectOwner>,
+    indent: f32,
+) -> PropertyRow {
+    use inspector_groups::{InspectorEffectOwner, ToggleEffectGroup};
+
+    let action =
+        owner.map(|owner| ToggleEffectGroup { owner, group_id: group.id.clone() }.action());
+    let (message, icon) = if expanded {
+        ("inspector-effect-group-collapse", AppIcon::CaretDown)
+    } else {
+        ("inspector-effect-group-expand", AppIcon::CaretRight)
+    };
+    let tooltip = localizer.format_text(message, "name", &group.label);
+    let mut control = effect_icon_button(icon, tooltip.clone(), tooltip, action.is_some(), action);
+    let key = owner.map(|owner| match owner {
+        InspectorEffectOwner::Effect { clip_id, effect_id } => {
+            format!("inspector.effect.{clip_id}.{effect_id}.group.{}", group.id)
+        }
+        InspectorEffectOwner::VideoTransition(id) => {
+            format!("inspector.transition.{id}.group.{}", group.id)
+        }
+    });
+    control.set_control_inspection_key(key);
+    PropertyRow::new(group.label.clone(), control).with_label_indent(indent)
+}
+
+fn push_transition_property_rows(
+    section: &mut PropertySection,
+    localizer: &Localizer,
+    transition: &InspectorVideoTransitionModel,
+    property: &InspectorEffectPropertyModel,
+    can_edit: bool,
+    indent: f32,
+) {
+    let id = transition.transition_id;
+    let current_key = property
+        .is_animatable
+        .then(|| transition.current_keys.contains(&property.address));
+    section.push_row(
+        transition_parameter_row(localizer, property, can_edit, id, current_key)
+            .with_label_indent(indent),
+    );
+    if let Some(curve) = transition_curve_row(localizer, property, can_edit, id) {
+        section.push_row(curve.with_label_indent(indent));
+    }
+}
+
+fn transition_parameter_row(
+    localizer: &Localizer,
+    property: &InspectorEffectPropertyModel,
+    can_edit: bool,
+    transition_id: mondrian_core::VideoTransitionId,
+    current_key: Option<bool>,
+) -> PropertyRow {
+    inspector_property_row(
+        localizer,
+        property,
+        can_edit && property.is_enabled(),
+        Some(InspectorPropertyTarget::VideoTransition {
+            transition_id,
+            parameter: property.address.clone(),
+        }),
+        current_key,
+    )
+    .with_key(transition_parameter_row_key(
+        transition_id,
+        property,
+        "value",
+    ))
+}
+
+fn transition_parameter_row_key(
+    transition_id: mondrian_core::VideoTransitionId,
+    property: &InspectorEffectPropertyModel,
+    role: &str,
+) -> String {
+    format!(
+        "inspector.transition.{transition_id}.{}.{role}",
+        property.address.animation_track_id
+    )
+}
+
+pub(crate) fn replace_inspector_transition_parameter_rows(
+    widget: &mut dyn Widget,
+    localizer: &Localizer,
+    property: &InspectorEffectPropertyModel,
+    can_edit: bool,
+    transition_id: mondrian_core::VideoTransitionId,
+    current_key: Option<bool>,
+) {
+    find_property_panel(widget, &mut |panel| {
+        let key = transition_parameter_row_key(transition_id, property, "value");
+        if !panel.replace_row_control(&key, || {
+            transition_parameter_row(localizer, property, can_edit, transition_id, current_key)
+        }) {
+            return false;
+        }
+        if let Some(curve) = transition_curve_row(localizer, property, can_edit, transition_id) {
+            let key = transition_parameter_row_key(transition_id, property, "curve");
+            panel.replace_row_control(&key, || curve);
+        }
+        true
+    });
+}
+
+fn transition_curve_row(
+    localizer: &Localizer,
+    property: &InspectorEffectPropertyModel,
+    can_edit: bool,
+    transition_id: mondrian_core::VideoTransitionId,
+) -> Option<PropertyRow> {
+    let curve = property.numeric_curve.as_ref()?;
+    if !curve.curve.keys.iter().any(|key| key.keyframe_id.is_some()) {
+        return None;
+    }
+    let curve_model = curve.curve.clone();
+    let can_edit = can_edit && property.is_enabled();
+    Some(
+        PropertyRow::new(
+            localizer.format_text("inspector-effect-curve", "name", &property.label),
+            Box::new(numeric_curve_editor(
+                localizer,
+                Some(ParameterCurveGestureTarget::VideoTransition {
+                    transition_id,
+                    parameter: property.address.clone(),
+                }),
+                curve_model,
+                can_edit,
+                Some(property.schema.allowed_interpolations.clone()),
+                move |curve, edit| {
+                    Some(
+                        crate::app::ui_actions::video_transition_edit_numeric_curve_action(
+                            crate::app::product_action::VideoTransitionEditNumericCurvePayload {
+                                transition_id,
+                                parameter: curve.property.clone(),
+                                edit: numeric_curve_edit_payload(curve, edit)?,
+                            },
+                        ),
+                    )
+                },
+                move |curve, ids, interpolation| {
+                    Some(
+                        crate::app::ui_actions::video_transition_edit_numeric_curve_action(
+                            crate::app::product_action::VideoTransitionEditNumericCurvePayload {
+                                transition_id,
+                                parameter: curve.property.clone(),
+                                edit: ClipCurveEditPayload::SetInterpolations {
+                                    keyframe_ids: ids.to_vec(),
+                                    interpolation,
+                                },
+                            },
+                        ),
+                    )
+                },
+            )),
+        )
+        .with_height(118.0)
+        .with_key(transition_parameter_row_key(
+            transition_id,
+            property,
+            "curve",
+        )),
+    )
+}
+
+fn push_effect_property_rows(
+    section: &mut PropertySection,
+    localizer: &Localizer,
+    property: &InspectorEffectPropertyModel,
+    can_edit: bool,
+    selection: Option<SelectedClipRef>,
+    effect_id: EffectId,
+    indent: f32,
+) {
+    section.push_row(
+        effect_property_row(localizer, property, can_edit, selection, effect_id)
+            .with_label_indent(indent),
+    );
+    if let Some(curve) =
+        effect_curve_property_row(localizer, property, can_edit, selection, effect_id)
+    {
+        section.push_row(curve.with_label_indent(indent));
+    }
+}
+
+fn inspector_button_row(
+    button: &mondrian_effects::effect::EffectButtonDescription,
+    can_invoke: bool,
+    owner: Option<inspector_groups::InspectorEffectOwner>,
+) -> PropertyRow {
+    use crate::app::product_action::{
+        VideoTransitionPressButtonPayload, VideoTransitionProductAction,
+        VisualEffectPressButtonPayload, VisualEffectProductAction,
+    };
+    use inspector_groups::InspectorEffectOwner;
+
+    let action = owner.map(|owner| {
+        match owner {
+            InspectorEffectOwner::Effect { clip_id, effect_id } => ProductAction::VisualEffect(
+                VisualEffectProductAction::PressButton(VisualEffectPressButtonPayload {
+                    target: VisualEffectTargetPayload { clip_id, effect_id },
+                    name: button.name.clone(),
+                }),
+            ),
+            InspectorEffectOwner::VideoTransition(transition_id) => {
+                ProductAction::VideoTransition(VideoTransitionProductAction::PressButton(
+                    VideoTransitionPressButtonPayload { transition_id, name: button.name.clone() },
+                ))
+            }
+        }
+        .into_external_action()
+    });
+    let mut control = Button::new(button.label.clone())
+        .enabled(can_invoke && button.enabled && action.is_some())
+        .on_click(action);
+    if let Some(owner) = owner {
+        let key = inspector_button_row_key(owner, &button.name);
+        control.set_control_inspection_key(Some(key.clone()));
+        PropertyRow::new("", Box::new(control)).with_key(key)
+    } else {
+        PropertyRow::new("", Box::new(control))
+    }
+}
+
+fn inspector_button_row_key(owner: inspector_groups::InspectorEffectOwner, name: &str) -> String {
+    use inspector_groups::InspectorEffectOwner;
+    match owner {
+        InspectorEffectOwner::Effect { clip_id, effect_id } => {
+            format!("inspector.effect.{clip_id}.{effect_id}.button.{name}")
+        }
+        InspectorEffectOwner::VideoTransition(id) => {
+            format!("inspector.transition.{id}.button.{name}")
+        }
+    }
+}
+
+pub(in crate::app_ui) fn replace_inspector_button_row(
+    widget: &mut dyn Widget,
+    button: &mondrian_effects::effect::EffectButtonDescription,
+    enabled: bool,
+    owner: inspector_groups::InspectorEffectOwner,
+) -> bool {
+    let key = inspector_button_row_key(owner, &button.name);
+    find_property_panel(widget, &mut |panel| {
+        panel.replace_row_control(&key, || inspector_button_row(button, enabled, Some(owner)))
+    })
+}
+
+fn find_property_panel(
+    widget: &mut dyn Widget,
+    update: &mut impl FnMut(&mut PropertyPanel) -> bool,
+) -> bool {
+    if let Some(panel) = widget.as_any_mut().and_then(|any| any.downcast_mut::<PropertyPanel>())
+        && update(panel)
+    {
+        return true;
+    }
+    (0..widget.child_count()).any(|index| {
+        widget.child_mut(index).is_some_and(|child| find_property_panel(child, update))
+    })
 }
 
 pub(super) fn inspector_blend_mode_dropdown(
@@ -1626,10 +1970,31 @@ pub(super) fn with_audio_processor_rack_sections(
             .insert_options
             .iter()
             .map(|option| {
-                MenuItem::new(
-                    option.label.clone(),
-                    audio_processor_insert_option_action(rack, &option.choice),
-                )
+                let default_action = audio_processor_insert_option_action(rack, &option.choice);
+                if let crate::app_ui::audio_processor_rack::AudioProcessorInsertChoice::Clap(
+                    plugin_id,
+                ) = &option.choice
+                {
+                    MenuItem::submenu(
+                        option.label.clone(),
+                        vec![
+                            MenuItem::new(
+                                localizer.text("clap-port-preset-default"),
+                                default_action,
+                            ),
+                            MenuItem::new(
+                                localizer.text("clap-port-preset-open"),
+                                crate::app_ui::clap_port_preset_dialog::open_action(
+                                    rack.address,
+                                    plugin_id,
+                                    &option.label,
+                                ),
+                            ),
+                        ],
+                    )
+                } else {
+                    MenuItem::new(option.label.clone(), default_action)
+                }
             })
             .collect();
         insert_items.push(MenuItem::separator());
@@ -1854,6 +2219,12 @@ pub(super) fn with_audio_processor_rack_sections(
                     localizer.text("audio-input-status"),
                     Box::new(Label::new(query.status_label.clone()).muted()),
                 ));
+                if let Some(name) = &query.main_input_name {
+                    section = section.with_row(PropertyRow::new(
+                        localizer.text("audio-input-main-name"),
+                        Box::new(Label::new(name.clone())),
+                    ));
+                }
             }
             for parameter in &processor.parameters {
                 let label = audio_processor_parameter_label(parameter, localizer);
@@ -2109,9 +2480,14 @@ pub(super) fn audio_processor_parameter_label(
     parameter: &crate::app_ui::audio_processor_rack::AudioProcessorParameterModel,
     localizer: &Localizer,
 ) -> String {
-    let unit: std::borrow::Cow<'_, str> = match parameter.schema.unit {
+    parameter_label_with_unit(&parameter.label, parameter.schema.unit, localizer)
+}
+
+fn parameter_label_with_unit(label: &str, unit: ParameterUnit, localizer: &Localizer) -> String {
+    let unit: std::borrow::Cow<'_, str> = match unit {
         ParameterUnit::Decibels => "dB".into(),
         ParameterUnit::Milliseconds => "ms".into(),
+        ParameterUnit::Frames => localizer.text("parameter-unit-frames").into(),
         ParameterUnit::Samples => localizer.text("parameter-unit-samples").into(),
         ParameterUnit::Percent => "%".into(),
         ParameterUnit::Degrees => "°".into(),
@@ -2123,9 +2499,9 @@ pub(super) fn audio_processor_parameter_label(
         }
     };
     if unit.is_empty() {
-        parameter.label.clone()
+        label.to_owned()
     } else {
-        format!("{} ({unit})", parameter.label)
+        format!("{label} ({unit})")
     }
 }
 
@@ -3221,13 +3597,13 @@ fn numeric_tangents(
     model: &InspectorCurveModel,
     property: &mondrian_core::AnimatedProperty,
 ) -> Vec<CurveTangent> {
-    let end = match model.owner_range.end() {
+    let end = match model.visible_range.end() {
         Ok(end) => end,
         Err(_) => return Vec::new(),
     };
     property
         .channel_keyframe_controls(0)
-        .filter(|control| control.key_time >= model.owner_range.start && control.key_time <= end)
+        .filter(|control| control.key_time >= model.visible_range.start && control.key_time <= end)
         .filter_map(|control| {
             crate::app_ui::curve_tangents::project(
                 control.keyframe_id,
@@ -3235,7 +3611,7 @@ fn numeric_tangents(
                 (control.key_time, control.key_value),
                 control.neighbor_time,
                 control.handle,
-                model.owner_range,
+                model.visible_range,
             )
         })
         .collect()
@@ -3245,7 +3621,7 @@ fn numeric_key_points(
     model: &InspectorCurveModel,
     source: &mondrian_core::automation::AnimatedProperty,
 ) -> Vec<(KeyframeId, CurvePoint)> {
-    let Ok(end) = model.owner_range.end() else {
+    let Ok(end) = model.visible_range.end() else {
         return Vec::new();
     };
     source
@@ -3253,14 +3629,14 @@ fn numeric_key_points(
         .first()
         .into_iter()
         .flat_map(|channel| channel.keyframes())
-        .filter(|key| key.time >= model.owner_range.start && key.time <= end)
+        .filter(|key| key.time >= model.visible_range.start && key.time <= end)
         .filter_map(|key| {
             Some((
                 key.id,
                 crate::app_ui::curve_tangents::project_key(
                     key.time,
                     key.value.projection(),
-                    model.owner_range,
+                    model.visible_range,
                 )?,
             ))
         })
@@ -3268,7 +3644,7 @@ fn numeric_key_points(
 }
 
 fn focused_curve_clipboard_action(
-    clip_id: ClipId,
+    owner: impl Into<crate::app::AnimationOwner>,
     parameter: &AnimationParameterAddress,
     command: mondrian_ui_widgets::CurveClipboardCommand,
     ids: &[KeyframeId],
@@ -3285,9 +3661,24 @@ fn focused_curve_clipboard_action(
         }
         mondrian_ui_widgets::CurveClipboardCommand::Paste => CurveClipboardOperation::Paste {},
     };
-    ProductAction::Clip(ClipProductAction::CurveClipboard(Box::new(
-        ClipCurveClipboardPayload { clip_id, parameter: parameter.clone(), operation },
-    )))
+    match owner.into() {
+        crate::app::AnimationOwner::Clip(clip_id) => {
+            ProductAction::Clip(ClipProductAction::CurveClipboard(Box::new(
+                ClipCurveClipboardPayload { clip_id, parameter: parameter.clone(), operation },
+            )))
+        }
+        crate::app::AnimationOwner::VideoTransition(transition_id) => {
+            ProductAction::VideoTransition(
+                crate::app::product_action::VideoTransitionProductAction::CurveClipboard(Box::new(
+                    crate::app::product_action::VideoTransitionCurveClipboardPayload {
+                        transition_id,
+                        parameter: parameter.clone(),
+                        operation,
+                    },
+                )),
+            )
+        }
+    }
     .into_external_action()
 }
 
@@ -3325,7 +3716,7 @@ fn numeric_curve_editor(
             };
             let candidate = crate::app::preview_numeric_curve_edit(
                 &model.curve_source,
-                model.owner_range,
+                model.time_bounds,
                 &edit,
             )
             .ok()?;
@@ -3360,9 +3751,14 @@ fn numeric_curve_editor(
     .collect::<Vec<_>>();
     let clipboard_target = target.as_ref().and_then(|target| match target {
         ParameterCurveGestureTarget::Clip { clip_id, parameter }
-        | ParameterCurveGestureTarget::Effect { clip_id, parameter, .. } => {
-            Some((*clip_id, parameter.clone()))
-        }
+        | ParameterCurveGestureTarget::Effect { clip_id, parameter, .. } => Some((
+            crate::app::AnimationOwner::Clip(*clip_id),
+            parameter.clone(),
+        )),
+        ParameterCurveGestureTarget::VideoTransition { transition_id, parameter } => Some((
+            crate::app::AnimationOwner::VideoTransition(*transition_id),
+            parameter.clone(),
+        )),
         ParameterCurveGestureTarget::Audio { .. } => None,
     });
     let menu_clipboard_target = clipboard_target.clone();
@@ -3378,7 +3774,7 @@ fn numeric_curve_editor(
     let preview_action = pending_action.clone();
     let ids = model.keys.iter().map(|key| key.keyframe_id).collect();
     let mut editor = CurveEditor::with_author_points(points, model.value_axis)
-        .with_time_axis(model.owner_range)
+        .with_time_axis(model.visible_range)
         .with_frame_time_step(model.frame_time_step)
         .with_keyboard_help(
             localizer.text("curve-editor-name"),
@@ -3428,7 +3824,7 @@ fn numeric_curve_editor(
                 Some(CurvePreview {
                     virtual_boundaries: crate::app_ui::curve_tangents::virtual_boundary_points(
                         preview_source.channels().first()?.keyframes().iter().map(|key| key.time),
-                        preview_model.owner_range,
+                        preview_model.visible_range,
                         &display_points,
                     )?,
                     key_points: numeric_key_points(&preview_model, &preview_source),
@@ -3466,7 +3862,7 @@ fn numeric_curve_editor(
                         .checked(checked)
                 })
                 .collect();
-            if let Some((clip_id, parameter)) = &menu_clipboard_target {
+            if let Some((owner, parameter)) = &menu_clipboard_target {
                 use mondrian_ui_widgets::CurveClipboardCommand;
                 items.push(MenuItem::separator());
                 items.push(
@@ -3474,7 +3870,7 @@ fn numeric_curve_editor(
                         cut_label.clone(),
                         (can_edit && !ids.is_empty()).then(|| {
                             focused_curve_clipboard_action(
-                                *clip_id,
+                                *owner,
                                 parameter,
                                 CurveClipboardCommand::Cut,
                                 ids,
@@ -3488,7 +3884,7 @@ fn numeric_curve_editor(
                         copy_label.clone(),
                         (!ids.is_empty()).then(|| {
                             focused_curve_clipboard_action(
-                                *clip_id,
+                                *owner,
                                 parameter,
                                 CurveClipboardCommand::Copy,
                                 ids,
@@ -3502,7 +3898,7 @@ fn numeric_curve_editor(
                         paste_label.clone(),
                         can_edit.then(|| {
                             focused_curve_clipboard_action(
-                                *clip_id,
+                                *owner,
                                 parameter,
                                 CurveClipboardCommand::Paste,
                                 ids,
@@ -3515,13 +3911,13 @@ fn numeric_curve_editor(
             items
         })
         .editable(can_edit);
-    if let Some((clip_id, parameter)) = clipboard_target {
+    if let Some((owner, parameter)) = clipboard_target {
         editor = editor.on_clipboard(move |command, ids| {
             if !can_edit && command != mondrian_ui_widgets::CurveClipboardCommand::Copy {
                 return None;
             }
             Some(focused_curve_clipboard_action(
-                clip_id, &parameter, command, ids,
+                owner, &parameter, command, ids,
             ))
         });
     }
@@ -3554,15 +3950,15 @@ pub(super) fn preview_numeric_curve_points(
     edit: CurveEdit,
 ) -> Option<Vec<CurvePoint>> {
     let edit = numeric_curve_edit_payload(model, edit)?;
-    let property = crate::app::preview_numeric_curve_edit(source, model.owner_range, &edit).ok()?;
+    let property = crate::app::preview_numeric_curve_edit(source, model.time_bounds, &edit).ok()?;
     let display = (0..=128)
         .map(|index| {
             let time = model
-                .owner_range
+                .visible_range
                 .start
                 .checked_add(
                     model
-                        .owner_range
+                        .visible_range
                         .duration
                         .checked_scale(TimeScale::new(index, 128).ok()?)
                         .ok()?,
@@ -3595,6 +3991,9 @@ fn numeric_curve_edit_payload(
             let scalar = match key.value {
                 AnimationChannelValue::Integer(value) => PropertyValue::Int(value),
                 AnimationChannelValue::Number(value) => PropertyValue::Double(value),
+                AnimationChannelValue::Choice(_)
+                | AnimationChannelValue::Bytes(_)
+                | AnimationChannelValue::ParametricCurves(_) => return None,
             };
             let value = match contract.offset_scalar(scalar, delta, steps)? {
                 PropertyValue::Int(value) => AnimationChannelValue::Integer(value),
@@ -3626,7 +4025,7 @@ fn numeric_curve_edit_payload(
                 let time = crate::app_ui::curve_tangents::nudge_key_time(
                     key.time,
                     delta,
-                    model.owner_range,
+                    model.visible_range,
                     channel.keyframes().iter().map(|key| key.time),
                 )?;
                 ClipCurveEditPayload::Move { keyframe_id, time: Some(time), value: None }
@@ -3643,7 +4042,7 @@ fn numeric_curve_edit_payload(
                 point,
                 (key.time, key.value.projection()),
                 handle,
-                model.owner_range,
+                model.visible_range,
             )?;
             ClipCurveEditPayload::EditHandle { keyframe_id: id, side, edit }
         }
@@ -3663,15 +4062,17 @@ fn numeric_curve_edit_payload(
                     let reference = crate::app_ui::curve_tangents::project_key(
                         key.time,
                         key.value.projection(),
-                        model.owner_range,
+                        model.visible_range,
                     )?;
                     (Some(id), reference)
                 }
                 CurvePointTarget::VirtualBoundary(boundary) => {
                     let (x, time) = match boundary {
-                        mondrian_ui_widgets::CurveBoundary::Start => (0.0, model.owner_range.start),
+                        mondrian_ui_widgets::CurveBoundary::Start => {
+                            (0.0, model.visible_range.start)
+                        }
                         mondrian_ui_widgets::CurveBoundary::End => {
-                            (1.0, model.owner_range.end().ok()?)
+                            (1.0, model.visible_range.end().ok()?)
                         }
                     };
                     (
@@ -3694,11 +4095,11 @@ fn numeric_curve_edit_payload(
                 let time = if point.x == reference.x {
                     key.time
                 } else {
-                    crate::app::numeric_curve_author_time(model.owner_range, f64::from(point.x))
+                    crate::app::numeric_curve_author_time(model.visible_range, f64::from(point.x))
                         .ok()?
                 };
                 let value = if point.y == reference.y {
-                    key.value
+                    key.value.clone()
                 } else {
                     crate::app::numeric_curve_author_value(&model.curve_source, point.y).ok()?
                 };
@@ -3761,7 +4162,8 @@ pub(super) fn inspector_curve_point_payload(
     point: CurvePoint,
 ) -> Option<ClipCurveAuthorPoint> {
     Some(ClipCurveAuthorPoint {
-        time: crate::app::numeric_curve_author_time(model.owner_range, f64::from(point.x)).ok()?,
+        time: crate::app::numeric_curve_author_time(model.visible_range, f64::from(point.x))
+            .ok()?,
         value: crate::app::numeric_curve_author_value(&model.curve_source, point.y).ok()?,
     })
 }
@@ -3805,13 +4207,117 @@ pub(super) fn effect_property_row(
     selection: Option<SelectedClipRef>,
     effect_id: EffectId,
 ) -> PropertyRow {
-    inspector_property_row(
+    let row = inspector_property_row(
         localizer,
         property,
-        can_edit,
-        selection,
-        InspectorPropertyTarget::Effect { effect_id, parameter: property.address.clone() },
+        can_edit && property.is_enabled(),
+        selection.map(|selection| InspectorPropertyTarget::Effect {
+            clip_id: selection.clip_id,
+            effect_id,
+            parameter: property.address.clone(),
+        }),
+        property.numeric_curve.as_ref().map(|curve| curve.current_keyframe_id.is_some()),
+    );
+    if let Some(selection) = selection {
+        row.with_key(effect_parameter_row_key(
+            selection.clip_id,
+            effect_id,
+            property,
+            "value",
+        ))
+    } else {
+        row
+    }
+}
+
+fn effect_parameter_row_key(
+    clip: ClipId,
+    effect: EffectId,
+    property: &InspectorEffectPropertyModel,
+    role: &str,
+) -> String {
+    format!(
+        "inspector.effect.{clip}.{effect}.{}.{role}",
+        property.address.animation_track_id
     )
+}
+
+pub(crate) fn replace_inspector_effect_parameter_rows(
+    widget: &mut dyn Widget,
+    localizer: &Localizer,
+    property: &InspectorEffectPropertyModel,
+    can_edit: bool,
+    selection: SelectedClipRef,
+    effect: EffectId,
+) -> bool {
+    find_property_panel(widget, &mut |panel| {
+        let key = effect_parameter_row_key(selection.clip_id, effect, property, "value");
+        if panel.replace_row_control(&key, || {
+            effect_property_row(localizer, property, can_edit, Some(selection), effect)
+        }) {
+            if let Some(curve) =
+                effect_curve_property_row(localizer, property, can_edit, Some(selection), effect)
+            {
+                let key = effect_parameter_row_key(selection.clip_id, effect, property, "curve");
+                panel.replace_row_control(&key, || curve);
+            }
+            return true;
+        }
+        false
+    })
+}
+
+fn effect_curve_property_row(
+    localizer: &Localizer,
+    property: &InspectorEffectPropertyModel,
+    can_edit: bool,
+    selected_clip: Option<SelectedClipRef>,
+    effect_id: EffectId,
+) -> Option<PropertyRow> {
+    let curve = property.numeric_curve.as_ref()?;
+    if !curve.curve.keys.iter().any(|key| key.keyframe_id.is_some()) {
+        return None;
+    }
+    let can_edit = can_edit && property.is_enabled();
+    let curve_model = curve.curve.clone();
+    let mut row = PropertyRow::new(
+        localizer.format_text("inspector-effect-curve", "name", &property.label),
+        Box::new(numeric_curve_editor(
+            localizer,
+            selected_clip.map(|selection| ParameterCurveGestureTarget::Effect {
+                clip_id: selection.clip_id,
+                effect_id,
+                parameter: curve_model.property.clone(),
+            }),
+            curve_model,
+            can_edit,
+            Some(property.schema.allowed_interpolations.clone()),
+            move |curve, edit| effect_curve_edit_action(selected_clip, effect_id, curve, edit),
+            move |curve, keyframe_ids, interpolation| {
+                selected_clip.map(|selection| {
+                    visual_effect_edit_numeric_curve_action(VisualEffectEditNumericCurvePayload {
+                        clip_id: selection.clip_id,
+                        effect_id,
+                        parameter: curve.property.clone(),
+                        edit: ClipCurveEditPayload::SetInterpolations {
+                            keyframe_ids: keyframe_ids.to_vec(),
+                            interpolation,
+                        },
+                    })
+                })
+            },
+        )),
+    )
+    .with_height(118.0);
+    if let Some(selection) = selected_clip {
+        row = row.with_key(effect_parameter_row_key(
+            selection.clip_id,
+            effect_id,
+            property,
+            "curve",
+        ));
+    }
+    Some(row)
 }
 
 pub(super) fn mask_property_row(
@@ -3825,8 +4331,12 @@ pub(super) fn mask_property_row(
         localizer,
         property,
         can_edit,
-        selection,
-        InspectorPropertyTarget::Mask { mask_id, parameter: property.address.clone() },
+        selection.map(|selection| InspectorPropertyTarget::Mask {
+            clip_id: selection.clip_id,
+            mask_id,
+            parameter: property.address.clone(),
+        }),
+        None,
     )
 }
 
@@ -3840,50 +4350,62 @@ pub(super) fn clip_property_row(
         localizer,
         property,
         can_edit,
-        selection,
-        InspectorPropertyTarget::Clip { parameter: property.address.clone() },
+        selection.map(|selection| InspectorPropertyTarget::Clip {
+            clip_id: selection.clip_id,
+            parameter: property.address.clone(),
+        }),
+        None,
     )
+}
+
+fn inspector_toggle_key_action(target: &InspectorPropertyTarget) -> Option<Action> {
+    match target {
+        InspectorPropertyTarget::Effect { clip_id, effect_id, parameter } => Some(
+            visual_effect_toggle_current_key_action(VisualEffectParameterTargetPayload {
+                clip_id: *clip_id,
+                effect_id: *effect_id,
+                parameter: parameter.clone(),
+            }),
+        ),
+        InspectorPropertyTarget::VideoTransition { transition_id, parameter } => Some(
+            crate::app::ui_actions::video_transition_toggle_current_key_action(
+                crate::app::ui_actions::VideoTransitionParameterTargetPayload {
+                    transition_id: *transition_id,
+                    parameter: parameter.clone(),
+                },
+            ),
+        ),
+        InspectorPropertyTarget::Clip { .. } | InspectorPropertyTarget::Mask { .. } => None,
+    }
 }
 
 pub(super) fn inspector_property_row(
     localizer: &Localizer,
     property: &InspectorEffectPropertyModel,
     can_edit: bool,
-    selection: Option<SelectedClipRef>,
-    target: InspectorPropertyTarget,
+    target: Option<InspectorPropertyTarget>,
+    current_key: Option<bool>,
 ) -> PropertyRow {
-    let value =
-        inspector_property_value_widget(localizer, property, can_edit, selection, target.clone());
-    let value: Box<dyn Widget> =
-        if let (InspectorPropertyTarget::Effect { effect_id, .. }, Some(curve), Some(selection)) =
-            (&target, &property.numeric_curve, selection)
-        {
-            let toggle =
-                visual_effect_toggle_current_key_action(VisualEffectParameterTargetPayload {
-                    clip_id: selection.clip_id,
-                    effect_id: *effect_id,
-                    parameter: property.address.clone(),
-                });
-            Box::new(
-                FlexContainer::row(vec![
-                    FlexChild::flex(value, 1.0),
-                    FlexChild::fixed(Box::new(
-                        Button::new(if curve.current_keyframe_id.is_some() {
-                            "◆"
-                        } else {
-                            "◇"
-                        })
+    let value = inspector_property_value_widget(localizer, property, can_edit, target.clone());
+    let value: Box<dyn Widget> = if let Some((current, toggle)) =
+        current_key.zip(target.as_ref().and_then(inspector_toggle_key_action))
+    {
+        Box::new(
+            FlexContainer::row(vec![
+                FlexChild::flex(value, 1.0),
+                FlexChild::fixed(Box::new(
+                    Button::new(if current { "◆" } else { "◇" })
                         .minimal()
-                        .active(curve.current_keyframe_id.is_some())
+                        .active(current)
                         .enabled(can_edit)
                         .on_click(Some(toggle)),
-                    )),
-                ])
-                .with_gap(4.0),
-            )
-        } else {
-            value
-        };
+                )),
+            ])
+            .with_gap(4.0),
+        )
+    } else {
+        value
+    };
     let label = if let PropertyValue::Curve(curve) = &property.value {
         let mut args = fluent_bundle::FluentArgs::new();
         args.set("label", property.label.as_str());
@@ -3894,9 +4416,9 @@ pub(super) fn inspector_property_row(
         );
         localizer.format("curve-point-count-label", Some(&args))
     } else {
-        property.label.clone()
+        parameter_label_with_unit(&property.label, property.schema.unit, localizer)
     };
-    let reset = inspector_property_write_action(selection, target.clone(), |parameter| {
+    let reset = inspector_property_write_action(target.clone(), |parameter| {
         ParameterValueWrite::ResetToDefault { parameter }
     });
     let value = Box::new(
@@ -3912,7 +4434,7 @@ pub(super) fn inspector_property_row(
         .with_gap(mondrian_ui_theme::current_theme().spacing.xs),
     );
     let row = PropertyRow::new(label, value);
-    let height = if matches!(&target, InspectorPropertyTarget::Clip { .. })
+    let height = if matches!(&target, Some(InspectorPropertyTarget::Clip { .. }))
         && property.path == mondrian_core::BasicTitle::TEXT_PATH
     {
         Some(92.0)
@@ -3921,7 +4443,9 @@ pub(super) fn inspector_property_row(
     };
     if let Some(height) = height {
         row.with_height(height)
-    } else if property.schema.text_mode == Some(mondrian_core::ParameterTextMode::MultiLine) {
+    } else if property.schema.text_mode == Some(mondrian_core::ParameterTextMode::MultiLine)
+        || matches!(property.value, PropertyValue::ParametricCurves(_))
+    {
         row.with_content_height()
     } else {
         row
@@ -3962,8 +4486,11 @@ pub(super) fn effect_property_value_widget(
         localizer,
         property,
         can_edit,
-        selection,
-        InspectorPropertyTarget::Effect { effect_id, parameter: property.address.clone() },
+        selection.map(|selection| InspectorPropertyTarget::Effect {
+            clip_id: selection.clip_id,
+            effect_id,
+            parameter: property.address.clone(),
+        }),
     )
 }
 
@@ -3971,21 +4498,18 @@ pub(super) fn inspector_property_value_widget(
     localizer: &Localizer,
     property: &InspectorEffectPropertyModel,
     can_edit: bool,
-    selection: Option<SelectedClipRef>,
-    target: InspectorPropertyTarget,
+    target: Option<InspectorPropertyTarget>,
 ) -> Box<dyn Widget> {
+    let can_edit = can_edit && target.is_some();
     match &property.value {
-        PropertyValue::Bool(value) => {
-            let selected_clip = selection;
-            Box::new(
-                Checkbox::new(&property.label, *value).enabled(can_edit).on_change(move |v| {
-                    inspector_property_action(selected_clip, target.clone(), PropertyValue::Bool(v))
-                }),
-            )
-        }
+        PropertyValue::Bool(value) => Box::new(
+            Checkbox::new(&property.label, *value).enabled(can_edit).on_change(move |v| {
+                inspector_property_action(target.clone(), PropertyValue::Bool(v))
+            }),
+        ),
         PropertyValue::Float(value) => {
             let ((min, max), (hard_min, hard_max)) = parameter_float_ranges(property);
-            let selected_clip = selection;
+
             numeric_slider_input_control_with_hard_range(
                 f64::from(*value),
                 min,
@@ -3997,7 +4521,6 @@ pub(super) fn inspector_property_value_widget(
                 can_edit,
                 move |v: f64| {
                     inspector_property_channel_action(
-                        selected_clip,
                         target.clone(),
                         0,
                         v.clamp(hard_min, hard_max),
@@ -4007,7 +4530,7 @@ pub(super) fn inspector_property_value_widget(
         }
         PropertyValue::Double(value) => {
             let ((min, max), (hard_min, hard_max)) = parameter_double_ranges(property);
-            let selected_clip = selection;
+
             numeric_slider_input_control_with_hard_range(
                 *value,
                 min,
@@ -4017,18 +4540,12 @@ pub(super) fn inspector_property_value_widget(
                 property.step.filter(|step| step.is_finite() && *step > 0.0),
                 property.step.map_or(2, decimal_places_for_step),
                 can_edit,
-                move |v: f64| {
-                    inspector_property_action(
-                        selected_clip,
-                        target.clone(),
-                        PropertyValue::Double(v),
-                    )
-                },
+                move |v: f64| inspector_property_action(target.clone(), PropertyValue::Double(v)),
             )
         }
         PropertyValue::Int(value) => {
             let ((min, max), (hard_min, hard_max)) = parameter_integer_ranges(property);
-            let selected_clip = selection;
+
             numeric_slider_input_control_with_hard_range(
                 *value,
                 min,
@@ -4043,29 +4560,24 @@ pub(super) fn inspector_property_value_widget(
                 ),
                 0,
                 can_edit,
-                move |v: i64| {
-                    inspector_property_action(selected_clip, target.clone(), PropertyValue::Int(v))
-                },
+                move |v: i64| inspector_property_action(target.clone(), PropertyValue::Int(v)),
             )
         }
         PropertyValue::Color(value) => {
-            let selected_clip = selection;
             let trigger = color_picker_trigger(*value).enabled(can_edit);
             Box::new(trigger.on_change(move |color| {
-                inspector_property_action(
-                    selected_clip,
-                    target.clone(),
-                    PropertyValue::Color(color),
-                )
+                inspector_property_action(target.clone(), PropertyValue::Color(color))
             }))
+        }
+        PropertyValue::Bytes(bytes) => {
+            Box::new(Label::new(format!("{} B", bytes.as_slice().len())))
         }
         PropertyValue::Text(value) => {
             let text = value.clone();
-            if matches!(&target, InspectorPropertyTarget::Clip { .. })
+            if matches!(&target, Some(InspectorPropertyTarget::Clip { .. }))
                 && property.schema.parameter_id
                     == mondrian_core::ParameterId::new_static("mondrian.title.text")
             {
-                let selected_clip = selection;
                 return Box::new(
                     MultilineTextInput::new(&property.label)
                         .with_text(text)
@@ -4073,7 +4585,6 @@ pub(super) fn inspector_property_value_widget(
                         .enabled(can_edit)
                         .on_change(move |text| {
                             inspector_property_action(
-                                selected_clip,
                                 target.clone(),
                                 PropertyValue::Text(text.to_owned()),
                             )
@@ -4081,7 +4592,6 @@ pub(super) fn inspector_property_value_widget(
                 );
             }
             if property.schema.text_mode == Some(mondrian_core::ParameterTextMode::MultiLine) {
-                let selected_clip = selection;
                 Box::new(
                     MultilineTextInput::new(&property.label)
                         .with_text(text)
@@ -4089,19 +4599,16 @@ pub(super) fn inspector_property_value_widget(
                         .enabled(can_edit)
                         .on_commit(move |text| {
                             inspector_property_action(
-                                selected_clip,
                                 target.clone(),
                                 PropertyValue::Text(text.to_owned()),
                             )
                         }),
                 )
             } else {
-                let selected_clip = selection;
                 Box::new(
                     TextInput::new(&property.label).with_text(text).enabled(can_edit).on_commit(
                         move |text| {
                             inspector_property_action(
-                                selected_clip,
                                 target.clone(),
                                 PropertyValue::Text(text.to_string()),
                             )
@@ -4111,39 +4618,13 @@ pub(super) fn inspector_property_value_widget(
             }
         }
         PropertyValue::Enum(value) => {
-            let mut items = Vec::with_capacity(property.schema.enum_options.len());
-            let mut choices: Vec<_> = property.schema.enum_options.iter().enumerate().collect();
-            choices.sort_by_key(|(index, option)| (option.display_rank.unwrap_or(0), *index));
-            for (_, option) in choices {
-                items.push(
-                    MenuItem::new(
-                        property
-                            .enum_labels
-                            .get(&option.key)
-                            .unwrap_or(&option.display_name)
-                            .clone(),
-                        inspector_property_action(
-                            selection,
-                            target.clone(),
-                            PropertyValue::Enum(option.key.clone()),
-                        ),
-                    )
-                    .checked(option.key == *value),
-                );
-            }
+            let (label, items) = inspector_choice_menu(property, value, target.as_ref());
             Box::new(
-                Dropdown::new(
-                    property.enum_labels.get(value).cloned().unwrap_or_else(|| {
-                        property
-                            .schema
-                            .enum_options
-                            .iter()
-                            .find(|option| option.key == *value)
-                            .map_or_else(|| value.clone(), |option| option.display_name.clone())
-                    }),
-                    items,
-                )
-                .enabled(can_edit),
+                Dropdown::new(label, items)
+                    .with_control_inspection_key(
+                        target.as_ref().and_then(inspector_choice_control_key),
+                    )
+                    .enabled(can_edit),
             )
         }
         PropertyValue::Resource(reference) => {
@@ -4155,12 +4636,8 @@ pub(super) fn inspector_property_value_widget(
                 }
                 ParameterResourceReference::Uri { uri } => uri.clone(),
             };
-            let action = selection.map(|selection| {
-                crate::app_ui::resource_dialog::ResourceEditorAction::Open {
-                    clip_id: selection.clip_id,
-                    target,
-                }
-                .action()
+            let action = target.map(|target| {
+                crate::app_ui::resource_dialog::ResourceEditorAction::Open { target }.action()
             });
             Box::new(Button::new(label).enabled(can_edit && action.is_some()).on_click(action))
         }
@@ -4170,12 +4647,12 @@ pub(super) fn inspector_property_value_widget(
                 .iter()
                 .map(|point| CurvePoint::new(point.x, f64::from(point.y)))
                 .collect();
-            let selected_clip = selection;
+
             Box::new(
                 CurveEditor::with_points(points)
-                    .with_view_key(selection.and_then(|selection| {
-                        serde_json::to_string(&(selection.clip_id, &target)).ok()
-                    }))
+                    .with_view_key(
+                        target.as_ref().and_then(|target| serde_json::to_string(target).ok()),
+                    )
                     .with_keyboard_help(
                         localizer.text("curve-editor-name"),
                         localizer.text(if can_edit {
@@ -4210,11 +4687,8 @@ pub(super) fn inspector_property_value_widget(
                                 .collect(),
                         )
                         .ok()?;
-                        let action = inspector_property_action(
-                            selected_clip,
-                            target.clone(),
-                            PropertyValue::Curve(curve),
-                        )?;
+                        let action =
+                            inspector_property_action(target.clone(), PropertyValue::Curve(curve))?;
                         let edit = ParameterGestureEdit::from_action(&action)?;
                         Some(match phase {
                             ValueEdit::Single => action,
@@ -4229,42 +4703,38 @@ pub(super) fn inspector_property_value_widget(
                     }),
             )
         }
+        PropertyValue::ParametricCurves(curves) => super::parametric_editor::editor(
+            localizer,
+            curves,
+            property
+                .parametric_channel_labels
+                .as_ref()
+                .map_or(&[], |labels| labels.as_slice()),
+            property.parametric_background.as_deref(),
+            property.parametric_selection,
+            target,
+            can_edit,
+        ),
         PropertyValue::QualifierSamples(samples) => {
-            qualifier_sample_editor(localizer, samples, can_edit, selection, target)
+            qualifier_sample_editor(localizer, samples, can_edit, target)
         }
         PropertyValue::DoubleVec2(value) => {
-            vector_property_widget(&["X", "Y"], value, property, can_edit, selection, target)
+            vector_property_widget(&["X", "Y"], value, property, can_edit, target)
         }
-        PropertyValue::DoubleVec3(value) => vector_property_widget(
-            &["X", "Y", "Z"],
-            value,
-            property,
-            can_edit,
-            selection,
-            target,
-        ),
-        PropertyValue::DoubleRgb(value) => vector_property_widget(
-            &["R", "G", "B"],
-            value,
-            property,
-            can_edit,
-            selection,
-            target,
-        ),
-        PropertyValue::DoubleColor(value) => vector_property_widget(
-            &["R", "G", "B", "A"],
-            value,
-            property,
-            can_edit,
-            selection,
-            target,
-        ),
+        PropertyValue::DoubleVec3(value) => {
+            vector_property_widget(&["X", "Y", "Z"], value, property, can_edit, target)
+        }
+        PropertyValue::DoubleRgb(value) => {
+            vector_property_widget(&["R", "G", "B"], value, property, can_edit, target)
+        }
+        PropertyValue::DoubleColor(value) => {
+            vector_property_widget(&["R", "G", "B", "A"], value, property, can_edit, target)
+        }
         PropertyValue::IntVec2(value) => vector_property_widget(
             &["X", "Y"],
             &value.map(f64::from),
             property,
             can_edit,
-            selection,
             target,
         ),
         PropertyValue::IntVec3(value) => vector_property_widget(
@@ -4272,7 +4742,6 @@ pub(super) fn inspector_property_value_widget(
             &value.map(f64::from),
             property,
             can_edit,
-            selection,
             target,
         ),
         PropertyValue::Vec2(value) => vector_property_widget(
@@ -4280,7 +4749,6 @@ pub(super) fn inspector_property_value_widget(
             &[f64::from(value.x), f64::from(value.y)],
             property,
             can_edit,
-            selection,
             target,
         ),
         PropertyValue::Vec3(value) => vector_property_widget(
@@ -4288,7 +4756,6 @@ pub(super) fn inspector_property_value_widget(
             &[f64::from(value.x), f64::from(value.y), f64::from(value.z)],
             property,
             can_edit,
-            selection,
             target,
         ),
         PropertyValue::Vec4(value) => vector_property_widget(
@@ -4296,7 +4763,6 @@ pub(super) fn inspector_property_value_widget(
             &value.map(f64::from),
             property,
             can_edit,
-            selection,
             target,
         ),
     }
@@ -4306,8 +4772,7 @@ fn qualifier_sample_editor(
     localizer: &Localizer,
     samples: &QualifierSampleSet,
     can_edit: bool,
-    selection: Option<SelectedClipRef>,
-    target: InspectorPropertyTarget,
+    target: Option<InspectorPropertyTarget>,
 ) -> Box<dyn Widget> {
     let mut rows = Vec::with_capacity(samples.samples().len() + 1);
     for (index, sample) in samples.samples().iter().copied().enumerate() {
@@ -4326,7 +4791,7 @@ fn qualifier_sample_editor(
                 color.g.clamp(0.0, 1.0),
                 color.b.clamp(0.0, 1.0),
             ];
-            qualifier_sample_set_action(selection, color_target.clone(), changed)
+            qualifier_sample_set_action(color_target.clone(), changed)
         });
 
         let operation_items = [
@@ -4345,7 +4810,7 @@ fn qualifier_sample_editor(
             changed[index].operation = operation;
             MenuItem::new(
                 localizer.text(message_id),
-                qualifier_sample_set_action(selection, target.clone(), changed),
+                qualifier_sample_set_action(target.clone(), changed),
             )
         })
         .collect();
@@ -4355,7 +4820,7 @@ fn qualifier_sample_editor(
         };
         let mut without = samples.samples().to_vec();
         without.remove(index);
-        let remove = qualifier_sample_set_action(selection, target.clone(), without);
+        let remove = qualifier_sample_set_action(target.clone(), without);
         rows.push(FlexChild::fixed(Box::new(
             FlexContainer::row(vec![
                 FlexChild::fixed(Box::new(color_picker)),
@@ -4380,7 +4845,7 @@ fn qualifier_sample_editor(
     let add_action = |operation| {
         let mut changed = samples.samples().to_vec();
         changed.push(QualifierSample::new([0.5, 0.5, 0.5], operation));
-        qualifier_sample_set_action(selection, target.clone(), changed)
+        qualifier_sample_set_action(target.clone(), changed)
     };
     let add_include = add_action(QualifierSampleOperation::Include);
     let add_exclude = add_action(QualifierSampleOperation::Exclude);
@@ -4409,12 +4874,113 @@ fn qualifier_sample_editor(
 }
 
 pub(super) fn qualifier_sample_set_action(
-    selection: Option<SelectedClipRef>,
-    target: InspectorPropertyTarget,
+    target: Option<InspectorPropertyTarget>,
     samples: Vec<QualifierSample>,
 ) -> Option<Action> {
     let samples = QualifierSampleSet::new(samples).ok()?;
-    inspector_property_action(selection, target, PropertyValue::QualifierSamples(samples))
+    inspector_property_action(target, PropertyValue::QualifierSamples(samples))
+}
+
+fn inspector_choice_control_key(target: &InspectorPropertyTarget) -> Option<String> {
+    let InspectorPropertyTarget::Effect { clip_id, effect_id, parameter } = target else {
+        return None;
+    };
+    Some(format!(
+        "inspector.choice.{clip_id}.{effect_id}.{}",
+        parameter.animation_track_id
+    ))
+}
+
+fn inspector_choice_menu(
+    property: &InspectorEffectPropertyModel,
+    value: &str,
+    target: Option<&InspectorPropertyTarget>,
+) -> (String, Vec<MenuItem>) {
+    let mut choices: Vec<_> = if let Some(rows) = &property.presented_choices {
+        rows.iter()
+            .map(|option| {
+                (
+                    option.key.as_str(),
+                    option.label.as_str(),
+                    option.display_rank,
+                )
+            })
+            .collect()
+    } else {
+        property
+            .schema
+            .enum_options
+            .iter()
+            .map(|option| {
+                (
+                    option.key.as_str(),
+                    property.enum_labels.get(&option.key).unwrap_or(&option.display_name).as_str(),
+                    option.display_rank,
+                )
+            })
+            .collect()
+    };
+    choices.sort_by_key(|(_, _, rank)| rank.unwrap_or(0));
+    let label = choices
+        .iter()
+        .find(|(key, _, _)| *key == value)
+        .map_or_else(|| value.to_owned(), |(_, caption, _)| (*caption).to_owned());
+    let items = choices
+        .into_iter()
+        .map(|(key, caption, _)| {
+            let action = if property.schema.enum_domain
+                != mondrian_core::automation::ParameterEnumDomain::Declared
+                && let Some(target @ InspectorPropertyTarget::Effect { .. }) = target
+            {
+                Some(
+                    crate::app_ui::inspector_choice::InstanceChoiceSelection::action(
+                        target.clone(),
+                        key,
+                        property.presented_choices.is_some(),
+                    ),
+                )
+            } else {
+                inspector_property_action(target.cloned(), PropertyValue::Enum(key.to_owned()))
+            };
+            MenuItem::new(caption, action).checked(key == value)
+        })
+        .collect();
+    (label, items)
+}
+
+pub(crate) fn update_inspector_choice_widget(
+    widget: &mut dyn Widget,
+    property: &InspectorEffectPropertyModel,
+    target: InspectorPropertyTarget,
+) {
+    let (Some(key), PropertyValue::Enum(value)) =
+        (inspector_choice_control_key(&target), &property.value)
+    else {
+        return;
+    };
+
+    fn update(
+        widget: &mut dyn Widget,
+        key: &str,
+        property: &InspectorEffectPropertyModel,
+        value: &str,
+        target: &InspectorPropertyTarget,
+    ) -> bool {
+        if let Some(dropdown) = widget.as_any_mut().and_then(|any| any.downcast_mut::<Dropdown>())
+            && dropdown.control_inspection_key() == Some(key)
+        {
+            let (label, items) = inspector_choice_menu(property, value, Some(target));
+            dropdown.set_model(label, items);
+            return true;
+        }
+        (0..widget.child_count()).any(|index| {
+            widget
+                .child_mut(index)
+                .is_some_and(|child| update(child, key, property, value, target))
+        })
+    }
+
+    update(widget, &key, property, value, &target);
 }
 
 pub(super) fn vector_property_widget(
@@ -4422,8 +4988,7 @@ pub(super) fn vector_property_widget(
     values: &[f64],
     property: &InspectorEffectPropertyModel,
     can_edit: bool,
-    selection: Option<SelectedClipRef>,
-    target: InspectorPropertyTarget,
+    target: Option<InspectorPropertyTarget>,
 ) -> Box<dyn Widget> {
     let (type_min, type_max) = match property.value.value_type() {
         mondrian_core::PropertyValueType::IntVec2 | mondrian_core::PropertyValueType::IntVec3 => {
@@ -4471,7 +5036,7 @@ pub(super) fn vector_property_widget(
             };
             let value = *value;
             let value = if value.is_finite() { value } else { hard_min }.clamp(hard_min, hard_max);
-            let selected_clip = selection;
+
             let target = target.clone();
             let control = numeric_slider_input_control_with_hard_range(
                 value,
@@ -4493,7 +5058,6 @@ pub(super) fn vector_property_widget(
                 can_edit,
                 move |v: f64| {
                     inspector_property_channel_action(
-                        selected_clip,
                         target.clone(),
                         component_index,
                         v.clamp(hard_min, hard_max),
@@ -4596,41 +5160,41 @@ pub(super) fn inspector_effect_property_action(
     value: PropertyValue,
 ) -> Option<Action> {
     inspector_property_action(
-        selection,
-        InspectorPropertyTarget::Effect { effect_id, parameter },
+        selection.map(|selection| InspectorPropertyTarget::Effect {
+            clip_id: selection.clip_id,
+            effect_id,
+            parameter,
+        }),
         value,
     )
 }
 
 pub(super) fn inspector_property_action(
-    selection: Option<SelectedClipRef>,
-    target: InspectorPropertyTarget,
+    target: Option<InspectorPropertyTarget>,
     value: PropertyValue,
 ) -> Option<Action> {
-    inspector_property_write_action(selection, target, |parameter| ParameterValueWrite::Value {
+    inspector_property_write_action(target, |parameter| ParameterValueWrite::Value {
         parameter,
         value,
     })
 }
 
 fn inspector_property_channel_action(
-    selection: Option<SelectedClipRef>,
-    target: InspectorPropertyTarget,
+    target: Option<InspectorPropertyTarget>,
     index: usize,
     value: f64,
 ) -> Option<Action> {
-    inspector_property_write_action(selection, target, |parameter| {
-        ParameterValueWrite::Channels { parameter, channel_values: vec![(index, value)] }
+    inspector_property_write_action(target, |parameter| ParameterValueWrite::Channels {
+        parameter,
+        channel_values: vec![(index, value)],
     })
 }
 
 fn inspector_property_write_action(
-    selection: Option<SelectedClipRef>,
-    target: InspectorPropertyTarget,
+    target: Option<InspectorPropertyTarget>,
     write: impl FnOnce(AnimationParameterAddress) -> ParameterValueWrite,
 ) -> Option<Action> {
-    let selection = selection?;
-    Some(target.write_action(selection.clip_id, write))
+    Some(target?.write_action(write))
 }
 
 #[cfg(test)]

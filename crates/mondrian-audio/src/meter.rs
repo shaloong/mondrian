@@ -217,7 +217,7 @@ pub(crate) struct AudioMeterBank {
     frame: AudioMeterFrame,
     sum_squares: Vec<f64>,
     finite_samples: Vec<u64>,
-    measured_targets: Vec<bool>,
+    measured_frames: Vec<Option<usize>>,
     published: Arc<PublishedAudioMeterBank>,
 }
 
@@ -247,7 +247,7 @@ impl AudioMeterBank {
             },
             sum_squares: vec![0.0; channel_states],
             finite_samples: vec![0; channel_states],
-            measured_targets: vec![false; targets.len()],
+            measured_frames: vec![None; targets.len()],
             published: Arc::new(PublishedAudioMeterBank::new(channel_layout, &targets)),
         }
     }
@@ -256,23 +256,31 @@ impl AudioMeterBank {
         self.frame.block_serial = block_serial;
         self.frame.start_sample = start_sample;
         self.frame.frames = frames;
-        self.measured_targets.fill(false);
+        self.measured_frames.fill(None);
     }
 
-    pub(crate) fn measure_target(&mut self, target_index: usize, interleaved: &[f32]) -> bool {
+    pub(crate) fn measure_target(
+        &mut self,
+        target_index: usize,
+        frame_offset: usize,
+        interleaved: &[f32],
+    ) -> bool {
         let channel_count = self.frame.channel_layout.channel_count();
-        let Some(expected_samples) = self.frame.frames.checked_mul(channel_count) else {
+        let Some(end_frame) = frame_offset.checked_add(interleaved.len() / channel_count) else {
             return false;
         };
-        if interleaved.len() != expected_samples {
+        if !interleaved.len().is_multiple_of(channel_count) || end_frame > self.frame.frames {
             return false;
         }
         let Some(target) = self.frame.targets.get_mut(target_index) else {
             return false;
         };
-        let Some(measured) = self.measured_targets.get_mut(target_index) else {
+        let Some(measured) = self.measured_frames.get_mut(target_index) else {
             return false;
         };
+        if measured.unwrap_or(0) != frame_offset || *measured == Some(self.frame.frames) {
+            return false;
+        }
         let base = target_index.saturating_mul(channel_count);
         let end = base.saturating_add(channel_count);
         let Some(sum_squares) = self.sum_squares.get_mut(base..end) else {
@@ -281,9 +289,11 @@ impl AudioMeterBank {
         let Some(finite_samples) = self.finite_samples.get_mut(base..end) else {
             return false;
         };
-        sum_squares.fill(0.0);
-        finite_samples.fill(0);
-        target.channels.fill(AudioChannelMeterReading::default());
+        if measured.is_none() {
+            sum_squares.fill(0.0);
+            finite_samples.fill(0);
+            target.channels.fill(AudioChannelMeterReading::default());
+        }
         for frame in interleaved.chunks_exact(channel_count) {
             for (channel, sample) in frame.iter().copied().enumerate() {
                 let reading = &mut target.channels[channel];
@@ -302,17 +312,20 @@ impl AudioMeterBank {
                 finite_samples[channel] = finite_samples[channel].saturating_add(1);
             }
         }
-        for (channel, reading) in target.channels.iter_mut().enumerate() {
-            if finite_samples[channel] > 0 {
-                reading.rms_linear = (sum_squares[channel] / finite_samples[channel] as f64).sqrt();
+        if end_frame == self.frame.frames {
+            for (channel, reading) in target.channels.iter_mut().enumerate() {
+                if finite_samples[channel] > 0 {
+                    reading.rms_linear =
+                        (sum_squares[channel] / finite_samples[channel] as f64).sqrt();
+                }
             }
         }
-        *measured = true;
+        *measured = Some(end_frame);
         true
     }
 
     pub(crate) fn publish_completed_block(&self) -> bool {
-        if !self.measured_targets.iter().all(|measured| *measured) {
+        if !self.measured_frames.iter().all(|measured| *measured == Some(self.frame.frames)) {
             return false;
         }
         self.published.publish(&self.frame);
@@ -353,7 +366,7 @@ impl AudioMeterBank {
         }
         visitor(Storage::complete(&self.sum_squares)?)?;
         visitor(Storage::complete(&self.finite_samples)?)?;
-        visitor(Storage::complete(&self.measured_targets)?)?;
+        visitor(Storage::complete(&self.measured_frames)?)?;
         visitor(Storage::arc_payload(&self.published))?;
         visitor(Storage::complete(&self.published.targets)?)?;
         visitor(Storage::complete(&self.published.channels)?)
@@ -377,8 +390,10 @@ mod tests {
         let mut meter = AudioMeterBank::new(AudioChannelLayout::Stereo, targets);
         let observer = meter.observer();
         meter.begin_block(1, 12, 3);
-        assert!(meter.measure_target(0, &[0.5, -0.5, 2.0, f32::NAN, -1.0, f32::INFINITY]));
-        assert!(meter.measure_target(1, &[0.25, -0.25, 0.5, -0.5, 0.75, -0.75]));
+        assert!(meter.measure_target(0, 0, &[0.5, -0.5]));
+        assert!(meter.measure_target(1, 0, &[0.25, -0.25, 0.5, -0.5, 0.75, -0.75]));
+        assert!(!meter.publish_completed_block());
+        assert!(meter.measure_target(0, 1, &[2.0, f32::NAN, -1.0, f32::INFINITY]));
         assert!(meter.publish_completed_block());
         let frame = observer.latest();
 
@@ -401,12 +416,12 @@ mod tests {
         let mut meter = AudioMeterBank::new(AudioChannelLayout::Stereo, targets);
         let observer = meter.observer();
         meter.begin_block(1, 0, 1);
-        assert!(meter.measure_target(0, &[0.25, -0.25]));
-        assert!(meter.measure_target(1, &[0.5, -0.5]));
+        assert!(meter.measure_target(0, 0, &[0.25, -0.25]));
+        assert!(meter.measure_target(1, 0, &[0.5, -0.5]));
         assert!(meter.publish_completed_block());
 
         meter.begin_block(2, 1, 1);
-        assert!(meter.measure_target(0, &[1.0, -1.0]));
+        assert!(meter.measure_target(0, 0, &[1.0, -1.0]));
         assert!(!meter.publish_completed_block());
 
         let frame = observer.latest();
@@ -424,8 +439,8 @@ mod tests {
             for serial in 1..=FINAL_SERIAL {
                 let value = serial as f32;
                 meter.begin_block(serial, serial as i64, 1);
-                assert!(meter.measure_target(0, &[value, -value]));
-                assert!(meter.measure_target(1, &[value * 2.0, -value * 2.0]));
+                assert!(meter.measure_target(0, 0, &[value, -value]));
+                assert!(meter.measure_target(1, 0, &[value * 2.0, -value * 2.0]));
                 assert!(meter.publish_completed_block());
             }
         });

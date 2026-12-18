@@ -2,6 +2,7 @@
 //! MNE4 has a real stereo Main audio input; zero Graph PCM/no media is not
 //! zero-input instrument qualification. No state replacement, RT, whole-heap or
 //! original 100ms graceful-shutdown qualification follows from these controls.
+use super::super::supervisor::RetainedWorkerExits;
 use super::native_vst3_note_worker::{audit, NativeCall};
 use super::*;
 use crate::{
@@ -14,13 +15,12 @@ use crate::{
 };
 use mondrian_core::{
     AssetId, AudioNoteId, AudioNoteLaneId, AudioOwnerInstallationSource, AudioSourceComponentId,
-    AuthoringList, ExecutionCancellationToken, MusicalTimeReference, TimelineTime,
+    AuthoringList, ExecutionCancellationToken, MusicalMeterChange, MusicalTimeReference,
+    MusicalTimeSignature, MusicalTimeline, TimelineTime,
 };
 use mondrian_timeline::audio::{AudioNote, AudioNoteLane, AudioNoteTarget};
 use mondrian_timeline::Sequence;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, WaitForSingleObject};
 
 const CLASS: &str = "6E4F05A12D8B4C639F017B42A4C2E611";
 const BLOCK: usize = 4;
@@ -31,6 +31,7 @@ const FRAMES: usize = PAIRS * 2;
 struct Materials {
     catalog: Arc<DiscoveredVst3AudioProcessorSpecResolver>,
     directory: PathBuf,
+    exits: RetainedWorkerExits,
 }
 impl Materials {
     fn load() -> Self {
@@ -49,9 +50,18 @@ impl Materials {
                 file("MONDRIAN_VST3_TEST_HELPER"),
                 [file("MONDRIAN_VST3_NOTE_ORACLE_PLUGIN")],
             )
-            .expect("normal Product discovery of the actual owned DLL"),
+            .expect("normal Product discovery of the actual owned library"),
         );
-        Self { catalog, directory }
+        Self {
+            catalog,
+            directory,
+            exits: RetainedWorkerExits::default(),
+        }
+    }
+    fn resolver(&self) -> IsolatedAudioProcessorResolver {
+        let mut resolver = IsolatedAudioProcessorResolver::new(self.catalog.clone());
+        resolver.retained_create_test_hook = Some(self.exits.hook());
+        resolver
     }
     fn authored(&self, render: AudioRenderContract, pairs: usize, fail_call: u32) -> Sequence {
         let instance = self
@@ -62,7 +72,9 @@ impl Materials {
         let processor_id = instance.id;
         let mut sequence = Sequence::new("canonical VST3 Main stereo input Note oracle");
         sequence.settings.audio_channel_layout = AudioChannelLayout::Stereo;
-        sequence.audio_program.musical_time_reference = Some(reference(render.sample_rate));
+        sequence
+            .audio_program
+            .set_constant_musical_time_reference(Some(reference(render.sample_rate)));
         let track = sequence.audio_tracks[0].id;
         sequence
             .audio_program
@@ -91,6 +103,11 @@ impl Materials {
                         key: 61,
                         on_velocity: 0.5,
                         off_velocity: 0.125,
+                        initial_pressure: None,
+                        pressure_points: None,
+                        initial_tuning: None,
+                        parameter_modulations: None,
+                        tuning_points: None,
                     })
                     .collect::<Vec<_>>(),
             ),
@@ -164,7 +181,7 @@ impl AudioProcessorResolver for Resolver {
         let contract = factory.note_input_contract();
         contract.validate().unwrap();
         assert_eq!(
-            contract.completion,
+            contract.ports[0].completion,
             AudioNoteCompletionPolicy::SuccessfulOffBlock
         );
         assert_eq!(contract.limits.retained_records, 1024);
@@ -192,9 +209,9 @@ fn build(
     prepares: Arc<AtomicUsize>,
 ) -> Result<AudioProgramRuntime, AudioRuntimeBuildError> {
     let resolver = Resolver {
-        inner: IsolatedAudioProcessorResolver::new(materials.catalog.clone()),
+        inner: materials.resolver(),
         calls: prepares,
-        reference: sequence.audio_program.musical_time_reference,
+        reference: sequence.audio_program.musical_time_reference(),
     };
     AudioProgramRuntime::build_with_processor_resolver_and_resource_grant(
         sequence,
@@ -279,7 +296,7 @@ struct Subject {
     runtime: AudioProgramRuntime,
     source: AudioOwnerInstallationSource,
     object: NativeAudioObjectObservation,
-    handle: OwnedHandle,
+    exits: RetainedWorkerExits,
     path: PathBuf,
     prefix: usize,
     resolves: Arc<AtomicUsize>,
@@ -333,15 +350,6 @@ impl Subject {
         let object = runtime.observe_native_owner_object(note_owner(&runtime, target)).unwrap();
         let pid = object.process_id().get();
         assert_ne!(pid, std::process::id());
-        // SAFETY: this authenticated, live Runtime object supplies the PID.
-        // The retained HANDLE has query/synchronize rights only, no kill owner.
-        let raw = unsafe { OpenProcess(0x0010_0000 | 0x1000, 0, pid) };
-        assert!(!raw.is_null());
-        let handle = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
-        assert_eq!(
-            unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), 0) },
-            258
-        );
         let path = materials.directory.join(format!("mne4-{pid}.audit"));
         let prefix = match std::fs::metadata(&path) {
             Ok(metadata) => usize::try_from(metadata.len()).unwrap(),
@@ -353,7 +361,7 @@ impl Subject {
             runtime,
             source,
             object,
-            handle,
+            exits: materials.exits.clone(),
             path,
             prefix,
             resolves,
@@ -383,9 +391,9 @@ impl Subject {
         );
     }
     fn finish(self, calls: &[NativeCall], tuples: &[[u8; 48]], rate: u32) {
-        let Self { runtime, source, object, handle, path, prefix, .. } = self;
+        let Self { runtime, source, object, exits, path, prefix, .. } = self;
         drop(runtime);
-        observe_exit(&handle, true);
+        exits.take(object.process_id().get()).assert_exit_zero();
         let length =
             std::fs::metadata(&path).expect("termination publishes a complete audit").len();
         assert!(length <= AUDIT_BOUND as u64 && length >= prefix as u64);
@@ -404,21 +412,6 @@ impl Subject {
         );
         drop(source);
     }
-}
-fn observe_exit(handle: &OwnedHandle, success: bool) {
-    assert_eq!(
-        unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), 2_000) },
-        0
-    );
-    let mut exit = u32::MAX;
-    assert_ne!(
-        unsafe { GetExitCodeProcess(handle.as_raw_handle().cast(), &mut exit) },
-        0
-    );
-    if success {
-        assert_eq!(exit, 0);
-    }
-    // Same-HANDLE OS completion within 2s, not the supervisor's 100ms result.
 }
 fn assert_pcm(pcm: &[f32], start: usize) {
     for (offset, pair) in pcm.chunks_exact(2).enumerate() {
@@ -454,8 +447,8 @@ fn append_expected(
     start: usize,
     frames: usize,
 ) {
-    // The fixture has zero latency/lookahead; each public block is one native
-    // block. Exactly one authored event occurs at each sample in this score.
+    // Append one expected native call. The fixture has zero latency/lookahead,
+    // and exactly one authored event occurs at each sample in this score.
     calls.push((
         i32::try_from(frames).unwrap(),
         0,
@@ -519,6 +512,132 @@ fn installed_vst3_canonical_notes_preserve_literal_pcm_ids_and_same_pid_audit() 
             // this says nothing about native DSP release/voice completion.
             subject.finish(&calls, &tuples, rate);
         }
+    }
+}
+
+#[test]
+#[ignore = "requires the normal Product and owned VST3 MNE4"]
+fn vst3_nested_score_reenters_at_trimmed_child_coordinate() {
+    let materials = Materials::load();
+    let rate = 48_000;
+    let contract = render(rate);
+    let mut child = materials.authored(contract, 1, 0);
+    child.audio_program.note_lanes[0].notes[0].end = time(5, rate);
+    let mut root = Sequence::new("VST3 nested score");
+    root.settings.audio_channel_layout = contract.channel_layout;
+    let mut clip =
+        mondrian_timeline::Clip::new_nested_sequence(child.id, time(1, rate), time(7, rate), None)
+            .unwrap();
+    clip.set_constant_source_time_map(time(2, rate), mondrian_core::TimeScale::new(1, 1).unwrap())
+        .unwrap();
+    root.add_nested_audio_clip(
+        root.audio_tracks[0].id,
+        clip,
+        child.audio_program.outputs[0].id,
+    )
+    .unwrap();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut runtime = AudioProgramRuntime::build_with_processor_resolver_and_resource_grant(
+        &root,
+        &[child],
+        &NoMedia(reads.clone()),
+        &materials.resolver(),
+        contract,
+        None,
+        AudioRuntimeResourceGrant::new(2, 64 * 1024 * 1024, 32 * 1024 * 1024),
+    )
+    .unwrap();
+    let source = AudioOwnerInstallationSource::new();
+    let (registration, verifier) = source.register().unwrap();
+    runtime.bind_native_owner_installation(verifier).unwrap();
+    let claim = source
+        .reserve_install(&registration, None)
+        .and_then(|reservation| source.begin_commit(reservation))
+        .unwrap()
+        .commit()
+        .unwrap();
+    let cancel = ExecutionCancellationToken::new();
+    assert_eq!(
+        runtime.install_native_owner_bindings(&claim, &cancel).unwrap(),
+        1
+    );
+    for (epoch, start) in [(1, 0), (2, 2)] {
+        runtime
+            .enter_state(AudioStateEntry {
+                epoch: AudioContinuityEpoch::new(epoch),
+                start_sample: start,
+            })
+            .unwrap();
+        for cursor in [start, start + 4] {
+            let mut pcm = [[99.0; 2]; 4];
+            runtime
+                .render_into(
+                    AudioRenderRequest {
+                        transport_activity: None,
+                        start_sample: cursor,
+                        frames: 4,
+                    },
+                    pcm.as_flattened_mut(),
+                )
+                .unwrap();
+            for (i, frame) in pcm.into_iter().enumerate() {
+                let position = cursor + i as i64;
+                assert_eq!(
+                    frame,
+                    if (1..4).contains(&position) {
+                        [0.25, -0.125]
+                    } else {
+                        [0.0; 2]
+                    }
+                );
+            }
+        }
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    runtime.validate_native_author_source_closed(&cancel).unwrap();
+}
+
+#[test]
+#[ignore = "fresh normal Product and owned MNE4; actual Note PPQ across authored meter splits"]
+fn installed_vst3_meter_steps_preserve_canonical_note_ppq_and_pcm() {
+    let materials = Materials::load();
+    let rate = 48_000;
+    let render = render(rate);
+    let mut sequence = materials.authored(render, 4, 0);
+    let signature = |n, d| MusicalTimeSignature::new(n, d).unwrap();
+    let basis = reference(rate).with_time_signature(Some(signature(4, 4)));
+    sequence.audio_program.musical_timeline = Some(
+        MusicalTimeline::from(basis)
+            .with_meter_changes(
+                vec![
+                    MusicalMeterChange {
+                        time: TimelineTime::new(3, 2 * i64::from(rate)).unwrap(),
+                        signature: signature(7, 8),
+                    },
+                    MusicalMeterChange { time: time(3, rate), signature: signature(5, 4) },
+                ]
+                .into(),
+            )
+            .unwrap(),
+    );
+    for requests in [&[4_usize, 4][..], &[2, 1, 1, 4]] {
+        let mut subject = Subject::create(&materials, &sequence, render);
+        let mut start = 0;
+        for &frames in requests {
+            render_block(&mut subject.runtime, start, frames);
+            start += frames;
+        }
+        assert_eq!(start, 8);
+        let mut calls = Vec::new();
+        let mut tuples = Vec::new();
+        // The first change becomes active at the Note On at 2. The second
+        // becomes active at its Off at 3. Both are offset zero in native calls
+        // regardless of whether the boundary was interior to the public request.
+        for (start, frames) in [(0, 2), (2, 1), (3, 1), (4, 4)] {
+            append_expected(&mut calls, &mut tuples, start, frames);
+        }
+        subject.same_object();
+        subject.finish(&calls, &tuples, rate);
     }
 }
 
@@ -752,12 +871,11 @@ fn installed_vst3_canonical_note_origin_reentry_rebuilds_without_reusing_ids() {
                 .unwrap();
         }
     }));
-    let Subject { runtime, source, handle, path, prefix, .. } = subject;
-    // The same original Runtime and process HANDLE settle even on baseline RED.
-    // Never ask the outer Job to make a leaked processing owner look successful.
+    let Subject { runtime, source, exits, path, prefix, .. } = subject;
+    // Retire the original Runtime and observe its child before resuming a test panic.
     let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         drop(runtime);
-        observe_exit(&handle, true);
+        exits.take(pid).assert_exit_zero();
         drop(source);
     }));
     if let Err(failure) = target {
@@ -878,6 +996,11 @@ fn installed_vst3_canonical_note_nonzero_entry_chases_only_public_cutoff_notes()
             key: 61,
             on_velocity: velocity,
             off_velocity: 0.125,
+            initial_pressure: None,
+            pressure_points: None,
+            initial_tuning: None,
+            parameter_modulations: None,
+            tuning_points: None,
         })
         .collect::<Vec<_>>(),
     );
@@ -919,7 +1042,7 @@ fn installed_vst3_canonical_note_nonzero_entry_chases_only_public_cutoff_notes()
                 .pre_fader
                 .processors
                 .insert(0, upstream);
-            let resolver = IsolatedAudioProcessorResolver::new(materials.catalog.clone());
+            let resolver = materials.resolver();
             let runtime = AudioProgramRuntime::build_with_processor_resolver_and_resource_grant(
                 &authored_case,
                 &[],
@@ -944,14 +1067,6 @@ fn installed_vst3_canonical_note_nonzero_entry_chases_only_public_cutoff_notes()
                 .observe_native_owner_object(note_owner(&subject.runtime, id))
                 .unwrap();
             assert_ne!(object.process_id(), subject.object.process_id());
-            // SAFETY: actual live upstream object; query/synchronize only.
-            let raw = unsafe { OpenProcess(0x0010_0000 | 0x1000, 0, object.process_id().get()) };
-            assert!(!raw.is_null());
-            let handle = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
-            assert_eq!(
-                unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), 0) },
-                258
-            );
             let path =
                 materials.directory.join(format!("mne7-{}.audit", object.process_id().get()));
             let prefix = std::fs::metadata(&path)
@@ -960,7 +1075,7 @@ fn installed_vst3_canonical_note_nonzero_entry_chases_only_public_cutoff_notes()
                     assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
                     0
                 });
-            Some((id, object, handle, path, prefix))
+            Some((id, object, path, prefix))
         } else {
             None
         };
@@ -1164,15 +1279,15 @@ fn installed_vst3_canonical_note_nonzero_entry_chases_only_public_cutoff_notes()
             assert_eq!(subject.resolves.load(Ordering::SeqCst), 0);
             assert_eq!(serde_json::to_value(&sequence).unwrap(), authored);
         }));
-        let Subject { runtime, source, handle, path, prefix, .. } = subject;
+        let Subject { runtime, source, exits, path, prefix, .. } = subject;
         let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             drop(runtime);
             let note_exit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                observe_exit(&handle, true)
+                exits.take(pid).assert_exit_zero()
             }));
             let upstream_exit = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if let Some((_, _, handle, ..)) = &upstream {
-                    observe_exit(handle, true);
+                if let Some((_, object, ..)) = &upstream {
+                    exits.take(object.process_id().get()).assert_exit_zero();
                 }
             }));
             drop(source);
@@ -1190,7 +1305,7 @@ fn installed_vst3_canonical_note_nonzero_entry_chases_only_public_cutoff_notes()
             std::panic::resume_unwind(failure);
         }
         assert_retired_note_epochs(&path, prefix, pid, &expected);
-        if let Some((_, object, _, path, prefix)) = upstream {
+        if let Some((_, object, path, prefix)) = upstream {
             assert_empty_pdc_epochs(&path, prefix, object.process_id().get(), &expected);
         }
     }
@@ -1203,7 +1318,7 @@ fn installed_vst3_canonical_note_entry_refusals_preserve_source_and_pending_off(
     let render = render(48_000);
     let sequence = materials.authored(render, 5, 0);
     let mut cold = sequence.clone();
-    cold.audio_program.musical_time_reference = None;
+    cold.audio_program.set_constant_musical_time_reference(None);
     let resolves = Arc::new(AtomicUsize::new(0));
     let prepares = Arc::new(AtomicUsize::new(0));
     let error = match build(
@@ -1343,9 +1458,9 @@ fn installed_vst3_canonical_note_failure_poison_preserves_parent_terminal_bounda
         );
         assert_eq!(cursors(&subject.runtime), evidence);
     }
-    let Subject { runtime, source, handle, .. } = subject;
+    let Subject { runtime, source, exits, object, .. } = subject;
     drop(runtime);
-    observe_exit(&handle, false);
+    let _ = exits.take(object.process_id().get()).settled_status();
     drop(source);
     // Failed is replied before child scope join/terminate. Parent immediately
     // kills its sole child, so a missing terminal audit is not false success,

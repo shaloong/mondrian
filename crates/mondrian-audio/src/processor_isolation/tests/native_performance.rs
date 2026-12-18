@@ -20,6 +20,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+mod control_timing;
+
 const SAMPLE_RATE: u32 = 48_000;
 const CHANNELS: usize = 2;
 const WARMUP_CALLBACKS: usize = 32;
@@ -186,6 +188,14 @@ fn source_numerator(sample: usize, bus: usize) -> i32 {
     ((sample + phase) % 257) as i32 - 128
 }
 
+// The CLAP fixture deliberately changes both delay and gain for offline quality.
+fn expected_delay_and_gain(format: NativeFormat, mode: AudioProcessingMode) -> (usize, i32) {
+    match (format, mode) {
+        (NativeFormat::Clap, AudioProcessingMode::Offline) => (5, 3),
+        _ => (3, 2),
+    }
+}
+
 fn expected_left(sample: usize, delay: usize, gain_numerator: i32) -> f32 {
     let Some(source) = sample.checked_sub(delay) else {
         return 0.0;
@@ -195,6 +205,13 @@ fn expected_left(sample: usize, delay: usize, gain_numerator: i32) -> f32 {
         + 5 * source_numerator(source, 2);
     // gain numerator is 2 (one half) or 3 (three quarters).
     (affine * gain_numerator) as f32 / 4096.0
+}
+
+fn expected_input_keys(format: NativeFormat) -> [String; 2] {
+    match format {
+        NativeFormat::Clap => [11, 7].map(|id| format!("clap.audio-input.{id}")),
+        NativeFormat::Vst3 => [1, 2].map(|id| format!("vst3.audio-input.{id}")),
+    }
 }
 
 #[test]
@@ -345,9 +362,7 @@ fn run_case(
     pattern: PartitionPattern,
     spec: &IsolatedAudioProcessorWorkerSpec,
 ) -> CaseReport {
-    let quality = matches!(format, NativeFormat::Clap) && mode == AudioProcessingMode::Offline;
-    let delay = if quality { 5 } else { 3 };
-    let gain_numerator = if quality { 3 } else { 2 };
+    let (delay, gain_numerator) = expected_delay_and_gain(format, mode);
     let mut result = CaseReport {
         kind: "case",
         format,
@@ -378,12 +393,7 @@ fn run_case(
         throughput_relative_to_realtime: None,
         acceptance: "rejected_incomplete",
     };
-    let expected_keys: Vec<_> = match format {
-        NativeFormat::Clap => [11, 7].map(|id| format!("clap.audio-input.{id}")),
-        NativeFormat::Vst3 => [1, 2].map(|id| format!("vst3.audio-input.{id}")),
-    }
-    .into_iter()
-    .collect();
+    let expected_keys = expected_input_keys(format);
     if spec
         .auxiliary_inputs
         .buses
@@ -572,7 +582,7 @@ fn process_context(
     mode: AudioProcessingMode,
     start_sample: i64,
     frames: usize,
-) -> AudioProcessorProcessContext {
+) -> AudioProcessorProcessContext<'static> {
     AudioProcessorProcessContext::new(
         AudioRenderRequest { transport_activity: None, start_sample, frames },
         AudioSampleRate::new(SAMPLE_RATE).expect("fixed valid sample rate"),

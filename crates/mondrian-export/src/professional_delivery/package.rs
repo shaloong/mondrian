@@ -1,6 +1,6 @@
 use crate::preset::{ProfessionalDeliveryMetadata, ProfessionalDeliveryProfile};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use chrono::{DateTime, SecondsFormat, Utc};
+use jiff::Timestamp;
 use mondrian_core::Rational;
 use roxmltree::Document;
 use sha1::{Digest as _, Sha1};
@@ -230,7 +230,7 @@ pub struct ProfessionalPackageBuildRequest {
     /// Packing-list ID.
     pub packing_list_id: PackingListId,
     /// Frozen issue time shared by every package document.
-    pub issued_at: DateTime<Utc>,
+    pub issued_at: Timestamp,
     /// Frozen internal document identities.
     pub document_ids: ProfessionalPackageDocumentIds,
     /// Picture track.
@@ -873,8 +873,8 @@ fn build_smpte_dcp_cpl(
     ))
 }
 
-fn xml_issue_date(value: DateTime<Utc>) -> String {
-    value.to_rfc3339_opts(SecondsFormat::Secs, true)
+fn xml_issue_date(value: Timestamp) -> String {
+    format!("{value:.0}")
 }
 
 fn validated_regxml_fragment(value: &str) -> Result<&str, ProfessionalPackageError> {

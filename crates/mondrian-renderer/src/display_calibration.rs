@@ -104,7 +104,7 @@ pub struct GpuDisplayCalibrationPreparedPass {
 /// Renderer-owned cache and frame resources for monitor calibration.
 pub struct GpuDisplayCalibrationRuntime {
     pipeline: Option<GpuDisplayCalibrationPipeline>,
-    pub(crate) matte: Option<crate::display_matte::GpuDisplayMattePipeline>,
+    matte: Option<crate::display_matte::GpuDisplayMattePipeline>,
     pipeline_format: Option<GpuColorFrameTextureFormat>,
     lut: Option<GpuDisplayCalibrationLut>,
     lut_contract: Option<DisplayCalibrationLutIdentity>,
@@ -146,6 +146,25 @@ impl GpuDisplayCalibrationRuntime {
             ids: GpuColorFrameIdAllocator::new(1)?,
             diagnostics: GpuDisplayCalibrationRuntimeDiagnostics::default(),
         })
+    }
+
+    pub(crate) fn record_matte(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut dyn crate::gpu_command::GpuCommandEncoder,
+        color: &mut crate::RenderGpuOutputBoundaryRuntime,
+        input: &crate::GpuColorFrameHandle,
+        backdrop: crate::GpuDisplayCalibrationBackdrop,
+    ) -> Result<crate::GpuColorFrameHandle, String> {
+        let (table, ids) = color.frame_table_and_ids_mut();
+        let input = table.get(input).map_err(|e| format!("matte input: {e:?}"))?;
+        let output = self
+            .matte
+            .get_or_insert_with(|| crate::display_matte::GpuDisplayMattePipeline::new(device))
+            .record(device, encoder, ids, &self.resource_pool, input, backdrop)?;
+        let handle = output.handle().clone();
+        table.insert(output).map_err(|e| format!("matte output: {e:?}"))?;
+        Ok(handle)
     }
 
     /// Record calibration and retain the device-RGB output through presentation.

@@ -13,10 +13,10 @@ use crate::dependency::{
 use crate::processor_host::default_processor_resolver;
 use crate::schedule::{resolve_channel_mapping, AudioKernelBackend, AudioPreparationDependencies};
 use crate::{
-    compile_audio_program, AudioCompileRequest, AudioContinuityEpoch, AudioExecutionError,
-    AudioPcmSource, AudioProcessorResolver, AudioProgramExecutionDemand, AudioRenderContract,
-    AudioRenderRequest, AudioRenderSession, AudioSessionResourceFootprint, AudioStateEntry,
-    CompiledAudioSource, PreparedAudioPlan,
+    AudioCompileRequest, AudioContinuityEpoch, AudioExecutionError, AudioPcmSource,
+    AudioProcessorResolver, AudioProgramExecutionDemand, AudioRenderContract, AudioRenderRequest,
+    AudioRenderSession, AudioSessionResourceFootprint, AudioStateEntry, CompiledAudioSource,
+    PreparedAudioPlan,
 };
 use mondrian_core::{
     AssetId, AudioChannelLayout, AudioComponentEditId, AudioSamplePosition, AudioSourceComponentId,
@@ -24,6 +24,7 @@ use mondrian_core::{
 };
 use mondrian_timeline::{sequence::MAX_NESTED_SEQUENCE_RENDER_DEPTH, Sequence};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 const NESTED_SOURCE_CACHE_FRAMES: usize = 4_096;
@@ -568,16 +569,49 @@ impl AudioProgramRuntime {
         cancellation: &ExecutionCancellationToken,
     ) -> Result<Option<mondrian_core::NativeAudioObservationBatch>, crate::AudioProcessorHostError>
     {
-        let count = self.native_observation_sources()?;
-        if count == 0 || cancellation.is_canceled() {
+        self.poll_native_observations_with_priority(None, cancellation)
+    }
+
+    pub(crate) fn poll_native_observations_with_priority(
+        &mut self,
+        priority: Option<&mondrian_core::NativeAudioEditorTarget>,
+        cancellation: &ExecutionCancellationToken,
+    ) -> Result<Option<mondrian_core::NativeAudioObservationBatch>, crate::AudioProcessorHostError>
+    {
+        if cancellation.is_canceled() {
             return Ok(None);
         }
-        let index = self.native_diagnostic_cursor % count;
-        self.native_diagnostic_cursor = if index + 1 == count { 0 } else { index + 1 };
         let root = self.session.native_owner_identity();
         let installed_serial = self.native_author_installation_serial().ok();
-        let result =
-            self.poll_native_observation_index(index, root, installed_serial, cancellation)?;
+        let result = if let Some(target) = priority {
+            if target.root_plan != root.prepared_plan_id
+                || target.root_session != root.session_id
+                || Some(target.installed_generation) != installed_serial
+            {
+                return Ok(None);
+            }
+            let Some(local) = self.runtime_for_native_session_mut(target.local_session) else {
+                return Ok(None);
+            };
+            let Some(index) = local.session.native_observation_index(*target) else {
+                return Ok(None);
+            };
+            local.session.poll_native_observation_at(
+                index,
+                root,
+                local.sequence_id,
+                installed_serial,
+                cancellation,
+            )?
+        } else {
+            let count = self.native_observation_sources()?;
+            if count == 0 {
+                return Ok(None);
+            }
+            let index = self.native_diagnostic_cursor % count;
+            self.native_diagnostic_cursor = if index + 1 == count { 0 } else { index + 1 };
+            self.poll_native_observation_index(index, root, installed_serial, cancellation)?
+        };
         if result.as_ref().is_some_and(|batch| batch.author.is_some())
             && self.native_author_installation_serial().ok() != installed_serial
         {
@@ -973,27 +1007,87 @@ impl AudioProgramRuntime {
             .map(crate::AudioNativeProcessorOwnerLease::editor_target)
     }
 
-    fn resolve_native_editor_locator(
+    /// Resolve one authored occurrence in the current installed source.
+    /// Each operation must re-admit the lease before native work.
+    pub(crate) fn native_owner_lease_for_locator(
+        &self,
+        locator: mondrian_core::NativeAudioEditorLocator,
+    ) -> Result<Option<crate::AudioNativeProcessorOwnerLease>, crate::AudioNativeOwnerError> {
+        let serial = self.native_author_installation_serial()?;
+        self.find_native_owner_lease_for_locator(
+            locator,
+            self.session.native_owner_identity(),
+            serial,
+        )
+    }
+
+    fn find_native_owner_lease_for_locator(
         &self,
         locator: mondrian_core::NativeAudioEditorLocator,
         root: crate::AudioSessionCursorIdentity,
         installed_serial: std::num::NonZeroU64,
-    ) -> Result<Option<mondrian_core::NativeAudioEditorTarget>, crate::AudioNativeOwnerError> {
+    ) -> Result<Option<crate::AudioNativeProcessorOwnerLease>, crate::AudioNativeOwnerError> {
         let mut found = if self.sequence_id == locator.sequence {
-            self.session.resolve_native_editor_target(locator, root, installed_serial)?
+            self.session
+                .find_native_owner_lease_for_locator(locator, root, installed_serial)?
         } else {
             None
         };
         for source in self.sources.entries.values() {
             if let RuntimeSource::Nested(nested) = source
-                && let Some(target) =
-                    nested.runtime.resolve_native_editor_locator(locator, root, installed_serial)?
-                && found.replace(target).is_some()
+                && let Some(lease) = nested.runtime.find_native_owner_lease_for_locator(
+                    locator,
+                    root,
+                    installed_serial,
+                )?
+                && found.replace(lease).is_some()
             {
                 return Err(crate::AudioNativeOwnerError::OwnerUnavailable);
             }
         }
         Ok(found)
+    }
+
+    /// Read the labels of the exact current instance on the serial control owner.
+    /// A revision belongs to one lease. Use zero when switching to a new lease.
+    pub fn query_native_port_names(
+        &mut self,
+        lease: crate::AudioNativeProcessorOwnerLease,
+        after_revision: u64,
+        cancellation: &ExecutionCancellationToken,
+    ) -> Result<Option<crate::NativeAudioPortNames>, crate::AudioNativeOwnerError> {
+        if cancellation.is_canceled() {
+            return Err(crate::AudioNativeOwnerError::Cancelled);
+        }
+        if self.native_owner_lease(lease.address())? != lease {
+            return Err(crate::AudioNativeOwnerError::OwnerUnavailable);
+        }
+        let outcome = self.query_local_native_port_names(lease, after_revision)?;
+        if cancellation.is_canceled() {
+            return Err(crate::AudioNativeOwnerError::Cancelled);
+        }
+        if self.native_owner_lease(lease.address())? != lease {
+            return Err(crate::AudioNativeOwnerError::OwnerUnavailable);
+        }
+        Ok(outcome)
+    }
+
+    fn query_local_native_port_names(
+        &mut self,
+        lease: crate::AudioNativeProcessorOwnerLease,
+        after_revision: u64,
+    ) -> Result<Option<crate::NativeAudioPortNames>, crate::AudioNativeOwnerError> {
+        if lease.address().local == self.session.native_owner_identity() {
+            return self.session.query_native_port_names(lease, after_revision);
+        }
+        for source in self.sources.entries.values_mut() {
+            if let RuntimeSource::Nested(nested) = source
+                && nested.runtime.find_native_owner_lease(lease.address()) == Some(lease)
+            {
+                return nested.runtime.query_local_native_port_names(lease, after_revision);
+            }
+        }
+        Err(crate::AudioNativeOwnerError::OwnerUnavailable)
     }
 
     /// Query one selected canonical ID on the current installed owner. This
@@ -1059,24 +1153,60 @@ impl AudioProgramRuntime {
         intent: mondrian_core::NativeAudioEditorControlIntent,
         cancellation: &ExecutionCancellationToken,
     ) -> Result<mondrian_core::NativeAudioEditorControlOutcome, crate::AudioNativeOwnerError> {
+        match self.begin_native_editor_control(intent, cancellation, false)? {
+            crate::NativeAudioEditorControlProgress::Settled(outcome) => Ok(outcome),
+            crate::NativeAudioEditorControlProgress::Pending(_) => {
+                Err(crate::AudioNativeOwnerError::OwnerUnavailable)
+            }
+        }
+    }
+
+    /// Begin one exact installed editor operation, yielding before the terminal
+    /// view callback when the processor supports a deferred open.
+    pub fn start_native_editor_control(
+        &mut self,
+        intent: mondrian_core::NativeAudioEditorControlIntent,
+        cancellation: &ExecutionCancellationToken,
+    ) -> Result<crate::NativeAudioEditorControlProgress, crate::AudioNativeOwnerError> {
+        self.begin_native_editor_control(intent, cancellation, true)
+    }
+
+    fn begin_native_editor_control(
+        &mut self,
+        intent: mondrian_core::NativeAudioEditorControlIntent,
+        cancellation: &ExecutionCancellationToken,
+        deferred_open: bool,
+    ) -> Result<crate::NativeAudioEditorControlProgress, crate::AudioNativeOwnerError> {
+        use crate::NativeAudioEditorControlProgress as Progress;
         use mondrian_core::{
             NativeAudioEditorControlOutcome as Out, NativeAudioEditorControlRefusal as Refusal,
         };
+        let refused = |reason| Ok(Progress::Settled(Out::Refused(reason)));
         if cancellation.is_canceled() {
-            return Ok(Out::Refused(Refusal::Cancelled));
+            return refused(Refusal::Cancelled);
+        }
+        // A retained restart owns this Session until it can install and
+        // resume. A new editor attachment would block its native admission.
+        if self.session.pending_reprepare_ticket().is_some()
+            && !matches!(
+                intent,
+                mondrian_core::NativeAudioEditorControlIntent::Close { .. }
+            )
+        {
+            return refused(Refusal::ConfigurationPending);
         }
         let (mut target, title) = match intent {
             mondrian_core::NativeAudioEditorControlIntent::ResolveAndOpen { locator, title } => {
                 let serial = match self.native_author_installation_serial() {
                     Ok(serial) => serial,
-                    Err(_) => return Ok(Out::Refused(Refusal::NotInstalled)),
+                    Err(_) => return refused(Refusal::NotInstalled),
                 };
                 let root = self.session.native_owner_identity();
-                let target = match self.resolve_native_editor_locator(locator, root, serial) {
-                    Ok(Some(target)) => target,
-                    Ok(None) => return Ok(Out::Refused(Refusal::NotInstalled)),
+                let target = match self.find_native_owner_lease_for_locator(locator, root, serial) {
+                    Ok(Some(lease)) => lease.editor_target(),
+                    Ok(None) => return refused(Refusal::NotInstalled),
                     Err(crate::AudioNativeOwnerError::OwnerUnavailable) => {
-                        return Ok(Out::Refused(Refusal::OwnerChanged))
+                        return refused(Refusal::OwnerChanged)
                     }
                     Err(error) => return Err(error),
                 };
@@ -1104,38 +1234,125 @@ impl AudioProgramRuntime {
         let address = crate::native_runtime_owner::editor_target_address(target);
         let lease = match self.native_owner_lease(address) {
             Ok(lease) if lease.editor_target() == target => lease,
-            Ok(_) => return Ok(Out::Refused(Refusal::OwnerChanged)),
+            Ok(_) => return refused(Refusal::OwnerChanged),
             Err(
                 crate::AudioNativeOwnerError::OwnerUnavailable
                 | crate::AudioNativeOwnerError::UnregisteredRuntime
                 | crate::AudioNativeOwnerError::ContinuityUnavailable,
-            ) => return Ok(Out::Refused(Refusal::NotInstalled)),
+            ) => return refused(Refusal::NotInstalled),
             Err(crate::AudioNativeOwnerError::Installation(_)) => {
-                return Ok(Out::Refused(Refusal::OwnerChanged))
+                return refused(Refusal::OwnerChanged)
             }
             Err(error) => return Err(error),
         };
-        let outcome = self.control_local_native_editor(lease, title)?;
+        use crate::NativeAudioEditorOpenProgress as NativeProgress;
+        let outcome = match self.control_local_native_editor(lease, title, deferred_open)? {
+            NativeProgress::Pending(binding) => {
+                return Ok(Progress::Pending(crate::NativeAudioEditorContinuation {
+                    lease,
+                    binding,
+                }))
+            }
+            NativeProgress::Settled(outcome) => outcome,
+        };
         let cancelled = cancellation.is_canceled();
         if cancelled || self.native_owner_lease(address) != Ok(lease) {
             // A UI slot swap can revoke the claim during native attach. Clean
             // that exact old object on this worker before discarding evidence.
             if matches!(outcome, crate::NativeAudioEditorOutcome::Opened { .. }) {
-                match self.control_local_native_editor(lease, None)? {
-                    crate::NativeAudioEditorOutcome::Closed { .. } => {}
+                match self.control_local_native_editor(lease, None, false)? {
+                    NativeProgress::Settled(crate::NativeAudioEditorOutcome::Closed { .. }) => {}
                     _ => return Err(crate::AudioNativeOwnerError::OwnerUnavailable),
                 }
             }
             self.revoke_native_bindings_recursively();
-            return Ok(Out::Refused(if cancelled {
+            return refused(if cancelled {
                 Refusal::Cancelled
             } else {
                 Refusal::OwnerChanged
-            }));
+            });
         }
-        Ok(crate::native_runtime_owner::project_editor_outcome(
-            target, outcome,
+        Ok(Progress::Settled(
+            crate::native_runtime_owner::project_editor_outcome(target, outcome),
         ))
+    }
+
+    /// Poll or clean up the same accepted operation even if installation or
+    /// cancellation has revoked permission to start new SDK work.
+    pub fn poll_native_editor_control(
+        &mut self,
+        continuation: crate::NativeAudioEditorContinuation,
+        cancellation: &ExecutionCancellationToken,
+    ) -> Result<crate::NativeAudioEditorControlProgress, crate::AudioNativeOwnerError> {
+        use crate::NativeAudioEditorOutcome as NativeOutcome;
+        use crate::{
+            NativeAudioEditorControlProgress as Progress,
+            NativeAudioEditorOpenProgress as NativeProgress,
+        };
+        use mondrian_core::{
+            NativeAudioEditorControlOutcome as Out, NativeAudioEditorControlRefusal as Refusal,
+        };
+        let lease = continuation.lease;
+        let address = lease.address();
+        let target = lease.editor_target();
+        let local_session = target.local_session;
+        let original = self
+            .editor_session_mut(local_session)
+            .ok_or(crate::AudioNativeOwnerError::OwnerUnavailable)?;
+        let outcome = match original.poll_native_editor_open(&continuation)? {
+            NativeProgress::Pending(_) => return Ok(Progress::Pending(continuation)),
+            NativeProgress::Settled(outcome) => outcome,
+        };
+        let cancelled = cancellation.is_canceled();
+        if cancelled || self.native_owner_lease(address) != Ok(lease) {
+            let recovery = match outcome {
+                NativeOutcome::Opened { .. } => {
+                    let original = self
+                        .editor_session_mut(local_session)
+                        .ok_or(crate::AudioNativeOwnerError::OwnerUnavailable)?;
+                    original.close_cancelled_native_editor_open(&continuation)?
+                }
+                outcome => outcome,
+            };
+            if matches!(recovery, NativeOutcome::ClosePending { .. }) {
+                return Ok(Progress::Settled(
+                    crate::native_runtime_owner::project_editor_outcome(target, recovery),
+                ));
+            }
+            if matches!(outcome, NativeOutcome::Opened { .. })
+                && !matches!(recovery, NativeOutcome::Closed { .. })
+            {
+                return Err(crate::AudioNativeOwnerError::OwnerUnavailable);
+            }
+            return Ok(Progress::Settled(Out::Refused(if cancelled {
+                Refusal::Cancelled
+            } else {
+                Refusal::OwnerChanged
+            })));
+        }
+        Ok(Progress::Settled(
+            crate::native_runtime_owner::project_editor_outcome(target, outcome),
+        ))
+    }
+
+    fn editor_session_mut(
+        &mut self,
+        id: mondrian_core::AudioRenderSessionId,
+    ) -> Option<&mut AudioRenderSession> {
+        self.runtime_for_native_session_mut(id).map(|runtime| &mut runtime.session)
+    }
+
+    fn runtime_for_native_session_mut(
+        &mut self,
+        id: mondrian_core::AudioRenderSessionId,
+    ) -> Option<&mut Self> {
+        if self.session.native_owner_identity().session_id == id {
+            return Some(self);
+        }
+        self.sources.entries.values_mut().find_map(|source| match source {
+            RuntimeSource::Nested(nested) => nested.runtime.runtime_for_native_session_mut(id),
+            _ => None,
+        })
     }
 
     fn retained_native_close_lease(
@@ -1162,15 +1379,16 @@ impl AudioProgramRuntime {
         &mut self,
         lease: crate::AudioNativeProcessorOwnerLease,
         title: Option<mondrian_core::NativeAudioEditorTitle>,
-    ) -> Result<crate::NativeAudioEditorOutcome, crate::AudioNativeOwnerError> {
+        deferred_open: bool,
+    ) -> Result<crate::NativeAudioEditorOpenProgress, crate::AudioNativeOwnerError> {
         if lease.address().local == self.session.native_owner_identity() {
-            return self.session.control_native_editor(lease, title);
+            return self.session.control_native_editor(lease, title, deferred_open);
         }
         for source in self.sources.entries.values_mut() {
             if let RuntimeSource::Nested(nested) = source
                 && nested.runtime.find_native_owner_lease(lease.address()) == Some(lease)
             {
-                return nested.runtime.control_local_native_editor(lease, title);
+                return nested.runtime.control_local_native_editor(lease, title, deferred_open);
             }
         }
         Err(crate::AudioNativeOwnerError::OwnerUnavailable)
@@ -1543,71 +1761,78 @@ impl AudioProgramRuntime {
                         output_id,
                     },
                 )?
-            } else if selection.is_none() {
+            } else {
                 // Choice A: author/non-Note errors precede checked request and
                 // grant refusal; later media/child/contract/endpoint errors
-                // follow. Only this direct unwindowed selected-Note family
-                // changes priority. There is still no Note execution permit.
-                let (program, reservation) =
+                // follow. Native window compilation uses that same admission
+                // before owning Notes. Other windowed formats retain their
+                // refusal boundary. A receipt alone is no execution permit.
+                let (mut program, reservation) =
                     crate::compiler::compile_audio_program_with_note_admission(
                         sequence,
                         compile_request,
                         |graph, notes| {
-                            ledger.reserve_compiled_note_plan(sequence.id, output_id, graph, notes)
+                            let native = sequence.audio_program.note_lanes.iter()
+                                .filter(|lane| !lane.notes.is_empty())
+                                .any(|lane| graph.note_target_processor(&lane.target).is_some_and(|processor| {
+                                    matches!(&processor.definition,
+                                        mondrian_timeline::audio::AudioProcessorDefinitionRef::Clap { .. }
+                                            | mondrian_timeline::audio::AudioProcessorDefinitionRef::Vst3 { .. })
+                                }));
+                            if selection.is_none() || native {
+                                ledger
+                                    .reserve_compiled_note_plan(
+                                        sequence.id,
+                                        output_id,
+                                        graph,
+                                        notes,
+                                    )
+                                    .map(Some)
+                            } else {
+                                Ok(None)
+                            }
                         },
                     )?;
-                note_reservation = reservation;
-                Arc::new(program)
-            } else {
-                let mut program = compile_audio_program(sequence, compile_request)?;
+                note_reservation = reservation.flatten();
                 if let Some(window) = selection {
                     select_program_window(&mut program, window)
                         .map_err(AudioExecutionError::from)?;
                 }
                 Arc::new(program)
             };
-            if depth == 0 {
-                if let Some(closure) = prepared_closure {
-                    closure.validate_musical_references(sequence, sequences)?;
-                    closure.reject_nested_musical_reference()?;
-                } else {
-                    crate::dependency::reject_nested_musical_reference(
-                        sequence, &program, sequences, selection,
-                    )?;
-                }
+            if depth == 0
+                && let Some(closure) = prepared_closure
+            {
+                closure.validate_musical_references(sequence, sequences)?;
             }
-            program.graph().admit_musical_transport(program.musical_time_reference)?;
             // Native Note candidates must be scoped and all targets checked
             // before dependency/factory IO. VST additionally requires Some.
             // Other formats retain their accepted refusal/accounting.
             let admitted_note_reservation = if PreparedAudioPlan::has_native_note_targets(&program)
             {
-                PreparedAudioPlan::validate_admitted_root_note_preparation(&program, contract)?;
-                if depth != 0 || selection.is_some() || prepared_closure.is_some() {
-                    let lane = program
-                        .note_lanes
-                        .iter()
-                        .find(|lane| !lane.notes.is_empty())
-                        .expect("observed nonempty native Note candidate");
-                    return Err(crate::AudioCompileError::NoteExecutionNotSupported {
-                        lane_id: lane.id,
-                        processor_id: lane.target.processor_id,
+                PreparedAudioPlan::validate_admitted_note_preparation(&program, contract)?;
+                Some(match note_reservation.take() {
+                    Some(reservation) => reservation,
+                    None if prepared_closure.is_some() => {
+                        // The frozen Arc is borrowed, not recompiled or cloned
+                        // into another Note owner. Charge its actual retained
+                        // payload and every existing lowering phase before IO.
+                        ledger.reserve_cached_note_plan(sequence.id, &program)?
                     }
-                    .into());
-                }
-                Some(
-                    note_reservation.take().ok_or(AudioRuntimeBuildError::Compile(
-                        crate::AudioCompileError::InvalidPreparedGraph(
-                            "admitted root Note preparation has no original ledger receipt"
-                                .to_owned(),
-                        ),
-                    ))?,
-                )
+                    None => {
+                        return Err(AudioRuntimeBuildError::Compile(
+                            crate::AudioCompileError::InvalidPreparedGraph(
+                                "admitted Note preparation has no original ledger receipt"
+                                    .to_owned(),
+                            ),
+                        ))
+                    }
+                })
             } else {
                 None
             };
             // Carry one receipt through descendants and complete it once with
-            // the actual common Session footprint. Empty/window/precompiled
+            // the actual common Session footprint. Non-native window/precompiled
             // families retain their existing admission and error boundaries.
             let prepared_reservation = if note_reservation.is_some() {
                 note_reservation
@@ -1689,6 +1914,8 @@ impl AudioProgramRuntime {
                             ),
                             None => None,
                         };
+                        // The child program owns its musical reference and receives
+                        // child-local samples. Placement retiming selects its PCM.
                         let runtime = Self::build_inner(
                             child,
                             sequences,
@@ -1749,11 +1976,10 @@ impl AudioProgramRuntime {
                         ledger.reserve_nested_window(sequence.id, output_id, nested_bytes)?;
                         RuntimeSource::Nested(NestedRuntimeSource {
                             runtime: Box::new(runtime),
-                            cache_start: i64::MIN,
+                            cached_samples: None,
                             cache_frames: nested_cache_frames,
                             cache: vec![0.0; cache_samples],
                             channel_layout: child_contract.channel_layout,
-                            next_sample: None,
                             next_epoch: 1,
                             last_demanded_sample: None,
                             ordered_output_frames: Vec::with_capacity(contract.max_block_frames),
@@ -1765,7 +1991,7 @@ impl AudioProgramRuntime {
             let (plan, session_footprint) = if let Some(reservation) = admitted_note_reservation {
                 // This helper consumes the sole local receipt and completes the
                 // original ledger once. Do not run ordinary completion again.
-                let plan = ledger.prepare_admitted_root_notes(
+                let plan = ledger.prepare_admitted_notes(
                     reservation,
                     program,
                     contract,
@@ -1820,6 +2046,7 @@ impl AudioProgramRuntime {
                     entries,
                     cancellation: ExecutionCancellationToken::new(),
                     transport_activity: None,
+                    live_meters: true,
                 },
                 execution_demand,
                 resource_footprint: ledger.footprint.difference(footprint_before),
@@ -2011,7 +2238,6 @@ impl AudioProgramRuntime {
         if cancellation.is_canceled() {
             return Err(crate::AudioNativeOwnerError::Cancelled.into());
         }
-        self.reject_nested_note_execution()?;
         // A retired actual slot must refuse before even Preserve/PollPending.
         if let Some(verifier) = &self.native_installation.verifier {
             let claim = verifier.current_claim().map_err(crate::AudioNativeOwnerError::from)?;
@@ -2019,18 +2245,28 @@ impl AudioProgramRuntime {
         } else if let Some(context) = &self.native_installation.entry_context {
             context.validate(Some(cancellation))?;
         }
+        if self.has_nested_note_inputs()
+            && self.native_installation.verifier.is_none()
+            && self.native_installation.entry_context.is_none()
+        {
+            return Err(crate::AudioProcessorHostError::NoteExecutionRefused(
+                "nested Note score execution requires the installed root owner",
+            )
+            .into());
+        }
         // Unsupported Note entry must refuse before native observation or revoke.
-        self.session.validate_vst3_note_entry(entry)?;
+        self.session.preflight_state_entry(entry)?;
         self.preflight_native_control(true)?;
-        self.enter_state_admitted(entry, cancellation)
+        self.enter_state_preflighted(entry, cancellation)
     }
 
-    fn enter_state_admitted(
+    /// The caller has validated the exact entry before observing native state
+    /// or changing cursor/cache ownership.
+    fn enter_state_preflighted(
         &mut self,
         entry: AudioStateEntry,
         cancellation: &ExecutionCancellationToken,
     ) -> Result<(), AudioExecutionError> {
-        self.session.validate_state_entry(entry)?;
         let context = if let Some(verifier) = &self.native_installation.verifier {
             Some(
                 crate::native_runtime_owner::NativeStateEntryBindingContext {
@@ -2141,8 +2377,8 @@ impl AudioProgramRuntime {
         destination: &mut [f32],
         cancellation: &ExecutionCancellationToken,
     ) -> Result<(), AudioExecutionError> {
-        self.preflight_render_cancellable(request, cancellation)?;
-        self.render_into_admitted_cancellable(request, destination, cancellation)
+        self.preflight_render_cancellable(request, cancellation, None)?;
+        self.render_into_admitted_cancellable(request, destination, cancellation, None)
     }
 
     /// Shared cancellation and whole-root native admission before public-window checks.
@@ -2150,6 +2386,7 @@ impl AudioProgramRuntime {
         &mut self,
         request: AudioRenderRequest,
         cancellation: &ExecutionCancellationToken,
+        sample_loop: Option<mondrian_core::AudioSampleLoop>,
     ) -> Result<(), AudioExecutionError> {
         // A canceled public request must never query a foreign processor. The
         // admitted path retains its own check for cancellation after preflight.
@@ -2160,22 +2397,93 @@ impl AudioProgramRuntime {
         }
         self.session.preflight_transport_activity(request)?;
         self.session.reject_empty_note_request(request)?;
-        self.reject_nested_note_execution()?;
         self.preflight_native_control(false)?;
-        self.session.preflight_note_window(request)
+        self.session.preflight_note_window(request, sample_loop)?;
+        if self.has_nested_note_inputs() {
+            let span = self.session.prospective_note_render(
+                request.start_sample,
+                request.frames,
+                self.session.contract().max_block_frames,
+                false,
+            )?;
+            self.preflight_nested_note_spans(span, false, request.transport_activity, sample_loop)?;
+        }
+        Ok(())
     }
 
-    fn reject_nested_note_execution(&self) -> Result<(), AudioExecutionError> {
-        for source in self.sources.entries.values() {
-            if let RuntimeSource::Nested(nested) = source {
-                if nested.runtime.session.has_notes() {
-                    return Err(crate::AudioProcessorHostError::NoteExecutionRefused(
-                        "nested Note score replay is unsupported",
-                    )
-                    .into());
-                }
-                nested.runtime.reject_nested_note_execution()?;
+    fn has_nested_note_inputs(&self) -> bool {
+        self.sources.entries.values().any(|source| {
+            matches!(source, RuntimeSource::Nested(nested)
+                if nested.runtime.session.has_notes() || nested.runtime.has_nested_note_inputs())
+        })
+    }
+
+    fn preflight_nested_note_spans(
+        &self,
+        parent: crate::render::NoteRenderSpan,
+        parent_will_enter: bool,
+        transport_activity: Option<mondrian_core::TimelineTransportActivity>,
+        sample_loop: Option<mondrian_core::AudioSampleLoop>,
+    ) -> Result<(), AudioExecutionError> {
+        for contribution in self.session.nested_contributions() {
+            let edit = contribution.semantic.edit_id;
+            let Some(RuntimeSource::Nested(nested)) = self.sources.entries.get(&edit) else {
+                return Err(AudioExecutionError::InvalidPreparedSchedule);
+            };
+            if !nested.runtime.session.has_notes() && !nested.runtime.has_nested_note_inputs() {
+                continue;
             }
+            let epoch_start = if parent_will_enter {
+                parent.public_start
+            } else {
+                self.session.execution_epoch_start()
+            };
+            let Some(demand) = self.session.forward_source_demand(
+                contribution,
+                parent,
+                sample_loop,
+                epoch_start,
+            )?
+            else {
+                continue;
+            };
+            if !parent_will_enter
+                && nested.last_demanded_sample.is_some_and(|previous| demand.first < previous)
+            {
+                return Err(AudioExecutionError::UnsupportedNestedStateDirection(edit));
+            }
+            let Some(NestedCacheFill { window: fill, entry }) =
+                nested.plan_cache_fill(demand.first, demand.last, parent_will_enter)?
+            else {
+                continue;
+            };
+            let child = &nested.runtime;
+            if let Some(entry) = entry {
+                child.session.preflight_state_entry(entry)?;
+            } else {
+                child.session.preflight_transport_activity(AudioRenderRequest {
+                    start_sample: fill.start,
+                    frames: nested.cache_frames,
+                    transport_activity,
+                })?;
+            }
+            let frames = usize::try_from(fill.end - fill.start)
+                .map_err(|_| AudioExecutionError::BufferTooLarge)?;
+            let child_span = child.session.prospective_note_render(
+                fill.start,
+                frames,
+                nested.cache_frames,
+                entry.is_some(),
+            )?;
+            child
+                .session
+                .preflight_note_span(child_span, entry.is_some(), demand.sample_loop)?;
+            child.preflight_nested_note_spans(
+                child_span,
+                entry.is_some(),
+                transport_activity,
+                demand.sample_loop,
+            )?;
         }
         Ok(())
     }
@@ -2199,14 +2507,25 @@ impl AudioProgramRuntime {
         request: AudioRenderRequest,
         destination: &mut [f32],
         cancellation: &ExecutionCancellationToken,
+        sample_loop: Option<mondrian_core::AudioSampleLoop>,
+    ) -> Result<(), AudioExecutionError> {
+        self.render_into_admitted_with_meters(request, destination, cancellation, sample_loop, true)
+    }
+
+    pub(crate) fn render_into_admitted_with_meters(
+        &mut self,
+        request: AudioRenderRequest,
+        destination: &mut [f32],
+        cancellation: &ExecutionCancellationToken,
+        sample_loop: Option<mondrian_core::AudioSampleLoop>,
+        live_meters: bool,
     ) -> Result<(), AudioExecutionError> {
         if cancellation.is_canceled() {
             return Err(AudioExecutionError::SourceUnavailable(
                 "audio render generation was canceled before execution".to_owned(),
             ));
         }
-        self.reject_nested_note_execution()?;
-        self.session.preflight_note_window(request)?;
+        self.session.preflight_note_window(request, sample_loop)?;
         self.session.preflight_transport_activity(request)?;
         self.session.preflight_output_shape(request, destination.len())?;
         if self.sources.transport_activity != request.transport_activity {
@@ -2217,11 +2536,14 @@ impl AudioProgramRuntime {
         }
         self.sources.transport_activity = request.transport_activity;
         self.sources.cancellation = cancellation.clone();
-        let result = self.session.render_into_admitted(
+        self.sources.live_meters = live_meters;
+        let result = self.session.render_into_admitted_with_meters(
             &mut self.sources,
             request,
             destination,
             Some(cancellation),
+            sample_loop,
+            live_meters,
         );
         if matches!(result, Err(AudioExecutionError::NativeOwner(_))) {
             self.revoke_native_bindings_recursively();
@@ -2235,6 +2557,7 @@ struct RuntimeSources {
     cancellation: ExecutionCancellationToken,
     // Last supplied call context is also the identity of nested prefetched PCM.
     transport_activity: Option<mondrian_core::TimelineTransportActivity>,
+    live_meters: bool,
 }
 
 impl RuntimeSources {
@@ -2260,16 +2583,28 @@ struct MediaRuntimeSource {
     channel_layout: AudioChannelLayout,
 }
 
+struct NestedCacheFill {
+    window: Range<i64>,
+    entry: Option<AudioStateEntry>,
+}
+
 struct NestedRuntimeSource {
     runtime: Box<AudioProgramRuntime>,
-    cache_start: i64,
+    cached_samples: Option<Range<i64>>,
     cache_frames: usize,
     cache: Vec<f32>,
     channel_layout: AudioChannelLayout,
-    next_sample: Option<i64>,
     next_epoch: u64,
     last_demanded_sample: Option<i64>,
     ordered_output_frames: Vec<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct NestedRenderContext<'a> {
+    cancellation: &'a ExecutionCancellationToken,
+    transport_activity: Option<mondrian_core::TimelineTransportActivity>,
+    sample_loop: Option<mondrian_core::AudioSampleLoop>,
+    live_meters: bool,
 }
 
 impl AudioPcmSource for RuntimeSources {
@@ -2279,6 +2614,36 @@ impl AudioPcmSource for RuntimeSources {
         source_frames: &[i64],
         channel_layout: AudioChannelLayout,
         destination: &mut [f32],
+    ) -> Result<(), AudioExecutionError> {
+        self.read_source(edit, source_frames, channel_layout, destination, None)
+    }
+
+    fn read_looped_indexed_interleaved(
+        &mut self,
+        edit: AudioComponentEditId,
+        source_frames: &[i64],
+        channel_layout: AudioChannelLayout,
+        destination: &mut [f32],
+        range: mondrian_core::AudioSampleLoop,
+    ) -> Result<(), AudioExecutionError> {
+        self.read_source(
+            edit,
+            source_frames,
+            channel_layout,
+            destination,
+            Some(range),
+        )
+    }
+}
+
+impl RuntimeSources {
+    fn read_source(
+        &mut self,
+        edit: AudioComponentEditId,
+        source_frames: &[i64],
+        channel_layout: AudioChannelLayout,
+        destination: &mut [f32],
+        sample_loop: Option<mondrian_core::AudioSampleLoop>,
     ) -> Result<(), AudioExecutionError> {
         let channels = channel_layout.channel_count();
         let expected_samples = source_frames
@@ -2295,6 +2660,9 @@ impl AudioPcmSource for RuntimeSources {
         })?;
         match source {
             RuntimeSource::Media(media) => {
+                if sample_loop.is_some() {
+                    return Err(AudioExecutionError::InvalidPreparedSchedule);
+                }
                 media.read_indexed(source_frames, channel_layout, destination, &cancellation)
             }
             RuntimeSource::Nested(nested) => nested.read_indexed(
@@ -2302,8 +2670,12 @@ impl AudioPcmSource for RuntimeSources {
                 source_frames,
                 channel_layout,
                 destination,
-                &cancellation,
-                self.transport_activity,
+                NestedRenderContext {
+                    cancellation: &cancellation,
+                    transport_activity: self.transport_activity,
+                    sample_loop,
+                    live_meters: self.live_meters,
+                },
             ),
         }
     }
@@ -2326,8 +2698,11 @@ impl MediaRuntimeSource {
         let channels = channel_layout.channel_count();
         let cache_frames_i64 =
             i64::try_from(self.cache_frames).map_err(|_| AudioExecutionError::BufferTooLarge)?;
-        for (output_frame, source_frame) in source_frames.iter().copied().enumerate() {
+        let mut output_frame = 0;
+        while output_frame < source_frames.len() {
+            let source_frame = source_frames[output_frame];
             if source_frame < 0 {
+                output_frame += 1;
                 continue;
             }
             let cache_start = match self.cache_start.filter(|start| {
@@ -2353,14 +2728,19 @@ impl MediaRuntimeSource {
                     start
                 }
             };
-            copy_interleaved_frame(
+            let offset = usize::try_from(source_frame - cache_start)
+                .map_err(|_| AudioExecutionError::BufferTooLarge)?;
+            let frames =
+                consecutive_frames(&source_frames[output_frame..], self.cache_frames - offset);
+            copy_interleaved_frames(
                 &self.cache,
-                usize::try_from(source_frame - cache_start)
-                    .map_err(|_| AudioExecutionError::BufferTooLarge)?,
+                offset,
                 destination,
                 output_frame,
                 channels,
+                frames,
             )?;
+            output_frame += frames;
         }
         Ok(())
     }
@@ -2368,8 +2748,7 @@ impl MediaRuntimeSource {
 
 impl NestedRuntimeSource {
     fn begin_continuity(&mut self) {
-        self.cache_start = i64::MIN;
-        self.next_sample = None;
+        self.cached_samples = None;
         self.last_demanded_sample = None;
     }
 
@@ -2379,8 +2758,7 @@ impl NestedRuntimeSource {
         source_frames: &[i64],
         channel_layout: AudioChannelLayout,
         destination: &mut [f32],
-        cancellation: &ExecutionCancellationToken,
-        transport_activity: Option<mondrian_core::TimelineTransportActivity>,
+        context: NestedRenderContext<'_>,
     ) -> Result<(), AudioExecutionError> {
         if channel_layout != self.channel_layout {
             return Err(AudioExecutionError::SourceUnavailable(format!(
@@ -2389,155 +2767,245 @@ impl NestedRuntimeSource {
             )));
         }
         let channels = channel_layout.channel_count();
-        self.validate_demand_order(edit, source_frames)?;
         if source_frames.len() > self.ordered_output_frames.capacity() {
             return Err(AudioExecutionError::BlockTooLarge);
         }
-        self.ordered_output_frames.clear();
-        self.ordered_output_frames.extend(source_frames.iter().enumerate().filter_map(
-            |(output_frame, source_frame)| (*source_frame >= 0).then_some(output_frame),
-        ));
-        self.ordered_output_frames
-            .sort_unstable_by_key(|output_frame| source_frames[*output_frame]);
+        // Validate the entire request before advancing child DSP. Silence
+        // outside the clip (-1) does not move the child clock.
+        let mut demand = source_frames.iter().copied().filter(|sample| *sample >= 0);
+        let Some(first) = demand.clone().next() else {
+            return Ok(());
+        };
+        let forward = demand.clone().is_sorted();
+        if self.runtime.requires_state_entry()
+            && (!forward || self.last_demanded_sample.is_some_and(|last| first < last))
+        {
+            return Err(AudioExecutionError::UnsupportedNestedStateDirection(edit));
+        }
 
-        for order_index in 0..self.ordered_output_frames.len() {
-            let output_frame = self.ordered_output_frames[order_index];
-            let source_frame = source_frames[output_frame];
-            self.ensure_cached(source_frame, cancellation, transport_activity)?;
-            copy_interleaved_frame(
+        // Only non-monotonic stateless reads need an index permutation.
+        if !forward {
+            self.ordered_output_frames.clear();
+            self.ordered_output_frames.extend(
+                source_frames
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(output, &sample)| (sample >= 0).then_some(output)),
+            );
+            self.ordered_output_frames.sort_unstable_by_key(|&output| source_frames[output]);
+        }
+        let count = if forward {
+            source_frames.len()
+        } else {
+            self.ordered_output_frames.len()
+        };
+        let mut index = 0;
+        while index < count {
+            let output = if forward {
+                index
+            } else {
+                self.ordered_output_frames[index]
+            };
+            let sample = source_frames[output];
+            if sample < 0 {
+                index += 1;
+                continue;
+            }
+            if !self.cached_samples.as_ref().is_some_and(|range| range.contains(&sample)) {
+                self.ensure_cached(sample, context)?;
+            }
+            let cached = self
+                .cached_samples
+                .as_ref()
+                .ok_or(AudioExecutionError::InvalidPreparedSchedule)?;
+            // Copy consecutive frames together, stopping at the first repeat,
+            // skip or cache boundary. A permutation must scatter one at a time.
+            let frames = if forward {
+                consecutive_frames(&source_frames[index..], (cached.end - sample) as usize)
+            } else {
+                1
+            };
+            copy_interleaved_frames(
                 &self.cache,
-                usize::try_from(source_frame - self.cache_start)
+                usize::try_from(sample - cached.start)
                     .map_err(|_| AudioExecutionError::BufferTooLarge)?,
                 destination,
-                output_frame,
+                output,
                 channels,
+                frames,
             )?;
+            index += frames;
         }
-        if let Some(last_demanded_sample) =
-            source_frames.iter().rev().copied().find(|sample| *sample >= 0)
-        {
-            self.last_demanded_sample = Some(last_demanded_sample);
-        }
+        self.last_demanded_sample = demand.next_back();
         Ok(())
     }
 
-    fn validate_demand_order(
+    /// One stateful child occurrence only renders forward, so the union
+    /// of outstanding fills is contiguous until its next parent entry.
+    fn plan_cache_fill(
         &self,
-        edit: AudioComponentEditId,
-        source_frames: &[i64],
-    ) -> Result<(), AudioExecutionError> {
-        if !self.runtime.requires_state_entry() {
-            return Ok(());
+        first: i64,
+        last: i64,
+        after_parent_entry: bool,
+    ) -> Result<Option<NestedCacheFill>, AudioExecutionError> {
+        let cached = if after_parent_entry {
+            None
+        } else {
+            self.cached_samples.as_ref()
+        };
+        if cached.is_some_and(|cached| cached.contains(&first) && cached.contains(&last)) {
+            return Ok(None);
         }
-        let mut previous = self.last_demanded_sample;
-        for sample in source_frames.iter().copied().filter(|sample| *sample >= 0) {
-            if previous.is_some_and(|previous| sample < previous) {
-                return Err(AudioExecutionError::UnsupportedNestedStateDirection(edit));
-            }
-            previous = Some(sample);
-        }
-        Ok(())
+        let stateful = self.runtime.requires_state_entry();
+        let continuation = cached.filter(|cached| stateful && first >= cached.start);
+        let start = continuation.map_or(first, |cached| cached.end);
+        let frames =
+            i64::try_from(self.cache_frames).map_err(|_| AudioExecutionError::BufferTooLarge)?;
+        let window = nested_cache_fill(start, last, frames)?;
+        let entry = if stateful && continuation.is_none() {
+            self.next_epoch
+                .checked_add(1)
+                .ok_or(AudioExecutionError::ContinuityEpochExhausted)?;
+            Some(AudioStateEntry {
+                epoch: AudioContinuityEpoch::new(self.next_epoch),
+                start_sample: start,
+            })
+        } else {
+            None
+        };
+        Ok(Some(NestedCacheFill { window, entry }))
     }
 
     fn ensure_cached(
         &mut self,
         source_frame: i64,
-        cancellation: &ExecutionCancellationToken,
-        transport_activity: Option<mondrian_core::TimelineTransportActivity>,
+        context: NestedRenderContext<'_>,
     ) -> Result<(), AudioExecutionError> {
-        let cache_frames_i64 =
-            i64::try_from(self.cache_frames).map_err(|_| AudioExecutionError::BufferTooLarge)?;
-        let cache_end = self.cache_start.checked_add(cache_frames_i64).unwrap_or(i64::MAX);
-        if source_frame >= self.cache_start && source_frame < cache_end {
+        let Some(NestedCacheFill { window, entry }) =
+            self.plan_cache_fill(source_frame, source_frame, false)?
+        else {
             return Ok(());
+        };
+        if let Some(entry) = entry {
+            self.enter_child(entry, context.cancellation)?;
         }
-
-        if !self.runtime.requires_state_entry() {
-            return self.render_cache(source_frame, cancellation, transport_activity);
-        }
-
-        match self.next_sample {
-            Some(next_sample) if source_frame >= next_sample => {}
-            Some(_) | None => self.enter_child(source_frame, cancellation)?,
-        }
-        while self.next_sample.is_some_and(|next_sample| source_frame >= next_sample) {
-            let start_sample =
-                self.next_sample.ok_or(AudioExecutionError::InvalidPreparedSchedule)?;
-            self.render_cache(start_sample, cancellation, transport_activity)?;
+        let frames = self.cache_frames as i64;
+        let mut start = window.start;
+        while start < window.end {
+            // The whole fill extent was checked before any entry or DSP.
+            let end = start + frames;
+            self.render_cache(start..end, context)?;
+            start = end;
         }
         Ok(())
     }
 
     fn enter_child(
         &mut self,
-        start_sample: i64,
+        entry: AudioStateEntry,
         cancellation: &ExecutionCancellationToken,
     ) -> Result<(), AudioExecutionError> {
-        let epoch = AudioContinuityEpoch::new(self.next_epoch);
+        self.runtime.session.preflight_state_entry(entry)?;
         self.next_epoch = self
             .next_epoch
             .checked_add(1)
             .ok_or(AudioExecutionError::ContinuityEpochExhausted)?;
-        self.cache_start = i64::MIN;
-        self.next_sample = None;
-        self.runtime
-            .enter_state_admitted(AudioStateEntry { epoch, start_sample }, cancellation)?;
-        self.next_sample = Some(start_sample);
-        Ok(())
+        self.cached_samples = None;
+        self.runtime.enter_state_preflighted(entry, cancellation)
     }
 
     fn render_cache(
         &mut self,
-        start_sample: i64,
-        cancellation: &ExecutionCancellationToken,
-        transport_activity: Option<mondrian_core::TimelineTransportActivity>,
+        window: Range<i64>,
+        context: NestedRenderContext<'_>,
     ) -> Result<(), AudioExecutionError> {
-        self.cache_start = i64::MIN;
+        self.cached_samples = None;
         self.cache.fill(0.0);
-        let result = self.runtime.render_into_admitted_cancellable(
+        self.runtime.render_into_admitted_with_meters(
             AudioRenderRequest {
-                transport_activity,
-                start_sample,
+                transport_activity: context.transport_activity,
+                start_sample: window.start,
                 frames: self.cache_frames,
             },
             &mut self.cache,
-            cancellation,
-        );
-        if let Err(error) = result {
-            self.next_sample = None;
-            return Err(error);
-        }
-        self.cache_start = start_sample;
-        if self.runtime.requires_state_entry() {
-            self.next_sample = Some(
-                start_sample
-                    .checked_add(
-                        i64::try_from(self.cache_frames)
-                            .map_err(|_| AudioExecutionError::BufferTooLarge)?,
-                    )
-                    .ok_or(AudioExecutionError::BufferTooLarge)?,
-            );
-        }
+            context.cancellation,
+            context.sample_loop,
+            context.live_meters,
+        )?;
+        self.cached_samples = Some(window);
         Ok(())
     }
 }
 
-fn copy_interleaved_frame(
+/// Full child blocks from the current DSP frontier through the demanded sample.
+fn nested_cache_fill(
+    start: i64,
+    demanded: i64,
+    block_frames: i64,
+) -> Result<Range<i64>, AudioExecutionError> {
+    // Nested sources skip negative positions before requesting a cache fill.
+    debug_assert!(start >= 0 && start <= demanded && block_frames > 0);
+    let offset = demanded - start;
+    let end = demanded
+        .checked_add(block_frames - offset % block_frames)
+        .ok_or(AudioExecutionError::BufferTooLarge)?;
+    Ok(start..end)
+}
+
+#[cfg(test)]
+#[test]
+fn nested_cache_fill_checks_entire_block_before_dsp() {
+    let block = 13;
+    let start = 29;
+    for offset in [0, block - 1, block, 3 * block - 1, 3 * block] {
+        let demanded = start + offset;
+        let expected_end = start + (offset / block + 1) * block;
+        assert_eq!(
+            nested_cache_fill(start, demanded, block).unwrap(),
+            start..expected_end
+        );
+    }
+    let start = i64::MAX - block;
+    assert_eq!(
+        nested_cache_fill(start, i64::MAX - 1, block).unwrap(),
+        start..i64::MAX
+    );
+    assert!(matches!(
+        nested_cache_fill(start, i64::MAX, block),
+        Err(AudioExecutionError::BufferTooLarge)
+    ));
+}
+
+/// The first index is already in the cache. Never span a refill, silence,
+/// repeated index or gap, even at the end of the sample coordinate range.
+fn consecutive_frames(indices: &[i64], available: usize) -> usize {
+    let limit = indices.len().min(available);
+    debug_assert!(limit > 0 && indices[0] >= 0);
+    let mut frames = 1;
+    while frames < limit && indices[0].checked_add(frames as i64) == Some(indices[frames]) {
+        frames += 1;
+    }
+    frames
+}
+
+fn copy_interleaved_frames(
     source: &[f32],
     source_frame: usize,
     destination: &mut [f32],
     destination_frame: usize,
     channels: usize,
+    frames: usize,
 ) -> Result<(), AudioExecutionError> {
+    let samples = frames.checked_mul(channels).ok_or(AudioExecutionError::BufferTooLarge)?;
     let source_start =
         source_frame.checked_mul(channels).ok_or(AudioExecutionError::BufferTooLarge)?;
     let source_end =
-        source_start.checked_add(channels).ok_or(AudioExecutionError::BufferTooLarge)?;
+        source_start.checked_add(samples).ok_or(AudioExecutionError::BufferTooLarge)?;
     let destination_start = destination_frame
         .checked_mul(channels)
         .ok_or(AudioExecutionError::BufferTooLarge)?;
     let destination_end = destination_start
-        .checked_add(channels)
+        .checked_add(samples)
         .ok_or(AudioExecutionError::BufferTooLarge)?;
     let source = source.get(source_start..source_end).ok_or_else(|| {
         AudioExecutionError::SourceUnavailable("audio source cache extent is invalid".to_owned())
@@ -2574,7 +3042,7 @@ pub enum AudioRuntimeBuildError {
     /// A complete local allocation union could not be admitted.
     #[error(transparent)]
     ResourceOwner(#[from] crate::NativeHostLedgerError),
-    /// A selected musical reference requires unsupported nested transport.
+    /// The selected Audio Program dependency closure failed validation.
     #[error(transparent)]
     Dependency(#[from] crate::AudioDependencyError),
     /// Authoring-to-execution compile failure.

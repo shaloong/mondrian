@@ -156,11 +156,11 @@ fn canonical_meter(clap: bool) {
                 ..test_render_contract()
             };
             let mut sequence = Sequence::new("actual native constant meter Scope");
-            sequence.audio_program.musical_time_reference = Some(
+            sequence.audio_program.set_constant_musical_time_reference(Some(
                 MusicalTimeReference::new(time(2), TimelineTime::new(3, 4).unwrap())
                     .unwrap()
                     .with_time_signature(Some(MusicalTimeSignature::new(7, 8).unwrap())),
-            );
+            ));
             let mut clip = Clip::new(AssetId::new(), time(0), time(boundary_floor + 64)).unwrap();
             clip.set_constant_source_time_map(time(5), TimeScale::new(3, 2).unwrap())
                 .unwrap();

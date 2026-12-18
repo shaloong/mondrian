@@ -952,6 +952,25 @@ impl EffectExecutionEnvelope {
         backend: EffectProcessingBackend,
         available_precision: EffectWorkingPrecision,
     ) -> Result<(), EffectExecutionAdmissionError> {
+        self.admit_execution_mode(backend, available_precision)?;
+        if self.requires_continuity_session() {
+            return Err(EffectExecutionAdmissionError::ContinuitySessionRequired);
+        }
+        self.admit_current_frame_input()
+    }
+
+    /// Whether this graph needs ordered state or continuity-owned resources.
+    pub fn requires_continuity_session(&self) -> bool {
+        let aggregate = self.aggregate();
+        aggregate.state_model != EffectStateModel::Stateless
+            || aggregate.resource_lifetime == EffectResourceLifetime::ContinuitySession
+    }
+
+    pub(crate) fn admit_execution_mode(
+        &self,
+        backend: EffectProcessingBackend,
+        available_precision: EffectWorkingPrecision,
+    ) -> Result<(), EffectExecutionAdmissionError> {
         for (stage_index, contract) in self.stages().iter().copied().enumerate() {
             if !contract.execution_modes.contains(backend, available_precision) {
                 return Err(EffectExecutionAdmissionError::ExecutionModeNotAdmitted {
@@ -962,15 +981,14 @@ impl EffectExecutionEnvelope {
                 });
             }
         }
-        let aggregate = self.aggregate();
-        if aggregate.state_model != EffectStateModel::Stateless
-            || aggregate.resource_lifetime == EffectResourceLifetime::ContinuitySession
-        {
-            return Err(EffectExecutionAdmissionError::ContinuitySessionRequired);
-        }
-        if aggregate.temporal_input != EffectTemporalInputExtent::CURRENT_FRAME {
+        Ok(())
+    }
+
+    pub(crate) fn admit_current_frame_input(&self) -> Result<(), EffectExecutionAdmissionError> {
+        let temporal_input = self.aggregate().temporal_input;
+        if temporal_input != EffectTemporalInputExtent::CURRENT_FRAME {
             return Err(EffectExecutionAdmissionError::TemporalInputRequired {
-                extent: aggregate.temporal_input,
+                extent: temporal_input,
             });
         }
         Ok(())

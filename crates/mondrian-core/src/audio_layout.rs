@@ -164,6 +164,8 @@ pub struct AudioSpeakerSet(u64);
 
 impl AudioSpeakerSet {
     const STEREO_BITS: u64 = (1 << 0) | (1 << 1);
+    const FRONT_3_0_BITS: u64 = Self::STEREO_BITS | (1 << 2);
+    const FRONT_3_1_BITS: u64 = Self::FRONT_3_0_BITS | (1 << 3);
     const SURROUND_5_1_SIDE_BITS: u64 =
         Self::STEREO_BITS | (1 << 2) | (1 << 3) | (1 << 9) | (1 << 10);
     const SURROUND_5_1_BACK_BITS: u64 =
@@ -205,6 +207,20 @@ impl AudioSpeakerSet {
     /// Iterate positions in the canonical interleaving order.
     pub fn positions(self) -> impl Iterator<Item = AudioChannelPosition> {
         SPEAKER_POSITIONS.into_iter().filter(move |position| self.contains(*position))
+    }
+
+    /// Canonical positional bits for fixed-width internal transport.
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
+
+    /// Restore a non-empty set containing only known positional bits.
+    pub fn from_bits(bits: u64) -> Option<Self> {
+        let known = SPEAKER_POSITIONS
+            .into_iter()
+            .filter_map(AudioChannelPosition::speaker_bit)
+            .fold(0, |mask, bit| mask | bit);
+        (bits != 0 && bits & !known == 0).then_some(Self(bits))
     }
 
     const fn from_valid_bits(bits: u64) -> Self {
@@ -294,6 +310,14 @@ impl AudioChannelLayout {
     /// Front-left and front-right.
     pub const Stereo: Self = Self::Speakers(AudioSpeakerSet::from_valid_bits(
         AudioSpeakerSet::STEREO_BITS,
+    ));
+    /// Front-left, front-right, and front-center.
+    pub const Front30: Self = Self::Speakers(AudioSpeakerSet::from_valid_bits(
+        AudioSpeakerSet::FRONT_3_0_BITS,
+    ));
+    /// Front-left, front-right, front-center, and LFE.
+    pub const Front31: Self = Self::Speakers(AudioSpeakerSet::from_valid_bits(
+        AudioSpeakerSet::FRONT_3_1_BITS,
     ));
     /// Left, right, center, LFE, side-left, side-right.
     pub const Surround51Side: Self = Self::Speakers(AudioSpeakerSet::from_valid_bits(

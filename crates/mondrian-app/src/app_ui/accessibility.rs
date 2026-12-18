@@ -393,7 +393,7 @@ impl MacAccessibility {
                 _ => return false,
             }
         }
-        if !runtime.focus_accessibility_widget(window, router, root, widget_id, dispatch) {
+        if !runtime.focus_native_widget(window, router, root, widget_id, dispatch) {
             return false;
         }
         match request.action {

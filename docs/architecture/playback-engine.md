@@ -493,6 +493,16 @@ endpoint uncertainties still hand off fail-closed. A reprime must therefore
 pass the normal phase-aligned handoff gate instead of reusing callback
 consumption accumulated against an old anchor.
 
+WASAPI observations carry the signed difference between device position and
+its correlated monotonic timestamp. The Engine compares the two observations
+it actually received, which can span several device callbacks. A negative
+correlation change contributes only to the regression bound. A positive change
+contributes only to the advance bound. The existing uncertainty policy limits
+either change. The per-observation error still covers query and sample
+quantization, and portable outputs without correlated device positions use
+their existing callback uncertainty. Native control holds use the same
+comparison.
+
 ### Master selection
 
 - A healthy audio stream with reliable consumed-sample evidence selects Audio
@@ -3003,10 +3013,10 @@ and OS memory remain separate coverage; this is not whole-process physical peak
 or realtime acceptance. A persisted-frame cache and Viewer may conservatively
 charge shared storage under their own grants while both retain it.
 
-### Decoder-proved native picture reuse
+### Decoder-proved picture reuse
 
 The App Frame Store adapter may serve another exact source target from a resident
-native picture only when the complete physical decode and presentation contract
+CPU or native picture only when the complete physical decode and presentation contract
 is unchanged. Media retains the concrete stream origin, time base and field
 selection scale. Covering and strict-predecessor targets use the same exact
 projection as decoder selection. Interior reuse requires an observed successor
@@ -3019,4 +3029,5 @@ returns the original payload and allocation lease, touches its existing LRU entr
 and protects that allocation for the new current demand. It creates no alias
 entry, pixel transfer or additional decoder resource charge. The App rebinds the
 complete request identity and temporal receipt using the existing media identity
-function; the native surface and its original decode provenance remain shared.
+function. The decoded pixels or native surface remain shared, including any lazy
+working-color materialization of the CPU source.

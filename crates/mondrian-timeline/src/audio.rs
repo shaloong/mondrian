@@ -10,7 +10,7 @@ use mondrian_core::{
     AudioProcessingScopeId, AudioProcessorInstanceId, AudioRoleId, AudioRouteId,
     AudioSourceComponentId, AudioTransitionId, AuthoringFootprint, AuthoringFootprintCollector,
     AuthoringFootprintError, AuthoringList, AuthoringMap, AutomationSegmentInterpolation, ClipId,
-    ExactAutomationCurve, MixBusId, MusicalTimeReference, ParameterCacheImpact, ParameterId,
+    ExactAutomationCurve, MixBusId, MusicalTimeline, ParameterCacheImpact, ParameterId,
     ParameterInterpolation, ParameterInvalidValuePolicy, ParameterNumericContract,
     ParameterNumericRange, ParameterSchema, ParameterUnit, ProgramOutputId, PropertyValue,
     PropertyValueType, TimelineTime, TimelineTimeRange, TrackId,
@@ -190,6 +190,14 @@ pub fn lookahead_limiter_release_parameter_schema() -> ParameterSchema {
     )
 }
 
+/// A CLAP configuration offered by a particular installed binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClapAudioPortConfigurationSelection {
+    pub id: u32,
+    pub binary_sha256: [u8; 32],
+}
+
 /// A persistent reference to one processor definition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -214,6 +222,9 @@ pub enum AudioProcessorDefinitionRef {
     Clap {
         plugin_id: String,
         schema_version: u32,
+        /// Inactive audio-ports-config preset, scoped to this exact binary.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio_port_config: Option<u32>,
         /// Exact installed binary revision captured when the author inserted it.
         /// An unbound definition uses an explicit `null` until rebind.
         /// The field must be present in every canonical definition.
@@ -438,6 +449,13 @@ impl AudioProcessorInstance {
     }
 
     fn validate(&self) -> Result<(), AudioAuthoringError> {
+        if let AudioProcessorDefinitionRef::Clap {
+            audio_port_config: Some(id), binary_sha256, ..
+        } = &self.definition
+            && (*id == u32::MAX || binary_sha256.is_none())
+        {
+            return Err(AudioAuthoringError::InvalidClapAudioPortConfiguration);
+        }
         if matches!(
             &self.definition,
             AudioProcessorDefinitionRef::Vst3 { binary_sha256: Some(hash), .. }
@@ -989,6 +1007,145 @@ pub struct AudioNote {
     pub on_velocity: f64,
     /// Plain note-off velocity in [0, 1].
     pub off_velocity: f64,
+    /// Optional per-voice pressure in [0, 1] applied at each effective onset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_pressure: Option<f64>,
+    /// Step changes strictly inside the note, ordered by their note-relative offsets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_points: Option<AuthoringList<AudioNoteExpressionPoint>>,
+    /// Optional initial tuning relative to the key, in equal-tempered semitones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_tuning: Option<f64>,
+    /// Relative tuning changes, measured in semitones, strictly inside the note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tuning_points: Option<AuthoringList<AudioNoteExpressionPoint>>,
+    /// Step curves of plain-value deltas, keyed by this note target's parameters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameter_modulations: Option<AuthoringList<AudioNoteParameterModulation>>,
+}
+
+/// The unit and meaning of a per-note expression value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AudioNoteExpressionKind {
+    /// Normalized note pressure.
+    Pressure,
+    /// Equal-tempered semitones relative to the note key.
+    Tuning,
+}
+
+impl AudioNoteExpressionKind {
+    /// Stable expression order for simultaneous values delivered to one voice.
+    pub const ALL: [Self; 2] = [Self::Pressure, Self::Tuning];
+
+    /// Validate the finite domain in the kind's own units.
+    pub fn accepts(self, value: f64) -> bool {
+        match self {
+            Self::Pressure => (0.0..=1.0).contains(&value),
+            Self::Tuning => (-120.0..=120.0).contains(&value),
+        }
+    }
+}
+
+impl AudioNote {
+    /// Initial value and authored steps for one expression.
+    pub fn expression(
+        &self,
+        kind: AudioNoteExpressionKind,
+    ) -> (
+        Option<f64>,
+        Option<&AuthoringList<AudioNoteExpressionPoint>>,
+    ) {
+        match kind {
+            AudioNoteExpressionKind::Pressure => {
+                (self.initial_pressure, self.pressure_points.as_ref())
+            }
+            AudioNoteExpressionKind::Tuning => (self.initial_tuning, self.tuning_points.as_ref()),
+        }
+    }
+
+    fn expressions_valid(&self) -> bool {
+        AudioNoteExpressionKind::ALL.into_iter().all(|kind| {
+            let (initial, points) = self.expression(kind);
+            initial.is_none_or(|value| kind.accepts(value))
+                && points.is_none_or(|points| {
+                    let mut previous = TimelineTime::ZERO;
+                    points.iter().all(|point| {
+                        let valid = previous < point.offset
+                            && self
+                                .start
+                                .checked_add(point.offset)
+                                .is_ok_and(|time| time < self.end)
+                            && kind.accepts(point.value);
+                        previous = point.offset;
+                        valid
+                    })
+                })
+        })
+    }
+
+    fn parameter_modulations_valid(&self, processor: &AudioProcessorInstance) -> bool {
+        let Some(curves) = &self.parameter_modulations else {
+            return true;
+        };
+        let mut targets = BTreeSet::new();
+        curves.iter().all(|curve| {
+            if !processor.parameters.contains_key(&curve.parameter)
+                || !targets.insert(&curve.parameter)
+                || curve.points.is_empty()
+            {
+                return false;
+            }
+            let mut previous = None;
+            curve.points.iter().all(|point| {
+                let valid = point.offset >= TimelineTime::ZERO
+                    && previous.is_none_or(|offset| offset < point.offset)
+                    && self.start.checked_add(point.offset).is_ok_and(|time| time < self.end)
+                    && point.value.is_finite();
+                previous = Some(point.offset);
+                valid
+            })
+        })
+    }
+}
+
+/// One note-local curve for a stable parameter of the note's target processor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioNoteParameterModulation {
+    /// Canonical parameter identity, resolved to a lane during preparation.
+    pub parameter: ParameterId,
+    /// Finite, signed plain-value deltas at strictly increasing offsets.
+    /// Offset zero is allowed. Before the first point there is no modulation.
+    pub points: AuthoringList<AudioNoteExpressionPoint>,
+}
+
+impl AuthoringFootprint for AudioNoteParameterModulation {
+    fn collect_authoring_footprint(
+        &self,
+        collector: &mut AuthoringFootprintCollector,
+    ) -> Result<(), AuthoringFootprintError> {
+        collector.collect(&self.parameter)?;
+        collector.collect(&self.points)
+    }
+}
+
+/// One exact value change in the lifetime of its owning note.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioNoteExpressionPoint {
+    /// Exact offset measured from the authored note start.
+    pub offset: TimelineTime,
+    /// Expression value in the owning curve's units.
+    pub value: f64,
+}
+
+impl AuthoringFootprint for AudioNoteExpressionPoint {
+    fn collect_authoring_footprint(
+        &self,
+        _collector: &mut AuthoringFootprintCollector,
+    ) -> Result<(), AuthoringFootprintError> {
+        Ok(())
+    }
 }
 
 /// Versioned finite score lane retained by the canonical AudioProgram.
@@ -1022,7 +1179,7 @@ impl AuthoringFootprint for AudioNoteTarget {
 impl AuthoringFootprint for AudioNote {
     fn collect_authoring_footprint(
         &self,
-        _collector: &mut AuthoringFootprintCollector,
+        collector: &mut AuthoringFootprintCollector,
     ) -> Result<(), AuthoringFootprintError> {
         let Self {
             id: _,
@@ -1032,8 +1189,15 @@ impl AuthoringFootprint for AudioNote {
             key: _,
             on_velocity: _,
             off_velocity: _,
+            initial_pressure: _,
+            pressure_points,
+            initial_tuning: _,
+            tuning_points,
+            parameter_modulations,
         } = self;
-        Ok(())
+        collector.collect(pressure_points)?;
+        collector.collect(tuning_points)?;
+        collector.collect(parameter_modulations)
     }
 }
 
@@ -1045,6 +1209,46 @@ impl AuthoringFootprint for AudioNoteLane {
         let Self { schema_version: _, id: _, target, notes } = self;
         collector.collect(target)?;
         collector.collect(notes)
+    }
+}
+
+/// Explicit generated Note connection within the Sequence's Audio DAG.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioProcessorNoteRoute {
+    /// Stable identity in the same namespace as audio and sidechain routes.
+    pub id: AudioRouteId,
+    /// Unique Track or Bus rack processor supplying the events.
+    pub source_id: AudioProcessorInstanceId,
+    /// Definition-owned output port key.
+    pub output_port_key: String,
+    /// Unique destination channel-rack processor.
+    pub target_id: AudioProcessorInstanceId,
+    /// Definition-owned input port key.
+    pub input_port_key: String,
+    /// Whether the route contributes to execution.
+    pub enabled: bool,
+}
+
+fn note_routes_are_empty(routes: &AuthoringList<AudioProcessorNoteRoute>) -> bool {
+    routes.is_empty()
+}
+
+impl AuthoringFootprint for AudioProcessorNoteRoute {
+    fn collect_authoring_footprint(
+        &self,
+        collector: &mut AuthoringFootprintCollector,
+    ) -> Result<(), AuthoringFootprintError> {
+        let Self {
+            id: _,
+            source_id: _,
+            output_port_key,
+            target_id: _,
+            input_port_key,
+            enabled: _,
+        } = self;
+        collector.collect(output_port_key)?;
+        collector.collect(input_port_key)
     }
 }
 
@@ -1068,12 +1272,34 @@ pub struct AudioProgram {
     /// Explicit typed processor auxiliary-input Routes.
     #[serde(default)]
     pub sidechain_routes: AuthoringList<AudioProcessorSidechainRoute>,
+    /// Generated Note connections between channel-rack processors.
+    #[serde(default, skip_serializing_if = "note_routes_are_empty")]
+    pub note_routes: AuthoringList<AudioProcessorNoteRoute>,
     /// Exact authored score, preserved even when note execution is unsupported.
     #[serde(default, skip_serializing_if = "note_lanes_are_empty")]
     pub note_lanes: AuthoringList<AudioNoteLane>,
-    /// Optional constant musical reference in the owning Sequence's seconds domain.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub musical_time_reference: Option<MusicalTimeReference>,
+    /// Optional musical timeline in the owning Sequence's seconds domain.
+    #[serde(
+        default,
+        rename = "musical_time_reference",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub musical_timeline: Option<MusicalTimeline>,
+}
+
+impl AudioProgram {
+    /// Read the reference of a constant musical timeline.
+    pub fn musical_time_reference(&self) -> Option<mondrian_core::MusicalTimeReference> {
+        self.musical_timeline.as_ref().and_then(MusicalTimeline::constant_reference)
+    }
+
+    /// Replace the complete musical timeline with a constant reference or clear it.
+    pub fn set_constant_musical_time_reference(
+        &mut self,
+        reference: Option<mondrian_core::MusicalTimeReference>,
+    ) {
+        self.musical_timeline = reference.map(MusicalTimeline::from);
+    }
 }
 
 impl AuthoringFootprint for AudioProcessorDefinitionRef {
@@ -1433,8 +1659,9 @@ impl AuthoringFootprint for AudioProgram {
             outputs,
             routes,
             sidechain_routes,
+            note_routes,
             note_lanes,
-            musical_time_reference,
+            musical_timeline,
         } = self;
         collector.collect(processing_scopes)?;
         collector.collect(transitions)?;
@@ -1443,8 +1670,9 @@ impl AuthoringFootprint for AudioProgram {
         collector.collect(outputs)?;
         collector.collect(routes)?;
         collector.collect(sidechain_routes)?;
+        collector.collect(note_routes)?;
         collector.collect(note_lanes)?;
-        collector.collect(musical_time_reference)
+        collector.collect(musical_timeline)
     }
 }
 
@@ -1502,8 +1730,9 @@ impl AudioProgram {
             outputs: AuthoringList::from(vec![output]),
             routes: AuthoringList::from(routes),
             sidechain_routes: AuthoringList::new(),
+            note_routes: AuthoringList::new(),
             note_lanes: AuthoringList::new(),
-            musical_time_reference: None,
+            musical_timeline: None,
         }
     }
 
@@ -1529,36 +1758,46 @@ impl AudioProgram {
                 {
                     return Err(AudioAuthoringError::InvalidProcessorOutputKey);
                 }
-                for (owner, strip) in
-                    self.track_channels
-                        .iter()
-                        .map(|(id, channel)| {
-                            (
-                                AudioChannelStripOwner::Track { track_id: *id },
-                                &channel.strip,
-                            )
-                        })
-                        .chain(self.buses.iter().map(|bus| {
-                            (AudioChannelStripOwner::Bus { bus_id: bus.id }, &bus.strip)
-                        }))
-                {
-                    for (rack, tap) in [
-                        (&strip.pre_fader, AudioChannelStripOutputPort::PreFader),
-                        (
-                            &strip.post_fader,
-                            AudioChannelStripOutputPort::PostFaderPreMute,
-                        ),
-                    ] {
-                        if rack.processors.iter().any(|processor| processor.id == *processor_id) {
-                            return Ok((owner, tap));
-                        }
-                    }
-                }
-                Err(AudioAuthoringError::InvalidProcessorOutputSource(
-                    *processor_id,
-                ))
+                self.processor_source_channel(*processor_id).ok_or(
+                    AudioAuthoringError::InvalidProcessorOutputSource(*processor_id),
+                )
             }
         }
+    }
+
+    /// Channel and stage producing a raw event or PCM output of a Track/Bus rack.
+    pub fn processor_source_channel(
+        &self,
+        processor_id: AudioProcessorInstanceId,
+    ) -> Option<(AudioChannelStripOwner, AudioChannelStripOutputPort)> {
+        for (owner, strip) in self
+            .track_channels
+            .iter()
+            .map(|(id, channel)| {
+                (
+                    AudioChannelStripOwner::Track { track_id: *id },
+                    &channel.strip,
+                )
+            })
+            .chain(
+                self.buses
+                    .iter()
+                    .map(|bus| (AudioChannelStripOwner::Bus { bus_id: bus.id }, &bus.strip)),
+            )
+        {
+            for (rack, tap) in [
+                (&strip.pre_fader, AudioChannelStripOutputPort::PreFader),
+                (
+                    &strip.post_fader,
+                    AudioChannelStripOutputPort::PostFaderPreMute,
+                ),
+            ] {
+                if rack.processors.iter().any(|processor| processor.id == processor_id) {
+                    return Some((owner, tap));
+                }
+            }
+        }
+        None
     }
 
     /// Register a processing definition and return its stable identity.
@@ -1595,6 +1834,10 @@ impl AudioProgram {
             .collect::<BTreeSet<_>>();
         self.track_channels.remove(&track_id);
         self.note_lanes.retain(|lane| lane.target.track_id != track_id);
+        self.note_routes.retain(|route| {
+            !removed_processor_ids.contains(&route.source_id)
+                && !removed_processor_ids.contains(&route.target_id)
+        });
         self.routes.retain(|route| {
             route.source.track_id() != Some(track_id)
                 && !route.source.references_processor(&removed_processor_ids)
@@ -1627,16 +1870,15 @@ impl AudioProgram {
             let is_audio_track = audio_tracks.iter().any(|track| {
                 track.id == lane.target.track_id && track.track_type == crate::TrackType::Audio
             });
-            let has_target =
-                self.track_channels.get(&lane.target.track_id).is_some_and(|channel| {
-                    [&channel.strip.pre_fader, &channel.strip.post_fader]
-                        .into_iter()
-                        .flat_map(|rack| &rack.processors)
-                        .any(|processor| processor.id == lane.target.processor_id)
-                });
-            if !is_audio_track || !has_target {
+            let processor = self.track_channels.get(&lane.target.track_id).and_then(|channel| {
+                [&channel.strip.pre_fader, &channel.strip.post_fader]
+                    .into_iter()
+                    .flat_map(|rack| &rack.processors)
+                    .find(|processor| processor.id == lane.target.processor_id)
+            });
+            let Some(processor) = processor.filter(|_| is_audio_track) else {
                 return Err(AudioAuthoringError::InvalidNoteTarget(lane.id));
-            }
+            };
             for note in &lane.notes {
                 if !note_ids.insert(note.id) {
                     return Err(AudioAuthoringError::DuplicateNote(note.id));
@@ -1649,6 +1891,8 @@ impl AudioProgram {
                     || !note.off_velocity.is_finite()
                     || !(0.0..=1.0).contains(&note.on_velocity)
                     || !(0.0..=1.0).contains(&note.off_velocity)
+                    || !note.expressions_valid()
+                    || !note.parameter_modulations_valid(processor)
                 {
                     return Err(AudioAuthoringError::InvalidNote {
                         lane_id: lane.id,
@@ -1829,7 +2073,8 @@ impl AudioProgram {
             self.routes
                 .iter()
                 .map(|route| route.id)
-                .chain(self.sidechain_routes.iter().map(|route| route.id)),
+                .chain(self.sidechain_routes.iter().map(|route| route.id))
+                .chain(self.note_routes.iter().map(|route| route.id)),
         )
         .ok_or(AudioAuthoringError::DuplicateRoute)?;
         let _ = route_ids;
@@ -2157,6 +2402,9 @@ fn validate_routing_cycles(
     }
 
     let graph = author_routing_graph(program, audio_tracks);
+    if let Some(error) = graph.note_route_error {
+        return Err(error);
+    }
     let outgoing = &graph.outgoing;
     let mut visiting = BTreeSet::new();
     let mut visited = BTreeSet::new();
@@ -2186,6 +2434,7 @@ impl AudioAuthorRoutingNode {
 /// Complete retained graph shared by author validation and menu admission.
 pub(crate) struct AudioAuthorRoutingGraph {
     pub(crate) outgoing: BTreeMap<AudioAuthorRoutingNode, BTreeSet<AudioAuthorRoutingNode>>,
+    note_route_error: Option<AudioAuthoringError>,
     pub(crate) processor_targets:
         BTreeMap<AudioProcessorInstanceId, BTreeSet<AudioAuthorRoutingNode>>,
 }
@@ -2195,10 +2444,16 @@ pub(crate) fn author_routing_graph(
     audio_tracks: &[Track],
 ) -> AudioAuthorRoutingGraph {
     let mut processor_targets = BTreeMap::<_, BTreeSet<_>>::new();
+    let mut channel_processors = BTreeMap::new();
+    let need_note_locations = !program.note_routes.is_empty();
     let mut outgoing = BTreeMap::<AudioAuthorRoutingNode, BTreeSet<AudioAuthorRoutingNode>>::new();
     let mut record_rack = |rack: &AudioProcessorRack,
-                           targets: &BTreeSet<AudioAuthorRoutingNode>| {
-        for processor in &rack.processors {
+                           targets: &BTreeSet<AudioAuthorRoutingNode>,
+                           channel: Option<AudioAuthorRoutingNode>| {
+        for (index, processor) in rack.processors.iter().enumerate() {
+            if need_note_locations && let Some(stage) = channel {
+                channel_processors.insert(processor.id, (stage, index));
+            }
             processor_targets
                 .entry(processor.id)
                 .or_default()
@@ -2210,24 +2465,32 @@ pub(crate) fn author_routing_graph(
         let post = AudioAuthorRoutingNode::Track(*track_id, AudioChannelSignalStage::PostFader);
         outgoing.entry(pre).or_default().insert(post);
         outgoing.entry(post).or_default();
-        record_rack(&channel.strip.pre_fader, &BTreeSet::from([pre]));
-        record_rack(&channel.strip.post_fader, &BTreeSet::from([post]));
+        record_rack(&channel.strip.pre_fader, &BTreeSet::from([pre]), Some(pre));
+        record_rack(
+            &channel.strip.post_fader,
+            &BTreeSet::from([post]),
+            Some(post),
+        );
     }
     for bus in &program.buses {
         let pre = AudioAuthorRoutingNode::Bus(bus.id, AudioChannelSignalStage::PreFader);
         let post = AudioAuthorRoutingNode::Bus(bus.id, AudioChannelSignalStage::PostFader);
         outgoing.entry(pre).or_default().insert(post);
         outgoing.entry(post).or_default();
-        record_rack(&bus.strip.pre_fader, &BTreeSet::from([pre]));
-        record_rack(&bus.strip.post_fader, &BTreeSet::from([post]));
+        record_rack(&bus.strip.pre_fader, &BTreeSet::from([pre]), Some(pre));
+        record_rack(&bus.strip.post_fader, &BTreeSet::from([post]), Some(post));
     }
     for output in &program.outputs {
         let pre = AudioAuthorRoutingNode::Output(output.id, AudioChannelSignalStage::PreFader);
         let post = AudioAuthorRoutingNode::Output(output.id, AudioChannelSignalStage::PostFader);
         outgoing.entry(pre).or_default().insert(post);
         outgoing.entry(post).or_default();
-        record_rack(&output.strip.pre_fader, &BTreeSet::from([pre]));
-        record_rack(&output.strip.post_fader, &BTreeSet::from([post]));
+        record_rack(&output.strip.pre_fader, &BTreeSet::from([pre]), Some(pre));
+        record_rack(
+            &output.strip.post_fader,
+            &BTreeSet::from([post]),
+            Some(post),
+        );
     }
     let mut scope_tracks = BTreeMap::<_, BTreeSet<_>>::new();
     for track in audio_tracks {
@@ -2239,7 +2502,7 @@ pub(crate) fn author_routing_graph(
     }
     for scope in &program.processing_scopes {
         let targets = scope_tracks.get(&scope.id).cloned().unwrap_or_default();
-        record_rack(&scope.processors, &targets);
+        record_rack(&scope.processors, &targets, None);
     }
     for route in &program.routes {
         let destination = match route.destination {
@@ -2261,12 +2524,48 @@ pub(crate) fn author_routing_graph(
             outgoing.entry(source).or_default().extend(targets.iter().copied());
         }
     }
-    AudioAuthorRoutingGraph { outgoing, processor_targets }
+    // Intra-rack edges follow the rack's existing processor order. Across racks,
+    // use the same stage graph as PCM and sidechain dependencies.
+    let note_route_error = program.note_routes.iter().find_map(|route| {
+        let valid_key = |key: &str| {
+            !key.trim().is_empty() && key.len() <= 128 && !key.chars().any(char::is_control)
+        };
+        if !valid_key(&route.output_port_key) || !valid_key(&route.input_port_key) {
+            return Some(AudioAuthoringError::InvalidNoteRoutePort(route.id));
+        }
+        let Some(&(source, source_position)) = channel_processors.get(&route.source_id) else {
+            return Some(AudioAuthoringError::InvalidNoteRouteProcessor(
+                route.source_id,
+            ));
+        };
+        if matches!(source, AudioAuthorRoutingNode::Output(..)) {
+            return Some(AudioAuthoringError::InvalidNoteRouteProcessor(
+                route.source_id,
+            ));
+        }
+        let Some(&(target, target_position)) = channel_processors.get(&route.target_id) else {
+            return Some(AudioAuthoringError::InvalidNoteRouteProcessor(
+                route.target_id,
+            ));
+        };
+        if source == target {
+            return (source_position >= target_position).then_some(AudioAuthoringError::RouteCycle);
+        }
+        outgoing.entry(source).or_default().insert(target);
+        None
+    });
+    AudioAuthorRoutingGraph { outgoing, processor_targets, note_route_error }
 }
 
 /// Invalid author state. Such state cannot enter an immutable execution snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AudioAuthoringError {
+    /// A generated Note endpoint needs a definition-owned port key.
+    #[error("invalid port key on audio Note route {0}")]
+    InvalidNoteRoutePort(AudioRouteId),
+    /// A generated Note endpoint needs a unique channel-rack occurrence.
+    #[error("processor {0} is not a valid audio Note route endpoint")]
+    InvalidNoteRouteProcessor(AudioProcessorInstanceId),
     /// Raw output sources must belong to one authored Track/Bus rack.
     #[error("processor {0} is not a routable Track/Bus rack source")]
     InvalidProcessorOutputSource(AudioProcessorInstanceId),
@@ -2330,6 +2629,9 @@ pub enum AudioAuthoringError {
     /// A claimed native binary revision cannot be the all-zero sentinel.
     #[error("audio processor plugin binary revision is invalid")]
     InvalidPluginBinaryRevision,
+    /// A chosen configuration needs a valid native ID and a pinned binary.
+    #[error("CLAP audio port configuration requires a valid ID and a pinned plugin binary")]
+    InvalidClapAudioPortConfiguration,
     /// A persisted automation curve is invalid.
     #[error("invalid audio automation: {reason}")]
     InvalidAutomation { reason: String },
@@ -2428,7 +2730,7 @@ mod tests {
     fn musical_time_reference_is_optional_and_adds_no_heap_footprint() {
         let track = Track::new_audio("reference");
         let original = AudioProgram::for_tracks([track.id]);
-        assert_eq!(original.musical_time_reference, None);
+        assert_eq!(original.musical_time_reference(), None);
         let absent = serde_json::to_value(&original).expect("absent reference");
         assert!(absent.get("musical_time_reference").is_none());
         assert_eq!(
@@ -2436,12 +2738,12 @@ mod tests {
             original
         );
         let mut with_reference = original.clone();
-        let reference = MusicalTimeReference::new(
+        let reference = mondrian_core::MusicalTimeReference::new(
             TimelineTime::new(-1001, 30000).unwrap(),
             TimelineTime::new(1001, 2000).unwrap(),
         )
         .unwrap();
-        with_reference.musical_time_reference = Some(reference);
+        with_reference.set_constant_musical_time_reference(Some(reference));
         let value = serde_json::to_value(&with_reference).unwrap();
         assert_eq!(
             value["musical_time_reference"],
@@ -2469,7 +2771,7 @@ mod tests {
             baseline,
             "shared author allocations remain deduplicated"
         );
-        assert_eq!(original.musical_time_reference, None);
+        assert_eq!(original.musical_time_reference(), None);
     }
 
     fn note_program_fixture() -> (Track, AudioProgram) {
@@ -2501,6 +2803,11 @@ mod tests {
                 key: 127,
                 on_velocity: -0.0,
                 off_velocity: 1.0,
+                initial_pressure: None,
+                pressure_points: None,
+                initial_tuning: None,
+                parameter_modulations: None,
+                tuning_points: None,
             }]),
         });
         (track, program)
@@ -2532,6 +2839,48 @@ mod tests {
         let mut unknown_note = lane["notes"][0].clone();
         unknown_note["unknown"] = true.into();
         assert!(serde_json::from_value::<AudioNote>(unknown_note).is_err());
+    }
+
+    #[test]
+    fn note_modulation_round_trips_and_requires_a_unique_parameter_at_the_target() {
+        let (track, mut program) = note_program_fixture();
+        let processor =
+            &program.track_channels.get(&track.id).unwrap().strip.pre_fader.processors[0];
+        let parameter = processor.parameters.keys().next().unwrap().clone();
+        let curve = AudioNoteParameterModulation {
+            parameter,
+            points: [
+                AudioNoteExpressionPoint { offset: TimelineTime::ZERO, value: -0.25 },
+                AudioNoteExpressionPoint {
+                    offset: TimelineTime::new(1001, 60_000).unwrap(),
+                    value: 0.0,
+                },
+            ]
+            .into(),
+        };
+        let validate = |program: &AudioProgram| {
+            program.validate(
+                std::slice::from_ref(&track),
+                &[],
+                AudioChannelLayout::Stereo,
+            )
+        };
+        program.note_lanes[0].notes[0].parameter_modulations = Some([curve.clone()].into());
+        validate(&program).unwrap();
+        let restored: AudioProgram =
+            serde_json::from_value(serde_json::to_value(&program).unwrap()).unwrap();
+        assert_eq!(restored, program);
+        let mut invalid = curve.clone();
+        invalid.parameter = ParameterId::new("native.missing").unwrap();
+        program.note_lanes[0].notes[0].parameter_modulations = Some([invalid].into());
+        assert!(validate(&program).is_err());
+        program.note_lanes[0].notes[0].parameter_modulations =
+            Some([curve.clone(), curve.clone()].into());
+        assert!(validate(&program).is_err());
+        let mut invalid = curve;
+        invalid.points[1].value = f64::INFINITY;
+        program.note_lanes[0].notes[0].parameter_modulations = Some([invalid].into());
+        assert!(validate(&program).is_err());
     }
 
     #[test]
@@ -2568,7 +2917,7 @@ mod tests {
             Err(AudioAuthoringError::DuplicateNote(note_id))
         );
 
-        for case in 0..8 {
+        for case in 0..18 {
             let mut invalid = program.clone();
             let note = &mut invalid.note_lanes[0].notes[0];
             match case {
@@ -2580,6 +2929,53 @@ mod tests {
                 5 => note.off_velocity = f64::INFINITY,
                 6 => note.on_velocity = -0.01,
                 7 => note.off_velocity = 1.01,
+                8 => note.initial_pressure = Some(f64::NAN),
+                9 => note.initial_pressure = Some(-0.01),
+                10 => note.initial_pressure = Some(1.01),
+                11 => {
+                    note.pressure_points = Some(
+                        [AudioNoteExpressionPoint { offset: TimelineTime::ZERO, value: 0.5 }]
+                            .into(),
+                    )
+                }
+                12 => {
+                    note.pressure_points = Some(
+                        [AudioNoteExpressionPoint {
+                            offset: note.end.checked_sub(note.start).unwrap(),
+                            value: 0.5,
+                        }]
+                        .into(),
+                    )
+                }
+                13 => {
+                    note.pressure_points = Some(
+                        [AudioNoteExpressionPoint {
+                            offset: TimelineTime::new(1, 48_000).unwrap(),
+                            value: f64::NAN,
+                        }]
+                        .into(),
+                    )
+                }
+                14 => note.initial_tuning = Some(f64::INFINITY),
+                15 => note.initial_tuning = Some(-121.0),
+                16 => {
+                    note.tuning_points = Some(
+                        [AudioNoteExpressionPoint {
+                            offset: TimelineTime::new(1, 48_000).unwrap(),
+                            value: 121.0,
+                        }]
+                        .into(),
+                    )
+                }
+                17 => {
+                    note.tuning_points = Some(
+                        [AudioNoteExpressionPoint {
+                            offset: note.end.checked_sub(note.start).unwrap(),
+                            value: -7.0,
+                        }]
+                        .into(),
+                    )
+                }
                 _ => unreachable!(),
             }
             assert_eq!(
@@ -2720,6 +3116,7 @@ mod tests {
             AudioProcessorDefinitionRef::Clap {
                 plugin_id: "org.example.gain".to_owned(),
                 schema_version: 1,
+                audio_port_config: None,
                 binary_sha256: Some([7; 32]),
             },
             AudioProcessorDefinitionRef::Vst3 {
@@ -2803,6 +3200,7 @@ mod tests {
         let pinned = AudioProcessorDefinitionRef::Clap {
             plugin_id: "org.example.gain".to_owned(),
             schema_version: 1,
+            audio_port_config: None,
             binary_sha256: Some([7; 32]),
         };
         let json = serde_json::to_value(&pinned).expect("serialize pinned definition");
@@ -2824,6 +3222,7 @@ mod tests {
         invalid.definition = AudioProcessorDefinitionRef::Clap {
             plugin_id: "org.example.gain".to_owned(),
             schema_version: 1,
+            audio_port_config: None,
             binary_sha256: Some([0; 32]),
         };
         assert!(matches!(
@@ -3506,6 +3905,133 @@ mod tests {
             AudioRouteDestination::Output(sequence.audio_program.outputs[0].id),
         ));
         (sequence, id)
+    }
+
+    #[test]
+    fn generated_note_routes_follow_rack_order_and_share_pcm_and_sidechain_cycles() {
+        let (mut sequence, source_id) = processor_output_author_fixture();
+        let target = AudioProcessorInstance::built_in(BUILTIN_GAIN_DEFINITION_ID, 1);
+        let target_id = target.id;
+        let track = sequence.audio_tracks[0].id;
+        let program = &mut sequence.audio_program;
+        program
+            .track_channels
+            .get_mut(&track)
+            .unwrap()
+            .strip
+            .pre_fader
+            .processors
+            .push(target);
+        program.note_routes.push(AudioProcessorNoteRoute {
+            id: AudioRouteId::new(),
+            source_id,
+            output_port_key: "example.note-output".to_owned(),
+            target_id,
+            input_port_key: "example.note-input".to_owned(),
+            enabled: true,
+        });
+        let validate = |sequence: &Sequence| {
+            sequence.audio_program.validate(
+                &sequence.audio_tracks,
+                &sequence.audio_roles,
+                sequence.settings.audio_channel_layout,
+            )
+        };
+        validate(&sequence).unwrap();
+        let mut reversed = sequence.clone();
+        reversed
+            .audio_program
+            .track_channels
+            .get_mut(&track)
+            .unwrap()
+            .strip
+            .pre_fader
+            .processors
+            .swap(0, 1);
+        assert_eq!(validate(&reversed), Err(AudioAuthoringError::RouteCycle));
+
+        let mut fork = sequence.clone();
+        fork.fork_author_identities_for_sequence_duplicate();
+        validate(&fork).unwrap();
+        let forked = &fork.audio_program.note_routes[0];
+        let original = &sequence.audio_program.note_routes[0];
+        assert_ne!(forked.id, original.id);
+        assert_ne!(forked.source_id, source_id);
+        assert_ne!(forked.target_id, target_id);
+        assert_eq!(forked.output_port_key, original.output_port_key);
+        assert_eq!(forked.input_port_key, original.input_port_key);
+        let reopened: AudioProgram =
+            serde_json::from_value(serde_json::to_value(&fork.audio_program).unwrap()).unwrap();
+        assert_eq!(reopened.note_routes, fork.audio_program.note_routes);
+
+        let target = sequence
+            .audio_program
+            .track_channels
+            .get_mut(&track)
+            .unwrap()
+            .strip
+            .pre_fader
+            .processors
+            .remove(1);
+        let bus_id = MixBusId::new();
+        let mut strip = AudioChannelStrip::default();
+        strip.pre_fader.processors.push(target);
+        sequence
+            .audio_program
+            .buses
+            .push(AudioMixBus { id: bus_id, name: "target".into(), strip });
+        validate(&sequence).unwrap();
+        let inspect = |sequence: &Sequence| {
+            crate::inspect_audio_mix_bus(sequence, bus_id)
+                .map(|inspection| {
+                    (
+                        inspection.connected_route_count(),
+                        inspection.can_disconnect_and_remove(),
+                    )
+                })
+                .unwrap()
+        };
+        assert_eq!(inspect(&sequence), (1, true));
+        sequence.audio_tracks[0].is_locked = true;
+        assert_eq!(inspect(&sequence), (1, false));
+        sequence.audio_tracks[0].is_locked = false;
+        let mut disconnected = sequence.clone();
+        crate::apply_audio_routing_edit(
+            &mut disconnected,
+            &crate::AudioRoutingEditRequest {
+                edit: crate::AudioRoutingEdit::RemoveBus {
+                    bus_id,
+                    policy: crate::AudioBusRemovalPolicy::Disconnect,
+                },
+            },
+        )
+        .unwrap();
+        assert!(disconnected.audio_program.note_routes.is_empty());
+        let return_bus = MixBusId::new();
+        sequence.audio_program.buses.push(AudioMixBus {
+            id: return_bus,
+            name: "sidechain return".into(),
+            strip: AudioChannelStrip::default(),
+        });
+        sequence.audio_program.routes.push(AudioRoute::new(
+            AudioRouteSource::Bus {
+                bus_id,
+                port: AudioChannelStripOutputPort::PreFader,
+            },
+            AudioRouteDestination::Bus(return_bus),
+        ));
+        validate(&sequence).unwrap();
+        sequence.audio_program.sidechain_routes.push(AudioProcessorSidechainRoute::new(
+            AudioRouteSource::Bus {
+                bus_id: return_bus,
+                port: AudioChannelStripOutputPort::PreFader,
+            },
+            source_id,
+            "detector",
+        ));
+        assert_eq!(validate(&sequence), Err(AudioAuthoringError::RouteCycle));
+        sequence.audio_program.remove_track(track);
+        assert!(sequence.audio_program.note_routes.is_empty());
     }
 
     #[test]

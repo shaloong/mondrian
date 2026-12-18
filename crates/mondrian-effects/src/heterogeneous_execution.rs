@@ -1947,6 +1947,128 @@ impl HeterogeneousCpuTransferEvidence {
     }
 }
 
+/// The device selected by the renderer for this attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectGpuFrameDevice {
+    Metal(std::num::NonZeroU64),
+    #[cfg(target_os = "windows")]
+    Dx12 {
+        adapter_luid: std::num::NonZeroU64,
+    },
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    Vulkan {
+        device_uuid: [u8; 16],
+        driver_uuid: [u8; 16],
+    },
+}
+
+/// Compiler-owned request to deliver the sole GPU consumer's input directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectGpuFrontierRequest {
+    graph: [u8; 32],
+    producer: EffectGraphNodeId,
+    extent: EffectFrameExtent,
+    transfer: HeterogeneousCpuTransferEvidence,
+    device: EffectGpuFrameDevice,
+    max_retained_bytes: usize,
+}
+
+impl EffectGpuFrontierRequest {
+    pub const fn producer(self) -> EffectGraphNodeId {
+        self.producer
+    }
+
+    pub const fn extent(self) -> EffectFrameExtent {
+        self.extent
+    }
+
+    pub const fn transfer(self) -> HeterogeneousCpuTransferEvidence {
+        self.transfer
+    }
+
+    pub const fn device(self) -> EffectGpuFrameDevice {
+        self.device
+    }
+
+    /// Physical native output bytes available from the consuming renderer.
+    pub const fn max_retained_bytes(self) -> usize {
+        self.max_retained_bytes
+    }
+
+    /// Apply the renderer's physical headroom to this frame's output offer.
+    pub const fn with_max_retained_bytes(mut self, bytes: usize) -> Self {
+        self.max_retained_bytes = bytes;
+        self
+    }
+
+    pub(crate) fn matches(
+        self,
+        graph: &CompiledEffectGraph,
+        node: EffectGraphNodeId,
+        extent: EffectFrameExtent,
+    ) -> bool {
+        self.graph == graph.semantic_fingerprint() && self.producer == node && self.extent == extent
+    }
+}
+
+/// An owned provider surface whose native pixels still require renderer admission.
+/// The original bank validates the metadata and checks the retained charge before
+/// this value can leave the invocation. Only the renderer interprets the payload.
+pub struct EffectGpuFrontierFrame {
+    request: EffectGpuFrontierRequest,
+    layout: crate::EffectFloatImageLayout,
+    retained_bytes: usize,
+    payload: Box<dyn std::any::Any + Send>,
+}
+
+impl std::fmt::Debug for EffectGpuFrontierFrame {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EffectGpuFrontierFrame")
+            .field("request", &self.request)
+            .field("layout", &self.layout)
+            .field("retained_bytes", &self.retained_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl EffectGpuFrontierFrame {
+    pub fn new(
+        request: EffectGpuFrontierRequest,
+        layout: crate::EffectFloatImageLayout,
+        retained_bytes: usize,
+        payload: impl std::any::Any + Send,
+    ) -> Self {
+        Self {
+            request,
+            layout,
+            retained_bytes,
+            payload: Box::new(payload),
+        }
+    }
+
+    pub const fn request(&self) -> EffectGpuFrontierRequest {
+        self.request
+    }
+    pub const fn layout(&self) -> crate::EffectFloatImageLayout {
+        self.layout
+    }
+    pub const fn retained_bytes(&self) -> usize {
+        self.retained_bytes
+    }
+
+    /// The renderer consumes the matching native payload. A type mismatch
+    /// drops the surface and terminates this transfer.
+    pub fn into_payload<T: std::any::Any + Send>(self) -> Option<T> {
+        self.payload.downcast::<T>().ok().map(|payload| *payload)
+    }
+}
+
+pub enum EffectGpuFrontierOutput {
+    Cpu(crate::EffectFloatImageOutput),
+    Device(EffectGpuFrontierFrame),
+}
+
 /// One executable GPU DAG dispatch prepared from the unique graph-value plan.
 ///
 /// Point chains are renderer-neutral shader programs. Blend and ordered
@@ -2295,33 +2417,68 @@ pub struct PreparedHeterogeneousCpuCompletion {
     feedback: crate::EffectProcessorFeedbackBatch,
 }
 
-/// One CPU-resident boundary frame and its exact pending GPU materialization.
+/// One boundary value in its actual storage. A native surface carries its
+/// producer association until the receiving renderer admits the transfer.
+#[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The device payload is already boxed. Keep its transfer metadata inline to avoid a second allocation per surface."
+)]
+pub enum HeterogeneousFrontierFrame {
+    Cpu(crate::EffectFloatFrame),
+    Device(EffectGpuFrontierFrame),
+}
+
+impl HeterogeneousFrontierFrame {
+    fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Cpu(frame) => frame.retained_bytes(),
+            Self::Device(frame) => frame.retained_bytes(),
+        }
+    }
+}
+
+/// One completed producer and its exact pending GPU materialization.
 #[derive(Debug)]
 pub struct PreparedHeterogeneousCpuBoundaryValue {
     transfer: HeterogeneousCpuTransferEvidence,
-    frame: crate::EffectFloatFrame,
+    frame: HeterogeneousFrontierFrame,
 }
 
 impl PreparedHeterogeneousCpuBoundaryValue {
-    /// Exact transfer identity and token chain.
     pub const fn transfer(&self) -> HeterogeneousCpuTransferEvidence {
         self.transfer
     }
 
-    /// Typed Float32 graph-value pixels for this boundary materialization.
-    ///
-    /// The exact color/data domain is carried by [`Self::transfer`]. AlphaMask
-    /// values currently use the alpha channel of this physical RGBA layout.
-    pub fn pixels(&self) -> &[[f32; 4]] {
-        self.frame.pixels()
+    pub fn cpu_frame(&self) -> Option<crate::EffectFloatFrameView<'_>> {
+        match &self.frame {
+            HeterogeneousFrontierFrame::Cpu(frame) => Some(frame.view()),
+            HeterogeneousFrontierFrame::Device(_) => None,
+        }
     }
 
-    /// Complete canonical value whose actual format matches transfer evidence.
-    pub fn frame(&self) -> crate::EffectFloatFrameView<'_> {
-        self.frame.view()
+    pub fn extent(&self) -> EffectFrameExtent {
+        match &self.frame {
+            HeterogeneousFrontierFrame::Cpu(frame) => frame.extent(),
+            HeterogeneousFrontierFrame::Device(frame) => frame.request().extent(),
+        }
     }
-    /// Consume the exact transfer evidence and its complete canonical value.
-    pub fn into_parts(self) -> (HeterogeneousCpuTransferEvidence, crate::EffectFloatFrame) {
+
+    pub fn sampling(&self) -> mondrian_core::ImageSampling {
+        match &self.frame {
+            HeterogeneousFrontierFrame::Cpu(frame) => frame.sampling(),
+            HeterogeneousFrontierFrame::Device(frame) => frame.layout().sampling(),
+        }
+    }
+
+    pub fn device_frame(&self) -> Option<&EffectGpuFrontierFrame> {
+        match &self.frame {
+            HeterogeneousFrontierFrame::Cpu(_) => None,
+            HeterogeneousFrontierFrame::Device(frame) => Some(frame),
+        }
+    }
+
+    pub fn into_parts(self) -> (HeterogeneousCpuTransferEvidence, HeterogeneousFrontierFrame) {
         (self.transfer, self.frame)
     }
 }
@@ -2485,6 +2642,13 @@ pub enum PreparedHeterogeneousEffectWorkError {
 }
 
 impl PreparedHeterogeneousEffectWorkError {
+    pub fn exclusive_instance_wait(&self) -> Option<mondrian_core::EffectProcessorOwnerId> {
+        match self {
+            Self::CustomProcessor(error) => error.exclusive_instance_wait(),
+            _ => None,
+        }
+    }
+
     /// Preserve the canonical recoverable disposition through this route.
     pub fn processor_blocked(
         &self,
@@ -2970,6 +3134,7 @@ impl PreparedHeterogeneousEffectWork {
                     op,
                     frame_extent.width(),
                     frame_extent.height(),
+                    std::num::NonZeroUsize::MIN,
                 )?;
                 cpu_required_working_bytes = cpu_required_working_bytes.max(
                     pixels
@@ -3075,6 +3240,65 @@ impl PreparedHeterogeneousEffectWork {
     /// Exact CPU prefix.
     pub fn cpu_nodes(&self) -> &[EffectGraphNodeId] {
         &self.cpu_nodes
+    }
+
+    /// A dispatch's output may be delivered directly to its GPU materialization
+    /// only when that transfer is the unique use of the CPU value. CPU readers
+    /// still require the exact CPU value, even if the same value also crosses to GPU.
+    pub fn exclusive_gpu_transfer(
+        &self,
+        producer: EffectGraphNodeId,
+    ) -> Option<HeterogeneousCpuTransferEvidence> {
+        let output = self.cpu_dispatches.iter().find(|dispatch| dispatch.node == producer)?.output;
+        if self.cpu_use_counts.get(&output) != Some(&1) {
+            return None;
+        }
+        self.transfers
+            .iter()
+            .find(|transfer| transfer.cpu_materialization == output)
+            .copied()
+    }
+
+    /// Whether this exact plan has a provider that can replace its CPU upload.
+    pub fn has_device_frontier(&self) -> bool {
+        self.device_frontier_count() != 0
+    }
+
+    /// Maximum native transfers that the prepared graph can produce.
+    pub fn device_frontier_count(&self) -> usize {
+        self.cpu_nodes
+            .iter()
+            .copied()
+            .filter(|&producer| {
+                self.exclusive_gpu_transfer(producer).is_some_and(|transfer| {
+                    transfer.format().domain() == EffectColorDomain::SceneLinearRgb
+                        && transfer.format().alpha()
+                            == mondrian_core::ColorFrameAlpha::StraightCoverage
+                        && self
+                            .compiled
+                            .graph()
+                            .node(producer)
+                            .is_some_and(node_supports_device_frontier)
+                })
+            })
+            .count()
+    }
+
+    /// Bind one eligible producer to the renderer's actual device.
+    pub fn gpu_frontier_request(
+        &self,
+        producer: EffectGraphNodeId,
+        device: EffectGpuFrameDevice,
+    ) -> Option<EffectGpuFrontierRequest> {
+        let transfer = self.exclusive_gpu_transfer(producer)?;
+        Some(EffectGpuFrontierRequest {
+            graph: self.compiled.semantic_fingerprint(),
+            producer,
+            extent: self.frame_extent,
+            transfer,
+            device,
+            max_retained_bytes: usize::MAX,
+        })
     }
 
     /// Exact prepared GPU DAG suffix.
@@ -3315,6 +3539,7 @@ impl PreparedHeterogeneousEffectWork {
                         op,
                         self.frame_extent.width(),
                         self.frame_extent.height(),
+                        control.processor_parallelism(),
                     )?;
                     let required = pixels
                         .checked_add(observation_bytes)
@@ -3341,7 +3566,15 @@ impl PreparedHeterogeneousEffectWork {
                 .and_then(|bytes| bytes.checked_add(feedback_bytes))
                 .and_then(|bytes| bytes.checked_add(prior_feedback_owned))
                 .ok_or(PreparedHeterogeneousEffectWorkError::InputSizeOverflow)?;
-            session.processors.trim_working(diagnostics.max_working_bytes - initial_bytes);
+            session
+                .processors
+                .admit_working(diagnostics.max_working_bytes, initial_bytes)
+                .map_err(
+                    |refusal| PreparedHeterogeneousEffectWorkError::WorkingBudgetExceeded {
+                        required: refusal.required_bytes,
+                        limit: refusal.available_bytes,
+                    },
+                )?;
             heterogeneous_processor_checkpoint(control, generation)?;
             let prepared_masks = PreparedMaskRasterSet::prepare_controlled(
                 self.compiled.graph(),
@@ -3364,13 +3597,7 @@ impl PreparedHeterogeneousEffectWork {
             heterogeneous_processor_checkpoint(control, generation)?;
             let (boundary_pixels, feedback) = execute_cpu_dag_prefix(
                 session,
-                &self.compiled,
-                &self.cpu_dispatches,
-                &self.cpu_pixel_reservations,
-                &self.cpu_use_counts,
-                self.cpu_input_materialization,
-                &self.transfers,
-                self.frame_extent,
+                self,
                 input,
                 frame_seed,
                 &prepared_masks,
@@ -3445,13 +3672,7 @@ fn heterogeneous_processor_checkpoint(
 
 fn execute_cpu_dag_prefix(
     session: &mut EffectExecutionSession,
-    compiled: &CompiledEffectGraph,
-    dispatches: &[PreparedCpuGraphDispatch],
-    pixel_reservations: &[usize],
-    use_counts: &HashMap<EffectMaterializationId, usize>,
-    input_materialization: EffectMaterializationId,
-    transfers: &[HeterogeneousCpuTransferEvidence],
-    extent: EffectFrameExtent,
+    work: &PreparedHeterogeneousEffectWork,
     input: crate::EffectFloatFrameView<'_>,
     frame_seed: i64,
     prepared_masks: &PreparedMaskRasterSet,
@@ -3459,31 +3680,38 @@ fn execute_cpu_dag_prefix(
     control: &mut crate::EffectProcessorControl<'_>,
 ) -> Result<
     (
-        Vec<crate::EffectFloatFrame>,
+        Vec<HeterogeneousFrontierFrame>,
         crate::EffectProcessorFeedbackBatch,
     ),
     PreparedHeterogeneousEffectWorkError,
 > {
+    let compiled = &work.compiled;
+    let dispatches = &work.cpu_dispatches;
+    let extent = work.frame_extent;
+    let mut delivered = HashMap::new();
+    let mut delivered_bytes = 0usize;
+    let mut delivered_native_bytes = 0usize;
     let feedback_start = control.feedback_count();
     let mut feedback = crate::EffectProcessorFeedbackBatch::new();
     let mut outputs = HashMap::with_capacity(dispatches.len().saturating_add(1));
     outputs.insert(
-        input_materialization,
+        work.cpu_input_materialization,
         copy_cpu_pixels_controlled(input, &mut || {
             heterogeneous_processor_checkpoint(control, generation)
         })?,
     );
-    let mut remaining = use_counts.clone();
+    let mut remaining = (*work.cpu_use_counts).clone();
     heterogeneous_processor_checkpoint(control, generation)?;
 
-    for (dispatch, &pixels) in dispatches.iter().zip(pixel_reservations) {
+    for (dispatch, &pixels) in dispatches.iter().zip(work.cpu_pixel_reservations.iter()) {
         heterogeneous_processor_checkpoint(control, generation)?;
         let feedback_bytes = feedback
             .retained_bytes()
             .checked_add(crate::EffectProcessorFeedbackBatch::storage_bytes())
             .ok_or(PreparedHeterogeneousEffectWorkError::InputSizeOverflow)?;
         let occupied = pixels
-            .checked_add(feedback_bytes)
+            .checked_add(delivered_bytes)
+            .and_then(|bytes| bytes.checked_add(feedback_bytes))
             .and_then(|bytes| bytes.checked_add(control.observation_storage_bytes()))
             .and_then(|bytes| {
                 bytes.checked_add(
@@ -3491,13 +3719,15 @@ fn execute_cpu_dag_prefix(
                 )
             })
             .ok_or(PreparedHeterogeneousEffectWorkError::InputSizeOverflow)?;
-        let available = session.max_working_bytes().checked_sub(occupied).ok_or(
-            PreparedHeterogeneousEffectWorkError::WorkingBudgetExceeded {
-                required: occupied,
-                limit: session.max_working_bytes(),
-            },
-        )?;
-        session.processors.trim_working(available);
+        session
+            .processors
+            .admit_working(session.max_working_bytes(), occupied)
+            .map_err(
+                |refusal| PreparedHeterogeneousEffectWorkError::WorkingBudgetExceeded {
+                    required: refusal.required_bytes,
+                    limit: refusal.available_bytes,
+                },
+            )?;
         let node = compiled.graph().node(dispatch.node).cloned().ok_or(
             PreparedHeterogeneousEffectWorkError::InvalidCpuPrefix { node: dispatch.node },
         )?;
@@ -3525,7 +3755,7 @@ fn execute_cpu_dag_prefix(
                         .values()
                         .chain(inputs.iter())
                         .chain(std::iter::once(&output))
-                        .fold(0usize, |bytes, frame| {
+                        .fold(delivered_bytes, |bytes, frame| {
                             bytes.saturating_add(frame.retained_bytes())
                         });
                     if feedback.len().saturating_add(control.feedback_count())
@@ -3538,6 +3768,81 @@ fn execute_cpu_dag_prefix(
                                 limit: crate::EFFECT_PROCESSOR_FEEDBACK_SLOTS,
                             },
                         ));
+                    }
+                    if let Some(target) = control
+                        .gpu_frontier_admission()
+                        .and_then(|(device, bytes)| {
+                            let remaining = bytes.checked_sub(delivered_native_bytes)?;
+                            if remaining == 0 {
+                                return None;
+                            }
+                            work.gpu_frontier_request(dispatch.node, device)
+                                .map(|request| request.with_max_retained_bytes(remaining))
+                        })
+                        .filter(|target| {
+                            target.transfer().format().domain() == EffectColorDomain::SceneLinearRgb
+                                && target.transfer().format().alpha()
+                                    == mondrian_core::ColorFrameAlpha::StraightCoverage
+                        })
+                        && op_supports_device_frontier(&op)
+                    {
+                        let held = caller_owned_bytes
+                            .saturating_add(prepared_masks.retained_bytes())
+                            .saturating_add(
+                                feedback_bytes.saturating_sub(control.feedback_slot_bytes()),
+                            )
+                            .saturating_add(control.observation_storage_bytes());
+                        let format = output.format();
+                        let sampling = output.sampling();
+                        let delivery = session
+                            .processor_execution()
+                            .invoke_image(
+                                compiled,
+                                dispatch.node,
+                                Some(crate::EffectFloatImageInput::Viewport(&output)),
+                                extent,
+                                format,
+                                sampling,
+                                frame_seed,
+                                Some(crate::EffectProcessorInputRegion::FullFrame),
+                                Some(target),
+                                held,
+                                control,
+                            )
+                            .map_err(PreparedHeterogeneousEffectWorkError::CustomProcessor)?
+                            .0
+                            .into_frontier();
+                        heterogeneous_processor_checkpoint(control, generation)?;
+                        let delivery = match delivery {
+                            EffectGpuFrontierOutput::Device(frame) => {
+                                delivered_native_bytes += frame.retained_bytes();
+                                HeterogeneousFrontierFrame::Device(frame)
+                            }
+                            EffectGpuFrontierOutput::Cpu(
+                                crate::EffectFloatImageOutput::Complete(image),
+                            ) => HeterogeneousFrontierFrame::Cpu(place_frontier_file_output(
+                                output,
+                                image,
+                                target.transfer(),
+                                control,
+                                generation,
+                            )?),
+                            EffectGpuFrontierOutput::Cpu(
+                                crate::EffectFloatImageOutput::Region(_),
+                            ) => {
+                                return Err(
+                                    PreparedHeterogeneousEffectWorkError::InvalidCpuPrefix {
+                                        node: dispatch.node,
+                                    },
+                                )
+                            }
+                        };
+                        append_prefix_feedback(&mut feedback, control, feedback_start)?;
+                        delivered_bytes = delivered_bytes
+                            .checked_add(delivery.retained_bytes())
+                            .ok_or(PreparedHeterogeneousEffectWorkError::InputSizeOverflow)?;
+                        delivered.insert(dispatch.output, delivery);
+                        continue;
                     }
                     let input_stage = control.input_stage_for(compiled, dispatch.node);
                     let result = control.with_input_stage(input_stage, |control| {
@@ -3560,21 +3865,7 @@ fn execute_cpu_dag_prefix(
                     });
                     heterogeneous_processor_checkpoint(control, generation)?;
                     result?;
-                    feedback
-                        .append(control.take_feedback_since(feedback_start).map_err(|_| {
-                            PreparedHeterogeneousEffectWorkError::CustomProcessor(
-                                crate::EffectExecutionError::ProcessorFeedbackCapacityExceeded {
-                                    limit: crate::EFFECT_PROCESSOR_FEEDBACK_SLOTS,
-                                },
-                            )
-                        })?)
-                        .map_err(|_| {
-                            PreparedHeterogeneousEffectWorkError::CustomProcessor(
-                                crate::EffectExecutionError::ProcessorFeedbackCapacityExceeded {
-                                    limit: crate::EFFECT_PROCESSOR_FEEDBACK_SLOTS,
-                                },
-                            )
-                        })?;
+                    append_prefix_feedback(&mut feedback, control, feedback_start)?;
                     true
                 } else {
                     output = crate::materialize_finite_coverage_controlled(
@@ -3821,8 +4112,8 @@ fn execute_cpu_dag_prefix(
             reason: "cpu_dag_has_no_dispatch",
         },
     )?;
-    let mut boundary_values = Vec::with_capacity(transfers.len());
-    for transfer in transfers {
+    let mut boundary_values = Vec::with_capacity(work.transfers.len());
+    for transfer in work.transfers.iter() {
         let output = &transfer.cpu_materialization;
         let remaining_uses = remaining
             .get_mut(output)
@@ -3833,6 +4124,10 @@ fn execute_cpu_dag_prefix(
             });
         }
         *remaining_uses = 0;
+        if let Some(frame) = delivered.remove(output) {
+            boundary_values.push(frame);
+            continue;
+        }
         let frame = outputs
             .remove(output)
             .ok_or(PreparedHeterogeneousEffectWorkError::InvalidCpuPrefix { node: output_node })?;
@@ -3860,12 +4155,120 @@ fn execute_cpu_dag_prefix(
             }
             .into());
         }
-        boundary_values.push(frame);
+        boundary_values.push(HeterogeneousFrontierFrame::Cpu(frame));
     }
-    if !outputs.is_empty() || remaining.values().any(|remaining| *remaining != 0) {
+    if !outputs.is_empty()
+        || !delivered.is_empty()
+        || remaining.values().any(|remaining| *remaining != 0)
+    {
         return Err(PreparedHeterogeneousEffectWorkError::InvalidCpuPrefix { node: output_node });
     }
     Ok((boundary_values, feedback))
+}
+
+fn op_supports_device_frontier(op: &crate::EffectRenderOp) -> bool {
+    matches!(op, crate::EffectRenderOp::Custom { processor: Some(binding), .. }
+        if binding.float32_factory().is_some_and(|factory| factory.supports_gpu_frontier()))
+}
+
+fn node_supports_device_frontier(node: &crate::EffectGraphNode) -> bool {
+    match &node.kind {
+        EffectGraphNodeKind::UnaryEffect { op, .. }
+        | EffectGraphNodeKind::DomainEffect { op, .. } => op_supports_device_frontier(op),
+        _ => false,
+    }
+}
+
+fn append_prefix_feedback(
+    feedback: &mut crate::EffectProcessorFeedbackBatch,
+    control: &mut crate::EffectProcessorControl<'_>,
+    start: usize,
+) -> Result<(), PreparedHeterogeneousEffectWorkError> {
+    let overflow = |_| {
+        PreparedHeterogeneousEffectWorkError::CustomProcessor(
+            crate::EffectExecutionError::ProcessorFeedbackCapacityExceeded {
+                limit: crate::EFFECT_PROCESSOR_FEEDBACK_SLOTS,
+            },
+        )
+    };
+    let newly_completed = control.take_feedback_since(start).map_err(overflow)?;
+    feedback.append(newly_completed).map_err(overflow)
+}
+
+/// Preserve complete-image placement on the fixed graph raster when native
+/// target negotiation selected the file. Reuse the original input allocation.
+fn place_frontier_file_output(
+    mut viewport: crate::EffectFloatFrame,
+    image: crate::EffectFloatImage,
+    transfer: HeterogeneousCpuTransferEvidence,
+    control: &mut crate::EffectProcessorControl<'_>,
+    generation: u64,
+) -> Result<crate::EffectFloatFrame, PreparedHeterogeneousEffectWorkError> {
+    let mut checkpoint = || heterogeneous_processor_checkpoint(control, generation);
+    let layout = image.layout();
+    viewport.ensure_same_sampling(layout.sampling())?;
+    if !transfer.source_format.admits(layout.format()) {
+        return Err(crate::EffectFloatFrameError::FormatMismatch {
+            expected: transfer.format(),
+            actual: layout.format(),
+        }
+        .into());
+    }
+    let rendered = if let Some((frame, origin)) = image.into_image() {
+        let frame = match transfer.alpha_admission {
+            EffectAlphaMaterializationAdmission::Preserve => frame,
+            EffectAlphaMaterializationAdmission::FiniteStraightCoverage => {
+                crate::materialize_finite_coverage_controlled(
+                    frame,
+                    crate::EffectAlphaConsumer::HeterogeneousRoute,
+                    &mut checkpoint,
+                )?
+            }
+        };
+        if frame.format() != transfer.format() {
+            return Err(crate::EffectFloatFrameError::FormatMismatch {
+                expected: transfer.format(),
+                actual: frame.format(),
+            }
+            .into());
+        }
+        if origin == [0, 0] && frame.extent() == viewport.extent() {
+            return Ok(frame);
+        }
+        Some((frame, origin))
+    } else {
+        None
+    };
+    let width = viewport.width() as usize;
+    let height = viewport.height() as usize;
+    for block in viewport.allocation_mut().chunks_mut(4096) {
+        checkpoint()?;
+        block.fill([0.0; 4]);
+    }
+    if let Some((source, [x, y])) = rendered {
+        let [x, y] = [i64::from(x), i64::from(y)];
+        let x0 = x.max(0);
+        let x1 = (x + i64::from(source.width())).min(width as i64);
+        let y0 = y.max(0);
+        let y1 = (y + i64::from(source.height())).min(height as i64);
+        if x0 < x1 && y0 < y1 {
+            for row in y0..y1 {
+                let first = (row - y) as usize * source.width() as usize + (x0 - x) as usize;
+                let dest = row as usize * width + x0 as usize;
+                let count = (x1 - x0) as usize;
+                for (from, to) in source.pixels()[first..first + count]
+                    .chunks(4096)
+                    .zip(viewport.allocation_mut()[dest..dest + count].chunks_mut(4096))
+                {
+                    checkpoint()?;
+                    to.copy_from_slice(from);
+                }
+            }
+        }
+    }
+    viewport.set_format_after_write(transfer.format());
+    checkpoint()?;
+    Ok(viewport)
 }
 
 fn take_single_cpu_input(
@@ -5212,9 +5615,15 @@ mod tests {
             )
             .expect("complete CPU output remains pending until its real upload completes");
         assert_eq!(completion.evidence().sampling(), sampling);
-        assert_eq!(completion.boundary_values()[0].frame().sampling(), sampling);
+        assert_eq!(
+            completion.boundary_values()[0].cpu_frame().unwrap().sampling(),
+            sampling
+        );
         assert_eq!(completion.boundary_values().len(), 1);
-        assert_eq!(completion.boundary_values()[0].pixels(), expected);
+        assert_eq!(
+            completion.boundary_values()[0].cpu_frame().unwrap().pixels(),
+            expected
+        );
         let transfer = completion.evidence().transfers()[0];
         assert_eq!(
             transfer.gpu_materialization(),
@@ -5339,7 +5748,10 @@ mod tests {
                 WorkingColorSpace::LinearRec2020,
             )
             .expect("CPU prefix");
-        assert_eq!(completion.boundary_values()[0].pixels(), reference);
+        assert_eq!(
+            completion.boundary_values()[0].cpu_frame().unwrap().pixels(),
+            reference
+        );
         assert_eq!(completion.execution_plan(), work.plan());
         let transfer = completion.evidence().transfers()[0];
         assert_ne!(
@@ -5895,7 +6307,10 @@ mod tests {
                 WorkingColorSpace::LinearRec2020,
             )
             .expect("execute CPU DAG prefix");
-        assert_eq!(completion.boundary_values()[0].pixels(), expected);
+        assert_eq!(
+            completion.boundary_values()[0].cpu_frame().unwrap().pixels(),
+            expected
+        );
         assert_eq!(
             completion.evidence().completed_cpu_nodes(),
             work.cpu_nodes()
@@ -5996,7 +6411,7 @@ mod tests {
                 WorkingColorSpace::LinearRec2020,
             )
             .expect("execute CPU Mask route");
-        for pixel in completion.boundary_values()[0].pixels() {
+        for pixel in completion.boundary_values()[0].cpu_frame().unwrap().pixels() {
             assert_eq!(pixel[0..3], input[0][0..3]);
             assert!((pixel[3] - 0.4).abs() <= f32::EPSILON);
         }
@@ -6295,6 +6710,32 @@ mod tests {
     }
 
     #[test]
+    fn gpu_frontier_keeps_the_cpu_copy_when_the_producer_has_a_cpu_reader() {
+        let mut builder = EffectGraphBuilderState::new();
+        let source = builder.source();
+        let blurred = builder.add_unary_from(source, EffectRenderOp::GaussianBlur { radius: 1.0 });
+        let sharpened = builder.add_unary_from(blurred, EffectRenderOp::Sharpen { amount: 0.4 });
+        let output = builder.add_blend(blurred, sharpened, BlendMode::Screen, 0.6);
+        builder.set_current_output(output);
+        let compiled = compile_reference_render_graph(builder.finish()).unwrap();
+        let work = PreparedHeterogeneousEffectWork::prepare(
+            compiled,
+            &test_environment(),
+            request(EffectFrameExtent::new(8, 8)),
+        )
+        .unwrap();
+        assert_eq!(work.cpu_nodes(), [blurred, sharpened]);
+        assert_eq!(work.gpu_suffix().input_materializations().len(), 2);
+        assert!(work.exclusive_gpu_transfer(blurred).is_none());
+        let transfer = work.exclusive_gpu_transfer(sharpened).expect("GPU-only consumer");
+        assert!(work
+            .gpu_suffix()
+            .input_materializations()
+            .contains(&transfer.gpu_materialization()));
+        assert!(work.exclusive_gpu_transfer(output).is_none());
+    }
+
+    #[test]
     fn prepares_two_cpu_frontier_values_for_one_gpu_join() {
         let mut builder = EffectGraphBuilderState::new();
         let source = builder.source();
@@ -6359,7 +6800,7 @@ mod tests {
                 boundary.transfer().gpu_materialization(),
                 *expected_materialization
             );
-            assert_eq!(boundary.pixels().len(), 64);
+            assert_eq!(boundary.cpu_frame().unwrap().pixels().len(), 64);
         }
     }
 

@@ -3,6 +3,9 @@ use std::collections::{HashMap, HashSet};
 use super::*;
 use super::{apply_track_conflicts_for_focus_group, clip_selection_unit};
 
+#[cfg(test)]
+mod image_inputs_tests;
+
 impl AppState {
     /// Whether `Copy` can place animation keyframes or timeline clips on the app clipboard.
     pub fn can_copy_to_app_clipboard(&self) -> bool {
@@ -52,6 +55,10 @@ impl AppState {
     }
 
     pub fn copy_selected_clips_to_clipboard(&mut self) -> mondrian_core::Result<bool> {
+        if self.selection.selected_clips.is_empty() {
+            return Ok(false);
+        }
+        self.cancel_native_viewer_parameter_gesture()?;
         let Some(seq) = self.active_sequence() else {
             return Ok(false);
         };
@@ -98,6 +105,10 @@ impl AppState {
     }
 
     pub fn cut_selected_clips_to_clipboard(&mut self) -> mondrian_core::Result<usize> {
+        if self.selection.selected_clips.is_empty() {
+            return Ok(0);
+        }
+        self.cancel_native_viewer_parameter_gesture()?;
         let Some(seq) = self.active_sequence() else {
             return Ok(0);
         };
@@ -171,6 +182,10 @@ impl AppState {
     }
 
     pub fn duplicate_selected_clips_after_selection(&mut self) -> mondrian_core::Result<usize> {
+        if self.selection.selected_clips.is_empty() {
+            return Ok(0);
+        }
+        self.cancel_native_viewer_parameter_gesture()?;
         let Some(seq) = self.active_sequence() else {
             return Ok(0);
         };
@@ -273,6 +288,23 @@ impl AppState {
                 });
             }
 
+            // All copied Clip IDs now exist. Remap only pasted owners, including
+            // edges to copied siblings; uncopied sources keep their identities.
+            for ((track_id, is_video), pasted) in &focus_by_track {
+                let track = if *is_video {
+                    seq.video_track_mut(*track_id)
+                } else {
+                    seq.audio_track_mut(*track_id)
+                }
+                .ok_or_else(|| mondrian_core::MondrianError::TrackNotFound {
+                    track_id: track_id.to_string(),
+                })?;
+                for clip in &mut track.clips {
+                    if pasted.contains(&clip.id) {
+                        clip.remap_effect_image_source_clips(&id_map);
+                    }
+                }
+            }
             for mut transition in audio_transitions {
                 let (Some(left), Some(right)) = (
                     audio_edit_ids.get(&transition.left).copied(),

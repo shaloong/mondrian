@@ -137,13 +137,13 @@ fn external_mda_dx10_vst3_captured_state_notes_without_media() {
             let processor_id = instance.id;
             let mut sequence = Sequence::new("official mda DX10 Note-only Runtime");
             sequence.settings.audio_channel_layout = AudioChannelLayout::Stereo;
-            sequence.audio_program.musical_time_reference = Some(
+            sequence.audio_program.set_constant_musical_time_reference(Some(
                 MusicalTimeReference::new(
                     TimelineTime::new(0, 1).unwrap(),
                     TimelineTime::new(1, 2).unwrap(),
                 )
                 .unwrap(),
-            );
+            ));
             let track = sequence.audio_tracks[0].id;
             sequence
                 .audio_program
@@ -171,6 +171,11 @@ fn external_mda_dx10_vst3_captured_state_notes_without_media() {
                     key: 60,
                     on_velocity: 0.75,
                     off_velocity: 0.25,
+                    initial_pressure: None,
+                    pressure_points: None,
+                    initial_tuning: None,
+                    parameter_modulations: None,
+                    tuning_points: None,
                 }]),
             });
             let media = Arc::new(AtomicUsize::new(0));
@@ -412,7 +417,7 @@ fn external_mda_dx10_vst3_rescan_handoff_preserves_note_score_pcm() {
         let a = runtime
             .find_resource_session(root)
             .unwrap()
-            .continuing_rescan_cohort(&proposal, root, old_claim.generation())
+            .continuing_author_cohort(&proposal, root, old_claim.generation(), None)
             .unwrap()
             .expect("authentic retained SomeA, never a serial copied from later live pending");
         assert_eq!(
@@ -682,9 +687,9 @@ fn external_mda_dx10_vst3_rescan_handoff_preserves_note_score_pcm() {
     let mut sequence =
         Sequence::new("official MDA DX10 canonical parameter-rescan Note continuation");
     sequence.settings.audio_channel_layout = AudioChannelLayout::Stereo;
-    sequence.audio_program.musical_time_reference = Some(
+    sequence.audio_program.set_constant_musical_time_reference(Some(
         MusicalTimeReference::new(TimelineTime::ZERO, TimelineTime::new(1, 2).unwrap()).unwrap(),
-    );
+    ));
     let track = sequence.audio_tracks[0].id;
     sequence
         .audio_program
@@ -712,6 +717,11 @@ fn external_mda_dx10_vst3_rescan_handoff_preserves_note_score_pcm() {
             key: 60,
             on_velocity: 0.75,
             off_velocity: 0.25,
+            initial_pressure: None,
+            pressure_points: None,
+            initial_tuning: None,
+            parameter_modulations: None,
+            tuning_points: None,
         }]),
     });
     let media = Arc::new(AtomicUsize::new(0));

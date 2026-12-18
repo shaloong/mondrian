@@ -259,14 +259,9 @@ pub trait SharedHandler<'a>: Send + Sync {
     /// given once [`MainThreadHandler::initialized`] is called, and can be obtained through its given
     /// [`InitializedPluginHandle`].
     ///
-    /// This function may be called multiple times concurrently while the plugin is initializing, if
-    /// it performs multithreaded accesses during that time.
-    ///
-    /// It is also possible for other host callbacks to be called *before* this, if the plugin's
-    /// `get_extension()` method calls host callbacks re-entrantly for some reason.
-    ///
-    /// This [`SharedHandler`] implementation should handle both of these cases as gracefully as
-    /// possible.
+    /// The host invokes this notification at most once per instance. Other host callbacks can run
+    /// while it is in progress, including callbacks from a plugin extension query made here. Host
+    /// callbacks must tolerate the notification still being in progress.
     #[inline]
     #[allow(unused)]
     fn initializing(&self, instance: InitializingPluginHandle<'a>) {}

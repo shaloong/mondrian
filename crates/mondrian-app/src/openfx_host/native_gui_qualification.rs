@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 fn native_gui_control_has_exact_cabi_field_alignment() {
     let pointer = std::mem::size_of::<*const c_void>();
     let alignment = std::mem::align_of::<*const c_void>();
-    let fields = 3 * pointer + 3 * std::mem::size_of::<c_int>();
+    let integer = std::mem::size_of::<c_int>();
+    let fields = 3 * pointer + 3 * integer;
     let callback = fields.div_ceil(alignment) * alignment;
     assert_eq!(
         std::mem::offset_of!(NativeInvocationControl, gui_open),
@@ -15,11 +16,11 @@ fn native_gui_control_has_exact_cabi_field_alignment() {
     );
     assert_eq!(
         std::mem::offset_of!(NativeInvocationControl, interactive_render),
-        3 * pointer + 4
+        3 * pointer + integer
     );
     assert_eq!(
         std::mem::offset_of!(NativeInvocationControl, question_work),
-        3 * pointer + 8
+        3 * pointer + 2 * integer
     );
     assert_eq!(
         std::mem::offset_of!(NativeInvocationControl, question),
@@ -30,8 +31,24 @@ fn native_gui_control_has_exact_cabi_field_alignment() {
         callback + pointer
     );
     assert_eq!(
-        std::mem::size_of::<NativeInvocationControl>(),
+        std::mem::offset_of!(NativeInvocationControl, device_backing_released),
         callback + 2 * pointer
+    );
+    assert_eq!(
+        std::mem::offset_of!(NativeInvocationControl, acquire_suite_memory),
+        callback + 3 * pointer
+    );
+    assert_eq!(
+        std::mem::offset_of!(NativeInvocationControl, admit_instance),
+        callback + 4 * pointer
+    );
+    assert_eq!(
+        std::mem::offset_of!(NativeInvocationControl, render_access),
+        callback + 5 * pointer
+    );
+    assert_eq!(
+        std::mem::size_of::<NativeInvocationControl>(),
+        callback + 6 * pointer
     );
     assert_eq!(std::mem::align_of::<NativeInvocationControl>(), alignment);
 }
@@ -89,13 +106,15 @@ fn native_generic_gui_pairs_failed_begin_end_and_honest_question_replies() {
             query_mode: 0,
             kind: 1,
             value: [2.0, 0.0, 0.0, 0.0],
-            string_value: std::ptr::null(),
-            string_length: 0,
+            payload: std::ptr::null(),
+            payload_length: 0,
             query: None,
             query_context: std::ptr::null(),
+            viewer_edit_confirmed: 0,
             query_revision: 0,
         }];
         let info = NativeFrameInfo {
+            callback_workers: 1,
             source_alpha: 0,
             width: 1,
             height: 1,
@@ -104,6 +123,7 @@ fn native_generic_gui_pairs_failed_begin_end_and_honest_question_replies() {
             first_frame: 0.0,
             last_frame: 100.0,
             pixel_aspect_ratio: 1.0,
+            render_scale: [1.0; 2],
 
             project_width: 1,
             project_height: 1,
@@ -140,6 +160,10 @@ fn native_generic_gui_pairs_failed_begin_end_and_honest_question_replies() {
             question_work: 1,
             question: Some(answer),
             acquire_memory: None,
+            acquire_suite_memory: None,
+            admit_instance: None,
+            render_access: None,
+            device_backing_released: None,
         };
         let mut output = vec![0_u8; input.len()];
         assert_eq!(
@@ -207,7 +231,7 @@ fn native_generic_gui_pairs_failed_begin_end_and_honest_question_replies() {
 /// Actual compiled graph/factory/residency qualification. The test service is
 /// explicitly a native-host contract fixture, not physical App GUI evidence.
 #[test]
-#[ignore = "requires current C1 product and owned gui_cycle SessionProbe"]
+#[ignore = "requires current C1 product and owned gui_cycle or gui_cycle_idle_memory SessionProbe"]
 fn actual_bank_render_idle_end_render_preserves_native_owner_and_distinct_action_identity() {
     use mondrian_effects::{EffectProcessorGuiPresence, EffectProcessorQuestionService};
     use std::sync::{
@@ -288,10 +312,12 @@ fn actual_bank_render_idle_end_render_preserves_native_owner_and_distinct_action
         }
     }
     mondrian_core::ensure_mondrian_default_ocio_loaded().expect("canonical stock OCIO");
-    assert_eq!(
-        std::env::var("MONDRIAN_OPENFX_SESSION_PROBE_MODE").expect("owned mode"),
-        "gui_cycle"
-    );
+    let meters_idle_memory = match std::env::var("MONDRIAN_OPENFX_SESSION_PROBE_MODE").as_deref() {
+        Ok("gui_cycle") => false,
+        Ok("gui_cycle_idle_memory") => true,
+        _ => panic!("expected a paired GUI SessionProbe mode"),
+    };
+    const GUI_IDLE_MEMORY_BYTES: usize = 256 * 1024;
     let helper = PathBuf::from(
         std::env::var_os("MONDRIAN_OPENFX_GUI_TEST_HELPER").expect("fresh current C1 product"),
     );
@@ -415,13 +441,26 @@ fn actual_bank_render_idle_end_render_preserves_native_owner_and_distinct_action
             assert_eq!(receipt.preparation, previous.preparation);
             assert_eq!(receipt.provider_revision, previous.provider_revision);
         }
+        let processor_bytes_before_end = session.diagnostics().processor_bytes;
         presence.open.store(false, Ordering::Release);
         assert_eq!(
             session.reconcile_processor_guis(),
             0,
             "valid owner remains in canonical bank"
         );
-        assert_eq!(session.diagnostics().processor_instances, 1);
+        let after_end = session.diagnostics();
+        assert_eq!(after_end.processor_instances, 1);
+        if meters_idle_memory {
+            if invocation == 1 {
+                assert!(
+                    after_end.processor_bytes >= processor_bytes_before_end + GUI_IDLE_MEMORY_BYTES
+                );
+            } else {
+                assert!(
+                    processor_bytes_before_end >= after_end.processor_bytes + GUI_IDLE_MEMORY_BYTES
+                );
+            }
+        }
         let action = presence
             .action
             .lock()
@@ -551,18 +590,19 @@ fn run_parameter_permission_session(gui_open: bool) {
             query_mode: 0,
             kind: if index == 0 { 1 } else { 6 },
             value: [if index == 0 { 2.0 } else { 0.0 }, 0.0, 0.0, 0.0],
-            string_value: if index == 0 {
+            payload: if index == 0 {
                 std::ptr::null()
             } else {
-                values[index - 1].as_ptr()
+                values[index - 1].as_ptr().cast()
             },
-            string_length: if index == 0 {
+            payload_length: if index == 0 {
                 0
             } else {
                 values[index - 1].as_bytes().len()
             },
             query: None,
             query_context: std::ptr::null(),
+            viewer_edit_confirmed: 0,
             query_revision: 0,
         }));
         if !gui_open {
@@ -571,10 +611,11 @@ fn run_parameter_permission_session(gui_open: bool) {
                 query_mode: 0,
                 kind: 1,
                 value: [numbers[index], 0.0, 0.0, 0.0],
-                string_value: std::ptr::null(),
-                string_length: 0,
+                payload: std::ptr::null(),
+                payload_length: 0,
                 query: None,
                 query_context: std::ptr::null(),
+                viewer_edit_confirmed: 0,
                 query_revision: 0,
             }));
         }
@@ -586,6 +627,7 @@ fn run_parameter_permission_session(gui_open: bool) {
         parameters(&author_b, DOUBLE_B),
     );
     let info = NativeFrameInfo {
+        callback_workers: 1,
         source_alpha: 0,
         width: 1,
         height: 1,
@@ -594,6 +636,7 @@ fn run_parameter_permission_session(gui_open: bool) {
         first_frame: 0.0,
         last_frame: 100.0,
         pixel_aspect_ratio: 1.0,
+        render_scale: [1.0; 2],
 
         project_width: 1,
         project_height: 1,
@@ -629,6 +672,10 @@ fn run_parameter_permission_session(gui_open: bool) {
         question_work: 0,
         question: Some(answer),
         acquire_memory: None,
+        acquire_suite_memory: None,
+        admit_instance: None,
+        render_access: None,
+        device_backing_released: None,
     };
     let mut output_a = vec![0_u8; input.len()];
     let mut output_b = vec![0_u8; input.len()];

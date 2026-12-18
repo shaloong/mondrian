@@ -229,6 +229,7 @@ mod tests {
                 definition: mondrian_timeline::audio::AudioProcessorDefinitionRef::Clap {
                     plugin_id: "owned.projection.metadata".into(),
                     schema_version: 1,
+                    audio_port_config: None,
                     binary_sha256: Some([9; 32]),
                 },
                 bypassed: false,

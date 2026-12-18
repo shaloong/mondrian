@@ -85,6 +85,12 @@ pub(crate) fn measure_single_line_at_size(text: &str, font_size: f32) -> (f32, f
     TEXT_MEASURER.with_borrow_mut(|measurer| measurer.measure(text, font_size, None))
 }
 
+/// Measure a prepared Viewer overlay label using the same font owner as widgets.
+pub fn measure_viewer_overlay_text(text: &str, font_size: f32) -> (f32, f32, f32) {
+    TEXT_MEASURER
+        .with_borrow_mut(|measurer| measurer.renderer.measure_text_with_baseline(text, font_size))
+}
+
 /// Complete associated caret/pointer geometry from the shared widget font owner.
 pub(crate) fn single_line_geometry(
     text: &str,

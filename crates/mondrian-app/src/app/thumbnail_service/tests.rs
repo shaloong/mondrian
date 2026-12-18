@@ -370,6 +370,7 @@ fn video_media_info(file_size: u64) -> MediaInfo {
         index: 0,
         codec: VideoCodec::H264,
         duration: Some(Duration::from_secs(1)),
+        exact_duration: None,
         codec_profile: mondrian_media::VideoCodecProfile::Unknown,
         width: 1920,
         height: 1080,

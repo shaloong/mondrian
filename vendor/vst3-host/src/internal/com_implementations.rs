@@ -1,4 +1,5 @@
 //! Internal COM interface implementations for VST3
+use crate::internal::sdk_enum_i32;
 
 use crate::midi::{PluginEvent, PluginEventData, MAX_EVENT_PAYLOAD_BYTES, MAX_EVENT_TEXT_UNITS};
 use crate::plugin::StateContext;
@@ -16,12 +17,14 @@ use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface, Steinberg::Vst::*, Stei
 enum RestartSourceParameterKind {
     Values,
     UnchangedInfo,
+    ValuesAndInfo,
 }
 impl RestartSourceParameterKind {
     fn from_flags(flags: i32) -> Option<Self> {
         match flags {
             4 => Some(Self::Values),
             16 => Some(Self::UnchangedInfo),
+            20 => Some(Self::ValuesAndInfo),
             _ => None,
         }
     }
@@ -29,6 +32,7 @@ impl RestartSourceParameterKind {
         match self {
             Self::Values => 4,
             Self::UnchangedInfo => 16,
+            Self::ValuesAndInfo => 20,
         }
     }
 }
@@ -1625,8 +1629,8 @@ impl ContextMenuRegistry {
             let item = items.get(item_id as usize).ok_or_else(|| {
                 crate::Error::Other("context-menu item id is out of range".to_string())
             })?;
-            if item.flags & IContextMenuItem_::Flags_::kIsDisabled as i32 != 0
-                || item.flags & IContextMenuItem_::Flags_::kIsSeparator as i32 != 0
+            if item.flags & sdk_enum_i32(IContextMenuItem_::Flags_::kIsDisabled) != 0
+                || item.flags & sdk_enum_i32(IContextMenuItem_::Flags_::kIsSeparator) != 0
             {
                 return Err(crate::Error::Other(
                     "context-menu item is not executable".to_string(),
@@ -1996,9 +2000,13 @@ pub struct ComponentHandler {
     // Execution feedback remains a separate bounded DSP sink, not author history.
     pub parameter_changes: Arc<Mutex<Vec<(u32, f64)>>>,
     editor_events: Mutex<EditorEventBuffer>,
-    // One callback authority: high 32 bits serial, low 32 bits raw flag union.
+    // Restart authority: high 32 bits serial, low 32 bits execution/author flag union.
     // Repeated flags advance the serial; u32::MAX is sticky exhaustion.
     restart_cohort: AtomicU64,
+    audio_bus_title_revision: AtomicU64,
+    note_expression_revision: AtomicU64,
+    program_route_revision: AtomicU64,
+    program_routes: Mutex<(u64, Option<crate::plugin::ProgramChangeRoutes>)>,
     notifications: Arc<Mutex<Vec<crate::plugin::HostNotification>>>,
     context_menus: Arc<ContextMenuRegistry>,
     retained_storage: super::host_storage::RetainedComStorage,
@@ -2053,6 +2061,10 @@ impl ComponentHandler {
             parameter_changes,
             editor_events: Mutex::new(EditorEventBuffer::new()),
             restart_cohort: AtomicU64::new(0),
+            audio_bus_title_revision: AtomicU64::new(1),
+            note_expression_revision: AtomicU64::new(1),
+            program_route_revision: AtomicU64::new(1),
+            program_routes: Mutex::new((0, None)),
             notifications: Arc::new(Mutex::new(Vec::with_capacity(MAX_HOST_NOTIFICATIONS))),
             context_menus: Arc::new(ContextMenuRegistry::new()),
             retained_storage: super::host_storage::RetainedComStorage::new(),
@@ -2064,7 +2076,110 @@ impl ComponentHandler {
         self.pending_restart_cohort().flags()
     }
 
-    /// Exact recorded callback generation; no native metadata calls.
+    /// Latest presentation notice from this native callback owner.
+    pub fn audio_bus_title_revision(&self) -> u64 {
+        self.audio_bus_title_revision.load(Ordering::Acquire)
+    }
+
+    /// Latest expression invalidation from this native callback owner.
+    pub fn note_expression_revision(&self) -> u64 {
+        self.note_expression_revision.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn program_route_revision(&self) -> u64 {
+        self.program_route_revision.load(Ordering::Acquire)
+    }
+
+    fn invalidate_program_routes(&self) -> bool {
+        thread::current().id() == self.control_thread
+            && self
+                .program_route_revision
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |revision| {
+                    revision.checked_add(1)
+                })
+                .is_ok()
+    }
+
+    pub(crate) fn program_routes_observed(&self) -> bool {
+        let published = self
+            .program_routes
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        published.0 == self.program_route_revision()
+    }
+
+    pub(crate) fn publish_program_routes(
+        &self,
+        revision: u64,
+        routes: Option<crate::plugin::ProgramChangeRoutes>,
+    ) -> bool {
+        if thread::current().id() != self.control_thread
+            || revision == u64::MAX
+            || revision != self.program_route_revision()
+        {
+            return false;
+        }
+        // No native controller call while this short, fixed-size snapshot is locked.
+        *self
+            .program_routes
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = (revision, routes);
+        true
+    }
+
+    pub(crate) fn snapshot_program_routes(
+        &self,
+    ) -> crate::error::Result<crate::plugin::ProgramChangeRoutes> {
+        let published = self.program_routes.try_lock().map_err(|_| {
+            crate::error::Error::Other("VST3 program routing is being published".into())
+        })?;
+        if published.0 != self.program_route_revision() || published.0 == u64::MAX {
+            return Err(crate::error::Error::Other(
+                "VST3 program routing awaits observation".into(),
+            ));
+        }
+        published
+            .1
+            .clone()
+            .ok_or_else(|| crate::error::Error::Other("VST3 program routing is unavailable".into()))
+    }
+
+    pub(crate) fn acknowledge_observed_unit_notifications(&self) {
+        if thread::current().id() != self.control_thread || !self.program_routes_observed() {
+            return;
+        }
+        use crate::plugin::HostNotification;
+        self.notifications
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .retain(|notification| {
+                !matches!(
+                    notification,
+                    HostNotification::UnitSelectionChanged { .. }
+                        | HostNotification::ProgramListChanged { .. }
+                        | HostNotification::UnitByBusChanged
+                )
+            });
+    }
+
+    pub(crate) fn retain_note_expression_restart(&self, revision: u64) -> bool {
+        if thread::current().id() != self.control_thread
+            || self.note_expression_revision() != revision
+        {
+            return false;
+        }
+        let flag = vst3::Steinberg::Vst::RestartFlags_::kNoteExpressionChanged;
+        if !self
+            .pending_restart_cohort()
+            .flags()
+            .note_expression_changed()
+        {
+            self.record_restart_flags(flag as u32);
+        }
+        true
+    }
+
+    /// Exact pending restart generation without native metadata calls.
     pub fn pending_restart_cohort(&self) -> crate::plugin::RestartCohort {
         crate::plugin::RestartCohort::from_word(self.restart_cohort.load(Ordering::Acquire))
     }
@@ -2338,6 +2453,36 @@ impl ComponentHandler {
         status
     }
 
+    /// Read the same source from a sibling worker without waiting for a publisher.
+    /// A busy source has no complete snapshot for this attempted preflight.
+    pub(crate) fn try_editor_event_source_status(
+        &self,
+    ) -> crate::Result<Option<crate::plugin::NativeEditorEventSourceStatus>> {
+        use std::sync::TryLockError;
+        // Preserve the author source -> DSP feedback lock order.
+        let events = match self.editor_events.try_lock() {
+            Ok(events) => events,
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Poisoned(_)) => {
+                return Err(crate::Error::Other(
+                    "native source lock poisoned".to_owned(),
+                ));
+            }
+        };
+        let feedback = match self.parameter_changes.try_lock() {
+            Ok(feedback) => feedback,
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Poisoned(_)) => {
+                return Err(crate::Error::Other(
+                    "native feedback lock poisoned".to_owned(),
+                ));
+            }
+        };
+        let mut status = events.status();
+        status.pending_dsp_feedback_values = feedback.len();
+        Ok(Some(status))
+    }
+
     pub(crate) fn observe_editor_source_bounded(
         &self,
         maximum: usize,
@@ -2603,10 +2748,43 @@ impl IComponentHandlerTrait for ComponentHandler {
             return kResultFalse;
         }
         log::debug!("Host: Restart component requested with flags: {flags:#x}");
-        // Parameter rescans join the original ordered source. All nonzero raw
-        // callbacks still advance the full cohort, even if marker publication
-        // fails. Raw service/retirement never drains author events.
-        if flags & (4 | 16) != 0 {
+        use vst3::Steinberg::Vst::RestartFlags_ as Flags;
+        let revisions = [
+            (Flags::kIoTitlesChanged, &self.audio_bus_title_revision),
+            (
+                Flags::kNoteExpressionChanged,
+                &self.note_expression_revision,
+            ),
+        ];
+        let mut remaining = flags;
+        let mut result = kResultOk;
+        if flags
+            & (Flags::kIoChanged
+                | Flags::kParamTitlesChanged
+                | Flags::kMidiCCAssignmentChanged
+                | crate::plugin::RestartFlags::PARAM_ID_MAPPING_CHANGED as i32)
+            != 0
+            && !self.invalidate_program_routes()
+        {
+            result = kResultFalse;
+        }
+        for (flag, revision) in revisions {
+            if flags & flag != 0 {
+                if revision
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                        value.checked_add(1)
+                    })
+                    .is_err()
+                {
+                    result = kResultFalse;
+                }
+                remaining &= !flag;
+            }
+        }
+        let flags = remaining;
+        // Parameter rescans join the original ordered source. Preserve every
+        // remaining flag even if parameter marker publication fails.
+        if flags & (4 | 16 | crate::plugin::RestartFlags::PARAM_ID_MAPPING_CHANGED) != 0 {
             let mut events = self
                 .editor_events
                 .lock()
@@ -2620,7 +2798,7 @@ impl IComponentHandlerTrait for ComponentHandler {
         } else {
             self.record_restart_flags(flags as u32);
         }
-        kResultOk
+        result
     }
 }
 
@@ -2712,6 +2890,9 @@ impl IUnitHandlerTrait for ComponentHandler {
     }
 
     unsafe fn notifyProgramListChange(&self, list_id: i32, program_index: i32) -> tresult {
+        if !self.invalidate_program_routes() {
+            return kResultFalse;
+        }
         if self.push_notification(crate::plugin::HostNotification::ProgramListChanged {
             list_id,
             program_index: (program_index >= 0).then_some(program_index),
@@ -2725,6 +2906,9 @@ impl IUnitHandlerTrait for ComponentHandler {
 
 impl IUnitHandler2Trait for ComponentHandler {
     unsafe fn notifyUnitByBusChange(&self) -> tresult {
+        if !self.invalidate_program_routes() {
+            return kResultFalse;
+        }
         if self.push_notification(crate::plugin::HostNotification::UnitByBusChanged) {
             kResultOk
         } else {
@@ -2745,6 +2929,7 @@ const MAX_QUEUED_EVENT_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
 pub struct HostEventList {
     pub events: Mutex<Vec<PluginEvent>>,
     payload_bytes: AtomicUsize,
+    native_write_refused: AtomicBool,
 }
 
 impl HostEventList {
@@ -2764,10 +2949,15 @@ impl HostEventList {
     }
 
     pub fn new() -> Self {
-        Self {
+        let owner = Self {
             events: Mutex::new(Vec::with_capacity(MAX_QUEUED_EVENTS)),
             payload_bytes: AtomicUsize::new(0),
-        }
+            native_write_refused: AtomicBool::new(false),
+        };
+        // Darwin initializes the native lock on first acquisition. Do that
+        // while constructing the host event owner, before processing starts.
+        drop(owner.events.lock().expect("new event owner"));
+        owner
     }
 
     pub fn clear(&self) {
@@ -2775,6 +2965,7 @@ impl HostEventList {
             Ok(mut events) => {
                 events.clear();
                 self.payload_bytes.store(0, Ordering::Relaxed);
+                self.native_write_refused.store(false, Ordering::Relaxed);
                 log::trace!("HostEventList: Cleared all events");
             }
             Err(_) => {
@@ -2824,7 +3015,9 @@ impl HostEventList {
         for (index, event) in batch.iter().enumerate() {
             if !matches!(
                 event.data,
-                PluginEventData::NoteOn { .. } | PluginEventData::NoteOff { .. }
+                PluginEventData::NoteOn { .. }
+                    | PluginEventData::NoteOff { .. }
+                    | PluginEventData::NoteExpressionValue { .. }
             ) {
                 return Err(Failure::InvalidEvent { index });
             }
@@ -2898,17 +3091,65 @@ impl HostEventList {
     pub(super) fn collect_process_output(
         &self,
         output: &crossbeam_queue::ArrayQueue<PluginEvent>,
+        chunk_start: usize,
+        frames: usize,
+        is_active_bus: impl Fn(i32) -> bool,
+        block_output: &mut Option<&mut dyn FnMut(PluginEvent) -> bool>,
     ) -> Result<(), crate::error::NativeOutputError> {
         use crate::error::NativeOutputError as Failure;
         let mut events = self.events.try_lock().map_err(|error| match error {
             std::sync::TryLockError::WouldBlock => Failure::StorageBusy,
             std::sync::TryLockError::Poisoned(_) => Failure::StoragePoisoned,
         })?;
-        for event in events.drain(..) {
-            output.force_push(event);
+        let start = i32::try_from(chunk_start).ok();
+        let caller_offset = |local| start.and_then(|start| start.checked_add(local));
+        let result = events.iter().try_for_each(|event| {
+            if !is_active_bus(event.bus_index) {
+                return Err(Failure::EventBusNotActive {
+                    bus_index: event.bus_index,
+                });
+            }
+            let offset = event.sample_offset;
+            // A parameter-only call has no audio samples. Preserve events
+            // anchored at its single boundary, sample zero.
+            if offset < 0 || offset as usize >= frames.max(1) {
+                return Err(Failure::EventOffsetOutOfBlock { offset, frames });
+            }
+            caller_offset(offset).ok_or(Failure::EventOffsetOverflow)?;
+            Ok(())
+        });
+        let result = result.and_then(|()| {
+            if block_output.is_some() && self.native_write_refused.load(Ordering::Relaxed) {
+                return Err(Failure::EventRejected);
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            events.clear();
+            self.payload_bytes.store(0, Ordering::Relaxed);
+            return result;
         }
+        let events = events.drain(..).map(|mut event| {
+            event.sample_offset =
+                caller_offset(event.sample_offset).expect("checked output offset");
+            event
+        });
+        let result = if let Some(receive) = block_output {
+            for event in events {
+                if !receive(event) {
+                    self.payload_bytes.store(0, Ordering::Relaxed);
+                    return Err(Failure::EventCapacity);
+                }
+            }
+            Ok(())
+        } else {
+            for event in events {
+                output.force_push(event);
+            }
+            Ok(())
+        };
         self.payload_bytes.store(0, Ordering::Relaxed);
-        Ok(())
+        result
     }
 
     /// Move queued events into reusable optional slots for allocation-free chunk routing.
@@ -3032,7 +3273,7 @@ struct ActiveNoteEvents {
 }
 impl ActiveNoteEventList {
     pub(super) fn new() -> Self {
-        Self {
+        let owner = Self {
             storage: Mutex::new(ActiveNoteEvents {
                 events: Vec::new(),
                 first: 0,
@@ -3041,7 +3282,9 @@ impl ActiveNoteEventList {
             }),
             exposed: AtomicBool::new(false),
             first_fault: AtomicU32::new(0),
-        }
+        };
+        drop(owner.storage.lock().expect("new active note owner"));
+        owner
     }
     fn latch(&self, fault: crate::error::NativeEventError) {
         let code = if fault == crate::error::NativeEventError::StorageBusy {
@@ -3081,9 +3324,7 @@ impl ActiveNoteEventList {
         &self,
         retained: &mut Vec<Option<PluginEvent>>,
         batch: &[PluginEvent],
-        reference: crate::audio::ProcessMusicalReference,
-        call_start: i64,
-        rate: u32,
+        project_ppq: impl Fn(i32) -> Option<f64>,
     ) -> Result<(), crate::error::NativeEventError> {
         use crate::error::NativeEventError as Failure;
         self.require_quiescent()?;
@@ -3104,18 +3345,12 @@ impl ActiveNoteEventList {
         // Whole-window/scalar validation precedes this method. Check every
         // absolute projection before mutating either original event owner.
         for (index, event) in batch.iter().enumerate() {
-            let sample = call_start
-                .checked_add(i64::from(event.sample_offset))
-                .ok_or(Failure::InvalidEvent { index })?;
-            reference
-                .quarter_notes_at(sample, rate)
-                .map_err(|_| Failure::InvalidEvent { index })?;
+            project_ppq(event.sample_offset).ok_or(Failure::InvalidEvent { index })?;
         }
         retained.clear(); // Only empty slots passed ingress admission.
         for event in batch {
             let mut projected = event.clone(); // Admitted scalar Note only.
-            projected.ppq_position = reference
-                .quarter_notes_at(call_start + i64::from(event.sample_offset), rate)
+            projected.ppq_position = project_ppq(event.sample_offset)
                 .expect("the same immutable absolute event projection passed preflight");
             retained.push(Some(projected));
         }
@@ -3343,9 +3578,13 @@ impl IEventListTrait for HostEventList {
     }
 
     unsafe fn addEvent(&self, event: *mut Event) -> i32 {
+        let refuse = || {
+            self.native_write_refused.store(true, Ordering::Relaxed);
+            kResultFalse
+        };
         if event.is_null() {
             log::warn!("HostEventList: addEvent called with null event pointer");
-            return kResultFalse;
+            return refuse();
         }
 
         match self.events.lock() {
@@ -3356,11 +3595,11 @@ impl IEventListTrait for HostEventList {
                     log::warn!(
                         "HostEventList: dropping plugin event, queue full at {MAX_QUEUED_EVENTS}"
                     );
-                    return kResultFalse;
+                    return refuse();
                 }
                 let owned = match raw_event_to_plugin_event(&*event) {
                     Ok(event) => event,
-                    Err(()) => return kResultFalse,
+                    Err(()) => return refuse(),
                 };
                 let queued_payload_bytes = self.payload_bytes.load(Ordering::Relaxed);
                 if queued_payload_bytes.saturating_add(owned.payload_bytes())
@@ -3370,7 +3609,7 @@ impl IEventListTrait for HostEventList {
                         "HostEventList: dropping plugin event, payload budget exceeds \
                          {MAX_QUEUED_EVENT_PAYLOAD_BYTES} bytes"
                     );
-                    return kResultFalse;
+                    return refuse();
                 }
                 self.payload_bytes.store(
                     queued_payload_bytes + owned.payload_bytes(),
@@ -3382,7 +3621,7 @@ impl IEventListTrait for HostEventList {
             }
             Err(_) => {
                 log::error!("HostEventList: Failed to lock events for addEvent");
-                kResultFalse
+                refuse()
             }
         }
     }
@@ -3681,10 +3920,12 @@ pub struct ParameterChanges {
 
 impl Default for ParameterChanges {
     fn default() -> Self {
-        Self {
+        let owner = Self {
             queues: Mutex::new(Vec::new()),
             used: AtomicUsize::new(0),
-        }
+        };
+        drop(owner.queues.lock().expect("new parameter owner"));
+        owner
     }
 }
 
@@ -4048,6 +4289,29 @@ impl ParameterChanges {
         self.used.store(0, Ordering::Relaxed);
     }
 
+    pub(super) fn visit_active_input(
+        &self,
+        mut visit: impl FnMut(u32, i32, f64) -> crate::Result<()>,
+    ) -> crate::Result<()> {
+        use crate::error::{Error, NativeParameterError};
+        let failure = |_| Error::NativeParameter(NativeParameterError::InputCapacity);
+        let queues = self.queues.try_lock().map_err(failure)?;
+        let used = self.used.load(Ordering::Relaxed);
+        let active = queues
+            .get(..used)
+            .ok_or(Error::NativeParameter(NativeParameterError::InputCapacity))?;
+        for queue in active {
+            let points = queue
+                .points
+                .try_lock()
+                .map_err(|_| Error::NativeParameter(NativeParameterError::InputCapacity))?;
+            for &(offset, value) in points.iter() {
+                visit(queue.param_id(), offset, value)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Inspect the original active queues for storage and per-block reset tests.
     #[cfg(test)]
     pub fn for_each_active_point(&self, mut f: impl FnMut(u32, i32, f64)) {
@@ -4274,13 +4538,14 @@ impl ParameterValueQueue {
         if let Ok(mut points) = self.points.lock() {
             // Later host input overrides an earlier initialization baseline.
             // The separate plugin COM addPoint method is unchanged.
-            if let Some(point) = points.iter_mut().find(|(off, _)| *off == sample_offset) {
-                point.1 = value;
+            if points.last().is_none_or(|point| point.0 < sample_offset) {
+                points.push((sample_offset, value));
+                return;
+            }
+            let pos = points.partition_point(|point| point.0 < sample_offset);
+            if points[pos].0 == sample_offset {
+                points[pos].1 = value;
             } else {
-                let pos = points
-                    .iter()
-                    .position(|(off, _)| *off > sample_offset)
-                    .unwrap_or(points.len());
                 points.insert(pos, (sample_offset, value));
             }
         }
@@ -4552,7 +4817,8 @@ mod component_handler_tests {
         };
         let menu = unsafe { ComPtr::<IContextMenu>::from_raw(menu) }.unwrap();
         let reset = context_menu_item("Reset", 17, 0);
-        let separator = context_menu_item("", 0, IContextMenuItem_::Flags_::kIsSeparator as i32);
+        let separator =
+            context_menu_item("", 0, sdk_enum_i32(IContextMenuItem_::Flags_::kIsSeparator));
         unsafe {
             assert_eq!(menu.addItem(&reset, target.as_ptr()), kResultOk);
             assert_eq!(menu.addItem(&separator, ptr::null_mut()), kResultOk);
@@ -4598,7 +4864,7 @@ mod component_handler_tests {
                     item_id: 1,
                     name: String::new(),
                     tag: 0,
-                    flags: IContextMenuItem_::Flags_::kIsSeparator as i32,
+                    flags: sdk_enum_i32(IContextMenuItem_::Flags_::kIsSeparator),
                 },
             ]
         );
@@ -4628,7 +4894,8 @@ mod component_handler_tests {
             )
         };
         let menu = unsafe { ComPtr::<IContextMenu>::from_raw(menu) }.unwrap();
-        let separator = context_menu_item("", 0, IContextMenuItem_::Flags_::kIsSeparator as i32);
+        let separator =
+            context_menu_item("", 0, sdk_enum_i32(IContextMenuItem_::Flags_::kIsSeparator));
         unsafe {
             assert_eq!(menu.addItem(&separator, ptr::null_mut()), kResultOk);
             assert_eq!(menu.popup(0, 0), kResultOk);
@@ -4671,6 +4938,91 @@ mod component_handler_tests {
             .iter()
             .all(HostNotification::invalidates_unit_cache));
         assert!(handler.take_host_notifications().is_empty());
+    }
+
+    #[test]
+    fn bus_title_notices_preserve_other_flags_without_marking_execution_pending() {
+        use vst3::Steinberg::Vst::RestartFlags_ as Flags;
+
+        let handler = ComponentHandler::new(Arc::new(Mutex::new(Vec::new())));
+        let initial = handler.audio_bus_title_revision();
+        let idle = handler.pending_restart_cohort();
+        unsafe {
+            assert_eq!(handler.restartComponent(Flags::kIoTitlesChanged), kResultOk);
+        }
+        assert_eq!(handler.audio_bus_title_revision(), initial + 1);
+        assert_eq!(handler.pending_restart_cohort(), idle);
+
+        let other_flags = Flags::kLatencyChanged | Flags::kIoChanged | Flags::kParamValuesChanged;
+        unsafe {
+            assert_eq!(
+                handler.restartComponent(Flags::kIoTitlesChanged | other_flags),
+                kResultOk
+            );
+        }
+        let pending = handler.pending_restart_cohort();
+        assert_eq!(pending.serial(), idle.serial() + 1);
+        assert_eq!(pending.flags().bits(), other_flags);
+        assert_eq!(handler.audio_bus_title_revision(), initial + 2);
+        assert_eq!(handler.take_restart_flags().bits(), other_flags);
+        assert_eq!(handler.audio_bus_title_revision(), initial + 2);
+    }
+
+    #[test]
+    fn expression_metadata_notices_invalidate_the_controller_revision_only() {
+        use vst3::Steinberg::Vst::RestartFlags_ as Flags;
+
+        let handler = ComponentHandler::new(Arc::new(Mutex::new(Vec::new())));
+        let unrelated = ComponentHandler::new(Arc::new(Mutex::new(Vec::new())));
+        let expression_revision = handler.note_expression_revision();
+        let title_revision = handler.audio_bus_title_revision();
+        let original = handler.pending_restart_cohort();
+        unsafe {
+            assert_eq!(
+                handler.restartComponent(Flags::kNoteExpressionChanged),
+                kResultOk
+            );
+        }
+        assert_eq!(handler.note_expression_revision(), expression_revision + 1);
+        assert_eq!(unrelated.note_expression_revision(), expression_revision);
+        assert_eq!(handler.audio_bus_title_revision(), title_revision);
+        assert_eq!(handler.pending_restart_cohort(), original);
+
+        let audio_flags = Flags::kIoChanged | Flags::kLatencyChanged;
+        unsafe {
+            assert_eq!(
+                handler.restartComponent(
+                    Flags::kNoteExpressionChanged | Flags::kIoTitlesChanged | audio_flags,
+                ),
+                kResultOk
+            );
+        }
+        let pending = handler.pending_restart_cohort();
+        assert_eq!(pending.serial(), original.serial() + 1);
+        assert_eq!(pending.flags().bits(), audio_flags);
+        assert_eq!(handler.note_expression_revision(), expression_revision + 2);
+        assert_eq!(handler.audio_bus_title_revision(), title_revision + 1);
+
+        unsafe {
+            assert_eq!(
+                handler.restartComponent(Flags::kNoteExpressionChanged),
+                kResultOk
+            );
+        }
+        assert_eq!(handler.pending_restart_cohort(), pending);
+        assert_eq!(handler.note_expression_revision(), expression_revision + 3);
+
+        assert!(!handler.retain_note_expression_restart(expression_revision + 2));
+        assert_eq!(handler.pending_restart_cohort(), pending);
+        assert!(handler.retain_note_expression_restart(expression_revision + 3));
+        let enrolled = handler.pending_restart_cohort();
+        assert_eq!(enrolled.serial(), pending.serial() + 1);
+        assert_eq!(
+            enrolled.flags().bits(),
+            audio_flags | Flags::kNoteExpressionChanged
+        );
+        assert!(handler.retain_note_expression_restart(expression_revision + 3));
+        assert_eq!(handler.pending_restart_cohort(), enrolled);
     }
 
     /// `restartComponent` is how a plugin tells the host something about it changed. Every flag
@@ -5321,8 +5673,10 @@ mod host_event_list_tests {
         raw.r#type = Event_::EventTypes_::kDataEvent as u16;
         raw.__field0.data = DataEvent {
             size: source.len() as u32,
-            r#type: u32::try_from(DataEvent_::DataTypes_::kMidiSysEx)
-                .expect("SDK SysEx type is nonnegative"),
+            r#type: crate::internal::utils::checked_sdk_enum_u32(
+                DataEvent_::DataTypes_::kMidiSysEx,
+            )
+            .expect("SDK SysEx type fits its unsigned wire field"),
             bytes: source_ptr,
         };
 
@@ -5353,8 +5707,10 @@ mod host_event_list_tests {
         raw.r#type = Event_::EventTypes_::kDataEvent as u16;
         raw.__field0.data = DataEvent {
             size: 1,
-            r#type: u32::try_from(DataEvent_::DataTypes_::kMidiSysEx)
-                .expect("SDK SysEx type is nonnegative"),
+            r#type: crate::internal::utils::checked_sdk_enum_u32(
+                DataEvent_::DataTypes_::kMidiSysEx,
+            )
+            .expect("SDK SysEx type fits its unsigned wire field"),
             bytes: ptr::null(),
         };
         assert_eq!(unsafe { list.addEvent(&mut raw) }, kResultFalse);
@@ -5650,13 +6006,15 @@ mod parameter_changes_tests {
         pc.enqueue(7, 64, 0.9);
         pc.enqueue(7, 0, 0.5); // earlier offset, same id → must sort before the 64 point
         pc.enqueue(3, 0, 0.1);
+        pc.enqueue(7, 0, 0.625);
+        pc.enqueue(7, 64, 0.75);
 
         // Two distinct parameter ids → two queues; the processor reads this count.
         assert_eq!(unsafe { pc.getParameterCount() }, 2);
         {
             let queues = pc.queues.lock().unwrap();
             let q7 = queues.iter().find(|q| q.param_id() == 7).unwrap();
-            assert_eq!(*q7.points.lock().unwrap(), vec![(0, 0.5), (64, 0.9)]);
+            assert_eq!(*q7.points.lock().unwrap(), vec![(0, 0.625), (64, 0.75)]);
             let q3 = queues.iter().find(|q| q.param_id() == 3).unwrap();
             assert_eq!(*q3.points.lock().unwrap(), vec![(0, 0.1)]);
         }
@@ -6137,6 +6495,28 @@ mod native_callback_thread_contract_tests {
 #[cfg(test)]
 mod restart_cohort_tests {
     use super::*;
+
+    #[test]
+    fn editor_source_snapshot_reports_contention_and_recovers_same_queue() {
+        let handler = ComponentHandler::new(Arc::new(Mutex::new(Vec::new())));
+        {
+            let _publication = handler.editor_events.lock().unwrap();
+            assert!(handler.try_editor_event_source_status().unwrap().is_none());
+        }
+        {
+            let _publication = handler.parameter_changes.lock().unwrap();
+            assert!(handler.try_editor_event_source_status().unwrap().is_none());
+        }
+        unsafe {
+            assert_eq!(
+                handler.restartComponent(RestartFlags_::kParamValuesChanged),
+                kResultOk
+            );
+        }
+        let snapshot = handler.try_editor_event_source_status().unwrap().unwrap();
+        assert!(snapshot.pending_events() > 0);
+        assert_eq!(snapshot, handler.editor_event_source_status());
+    }
 
     #[test]
     fn native_vst3_restart_cohort_exact_retirement_preserves_same_bit_callback() {
@@ -6857,6 +7237,7 @@ mod checked_note_input_tests {
         let list = HostEventList {
             events: Mutex::new(Vec::new()),
             payload_bytes: AtomicUsize::new(0),
+            native_write_refused: AtomicBool::new(false),
         };
         let mut chunks = Vec::with_capacity(1);
         assert_eq!(
@@ -6947,6 +7328,12 @@ mod active_note_owner_tests {
         ProcessMusicalReference::new(-19, 7, 3, 4).unwrap()
     }
 
+    fn project_note(offset: i32) -> Option<f64> {
+        reference()
+            .quarter_notes_at(-17 + i64::from(offset), 48_000)
+            .ok()
+    }
+
     #[test]
     fn active_checked_owner_transfers_one_backing_and_retained_com_is_empty_after_close() {
         use crate::host_storage::{HostStorageError, HostStorageRef, HostStorageVisitor};
@@ -6968,7 +7355,7 @@ mod active_note_owner_tests {
         let mut chunks = Vec::with_capacity(4096);
         let original = (chunks.as_ptr() as usize, chunks.capacity());
         owner
-            .begin(&mut chunks, &[note(0), note(4)], reference(), -17, 48_000)
+            .begin(&mut chunks, &[note(0), note(4)], project_note)
             .unwrap();
         assert_eq!(chunks.capacity(), 0);
         let mut actual = Actual(Vec::new());
@@ -7008,15 +7395,13 @@ mod active_note_owner_tests {
         let original = (chunks.as_ptr(), chunks.capacity());
         let guard = owner.storage.try_lock().unwrap();
         assert_eq!(
-            owner.begin(&mut chunks, &[note(0)], reference(), -17, 48_000),
+            owner.begin(&mut chunks, &[note(0)], project_note),
             Err(Failure::StorageBusy)
         );
         assert_eq!(owner.require_quiescent(), Ok(()));
         assert_eq!((chunks.as_ptr(), chunks.capacity()), original);
         drop(guard);
-        owner
-            .begin(&mut chunks, &[note(0)], reference(), -17, 48_000)
-            .unwrap();
+        owner.begin(&mut chunks, &[note(0)], project_note).unwrap();
         owner.expose_chunk(0, 1).unwrap();
         owner.open();
         assert_eq!(
@@ -7039,9 +7424,7 @@ mod active_note_owner_tests {
         let owner = ActiveNoteEventList::new();
         let mut chunks = Vec::with_capacity(4096);
         let original = (chunks.as_ptr(), chunks.capacity());
-        owner
-            .begin(&mut chunks, &[note(0)], reference(), -17, 48_000)
-            .unwrap();
+        owner.begin(&mut chunks, &[note(0)], project_note).unwrap();
         let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = owner.storage.try_lock().unwrap();
             panic!("owned mutex poison control");
@@ -7295,6 +7678,23 @@ mod restart_retirement_lineage_tests {
                 assert_eq!(after.4, before.4 + 1);
             }
         }
+    }
+
+    #[test]
+    fn combined_parameter_restart_prefix_retires_its_exact_notification() {
+        let handler = handler();
+        let owner = Owner::issue().unwrap();
+        unsafe {
+            assert_eq!(handler.restartComponent(4 | 16), kResultOk);
+        }
+        let witness = handler.capture_restart_source_witness(owner).unwrap();
+        assert_eq!(witness.cohort().flags().bits(), 4 | 16);
+        let _ = handler.take_editor_events();
+        assert_eq!(
+            handler.settle_restart_source_prefix(owner, witness),
+            Ok(Settlement::Retired)
+        );
+        assert!(!handler.pending_restart_cohort().pending());
     }
 
     #[test]

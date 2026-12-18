@@ -10,7 +10,13 @@
 #include "ofxhPropertySuite.h"
 #include "ofxhUtilities.h"
 
+#include <cmath>
+#include <algorithm>
 #include <iostream>
+#include <limits>
+#include <new>
+#include <utility>
+#include <type_traits>
 #include <string.h>
 
 namespace OFX {
@@ -169,7 +175,7 @@ namespace OFX {
         : _name(name)
         , _type(type)
         , _dimension(dimension)
-        , _pluginReadOnly(pluginReadOnly)
+        , _pluginWriteAccess(pluginReadOnly ? PluginWriteAccess::ReadOnly : PluginWriteAccess::Writable)
         , _getHook(0)
       {
       }
@@ -178,7 +184,7 @@ namespace OFX {
         : _name(other._name)
         , _type(other._type)
         , _dimension(other._dimension)
-        , _pluginReadOnly(other._pluginReadOnly)
+        , _pluginWriteAccess(other._pluginWriteAccess)
         , _getHook(0)
         , _maximumDimension(other._maximumDimension)
         , _writeLimitExceeded(other._writeLimitExceeded)
@@ -251,6 +257,8 @@ namespace OFX {
       void PropertyTemplate<T>::getValueN(typename T::APIType *values, int count) const {
         // Reject the entire request before a hook or raw prefix copy can write.
         if (count < 0 || count > getDimension()) throw Exception(kOfxStatErrBadIndex);
+        if (count == 0) return;
+        if (!values) throw Exception(kOfxStatErrValue);
         if (_getHook) {
           _getHook->getPropertyN<T>(_name, values, count);
         }
@@ -295,12 +303,14 @@ namespace OFX {
           _writeLimitExceeded = true;
           throw Exception(kOfxStatErrBadIndex);
         }
-        if (index < 0 || (_dimension && index >= _dimension)) {
+        if (index < 0 || index == (std::numeric_limits<int>::max)() ||
+            (_dimension && index >= _dimension)) {
+          // The dimension returned by the public Suite must fit in an int.
           throw Exception(kOfxStatErrBadIndex);
         }
 
-        if (_value.size() <= (size_t)index) {
-          _value.resize(index+1);
+        if (_value.size() <= static_cast<size_t>(index)) {
+          _value.resize(static_cast<size_t>(index) + 1);
         }
         _value[index] = value;
 
@@ -317,11 +327,29 @@ namespace OFX {
         if (count < 0 || (_dimension && count > _dimension)) {
           throw Exception(kOfxStatErrBadIndex);
         }
-        if (!_dimension && _value.size() != (size_t)count) {
-          _value.resize(count);
-        }
-        for (int i=0;i<count;i++) {
-          _value[i] = value[i];
+        if (count > 0 && !value) throw Exception(kOfxStatErrValue);
+
+        if constexpr (std::is_same_v<T, StringValue>) {
+          // GetString can lend values from this same property. Own the
+          // complete prefix before any resize or write invalidates them.
+          std::vector<typename T::Type> incoming;
+          incoming.reserve(count);
+          for (int i = 0; i < count; ++i) {
+            if (!value[i]) throw Exception(kOfxStatErrValue);
+            incoming.emplace_back(value[i]);
+          }
+          if (_dimension) {
+            std::move(incoming.begin(), incoming.end(), _value.begin());
+          } else {
+            _value.swap(incoming);
+          }
+        } else {
+          if (!_dimension && _value.size() != static_cast<size_t>(count)) {
+            _value.resize(count);
+          }
+          for (int i = 0; i < count; ++i) {
+            _value[i] = value[i];
+          }
         }
 
         notify(false, count);
@@ -416,7 +444,7 @@ namespace OFX {
           }
           return NULL;
         }
-        return i->second;
+        return i->second.get();
       }
 
       template<class T> bool Set::fetchTypedProperty(const std::string&name, T *&prop, bool followChain) const
@@ -477,16 +505,16 @@ namespace OFX {
 
         switch (spec.type) {
         case eInt:
-          _props[spec.name] = new Int(spec.name, spec.dimension, spec.readonly, spec.defaultValue?atoi(spec.defaultValue):0);
+          _props.emplace(spec.name, std::make_unique<Int>(spec.name, spec.dimension, spec.readonly, spec.defaultValue?atoi(spec.defaultValue):0));
           break;
         case eDouble:
-          _props[spec.name] = new Double(spec.name, spec.dimension, spec.readonly, spec.defaultValue?atof(spec.defaultValue):0);
+          _props.emplace(spec.name, std::make_unique<Double>(spec.name, spec.dimension, spec.readonly, spec.defaultValue?atof(spec.defaultValue):0));
           break;
         case eString:
-          _props[spec.name] = new String(spec.name, spec.dimension, spec.readonly, spec.defaultValue?spec.defaultValue:"");
+          _props.emplace(spec.name, std::make_unique<String>(spec.name, spec.dimension, spec.readonly, spec.defaultValue?spec.defaultValue:""));
           break;
         case ePointer:
-          _props[spec.name] = new Pointer(spec.name, spec.dimension, spec.readonly, (void*)spec.defaultValue);
+          _props.emplace(spec.name, std::make_unique<Pointer>(spec.name, spec.dimension, spec.readonly, (void*)spec.defaultValue));
           break;
         default: // XXX  error - unrecognised type
           break;
@@ -501,13 +529,11 @@ namespace OFX {
         }
       }
 
-      /// add one new property
-      void Set::addProperty(Property *prop)
+      Property *Set::addProperty(std::unique_ptr<Property> prop)
       {
-        PropertyMap::iterator t = _props.find(prop->getName());
-        if(t != _props.end())
-           delete t->second;
-        _props[prop->getName()] = prop;
+        if (!prop) throw Exception(kOfxStatErrValue);
+        const auto &name = prop->getName();
+        return _props.insert_or_assign(name, std::move(prop)).first->second.get();
       }
 
       /// empty ctor
@@ -518,48 +544,22 @@ namespace OFX {
       }
 
       Set::Set(const PropSpec spec[])
-        : _magic(kMagic)
-        , _chainedSet(NULL)
+        : Set()
       {
         addProperties(spec);
       }
 
       Set::Set(const Set &other)
-        : _magic(kMagic)
-        , _chainedSet(NULL)
+        : Set()
       {
-        bool failed = false;
-
-        for (std::map<std::string, Property *>::const_iterator i = other._props.begin();
-             i != other._props.end();
-             i++)
-          {
-            Property *copyProp = i->second->deepCopy();
-            if (!copyProp) {
-              failed = true;
-              break;
-            }
-            _props[i->first] = copyProp;
-          }
-
-        if (failed)
-
-          for (std::map<std::string, Property *>::iterator j = _props.begin();
-               j != _props.end();
-               j++) {
-            delete j->second;
-          }
-
-      }
-
-      Set::~Set()
-      {
-        std::map<std::string, Property *>::iterator i = _props.begin();
-        while (i != _props.end()) {
-          delete i->second;
-          i++;
+        for (const auto &[name, property] : other._props) {
+          auto copy = property->deepCopy();
+          if (!copy) throw std::bad_alloc();
+          _props.emplace(name, std::move(copy));
         }
       }
+
+      Set::~Set() = default;
 
       /// set a particular property
       template<class T> void Set::setProperty(const std::string &property, int index, const typename T::Type &value)
@@ -772,13 +772,35 @@ namespace OFX {
         return -1;
       }
 
+      void Property::allowPluginReassertion()
+      {
+        if (!getPluginReadOnly() || (_type != eString && _type != eDouble) || _dimension != 1) {
+          throw Exception(kOfxStatErrValue);
+        }
+        _pluginWriteAccess = PluginWriteAccess::ReassertOnly;
+      }
+
+      template<class T>
+      static OfxStatus reassertValue(const PropertyTemplate<T>& property, int index,
+                                     typename T::APIType value)
+      {
+        if (!property.canPluginReassert() || index != 0) { return kOfxStatErrValue; }
+        if constexpr (std::is_same_v<T, StringValue>) {
+          if (value && property.getValue() == value) { return kOfxStatOK; }
+        } else if constexpr (std::is_same_v<T, DoubleValue>) {
+          if (std::isfinite(value) && property.getValue() == value) { return kOfxStatOK; }
+        }
+        return kOfxStatErrValue;
+      }
+
       /// static functions for the suite
       template<class T> static OfxStatus propSet(OfxPropertySetHandle properties,
                                                  const char *property,
                                                  int index,
                                                  typename T::APIType value) {
 #       ifdef OFX_DEBUG_PROPERTIES
-        std::cout << "OFX: propSet - " << properties << ' ' << property << "[" << index << "] = " << value << " ...";
+        std::cout << "OFX: propSet - " << properties << ' '
+                  << (property ? property : "<null>") << '[' << index << "] ...";
 #       endif
         try {
           Set *thisSet = reinterpret_cast<Set*>(properties);
@@ -788,6 +810,7 @@ namespace OFX {
 #           endif
             return kOfxStatErrBadHandle;
           }
+          if (!property) return kOfxStatErrUnknown;
           PropertyTemplate<T> *prop = 0;
           if(!thisSet->fetchTypedProperty(property, prop, false)) {
 #           ifdef OFX_DEBUG_PROPERTIES
@@ -796,7 +819,12 @@ namespace OFX {
 #           endif
             return kOfxStatErrUnknown;
           }
-          if (prop->getPluginReadOnly()) { return kOfxStatErrValue; }
+          if (prop->getPluginReadOnly()) {
+            return reassertValue(*prop, index, value);
+          }
+          if constexpr (std::is_same_v<T, StringValue>) {
+            if (!value) return kOfxStatErrValue;
+          }
           prop->setValue(value, index);
         } catch (const Exception& e) {
 #         ifdef OFX_DEBUG_PROPERTIES
@@ -821,13 +849,8 @@ namespace OFX {
                                                 int count,
                                                 const typename T::APIType *values) {
 #       ifdef OFX_DEBUG_PROPERTIES
-        std::cout << "OFX: propSetN - " << properties << ' ' << property << "[0.." << count-1 << "] = ";
-        for (int i = 0; i < count; ++i) {
-            if (i != 0) {
-                std::cout << ',';
-            }
-            std::cout << values[i];
-        }
+        std::cout << "OFX: propSetN - " << properties << ' '
+                  << (property ? property : "<null>") << " (" << count << " values) ...";
 #       endif
         try {
           Set *thisSet = reinterpret_cast<Set*>(properties);
@@ -837,6 +860,7 @@ namespace OFX {
 #           endif
             return kOfxStatErrBadHandle;
           }
+          if (!property) return kOfxStatErrUnknown;
           PropertyTemplate<T> *prop = 0;
           if(!thisSet->fetchTypedProperty(property, prop, false)) {
 #           ifdef OFX_DEBUG_PROPERTIES
@@ -845,7 +869,10 @@ namespace OFX {
 #           endif
             return kOfxStatErrUnknown;
           }
-          if (prop->getPluginReadOnly()) { return kOfxStatErrValue; }
+          if (prop->getPluginReadOnly()) {
+            return prop->canPluginReassert() && count == 1 && values
+              ? reassertValue(*prop, 0, values[0]) : kOfxStatErrValue;
+          }
           prop->setValueN(values, count);
         } catch (const Exception& e) {
 #         ifdef OFX_DEBUG_PROPERTIES
@@ -870,7 +897,8 @@ namespace OFX {
                                                int index,
                                                typename T::APITypeConstless *value) {
 #       ifdef OFX_DEBUG_PROPERTIES
-        std::cout << "OFX: propGet - " << properties << ' ' << property << "[" << index << "] = ...";
+        std::cout << "OFX: propGet - " << properties << ' '
+                  << (property ? property : "<null>") << "[" << index << "] = ...";
 #       endif
         try {
           Set *thisSet = reinterpret_cast<Set*>(properties);
@@ -880,6 +908,7 @@ namespace OFX {
 #           endif
             return kOfxStatErrBadHandle;
           }
+          if (!property) return kOfxStatErrUnknown;
           PropertyTemplate<T> *prop = 0;
           if(!thisSet->fetchTypedProperty(property, prop, true)) {
 #           ifdef OFX_DEBUG_PROPERTIES
@@ -887,6 +916,7 @@ namespace OFX {
 #           endif
             return kOfxStatErrUnknown;
           }
+          if (!value) return kOfxStatErrValue;
           *value = castAwayConst(castToAPIType(prop->getValue(index)));
 
 #         ifdef OFX_DEBUG_PROPERTIES
@@ -912,7 +942,8 @@ namespace OFX {
                                             int count,
                                             typename T::APITypeConstless *values) {
 #       ifdef OFX_DEBUG_PROPERTIES
-        std::cout << "OFX: propGetN - " << properties << ' ' << property << "[0.." << count-1 << "] = ...";
+        std::cout << "OFX: propGetN - " << properties << ' '
+                  << (property ? property : "<null>") << " (" << count << " values) ...";
 #       endif
         try {
           Set *thisSet = reinterpret_cast<Set*>(properties);
@@ -922,6 +953,7 @@ namespace OFX {
 #           endif
             return kOfxStatErrBadHandle;
           }
+          if (!property) return kOfxStatErrUnknown;
           PropertyTemplate<T> *prop = 0;
           if(!thisSet->fetchTypedProperty(property, prop, true)) {
 #           ifdef OFX_DEBUG_PROPERTIES
@@ -956,7 +988,8 @@ namespace OFX {
       /// static functions for the suite
       static OfxStatus propReset(OfxPropertySetHandle properties, const char *property) {
 #       ifdef OFX_DEBUG_PROPERTIES
-        std::cout << "OFX: propReset - " << properties << ' ' << property << " ...";
+        std::cout << "OFX: propReset - " << properties << ' '
+                  << (property ? property : "<null>") << " ...";
 #       endif
         try {
           Set *thisSet = reinterpret_cast<Set*>(properties);
@@ -966,6 +999,7 @@ namespace OFX {
 #           endif
             return kOfxStatErrBadHandle;
           }
+          if (!property) return kOfxStatErrUnknown;
           Property *prop = thisSet->fetchProperty(property, false);
           if(!prop) {
 #           ifdef OFX_DEBUG_PROPERTIES
@@ -995,16 +1029,13 @@ namespace OFX {
       /// static functions for the suite
       static OfxStatus propGetDimension(OfxPropertySetHandle properties, const char *property, int *count) {
 #       ifdef OFX_DEBUG_PROPERTIES
-        std::cout << "OFX: propGetDimension - " << properties << ' ' << property << " ...";
+        std::cout << "OFX: propGetDimension - " << properties << ' '
+                  << (property ? property : "<null>") << " ...";
 #       endif
-        if (!properties) {
-#         ifdef OFX_DEBUG_PARAMETERS
-          std::cout << ' ' << StatStr(kOfxStatErrBadHandle) << std::endl;
-#         endif
-          return kOfxStatErrBadHandle;
-        }
         try {
           Set *thisSet = reinterpret_cast<Set*>(properties);
+          if (!thisSet || !thisSet->verifyMagic()) return kOfxStatErrBadHandle;
+          if (!property) return kOfxStatErrUnknown;
           Property *prop = thisSet->fetchProperty(property, true);
           if(!prop) {
 #           ifdef OFX_DEBUG_PROPERTIES
@@ -1012,6 +1043,7 @@ namespace OFX {
 #           endif
             return kOfxStatErrUnknown;
           }
+          if (!count) return kOfxStatErrValue;
           *count = prop->getDimension();
 #         ifdef OFX_DEBUG_PROPERTIES
           std::cout << *count << ' ' << StatStr(kOfxStatOK) << std::endl;

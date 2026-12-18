@@ -81,6 +81,7 @@ impl EffectFloatProcessorInstance for HistoryProcessor {
                 EffectProcessorInputRequest {
                     time,
                     frame_extent: frame.extent(),
+                    region: mondrian_effects::EffectProcessorInputRegion::FullFrame,
                     format: frame.format().with_alpha(ColorFrameAlpha::StraightCoverage),
                     sampling: frame.sampling(),
                     deadline: Instant::now() + Duration::from_secs(5),
@@ -92,14 +93,16 @@ impl EffectFloatProcessorInstance for HistoryProcessor {
                 EffectProcessorInvocationError::InputFailed(Box::new(
                     EffectExecutionError::TemporalInput { source: Box::new(error) },
                 ))
-            })?;
+            })?
+            .into_image()
+            .expect("fixture produces a real input image");
         assert_eq!(origin, [0, 0]);
         assert!(control.resolves_processor_input());
         *frame = EffectFloatFrame::from_pixels(
             frame.extent(),
             frame.format(),
             frame.sampling(),
-            input.into_tile().try_into_pixels().unwrap(),
+            input.try_into_pixels().unwrap(),
         )
         .unwrap();
         Ok(None)
@@ -365,7 +368,10 @@ fn render_history_with_domain(
                   frame,
                   small_budget: bool,
                   cancellation: &ExecutionCancellationToken| {
-        let mut policy = service::ExportExecutionResourcePolicy::default();
+        let mut policy = service::ExportExecutionResourcePolicy {
+            opportunistic_gpu_acceleration: false,
+            ..Default::default()
+        };
         if small_budget {
             policy.effect_working_bytes = 256;
         }
@@ -394,6 +400,13 @@ fn render_history_with_domain(
             None,
             &mut session,
             cancellation,
+        );
+        assert!(
+            mixed
+                || matches!(
+                    &session.gpu_output.state,
+                    ExportGpuExecutionRuntimeState::Cold
+                )
         );
         let diagnostics = session.visual_diagnostics();
         session.release_decode_sessions()?;

@@ -18,6 +18,7 @@ enum Mode {
     RenderFailure,
     BadParameter,
     BadAudio,
+    MissingAudioCount,
     BadNote,
     ActivateFailure,
     RestartLatency,
@@ -28,6 +29,8 @@ enum Mode {
     ChangedParameter,
     ChangedAudio,
     ChangedNote,
+    ChangedOutput,
+    Midi2Output,
     DestroyRestart,
     DestroyUnknownNote,
     DestroyNames,
@@ -41,6 +44,8 @@ enum Mode {
     DestroyFlush,
     DestroyWrongThread,
     ParameterRescan,
+    ParameterRescanOnLoad,
+    ParameterFlushOnLoad,
     #[cfg_attr(
         not(windows),
         allow(
@@ -61,6 +66,7 @@ struct Audit {
     starts: Cell<u32>,
     processes: Cell<u32>,
     main_callbacks: Cell<u32>,
+    flushes: Cell<u32>,
     mask: Cell<u32>,
 }
 impl Default for Audit {
@@ -76,6 +82,7 @@ impl Default for Audit {
             starts: Cell::new(0),
             processes: Cell::new(0),
             main_callbacks: Cell::new(0),
+            flushes: Cell::new(0),
             mask: Cell::new(0),
         }
     }
@@ -159,7 +166,9 @@ unsafe extern "C" fn init(plugin: *const clap_plugin) -> bool {
         unsafe { (*notes).supported_dialects.unwrap()(owner.host) }
     };
     owner.audit.mask.set(mask);
-    owner.notes.set(mask == 1);
+    owner
+        .notes
+        .set(mask & clap_sys::ext::note_ports::CLAP_NOTE_DIALECT_CLAP as u32 != 0);
     unsafe { role(owner, 1, false, false) };
     true
 }
@@ -245,6 +254,19 @@ unsafe extern "C" fn load(plugin: *const clap_plugin, stream: *const clap_istrea
     }
     owner.restored.set(byte);
     unsafe { rescan(owner, 1) };
+    if matches!(
+        owner.mode,
+        Mode::ParameterRescanOnLoad | Mode::ParameterFlushOnLoad
+    ) {
+        let params: *const clap_host_params = unsafe { host_extension(owner, CLAP_EXT_PARAMS) };
+        if params.is_null() {
+            return false;
+        }
+        unsafe { (*params).rescan.unwrap()(owner.host, CLAP_PARAM_RESCAN_VALUES as u32) };
+        if owner.mode == Mode::ParameterFlushOnLoad {
+            unsafe { (*params).request_flush.unwrap()(owner.host) };
+        }
+    }
     true
 }
 unsafe extern "C" fn hard_realtime(_: *const clap_plugin) -> bool {
@@ -300,7 +322,9 @@ unsafe extern "C" fn parameter_value(plugin: *const clap_plugin, id: u32, out: *
         return false;
     }
     let owner = unsafe { owner(plugin) };
-    let value = if owner.notes.get() {
+    let value = if owner.audit.flushes.get() != 0 {
+        1.25
+    } else if owner.notes.get() {
         0.5 + f64::from(owner.restored.get())
     } else {
         0.25
@@ -311,7 +335,7 @@ unsafe extern "C" fn parameter_value(plugin: *const clap_plugin, id: u32, out: *
 unsafe extern "C" fn audio_count(plugin: *const clap_plugin, input: bool) -> u32 {
     let owner = unsafe { owner(plugin) };
     unsafe { role(owner, 5, false, false) };
-    if owner.mode == Mode::BadAudio || (input && owner.mode == Mode::ZeroAudioInput) {
+    if (!input && owner.mode == Mode::BadAudio) || (input && owner.mode == Mode::ZeroAudioInput) {
         0
     } else if input && owner.notes.get() {
         2
@@ -373,7 +397,7 @@ unsafe extern "C" fn note_count(plugin: *const clap_plugin, input: bool) -> u32 
     if input {
         2
     } else {
-        0
+        1
     }
 }
 unsafe extern "C" fn note_info(
@@ -382,10 +406,33 @@ unsafe extern "C" fn note_info(
     input: bool,
     out: *mut clap_note_port_info,
 ) -> bool {
-    if !input || index >= 2 || out.is_null() {
+    if out.is_null() || index >= if input { 2 } else { 1 } {
         return false;
     }
     let owner = unsafe { owner(plugin) };
+    if !input {
+        use super::super::clap_generated_notes::{MIDI1_DIALECT, MIDI2_DIALECT};
+
+        let id = if owner.changed.get() && owner.mode == Mode::ChangedOutput {
+            5
+        } else {
+            4
+        };
+        let dialect = if owner.mode == Mode::Midi2Output {
+            MIDI2_DIALECT
+        } else {
+            MIDI1_DIALECT
+        };
+        unsafe {
+            out.write(clap_note_port_info {
+                id,
+                supported_dialects: dialect,
+                preferred_dialect: dialect,
+                name: [0; 256],
+            })
+        };
+        return true;
+    }
     let high = if owner.restored.get() == 1 {
         index == 0
     } else {
@@ -468,21 +515,55 @@ static RENDER: clap_plugin_render = clap_plugin_render {
     has_hard_realtime_requirement: Some(hard_realtime),
     set: Some(render),
 };
+unsafe extern "C" fn cold_flush(
+    plugin: *const clap_plugin,
+    input: *const clap_input_events,
+    output: *const clap_output_events,
+) {
+    let owner = unsafe { owner(plugin) };
+    unsafe { role(owner, 12, false, false) };
+    if unsafe { (*input).size.unwrap()(input) } != 0 {
+        owner.audit.violations.set(owner.audit.violations.get() | 32);
+    }
+    owner.audit.flushes.set(owner.audit.flushes.get() + 1);
+    let event = clap_event_param_value {
+        header: clap_event_header {
+            size: std::mem::size_of::<clap_event_param_value>() as u32,
+            time: 0,
+            space_id: CLAP_CORE_EVENT_SPACE_ID,
+            type_: CLAP_EVENT_PARAM_VALUE as u16,
+            flags: 0,
+        },
+        param_id: 7,
+        cookie: ptr::null_mut(),
+        note_id: -1,
+        port_index: -1,
+        channel: -1,
+        key: -1,
+        value: 1.25,
+    };
+    if !unsafe { (*output).try_push.unwrap()(output, &event.header) } {
+        owner.audit.violations.set(owner.audit.violations.get() | 64);
+    }
+}
+
 static PARAMS: clap_plugin_params = clap_plugin_params {
     count: Some(parameter_count),
     get_info: Some(parameter_info),
     get_value: Some(parameter_value),
     value_to_text: None,
     text_to_value: None,
-    flush: None,
+    flush: Some(cold_flush),
 };
 static AUDIO: clap_plugin_audio_ports =
     clap_plugin_audio_ports { count: Some(audio_count), get: Some(audio_info) };
+static AUDIO_WITHOUT_COUNT: clap_plugin_audio_ports =
+    clap_plugin_audio_ports { count: None, get: Some(audio_info) };
 static NOTES: clap_plugin_note_ports =
     clap_plugin_note_ports { count: Some(note_count), get: Some(note_info) };
 static LATENCY: clap_plugin_latency = clap_plugin_latency { get: Some(latency) };
 static TAIL: clap_plugin_tail = clap_plugin_tail { get: Some(tail) };
-unsafe extern "C" fn extension(_: *const clap_plugin, id: *const c_char) -> *const c_void {
+unsafe extern "C" fn extension(plugin: *const clap_plugin, id: *const c_char) -> *const c_void {
     let id = unsafe { CStr::from_ptr(id) };
     if id == CLAP_EXT_STATE {
         (&STATE as *const clap_plugin_state).cast()
@@ -491,7 +572,13 @@ unsafe extern "C" fn extension(_: *const clap_plugin, id: *const c_char) -> *con
     } else if id == CLAP_EXT_PARAMS {
         (&PARAMS as *const clap_plugin_params).cast()
     } else if id == CLAP_EXT_AUDIO_PORTS {
-        (&AUDIO as *const clap_plugin_audio_ports).cast()
+        let owner = unsafe { owner(plugin) };
+        let audio = if owner.mode == Mode::MissingAudioCount {
+            &AUDIO_WITHOUT_COUNT
+        } else {
+            &AUDIO
+        };
+        (audio as *const clap_plugin_audio_ports).cast()
     } else if id == CLAP_EXT_NOTE_PORTS {
         (&NOTES as *const clap_plugin_note_ports).cast()
     } else if id == CLAP_EXT_LATENCY {
@@ -618,17 +705,29 @@ fn configure(mode: Mode) -> (PluginEntry, Rc<Audit>) {
 fn captured(
     mode: Mode,
 ) -> (
-    Result<ClapNoteProcessingOfferV6, AudioProcessorHostError>,
+    Result<ClapNoteProcessingOfferV9, AudioProcessorHostError>,
+    Rc<Audit>,
+) {
+    captured_directions(mode, NoteProcessingDirections::Input)
+}
+
+fn captured_directions(
+    mode: Mode,
+    directions: NoteProcessingDirections,
+) -> (
+    Result<ClapNoteProcessingOfferV9, AudioProcessorHostError>,
     Rc<Audit>,
 ) {
     let (entry, audit) = configure(mode);
     (
-        probe_loaded_processing_v6(
+        probe_loaded_processing(
             &entry,
             ID.to_str().unwrap(),
             [23; 32],
             Some(&[1]),
             render_contract(),
+            directions,
+            None,
         ),
         audit,
     )
@@ -643,12 +742,67 @@ fn cleanup(audit: &Audit, activates: u32, deactivates: u32) {
     assert_eq!(audit.violations.get(), 0);
 }
 #[test]
+fn actual_abi_negotiates_output_only_and_both_with_one_direction_scoped_census() {
+    use super::super::clap_generated_notes::{MIDI1_DIALECT, ROUTABLE_DIALECTS};
+
+    for directions in [
+        NoteProcessingDirections::Output,
+        NoteProcessingDirections::Both,
+    ] {
+        let (result, audit) = captured_directions(Mode::Good, directions);
+        let offer = result.unwrap();
+        cleanup(&audit, 1, 1);
+        assert_eq!(offer.notes.contract.ports.is_empty(), !directions.input());
+        let [output] = offer.generated_outputs.as_slice() else {
+            panic!("one output port")
+        };
+        assert_eq!(
+            (output.native_id, output.native_index, output.dialects),
+            (4, 0, MIDI1_DIALECT)
+        );
+        assert_eq!(audit.mask.get(), ROUTABLE_DIALECTS);
+    }
+}
+
+#[test]
+fn actual_abi_admits_a_midi2_only_output_port() {
+    use super::super::clap_generated_notes::MIDI2_DIALECT;
+
+    let (result, audit) = captured_directions(Mode::Midi2Output, NoteProcessingDirections::Both);
+    let offer = result.unwrap();
+    cleanup(&audit, 1, 1);
+    let [output] = offer.generated_outputs.as_slice() else {
+        panic!("one output port")
+    };
+    assert_eq!(
+        (output.native_id, output.native_index, output.dialects),
+        (4, 0, MIDI2_DIALECT)
+    );
+    assert_ne!(audit.mask.get() & MIDI2_DIALECT, 0);
+}
+
+#[test]
+fn actual_abi_rejects_changed_note_output_before_publishing_the_offer() {
+    let (result, audit) = captured_directions(Mode::ChangedOutput, NoteProcessingDirections::Both);
+    cleanup(&audit, 1, 1);
+    assert!(
+        matches!(result, Err(AudioProcessorHostError::Unavailable(detail))
+        if detail.contains("output IDs/order/dialects changed"))
+    );
+}
+
+#[test]
 fn actual_abi_v2_captures_one_restored_rendered_notes_environment_and_inactive_revalidation() {
     let (result, audit) = captured(Mode::Good);
     let mut offer = result.unwrap();
     cleanup(&audit, 1, 1);
-    assert_eq!(audit.mask.get(), 1);
-    assert_eq!(offer.schema_version, 6);
+    assert_eq!(
+        audit.mask.get(),
+        (clap_sys::ext::note_ports::CLAP_NOTE_DIALECT_CLAP
+            | clap_sys::ext::note_ports::CLAP_NOTE_DIALECT_MIDI
+            | clap_sys::ext::note_ports::CLAP_NOTE_DIALECT_MIDI2) as u32
+    );
+    assert_eq!(offer.schema_version, 9);
     assert!(offer.input_names.is_empty());
     // Public consumers access existing domain facts without private wire access.
     assert_eq!(offer.parameters()[0].current_value, 1.5);
@@ -669,7 +823,7 @@ fn actual_abi_v2_captures_one_restored_rendered_notes_environment_and_inactive_r
     offer.notes.offline = true;
     assert_eq!(
         offer.notes.state_sha256,
-        super::super::clap_note_input_metadata::state_digest(Some(&[1]))
+        super::super::clap_note_port_metadata::state_digest(Some(&[1]))
     );
     assert_eq!(offer.notes.binary_sha256, [23; 32]);
     assert_eq!(offer.notes.contract.limits, offered_limits());
@@ -746,8 +900,13 @@ fn actual_abi_ordinary_probe_and_v1_remain_distinct_without_borrowing_an_ordinar
     )
     .unwrap();
     cleanup(&audit, 0, 0);
-    assert_eq!(audit.mask.get(), 1);
-    assert_eq!(notes.schema_version, 2);
+    assert_eq!(
+        audit.mask.get(),
+        (clap_sys::ext::note_ports::CLAP_NOTE_DIALECT_CLAP
+            | clap_sys::ext::note_ports::CLAP_NOTE_DIALECT_MIDI
+            | clap_sys::ext::note_ports::CLAP_NOTE_DIALECT_MIDI2) as u32
+    );
+    assert_eq!(notes.schema_version, 4);
     assert_eq!(notes.contract.ports[0].native_id, 0x8000_0017);
 }
 #[test]
@@ -757,6 +916,7 @@ fn actual_abi_v2_early_failures_destroy_inactive_once_without_activation_or_dsp(
         Mode::RenderFailure,
         Mode::BadParameter,
         Mode::BadAudio,
+        Mode::MissingAudioCount,
         Mode::BadNote,
     ] {
         let (result, audit) = captured(mode);
@@ -788,6 +948,24 @@ fn actual_abi_v2_unresolved_or_changed_sources_refuse_and_cleanup_once() {
         }
     }
 }
+#[test]
+fn actual_abi_offer_satisfies_cold_state_rescan_with_the_parameter_census() {
+    let (offer, audit) = captured(Mode::ParameterRescanOnLoad);
+    let offer = offer.unwrap();
+    cleanup(&audit, 1, 1);
+    assert_eq!(offer.parameters()[0].current_value, 1.5);
+}
+
+#[test]
+fn actual_abi_cold_flush_is_serviced_on_main_before_the_restored_parameter_census() {
+    let (offer, audit) =
+        captured_directions(Mode::ParameterFlushOnLoad, NoteProcessingDirections::Output);
+    let offer = offer.unwrap();
+    cleanup(&audit, 1, 1);
+    assert_eq!(audit.flushes.get(), 1);
+    assert_eq!(offer.parameters()[0].current_value, 1.25);
+}
+
 #[cfg(windows)]
 #[test]
 fn actual_abi_v2_refuses_existing_parameter_rescan_and_flush_sources() {
@@ -857,8 +1035,9 @@ fn actual_abi_v3_zero_audio_inputs_keep_same_instance_notes_and_inactive_audio_r
     let (result, audit) = captured(Mode::ZeroAudioInput);
     let offer = result.unwrap();
     cleanup(&audit, 1, 1);
-    assert_eq!(offer.schema_version, 6);
+    assert_eq!(offer.schema_version, 9);
     assert!(offer.input_names.is_empty());
+    assert!(offer.main_input_name.is_none());
     assert_eq!(
         offer.main_audio_input(),
         super::super::ClapMainAudioInput::Absent
@@ -888,9 +1067,10 @@ fn actual_abi_v3_zero_audio_inputs_keep_same_instance_notes_and_inactive_audio_r
             Vec::new(),
             &super::super::clap_discovery::ClapAudioPortMetadata {
                 main_audio_input: admitted,
+                main_input_name: None,
                 contract: empty_aux.clone(),
                 names: Vec::new(),
-                main_audio_output_id: 0,
+                main_audio_output_id: Some(0),
                 outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
             },
             0,
@@ -899,9 +1079,10 @@ fn actual_abi_v3_zero_audio_inputs_keep_same_instance_notes_and_inactive_audio_r
         .unwrap();
         let audio = super::super::clap_discovery::ClapAudioPortMetadata {
             main_audio_input: observed,
+            main_input_name: None,
             contract: empty_aux.clone(),
             names: Vec::new(),
-            main_audio_output_id: 0,
+            main_audio_output_id: Some(0),
             outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
         };
         assert!(
@@ -920,14 +1101,14 @@ fn actual_abi_v6_names_round_trip_from_the_same_restored_inactive_snapshot() {
     let (result, audit) = captured(Mode::NamedAuxiliary);
     let offer = result.unwrap();
     cleanup(&audit, 1, 1);
-    let expected = vec![crate::AudioProcessorInputName {
+    let expected = vec![crate::AudioProcessorPortName {
         bus_key: "clap.audio-input.33".to_owned(),
         name: "Restored offline aux".to_owned(),
     }];
     assert_eq!(offer.input_names, expected);
     assert_eq!(
         offer.notes.state_sha256,
-        super::super::clap_note_input_metadata::state_digest(Some(&[1]))
+        super::super::clap_note_port_metadata::state_digest(Some(&[1]))
     );
     assert_eq!(offer.notes.binary_sha256, [23; 32]);
     assert_eq!(
@@ -937,7 +1118,7 @@ fn actual_abi_v6_names_round_trip_from_the_same_restored_inactive_snapshot() {
     // Only text changes at deactivate. Keep the initial name, like NormalProbe4;
     // do not strengthen shape revalidation into cross-activation name identity.
     let bytes = serde_json::to_vec(&offer).unwrap();
-    let restored: ClapNoteProcessingOfferV6 = serde_json::from_slice(&bytes).unwrap();
+    let restored: ClapNoteProcessingOfferV9 = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(restored.input_names, expected);
     assert_eq!(restored.notes, offer.notes);
     assert_eq!(

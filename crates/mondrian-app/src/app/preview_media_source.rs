@@ -26,7 +26,7 @@ use mondrian_timeline::sequence::{
     InputColorResolution, MediaInputColorContext, ResolvedInputColor,
 };
 
-use super::preview_access_mode::MediaPreviewKey;
+use super::preview_access_mode::{MediaPreviewKey, PreviewPictureSource};
 use super::preview_hardware_admission::PreviewHardwareDecodeAdmissionState;
 
 /// Source/proxy path selected for one Preview media request.
@@ -307,7 +307,7 @@ pub(crate) fn resolve_preview_media_source(
         || source_color.is_data_texture()
         // The compact carrier preserves straight coverage. Author overrides
         // continue through the shared CPU alpha-normalization contract.
-        || (source_has_alpha && request.alpha_interpretation != AlphaInterpretation::Straight)
+        || (source_has_alpha && request.alpha_interpretation.requires_alpha_override())
     {
         PreviewDecodePayloadRequirement::CpuAddressable
     } else if field_processing.requires_cpu_decode() {
@@ -377,9 +377,25 @@ pub(crate) fn resolve_preview_media_source(
             );
         }
     };
+    let picture_extent = match request.asset.kind {
+        AssetKind::StillImage => Some(mondrian_timeline::PictureSourceExtent::Still),
+        AssetKind::Video => primary_video
+            .exact_duration
+            .filter(|duration| *duration > TimelineTime::ZERO)
+            .and_then(|duration| {
+                mondrian_core::TimelineTimeRange::new(TimelineTime::ZERO, duration).ok()
+            })
+            .map(mondrian_timeline::PictureSourceExtent::TimelineRange),
+        _ => None,
+    };
     let key = MediaPreviewKey {
         asset_id: request.asset.id,
         decode,
+        original_picture: source_fingerprint.authorizes_reuse().then_some(PreviewPictureSource {
+            fingerprint: source_fingerprint,
+            video_stream_index: primary_video.index,
+            extent: picture_extent,
+        }),
         source_resolution,
         picture_geometry,
         alpha_interpretation: request.alpha_interpretation,

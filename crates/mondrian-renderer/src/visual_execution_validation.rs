@@ -74,6 +74,8 @@ pub enum PreparedVisualExecutionSampleTrace {
     Current,
     /// Exact historical/future request emitted by one compiled Effect graph.
     Temporal(PreparedVisualExecutionEffectRequestTrace),
+    /// Runtime compiled-processor demand at the exact parent placement time.
+    ProcessorInput,
 }
 
 /// Generation-independent semantic projection of one Effect frame request.
@@ -145,6 +147,11 @@ pub struct PreparedVisualExecutionTemporalSourceTrace {
 /// Canonical validation projection of a temporal source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreparedVisualExecutionTemporalSourceKindTrace {
+    /// Exact font-independent title request; physical font evidence remains
+    /// owned by the original title producer.
+    BasicTitle {
+        request: crate::BasicTitleRasterRequestIdentity,
+    },
     /// File-backed media projection.
     Media {
         /// Stable project Asset identity.
@@ -252,6 +259,16 @@ fn trace_temporal_batch<T>(
         .iter()
         .map(|demand| {
             let source = match &demand.source {
+                TimelineTemporalSource::BasicTitle { title } => {
+                    let domain = batch.title_image_domain().ok_or_else(|| "title trace has no bound image domain".to_owned())?;
+                    let materialization = parent.materialization_contract();
+                    PreparedVisualExecutionTemporalSourceKindTrace::BasicTitle {
+                        request: crate::basic_title_raster_request_identity(title,
+                            materialization.author_resolution(), materialization.title_safe_margin(),
+                            domain.producer_resolution(), parent.color_context().working_color_space(),
+                            materialization.sample_aspect_ratio()),
+                    }
+                }
                 TimelineTemporalSource::Media {
                     asset_id,
                     source_sample,
@@ -326,6 +343,9 @@ fn normalized_sample(sample: PreparedVisualNestedSample) -> PreparedVisualExecut
         PreparedVisualNestedSample::Current => PreparedVisualExecutionSampleTrace::Current,
         PreparedVisualNestedSample::Temporal(request) => {
             PreparedVisualExecutionSampleTrace::Temporal(normalized_effect_request(request))
+        }
+        PreparedVisualNestedSample::ProcessorInput => {
+            PreparedVisualExecutionSampleTrace::ProcessorInput
         }
     }
 }

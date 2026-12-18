@@ -1,7 +1,7 @@
 //! Preview prefetch, preroll, adaptive-hint, and Broker-admission Adapter.
 
 use super::*;
-use crate::app::preview_access_mode::MediaPreviewRequestIntent;
+use crate::app::preview_access_mode::{MediaPreviewRequestIntent, PreviewMediaWorkPolicy};
 use crate::app::preview_timeline_execution::collect_preview_timeline_media_demands_with_programs;
 use mondrian_media::PreviewPlaybackDirection;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -30,6 +30,45 @@ const fn opposite_media_preview_worker_lane(
         MediaPreviewWorkerLane::NonPlayback
         | MediaPreviewWorkerLane::Still
         | MediaPreviewWorkerLane::Any => MediaPreviewWorkerLane::Playback,
+    }
+}
+
+/// A paused picture and its temporal taps share one demand. Assign at most one
+/// moving source to each still-capable worker for that demand. This is only a
+/// placement hint for new jobs. No decoded resources or leases live here.
+#[derive(Default)]
+pub(super) struct StillDemandAffinity {
+    demand: Option<mondrian_playback::MediaWorkDemandId>,
+    sources: [Option<mondrian_media::PreviewDecodeSource>; 2],
+}
+
+impl StillDemandAffinity {
+    pub(super) fn lane(
+        &mut self,
+        demand: mondrian_playback::MediaWorkDemandId,
+        source: &mondrian_media::PreviewDecodeSource,
+        worker_count: usize,
+    ) -> Option<MediaPreviewWorkerLane> {
+        use MediaPreviewWorkerLane::{NonPlayback, Still};
+        // Without a dedicated Still worker there is only one eligible lane.
+        if source.is_still_image()
+            || !(0..worker_count)
+                .any(|index| media_preview_worker_lane(index, worker_count) == Still)
+        {
+            return None;
+        }
+        if self.demand != Some(demand) {
+            self.demand = Some(demand);
+            self.sources = [None, None];
+        }
+        for (slot, lane) in self.sources.iter_mut().zip([Still, NonPlayback]) {
+            let assigned = slot.get_or_insert_with(|| source.clone());
+            if assigned == source {
+                return Some(lane);
+            }
+        }
+        // Further sources can use whichever worker becomes available first.
+        None
     }
 }
 
@@ -106,7 +145,7 @@ enum MediaWorkReservationOutcome {
 }
 
 #[derive(Clone)]
-struct PlannedFutureMediaRequest {
+struct PlannedMediaRequest {
     key: MediaPreviewKey,
     reservation: MediaPreviewResidencyReservation,
     hardware_decode_request: PreviewHardwareDecodeRequest,
@@ -127,11 +166,12 @@ struct FutureMediaWindowIdentity {
     asset_library_revision: u64,
     proxy_config: mondrian_media::ProxyConfig,
     hardware_admission: Option<PlaybackHardwareDecodeAdmission>,
+    viewer_cpu_fallback: bool,
 }
 
 #[derive(Clone)]
 enum CachedFutureMediaFrame {
-    Complete(Arc<[PlannedFutureMediaRequest]>),
+    Complete(Arc<[PlannedMediaRequest]>),
     Unavailable,
 }
 
@@ -472,8 +512,8 @@ impl FutureMediaWindowCache {
 
     fn cold_activation_shared_near_sources(
         &self,
-        cold_requests: &[PlannedFutureMediaRequest],
-        near_closure: &[PlannedFutureMediaRequest],
+        cold_requests: &[PlannedMediaRequest],
+        near_closure: &[PlannedMediaRequest],
         worker_count: usize,
     ) -> Vec<mondrian_media::PreviewDecodeSource> {
         near_closure
@@ -636,11 +676,11 @@ struct FutureMediaPrefixPlan {
     /// and pending keys. Complete-frame plans use the full closure to derive
     /// cold Session affinity; source coverage projects only the selected owner.
     /// This Arc retains no pixel leases and proves no physical admission.
-    first_media_frame: Option<Arc<[PlannedFutureMediaRequest]>>,
+    first_media_frame: Option<Arc<[PlannedMediaRequest]>>,
     /// Physical guards that keep accepted near-term resident frames non-evictable
     /// until every planned missing request has transferred into Broker ownership.
     resident_guards: Vec<FutureMediaResidentFrame>,
-    requests: Vec<PlannedFutureMediaRequest>,
+    requests: Vec<PlannedMediaRequest>,
     ready_media_frames: usize,
     preservable_media_frames: usize,
     window_proven_blank: bool,
@@ -652,7 +692,7 @@ struct FutureMediaPrefixPlan {
 impl FutureMediaPrefixPlan {
     fn retain_frontier_guards(
         &mut self,
-        nearest: &[PlannedFutureMediaRequest],
+        nearest: &[PlannedMediaRequest],
         resident_keys: &mut HashSet<MediaPreviewKey>,
     ) {
         // The closest complete picture and the candidate missing picture
@@ -830,6 +870,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             asset_library_revision,
             proxy_config: authoring.proxy().config().clone(),
             hardware_admission: self.hardware_decode_admission.get().observation(),
+            viewer_cpu_fallback: self.viewer_cpu_fallback_active.get(),
         })
     }
 
@@ -896,17 +937,11 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             if !frame_keys.insert(key.clone()) {
                 continue;
             }
-            let hardware_decode_request =
-                self.hardware_decode_request_for_key(PreviewDecodeAccessMode::PlaybackCursor, &key);
-            requests.push(PlannedFutureMediaRequest {
-                reservation: media_preview_residency_reservation(&key, hardware_decode_request),
+            requests.push(self.plan_media_request(
                 key,
-                hardware_decode_request,
-                hardware_decode_device_selector: self
-                    .hardware_decode_device_selector_for_access_mode(
-                        PreviewDecodeAccessMode::PlaybackCursor,
-                    ),
-            });
+                PreviewDecodeAccessMode::PlaybackCursor,
+                demand.requires_cpu_working_frame(),
+            ));
         }
         self.future_media_window.borrow_mut().record_evaluation(lowering_count);
         CachedFutureMediaFrame::Complete(requests.into())
@@ -1931,13 +1966,13 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         let mut resident_keys = HashSet::new();
         let mut ready_prefix = true;
         let mut remaining_jobs = max_new_jobs;
-        let runtime_scale = snapshot.transport().runtime_scale();
+        let transport = snapshot.transport();
+        let runtime_scale = transport.runtime_scale();
         let mut source_observations = FutureMediaSourceObservationMemo::default();
 
-        for offset in 1..=max_future_frames as i64 {
-            let frame = match playback_direction {
-                PreviewPlaybackDirection::Forward => current_frame.saturating_add(offset),
-                PreviewPlaybackDirection::Reverse => current_frame.saturating_sub(offset),
+        for offset in 1..=max_future_frames {
+            let Some(frame) = transport.playback_frame_at_offset_from(current_frame, offset) else {
+                break;
             };
             let crossed_terminal = terminal_frame.is_some_and(|terminal_frame| {
                 if playback_direction == PreviewPlaybackDirection::Forward {
@@ -2290,13 +2325,19 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                 bounded_cold_activation_frame: None,
             });
         }
-        let (width, height) =
-            preview_dimensions_for_snapshot(snapshot, sequence, self.raster_requirement.get());
+        let (generation_key, width, height, _) =
+            self.resolve_preview_generation_contract(snapshot, authoring, sequence).ok()?;
         let color_context = sequence
             .settings
             .root_program_color_context(authoring.color_environment())
             .ok()?;
         let window = media_preview_forward_prefetch_window_frames(sequence.settings.frame_rate)?;
+        // Preroll can precede the first Viewer request after a transport
+        // change. Bind its generation before reserving the prefix, or that
+        // first request will cancel its own in-flight decoder open.
+        if !self.execution.borrow().is_current_generation_key(&generation_key) {
+            self.activate_preview_generation(generation_key);
+        }
         let preroll_window = window.min(MEDIA_PREVIEW_PREROLL_MEDIA_FRAMES);
         let worker_queue = self.jobs.diagnostics();
         let prefetch_pressure = worker_queue
@@ -2397,6 +2438,33 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         hints
     }
 
+    // Foreground and speculative requests must agree on the decoder contract.
+    // A device selector alone can split one stream across two codec sessions,
+    // even when both requests ultimately produce CPU-addressable pixels.
+    fn plan_media_request(
+        &self,
+        key: MediaPreviewKey,
+        access_mode: PreviewDecodeAccessMode,
+        cpu_working_required: bool,
+    ) -> PlannedMediaRequest {
+        let (hardware_decode_request, hardware_decode_device_selector) =
+            if cpu_working_required || self.viewer_cpu_fallback_active.get() {
+                (PreviewHardwareDecodeRequest::Auto, None)
+            } else {
+                (
+                    self.hardware_decode_request_for_key(access_mode, &key),
+                    self.hardware_decode_device_selector_for_access_mode(access_mode),
+                )
+            };
+        PlannedMediaRequest {
+            reservation: media_preview_residency_reservation(&key, hardware_decode_request),
+            key,
+            hardware_decode_request,
+            hardware_decode_device_selector,
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn request_media_preview(
         &self,
         key: MediaPreviewKey,
@@ -2406,59 +2474,35 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         demand_identity: Option<mondrian_playback::FrameDemandIdentity>,
         adaptive_hints: PreviewDecodeAdaptiveHints,
     ) -> MediaPreviewRequestAdmission {
-        let hardware_decode_request = self.hardware_decode_request_for_key(access_mode, &key);
-        let hardware_decode_device_selector =
-            self.hardware_decode_device_selector_for_access_mode(access_mode);
-        self.request_media_preview_with_hardware_policy(
+        self.admit_media_preview(
             key,
-            intent,
-            access_mode,
-            playback_current_deadline_at,
-            demand_identity,
+            PreviewMediaWorkPolicy {
+                intent,
+                access_mode,
+                deadline: playback_current_deadline_at,
+                demand_identity,
+                direction: adaptive_hints.playback_direction,
+            },
             adaptive_hints,
-            hardware_decode_request,
-            hardware_decode_device_selector,
+            false,
         )
     }
 
-    /// Requests a CPU-addressable working source for temporal Effect execution.
-    ///
-    /// Temporal source demands must never resolve to an opaque native surface:
-    /// their complete generation-bound source set is converted to the declared
-    /// working space before the Effect graph is allowed to execute.
-    pub(super) fn request_cpu_working_media_preview(
+    pub(super) fn admit_media_preview(
         &self,
         key: MediaPreviewKey,
-        intent: MediaPreviewRequestIntent,
-        access_mode: PreviewDecodeAccessMode,
-        playback_current_deadline_at: Option<Instant>,
-        demand_identity: Option<mondrian_playback::FrameDemandIdentity>,
-        adaptive_hints: PreviewDecodeAdaptiveHints,
+        policy: PreviewMediaWorkPolicy,
+        mut adaptive_hints: PreviewDecodeAdaptiveHints,
+        cpu_working_required: bool,
     ) -> MediaPreviewRequestAdmission {
-        self.request_media_preview_with_hardware_policy(
-            key,
+        let PreviewMediaWorkPolicy {
             intent,
             access_mode,
-            playback_current_deadline_at,
+            deadline: playback_current_deadline_at,
             demand_identity,
-            adaptive_hints,
-            PreviewHardwareDecodeRequest::Auto,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn request_media_preview_with_hardware_policy(
-        &self,
-        key: MediaPreviewKey,
-        intent: MediaPreviewRequestIntent,
-        access_mode: PreviewDecodeAccessMode,
-        playback_current_deadline_at: Option<Instant>,
-        demand_identity: Option<mondrian_playback::FrameDemandIdentity>,
-        adaptive_hints: PreviewDecodeAdaptiveHints,
-        hardware_decode_request: PreviewHardwareDecodeRequest,
-        hardware_decode_device_selector: Option<HwAccelDeviceSelector>,
-    ) -> MediaPreviewRequestAdmission {
+            direction,
+        } = policy;
+        adaptive_hints.playback_direction = direction;
         if self.media_worker_health_failed() {
             return MediaPreviewRequestAdmission::WorkerUnavailable;
         }
@@ -2499,7 +2543,12 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         }
         let resource_scope =
             mondrian_playback::FrameWorkResourceScope::Media(intent.media_work_intent());
-        let reservation = media_preview_residency_reservation(&key, hardware_decode_request);
+        let PlannedMediaRequest {
+            key,
+            reservation,
+            hardware_decode_request,
+            hardware_decode_device_selector,
+        } = self.plan_media_request(key, access_mode, cpu_working_required);
         let mut job = MediaPreviewJob {
             key: key.clone(),
             generation,
@@ -2595,11 +2644,21 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             }
         };
         job.residency_work = Some(residency_work);
-        let worker_affinity = (access_mode == PreviewDecodeAccessMode::PlaybackCursor).then(|| {
-            self.future_media_window
-                .borrow_mut()
-                .playback_worker_affinity(key.decode.source(), self.decode_worker_count)
-        });
+        let source = key.decode.source();
+        let worker_affinity = match (access_mode, intent) {
+            (PreviewDecodeAccessMode::PlaybackCursor, _) => Some(
+                self.future_media_window
+                    .borrow_mut()
+                    .playback_worker_affinity(source, self.decode_worker_count),
+            ),
+            (
+                PreviewDecodeAccessMode::RandomAccessStillFrame,
+                MediaPreviewRequestIntent::Current(demand),
+            ) if cpu_working_required => {
+                self.still_affinity.borrow_mut().lane(demand, source, self.decode_worker_count)
+            }
+            _ => None,
+        };
         let submission = self.scheduler.submit_job(job, resource_scope, worker_affinity);
         self.media_request_admission_from_submission(
             &key,

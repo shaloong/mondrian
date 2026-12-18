@@ -3,8 +3,10 @@
 use super::notifications::{AppNotificationFeed, AppNotificationSeverity};
 use super::preview_visual_execution_task::VisualExecutionTaskKey;
 use super::AppMessage;
+#[cfg(any(test, feature = "validation"))]
+use mondrian_effects::EffectProcessorFeedbackReceipt;
 use mondrian_effects::{
-    EffectProcessorFeedbackReceipt, EffectProcessorNotice, EffectProcessorNoticeKind,
+    EffectProcessorNotice, EffectProcessorNoticeKind, EffectProcessorOccurrenceId,
 };
 use mondrian_playback::PlaybackEpoch;
 
@@ -56,7 +58,7 @@ pub(crate) struct PreviewProcessorFeedbackUpdate {
     pub(crate) feedback: mondrian_effects::EffectProcessorFeedbackBatch,
 }
 
-/// Same existing work/result transport, without frame completion evidence.
+/// Progress scoped to an existing Preview attempt, without completion evidence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PreviewProcessorProgressUpdate {
     pub(crate) scope: PreviewProcessorFeedbackScope,
@@ -65,10 +67,37 @@ pub(crate) struct PreviewProcessorProgressUpdate {
     pub(crate) receipt: Option<mondrian_effects::EffectProcessorProgressReceipt>,
 }
 
+/// Coalesce observations from one serial worker until the UI drains them.
+#[derive(Default)]
+pub(crate) struct PreviewProgressSlot {
+    latest: std::sync::Mutex<Option<PreviewProcessorProgressUpdate>>,
+}
+
+impl PreviewProgressSlot {
+    pub(crate) fn publish(
+        &self,
+        scope: PreviewProcessorFeedbackScope,
+        receipt: &mondrian_effects::EffectProcessorProgressReceipt,
+        notifier: &super::preview_work_notification::PreviewWorkNotifier,
+    ) {
+        let previous = self
+            .latest
+            .lock()
+            .expect("Preview progress slot")
+            .replace(PreviewProcessorProgressUpdate { scope, receipt: Some(receipt.clone()) });
+        if previous.is_none() {
+            notifier.result_became_pollable();
+        }
+    }
+
+    pub(crate) fn take(&self) -> Option<PreviewProcessorProgressUpdate> {
+        self.latest.lock().expect("Preview progress slot").take()
+    }
+}
+
 type ProgressPublication = dyn Fn(&mondrian_effects::EffectProcessorProgressReceipt) + Send + Sync;
 
-/// An observer publishes into the task's EXISTING bounded result channel.
-/// No second queue, reader, render session or authoring authority is created.
+/// Account for and publish bounded observations from the executing processor.
 pub(crate) struct PreviewProcessorProgressPublisher {
     publication: Box<ProgressPublication>,
     capacity_bytes: usize,
@@ -85,47 +114,30 @@ impl std::fmt::Debug for PreviewProcessorProgressPublisher {
 }
 impl PreviewProcessorProgressPublisher {
     pub(crate) fn new_observer(
-        result_slots: usize,
+        question_service: Option<
+            std::sync::Arc<dyn mondrian_effects::EffectProcessorQuestionService>,
+        >,
         publication: impl Fn(&mondrian_effects::EffectProcessorProgressReceipt) + Send + Sync + 'static,
     ) -> std::sync::Arc<dyn mondrian_effects::EffectProcessorObserver> {
-        // Queue slots, producer temporary and current UI observation can all
-        // coexist. Existing raster queue storage is owned by the task already;
-        // this adds only complete bounded progress metadata to route admission.
-        let capacity_bytes = result_slots
-            .saturating_add(2)
-            .saturating_mul(
-                mondrian_effects::EffectProcessorProgressReceipt::maximum_retained_bytes(),
-            )
-            .saturating_add(std::mem::size_of::<Self>())
-            .saturating_add(std::mem::size_of_val(&publication));
-        std::sync::Arc::new(Self {
-            publication: Box::new(publication),
-            capacity_bytes,
-            question_service: None,
-        })
-    }
-}
-impl PreviewProcessorProgressPublisher {
-    pub(crate) fn with_question_service(
-        result_slots: usize,
-        question_service: std::sync::Arc<dyn mondrian_effects::EffectProcessorQuestionService>,
-        publication: impl Fn(&mondrian_effects::EffectProcessorProgressReceipt) + Send + Sync + 'static,
-    ) -> std::sync::Arc<dyn mondrian_effects::EffectProcessorObserver> {
-        let capacity_bytes = result_slots
-            .saturating_add(2)
-            .saturating_mul(
-                mondrian_effects::EffectProcessorProgressReceipt::maximum_retained_bytes(),
-            )
+        // One pending snapshot, one producer snapshot, and one UI observation
+        // can coexist. Questions retain their independent service accounting.
+        let progress_bytes =
+            mondrian_effects::EffectProcessorProgressReceipt::maximum_retained_bytes()
+                .saturating_mul(3);
+        let question_bytes =
+            question_service.as_ref().map_or(0, |service| service.maximum_storage_bytes());
+        let capacity_bytes = progress_bytes
             .saturating_add(std::mem::size_of::<Self>())
             .saturating_add(std::mem::size_of_val(&publication))
-            .saturating_add(question_service.maximum_storage_bytes());
+            .saturating_add(question_bytes);
         std::sync::Arc::new(Self {
             publication: Box::new(publication),
             capacity_bytes,
-            question_service: Some(question_service),
+            question_service,
         })
     }
 }
+
 impl mondrian_effects::EffectProcessorObserver for PreviewProcessorProgressPublisher {
     fn maximum_storage_bytes(&self) -> usize {
         self.capacity_bytes
@@ -155,6 +167,26 @@ pub(crate) struct PreviewProcessorFeedbackState {
 }
 
 impl PreviewProcessorFeedbackState {
+    pub(crate) fn presented_parameter_presentation(
+        &self,
+        occurrence: impl Into<EffectProcessorOccurrenceId>,
+        presented_origin: impl FnOnce() -> Option<crate::openfx_host::OpenFxNativeFrameIdentity>,
+    ) -> Option<&[mondrian_effects::EffectProcessorParameterPresentation]> {
+        let occurrence = occurrence.into();
+        let receipt = self.feedback.iter().find(|receipt| {
+            receipt.frame_output.contributes_to_frame()
+                && receipt.occurrence_id() == occurrence
+                && receipt.feedback.snapshot.parameter_presentation().is_some()
+        })?;
+        let origin =
+            crate::openfx_host::OpenFxNativeFrameIdentity::from_feedback(&receipt.feedback);
+        if origin.is_some() && origin == presented_origin() {
+            receipt.feedback.snapshot.parameter_presentation()
+        } else {
+            None
+        }
+    }
+
     /// Observe the existing current result of the exact original native call.
     /// No raster copy, frame interpretation, alternate task or completion store.
     #[cfg(feature = "validation")]
@@ -168,7 +200,7 @@ impl PreviewProcessorFeedbackState {
             return None;
         }
         self.feedback.iter().find(|receipt| {
-            receipt.effect_id == effect
+            receipt.occurrence_id() == effect.into()
                 && receipt.preparation == question.preparation
                 && receipt.provider_revision == question.provider_revision
                 && receipt.feedback.owner == question.question.owner
@@ -208,13 +240,25 @@ impl PreviewProcessorFeedbackState {
             return false;
         }
         for notice in receipt.feedback.snapshot.notices() {
-            publish_notice(feed, receipt, notice, "gui_action");
+            publish_notice(
+                feed,
+                receipt.occurrence_id(),
+                receipt.feedback.owner,
+                notice,
+                "gui_action",
+            );
         }
         if let Some(notice) = receipt.feedback.snapshot.persistent()
             && previous.feedback.snapshot.persistent_revision()
                 < receipt.feedback.snapshot.persistent_revision()
         {
-            publish_notice(feed, receipt, notice, "gui_action_persistent");
+            publish_notice(
+                feed,
+                receipt.occurrence_id(),
+                receipt.feedback.owner,
+                notice,
+                "gui_action_persistent",
+            );
         }
         self.gui_action_serials[index] = (Some(receipt.feedback.owner), action.action_serial);
         self.feedback.replace_current(action.receipt)
@@ -263,7 +307,7 @@ impl PreviewProcessorFeedbackState {
                     && invocation >= receipt.progress.invocation
             })
             || self.feedback.iter().any(|old| {
-                old.effect_id == receipt.preparation.effect_id
+                old.occurrence_id() == receipt.preparation.occurrence_id
                     && (old.provider_revision > receipt.provider_revision
                         || (old.provider_revision == receipt.provider_revision
                             && old.feedback.owner == receipt.progress.owner
@@ -273,7 +317,7 @@ impl PreviewProcessorFeedbackState {
             return false;
         }
         if let Some(old) = self.live.as_ref().and_then(|live| live.receipt.as_ref())
-            && old.preparation.effect_id == receipt.preparation.effect_id
+            && old.preparation.occurrence_id == receipt.preparation.occurrence_id
             && (old.provider_revision > receipt.provider_revision
                 || (old.progress.owner == receipt.progress.owner
                     && (old.progress.native_owner != receipt.progress.native_owner
@@ -312,7 +356,7 @@ impl PreviewProcessorFeedbackState {
             })
             || update.feedback.iter().any(|receipt| {
                 self.feedback.iter().any(|old| {
-                    old.effect_id == receipt.effect_id
+                    old.occurrence_id() == receipt.occurrence_id()
                         && old.provider_revision == receipt.provider_revision
                         && old.feedback.owner == receipt.feedback.owner
                         && (old.feedback.snapshot.invocation()
@@ -329,36 +373,12 @@ impl PreviewProcessorFeedbackState {
         {
             return false;
         }
-        // An exact current plan change replaces the view, including removal of
-        // effects. It is not a claim that a previously evicted owner recovered.
+        // A current completion supplies the whole view. Removing receipts
+        // can change it without advancing the scope or publishing a notice.
         let same_scope = self.scope == Some(update.scope);
-        let mut changed = !same_scope;
-        for receipt in update.feedback.iter() {
-            let previous = self.feedback.iter().find(|old| {
-                old.effect_id == receipt.effect_id
-                    && old.provider_revision == receipt.provider_revision
-                    && old.feedback.owner == receipt.feedback.owner
-            });
-            if previous.is_some_and(|old| {
-                old.feedback.snapshot.invocation() >= receipt.feedback.snapshot.invocation()
-            }) {
-                continue;
-            }
-            changed = true;
-            for notice in receipt.feedback.snapshot.notices() {
-                publish_notice(feed, receipt, notice, "transient");
-            }
-            // Persistent errors remain a typed Viewer-unavailable state. Their
-            // informational toast is secondary and never retires the owner.
-            if let Some(notice) = receipt.feedback.snapshot.persistent()
-                && previous.is_none_or(|old| {
-                    old.feedback.snapshot.persistent_revision()
-                        < receipt.feedback.snapshot.persistent_revision()
-                })
-            {
-                publish_notice(feed, receipt, notice, "persistent");
-            }
-        }
+        let changed = self.publish_feedback_notices(&update.feedback, feed)
+            || !same_scope
+            || self.feedback.len() != update.feedback.len();
         if changed {
             if self.live.as_ref().is_some_and(|live| {
                 live.scope != update.scope
@@ -387,11 +407,78 @@ impl PreviewProcessorFeedbackState {
         }
         changed
     }
+
+    /// Publish facts from an accepted preparation after its composition handoff.
+    /// Current progress, GUI binding and retained receipts still follow current work.
+    pub(crate) fn observe_completed_preparation(
+        &self,
+        update: &PreviewProcessorFeedbackUpdate,
+        active_epoch: PlaybackEpoch,
+        feed: &mut AppNotificationFeed,
+    ) -> bool {
+        if update.scope.epoch != active_epoch
+            || !matches!(update.scope.key, Some(PreviewProcessorWorkKey::Visual(_)))
+            || self.scope.is_some_and(|old| {
+                old.epoch == active_epoch && old.generation > update.scope.generation
+            })
+        {
+            return false;
+        }
+        self.publish_feedback_notices(&update.feedback, feed)
+    }
+
+    fn publish_feedback_notices(
+        &self,
+        feedback: &mondrian_effects::EffectProcessorFeedbackBatch,
+        feed: &mut AppNotificationFeed,
+    ) -> bool {
+        let mut changed = false;
+        for receipt in feedback.iter() {
+            let previous = self.feedback.iter().find(|old| {
+                old.occurrence_id() == receipt.occurrence_id()
+                    && old.provider_revision == receipt.provider_revision
+                    && old.feedback.owner == receipt.feedback.owner
+            });
+            if previous.is_some_and(|old| {
+                old.feedback.snapshot.invocation() >= receipt.feedback.snapshot.invocation()
+            }) {
+                continue;
+            }
+            changed = true;
+            for notice in receipt.feedback.snapshot.notices() {
+                publish_notice(
+                    feed,
+                    receipt.occurrence_id(),
+                    receipt.feedback.owner,
+                    notice,
+                    "transient",
+                );
+            }
+            // Persistent errors remain a typed Viewer-unavailable state. Their
+            // informational toast is secondary and never retires the owner.
+            if let Some(notice) = receipt.feedback.snapshot.persistent()
+                && previous.is_none_or(|old| {
+                    old.feedback.snapshot.persistent_revision()
+                        < receipt.feedback.snapshot.persistent_revision()
+                })
+            {
+                publish_notice(
+                    feed,
+                    receipt.occurrence_id(),
+                    receipt.feedback.owner,
+                    notice,
+                    "persistent",
+                );
+            }
+        }
+        changed
+    }
 }
 
 fn publish_notice(
     feed: &mut AppNotificationFeed,
-    receipt: &EffectProcessorFeedbackReceipt,
+    occurrence: mondrian_effects::EffectProcessorOccurrenceId,
+    owner: mondrian_core::EffectProcessorOwnerId,
     notice: &EffectProcessorNotice,
     source: &str,
 ) {
@@ -404,9 +491,7 @@ fn publish_notice(
     // Stable occurrence/owner/notice identity coalesces repeated plugin text;
     // these diagnostic IDs are never shown to the user or authoring authority.
     let key = format!(
-        "processor:{}:{}:{source}:{:?}:{}",
-        receipt.effect_id,
-        receipt.feedback.owner,
+        "processor:{occurrence}:{owner}:{source}:{:?}:{}",
         notice.kind(),
         notice.id()
     );
@@ -417,8 +502,41 @@ fn publish_notice(
     );
 }
 
+impl super::AppState {
+    /// Publish the completed read-only action without replacing render feedback.
+    pub(crate) fn publish_openfx_overlay_feedback(
+        &mut self,
+        occurrence: mondrian_effects::EffectProcessorOccurrenceId,
+        report: crate::openfx_host::OpenFxOverlayFeedback,
+        publish_persistent: bool,
+    ) -> bool {
+        let owner = report.feedback.owner;
+        let snapshot = report.feedback.snapshot;
+        let previous = self.notifications.iter().last().map(|notice| notice.id);
+        for notice in snapshot.notices() {
+            publish_notice(
+                &mut self.notifications,
+                occurrence,
+                owner,
+                notice,
+                "overlay",
+            );
+        }
+        if publish_persistent && let Some(notice) = snapshot.persistent() {
+            publish_notice(
+                &mut self.notifications,
+                occurrence,
+                owner,
+                notice,
+                "overlay-persistent",
+            );
+        }
+        self.notifications.iter().last().map(|notice| notice.id) != previous
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use mondrian_core::{EffectId, EffectProcessorOwnerId};
     use mondrian_effects::{
@@ -469,10 +587,9 @@ mod tests {
         retention: EffectProcessorRetention,
     ) -> EffectProcessorFeedbackReceipt {
         EffectProcessorFeedbackReceipt {
-            effect_id,
             preparation: EffectFloatProcessorPreparation {
                 input_role: mondrian_effects::EffectFloatProcessorInputRole::SingleImage,
-                effect_id,
+                occurrence_id: effect_id.into(),
                 width: 1,
                 height: 1,
                 format: mondrian_effects::EffectValueFormat::new(
@@ -485,6 +602,7 @@ mod tests {
             },
             provider_revision: 3,
             retention,
+            frame_output: mondrian_effects::EffectProcessorFrameOutput::Raster,
             feedback: EffectProcessorFeedback {
                 owner,
                 origin: EffectProcessorExecutionOrigin::InProcess,
@@ -506,6 +624,213 @@ mod tests {
     fn notice(kind: EffectProcessorNoticeKind, text: &str) -> EffectProcessorNotice {
         EffectProcessorNotice::new(kind, text.to_owned(), "native-operation".to_owned())
             .expect("complete authored UTF-8")
+    }
+
+    #[test]
+    fn presented_choice_feedback_requires_the_exact_native_frame() {
+        use mondrian_effects::{EffectProcessorChoiceOption, EffectProcessorParameterPresentation};
+        let (epoch, _) = epochs();
+        let effect = EffectId::new();
+        let mut current = receipt(
+            effect,
+            EffectProcessorOwnerId::new(),
+            1,
+            0,
+            None,
+            vec![],
+            EffectProcessorRetention::Retained,
+        );
+        current.frame_output = mondrian_effects::EffectProcessorFrameOutput::Raster;
+        current.feedback.origin =
+            mondrian_effects::EffectProcessorExecutionOrigin::SupervisedChild {
+                process_id: std::num::NonZeroU32::new(1).unwrap(),
+            };
+        current
+            .feedback
+            .snapshot
+            .set_parameter_presentation(Box::new([EffectProcessorParameterPresentation {
+                enabled: None,
+                group_secret: None,
+                show_time_marker: None,
+                target: mondrian_effects::EffectProcessorPresentationTarget::Parameter(
+                    "mode".into(),
+                ),
+                options: Box::new([EffectProcessorChoiceOption {
+                    key: "stable".into(),
+                    label: "Live caption".into(),
+                    display_rank: None,
+                }]),
+            }]))
+            .unwrap();
+        let origin =
+            crate::openfx_host::OpenFxNativeFrameIdentity::from_feedback(&current.feedback)
+                .unwrap();
+        let mut other = current.feedback.clone();
+        other.owner = EffectProcessorOwnerId::new();
+        let other_origin =
+            crate::openfx_host::OpenFxNativeFrameIdentity::from_feedback(&other).unwrap();
+        let mut state = PreviewProcessorFeedbackState::default();
+        let mut feed = AppNotificationFeed::default();
+        let current_scope = scope(epoch, 10);
+        assert!(state.observe(update(current_scope, current), epoch, &mut feed));
+        assert_eq!(
+            state.presented_parameter_presentation(effect, || Some(origin)).unwrap()[0].options[0]
+                .label,
+            "Live caption"
+        );
+        assert!(state.presented_parameter_presentation(effect, || Some(other_origin)).is_none());
+        assert!(state
+            .presented_parameter_presentation(EffectId::new(), || Some(origin))
+            .is_none());
+        assert!(state.observe(
+            PreviewProcessorFeedbackUpdate {
+                scope: current_scope,
+                feedback: EffectProcessorFeedbackBatch::new(),
+            },
+            epoch,
+            &mut feed,
+        ));
+        assert!(state.presented_parameter_presentation(effect, || Some(origin)).is_none());
+    }
+
+    #[test]
+    fn same_scope_completion_retires_removed_processor_receipts() {
+        let (epoch, _) = epochs();
+        let current_scope = scope(epoch, 10);
+        let mut state = PreviewProcessorFeedbackState::default();
+        let mut feed = AppNotificationFeed::default();
+        let retained = || {
+            receipt(
+                EffectId::new(),
+                EffectProcessorOwnerId::new(),
+                1,
+                0,
+                None,
+                vec![],
+                EffectProcessorRetention::Retained,
+            )
+        };
+        let survivor = retained();
+        let removed = retained();
+        let mut initial = update(current_scope, survivor.clone());
+        initial.feedback.push(removed.clone()).unwrap();
+        assert!(state.observe(initial, epoch, &mut feed));
+
+        let completion = update(current_scope, survivor.clone());
+        assert!(state.observe(completion.clone(), epoch, &mut feed));
+        assert_eq!(state.feedback.iter().collect::<Vec<_>>(), [&survivor]);
+        assert!(!state.observe(completion, epoch, &mut feed));
+        assert!(!state.observe_gui_action(
+            mondrian_effects::EffectProcessorGuiActionReceipt {
+                action_serial: 1,
+                receipt: removed,
+            },
+            &mut feed,
+        ));
+
+        let empty = PreviewProcessorFeedbackUpdate {
+            scope: current_scope,
+            feedback: EffectProcessorFeedbackBatch::new(),
+        };
+        assert!(state.observe(empty, epoch, &mut feed));
+        assert_eq!(state.scope, Some(current_scope));
+        assert!(state.feedback.is_empty());
+        assert!(!state.observe_gui_action(
+            mondrian_effects::EffectProcessorGuiActionReceipt {
+                action_serial: 1,
+                receipt: survivor,
+            },
+            &mut feed,
+        ));
+        assert_eq!(feed.iter().count(), 0);
+    }
+
+    #[test]
+    fn completed_preparation_publishes_notice_without_rebinding_current_work() {
+        let (epoch, later_epoch) = epochs();
+        let generation = 10;
+        let prepared_scope = scope(epoch, generation);
+        let current_scope = PreviewProcessorFeedbackScope {
+            key: Some(PreviewProcessorWorkKey::Visual(
+                VisualExecutionTaskKey::from_complete_semantic_fingerprint([8; 32]),
+            )),
+            ..prepared_scope
+        };
+        let mut state = PreviewProcessorFeedbackState::default();
+        let mut feed = AppNotificationFeed::default();
+        let owner = EffectProcessorOwnerId::new();
+        let current = receipt(
+            EffectId::new(),
+            owner,
+            1,
+            0,
+            None,
+            vec![],
+            EffectProcessorRetention::Retained,
+        );
+        assert!(state.observe(update(current_scope, current), epoch, &mut feed));
+        let prepared = update(
+            prepared_scope,
+            receipt(
+                EffectId::new(),
+                EffectProcessorOwnerId::new(),
+                1,
+                0,
+                None,
+                vec![notice(
+                    EffectProcessorNoticeKind::Warning,
+                    "Child preparation notice",
+                )],
+                EffectProcessorRetention::Retained,
+            ),
+        );
+        assert!(!state.observe_completed_preparation(&prepared, later_epoch, &mut feed));
+        assert_eq!(feed.iter().count(), 0);
+        assert!(state.observe_completed_preparation(&prepared, epoch, &mut feed));
+        assert_eq!(feed.iter().count(), 1);
+        assert_eq!(state.scope, Some(current_scope));
+        assert_eq!(state.feedback.iter().next().unwrap().feedback.owner, owner);
+    }
+
+    #[test]
+    fn feedback_namespaces_do_not_reject_or_coalesce_equal_uuid_occurrences() {
+        let (epoch, _) = epochs();
+        let current_scope = scope(epoch, 10);
+        let effect = EffectId::new();
+        let owner = EffectProcessorOwnerId::new();
+        let mut state = PreviewProcessorFeedbackState::default();
+        let mut feed = AppNotificationFeed::default();
+        let effect_receipt = receipt(
+            effect,
+            owner,
+            2,
+            0,
+            None,
+            vec![notice(EffectProcessorNoticeKind::Warning, "Effect notice")],
+            EffectProcessorRetention::Retained,
+        );
+        assert!(state.observe(update(current_scope, effect_receipt), epoch, &mut feed));
+        let mut transition_receipt = receipt(
+            effect,
+            owner,
+            1,
+            0,
+            None,
+            vec![notice(
+                EffectProcessorNoticeKind::Warning,
+                "Transition notice",
+            )],
+            EffectProcessorRetention::Retained,
+        );
+        transition_receipt.preparation.occurrence_id =
+            mondrian_core::VideoTransitionId(effect.0).into();
+        let transition = transition_receipt.occurrence_id();
+        assert!(state.observe(update(current_scope, transition_receipt), epoch, &mut feed));
+        assert_eq!(
+            state.feedback.iter().next().unwrap().occurrence_id(),
+            transition
+        );
+        assert_eq!(feed.iter().count(), 2, "distinct typed notice keys");
     }
 
     #[test]
@@ -824,7 +1149,7 @@ mod tests {
         assert!(state.feedback.is_empty());
         assert_eq!(feed.iter().count(), 0);
     }
-    fn live_update(
+    pub(crate) fn live_update(
         scope: PreviewProcessorFeedbackScope,
         effect: EffectId,
         owner: EffectProcessorOwnerId,
@@ -884,6 +1209,40 @@ mod tests {
         foreign_native.receipt.as_mut().expect("receipt").progress.native_owner = 2;
         assert!(!state.observe_progress(foreign_native, epoch));
         assert_eq!(state.active_progress(), current.receipt.as_ref());
+    }
+
+    #[test]
+    fn worker_progress_keeps_the_newest_observation_until_the_viewer_polls() {
+        let (epoch, _) = epochs();
+        let effect = EffectId::new();
+        let owner = EffectProcessorOwnerId::new();
+        let current_scope = scope(epoch, 10);
+        let start = live_update(current_scope, effect, owner, 3, 1);
+        let newer = live_update(current_scope, effect, owner, 3, 2);
+        let (notifier, watch) =
+            super::super::preview_work_notification::preview_work_notification_channel();
+        let slot = std::sync::Arc::new(PreviewProgressSlot::default());
+        let producer = std::sync::Arc::clone(&slot);
+        let sink = PreviewProcessorProgressPublisher::new_observer(None, move |receipt| {
+            producer.publish(current_scope, receipt, &notifier);
+        });
+        assert!(
+            sink.maximum_storage_bytes()
+                >= 3 * mondrian_effects::EffectProcessorProgressReceipt::maximum_retained_bytes()
+        );
+
+        let before = watch.revision();
+        sink.observe(start.receipt.as_ref().unwrap());
+        let pending = watch.revision();
+        assert!(pending > before);
+        sink.observe(newer.receipt.as_ref().unwrap());
+        assert_eq!(watch.revision(), pending);
+        assert_eq!(slot.take(), Some(newer));
+        assert!(slot.take().is_none());
+
+        sink.observe(start.receipt.as_ref().unwrap());
+        assert!(watch.revision() > pending);
+        assert_eq!(slot.take(), Some(start));
     }
 
     #[test]
@@ -963,38 +1322,6 @@ mod tests {
         assert_eq!(
             state.feedback.iter().next().expect("canonical fact").retention,
             EffectProcessorRetention::Retained
-        );
-    }
-
-    #[test]
-    fn existing_task_result_backpressure_drops_only_observational_progress() {
-        let (epoch, _) = epochs();
-        let update = live_update(
-            scope(epoch, 1),
-            EffectId::new(),
-            EffectProcessorOwnerId::new(),
-            1,
-            1,
-        );
-        let receipt = update.receipt.expect("bounded fact");
-        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-        let sink = PreviewProcessorProgressPublisher::new_observer(1, move |receipt| {
-            let _ = sender.try_send(receipt.clone());
-        });
-        sink.observe(&receipt);
-        let mut newer = receipt.clone();
-        newer.progress.revision = 2;
-        sink.observe(&newer);
-        assert_eq!(receiver.try_recv().expect("original queued fact"), receipt);
-        assert!(
-            receiver.try_recv().is_err(),
-            "no alternate queue or blocked producer"
-        );
-        sink.observe(&newer);
-        assert_eq!(receiver.try_recv().expect("later admitted fact"), newer);
-        assert!(
-            sink.maximum_storage_bytes()
-                >= 3 * mondrian_effects::EffectProcessorProgressReceipt::maximum_retained_bytes()
         );
     }
 }

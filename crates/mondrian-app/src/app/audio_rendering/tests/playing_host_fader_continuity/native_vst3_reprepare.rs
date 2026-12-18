@@ -17,6 +17,34 @@ const RESTART: Scenario = Scenario {
     lookahead: 3,
 };
 
+pub(super) fn discover_vst3_sidechain_fixture() -> DiscoveredVst3AudioProcessorSpecResolver {
+    let path = |name| {
+        let path = std::env::var_os(name).map(std::path::PathBuf::from).expect(name);
+        assert!(path.is_absolute() && path.is_file(), "{name}");
+        path
+    };
+    DiscoveredVst3AudioProcessorSpecResolver::discover(
+        path("MONDRIAN_VST3_TEST_HELPER"),
+        [path("MONDRIAN_VST3_SIDECHAIN_TEST_PLUGIN")],
+    )
+    .expect("owned VST3 discovery")
+}
+
+pub(super) fn vst3_sidechain_configuration(mode: u32, gain: f64) -> Vec<u8> {
+    // Owned fixture MSS1 v1 component/controller envelope.
+    let mut component = Vec::from(*b"MSS1");
+    component.extend_from_slice(&1_u32.to_le_bytes());
+    component.extend_from_slice(&gain.to_le_bytes());
+    component.extend_from_slice(&mode.to_le_bytes());
+    let mut configuration = Vec::from(*b"VST3HOST_STATE\0\0");
+    configuration.extend_from_slice(&1_u32.to_le_bytes());
+    configuration.extend_from_slice(&(component.len() as u32).to_le_bytes());
+    configuration.extend_from_slice(&(component.len() as u32).to_le_bytes());
+    configuration.extend_from_slice(&component);
+    configuration.extend_from_slice(&component);
+    configuration
+}
+
 fn fixture() -> (
     tempfile::TempDir,
     AppState,
@@ -24,30 +52,8 @@ fn fixture() -> (
     mondrian_core::ProgramOutputId,
     mondrian_core::ParameterId,
 ) {
-    let path = |name| {
-        let path = std::env::var_os(name).map(std::path::PathBuf::from).expect(name);
-        assert!(path.is_absolute() && path.is_file(), "{name}");
-        path
-    };
-    let catalog = Arc::new(
-        DiscoveredVst3AudioProcessorSpecResolver::discover(
-            path("MONDRIAN_VST3_TEST_HELPER"),
-            [path("MONDRIAN_VST3_SIDECHAIN_TEST_PLUGIN")],
-        )
-        .expect("owned VST3 discovery"),
-    );
-    // Owned fixture MSS1 v1 component/controller envelope, gain .5 and mode5.
-    // This is test input to the original concrete catalog, not a second codec.
-    let mut component = Vec::from(*b"MSS1");
-    component.extend_from_slice(&1_u32.to_le_bytes());
-    component.extend_from_slice(&0.5_f64.to_le_bytes());
-    component.extend_from_slice(&5_u32.to_le_bytes());
-    let mut configuration = Vec::from(*b"VST3HOST_STATE\0\0");
-    configuration.extend_from_slice(&1_u32.to_le_bytes());
-    configuration.extend_from_slice(&(component.len() as u32).to_le_bytes());
-    configuration.extend_from_slice(&(component.len() as u32).to_le_bytes());
-    configuration.extend_from_slice(&component);
-    configuration.extend_from_slice(&component);
+    let catalog = Arc::new(discover_vst3_sidechain_fixture());
+    let configuration = vst3_sidechain_configuration(5, 0.5);
     let instance = catalog
         .create_instance(
             &catalog.descriptors()[0].class_id,
@@ -457,6 +463,162 @@ fn native_vst3_priming_restart_installs_same_source_and_enters_fresh_pdc_pcm() {
         "complete owned VST3 restart cleanup: pause={pause:?}, audio={audio:?}, app={cleanup:?}"
     );
     if let Err(payload) = target {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+#[test]
+#[ignore = "normal Product and owned VST3 multi-output/sidechain plugins; Mixer and Rack software PCM"]
+fn native_vst3_output_titles_follow_routed_ports_in_mixer_and_rack() {
+    use mondrian_timeline::audio::{
+        AudioProcessorOutputPort, AudioProcessorSidechainRoute, AudioRoute, AudioRouteDestination,
+        AudioRouteSource,
+    };
+
+    let scenario = Scenario { mode: 0, ..RESTART };
+    let path = |name| {
+        let path = std::env::var_os(name).map(std::path::PathBuf::from).expect(name);
+        assert!(path.is_absolute() && path.is_file(), "{name}");
+        path
+    };
+    let catalog = Arc::new(
+        DiscoveredVst3AudioProcessorSpecResolver::discover(
+            path("MONDRIAN_VST3_TEST_HELPER"),
+            [
+                path("MONDRIAN_VST3_NOTE_ORACLE_PLUGIN"),
+                path("MONDRIAN_VST3_SIDECHAIN_TEST_PLUGIN"),
+            ],
+        )
+        .unwrap(),
+    );
+    let render = reference_render_contract();
+    // MNE7 native fixture with one stereo input and three stereo outputs.
+    let mut component = Vec::from(*b"MNE7");
+    for value in [7_u32, 0, 3 | (2 << 8) | (1 << 16), 0] {
+        component.extend_from_slice(&value.to_le_bytes());
+    }
+    let mut state = Vec::from(*b"VST3HOST_STATE\0\0");
+    for value in [1_u32, component.len() as u32, component.len() as u32] {
+        state.extend_from_slice(&value.to_le_bytes());
+    }
+    state.extend_from_slice(&component);
+    state.extend_from_slice(&component);
+    let source = catalog
+        .create_instance("6E4F05A12D8B4C639F017B42A4C2E611", render, Some(state))
+        .unwrap();
+    let destination = catalog
+        .create_instance(
+            "7486AF22234A480B9DF13173F12EB620",
+            render,
+            Some(vst3_sidechain_configuration(0, 0.5)),
+        )
+        .unwrap();
+    let processor_id = source.id;
+    let destination_id = destination.id;
+    let resolver = Arc::new(IsolatedAudioProcessorResolver::new(catalog));
+    let (_directory, mut app, output, output_id) =
+        native_fader_fixture_with_processor(scenario, destination, resolver);
+    let mut sequence = app.active_sequence().unwrap().clone();
+    let track = sequence.audio_tracks[0].id;
+    sequence
+        .audio_program
+        .track_channels
+        .get_mut(&track)
+        .unwrap()
+        .strip
+        .pre_fader
+        .processors
+        .push(source);
+    let route_source = |port| AudioRouteSource::ProcessorOutput { processor_id, port };
+    let main = route_source(AudioProcessorOutputPort::Main);
+    let aux = |bus_key: &str| {
+        route_source(AudioProcessorOutputPort::Auxiliary { bus_key: bus_key.into() })
+    };
+    let aux1 = aux("vst3.audio-output.1");
+    let aux2 = aux("vst3.audio-output.2");
+    let route = AudioRoute::new(aux1.clone(), AudioRouteDestination::Output(output_id));
+    let input_key = "vst3.audio-input.1";
+    let sidechain = AudioProcessorSidechainRoute::new(aux2.clone(), destination_id, input_key);
+    sequence.audio_program.routes.clear();
+    sequence.audio_program.routes.push(route.clone());
+    sequence.audio_program.sidechain_routes.push(sidechain.clone());
+    app.test_set_sequence(Some(sequence));
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mixer = |app: &AppState| {
+            crate::app_ui::test_utils::projected_processor_output_route_label(app, route.id)
+        };
+        let rack = |app: &AppState| {
+            crate::app_ui::test_utils::projected_sidechain_route_labels(app, sidechain.id)
+        };
+        let mixer_fallback = format!("{processor_id} · vst3.audio-output.1");
+        let rack_fallback = format!("{processor_id} · vst3.audio-output.2");
+        assert_eq!(mixer(&app), mixer_fallback);
+        assert_eq!(rack(&app).0, rack_fallback);
+        let document = app.authoring.as_ref().unwrap().document().clone();
+        let history = app.authoring_history().unwrap().diagnostics();
+        let generation = start_software_playback(&mut app, &output);
+        fill_to_watermark(&mut app, generation, scenario);
+        let origin = app.playback_observation_instant_anchor;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut completed = None;
+        while app.live_audio_processor_output_name(&aux2).is_none() {
+            app.pump_audio_output_clocked_for_test(&mut || origin, &mut |_, event| {
+                if let AudioPlaybackEvent::NativePortNamesObserved {
+                    source,
+                    locator,
+                    observation: Some(observation),
+                } = event
+                    && locator.instance == processor_id
+                    && let Some(names) = &observation.update
+                {
+                    assert!(names.auxiliary_inputs.is_empty());
+                    completed = Some((*source, *locator, (**observation).clone()));
+                }
+            })
+            .unwrap();
+            assert!(Instant::now() < deadline, "no installed VST3 output titles");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(app.poll_audio_processor_input_observations());
+        assert_eq!(
+            app.live_audio_processor_output_name(&main),
+            Some("MNE7 PCM 0")
+        );
+        assert_eq!(mixer(&app), format!("{processor_id} · MNE7 PCM 1"));
+        let aux2_label = format!("{processor_id} · MNE7 PCM 2");
+        assert_eq!(
+            rack(&app),
+            (aux2_label.clone(), format!("{aux2_label} → {input_key}"))
+        );
+        assert_healthy(app.audio_playback_snapshot(), generation);
+        {
+            let capture = output.lock();
+            let mut frames = 0;
+            for frame in capture.windows.iter().flat_map(|window| window.samples.chunks_exact(2)) {
+                // Aux1 is -1/8 of input and goes to the main bus of the
+                // destination. Aux2 is 1/16 and enters sidechain weight 3,
+                // both then multiply by gain 1/2. The total is -1/32.
+                for (actual, input) in frame.iter().zip(input_sample(frames)) {
+                    assert!(
+                        (*actual - input * -0.03125).abs() <= 1e-6,
+                        "{frames}: {actual}"
+                    );
+                }
+                frames += 1;
+            }
+            assert_eq!(frames, scenario.watermark);
+        }
+        app.pause().unwrap();
+        let (source, locator, observation) = completed.expect("real bound native observation");
+        app.observe_live_audio_port_names(source, locator, Some(observation));
+        assert_eq!(mixer(&app), mixer_fallback);
+        assert_eq!(rack(&app).0, rack_fallback);
+        assert_eq!(app.authoring.as_ref().unwrap().document(), &document);
+        assert_eq!(app.authoring_history().unwrap().diagnostics(), history);
+    }));
+    assert!(app.shutdown_audio_playback_and_wait().all_workers_terminated());
+    if let Err(payload) = result {
         std::panic::resume_unwind(payload);
     }
 }

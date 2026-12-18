@@ -62,7 +62,9 @@ pub use reference_output::{
 const PROJECT_EXTENSION: &str = "mdp";
 const DEFAULT_VISUAL_PLACEMENT_DURATION_SECS: f64 = 5.0;
 const MAX_STATUS_LOG_ENTRIES: usize = 64;
-const AUDIO_OUTPUT_LAYOUT: AudioChannelLayout = AudioChannelLayout::Stereo;
+#[cfg(all(test, windows))]
+const AUDIO_OUTPUT_LAYOUT: AudioChannelLayout =
+    mondrian_media::AudioPlaybackConfig::product_default().channel_layout;
 
 /// One exact left/right identity mapping created by a Clip split.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,6 +205,7 @@ pub mod native_audio_plugin;
 pub(crate) mod native_video_import;
 pub mod notifications;
 mod packaged_worker;
+pub use packaged_worker::verify_plugin_workers;
 #[cfg(any(test, feature = "validation"))]
 pub(crate) mod perf_process_memory;
 mod playback;
@@ -253,6 +256,7 @@ pub(crate) mod preview_shutdown_evidence;
 pub(crate) mod preview_timeline_execution;
 pub(crate) mod preview_title_task;
 pub mod preview_unavailability;
+pub(crate) mod preview_viewer_overlay;
 pub(crate) mod preview_viewer_plan;
 pub(crate) mod preview_visual_dependencies;
 pub(crate) mod preview_visual_execution_task;
@@ -265,7 +269,7 @@ mod project_open;
 mod project_packaging;
 #[cfg(any(test, feature = "validation"))]
 pub use project_lifecycle::PreparedEnduranceProjectFixture;
-pub(crate) use project_lifecycle::ProjectClosePoll;
+pub(crate) use project_lifecycle::{ConfirmedProjectSaveAs, ProjectClosePoll};
 pub use project_packaging::{
     verify_portable_project_package, PortableDependencyFile, PortableDependencyInventory,
     PortableDependencyIssue, PortablePackageFile, PortablePackageManifest,
@@ -341,9 +345,23 @@ pub struct DraggingAsset {
     pub has_linked_audio: bool,
 }
 
+/// Container of canonical visual animation properties in the active Sequence.
+/// This is transient selection identity, never another persisted author owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AnimationOwner {
+    Clip(ClipId),
+    VideoTransition(mondrian_core::VideoTransitionId),
+}
+
+impl From<ClipId> for AnimationOwner {
+    fn from(id: ClipId) -> Self {
+        Self::Clip(id)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AnimationPropertySelection {
-    pub clip_id: ClipId,
+    pub owner: AnimationOwner,
     pub property: AnimationParameterAddress,
 }
 
@@ -384,7 +402,7 @@ pub struct SelectionState {
 pub struct AnimationSelectionState {
     pub(crate) audio_curve: Option<AudioCurveSelection>,
     pub active_property: Option<AnimationPropertySelection>,
-    pub remembered_active_properties: HashMap<ClipId, AnimationParameterAddress>,
+    pub remembered_active_properties: HashMap<AnimationOwner, AnimationParameterAddress>,
     pub selected_keyframes: HashSet<AnimationKeyframeSelection>,
     pub bubble_host: Option<AnimationBubbleHost>,
 }
@@ -605,6 +623,7 @@ pub struct AppState {
 
     // 音频时钟与 A/V 同步
     pub audio_sample_rate: u32,
+    audio_source_preparation: playback::AudioSourcePreparation,
     audio_playback: playback::AppAudioPlayback,
     audio_playback_author_binding: Option<playback::AudioPlaybackAuthorBinding>,
     /// Cumulative Audio failure facts retained when a terminal owner is replaced.
@@ -684,27 +703,53 @@ impl IsolatedAudioProcessorSpecResolver for NativeAudioProcessorSpecResolver {
 
 impl AppState {
     pub fn new() -> Self {
-        let catalogs = std::env::current_exe().ok().and_then(|helper| {
+        Self::new_with_audio_output_layout(
+            mondrian_media::AudioPlaybackConfig::product_default().channel_layout,
+        )
+    }
+
+    pub(crate) fn new_with_audio_output_layout(channel_layout: AudioChannelLayout) -> Self {
+        let catalogs = std::env::current_exe().ok().and_then(|product| {
+            let helper = packaged_worker::select_native_audio_worker(product);
             let clap = InstalledClapAudioProcessorSpecResolver::new(helper.clone()).ok()?;
             let vst3 = InstalledVst3AudioProcessorSpecResolver::new(helper).ok()?;
             Some((Arc::new(clap), Arc::new(vst3)))
         });
         match catalogs {
-            Some((clap, vst3)) => Self::with_native_audio_catalogs(clap, vst3),
-            None => Self::with_audio_processor_resolver(Arc::new(BuiltInAudioProcessorResolver)),
+            Some((clap, vst3)) => {
+                Self::with_native_audio_catalogs_and_output_layout(clap, vst3, channel_layout)
+            }
+            None => Self::with_audio_processor_resolver_and_output_layout(
+                Arc::new(BuiltInAudioProcessorResolver),
+                channel_layout,
+            ),
         }
     }
 
     /// Assemble one native audio resolver for explicitly selected CLAP and VST3 classes.
+    #[cfg(test)]
     pub(crate) fn with_native_audio_catalogs(
         clap: Arc<InstalledClapAudioProcessorSpecResolver>,
         vst3: Arc<InstalledVst3AudioProcessorSpecResolver>,
+    ) -> Self {
+        Self::with_native_audio_catalogs_and_output_layout(
+            clap,
+            vst3,
+            mondrian_media::AudioPlaybackConfig::product_default().channel_layout,
+        )
+    }
+
+    fn with_native_audio_catalogs_and_output_layout(
+        clap: Arc<InstalledClapAudioProcessorSpecResolver>,
+        vst3: Arc<InstalledVst3AudioProcessorSpecResolver>,
+        channel_layout: AudioChannelLayout,
     ) -> Self {
         let resolver: Arc<dyn AudioProcessorResolver> =
             Arc::new(IsolatedAudioProcessorResolver::new(Arc::new(
                 NativeAudioProcessorSpecResolver { clap: clap.clone(), vst3: vst3.clone() },
             )));
-        let mut state = Self::with_audio_processor_resolver(resolver);
+        let mut state =
+            Self::with_audio_processor_resolver_and_output_layout(resolver, channel_layout);
         state.clap_catalog = Some(clap);
         state.vst3_catalog = Some(vst3);
         state
@@ -723,9 +768,25 @@ impl AppState {
     pub fn with_audio_processor_resolver(
         audio_processor_resolver: Arc<dyn AudioProcessorResolver>,
     ) -> Self {
+        Self::with_audio_processor_resolver_and_output_layout(
+            audio_processor_resolver,
+            mondrian_media::AudioPlaybackConfig::product_default().channel_layout,
+        )
+    }
+
+    /// Create an editor for one machine-local monitoring layout. Sequence and
+    /// export layouts continue to come from the project.
+    pub fn with_audio_processor_resolver_and_output_layout(
+        audio_processor_resolver: Arc<dyn AudioProcessorResolver>,
+        channel_layout: AudioChannelLayout,
+    ) -> Self {
         #[cfg(test)]
         APP_STATE_CONSTRUCTIONS.with(|count| count.set(count.get() + 1));
-        let audio_sample_rate = 48_000;
+        let audio_config = mondrian_media::AudioPlaybackConfig {
+            channel_layout,
+            ..mondrian_media::AudioPlaybackConfig::product_default()
+        };
+        let audio_sample_rate = audio_config.sample_rate;
         let audio_source_cache = Arc::new(AudioSourceCache::new(audio_sample_rate));
         let playback_observation_instant_anchor = Instant::now();
 
@@ -782,8 +843,9 @@ impl AppState {
             proxy_generation: ProxyGenerationService::new(),
             proxy_terminal_observed_sequence: 0,
             audio_sample_rate,
-            audio_playback: playback::AppAudioPlayback::product_default(audio_sample_rate),
+            audio_playback: playback::AppAudioPlayback::new(audio_config),
             audio_playback_author_binding: None,
+            audio_source_preparation: playback::AudioSourcePreparation::default(),
             #[cfg(any(test, feature = "validation"))]
             audio_endurance_failure_ledger: playback::AudioEnduranceFailureLedger::default(),
             audio_monitoring: audio_monitoring::AudioMonitoringState::default(),

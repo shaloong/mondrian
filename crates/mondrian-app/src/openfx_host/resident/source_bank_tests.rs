@@ -267,17 +267,11 @@ impl RenderOwner for Owner<'_, '_, '_> {
                 expected[lane] += factor * pixels[index][lane];
             }
         }
-        Ok(ResolvedInput {
-            frame: EffectFloatFrame::from_pixels(
-                raw.extent(),
-                raw.format(),
-                raw.sampling(),
-                pixels,
-            )
-            .unwrap(),
-            x,
-            y,
-        })
+        let rod = InputBounds::from_extent(x, y, raw.extent())?;
+        let canonical_rod = rod.canonical_region(raw.sampling())?;
+        let frame =
+            EffectFloatFrame::from_pixels(raw.extent(), raw.format(), raw.sampling(), pixels)?;
+        ResolvedInput::from_frame(frame, [x, y], rod, canonical_rod)
     }
 }
 impl EffectFloatProcessorInstance for Native {
@@ -408,7 +402,7 @@ fn actual_native_source_requests_reenter_original_processor_bank() {
     // A guessed32MiB optional grant is smaller than this native recipe. The
     // test asks for reuse, so derive its grant from the actual declaration.
     let working = 2 * (native.active_peak_bytes() + std::mem::size_of::<Native>())
-        + storage_bytes()
+        + storage_bytes_for_inputs(1, 256)
         + 128 * 1024
         + 2 * EffectProcessorFeedbackSnapshot::maximum_retained_bytes()
         + EFFECT_PROCESSOR_FEEDBACK_SLOTS * std::mem::size_of::<EffectProcessorFeedbackReceipt>();
@@ -427,7 +421,10 @@ fn actual_native_source_requests_reenter_original_processor_bank() {
         bank.apply_compiled_rgba_f32(current.view(), &graph, 0, &mut control).unwrap();
         let receipts = control.take_feedback().unwrap();
         assert_eq!(receipts.iter().count(), 1);
-        assert_eq!(receipts.iter().next().unwrap().effect_id, parent_id);
+        assert_eq!(
+            receipts.iter().next().unwrap().occurrence_id(),
+            parent_id.into()
+        );
         assert_eq!(bank.diagnostics().generation, Some(19));
         // The bank deliberately keeps one configuration per occurrence.
         // Root3x2/raw -> historical2x3/coverage -> historical4x1/coverage

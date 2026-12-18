@@ -188,20 +188,26 @@ impl RendererHwAccelDeviceContext {
 
     /// Create an FFmpeg D3D12VA device root over the exact renderer device.
     ///
-    /// FFmpeg takes ownership of one COM reference during initialization. The
-    /// returned value is therefore safe to move to decoder workers after the
-    /// temporary renderer HAL borrow has ended.
+    /// The device root owns the COM reference and its renderer runtime through
+    /// the last FFmpeg buffer reference, including references held by codecs.
+    ///
+    /// # Safety
+    ///
+    /// The runtime must keep the D3D12 code for this exact device and its
+    /// derived COM objects loaded until the runtime is dropped.
     #[cfg(target_os = "windows")]
-    pub fn from_d3d12_device(
+    pub unsafe fn from_d3d12_device<L: Send + Sync + 'static>(
         device: ID3D12Device,
+        runtime: L,
     ) -> Result<Self, RendererHwAccelDeviceContextCreateError> {
+        let owner = RendererD3d12DeviceOwner { device, _runtime: runtime };
         crate::ffmpeg_runtime::initialize_ffmpeg().map_err(|reason| {
             RendererHwAccelDeviceContextCreateError::InitializationFailed {
                 backend: HwAccelBackend::D3D12VA,
                 reason,
             }
         })?;
-        let identity = query_d3d12_device_identity(&device)
+        let identity = query_d3d12_device_identity(&owner.device)
             .ok_or(RendererHwAccelDeviceContextCreateError::AdapterIdentityUnavailable)?;
         let device_context = unsafe {
             ffmpeg::ffi::av_hwdevice_ctx_alloc(
@@ -211,7 +217,7 @@ impl RendererHwAccelDeviceContext {
         let Some(device_context) = NonNull::new(device_context) else {
             return Err(RendererHwAccelDeviceContextCreateError::AllocationFailed);
         };
-        let result = initialize_ffmpeg_d3d12_device_context(device_context, device);
+        let result = initialize_ffmpeg_d3d12_device_context(device_context, owner);
         if let Err(error) = result {
             let mut raw = device_context.as_ptr();
             unsafe { ffmpeg::ffi::av_buffer_unref(&mut raw) };
@@ -289,9 +295,26 @@ struct AvD3D12VaDeviceContext {
 }
 
 #[cfg(target_os = "windows")]
-fn initialize_ffmpeg_d3d12_device_context(
-    device_context: NonNull<ffmpeg::ffi::AVBufferRef>,
+struct RendererD3d12DeviceOwner<L> {
     device: ID3D12Device,
+    _runtime: L,
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "C" fn release_renderer_d3d12_device<L>(
+    context: *mut ffmpeg::ffi::AVHWDeviceContext,
+) {
+    // SAFETY: initialization installs this exact type and FFmpeg calls free
+    // once, after its D3D12VA device_uninit releases the video interface.
+    let owner =
+        unsafe { Box::from_raw((*context).user_opaque.cast::<RendererD3d12DeviceOwner<L>>()) };
+    drop(owner);
+}
+
+#[cfg(target_os = "windows")]
+fn initialize_ffmpeg_d3d12_device_context<L: Send + Sync + 'static>(
+    device_context: NonNull<ffmpeg::ffi::AVBufferRef>,
+    owner: RendererD3d12DeviceOwner<L>,
 ) -> Result<(), RendererHwAccelDeviceContextCreateError> {
     // SAFETY: av_hwdevice_ctx_alloc returned an owned AVBufferRef whose data
     // points to a writable AVHWDeviceContext until av_hwdevice_ctx_init.
@@ -305,10 +328,13 @@ fn initialize_ffmpeg_d3d12_device_context(
         unsafe { NonNull::new((*generic.as_ptr()).hwctx.cast::<AvD3D12VaDeviceContext>()) }
             .ok_or(RendererHwAccelDeviceContextCreateError::InvalidAllocation)?;
 
-    // Transfer one owned COM reference into FFmpeg. The D3D12VA context
-    // releases it unconditionally when the final AVBufferRef is destroyed.
-    let raw_device = device.into_raw();
+    // Manual allocation does not install FFmpeg's device_create free hook.
+    // The COM device and loader lease belong to the final AVBufferRef's hook.
+    let raw_device = owner.device.as_raw();
+    let owner = Box::into_raw(Box::new(owner));
     unsafe {
+        (*generic.as_ptr()).user_opaque = owner.cast();
+        (*generic.as_ptr()).free = Some(release_renderer_d3d12_device::<L>);
         (*native.as_ptr()).device = raw_device;
         (*native.as_ptr()).video_device = std::ptr::null_mut();
         (*native.as_ptr()).lock = None;

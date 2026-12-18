@@ -95,6 +95,7 @@ unic-langid      = "0.9.6"
 sys-locale       = "0.3"
 toml             = "0.8"
 sha2             = "0.10"
+blake3           = "1.8.7"
 
 # ---- 日志 / 追踪 ----
 tracing          = "0.1"
@@ -122,7 +123,7 @@ rayon             = "1"
 
 # ---- ID / 时间 ----
 uuid             = { version = "1",    features = ["v4", "serde"] }
-chrono           = { version = "0.4",  features = ["serde"] }
+jiff             = { version = "1.1", features = ["serde"] }
 
 # ---- Unicode ----
 unicode-segmentation = "1"
@@ -176,7 +177,7 @@ memmap2          = "0.9.11"
 clap-sys = { path = "vendor/clap-sys" }
 clack-host       = { path = "vendor/clack/host" }
 clack-plugin     = { path = "vendor/clack/plugin" }
-clack-extensions = { path = "vendor/clack/extensions", features = ["clack-host", "audio-ports", "audio-ports-config", "note-ports", "latency", "tail", "state", "params", "render", "thread-check", "log", "gui", "timer"] }
+clack-extensions = { path = "vendor/clack/extensions", features = ["clack-host", "audio-ports", "audio-ports-config", "note-ports", "latency", "tail", "state", "params", "render", "thread-check", "log", "gui", "timer", "posix-fd"] }
 # Canonical ABI package; the root patch pins its immutable source.
 vst3 = { path = "vendor/vst3-sdk" }
 vst3-host = { path = "vendor/vst3-host", default-features = false }

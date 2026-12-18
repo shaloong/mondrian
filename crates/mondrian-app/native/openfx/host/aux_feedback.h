@@ -41,6 +41,8 @@ struct MondrianOpenFxFeedback {
 enum MondrianOpenFxRenderCompletion {
   MONDRIAN_OPENFX_RENDER_UNSET = 0,
   MONDRIAN_OPENFX_RENDER_FRAME = 1,
+  MONDRIAN_OPENFX_OUTPUT_DOMAIN = 4,
+  MONDRIAN_OPENFX_RENDER_IMAGE = 5,
   MONDRIAN_OPENFX_RENDER_USER_BLOCKED = 2,
   MONDRIAN_OPENFX_RENDER_MEMORY_REFUSED = 3
 };
@@ -48,6 +50,10 @@ struct MondrianOpenFxRenderReport {
   int completion;
   int output_alpha;
   size_t required_transient_bytes;
+  // Settled payloads still owned by this session after the native frame action.
+  size_t retained_parameter_bytes;
+  size_t retained_device_bytes;
+  size_t retained_suite_memory_bytes;
   struct MondrianOpenFxFeedback feedback;
 };
 #endif

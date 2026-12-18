@@ -115,6 +115,11 @@ impl NativeAudioLogIngress {
         })
     }
 
+    /// Scalar producer evidence for the already validated borrowed object.
+    pub(crate) fn producer_loss_snapshot(&self) -> u32 {
+        self.loss_reasons.load(Ordering::Acquire)
+    }
+
     pub(crate) fn observe(&self, message: HostLogMessage<'_>) {
         let record = NativeAudioLogRecord::from_message(message);
         self.push(record);
@@ -173,55 +178,42 @@ pub(crate) struct NativeAudioLogReceiver {
 }
 
 impl NativeAudioLogReceiver {
-    /// Copy at most one full fixed queue into caller-owned observation storage.
-    ///
-    /// An earlier producer that has reserved but not published stops this
-    /// bounded poll; it is never spun on, skipped or read before initialization.
-    pub(crate) fn drain(
-        &mut self,
-        ingress: &NativeAudioLogIngress,
-        records: &mut [NativeAudioLogRecord],
-    ) -> Result<usize, crate::AudioProcessorHostError> {
-        if self.incarnation != ingress.incarnation {
-            return Err(crate::AudioProcessorHostError::InvalidContract(
-                "native log receiver belongs to another host owner".into(),
-            ));
-        }
-        let maximum = records.len().min(NATIVE_LOG_CAPACITY);
-        let mut count = 0;
-        while count < maximum {
-            let slot = &ingress.slots[self.head % NATIVE_LOG_CAPACITY];
-            if slot.sequence.load(Ordering::Acquire) != self.head + 1 {
-                break;
-            }
-            // SAFETY: Only this uniquely claimed mutable receiver can reach
-            // head. Acquire observes the initialized Copy record. Retirement
-            // occurs only after the entire value has been copied out.
-            records[count] = unsafe { (*slot.record.get()).assume_init_read() };
-            slot.sequence.store(self.head + NATIVE_LOG_CAPACITY, Ordering::Release);
-            self.head += 1;
-            count += 1;
-        }
-        Ok(count)
-    }
-
+    /// An unpublished head stops this poll. Reserve the entire possible drain
+    /// before retiring its first record so allocation failure consumes nothing.
     pub(crate) fn observations(
         &mut self,
         ingress: &NativeAudioLogIngress,
         consume: crate::NativeAudioObservationConsumption,
     ) -> Result<NativeAudioLogBatch, crate::AudioProcessorHostError> {
-        let mut batch = NativeAudioLogBatch::default();
-        if consume.drains_logs() {
-            batch.count = self.drain(ingress, &mut batch.records)?;
-        } else if self.incarnation != ingress.incarnation {
+        if self.incarnation != ingress.incarnation {
             return Err(crate::AudioProcessorHostError::InvalidContract(
                 "native log receiver belongs to another host owner".into(),
             ));
         }
-        // The matching incarnation was checked on both consumption branches.
-        // No separate unchecked loss getter can observe a different ingress.
-        batch.loss_reasons = ingress.loss_reasons.load(Ordering::Acquire);
-        Ok(batch)
+        let mut records = Vec::new();
+        while consume.drains_logs() && records.len() < NATIVE_LOG_CAPACITY {
+            let slot = &ingress.slots[self.head % NATIVE_LOG_CAPACITY];
+            if slot.sequence.load(Ordering::Acquire) != self.head + 1 {
+                break;
+            }
+            if records.is_empty() {
+                records.try_reserve_exact(NATIVE_LOG_CAPACITY).map_err(|_| {
+                    crate::AudioProcessorHostError::InvalidContract(
+                        "native diagnostic batch reservation failed".into(),
+                    )
+                })?;
+            }
+            // SAFETY: Only this uniquely claimed mutable receiver can reach
+            // head. Acquire observes the initialized Copy record. Retirement
+            // occurs only after the entire value has been copied out.
+            records.push(unsafe { (*slot.record.get()).assume_init_read() });
+            slot.sequence.store(self.head + NATIVE_LOG_CAPACITY, Ordering::Release);
+            self.head += 1;
+        }
+        Ok(NativeAudioLogBatch {
+            records,
+            loss_reasons: ingress.producer_loss_snapshot(),
+        })
     }
 }
 
@@ -251,10 +243,15 @@ mod native_log_ingress_contracts {
                 .observations(&ingress, crate::NativeAudioObservationConsumption::Preserve)
                 .expect("preserve");
             assert!(kept.records().is_empty() && !kept.incomplete());
+            assert_eq!(kept.records.capacity(), 0);
             let batch = receiver
                 .observations(&ingress, crate::NativeAudioObservationConsumption::Drain)
                 .expect("drain");
             assert_eq!(batch.records().len(), NATIVE_LOG_CAPACITY);
+            let empty = receiver
+                .observations(&ingress, crate::NativeAudioObservationConsumption::Drain)
+                .expect("empty drain");
+            assert_eq!(empty.records.capacity(), 0);
             for (index, record) in batch.records().iter().enumerate() {
                 let sequence = (round * NATIVE_LOG_CAPACITY + index) as u64;
                 assert_eq!(record.sequence(), sequence);

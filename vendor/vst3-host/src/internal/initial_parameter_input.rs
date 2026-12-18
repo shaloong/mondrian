@@ -147,7 +147,96 @@ impl PreparedInput {
         Ok(())
     }
 }
+
+// Controller getters can synchronously emit edits. Reject an incompatible
+// history before reading them, then check the same rule under the commit locks.
+fn check_initial_source(
+    events: &EditorEventBuffer,
+    feedback_count: usize,
+    cohort: RestartCohort,
+    saved_references_absent: bool,
+) -> Result<NativeEditorEventSourceStatus, Failure> {
+    let mut source = events.status();
+    source.pending_dsp_feedback_values = feedback_count;
+    if source.failure().is_some()
+        || source.open_parameter_edits() != 0
+        || source.group_depth() != 0
+        // A nonempty drain leaves a gap even if today's queue is empty.
+        || usize::try_from(source.revision()).ok() != Some(events.events.len())
+    {
+        return Err(Failure::SourceChanged);
+    }
+    let remap_flag = if saved_references_absent {
+        crate::plugin::RestartFlags::PARAM_ID_MAPPING_CHANGED
+    } else {
+        0
+    };
+    let current_id_flags = |flags| flags & !remap_flag;
+    if cohort.exhausted() || !matches!(current_id_flags(cohort.flags().bits()), 0 | 4 | 20) {
+        return Err(Failure::CohortChanged);
+    }
+    let mut last_marker: Option<RestartCohort> = None;
+    let mut value_count = 0;
+    // Validate every kind and marker before staging. This conservative
+    // initial subset permits public raw retirements between markers.
+    for event in &events.events {
+        match event {
+            NativeEditorEvent::Parameter(edit)
+                if edit.kind == ParameterEditKind::ValueChange && edit.value.is_some() =>
+            {
+                value_count += 1;
+            }
+            NativeEditorEvent::ParameterRescanRequested {
+                flags,
+                cohort: marker,
+            } => {
+                let post = marker.flags().bits();
+                if *flags == 0
+                    || !matches!(current_id_flags(*flags), 0 | 4 | 16 | 20)
+                    || !matches!(current_id_flags(post), 0 | 4 | 16 | 20)
+                    || post & *flags != *flags
+                    || marker.serial() == 0
+                    || marker.exhausted()
+                    || last_marker.is_some_and(|last| last.serial() >= marker.serial())
+                {
+                    return Err(Failure::SourceChanged);
+                }
+                last_marker = Some(*marker);
+            }
+            _ => return Err(Failure::SourceChanged),
+        }
+    }
+    let expected_last_marker = cohort.pending().then_some(cohort);
+    if value_count != feedback_count || last_marker != expected_last_marker {
+        return Err(Failure::SourceChanged);
+    }
+    Ok(source)
+}
+
 impl ComponentHandler {
+    pub(crate) fn initial_parameter_source(
+        &self,
+        cohort: RestartCohort,
+        saved_references_absent: bool,
+    ) -> Result<NativeEditorEventSourceStatus, Failure> {
+        if thread::current().id() != self.control_thread {
+            return Err(Failure::WrongThread);
+        }
+        let events = self
+            .editor_events
+            .lock()
+            .map_err(|_| Failure::PoisonedOwner)?;
+        let feedback = self
+            .parameter_changes
+            .lock()
+            .map_err(|_| Failure::PoisonedOwner)?;
+        if self.pending_restart_cohort() != cohort {
+            return Err(Failure::CohortChanged);
+        }
+        check_initial_source(&events, feedback.len(), cohort, saved_references_absent)
+    }
+
+    #[cfg(test)]
     pub(crate) fn handoff_initial_parameters(
         &self,
         input: &ParameterChanges,
@@ -156,11 +245,27 @@ impl ComponentHandler {
         current_values: &[InitialParameterValue],
         grant: Storage,
     ) -> Result<(), Failure> {
+        self.handoff_initial_parameters_with_reference_policy(
+            input,
+            cohort,
+            expected_source,
+            current_values,
+            grant,
+            false,
+        )
+    }
+
+    pub(crate) fn handoff_initial_parameters_with_reference_policy(
+        &self,
+        input: &ParameterChanges,
+        cohort: RestartCohort,
+        expected_source: NativeEditorEventSourceStatus,
+        current_values: &[InitialParameterValue],
+        grant: Storage,
+        saved_references_absent: bool,
+    ) -> Result<(), Failure> {
         if thread::current().id() != self.control_thread {
             return Err(Failure::WrongThread);
-        }
-        if cohort.exhausted() || !matches!(cohort.flags().bits(), 0 | 4 | 20) {
-            return Err(Failure::CohortChanged);
         }
         // Refuse retained old storage before allocating a candidate. The final
         // lock domain below rechecks this; no guard spans an allocation.
@@ -189,59 +294,13 @@ impl ComponentHandler {
                 .lock()
                 .map_err(|_| Failure::PoisonedOwner)?;
             let mut old_pool = input.queues.lock().map_err(|_| Failure::PoisonedOwner)?;
-            let mut source = events.status();
-            source.pending_dsp_feedback_values = feedback.len();
-            if source != expected_source
-                || source.failure().is_some()
-                || source.open_parameter_edits() != 0
-                || source.group_depth() != 0
-                // Revision does not reset on drain. This proves an intact
-                // source history, not an unretired raw callback history.
-                || usize::try_from(source.revision()).ok() != Some(events.events.len())
-            {
+            let source =
+                check_initial_source(&events, feedback.len(), cohort, saved_references_absent)?;
+            if source != expected_source {
                 return Err(Failure::SourceChanged);
             }
             if input.used.load(Ordering::Relaxed) != 0 || old_pool.capacity() != 0 {
                 return Err(Failure::InputPending);
-            }
-            let mut last_marker: Option<RestartCohort> = None;
-            let mut value_count = 0;
-            // Validate every kind and marker before staging. This conservative
-            // initial subset permits public raw retirements between markers.
-            for event in &events.events {
-                match event {
-                    NativeEditorEvent::Parameter(edit)
-                        if edit.kind == ParameterEditKind::ValueChange && edit.value.is_some() =>
-                    {
-                        value_count += 1;
-                    }
-                    NativeEditorEvent::ParameterRescanRequested {
-                        flags,
-                        cohort: marker,
-                    } => {
-                        let post = marker.flags().bits();
-                        if !matches!(*flags, 4 | 16 | 20)
-                            || !matches!(post, 4 | 16 | 20)
-                            || post & *flags != *flags
-                            || marker.serial() == 0
-                            || marker.exhausted()
-                            || last_marker.is_some_and(|last| last.serial() >= marker.serial())
-                        {
-                            return Err(Failure::SourceChanged);
-                        }
-                        last_marker = Some(*marker);
-                    }
-                    _ => return Err(Failure::SourceChanged),
-                }
-            }
-            if value_count != feedback.len()
-                || match cohort.flags().bits() {
-                    0 => last_marker.is_some(),
-                    4 | 20 => last_marker != Some(cohort),
-                    _ => true,
-                }
-            {
-                return Err(Failure::SourceChanged);
             }
             let values = events.events.iter().filter_map(|event| match event {
                 NativeEditorEvent::Parameter(edit) => Some(edit),
@@ -631,6 +690,48 @@ mod tests {
             );
             assert_eq!(handler.pending_restart_cohort().serial(), cohort.serial());
             assert!(!handler.pending_restart_cohort().pending());
+        }
+    }
+
+    #[test]
+    fn initial_handoff_retires_parameter_remap_only_without_saved_references() {
+        let remap = crate::plugin::RestartFlags::PARAM_ID_MAPPING_CHANGED;
+        for restarts in [&[remap][..], &[remap | 4], &[remap, 4]] {
+            let handler = handler();
+            for &flags in restarts {
+                unsafe {
+                    assert_eq!(handler.restartComponent(flags), kResultOk);
+                }
+            }
+            let input = ParameterChanges::default();
+            let source = handler.editor_event_source_status();
+            let cohort = handler.pending_restart_cohort();
+            let values = [value(7, 0.5)];
+            assert_eq!(
+                handler.handoff_initial_parameters(
+                    &input,
+                    cohort,
+                    source,
+                    &values,
+                    Storage::default(),
+                ),
+                Err(Failure::CohortChanged)
+            );
+            assert_eq!(handler.editor_event_source_status(), source);
+            assert_eq!(handler.pending_restart_cohort(), cohort);
+            handler
+                .handoff_initial_parameters_with_reference_policy(
+                    &input,
+                    cohort,
+                    source,
+                    &values,
+                    Storage::default(),
+                    true,
+                )
+                .unwrap();
+            assert!(handler.editor_event_source_status().closed_empty());
+            assert!(!handler.pending_restart_cohort().pending());
+            assert!(!input.has_active_points().unwrap());
         }
     }
 

@@ -992,6 +992,7 @@ mod tests {
                 definition: AudioProcessorDefinitionRef::Clap {
                     plugin_id: "test.mondrian.unavailable-extent-author".to_owned(),
                     schema_version: 1,
+                    audio_port_config: None,
                     binary_sha256: None,
                 },
                 bypassed: true,
@@ -1014,6 +1015,11 @@ mod tests {
                 key: 60,
                 on_velocity: 0.5,
                 off_velocity: 0.0,
+                initial_pressure: None,
+                pressure_points: None,
+                initial_tuning: None,
+                parameter_modulations: None,
+                tuning_points: None,
             }]),
         });
         sequence
@@ -1347,6 +1353,7 @@ mod tests {
                 definition: mondrian_timeline::AudioProcessorDefinitionRef::Clap {
                     plugin_id: "test.mondrian.changed-after-capture".to_owned(),
                     schema_version: 1,
+                    audio_port_config: None,
                     binary_sha256: None,
                 },
                 bypassed: false,
@@ -1500,6 +1507,60 @@ mod tests {
                 VideoTransitionSourceHandleValidationError::InsufficientSourceHandles { .. }
             ))
         ));
+
+        for (sample, expected) in [
+            (
+                mondrian_core::SourceSampleTarget::strict_predecessor(TimelineTime::ZERO),
+                false,
+            ),
+            (
+                mondrian_core::SourceSampleTarget::covering(TimelineTime::ZERO),
+                true,
+            ),
+            (
+                mondrian_core::SourceSampleTarget::strict_predecessor(tt(10, time_base)),
+                true,
+            ),
+            (
+                mondrian_core::SourceSampleTarget::covering(tt(10, time_base)),
+                false,
+            ),
+        ] {
+            let mut held = sequence.clone();
+            for clip in &mut held.video_tracks[0].clips {
+                clip.replace_source_time_map(mondrian_timeline::ClipSourceTimeMap::hold(sample))
+                    .expect("capture the original sample boundary in a hold");
+            }
+            let dependencies = prepare_timeline_export_dependencies(&held, &[], range, false)
+                .expect("prepare held Transition closure");
+            let mut execution = dependencies.execution_snapshot().clone();
+            execution
+                .visual_mut()
+                .install_title_fonts(PreparedBasicTitleFontSet::default())
+                .expect("seal empty title-font closure");
+            let result = validate_timeline_export_execution_snapshot(
+                &held,
+                &[],
+                &mondrian_core::ProjectColorEnvironment::default(),
+                range,
+                false,
+                &execution,
+                &moving_media,
+            );
+            assert_eq!(
+                result.is_ok(),
+                expected,
+                "frozen export capture: {sample:?}"
+            );
+            if !expected {
+                assert!(matches!(
+                    result,
+                    Err(TimelineExportDependencyError::TransitionSourceHandles(
+                        VideoTransitionSourceHandleValidationError::InsufficientSourceHandles { .. }
+                    ))
+                ));
+            }
+        }
     }
 
     #[test]

@@ -453,6 +453,9 @@ fn app_ring_out_headless_startup_author_handoff_closes_before_first_dsp() {
                             BatchStatus::Refused(reason) => {
                                 panic!("actual headless terminal batch refused: {reason:?}")
                             }
+                            BatchStatus::AwaitingSource { target } => {
+                                panic!("single-owner headless terminal batch awaited {target:?}")
+                            }
                         }
                     }
                     AudioPlaybackEvent::NativeAuthorHandoffObserved {

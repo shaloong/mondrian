@@ -69,11 +69,11 @@ fn run_again_runtime_case(automation: bool) {
     else {
         panic!("current List response required");
     };
-    assert_eq!(schema_version, 7);
+    assert_eq!(schema_version, 10);
     assert_eq!(
         list,
         json!({
-            "kind":"list_v7", "schema_version":7,
+            "kind":"list_v10", "schema_version":10,
             "descriptors":[
                 {"class_id":CLASS_ID,"name":"AGain Sample Accurate","vendor":"Steinberg Media Technologies","version":"3.8.0.0"},
                 {"class_id":"CC48BF25529043DA80223510FFE8BD02","name":"Advanced Tutorial","vendor":"Steinberg Media Technologies","version":"3.8.0.0"}
@@ -91,7 +91,7 @@ fn run_again_runtime_case(automation: bool) {
             "schema_version",
             "event_bus_contract",
             "main_audio_input",
-            "audio_output_count",
+            "auxiliary_outputs",
             "main_audio_output_count",
             "class_id",
             "vendor",
@@ -107,8 +107,9 @@ fn run_again_runtime_case(automation: bool) {
     let DiscoveryResponse::Probe {
         schema_version,
         event_bus_contract,
+        tuning_channels,
         main_audio_input,
-        audio_output_count,
+        auxiliary_outputs,
         main_audio_output_count,
         class_id,
         vendor,
@@ -119,13 +120,14 @@ fn run_again_runtime_case(automation: bool) {
         captured_state,
         auxiliary_buses,
         input_names,
-    } = serde_json::from_value(captured.clone()).expect("strict current Probe7")
+    } = serde_json::from_value(captured.clone()).expect("strict current VST3 probe")
     else {
         panic!("current Probe response required");
     };
-    assert_eq!(schema_version, 7);
+    assert_eq!(schema_version, 10);
+    assert_eq!(tuning_channels, [0; crate::AUDIO_NOTE_INPUT_PORTS]);
     assert_eq!(main_audio_input, crate::Vst3MainAudioInput::Present);
-    assert_eq!(audio_output_count, 1);
+    assert!(auxiliary_outputs.is_empty());
     assert_eq!(main_audio_output_count, 1);
     assert_eq!(class_id, CLASS_ID);
     assert_eq!(vendor.as_deref(), Some("Steinberg Media Technologies"));
@@ -184,7 +186,7 @@ fn run_again_runtime_case(automation: bool) {
     assert_eq!(actual.current_values, current_values);
     assert_eq!(actual.registration.event_bus_contract, event_bus_contract);
     assert_eq!(actual.registration.main_audio_input, main_audio_input);
-    assert_eq!(actual.registration.audio_output_count, audio_output_count);
+    assert!(actual.registration.auxiliary_outputs.buses.is_empty());
     assert_eq!(
         actual.registration.main_audio_output_count,
         main_audio_output_count

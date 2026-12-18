@@ -9,6 +9,8 @@
 #include <map>
 #include <list>
 #include <cstdarg>
+#include <cstddef>
+#include <memory>
 
 //ofx
 #include "ofxParam.h"
@@ -129,10 +131,13 @@ namespace OFX {
         virtual Property::Set &getParamSetProps() = 0;
       };
 
+      class BytesStorageBudget;
+
       /// a set of parameters
       class SetDescriptor : public BaseSet {
         std::map<std::string, Descriptor*> _paramMap;
         std::list<Descriptor *> _paramList;
+        std::shared_ptr<BytesStorageBudget> _bytesStorageBudget;
 
         /// CC doesn't exist
         SetDescriptor(const SetDescriptor &);
@@ -143,6 +148,14 @@ namespace OFX {
 
         /// dtor
         virtual ~SetDescriptor();
+
+        /// Offer Bytes declarations before Describe with one grant for
+        /// descriptor defaults and mutable instance payloads.
+        static std::shared_ptr<BytesStorageBudget> makeBytesStorageBudget(std::size_t payloadBytes);
+        static std::size_t reservedBytes(const BytesStorageBudget* budget) noexcept;
+        void offerBytesStorage(std::shared_ptr<BytesStorageBudget> budget);
+        void offerBytesStorage(std::size_t payloadBytes);
+        const std::shared_ptr<BytesStorageBudget>& bytesStorageBudget() const noexcept { return _bytesStorageBudget; }
 
         /// get the map of params
         const std::map<std::string, Descriptor*> &getParams() const;
@@ -578,7 +591,6 @@ namespace OFX {
       };
 
       class StringInstance : public Instance, public KeyframeParam {
-        std::string _returnValue; ///< location to hold temporary return value. Should delegate this to implementation!!!
       public:
         StringInstance(Descriptor& descriptor, Param::SetInstance* instance = 0) : Instance(descriptor,instance) {}
 
@@ -602,6 +614,38 @@ namespace OFX {
 
         /// implementation of var args function
         virtual OfxStatus setV(OfxTime time, va_list arg);
+      };
+
+      class BytesStorage;
+
+      /// The value is owned by the host and borrowed by the caller until an
+      /// admitted replacement or instance destruction. The owner serializes writes.
+      class BytesInstance : public Instance, public KeyframeParam {
+        std::unique_ptr<BytesStorage> _storage;
+
+      protected:
+        virtual bool permitsBytesWrite() const = 0;
+        BytesInstance(Descriptor&, SetInstance&, const std::shared_ptr<BytesStorageBudget>&);
+
+      public:
+        BytesInstance(Descriptor& descriptor, SetInstance& instance);
+        ~BytesInstance() override;
+
+        virtual OfxBytes value() const noexcept;
+        virtual OfxStatus set(const OfxBytes& source);
+        static OfxBytes stagedValue(const BytesStorage& candidate) noexcept;
+
+        // The session prepares the whole parameter batch before touching live
+        // values. A null candidate means the submitted value already matches.
+        OfxStatus stageHostValue(const OfxBytes& source,
+                                 std::shared_ptr<const BytesStorage>& candidate, size_t candidateLimit, bool keepEqualValue = false) const;
+        void commitHostValue(const BytesStorage& candidate) noexcept;
+
+        OfxStatus getV(va_list arg) override;
+        OfxStatus getV(OfxTime time, va_list arg) override;
+        OfxStatus setV(va_list arg) override;
+        OfxStatus setV(OfxTime time, va_list arg) override;
+        OfxStatus getNumKeys(unsigned int& count) const override;
       };
 
       class CustomInstance : public StringInstance {

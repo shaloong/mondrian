@@ -39,11 +39,14 @@ impl AudioPortInfoBuffer {
 impl PluginAudioPorts {
     /// Returns number of audio ports, for either input or output
     pub fn count(&self, plugin: &PluginMainThreadHandle, is_input: bool) -> u32 {
-        match plugin.use_extension(&self.0).count {
-            None => 0,
-            // SAFETY: This type ensures the function pointer is valid.
-            Some(count) => unsafe { count(plugin.as_raw(), is_input) },
-        }
+        self.count_raw(plugin, is_input).unwrap_or(0)
+    }
+
+    /// Reports a native count while preserving a missing ABI callback.
+    pub fn count_raw(&self, plugin: &PluginMainThreadHandle, is_input: bool) -> Option<u32> {
+        let count = plugin.use_extension(&self.0).count?;
+        // SAFETY: The extension and main-thread handle belong to this instance.
+        Some(unsafe { count(plugin.as_raw(), is_input) })
     }
 
     /// Gets information about an audio port by its index, for either input or output.

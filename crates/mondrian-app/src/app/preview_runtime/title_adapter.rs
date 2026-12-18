@@ -21,23 +21,36 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             sampled_resolution: request.target_resolution,
             working_color_space: request.working_color_space,
         });
+        let frame: PreviewTimelineTitleFrame = outcome.into();
+        if matches!(&frame, PreviewTimelineTitleFrame::Pending) {
+            self.execution.borrow_mut().set_pending(true);
+        }
+        frame
+    }
+}
+
+// Outcome classification is shared; only a foreground Timeline request may
+// mark the current candidate pending. Source waits retain their own authority.
+impl From<PreviewTitleRasterOutcome> for PreviewTimelineTitleFrame {
+    fn from(outcome: PreviewTitleRasterOutcome) -> Self {
         match outcome {
             PreviewTitleRasterOutcome::Ready(frame) => PreviewTimelineTitleFrame::Ready(frame),
-            PreviewTitleRasterOutcome::Pending => {
-                self.execution.borrow_mut().set_pending(true);
-                PreviewTimelineTitleFrame::Pending
-            }
+            PreviewTitleRasterOutcome::Pending => PreviewTimelineTitleFrame::Pending,
             PreviewTitleRasterOutcome::Unavailable(failure) => {
-                let reason = match failure {
-                    PreviewTitleRasterFailure::Raster(error) => PreviewUnavailability::blocked(
-                        PreviewOutputStage::GeneratedSource,
-                        error.to_string(),
-                    ),
-                    PreviewTitleRasterFailure::Worker(detail) => {
-                        PreviewUnavailability::failed(PreviewOutputStage::GeneratedSource, detail)
-                    }
-                };
-                PreviewTimelineTitleFrame::Unavailable { reason }
+                PreviewTimelineTitleFrame::Unavailable { reason: failure.into() }
+            }
+        }
+    }
+}
+
+impl From<PreviewTitleRasterFailure> for PreviewUnavailability {
+    fn from(failure: PreviewTitleRasterFailure) -> Self {
+        match failure {
+            PreviewTitleRasterFailure::Raster(error) => {
+                Self::blocked(PreviewOutputStage::GeneratedSource, error.to_string())
+            }
+            PreviewTitleRasterFailure::Worker(detail) => {
+                Self::failed(PreviewOutputStage::GeneratedSource, detail)
             }
         }
     }

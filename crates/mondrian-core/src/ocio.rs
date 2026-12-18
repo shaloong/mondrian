@@ -26,7 +26,7 @@ use ocio_rs::{
     transform::{
         AllocationTransform, BuiltinTransform, ColorSpaceTransform, FixedFunctionTransform,
         GradingRGBCurveTransform, GroupTransform, Lut1DTransform, Lut3DTransform, MatrixTransform,
-        RangeTransform,
+        RangeTransform, Transform,
     },
     Allocation, BuiltinConfigRegistry, CPUProcessor, Config, DynamicProperty, DynamicPropertyType,
     FixedFunctionStyle, GpuShaderDesc, GpuTextureChannel as OcioRsGpuTextureChannel,
@@ -3515,7 +3515,12 @@ struct OcioStaticProcessorKey {
     request: OcioStaticProcessorRequest,
 }
 
-type SharedOcioStaticProcessor = Arc<Mutex<Processor>>;
+struct OcioStaticProcessor {
+    processor: Mutex<Processor>,
+    preserves_linear_rgb_association: OnceLock<bool>,
+}
+
+type SharedOcioStaticProcessor = Arc<OcioStaticProcessor>;
 type OcioStaticProcessorCell = Arc<OnceLock<Result<SharedOcioStaticProcessor, String>>>;
 
 /// Process-wide immutable OCIO processor-graph registry.
@@ -3652,7 +3657,12 @@ fn resolve_static_processor(
 
     let resolved = cell.get_or_init(|| {
         let result = with_ocio_config_for_engine(engine, |config, _generation| {
-            build_static_processor(config, request).map(|processor| Arc::new(Mutex::new(processor)))
+            build_static_processor(config, request).map(|processor| {
+                Arc::new(OcioStaticProcessor {
+                    processor: Mutex::new(processor),
+                    preserves_linear_rgb_association: OnceLock::new(),
+                })
+            })
         });
         if let Ok(mut registry) = OCIO_STATIC_PROCESSORS.lock() {
             registry.builds = registry.builds.saturating_add(1);
@@ -3680,12 +3690,55 @@ fn resolve_static_processor(
     }
 }
 
+/// Check whether the resolved color-space processor can transform associated RGB
+/// directly. An uninspectable or unknown operation never qualifies.
+pub fn ocio_processor_preserves_linear_rgb_association(
+    engine: &ColorEngine,
+    src: OcioColorSpaceIdentity,
+    dst: OcioColorSpaceIdentity,
+) -> Result<bool, String> {
+    validate_engine_working_identities(engine, &[src, dst])?;
+    let request = OcioStaticProcessorRequest::ColorSpace { src, dst };
+    let (graph, _) = resolve_static_processor(engine, &request)?;
+    Ok(*graph.preserves_linear_rgb_association.get_or_init(|| {
+        graph.processor.lock().is_ok_and(|processor| {
+            processor_preserves_linear_rgb_association(&processor).unwrap_or(false)
+        })
+    }))
+}
+
+fn processor_preserves_linear_rgb_association(processor: &Processor) -> ocio_rs::Result<bool> {
+    if processor.try_is_dynamic()? {
+        return Ok(false);
+    }
+    let group = processor.try_create_group_transform()?;
+    for index in 0..group.num_transforms() {
+        let Some(Transform::Matrix(transform)) = group.try_transform(index)? else {
+            return Ok(false);
+        };
+        let matrix = transform.try_matrix()?;
+        if !matrix.iter().all(|coefficient| coefficient.is_finite())
+            || [3, 7, 11, 12, 13, 14].into_iter().any(|lane| matrix[lane] != 0.0)
+            || matrix[15] != 1.0
+            || transform.try_offset()? != [0.0; 4]
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn cpu_processor_from_static(
     engine: &ColorEngine,
     request: &OcioStaticProcessorRequest,
 ) -> Result<(CPUProcessor, bool), String> {
     let (processor, shared_hit) = resolve_static_processor(engine, request)?;
+    Ok((cpu_processor_for_graph(&processor)?, shared_hit))
+}
+
+fn cpu_processor_for_graph(processor: &OcioStaticProcessor) -> Result<CPUProcessor, String> {
     let processor = processor
+        .processor
         .lock()
         .map_err(|_| "OCIO static processor handle lock is poisoned".to_owned())?;
     // Preserve default graph optimizations and independent dynamic properties,
@@ -3693,10 +3746,27 @@ fn cpu_processor_from_static(
     // and rebaked forward LUTs introduce avoidable CPU error, amplified by PQ.
     let approximate = OptimizationFlags::FAST_LOG_EXP_POW.0 | OptimizationFlags::LUT_INV_FAST.0;
     let flags = OptimizationFlags::DEFAULT.0 & !approximate;
-    let cpu = processor
+    processor
         .optimized_cpu_processor(u64::from(flags))
-        .map_err(|err| format!("OCIO CPU processor creation failed: {err}"))?;
-    Ok((cpu, shared_hit))
+        .map_err(|err| format!("OCIO CPU processor creation failed: {err}"))
+}
+
+/// Disjoint part of a validated RGBA raster. Only the immutable graph crosses
+/// threads. The executing worker constructs and drops its own CPU handle.
+pub struct OcioInputPartition<'a> {
+    graph: &'a OcioStaticProcessor,
+    pixels: &'a mut [f32],
+    result: Option<Result<(), String>>,
+}
+
+impl OcioInputPartition<'_> {
+    /// Run once, retaining failures for ordered collection by the frame owner.
+    pub fn execute(&mut self) {
+        self.result.get_or_insert_with(|| {
+            cpu_processor_for_graph(self.graph)
+                .map(|cpu| apply_cpu_processor_float(&cpu, self.pixels))
+        });
+    }
 }
 
 /// Point-in-time evidence for one explicitly owned CPU processor Session.
@@ -3782,6 +3852,50 @@ impl OcioCpuProcessorSession {
             OcioStaticProcessorRequest::ColorSpace { src, dst },
             data,
         )
+    }
+
+    /// Apply a static transform on an owner's bounded executor. The dispatcher
+    /// must execute every partition before returning. Only publish on success.
+    /// Dynamic properties remain exclusively on this session's owner thread.
+    pub fn convert_identity_float_partitioned(
+        &mut self,
+        engine: &ColorEngine,
+        data: &mut [f32],
+        src: OcioColorSpaceIdentity,
+        dst: OcioColorSpaceIdentity,
+        workers: usize,
+        dispatch: impl FnOnce(&mut [OcioInputPartition<'_>]),
+    ) -> Result<(), String> {
+        let pixels = data.len() / 4;
+        if workers < 2
+            || pixels <= OCIO_TILE_PIXELS + 1
+            || src == dst
+            || engine
+                .custom_ocio_identity()
+                .is_some_and(|id| !id.dynamic_properties().is_empty())
+        {
+            return self.convert_identity_float(engine, data, src, dst);
+        }
+        validate_engine_working_identities(engine, &[src, dst])?;
+        validate_ocio_float_buffer(data, "input")?;
+        let request = OcioStaticProcessorRequest::ColorSpace { src, dst };
+        let (graph, _) = resolve_static_processor(engine, &request)?;
+
+        // Match the serial kernel's exact tile boundaries. A final singleton
+        // must stay with its preceding tile to preserve the LUT's SIMD path.
+        let tiles = (pixels - 1).div_ceil(OCIO_TILE_PIXELS);
+        let stride = tiles.div_ceil(workers) * OCIO_TILE_PIXELS * 4;
+        let (prefix, tail) = data.split_at_mut((pixels - 2) * 4 / stride * stride);
+        let mut parts: Vec<_> = prefix
+            .chunks_exact_mut(stride)
+            .chain(std::iter::once(tail))
+            .map(|pixels| OcioInputPartition { graph: &graph, pixels, result: None })
+            .collect();
+        dispatch(&mut parts);
+        for part in parts {
+            part.result.ok_or_else(|| "OCIO input partition did not execute".to_owned())??;
+        }
+        validate_ocio_float_buffer(data, "output")
     }
 
     /// Apply a display/view processor through this Session.
@@ -3897,7 +4011,10 @@ fn validate_ocio_float_buffer(data: &[f32], boundary: &str) -> Result<(), String
             data.len()
         ));
     }
-    if let Some(index) = data.iter().position(|value| !value.is_finite()) {
+    // Keep the fast path allocation-free and report the exact first lane on failure.
+    if !crate::float_samples::all_finite(data)
+        && let Some(index) = data.iter().position(|value| !value.is_finite())
+    {
         return Err(format!("OCIO {boundary} component {index} must be finite"));
     }
     Ok(())
@@ -4034,6 +4151,7 @@ pub fn ocio_identity_processor_cache_id(
     let request = OcioStaticProcessorRequest::ColorSpace { src, dst };
     let (processor, _shared_hit) = resolve_static_processor(engine, &request)?;
     processor
+        .processor
         .lock()
         .map_err(|_| "OCIO static processor handle lock is poisoned".to_owned())?
         .cache_id()
@@ -4065,6 +4183,7 @@ pub fn extract_ocio_identity_gpu_shader_bundle(
     let request = OcioStaticProcessorRequest::ColorSpace { src, dst };
     let (processor, _shared_hit) = resolve_static_processor(engine, &request)?;
     let processor = processor
+        .processor
         .lock()
         .map_err(|_| "OCIO static processor handle lock is poisoned".to_owned())?;
     extract_ocio_identity_gpu_shader_bundle_from_processor(&processor, engine, src, dst, language)
@@ -4116,6 +4235,7 @@ pub fn extract_ocio_display_identity_gpu_shader_bundle(
     };
     let (processor, _shared_hit) = resolve_static_processor(engine, &request)?;
     let processor = processor
+        .processor
         .lock()
         .map_err(|_| "OCIO static processor handle lock is poisoned".to_owned())?;
     extract_ocio_display_identity_gpu_shader_bundle_from_processor(
@@ -4212,6 +4332,8 @@ fn extracted_shader_text(desc: &GpuShaderDesc) -> Result<String, String> {
 /// This operates directly on f32 data without any u8 quantization round-trip.
 /// The caller must ensure `data` contains
 /// RGBA f32 pixels (4 floats per pixel, linear light).
+const OCIO_TILE_PIXELS: usize = 1024;
+
 fn apply_cpu_processor_float(cpu: &CPUProcessor, data: &mut [f32]) {
     let num_pixels = (data.len() / 4) as i64;
     if num_pixels == 0 {
@@ -4222,7 +4344,7 @@ fn apply_cpu_processor_float(cpu: &CPUProcessor, data: &mut [f32]) {
     // streams each operation across all of them. Bound the working set with
     // one 16 KiB packed tile, which OCIO can process in place without that
     // scanline allocation. This is layout scheduling, not different color math.
-    let mut scratch = [0.0_f32; 1024 * 4];
+    let mut scratch = [0.0_f32; OCIO_TILE_PIXELS * 4];
     let complete_len = data.len() / 4 * 4;
     let mut remaining = &mut data[..complete_len];
     while !remaining.is_empty() {
@@ -4710,6 +4832,44 @@ mod tests {
             );
         }
         assert_eq!(mid_gray[3], 0.375, "OCIO must preserve alpha");
+    }
+
+    #[test]
+    fn linear_association_requires_rgb_linearity_and_unchanged_alpha() {
+        let config = Config::raw().unwrap();
+        let matrix = MatrixTransform::scale(&[2.0, 0.5, 1.5, 1.0]).unwrap();
+        let supports_association = |matrix: &MatrixTransform| {
+            let processor =
+                config.processor_from_transform(matrix, TransformDirection::Forward).unwrap();
+            processor_preserves_linear_rgb_association(&processor).unwrap()
+        };
+        assert!(supports_association(&matrix));
+        matrix.set_offset(&[0.0, 0.125, 0.0, 0.0]).unwrap();
+        assert!(!supports_association(&matrix));
+        matrix.set_offset(&[0.0; 4]).unwrap();
+        let mut coefficients = matrix.try_matrix().unwrap();
+        coefficients[7] = 0.5;
+        matrix.set_matrix(&coefficients).unwrap();
+        assert!(!supports_association(&matrix));
+        coefficients[7] = 0.0;
+        coefficients[15] = 0.5;
+        matrix.set_matrix(&coefficients).unwrap();
+        assert!(!supports_association(&matrix));
+
+        let engine = ColorEngine::mondrian_standard();
+        let input = OcioColorSpaceIdentity::Working(WorkingColorSpace::LinearRec2020);
+        assert!(ocio_processor_preserves_linear_rgb_association(
+            &engine,
+            input,
+            ColorSpace::LinearRec709.into(),
+        )
+        .unwrap());
+        assert!(!ocio_processor_preserves_linear_rgb_association(
+            &engine,
+            input,
+            ColorSpace::Srgb.into(),
+        )
+        .unwrap());
     }
 
     #[test]
@@ -6453,6 +6613,95 @@ colorspaces:
 
         fn bits(data: &[f32]) -> Vec<u32> {
             data.iter().map(|value| value.to_bits()).collect()
+        }
+
+        #[test]
+        fn partitioned_input_preserves_lut_tiles_alpha_and_global_errors() {
+            let engine = ColorEngine::mondrian_standard();
+            let src = OcioColorSpaceIdentity::Color(ColorSpace::Rec709);
+            let mut session = OcioCpuProcessorSession::new(1);
+            for pixels in [
+                1,
+                OCIO_TILE_PIXELS + 1,
+                OCIO_TILE_PIXELS * 4 + 1,
+                OCIO_TILE_PIXELS * 5 + 2,
+            ] {
+                let mut actual: Vec<_> = (0..pixels)
+                    .flat_map(|i| {
+                        let v = (i % 257) as f32 / 256.0;
+                        [v, v - 0.1, 1.1 - v, v]
+                    })
+                    .collect();
+                let mut expected = actual.clone();
+                session.convert_identity_float(&engine, &mut expected, src, identity()).unwrap();
+                let mut dispatched = false;
+                session
+                    .convert_identity_float_partitioned(
+                        &engine,
+                        &mut actual,
+                        src,
+                        identity(),
+                        3,
+                        |parts| {
+                            dispatched = true;
+                            assert!((2..=3).contains(&parts.len()));
+                            for part in parts.iter_mut().rev() {
+                                assert!(part.pixels.len() >= 8);
+                                part.execute();
+                                part.execute();
+                            }
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(dispatched, pixels > OCIO_TILE_PIXELS + 1);
+                assert_eq!(bits(&actual), bits(&expected));
+            }
+
+            let mut data = vec![0.5; OCIO_TILE_PIXELS * 12];
+            let last = data.len() - 1;
+            data[last] = f32::NAN;
+            let before = bits(&data);
+            let error = session
+                .convert_identity_float_partitioned(&engine, &mut data, src, identity(), 2, |_| {
+                    panic!("invalid input dispatched")
+                })
+                .unwrap_err();
+            assert_eq!(error, format!("OCIO input component {last} must be finite"));
+            assert_eq!(bits(&data), before);
+            data[last] = 1.0;
+            let missing = session
+                .convert_identity_float_partitioned(
+                    &engine,
+                    &mut data,
+                    src,
+                    identity(),
+                    2,
+                    |parts| parts[0].execute(),
+                )
+                .unwrap_err();
+            assert!(missing.contains("did not execute"));
+        }
+
+        #[test]
+        fn ocio_rgba_shape_reports_the_first_invalid_lane_without_mutation() {
+            let engine = ColorEngine::mondrian_standard();
+            let mut session = OcioCpuProcessorSession::new(1);
+            let mut data = [0.25; 68];
+            data[17] = f32::NAN;
+            data[67] = f32::NEG_INFINITY;
+            let before = bits(&data);
+            let error = session
+                .convert_identity_float(&engine, &mut data, identity(), identity())
+                .unwrap_err();
+            assert_eq!(error, "OCIO input component 17 must be finite");
+            assert_eq!(bits(&data), before);
+
+            data[17] = 0.25;
+            let error = validate_ocio_float_buffer(&data, "output").unwrap_err();
+            assert_eq!(error, "OCIO output component 67 must be finite");
+            data[67] = -0.0;
+            assert_eq!(validate_ocio_float_buffer(&data, "output"), Ok(()));
+            assert_eq!(data[67].to_bits(), (-0.0f32).to_bits());
         }
 
         #[test]

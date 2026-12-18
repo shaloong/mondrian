@@ -259,6 +259,11 @@ fn note(start: i64, end: i64) -> AudioNote {
         key: 60,
         on_velocity: -0.0,
         off_velocity: f64::from_bits(0x3fd3_3333_3333_3335),
+        initial_pressure: None,
+        pressure_points: None,
+        initial_tuning: None,
+        parameter_modulations: None,
+        tuning_points: None,
     }
 }
 fn lane(target: AudioNoteTarget, notes: Vec<AudioNote>) -> CompiledNoteLane {
@@ -277,6 +282,7 @@ fn clap() -> AudioProcessorDefinitionRef {
     AudioProcessorDefinitionRef::Clap {
         plugin_id: "owned-metadata-only".to_owned(),
         schema_version: 1,
+        audio_port_config: None,
         binary_sha256: Some([1; 32]),
     }
 }
@@ -295,7 +301,7 @@ fn program(lanes: Vec<CompiledNoteLane>) -> CompiledAudioProgram {
     }
     // Owned semantic fixture, not author validation, routing, Session or DSP.
     CompiledAudioProgram {
-        musical_time_reference: None,
+        musical_timeline: None,
         output_id: ProgramOutputId::new(),
         contributions: Vec::new(),
         processing_scopes: BTreeMap::new(),
@@ -306,6 +312,7 @@ fn program(lanes: Vec<CompiledNoteLane>) -> CompiledAudioProgram {
         output: strip(),
         routes: Vec::new(),
         sidechain_routes: Vec::new(),
+        note_routes: Vec::new(),
         note_lanes: lanes,
     }
 }
@@ -375,8 +382,12 @@ fn owned_processors(
         .enumerate()
         .map(|(index, target)| {
             let notes = crate::AudioProcessorNoteInputContract {
-                completion: crate::AudioNoteCompletionPolicy::NativeEnd,
                 ports: vec![crate::AudioProcessorNoteInputPort {
+                    completion: crate::AudioNoteCompletionPolicy::NativeEnd,
+                    supports_pressure: true,
+                    supports_choke: true,
+                    channel_input: crate::AudioChannelInput::Unsupported,
+                    tuning_channels: u16::MAX,
                     channel_count: 16,
                     port_key: target.input_port_key.clone(),
                     native_id: 120 + index as u32,
@@ -420,6 +431,7 @@ fn owned_processors(
                 auxiliary_buses: 0..0,
                 output_buses: 0..0,
                 main_output_buffer: None,
+                routes_generated_notes: false,
                 factory,
             }
         })

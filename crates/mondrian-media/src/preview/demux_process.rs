@@ -215,9 +215,56 @@ impl IsolatedDemuxSession {
                 error => IsolatedDemuxOpenError::Failed(format!("{error}; cleanup: {cleanup:?}")),
             });
         }
+        let open = source.receive_stream(video_stream_index, should_cancel, on_open_phase)?;
+        open.source.lifecycle.record_ready();
+        Ok(open)
+    }
+
+    /// Only the matching release acknowledgement proves that the file
+    /// is replaceable. Any failure consumes the process under the original
+    /// close deadline instead of publishing an ambiguous idle owner.
+    pub(super) fn release_input(mut self: Box<Self>) -> Option<Box<Self>> {
+        let deadline = self.closure_deadline();
+        let command_id = self.next_command_id;
+        let ack_deadline = deadline - CLEAN_CLOSE_GRACE / 2;
+        self.send_command(DemuxWorkerCommand::ReleaseInput { command_id }).ok()?;
+        match self.wait_for_message(&|| Instant::now() >= ack_deadline) {
+            Ok(DemuxProtocolMessage::InputReleased { command_id: observed })
+                if observed == command_id =>
+            {
+                self.cleanup_deadline = None;
+                Some(self)
+            }
+            _ => {
+                self.terminate(PreviewIsolatedDemuxTermination::Failed);
+                None
+            }
+        }
+    }
+
+    pub(super) fn reopen(
+        mut self,
+        video_stream_index: Option<u32>,
+        should_cancel: &(dyn Fn() -> bool + Send + Sync),
+        on_open_phase: &mut dyn FnMut(DemuxOpenPhase),
+    ) -> Result<IsolatedDemuxOpen, IsolatedDemuxOpenError> {
+        if should_cancel() {
+            return Err(IsolatedDemuxOpenError::Canceled);
+        }
+        self.send_command(DemuxWorkerCommand::Reopen { command_id: self.next_command_id })
+            .map_err(IsolatedDemuxOpenError::Failed)?;
+        self.receive_stream(video_stream_index, should_cancel, on_open_phase)
+    }
+
+    fn receive_stream(
+        mut self,
+        video_stream_index: Option<u32>,
+        should_cancel: &(dyn Fn() -> bool + Send + Sync),
+        on_open_phase: &mut dyn FnMut(DemuxOpenPhase),
+    ) -> Result<IsolatedDemuxOpen, IsolatedDemuxOpenError> {
         let mut open_phases_seen = 0_u8;
         let stream = loop {
-            match source.wait_for_message(should_cancel) {
+            match self.wait_for_message(should_cancel) {
                 Ok(DemuxProtocolMessage::OpenPhase(DemuxOpenPhase::InputOpen))
                     if open_phases_seen == 0 =>
                 {
@@ -232,21 +279,21 @@ impl IsolatedDemuxSession {
                 }
                 Ok(DemuxProtocolMessage::Stream(stream)) if open_phases_seen == 2 => break stream,
                 Ok(DemuxProtocolMessage::Error { command_id: 0, message }) => {
-                    let message = source.failure_with_stderr(message);
+                    let message = self.failure_with_stderr(message);
                     return Err(IsolatedDemuxOpenError::Failed(message));
                 }
                 Ok(_) => {
-                    source.terminate(PreviewIsolatedDemuxTermination::Failed);
+                    self.terminate(PreviewIsolatedDemuxTermination::Failed);
                     return Err(IsolatedDemuxOpenError::Failed(
                         "Preview demux worker violated open-phase ordering".to_owned(),
                     ));
                 }
                 Err(IsolatedDemuxOpenError::Canceled) => {
-                    source.terminate(PreviewIsolatedDemuxTermination::Canceled);
+                    self.terminate(PreviewIsolatedDemuxTermination::Canceled);
                     return Err(IsolatedDemuxOpenError::Canceled);
                 }
                 Err(error) => {
-                    source.terminate(PreviewIsolatedDemuxTermination::Failed);
+                    self.terminate(PreviewIsolatedDemuxTermination::Failed);
                     return Err(error);
                 }
             }
@@ -255,13 +302,12 @@ impl IsolatedDemuxSession {
             && stream.stream_index != requested as usize
         {
             let observed = stream.stream_index;
-            source.terminate(PreviewIsolatedDemuxTermination::Failed);
+            self.terminate(PreviewIsolatedDemuxTermination::Failed);
             return Err(IsolatedDemuxOpenError::Failed(format!(
                     "Preview demux worker returned physical stream {observed} for requested stream {requested}"
                 )));
         }
-        source.lifecycle.record_ready();
-        Ok(IsolatedDemuxOpen { source, stream })
+        Ok(IsolatedDemuxOpen { source: self, stream })
     }
 
     pub(super) fn is_healthy(&self) -> bool {
@@ -569,6 +615,7 @@ fn message_command_id(message: &DemuxProtocolMessage) -> Option<u64> {
         DemuxProtocolMessage::OpenPhase(_) | DemuxProtocolMessage::Stream(_) => None,
         DemuxProtocolMessage::SeekComplete { command_id, .. }
         | DemuxProtocolMessage::End { command_id }
+        | DemuxProtocolMessage::InputReleased { command_id }
         | DemuxProtocolMessage::Closed { command_id }
         | DemuxProtocolMessage::Error { command_id, .. } => Some(*command_id),
         DemuxProtocolMessage::Packet(packet) => Some(packet.command_id),
@@ -587,39 +634,36 @@ fn read_protocol_stream(
         let _ = messages.send(Err(error));
         return;
     }
-    let mut stream_seen = false;
+    #[derive(Clone, Copy)]
+    enum InputState {
+        Opening,
+        Active,
+        Released,
+    }
+    use DemuxProtocolMessage as Reply;
+    use InputState::*;
+    let mut input = Opening;
     loop {
         let message = read_message(&mut stdout);
-        match &message {
-            Ok(DemuxProtocolMessage::Stream(_)) if stream_seen => {
+        match (input, &message) {
+            (Opening, Ok(Reply::OpenPhase(_))) => {}
+            (Opening, Ok(Reply::Stream(_))) => input = Active,
+            (Active, Ok(Reply::Packet(_) | Reply::SeekComplete { .. } | Reply::End { .. })) => {}
+            (Active, Ok(Reply::InputReleased { .. })) => input = Released,
+            (Released, Ok(Reply::OpenPhase(DemuxOpenPhase::InputOpen))) => input = Opening,
+            (Active | Released, Ok(Reply::Closed { .. } | Reply::Error { .. }))
+            | (Opening, Ok(Reply::Error { command_id: 0, .. }))
+            | (_, Err(_)) => {
+                let _ = messages.send(message);
+                return;
+            }
+            _ => {
                 let _ = messages.send(Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "duplicate Preview demux stream contract",
+                    "Preview demux reply does not match input ownership",
                 )));
                 return;
             }
-            Ok(DemuxProtocolMessage::Stream(_)) => stream_seen = true,
-            Ok(DemuxProtocolMessage::OpenPhase(_)) if !stream_seen => {}
-            Ok(DemuxProtocolMessage::Error { command_id: 0, .. }) if !stream_seen => {
-                let _ = messages.send(message);
-                return;
-            }
-            Ok(_) if !stream_seen => {
-                let _ = messages.send(Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Preview demux response preceded its stream contract",
-                )));
-                return;
-            }
-            Ok(DemuxProtocolMessage::Closed { .. } | DemuxProtocolMessage::Error { .. }) => {
-                let _ = messages.send(message);
-                return;
-            }
-            Err(_) => {
-                let _ = messages.send(message);
-                return;
-            }
-            _ => {}
         }
         if messages.send(message).is_err() {
             return;

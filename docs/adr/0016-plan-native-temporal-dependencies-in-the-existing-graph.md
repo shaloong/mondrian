@@ -1,8 +1,10 @@
 # Plan native temporal dependencies in the existing graph
 
-Status: native temporal Filter Source implemented with finite Windows
-qualification. Current evidence and limits are recorded below. This decision
-extends the existing graph and invocation ownership, not the project time model.
+Status: native temporal Filter Source implemented with finite Windows, Ubuntu
+and Apple Silicon qualification. See the
+[native plugin compatibility record](../dev/native-plugin-compatibility.md)
+for current evidence and limits. This decision extends the existing graph
+and invocation ownership within the project time model.
 
 ## Demand and execution authority
 
@@ -79,6 +81,15 @@ ceilings. The bank retains one idle configuration per occurrence; raster/project
 format or recipe changes retire obsolete workers. Optional retention uses actual
 recipe bytes and may be refused without invalidating a legal active render.
 
+Source staging may keep a parent mapping for later invocations. The existing
+bank grants its first use as transient storage and carries the actual capacity
+in the instance's idle and active charges. The native worker receives the
+ordinary read-only file manifest with current time, extent and format. The
+pending delivery keeps its loan until a matching terminal or process settlement,
+which governs both writes and release under memory pressure. A bank admission
+may reclaim an idle mapping while preserving the native instance and author
+state. Deliveries that cannot use the slot follow the ordinary transient path.
+
 One original Control covers masks, copies, scalar kernels and Custom processors,
 including heterogeneous CPU prefixes. Deadlines never renew; child deadlines may
 only shorten them. Cancellation and stop reasons remain sticky. Preserve caller
@@ -87,6 +98,45 @@ successful prefix receipts enter completion; failure/unwind drops partial facts
 without dropping caller facts or publishing completion. Static frontier grants
 do not reserve arbitrary dynamic Source demand: admit it from the same remaining
 grant. The legacy standalone entry remains unobserved.
+Preview checks the Source wait owner around producer admission and before
+replying. If a producer call observes cancellation or expiry, the provider
+retires the batch before polling any further dependency.
+
+A frame deadline may leave a quiescent independent CPU worker in the
+original bank when the attempted call has not advanced its native
+publication serial or handed off Source backing. Parent-only staging
+consumes no serial. The first native Render control bytes advance it, and a
+partial Render packet requires retirement. The bank checks the exact
+resource key and grant on retention and reuse. The expired request
+publishes only its stop. A submitted independent CPU frame also permits
+retention when the matching terminal, binary identity and complete output
+all pass admission and only the scheduler's final publication check expires.
+The adapter binds the proof to that attempt's exact serial and discards
+its output and feedback. The bank requires the immediate successor of
+the original serial and applies its usual key and grants. Open or
+user-edited GUI invocations, generation cancellation and incomplete or
+unverified submitted work follow the ordinary retirement path.
+
+A submitted independent CPU invocation can transfer retirement to the existing
+resource-bank worker after scheduler expiry at a complete outgoing packet
+boundary. The original process, decoder cursor and active backing stay charged
+against that bank through destruction. Retirement sends only the original
+Cancel, accepts matching terminals and releases their backing. It has no
+Source, GUI or output publication authority and no reusable processor is
+returned to the bank. The existing cleanup deadline starts at handoff.
+Insufficient count or byte budget uses ordinary teardown. Admission can refuse
+while these bytes are charged without waiting for this retirement.
+
+The same residency slot may hold the supervised startup of an
+independent CPU processor from listener admission through Ready, including
+the accepted handshake and partial Prepare. Each frame uses its own owner
+deadline to wait under the original absolute startup limit. The next
+authorized attempt resumes that process and its saved transport cursors.
+Generation cancellation retires the pending startup. Startup exposes no native owner to
+Viewer actions and grants no frame publication before Ready.
+An unfinished parent hash keeps its open file and digest cursor across
+an owner deadline before accept. It is discarded when complete. The
+worker independently hashes the selected path before Ready.
 
 ## Native invocation and borrowed images
 
@@ -105,10 +155,104 @@ DSP. Actual pixels use the invocation-borrowed source resolver on demand; do not
 enumerate continuous ranges into invented sample points or collapse range hulls.
 
 Filter Source temporal access requires the effect and Clip declarations. Output
-images remain current-time. Required sequential processing and temporal
-Output/Generator processing are unsupported. Current Source Identity retains its
-exact copy optimization. A legal temporal Source Identity uses normal Render and
-the original input service, preserving plugin behavior without another executor.
+images remain current-time. Current Source Identity retains its exact copy
+optimization. A legal temporal Source Identity uses normal Render and the original
+input service. Temporal Output and Generator processing remain unsupported.
+
+Input RoI admission precedes BeginSequenceRender. A refused RoI exits before
+any render-sequence action and retains its original failure and diagnostic.
+An accepted Begin brackets the Render attempt and its End, including Render
+failure. The native SessionProbe covers all three failure stages and recovery
+from a persistent message after a completed frame on Windows and Ubuntu.
+
+The resident worker accepts an explicit noninteractive native frame range with
+unit steps. It issues one Begin after preflight and one End after the last
+Render, retaining the same native instance between frames. Graceful native
+retirement ends an open range. Windows and Ubuntu ran a Required Sequential
+SessionProbe with four accumulated Float32 images, rejection of a missing first
+frame and a gap, exact End counts, and a fresh restart.
+
+Selected Describe retains the declared frame order. Required complete-image
+effects bind to the existing stateful execution contract. Before encoding,
+Export checks the current samples of its prepared visual closure against each
+occurrence's inclusive native range from the prepared Clip. For a nested
+Sequence, the original parent Clip path identifies the execution instance
+across frames. The cursor and resource bank both use that path with the
+authored Effect identity. Clip-local sample time can advance without changing
+the owner. History and processor-input fetches have separate admission and
+cannot advance the ordered cursor. A partial range, repeated or skipped native
+frame, or off-grid sample fails admission.
+
+The original processor bank reserves the same instance between calls and
+includes its retained bytes in the working set. An incompatible preparation or
+interrupted attempt retires the range. A retry starts a new instance at the
+first frame. Publication requires actual completion of every admitted range.
+Single-frame and borrowed historical input paths require their own admission.
+
+On Windows and Ubuntu, the native SessionProbe passed public Catalog install,
+Clip authoring and two four-frame Float32 EXR exports. Each frame matched its
+accumulated pixel reference. A truncated selection and repeated or skipped
+native samples were rejected without publication. The unmodified SDK Retimer
+also passed the public Float32 EXR regression on both hosts, along with the
+ordinary Effects, Renderer and Export suites.
+
+The native worker also accepts an explicit interactive mode. In this mode
+each requested sample has its own Begin/Render/End bracket, with sequential
+status clear and interactive render status set. These render-action flags
+leave the existing editor and Question admission in control of the actual
+editor. The preparation packet fixes the worker's mode for its lifetime.
+
+Root Timeline pointer scrubbing may request this approximation through the
+original Float32 CPU compositor. The Viewer publishes it with degraded
+presentation quality and a transient attempt key. Repainting may reuse the
+same attempt, and the persistent render cache receives no submission.
+Releasing the pointer at the same coordinate invalidates the approximation.
+A legal interactive Render refusal retires that instance while keeping the
+effect available to future requests.
+
+For a nested pointer drag, every parent binding must select its current
+sample. Repaint retains the attempt and pointer release invalidates it.
+
+Settled Preview captures the root Sequence range and pins its visual Programs.
+Its existing Visual worker preflights coverage under the same occurrence and
+placement scopes as Export, then streams the CPU composite one frame at a time.
+The attempt selects original media and owns a working-frame lease for the
+requested result. Publication waits for the complete ordered range and still
+requires the original Preview generation. Pointer drag retains its separate
+interactive behavior.
+
+Constrain preflight to the root interval index while retaining nested and
+transition dependencies. Apply the graph to source pixels before resizing
+for the output canvas.
+
+The immediate forward Playback successor uses the existing offscreen Viewer
+slot. An exact current request retains an admitted ordered render across the
+clock boundary, with its original cancellation and work deadline; only the
+current presentation ticket can present it.
+
+Ordered image history belongs to the existing continuity plan. Preflight
+selects ordered ancestors of direct temporal inputs. A historical input uses
+only completed outputs in the same occurrence, placement and sampling
+profile. A read cannot advance the cursor or invoke that ordered processor.
+Retained rasters count against the working grant, and missing history fails
+explicitly. Finish, abort and generation invalidation release the backing.
+
+Move a uniquely owned Float32 tile into its packed image only after checking
+the ROI, sampling and representation. Fingerprint metadata and canonical
+little-endian Float32 samples with cancellation checks between batches.
+
+Export can reuse a budgeted converted CPU picture only after fresh media
+selection. Match the weak allocation token, decoded contract, revision,
+stream, geometry, sampling, alpha and color intent. Reuse of physical pixels
+does not merge fractional graph evaluations. Fall back to fresh conversion
+for oversized images or a zero-byte cache policy.
+
+Both Preview and Export use the same per-occurrence cursor. A temporal input
+read of an admitted sample at or beyond that cursor reports the requested
+frame and the next upstream frame to render. A completed sample that is no
+longer retained has a separate diagnostic. Supporting forward reads requires
+the shared graph to advance the upstream occurrence before entering the
+dependent Render action, with the same placement scope and working grant.
 
 Every instance action narrows the borrowed image permission. Recursive
 RoD/preferences/FramesNeeded actions cannot inherit UserEdited image access;
@@ -134,8 +278,10 @@ nor process pointers. Known map/path/descriptor storage is charged. Coverage
 alpha remains in [0,1], Float alpha may be finite signed/out-of-range, and Opaque
 requires one; lossless native association lowering does not clamp pixels. Native
 requests stay in the declared author range. Unique graph tiles transfer pixels;
-shared tiles refuse an unadmitted clone. Pre-submit refusal releases file slots;
-errors retain backing through retirement and never publish staged output.
+shared tiles refuse an unadmitted clone. Pre-submit refusal releases file slots.
+After submission, a matching terminal releases its Source loans. A stopped
+invocation also discards the output target without publishing pixels or feedback.
+Missing or mismatched terminals retain the backing until process settlement.
 
 Outside the connected input's declared temporal range, this host already has
 NoImage semantics. Its spatial support is therefore known to be empty: answer
@@ -225,130 +371,14 @@ an original deadline may propose Late for its matching demand. Playback alone
 consumes that candidate, including its demand sequence. Child expiry neither
 cancels the generation nor publishes pixels, failure memory or success cache.
 Explicit generation cancellation keeps the existing retirement path.
+After accepting a different frame in the same Preview execution scope, the
+scheduler may stop the old attempt as replaced. Only a resumable independent
+startup may stay in its original bank entry. Generation changes release
+pending preparation. A replaced attempt has no presentation authority.
 
 ## Qualification and remaining work
 
-Windows MSVC14.44 passes 16 native control groups, including the actual published
-Natron-2.3.16-beta3 TimeBlur1.0 through the product C ABI. Its 3x2 Float32/PAR1
-control checks complete independent RGBA literals, same owner, changed inputs,
-native times2/3/2/2 and divisions4/8/4/1. This covers fractional history/future,
-the plugin's multi-pass image-memory accumulator and temporal Identity. The real
-parameter is `shutterOffset`, with capital O.
-
-Two additional same-owner C ABI calls cover the first/last range endpoints0/10.
-Independent complete RGBA literals require transparent missing samples, alpha
-1/2 and3/4, and exact provider masks. Neither endpoint clamping nor average
-renormalization can satisfy them. The actual image suite also passes22 controls:
-its original21 plus before/after-range empty RoD, missing image/no Source fetch,
-preserved in-range Failed/ErrMemory and invalid-time refusal. On the old host,
-only the new control fails; after the fix all22 pass with empty stderr and settled
-ownership. The existing official Basic binary is reused; host sources are fresh.
-
-The published TimeBlur passes four finite NLE controls with real lossless FFV1
-16x16/24fps media, public Timeline placement/curve edits, native feedback and
-2/4/2 seeks. The uniform eight-frame control isolates upstream exposure; the
-varying twelve-frame control changes Y/U/V per frame. Independent source-only
-exports on a96fps reference grid express the exact quarter-frame author times;
-the actual plugin chain stays24fps. Average those samples with independently
-evaluated exposure=(requested frame)/4 stops. Full CPU Preview and Export
-working images match exactly in both controls.
-
-The varying fixture checks its actual stream time base and PTS. In millisecond
-Matroska, frame4 starts at .167s, after4/24s:16/96 retains the preceding image,
-while17/96 crosses that presentation boundary. Do not infer sample equality from
-nominal CFR frame numbers or change Source Sample Target/decoder policy to fit
-a test oracle. This is not encoded Export or display/GPU qualification.
-
-The public-state control installs the real Filter catalog through the configured
-ordinary Product, persists its selection in a temporary preferences file, edits
-shutter through the public parameter transaction, and verifies Undo/Redo pixels.
-It saves/closes the Project, joins the old Runtime, drops AppState, and reopens
-the archive in a new AppState. The Project-owned AssetLibrary comes from that
-archive, with no test-library replacement. Startup restore publishes a fresh
-definition; new native bank owners reproduce the exact authored Clip and
-temporal Preview/Export pixels. This is a new AppState/Runtime/native child in
-the same parent test process, not a desktop GUI process-restart qualification.
-Only TimeBlur is functionally qualified by the bundle installation control.
-
-The public retime controls author exposure before trimming source[0,12) to[2,8),
-then move the Clip to Sequence frame17. The3/2 forward/-3/2 reverse/media6.5/24
-hold control keeps Sequence19/21, Clip4/6 and media time distinct. Fifteen
-complete256-pixel Float32 RGBA Preview/Export comparisons pass through seek bounce
-and hold Undo/Redo, with exact authored Clip preservation. Reversal uses the old
-exclusive terminal boundary. The oracle samples effect-free, unretimed media
-on a192fps grid before edits and uses literal coordinate tables.
-
-A second control uses unit forward/reverse rates and a two-frame shutter. Forward
-first warms the exact AtOrBefore(.250s) image. While rendering Clip5/Sequence20,
-reverse requests additional Source at Clip4: exactly media6/24, with Before
-ownership. The fixture independently proves PTS208/250ms and different predecessor/
-current pixels. The expected Source image comes from the complete preceding
-picture, without an epsilon request or retimed-mapper oracle. A public hold at
-Sequence19 preserves Before(.250s) while Clip-local exposure keeps advancing.
-Fifteen more complete Preview/Export comparisons pass with seeks and Undo/Redo;
-metadata assertions also require the exact original strict-predecessor target.
-Native frame4 is decoded exactly and scaled by the rational1/24 period, so
-timestamp rounding cannot explain the predecessor result.
-
-Both controls pass on the current validation App parent and unchanged normal
-5fb4d923 Product; the original3/2 case is rerun after shared fixture changes.
-Original180s, empty stderr and settled owners remain required. Runtime/SDK source
-and ordinary App/Workspace baselines are unchanged for this test-only addition.
-Public no-op rate commands stay refused; the unit-rate baseline is rendered
-without reauthoring it. Broader rates/placements/nesting/transitions and PTS/time-base
-boundaries, encoded output, timed retime, hardware, GPU interoperability,
-performance and other platforms remain separate work.
-
-The cancellation control holds the first real native Source request on the
-existing CPU task transport, before replying, then performs public seek.
-Three2/4,4/2,2/4 waves retire the original generation and reply capabilities.
-The old attempt never publishes working pixels; the current empty feedback
-view has key=None and the new epoch/generation. That empty clearing update is
-required UI state, not stale native feedback or an absent update. Recovery
-reuses the original task/source client and matches independent/Export pixels
-without quarantining the definition. Retain the evaluation Arc through a
-scheduled job, including cancellation; do not let a test accidentally retire
-preparation interest before exercising the transport authority.
-
-A Ready frame evaluation owns the immutable plan; ordinary current-frame Custom
-DSP still belongs to the existing CPU composition task. Its original source
-client resolves late media. The synchronous no-input composition helper cannot
-qualify that path. Consume feedback from `PreviewWorkPoll`, which transfers it
-out of the internal pending slot. Preserve these boundaries in future controls.
-
-Windows Source7, the typed-deadline demand/stale-attempt control and full
-App3147/218 ignored pass at98f97cc5. The native-only RoD change keeps that Rust
-parent and passes all five real TimeBlur NLE gates with the freshly rebuilt
-default-feature Product; changed native execution is in that worker.
-The Source group includes an actual held media wait whose policy deadline expires
-while its parent generation stays live: one DSP call, a typed DeadlineExpired
-terminal, no pixels/failure memory and released leases. Original1800s ordinary
-and180s native budgets, exit0, empty stderr and settled descendants are retained.
-App uses opt0/debug0/validation and an App-only CGU1 memory override; the rebuilt
-ordinary development Product uses opt0/debug0/default features with CGU1.
-Unchanged Effects390, Renderer689/39 ignored, Export307/20 ignored,16 native
-groups and seven resident/action controls retain their prior conditions. This
-is not a new full Workspace regression or release/performance qualification.
-
-Earlier finite real-FFmpeg Preview/Export source and formal PNG/GPU-prefix
-qualification retain their original conditions; they are not new TimeBlur
-product-flow or GPU-interop evidence. Native General/Transition/Paint/Retimer,
-historical input variants above, variable domains, other formats/fielding,
-tiles/upstream RoI/non-unit scale, overlapping action/thread requests, more real
-Temporal plugins, broader TimeBlur placements/retiming, timed Playback loop,
-cancellation at other phases, encoded export, GUI, comparative performance
-and other platforms remain open. F06/GL remain open; this does not establish
-universal100ms shutdown, whole-heap safety or realtime behavior.
-
-The original strict Headless/wgpu TimeBlur timed control now passes advancement,
-pause/resume, natural Ended/frame11 and final-picture delivery. Paired GPU-to-decoder,
-Preview and GPU cleanup also passes with original assertions/budgets and empty
-stderr. The diagnosed failure was a Source RoD after the declared last frame:
-known absence threw HostSupport Property(Failed), which escaped Output RoD into
-the C ABI's generic status6. Temporary boundary/type/action/source probes located
-that exact branch and were removed before the normal Product rebuild. The fix is
-the known-empty region above, with no plugin-name or lifecycle special case.
-An earlier10s interval safety failure remains unexplained; this finite pass does
-not establish long-run or realtime reliability. Native GPU interoperability and
-GPU pixel/performance qualification remain separate. Playback Engine has no
-loop-range/automatic-repeat contract; repeated public seek does not qualify it.
+Exercise ordered and interactive requests separately. Verify backward seek,
+fractional input, overlapping nested placements, interrupted work, budget
+refusal and pixel equality with Export. For the measured full-resolution
+limits see [native plugin qualification](../dev/native-plugin-compatibility.md).

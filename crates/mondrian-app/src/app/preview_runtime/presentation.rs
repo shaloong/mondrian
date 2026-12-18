@@ -50,6 +50,12 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                 ),
             ));
         };
+        if self.viewer_cpu_fallback_active.get()
+            && let Some(reason) = self.viewer_cpu_fallback_display_unavailability(snapshot)
+        {
+            self.scheduler.prune_obsolete();
+            return self.observe_preview_state(PreviewPresentationState::Unavailable(reason));
+        }
         let frame = transport.current_frame().max(0);
         let (width, height) =
             preview_dimensions_for_snapshot(snapshot, sequence, self.raster_requirement.get());
@@ -145,6 +151,13 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         };
         let preview_state = match resolved {
             FrameResolutionOutcome::Ready(evaluation) => {
+                let transient_cpu_fallback = self.viewer_cpu_fallback_active.get()
+                    && !matches!(evaluation.reuse_policy, EvaluationReusePolicy::Reusable);
+                if raster_admitted
+                    && (evaluation.approximation.is_interactive() || transient_cpu_fallback)
+                {
+                    return self.present_transient_raster(snapshot, &evaluation, sequence);
+                }
                 let base_output_key =
                     if matches!(evaluation.reuse_policy, EvaluationReusePolicy::Reusable) {
                         evaluation.output_key.clone()
@@ -159,9 +172,9 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                 let (monitoring_tap, monitoring_settings) = self.viewer_signal_monitoring.get();
                 let output_key =
                     base_output_key.with_signal_monitoring(monitoring_tap, monitoring_settings);
-                self.execution.borrow_mut().set_presentation_quality(
-                    resolved_preview_presentation_quality(&evaluation.elements),
-                );
+                self.execution
+                    .borrow_mut()
+                    .set_presentation_quality(evaluation.presentation_quality());
                 let final_cache_lookup_started_at = Instant::now();
                 // GPU outputs include monitor adaptation; raster cache identity
                 // remains display-independent because CPU packaging already
@@ -265,9 +278,12 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                                 );
                             }
                         };
-                    let cached_working = evaluation.render_cache_identity.and_then(|identity| {
-                        self.timeline_render_cache.borrow().ready_frame(identity)
-                    });
+                    let cached_working =
+                        evaluation.working.as_ref().map(|owned| (**owned).clone()).or_else(|| {
+                            evaluation.render_cache_identity.and_then(|identity| {
+                                self.timeline_render_cache.borrow().ready_frame(identity)
+                            })
+                        });
                     if let Err(error) = self.scratch.borrow().admit_cpu_active_working_set(
                         evaluation.cpu_materialization_active_bytes,
                         mondrian_renderer::TimelineCpuCompositePrecision::Float32,
@@ -444,6 +460,61 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             self.publish_media_retry_if_actionable();
         }
         self.observe_preview_state(preview_state)
+    }
+
+    fn present_transient_raster(
+        &self,
+        snapshot: &PreviewExecutionSnapshot<'_>,
+        evaluation: &ResolvedFrameEvaluation,
+        sequence: &Sequence,
+    ) -> PreviewPresentationState<O> {
+        let (tap, settings) = self.viewer_signal_monitoring.get();
+        let key = evaluation.output_key.with_signal_monitoring(tap, settings);
+        let generation = self.execution.borrow().generation();
+        let intent = snapshot.transport().playback_intent();
+        let completion = self.cpu_fallback_in_flight.borrow().as_ref().and_then(|pending| {
+            (pending.completion.is_some()
+                && pending.attempt.generation == generation
+                && pending.attempt.epoch == snapshot.transport().epoch()
+                && pending.attempt.intent == intent
+                && pending.attempt.target == PreviewCpuOutputTarget::Raster
+                && pending.attempt.semantic_key == key)
+                .then(|| pending.attempt.output_key.clone())
+        });
+        let (width, height) = (evaluation.key.width, evaluation.key.height);
+        if let Some(key) = completion {
+            if let Some(frame) = self.frame_store.borrow_mut().viewer_frame(&key) {
+                self.execution
+                    .borrow_mut()
+                    .set_presentation_quality(evaluation.presentation_quality());
+                return self.observe_preview_state(PreviewPresentationState::Ready(
+                    PreviewPresentationCandidate::new(
+                        PreviewPresentationContent::Raster(frame),
+                        self.playback_presentation_ticket(snapshot),
+                    ),
+                ));
+            }
+            // Frame Store pressure may evict the raster before presentation.
+            self.retire_cpu_fallback_pending();
+        }
+        let plan = ResolvedPlanView::from_evaluation(evaluation, key.clone(), key, false);
+        let state = match self.schedule_cpu_fallback(
+            snapshot,
+            &plan,
+            width,
+            height,
+            false,
+            PreviewCpuOutputTarget::Raster,
+        ) {
+            PreviewGpuFrameState::Unavailable(reason) => {
+                PreviewPresentationState::Unavailable(reason)
+            }
+            _ => self
+                .stale_viewer_content_for_sequence(sequence, width, height)
+                .map(PreviewPresentationState::Stale)
+                .unwrap_or(PreviewPresentationState::Loading),
+        };
+        self.observe_preview_state(state)
     }
 
     fn cached_viewer_frame(&self, key: &ViewerPreviewCacheKey) -> Option<PreviewRasterFrame> {

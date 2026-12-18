@@ -225,6 +225,15 @@ fn decoder_temporal_selection_projects_only_complete_bounded_evidence() {
         duration_only.covering_target(target(0, 1)).unwrap().requested_pts,
         1000
     );
+    let terminal = super::PreviewDecodeTemporalSelection {
+        extent_source: super::PreviewTemporalExtentSource::TerminalDuration,
+        ..duration_only
+    };
+    assert_eq!(
+        terminal.covering_target(target(1, 50)).unwrap().requested_pts,
+        1020
+    );
+    assert!(terminal.covering_target(target(1, 25)).is_none());
     diagnostics.selected_temporal_extent_source =
         super::PreviewTemporalExtentSource::SuccessorBoundary;
     let selection = diagnostics.temporal_selection().unwrap();
@@ -423,28 +432,27 @@ fn exact_decode_waits_for_a_successor_before_trusting_intermediate_frame_duratio
             access_mode,
             Some(declared),
             None,
-            false,
         ));
         assert!(!duration_only_selection_is_unconfirmed(
             100,
             access_mode,
             Some(declared),
             None,
-            false,
         ));
         assert!(!duration_only_selection_is_unconfirmed(
             150,
             access_mode,
             Some(declared),
             Some(successor),
-            false,
         ));
         assert!(!duration_only_selection_is_unconfirmed(
             150,
             access_mode,
-            Some(declared),
+            Some(DecodedTemporalExtent {
+                source: super::PreviewTemporalExtentSource::TerminalDuration,
+                ..declared
+            }),
             None,
-            true,
         ));
     }
     assert!(!duration_only_selection_is_unconfirmed(
@@ -452,7 +460,6 @@ fn exact_decode_waits_for_a_successor_before_trusting_intermediate_frame_duratio
         PreviewDecodeAccessMode::ScrubCursor,
         Some(declared),
         None,
-        false,
     ));
 }
 
@@ -2261,8 +2268,17 @@ fn videotoolbox_cpu_transfer_preserves_unobserved_execution_through_ring_reuse()
         test_rgba_contract(),
         PreviewDecodePath::InProcessFfmpegCpuRgba,
     );
-    frame.diagnostics = frame.diagnostics.with_hardware_decode_plan(&plan);
-    let frame = frame.with_decode_execution();
+    frame.diagnostics.stage_durations.hardware_transfer_us = 101;
+    let payload = PreviewDecodedFramePayload::CpuRgba(frame)
+        .with_cpu_provenance(&plan, DecodedVideoSurfaceFormat::P010);
+    let mut ring = PreviewPlaybackRing::new(1, payload.reserved_cpu_bytes());
+    let interval = DecodedTemporalExtent::point(0).with_successor(10);
+    assert!(ring.put(interval, payload));
+    let PreviewDecodedFramePayload::CpuRgba(frame) = ring.confirmed_pixels(interval).unwrap()
+    else {
+        panic!("expected transferred CPU pixels");
+    };
+    assert_eq!(frame.diagnostics.stage_durations.hardware_transfer_us, 0);
     let expected = frame.decode_execution;
     assert!(matches!(
         expected,
@@ -2328,10 +2344,12 @@ fn playback_session_ring_uses_exact_temporal_extents_and_lru_capacity() {
         PreviewDecodePath::InProcessFfmpegCpuRgba,
     );
 
-    assert!(ring.put(
-        DecodedTemporalExtent::from_duration(100, 4),
-        frame_a.clone()
-    ));
+    let declared = DecodedTemporalExtent::from_duration(100, 4);
+    assert!(ring.put(declared, frame_a.clone()));
+    assert_eq!(ring.get(100).unwrap().0, declared);
+    assert!(ring.get(103).is_none(), "packet duration is not a boundary");
+    let confirmed = declared.with_successor(104);
+    ring.confirm_extent(confirmed);
     assert!(ring.put(
         DecodedTemporalExtent::from_duration(110, 10),
         frame_b.clone()
@@ -2342,7 +2360,7 @@ fn playback_session_ring_uses_exact_temporal_extents_and_lru_capacity() {
     else {
         panic!("RGBA ring entry changed payload kind");
     };
-    assert_eq!(hit_extent, DecodedTemporalExtent::from_duration(100, 4));
+    assert_eq!(hit_extent, confirmed);
     assert_eq!(hit.rgba(), frame_a.rgba());
     assert!(ring.get(104).is_none());
 
@@ -2361,6 +2379,42 @@ fn playback_session_ring_uses_exact_temporal_extents_and_lru_capacity() {
         panic!("newest RGBA ring entry changed payload kind");
     };
     assert_eq!(newest.rgba(), frame_c.rgba());
+}
+
+#[test]
+fn playback_ring_applies_observed_boundaries_without_promoting_pixels() {
+    let mut ring = PreviewPlaybackRing::new(2, 8);
+    let frame = RgbaFrame::new(
+        1,
+        1,
+        vec![1, 2, 3, 4],
+        test_rgba_contract(),
+        PreviewDecodePath::InProcessFfmpegCpuRgba,
+    );
+    let short = DecodedTemporalExtent::from_duration(10, 2);
+    let long = DecodedTemporalExtent::from_duration(20, 8);
+    assert!(ring.put(short, frame.clone()));
+    assert!(ring.put(long, frame.clone()));
+    assert!(ring.confirmed_pixels(long).is_none());
+    assert!(ring.confirmed_pixels(long.with_successor(28)).is_none());
+    assert!(
+        ring.get(24).is_none(),
+        "overlapping VFR duration is unconfirmed"
+    );
+    ring.confirm_extent(short.with_successor(15));
+    assert_eq!(ring.get(14).unwrap().0, short.with_successor(15));
+    assert!(ring.get(15).is_none());
+    ring.confirm_extent(long.with_successor(24));
+    ring.confirm_extent(long);
+    assert!(ring.confirmed_pixels(long.with_successor(28)).is_none());
+    assert!(ring.confirmed_pixels(long.with_successor(24)).is_some());
+    assert!(ring.get(24).is_none());
+    assert_eq!(ring.reserved_bytes(), 8);
+
+    // Updating the older entry must not displace the last picture actually read.
+    assert!(ring.put(DecodedTemporalExtent::point(30), frame));
+    assert!(ring.get(20).is_none());
+    assert!(ring.get(14).is_some());
 }
 
 #[test]
@@ -3555,11 +3609,19 @@ fn interlaced_decoded_frame_fails_before_native_or_cpu_materialization() {
 fn planar_float_materialization_preserves_bits_and_interpretation_for_every_layout() {
     use ffmpeg::util::format::pixel::Pixel;
 
-    for (pixel_format, little_endian, has_alpha) in [
-        (Pixel::GBRPF32LE, true, false),
-        (Pixel::GBRPF32BE, false, false),
-        (Pixel::GBRAPF32LE, true, true),
-        (Pixel::GBRAPF32BE, false, true),
+    for (pixel_format, little_endian, has_alpha, bits) in [
+        #[cfg(mondrian_ffmpeg_8_0)]
+        (Pixel::GBRPF16LE, true, false, 16),
+        #[cfg(mondrian_ffmpeg_8_0)]
+        (Pixel::GBRPF16BE, false, false, 16),
+        #[cfg(mondrian_ffmpeg_8_0)]
+        (Pixel::GBRAPF16LE, true, true, 16),
+        #[cfg(mondrian_ffmpeg_8_0)]
+        (Pixel::GBRAPF16BE, false, true, 16),
+        (Pixel::GBRPF32LE, true, false, 32),
+        (Pixel::GBRPF32BE, false, false, 32),
+        (Pixel::GBRAPF32LE, true, true, 32),
+        (Pixel::GBRAPF32BE, false, true, 32),
     ] {
         let mut decoded = ffmpeg::util::frame::video::Video::new(pixel_format, 2, 2);
         let mut pixels = [
@@ -3568,6 +3630,13 @@ fn planar_float_materialization_preserves_bits_and_interpretation_for_every_layo
             [1.000_001, 0.3, -2.0, 0.0],
             [0.4, 0.5, 0.6, 1.0],
         ];
+        if bits == 16 {
+            pixels[0][1] = 2f32.powi(-24);
+            pixels[1][2] = half::f16::MAX.to_f32();
+            for sample in pixels.as_flattened_mut() {
+                *sample = half::f16::from_f32(*sample).to_f32();
+            }
+        }
         if !has_alpha {
             for pixel in &mut pixels {
                 pixel[3] = 1.0;
@@ -3579,13 +3648,24 @@ fn planar_float_materialization_preserves_bits_and_interpretation_for_every_layo
             }
             let stride = decoded.stride(plane);
             for (index, pixel) in pixels.iter().enumerate() {
-                let start = (index / 2) * stride + (index % 2) * 4;
-                let bytes = if little_endian {
-                    pixel[channel].to_le_bytes()
+                let sample_bytes = bits / 8;
+                let start = (index / 2) * stride + (index % 2) * sample_bytes;
+                let out = &mut decoded.data_mut(plane)[start..start + sample_bytes];
+                if bits == 16 {
+                    let value = half::f16::from_f32(pixel[channel]);
+                    out.copy_from_slice(&if little_endian {
+                        value.to_le_bytes()
+                    } else {
+                        value.to_be_bytes()
+                    });
                 } else {
-                    pixel[channel].to_be_bytes()
-                };
-                decoded.data_mut(plane)[start..start + 4].copy_from_slice(&bytes);
+                    let value = pixel[channel];
+                    out.copy_from_slice(&if little_endian {
+                        value.to_le_bytes()
+                    } else {
+                        value.to_be_bytes()
+                    });
+                }
             }
         }
         for (source_color, encoding) in [
@@ -3619,9 +3699,9 @@ fn planar_float_materialization_preserves_bits_and_interpretation_for_every_layo
                 Path::new("synthetic-float.exr"),
                 source_color,
             )
-            .expect("every planar-f32 interpretation must avoid integer conversion");
+            .expect("every planar float interpretation must avoid integer conversion");
             let PreviewDecodedFramePayload::CpuFloat(frame) = payload else {
-                panic!("planar-f32 materialization must retain float storage");
+                panic!("planar float materialization must retain float storage");
             };
             assert!(
                 scaler.is_none(),
@@ -3631,7 +3711,10 @@ fn planar_float_materialization_preserves_bits_and_interpretation_for_every_layo
             assert_eq!(frame.color_contract.encoding, encoding);
             assert_eq!(frame.color_contract.applied_matrix, DecodedVideoMatrix::Rgb);
             assert_eq!(frame.color_contract.applied_range, DecodedVideoRange::Full);
-            assert_eq!(frame.diagnostics.decoded_video_sampling.bit_depth, 32);
+            assert_eq!(
+                usize::from(frame.diagnostics.decoded_video_sampling.bit_depth),
+                bits
+            );
             assert_eq!(
                 frame.diagnostics.decoded_surface_format,
                 DecodedVideoSurfaceFormat::Other,
@@ -3642,6 +3725,113 @@ fn planar_float_materialization_preserves_bits_and_interpretation_for_every_layo
                 pixels.as_flattened().iter().map(|value| value.to_bits()).collect();
             assert_eq!(actual, expected, "{pixel_format:?} {encoding:?}");
         }
+    }
+}
+
+#[cfg(mondrian_ffmpeg_8_0)]
+#[test]
+fn half_openexr_file_decodes_through_the_float_preview_path() {
+    use std::io::Write;
+
+    let _session = ThreadLocalPreviewDecodeSessionGuard::new();
+    let directory = tempfile::tempdir().unwrap();
+    for alpha in [false, true] {
+        let path = directory.path().join(if alpha { "rgba.exr" } else { "rgb.exr" });
+        let format = if alpha { "gbrapf32le" } else { "gbrpf32le" };
+        let green = half::f16::from_bits(1).to_f32();
+        let blue = -0.25_f32;
+        let red = 2.0_f32;
+        let mut ffmpeg = crate::ffmpeg_command().expect("FFmpeg must be available for this test");
+        ffmpeg.args([
+            "-v",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pixel_format",
+            format,
+            "-video_size",
+            "3x2",
+            "-framerate",
+            "24",
+            "-i",
+            "pipe:0",
+        ]);
+        if alpha {
+            ffmpeg.args(["-vf", "premultiply=inplace=1:planes=0"]);
+        }
+        let mut child = ffmpeg
+            .args([
+                "-c:v",
+                "exr",
+                "-format",
+                "half",
+                "-compression",
+                "zip16",
+                "-frames:v",
+                "1",
+                "-threads",
+                "1",
+                "-update",
+                "1",
+            ])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        for value in [green, blue, red].into_iter().chain(alpha.then_some(0.0)) {
+            stdin.write_all(&value.to_le_bytes().repeat(6)).unwrap();
+        }
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let probe = crate::probe_media_info(&path).expect("Half EXR must probe");
+        let stream = probe.primary_video().unwrap();
+        let sampling = stream.proven_sampling().unwrap();
+        assert_eq!(
+            stream.executable_color_space(),
+            Some(ColorSpace::LinearRec709)
+        );
+        let source_color = PreviewSourceColorContract::new(
+            stream.executable_color_space().unwrap(),
+            DecodedVideoRangeContract::OverrideFull,
+        );
+        assert_eq!(sampling.bit_depth, 16);
+        assert_eq!(sampling.has_alpha, alpha);
+        assert!(sampling.pixel_format.is_rgb());
+        let request = covering_decode_request(
+            &path,
+            TimelineTime::ZERO,
+            PreviewDecodeAccessMode::RandomAccessStillFrame,
+            source_color,
+        );
+        let PreviewDecodeOutcome::FloatFrame(frame) =
+            decode_preview_frame_cancellable(request, || false).expect("Half file must decode")
+        else {
+            panic!("Half EXR must retain floating-point RGB");
+        };
+        assert_eq!(
+            frame.diagnostics.path,
+            PreviewDecodePath::InProcessFfmpegCpuFloat
+        );
+        assert_eq!(frame.diagnostics.decoded_video_sampling.bit_depth, 16);
+        #[cfg(mondrian_ffmpeg_8_1)]
+        assert_eq!(
+            frame.color_contract.alpha_mode,
+            if alpha {
+                super::decoded_frame::DecodedRgbaAlphaMode::Premultiplied
+            } else {
+                super::decoded_frame::DecodedRgbaAlphaMode::Straight
+            },
+        );
+        let pixel = [red, green, blue, if alpha { 0.0 } else { 1.0 }];
+        assert_eq!(frame.rgba(), pixel.repeat(6));
     }
 }
 
@@ -3903,7 +4093,11 @@ fn unsupported_physical_float_refuses_quantization_for_every_interpretation() {
             source,
         )
         .expect_err("unsupported physical float must never enter an integer conversion");
-        assert!(error.to_string().contains("unsupported non-planar-f32"));
+        let mondrian_core::MondrianError::DecodeFailed { reason, .. } = error else {
+            panic!("unsupported float input must fail during frame decode");
+        };
+        assert!(reason.contains("unsupported floating-point RGB layout"));
+        assert!(reason.contains("refusing integer quantization"));
         assert!(
             scaler.is_none(),
             "refuse before allocating an integer scaler"
@@ -4775,7 +4969,7 @@ fn isolated_demux_survives_codec_family_retirement_until_full_clear() {
             ..request
         };
         let outcome = context.decode_cancellable(request, || false).expect("origin retry");
-        let PreviewDecodeOutcome::Frame(frame) = outcome else {
+        let PreviewDecodeOutcome::FloatFrame(frame) = outcome else {
             panic!("CPU fixture must return the exact origin frame");
         };
         assert_eq!(frame.diagnostics.selected_pts, Some(0));
@@ -4789,7 +4983,7 @@ fn isolated_demux_survives_codec_family_retirement_until_full_clear() {
         let evidence = observer.snapshot().isolated_demux;
         assert!(evidence.completed_reads > 0);
         assert_eq!(evidence.completed_seeks, 0);
-        assert_eq!(evidence.session_launches, if cfg!(windows) { 2 } else { 1 });
+        assert_eq!(evidence.session_launches, 1);
         assert_eq!(evidence.reaped_sessions(), evidence.session_launches);
         assert_eq!(evidence.active_sessions, 0);
         assert_eq!(evidence.failure_terminations, 0);
@@ -4799,8 +4993,7 @@ fn isolated_demux_survives_codec_family_retirement_until_full_clear() {
     let mut context = bootstrap.build();
     for (mode, frame_index) in [
         (PreviewDecodeAccessMode::RandomAccessStillFrame, 8),
-        // The retained demuxer has already consumed packets. A new codec
-        // requesting the origin must seek, even though it has no last PTS.
+        // A retained cursor has consumed packets, a reopened input has not.
         (PreviewDecodeAccessMode::PlaybackCursor, 0),
         (PreviewDecodeAccessMode::PlaybackCursor, 2),
     ] {
@@ -4814,12 +5007,13 @@ fn isolated_demux_survives_codec_family_retirement_until_full_clear() {
         .with_video_stream_index(0)
         .with_max_size(Some(64), Some(64));
         let outcome = context.decode_cancellable(request, || false).expect("decode");
-        let PreviewDecodeOutcome::Frame(frame) = outcome else {
+        let PreviewDecodeOutcome::FloatFrame(frame) = outcome else {
             panic!("CPU fixture must return an RGBA frame");
         };
         assert_eq!(frame.diagnostics.selected_pts, Some(frame_index * 1_024));
         if mode == PreviewDecodeAccessMode::PlaybackCursor && frame_index == 0 {
-            assert!(frame.diagnostics.seek_performed);
+            // A freshly opened source owns the untouched origin prefix.
+            assert_eq!(frame.diagnostics.seek_performed, !cfg!(windows));
         }
         drop(frame);
         if mode == PreviewDecodeAccessMode::RandomAccessStillFrame {
@@ -4836,10 +5030,82 @@ fn isolated_demux_survives_codec_family_retirement_until_full_clear() {
     assert_eq!(evidence.reaped_sessions(), evidence.session_launches);
     assert_eq!(evidence.failure_terminations, 0);
     assert_eq!(
-        evidence.session_launches,
-        if cfg!(windows) { 2 } else { 1 },
+        evidence.session_launches, 1,
         "family transition must obey the platform source-handle lifetime"
     );
+}
+
+#[test]
+#[ignore = "requires packaged mondrian executable via MONDRIAN_PREVIEW_DEMUX_WORKER_PATH"]
+fn isolated_demux_release_reprobes_original_input_and_rejects_a_replacement() {
+    use super::demux_process::{
+        IsolatedDemuxOpenError, IsolatedDemuxRead, IsolatedDemuxSession, PreviewDemuxWorkerConfig,
+    };
+    use super::demux_protocol::DemuxOpenPhase;
+    use super::execution_progress::PreviewDecodeExecutionObserver;
+
+    let worker = PathBuf::from(std::env::var_os("MONDRIAN_PREVIEW_DEMUX_WORKER_PATH").unwrap());
+    let observer = PreviewDecodeExecutionObserver::new();
+    let config = PreviewDemuxWorkerConfig::new(worker, observer.clone());
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("original.mp4");
+    let fixture = include_bytes!("../../../../tests/fixtures/small/h264-bframes.mp4");
+    std::fs::write(&path, fixture).unwrap();
+    let original = MediaFileFingerprint::capture(&path);
+    assert!(original.authorizes_reuse());
+    let open = || {
+        IsolatedDemuxSession::open(&config, &path, original, Some(0), &|| false, &mut |_| {})
+            .unwrap()
+            .source
+    };
+    let mut worker = open();
+    let mut first = None;
+    for _ in 0..3 {
+        let IsolatedDemuxRead::Packet(packet) = worker.read_next(&|| false).unwrap() else {
+            panic!("expected the initial packet");
+        };
+        let bytes = packet.data().unwrap();
+        assert!(!bytes.is_empty());
+        let prefix = (packet.pts(), packet.dts(), bytes.to_vec());
+        assert_eq!(first.get_or_insert_with(|| prefix.clone()), &prefix);
+        let idle = Box::new(worker).release_input().unwrap();
+        let mut phases = Vec::new();
+        worker = idle.reopen(Some(0), &|| false, &mut |phase| phases.push(phase)).unwrap().source;
+        assert_eq!(
+            phases,
+            [DemuxOpenPhase::InputOpen, DemuxOpenPhase::StreamInfo]
+        );
+    }
+    let idle = Box::new(worker).release_input().unwrap();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let result = idle.reopen(
+        Some(0),
+        &|| cancel.load(std::sync::atomic::Ordering::Relaxed),
+        &mut |phase| {
+            if phase == DemuxOpenPhase::StreamInfo {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        },
+    );
+    assert!(matches!(result, Err(IsolatedDemuxOpenError::Canceled)));
+    let evidence = observer.snapshot().isolated_demux;
+    assert_eq!(evidence.session_launches, 1);
+    assert_eq!(evidence.ready_sessions, 1);
+    assert_eq!(evidence.cancellation_terminations, 1);
+    assert_eq!(evidence.active_sessions, 0);
+
+    let idle = Box::new(open()).release_input().unwrap();
+    let replacement = root.path().join("replacement.mp4");
+    std::fs::write(&replacement, fixture).unwrap();
+    std::fs::rename(replacement, &path).expect("released source must be replaceable");
+    assert_ne!(MediaFileFingerprint::capture(&path), original);
+    let failed = idle.reopen(Some(0), &|| false, &mut |_| {});
+    assert!(matches!(failed, Err(IsolatedDemuxOpenError::Failed(reason))
+        if reason.contains("source revision changed")));
+    let evidence = observer.snapshot().isolated_demux;
+    assert_eq!(evidence.session_launches, 2);
+    assert_eq!(evidence.reaped_sessions(), 2);
+    assert_eq!(evidence.active_sessions, 0);
 }
 
 #[test]
@@ -4878,7 +5144,7 @@ fn isolated_retired_demux_invalidates_revision_and_closes_without_live_codecs() 
         .with_video_stream_index(0)
         .with_max_size(Some(64), Some(64));
         let outcome = context.decode_cancellable(request, || false).expect("decode revision");
-        let PreviewDecodeOutcome::Frame(frame) = outcome else {
+        let PreviewDecodeOutcome::FloatFrame(frame) = outcome else {
             panic!("CPU fixture must return a frame");
         };
         assert_eq!(frame.diagnostics.selected_pts, Some(8 * 1_024));
@@ -4887,15 +5153,9 @@ fn isolated_retired_demux_invalidates_revision_and_closes_without_live_codecs() 
         assert_eq!(context.resident_session_count(), 0);
         let evidence = observer.snapshot().isolated_demux;
         assert_eq!(evidence.session_launches, revision + 1);
-        assert_eq!(evidence.active_sessions, if cfg!(windows) { 0 } else { 1 });
-        assert_eq!(
-            evidence.reaped_sessions(),
-            if cfg!(windows) {
-                revision + 1
-            } else {
-                revision
-            }
-        );
+        assert_eq!(evidence.active_sessions, 1);
+        assert_eq!(evidence.ready_sessions, revision + 1);
+        assert_eq!(evidence.reaped_sessions(), revision);
     }
     // No live codecs remain here; clear must still consume the idle child.
     context.clear();
@@ -4952,18 +5212,11 @@ fn isolated_retired_demux_cancellation_reaps_before_retry() {
                 PreviewDecodeCancellationSource::IsolatedDemuxTermination
             );
             let evidence = observer.snapshot().isolated_demux;
-            assert_eq!(
-                evidence.session_launches,
-                if cfg!(windows) { 2 } else { 1 },
-                "cancel the active process"
-            );
+            assert_eq!(evidence.session_launches, 1, "cancel the active process");
             assert_eq!(evidence.active_sessions, 0);
-            assert_eq!(
-                evidence.reaped_sessions(),
-                if cfg!(windows) { 2 } else { 1 }
-            );
+            assert_eq!(evidence.reaped_sessions(), 1);
         } else {
-            let PreviewDecodeOutcome::Frame(frame) = outcome else {
+            let PreviewDecodeOutcome::FloatFrame(frame) = outcome else {
                 panic!("initial decode and retry must return exact frames");
             };
             assert_eq!(
@@ -4981,16 +5234,12 @@ fn isolated_retired_demux_cancellation_reaps_before_retry() {
     context.clear();
     let evidence = observer.snapshot().isolated_demux;
     assert_eq!(
-        evidence.session_launches,
-        if cfg!(windows) { 3 } else { 2 },
+        evidence.session_launches, 2,
         "retry requires a fresh process"
     );
     assert_eq!(evidence.cancellation_terminations, 1);
     assert_eq!(evidence.active_sessions, 0);
-    assert_eq!(
-        evidence.reaped_sessions(),
-        if cfg!(windows) { 3 } else { 2 }
-    );
+    assert_eq!(evidence.reaped_sessions(), 2);
     assert_eq!(evidence.failure_terminations, 0);
 }
 
@@ -5022,25 +5271,18 @@ fn isolated_retired_demux_sources_obey_reduced_worker_residency() {
         .with_fingerprint(MediaFileFingerprint::capture(&path))
         .with_max_size(Some(64), Some(64));
         let outcome = context.decode_cancellable(request, || false).expect("decode");
-        let PreviewDecodeOutcome::Frame(frame) = outcome else {
+        let PreviewDecodeOutcome::FloatFrame(frame) = outcome else {
             panic!("CPU fixture must return a frame");
         };
         drop(frame);
         if index >= 4 {
-            // Other platforms retain the bounded source pool. Windows keeps only
-            // the active codec owner so its source remains replaceable.
-            assert_eq!(
-                observer.snapshot().isolated_demux.active_sessions,
-                if cfg!(windows) { 1 } else { 3 }
-            );
+            // A worker with its input released still occupies a source slot.
+            assert_eq!(observer.snapshot().isolated_demux.active_sessions, 3);
         }
         context.clear_family(crate::PreviewDecodeSessionFamily::Interactive);
         assert_eq!(context.resident_session_count(), 0);
         if index >= 4 {
-            assert_eq!(
-                observer.snapshot().isolated_demux.active_sessions,
-                if cfg!(windows) { 0 } else { 3 }
-            );
+            assert_eq!(observer.snapshot().isolated_demux.active_sessions, 3);
         }
     }
     context.clear();
@@ -5537,6 +5779,534 @@ fn preview_decode_fixture_perf_smoke() {
 }
 
 #[test]
+fn exact_seek_requires_a_nearer_key_packet_with_a_covering_presentation_prefix() {
+    use super::decode_session::nearer_exact_seek_anchor;
+    let known = 100;
+    let target = 400;
+    for (pts, dts, key, expected) in [
+        (Some(300), Some(250), true, Some(250)),
+        (Some(300), None, true, Some(300)),
+        (Some(400), Some(400), true, Some(400)),
+        (Some(300), Some(250), false, None),
+        (None, Some(250), true, None),
+        (Some(401), Some(250), true, None),
+        (Some(300), Some(401), true, None),
+        (Some(300), Some(100), true, None),
+    ] {
+        assert_eq!(
+            nearer_exact_seek_anchor(&test_packet(pts, dts, key), known, target),
+            expected
+        );
+    }
+}
+
+fn ffv1_fixture_context() -> PreviewDecodeSessionContext {
+    match std::env::var_os("MONDRIAN_PREVIEW_DEMUX_WORKER_PATH") {
+        Some(worker) => {
+            PreviewDecodeSessionContext::observed_bootstrap_with_demux_worker(PathBuf::from(worker))
+                .0
+                .build()
+        }
+        None => PreviewDecodeSessionContext::new(),
+    }
+}
+
+#[test]
+#[ignore = "requires the 24 fps FFV1 Matroska fixture with millisecond timestamps"]
+fn native_ffv1_playback_revisits_subframes_after_prefetch_and_rescale() {
+    let path = PathBuf::from(
+        std::env::var_os("MONDRIAN_PREVIEW_DECODE_FIXTURE").expect("explicit FFV1 fixture"),
+    );
+    let fingerprint = MediaFileFingerprint::capture(&path);
+    let decode = |context: &mut PreviewDecodeSessionContext, time: TimelineTime, limit| {
+        let request = covering_decode_request(
+            &path,
+            time,
+            PreviewDecodeAccessMode::PlaybackCursor,
+            test_source_color(),
+        )
+        .with_max_size(limit, limit)
+        .with_fingerprint(fingerprint)
+        .with_field_processing(super::PreviewSourceFieldProcessing::Progressive);
+        let PreviewDecodeOutcome::FloatFrame(frame) =
+            context.decode_cancellable(request, || false).expect("playback decode")
+        else {
+            panic!("expected CPU working pixels");
+        };
+        frame
+    };
+    // The 24 fps frame grid and the container's millisecond grid disagree at
+    // frame four. Check both sides of the actual 167 ms successor boundary.
+    for target in [
+        TimelineTime::new(17, 96).unwrap(),
+        TimelineTime::new(4, 24).unwrap(),
+    ] {
+        let expected = decode(&mut PreviewDecodeSessionContext::new(), target, None);
+        let mut context = ffv1_fixture_context();
+        let limit = expected.width.max(expected.height) / 2;
+        for index in 3..=10 {
+            let small = decode(
+                &mut context,
+                TimelineTime::new(index, 24).unwrap(),
+                Some(limit),
+            );
+            assert!(small.width < expected.width && small.height < expected.height);
+        }
+        let actual = decode(&mut context, target, None);
+        assert_eq!(
+            (actual.width, actual.height),
+            (expected.width, expected.height)
+        );
+        assert_eq!(actual.rgba(), expected.rgba());
+        assert_eq!(
+            actual.diagnostics.temporal_selection(),
+            expected.diagnostics.temporal_selection()
+        );
+        let d = actual.diagnostics;
+        assert!(
+            !d.seek_performed && d.decoded_frame_count == 0,
+            "retained playback interval required another seek or decode: {d:?}"
+        );
+    }
+
+    // At 125 ms the first request needs no lookahead. A quarter frame
+    // later the decoder must observe the successor, but the selected pixels
+    // and their downstream working-color identity should survive that work.
+    let mut context = ffv1_fixture_context();
+    let start = decode(&mut context, TimelineTime::new(3, 24).unwrap(), None);
+    let tap = TimelineTime::new(13, 96).unwrap();
+    let confirmed = decode(&mut context, tap, None);
+    let expected = decode(&mut PreviewDecodeSessionContext::new(), tap, None);
+    assert_eq!(confirmed.rgba(), expected.rgba());
+    let d = confirmed.diagnostics;
+    assert_eq!(
+        d.temporal_selection(),
+        expected.diagnostics.temporal_selection()
+    );
+    assert!(!d.cache_hit && d.decoded_frame_count > 0, "{d:?}");
+    assert!(std::ptr::eq(start.rgba(), confirmed.rgba()));
+    assert_eq!(d.stage_durations.swscale_us, 0);
+    assert_eq!(d.stage_durations.rgba_copy_us, 0);
+    let edge = decode(&mut context, TimelineTime::new(4, 24).unwrap(), None);
+    assert!(std::ptr::eq(start.rgba(), edge.rgba()));
+    let next = TimelineTime::new(17, 96).unwrap();
+    let after = decode(&mut context, next, None);
+    let expected = decode(&mut PreviewDecodeSessionContext::new(), next, None);
+    assert!(!std::ptr::eq(start.rgba(), after.rgba()));
+    assert_eq!(after.rgba(), expected.rgba());
+    assert_eq!(
+        after.diagnostics.temporal_selection(),
+        expected.diagnostics.temporal_selection()
+    );
+
+    // Same-size revisits hit the scaled ring before the decoded surface window.
+    // Both shutter taps fall inside the predecessor of the next decoded frame.
+    let mut context = ffv1_fixture_context();
+    for index in 17..=18 {
+        decode(&mut context, TimelineTime::new(index, 24).unwrap(), None);
+    }
+    let first = TimelineTime::new(70, 96).unwrap();
+    let second = TimelineTime::new(71, 96).unwrap();
+    let actual = decode(&mut context, first, None);
+    let expected = decode(&mut PreviewDecodeSessionContext::new(), second, None);
+    assert_eq!(
+        actual.diagnostics.path,
+        PreviewDecodePath::PlaybackSessionRingHit
+    );
+    assert_eq!(actual.rgba(), expected.rgba());
+    let selection = actual.diagnostics.temporal_selection().unwrap();
+    assert_eq!(
+        selection.covering_target(mondrian_core::SourceSampleTarget::covering(second)),
+        Some(expected.diagnostics.temporal_selection().unwrap()),
+        "ring lost the observed successor: {selection:?}"
+    );
+}
+
+fn decode_ffv1_still(
+    path: &std::path::Path,
+    fingerprint: &MediaFileFingerprint,
+    context: &mut PreviewDecodeSessionContext,
+    time: TimelineTime,
+) -> super::FloatRgbaFrame {
+    let request = covering_decode_request(
+        path,
+        time,
+        PreviewDecodeAccessMode::RandomAccessStillFrame,
+        test_source_color(),
+    )
+    .with_fingerprint(*fingerprint)
+    .with_field_processing(super::PreviewSourceFieldProcessing::Progressive);
+    let PreviewDecodeOutcome::FloatFrame(frame) =
+        context.decode_cancellable(request, || false).expect("exact CPU still")
+    else {
+        panic!("expected CPU working pixels");
+    };
+    frame
+}
+
+#[test]
+#[ignore = "requires the 24 fps FFV1 Matroska fixture with millisecond timestamps"]
+fn native_ffv1_still_lookback_preserves_forward_continuity() {
+    let path = PathBuf::from(
+        std::env::var_os("MONDRIAN_PREVIEW_DECODE_FIXTURE").expect("explicit FFV1 fixture"),
+    );
+    let fingerprint = MediaFileFingerprint::capture(&path);
+    let mut context = ffv1_fixture_context();
+    // Decode the current picture, two historical shutter taps, then the
+    // future tap which still falls inside the original picture's interval.
+    for tick in [10, 8, 9, 11] {
+        let time = TimelineTime::new(tick, 48).unwrap();
+        let expected = decode_ffv1_still(
+            &path,
+            &fingerprint,
+            &mut PreviewDecodeSessionContext::new(),
+            time,
+        );
+        let actual = decode_ffv1_still(&path, &fingerprint, &mut context, time);
+        assert_eq!(
+            actual.diagnostics.temporal_selection(),
+            expected.diagnostics.temporal_selection(),
+            "still selection at {tick}/48 after historical requests"
+        );
+        assert_eq!(actual.rgba(), expected.rgba());
+    }
+}
+
+#[test]
+#[ignore = "requires a 72-frame, 24 fps FFV1 Matroska fixture with key packets at frames 0 and 60"]
+fn native_ffv1_still_reuses_a_proven_predecessor_at_the_gop_tail() {
+    let path = PathBuf::from(
+        std::env::var_os("MONDRIAN_PREVIEW_DECODE_FIXTURE").expect("explicit FFV1 fixture"),
+    );
+    let fingerprint = MediaFileFingerprint::capture(&path);
+    let decode = |context: &mut PreviewDecodeSessionContext, time: TimelineTime| {
+        decode_ffv1_still(&path, &fingerprint, context, time)
+    };
+    let terminal = TimelineTime::new(71, 24).unwrap();
+    let preceding = TimelineTime::new(2 * 71 - 1, 2 * 24).unwrap();
+    let expected = decode(&mut PreviewDecodeSessionContext::new(), preceding);
+    let mut context = ffv1_fixture_context();
+    let last = decode(&mut context, terminal);
+    assert_ne!(
+        last.diagnostics.selected_pts,
+        expected.diagnostics.selected_pts
+    );
+
+    let retained = decode(&mut context, preceding);
+    assert_eq!(retained.rgba(), expected.rgba());
+    assert_eq!(
+        retained.diagnostics.temporal_selection(),
+        expected.diagnostics.temporal_selection()
+    );
+    assert!(
+        !retained.diagnostics.seek_performed && retained.diagnostics.decoded_frame_count == 0,
+        "the settled predecessor must reuse pixels without another seek or decode: {:?}",
+        retained.diagnostics
+    );
+
+    // A lower-resolution current picture must not invalidate the unscaled
+    // shutter tap, nor can its scaled pixels satisfy the full-size request.
+    let mut context = ffv1_fixture_context();
+    let limit = Some(expected.width.max(expected.height) / 2);
+    let small = covering_decode_request(
+        &path,
+        terminal,
+        PreviewDecodeAccessMode::RandomAccessStillFrame,
+        test_source_color(),
+    )
+    .with_max_size(limit, limit)
+    .with_fingerprint(fingerprint)
+    .with_field_processing(super::PreviewSourceFieldProcessing::Progressive);
+    let PreviewDecodeOutcome::FloatFrame(small) =
+        context.decode_cancellable(small, || false).unwrap()
+    else {
+        panic!("expected a scaled still");
+    };
+    assert!(small.width < expected.width && small.height < expected.height);
+    let full = decode(&mut context, preceding);
+    assert_eq!((full.width, full.height), (expected.width, expected.height));
+    assert_eq!(full.rgba(), expected.rgba());
+    assert_eq!(
+        full.diagnostics.temporal_selection(),
+        expected.diagnostics.temporal_selection()
+    );
+    assert!(
+        !full.diagnostics.seek_performed && full.diagnostics.decoded_frame_count == 0,
+        "rescale repeated the GOP decode: {:?}",
+        full.diagnostics
+    );
+}
+
+#[test]
+#[ignore = "requires a 72-frame, 24 fps FFV1 Matroska fixture with millisecond timestamps"]
+fn native_ffv1_playback_hands_drained_software_pictures_to_a_fresh_still() {
+    use super::PreviewSourceFieldProcessing::{Automatic, Progressive};
+    use crate::PreviewDecodeSessionFamily;
+
+    let path = PathBuf::from(
+        std::env::var_os("MONDRIAN_PREVIEW_DECODE_FIXTURE").expect("explicit FFV1 fixture"),
+    );
+    let fingerprint = MediaFileFingerprint::capture(&path);
+    let at = |quarter| TimelineTime::new(quarter, 96).unwrap();
+    let end = 71 * 4;
+    let reference = |time| {
+        decode_ffv1_still(
+            &path,
+            &fingerprint,
+            &mut PreviewDecodeSessionContext::new(),
+            time,
+        )
+    };
+    let last = reference(at(end + 1));
+    let limit = Some(last.width.max(last.height) / 2);
+    let handoff = |time, fields| {
+        let mut playback = ffv1_fixture_context();
+        let request = covering_decode_request(
+            &path,
+            time,
+            PreviewDecodeAccessMode::PlaybackCursor,
+            test_source_color(),
+        )
+        .with_max_size(limit, limit)
+        .with_fingerprint(fingerprint)
+        .with_field_processing(fields);
+        let PreviewDecodeOutcome::FloatFrame(small) =
+            playback.decode_cancellable(request, || false).unwrap()
+        else {
+            panic!("expected reduced software pixels");
+        };
+        assert!(small.width < last.width && small.height < last.height);
+        let resources = playback.worker_resources().clone();
+        playback.clear_family(PreviewDecodeSessionFamily::Playback);
+        assert_eq!(playback.resident_session_count(), 0);
+        drop(playback);
+        PreviewDecodeSessionContext::with_worker_resources(resources)
+    };
+    for first in [end, end - 2] {
+        let mut still = handoff(at(end + 1), Progressive);
+        for quarter in [first, end - 2, end - 1, end + 1] {
+            let time = at(quarter);
+            let actual = decode_ffv1_still(&path, &fingerprint, &mut still, time);
+            let expected = reference(time);
+            assert_eq!(
+                actual.diagnostics.temporal_selection(),
+                expected.diagnostics.temporal_selection()
+            );
+            assert_eq!(actual.rgba(), expected.rgba());
+            assert!(!actual.diagnostics.seek_performed);
+            assert_eq!(
+                actual.diagnostics.decoded_frame_count, 0,
+                "quarter {quarter}"
+            );
+        }
+        // A historical miss must go through normal decoding, and returning
+        // to the final interval must still agree with a cold cursor.
+        let earlier = decode_ffv1_still(&path, &fingerprint, &mut still, at(end - 12));
+        assert!(earlier.diagnostics.decoded_frame_count > 0);
+        assert_eq!(earlier.rgba(), reference(at(end - 12)).rgba());
+        let revisit = decode_ffv1_still(&path, &fingerprint, &mut still, at(end + 1));
+        assert_eq!(revisit.rgba(), last.rgba());
+    }
+
+    let mut cleared = handoff(at(end + 1), Progressive);
+    cleared.clear();
+    let mut resumed = handoff(at(end + 1), Progressive);
+    resumed.clear_family(PreviewDecodeSessionFamily::Interactive);
+    for mut cold in [
+        cleared,
+        resumed,
+        handoff(at(end + 1), Automatic),
+        handoff(at(8), Progressive),
+    ] {
+        let actual = decode_ffv1_still(&path, &fingerprint, &mut cold, at(end + 1));
+        assert!(actual.diagnostics.decoded_frame_count > 0);
+        assert_eq!(actual.rgba(), last.rgba());
+    }
+}
+
+#[test]
+#[ignore = "requires the 72-frame, 24 fps FFV1 Matroska fixture with millisecond timestamps"]
+fn native_ffv1_drained_tail_reuses_subframes_only_inside_the_final_extent() {
+    let path = PathBuf::from(
+        std::env::var_os("MONDRIAN_PREVIEW_DECODE_FIXTURE").expect("explicit FFV1 fixture"),
+    );
+    let fingerprint = MediaFileFingerprint::capture(&path);
+    let mut context = ffv1_fixture_context();
+    let decode = |context: &mut PreviewDecodeSessionContext, time| {
+        let request = covering_decode_request(
+            &path,
+            time,
+            PreviewDecodeAccessMode::PlaybackCursor,
+            test_source_color(),
+        )
+        .with_fingerprint(fingerprint)
+        .with_field_processing(super::PreviewSourceFieldProcessing::Progressive);
+        let PreviewDecodeOutcome::FloatFrame(frame) =
+            context.decode_cancellable(request, || false).unwrap()
+        else {
+            panic!("expected CPU working pixels");
+        };
+        frame
+    };
+    // Both taps fall strictly inside the final picture, requiring drain
+    // even when the decoder emits the final packet without frame delay.
+    let first = decode(&mut context, TimelineTime::new(71 * 4 + 1, 96).unwrap());
+    let tail = first.diagnostics.temporal_selection().unwrap();
+    assert_eq!(
+        tail.extent_source,
+        super::PreviewTemporalExtentSource::TerminalDuration
+    );
+    let next = TimelineTime::new(71 * 4 + 2, 96).unwrap();
+    let projected = tail.covering_target(SourceSampleTarget::covering(next)).unwrap();
+    let cold = decode_ffv1_still(
+        &path,
+        &fingerprint,
+        &mut PreviewDecodeSessionContext::new(),
+        next,
+    );
+    let hit = decode(&mut context, next);
+    assert_eq!(
+        hit.diagnostics.path,
+        PreviewDecodePath::PlaybackSessionRingHit
+    );
+    assert_eq!(hit.diagnostics.decoded_frame_count, 0);
+    assert_eq!(hit.rgba(), cold.rgba());
+    assert_eq!(hit.diagnostics.temporal_selection(), Some(projected));
+    assert_eq!(cold.diagnostics.temporal_selection(), Some(projected));
+    let end = TimelineTime::new(tail.selected_pts + tail.selected_duration_pts, 1000).unwrap();
+    assert!(tail.covering_target(SourceSampleTarget::covering(end)).is_none());
+}
+
+#[test]
+#[ignore = "requires a 72-frame, 24 fps FFV1 Matroska fixture with key packets at frames 0 and 60"]
+fn native_cold_ffv1_tail_seek_uses_the_nearer_verified_key_packet() {
+    let _session_guard = ThreadLocalPreviewDecodeSessionGuard::new();
+    let path = PathBuf::from(
+        std::env::var_os("MONDRIAN_PREVIEW_DECODE_FIXTURE").expect("explicit FFV1 fixture"),
+    );
+    let request = |index, field_processing| {
+        covering_decode_request(
+            &path,
+            TimelineTime::new(index, 24).expect("exact fixture sample"),
+            PreviewDecodeAccessMode::RandomAccessStillFrame,
+            test_source_color(),
+        )
+        .with_fingerprint(MediaFileFingerprint::capture(&path))
+        .with_field_processing(field_processing)
+    };
+    let decode = |index, field_processing| {
+        let outcome = decode_preview_frame_cancellable(request(index, field_processing), || false)
+            .expect("exact still decode");
+        let PreviewDecodeOutcome::FloatFrame(frame) = outcome else {
+            panic!("expected a CPU working frame");
+        };
+        frame
+    };
+    // Warm the known GOP root for an independent exact selection, then start
+    // the final request with no retained decoder or packet cursor.
+    clear_thread_local_preview_decode_session();
+    let progressive = super::PreviewSourceFieldProcessing::Progressive;
+    let _ = decode(60, progressive);
+    let near_reference = decode(63, progressive);
+    let reference = decode(71, progressive);
+    clear_thread_local_preview_decode_session();
+    let _ = decode(2, progressive);
+    // The distance from the known origin is below the full-decode window.
+    let shorter = decode(63, progressive);
+    assert_eq!(shorter.diagnostics.seek_index_anchor_pts, Some(2500));
+    assert!(shorter.diagnostics.decoded_frame_count <= 5);
+    assert_eq!(shorter.rgba(), near_reference.rgba());
+    assert_eq!(
+        shorter.diagnostics.temporal_selection(),
+        near_reference.diagnostics.temporal_selection()
+    );
+    clear_thread_local_preview_decode_session();
+    let _ = decode(2, progressive);
+    let live = decode(71, progressive);
+    clear_thread_local_preview_decode_session();
+    let cold = decode(71, progressive);
+    for (mode, tail) in [("live", live), ("cold", cold)] {
+        assert_eq!(
+            tail.diagnostics.temporal_selection(),
+            reference.diagnostics.temporal_selection()
+        );
+        assert_eq!(tail.rgba(), reference.rgba());
+        assert_eq!(
+            tail.diagnostics.seek_index_anchor_pts,
+            Some(2500),
+            "{mode} seek root"
+        );
+        assert!(tail.diagnostics.decoded_frame_count <= 13, "{mode} preroll");
+        println!(
+            "FFV1 {mode} exact tail seek decoded {} pictures",
+            tail.diagnostics.decoded_frame_count
+        );
+    }
+
+    clear_thread_local_preview_decode_session();
+    let automatic = decode(71, super::PreviewSourceFieldProcessing::Automatic);
+    assert_eq!(automatic.diagnostics.seek_index_anchor_pts, Some(0));
+    let interval = |selection: super::PreviewDecodeTemporalSelection| {
+        let clock = selection.selection_clock.expect("fixture selection clock");
+        let at = |pts| {
+            TimelineTime::new((pts - clock.start_pts) * clock.numerator, clock.denominator)
+                .expect("exact fixture source time")
+        };
+        [
+            at(selection.selected_pts),
+            at(selection.selected_pts + selection.selected_duration_pts),
+        ]
+    };
+    assert_eq!(
+        interval(automatic.diagnostics.temporal_selection().unwrap()),
+        interval(reference.diagnostics.temporal_selection().unwrap()),
+    );
+    assert_eq!(automatic.rgba(), reference.rgba());
+
+    if let Some(worker) = std::env::var_os("MONDRIAN_PREVIEW_DEMUX_WORKER_PATH") {
+        let (bootstrap, observer) =
+            PreviewDecodeSessionContext::observed_bootstrap_with_demux_worker(PathBuf::from(
+                worker,
+            ));
+        let mut context = bootstrap.build();
+        let early = context.decode_cancellable(request(2, progressive), || false).unwrap();
+        assert!(matches!(early, PreviewDecodeOutcome::FloatFrame(_)));
+        drop(early);
+        let tail = context.decode_cancellable(request(71, progressive), || false).unwrap();
+        let PreviewDecodeOutcome::FloatFrame(tail) = tail else {
+            panic!("expected exact CPU output from the live packet worker");
+        };
+        assert_eq!(
+            tail.diagnostics.temporal_selection(),
+            reference.diagnostics.temporal_selection()
+        );
+        assert_eq!(tail.rgba(), reference.rgba());
+        assert_eq!(tail.diagnostics.seek_index_anchor_pts, Some(2500));
+        assert!(tail.diagnostics.decoded_frame_count <= 13);
+        drop(tail);
+        context.clear_family(crate::PreviewDecodeSessionFamily::Interactive);
+        assert_eq!(context.resident_session_count(), 0);
+        let tail = context.decode_cancellable(request(71, progressive), || false).unwrap();
+        let PreviewDecodeOutcome::FloatFrame(tail) = tail else {
+            panic!("expected exact CPU output through the packet worker");
+        };
+        assert_eq!(tail.diagnostics.seek_index_anchor_pts, Some(2500));
+        assert_eq!(
+            tail.diagnostics.temporal_selection(),
+            reference.diagnostics.temporal_selection()
+        );
+        assert_eq!(tail.rgba(), reference.rgba());
+        drop(tail);
+        context.clear();
+        let evidence = observer.snapshot().isolated_demux;
+        assert_eq!(evidence.session_launches, 1);
+        assert_eq!(evidence.ready_sessions, 1);
+        assert_eq!(evidence.active_sessions, 0);
+        assert_eq!(evidence.reaped_sessions(), evidence.session_launches);
+    }
+}
+
+#[test]
 #[ignore = "requires a three-second 25 fps HEVC Main10 fixture with reordered open GOPs; set MONDRIAN_PREVIEW_DECODE_FIXTURE"]
 fn native_reordered_gop_seeks_preserve_exact_covering_intervals() {
     let _session_guard = ThreadLocalPreviewDecodeSessionGuard::new();
@@ -5697,6 +6467,53 @@ fn interlaced_field_rate_decode_preserves_half_picture_coverage() {
             assert!(!selection.temporal_approximation);
         }
 
+        decoder.clear();
+        // Rebinding the output must not discard delayed fields. Compare
+        // each full-size result with uninterrupted field-rate playback.
+        let mut reference =
+            PreviewDecodeSessionContext::observed_bootstrap_with_demux_worker(demux_worker.clone())
+                .0
+                .build();
+        for index in 0..16 {
+            let decode = |context: &mut PreviewDecodeSessionContext, limit| {
+                let request = covering_decode_request(
+                    &path,
+                    TimelineTime::new(index, 50).unwrap(),
+                    PreviewDecodeAccessMode::PlaybackCursor,
+                    test_source_color().with_yuv_matrix_fallback(DecodedVideoMatrix::Bt709),
+                )
+                .with_max_size(limit, limit)
+                .with_fingerprint(fingerprint)
+                .with_field_processing(field_processing);
+                let PreviewDecodeOutcome::FloatFrame(frame) =
+                    context.decode_cancellable(request, || false).unwrap()
+                else {
+                    panic!("expected working pixels for field {index}");
+                };
+                frame
+            };
+            let expected = decode(&mut reference, None);
+            let reduced = index % 4 < 2;
+            let limit = reduced.then_some(expected.width.max(expected.height) / 2);
+            let actual = decode(&mut decoder, limit);
+            assert_eq!(
+                actual.diagnostics.temporal_selection(),
+                expected.diagnostics.temporal_selection(),
+                "{field_processing:?} field {index}"
+            );
+            if reduced {
+                assert!(actual.width < expected.width && actual.height < expected.height);
+            } else {
+                assert_eq!(
+                    (actual.width, actual.height),
+                    (expected.width, expected.height)
+                );
+                assert!(
+                    actual.rgba() == expected.rgba(),
+                    "field {index} changed after rescaling"
+                );
+            }
+        }
         decoder.clear();
         let demux = observer.snapshot().isolated_demux;
         assert!(
@@ -6031,6 +6848,7 @@ fn reduced_test_stream() -> crate::info::VideoStreamInfo {
         index: 0,
         codec: VideoCodec::H264,
         duration: Some(Duration::from_secs(1)),
+        exact_duration: None,
         codec_profile: VideoCodecProfile::H264Main,
         width: 64,
         height: 64,

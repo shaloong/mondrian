@@ -1,5 +1,6 @@
 //! Bounded ownership of complete generated PCM, never a DSP checkpoint.
 
+use crate::audio_playback::output_capacity_frames;
 use crate::{AudioBuffer, AudioPcmRenderRequest, AudioPlaybackConfig};
 use mondrian_core::{
     AudioChannelLayout, AudioPcmRendererMaterializationId, AudioSamplePosition, AudioSampleRate,
@@ -66,7 +67,7 @@ pub struct AudioRetainedPcmEvidence {
 /// requested prefix; the visitor must not reinterpret it as a DSP state snapshot.
 #[derive(Debug, Clone, Copy)]
 pub struct AudioRetainedPcmWindow<'a> {
-    /// Exact start of the complete original render window.
+    /// Exact output position of the complete original PCM window.
     pub start_sample: AudioSamplePosition,
     /// Existing complete PCM owner, borrowed without cloning its sample Vec.
     pub pcm: &'a AudioBuffer,
@@ -123,9 +124,7 @@ impl PcmJournal {
         }
         let rate = AudioSampleRate::new(config.sample_rate)
             .map_err(|_| AudioRetainedPcmError::ContractMismatch)?;
-        let queue_frames = usize::try_from(config.sample_rate)
-            .ok()
-            .and_then(|rate| rate.checked_mul(2))
+        let queue_frames = output_capacity_frames(config.sample_rate)
             .ok_or(AudioRetainedPcmError::ExtentOverflow)?;
         let max_windows = queue_frames
             .div_ceil(config.chunk_frames)
@@ -174,6 +173,33 @@ impl PcmJournal {
             held: None,
             completed_end: None,
         })
+    }
+
+    /// Reserve cold-path descriptors for variable-sized loop windows. A
+    /// one-frame window is legal, so each queued frame may own a slot.
+    pub(crate) fn reserve_loop_windows(
+        &mut self,
+        config: AudioPlaybackConfig,
+    ) -> Result<(), AudioRetainedPcmError> {
+        let required = output_capacity_frames(config.sample_rate)
+            .and_then(|frames| frames.checked_add(config.max_in_flight))
+            .and_then(|windows| windows.checked_add(1))
+            .ok_or(AudioRetainedPcmError::ExtentOverflow)?;
+        if required <= self.slots.len() {
+            return Ok(());
+        }
+        self.slots
+            .try_reserve_exact(required - self.slots.len())
+            .map_err(|_| AudioRetainedPcmError::AllocationFailed)?;
+        self.slot_bytes = self
+            .slots
+            .capacity()
+            .checked_mul(std::mem::size_of::<Option<Window>>())
+            .ok_or(AudioRetainedPcmError::ExtentOverflow)?;
+        self.slots.rotate_left(self.head);
+        self.head = 0;
+        self.slots.resize_with(required, || None);
+        Ok(())
     }
 
     pub(crate) fn begin(
@@ -274,7 +300,7 @@ impl PcmJournal {
             self.invalidate_suffix();
             return Err(AudioRetainedPcmError::ContractMismatch);
         }
-        let start = request.start_sample;
+        let start = request.output_start_sample();
         let end = i64::try_from(request.frame_count)
             .ok()
             .and_then(|frames| start.checked_add(frames));
@@ -412,6 +438,7 @@ mod tests {
     fn request(start: i64, frames: usize) -> AudioPcmRenderRequest {
         AudioPcmRenderRequest {
             transport_activity: None,
+            loop_position: None,
             start_sample: start,
             frame_count: frames,
             sample_rate: 100,
@@ -481,6 +508,47 @@ mod tests {
         );
         assert_eq!(evidence.retained_start.sample(), 8);
         assert_eq!(evidence.completed_end.sample(), 16);
+    }
+
+    #[test]
+    fn pcm_journal_keeps_output_order_when_project_windows_wrap() {
+        let (mut journal, owner) = journal(3, 48);
+        use mondrian_core::{AudioSampleLoop, TimelineTime, TimelineTimeRange};
+        let start = TimelineTime::new(8, i64::from(rate().hz())).unwrap();
+        let range =
+            AudioSampleLoop::from_timeline(TimelineTimeRange::new(start, start).unwrap(), rate())
+                .unwrap();
+        for output in [16, 20, 24] {
+            let project = range.project_sample(output);
+            let request = AudioPcmRenderRequest {
+                loop_position: Some(crate::AudioPcmLoopPosition {
+                    range,
+                    output_start_sample: output,
+                }),
+                ..request(project, 4)
+            };
+            journal.record(owner, 7, request, pcm(project, 4)).unwrap();
+        }
+        journal.hold(owner, 7, 8, 0).unwrap();
+        let mut windows = Vec::new();
+        let evidence = journal
+            .visit(owner, 8, AudioSamplePosition::new(18, rate()), |window| {
+                windows.push((
+                    window.start_sample.sample(),
+                    window.pcm.samples[window.first_frame..].to_vec(),
+                ));
+            })
+            .unwrap();
+        assert_eq!(evidence.retained_start.sample(), 16);
+        assert_eq!(evidence.completed_end.sample(), 28);
+        assert_eq!(
+            windows,
+            [
+                (16, vec![10.0, 11.0]),
+                (20, vec![12.0, 13.0, 14.0, 15.0]),
+                (24, vec![8.0, 9.0, 10.0, 11.0]),
+            ],
+        );
     }
 
     #[test]

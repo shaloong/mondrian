@@ -5,6 +5,12 @@ use crate::{
 };
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
 
+mod tempo_map;
+pub use tempo_map::{
+    MusicalMeterChange, MusicalTempoChange, MusicalTimeline, MusicalTimelineError,
+    PreparedMusicalTimeline, SampleMusicalChange,
+};
+
 /// Logical timeline activity declared by the consumer of a rendered window.
 ///
 /// This is not an audio-device state, scheduling mode, or another clock. A
@@ -19,17 +25,34 @@ pub enum TimelineTransportActivity {
     Playing,
 }
 
+/// Exact project beat and signed bar number at a meter segment's first bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MusicalBarAnchor {
+    /// The absolute quarter-note coordinate, expressed as an exact ratio.
+    pub quarter_note: TimelineTime,
+    /// Zero-based bar number in the Sequence's musical timeline.
+    pub number: i64,
+}
+
+impl MusicalBarAnchor {
+    const ZERO: Self = Self { quarter_note: TimelineTime::ZERO, number: 0 };
+}
+
 /// One constant quarter-note reference in the owning Sequence's time domain.
 ///
 /// This value stores a seconds coordinate, a positive seconds duration and an
-/// optional constant time signature. When supplied, bar zero starts at quarter
-/// note zero. Absence never implies 4/4. This is not another playback clock.
+/// optional meter. An authored basis starts bar zero at quarter note zero.
+/// Prepared segments can carry a different bar anchor independently of tempo.
+/// Absence never implies 4/4.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct MusicalTimeReference {
     quarter_note_zero: TimelineTime,
     quarter_note_duration: TimelineTime,
     #[serde(skip_serializing_if = "Option::is_none")]
     time_signature: Option<MusicalTimeSignature>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bar_anchor: Option<MusicalBarAnchor>,
 }
 
 impl MusicalTimeReference {
@@ -45,6 +68,7 @@ impl MusicalTimeReference {
             quarter_note_zero,
             quarter_note_duration,
             time_signature: None,
+            bar_anchor: None,
         })
     }
 
@@ -61,12 +85,28 @@ impl MusicalTimeReference {
     /// Author or remove a constant meter, anchored at this reference's zero.
     pub const fn with_time_signature(mut self, signature: Option<MusicalTimeSignature>) -> Self {
         self.time_signature = signature;
+        self.bar_anchor = None;
         self
     }
 
     /// Explicit authored meter; unknown remains absent.
     pub const fn time_signature(self) -> Option<MusicalTimeSignature> {
         self.time_signature
+    }
+
+    /// Meter anchor at the current segment, defaulting to project bar zero.
+    pub const fn bar_anchor(self) -> Option<MusicalBarAnchor> {
+        match (self.time_signature, self.bar_anchor) {
+            (None, _) => None,
+            (Some(_), None) => Some(MusicalBarAnchor::ZERO),
+            (Some(_), anchor) => anchor,
+        }
+    }
+
+    fn with_meter(mut self, signature: MusicalTimeSignature, anchor: MusicalBarAnchor) -> Self {
+        self.time_signature = Some(signature);
+        self.bar_anchor = (anchor != MusicalBarAnchor::ZERO).then_some(anchor);
+        self
     }
 }
 
@@ -148,11 +188,17 @@ impl<'de> Deserialize<'de> for MusicalTimeReference {
             quarter_note_duration: TimelineTime,
             #[serde(default)]
             time_signature: Option<MusicalTimeSignature>,
+            #[serde(default)]
+            bar_anchor: Option<MusicalBarAnchor>,
         }
         let value = Repr::deserialize(deserializer)?;
-        Self::new(value.quarter_note_zero, value.quarter_note_duration)
-            .map(|reference| reference.with_time_signature(value.time_signature))
-            .map_err(D::Error::custom)
+        let reference = Self::new(value.quarter_note_zero, value.quarter_note_duration)
+            .map_err(D::Error::custom)?;
+        match (value.time_signature, value.bar_anchor) {
+            (None, Some(_)) => Err(D::Error::custom("bar anchor requires a time signature")),
+            (Some(signature), Some(anchor)) => Ok(reference.with_meter(signature, anchor)),
+            (signature, None) => Ok(reference.with_time_signature(signature)),
+        }
     }
 }
 
@@ -166,6 +212,7 @@ impl AuthoringFootprint for MusicalTimeReference {
             quarter_note_zero,
             quarter_note_duration,
             time_signature,
+            bar_anchor: _,
         } = self;
         collector.collect(quarter_note_zero)?;
         collector.collect(quarter_note_duration)?;

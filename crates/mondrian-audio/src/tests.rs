@@ -26,6 +26,12 @@ mod continuity_evidence_tests;
 #[path = "tests/native_reprepare_service.rs"]
 mod native_reprepare_service;
 
+#[path = "tests/published_clap_reprepare.rs"]
+mod published_clap_reprepare;
+
+#[path = "tests/steppe_reprepare.rs"]
+pub(crate) mod steppe_reprepare;
+
 #[path = "tests/lookahead_limiter.rs"]
 mod lookahead_limiter_tests;
 
@@ -312,6 +318,11 @@ impl AudioProcessor for TestDelayProcessor {
         _parameters: AudioParameterEventBatch<'_>,
     ) -> Result<(), AudioProcessorHostError> {
         assert!(!self.panic_on_process, "injected processor process panic");
+        if let Some(range) = context.sample_loop() {
+            let segment = range.segment_at(context.execution_start_sample());
+            assert_eq!(context.request().start_sample, segment.project_start);
+            assert!(context.request().frames as u64 <= segment.frames_until_wrap);
+        }
         let expected = context
             .request()
             .frames
@@ -363,7 +374,7 @@ impl AudioDecodedSource for RampDecodedSource {
     }
 }
 
-struct RampResolver;
+pub(crate) struct RampResolver;
 
 impl AudioMediaResolver for RampResolver {
     fn resolve(
@@ -644,7 +655,7 @@ fn hold_then_bezier_gain_curve() -> ExactAutomationCurve {
     curve
 }
 
-fn sequence_with_audio_clip() -> Sequence {
+pub(crate) fn sequence_with_audio_clip() -> Sequence {
     let mut sequence = Sequence::new("audio");
     sequence.settings.audio_channel_layout = AudioChannelLayout::Mono;
     let track_id = sequence.audio_tracks[0].id;
@@ -662,6 +673,7 @@ fn sequence_with_parallel_hosted_delay() -> Sequence {
         definition: mondrian_timeline::AudioProcessorDefinitionRef::Clap {
             plugin_id: "test.mondrian.delay".to_owned(),
             schema_version: 1,
+            audio_port_config: None,
             binary_sha256: None,
         },
         bypassed: false,
@@ -891,6 +903,7 @@ fn assert_stage_sidechain_pcm(scenario: StageSidechainScenario) {
             definition: mondrian_timeline::AudioProcessorDefinitionRef::Clap {
                 plugin_id: "test.mondrian.sidechain_copy".to_owned(),
                 schema_version: 1,
+                audio_port_config: None,
                 binary_sha256: None,
             },
             bypassed: false,
@@ -1053,6 +1066,7 @@ fn typed_sidechain_retains_detector_only_track_and_supplies_auxiliary_pcm() {
         definition: mondrian_timeline::AudioProcessorDefinitionRef::Clap {
             plugin_id: "test.mondrian.sidechain_copy".to_owned(),
             schema_version: 1,
+            audio_port_config: None,
             binary_sha256: None,
         },
         bypassed: false,
@@ -1362,6 +1376,45 @@ fn session_executes_preallocated_contribution_and_route_compensation_block_invar
 }
 
 #[test]
+fn prepared_source_schedule_preserves_unit_rate_boundary_across_block_partitions() {
+    for (origin, scale, expected) in [
+        (tt(-1, 4), TimeScale::ONE, [0.0, 1.0, 2.0, 3.0, 4.0]),
+        (tt(2, 1), TimeScale::NEGATIVE_ONE, [4.0, 3.0, 2.0, 1.0, 0.0]),
+        (tt(9, 4), TimeScale::NEGATIVE_ONE, [5.0, 4.0, 3.0, 2.0, 1.0]),
+    ] {
+        let mut sequence = sequence_with_audio_clip();
+        sequence.audio_tracks[0].clips[0]
+            .set_constant_source_time_map(origin, scale)
+            .unwrap();
+        let plan = prepared(&sequence, expected.len());
+        for partitions in [&[5][..], &[2, 3][..]] {
+            let mut session = AudioRenderSession::new(Arc::clone(&plan)).unwrap();
+            let mut source = RampSource::default();
+            let mut actual = [f32::NAN; 5];
+            let mut start = 0;
+            for &frames in partitions {
+                session
+                    .render_into(
+                        &mut source,
+                        AudioRenderRequest {
+                            transport_activity: None,
+                            start_sample: start as i64,
+                            frames,
+                        },
+                        &mut actual[start..start + frames],
+                    )
+                    .unwrap();
+                start += frames;
+            }
+            assert_eq!(
+                actual, expected,
+                "source origin {origin:?}, scale {scale:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn prepared_source_schedule_preserves_fractional_forward_retime() {
     let mut sequence = sequence_with_audio_clip();
     let clip = &mut sequence.audio_tracks[0].clips[0];
@@ -1490,11 +1543,14 @@ fn clip_track_bus_output_math_is_unclipped_and_block_invariant() {
             route_count: 2,
             processor_auxiliary_bus_count: 0,
             processor_output_buffer_count: 0,
+            processor_output_channels: 0,
             maximum_processor_auxiliary_buses: 0,
             maximum_processor_auxiliary_channels: 0,
             maximum_sidechain_mix_channels: 0,
+            maximum_sidechain_channels: 0,
             sidechain_binding_count: 0,
             sidechain_source_count: 0,
+            sidechain_source_channels: 0,
             transition_binding_count: 0,
             automation_curve_count: 1,
             automation_event_span_count: 2,
@@ -2032,6 +2088,7 @@ fn selected_bus_processor_prevents_unprepared_silence_substitution() {
         definition: mondrian_timeline::AudioProcessorDefinitionRef::Clap {
             plugin_id: "test.mondrian.generator-capable".to_owned(),
             schema_version: 1,
+            audio_port_config: None,
             binary_sha256: None,
         },
         bypassed: false,
@@ -2072,6 +2129,7 @@ fn pre_fader_tap_does_not_retain_an_unreachable_post_fader_processor() {
         definition: mondrian_timeline::AudioProcessorDefinitionRef::Clap {
             plugin_id: "test.mondrian.unreachable-generator".to_owned(),
             schema_version: 1,
+            audio_port_config: None,
             binary_sha256: None,
         },
         bypassed: false,
@@ -2107,6 +2165,7 @@ fn unresolved_plugin_survives_semantic_ir_and_fails_at_preparation() {
     authored_processor.definition = mondrian_timeline::AudioProcessorDefinitionRef::Clap {
         plugin_id: "com.example.effect".to_owned(),
         schema_version: 1,
+        audio_port_config: None,
         binary_sha256: None,
     };
     authored_processor.opaque_state = Some(vec![1, 2, 3].into());
@@ -2317,7 +2376,10 @@ fn contribution_processor_activates_lazily_and_flushes_its_declared_tail() {
     let contribution = &plan.schedule.contributions[0];
     assert_eq!(contribution.sequence_start_sample, 4);
     assert_eq!(contribution.sequence_end_sample, 6);
-    assert_eq!(contribution.execution_end_sample, Some(8));
+    assert_eq!(
+        contribution.execution_end(contribution.scope_rack.tail),
+        Some(Some(8))
+    );
     assert_eq!(contribution.scope_rack.algorithmic_latency_frames, 0);
     assert_eq!(contribution.scope_rack.tail, AudioProcessorTail::Finite(2));
 
@@ -2422,6 +2484,130 @@ fn contribution_processor_activates_lazily_and_flushes_its_declared_tail() {
     }
     assert_eq!(whole_pcm, [0.0, 0.0, 1.0, 2.0]);
     assert_eq!(split_pcm, whole_pcm);
+}
+
+#[test]
+fn looped_clip_preserves_the_pcm_that_reports_a_shorter_tail() {
+    struct TailReporter(AudioProcessorExecutionContract);
+
+    impl AudioProcessorResolver for TailReporter {
+        fn prepare(
+            &self,
+            _request: AudioProcessorPrepareRequest<'_>,
+        ) -> Result<Arc<dyn AudioProcessorFactory>, AudioProcessorHostError> {
+            Ok(Arc::new(Self(self.0)))
+        }
+    }
+
+    impl AudioProcessorFactory for TailReporter {
+        fn execution_contract(&self) -> AudioProcessorExecutionContract {
+            self.0
+        }
+
+        fn create(
+            &self,
+            _registrar: Option<&mondrian_core::NativeChildSettlementRegistrar>,
+        ) -> Result<Box<dyn AudioProcessor>, AudioProcessorHostError> {
+            Ok(Box::new(Self(self.0)))
+        }
+    }
+
+    impl AudioProcessor for TailReporter {
+        fn enter_state(&mut self, _start_sample: i64) -> Result<(), AudioProcessorHostError> {
+            Ok(())
+        }
+
+        fn process(
+            &mut self,
+            context: AudioProcessorProcessContext,
+            audio: &mut dyn AudioProcessorAudioIo,
+            _parameters: AudioParameterEventBatch<'_>,
+        ) -> Result<(), AudioProcessorHostError> {
+            if context.request().start_sample == 4 {
+                assert_eq!(audio.main_interleaved(), [0.0, 0.0]);
+                audio.main_interleaved().fill(0.25);
+                audio.report_tail(AudioProcessorTail::None);
+            } else {
+                audio.main_interleaved().fill(0.0);
+            }
+            Ok(())
+        }
+    }
+
+    let mut sequence = sequence_with_scope_sample_delay(tt(1, 1), tt(1, 1), 0);
+    sequence.audio_program.processing_scopes[0].processors.processors[0] = AudioProcessorInstance {
+        id: mondrian_core::AudioProcessorInstanceId::new(),
+        definition: mondrian_timeline::AudioProcessorDefinitionRef::Clap {
+            plugin_id: "test.mondrian.tail_reporter".into(),
+            schema_version: 1,
+            audio_port_config: None,
+            binary_sha256: None,
+        },
+        bypassed: false,
+        parameters: Default::default(),
+        opaque_state: None,
+    };
+    let program = compile_audio_program(
+        &sequence,
+        AudioCompileRequest::program(sequence.audio_program.outputs[0].id),
+    )
+    .unwrap();
+    let rate = mondrian_core::AudioSampleRate::new(2).unwrap();
+    // Only the program after the Clip loops. The first accepted tail block
+    // returns PCM and reports that future blocks have no tail.
+    let loop_range = mondrian_core::AudioSampleLoop::from_timeline(
+        TimelineTimeRange::new(tt(2, 1), tt(4, 1)).unwrap(),
+        rate,
+    )
+    .unwrap();
+    let resolver = TailReporter(
+        AudioProcessorExecutionContract::new(0, AudioProcessorTail::Finite(4), true, true, true, 0)
+            .unwrap(),
+    );
+    let plan = PreparedAudioPlan::prepare_with_processor_resolver(
+        Arc::new(program),
+        AudioRenderContract {
+            sample_rate: rate.hz(),
+            channel_layout: AudioChannelLayout::Mono,
+            max_block_frames: 2,
+            processing_mode: AudioProcessingMode::Offline,
+            processor_session_scratch_budget_bytes:
+                AudioRenderContract::DEFAULT_PROCESSOR_SESSION_SCRATCH_BUDGET_BYTES,
+            public_output_lookahead_budget_frames:
+                AudioRenderContract::DEFAULT_PUBLIC_OUTPUT_LOOKAHEAD_BUDGET_FRAMES,
+            compensation_delay_scratch_budget_bytes:
+                AudioRenderContract::DEFAULT_COMPENSATION_DELAY_SCRATCH_BUDGET_BYTES,
+        },
+        AudioKernelBackend::ScalarReference,
+        &resolver,
+    )
+    .unwrap();
+    let mut session = AudioRenderSession::new(Arc::new(plan)).unwrap();
+    session
+        .enter_state(AudioStateEntry {
+            epoch: AudioContinuityEpoch::new(1),
+            start_sample: 0,
+        })
+        .unwrap();
+    let mut source = RampSource::default();
+    for (start, expected) in [(0, 0.0), (2, 0.0), (4, 0.25), (6, 0.0), (8, 0.0)] {
+        let mut output = [0.0; 2];
+        session
+            .render_into_admitted(
+                &mut source,
+                AudioRenderRequest {
+                    transport_activity: None,
+                    start_sample: start,
+                    frames: output.len(),
+                },
+                &mut output,
+                None,
+                Some(loop_range),
+            )
+            .unwrap();
+        assert_eq!(output, [expected; 2], "block starting at sample {start}");
+    }
+    assert_eq!(source.block_reads, 1);
 }
 
 #[test]
@@ -2604,6 +2790,7 @@ fn algorithmic_latency_preserves_signal_time_for_every_downstream_automation_sta
         definition: mondrian_timeline::AudioProcessorDefinitionRef::Clap {
             plugin_id: "test.mondrian.delay".to_owned(),
             schema_version: 1,
+            audio_port_config: None,
             binary_sha256: None,
         },
         bypassed: false,
@@ -2650,7 +2837,7 @@ fn algorithmic_latency_preserves_signal_time_for_every_downstream_automation_sta
     assert_eq!(plan.schedule.processors[0].input_signal_delay_frames, 0);
     assert_eq!(plan.schedule.processors[1].input_signal_delay_frames, 2);
 
-    let mut session = AudioRenderSession::new(plan).expect("Session");
+    let mut session = AudioRenderSession::new(Arc::clone(&plan)).expect("Session");
     let gain_events = session
         .processor_parameter_events_for_test(
             1,
@@ -2696,6 +2883,38 @@ fn algorithmic_latency_preserves_signal_time_for_every_downstream_automation_sta
             (sample - expected).abs() <= 1.0e-4,
             "sample={sample} expected={expected}"
         );
+    }
+
+    let rate = mondrian_core::AudioSampleRate::new(plan.contract().sample_rate).unwrap();
+    let loop_range = mondrian_core::AudioSampleLoop::from_timeline(
+        TimelineTimeRange::new(tt(1, 2), tt(4, 2)).unwrap(),
+        rate,
+    )
+    .unwrap();
+    let mut looped = AudioRenderSession::new(plan).expect("looping session");
+    looped
+        .enter_state(AudioStateEntry {
+            epoch: AudioContinuityEpoch::new(1),
+            start_sample: 0,
+        })
+        .unwrap();
+    let mut loop_source = RampSource::default();
+    for (start_sample, expected) in [(0, pcm), (5, [pcm[1], pcm[2], pcm[3], pcm[4], pcm[1]])] {
+        let mut actual = [0.0; 5];
+        looped
+            .render_into_admitted(
+                &mut loop_source,
+                AudioRenderRequest {
+                    transport_activity: None,
+                    start_sample,
+                    frames: actual.len(),
+                },
+                &mut actual,
+                None,
+                Some(loop_range),
+            )
+            .unwrap();
+        assert_eq!(actual, expected);
     }
 }
 
@@ -3019,8 +3238,76 @@ fn failed_stateless_processor_instance_cannot_be_reused() {
     );
 }
 
+#[test]
+fn looped_session_preserves_compensated_output_and_publishes_one_meter_per_request() {
+    let resolver = TestDelayProcessorResolver {
+        latency_frames: 2,
+        realtime_capable: true,
+        ..Default::default()
+    };
+    let plan = prepared_parallel_delay_plan(&resolver);
+    assert_eq!(plan.public_output_lookahead_frames(), 2);
+    let rate = mondrian_core::AudioSampleRate::new(2).unwrap();
+    let loop_range = mondrian_core::AudioSampleLoop::from_timeline(
+        TimelineTimeRange::new(tt(1, 2), tt(4, 2)).unwrap(),
+        rate,
+    )
+    .unwrap();
+    let mut session = AudioRenderSession::new(plan).unwrap();
+    session
+        .enter_state(AudioStateEntry {
+            epoch: AudioContinuityEpoch::new(1),
+            start_sample: 0,
+        })
+        .unwrap();
+    let mut source = RampSource::default();
+
+    for (block, expected) in [
+        [2.0, 4.0, 6.0, 8.0],
+        [10.0, 4.0, 6.0, 8.0],
+        [10.0, 4.0, 6.0, 8.0],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let start_sample = i64::try_from(block * expected.len()).unwrap();
+        let mut pcm = [0.0; 4];
+        session
+            .render_into_admitted(
+                &mut source,
+                AudioRenderRequest {
+                    transport_activity: None,
+                    start_sample,
+                    frames: pcm.len(),
+                },
+                &mut pcm,
+                None,
+                Some(loop_range),
+            )
+            .unwrap();
+        assert_eq!(pcm, expected);
+        let meter = session.latest_meter_frame();
+        assert_eq!(meter.block_serial, (block + 1) as u64);
+        assert_eq!(meter.start_sample, loop_range.project_sample(start_sample));
+        assert_eq!(meter.frames, pcm.len());
+    }
+}
+
 fn prepared_parallel_delay_plan(resolver: &TestDelayProcessorResolver) -> Arc<PreparedAudioPlan> {
-    let sequence = sequence_with_parallel_hosted_delay();
+    parallel_delay_chain(resolver, 1)
+}
+
+fn parallel_delay_chain(
+    resolver: &TestDelayProcessorResolver,
+    depth: usize,
+) -> Arc<PreparedAudioPlan> {
+    let mut sequence = sequence_with_parallel_hosted_delay();
+    let inserts = &mut sequence.audio_program.buses[0].strip.pre_fader.processors;
+    for _ in 1..depth {
+        let mut next = inserts[0].clone();
+        next.id = mondrian_core::AudioProcessorInstanceId::new();
+        inserts.push(next);
+    }
     let output = sequence.audio_program.outputs[0].id;
     let compiled = Arc::new(
         compile_audio_program(&sequence, AudioCompileRequest::program(output))
@@ -3046,6 +3333,184 @@ fn prepared_parallel_delay_plan(resolver: &TestDelayProcessorResolver) -> Arc<Pr
         )
         .expect("hosted plan"),
     )
+}
+
+#[test]
+fn serial_inserts_keep_wraps_local_without_multiplying_source_reads() {
+    let rate = mondrian_core::AudioSampleRate::new(2).unwrap();
+    let range = mondrian_core::AudioSampleLoop::from_timeline(
+        TimelineTimeRange::new(tt(1, 2), tt(4, 2)).unwrap(),
+        rate,
+    )
+    .unwrap();
+    // The chain delay exceeds a loop. Compare the same aggregate delay
+    // with one insert, including the initial pull and non-aligned windows.
+    let render = |depth, latency_frames| {
+        let resolver = TestDelayProcessorResolver {
+            latency_frames,
+            realtime_capable: true,
+            ..Default::default()
+        };
+        let mut session = AudioRenderSession::new(parallel_delay_chain(&resolver, depth)).unwrap();
+        session
+            .enter_state(AudioStateEntry {
+                epoch: AudioContinuityEpoch::new(1),
+                start_sample: 0,
+            })
+            .unwrap();
+        let mut source = RampSource::default();
+        let mut pcm = Vec::new();
+        for (index, frames) in [4, 3, 1, 2, 4].into_iter().enumerate() {
+            let start = pcm.len();
+            pcm.resize(start + frames, 0.0);
+            session
+                .render_into_admitted(
+                    &mut source,
+                    AudioRenderRequest {
+                        transport_activity: None,
+                        start_sample: start as i64,
+                        frames,
+                    },
+                    &mut pcm[start..],
+                    None,
+                    Some(range),
+                )
+                .unwrap();
+            assert_eq!(session.latest_meter_frame().block_serial, index as u64 + 1);
+        }
+        for (index, sample) in pcm.iter().enumerate() {
+            assert_eq!(
+                *sample,
+                2.0 * (range.project_sample(index as i64) + 1) as f32
+            );
+        }
+        (pcm, source.block_reads)
+    };
+    assert_eq!(render(4, 1), render(1, 4));
+}
+
+#[test]
+fn delivery_retains_graph_clip_and_stateful_nested_owners() {
+    let program = sequence_with_parallel_sample_delay(2);
+    let scoped = sequence_with_scope_sample_delay(tt(1, 1), tt(3, 2), 2);
+    let mut nested = Sequence::new("nested stateful source");
+    nested.settings.audio_channel_layout = AudioChannelLayout::Mono;
+    let nested_clip =
+        Clip::new_nested_sequence(program.id, TimelineTime::ZERO, tt(4, 1), None).unwrap();
+    nested
+        .add_nested_audio_clip(
+            nested.audio_tracks[0].id,
+            nested_clip,
+            program.audio_program.outputs[0].id,
+        )
+        .unwrap();
+    let mut retimed = Sequence::new("fast nested source with a cold first repeat");
+    retimed.settings.audio_channel_layout = AudioChannelLayout::Mono;
+    let mut clip =
+        Clip::new_nested_sequence(program.id, TimelineTime::ZERO, tt(2, 1), None).unwrap();
+    clip.set_constant_source_time_map(tt(1, 2), TimeScale::new(2, 1).unwrap())
+        .unwrap();
+    retimed
+        .add_nested_audio_clip(
+            retimed.audio_tracks[0].id,
+            clip,
+            program.audio_program.outputs[0].id,
+        )
+        .unwrap();
+    let contract = AudioRenderContract {
+        sample_rate: 2,
+        channel_layout: AudioChannelLayout::Mono,
+        max_block_frames: 4,
+        processing_mode: AudioProcessingMode::Realtime,
+        processor_session_scratch_budget_bytes:
+            AudioRenderContract::DEFAULT_PROCESSOR_SESSION_SCRATCH_BUDGET_BYTES,
+        public_output_lookahead_budget_frames:
+            AudioRenderContract::DEFAULT_PUBLIC_OUTPUT_LOOKAHEAD_BUDGET_FRAMES,
+        compensation_delay_scratch_budget_bytes:
+            AudioRenderContract::DEFAULT_COMPENSATION_DELAY_SCRATCH_BUDGET_BYTES,
+    };
+    let loop_range = mondrian_core::AudioSampleLoop::from_timeline(
+        TimelineTimeRange::new(TimelineTime::ZERO, tt(4, 1)).unwrap(),
+        mondrian_core::AudioSampleRate::new(contract.sample_rate).unwrap(),
+    )
+    .unwrap();
+    let cancel = ExecutionCancellationToken::new();
+    for (sequence, children) in [
+        (&program, &[][..]),
+        (&scoped, &[][..]),
+        (&nested, std::slice::from_ref(&program)),
+        (&retimed, std::slice::from_ref(&program)),
+    ] {
+        let runtime = AudioProgramRuntime::build(
+            sequence,
+            children,
+            &RecordingResolver::default(),
+            contract,
+            None,
+        )
+        .unwrap();
+        let mut delivery =
+            crate::AudioProgramDeliveryRuntime::prepare_standard(runtime, contract.channel_layout)
+                .unwrap();
+        let epoch = AudioContinuityEpoch::new(1);
+        delivery
+            .enter_playback_loop_cancellable(epoch, 20, loop_range, &cancel)
+            .unwrap();
+        assert_eq!(delivery.retained_playback_loop(), Some(loop_range));
+        assert_eq!(delivery.submitted_window_for_test(), Some((epoch, 4)));
+        let mut pcm = [0.0; 4];
+        delivery
+            .render_into_cancellable(
+                AudioRenderRequest {
+                    start_sample: 20,
+                    frames: 4,
+                    transport_activity: None,
+                },
+                &mut pcm,
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(delivery.submitted_window_for_test(), Some((epoch, 8)));
+        let followup: &[(i64, [f32; 4])] = if sequence.id == scoped.id {
+            // The authored two-sample delay is audible and is uncompensated.
+            assert_eq!(pcm, [0.0, 0.0, 3.0, 0.0]);
+            &[
+                (24, [0.0, 0.0, 0.0, 0.0]),
+                (28, [1.0, 2.0, 3.0, 0.0]),
+                (32, [0.0, 0.0, 0.0, 0.0]),
+            ]
+        } else if sequence.id == nested.id {
+            assert_eq!(pcm, [5.0, 6.0, 12.0, 14.0]);
+            // The first two samples of each repeat include the delayed
+            // final two samples from the preceding child interval.
+            &[
+                (24, [8.0, 10.0, 4.0, 6.0]),
+                (28, [8.0, 10.0, 12.0, 14.0]),
+                (32, [8.0, 10.0, 4.0, 6.0]),
+            ]
+        } else if sequence.id == retimed.id {
+            assert_eq!(pcm, [0.0; 4]);
+            // Demand selects child samples 1/3/5/7. Sample 8 at the far
+            // edge is skipped by the parent but must advance the child DSP.
+            &[
+                (24, [2.0, 6.0, 10.0, 14.0]),
+                (28, [0.0; 4]),
+                (32, [10.0, 6.0, 10.0, 14.0]),
+            ]
+        } else {
+            &[]
+        };
+        for &(start_sample, expected) in followup {
+            delivery
+                .render_into_cancellable(
+                    AudioRenderRequest { start_sample, frames: 4, transport_activity: None },
+                    &mut pcm,
+                    &cancel,
+                )
+                .unwrap();
+            assert_eq!(pcm, expected);
+        }
+    }
 }
 
 #[test]
@@ -3594,6 +4059,86 @@ fn nested_output_uses_child_layout_then_parent_component_mapping() {
 }
 
 #[test]
+fn nested_stereo_reads_preserve_clip_edges_and_cache_crossings() {
+    let contract = AudioRenderContract {
+        sample_rate: 48_000,
+        channel_layout: AudioChannelLayout::Stereo,
+        max_block_frames: 11,
+        processing_mode: AudioProcessingMode::Realtime,
+        processor_session_scratch_budget_bytes:
+            AudioRenderContract::DEFAULT_PROCESSOR_SESSION_SCRATCH_BUDGET_BYTES,
+        public_output_lookahead_budget_frames:
+            AudioRenderContract::DEFAULT_PUBLIC_OUTPUT_LOOKAHEAD_BUDGET_FRAMES,
+        compensation_delay_scratch_budget_bytes:
+            AudioRenderContract::DEFAULT_COMPENSATION_DELAY_SCRATCH_BUDGET_BYTES,
+    };
+    let time = |frame| tt(frame, i64::from(contract.sample_rate));
+    // Neither the media read nor the parent placement starts at a block edge.
+    let mut child = Sequence::new("child");
+    child.settings.audio_sample_rate = contract.sample_rate;
+    child.settings.audio_channel_layout = contract.channel_layout;
+    let mut media = Clip::new(AssetId::new(), time(0), time(64)).unwrap();
+    media.set_constant_source_time_map(time(5), TimeScale::ONE).unwrap();
+    child
+        .add_media_audio_clip(
+            child.audio_tracks[0].id,
+            media,
+            AudioSourceComponentId::primary(),
+        )
+        .unwrap();
+
+    for (num, den) in [(1, 1), (3, 2), (2, 3), (-1, 1)] {
+        let mut root = Sequence::new("parent");
+        root.settings.audio_sample_rate = contract.sample_rate;
+        root.settings.audio_channel_layout = contract.channel_layout;
+        let mut clip = Clip::new_nested_sequence(child.id, time(3), time(34), None).unwrap();
+        let origin = if num < 0 { 34 } else { 0 };
+        clip.set_constant_source_time_map(time(origin), TimeScale::new(num, den).unwrap())
+            .unwrap();
+        root.add_nested_audio_clip(
+            root.audio_tracks[0].id,
+            clip,
+            child.audio_program.outputs[0].id,
+        )
+        .unwrap();
+        let mut runtime = AudioProgramRuntime::build(
+            &root,
+            std::slice::from_ref(&child),
+            &StereoRampResolver,
+            contract,
+            None,
+        )
+        .unwrap();
+        let mut start_sample = 0;
+        for frames in [11, 6, 11, 11] {
+            let mut pcm = vec![f32::NAN; frames * contract.channel_count()];
+            runtime
+                .render_into(
+                    AudioRenderRequest { transport_activity: None, start_sample, frames },
+                    &mut pcm,
+                )
+                .unwrap();
+            for (i, pair) in pcm.chunks_exact(2).enumerate() {
+                let local = start_sample + i as i64 - 3;
+                let value = if (0..34).contains(&local) {
+                    // At integer reverse boundaries the previous sample owns the edge.
+                    let child_frame = if num < 0 {
+                        origin - 1 - local
+                    } else {
+                        local * num / den
+                    };
+                    (child_frame + 5 + 1) as f32
+                } else {
+                    0.0
+                };
+                assert_eq!(pair, &[value, -value], "{num}/{den} local frame {local}");
+            }
+            start_sample += frames as i64;
+        }
+    }
+}
+
+#[test]
 fn stateless_nested_runtime_preserves_fractional_reverse_mapping() {
     let child = sequence_with_audio_clip();
     let child_output = child.audio_program.outputs[0].id;
@@ -3850,6 +4395,16 @@ fn stateful_nested_runtime_reenters_after_root_discontinuity() {
 
 #[test]
 fn direct_plan_preparation_rejects_unprepared_nested_source_dependency() {
+    struct UnexpectedFactory;
+    impl AudioProcessorResolver for UnexpectedFactory {
+        fn prepare(
+            &self,
+            _: AudioProcessorPrepareRequest<'_>,
+        ) -> Result<Arc<dyn AudioProcessorFactory>, AudioProcessorHostError> {
+            panic!("unresolved child must fail before processor preparation");
+        }
+    }
+
     let child = sequence_with_audio_clip();
     let child_output = child.audio_program.outputs[0].id;
     let mut root = Sequence::new("root");
@@ -3864,29 +4419,50 @@ fn direct_plan_preparation_rejects_unprepared_nested_source_dependency() {
     .expect("nested clip");
     root.add_nested_audio_clip(root_track, nested_clip, child_output)
         .expect("nested audio authoring");
-    let root_output = root.audio_program.outputs[0].id;
-    let program = Arc::new(
-        compile_audio_program(&root, AudioCompileRequest::program(root_output))
-            .expect("semantic program"),
-    );
-    let error = PreparedAudioPlan::prepare(
-        program,
-        AudioRenderContract {
-            sample_rate: 2,
-            channel_layout: AudioChannelLayout::Mono,
-            max_block_frames: 8,
-            processing_mode: AudioProcessingMode::Offline,
-            processor_session_scratch_budget_bytes:
-                AudioRenderContract::DEFAULT_PROCESSOR_SESSION_SCRATCH_BUDGET_BYTES,
-            public_output_lookahead_budget_frames:
-                AudioRenderContract::DEFAULT_PUBLIC_OUTPUT_LOOKAHEAD_BUDGET_FRAMES,
-            compensation_delay_scratch_budget_bytes:
-                AudioRenderContract::DEFAULT_COMPENSATION_DELAY_SCRATCH_BUDGET_BYTES,
-        },
-    )
-    .expect_err("nested source facts must be supplied by recursive preparation");
-    assert!(matches!(error, AudioCompileError::InvalidPreparedGraph(_)));
-    assert!(error.to_string().contains("no prepared child-output dependency"));
+    root.audio_program
+        .track_channels
+        .get_mut(&root_track)
+        .unwrap()
+        .strip
+        .pre_fader
+        .processors
+        .push(AudioProcessorInstance::built_in(
+            BUILTIN_GAIN_DEFINITION_ID,
+            1,
+        ));
+    let contract = AudioRenderContract {
+        sample_rate: 2,
+        channel_layout: AudioChannelLayout::Mono,
+        max_block_frames: 8,
+        processing_mode: AudioProcessingMode::Offline,
+        processor_session_scratch_budget_bytes:
+            AudioRenderContract::DEFAULT_PROCESSOR_SESSION_SCRATCH_BUDGET_BYTES,
+        public_output_lookahead_budget_frames:
+            AudioRenderContract::DEFAULT_PUBLIC_OUTPUT_LOOKAHEAD_BUDGET_FRAMES,
+        compensation_delay_scratch_budget_bytes:
+            AudioRenderContract::DEFAULT_COMPENSATION_DELAY_SCRATCH_BUDGET_BYTES,
+    };
+    let output = root.audio_program.outputs[0].id;
+    let music = mondrian_core::MusicalTimeReference::new(tt(-7, 3), tt(3, 4)).unwrap();
+    for reference in [None, Some(music)] {
+        root.audio_program.set_constant_musical_time_reference(reference);
+        let program = Arc::new(
+            compile_audio_program(&root, AudioCompileRequest::program(output))
+                .expect("semantic program"),
+        );
+        let error = PreparedAudioPlan::prepare_with_processor_resolver(
+            program,
+            contract,
+            AudioKernelBackend::ScalarReference,
+            &UnexpectedFactory,
+        )
+        .expect_err("nested source facts must be supplied by recursive preparation");
+        assert!(matches!(
+            error,
+            AudioCompileError::InvalidPreparedGraph(reason)
+                if reason.contains("no prepared child-output dependency")
+        ));
+    }
 }
 
 #[test]
@@ -3936,6 +4512,7 @@ fn nested_runtime_rejects_depth_beyond_the_shared_sequence_contract() {
 
 #[test]
 fn clip_balance_targets_semantic_front_pair_without_touching_surround_channels() {
+    const FRAMES: usize = 3;
     let mut sequence = sequence_with_audio_clip();
     sequence.audio_tracks[0].clips[0].audio_components[0].pan = 1.0;
     let output = sequence.audio_program.outputs[0].id;
@@ -3971,7 +4548,7 @@ fn clip_balance_targets_semantic_front_pair_without_touching_surround_channels()
                 AudioRenderContract {
                     sample_rate: 2,
                     channel_layout: layout,
-                    max_block_frames: 1,
+                    max_block_frames: FRAMES,
                     processing_mode: AudioProcessingMode::Offline,
                     processor_session_scratch_budget_bytes:
                         AudioRenderContract::DEFAULT_PROCESSOR_SESSION_SCRATCH_BUDGET_BYTES,
@@ -3989,13 +4566,19 @@ fn clip_balance_targets_semantic_front_pair_without_touching_surround_channels()
             AudioRenderRequest {
                 transport_activity: None,
                 start_sample: 0,
-                frames: 1,
+                frames: FRAMES,
             },
         )
         .expect("rendered layout");
-        assert_eq!(actual.len(), expected.len());
-        for (actual, expected) in actual.iter().zip(expected) {
-            assert!((actual - expected).abs() <= 1.0e-6, "layout={layout:?}");
+        assert_eq!(actual.len(), FRAMES * expected.len());
+        for (frame, actual) in actual.chunks_exact(expected.len()).enumerate() {
+            let source_value = frame as f32 + 1.0;
+            for (actual, gain) in actual.iter().zip(&expected) {
+                assert!(
+                    (actual - source_value * gain).abs() <= 1.0e-6,
+                    "layout={layout:?}, frame={frame}"
+                );
+            }
         }
     }
 }
@@ -4151,6 +4734,7 @@ fn assert_late_sidechain_pdc(
         definition: mondrian_timeline::AudioProcessorDefinitionRef::Clap {
             plugin_id: "test.mondrian.delay".into(),
             schema_version: 1,
+            audio_port_config: None,
             binary_sha256: None,
         },
         bypassed: false,
@@ -4167,6 +4751,7 @@ fn assert_late_sidechain_pdc(
         definition: mondrian_timeline::AudioProcessorDefinitionRef::Clap {
             plugin_id: "test.mondrian.weighted_aux".into(),
             schema_version: 1,
+            audio_port_config: None,
             binary_sha256: None,
         },
         bypassed: false,
@@ -4448,6 +5033,7 @@ fn native_reference_sequence() -> (Sequence, ParameterId) {
         definition: mondrian_timeline::AudioProcessorDefinitionRef::Clap {
             plugin_id: "test.native.references".into(),
             schema_version: 1,
+            audio_port_config: None,
             binary_sha256: Some([3; 32]),
         },
         bypassed: false,
@@ -4614,15 +5200,16 @@ fn compiled_music_reference_changes_semantic_identity_without_author_revision_ch
     let mut previous = before.clone();
     let mut previous_closure = closure.clone();
     for zero in [-19, 23] {
-        sequence.audio_program.musical_time_reference =
-            Some(mondrian_core::MusicalTimeReference::new(tt(zero, 7), tt(3, 4)).unwrap());
+        sequence.audio_program.set_constant_musical_time_reference(Some(
+            mondrian_core::MusicalTimeReference::new(tt(zero, 7), tt(3, 4)).unwrap(),
+        ));
         let next = compile_audio_program(&sequence, request.clone()).unwrap();
         assert_eq!((sequence.id, sequence.revision), identity);
         assert_ne!(next, before);
         assert_ne!(next, previous);
         assert_eq!(
             next.musical_time_reference(),
-            sequence.audio_program.musical_time_reference
+            sequence.audio_program.musical_time_reference()
         );
         let next_closure =
             compile_full_audio_dependency_closure(&sequence, &[], request.clone()).unwrap();
@@ -4634,105 +5221,12 @@ fn compiled_music_reference_changes_semantic_identity_without_author_revision_ch
 }
 
 #[test]
-fn selected_nested_music_refuses_before_any_media_or_factory_in_direct_and_prepared_paths() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    struct CountFactory(AtomicUsize);
-    impl AudioProcessorResolver for CountFactory {
-        fn prepare(
-            &self,
-            request: AudioProcessorPrepareRequest<'_>,
-        ) -> Result<Arc<dyn AudioProcessorFactory>, AudioProcessorHostError> {
-            self.0.fetch_add(1, Ordering::SeqCst);
-            BuiltInAudioProcessorResolver.prepare(request)
-        }
-    }
-    fn nested(root: &mut Sequence, child: &Sequence) {
-        root.add_nested_audio_clip(
-            root.audio_tracks[0].id,
-            Clip::new_nested_sequence(child.id, tt(0, 1), tt(2, 1), None).unwrap(),
-            child.audio_program.outputs[0].id,
-        )
-        .unwrap();
-    }
-    let music = Some(mondrian_core::MusicalTimeReference::new(tt(-7, 3), tt(3, 4)).unwrap());
-    let contract = AudioRenderContract {
-        sample_rate: 2,
-        channel_layout: AudioChannelLayout::Mono,
-        max_block_frames: 4,
-        processing_mode: AudioProcessingMode::Offline,
-        processor_session_scratch_budget_bytes: 1024 * 1024,
-        public_output_lookahead_budget_frames: 1024,
-        compensation_delay_scratch_budget_bytes: 1024 * 1024,
-    };
-    for owner in 0..3 {
-        let mut root = sequence_with_audio_clip();
-        let mut child = sequence_with_audio_clip();
-        let mut grandchild = sequence_with_audio_clip();
-        nested(&mut child, &grandchild);
-        nested(&mut root, &child);
-        match owner {
-            0 => root.audio_program.musical_time_reference = music,
-            1 => child.audio_program.musical_time_reference = music,
-            _ => grandchild.audio_program.musical_time_reference = music,
-        }
-        root.audio_program
-            .track_channels
-            .get_mut(&root.audio_tracks[0].id)
-            .unwrap()
-            .strip
-            .pre_fader
-            .processors
-            .push(AudioProcessorInstance::built_in(
-                BUILTIN_GAIN_DEFINITION_ID,
-                1,
-            ));
-        let sequences = [child, grandchild];
-        let range = TimelineTimeRange::new(tt(0, 1), tt(4, 1)).unwrap();
-        let closure = compile_audio_dependency_closure(&root, &sequences, None, range).unwrap();
-        let media = RecordingResolver::default();
-        let factory = CountFactory(AtomicUsize::new(0));
-        if owner == 0 {
-            let plan = PreparedAudioPlan::prepare_with_processor_resolver(
-                Arc::clone(closure.root_program()),
-                contract,
-                AudioKernelBackend::ScalarReference,
-                &factory,
-            );
-            assert!(matches!(
-                plan,
-                Err(AudioCompileError::SemanticProjectionNotExecutableYet)
-            ));
-            assert_eq!(factory.0.load(Ordering::SeqCst), 0);
-        }
-        let direct = AudioProgramRuntime::build_with_processor_resolver(
-            &root, &sequences, &media, &factory, contract, None,
-        );
-        assert!(matches!(
-            direct,
-            Err(AudioRuntimeBuildError::Dependency(
-                AudioDependencyError::UnsupportedNestedMusicalTime
-            ))
-        ));
-        let prepared = AudioProgramRuntime::build_from_precompiled_closure_for_range_with_processor_resolver_and_resource_grant(
-            &root, &sequences, &media, &factory, contract, None, range, &closure,
-            AudioRuntimeResourceGrant::new(usize::MAX, usize::MAX, usize::MAX));
-        assert!(matches!(
-            prepared,
-            Err(AudioRuntimeBuildError::Dependency(
-                AudioDependencyError::UnsupportedNestedMusicalTime
-            ))
-        ));
-        assert!(media.resolved_assets.lock().unwrap().is_empty());
-        assert_eq!(factory.0.load(Ordering::SeqCst), 0);
-    }
-}
-
-#[test]
-fn unselected_nested_music_and_unrelated_candidates_do_not_reject_selected_none_window() {
+fn off_range_nested_music_does_not_enter_selected_dependency_closure() {
     let mut root = sequence_with_audio_clip();
     let mut child = sequence_with_audio_clip();
-    child.audio_program.musical_time_reference =
-        Some(mondrian_core::MusicalTimeReference::new(tt(-1, 1), tt(3, 4)).unwrap());
+    child.audio_program.set_constant_musical_time_reference(Some(
+        mondrian_core::MusicalTimeReference::new(tt(-1, 1), tt(3, 4)).unwrap(),
+    ));
     root.add_nested_audio_clip(
         root.audio_tracks[0].id,
         Clip::new_nested_sequence(child.id, tt(8, 1), tt(2, 1), None).unwrap(),
@@ -4740,22 +5234,11 @@ fn unselected_nested_music_and_unrelated_candidates_do_not_reject_selected_none_
     )
     .unwrap();
     let range = TimelineTimeRange::new(tt(0, 1), tt(1, 1)).unwrap();
-    let closure = compile_audio_dependency_closure(&root, &[child.clone()], None, range).unwrap();
-    assert!(closure.reject_nested_musical_reference().is_ok());
-    let mut root_program = compile_audio_program(
-        &root,
-        AudioCompileRequest::program(root.audio_program.outputs[0].id),
-    )
-    .unwrap();
-    let window = crate::dependency::DependencyWindow::from_half_open(range).unwrap();
-    crate::dependency::select_program_window(&mut root_program, window).unwrap();
-    assert!(crate::dependency::reject_nested_musical_reference(
-        &root,
-        &root_program,
-        &[child],
-        Some(window)
-    )
-    .is_ok());
+    let closure =
+        compile_audio_dependency_closure(&root, std::slice::from_ref(&child), None, range).unwrap();
+    assert!(closure.sequence_ids().contains(&root.id));
+    assert!(!closure.sequence_ids().contains(&child.id));
+    assert_eq!(closure.root_program().musical_time_reference(), None);
 }
 
 #[test]
@@ -4782,17 +5265,17 @@ fn prepared_closure_rejects_stale_root_and_descendant_music_before_media_binding
             )
             .unwrap();
             if descendant {
-                child.audio_program.musical_time_reference = old;
+                child.audio_program.set_constant_musical_time_reference(old);
             } else {
-                root.audio_program.musical_time_reference = old;
+                root.audio_program.set_constant_musical_time_reference(old);
             }
             let range = TimelineTimeRange::new(tt(0, 1), tt(2, 1)).unwrap();
             let closure =
                 compile_audio_dependency_closure(&root, &[child.clone()], None, range).unwrap();
             if descendant {
-                child.audio_program.musical_time_reference = next;
+                child.audio_program.set_constant_musical_time_reference(next);
             } else {
-                root.audio_program.musical_time_reference = next;
+                root.audio_program.set_constant_musical_time_reference(next);
             }
             let media = RecordingResolver::default();
             let expected = if descendant { child.id } else { root.id };
@@ -4869,7 +5352,7 @@ fn selected_vst3_music_reaches_sole_prepare_with_exact_reference_and_no_note() {
         Some(MusicalTimeReference::new(tt(-9, 7), tt(3, 4)).unwrap()),
     ] {
         let mut sequence = sequence_with_audio_clip();
-        sequence.audio_program.musical_time_reference = reference;
+        sequence.audio_program.set_constant_musical_time_reference(reference);
         let track_id = sequence.audio_tracks[0].id;
         let processor = AudioProcessorInstance {
             id: mondrian_core::AudioProcessorInstanceId::new(),
@@ -4961,6 +5444,11 @@ fn selected_vst3_music_reaches_sole_prepare_with_exact_reference_and_no_note() {
             key: 60,
             on_velocity: 0.5,
             off_velocity: 0.5,
+            initial_pressure: None,
+            pressure_points: None,
+            initial_tuning: None,
+            parameter_modulations: None,
+            tuning_points: None,
         });
         let nonempty = Arc::new(
             compile_audio_program(
@@ -5082,6 +5570,7 @@ mod vst3_note_entry_controls {
         fail_entry: bool,
         fail_entry_at: Option<AudioProcessorInstanceId>,
         upstream_latency: usize,
+        note_records: usize,
     }
     struct Factory {
         probe: Arc<Mutex<Probe>>,
@@ -5090,6 +5579,7 @@ mod vst3_note_entry_controls {
         parameters: usize,
         fail_entry: bool,
         latency: usize,
+        note_records: usize,
     }
     struct Processor {
         probe: Arc<Mutex<Probe>>,
@@ -5103,10 +5593,14 @@ mod vst3_note_entry_controls {
             NonZeroU64::new(serial).unwrap(),
         )
     }
-    fn note_contract() -> AudioProcessorNoteInputContract {
+    fn note_contract(note_records: usize) -> AudioProcessorNoteInputContract {
         AudioProcessorNoteInputContract {
-            completion: AudioNoteCompletionPolicy::SuccessfulOffBlock,
             ports: vec![AudioProcessorNoteInputPort {
+                completion: AudioNoteCompletionPolicy::SuccessfulOffBlock,
+                supports_pressure: false,
+                supports_choke: false,
+                channel_input: crate::AudioChannelInput::Unsupported,
+                tuning_channels: 0,
                 channel_count: 16,
                 port_key: KEY.to_owned(),
                 native_id: 0,
@@ -5115,7 +5609,7 @@ mod vst3_note_entry_controls {
             limits: AudioNoteExecutionLimits {
                 input_events: 2,
                 output_ends: 0,
-                retained_records: 1,
+                retained_records: note_records,
                 live_voices: 0,
             },
         }
@@ -5141,6 +5635,7 @@ mod vst3_note_entry_controls {
                     self.upstream_latency
                 },
                 parameters: request.parameters().len(),
+                note_records: self.note_records,
                 fail_entry: self.fail_entry
                     || self.fail_entry_at == Some(request.occurrence().instance_id),
             }))
@@ -5160,7 +5655,7 @@ mod vst3_note_entry_controls {
         }
         fn note_input_contract(&self) -> AudioProcessorNoteInputContract {
             if self.notes {
-                note_contract()
+                note_contract(self.note_records)
             } else {
                 Default::default()
             }
@@ -5238,7 +5733,9 @@ mod vst3_note_entry_controls {
             assert_eq!(parameters.lane_count(), self.parameters);
             let mut probe = self.probe.lock().unwrap();
             probe.calls.push(Call::Process(context.request().start_sample));
-            probe.events.extend_from_slice(audio.note_events());
+            probe
+                .events
+                .extend(audio.performance_events().iter().map(|event| event.note().unwrap()));
             for (frame, sample) in audio.main_interleaved().iter_mut().enumerate() {
                 *sample = (context.request().start_sample + frame as i64 + 1) as f32;
             }
@@ -5270,6 +5767,7 @@ mod vst3_note_entry_controls {
             AudioProcessorDefinitionRef::Clap {
                 plugin_id: "owned.clap.note-entry".into(),
                 schema_version: 1,
+                audio_port_config: None,
                 binary_sha256: Some([8; 32]),
             }
         };
@@ -5307,6 +5805,11 @@ mod vst3_note_entry_controls {
                         key: 60,
                         on_velocity: 0.5,
                         off_velocity: 0.25,
+                        initial_pressure: None,
+                        pressure_points: None,
+                        initial_tuning: None,
+                        parameter_modulations: None,
+                        tuning_points: None,
                     })
                     .collect::<Vec<_>>(),
             ),
@@ -5316,8 +5819,9 @@ mod vst3_note_entry_controls {
     fn sequence() -> Sequence {
         let mut sequence = Sequence::new("owned VST3 canonical entry");
         sequence.settings.audio_channel_layout = AudioChannelLayout::Mono;
-        sequence.audio_program.musical_time_reference =
-            Some(MusicalTimeReference::new(tt(-3, 8), tt(1, 2)).unwrap());
+        sequence.audio_program.set_constant_musical_time_reference(Some(
+            MusicalTimeReference::new(tt(-3, 8), tt(1, 2)).unwrap(),
+        ));
         append_target(&mut sequence, true);
         sequence
     }
@@ -5335,6 +5839,7 @@ mod vst3_note_entry_controls {
                 fail_entry,
                 fail_entry_at: None,
                 upstream_latency: 0,
+                note_records: 1,
             },
             contract(),
             None,
@@ -5408,6 +5913,7 @@ mod vst3_note_entry_controls {
                 fail_entry: false,
                 fail_entry_at: None,
                 upstream_latency: 0,
+                note_records: 1,
             };
             let media = RecordingResolver::default();
             let result = AudioProgramRuntime::build_with_processor_resolver(
@@ -5449,6 +5955,7 @@ mod vst3_note_entry_controls {
                 fail_entry: false,
                 fail_entry_at: None,
                 upstream_latency: 0,
+                note_records: 1,
             },
         )
         .err()
@@ -5510,6 +6017,100 @@ mod vst3_note_entry_controls {
     }
 
     #[test]
+    fn frozen_root_note_windows_match_direct_events_pcm_and_completed_accounting() {
+        for vst3 in [false, true] {
+            let mut sequence = Sequence::new("frozen root Note entry");
+            sequence.settings.audio_channel_layout = contract().channel_layout;
+            sequence.audio_program.set_constant_musical_time_reference(Some(
+                MusicalTimeReference::new(tt(-3, 8), tt(1, 2)).unwrap(),
+            ));
+            append_target(&mut sequence, vst3);
+            for start in [-1, 1] {
+                let range = TimelineTimeRange::new(tt(start, 8), tt(5, 8)).unwrap();
+                let closure =
+                    compile_audio_dependency_closure(&sequence, &[], None, range).unwrap();
+                let original = Arc::clone(closure.root_program());
+                let direct_probe = Arc::new(Mutex::new(Probe::default()));
+                let cached_probe = Arc::new(Mutex::new(Probe::default()));
+                let direct = build(&sequence, &direct_probe, false).unwrap();
+                let footprint = direct.resource_footprint();
+                let (cached, requests, owners) = crate::compiler::observe_note_materialization(
+                    || {
+                        AudioProgramRuntime::build_from_precompiled_closure_for_range_with_processor_resolver_and_resource_grant(
+                        &sequence, &[], &RecordingResolver::default(), &Resolver {
+                            probe: Arc::clone(&cached_probe), fail_entry: false,
+                            fail_entry_at: None, upstream_latency: 0,
+                            note_records: 1,
+                        }, contract(), None, range, &closure,
+                        AudioRuntimeResourceGrant::new(1, 64 * 1024 * 1024, 64 * 1024 * 1024),
+                    ).unwrap()
+                    },
+                );
+                assert_eq!(
+                    (requests, owners),
+                    (0, 0),
+                    "frozen Notes must not be recompiled"
+                );
+                assert!(Arc::ptr_eq(closure.root_program(), &original));
+                assert_eq!(
+                    cached.resource_footprint(),
+                    footprint,
+                    "one completed Session charge must replace the prospective charge"
+                );
+                assert_eq!(footprint.runtime_occurrences, 1);
+                let render = |mut runtime: AudioProgramRuntime| {
+                    let (_source, _claim) = install(&mut runtime);
+                    runtime.enter_state(entry(1, start)).unwrap();
+                    let mut result = Vec::new();
+                    for sample in start..5 {
+                        let mut pcm = [f32::NAN];
+                        runtime
+                            .render_into(
+                                AudioRenderRequest {
+                                    transport_activity: None,
+                                    start_sample: sample,
+                                    frames: 1,
+                                },
+                                &mut pcm,
+                            )
+                            .unwrap();
+                        assert!(pcm[0].is_finite());
+                        result.push(pcm[0]);
+                    }
+                    result
+                };
+                let reference = render(direct);
+                let actual = render(cached);
+                assert_eq!(actual, reference);
+                assert!(actual.iter().any(|sample| *sample != 0.0));
+                let direct = direct_probe.lock().unwrap();
+                let cached = cached_probe.lock().unwrap();
+                assert_eq!(cached.events, direct.events);
+                assert_eq!(cached.events.len(), 4);
+                assert_eq!((cached.prepares, cached.creates), (1, 1));
+                assert_eq!(cached.calls, direct.calls);
+                assert_eq!(
+                    cached.events[0].payload.edge_kind().unwrap(),
+                    AudioNoteEventKind::On
+                );
+                assert_eq!(
+                    cached.events[1].payload.edge_kind().unwrap(),
+                    AudioNoteEventKind::Off
+                );
+                assert_eq!(
+                    cached.events[0].native_note_id,
+                    cached.events[1].native_note_id
+                );
+                assert_ne!(
+                    cached.events[0].native_note_id,
+                    cached.events[2].native_note_id
+                );
+                assert_eq!(cached.events[0].sample_offset, 0);
+            }
+        }
+    }
+
+    #[test]
     fn vst3_note_first_nonzero_entry_chases_only_the_known_cold_batch() {
         let sequence = sequence();
         let probe = Arc::new(Mutex::new(Probe::default()));
@@ -5545,16 +6146,157 @@ mod vst3_note_entry_controls {
             (AudioNoteEventKind::Off, 1, 0.25),
         ]) {
             assert_eq!(
-                (event.sample_offset, event.kind, event.native_note_id),
+                (
+                    event.sample_offset,
+                    event.payload.edge_kind().unwrap(),
+                    event.native_note_id
+                ),
                 (0, kind, id)
             );
             assert_eq!((event.channel, event.key, event.port_index), (15, 60, 0));
-            assert_eq!(event.velocity.to_bits(), velocity.to_bits());
+            assert_eq!(event.payload.value().to_bits(), velocity.to_bits());
         }
         assert_eq!(
             source.current_claim().unwrap().unwrap().generation(),
             claim.generation()
         );
+    }
+
+    #[test]
+    fn compensated_note_seam_is_preflighted_before_processing_the_first_sample() {
+        use mondrian_core::{AudioSampleLoop, AudioSampleRate};
+
+        let mut sequence = sequence();
+        let lane = &mut sequence.audio_program.note_lanes[0];
+        lane.notes = AuthoringList::from(vec![AudioNote {
+            id: AudioNoteId::new(),
+            start: tt(0, 8),
+            end: tt(6, 8),
+            channel: 15,
+            key: 60,
+            on_velocity: 0.5,
+            off_velocity: 0.25,
+            initial_pressure: None,
+            pressure_points: None,
+            initial_tuning: None,
+            parameter_modulations: None,
+            tuning_points: None,
+        }]);
+        let track = lane.target.track_id;
+        let rack = &mut sequence
+            .audio_program
+            .track_channels
+            .get_mut(&track)
+            .unwrap()
+            .strip
+            .pre_fader
+            .processors;
+        let mut upstream = rack[0].clone();
+        upstream.id = AudioProcessorInstanceId::new();
+        rack.insert(0, upstream);
+        let contract = AudioRenderContract { max_block_frames: 6, ..contract() };
+        let range = AudioSampleLoop::from_timeline(
+            TimelineTimeRange::new(tt(1, 8), tt(3, 8)).unwrap(),
+            AudioSampleRate::new(contract.sample_rate).unwrap(),
+        )
+        .unwrap();
+
+        for note_records in [1, 2] {
+            let probe = Arc::new(Mutex::new(Probe::default()));
+            let mut runtime =
+                AudioProgramRuntime::build_with_processor_resolver_and_resource_grant(
+                    &sequence,
+                    &[],
+                    &RecordingResolver::default(),
+                    &Resolver {
+                        probe: Arc::clone(&probe),
+                        fail_entry: false,
+                        fail_entry_at: None,
+                        upstream_latency: 2,
+                        note_records,
+                    },
+                    contract,
+                    None,
+                    AudioRuntimeResourceGrant::new(1, 64 * 1024 * 1024, 64 * 1024 * 1024),
+                )
+                .unwrap();
+            let (_source, _claim) = install(&mut runtime);
+            runtime.enter_state(entry(1, 0)).unwrap();
+            let before = probe.lock().unwrap().clone();
+            let before_cursors = cursors(&runtime);
+            let mut pcm = [91.0; 6];
+            let cancellation = ExecutionCancellationToken::new();
+            let result = runtime.render_into_admitted_cancellable(
+                AudioRenderRequest {
+                    start_sample: 0,
+                    frames: pcm.len(),
+                    transport_activity: None,
+                },
+                &mut pcm,
+                &cancellation,
+                Some(range),
+            );
+            if note_records == 1 {
+                assert!(
+                    matches!(
+                        result,
+                        Err(AudioExecutionError::ProcessorHost(
+                            AudioProcessorHostError::NoteExecutionRefused(
+                                "retained Note record capacity"
+                            )
+                        ))
+                    ),
+                    "{result:?}"
+                );
+                assert_eq!(pcm, [91.0; 6]);
+                assert_eq!(*probe.lock().unwrap(), before);
+                assert_eq!(cursors(&runtime), before_cursors);
+                assert_eq!(runtime.latest_meter_frame().block_serial, 0);
+            } else {
+                result.unwrap();
+                assert_eq!(pcm, [1.0, 2.0, 3.0, 4.0, 2.0, 3.0]);
+                let mut next = [0.0; 4];
+                runtime
+                    .render_into_admitted_cancellable(
+                        AudioRenderRequest {
+                            start_sample: 6,
+                            frames: next.len(),
+                            transport_activity: None,
+                        },
+                        &mut next,
+                        &cancellation,
+                        Some(range),
+                    )
+                    .unwrap();
+                assert_eq!(next, [4.0, 2.0, 3.0, 4.0]);
+                let after = probe.lock().unwrap();
+                let delivered = after
+                    .events
+                    .iter()
+                    .map(|event| {
+                        (
+                            event.payload.edge_kind().unwrap(),
+                            event.native_note_id,
+                            event.sample_offset,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    delivered,
+                    [
+                        (AudioNoteEventKind::On, 0, 0),
+                        (AudioNoteEventKind::Off, 0, 0),
+                        (AudioNoteEventKind::On, 1, 0),
+                        (AudioNoteEventKind::Off, 1, 0),
+                        (AudioNoteEventKind::On, 2, 0),
+                    ]
+                );
+                assert!(!after.calls[before.calls.len()..]
+                    .iter()
+                    .any(|call| matches!(call, Call::Enter(_))));
+                assert_eq!(runtime.latest_meter_frame().block_serial, 2);
+            }
+        }
     }
 
     #[test]
@@ -5582,6 +6324,7 @@ mod vst3_note_entry_controls {
                 fail_entry: false,
                 fail_entry_at: None,
                 upstream_latency: 3,
+                note_records: 1,
             },
             contract(),
             None,
@@ -5721,7 +6464,10 @@ mod vst3_note_entry_controls {
             let events = &probe.lock().unwrap().events;
             assert_eq!(events.len(), 4);
             assert_eq!(
-                events.iter().map(|e| (e.kind, e.native_note_id)).collect::<Vec<_>>(),
+                events
+                    .iter()
+                    .map(|e| (e.payload.edge_kind().unwrap(), e.native_note_id))
+                    .collect::<Vec<_>>(),
                 vec![
                     (AudioNoteEventKind::On, 0),
                     (AudioNoteEventKind::Off, 0),
@@ -5786,6 +6532,7 @@ mod vst3_note_entry_controls {
                 fail_entry: false,
                 fail_entry_at: Some(second),
                 upstream_latency: 0,
+                note_records: 1,
             },
             contract(),
             None,

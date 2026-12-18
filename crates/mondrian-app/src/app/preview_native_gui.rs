@@ -6,7 +6,7 @@
 //! Question service. Existing work cancellation remains independently owned.
 
 use super::preview_processor_feedback::{PreviewProcessorFeedbackScope, PreviewProcessorWorkKey};
-use mondrian_editor_state::NativeVisualAuthorView;
+use mondrian_editor_state::{AuthoringSession, NativeVisualAuthorView};
 use mondrian_effects::{
     EffectFloatProcessorPreparation, EffectProcessorGuiState, EffectProcessorQuestionReceipt,
     EffectProcessorQuestionReply, EffectProcessorQuestionService, EffectProcessorQuestionState,
@@ -407,7 +407,7 @@ impl PreviewNativeGuiWork {
         })
     }
     fn admits(&self, preparation: EffectFloatProcessorPreparation) -> bool {
-        self.is_current() && preparation.effect_id == self.view.effect_id()
+        self.is_current() && preparation.occurrence_id == self.view.effect_id().into()
     }
     /// Single existing task result channel callback must return false on full
     /// or disconnected. A service that could not post returns Failed immediately.
@@ -774,6 +774,56 @@ impl PreviewNativeGuiRegistry {
     pub(crate) fn revision(&self) -> u64 {
         self.revision.current()
     }
+    /// Refresh only the controls already owned by the real Inspector. The
+    /// widget tree still owns registration and section presence.
+    pub(crate) fn refresh_author_views(&self, session: Option<&AuthoringSession>) {
+        let Ok(controllers) = self.controllers.lock() else {
+            return;
+        };
+        let scope = session.and_then(|session| {
+            Some((
+                session.session_id(),
+                session.author_generation(),
+                session.active_sequence()?.id,
+            ))
+        });
+        for controller in controllers.iter() {
+            let current = {
+                let Ok(state) = controller.lifetime.state.lock() else {
+                    continue;
+                };
+                let view = &state.view;
+                if !state.open
+                    || scope
+                        == Some((
+                            view.session_id(),
+                            view.author_generation(),
+                            view.sequence_id(),
+                        ))
+                {
+                    continue;
+                }
+                view.clone()
+            };
+            let Some(session) =
+                session.filter(|session| session.session_id() == current.session_id())
+            else {
+                controller.close();
+                continue;
+            };
+            match session.native_visual_author_view(
+                current.sequence_id(),
+                current.clip_id(),
+                current.effect_id(),
+            ) {
+                Ok(next) if same_address(&current, &next) => {
+                    controller.update_view(next);
+                }
+                _ => controller.close(),
+            }
+        }
+    }
+
     pub(crate) fn reconcile_views(&self, views: &[NativeVisualAuthorView]) {
         let Ok(mut controllers) = self.controllers.lock() else {
             return;
@@ -817,6 +867,24 @@ impl PreviewNativeGuiRegistry {
             .find(|controller| controller.current_view().as_ref() == Some(view))
             .map(Arc::clone)
     }
+    pub(crate) fn owns_open_editor(
+        &self,
+        view: &NativeVisualAuthorView,
+        owner: mondrian_core::EffectProcessorOwnerId,
+    ) -> bool {
+        let Some(controller) = self.controller(view) else {
+            return false;
+        };
+        controller.lifetime.state.lock().is_ok_and(|state| {
+            gui_present(&state)
+                && state.view == *view
+                && state
+                    .action_binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.view == *view && binding.owner == owner)
+        })
+    }
+
     pub(crate) fn set_panel_active(&self, active: bool) {
         if let Ok(controllers) = self.controllers.lock() {
             for controller in controllers.iter() {
@@ -947,6 +1015,7 @@ pub(crate) mod question_contract_tests {
         _directory: tempfile::TempDir,
         pub(crate) session: mondrian_editor_state::AuthoringSession,
         pub(crate) controller: Arc<PreviewNativeGuiController>,
+        registry: PreviewNativeGuiRegistry,
         pub(crate) presence: Option<NativeVisualGuiSectionPresence>,
         pub(crate) preparation: EffectFloatProcessorPreparation,
         pub(crate) receipt: mondrian_effects::EffectProcessorLiveQuestion,
@@ -1003,9 +1072,9 @@ pub(crate) mod question_contract_tests {
         let view = session
             .native_visual_author_view(sequence_id, clip_id, effect_id)
             .expect("issued view");
-        let controller = Arc::new(
-            PreviewNativeGuiController::open(view.clone(), Arc::default()).expect("GUI projection"),
-        );
+        let registry = PreviewNativeGuiRegistry::default();
+        registry.reconcile_views(std::slice::from_ref(&view));
+        let controller = registry.controller(&view).expect("GUI projection");
         controller.set_panel_active(true);
         let presence = controller.section_presence().expect("actual section guard");
         let scope = PreviewProcessorFeedbackScope { key: Some(PreviewProcessorWorkKey::Visual(
@@ -1036,7 +1105,7 @@ pub(crate) mod question_contract_tests {
             .expect("bounded current GUI service");
         let preparation = EffectFloatProcessorPreparation {
             input_role: mondrian_effects::EffectFloatProcessorInputRole::SingleImage,
-            effect_id,
+            occurrence_id: effect_id.into(),
             width: 1,
             height: 1,
             format: mondrian_effects::EffectValueFormat::new(
@@ -1071,6 +1140,7 @@ pub(crate) mod question_contract_tests {
             _directory: directory,
             session,
             controller,
+            registry,
             presence: Some(presence),
             preparation,
             receipt,
@@ -1135,10 +1205,10 @@ pub(crate) mod question_contract_tests {
         drop(service);
         fixture.controller.set_panel_active(false);
         let receipt = mondrian_effects::EffectProcessorFeedbackReceipt {
-            effect_id: fixture.preparation.effect_id,
             preparation: fixture.preparation,
             provider_revision: 7,
             retention: mondrian_effects::EffectProcessorRetention::Retained,
+            frame_output: mondrian_effects::EffectProcessorFrameOutput::Diagnostic,
             feedback: mondrian_effects::EffectProcessorFeedback {
                 owner: fixture.receipt.owner,
                 origin: mondrian_effects::EffectProcessorExecutionOrigin::InProcess,
@@ -1161,8 +1231,15 @@ pub(crate) mod question_contract_tests {
         assert_eq!(delivery.action, action);
         assert!(fixture.session.native_visual_author_view_is_current(&delivery.view));
         let mut foreign = action.clone();
-        foreign.receipt.preparation.effect_id = mondrian_core::EffectId::new();
+        foreign.receipt.preparation.occurrence_id = mondrian_core::EffectId::new().into();
         assert!(!presence.upgrade().expect("lifetime").observe_action(foreign));
+        let mut foreign_kind = action.clone();
+        foreign_kind.receipt.preparation.occurrence_id =
+            mondrian_core::VideoTransitionId(delivery.view.effect_id().0).into();
+        assert!(
+            !presence.upgrade().expect("lifetime").observe_action(foreign_kind),
+            "equal UUID payload cannot bind Transition feedback to an Effect editor"
+        );
         assert!(!fixture.session.history().can_undo());
         let clip_id = delivery.view.clip_id();
         let effect_id = delivery.view.effect_id();
@@ -1191,7 +1268,16 @@ pub(crate) mod question_contract_tests {
             .session
             .native_visual_author_view(delivery.view.sequence_id(), clip_id, effect_id)
             .expect("new current address from the same Session");
-        assert!(fixture.controller.update_view(next));
+        let stale_revision = fixture.registry.revision();
+        fixture.registry.refresh_author_views(Some(&fixture.session));
+        let current_revision = fixture.registry.revision();
+        assert_ne!(current_revision, stale_revision);
+        assert!(Arc::ptr_eq(
+            &fixture.controller,
+            &fixture.registry.controller(&next).expect("current control before rebuild"),
+        ));
+        fixture.registry.reconcile_views(&[next]);
+        assert_eq!(fixture.registry.revision(), current_revision);
         assert!(
             !presence.upgrade().expect("same GUI metadata lifetime").observe_action(action),
             "prior binding cannot publish after actual author replacement"

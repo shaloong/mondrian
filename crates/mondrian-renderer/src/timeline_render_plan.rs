@@ -10,7 +10,7 @@ use mondrian_core::{
 use mondrian_effects::{CompiledEffectGraph, EffectExecutionSession};
 use std::sync::Arc;
 
-use crate::prepared_visual_program::PreparedVisualProgram;
+use crate::prepared_visual_program::{PreparedVisualProgram, TimelineRegisteredTransitionPlan};
 
 /// Why a sequence is being evaluated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,6 +247,8 @@ pub struct TimelineGradePlan {
 pub struct TimelineSolidColorPlan {
     /// Exact prepared placement and endpoint identity.
     pub placement: TimelineClipExecutionRef,
+    /// Authored constant input, or unobservable clear staging when the frozen
+    /// graph has no Source edge. The placement still names its original Clip.
     pub color: Color,
     pub opacity: f32,
     pub blend_mode: BlendMode,
@@ -289,6 +291,17 @@ pub struct TimelineNestedSequencePlan {
     pub frame_seed: i64,
 }
 
+impl TimelineNestedSequencePlan {
+    /// Raw child production, independently of this Clip's effects and placement.
+    pub fn temporal_source(&self) -> crate::TimelineTemporalSource {
+        crate::TimelineTemporalSource::NestedSequence {
+            sequence_id: self.sequence_id,
+            source_sample: self.source_sample,
+            color_processing: self.color_processing,
+        }
+    }
+}
+
 /// One renderable endpoint of a two-input visual Transition.
 #[derive(Debug, Clone)]
 pub enum TimelineTransitionInputPlan {
@@ -314,8 +327,9 @@ pub struct TimelineCrossDissolvePlan {
     pub left: TimelineTransitionInputPlan,
     /// Later editorial endpoint after Clip-local evaluation.
     pub right: TimelineTransitionInputPlan,
-    /// Normalized coefficient derived from exact author time.
-    pub progress: f32,
+    /// Double coefficient derived from exact author time. Only built-in
+    /// Float32 kernel lowering may narrow it; plugin adapters retain Double.
+    pub progress: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -327,6 +341,8 @@ pub enum TimelineRenderPlanElement {
     NestedSequence(TimelineNestedSequencePlan),
     /// A two-input operation occupying one position in the Track stack.
     CrossDissolve(Box<TimelineCrossDissolvePlan>),
+    /// Registered two-input operation; endpoints are materialized only on demand.
+    RegisteredTransition(Box<TimelineRegisteredTransitionPlan>),
     /// Explicit full-composite grade; never masquerades as a Clip placement.
     TimelineGrade(TimelineGradePlan),
 }
@@ -415,7 +431,8 @@ pub(crate) fn collect_timeline_color_diagnostics_with_display_view(
             | TimelineRenderPlanElement::TimelineGrade(_)
             | TimelineRenderPlanElement::SolidColor(_)
             | TimelineRenderPlanElement::BasicTitle(_)
-            | TimelineRenderPlanElement::NestedSequence(_) => {}
+            | TimelineRenderPlanElement::NestedSequence(_)
+            | TimelineRenderPlanElement::RegisteredTransition(_) => {}
         }
         diagnostics
     })
@@ -488,8 +505,272 @@ pub fn evaluate_prepared_visual_program_with_session(
     evaluate_timeline_render_plan_with_effects(program.schedule(), request, &mut effects)
 }
 
+/// Plan one admitted Transition's exact input through its original frozen
+/// endpoint, including Clip processing, pose, opacity and source mapping.
+///
+/// `sequence_time` is in the owning Sequence's domain. It may lie outside the
+/// current Transition interval: temporal reads must retain the selected side,
+/// not resolve whichever Transition happens to be active at that other time.
+/// The caller retains the same execution Session. Pixel materialization and
+/// composition over the correct incoming backdrop remain the existing
+/// compositor's responsibility; this does not admit an unavailable Transition.
+/// `grid` retains the caller's Sequence frame or field grid, including seeds
+/// for exact and off-grid temporal requests. Requested time may be negative.
+pub fn evaluate_prepared_transition_endpoint(
+    program: &PreparedVisualProgram,
+    placement: TimelineClipExecutionRef,
+    sequence_time: TimelineTime,
+    grid: Rational,
+    session: &mut EffectExecutionSession,
+) -> Result<TimelineTransitionInputPlan> {
+    evaluate_prepared_transition_endpoint_with_effects(
+        program,
+        placement,
+        sequence_time,
+        grid,
+        &mut SessionPreparedClipEffectResolver { program, session },
+    )
+}
+
+/// The same canonical endpoint compiler while the enclosing invocation owns
+/// the processor bank. It evaluates immutable author state without constructing
+/// another Session or retaining a second topology cache.
+pub fn evaluate_prepared_transition_endpoint_uncached(
+    program: &PreparedVisualProgram,
+    placement: TimelineClipExecutionRef,
+    sequence_time: TimelineTime,
+    grid: Rational,
+) -> Result<TimelineTransitionInputPlan> {
+    evaluate_prepared_transition_endpoint_with_effects(
+        program,
+        placement,
+        sequence_time,
+        grid,
+        &mut PreparedClipEffectResolver { program },
+    )
+}
+
+fn evaluate_prepared_transition_endpoint_with_effects(
+    program: &PreparedVisualProgram,
+    placement: TimelineClipExecutionRef,
+    sequence_time: TimelineTime,
+    grid: Rational,
+    effects: &mut dyn ClipEffectResolver,
+) -> Result<TimelineTransitionInputPlan> {
+    let clip = validate_transition_endpoint_position(program, placement, sequence_time, grid)?;
+    compile_transition_input(
+        clip,
+        placement.endpoint,
+        program.schedule(),
+        crate::prepared_visual_program::visual_frame_seed(sequence_time, grid),
+        &mut TimelineEvaluationDiagnostics::default(),
+        effects,
+    )
+}
+
+fn validate_transition_endpoint_position(
+    program: &PreparedVisualProgram,
+    placement: TimelineClipExecutionRef,
+    sequence_time: TimelineTime,
+    grid: Rational,
+) -> Result<FlatActiveClip> {
+    let transition_id = match placement.endpoint {
+        TimelineClipEndpointContext::TransitionLeft { transition_id }
+        | TimelineClipEndpointContext::TransitionRight { transition_id } => transition_id,
+        TimelineClipEndpointContext::Ordinary => {
+            return Err(MondrianError::WorkflowStepFailed {
+                step_id: "compile_video_transition_input".to_owned(),
+                reason: "Transition input requires an exact endpoint reference".to_owned(),
+            });
+        }
+    };
+    let source = program.schedule();
+    // Validate the grid through the ordinary evaluator without imposing its
+    // nonnegative current-frame restriction on historical endpoint requests.
+    validate_timeline_evaluation_position(source, FramePosition::new(0, grid))?;
+    let clip = source.clip_at_sequence_time(placement, sequence_time)?;
+    program.ensure_transition_input_definition_ready(transition_id)?;
+    Ok(clip)
+}
+
+/// Compile one complete Transition input using the original visual compiler.
+///
+/// Elements are ordered incoming lower Tracks followed by the selected original
+/// endpoint. Feed them through the ordinary source resolution and compositor,
+/// on the same execution Session and resource grant. They are an input subplan,
+/// not a complete Timeline frame: the consumer Track, higher Tracks and final
+/// Sequence grade are excluded. Exact off-grid and negative historical times
+/// remain legal; materialization and simultaneous backing admission are still
+/// the caller's responsibility.
+pub fn evaluate_prepared_transition_input_elements(
+    program: &PreparedVisualProgram,
+    placement: TimelineClipExecutionRef,
+    sequence_time: TimelineTime,
+    grid: Rational,
+    session: &mut EffectExecutionSession,
+) -> Result<Vec<TimelineRenderPlanElement>> {
+    evaluate_prepared_transition_input_elements_with_effects(
+        program,
+        placement,
+        sequence_time,
+        grid,
+        &mut SessionPreparedClipEffectResolver { program, session },
+    )
+}
+
+/// Compile the same complete input while an enclosing invocation already owns
+/// the mutable processor bank. Uses the original immutable program and compiler;
+/// it does not create a Session or retain dynamic topology. Original frame
+/// authority, source resolution and pixel admission remain the caller's job.
+pub fn evaluate_prepared_transition_input_elements_uncached(
+    program: &PreparedVisualProgram,
+    placement: TimelineClipExecutionRef,
+    sequence_time: TimelineTime,
+    grid: Rational,
+) -> Result<Vec<TimelineRenderPlanElement>> {
+    evaluate_prepared_transition_input_elements_with_effects(
+        program,
+        placement,
+        sequence_time,
+        grid,
+        &mut PreparedClipEffectResolver { program },
+    )
+}
+
+/// Compile only the original lower-Track prefix for a Transition input at an
+/// exact historical time. Endpoint FX are not lowered or run by this request.
+/// Frozen source materialization and the original job/bank remain the caller's.
+pub fn evaluate_prepared_transition_backdrop_elements_uncached(
+    program: &PreparedVisualProgram,
+    placement: TimelineClipExecutionRef,
+    sequence_time: TimelineTime,
+    grid: Rational,
+) -> Result<Vec<TimelineRenderPlanElement>> {
+    validate_timeline_evaluation_position(program.schedule(), FramePosition::new(0, grid))?;
+    let transition_id = match placement.endpoint {
+        TimelineClipEndpointContext::TransitionLeft { transition_id }
+        | TimelineClipEndpointContext::TransitionRight { transition_id } => transition_id,
+        TimelineClipEndpointContext::Ordinary => {
+            return Err(MondrianError::WorkflowStepFailed {
+                step_id: "compile_video_transition_input".into(),
+                reason: "Transition backdrop requires its original boundary".into(),
+            })
+        }
+    };
+    program.ensure_transition_input_definition_ready(transition_id)?;
+    compile_transition_backdrop(
+        program,
+        placement,
+        sequence_time,
+        grid,
+        &mut PreparedClipEffectResolver { program },
+    )
+}
+
+/// Compile the original named occurrence's common lower stack without selecting
+/// or evaluating either endpoint. Historical requests retain this boundary even
+/// if another Transition is active on its Track at the requested Sequence time.
+pub fn evaluate_prepared_registered_transition_backdrop_uncached(
+    program: &PreparedVisualProgram,
+    binding: &mondrian_effects::EffectProcessorNamedInputBinding,
+    sequence_time: TimelineTime,
+    grid: Rational,
+) -> Result<Vec<TimelineRenderPlanElement>> {
+    let id = program.validate_transition_input_binding(binding)?;
+    validate_timeline_evaluation_position(program.schedule(), FramePosition::new(0, grid))?;
+    compile_visual_items(
+        program.schedule().flat_visual_items_below_transition_at(id, sequence_time)?,
+        program.schedule(),
+        sequence_time,
+        crate::prepared_visual_program::visual_frame_seed(sequence_time, grid),
+        &mut TimelineEvaluationDiagnostics::default(),
+        &mut PreparedClipEffectResolver { program },
+    )
+}
+
+pub(crate) fn compile_prepared_adjustment_backdrop(
+    program: &PreparedVisualProgram,
+    placement: TimelineClipExecutionRef,
+    sequence_time: TimelineTime,
+    grid: Rational,
+) -> Result<Vec<TimelineRenderPlanElement>> {
+    let schedule = program.schedule();
+    validate_timeline_evaluation_position(schedule, FramePosition::new(0, grid))?;
+    compile_visual_items(
+        schedule.flat_visual_items_before_adjustment_at(placement, sequence_time)?,
+        schedule,
+        sequence_time,
+        crate::prepared_visual_program::visual_frame_seed(sequence_time, grid),
+        &mut TimelineEvaluationDiagnostics::default(),
+        &mut PreparedClipEffectResolver { program },
+    )
+}
+
+fn compile_transition_backdrop(
+    program: &PreparedVisualProgram,
+    placement: TimelineClipExecutionRef,
+    sequence_time: TimelineTime,
+    grid: Rational,
+    effects: &mut dyn ClipEffectResolver,
+) -> Result<Vec<TimelineRenderPlanElement>> {
+    let source = program.schedule();
+    compile_visual_items(
+        source.flat_visual_items_below_clip_at(placement, sequence_time)?,
+        source,
+        sequence_time,
+        crate::prepared_visual_program::visual_frame_seed(sequence_time, grid),
+        &mut TimelineEvaluationDiagnostics::default(),
+        effects,
+    )
+}
+
+fn evaluate_prepared_transition_input_elements_with_effects(
+    program: &PreparedVisualProgram,
+    placement: TimelineClipExecutionRef,
+    sequence_time: TimelineTime,
+    grid: Rational,
+    effects: &mut dyn ClipEffectResolver,
+) -> Result<Vec<TimelineRenderPlanElement>> {
+    // Reuse the parent/side/grid admission before planning any dependency.
+    let endpoint = evaluate_prepared_transition_endpoint_with_effects(
+        program,
+        placement,
+        sequence_time,
+        grid,
+        effects,
+    )?;
+    let mut elements =
+        compile_transition_backdrop(program, placement, sequence_time, grid, effects)?;
+    let endpoint = match endpoint {
+        TimelineTransitionInputPlan::Transparent => None,
+        TimelineTransitionInputPlan::Media(plan) => Some(TimelineRenderPlanElement::Media(plan)),
+        TimelineTransitionInputPlan::SolidColor(plan) => {
+            Some(TimelineRenderPlanElement::SolidColor(plan))
+        }
+        TimelineTransitionInputPlan::BasicTitle(plan) => {
+            Some(TimelineRenderPlanElement::BasicTitle(plan))
+        }
+        TimelineTransitionInputPlan::NestedSequence(plan) => {
+            Some(TimelineRenderPlanElement::NestedSequence(plan))
+        }
+    };
+    if let Some(endpoint) = endpoint {
+        elements.push(endpoint);
+    }
+    Ok(elements)
+}
+
 trait ClipEffectResolver {
     fn evaluate(&mut self, clip: &FlatActiveClip) -> Result<Arc<CompiledEffectGraph>>;
+
+    fn requires_source_image(
+        &self,
+        placement: TimelineClipExecutionRef,
+        graph: &CompiledEffectGraph,
+    ) -> Result<bool> {
+        let _ = placement;
+        Ok(graph.requires_source_image())
+    }
 
     fn evaluate_timeline_grade(
         &mut self,
@@ -497,6 +778,19 @@ trait ClipEffectResolver {
     ) -> Result<Option<Arc<CompiledEffectGraph>>>;
 
     fn admit_transition(&mut self, transition: &FlatVideoTransition) -> Result<()>;
+
+    fn registered_transition(
+        &mut self,
+        id: mondrian_core::VideoTransitionId,
+        time: TimelineTime,
+        seed: i64,
+    ) -> Result<TimelineRegisteredTransitionPlan> {
+        let _ = (time, seed);
+        Err(MondrianError::WorkflowStepFailed {
+            step_id: "compile_video_transition".into(),
+            reason: format!("Transition {id} has no frozen registered evaluator"),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -533,6 +827,13 @@ struct PreparedClipEffectResolver<'a> {
 }
 
 impl ClipEffectResolver for PreparedClipEffectResolver<'_> {
+    fn requires_source_image(
+        &self,
+        placement: TimelineClipExecutionRef,
+        graph: &CompiledEffectGraph,
+    ) -> Result<bool> {
+        self.program.clip_requires_source_image(placement, graph)
+    }
     fn evaluate(&mut self, clip: &FlatActiveClip) -> Result<Arc<CompiledEffectGraph>> {
         self.program.evaluate_clip_effects(clip.clip_id, clip.clip_time)
     }
@@ -545,7 +846,21 @@ impl ClipEffectResolver for PreparedClipEffectResolver<'_> {
     }
 
     fn admit_transition(&mut self, transition: &FlatVideoTransition) -> Result<()> {
-        self.program.ensure_transition_ready(transition.transition_id)
+        self.program.ensure_transition_input_definition_ready(transition.transition_id)
+    }
+
+    fn registered_transition(
+        &mut self,
+        id: mondrian_core::VideoTransitionId,
+        time: TimelineTime,
+        seed: i64,
+    ) -> Result<TimelineRegisteredTransitionPlan> {
+        self.program.evaluate_registered_transition_at(
+            id,
+            time,
+            seed,
+            self.program.schedule().transition_input_nominal_ranges(id)?,
+        )
     }
 }
 
@@ -555,6 +870,13 @@ struct SessionPreparedClipEffectResolver<'a> {
 }
 
 impl ClipEffectResolver for SessionPreparedClipEffectResolver<'_> {
+    fn requires_source_image(
+        &self,
+        placement: TimelineClipExecutionRef,
+        graph: &CompiledEffectGraph,
+    ) -> Result<bool> {
+        self.program.clip_requires_source_image(placement, graph)
+    }
     fn evaluate(&mut self, clip: &FlatActiveClip) -> Result<Arc<CompiledEffectGraph>> {
         self.program
             .evaluate_clip_effects_with_session(clip.clip_id, clip.clip_time, self.session)
@@ -568,7 +890,21 @@ impl ClipEffectResolver for SessionPreparedClipEffectResolver<'_> {
     }
 
     fn admit_transition(&mut self, transition: &FlatVideoTransition) -> Result<()> {
-        self.program.ensure_transition_ready(transition.transition_id)
+        self.program.ensure_transition_input_definition_ready(transition.transition_id)
+    }
+
+    fn registered_transition(
+        &mut self,
+        id: mondrian_core::VideoTransitionId,
+        time: TimelineTime,
+        seed: i64,
+    ) -> Result<TimelineRegisteredTransitionPlan> {
+        self.program.evaluate_registered_transition_at(
+            id,
+            time,
+            seed,
+            self.program.schedule().transition_input_nominal_ranges(id)?,
+        )
     }
 }
 
@@ -626,33 +962,14 @@ fn evaluate_timeline_render_plan_with_effects(
         active_visual_items: active.len(),
         ..Default::default()
     };
-    let mut elements = Vec::with_capacity(active.len());
-
-    for item in active {
-        match item {
-            FlatVisualItem::Clip(clip) => {
-                if let Some(element) = compile_flat_clip(
-                    clip,
-                    TimelineClipEndpointContext::Ordinary,
-                    source,
-                    request.position.frame,
-                    &mut diagnostics,
-                    effects,
-                )? {
-                    elements.push(element);
-                }
-            }
-            FlatVisualItem::Transition(transition) => {
-                elements.push(compile_transition(
-                    *transition,
-                    source,
-                    request.position.frame,
-                    &mut diagnostics,
-                    effects,
-                )?);
-            }
-        }
-    }
+    let mut elements = compile_visual_items(
+        active,
+        source,
+        current_time,
+        request.position.frame,
+        &mut diagnostics,
+        effects,
+    )?;
 
     if let Some(effect_graph) = effects.evaluate_timeline_grade(current_time)? {
         elements.push(TimelineRenderPlanElement::TimelineGrade(
@@ -671,9 +988,49 @@ fn evaluate_timeline_render_plan_with_effects(
     })
 }
 
+fn compile_visual_items(
+    active: Vec<FlatVisualItem>,
+    source: &dyn RenderPlanSource,
+    sequence_time: TimelineTime,
+    frame_seed: i64,
+    diagnostics: &mut TimelineEvaluationDiagnostics,
+    effects: &mut dyn ClipEffectResolver,
+) -> Result<Vec<TimelineRenderPlanElement>> {
+    let mut elements = Vec::with_capacity(active.len());
+    for item in active {
+        match item {
+            FlatVisualItem::Clip(clip) => {
+                if let Some(element) = compile_flat_clip(
+                    clip,
+                    TimelineClipEndpointContext::Ordinary,
+                    source,
+                    frame_seed,
+                    diagnostics,
+                    effects,
+                )? {
+                    elements.push(element);
+                }
+            }
+            FlatVisualItem::Transition(transition) => {
+                elements.push(compile_transition(
+                    *transition,
+                    source,
+                    sequence_time,
+                    frame_seed,
+                    diagnostics,
+                    effects,
+                )?);
+            }
+        }
+    }
+
+    Ok(elements)
+}
+
 fn compile_transition(
     transition: FlatVideoTransition,
     source: &dyn RenderPlanSource,
+    sequence_time: TimelineTime,
     timeline_frame: i64,
     diagnostics: &mut TimelineEvaluationDiagnostics,
     effects: &mut dyn ClipEffectResolver,
@@ -681,8 +1038,16 @@ fn compile_transition(
     effects.admit_transition(&transition)?;
     match &transition.definition.definition {
         FlatVideoTransitionDefinition::CrossDissolve => {
+            let mondrian_core::timeline_data::FlatVideoTransitionInputs::Evaluated { left, right } =
+                transition.inputs
+            else {
+                return Err(MondrianError::WorkflowStepFailed {
+                    step_id: "compile_video_transition".into(),
+                    reason: "built-in Transition is missing its evaluated current inputs".into(),
+                });
+            };
             let left = compile_transition_input(
-                transition.left,
+                left,
                 TimelineClipEndpointContext::TransitionLeft {
                     transition_id: transition.transition_id,
                 },
@@ -692,7 +1057,7 @@ fn compile_transition(
                 effects,
             )?;
             let right = compile_transition_input(
-                transition.right,
+                right,
                 TimelineClipEndpointContext::TransitionRight {
                     transition_id: transition.transition_id,
                 },
@@ -701,7 +1066,7 @@ fn compile_transition(
                 diagnostics,
                 effects,
             )?;
-            let progress = transition.progress.normalized().ok_or_else(|| {
+            let progress = transition.progress.normalized_f64().ok_or_else(|| {
                 MondrianError::WorkflowStepFailed {
                     step_id: "compile_video_transition".to_owned(),
                     reason: format!(
@@ -719,14 +1084,14 @@ fn compile_transition(
                 },
             )))
         }
-        FlatVideoTransitionDefinition::External { definition_id } => {
-            Err(MondrianError::WorkflowStepFailed {
-                step_id: "compile_video_transition".to_owned(),
-                reason: format!(
-                    "video Transition {} requires unavailable definition `{definition_id}`",
-                    transition.transition_id
-                ),
-            })
+        FlatVideoTransitionDefinition::External { .. } => {
+            Ok(TimelineRenderPlanElement::RegisteredTransition(Box::new(
+                effects.registered_transition(
+                    transition.transition_id,
+                    sequence_time,
+                    timeline_frame,
+                )?,
+            )))
         }
     }
 }
@@ -794,7 +1159,10 @@ fn compile_transition_input(
             step_id: "compile_video_transition".to_owned(),
             reason: "Adjustment Layer cannot be a Transition endpoint".to_owned(),
         }),
-        TimelineRenderPlanElement::CrossDissolve(_) => unreachable!("a Clip cannot lower itself"),
+        TimelineRenderPlanElement::CrossDissolve(_)
+        | TimelineRenderPlanElement::RegisteredTransition(_) => {
+            unreachable!("a Clip cannot lower itself")
+        }
         TimelineRenderPlanElement::TimelineGrade(_) => {
             unreachable!("a Clip cannot lower itself into the Timeline Grade")
         }
@@ -814,7 +1182,37 @@ fn compile_flat_clip(
         diagnostics.skipped_zero_opacity += 1;
         return Ok(None);
     }
+    lower_flat_clip(ac, endpoint, source, timeline_frame, opacity, effects).map(Some)
+}
 
+/// Compile the original Clip image while the source service is borrowed.
+/// The caller takes only the picture and its Clip graph from this element.
+pub(crate) fn evaluate_clip_image(
+    program: &PreparedVisualProgram,
+    placement: TimelineClipExecutionRef,
+    sequence_time: TimelineTime,
+    frame_seed: i64,
+) -> Result<TimelineRenderPlanElement> {
+    let schedule = program.schedule();
+    let clip = schedule.clip_at_sequence_time(placement, sequence_time)?;
+    lower_flat_clip(
+        clip,
+        placement.endpoint,
+        schedule,
+        frame_seed,
+        1.0,
+        &mut PreparedClipEffectResolver { program },
+    )
+}
+
+fn lower_flat_clip(
+    ac: FlatActiveClip,
+    endpoint: TimelineClipEndpointContext,
+    source: &dyn RenderPlanSource,
+    timeline_frame: i64,
+    opacity: f32,
+    effects: &mut dyn ClipEffectResolver,
+) -> Result<TimelineRenderPlanElement> {
     let effect_graph = effects.evaluate(&ac)?;
     let frame_seed = timeline_frame;
     let placement = TimelineClipExecutionRef {
@@ -824,7 +1222,30 @@ fn compile_flat_clip(
         clip_time: ac.clip_time,
         endpoint,
     };
-    Ok(Some(match ac.content {
+    // This is an execution projection of the exact evaluated graph, not a
+    // rewrite of the authoring source or its historical producer recipe.
+    // Reuse the existing canvas staging path only when no reachable value can
+    // observe it. Temporal source waves keep their producer-specific image
+    // binding: current Source reachability is not proof about sampled times.
+    // Adjustment keeps its distinct lower-stack blend semantics.
+    if !matches!(&ac.content, ClipContent::AdjustmentLayer { .. })
+        && !effects.requires_source_image(placement, &effect_graph)?
+        && effect_graph.execution_envelope().aggregate().temporal_input
+            == mondrian_effects::EffectTemporalInputExtent::CURRENT_FRAME
+    {
+        return Ok(TimelineRenderPlanElement::SolidColor(
+            TimelineSolidColorPlan {
+                placement,
+                color: Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
+                opacity,
+                blend_mode: ac.blend_mode,
+                transform: ac.transform_matrix,
+                effect_graph,
+                frame_seed,
+            },
+        ));
+    }
+    Ok(match ac.content {
         ClipContent::NestedSequence { sequence_id, color_processing } => {
             TimelineRenderPlanElement::NestedSequence(TimelineNestedSequencePlan {
                 placement,
@@ -873,13 +1294,7 @@ fn compile_flat_clip(
             })
         }
         ClipContent::Media { asset_id, interpretation } => {
-            let source_sample = if let Some(frame_rate) = interpretation.frame_rate_override {
-                mondrian_core::SourceSampleTarget::covering(TimelineTime::from_frame_position(
-                    ac.source_sample.to_frame_position(frame_rate)?,
-                )?)
-            } else {
-                ac.source_sample
-            };
+            let source_sample = interpretation.resolve_source_sample(ac.source_sample)?;
             TimelineRenderPlanElement::Media(TimelineMediaPlan {
                 placement,
                 asset_id,
@@ -897,7 +1312,7 @@ fn compile_flat_clip(
                 auto_tone_map: source.auto_tone_map_media(),
             })
         }
-    }))
+    })
 }
 
 pub fn mat3_to_affine(cols: [f32; 9]) -> [f32; 6] {
@@ -982,6 +1397,202 @@ mod tests {
         )
         .expect("evaluate timeline")
         .elements
+    }
+
+    fn source_projection_fixture(
+        content: ClipContent,
+        effect: mondrian_core::effect_data::EffectNode,
+    ) -> (Sequence, mondrian_core::ClipId) {
+        let mut sequence = Sequence::new("Frozen source projection");
+        sequence.settings.frame_rate = Rational::new(4, 1);
+        sequence.settings.resolution = Resolution { width: 3, height: 2 };
+        sequence.settings.color.working_color_space =
+            mondrian_core::WorkingColorSpace::LinearRec709;
+        sequence.video_tracks.clear();
+        let mut clip = Clip::new(AssetId::new(), TimelineTime::ZERO, TimelineTime::ONE).unwrap();
+        clip.content = content;
+        clip.add_effect_node(effect);
+        let id = clip.id;
+        let mut track = Track::new_video("Original source");
+        track.add_clip(clip).unwrap();
+        sequence.video_tracks.push(track);
+        (sequence, id)
+    }
+
+    #[test]
+    fn source_free_clip_projection_keeps_original_media_title_and_nested_recipes() {
+        let title = Clip::new_basic_title(
+            "Unreachable glyphs",
+            "Uninstalled font: no source pixels needed",
+            TimelineTime::ZERO,
+            TimelineTime::ONE,
+        )
+        .unwrap();
+        let contents = [
+            ClipContent::Media {
+                asset_id: AssetId::new(),
+                interpretation: Default::default(),
+            },
+            title.content,
+            ClipContent::NestedSequence {
+                sequence_id: mondrian_core::SequenceId::new(),
+                color_processing: Default::default(),
+            },
+        ];
+        for (index, content) in contents.into_iter().enumerate() {
+            let (effect, calls) =
+                crate::timeline_composite::source_materialization_tests::source_node();
+            let (sequence, id) = source_projection_fixture(content, effect);
+            let program = crate::PreparedVisualProgram::prepare(&sequence).unwrap();
+            let plan = evaluate_prepared_visual_program(
+                &program,
+                TimelineEvaluationRequest::preview(fp(0, sequence.time_base()), 1.),
+            )
+            .unwrap();
+            let [TimelineRenderPlanElement::SolidColor(staging)] = plan.elements.as_slice() else {
+                panic!("source-free execution needs no raw producer");
+            };
+            assert!(!staging.effect_graph.requires_source_image());
+            assert_eq!(staging.placement.clip_id, id);
+            assert_eq!(staging.color, Color { r: 0., g: 0., b: 0., a: 0. });
+            assert_eq!(
+                program.materialization_contract().author_resolution(),
+                sequence.settings.resolution
+            );
+            // Range capture and historical requests retain the original recipe;
+            // current pixel reachability is not permission to delete sources.
+            let declared = program
+                .preflight_range_dependencies(TimelineTime::ZERO, TimelineTime::ZERO)
+                .unwrap();
+            assert_eq!(declared.media_asset_ids.len(), usize::from(index == 0));
+            assert_eq!(
+                declared.basic_title_font_queries.len(),
+                usize::from(index == 1)
+            );
+            assert_eq!(declared.nested_demands.len(), usize::from(index == 2));
+            calls.assert_untouched();
+        }
+    }
+
+    #[test]
+    fn disabled_noimage_factory_never_substitutes_clear_for_a_reachable_title() {
+        let mut effect = crate::timeline_composite::source_materialization_tests::source_node().0;
+        effect.is_enabled = false;
+        let content = Clip::new_basic_title(
+            "Reachable glyphs",
+            "Uninstalled font: original source must still fail",
+            TimelineTime::ZERO,
+            TimelineTime::ONE,
+        )
+        .unwrap()
+        .content;
+        let (sequence, id) = source_projection_fixture(content, effect);
+        let program = crate::PreparedVisualProgram::prepare(&sequence).unwrap();
+        let plan = evaluate_prepared_visual_program(
+            &program,
+            TimelineEvaluationRequest::preview(fp(0, sequence.time_base()), 1.),
+        )
+        .unwrap();
+        let [TimelineRenderPlanElement::BasicTitle(title)] = plan.elements.as_slice() else {
+            panic!("a reachable title must retain its real producer");
+        };
+        assert_eq!(title.placement.clip_id, id);
+        assert!(title.effect_graph.requires_source_image());
+    }
+
+    #[test]
+    fn source_free_current_graph_keeps_temporal_title_source_wave_binding() {
+        use mondrian_effects::{
+            instantiate_effect_node, register_effect_definition, EffectColorDomainContract,
+            EffectDefinition, EffectExecutionContract, EffectExecutionModes, EffectRenderOp,
+            EffectRoiPropagation, EffectTemporalInputExtent, EffectTemporalSpan,
+        };
+        let (effect, calls) =
+            crate::timeline_composite::source_materialization_tests::source_node_when(|time| {
+                time >= TimelineTime::ZERO
+            });
+        let content = Clip::new_basic_title(
+            "Original temporal recipe",
+            "Uninstalled font: producer metadata binds after source discovery",
+            TimelineTime::ZERO,
+            TimelineTime::ONE,
+        )
+        .unwrap()
+        .content;
+        let (mut sequence, id) = source_projection_fixture(content, effect);
+        let key = format!(
+            "test.source-projection.temporal.{}",
+            mondrian_core::EffectId::new()
+        );
+        let offset = TimelineTime::new(-1, 4).unwrap();
+        register_effect_definition(
+            EffectDefinition::new(
+                &key,
+                "Original finite input",
+                Default::default(),
+                EffectColorDomainContract::SCENE_LINEAR,
+            )
+            .with_execution_contract(EffectExecutionContract {
+                execution_modes: EffectExecutionModes::CPU_F32,
+                temporal_input: EffectTemporalInputExtent {
+                    past: EffectTemporalSpan::Finite(TimelineTime::new(1, 4).unwrap()),
+                    future: EffectTemporalSpan::None,
+                },
+                roi_propagation: EffectRoiPropagation::PixelLocal,
+                ..EffectExecutionContract::IDENTITY
+            })
+            .with_graph_builder(Arc::new(move |_, _, graph| {
+                graph.append_unary(EffectRenderOp::TemporalFrameBlend {
+                    sample_offset: offset,
+                    mix: 0.25,
+                });
+                Ok(())
+            })),
+        )
+        .unwrap();
+        sequence.video_tracks[0].clips[0].add_effect_node(
+            instantiate_effect_node(mondrian_core::effect_data::EffectType::External(key)).unwrap(),
+        );
+        let program = Arc::new(crate::PreparedVisualProgram::prepare(&sequence).unwrap());
+        let request = TimelineEvaluationRequest::export(fp(0, sequence.time_base()));
+        let plan = evaluate_prepared_visual_program(&program, request).unwrap();
+        let [TimelineRenderPlanElement::BasicTitle(title)] = plan.elements.as_slice() else {
+            panic!("the temporal planner still needs its original producer domain");
+        };
+        assert_eq!(title.placement.clip_id, id);
+        assert!(
+            !title.effect_graph.requires_source_image(),
+            "only the current graph is source-free"
+        );
+        let extent = mondrian_effects::EffectFrameExtent::new(
+            sequence.settings.resolution.width,
+            sequence.settings.resolution.height,
+        );
+        let owner = crate::TimelineFrameExecutionRequest::new(
+            request,
+            1,
+            mondrian_effects::EffectExecutionContinuity::Discontinuous,
+            extent,
+            extent.full_frame_roi(),
+            mondrian_core::ExecutionCancellationToken::new(),
+        );
+        let frozen = crate::TimelineCompositeScratch::default()
+            .prepare_timeline_frame_execution(&program, owner)
+            .unwrap();
+        assert_eq!(frozen.temporal_title_inputs().len(), 1);
+        assert_eq!(
+            frozen.temporal_title_inputs()[0]
+                .source_samples()
+                .map(|(time, _)| time)
+                .collect::<Vec<_>>(),
+            [offset],
+            "the sampled graph bypasses NoImage and still needs its real title producer",
+        );
+        assert_eq!(
+            calls.process_count(),
+            0,
+            "source discovery cannot run generator DSP"
+        );
     }
 
     #[test]
@@ -1516,6 +2127,636 @@ mod tests {
     }
 
     #[test]
+    fn prepared_transition_progress_preserves_double_precision_for_adapters() {
+        let mut sequence = Sequence::new("transition Double projection");
+        let time_base = sequence.time_base();
+        let mut left =
+            Clip::new(AssetId::new(), tt(0, time_base), tt(10, time_base)).expect("left");
+        left.set_source_origin(tt(5, time_base)).expect("left source");
+        let mut right =
+            Clip::new(AssetId::new(), tt(10, time_base), tt(10, time_base)).expect("right");
+        right.set_source_origin(tt(20, time_base)).expect("right source");
+        let endpoints = (left.id, right.id);
+        sequence.video_tracks[0].add_clip(left).expect("left placement");
+        sequence.video_tracks[0].add_clip(right).expect("right placement");
+        let duration = 7;
+        sequence.video_transitions.push(VideoTransition::cross_dissolve(
+            endpoints.0,
+            endpoints.1,
+            mondrian_core::TimelineTimeRange::new(tt(8, time_base), tt(duration, time_base))
+                .expect("transition range"),
+        ));
+        let program = PreparedVisualProgram::prepare(&sequence).expect("prepared owner");
+        let mut session = EffectExecutionSession::default();
+        for elapsed in [1, 2, 4, 6] {
+            let expected = elapsed as f64 / duration as f64;
+            assert_ne!(
+                expected,
+                f64::from(expected as f32),
+                "fixture separates Double from Float"
+            );
+            let position = fp(8 + elapsed, time_base);
+            for request in [
+                TimelineEvaluationRequest::preview(position, 0.5),
+                TimelineEvaluationRequest::export(position),
+            ] {
+                for plan in [
+                    evaluate_prepared_visual_program(&program, request).expect("scalar plan"),
+                    evaluate_prepared_visual_program_with_session(&program, request, &mut session)
+                        .expect("session plan"),
+                ] {
+                    let [TimelineRenderPlanElement::CrossDissolve(transition)] =
+                        plan.elements.as_slice()
+                    else {
+                        panic!("one Transition replaces both endpoints");
+                    };
+                    let actual = transition.progress;
+                    assert!(
+                        (actual - expected).abs() <= 4.0 * f64::EPSILON * expected,
+                        "adapter progress must retain Double precision: {actual} versus {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn prepared_endpoint_fixture() -> (
+        Sequence,
+        PreparedVisualProgram,
+        TimelineClipExecutionRef,
+        TimelineClipExecutionRef,
+    ) {
+        let mut sequence = Sequence::new("prepared endpoint input");
+        let tb = sequence.time_base();
+        sequence.video_tracks.clear();
+        let mut track = Track::new_video("V1");
+        track.blend_mode = BlendMode::Screen;
+        track
+            .opacity
+            .set_static_value(PropertyValue::Float(0.5))
+            .expect("Track opacity");
+        let mut left = Clip::new(AssetId::new(), tt(10, tb), tt(10, tb)).expect("left");
+        left.clip_time_in = tt(3, tb);
+        left.set_constant_source_time_map(tt(100, tb), TimeScale::new(3, 2).expect("forward"))
+            .expect("left source map");
+        left.transform.set_position(glam::Vec2::new(7.0, -3.0));
+        for (time, value) in [(tt(3, tb), 0.25), (tt(13, tb), 0.75)] {
+            left.transform
+                .apply_property_mutation(PropertyMutation::SetKeyframe {
+                    path: Transform2D::OPACITY_PATH.to_owned(),
+                    keyframe: Keyframe::linear(time, PropertyValue::Float(value)),
+                })
+                .expect("Clip opacity");
+        }
+        left.add_effect_node(
+            mondrian_effects::instantiate_effect_node(mondrian_effects::EffectType::GaussianBlur)
+                .expect("registered effect with canonical parameter schema"),
+        );
+        let mut right = Clip::new(AssetId::new(), tt(20, tb), tt(10, tb)).expect("right");
+        right.clip_time_in = tt(11, tb);
+        right
+            .set_constant_source_time_map(tt(300, tb), TimeScale::new(-1, 2).expect("reverse"))
+            .expect("right source map");
+        let third = Clip::new(AssetId::new(), tt(30, tb), tt(10, tb)).expect("third");
+        let (a, b, c) = (left.id, right.id, third.id);
+        let current_clip_time =
+            left.timeline_to_clip_time(tt(19, tb)).expect("current author time");
+        let right_clip_time = right.timeline_to_clip_time(tt(19, tb)).expect("current right time");
+        track.add_clip(left).expect("place left");
+        track.add_clip(right).expect("place right");
+        track.add_clip(third).expect("place third");
+        sequence.video_tracks.push(track);
+        for (left, right, start) in [(a, b, 18), (b, c, 28)] {
+            sequence.video_transitions.push(VideoTransition::cross_dissolve(
+                left,
+                right,
+                mondrian_core::TimelineTimeRange::new(tt(start, tb), tt(4, tb))
+                    .expect("Transition"),
+            ));
+        }
+        let id = sequence.video_transitions[0].id;
+        let left_ref = TimelineClipExecutionRef {
+            sequence_id: sequence.id,
+            sequence_revision: sequence.revision,
+            clip_id: a,
+            clip_time: current_clip_time,
+            endpoint: TimelineClipEndpointContext::TransitionLeft { transition_id: id },
+        };
+        let right_ref = TimelineClipExecutionRef {
+            clip_id: b,
+            clip_time: right_clip_time,
+            endpoint: TimelineClipEndpointContext::TransitionRight { transition_id: id },
+            ..left_ref
+        };
+        let program = PreparedVisualProgram::prepare(&sequence).expect("prepared owner");
+        (sequence, program, left_ref, right_ref)
+    }
+
+    #[test]
+    fn prepared_transition_endpoint_uses_original_side_time_and_frozen_processing() {
+        let (mut sequence, program, left_ref, right_ref) = prepared_endpoint_fixture();
+        let tb = sequence.time_base();
+        let mut session = EffectExecutionSession::default();
+        let endpoint =
+            evaluate_prepared_transition_endpoint(&program, left_ref, tt(16, tb), tb, &mut session)
+                .expect("historical left before consumer");
+        let TimelineTransitionInputPlan::Media(left) = endpoint else {
+            panic!("media endpoint");
+        };
+        let scalar =
+            evaluate_timeline_render_plan(&sequence, TimelineEvaluationRequest::export(fp(16, tb)))
+                .expect("independent scalar frame");
+        let [TimelineRenderPlanElement::Media(expected)] = scalar.elements.as_slice() else {
+            panic!("sole left");
+        };
+        assert_eq!(
+            left.source_sample,
+            mondrian_core::SourceSampleTarget::covering(tt(109, tb))
+        );
+        assert_eq!(left.placement.clip_time, tt(9, tb));
+        assert_eq!(left.placement.endpoint, left_ref.endpoint);
+        assert_eq!(left.opacity, expected.opacity);
+        assert_eq!(left.transform, expected.transform);
+        assert_eq!(left.blend_mode, expected.blend_mode);
+        assert_eq!(left.frame_seed, 16);
+        assert_eq!(
+            left.effect_graph.signature_hash(),
+            expected.effect_graph.signature_hash()
+        );
+        // A different Transition is now active. The captured input keeps A's
+        // original endpoints, including hidden handles after the left out-edge.
+        let active = evaluate_prepared_visual_program(
+            &program,
+            TimelineEvaluationRequest::export(fp(28, tb)),
+        )
+        .expect("later frame");
+        assert!(
+            matches!(active.elements.as_slice(), [TimelineRenderPlanElement::CrossDissolve(t)]
+            if t.transition_id == sequence.video_transitions[1].id)
+        );
+        for (reference, source, clip_time) in [(left_ref, 127, 21), (right_ref, 296, 19)] {
+            let plan = evaluate_prepared_transition_endpoint(
+                &program,
+                reference,
+                tt(28, tb),
+                tb,
+                &mut session,
+            )
+            .expect("captured endpoint");
+            let TimelineTransitionInputPlan::Media(input) = plan else {
+                panic!("media endpoint");
+            };
+            assert_eq!(input.placement.clip_id, reference.clip_id);
+            assert_eq!(input.placement.endpoint, reference.endpoint);
+            assert_eq!(input.placement.clip_time, tt(clip_time, tb));
+            assert_eq!(input.source_sample.time(), tt(source, tb));
+            assert_eq!(input.frame_seed, 28);
+            if reference == right_ref {
+                assert_eq!(
+                    input.source_sample,
+                    mondrian_core::SourceSampleTarget::strict_predecessor(tt(source, tb))
+                );
+            }
+        }
+        sequence.video_tracks[0].clips[0]
+            .transform
+            .set_position(glam::Vec2::splat(999.0));
+        sequence.video_tracks[0].clips[0]
+            .set_source_origin(tt(900, tb))
+            .expect("live edit");
+        let retained =
+            evaluate_prepared_transition_endpoint(&program, left_ref, tt(16, tb), tb, &mut session)
+                .expect("frozen endpoint");
+        let TimelineTransitionInputPlan::Media(retained) = retained else {
+            panic!("media endpoint");
+        };
+        assert_eq!(retained.source_sample, left.source_sample);
+        assert_eq!(retained.transform, left.transform);
+        assert_eq!(
+            retained.effect_graph.signature_hash(),
+            left.effect_graph.signature_hash()
+        );
+    }
+
+    #[test]
+    fn prepared_transition_endpoint_preserves_caller_field_grid() {
+        let (sequence, program, left, _) = prepared_endpoint_fixture();
+        let tb = sequence.time_base();
+        let field_grid = Rational::new(tb.num, tb.den.checked_mul(2).expect("field grid"));
+        let field_position = fp(32, field_grid);
+        let time = TimelineTime::from_frame_position(field_position).expect("field time");
+        assert_eq!(time, tt(16, tb));
+        let whole = evaluate_prepared_visual_program(
+            &program,
+            TimelineEvaluationRequest::export(field_position),
+        )
+        .expect("field render plan");
+        let [TimelineRenderPlanElement::Media(expected)] = whole.elements.as_slice() else {
+            panic!("sole left");
+        };
+        let endpoint = evaluate_prepared_transition_endpoint(
+            &program,
+            left,
+            time,
+            field_grid,
+            &mut EffectExecutionSession::default(),
+        )
+        .expect("field endpoint");
+        let TimelineTransitionInputPlan::Media(input) = endpoint else {
+            panic!("media endpoint");
+        };
+        assert_eq!(input.source_sample, expected.source_sample);
+        assert_eq!(
+            input.frame_seed, expected.frame_seed,
+            "endpoint must retain caller field grid"
+        );
+        let mut session = EffectExecutionSession::default();
+        let invalid_grid = Rational::new(tb.num, tb.den.checked_mul(3).expect("other grid"));
+        assert!(evaluate_prepared_transition_endpoint(
+            &program,
+            left,
+            time,
+            invalid_grid,
+            &mut session
+        )
+        .is_err());
+        let historical = evaluate_prepared_transition_endpoint(
+            &program,
+            left,
+            tt(-1, field_grid),
+            field_grid,
+            &mut session,
+        )
+        .expect("negative requested time is legal");
+        let TimelineTransitionInputPlan::Media(historical) = historical else {
+            panic!("historical media endpoint");
+        };
+        assert_eq!(historical.frame_seed, -1);
+    }
+
+    #[test]
+    fn prepared_transition_endpoint_refuses_stale_side_and_unavailable_parent() {
+        let (mut sequence, program, left, right) = prepared_endpoint_fixture();
+        let tb = sequence.time_base();
+        let time = tt(19, tb);
+        let mut session = EffectExecutionSession::default();
+        for invalid in [
+            TimelineClipExecutionRef {
+                endpoint: TimelineClipEndpointContext::Ordinary,
+                ..left
+            },
+            TimelineClipExecutionRef { sequence_id: SequenceId::new(), ..left },
+            TimelineClipExecutionRef {
+                sequence_revision: sequence.revision.checked_next().expect("revision"),
+                ..left
+            },
+            TimelineClipExecutionRef { endpoint: right.endpoint, ..left },
+        ] {
+            assert!(evaluate_prepared_transition_endpoint(
+                &program,
+                invalid,
+                time,
+                tb,
+                &mut session
+            )
+            .is_err());
+        }
+        sequence.video_tracks[0].clips[0].is_disabled = true;
+        sequence.video_transitions[0].transition_type =
+            mondrian_timeline::VideoTransitionType::External {
+                definition_id: "missing.transition".to_owned(),
+            };
+        let blocked =
+            PreparedVisualProgram::prepare(&sequence).expect("recoverable unavailable parent");
+        let error = evaluate_prepared_transition_endpoint(&blocked, left, time, tb, &mut session)
+            .expect_err("disabled input must not bypass unavailable parent");
+        assert!(error.to_string().contains("missing.transition"));
+    }
+
+    fn complete_transition_input_fixture(
+    ) -> (Sequence, TimelineClipExecutionRef, TimelineClipExecutionRef) {
+        let mut sequence = Sequence::new("complete Transition input");
+        sequence.settings.frame_rate = Rational::FPS_24;
+        sequence.settings.resolution = Resolution { width: 2, height: 1 };
+        let tb = sequence.time_base();
+        sequence.video_tracks.clear();
+        let correction = || {
+            let kind = mondrian_effects::EffectType::BasicCorrection;
+            let mut node = mondrian_effects::instantiate_effect_node(kind.clone()).unwrap();
+            node.set_static_value_by_parameter(
+                &kind.parameter_id("exposure").unwrap(),
+                PropertyValue::Float(0.5),
+            )
+            .unwrap();
+            node
+        };
+        for label in ["backdrop", "Adjustment", "consumer", "excluded upper"] {
+            let mut track = Track::new_video(label);
+            if label == "Adjustment" {
+                let mut clip =
+                    Clip::new_adjustment_layer(AssetId::new(), tt(0, tb), tt(60, tb)).unwrap();
+                clip.add_effect_node(correction());
+                track.add_clip(clip).unwrap();
+            } else {
+                for start in if label == "consumer" {
+                    vec![10, 20, 30]
+                } else {
+                    vec![0]
+                } {
+                    let mut clip = Clip::new_solid_color(
+                        AssetId::new(),
+                        if label == "backdrop" {
+                            Color { r: 0.1, g: 0.3, b: 0.5, a: 0.4 }
+                        } else {
+                            Color { r: 0.7, g: 0.2, b: 0.1, a: 0.6 }
+                        },
+                        tt(start, tb),
+                        tt(if label == "consumer" { 10 } else { 60 }, tb),
+                    )
+                    .unwrap();
+                    if label == "consumer" {
+                        clip.clip_time_in = tt(3, tb);
+                        clip.transform.set_position(glam::Vec2::new(1.0, 0.0));
+                        clip.add_effect_node(correction());
+                        for (time, opacity) in [(3, 0.25), (23, 0.75)] {
+                            clip.transform
+                                .apply_property_mutation(PropertyMutation::SetKeyframe {
+                                    path: Transform2D::OPACITY_PATH.to_owned(),
+                                    keyframe: Keyframe::linear(
+                                        tt(time, tb),
+                                        PropertyValue::Float(opacity),
+                                    ),
+                                })
+                                .unwrap();
+                        }
+                    }
+                    track.add_clip(clip).unwrap();
+                }
+            }
+            if label == "backdrop" {
+                for (time, opacity) in [(0, 0.3), (40, 0.8)] {
+                    track
+                        .opacity
+                        .set_exact_keyframe(Keyframe::linear(
+                            tt(time, tb),
+                            PropertyValue::Float(opacity),
+                        ))
+                        .unwrap();
+                }
+            } else if label == "consumer" {
+                track.blend_mode = BlendMode::Screen;
+                track.opacity.set_static_value(PropertyValue::Float(0.7)).unwrap();
+            }
+            sequence.video_tracks.push(track);
+        }
+        let clips = &sequence.video_tracks[2].clips;
+        let ids = [clips[0].id, clips[1].id, clips[2].id];
+        for (left, right, start) in [(ids[0], ids[1], 18), (ids[1], ids[2], 28)] {
+            sequence.video_transitions.push(VideoTransition::cross_dissolve(
+                left,
+                right,
+                mondrian_core::TimelineTimeRange::new(tt(start, tb), tt(4, tb)).unwrap(),
+            ));
+        }
+        let grade = sequence.add_grade_definition("excluded final grade");
+        let graph = &mut sequence.grade_definitions[0].versions[0].graph;
+        let id = mondrian_core::GradeGraphNodeId::new();
+        graph.nodes.push(mondrian_core::GradeGraphNode {
+            id,
+            kind: mondrian_core::GradeGraphNodeKind::Effect {
+                input: graph.output,
+                effect: correction(),
+            },
+        });
+        graph.output = id;
+        sequence.timeline_grade = Some(grade);
+        let left = TimelineClipExecutionRef {
+            sequence_id: sequence.id,
+            sequence_revision: sequence.revision,
+            clip_id: ids[0],
+            clip_time: tt(12, tb),
+            endpoint: TimelineClipEndpointContext::TransitionLeft {
+                transition_id: sequence.video_transitions[0].id,
+            },
+        };
+        let right = TimelineClipExecutionRef {
+            clip_id: ids[1],
+            clip_time: tt(2, tb),
+            endpoint: TimelineClipEndpointContext::TransitionRight {
+                transition_id: sequence.video_transitions[0].id,
+            },
+            ..left
+        };
+        (sequence, left, right)
+    }
+
+    fn composite_solid_input_elements(
+        elements: &[TimelineRenderPlanElement],
+        scratch: &mut crate::TimelineCompositeScratch,
+    ) -> Vec<[f32; 4]> {
+        let elements: Vec<_> = elements
+            .iter()
+            .map(|element| match element {
+                TimelineRenderPlanElement::SolidColor(p) => {
+                    crate::TimelineCompositeElement::SolidColor(crate::TimelineSolidColorLayer {
+                        color: p.color,
+                        opacity: p.opacity,
+                        blend_mode: p.blend_mode,
+                        transform: p.transform,
+                        effect_graph: p.effect_graph.clone(),
+                        frame_seed: p.frame_seed,
+                        processor_input_plan: None,
+                    })
+                }
+                TimelineRenderPlanElement::Adjustment(p) => {
+                    crate::TimelineCompositeElement::Adjustment(crate::TimelineAdjustmentLayer {
+                        processor_input_plan: None,
+                        opacity: p.opacity,
+                        blend_policy: p.blend_policy,
+                        effect_graph: p.effect_graph.clone(),
+                        frame_seed: p.frame_seed,
+                    })
+                }
+                unexpected => panic!("unexpected input dependency: {unexpected:?}"),
+            })
+            .collect();
+        crate::composite_timeline_elements_color_frame_with_diagnostics(
+            2,
+            1,
+            &elements,
+            crate::TimelineCompositeOptions::default(),
+            crate::TimelineEffectColorRuntime::new(
+                &mondrian_core::ColorEngine::mondrian_standard(),
+                WorkingColorSpace::LinearRec709,
+                mondrian_core::ImageSampling::UNIT_SQUARE,
+            ),
+            scratch,
+            &mut mondrian_effects::EffectProcessorControl::uncancelled(),
+        )
+        .expect("ordinary Float32 compositor")
+        .frame
+        .rgba_f32()
+        .data
+        .clone()
+    }
+
+    #[test]
+    fn complete_transition_input_matches_ordinary_pixels_at_historical_field_times() {
+        for disabled_left in [false, true] {
+            let (mut sequence, left, right) = complete_transition_input_fixture();
+            sequence.video_tracks[2].clips[0].is_disabled = disabled_left;
+            let frozen = sequence.clone();
+            let program = PreparedVisualProgram::prepare(&sequence).unwrap();
+            let tb = sequence.time_base();
+            let fields = Rational::new(tb.num, tb.den * 2);
+            // Live edits after preparation must not alter the captured canvas.
+            sequence.video_tracks[0].clips[0].is_disabled = true;
+            sequence.video_tracks[2].clips[0]
+                .transform
+                .set_position(glam::Vec2::splat(999.0));
+            let mut scratch = crate::TimelineCompositeScratch::default();
+            for (placement, field) in [(left, 33), (left, 57), (right, 39)] {
+                let time = tt(field, fields);
+                let elements = scratch
+                    .evaluate_prepared_transition_input_elements(&program, placement, time, fields)
+                    .expect("complete requested-time input");
+                let actual = composite_solid_input_elements(&elements, &mut scratch);
+                let uncached = evaluate_prepared_transition_input_elements_uncached(
+                    &program, placement, time, fields,
+                )
+                .expect("complete input planning needs no mutable Session loan");
+                assert_eq!(uncached.len(), elements.len());
+                let uncached_pixels = composite_solid_input_elements(&uncached, &mut scratch);
+                let endpoint = frozen.video_tracks[2]
+                    .clips
+                    .iter()
+                    .find(|clip| clip.id == placement.clip_id)
+                    .unwrap();
+                // Independently author a normal stack containing only the
+                // incoming Tracks and this endpoint, active at the same instant.
+                let mut control = frozen.clone();
+                control.video_transitions.clear();
+                control.video_tracks.truncate(3);
+                control.timeline_grade = None;
+                let mut clip = endpoint.clone();
+                clip.clip_time_in = clip.timeline_to_clip_time(time).unwrap();
+                clip.position = time;
+                clip.duration = tt(1, tb);
+                control.video_tracks[2].clips.clear();
+                control.video_tracks[2].add_clip(clip).unwrap();
+                let control = PreparedVisualProgram::prepare(&control).unwrap();
+                let mut control_scratch = crate::TimelineCompositeScratch::default();
+                let expected = control_scratch
+                    .evaluate_prepared_visual_program(
+                        &control,
+                        TimelineEvaluationRequest::export(fp(field, fields)),
+                    )
+                    .unwrap();
+                let expected =
+                    composite_solid_input_elements(&expected.elements, &mut control_scratch);
+                assert_eq!(actual.len(), expected.len());
+                assert_eq!(uncached_pixels.len(), expected.len());
+                for (a, b) in actual
+                    .iter()
+                    .flatten()
+                    .chain(uncached_pixels.iter().flatten())
+                    .zip(expected.iter().flatten().cycle())
+                {
+                    assert!(
+                        (a - b).abs() < 1e-6,
+                        "input pixel {a} differs from ordinary {b}"
+                    );
+                }
+                assert_eq!(elements.len(), if endpoint.is_disabled { 2 } else { 3 });
+                for element in &elements {
+                    let seed = match element {
+                        TimelineRenderPlanElement::SolidColor(p) => p.frame_seed,
+                        TimelineRenderPlanElement::Adjustment(p) => p.frame_seed,
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(
+                        seed, field,
+                        "every incoming value retains the caller's field grid"
+                    );
+                }
+                if !endpoint.is_disabled {
+                    assert_ne!(
+                        actual[0], actual[1],
+                        "transformed endpoint must affect pixels"
+                    );
+                    let TimelineRenderPlanElement::SolidColor(input) = elements.last().unwrap()
+                    else {
+                        unreachable!()
+                    };
+                    assert_eq!(input.placement.endpoint, placement.endpoint);
+                    assert_eq!(
+                        input.placement.clip_time,
+                        endpoint.timeline_to_clip_time(time).unwrap()
+                    );
+                    assert!(!input.effect_graph.graph().is_identity());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn complete_transition_input_admits_only_its_actual_dependencies() {
+        let (mut sequence, left, _) = complete_transition_input_fixture();
+        let tb = sequence.time_base();
+        let missing = || {
+            mondrian_core::effect_data::EffectNode::new(mondrian_effects::EffectType::External(
+                "missing.input.dependency".to_owned(),
+            ))
+        };
+        sequence.video_tracks[3].clips[0].add_effect_node(missing());
+        sequence.video_tracks[2].clips[2].add_effect_node(missing());
+        sequence.video_transitions[1].transition_type =
+            mondrian_timeline::VideoTransitionType::External {
+                definition_id: "missing.later.transition".to_owned(),
+            };
+        let graph = &mut sequence.grade_definitions[0].versions[0].graph;
+        let mondrian_core::GradeGraphNodeKind::Effect { effect, .. } = &mut graph.nodes[1].kind
+        else {
+            unreachable!()
+        };
+        *effect = missing();
+        let program = PreparedVisualProgram::prepare(&sequence).unwrap();
+        let mut scratch = crate::TimelineCompositeScratch::default();
+        assert!(
+            scratch
+                .evaluate_prepared_visual_program(
+                    &program,
+                    TimelineEvaluationRequest::export(fp(28, tb)),
+                )
+                .is_err(),
+            "ordinary Timeline really encounters excluded unavailable work"
+        );
+        assert_eq!(
+            scratch
+                .evaluate_prepared_transition_input_elements(&program, left, tt(28, tb), tb,)
+                .expect("upper, final Grade and later consumer Transition are excluded")
+                .len(),
+            3
+        );
+        assert_eq!(
+            evaluate_prepared_transition_input_elements_uncached(&program, left, tt(28, tb), tb,)
+                .expect("only actual dependencies are admitted without residency")
+                .len(),
+            3
+        );
+        sequence.video_tracks[0].clips[0].add_effect_node(missing());
+        let blocked = PreparedVisualProgram::prepare(&sequence).unwrap();
+        let error = scratch
+            .evaluate_prepared_transition_input_elements(&blocked, left, tt(28, tb), tb)
+            .expect_err("an actual incoming dependency cannot be skipped");
+        assert!(error.to_string().contains("missing.input.dependency"));
+        let error =
+            evaluate_prepared_transition_input_elements_uncached(&blocked, left, tt(28, tb), tb)
+                .expect_err("uncached planning cannot bypass an actual unavailable dependency");
+        assert!(error.to_string().contains("missing.input.dependency"));
+    }
+
+    #[test]
     fn cross_dissolve_plan_uses_unclamped_endpoint_source_times_and_exact_progress() {
         let mut sequence = Sequence::new("cross dissolve render plan");
         let time_base = sequence.time_base();
@@ -1633,6 +2874,13 @@ mod tests {
             transform: [f32; 6],
             frame_seed: i64,
         },
+        RegisteredTransition {
+            definition_key: String,
+            occurrence: mondrian_effects::EffectProcessorOccurrenceId,
+            params: serde_json::Value,
+            time: TimelineTime,
+            seed: i64,
+        },
         NestedSequence {
             sequence_id: SequenceId,
             source_time: TimelineTime,
@@ -1645,7 +2893,7 @@ mod tests {
         CrossDissolve {
             left: RenderPlanSemanticTransitionInput,
             right: RenderPlanSemanticTransitionInput,
-            progress: f32,
+            progress: f64,
         },
         TimelineGrade {
             graph_signature: u64,
@@ -1676,6 +2924,15 @@ mod tests {
         plan.elements
             .iter()
             .map(|element| match element {
+                TimelineRenderPlanElement::RegisteredTransition(plan) => {
+                    RenderPlanSemanticElement::RegisteredTransition {
+                        definition_key: plan.evaluator().definition_key().into(),
+                        occurrence: plan.evaluator().binding().author_occurrence_id().unwrap(),
+                        params: plan.parameters().clone(),
+                        time: plan.sequence_time(),
+                        seed: plan.frame_seed(),
+                    }
+                }
                 TimelineRenderPlanElement::Media(media) => RenderPlanSemanticElement::Media {
                     asset_id: media.asset_id,
                     color_space_override: media.color_space_override,

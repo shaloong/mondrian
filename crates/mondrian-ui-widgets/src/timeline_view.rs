@@ -473,12 +473,12 @@ pub type WaveformLookupFn = dyn Fn(
 /// How audio waveforms are rendered on timeline clips.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
 pub enum WaveformDisplay {
-    /// Top-half, bottom-aligned (Premiere-style). Only the positive
+    /// Top-half, bottom-aligned. Only the positive
     /// amplitude envelope is drawn, rising from the clip's bottom edge.
     #[default]
     BottomAligned,
     /// Full waveform from the clip's vertical centre line, mirrored
-    /// symmetrically above and below (DAW-style).
+    /// symmetrically above and below.
     Centered,
 }
 
@@ -803,6 +803,7 @@ pub struct TimelineView {
     playhead_frame: i64,
     in_point_frame: i64,
     out_point_frame: Option<i64>,
+    effect_markers: Vec<f64>,
     timeline_display: TimelineDisplayContract,
     snapping_enabled: bool,
     active_snap: Option<TimelineSnapResult>,
@@ -975,6 +976,7 @@ impl TimelineView {
             playhead_frame: 0,
             in_point_frame: 0,
             out_point_frame: None,
+            effect_markers: Vec::new(),
             timeline_display: TimelineDisplayContract::default(),
             snapping_enabled: true,
             active_snap: None,
@@ -1038,6 +1040,19 @@ impl TimelineView {
     /// Update the current playhead frame without rebuilding the timeline model.
     pub fn set_playhead_frame(&mut self, frame: i64) {
         self.playhead_frame = frame.max(0);
+    }
+
+    /// Effect reference positions in continuous Sequence frame coordinates.
+    pub fn with_effect_markers(mut self, frames: &[f64]) -> Self {
+        self.set_effect_markers(frames);
+        self
+    }
+
+    pub fn set_effect_markers(&mut self, frames: &[f64]) {
+        if self.effect_markers != frames {
+            self.effect_markers.clear();
+            self.effect_markers.extend_from_slice(frames);
+        }
     }
 
     /// Set optional sequence in/out points in frame space.
@@ -1245,7 +1260,7 @@ impl TimelineView {
     }
 
     /// Set the waveform display mode.
-    /// [`WaveformDisplay::BottomAligned`] is the default (Premiere-style).
+    /// [`WaveformDisplay::BottomAligned`] is the default.
     pub fn with_waveform_display(mut self, mode: WaveformDisplay) -> Self {
         self.waveform_display = mode;
         self
@@ -3341,6 +3356,19 @@ impl TimelineView {
                 );
             }
             frame += step;
+        }
+        let baseline = self.ruler_rect.y + self.ruler_rect.height - 1.0;
+        for frame in &self.effect_markers {
+            let offset = frame * f64::from(self.pixels_per_frame) - f64::from(self.scroll_x);
+            let x = self.body_rect.x + offset as f32;
+            if x >= self.ruler_rect.x && x < self.ruler_rect.x + self.ruler_rect.width {
+                ctx.encoder.draw_line(
+                    Point::new(x, baseline - 12.0),
+                    Point::new(x, baseline),
+                    2.0,
+                    colors.timeline_transition_selected,
+                );
+            }
         }
         ctx.encoder.draw_line(
             Point::new(
@@ -9956,6 +9984,32 @@ mod tests {
         assert!(!encoder.texts.iter().any(|text| text == "视频轨道"));
         assert!(!encoder.texts.iter().any(|text| text == "音频轨道"));
         assert!(!encoder.texts.iter().any(|text| text == "静音"));
+    }
+
+    #[test]
+    fn ruler_paints_only_visible_effect_markers_at_fractional_positions() {
+        let mut view = timeline()
+            .with_pixels_per_frame(8.0)
+            .with_effect_markers(&[-1.0, 12.25, 1000.0]);
+        view.layout(Rect::new(0.0, 0.0, 520.0, 180.0));
+        let theme = ThemePreset::Dark.build();
+        let mut encoder = RecordingEncoder::default();
+        view.paint(&mut PaintContext {
+            pixels_per_point: 1.0,
+            encoder: &mut encoder,
+            theme: &theme,
+            clip_rect: view.bounds,
+        });
+        let markers: Vec<_> = encoder
+            .line_commands
+            .iter()
+            .filter(|(_, _, _, color)| *color == theme.colors.timeline_transition_selected)
+            .collect();
+        let [(start, end, _, _)] = markers.as_slice() else {
+            panic!("one on-screen effect marker");
+        };
+        assert_eq!(start.x, view.frame_to_x(12) + 2.0);
+        assert_eq!(start.x, end.x);
     }
 
     #[test]

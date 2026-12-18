@@ -72,6 +72,8 @@ foreach ($mutation in @(
     @('/host_shutdown/auxiliary/waveform/source_cache/decoder_startup/producers_remaining', 1),
     @('/host_shutdown/auxiliary/thumbnails/Ok/active_requests_remaining', 1),
     @('/host_shutdown/auxiliary/catalog/results_missing', 1),
+    @('/host_shutdown/auxiliary/clap_port_preset_query_joined', $false),
+    @('/host_shutdown/auxiliary/native_audio_discovery_joined', $false),
     @('/host_shutdown/auxiliary/catalog/startup_attempts', [uint64]::MaxValue)
 )) {
     $changed = $fixtureJson | ConvertFrom-Json

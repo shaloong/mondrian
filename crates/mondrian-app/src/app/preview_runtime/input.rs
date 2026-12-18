@@ -33,7 +33,7 @@ pub(crate) enum PreviewFrameExecutionPurpose {
     /// Resolve the exact visible transport frame and carry its Frame Demand.
     Current,
     /// Prepare the immediate successor without presentation authority.
-    SuccessorPreparation,
+    SuccessorPreparation { defer_cpu: bool },
     /// Prepare CPU-side work for a farther bounded playback lookahead.
     ///
     /// This purpose cannot mutate the immediate-successor publication slot.
@@ -194,6 +194,16 @@ impl PreviewFrameDemandSnapshot {
         self.adapter_deadline
     }
 
+    /// Derive both limits from the same clock projection. An unbounded
+    /// demand or a policy without grace needs no separate start check.
+    pub(super) fn start_deadline(self) -> Option<Instant> {
+        let grace = self.demand.late_presentation_grace_ns;
+        if grace == 0 {
+            return None;
+        }
+        self.adapter_deadline?.checked_sub(std::time::Duration::from_nanos(grace))
+    }
+
     /// Create presentation authority without rereading Playback state.
     pub(crate) const fn presentation_ticket(
         self,
@@ -216,6 +226,7 @@ pub(crate) struct PreviewTransportSnapshot {
     demand: Option<PreviewFrameDemandSnapshot>,
     priming_work_deadline: Option<Instant>,
     frame_period: Option<Duration>,
+    frame_loop: Option<mondrian_playback::PlaybackFrameLoop>,
     purpose: PreviewFrameExecutionPurpose,
 }
 
@@ -242,6 +253,7 @@ impl PreviewTransportSnapshot {
             demand,
             priming_work_deadline: None,
             frame_period: None,
+            frame_loop: None,
             purpose: PreviewFrameExecutionPurpose::Current,
         }
     }
@@ -252,22 +264,33 @@ impl PreviewTransportSnapshot {
     }
 
     /// Exact adjacent Timeline frame in the active playback direction.
-    pub(crate) const fn adjacent_playback_frame(self) -> Option<i64> {
-        if self.rate.is_forward() {
-            self.position.frame.checked_add(1)
-        } else {
-            self.position.frame.checked_sub(1)
-        }
+    pub(crate) fn adjacent_playback_frame(self) -> Option<i64> {
+        self.playback_frame_at_offset(1)
     }
 
     /// Exact bounded future Timeline frame in the active playback direction.
     pub(crate) fn playback_frame_at_offset(self, offset: usize) -> Option<i64> {
+        self.playback_frame_at_offset_from(self.position.frame, offset)
+    }
+
+    pub(super) fn playback_frame_at_offset_from(self, frame: i64, offset: usize) -> Option<i64> {
+        if let Some(range) = self.frame_loop {
+            return range.frame_at_offset(frame, offset);
+        }
         let offset = i64::try_from(offset).ok()?;
         if self.rate.is_forward() {
-            self.position.frame.checked_add(offset)
+            frame.checked_add(offset)
         } else {
-            self.position.frame.checked_sub(offset)
+            frame.checked_sub(offset)
         }
+    }
+
+    pub(crate) const fn with_frame_loop(
+        mut self,
+        frame_loop: Option<mondrian_playback::PlaybackFrameLoop>,
+    ) -> Self {
+        self.frame_loop = frame_loop;
+        self
     }
 
     /// Media-session traversal direction without exposing Playback rate math.
@@ -363,7 +386,16 @@ impl PreviewTransportSnapshot {
     pub(crate) const fn is_successor_preparation(self) -> bool {
         matches!(
             self.purpose,
-            PreviewFrameExecutionPurpose::SuccessorPreparation
+            PreviewFrameExecutionPurpose::SuccessorPreparation { .. }
+        )
+    }
+
+    /// Keep the intent available for cache and in-flight reconciliation
+    /// even when starting new CPU work would compete with current playback.
+    pub(super) const fn should_defer_successor_cpu_work(self) -> bool {
+        matches!(
+            self.purpose,
+            PreviewFrameExecutionPurpose::SuccessorPreparation { defer_cpu: true }
         )
     }
 
@@ -371,7 +403,7 @@ impl PreviewTransportSnapshot {
     pub(crate) const fn is_speculative_preparation(self) -> bool {
         matches!(
             self.purpose,
-            PreviewFrameExecutionPurpose::SuccessorPreparation
+            PreviewFrameExecutionPurpose::SuccessorPreparation { .. }
                 | PreviewFrameExecutionPurpose::LookaheadPreparation
                 | PreviewFrameExecutionPurpose::ColdActivationPreparation
         )
@@ -394,13 +426,23 @@ impl PreviewTransportSnapshot {
         )
     }
 
-    fn for_successor_preparation(mut self, frame: i64) -> Option<Self> {
-        if !self.is_playing() || frame != self.adjacent_playback_frame()? {
+    fn for_successor_preparation(mut self, projected: Option<i64>) -> Option<Self> {
+        if !self.is_playing() {
             return None;
         }
+        let frame = self.adjacent_playback_frame()?;
+        // Sample before removing the ticket. A pending current picture may
+        // still be waiting for media before it can claim the sole CPU slot.
+        // At the successor boundary the preparation itself is useful again.
+        let defer_cpu = match projected {
+            Some(at) if at == frame => false,
+            Some(at) if at == self.position.frame => self.demand.is_some(),
+            Some(_) => true,
+            None => false,
+        };
         self.position = FramePosition::new(frame, self.position.time_base);
         self.demand = None;
-        self.purpose = PreviewFrameExecutionPurpose::SuccessorPreparation;
+        self.purpose = PreviewFrameExecutionPurpose::SuccessorPreparation { defer_cpu };
         Some(self)
     }
 
@@ -481,9 +523,9 @@ impl<'a> PreviewFrameExecutionRequest<'a> {
     pub(crate) fn successor(
         mut snapshot: PreviewExecutionSnapshot<'a>,
         proxy_demands: &'a dyn PreviewProxyDemandSink,
+        projected: Option<i64>,
     ) -> Option<Self> {
-        let successor = snapshot.transport().adjacent_playback_frame()?;
-        snapshot.transport = snapshot.transport.for_successor_preparation(successor)?;
+        snapshot.transport = snapshot.transport.for_successor_preparation(projected)?;
         Some(Self { snapshot, proxy_demands })
     }
 
@@ -506,11 +548,19 @@ impl<'a> PreviewFrameExecutionRequest<'a> {
         frame: i64,
     ) -> Option<Self> {
         let transport = snapshot.transport();
-        let distance = match transport.playback_direction() {
-            PreviewPlaybackDirection::Forward => frame.checked_sub(transport.current_frame())?,
-            PreviewPlaybackDirection::Reverse => transport.current_frame().checked_sub(frame)?,
+        let offset = if let Some(range) = transport.frame_loop {
+            range.offset_to_frame(transport.current_frame(), frame)?
+        } else {
+            let distance = match transport.playback_direction() {
+                PreviewPlaybackDirection::Forward => {
+                    frame.checked_sub(transport.current_frame())?
+                }
+                PreviewPlaybackDirection::Reverse => {
+                    transport.current_frame().checked_sub(frame)?
+                }
+            };
+            usize::try_from(distance).ok()?
         };
-        let offset = usize::try_from(distance).ok()?;
         let mut request = Self::lookahead(snapshot, proxy_demands, offset)?;
         request.snapshot.transport.purpose =
             PreviewFrameExecutionPurpose::ColdActivationPreparation;

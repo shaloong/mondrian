@@ -3,7 +3,7 @@
 //! target binds the surface. This module does not mint native runtime leases.
 
 use super::product_action::AudioNativeEditorPayload;
-use super::{AppMessage, AppState};
+use super::{AppMessage, AppState, Instant};
 use mondrian_core::{
     AuthoringTimeDomain, MondrianError, NativeAudioEditorControlIntent as Intent,
     NativeAudioEditorControlOutcome as Outcome, NativeAudioEditorControlRefusal as Refusal,
@@ -130,6 +130,8 @@ pub(super) struct NativeAudioSingleAuthorWork {
     gesture: Option<NativeAudioAuthorGesture>,
     outstanding: Option<NativeAudioEditorPendingAuthor>,
     state_entry_accepted: bool,
+    // Exact target returned by the last acknowledged windowless prefix.
+    headless_target: Option<NativeAudioEditorTarget>,
 }
 
 struct NativeAudioEditorPendingAuthor {
@@ -296,6 +298,12 @@ fn refusal_key(reason: Refusal) -> &'static str {
             "native-editor-failed"
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ProjectNativeEditorClose {
+    SettlingControl,
+    Detaching,
 }
 
 impl AppState {
@@ -474,6 +482,128 @@ impl AppState {
         Ok(())
     }
 
+    /// Wait for an accepted open/close or close the actual Media attachment.
+    /// The original restart proceeds only when Media has consumed Closed.
+    pub(super) fn settle_native_editor_for_reprepare(
+        &mut self,
+        attachment: Option<mondrian_core::NativeAudioEditorTarget>,
+    ) -> Result<bool> {
+        if self
+            .native_audio_editor
+            .as_ref()
+            .is_some_and(|context| context.queued.is_some())
+        {
+            return Ok(false);
+        }
+        let Some(target) = attachment else {
+            return Ok(true);
+        };
+        let intent = Intent::Close { target };
+        match self
+            .audio_playback
+            .request_native_audio_editor(intent.clone())
+            .map_err(failure)?
+        {
+            Submission::Queued => {
+                if let Some(context) = self.native_audio_editor.as_mut()
+                    && context.attachment_target == Some(target)
+                {
+                    context.queued = Some(intent);
+                }
+            }
+            Submission::Refused(reason) => {
+                self.set_status_hint(AppMessage::new(refusal_key(reason)), true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Own the exact editor request already on the original control queue.
+    pub(super) fn begin_project_native_editor_close(
+        &mut self,
+    ) -> Result<Option<ProjectNativeEditorClose>> {
+        if !self
+            .native_audio_editor
+            .as_ref()
+            .is_some_and(|context| context.blocks_source_replacement())
+        {
+            return Ok(None);
+        }
+        // Project Close ends transport. Suspend before settling the editor so
+        // an output underrun cannot start a fresh native installation while
+        // this exact attachment still needs its original control owner.
+        use mondrian_media::AudioPlaybackState::{Active, Prerolling, Recovering};
+        if self.is_playing()
+            && matches!(
+                self.audio_playback_snapshot().state,
+                Active | Prerolling | Recovering
+            )
+        {
+            self.pause()?;
+        }
+        let context = self.native_audio_editor.as_ref().expect("pending native editor");
+        if let Some(intent) = &context.queued {
+            let phase = if matches!(intent, Intent::Close { .. }) {
+                ProjectNativeEditorClose::Detaching
+            } else {
+                ProjectNativeEditorClose::SettlingControl
+            };
+            return Ok(Some(phase));
+        }
+        let Some(target) = context.attachment_target else {
+            return Ok(None);
+        };
+        let intent = Intent::Close { target };
+        match self
+            .audio_playback
+            .request_native_audio_editor(intent.clone())
+            .map_err(failure)?
+        {
+            Submission::Queued => {
+                self.native_audio_editor.as_mut().expect("selected attachment").queued =
+                    Some(intent);
+                Ok(Some(ProjectNativeEditorClose::Detaching))
+            }
+            Submission::Refused(reason) => {
+                Err(failure(format!("native editor close refused: {reason:?}")))
+            }
+        }
+    }
+
+    pub(super) fn advance_project_native_editor_close(
+        &mut self,
+        phase: &mut ProjectNativeEditorClose,
+    ) -> Result<bool> {
+        if self.audio_playback_snapshot().state
+            == mondrian_media::AudioPlaybackState::EditorCleanupPending
+            || self
+                .native_audio_editor
+                .as_ref()
+                .is_some_and(|context| context.queued.is_some())
+        {
+            return Ok(true);
+        }
+        if !self
+            .native_audio_editor
+            .as_ref()
+            .is_some_and(|context| context.attachment_target.is_some())
+        {
+            return Ok(false);
+        }
+        match phase {
+            ProjectNativeEditorClose::SettlingControl => {
+                if let Some(next) = self.begin_project_native_editor_close()? {
+                    *phase = next;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            ProjectNativeEditorClose::Detaching => {
+                Err(failure("native editor close completed without detaching"))
+            }
+        }
+    }
+
     pub(super) fn observe_native_audio_editor_product(
         &mut self,
         renderer_id: mondrian_core::AudioPcmRendererMaterializationId,
@@ -497,13 +627,18 @@ impl AppState {
         if current.is_err() {
             // Native cleanup has its own exact Runtime admission; stale author
             // metadata never authorizes a callback or transfers this target.
-            if let Outcome::Opened { target, .. } = outcome {
-                self.audio_playback
-                    .request_native_audio_editor(Intent::Close { target })
+            let cleanup = if let Outcome::Opened { target, .. } = outcome {
+                let close = Intent::Close { target };
+                let submission = self
+                    .audio_playback
+                    .request_native_audio_editor(close.clone())
                     .map_err(failure)?;
-            }
+                matches!(submission, Submission::Queued).then_some(close)
+            } else {
+                None
+            };
             if let Some(context) = &mut self.native_audio_editor {
-                context.queued = None;
+                context.queued = cleanup;
                 context.set_target(None);
                 context.attachment_target = None;
                 context.surface_renderer_id = None;
@@ -858,9 +993,18 @@ impl AppState {
         DisplayedNativeParameterIdentity::from_observation(observation, fact)
     }
 
-    pub(super) fn observe_native_audio_author_proposal(
+    #[cfg(test)]
+    fn observe_native_audio_author_proposal(
         &mut self,
         proposal: mondrian_core::NativeAudioAuthorProposal,
+    ) -> Result<()> {
+        self.observe_native_audio_author_proposal_at(proposal, Instant::now())
+    }
+
+    fn observe_native_audio_author_proposal_at(
+        &mut self,
+        proposal: mondrian_core::NativeAudioAuthorProposal,
+        observed_at: Instant,
     ) -> Result<()> {
         if matches!(&self.native_audio_author_work, Some(NativeAudioAuthorWork::Terminal(work)) if work.blocks_source_replacement())
         {
@@ -868,18 +1012,8 @@ impl AppState {
                 "terminal native author work requires its original delivery route",
             ));
         }
-        if let Some(pending) = self
-            .native_audio_author_work
-            .as_ref()
-            .and_then(NativeAudioAuthorWork::single)
-            .and_then(|work| work.outstanding.as_ref())
-        {
-            if pending.proposal.same_retained_proposal(&proposal) {
-                return self.queue_native_audio_author_handoff();
-            }
-            return Err(failure(
-                "native author delivery changed before acknowledgement",
-            ));
+        if self.retry_native_audio_author_prefix(&proposal)? {
+            return Ok(());
         }
         let Some(context) = self.native_audio_editor.as_ref() else {
             // A new prefix still needs the original GUI admission path. Already
@@ -958,13 +1092,8 @@ impl AppState {
             &proposal,
             Some(context.payload.sequence_time),
         )?;
-        let payload = context.payload.clone();
+        let definition = context.payload.definition.clone();
         let owner = context.owner;
-        let gesture = self
-            .native_audio_author_work
-            .as_ref()
-            .and_then(NativeAudioAuthorWork::single)
-            .and_then(|work| work.gesture.clone());
         if proposal.callbacks().iter().any(|callback| {
             matches!(
                 callback,
@@ -981,15 +1110,45 @@ impl AppState {
                 .expect("validated surface")
                 .invalidate_parameter_facts_before(proposal.target(), proposal.revision());
         }
+        self.admit_native_audio_author_update(
+            proposal,
+            owner,
+            definition,
+            captured_renderer,
+            update,
+            None,
+            observed_at,
+        )
+    }
+
+    fn admit_native_audio_author_update(
+        &mut self,
+        proposal: mondrian_core::NativeAudioAuthorProposal,
+        owner: NativeAudioAuthorOwner,
+        definition: mondrian_timeline::AudioProcessorDefinitionRef,
+        captured_renderer: std::sync::Weak<super::audio_rendering::TimelineAudioPcmRenderer>,
+        update: mondrian_timeline::NativeAudioAuthorUpdate,
+        headless_playback_root: Option<mondrian_core::SequenceId>,
+        observed_at: Instant,
+    ) -> Result<()> {
         let author =
             self.authoring.as_mut().ok_or_else(|| failure("native author Session closed"))?;
+        let session_id = author.session_id();
+        let sequence_id = proposal.sequence();
+        let target = proposal.target();
+        let gesture = self
+            .native_audio_author_work
+            .as_ref()
+            .and_then(NativeAudioAuthorWork::single)
+            .and_then(|work| work.gesture.clone());
         let gesture = match gesture {
             Some(gesture) => gesture,
-            None => author.begin_native_audio_gesture(
-                payload.sequence_id,
+            None => author.begin_native_audio_playback_gesture(
+                headless_playback_root.unwrap_or(sequence_id),
+                sequence_id,
                 owner,
-                payload.processor_id,
-                payload.definition.clone(),
+                target.instance,
+                definition,
             )?,
         };
         // Begin has already installed the sole Session barrier. Retain its
@@ -1002,12 +1161,13 @@ impl AppState {
         {
             self.native_audio_author_work = Some(NativeAudioAuthorWork::Single(Box::new(
                 NativeAudioSingleAuthorWork {
-                    session_id: payload.session_id,
-                    sequence_id: payload.sequence_id,
+                    session_id,
+                    sequence_id,
                     renderer: captured_renderer,
                     gesture: Some(gesture.clone()),
                     outstanding: None,
                     state_entry_accepted: false,
+                    headless_target: headless_playback_root.map(|_| target),
                 },
             )));
         }
@@ -1032,9 +1192,30 @@ impl AppState {
             queued: false,
         });
         if let Some(commit) = commit {
-            self.consume_native_audio_authoring_commit(commit)?;
+            self.consume_native_audio_authoring_commit(commit, observed_at)?;
         }
         self.queue_native_audio_author_handoff()
+    }
+
+    fn retry_native_audio_author_prefix(
+        &mut self,
+        proposal: &mondrian_core::NativeAudioAuthorProposal,
+    ) -> Result<bool> {
+        let Some(pending) = self
+            .native_audio_author_work
+            .as_ref()
+            .and_then(NativeAudioAuthorWork::single)
+            .and_then(|work| work.outstanding.as_ref())
+        else {
+            return Ok(false);
+        };
+        if !pending.proposal.same_retained_proposal(proposal) {
+            return Err(failure(
+                "native author delivery changed before acknowledgement",
+            ));
+        }
+        self.queue_native_audio_author_handoff()?;
+        Ok(true)
     }
 
     fn queue_native_audio_author_handoff(&mut self) -> Result<()> {
@@ -1078,7 +1259,7 @@ impl AppState {
                     program: std::sync::Arc::new(
                         mondrian_audio::compile_audio_program(
                             sequence,
-                            renderer.native_author_compile_request(output.id),
+                            renderer.native_author_compile_request(sequence.id, output.id),
                         )
                         .map_err(failure)?,
                     ),
@@ -1187,6 +1368,9 @@ impl AppState {
                     work.gesture = None;
                 }
                 work.outstanding = None;
+                if work.headless_target.is_some() {
+                    work.headless_target = (!proposal.terminal()).then_some(*target);
+                }
                 if state_entry {
                     work.state_entry_accepted = true;
                 }
@@ -1262,6 +1446,7 @@ mod attachment_continuity_contracts {
             definition: mondrian_timeline::audio::AudioProcessorDefinitionRef::Clap {
                 plugin_id: "owned pending-open metadata".into(),
                 schema_version: 1,
+                audio_port_config: None,
                 // Author metadata admission requires a nonzero pinned revision;
                 // this ordinary control never resolves or loads that binary.
                 binary_sha256: Some([7; 32]),
@@ -1446,6 +1631,7 @@ mod attachment_continuity_contracts {
                     mondrian_timeline::audio::AudioProcessorDefinitionRef::Clap {
                         plugin_id: "changed definition".into(),
                         schema_version: 1,
+                        audio_port_config: None,
                         binary_sha256: None,
                     };
             }
@@ -1483,6 +1669,7 @@ mod attachment_continuity_contracts {
                 definition: mondrian_timeline::audio::AudioProcessorDefinitionRef::Clap {
                     plugin_id: "owned fixture".into(),
                     schema_version: 1,
+                    audio_port_config: None,
                     binary_sha256: None,
                 },
                 sequence_time: mondrian_core::DomainTime::new(
@@ -2113,6 +2300,7 @@ mod attachment_continuity_contracts {
                     gesture: None,
                     outstanding: None,
                     state_entry_accepted: true,
+                    headless_target: None,
                 },
             )));
             assert!(state.native_audio_editor.is_some());
@@ -2133,6 +2321,9 @@ mod attachment_continuity_contracts {
                     match state.audio_playback.source_close_status(&ticket).unwrap() {
                         mondrian_media::AudioPcmSourceCloseStatus::Closed => break,
                         mondrian_media::AudioPcmSourceCloseStatus::Pending => {}
+                        mondrian_media::AudioPcmSourceCloseStatus::PendingCallbacks => {
+                            panic!("native author callbacks remained pending");
+                        }
                         mondrian_media::AudioPcmSourceCloseStatus::Refused(error) => {
                             panic!("{error:?}")
                         }
@@ -3007,6 +3198,7 @@ mod displayed_parameter_adoption_contracts {
                                 mondrian_timeline::audio::AudioProcessorDefinitionRef::Clap {
                                     plugin_id: "other.native".into(),
                                     schema_version: 1,
+                                    audio_port_config: None,
                                     binary_sha256: Some([8; 32]),
                                 }
                         }

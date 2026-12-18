@@ -364,6 +364,12 @@ pub struct AudioOwnerInstallationClaim {
 }
 
 impl AudioOwnerInstallationClaim {
+    /// Relate claims for the same registered Runtime across generations.
+    /// This identity comparison grants no installed or native access.
+    pub fn same_registration(&self, other: &Self) -> bool {
+        self.registration == other.registration && Arc::ptr_eq(&self.state, &other.state)
+    }
+
     /// Exact monotonic generation of this actual installation source.
     pub const fn generation(&self) -> NonZeroU64 {
         self.generation

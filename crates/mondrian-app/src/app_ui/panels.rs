@@ -240,6 +240,15 @@ pub trait ViewerPreviewSource {
     /// Return the current viewer preview lifecycle state.
     fn viewer_preview_for_state(&self, state: &AppState) -> ViewerPreviewState;
 
+    /// Native occurrence on the current accepted picture, if this source tracks it.
+    fn presented_native_effect_frame(
+        &self,
+        _state: &AppState,
+        _occurrence: mondrian_effects::EffectProcessorOccurrenceId,
+    ) -> Option<crate::openfx_host::OpenFxNativeFrameIdentity> {
+        None
+    }
+
     /// Return the latest color-management rejection for the current viewer request.
     fn viewer_color_rejection(&self) -> Option<ViewerPreviewColorRejectionModel> {
         None
@@ -419,7 +428,7 @@ impl AppUiPanelModels {
             effects: PanelListModel::from_app_effect_registry_with_localizer(state, localizer),
             viewer,
             scopes,
-            timeline: TimelinePanelModel::from_app_state(state),
+            timeline: TimelinePanelModel::from_app_state_with_preview(state, preview),
             inspector: InspectorPanelModel::from_app_state(state, inspector_localizer),
             mixer: AudioMixerPanelModel::from_app_state(state, inspector_localizer),
             export: ExportPanelModel::from_app_state_with_localizer(state, inspector_localizer),
@@ -428,6 +437,7 @@ impl AppUiPanelModels {
                 inspector_localizer,
             ),
         };
+        models.inspector.refresh_parameter_presentation(state, preview, |_| {});
         models.project_audio_curve_selection(state);
         models
     }
@@ -871,7 +881,9 @@ impl PanelListModel {
         } else {
             None
         };
-        Self::effect_registry_model(action_target, apply_blocker, localizer)
+        let mut model = Self::effect_registry_model(action_target, apply_blocker, localizer);
+        video_transitions::append_registered_transitions(&mut model, state, localizer);
+        model
     }
 
     /// Build the visible effect browser from the shared effect registry.
@@ -1539,7 +1551,7 @@ fn viewer_processor_progress_status(
     } else {
         format!("{} · {}%", progress.label().text(), percent)
     };
-    (text, ViewerStatusTone::Neutral)
+    (text, ViewerStatusTone::Progress)
 }
 
 fn viewer_status(
@@ -1650,6 +1662,7 @@ pub struct TimelinePanelModel {
     pub playhead_frame: i64,
     pub in_point_frame: i64,
     pub out_point_frame: Option<i64>,
+    pub(crate) effect_markers: Vec<f64>,
     pub timeline_display: TimelineDisplayContract,
     pub enabled: bool,
     /// Language-neutral empty or invalid status, formatted using the current UI locale.
@@ -1670,6 +1683,7 @@ impl Default for TimelinePanelModel {
             playhead_frame: 0,
             in_point_frame: 0,
             out_point_frame: None,
+            effect_markers: Vec::new(),
             timeline_display: TimelineDisplayContract::default(),
             enabled: false,
             empty_message: None,
@@ -1773,7 +1787,14 @@ struct AppTimelineTrackRef {
 impl TimelinePanelModel {
     /// Snapshot the app timeline with app-level command availability.
     pub fn from_app_state(state: &AppState) -> Self {
-        state.active_sequence().map_or_else(Self::empty, |sequence| {
+        Self::from_app_state_with_preview(state, None)
+    }
+
+    fn from_app_state_with_preview(
+        state: &AppState,
+        preview: Option<&dyn ViewerPreviewSource>,
+    ) -> Self {
+        let mut model = state.active_sequence().map_or_else(Self::empty, |sequence| {
             Self::from_sequence_with_library(
                 sequence,
                 state.selected_clips(),
@@ -1784,7 +1805,9 @@ impl TimelinePanelModel {
             )
             .with_playhead_frame(state.current_frame())
             .with_app_edit_availability(state)
-        })
+        });
+        model.refresh_effect_markers(state, preview);
+        model
     }
 
     /// Map the current timeline sequence into app UI timeline view models.
@@ -1924,6 +1947,7 @@ impl TimelinePanelModel {
                     .ok()
                     .map(|position| position.frame.max(0))
             }),
+            effect_markers: Vec::new(),
             timeline_display: display.unwrap_or_default(),
             enabled: display_valid,
             empty_message,
@@ -1944,6 +1968,7 @@ impl TimelinePanelModel {
             playhead_frame: 0,
             in_point_frame: 0,
             out_point_frame: None,
+            effect_markers: Vec::new(),
             timeline_display: TimelineDisplayContract::default(),
             enabled: false,
             empty_message: Some(AppMessage::new("timeline-empty-no-sequence")),
@@ -2189,14 +2214,17 @@ pub struct InspectorCurveKeyModel {
 pub struct InspectorCurveModel {
     /// Explicit owner selection projected after author commands such as Paste.
     pub selected_keyframe_ids: Vec<KeyframeId>,
-    /// Current exact Clip author time, retained when a selection removes every key.
+    /// Current exact owner author time, retained when a selection removes every key.
     pub(crate) author_time: TimelineTime,
     /// Exact duration of one sequence frame in this owner time domain.
     pub(crate) frame_time_step: TimelineTime,
     /// Immutable canonical property used solely to derive current display samples.
     pub(crate) curve_source: std::sync::Arc<mondrian_core::automation::AnimatedProperty>,
     /// Exact owner-local interval represented by the normalized graph.
-    pub(crate) owner_range: mondrian_core::TimelineTimeRange,
+    pub(crate) visible_range: mondrian_core::TimelineTimeRange,
+    /// Preview admission mirrors the real owner. None is unbounded Sequence time;
+    /// this snapshot never overrides the backend's independent owner resolution.
+    pub(crate) time_bounds: Option<mondrian_core::TimelineTimeRange>,
     /// Stable property instance and definition identity.
     pub property: AnimationParameterAddress,
     /// Validated soft display bounds, hard input bounds and author-unit step.
@@ -2227,6 +2255,8 @@ pub struct InspectorVisualParameterTargets {
 pub struct InspectorPanelModel {
     /// Selected clip targeted by value edits, if the model is backed by app state.
     pub selected_clip: Option<SelectedClipRef>,
+    /// Sequence-owned Transition snapshot; never represented as a Clip Effect.
+    pub video_transition: Option<InspectorVideoTransitionModel>,
     /// Empty-state message shown instead of clip controls when no target exists.
     /// Language-neutral empty or invalid status, formatted using the current UI locale.
     pub empty_message: Option<AppMessage>,
@@ -2290,6 +2320,17 @@ pub struct InspectorPanelModel {
     pub grade: InspectorGradeHierarchyModel,
     /// Masks currently attached to the selected video Clip.
     pub masks: Vec<InspectorMaskModel>,
+}
+
+/// Read-only projection of the selected Sequence Transition at Sequence time.
+#[derive(Debug, Clone)]
+pub struct InspectorVideoTransitionModel {
+    pub transition_id: mondrian_core::VideoTransitionId,
+    pub label: String,
+    pub properties: Vec<InspectorEffectPropertyModel>,
+    pub current_keys: Vec<AnimationParameterAddress>,
+    pub(super) buttons: Vec<mondrian_effects::effect::EffectButtonDescription>,
+    pub(super) groups: Option<inspector_groups::InspectorEffectGroups>,
 }
 
 /// One localized Clip blend-mode control; authoring uses typed modes only.
@@ -2398,6 +2439,11 @@ pub struct InspectorEffectModel {
     pub label: String,
     /// Whether the effect is enabled.
     pub enabled: bool,
+    /// Whether the registered definition exposes editable named image ports.
+    pub has_image_inputs: bool,
+    /// Momentary commands declared for this effect.
+    pub buttons: Vec<mondrian_effects::effect::EffectButtonDescription>,
+    pub(super) groups: Option<inspector_groups::InspectorEffectGroups>,
     /// Per-property editor values, one per row in the PropertyBag.
     pub properties: Vec<InspectorEffectPropertyModel>,
 }
@@ -2490,6 +2536,13 @@ pub struct InspectorEffectPropertyModel {
     pub group_label: Option<String>,
     /// Display-only enum labels indexed by exact canonical option keys.
     pub enum_labels: BTreeMap<String, String>,
+    /// Display rows from the current presented plugin frame, never author schema.
+    pub(crate) presented_choices: Option<Box<[mondrian_effects::EffectProcessorChoiceOption]>>,
+    /// Live editability of this authorable property in the presented instance.
+    pub(crate) native_enabled: Option<bool>,
+    pub(crate) initially_disabled: bool,
+    /// Editability inherited from the definition's enclosing Groups.
+    pub(crate) group_disabled: bool,
     /// The evaluated value at the current playback time.
     pub value: PropertyValue,
     /// UI min/max bounds extracted from the descriptor.
@@ -2505,6 +2558,15 @@ pub struct InspectorEffectPropertyModel {
     pub is_animatable: bool,
     /// Exact numeric key state and sampled curve for scalar Effect parameters.
     pub numeric_curve: Option<InspectorPropertyCurveModel>,
+    pub(super) parametric_selection: parametric_editor::PointSelection,
+    pub(super) parametric_channel_labels: Option<mondrian_core::AuthoringList<String>>,
+    pub(super) parametric_background: Option<String>,
+}
+
+impl InspectorEffectPropertyModel {
+    pub(super) fn is_enabled(&self) -> bool {
+        !self.group_disabled && self.native_enabled.unwrap_or(!self.initially_disabled)
+    }
 }
 
 /// One scalar parameter curve plus its exact current-time key identity.
@@ -2558,6 +2620,10 @@ fn inspector_property_model(
                 )
             })
             .collect(),
+        presented_choices: None,
+        native_enabled: None,
+        initially_disabled: property.descriptor.ui_metadata.initially_disabled,
+        group_disabled: false,
         value: property.evaluate(author_time),
         min: numeric.map(|contract| contract.soft_range.min),
         max: numeric.map(|contract| contract.soft_range.max),
@@ -2567,6 +2633,13 @@ fn inspector_property_model(
         can_reset: !property.is_at_default(),
         is_animatable: property.descriptor.schema.is_animatable,
         numeric_curve: None,
+        parametric_selection: Default::default(),
+        parametric_channel_labels: property
+            .descriptor
+            .ui_metadata
+            .parametric_channel_labels
+            .clone(),
+        parametric_background: property.descriptor.ui_metadata.parametric_background.clone(),
     }
 }
 
@@ -2685,11 +2758,296 @@ fn inspector_blend_mode_model(
     }
 }
 
+pub(super) enum InspectorPresentationChange<'a> {
+    GroupVisibility,
+    Property {
+        property: &'a InspectorEffectPropertyModel,
+        target: InspectorPropertyTarget,
+        enabled_changed: bool,
+    },
+    Button {
+        owner: inspector_groups::InspectorEffectOwner,
+        button: &'a mondrian_effects::effect::EffectButtonDescription,
+        enabled: bool,
+    },
+    TransitionProperty {
+        transition_id: mondrian_core::VideoTransitionId,
+        property: &'a InspectorEffectPropertyModel,
+        current_key: Option<bool>,
+    },
+}
+
 impl InspectorPanelModel {
+    pub(super) fn refresh_parameter_presentation(
+        &mut self,
+        state: &AppState,
+        preview: Option<&dyn ViewerPreviewSource>,
+        mut changed: impl FnMut(InspectorPresentationChange<'_>),
+    ) {
+        if let Some(transition) = &mut self.video_transition {
+            transition.refresh_parameter_editability(state, preview, changed);
+            return;
+        }
+        let Some(selection) = self.selected_clip else {
+            return;
+        };
+        if !self.effects.iter().any(|effect| effect.native_author_view.is_some()) {
+            return;
+        }
+        let Some(sequence) = state.active_sequence() else {
+            return;
+        };
+        let Some(clip) = sequence.find_clip(selection.clip_id) else {
+            return;
+        };
+        let time = state.current_timeline_time().ok().flatten().unwrap_or(sequence.playhead);
+        let author_time = clip.clamped_visual_author_time(time).unwrap_or(clip.clip_time_in);
+        for effect in &mut self.effects {
+            if effect.native_author_view.is_none() {
+                continue;
+            }
+            let Some(author) = clip.effects.iter().find(|author| author.id == effect.effect_id)
+            else {
+                continue;
+            };
+            let rows =
+                state.processor_feedback.presented_parameter_presentation(effect.effect_id, || {
+                    preview.and_then(|source| {
+                        source.presented_native_effect_frame(state, effect.effect_id.into())
+                    })
+                });
+            let previous_enabled = if let (Some(rows), Some(groups)) = (rows, &mut effect.groups) {
+                use inspector_groups::GroupPresentationChange;
+                match groups.observe_presentation(rows) {
+                    GroupPresentationChange::Unchanged => None,
+                    GroupPresentationChange::Visibility => {
+                        groups.rebuild_rows(&mut effect.properties, &effect.buttons);
+                        changed(InspectorPresentationChange::GroupVisibility);
+                        None
+                    }
+                    GroupPresentationChange::Editability => {
+                        let prior: Vec<_> = effect
+                            .properties
+                            .iter()
+                            .map(InspectorEffectPropertyModel::is_enabled)
+                            .collect();
+                        let buttons = &effect.buttons;
+                        let owner = inspector_groups::InspectorEffectOwner::Effect {
+                            clip_id: selection.clip_id,
+                            effect_id: effect.effect_id,
+                        };
+                        let effect_enabled = effect.enabled;
+                        groups.apply_enabled(&mut effect.properties, |index, enabled| {
+                            changed(InspectorPresentationChange::Button {
+                                owner,
+                                button: &buttons[index],
+                                enabled: effect_enabled && enabled,
+                            });
+                        });
+                        Some(prior)
+                    }
+                }
+            } else {
+                None
+            };
+            for (index, property) in effect.properties.iter_mut().enumerate() {
+                let previously_enabled = previous_enabled
+                    .as_ref()
+                    .map_or_else(|| property.is_enabled(), |prior| prior[index]);
+                property.native_enabled = rows
+                    .map(|rows| {
+                        super::inspector_choice::presented_enabled(
+                            rows,
+                            effect.effect_id,
+                            &property.path,
+                            property.initially_disabled,
+                        )
+                    })
+                    .or(property.native_enabled);
+                let enabled_changed = previously_enabled != property.is_enabled();
+                let is_choice = !property.schema.enum_options.is_empty();
+                if !enabled_changed && !is_choice {
+                    continue;
+                }
+                let options = super::inspector_choice::presented_options(
+                    rows.unwrap_or_default(),
+                    effect.effect_id,
+                    property,
+                );
+                let value = author
+                    .properties
+                    .property(&property.path)
+                    .filter(|source| {
+                        source.track_id == property.address.animation_track_id
+                            && source.is_animated()
+                    })
+                    .map(|source| source.evaluate(author_time))
+                    .filter(|value| value != &property.value);
+                let options_changed = property.presented_choices.as_deref() != options;
+                if !enabled_changed && !options_changed && value.is_none() {
+                    continue;
+                }
+                if options_changed {
+                    property.presented_choices = options.map(Box::from);
+                }
+                if let Some(value) = value {
+                    property.value = value;
+                }
+                changed(InspectorPresentationChange::Property {
+                    property,
+                    target: InspectorPropertyTarget::Effect {
+                        clip_id: selection.clip_id,
+                        effect_id: effect.effect_id,
+                        parameter: property.address.clone(),
+                    },
+                    enabled_changed,
+                });
+            }
+        }
+    }
+
+    pub(crate) fn retain_effect_group_expansion(&mut self, previous: &Self) {
+        if let (Some(transition), Some(prior)) =
+            (&mut self.video_transition, &previous.video_transition)
+            && transition.transition_id == prior.transition_id
+            && let (Some(groups), Some(prior_groups)) = (&mut transition.groups, &prior.groups)
+        {
+            groups.retain_expansion(prior_groups);
+        }
+        if self.selected_clip.map(|clip| clip.clip_id)
+            != previous.selected_clip.map(|clip| clip.clip_id)
+        {
+            return;
+        }
+        for effect in &mut self.effects {
+            if let Some(current) = &mut effect.groups
+                && let Some(prior) = previous
+                    .effects
+                    .iter()
+                    .find(|prior| prior.effect_id == effect.effect_id)
+                    .and_then(|prior| prior.groups.as_ref())
+            {
+                current.retain_expansion(prior);
+            }
+        }
+    }
+
+    pub(super) fn retain_parametric_selection(&mut self, previous: &Self) {
+        use parametric_editor::retain_selection;
+
+        if let (Some(current), Some(prior)) =
+            (&mut self.video_transition, &previous.video_transition)
+            && current.transition_id == prior.transition_id
+        {
+            retain_selection(&mut current.properties, &prior.properties);
+        }
+        let same_clip = self
+            .selected_clip
+            .zip(previous.selected_clip)
+            .is_some_and(|(current, prior)| current.clip_id == prior.clip_id);
+        if !same_clip {
+            return;
+        }
+        retain_selection(&mut self.clip_properties, &previous.clip_properties);
+        for effect in &mut self.effects {
+            if let Some(prior) =
+                previous.effects.iter().find(|prior| prior.effect_id == effect.effect_id)
+            {
+                retain_selection(&mut effect.properties, &prior.properties);
+            }
+        }
+        for mask in &mut self.masks {
+            if let Some(prior) = previous.masks.iter().find(|prior| prior.mask_id == mask.mask_id) {
+                retain_selection(&mut mask.properties, &prior.properties);
+            }
+        }
+    }
+
+    pub(super) fn toggle_effect_group(
+        &mut self,
+        toggle: &inspector_groups::ToggleEffectGroup,
+    ) -> bool {
+        use inspector_groups::InspectorEffectOwner;
+
+        let groups = match toggle.owner {
+            InspectorEffectOwner::Effect { clip_id, effect_id } => {
+                if self.selected_clip.is_none_or(|clip| clip.clip_id != clip_id) {
+                    return false;
+                }
+                self.effects
+                    .iter_mut()
+                    .find(|effect| effect.effect_id == effect_id)
+                    .and_then(|effect| effect.groups.as_mut())
+            }
+            InspectorEffectOwner::VideoTransition(id) => self
+                .video_transition
+                .as_mut()
+                .filter(|transition| transition.transition_id == id)
+                .and_then(|transition| transition.groups.as_mut()),
+        };
+        groups.is_some_and(|groups| groups.toggle(&toggle.group_id))
+    }
+
+    /// A rebuilt model can carry the last observed editability for the same
+    /// owner while awaiting a frame. Any fresh observation takes precedence.
+    pub(crate) fn retain_parameter_editability(&mut self, previous: &Self) {
+        if let (Some(current), Some(prior)) =
+            (&mut self.video_transition, &previous.video_transition)
+            && current.transition_id == prior.transition_id
+        {
+            current.retain_parameter_editability(prior);
+        }
+        if self.selected_clip.map(|clip| clip.clip_id)
+            != previous.selected_clip.map(|clip| clip.clip_id)
+        {
+            return;
+        }
+        for effect in &mut self.effects {
+            let Some(view) = effect.native_author_view.as_ref() else {
+                continue;
+            };
+            let Some(previous_effect) = previous.effects.iter().find(|previous_effect| {
+                previous_effect.effect_id == effect.effect_id
+                    && previous_effect.native_author_view.as_ref().is_some_and(|previous_view| {
+                        previous_view.definition() == view.definition()
+                    })
+            }) else {
+                continue;
+            };
+            if let (Some(groups), Some(previous_groups)) =
+                (&mut effect.groups, &previous_effect.groups)
+            {
+                groups.retain_presentation(
+                    previous_groups,
+                    &mut effect.properties,
+                    &effect.buttons,
+                );
+            }
+            for property in &mut effect.properties {
+                if property.native_enabled.is_none() {
+                    property.native_enabled = previous_effect
+                        .properties
+                        .iter()
+                        .find(|previous| previous.address == property.address)
+                        .and_then(|previous| previous.native_enabled);
+                }
+            }
+        }
+    }
+
     pub fn from_app_state(state: &AppState, localizer: &Localizer) -> Self {
         let Some(sequence) = state.active_sequence() else {
             return Self::empty();
         };
+        if let Some(transition) = video_transitions::inspector_transition_model(state, localizer) {
+            let mut model = Self::empty();
+            model.empty_message = None;
+            model.is_editable = state.video_transition_edit_available(transition.transition_id);
+            model.edit_disabled_reason =
+                (!model.is_editable).then(|| localizer.text("inspector-transition-track-locked"));
+            model.video_transition = Some(transition);
+            return model;
+        }
         let Some(selection) = state.primary_selected_clip() else {
             return Self::empty();
         };
@@ -2729,6 +3087,7 @@ impl InspectorPanelModel {
             .unwrap_or_default();
         let mut model = Self {
             selected_clip: Some(resolved_selection),
+            video_transition: None,
             empty_message: None,
             selected_effect_id: state.primary_selected_effect().and_then(|selection| {
                 (selection.clip.clip_id == resolved_selection.clip_id)
@@ -2832,42 +3191,74 @@ impl InspectorPanelModel {
             effects: clip
                 .effects
                 .iter()
-                .map(|effect| InspectorEffectModel {
-                    native_author_view: matches!(effect.effect_type, EffectType::External(_))
-                        .then(|| {
-                            state.native_visual_author_view(sequence.id, clip.id, effect.id).ok()
-                        })
-                        .flatten(),
-                    native_gui_controller: None,
-                    effect_id: effect.id,
-                    label: localized_effect_name(&effect.effect_type, Some(localizer)),
-                    enabled: effect.is_enabled,
-                    properties: {
-                        let mut properties = effect.properties.iter().collect::<Vec<_>>();
-                        properties.sort_by(|(left_path, left), (right_path, right)| {
-                            left.descriptor
-                                .ui_metadata
-                                .display_order
-                                .unwrap_or(u32::MAX)
-                                .cmp(
-                                    &right.descriptor.ui_metadata.display_order.unwrap_or(u32::MAX),
-                                )
-                                .then_with(|| left_path.cmp(right_path))
-                        });
-                        properties
-                            .into_iter()
-                            .map(|(path, property)| {
-                                inspector_effect_property_model(
-                                    path,
-                                    property,
-                                    clip_author_time,
-                                    clip,
-                                    localizer,
-                                    sequence.time_base(),
-                                )
+                .map(|effect| {
+                    let definition = mondrian_effects::effect_definition(&effect.effect_type);
+                    let mut model = InspectorEffectModel {
+                        native_author_view: matches!(effect.effect_type, EffectType::External(_))
+                            .then(|| {
+                                state
+                                    .native_visual_author_view(sequence.id, clip.id, effect.id)
+                                    .ok()
                             })
-                            .collect()
-                    },
+                            .flatten(),
+                        native_gui_controller: None,
+                        effect_id: effect.id,
+                        label: localized_effect_name(&effect.effect_type, Some(localizer)),
+                        enabled: effect.is_enabled,
+                        has_image_inputs: definition.as_ref().is_some_and(|definition| {
+                            !definition.image_input_declaration().is_empty()
+                        }),
+                        buttons: definition
+                            .as_ref()
+                            .map_or_else(Vec::new, |definition| definition.buttons().to_vec()),
+                        groups: None,
+                        properties: {
+                            let mut properties = effect
+                                .properties
+                                .iter()
+                                .filter(|(_, property)| {
+                                    !property.descriptor.ui_metadata.hidden_in_inspector
+                                })
+                                .collect::<Vec<_>>();
+                            properties.sort_by(|(left_path, left), (right_path, right)| {
+                                left.descriptor
+                                    .ui_metadata
+                                    .display_order
+                                    .unwrap_or(u32::MAX)
+                                    .cmp(
+                                        &right
+                                            .descriptor
+                                            .ui_metadata
+                                            .display_order
+                                            .unwrap_or(u32::MAX),
+                                    )
+                                    .then_with(|| left_path.cmp(right_path))
+                            });
+                            properties
+                                .into_iter()
+                                .map(|(path, property)| {
+                                    inspector_effect_property_model(
+                                        path,
+                                        property,
+                                        clip_author_time,
+                                        clip,
+                                        localizer,
+                                        sequence.time_base(),
+                                    )
+                                })
+                                .collect()
+                        },
+                    };
+                    if let Some(layout) =
+                        definition.as_ref().and_then(|definition| definition.inspector_layout())
+                    {
+                        model.groups = Some(inspector_groups::InspectorEffectGroups::project(
+                            layout.clone(),
+                            &mut model.properties,
+                            &model.buttons,
+                        ));
+                    }
+                    model
                 })
                 .collect(),
             grade: inspector_grade_hierarchy_model(state, sequence, clip),
@@ -2928,6 +3319,7 @@ impl InspectorPanelModel {
     pub fn empty() -> Self {
         Self {
             selected_clip: None,
+            video_transition: None,
             empty_message: Some(AppMessage::new("inspector-empty-selection")),
             selected_effect_id: None,
             selected_mask_id: None,
@@ -2966,6 +3358,7 @@ impl InspectorPanelModel {
     pub fn demo() -> Self {
         Self {
             selected_clip: None,
+            video_transition: None,
             empty_message: None,
             selected_effect_id: None,
             selected_mask_id: None,
@@ -4060,10 +4453,7 @@ fn timeline_transition_views_for_track(
                 .ok()?
                 .frame
                 .max(end_frame);
-            let label = match &transition.transition_type {
-                VideoTransitionType::CrossDissolve => "Cross Dissolve".to_owned(),
-                VideoTransitionType::External { definition_id } => definition_id.clone(),
-            };
+            let label = video_transitions::display_name(&transition.transition_type, None);
             let mut view = TimelineTransition::new(
                 label,
                 start_frame,
@@ -4167,7 +4557,7 @@ fn timeline_clip_from_sequence_clip(
     Some(view)
 }
 
-fn default_clip_label(clip: &Clip) -> String {
+pub(super) fn default_clip_label(clip: &Clip) -> String {
     if clip.is_adjustment_layer() {
         "Adjustment".to_string()
     } else if clip.is_nested_sequence() {
@@ -4224,6 +4614,74 @@ fn numeric_curve_model_for_property(
     time_base: mondrian_core::Rational,
     author_time: TimelineTime,
 ) -> Option<InspectorCurveModel> {
+    let range = mondrian_core::TimelineTimeRange::new(
+        clip.clip_time_in,
+        clip.clip_time_out().ok()?.checked_sub(clip.clip_time_in).ok()?,
+    )
+    .ok()?;
+    numeric_curve_model_in_range(property, range, Some(range), time_base, author_time)
+}
+
+/// A missing display contract does not disable otherwise valid scalar animation.
+/// Derived soft bounds are a view only; hard bounds retain the scalar type domain.
+fn numeric_curve_value_axis(
+    property: &mondrian_core::automation::AnimatedProperty,
+    author_time: TimelineTime,
+) -> Option<mondrian_ui_widgets::CurveValueAxis> {
+    use mondrian_core::automation::ParameterNumericRange;
+    if let Some(numeric) =
+        property.descriptor.schema.numeric.as_ref().and_then(|values| values.first())
+    {
+        return mondrian_ui_widgets::CurveValueAxis::new(
+            numeric.soft_range,
+            numeric.hard_range,
+            if property.value_type() == PropertyValueType::Int {
+                Some(numeric.step.unwrap_or(1.0).round().max(1.0))
+            } else {
+                numeric.step
+            },
+        )
+        .ok();
+    }
+    let (min, max) = match property.value_type() {
+        PropertyValueType::Float => (-f64::from(f32::MAX), f64::from(f32::MAX)),
+        PropertyValueType::Double => (-f64::MAX, f64::MAX),
+        PropertyValueType::Int => (i64::MIN as f64, i64::MAX as f64),
+        _ => return None,
+    };
+    let current = property.evaluate(author_time).as_numeric_f64()?;
+    if !current.is_finite() {
+        return None;
+    }
+    let mut low = current;
+    let mut high = current;
+    for key in property.channels().first()?.keyframes() {
+        low = low.min(key.value.projection());
+        high = high.max(key.value.projection());
+    }
+    let pad = low.abs().max(high.abs()).max(1.0) * 0.1;
+    low = (low - pad).max(min);
+    high = (high + pad).min(max);
+    if !low.is_finite() || !high.is_finite() || !(high - low).is_finite() || low >= high {
+        let pad = current.abs().max(1.0) * 0.1;
+        low = (current - pad).max(min);
+        high = (current + pad).min(max);
+    }
+    mondrian_ui_widgets::CurveValueAxis::new(
+        ParameterNumericRange::new(low, high).ok()?,
+        ParameterNumericRange::new(min, max).ok()?,
+        (property.value_type() == PropertyValueType::Int).then_some(1.0),
+    )
+    .ok()
+}
+
+fn numeric_curve_model_in_range(
+    property: &mondrian_core::automation::AnimatedProperty,
+    visible_range: mondrian_core::TimelineTimeRange,
+    time_bounds: Option<mondrian_core::TimelineTimeRange>,
+    time_base: mondrian_core::Rational,
+    author_time: TimelineTime,
+) -> Option<InspectorCurveModel> {
     if !property.descriptor.schema.is_animatable
         || property.channel_count() != 1
         || !matches!(
@@ -4233,19 +4691,9 @@ fn numeric_curve_model_for_property(
     {
         return None;
     }
-    let numeric = property.descriptor.schema.numeric.as_ref()?.first().copied()?;
-    let value_axis = mondrian_ui_widgets::CurveValueAxis::new(
-        numeric.soft_range,
-        numeric.hard_range,
-        if property.value_type() == PropertyValueType::Int {
-            Some(numeric.step.unwrap_or(1.0).round().max(1.0))
-        } else {
-            numeric.step
-        },
-    )
-    .ok()?;
-    let start_tick = clip.clip_time_in;
-    let end_tick = clip.clip_time_out().ok()?;
+    let value_axis = numeric_curve_value_axis(property, author_time)?;
+    let start_tick = visible_range.start;
+    let end_tick = visible_range.end().ok()?;
     let duration_ticks = end_tick.checked_sub(start_tick).ok()?;
     if duration_ticks.is_zero() {
         return None;
@@ -4317,7 +4765,8 @@ fn numeric_curve_model_for_property(
         ))
         .ok()?,
         curve_source: std::sync::Arc::new(property.clone()),
-        owner_range: mondrian_core::TimelineTimeRange::new(start_tick, duration_ticks).ok()?,
+        visible_range,
+        time_bounds,
         property: property.address(),
         value_axis,
         keys,
@@ -5539,6 +5988,7 @@ fn timeline_panel(model: &TimelinePanelModel, localizer: &Localizer) -> Timeline
         .with_header_width(144.0)
         .with_timeline_display(model.timeline_display)
         .with_playhead(model.playhead_frame)
+        .with_effect_markers(&model.effect_markers)
         .with_in_out_points(model.in_point_frame, model.out_point_frame)
         .on_clip_select({
             let action_model = action_model.clone();
@@ -7676,8 +8126,17 @@ fn demo_panel_action(name: &str) -> Action {
     }
 }
 
+pub(super) mod inspector_groups;
+pub(super) mod parametric_editor;
 mod property_panels;
+mod timeline_markers;
 use property_panels::*;
+pub(super) use property_panels::{inspector_panel, replace_inspector_button_row};
+pub(crate) use property_panels::{
+    replace_inspector_effect_parameter_rows, replace_inspector_transition_parameter_rows,
+    update_inspector_choice_widget,
+};
+mod video_transitions;
 
 #[cfg(test)]
 mod tests;

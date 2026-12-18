@@ -152,7 +152,7 @@ impl AudioMixerPanelModel {
                 .saturating_add(sequence.audio_program.buses.len())
                 .saturating_add(sequence.audio_program.outputs.len()),
         );
-        let routing = AudioMixerRoutingIndex::build(sequence, localizer, time_context);
+        let routing = AudioMixerRoutingIndex::build(sequence, localizer, time_context, state);
         channels.extend(sequence.audio_tracks.iter().map(|track| {
             project_channel(
                 sequence,
@@ -355,6 +355,7 @@ impl AudioMixerRoutingIndex {
         sequence: &mondrian_timeline::sequence::Sequence,
         localizer: &Localizer,
         time_context: crate::app_ui::audio_automation::AudioAutomationTimeContext,
+        state: &AppState,
     ) -> Self {
         let mut index = Self {
             route_candidates: inspect_audio_route_candidates(sequence).ok(),
@@ -392,7 +393,7 @@ impl AudioMixerRoutingIndex {
             }
         }
         for route in &sequence.audio_program.routes {
-            let projected = project_route(sequence, route, localizer, time_context);
+            let projected = project_route(sequence, route, localizer, time_context, state);
             if let Some(owner) = owner_for_source(sequence, &route.source) {
                 index.outbound.entry(owner).or_default().push(projected);
             }
@@ -420,6 +421,7 @@ fn project_route(
     route: &mondrian_timeline::audio::AudioRoute,
     localizer: &Localizer,
     time_context: crate::app_ui::audio_automation::AudioAutomationTimeContext,
+    state: &AppState,
 ) -> AudioMixerRouteModel {
     let (is_editable, edit_disabled_reason) = match inspect_audio_route(sequence, route.id) {
         Ok(inspection) => {
@@ -440,7 +442,11 @@ fn project_route(
         route_id: route.id,
         source: route.source.clone(),
         destination: route.destination,
-        source_port_label: source_port_label(&route.source, localizer),
+        source_port_label: super::audio_sidechain::processor_output_label(
+            &route.source,
+            state.live_audio_processor_output_name(&route.source),
+        )
+        .unwrap_or_else(|| source_port_label(&route.source, localizer)),
         destination_label: destination_label(sequence, route.destination, localizer),
         enabled: route.enabled,
         gain: route.gain_automation.as_ref().map_or(
@@ -572,13 +578,8 @@ fn route_source_for_owner(owner: AudioChannelStripOwner) -> Option<AudioRouteSou
 }
 
 fn source_port_label(source: &AudioRouteSource, localizer: &Localizer) -> String {
-    if let AudioRouteSource::ProcessorOutput { processor_id, port } = source {
-        return match port {
-            mondrian_timeline::AudioProcessorOutputPort::Main => format!("{processor_id} · Main"),
-            mondrian_timeline::AudioProcessorOutputPort::Auxiliary { bus_key } => {
-                format!("{processor_id} · {bus_key}")
-            }
-        };
+    if let Some(label) = super::audio_sidechain::processor_output_label(source, None) {
+        return label;
     }
     localizer.text(match source {
         AudioRouteSource::Track { port: AudioChannelStripOutputPort::PreFader, .. }

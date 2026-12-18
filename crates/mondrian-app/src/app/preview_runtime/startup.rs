@@ -66,6 +66,7 @@ impl<O: Clone> PreviewStartupOwner<O> {
 
 impl<O: Clone> PreviewProductionRuntime<O> {
     /// Start production Preview while retaining all returned owners on unwind.
+    #[cfg(any(test, feature = "validation"))]
     pub(crate) fn try_new() -> Result<Self, PreviewStartupFailure<O>> {
         Self::try_new_boxed().map(|runtime| *runtime)
     }
@@ -243,6 +244,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             applied_resource_trim: Cell::new(
                 crate::app::execution_resource_coordination::ResourceTrimRequest::None,
             ),
+            effect_frontier_device: RefCell::new(None),
             heterogeneous_effect_decision: Cell::new(
                 crate::app::execution_resource_coordination::PreviewHeterogeneousEffectExecutionDecision::conservative_baseline(),
             ),
@@ -253,6 +255,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             visual_execution_health_failed: Cell::new(false),
             pending_native_visual_actions: RefCell::new(Default::default()),
             pending_processor_sources: RefCell::new(Vec::new()),
+            viewer_edit_confirmation: Cell::new(None),
             cpu_fallback_task: None,
             cpu_fallback_start_failure: None,
             viewer_cpu_fallback_active: Cell::new(false),
@@ -270,7 +273,9 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             pending_native_visual_gui_refresh: Cell::new(None),
             pending_native_visual_question: RefCell::new(None),
             current_processor_feedback_scope: Cell::new(None),
+            pending_visual_progress_end: Cell::new(None),
             pending_processor_feedback: RefCell::new(None),
+            completed_preparation_feedback: RefCell::new(None),
             media_execution_failures: RefCell::new(HashMap::new()),
             media_worker_health_failed: Cell::new(false),
             media_worker_start_failure: None,
@@ -280,6 +285,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             visual_program_authoring_session: Cell::new(None),
             visual_programs: RefCell::new(mondrian_renderer::PreparedVisualProgramCache::default()),
             future_media_window: RefCell::new(request_scheduler::FutureMediaWindowCache::default()),
+            still_affinity: RefCell::default(),
             visual_dependencies: PreviewVisualDependencyObserver::prepare(
                 work_notifier.clone(),
             ),

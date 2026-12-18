@@ -4,13 +4,18 @@
 //! exact byte reservations, and an exact presentation scope. Residency,
 //! admission, eviction, failure memory, and continuity residency remain playback-owned.
 
-use mondrian_core::types::SequenceId;
+use mondrian_core::{types::SequenceId, ColorFrameAlpha, WorkingRgbaF32Frame};
+use mondrian_effects::{
+    convert_alpha_sample, EffectColorDomain, EffectFloatFrame, EffectFrameExtent,
+    EffectValueFormat, EffectWorkingPrecision,
+};
 
 use super::preview_access_mode::MediaPreviewKey;
 use super::preview_execution::PreviewOutputKey as ViewerPreviewCacheKey;
 use super::preview_media_frame::MediaPreviewFrame;
 use super::preview_raster_frame::PreviewRasterFrame;
 use super::preview_scheduler_policy::MediaPreviewResidencyReservation;
+use super::preview_unavailability::{PreviewOutputStage, PreviewUnavailability};
 
 pub(crate) type PreviewFrameStoreAdapterConfig = mondrian_playback::PreviewFrameStoreConfig;
 pub(crate) type PreviewFrameStoreAdapterDiagnostics =
@@ -41,7 +46,7 @@ type PlaybackFrameStore = mondrian_playback::PreviewFrameStore<
     ViewerPreviewCacheKey,
     PreviewViewerCpuFrame,
     ViewerFrameScope,
-    super::preview_unavailability::PreviewUnavailability,
+    (u64, super::preview_unavailability::PreviewUnavailability),
 >;
 
 /// One immutable CPU result admitted under the sole playback residency budget.
@@ -118,16 +123,10 @@ impl PreviewFrameStoreAdapter {
         if let Some((frame, resource)) = self.store.media_frame(key) {
             return Some(frame.with_residency_resource(resource));
         }
-        let (frame, resource) = self.store.media_frame_matching(|resident_key, frame| {
-            if !resident_key.decode.same_configuration(&key.decode) {
-                return false;
-            }
-            let mut retargeted = resident_key.clone();
-            retargeted.decode = key.decode.clone();
-            retargeted == *key && frame.native_target_selection(key.source_sample()).is_some()
-        })?;
+        let (frame, resource) =
+            self.store.media_frame_matching(|_, frame| frame.covers_decoded_key(key))?;
         frame
-            .for_native_target(key)
+            .for_decoded_target(key)
             .map(|frame| frame.with_residency_resource(resource))
     }
 
@@ -220,6 +219,11 @@ impl PreviewFrameStoreAdapter {
             .is_resident()
     }
 
+    /// Drop the Store entry for an obsolete execution attempt.
+    pub(crate) fn forget_viewer_frame(&mut self, key: &ViewerPreviewCacheKey) {
+        self.store.forget_viewer_frame(key);
+    }
+
     /// Borrow an exact result with its charge retained by the returned owner.
     pub(crate) fn viewer_working_frame(
         &mut self,
@@ -264,6 +268,69 @@ impl PreviewFrameStoreAdapter {
         self.store.reserve_viewer_work(bytes)
     }
 
+    /// Supply a typed input to the GPU Viewer's identity working layer.
+    /// Coverage and associated images can retain their existing allocation.
+    /// Only independent extended alpha needs an associated carrier.
+    pub(crate) fn prepare_working_for_presentation(
+        &mut self,
+        owned: PreviewOwnedWorkingFrame,
+    ) -> Result<PreviewOwnedWorkingFrame, PreviewUnavailability> {
+        let source = owned.rgba_f32();
+        if source.alpha != ColorFrameAlpha::StraightFloat {
+            return Ok(owned);
+        }
+        let resource_refusal = || {
+            PreviewUnavailability::blocked(
+                PreviewOutputStage::GpuComposite,
+                "Viewer alpha association exceeds its working-pixel residency grant",
+            )
+        };
+        let pixel_bytes = std::mem::size_of::<[f32; 4]>();
+        let bytes = source.data.len().checked_mul(pixel_bytes).ok_or_else(resource_refusal)?;
+        let reservation = self.reserve_working_result(bytes).ok_or_else(resource_refusal)?;
+        let alpha = ColorFrameAlpha::PremultipliedFloat;
+        let extent = EffectFrameExtent::new(source.width, source.height);
+        let format = EffectValueFormat::new(
+            EffectWorkingPrecision::Float32,
+            EffectColorDomain::SceneLinearRgb,
+            alpha,
+        );
+        let associated = EffectFloatFrame::try_from_samples(
+            extent,
+            format,
+            source.sampling,
+            source
+                .data
+                .iter()
+                .map(|&sample| convert_alpha_sample(sample, source.alpha, alpha)),
+        )
+        .map_err(|error| {
+            PreviewUnavailability::blocked(
+                PreviewOutputStage::GpuComposite,
+                format!("Viewer cannot associate the completed working image: {error}"),
+            )
+        })?;
+        let (_, _, sampling, data) = associated.into_parts();
+        let bytes = data.capacity().checked_mul(pixel_bytes).ok_or_else(resource_refusal)?;
+        let resource = match reservation.finish(bytes) {
+            Ok(resource) => resource,
+            Err(reservation) => {
+                drop(data);
+                drop(reservation);
+                return Err(resource_refusal());
+            }
+        };
+        let frame = mondrian_renderer::CpuColorFrame::working(WorkingRgbaF32Frame {
+            width: source.width,
+            height: source.height,
+            alpha,
+            sampling,
+            color_space: source.color_space,
+            data,
+        });
+        Ok(PreviewOwnedWorkingFrame::new(frame, resource))
+    }
+
     /// Publish completed pixels using the original pre-allocation admission.
     pub(crate) fn insert_admitted_working_frame(
         &mut self,
@@ -304,16 +371,18 @@ impl PreviewFrameStoreAdapter {
         self.insert_admitted_working_frame(key, frame, resource)
     }
 
-    /// Remember one terminal media failure.
+    /// Remember one terminal media failure for its authoritative attempt generation.
+    /// Unlike immutable decoded pixels, an IO failure is not a source property.
     pub(crate) fn remember_failure(
         &mut self,
         key: MediaPreviewKey,
+        generation: u64,
         failure: super::preview_unavailability::PreviewUnavailability,
     ) {
         if !media_key_authorizes_residency(&key) {
             return;
         }
-        self.store.remember_failure(key, failure);
+        self.store.remember_failure(key, (generation, failure));
     }
 
     /// Remove failure memory after a successful completion.
@@ -326,19 +395,27 @@ impl PreviewFrameStoreAdapter {
 
     /// Return whether the key has a remembered terminal failure and touch it.
     #[cfg(test)]
-    pub(crate) fn contains_failure(&mut self, key: &MediaPreviewKey) -> bool {
-        media_key_authorizes_residency(key) && self.store.contains_failure(key)
+    pub(crate) fn contains_failure(&mut self, key: &MediaPreviewKey, generation: u64) -> bool {
+        self.failure(key, generation).is_some()
     }
 
-    /// Project the retained decoder failure without replacing its explanation.
+    /// Project this generation's decoder failure without replacing its explanation.
+    /// A fresh demand may retry the same physical source after a transient outage.
     pub(crate) fn failure(
         &mut self,
         key: &MediaPreviewKey,
+        generation: u64,
     ) -> Option<super::preview_unavailability::PreviewUnavailability> {
         if !media_key_authorizes_residency(key) {
             return None;
         }
-        self.store.failure(key)
+        let (owner_generation, failure) = self.store.failure(key)?;
+        if owner_generation == generation {
+            Some(failure)
+        } else {
+            self.store.forget_failure(key);
+            None
+        }
     }
 
     /// Pin the current Preview raster with its exact stale-reuse scope.
@@ -470,6 +547,7 @@ mod working_tests {
         });
         assert!(admitted.insert_viewer_working_frame(key.clone(), frame.clone()));
         let retained = admitted.viewer_working_frame(&key).expect("exact working result");
+        let retained = admitted.prepare_working_for_presentation(retained).unwrap();
         assert!(retained.shares_storage_with(&frame));
         assert_eq!(retained.rgba_f32().data, [[-0.5, 2.0, 0.25, 0.5]]);
         assert_eq!(retained.descriptor(), frame.descriptor());
@@ -478,6 +556,71 @@ mod working_tests {
         admitted.clear_viewer_frames();
         assert!(admitted.viewer_working_frame(&key).is_none());
         assert_eq!(admitted.diagnostics().viewer_reserved_bytes, 0);
+    }
+
+    #[test]
+    fn viewer_alpha_adaptation_preserves_association_and_admits_any_new_storage() {
+        let frame = |sample, alpha| {
+            mondrian_renderer::CpuColorFrame::working(WorkingRgbaF32Frame {
+                sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+                width: 1,
+                height: 1,
+                data: vec![sample],
+                alpha,
+                color_space: mondrian_core::WorkingColorSpace::LinearRec2020,
+            })
+        };
+        let sample = [0.25, -0.5, 1.0, -0.5];
+        let alpha = ColorFrameAlpha::StraightFloat;
+        let original = frame(sample, alpha);
+        let bytes = original.rgba_f32().data.capacity() * std::mem::size_of::<[f32; 4]>();
+        let store = |budget| {
+            PreviewFrameStoreAdapter::new(PreviewFrameStoreAdapterConfig {
+                viewer_byte_budget: budget,
+                ..Default::default()
+            })
+        };
+        let own = |store: &mut PreviewFrameStoreAdapter, frame| {
+            let resource = store.reserve_working_result(bytes).unwrap().finish(bytes).unwrap();
+            PreviewOwnedWorkingFrame::new(frame, resource)
+        };
+        let mut tight = store(bytes);
+        let source = own(&mut tight, original.clone());
+        assert!(tight.prepare_working_for_presentation(source).is_err());
+        assert_eq!(tight.diagnostics().viewer_aggregate_reserved_bytes, 0);
+
+        let emission = frame([2.0, -0.5, 0.25, 0.0], ColorFrameAlpha::PremultipliedFloat);
+        let resident = own(&mut tight, emission.clone());
+        let result = tight.prepare_working_for_presentation(resident).unwrap();
+        assert!(result.shares_storage_with(&emission));
+        assert_eq!(
+            result.descriptor().alpha,
+            ColorFrameAlpha::PremultipliedFloat
+        );
+        assert_eq!(tight.diagnostics().viewer_aggregate_reserved_bytes, bytes);
+        drop(result);
+        assert_eq!(tight.diagnostics().viewer_aggregate_reserved_bytes, 0);
+
+        let mut admitted = store(2 * bytes);
+        let source = own(&mut admitted, original.clone());
+        let output = admitted.prepare_working_for_presentation(source.clone()).unwrap();
+        assert_eq!(output.rgba_f32().data, [[-0.125, 0.25, -0.5, -0.5]]);
+        assert_eq!(
+            output.descriptor().alpha,
+            ColorFrameAlpha::PremultipliedFloat
+        );
+        assert_eq!(source.rgba_f32().data, [sample]);
+        assert_eq!(source.descriptor().alpha, alpha);
+        assert_eq!(
+            admitted.diagnostics().viewer_aggregate_reserved_bytes,
+            2 * bytes
+        );
+        drop(output);
+        drop(source);
+        assert_eq!(admitted.diagnostics().viewer_aggregate_reserved_bytes, 0);
+        let overflow = own(&mut admitted, frame([f32::MAX, 0.0, 0.0, 2.0], alpha));
+        assert!(admitted.prepare_working_for_presentation(overflow).is_err());
+        assert_eq!(admitted.diagnostics().viewer_aggregate_reserved_bytes, 0);
     }
 
     #[test]

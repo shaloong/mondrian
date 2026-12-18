@@ -157,7 +157,7 @@ pub(super) fn status_badge_colors(
             mix_color(colors.popover, colors.foreground, 0.045),
             colors.popover_foreground,
         ),
-        ViewerStatusTone::Accent => (
+        ViewerStatusTone::Accent | ViewerStatusTone::Progress => (
             mix_color(colors.popover, colors.primary, 0.18),
             colors.primary,
         ),

@@ -157,9 +157,8 @@ impl WinitUiRuntime {
         result
     }
 
-    /// Apply a native accessibility focus request through the existing router.
-    #[cfg(target_os = "macos")]
-    pub fn focus_accessibility_widget(
+    /// Apply a native focus request through the existing router.
+    pub fn focus_native_widget(
         &mut self,
         window: &winit::window::Window,
         router: &mut EventRouter,
@@ -185,15 +184,23 @@ impl WinitUiRuntime {
         modifiers: &mut Modifiers,
         dispatch: &dyn Fn(Action),
     ) -> EventResult {
-        let pressed = event.state == ElementState::Pressed;
-        update_modifiers_from_key(&event.logical_key, pressed, modifiers);
+        self.route_keyboard_plan(
+            window,
+            router,
+            root,
+            KeyboardRoutePlan::from_event(event, modifiers),
+            dispatch,
+        )
+    }
 
-        let plan = keyboard_route_plan(
-            &event.logical_key,
-            event.text.as_deref(),
-            pressed,
-            *modifiers,
-        );
+    pub(super) fn route_keyboard_plan(
+        &mut self,
+        window: &winit::window::Window,
+        router: &mut EventRouter,
+        root: &mut dyn Widget,
+        plan: KeyboardRoutePlan,
+        dispatch: &dyn Fn(Action),
+    ) -> EventResult {
         let mut result = EventResult::Ignored;
         if let Some(key_event) = plan.key_event {
             result =
@@ -699,9 +706,22 @@ fn should_route_printable_text(modifiers: Modifiers) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct KeyboardRoutePlan {
+pub(super) struct KeyboardRoutePlan {
     key_event: Option<RoutedKeyEvent>,
     text_input: Option<String>,
+}
+
+impl KeyboardRoutePlan {
+    pub(super) fn from_event(event: &KeyEvent, modifiers: &mut Modifiers) -> Self {
+        let pressed = event.state == ElementState::Pressed;
+        update_modifiers_from_key(&event.logical_key, pressed, modifiers);
+        keyboard_route_plan(
+            &event.logical_key,
+            event.text.as_deref(),
+            pressed,
+            *modifiers,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -719,7 +739,7 @@ impl RoutedKeyEvent {
     }
 }
 
-fn keyboard_route_plan(
+pub(super) fn keyboard_route_plan(
     key: &Key,
     text: Option<&str>,
     pressed: bool,

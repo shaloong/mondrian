@@ -495,6 +495,7 @@ mod tests {
                 mondrian_core::VideoCodec::H264
             },
             duration: Some(std::time::Duration::from_secs(1)),
+            exact_duration: None,
             codec_profile: if pixel_format == mondrian_core::PixelFormat::Yuv420p10le {
                 mondrian_media::VideoCodecProfile::HevcMain10
             } else {
@@ -569,6 +570,7 @@ mod tests {
         MediaPreviewKey {
             asset_id: AssetId::new(),
             decode,
+            original_picture: None,
             source_resolution: resolution,
             picture_geometry: mondrian_core::ResolvedPictureGeometry::square(resolution)
                 .expect("valid source geometry"),

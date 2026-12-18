@@ -66,6 +66,8 @@ pub struct PreviewUnavailability {
     disposition: PreviewUnavailabilityDisposition,
     stage: PreviewOutputStage,
     detail: String,
+    #[serde(skip)]
+    exclusive_instance_wait: Option<mondrian_core::EffectProcessorOwnerId>,
 }
 
 impl PreviewUnavailability {
@@ -100,7 +102,12 @@ impl PreviewUnavailability {
         } else {
             detail
         };
-        Self { disposition, stage, detail }
+        Self {
+            disposition,
+            stage,
+            detail,
+            exclusive_instance_wait: None,
+        }
     }
 
     /// Return the terminal disposition.
@@ -118,6 +125,21 @@ impl PreviewUnavailability {
         &self.detail
     }
 
+    pub(crate) fn with_exclusive_instance_wait(
+        mut self,
+        origin: Option<mondrian_core::EffectProcessorOwnerId>,
+    ) -> Self {
+        if origin.is_some() {
+            self.disposition = PreviewUnavailabilityDisposition::Blocked;
+            self.exclusive_instance_wait = origin;
+        }
+        self
+    }
+
+    pub(crate) fn exclusive_instance_wait(&self) -> Option<mondrian_core::EffectProcessorOwnerId> {
+        self.exclusive_instance_wait
+    }
+
     /// Add typed execution context without changing disposition or stage.
     pub fn with_context(&self, context: impl fmt::Display) -> Self {
         Self::new(
@@ -125,6 +147,7 @@ impl PreviewUnavailability {
             self.stage,
             format!("{context}: {}", self.detail),
         )
+        .with_exclusive_instance_wait(self.exclusive_instance_wait)
     }
 
     /// Return the stable machine-readable classification code.

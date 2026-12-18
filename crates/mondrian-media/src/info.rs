@@ -5,6 +5,7 @@
 //! `AVFrameSideData` 的静态/动态 HDR 元数据。图片文件在容器未报告
 //! 帧数时最多解码到第二帧或 EOF，以区分已证明单帧与动画/未知输入。
 
+use crate::audio_source::exact_signal_layout_from_ffmpeg_mask;
 use crate::decoder::decoded_video_range_from_ffmpeg;
 use ffmpeg_next as ffmpeg;
 use mondrian_core::icc::parse_icc_display_profile;
@@ -22,10 +23,12 @@ pub use mondrian_core::{
     VideoColorTag, VideoHdrMetadataSummary, VideoHdrSideDataKind, VideoSamplingConvention,
     VideoStreamInfo,
 };
+#[cfg(test)]
+use mondrian_core::{AudioChannelLayout, AudioChannelPosition};
 use mondrian_core::{
-    AudioChannelLayout, AudioChannelPosition, VideoContentLightMetadata, VideoHdrChromaticity,
-    VideoHdrMetadataPayload, VideoHdrRational, VideoIccProfileMetadata,
-    VideoMasteringDisplayLuminance, VideoMasteringDisplayMetadata, VideoMasteringDisplayPrimaries,
+    VideoContentLightMetadata, VideoHdrChromaticity, VideoHdrMetadataPayload, VideoHdrRational,
+    VideoIccProfileMetadata, VideoMasteringDisplayLuminance, VideoMasteringDisplayMetadata,
+    VideoMasteringDisplayPrimaries,
 };
 use serde::{Deserialize, Serialize};
 use std::io::Read;
@@ -144,6 +147,9 @@ pub struct VideoColorDiagnosticIssueAggregate {
     pub method_icc_profile: u64,
     /// Diagnostics whose final decision came from CICP tags.
     pub method_cicp_tags: u64,
+    /// Inputs using an OpenEXR file header for color interpretation.
+    #[serde(default)]
+    pub method_openexr_header: u64,
     /// Diagnostics that fell through to missing-metadata handling.
     pub method_missing_metadata: u64,
     /// Diagnostics whose CICP tags were present but unsupported.
@@ -456,6 +462,9 @@ impl VideoColorDiagnosticIssueAggregate {
             VideoColorDetectionMethod::CicpTags => {
                 self.method_cicp_tags = self.method_cicp_tags.saturating_add(1);
             }
+            VideoColorDetectionMethod::OpenExrHeader => {
+                self.method_openexr_header = self.method_openexr_header.saturating_add(1);
+            }
             VideoColorDetectionMethod::MissingMetadata => {
                 self.method_missing_metadata = self.method_missing_metadata.saturating_add(1);
             }
@@ -569,8 +578,13 @@ pub fn probe_media_info(path: &Path) -> mondrian_core::Result<MediaProbeSnapshot
         match params.medium() {
             ffmpeg::media::Type::Video => {
                 let picture = picture_stream_metadata(&stream, &params);
-                let stream_duration =
-                    duration_from_stream_ticks(stream.duration(), stream.time_base());
+                let (stream_duration, stream_exact_duration) = video_stream_duration(
+                    stream.duration(),
+                    stream.time_base(),
+                    stream.start_time(),
+                    &container,
+                    metadata_value(&stream.metadata(), "DURATION"),
+                );
                 let mut color_metadata_hints = collect_color_metadata_hints(
                     VideoColorMetadataHintScope::Stream,
                     &stream.metadata(),
@@ -610,16 +624,23 @@ pub fn probe_media_info(path: &Path) -> mondrian_core::Result<MediaProbeSnapshot
                         decoder.color_transfer_characteristic(),
                         decoder.color_space(),
                     );
-                    let mut color_interpretation = detect_color_space_from_metadata(
-                        &raw_color_metadata,
-                        &color_metadata_hints,
-                        icc_color_profile_hint(&hdr_metadata).as_ref(),
-                        pixel_format_proven.then_some(ProvenVideoSampling {
-                            pixel_format,
-                            bit_depth,
-                            has_alpha,
-                        }),
-                    );
+                    let exr_color = (params.id() == ffmpeg::codec::Id::EXR
+                        && pixel_format_proven
+                        && pixel_format.is_planar_float_rgb())
+                    .then(|| openexr_color_from_header(path, width, height))
+                    .flatten();
+                    let mut color_interpretation = exr_color.unwrap_or_else(|| {
+                        detect_color_space_from_metadata(
+                            &raw_color_metadata,
+                            &color_metadata_hints,
+                            icc_color_profile_hint(&hdr_metadata).as_ref(),
+                            pixel_format_proven.then_some(ProvenVideoSampling {
+                                pixel_format,
+                                bit_depth,
+                                has_alpha,
+                            }),
+                        )
+                    });
                     if color_range == DecodedVideoRange::Unknown
                         && pixel_format_proven
                         && let Some(range) = codec_defined_range(params.id(), pixel_format)
@@ -687,6 +708,7 @@ pub fn probe_media_info(path: &Path) -> mondrian_core::Result<MediaProbeSnapshot
                             unsafe { (*decoder.as_ptr()).profile },
                         ),
                         duration: stream_duration,
+                        exact_duration: stream_exact_duration,
                         codec_profile: map_video_codec_profile(decoder.profile()),
                         width,
                         height,
@@ -729,6 +751,7 @@ pub fn probe_media_info(path: &Path) -> mondrian_core::Result<MediaProbeSnapshot
                         unsafe { (*params.as_ptr()).profile },
                     ),
                     duration: stream_duration,
+                    exact_duration: stream_exact_duration,
                     codec_profile: VideoCodecProfile::Unknown,
                     width,
                     height,
@@ -2188,6 +2211,63 @@ fn raw_dv_frame_rate(
     ))
 }
 
+/// The decoder exports linear samples but omits OpenEXR chromaticities from
+/// its CICP stream tags. Read the RGB file header once at probe time.
+fn openexr_color_from_header(
+    path: &Path,
+    width: u32,
+    height: u32,
+) -> Option<DetectedColorInterpretation> {
+    const MAX_METADATA_BYTES: u64 = 4 * 1024 * 1024;
+    let file = std::fs::File::open(path).ok()?;
+    let metadata =
+        exr::prelude::MetaData::read_from_unbuffered(file.take(MAX_METADATA_BYTES), true)
+            .map_err(|error| {
+                tracing::debug!(?path, %error, "OpenEXR color header unavailable");
+            })
+            .ok()?;
+    let [header] = metadata.headers.as_slice() else {
+        return None;
+    };
+    if header.deep
+        || header.layer_size.width() != width as usize
+        || header.layer_size.height() != height as usize
+    {
+        return None;
+    }
+    let value = header.shared_attributes.chromaticities.map(|xy| {
+        mondrian_core::RgbChromaticities::from_xy([
+            [xy.red.x(), xy.red.y()],
+            [xy.green.x(), xy.green.y()],
+            [xy.blue.x(), xy.blue.y()],
+            [xy.white.x(), xy.white.y()],
+        ])
+    });
+    let candidate_color_space = value.map_or(Some(ColorSpace::LinearRec709), |xy| {
+        xy.scene_linear_color_space()
+    });
+    let (source, confidence) = if candidate_color_space.is_some() {
+        (
+            VideoColorSpaceSource::Metadata,
+            VideoColorInterpretationConfidence::High,
+        )
+    } else {
+        (
+            VideoColorSpaceSource::UnsupportedMetadata,
+            VideoColorInterpretationConfidence::None,
+        )
+    };
+    Some(DetectedColorInterpretation {
+        candidate_color_space,
+        confidence,
+        source,
+        method: VideoColorDetectionMethod::OpenExrHeader,
+        evidence: vec![VideoColorInterpretationEvidence::OpenExrChromaticities { value }],
+        warnings: Vec::new(),
+        user_overridable: true,
+    })
+}
+
 fn codec_defined_range(codec: ffmpeg::codec::Id, pixel: PixelFormat) -> Option<DecodedVideoRange> {
     // H.263 (01/2005) section 4.1 defines the BT.601 sample convention:
     // luma black/white 16/235, chroma extrema 16/240. This fixed convention
@@ -2276,6 +2356,93 @@ fn duration_from_stream_ticks(ticks: i64, time_base: ffmpeg::Rational) -> Option
     Some(Duration::from_nanos(nanos.min(u128::from(u64::MAX)) as u64))
 }
 
+/// Selected-stream timing only: a container's longest stream cannot bound a
+/// different picture stream. Native ticks remain authoritative when available.
+fn video_stream_duration(
+    ticks: i64,
+    time_base: ffmpeg::Rational,
+    start: i64,
+    container: &str,
+    tag: Option<&str>,
+) -> (Option<Duration>, Option<mondrian_core::TimelineTime>) {
+    let duration = duration_from_stream_ticks(ticks, time_base);
+    let exact = exact_duration_from_stream_ticks(ticks, time_base);
+    if duration.is_some()
+        || !matches!(ticks, 0 | ffmpeg::ffi::AV_NOPTS_VALUE)
+        || start != 0
+        || !container.split(',').any(|name| matches!(name, "matroska" | "webm"))
+    {
+        return (duration, exact);
+    }
+    // FFmpeg writes per-track DURATION tags even when its demuxer leaves
+    // AVStream.duration unknown. With a nonzero origin the tag can be an end
+    // timestamp rather than a span; do not guess or subtract an assumed origin.
+    // https://ffmpeg.org/doxygen/8.0/matroskaenc_8c_source.html
+    // A tag supplies a declared span, not evidence of a native tick clock.
+    (tag.and_then(parse_matroska_duration), None)
+}
+
+fn parse_matroska_duration(value: &str) -> Option<Duration> {
+    // i64 seconds need at most 16 hour digits plus :MM:SS and nine decimals.
+    // Bound work before trimming/scanning untrusted metadata.
+    if value.len() > 32 {
+        return None;
+    }
+    let mut parts = value.trim().split(':');
+    let hours = parts.next()?;
+    let minutes = parts.next()?;
+    let seconds = parts.next()?;
+    if parts.next().is_some() || minutes.len() != 2 {
+        return None;
+    }
+    let unsigned = |value: &str| {
+        (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| value.parse::<u64>().ok())
+            .flatten()
+    };
+    let (seconds, fraction) =
+        seconds.split_once('.').map_or((seconds, None), |(s, f)| (s, Some(f)));
+    if seconds.len() != 2 {
+        return None;
+    }
+    let hours = unsigned(hours)?;
+    let minutes = unsigned(minutes)?;
+    let seconds = unsigned(seconds)?;
+    if minutes >= 60 || seconds >= 60 {
+        return None;
+    }
+    let total = hours.checked_mul(3600)?.checked_add(minutes * 60)?.checked_add(seconds)?;
+    let (fraction, scale) = match fraction {
+        Some(value) if !value.is_empty() && value.len() <= 9 => (
+            u32::try_from(unsigned(value)?).ok()?,
+            10_u32.pow(value.len() as u32),
+        ),
+        Some(_) => return None,
+        None => (0, 1),
+    };
+    let duration = Duration::new(total, fraction.checked_mul(1_000_000_000 / scale)?);
+    if duration.is_zero() {
+        return None;
+    }
+    i64::try_from(total).ok()?;
+    Some(duration)
+}
+
+fn exact_duration_from_stream_ticks(
+    ticks: i64,
+    time_base: ffmpeg::Rational,
+) -> Option<mondrian_core::TimelineTime> {
+    let numerator = i64::from(time_base.numerator());
+    let denominator = i64::from(time_base.denominator());
+    if ticks <= 0 || numerator <= 0 || denominator <= 0 {
+        return None;
+    }
+    mondrian_core::TimelineTime::new(ticks, denominator)
+        .ok()?
+        .checked_scale(mondrian_core::TimeScale::new(numerator, 1).ok()?)
+        .ok()
+}
+
 fn canonicalize_frame_rate(frame_rate: Rational) -> Rational {
     const TOLERANCE_PPM: i128 = 100;
     const NOMINAL_RATES: [Rational; 12] = [
@@ -2329,6 +2496,14 @@ fn map_pixel_format(pixel: ffmpeg::util::format::pixel::Pixel) -> Option<PixelFo
         Pixel::GBRAP10LE => Some(PixelFormat::Gbrap10le),
         Pixel::GBRAP12LE => Some(PixelFormat::Gbrap12le),
         Pixel::GBRAP16LE => Some(PixelFormat::Gbrap16le),
+        #[cfg(mondrian_ffmpeg_8_0)]
+        Pixel::GBRPF16LE => Some(PixelFormat::Gbrpf16le),
+        #[cfg(mondrian_ffmpeg_8_0)]
+        Pixel::GBRPF16BE => Some(PixelFormat::Gbrpf16be),
+        #[cfg(mondrian_ffmpeg_8_0)]
+        Pixel::GBRAPF16LE => Some(PixelFormat::Gbrapf16le),
+        #[cfg(mondrian_ffmpeg_8_0)]
+        Pixel::GBRAPF16BE => Some(PixelFormat::Gbrapf16be),
         Pixel::GBRPF32LE => Some(PixelFormat::Gbrpf32le),
         Pixel::GBRPF32BE => Some(PixelFormat::Gbrpf32be),
         Pixel::GBRAPF32LE => Some(PixelFormat::Gbrapf32le),
@@ -2426,58 +2601,6 @@ fn native_channel_order(_layout: &ffmpeg::ChannelLayout) -> bool {
     true
 }
 
-fn exact_signal_layout_from_ffmpeg_mask(
-    mask: u64,
-    reported_channels: u8,
-) -> Option<AudioChannelLayout> {
-    // AVChannel native-mask positions are ABI-stable bit indexes. Keep this
-    // translation explicit: core signal-layout bits are deliberately private
-    // and must never be treated as FFmpeg masks.
-    const POSITIONS: &[(u32, AudioChannelPosition)] = &[
-        (0, AudioChannelPosition::FrontLeft),
-        (1, AudioChannelPosition::FrontRight),
-        (2, AudioChannelPosition::FrontCenter),
-        (3, AudioChannelPosition::LowFrequencyEffects),
-        (4, AudioChannelPosition::BackLeft),
-        (5, AudioChannelPosition::BackRight),
-        (6, AudioChannelPosition::FrontLeftOfCenter),
-        (7, AudioChannelPosition::FrontRightOfCenter),
-        (8, AudioChannelPosition::BackCenter),
-        (9, AudioChannelPosition::SideLeft),
-        (10, AudioChannelPosition::SideRight),
-        (11, AudioChannelPosition::TopCenter),
-        (12, AudioChannelPosition::TopFrontLeft),
-        (13, AudioChannelPosition::TopFrontCenter),
-        (14, AudioChannelPosition::TopFrontRight),
-        (15, AudioChannelPosition::TopBackLeft),
-        (16, AudioChannelPosition::TopBackCenter),
-        (17, AudioChannelPosition::TopBackRight),
-        (31, AudioChannelPosition::WideLeft),
-        (32, AudioChannelPosition::WideRight),
-        (35, AudioChannelPosition::LowFrequencyEffects2),
-        (36, AudioChannelPosition::TopSideLeft),
-        (37, AudioChannelPosition::TopSideRight),
-    ];
-    if reported_channels == 0 || u32::from(reported_channels) != mask.count_ones() {
-        return None;
-    }
-    // A single FC channel is FFmpeg's native representation of Mono. It is
-    // intentionally not a one-speaker set in Mondrian's signal contract.
-    if mask == (1_u64 << 2) {
-        return Some(AudioChannelLayout::Mono);
-    }
-    let supported_mask = POSITIONS.iter().fold(0_u64, |bits, (index, _)| bits | (1_u64 << index));
-    if mask == 0 || mask & !supported_mask != 0 {
-        return None;
-    }
-    AudioChannelLayout::speakers(
-        POSITIONS
-            .iter()
-            .filter_map(|(index, position)| (mask & (1_u64 << index) != 0).then_some(*position)),
-    )
-    .ok()
-}
-
 fn normalized_stream_metadata(value: Option<&str>) -> Option<String> {
     value.map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned)
 }
@@ -2490,6 +2613,7 @@ fn map_video_codec_with_profile(id: ffmpeg::codec::Id, profile: i32) -> VideoCod
         Id::HEVC => VideoCodec::H265,
         Id::AV1 => VideoCodec::Av1,
         Id::VP9 => VideoCodec::Vp9,
+        Id::EXR => VideoCodec::OpenExr,
         Id::PRORES => VideoCodec::ProRes(match profile {
             ffmpeg::ffi::AV_PROFILE_PRORES_PROXY => ProResVariant::Proxy,
             ffmpeg::ffi::AV_PROFILE_PRORES_LT => ProResVariant::Lt,
@@ -2736,6 +2860,57 @@ mod tests {
         let exactly_one = probe_exactly_one_video_frame(&path, 0).expect("probe GIF frames");
 
         assert!(!exactly_one);
+    }
+
+    #[test]
+    fn openexr_header_drives_verified_color_interpretation() {
+        use exr::meta::attribute::Chromaticities;
+        use exr::prelude::{
+            Encoding, Image, Layer, LayerAttributes, SpecificChannels, Vec2, WritableImage,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let rec2020 = Chromaticities {
+            red: Vec2(0.708, 0.292),
+            green: Vec2(0.170, 0.797),
+            blue: Vec2(0.131, 0.046),
+            white: Vec2(0.3127, 0.3290),
+        };
+        let ap1 = Chromaticities {
+            red: Vec2(0.713, 0.293),
+            green: Vec2(0.165, 0.830),
+            blue: Vec2(0.128, 0.044),
+            white: Vec2(0.32168, 0.33767),
+        };
+        let foreign_white = Chromaticities { white: Vec2(0.3457, 0.3585), ..rec2020 };
+        for (name, chromaticities, expected) in [
+            ("rec2020", Some(rec2020), Some(ColorSpace::LinearRec2020)),
+            ("acescg", Some(ap1), Some(ColorSpace::AcesCg)),
+            ("default", None, Some(ColorSpace::LinearRec709)),
+            ("custom", Some(foreign_white), None),
+        ] {
+            let path = root.path().join(format!("{name}.exr"));
+            let mut image = Image::from_layer(Layer::new(
+                (2, 1),
+                LayerAttributes::default(),
+                Encoding::SMALL_LOSSLESS,
+                SpecificChannels::rgb(|_| (0.75_f32, -0.5_f32, 2.0_f32)),
+            ));
+            image.attributes.chromaticities = chromaticities;
+            image.write().non_parallel().to_file(&path).unwrap();
+
+            let probe = probe_media_info(&path).unwrap();
+            let stream = probe.primary_video().unwrap();
+            assert_eq!(stream.codec, VideoCodec::OpenExr);
+            assert_eq!(
+                stream.color_interpretation.method,
+                VideoColorDetectionMethod::OpenExrHeader
+            );
+            assert_eq!(stream.executable_color_space(), expected, "{name}");
+            let mut forged = stream.clone();
+            forged.color_interpretation.evidence.clear();
+            assert_eq!(forged.executable_color_space(), None);
+        }
     }
 
     #[test]
@@ -3091,6 +3266,42 @@ mod tests {
     }
 
     #[test]
+    fn exact_stream_duration_preserves_native_clock_without_quantization() {
+        use mondrian_core::TimelineTime;
+        for (ticks, numerator, denominator) in [(1, 1, 3), (1001, 1, 30_000), (1, 1001, 30_000)] {
+            assert_eq!(
+                exact_duration_from_stream_ticks(ticks, ffmpeg::Rational(numerator, denominator)),
+                Some(
+                    TimelineTime::new(ticks * i64::from(numerator), i64::from(denominator))
+                        .unwrap()
+                )
+            );
+        }
+        assert_eq!(
+            exact_duration_from_stream_ticks(i64::MAX, ffmpeg::Rational(2, 2)),
+            Some(TimelineTime::new(i64::MAX, 1).unwrap()),
+            "reduce widened products before deciding representability"
+        );
+        assert_eq!(
+            exact_duration_from_stream_ticks(i64::MAX, ffmpeg::Rational(2, 1)),
+            None
+        );
+        for (ticks, numerator, denominator) in [
+            (0, 1, 3),
+            (-1, 1, 3),
+            (i64::MIN, 1, 3),
+            (1, 0, 1),
+            (1, 1, 0),
+            (1, -1, 3),
+        ] {
+            assert_eq!(
+                exact_duration_from_stream_ticks(ticks, ffmpeg::Rational(numerator, denominator)),
+                None
+            );
+        }
+    }
+
+    #[test]
     fn stream_duration_uses_stream_time_base_and_fails_closed() {
         assert_eq!(
             duration_from_stream_ticks(86_400_000, ffmpeg::Rational(1, 48_000)),
@@ -3101,6 +3312,114 @@ mod tests {
             None
         );
         assert_eq!(duration_from_stream_ticks(1, ffmpeg::Rational(0, 1)), None);
+    }
+
+    #[test]
+    fn matroska_track_duration_preserves_native_evidence_and_rejects_ambiguous_metadata() {
+        for (tag, expected) in [
+            ("00:00:02.000000000", Duration::from_secs(2)),
+            ("01:02:03.125", Duration::new(3723, 125_000_000)),
+            ("00:00:00.000000001", Duration::from_nanos(1)),
+        ] {
+            assert_eq!(parse_matroska_duration(tag), Some(expected));
+        }
+        for tag in [
+            "",
+            "0",
+            "00:00:00",
+            "-01:00:01",
+            "+1:00:01",
+            "00:60:00",
+            "00:00:60",
+            "00:00:01.",
+            "00:00:01.0000000001",
+            "00:00:01.1.1",
+            "00:00:NaN",
+            "99999999999999999999:00:00",
+            "00:00:01:02",
+        ] {
+            assert!(parse_matroska_duration(tag).is_none(), "{tag}");
+        }
+        let unknown = ffmpeg::ffi::AV_NOPTS_VALUE;
+        let base = ffmpeg::Rational(1, 1000);
+        let valid = Some("00:00:02.000000000");
+        assert_eq!(
+            video_stream_duration(unknown, base, 0, "matroska,webm", valid),
+            (Some(Duration::from_secs(2)), None),
+            "declared tag duration is not native tick evidence"
+        );
+        for (ticks, start, container, tag) in [
+            (unknown, 2_000, "matroska,webm", valid),
+            (unknown, unknown, "matroska,webm", valid),
+            (unknown, 0, "mov,mp4,m4a", valid),
+            (unknown, 0, "matroska,webm", None),
+            (-7, 0, "matroska,webm", valid),
+        ] {
+            assert_eq!(
+                video_stream_duration(ticks, base, start, container, tag),
+                (None, None)
+            );
+        }
+        assert_eq!(
+            video_stream_duration(1, ffmpeg::Rational(1, 3), 2_000, "matroska,webm", valid),
+            (
+                Some(Duration::from_nanos(333_333_333)),
+                Some(mondrian_core::TimelineTime::new(1, 3).unwrap())
+            ),
+            "native stream clock wins, including nonzero-origin streams"
+        );
+    }
+
+    #[test]
+    fn probe_matroska_video_duration_uses_its_track_instead_of_longer_audio() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("different-track-durations.mkv");
+        let output = crate::ffmpeg_command()
+            .unwrap()
+            .args([
+                "-nostdin",
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=16x16:rate=2:duration=1",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=8000:cl=mono",
+                "-t",
+                "3",
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c:v",
+                "ffv1",
+                "-threads",
+                "1",
+                "-c:a",
+                "pcm_s16le",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let info = probe_media_info(&path).unwrap();
+        let video = info.primary_video().unwrap();
+        assert_eq!(video.duration, Some(Duration::from_secs(1)));
+        if let Some(exact) = video.exact_duration {
+            assert_eq!(exact, mondrian_core::TimelineTime::ONE);
+        }
+        assert!(
+            info.duration > video.duration.unwrap(),
+            "another stream extends the container"
+        );
     }
 
     #[test]
@@ -4687,6 +5006,7 @@ mod tests {
                 method_metadata_hint: 1,
                 method_icc_profile: 0,
                 method_cicp_tags: 0,
+                method_openexr_header: 0,
                 method_missing_metadata: 0,
                 method_unsupported_cicp_tags: 0,
                 method_decoder_unavailable: 1,

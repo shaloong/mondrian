@@ -74,6 +74,7 @@ fn golden_hero_retime_is_one_exact_contract_across_author_preview_audio_export_a
                         index: 0,
                         codec: VideoCodec::H264,
                         duration: Some(Duration::from_secs(10)),
+                        exact_duration: None,
                         codec_profile: VideoCodecProfile::H264High,
                         width: 1920,
                         height: 1080,

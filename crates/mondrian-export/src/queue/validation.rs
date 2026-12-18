@@ -14,6 +14,8 @@ pub struct ExportVisualFrameValidation {
     /// Canonical semantic ledger read from the exact closure that produced
     /// `working_frame`.
     pub semantic_trace: PreparedVisualExecutionSemanticTrace,
+    /// Visual branch evidence from the same execution that produced the raster.
+    pub visual_diagnostics: ExportJobVisualDiagnostics,
 }
 
 /// Persistent frozen Timeline materializer for validation Reference Output.
@@ -130,12 +132,23 @@ pub fn export_visual_frame_validation(
     timeline_frame: i64,
     resolution: Resolution,
 ) -> Result<ExportVisualFrameValidation, String> {
-    let cancellation = ExecutionCancellationToken::new();
-    let mut visual_session = ExportVisualRenderSession::for_timeline(
-        0,
-        service::ExportExecutionResourcePolicy::default(),
+    export_visual_frame_validation_with_policy(
         timeline,
-    )?;
+        timeline_frame,
+        resolution,
+        service::ExportExecutionResourcePolicy::default(),
+    )
+}
+
+/// Observe one working frame with the same resource policy as the queued job.
+pub fn export_visual_frame_validation_with_policy(
+    timeline: &TimelineExportSnapshot,
+    timeline_frame: i64,
+    resolution: Resolution,
+    resource_policy: service::ExportExecutionResourcePolicy,
+) -> Result<ExportVisualFrameValidation, String> {
+    let cancellation = ExecutionCancellationToken::new();
+    let mut visual_session = ExportVisualRenderSession::for_timeline(0, resource_policy, timeline)?;
     let color_context = timeline
         .sequence
         .settings
@@ -150,6 +163,65 @@ pub fn export_visual_frame_validation(
         color_context,
         TimelineVisualExecutionIntent::Export,
     )
+}
+
+/// Materialize one working frame of a fully admitted sequential Export range.
+/// The selected raster is returned only after every required occurrence has
+/// completed and the ordered Session has retired its processors.
+pub fn export_ordered_working_frame_validation(
+    timeline: &TimelineExportSnapshot,
+    target: i64,
+    resolution: Resolution,
+    resource_policy: service::ExportExecutionResourcePolicy,
+) -> Result<CpuColorFrame, String> {
+    let cancellation = ExecutionCancellationToken::new();
+    let mut visual_session = ExportVisualRenderSession::for_timeline(0, resource_policy, timeline)?;
+    let color_context = timeline
+        .sequence
+        .settings
+        .root_program_color_context(&timeline.color_environment)
+        .map_err(|error| format!("invalid root Program color context: {error}"))?;
+    let range = timeline.range.resolve(&timeline.sequence).map_err(|error| error.to_string())?;
+    let evaluation_range = compute_timeline_render_range_with_cadence(
+        timeline,
+        timeline.sequence.settings.frame_rate,
+        crate::preset::ExportFrameSampling::FrameHold,
+    )?;
+    preflight_timeline_visual_range_at_resolution(
+        timeline,
+        evaluation_range,
+        mondrian_core::timeline_data::FieldOrder::Progressive,
+        resolution,
+        color_context.clone(),
+        &cancellation,
+        || true,
+        &mut visual_session,
+    )
+    .map_err(|outcome| match outcome {
+        JobExecutionResult::Failed(reason) => reason,
+        _ => "ordered working-frame validation stopped during preflight".to_owned(),
+    })?;
+    let mut selected = None;
+    for index in 0..range.total_frames {
+        let frame = evaluation_range.evaluation_frame(index)?;
+        let result = render_frozen_working_frame(
+            timeline,
+            &mut visual_session,
+            &cancellation,
+            frame,
+            resolution,
+            color_context.clone(),
+            TimelineVisualExecutionIntent::Export,
+        )?;
+        if frame == target {
+            selected = Some(result.working_frame);
+        }
+    }
+    visual_session
+        .composite_scratch
+        .finish_sequential_render()
+        .map_err(|error| error.to_string())?;
+    selected.ok_or_else(|| "ordered export produced no selected working frame".to_owned())
 }
 
 fn render_frozen_working_frame(
@@ -170,6 +242,7 @@ fn render_frozen_working_frame(
         resolution,
         color_context,
         intent,
+        None,
     )?;
     let semantic_trace = prepared_visual_execution_semantic_trace(&closure)?;
     let materialization_bytes = closure
@@ -221,5 +294,9 @@ fn render_frozen_working_frame(
     }
     let working_frame = working_frame
         .ok_or_else(|| "Export visual frame did not produce a root working composite".to_owned())?;
-    Ok(ExportVisualFrameValidation { working_frame, semantic_trace })
+    Ok(ExportVisualFrameValidation {
+        working_frame,
+        semantic_trace,
+        visual_diagnostics: visual_session.visual_diagnostics(),
+    })
 }

@@ -1871,7 +1871,11 @@ pub(crate) fn wait_with_high_resolution_timer(duration: Duration) -> bool {
                     TIMER_ALL_ACCESS,
                 )
             };
-            (!handle.is_null()).then_some(Self(handle))
+            // A failed creation has no resource to own or close.
+            if handle.is_null() {
+                return None;
+            }
+            Some(Self(handle))
         }
 
         fn wait(&self, duration: Duration) -> bool {

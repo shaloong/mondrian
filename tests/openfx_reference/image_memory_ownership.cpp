@@ -5,9 +5,14 @@
 #include "ofxhImageEffectAPI.h"
 #include "ofxhClip.h"
 #include "host_descriptor.h"
+#include "ofxMemory.h"
 #include "frame_state.h"
 #include "effect_instance.h"
 #include "image_clip.h"
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstddef>
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
@@ -16,13 +21,17 @@
 #include <new>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 
 namespace {
 struct AllocationProbe {
-  bool armed = false, fail_array = false, unexpected = false, fail_image_owner = false, fail_rod = false;
+  bool armed = false, fail_array = false, unexpected = false, fail_image_owner = false, fail_next_scalar = false;
+  bool expect_registration = false, fail_registration = false, observe_retirement = false;
   void* owner = nullptr;
+  void* payload = nullptr;
+  void* registration = nullptr;
   unsigned scalar_allocations = 0, scalar_deletions = 0, array_calls = 0, array_failures = 0;
-  unsigned scalar_failures = 0;
+  unsigned scalar_failures = 0, array_deletions = 0, registration_deletions = 0;
   int live_owners = 0;
 } probe;
 
@@ -31,9 +40,18 @@ void* allocateBytes(std::size_t bytes) {
   throw std::bad_alloc();
 }
 void releaseBytes(void* storage) noexcept {
-  if (probe.armed && storage && storage == probe.owner) {
-    ++probe.scalar_deletions;
-    --probe.live_owners;
+  if (storage && (probe.armed || probe.observe_retirement)) {
+    if (storage == probe.owner) {
+      probe.owner = nullptr;
+      ++probe.scalar_deletions;
+      --probe.live_owners;
+    } else if (storage == probe.payload) {
+      probe.payload = nullptr;
+      ++probe.array_deletions;
+    } else if (storage == probe.registration) {
+      probe.registration = nullptr;
+      ++probe.registration_deletions;
+    }
   }
   std::free(storage);
 }
@@ -41,12 +59,12 @@ void releaseBytes(void* storage) noexcept {
 
 // Initialization, plugin Load/Describe/Create and all printing occur unarmed.
 // The armed call is synchronous and has no plugin/DSP/thread callback; any
-// allocation other than the one Memory::Instance and its 257-byte array fails
-// the original oracle. The separate image-fetch window fails only the first
-// real FrameImage allocation, before a wrapper or property handle exists.
+// allocation outside the Memory::Instance, its 257-byte array and the expected
+// pool node fails the oracle. The separate image-fetch window fails only the
+// first real FrameImage allocation, before a wrapper or property handle exists.
 void* operator new(std::size_t bytes) {
-  if (probe.armed && probe.fail_rod) {
-    probe.fail_rod = false;
+  if (probe.armed && probe.fail_next_scalar) {
+    probe.fail_next_scalar = false;
     ++probe.scalar_failures;
     throw std::bad_alloc();
   }
@@ -56,14 +74,22 @@ void* operator new(std::size_t bytes) {
     if (bytes != sizeof(MondrianOpenFx::FrameImage)) { probe.unexpected = true; }
     throw std::bad_alloc();
   }
+  const bool registration = probe.armed && probe.expect_registration &&
+      probe.scalar_allocations == 1 && probe.array_calls == 1;
+  if (registration && probe.fail_registration) {
+    ++probe.scalar_failures;
+    throw std::bad_alloc();
+  }
   void* storage = allocateBytes(bytes);
   if (probe.armed) {
     ++probe.scalar_allocations;
-    if (bytes != sizeof(OFX::Host::Memory::Instance) || probe.scalar_allocations != 1) {
-      probe.unexpected = true;
-    } else {
+    if (registration) {
+      probe.registration = storage;
+    } else if (bytes == sizeof(OFX::Host::Memory::Instance) && probe.scalar_allocations == 1) {
       probe.owner = storage;
       ++probe.live_owners;
+    } else {
+      probe.unexpected = true;
     }
   }
   return storage;
@@ -78,7 +104,9 @@ void* operator new[](std::size_t bytes) {
       throw std::bad_alloc();
     }
   }
-  return allocateBytes(bytes);
+  void* storage = allocateBytes(bytes);
+  if (probe.armed) { probe.payload = storage; }
+  return storage;
 }
 void operator delete(void* storage) noexcept { releaseBytes(storage); }
 void operator delete(void* storage, std::size_t) noexcept { releaseBytes(storage); }
@@ -146,7 +174,7 @@ bool memoryAllocationRecovery(const OfxImageEffectSuiteV1& suite,
                               OfxImageEffectHandle instance, const char* path) {
   OfxImageMemoryHandle memory = nullptr;
   probe = {};
-  probe.armed = true;
+  probe.armed = probe.expect_registration = true;
   OfxStatus status = kOfxStatFailed, freeStatus = kOfxStatFailed;
   bool aligned = false, nestedPreserved = false, relockPreserved = false, unmatchedUnlock = false;
   try {
@@ -180,8 +208,9 @@ bool memoryAllocationRecovery(const OfxImageEffectSuiteV1& suite,
   probe.armed = false;
   const bool passed = status == kOfxStatOK && memory && freeStatus == kOfxStatOK &&
       aligned && nestedPreserved && relockPreserved && unmatchedUnlock && !probe.unexpected &&
-      probe.scalar_allocations == 1 && probe.scalar_deletions == 1 &&
-      probe.array_calls == 1 && probe.array_failures == 0 && probe.live_owners == 0;
+      probe.scalar_allocations == 2 && probe.scalar_deletions == 1 &&
+      probe.array_calls == 1 && probe.array_failures == 0 && probe.live_owners == 0 &&
+      probe.array_deletions == 1 && probe.registration_deletions == 1;
   std::printf("{\"path\":\"%s\",\"status\":%d,\"out_nonnull\":%s,\"free_status\":%d,"
               "\"aligned\":%s,\"nested_preserved\":%s,\"relock_preserved\":%s,\"unmatched_unlock\":%s,"
               "\"scalar_allocations\":%u,\"scalar_deletions\":%u,\"array_calls\":%u,"
@@ -191,6 +220,92 @@ bool memoryAllocationRecovery(const OfxImageEffectSuiteV1& suite,
               relockPreserved ? "true" : "false", unmatchedUnlock ? "true" : "false",
               probe.scalar_allocations, probe.scalar_deletions, probe.array_calls,
               probe.array_failures, probe.live_owners, probe.unexpected ? "true" : "false", passed ? "true" : "false");
+  return passed;
+}
+
+bool imageMemoryRegistrationFailure(const OfxImageEffectSuiteV1& suite, OfxImageEffectHandle instance) {
+  OfxImageMemoryHandle memory = nullptr;
+  probe = {};
+  probe.armed = probe.expect_registration = probe.fail_registration = true;
+  const auto status = suite.imageMemoryAlloc(instance, 257, &memory);
+  probe.armed = false;
+  const bool passed = status == kOfxStatErrMemory && !memory && !probe.unexpected &&
+      probe.scalar_allocations == 1 && probe.scalar_failures == 1 && probe.scalar_deletions == 1 &&
+      probe.array_calls == 1 && probe.array_deletions == 1 && probe.live_owners == 0;
+  std::printf("{\"path\":\"image-memory-registration-failure\",\"passed\":%s}\n",
+      passed ? "true" : "false");
+  if (memory) { suite.imageMemoryFree(memory); }
+  return passed;
+}
+
+bool retainImageMemoryUntilHostRetires(const OfxImageEffectSuiteV1& suite, OfxImageEffectHandle instance) {
+  OfxImageMemoryHandle memory = nullptr;
+  probe = {};
+  probe.armed = probe.expect_registration = true;
+  const auto status = suite.imageMemoryAlloc(instance, 257, &memory);
+  probe.armed = false;
+  probe.observe_retirement = true;
+  return status == kOfxStatOK && memory && !probe.unexpected &&
+      probe.scalar_allocations == 2 && probe.array_calls == 1 && probe.live_owners == 1;
+}
+
+bool concurrentImageMemoryPins(MondrianOpenFx::Host& host, const OfxImageEffectSuiteV1& suite) {
+  struct ObservedMemory : OFX::Host::Memory::Instance {
+    unsigned pins() const { return _locked; }
+  };
+  static constexpr auto workers = MondrianOpenFx::ThreadSuite::maxWorkers;
+  static constexpr unsigned pinsPerWorker = 8192;
+  auto charge = host.imageMemoryPool().reserve(257);
+  auto storage = std::make_unique<ObservedMemory>();
+  auto* memory = storage.get();
+  if (!memory->alloc(257)) { return false; }
+  const auto handle = host.imageMemoryPool().adopt(std::move(charge), std::move(storage));
+  if (!handle) { return false; }
+  void* original = nullptr;
+  if (suite.imageMemoryLock(handle, &original) != kOfxStatOK || !original) { return false; }
+  auto& marker = *static_cast<unsigned char*>(original);
+  marker = 0xa5;
+  struct Batch {
+    const OfxImageEffectSuiteV1& suite;
+    OfxImageMemoryHandle handle;
+    const void* original;
+    bool acquire;
+    std::atomic<unsigned> ready{0};
+    std::array<bool, workers> passed{};
+  } batch{suite, handle, original, true};
+  auto run = [](unsigned index, unsigned width, void* argument) {
+    auto& call = *static_cast<Batch*>(argument);
+    call.ready.fetch_add(1);
+    while (call.ready.load() != width) { std::this_thread::yield(); }
+    bool passed = width == workers;
+    for (unsigned i = 0; i < pinsPerWorker; ++i) {
+      if (call.acquire) {
+        void* actual = nullptr;
+        if (call.suite.imageMemoryLock(call.handle, &actual) != kOfxStatOK ||
+            actual != call.original || *static_cast<unsigned char*>(actual) != 0xa5) {
+          passed = false;
+        }
+      } else if (call.suite.imageMemoryUnlock(call.handle) != kOfxStatOK) {
+        passed = false;
+      }
+    }
+    call.passed[index] = passed;
+  };
+  MondrianOpenFx::ThreadSuite pool(workers);
+  const auto execute = [&] {
+    batch.ready = 0;
+    batch.passed.fill(false);
+    return pool.run(run, workers, &batch) == kOfxStatOK &&
+        std::all_of(batch.passed.begin(), batch.passed.end(), [](bool passed) { return passed; });
+  };
+  const bool acquired = execute() && memory->pins() == 1 + workers * pinsPerWorker;
+  batch.acquire = false;
+  const bool released = execute() && memory->pins() == 1;
+  const bool balanced = acquired && released && marker == 0xa5 &&
+      suite.imageMemoryUnlock(handle) == kOfxStatOK &&
+      suite.imageMemoryUnlock(handle) == kOfxStatOK && memory->pins() == 0;
+  const bool passed = suite.imageMemoryFree(handle) == kOfxStatOK && balanced;
+  std::printf("{\"path\":\"concurrent-image-memory-pins\",\"passed\":%s}\n", passed ? "true" : "false");
   return passed;
 }
 
@@ -393,45 +508,252 @@ bool clipInstanceRecovery(const OfxImageEffectSuiteV1& suite, OfxImageEffectHand
 bool sourceRodAbsenceAndFailure(const OfxImageEffectSuiteV1& suite,
                                 MondrianOpenFx::FilterClipInstance& source,
                                 MondrianOpenFx::FrameState& frame) {
-  struct Failure {
-    OfxStatus status = kOfxStatFailed;
-    mutable unsigned calls = 0;
-  } failure;
-  const MondrianOpenFxSourceProvider provider{&failure,
-      [](const void* context, double, MondrianOpenFxSourceFrame*, size_t*) noexcept {
-        const auto& failure = *static_cast<const Failure*>(context);
-        ++failure.calls;
-        return failure.status;
-      }};
+  struct GeometryProbe {
+    OfxStatus status = kOfxStatOK;
+    double par;
+    mutable unsigned geometryCalls = 0;
+    mutable unsigned pixelCalls = 0;
+  } probe{ kOfxStatOK, frame.info.pixel_aspect_ratio };
+  const MondrianOpenFxSourceProvider provider{&probe,
+      [](const void* context, double, int, int, MondrianOpenFxSourceFrame*, size_t*) noexcept {
+        ++static_cast<const GeometryProbe*>(context)->pixelCalls;
+        return kOfxStatFailed;
+      }, [](const void* context, double time, MondrianOpenFxSourceGeometry* geometry) noexcept {
+        const auto& state = *static_cast<const GeometryProbe*>(context);
+        ++state.geometryCalls;
+        if (state.status == kOfxStatOK) {
+          *geometry = {time, 0, 0, 0, 0, state.par, {0, 0, 0, 0}};
+        }
+        return state.status;
+      }, nullptr};
   const auto* previous = frame.sourceProvider;
   frame.sourceProvider = &provider;
   bool passed = true;
   for (const double time : {frame.info.first_frame - .25, frame.info.last_frame + .25}) {
+    probe.geometryCalls = 0;
     OfxRectD rod{11, 13, 17, 19};
     const auto status = suite.clipGetRegionOfDefinition(source.getHandle(), time, &rod);
     OfxPropertySetHandle image = nullptr;
     const auto imageStatus = suite.clipGetImage(source.getHandle(), time, nullptr, &image);
     passed &= status == kOfxStatOK && rod.x1 == 0 && rod.y1 == 0 && rod.x2 == 0 && rod.y2 == 0 &&
-        imageStatus == kOfxStatFailed && !image && failure.calls == 0;
+        imageStatus == kOfxStatFailed && !image && probe.geometryCalls == 1;
   }
-  // An unknown in-range dependency or allocation failure must not be turned
-  // into an empty region. These remain distinct from proven temporal absence.
+  // The original provider can refuse either side of a nominal FrameRange.
   for (const auto status : {kOfxStatFailed, kOfxStatErrMemory}) {
-    failure.status = status;
-    failure.calls = 0;
-    OfxRectD rod{11, 13, 17, 19};
-    const double time = (frame.info.first_frame + frame.info.last_frame) / 2;
-    passed &= suite.clipGetRegionOfDefinition(source.getHandle(), time, &rod) == status;
-    passed &= failure.calls == 1 && rod.x1 == 0 && rod.y1 == 0 && rod.x2 == 0 && rod.y2 == 0;
+    probe.status = status;
+    for (const double time : {frame.info.last_frame + .25,
+         (frame.info.first_frame + frame.info.last_frame) / 2}) {
+      probe.geometryCalls = 0;
+      OfxRectD rod{11, 13, 17, 19};
+      passed &= suite.clipGetRegionOfDefinition(source.getHandle(), time, &rod) == status;
+      passed &= probe.geometryCalls == 1 && rod.x1 == 0 && rod.y1 == 0 && rod.x2 == 0 && rod.y2 == 0;
+    }
   }
-  failure.calls = 0;
+  probe.geometryCalls = 0;
   OfxRectD rod{11, 13, 17, 19};
   passed &= suite.clipGetRegionOfDefinition(source.getHandle(),
       std::numeric_limits<double>::infinity(), &rod) == kOfxStatFailed;
-  passed &= failure.calls == 0 && rod.x1 == 0 && rod.y1 == 0 && rod.x2 == 0 && rod.y2 == 0;
+  passed &= probe.geometryCalls == 0 && probe.pixelCalls == 0 &&
+      rod.x1 == 0 && rod.y1 == 0 && rod.x2 == 0 && rod.y2 == 0;
   frame.sourceProvider = previous;
   passed &= frame.imageHandles == 0 && !frame.invalidImageLifetime;
   std::printf("{\"path\":\"source-rod-absence-and-failure\",\"passed\":%s}\n", passed ? "true" : "false");
+  return passed;
+}
+
+bool generalMemoryOwnership(MondrianOpenFx::Host& host, OfxImageEffectHandle instance,
+                            OfxImageEffectHandle descriptor) {
+  const auto* abi = host.getHandle();
+  const auto* suite = static_cast<const OfxMemorySuiteV1*>(
+      abi->fetchSuite(abi->host, kOfxMemorySuite, 1));
+  if (!suite || abi->fetchSuite(abi->host, kOfxMemorySuite, 2)) {
+    return false;
+  }
+  const auto nullStatus = suite->memoryFree(nullptr);
+  bool passed = nullStatus == kOfxStatErrBadHandle;
+  for (auto* owner : {static_cast<void*>(nullptr), static_cast<void*>(instance)}) {
+    constexpr std::size_t size = 257;
+    void* memory = nullptr;
+    const auto status = suite->memoryAlloc(owner, size, &memory);
+    if (status != kOfxStatOK || !memory) {
+      return false;
+    }
+    passed &= reinterpret_cast<std::uintptr_t>(memory) % alignof(std::max_align_t) == 0;
+    std::memset(memory, 0x5a, size);
+    passed &= suite->memoryFree(memory) == kOfxStatOK;
+  }
+  int untouched = 0;
+  void* refused = &untouched;
+  const auto descriptorStatus = suite->memoryAlloc(descriptor, 257, &refused);
+  passed &= descriptorStatus == kOfxStatErrBadHandle && !refused;
+  if (descriptorStatus == kOfxStatOK) {
+    suite->memoryFree(refused);
+  }
+
+  refused = &untouched;
+  probe = {};
+  probe.fail_next_scalar = probe.armed = true;
+  const auto refusedStatus = suite->memoryAlloc(instance, 257, &refused);
+  probe.armed = false;
+  passed &= refusedStatus == kOfxStatErrMemory && !refused && probe.scalar_failures == 1 &&
+      probe.scalar_allocations == 0 && !probe.unexpected;
+
+  // Allocation and release may run on different SDK callback threads.
+  void* zero = nullptr;
+  const auto zeroStatus = suite->memoryAlloc(nullptr, 0, &zero);
+  if (zeroStatus == kOfxStatOK && zero) {
+    struct Release {
+      const OfxMemorySuiteV1* suite;
+      void* address;
+      OfxStatus status;
+    } release{suite, zero, kOfxStatFailed};
+    const auto threadStatus = host.multiThread(
+        [](unsigned, unsigned, void* arg) {
+          auto& release = *static_cast<Release*>(arg);
+          release.status = release.suite->memoryFree(release.address);
+        }, 1, &release);
+    passed &= threadStatus == kOfxStatOK && release.status == kOfxStatOK;
+  } else {
+    passed = false;
+  }
+  // The actual Host outlives this function and the plugin. Sanitizer runs
+  // verify that it reclaims the intentionally outstanding valid block.
+  void* retained = nullptr;
+  passed &= suite->memoryAlloc(instance, 257, &retained) == kOfxStatOK && retained;
+  std::printf("{\"path\":\"general-memory\",\"empty_release\":%d,\"passed\":%s}\n",
+      nullStatus, passed ? "true" : "false");
+  return passed;
+}
+
+bool sharedSuiteBudget(MondrianOpenFx::Host& host, const OfxImageEffectSuiteV1& image,
+                       OfxImageEffectHandle instance) {
+  const auto* general = static_cast<const OfxMemorySuiteV1*>(host.fetchSuite(kOfxMemorySuite, 1));
+  if (!general) { return false; }
+  auto& budget = host.suiteMemoryBudget();
+  const auto before = budget.used();
+  constexpr size_t payload = 257;
+  void* buffer = nullptr;
+  OfxImageMemoryHandle imageHandle = nullptr;
+
+  const bool generalAllocated =
+      general->memoryAlloc(instance, payload, &buffer) == kOfxStatOK && buffer;
+  const auto generalBytes = budget.used() - before;
+  const bool generalFreed = buffer && general->memoryFree(buffer) == kOfxStatOK;
+  buffer = nullptr;
+  const bool generalBalanced = budget.used() == before;
+  const bool imageAllocated =
+      image.imageMemoryAlloc(instance, payload, &imageHandle) == kOfxStatOK && imageHandle;
+  const auto imageBytes = budget.used() - before;
+  const bool imageFreed = imageHandle && image.imageMemoryFree(imageHandle) == kOfxStatOK;
+  imageHandle = nullptr;
+  if (!generalAllocated || !generalFreed || !imageAllocated || !imageFreed ||
+      !generalBalanced || budget.used() != before || generalBytes <= payload ||
+      imageBytes <= payload + sizeof(OFX::Host::Memory::Instance)) {
+    return false;
+  }
+
+  // Meter the STL node size on the current platform. Both allocations fit
+  // individually. Their combined requirement exceeds the common limit by one.
+  if (!budget.setLimit(before + generalBytes + imageBytes - 1)) { return false; }
+  const bool admittedGeneral = general->memoryAlloc(instance, payload, &buffer) == kOfxStatOK;
+  const bool refusedImage = image.imageMemoryAlloc(instance, payload, &imageHandle) == kOfxStatErrMemory;
+  bool passed = admittedGeneral && buffer && refusedImage && !imageHandle &&
+      budget.used() == before + generalBytes;
+  if (imageHandle) { image.imageMemoryFree(imageHandle); }
+  if (buffer) { passed &= general->memoryFree(buffer) == kOfxStatOK; }
+  imageHandle = nullptr;
+  buffer = nullptr;
+  passed &= budget.used() == before;
+
+  const bool admittedImage = image.imageMemoryAlloc(instance, payload, &imageHandle) == kOfxStatOK;
+  const bool refusedGeneral = general->memoryAlloc(instance, payload, &buffer) == kOfxStatErrMemory;
+  passed &= admittedImage && imageHandle && refusedGeneral && !buffer &&
+      budget.used() == before + imageBytes;
+  passed &= !budget.setLimit(before);
+  if (buffer) { general->memoryFree(buffer); }
+  if (imageHandle) { passed &= image.imageMemoryFree(imageHandle) == kOfxStatOK; }
+  passed &= budget.used() == before;
+
+  // A grant is an exact high-water mark shared by both suites. Rejected
+  // growth must not leave a charge or invalidate the first allocation.
+  struct Grant {
+    size_t ceiling;
+    mutable size_t approved = 0;
+    mutable size_t refused = 0;
+    static bool acquire(const void* context, size_t total) noexcept {
+      const auto& grant = *static_cast<const Grant*>(context);
+      if (total > grant.ceiling) {
+        grant.refused = total;
+        return false;
+      }
+      grant.approved = total;
+      return true;
+    }
+  } grant{before + generalBytes + imageBytes - 1};
+  buffer = nullptr;
+  imageHandle = nullptr;
+  const auto combined = before + generalBytes + imageBytes;
+  {
+    OFX::Host::Memory::SuiteBudget::GrantScope scope(budget, &grant, Grant::acquire);
+    passed &= general->memoryAlloc(instance, payload, &buffer) == kOfxStatOK && buffer;
+    passed &= grant.approved == before + generalBytes;
+    passed &= image.imageMemoryAlloc(instance, payload, &imageHandle) == kOfxStatErrMemory;
+    passed &= !imageHandle && grant.refused == combined && budget.used() == before + generalBytes;
+    // A successful retry can use existing credit, including the charge from
+    // the refused transaction that was rolled back before this call.
+    grant.ceiling = combined;
+    passed &= image.imageMemoryAlloc(instance, payload, &imageHandle) == kOfxStatOK && imageHandle;
+    passed &= grant.approved == combined && budget.used() == combined;
+    if (imageHandle) { passed &= image.imageMemoryFree(imageHandle) == kOfxStatOK; }
+  }
+  imageHandle = nullptr;
+  grant.approved = 0;
+  passed &= image.imageMemoryAlloc(instance, payload, &imageHandle) == kOfxStatErrMemory;
+  passed &= !imageHandle && grant.approved == 0 && budget.used() == before + generalBytes;
+  if (imageHandle) { image.imageMemoryFree(imageHandle); }
+  if (buffer) { passed &= general->memoryFree(buffer) == kOfxStatOK; }
+  passed &= budget.used() == before;
+
+  // An idle action can spend a pre-authorized ceiling. Its completion must
+  // return the effective ceiling and remove the credit it did not spend.
+  buffer = nullptr;
+  imageHandle = nullptr;
+  size_t settled = 0;
+  passed &= budget.setLimit(combined);
+  passed &= general->memoryAlloc(instance, payload, &buffer) == kOfxStatOK && buffer;
+  passed &= budget.settleLimit(settled) && settled == before + generalBytes;
+  passed &= image.imageMemoryAlloc(instance, payload, &imageHandle) == kOfxStatErrMemory &&
+      !imageHandle;
+  if (imageHandle) { image.imageMemoryFree(imageHandle); }
+  if (buffer) { passed &= general->memoryFree(buffer) == kOfxStatOK; }
+  passed &= budget.settleLimit(settled) && settled == before;
+  passed &= budget.setLimit(std::numeric_limits<size_t>::max());
+  std::printf("{\"path\":\"shared-suite-budget\",\"passed\":%s}\n",
+      passed ? "true" : "false");
+  return passed;
+}
+
+bool effectDispatchOwnership(const OfxImageEffectSuiteV1& suite,
+                             OFX::Host::ImageEffect::ImageEffectPlugin& plugin,
+                             const OFX::Host::ImageEffect::Descriptor& context,
+                             const OFX::Host::ImageEffect::Instance& instance) {
+  // A live SDK descriptor constructed outside Host::makeDescriptor has
+  // a well-formed Base address but was never issued by this host.
+  OFX::Host::ImageEffect::Descriptor unregistered(context, &plugin);
+  auto* handle = unregistered.getHandle();
+  OfxPropertySetHandle properties = nullptr;
+  OfxParamSetHandle parameters = nullptr;
+  bool passed = true;
+  for (auto* owned : {plugin.getDescriptor().getHandle(), context.getHandle(), instance.getHandle()}) {
+    passed &= suite.getPropertySet(owned, &properties) == kOfxStatOK && properties;
+    passed &= suite.getParamSet(owned, &parameters) == kOfxStatOK && parameters;
+  }
+  passed &= suite.getPropertySet(handle, &properties) == kOfxStatErrBadHandle && !properties;
+  passed &= suite.getParamSet(handle, &parameters) == kOfxStatErrBadHandle && !parameters;
+  passed &= suite.clipDefine(handle, "Unregistered", &properties) == kOfxStatErrBadHandle &&
+      !properties && unregistered.getClips().empty();
+  std::printf("{\"path\":\"effect-dispatch-ownership\",\"passed\":%s}\n",
+      passed ? "true" : "false");
   return passed;
 }
 
@@ -448,6 +770,7 @@ int exercise(MondrianOpenFx::Host& host, const char* binaryPath, const char* bun
     throw std::runtime_error("unexpected plugin class");
   }
   MondrianOpenFx::FrameState frame;
+  frame.info.render_scale[0] = frame.info.render_scale[1] = 1;
   frame.info.width = frame.info.height = 1;
   frame.info.frame_rate = 24.0;
   frame.info.last_frame = frame.info.pixel_aspect_ratio = 1.0;
@@ -467,12 +790,15 @@ int exercise(MondrianOpenFx::Host& host, const char* binaryPath, const char* bun
   const OfxRGBAColourF inputPixel{-0.25f, 2.5f, 0.125f, 0.5f};
   OfxRGBAColourF outputPixel{3.0f, -1.0f, 0.75f, 0.25f};
   frame.input = &inputPixel;
-  frame.output = &outputPixel;
   frame.pixelCount = 1;
+  if (!frame.bindOutputTarget(&outputPixel, sizeof(outputPixel))) {
+    throw std::runtime_error("ownership fixture could not bind Output storage");
+  }
   // This test manually binds the complete 1x1 Render image instead of entering
   // render.cpp, so provide the same resolved Output-domain facts explicitly.
   frame.outputCanonicalRod = {0,0,1,1};
   frame.outputPixelRod = {0,0,1,1};
+  frame.outputRenderWindow = frame.outputPixelRod;
   frame.outputPixelCount = 1;
   frame.outputRodReady = true;
   const MondrianOpenFx::FrameBorrow borrowed(frame);
@@ -488,6 +814,8 @@ int exercise(MondrianOpenFx::Host& host, const char* binaryPath, const char* bun
   const bool contextRefused = descriptorRefusal(*suite, *context, "filter-descriptor");
   const bool hostRecovered = memoryAllocationRecovery(*suite, nullptr, "host-recovery");
   const bool instanceRecovered = memoryAllocationRecovery(*suite, instance->getHandle(), "instance-recovery");
+  const bool concurrentPins = concurrentImageMemoryPins(host, *suite);
+  const bool registrationFailure = imageMemoryRegistrationFailure(*suite, instance->getHandle());
   // The original eight controls and their output remain intact before any
   // wrong-kind Clip query reaches the old unchecked virtual dispatch.
   std::fflush(stdout);
@@ -525,7 +853,7 @@ int exercise(MondrianOpenFx::Host& host, const char* binaryPath, const char* bun
   // The same instance must still fetch its real clips and images normally.
   // This is an ordinary unarmed Output fetch, which may allocate and clear.
   outputPixel = OfxRGBAColourF{3.0f, -1.0f, 0.75f, 0.25f};
-  output->beginFrame();
+  output->resetOutputInitialization();
   const bool sourceHandleRecovered = clipInstanceRecovery(*suite, instance->getHandle(),
       *sourceDescriptor, *source, frame, "Source", "source-handle-recovery");
   const bool outputHandleRecovered = clipInstanceRecovery(*suite, instance->getHandle(),
@@ -537,7 +865,7 @@ int exercise(MondrianOpenFx::Host& host, const char* binaryPath, const char* bun
   frame.outputRodReady = false;
   OfxRectD refusedBounds{11, 13, 17, 19};
   probe = {};
-  probe.fail_rod = probe.armed = true;
+  probe.fail_next_scalar = probe.armed = true;
   const auto rodStatus = suite->clipGetRegionOfDefinition(output->getHandle(), frame.info.frame, &refusedBounds);
   probe.armed = false;
   const bool cleared = refusedBounds.x1 == 0 && refusedBounds.y1 == 0 && refusedBounds.x2 == 0 && refusedBounds.y2 == 0;
@@ -552,8 +880,14 @@ int exercise(MondrianOpenFx::Host& host, const char* binaryPath, const char* bun
   std::printf("{\"path\":\"output-rod-memory\",\"status\":%d,\"allocation_failures\":%u,\"bounds_zero\":%s,\"recovered\":%s,\"passed\":%s}\n",
       rodStatus, probe.scalar_failures, cleared ? "true" : "false", recoveredRod == kOfxStatOK ? "true" : "false", rodMemoryPassed ? "true" : "false");
   const bool sourceRodBoundaryPassed = sourceRodAbsenceAndFailure(*suite, *source, frame);
-  return hostPassed && instancePassed && sourcePassed && outputPassed &&
-      rootRefused && contextRefused && hostRecovered && instanceRecovered && sourceImageRefused &&
+  const bool suiteBudget = sharedSuiteBudget(host, *suite, instance->getHandle());
+  const bool generalPassed = generalMemoryOwnership(
+      host, instance->getHandle(), plugin->getDescriptor().getHandle());
+  const bool effectOwnership = effectDispatchOwnership(*suite, *plugin, *context, *instance);
+  const bool retained = retainImageMemoryUntilHostRetires(*suite, instance->getHandle());
+  return suiteBudget && effectOwnership && retained && registrationFailure && generalPassed && hostPassed && instancePassed &&
+      sourcePassed && outputPassed &&
+      rootRefused && contextRefused && hostRecovered && instanceRecovered && concurrentPins && sourceImageRefused &&
       outputImageRefused && sourceRodRefused && outputRodRefused && sourceClipRecovered &&
       outputClipRecovered && rootSourceHandleRefused && rootOutputHandleRefused &&
       contextSourceHandleRefused && contextOutputHandleRefused && sourceHandleRecovered &&
@@ -567,17 +901,23 @@ int main(int argc, char** argv) {
     return 2;
   }
   try {
-    MondrianOpenFx::Host host;
     int result;
-    try { result = exercise(host, argv[1], argv[2]); }
-    catch (...) {
-      // exercise unwound its actual instance, plugin and module before the
-      // existing global callback binding is retired while Host is still alive.
+    {
+      MondrianOpenFx::Host host;
+      try { result = exercise(host, argv[1], argv[2]); }
+      catch (...) {
+        // The instance and module unwind before retiring the callback binding.
+        OFX::Host::ImageEffect::gImageEffectHost = nullptr;
+        throw;
+      }
       OFX::Host::ImageEffect::gImageEffectHost = nullptr;
-      throw;
     }
-    OFX::Host::ImageEffect::gImageEffectHost = nullptr;
-    return result;
+    probe.observe_retirement = false;
+    const bool reclaimed = probe.live_owners == 0 && probe.scalar_deletions == 1 &&
+        probe.array_deletions == 1 && probe.registration_deletions == 1;
+    std::printf("{\"path\":\"image-memory-host-retirement\",\"passed\":%s}\n",
+        reclaimed ? "true" : "false");
+    return result || !reclaimed ? 1 : 0;
   } catch (const std::exception& error) {
     std::fprintf(stderr, "ImageMemoryOwnership setup failed: %s\n", error.what());
     return 2;

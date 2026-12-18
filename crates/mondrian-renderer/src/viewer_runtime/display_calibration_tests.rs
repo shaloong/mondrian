@@ -118,7 +118,8 @@ fn record(
                 output_width: 4,
                 output_height: 2,
                 output_precision: ViewerGpuOutputPrecision::EncodedFloat16,
-                display_calibration: Some(ViewerGpuDisplayCalibration { lut, backdrop }),
+                display_calibration: Some(lut),
+                presentation_backdrop: Some(backdrop),
                 program_scopes: Some(
                     crate::GpuProgramScopesRequest::new(space, WaveformMode::Luma, 256, 64)
                         .unwrap(),
@@ -354,5 +355,135 @@ async fn icc_checker_tracks_logical_crop_geometry_and_background_changes() {
         false,
     );
     assert!(pixels.chunks_exact(4).all(|p| p == [0.0, 0.0, 0.0, 1.0]));
+    finish(&context, runtime);
+}
+
+#[tokio::test]
+async fn associated_viewer_resolves_canvas_before_display_and_keeps_scopes_independent() {
+    mondrian_core::ensure_mondrian_default_ocio_loaded().unwrap();
+    let Ok(context) = GpuContext::new().await else {
+        eprintln!("skipping associated Viewer test: no GPU adapter");
+        return;
+    };
+    eprintln!("associated Viewer GPU: {:?}", context.adapter.get_info());
+    let working = WorkingColorSpace::LinearRec709;
+    let frame = |width, alpha, data| {
+        crate::CpuColorFrame::working(mondrian_core::WorkingRgbaF32Frame {
+            sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+            alpha,
+            width,
+            height: 1,
+            data,
+            color_space: working,
+        })
+    };
+    let emission = [0.18, 0.12, 0.05, 0.0];
+    let graph = compile_reference_render_graph(EffectGraphBuilderState::new().finish()).unwrap();
+    let layers = [ViewerGpuExecutionLayer::Source(Box::new(
+        crate::ViewerGpuSourceLayer::Media {
+            frame: Some(frame(
+                4,
+                ColorFrameAlpha::PremultipliedFloat,
+                vec![emission; 4],
+            )),
+            is_data_texture: false,
+            gpu_source: None,
+            native_source: None,
+            cpu_yuv_source: None,
+            heterogeneous_input: None,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            effect_plan: Arc::new(lower_effect_graph_to_gpu_plan(&graph).unwrap()),
+            frame_seed: 0,
+        },
+    ))];
+    let space = ColorSpace::Rec709;
+    let engine = ColorEngine::mondrian_standard();
+    let boundary = RenderOutputColorBoundary::display(space, false, engine.clone());
+    let monitor = RenderMonitorAdaptation::new(space, space, engine.clone()).unwrap();
+    let neutral = Color { r: 0.4, g: 0.4, b: 0.4, a: 1.0 };
+    let backdrop = crate::GpuDisplayCalibrationBackdrop {
+        light: neutral,
+        tile_size: 1.0,
+        ..crate::GpuDisplayCalibrationBackdrop::solid(Color::BLACK)
+    };
+    let mut runtime =
+        ViewerGpuExecutionRuntime::new(&context.adapter, &context.device, &context.queue).unwrap();
+    let mut encoder = context.device.create_command_encoder(&Default::default());
+    let mut recorded = runtime
+        .record(
+            &context.device,
+            &context.queue,
+            &mut encoder,
+            ViewerGpuExecutionRequest {
+                sequence_id: SequenceId::new(),
+                timeline_frame: 0,
+                width: 4,
+                height: 1,
+                working_color_space: working,
+                layers: &layers,
+                heterogeneous_inputs: Vec::new(),
+                program_output_boundary: &boundary,
+                monitor_adaptation: &monitor,
+                source_rect: ViewerSourceRect::FULL,
+                output_width: 2,
+                output_height: 1,
+                output_precision: ViewerGpuOutputPrecision::EncodedFloat16,
+                display_calibration: None,
+                presentation_backdrop: Some(backdrop),
+                program_scopes: Some(
+                    crate::GpuProgramScopesRequest::new(space, WaveformMode::Luma, 256, 64)
+                        .unwrap(),
+                ),
+                signal_monitoring: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(recorded.output.descriptor().alpha, ColorFrameAlpha::Opaque);
+    assert_eq!(recorded.output.descriptor().width, 2);
+    assert_eq!(recorded.program_output.descriptor().width, 4);
+    assert!(recorded.program_scopes.is_some());
+    assert_eq!(recorded.stage_diagnostics.readback_stages, 0);
+    assert_eq!(recorded.stage_diagnostics.upload_stages, 1);
+    let table = runtime.color_output.runtime().unwrap().frame_table();
+    let program = readback(
+        &context,
+        &mut encoder,
+        table.get(&recorded.program_output).unwrap(),
+    );
+    let output = readback(&context, &mut encoder, table.get(&recorded.output).unwrap());
+    let submission = context.queue.submit([encoder.finish()]);
+    let _submitted = recorded.assert_adapter_submission(submission);
+    let output = map(&context, output);
+    let program = map(&context, program);
+    let mut linear = [neutral.r, neutral.g, neutral.b, neutral.a];
+    engine
+        .convert_identity_float(&mut linear, ColorSpace::Srgb.into(), working.into())
+        .unwrap();
+    let black = [emission[0], emission[1], emission[2], 1.0];
+    let light = [
+        emission[0] + linear[0],
+        emission[1] + linear[1],
+        emission[2] + linear[2],
+        1.0,
+    ];
+    let expected = crate::execute_cpu_output_boundary_float(
+        &frame(2, ColorFrameAlpha::Opaque, vec![light, black]),
+        &boundary,
+    )
+    .unwrap();
+    let expected = &expected.frame.rgba_f32().data;
+    assert!(expected[0][0] > expected[1][0] + 0.02);
+    for (actual, expected) in output.chunks_exact(4).zip(expected) {
+        for (a, b) in actual.iter().zip(expected) {
+            assert!((a - b).abs() < 0.003, "canvas {a} != {b}");
+        }
+    }
+    for pixel in program.chunks_exact(4) {
+        for (a, b) in pixel.iter().zip(expected[1]) {
+            assert!((a - b).abs() < 0.003, "analysis {a} != {b}");
+        }
+    }
     finish(&context, runtime);
 }

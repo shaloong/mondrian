@@ -14,34 +14,51 @@ use mondrian_core::{
     ExecutionCancellationToken,
 };
 
+/// The largest contiguous batches of authored Outputs that can coexist under
+/// the job grant. Every batch releases its Runtimes before the next starts.
+pub(super) fn batch_stem_grants(
+    cold: &[AudioRuntimeResourceFootprint],
+    job: AudioRuntimeResourceGrant,
+) -> Result<Vec<Vec<AudioRuntimeResourceGrant>>, String> {
+    if cold.is_empty() {
+        return Err("audio-stem grant plan requires at least one output".to_owned());
+    }
+    let mut batches = Vec::new();
+    let mut start = 0;
+    let mut total = AudioRuntimeResourceFootprint::default();
+    for (index, footprint) in cold.iter().copied().enumerate() {
+        super::validate_audio_runtime_footprint_grant(footprint, job)?;
+        match super::add_audio_runtime_footprint(total, footprint) {
+            Some(next) if super::validate_audio_runtime_footprint_grant(next, job).is_ok() => {
+                total = next;
+            }
+            _ => {
+                batches.push(partition_stem_grants(&cold[start..index], total, job));
+                start = index;
+                total = footprint;
+            }
+        }
+    }
+    batches.push(partition_stem_grants(&cold[start..], total, job));
+    Ok(batches)
+}
+
 /// Give each simultaneously-live stem a disjoint hard grant before native work.
 /// Cold requirements are retained first; equal shares of each remaining resource
 /// go to the outputs in authored order. Each Runtime admits its own retained
 /// reprepare overlap, so their peaks cannot multiply the original job grant.
-pub(super) fn partition_stem_grants(
+fn partition_stem_grants(
     cold: &[AudioRuntimeResourceFootprint],
+    total: AudioRuntimeResourceFootprint,
     job: AudioRuntimeResourceGrant,
-) -> Result<Vec<AudioRuntimeResourceGrant>, String> {
-    if cold.is_empty() {
-        return Err("audio-stem grant partition requires at least one output".to_owned());
-    }
-    let total = cold
-        .iter()
-        .try_fold(AudioRuntimeResourceFootprint::default(), |total, next| {
-            super::add_audio_runtime_footprint(total, *next)
-        })
-        .ok_or_else(|| {
-            "audio-stem aggregate Runtime footprint exceeds addressable capacity".to_owned()
-        })?;
-    super::validate_audio_runtime_footprint_grant(total, job)?;
+) -> Vec<AudioRuntimeResourceGrant> {
     let count = cold.len();
     let share = |base: usize, used: usize, granted: usize, index: usize| {
         let slack = granted - used;
         // base <= used <= granted; this share is at most granted-used.
         base + slack / count + usize::from(index < slack % count)
     };
-    Ok(cold
-        .iter()
+    cold.iter()
         .enumerate()
         .map(|(index, base)| {
             AudioRuntimeResourceGrant::new(
@@ -65,7 +82,7 @@ pub(super) fn partition_stem_grants(
                 ),
             )
         })
-        .collect())
+        .collect()
 }
 
 pub(super) struct ExportAudioDelivery {
@@ -88,7 +105,10 @@ impl ExportAudioDelivery {
         if cancellation.is_canceled() {
             return Err("export audio preparation cancelled".to_owned());
         }
-        let mut owned = Self { delivery, native: None };
+        let mut owned = Self {
+            delivery: delivery.without_live_meters(),
+            native: None,
+        };
         if owned.delivery.native_observations_supported() {
             let source = AudioOwnerInstallationSource::new();
             let (registration, verifier) = source.register().map_err(|e| e.to_string())?;
@@ -141,18 +161,32 @@ impl ExportAudioDelivery {
         pcm: &mut [f32],
         cancellation: &ExecutionCancellationToken,
     ) -> Result<(), String> {
-        match self.delivery.render_into_cancellable(request, pcm, cancellation) {
-            Err(AudioDeliveryError::ProgramExecution(AudioExecutionError::ReprepareRequired(
-                ticket,
-            ))) => {
-                self.reprepare(ticket, request.start_sample, cancellation)?;
-                // One explicit Fresh entry, then one execution attempt. A new
-                // hold during entry or retry is returned to the job, never looped.
-                self.delivery
-                    .render_into_cancellable(request, pcm, cancellation)
-                    .map_err(|e| format!("native export render after Fresh entry failed: {e}"))
+        // Bound control work per PCM window even if a plug-in keeps issuing
+        // refreshes. Retrying requires a confirmed prefix retirement.
+        const MAX_REFRESHES: usize = 32;
+        let mut refreshes = 0;
+        let mut reprepared = false;
+        loop {
+            match self.delivery.render_into_cancellable(request, pcm, cancellation) {
+                Err(AudioDeliveryError::ProgramExecution(
+                    AudioExecutionError::NativeAuthorPending(hold),
+                )) if hold.reason
+                    == mondrian_audio::NativeAudioAuthorHoldReason::PendingCallbacks
+                    && refreshes < MAX_REFRESHES =>
+                {
+                    self.delivery
+                        .service_frozen_native_parameter_refresh(*hold, cancellation)
+                        .map_err(|e| format!("native export parameter refresh failed: {e}"))?;
+                    refreshes += 1;
+                }
+                Err(AudioDeliveryError::ProgramExecution(
+                    AudioExecutionError::ReprepareRequired(ticket),
+                )) if !reprepared => {
+                    self.reprepare(ticket, request.start_sample, cancellation)?;
+                    reprepared = true;
+                }
+                result => return result.map_err(|e| e.to_string()),
             }
-            result => result.map_err(|e| e.to_string()),
         }
     }
 
@@ -221,7 +255,9 @@ mod tests {
     fn stem_grants_reserve_cold_requirements_and_conserve_all_three_job_limits() {
         let inputs = [cold(1, 7, 9), cold(3, 2, 4)];
         let job = AudioRuntimeResourceGrant::new(7, 22, 21);
-        let quotas = partition_stem_grants(&inputs, job).unwrap();
+        let mut batches = batch_stem_grants(&inputs, job).unwrap();
+        assert_eq!(batches.len(), 1);
+        let quotas = batches.pop().unwrap();
         assert_eq!(
             quotas,
             [
@@ -249,32 +285,57 @@ mod tests {
     }
 
     #[test]
-    fn stem_grants_accept_exact_cold_fit_and_refuse_each_insufficient_dimension() {
+    fn stem_grants_split_when_any_combined_limit_would_be_exceeded() {
         let inputs = [cold(1, 7, 9), cold(3, 2, 4)];
         assert_eq!(
-            partition_stem_grants(&inputs, AudioRuntimeResourceGrant::new(4, 9, 13)).unwrap(),
-            [
+            batch_stem_grants(&inputs, AudioRuntimeResourceGrant::new(4, 9, 13)).unwrap(),
+            [vec![
                 AudioRuntimeResourceGrant::new(1, 7, 9),
                 AudioRuntimeResourceGrant::new(3, 2, 4)
-            ]
+            ]]
         );
         for job in [
             AudioRuntimeResourceGrant::new(3, 9, 13),
             AudioRuntimeResourceGrant::new(4, 8, 13),
             AudioRuntimeResourceGrant::new(4, 9, 12),
         ] {
-            assert!(partition_stem_grants(&inputs, job).is_err());
+            assert_eq!(
+                batch_stem_grants(&inputs, job).unwrap(),
+                [vec![job], vec![job]]
+            );
         }
     }
 
     #[test]
-    fn stem_grants_refuse_empty_and_overflow_but_accept_one_maximum_grant() {
+    fn stem_grants_reject_individually_oversized_outputs_before_returning_a_plan() {
+        let job = AudioRuntimeResourceGrant::new(4, 9, 13);
+        assert!(batch_stem_grants(&[], job).is_err());
+        for oversized in [cold(5, 9, 13), cold(4, 10, 13), cold(4, 9, 14)] {
+            assert!(batch_stem_grants(&[cold(1, 2, 3), oversized], job).is_err());
+        }
+    }
+
+    #[test]
+    fn stem_grants_split_an_overflow_and_preserve_authored_batch_order() {
         let job = AudioRuntimeResourceGrant::new(usize::MAX, usize::MAX, usize::MAX);
-        assert!(partition_stem_grants(&[], job).is_err());
-        assert!(partition_stem_grants(&[cold(1, usize::MAX, 0), cold(1, 1, 0)], job).is_err());
         assert_eq!(
-            partition_stem_grants(&[cold(usize::MAX, usize::MAX, usize::MAX)], job).unwrap(),
-            [job]
+            batch_stem_grants(&[cold(1, usize::MAX, 0), cold(1, 1, 0)], job).unwrap(),
+            [vec![job], vec![job]]
+        );
+        let job = AudioRuntimeResourceGrant::new(4, 12, 20);
+        let inputs = [cold(1, 3, 4), cold(1, 9, 4), cold(1, 2, 4), cold(1, 8, 4)];
+        assert_eq!(
+            batch_stem_grants(&inputs, job).unwrap(),
+            [
+                vec![
+                    AudioRuntimeResourceGrant::new(2, 3, 10),
+                    AudioRuntimeResourceGrant::new(2, 9, 10)
+                ],
+                vec![
+                    AudioRuntimeResourceGrant::new(2, 3, 10),
+                    AudioRuntimeResourceGrant::new(2, 9, 10)
+                ],
+            ]
         );
     }
 }

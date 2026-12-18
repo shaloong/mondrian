@@ -28,6 +28,11 @@ impl AudioProcessorResolver for BuiltInAudioProcessorResolver {
         &self,
         request: AudioProcessorPrepareRequest<'_>,
     ) -> Result<Arc<dyn AudioProcessorFactory>, AudioProcessorHostError> {
+        if request.generated_note_capacity() != 0 {
+            return Err(AudioProcessorHostError::Unavailable(
+                "built-in processors have no generated Note outputs".to_owned(),
+            ));
+        }
         match request.definition() {
             AudioProcessorDefinitionRef::BuiltIn { definition_id, schema_version }
                 if definition_id == BUILTIN_GAIN_DEFINITION_ID && *schema_version == 1 =>

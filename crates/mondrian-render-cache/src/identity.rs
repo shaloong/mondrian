@@ -56,8 +56,8 @@ impl TimelineRenderCacheIdentity {
         sampling: ImageSampling,
     ) -> Self {
         let mut hasher = Sha256::new();
-        // v6 invalidates former decoded-storage precision and YUV alpha semantics.
-        hasher.update(b"mondrian.timeline-render-cache.identity.v6");
+        // v8 invalidates frames placed with the former straight-RGB bilinear filter.
+        hasher.update(b"mondrian.timeline-render-cache.identity.v8");
         field(&mut hasher, b"resolved-visual", &visual.digest());
         field(&mut hasher, b"width", &width.to_le_bytes());
         field(&mut hasher, b"height", &height.to_le_bytes());
@@ -210,12 +210,20 @@ mod tests {
 
     #[test]
     fn hexadecimal_identity_is_complete() {
-        let hex = identity(b"frame-10", 3840).hex();
-        assert_eq!(
-            hex,
-            "5506f25b8ab5a8eb6bcdc8a31913612e27fb2f87d4c6c809f4ed2df0c6155c9e"
+        // Encoding is independent of the current render-math identity version.
+        let mut bytes = std::array::from_fn::<_, 32, _>(|index| index as u8);
+        bytes[30] = 0x80;
+        bytes[31] = 0xff;
+        let hex = TimelineRenderCacheIdentity::from_digest(bytes).hex();
+        assert_eq!(hex.len(), 2 * bytes.len());
+        assert!(
+            hex.starts_with("000102"),
+            "leading zeroes retain their position"
         );
-        assert_eq!(hex.len(), 64);
         assert!(hex.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()));
+        for (pair, expected) in hex.as_bytes().chunks_exact(2).zip(bytes) {
+            let decoded = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+            assert_eq!(decoded, expected);
+        }
     }
 }

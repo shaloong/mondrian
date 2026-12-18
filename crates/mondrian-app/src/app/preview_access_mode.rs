@@ -34,12 +34,26 @@ pub(crate) struct PreviewMediaWorkPolicy {
     pub(crate) direction: mondrian_media::PreviewPlaybackDirection,
 }
 
+/// Original-source facts admitted with a Preview request, including when its
+/// physical decoder selects a proxy. The extent is metadata evidence for source
+/// handles, not a claim about the complete processed/composited image domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+pub(crate) struct PreviewPictureSource {
+    pub(crate) fingerprint: mondrian_media::MediaFileFingerprint,
+    pub(crate) video_stream_index: u32,
+    /// Unknown when the admitted moving-picture probe has no positive exact
+    /// stream duration. Rounded UI duration and frame count cannot prove it.
+    pub(crate) extent: Option<mondrian_timeline::PictureSourceExtent>,
+}
+
 /// Stable identity for one decoded media preview request.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct MediaPreviewKey {
     pub(crate) asset_id: AssetId,
     /// Sole physical decode identity and geometry contract.
     pub(crate) decode: PreviewDecodeKey,
+    /// Frozen original revision, selected stream, and source-time evidence.
+    pub(crate) original_picture: Option<PreviewPictureSource>,
     /// Full-resolution logical Asset extent represented by the decoded sample.
     ///
     /// This remains App semantics because a selected proxy may have a smaller
@@ -113,6 +127,7 @@ impl MediaPreviewKey {
         Self {
             asset_id: AssetId::new(),
             decode,
+            original_picture: None,
             source_resolution: resolution,
             picture_geometry: ResolvedPictureGeometry::square(resolution)
                 .expect("non-empty synthetic Preview geometry"),

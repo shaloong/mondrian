@@ -3,15 +3,94 @@
 //! Native actions stay on the dispatch thread. This owner keeps one request,
 //! one completion, one coalesced POD progress value and two packet cursors.
 use super::*;
+use mio::{net::TcpStream as PollingStream, Events, Interest, Poll, Token, Waker};
 use std::net::Shutdown;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
+#[cfg(target_os = "linux")]
+use super::binary_revision::linux::{LeaseEvents, WorkerSelection};
+#[cfg(windows)]
+mod windows_read_wait;
+
 pub(super) const PUMP_STACK_BYTES: usize = 8 * 1024 * 1024;
 const PUMP_GUARD_BYTES: usize = 64 * 1024;
 const IO_QUANTUM_BYTES: usize = 64 * 1024;
-const IDLE_POLL: Duration = Duration::from_millis(1);
+const PARENT_WRITE_RETRY: Duration = Duration::from_millis(1);
+const CONTROL_SOCKET: Token = Token(0);
+const LOCAL_WORK: Token = Token(1);
+#[cfg(target_os = "linux")]
+const BINARY_LEASE: Token = Token(2);
+
+/// Wait for the next byte, or wake for the existing owner checkpoint interval.
+/// Readiness is only a hint; the original reader still consumes EOF and errors.
+pub(super) fn wait_readable(stream: &TcpStream, budget: Duration) -> io::Result<()> {
+    #[cfg(windows)]
+    if !budget.is_zero()
+        && let Some(result) = windows_read_wait::wait(stream, budget)
+    {
+        return result;
+    }
+    let millis = budget.as_millis().min(i32::MAX as u128) as i32;
+    // Both APIs take whole milliseconds. Keep the last partial millisecond
+    // within the owner deadline and retain the original cancellation cadence.
+    if millis == 0 {
+        thread::sleep(budget);
+        return Ok(());
+    }
+
+    wait_socket_readable(stream, millis)
+}
+
+#[cfg(windows)]
+fn wait_socket_readable(stream: &TcpStream, millis: i32) -> io::Result<()> {
+    use std::os::windows::io::{AsRawSocket, AsSocket};
+    use windows_sys::Win32::Networking::WinSock::{
+        WSAGetLastError, WSAPoll, POLLRDNORM, SOCKET_ERROR, WSAEINTR, WSAPOLLFD,
+    };
+    let socket = stream.as_socket();
+    let mut descriptor = WSAPOLLFD {
+        fd: socket.as_raw_socket() as _,
+        events: POLLRDNORM,
+        revents: 0,
+    };
+    // SAFETY: the socket is borrowed and `descriptor` provides one
+    // initialized, writable element for this synchronous call.
+    if unsafe { WSAPoll(&mut descriptor, 1, millis) } == SOCKET_ERROR {
+        // SAFETY: query the immediately preceding Winsock error on this thread.
+        let error = unsafe { WSAGetLastError() };
+        if error != WSAEINTR {
+            return Err(io::Error::from_raw_os_error(error));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn wait_socket_readable(stream: &TcpStream, millis: i32) -> io::Result<()> {
+    use std::os::fd::{AsFd, AsRawFd};
+    let socket = stream.as_fd();
+    let mut descriptor = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: the descriptor stays live for the synchronous one-element wait.
+    if unsafe { libc::poll(&mut descriptor, 1, millis) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, unix)))]
+fn wait_socket_readable(_stream: &TcpStream, millis: i32) -> io::Result<()> {
+    thread::sleep(Duration::from_millis(millis as u64));
+    Ok(())
+}
 
 /// Additional known logical storage, not a claim about OS/CRT or physical RSS.
 pub(crate) fn storage_bytes() -> Option<usize> {
@@ -51,29 +130,74 @@ struct Slot {
     acknowledged_generation: u64,
 
     questions: question::QuestionSlot,
+    instance: Option<InstanceRequest>,
+    render_access: Option<RenderAccessRequest>,
+    render_access_ordinal: u64,
+    render_returned: Option<u64>,
     memory: Option<MemoryRequest>,
     memory_requested: bool,
+    staging_memory_bytes: usize,
+    staging_memory_refused: Option<usize>,
+    regional_cpu_staging: bool,
+    meter_suite_memory: Option<bool>,
+    suite_memory_ordinal: u64,
+    device_backing_release: Option<usize>,
+    image_coverage: Option<ImageCoverage>,
+    output: Option<OutputPending>,
+    output_requested: bool,
     input: Option<InputPending>,
     input_service: u64,
+    input_limit: u64,
 }
 
 struct InputPending {
     identity: source_input::InputIdentity,
     sent: bool,
-    reply: Option<source_frames::Manifest>,
+    reply: Option<source_input::InputValue>,
+}
+struct OutputPending {
+    spec: output_image::ImageSpec,
+    reusable_device_bytes: usize,
+    sent: bool,
+    reply: Option<(output_image::TargetReply, bool)>,
 }
 
 #[derive(Clone, Copy)]
 struct MemoryRequest {
+    service: MemoryService,
     bytes: usize,
     sent: bool,
     reply: Option<bool>,
+}
+
+struct InstanceRequest {
+    policy: InstancePolicy,
+    sent: bool,
+    reply: Option<InstanceDecision>,
+}
+
+struct RenderAccessRequest {
+    ordinal: u64,
+    sent: bool,
+    granted: bool,
+}
+
+struct ControlWake {
+    waker: Waker,
+    pending: AtomicBool,
+    // A shutdown capability only. The pump owns all reads and writes.
+    shutdown: TcpStream,
 }
 
 pub(super) struct Shared {
     owner: mondrian_core::EffectProcessorOwnerId,
     gate: Mutex<Slot>,
     ready: Condvar,
+    control_wake: Option<ControlWake>,
+    #[cfg(target_os = "macos")]
+    pub(super) source_transfer: Option<source_transfer::Receiver>,
+    #[cfg(target_os = "linux")]
+    descriptors: Option<descriptor_channel::Receiver>,
     canceled: AtomicBool,
     stopping: AtomicBool,
     gui_open: AtomicBool,
@@ -105,10 +229,29 @@ impl Shared {
                 questions: question::QuestionSlot::default(),
                 memory: None,
                 memory_requested: false,
+                staging_memory_bytes: 0,
+                staging_memory_refused: None,
+                regional_cpu_staging: false,
+                meter_suite_memory: None,
+                suite_memory_ordinal: 0,
+                device_backing_release: None,
+                instance: None,
+                render_access: None,
+                render_access_ordinal: 0,
+                render_returned: None,
+                image_coverage: None,
+                output: None,
+                output_requested: false,
                 input: None,
                 input_service: 0,
+                input_limit: source_input::MAX_INPUT_SERVICES,
             }),
             ready: Condvar::new(),
+            control_wake: None,
+            #[cfg(target_os = "macos")]
+            source_transfer: None,
+            #[cfg(target_os = "linux")]
+            descriptors: None,
             canceled: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             gui_open: AtomicBool::new(false),
@@ -117,6 +260,27 @@ impl Shared {
             #[cfg(test)]
             outbound_blocked: AtomicBool::new(false),
         }
+    }
+
+    /// Wake the sole packet owner after publishing outbound work.
+    fn wake_outbound(&self) {
+        if let Some(control) = &self.control_wake
+            // One notification covers all local work published until Poll consumes it.
+            && !control.pending.swap(true, Ordering::AcqRel)
+            && let Err(error) = control.waker.wake()
+        {
+            tracing::error!(%error, "OpenFX control wake failed");
+            self.stop();
+        }
+    }
+
+    fn stop(&self) {
+        self.stopping.store(true, Ordering::Release);
+        self.canceled.store(true, Ordering::Release);
+        if let Some(control) = &self.control_wake {
+            let _ = control.shutdown.shutdown(Shutdown::Both);
+        }
+        self.ready.notify_all();
     }
 
     /// No native pointers, rasters or borrowed parent closures cross this seam.
@@ -130,21 +294,37 @@ impl Shared {
             question_work: c_int::from(self.question_work.load(Ordering::Acquire)),
             question: Some(native_question),
             acquire_memory: Some(native_acquire_memory),
+            device_backing_released: Some(native_device_backing_released),
+            acquire_suite_memory: self.meters_suite_memory().then_some(native_acquire_suite_memory),
+            admit_instance: Some(native_admit_instance),
+            render_access: Some(native_render_access),
         }
     }
 
-    fn admit(&self, request: Request) -> Result<(), OpenFxHostError> {
+    pub(super) fn meters_suite_memory(&self) -> bool {
+        self.gate
+            .lock()
+            .is_ok_and(|slot| slot.render_invocation != 0 && slot.meter_suite_memory == Some(true))
+    }
+
+    pub(super) fn refused_staging_bytes(&self) -> Option<usize> {
+        self.gate.lock().ok()?.staging_memory_refused
+    }
+
+    fn admit(&self, mut request: Request) -> Result<(), OpenFxHostError> {
         let mut slot = self.gate.lock().map_err(|_| unavailable("native pump gate poisoned"))?;
         if let Request::Cancel { owner, sequence } = request {
             if owner != self.owner
                 || sequence == 0
                 || sequence != slot.serial
-                || !matches!(
-                    slot.phase,
-                    Phase::Queued | Phase::Executing | Phase::Completed
-                )
+                || slot.render_invocation == 0
             {
                 return Err(invalid("cancel does not identify the current native work"));
+            }
+            // The parent can send Cancel before it observes a terminal packet
+            // whose bytes have already committed here. That render has ended.
+            if slot.phase == Phase::Idle {
+                return Ok(());
             }
             self.canceled.store(true, Ordering::Release);
             self.ready.notify_all();
@@ -171,25 +351,110 @@ impl Shared {
                 || slot.input.as_ref().is_none_or(|input| {
                     !input.sent || input.identity != identity || input.reply.is_some()
                 })
+                || source.purpose() != identity.purpose
             {
                 return Err(invalid("input reply lost its exact outstanding request"));
             }
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            let source = {
+                let mut source = source;
+                match &mut source {
+                    source_input::InputValue::Pixels(manifest)
+                    | source_input::InputValue::Region { source: manifest, .. } => {
+                        // SAFETY: this is the first reply from the original
+                        // parent for the checked owner, sequence and service.
+                        #[cfg(target_os = "windows")]
+                        unsafe { manifest.admit_read_handle() }?;
+                        #[cfg(target_os = "linux")]
+                        manifest.admit_callback_fd(
+                            self.descriptors.as_ref(),
+                            descriptor_channel::InputReply { sequence, service: identity.service },
+                        )?;
+                    }
+                    _ => {}
+                }
+                source
+            };
             slot.input.as_mut().expect("checked input request").reply = Some(source);
             self.ready.notify_all();
             return Ok(());
         }
-        if let Request::MemoryReply { owner, sequence, required_bytes, granted } = request {
+        if let Request::InstanceReply { owner, sequence, policy, decision } = request {
+            if owner != self.owner
+                || sequence != slot.serial
+                || slot.phase != Phase::Executing
+                || slot.instance.as_ref().is_none_or(|pending| {
+                    !pending.sent || pending.policy != policy || pending.reply.is_some()
+                })
+            {
+                return Err(invalid("instance reply lost its current creation request"));
+            }
+            slot.instance.as_mut().expect("checked creation request").reply = Some(decision);
+            self.ready.notify_all();
+            return Ok(());
+        }
+        if let Request::RenderGrant { owner, sequence, ordinal } = request {
+            if owner != self.owner
+                || sequence != slot.serial
+                || slot.phase != Phase::Executing
+                || slot.render_access.as_ref().is_none_or(|request| {
+                    !request.sent || request.ordinal != ordinal || request.granted
+                })
+            {
+                return Err(invalid("render grant lost its current native action"));
+            }
+            slot.render_access.as_mut().expect("checked render request").granted = true;
+            self.ready.notify_all();
+            return Ok(());
+        }
+        if let Request::MemoryReply { owner, sequence, service, required_bytes, granted } = request
+        {
             if owner != self.owner
                 || sequence == 0
                 || sequence != slot.serial
                 || slot.phase != Phase::Executing
                 || slot.memory.is_none_or(|value| {
-                    !value.sent || value.bytes != required_bytes || value.reply.is_some()
+                    !value.sent
+                        || value.service != service
+                        || value.bytes != required_bytes
+                        || value.reply.is_some()
                 })
             {
                 return Err(invalid("memory reply lost its current allocation request"));
             }
             slot.memory.as_mut().expect("checked memory request").reply = Some(granted);
+            self.ready.notify_all();
+            return Ok(());
+        }
+        if let Request::OutputReply { owner, sequence, spec, target, retain_device } = request {
+            if owner != self.owner
+                || sequence == 0
+                || sequence != slot.serial
+                || slot.phase != Phase::Executing
+                || slot.image_coverage.is_none()
+                || (retain_device
+                    && (spec.backend_bytes() == 0
+                        || matches!(target, output_image::TargetReply::Refused)))
+                || slot
+                    .output
+                    .as_ref()
+                    .is_none_or(|v| !v.sent || v.spec != spec || v.reply.is_some())
+            {
+                return Err(invalid("output reply lost its current target request"));
+            }
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            let target = {
+                let mut target = target;
+                #[cfg(target_os = "linux")]
+                target.admit_opencl(spec, retain_device, sequence, self.descriptors.as_ref())?;
+                // SAFETY: this is the first exact OutputReply from the original
+                // parent for the checked owner, sequence and output specification.
+                #[cfg(target_os = "windows")]
+                unsafe { target.admit_opencl(spec, retain_device) }?;
+                target
+            };
+            slot.output.as_mut().expect("checked output target").reply =
+                Some((target, retain_device));
             self.ready.notify_all();
             return Ok(());
         }
@@ -202,19 +467,29 @@ impl Shared {
             ));
         }
         if let Request::Render {
+            purpose,
             owner,
             sequence,
             gui_open,
             interactive_render,
             question_work,
+            named_inputs,
+            meter_suite_memory,
             ..
-        } = &request
+        } = &mut request
         {
             if *owner != self.owner
                 || slot.last_serial.checked_add(1) != Some(*sequence)
                 || ((*question_work || *interactive_render) && !*gui_open)
+                || slot.meter_suite_memory.is_some_and(|mode| mode != *meter_suite_memory)
             {
                 return Err(invalid("native request owner or sequence does not match"));
+            }
+            #[cfg(target_os = "windows")]
+            if let Some(inputs) = named_inputs.as_deref_mut() {
+                // SAFETY: the authenticated parent sent a fresh read-only
+                // handle per image for this owner's next Render serial.
+                unsafe { named_inputs::admit_read_handles(inputs) }?;
             }
             // TCP action serial and native Render invocation are distinct.
             // Idle GUI actions advance only the former. This sole accepted
@@ -223,29 +498,52 @@ impl Shared {
                 unavailable("native Render invocation exhausted before admission")
             })?;
             slot.render_invocation = invocation;
+            slot.image_coverage = purpose.image_coverage();
             slot.last_render_invocation = invocation;
+            slot.meter_suite_memory = Some(*meter_suite_memory);
+            slot.input_limit = source_input::MAX_INPUT_SERVICES
+                * named_inputs.as_ref().map_or(1, |inputs| inputs.len() as u64);
             slot.serial = *sequence;
             slot.last_serial = *sequence;
             self.gui_open.store(*gui_open, Ordering::Release);
             self.interactive_render.store(*interactive_render, Ordering::Release);
             self.question_work.store(*question_work, Ordering::Release);
         }
-        if let Request::CloseGui { owner, sequence } = &request {
+        if let Request::CloseGui { owner, sequence, .. }
+        | Request::ReleaseIdleDeviceBacking { owner, sequence }
+        | Request::Overlay { owner, sequence, .. }
+        | Request::ParametricBackground { owner, sequence, .. }
+        | Request::CapturePrivateState { owner, sequence, .. } = &request
+        {
             if *owner != self.owner || slot.last_serial.checked_add(1) != Some(*sequence) {
                 return Err(invalid(
-                    "GUI action does not identify the current owner/serial",
+                    "idle action does not identify the current owner/serial",
                 ));
             }
-            slot.render_invocation = 0;
             slot.serial = *sequence;
             slot.last_serial = *sequence;
             self.gui_open.store(false, Ordering::Release);
             self.interactive_render.store(false, Ordering::Release);
             self.question_work.store(false, Ordering::Release);
         }
+        if !matches!(request, Request::Render { .. }) {
+            slot.render_invocation = 0;
+            slot.image_coverage = None;
+        }
         self.canceled.store(false, Ordering::Release);
         slot.memory = None;
+        slot.instance = None;
+        slot.render_access = None;
+        slot.render_access_ordinal = 0;
+        slot.render_returned = None;
         slot.memory_requested = false;
+        slot.staging_memory_bytes = 0;
+        slot.staging_memory_refused = None;
+        slot.regional_cpu_staging = false;
+        slot.suite_memory_ordinal = 0;
+        slot.device_backing_release = None;
+        slot.output = None;
+        slot.output_requested = false;
         slot.input = None;
         slot.input_service = 0;
         slot.progress = None;
@@ -281,22 +579,100 @@ impl Shared {
         self.canceled.load(Ordering::Acquire)
     }
 
+    pub(super) fn request_output(
+        &self,
+        spec: output_image::ImageSpec,
+        reusable_device_bytes: usize,
+    ) -> Result<(output_image::TargetReply, bool), OpenFxHostError> {
+        spec.validate()?;
+        if reusable_device_bytes != 0 && reusable_device_bytes != spec.backend_bytes() {
+            return Err(invalid(
+                "reusable device capacity disagrees with the output request",
+            ));
+        }
+        let mut slot = self.gate.lock().map_err(|_| unavailable("native output gate poisoned"))?;
+        if slot.phase != Phase::Executing
+            || slot.image_coverage.is_none()
+            || slot.render_invocation == 0
+            || slot.output_requested
+            || slot.memory_requested
+            || slot.input.is_some()
+            || slot.questions.is_active()
+        {
+            return Err(invalid(
+                "output target lost its single executing invocation",
+            ));
+        }
+        slot.image_coverage.expect("image target guard").validate_spec(spec)?;
+        slot.output_requested = true;
+        slot.output = Some(OutputPending {
+            spec,
+            reusable_device_bytes,
+            sent: false,
+            reply: None,
+        });
+        self.wake_outbound();
+        loop {
+            if self.is_canceled()
+                || self.stopping.load(Ordering::Acquire)
+                || slot.fault.is_some()
+                || slot.phase != Phase::Executing
+            {
+                slot.output = None;
+                return Err(OpenFxHostError::Canceled);
+            }
+            if let Some(reply) = slot.output.as_mut().and_then(|v| v.reply.take()) {
+                slot.regional_cpu_staging = spec.needs_cpu_staging()
+                    && !matches!(reply.0, output_image::TargetReply::Refused);
+                slot.output = None;
+                return Ok(reply);
+            }
+            slot = self.ready.wait(slot).map_err(|_| unavailable("native output wait poisoned"))?;
+        }
+    }
+
     pub(super) fn request_input(
         &self,
+        clip: source_input::InputClip,
         time: f64,
-    ) -> Result<source_frames::Manifest, OpenFxHostError> {
+        purpose: source_input::InputPurpose,
+        layout: Option<source_frames::SourceLayout>,
+    ) -> Result<source_input::InputValue, OpenFxHostError> {
         let mut slot = self.gate.lock().map_err(|_| unavailable("native input gate poisoned"))?;
+        // A compulsory Output decision must settle before Source can start
+        // another allocation, so a failed render keeps its original refusal.
+        while slot
+            .memory
+            .is_some_and(|pending| matches!(pending.service, MemoryService::OutputStaging { .. }))
+        {
+            if self.is_canceled() || self.stopping.load(Ordering::Acquire) {
+                return Err(OpenFxHostError::Canceled);
+            }
+            slot = self.ready.wait(slot).map_err(|_| unavailable("native input wait poisoned"))?;
+        }
+        if slot.staging_memory_refused.is_some() {
+            return Err(unavailable(
+                "upstream request followed a refused Output allocation",
+            ));
+        }
         if !time.is_finite()
+            || matches!(purpose, source_input::InputPurpose::Region { bounds } if !bounds.valid() || bounds.is_empty())
             || slot.phase != Phase::Executing
             || slot.input.is_some()
-            || slot.input_service >= 257
+            || slot.input_service >= slot.input_limit
         {
             return Err(invalid("source callback lost its bounded executing owner"));
         }
         slot.input_service += 1;
-        let identity = source_input::InputIdentity { service: slot.input_service, time };
+        let identity = source_input::InputIdentity {
+            clip,
+            service: slot.input_service,
+            time,
+            purpose,
+            layout,
+        };
         slot.input = Some(InputPending { identity, sent: false, reply: None });
-        self.ready.notify_all();
+        self.wake_outbound();
         loop {
             if self.is_canceled()
                 || self.stopping.load(Ordering::Acquire)
@@ -304,10 +680,12 @@ impl Shared {
                 || slot.phase != Phase::Executing
             {
                 slot.input = None;
+                self.ready.notify_all();
                 return Err(unavailable("upstream image wait was interrupted"));
             }
             if let Some(reply) = slot.input.as_mut().and_then(|input| input.reply.take()) {
                 slot.input = None;
+                self.ready.notify_all();
                 return Ok(reply);
             }
             slot = self.ready.wait(slot).map_err(|_| unavailable("native input wait poisoned"))?;
@@ -320,12 +698,21 @@ impl Shared {
             || slot.response.is_some()
             || slot.questions.is_active()
             || slot.memory.is_some()
+            || slot.instance.is_some()
+            || slot.output.is_some()
             || slot.input.is_some()
         {
             return Err(unavailable("native completion lost its executing owner"));
         }
-        let response = if self.is_canceled() && !matches!(response, Response::Closed {}) {
-            Response::Canceled { owner: self.owner, sequence: slot.serial }
+        let response = if self.is_canceled() && !matches!(response, Response::ActionsClosed {}) {
+            let actions_closed = matches!(response, Response::Canceled {
+                owner, sequence, actions_closed: true,
+            } if owner == self.owner && sequence == slot.serial);
+            Response::Canceled {
+                owner: self.owner,
+                sequence: slot.serial,
+                actions_closed,
+            }
         } else {
             response
         };
@@ -336,7 +723,7 @@ impl Shared {
         slot.completion_generation = generation;
         slot.phase = Phase::Completed;
         slot.response = Some(response);
-        self.ready.notify_all();
+        self.wake_outbound();
         Ok(generation)
     }
 
@@ -400,26 +787,206 @@ unsafe extern "C" fn native_abort(context: *const c_void) -> c_int {
     c_int::from(shared.is_canceled() || shared.stopping.load(Ordering::Acquire))
 }
 
-unsafe extern "C" fn native_acquire_memory(context: *const c_void, bytes: usize) -> c_int {
-    if context.is_null() || bytes == 0 || bytes > MAX_FRAME_BYTES || !bytes.is_multiple_of(16) {
+unsafe extern "C" fn native_device_backing_released(context: *const c_void, bytes: usize) -> c_int {
+    if context.is_null() || !valid_transient_raster_bytes(bytes) {
         return -1;
     }
-    // SAFETY: the same action-scoped Shared borrow as native_abort. This is a
-    // host allocation barrier before Render, never a plugin/UI thread closure.
+    // SAFETY: same action-scoped Shared borrow as native_abort. Native code
+    // calls this only after releasing idle backing and before further allocation.
     let shared = unsafe { &*context.cast::<Shared>() };
     let Ok(mut slot) = shared.gate.lock() else {
         return -1;
     };
     if slot.phase != Phase::Executing
         || slot.render_invocation == 0
-        || slot.memory_requested
-        || slot.questions.is_active()
+        || slot.device_backing_release.is_some()
+    {
+        return -1;
+    }
+    slot.device_backing_release = Some(bytes);
+    shared.wake_outbound();
+    1
+}
+
+unsafe extern "C" fn native_admit_instance(
+    context: *const c_void,
+    single: c_int,
+    exclusive_render: c_int,
+) -> c_int {
+    if context.is_null() {
+        return -1;
+    }
+    let Some(policy) = InstancePolicy::from_native(single, exclusive_render) else {
+        return -1;
+    };
+    // SAFETY: NativeInvocationControl borrows this Shared through the native
+    // creation call, including any teardown on refusal.
+    let shared = unsafe { &*context.cast::<Shared>() };
+    let Ok(mut slot) = shared.gate.lock() else {
+        return -1;
+    };
+    if slot.phase != Phase::Executing || slot.render_invocation == 0 || slot.instance.is_some() {
+        return -1;
+    }
+    slot.instance = Some(InstanceRequest { policy, sent: false, reply: None });
+    shared.wake_outbound();
+    loop {
+        if shared.is_canceled()
+            || shared.stopping.load(Ordering::Acquire)
+            || slot.fault.is_some()
+            || slot.phase != Phase::Executing
+        {
+            slot.instance = None;
+            return -1;
+        }
+        if let Some(decision) = slot.instance.as_ref().and_then(|pending| pending.reply) {
+            slot.instance = None;
+            return match decision {
+                InstanceDecision::Granted => 1,
+                InstanceDecision::SingleInstanceBusy => 0,
+                InstanceDecision::InconsistentRenderSafety => 2,
+            };
+        }
+        slot = match shared.ready.wait(slot) {
+            Ok(slot) => slot,
+            Err(poison) => {
+                poison.into_inner().instance = None;
+                return -1;
+            }
+        };
+    }
+}
+
+unsafe extern "C" fn native_render_access(context: *const c_void, enter: c_int) -> c_int {
+    if context.is_null() {
+        return -1;
+    }
+    // SAFETY: The C++ action borrows this same Shared through the native call
+    // and drops its RenderAccess guard before handing back the invocation.
+    let shared = unsafe { &*context.cast::<Shared>() };
+    let Ok(mut slot) = shared.gate.lock() else {
+        return -1;
+    };
+    if slot.phase != Phase::Executing || slot.render_invocation == 0 {
+        return -1;
+    }
+    if enter == 0 {
+        if slot.render_returned.is_some()
+            || slot.render_access.as_ref().is_none_or(|request| !request.granted)
+        {
+            return -1;
+        }
+        slot.render_returned = slot.render_access.take().map(|request| request.ordinal);
+        shared.wake_outbound();
+        return 1;
+    }
+    if enter != 1 || slot.render_access.is_some() || shared.is_canceled() {
+        return -1;
+    }
+    let Some(ordinal) = slot.render_access_ordinal.checked_add(1) else {
+        return -1;
+    };
+    slot.render_access_ordinal = ordinal;
+    slot.render_access = Some(RenderAccessRequest { ordinal, sent: false, granted: false });
+    shared.wake_outbound();
+    loop {
+        if shared.is_canceled()
+            || shared.stopping.load(Ordering::Acquire)
+            || slot.fault.is_some()
+            || slot.phase != Phase::Executing
+        {
+            // Retain a late grant's identity until terminal completion.
+            return -1;
+        }
+        if slot.render_access.as_ref().is_some_and(|request| request.granted) {
+            return 1;
+        }
+        slot = match shared.ready.wait(slot) {
+            Ok(slot) => slot,
+            Err(_) => return -1,
+        };
+    }
+}
+
+unsafe extern "C" fn native_acquire_memory(
+    context: *const c_void,
+    previous_bytes: usize,
+    bytes: usize,
+) -> c_int {
+    if context.is_null() || bytes <= previous_bytes || !valid_transient_raster_bytes(bytes) {
+        return -1;
+    }
+    // SAFETY: The action owns Shared through Render and joins the native
+    // callbacks before returning. Growth may come from a plugin worker thread.
+    let shared = unsafe { &*context.cast::<Shared>() };
+    let Some(mut slot) = wait_for_memory_slot(shared, true) else {
+        return -1;
+    };
+    if slot.staging_memory_bytes != previous_bytes
+        || (previous_bytes == 0 && slot.memory_requested)
+        || (slot.image_coverage.is_some() && !slot.regional_cpu_staging)
+        || slot.staging_memory_refused.is_some()
     {
         return -1;
     }
     slot.memory_requested = true;
-    slot.memory = Some(MemoryRequest { bytes, sent: false, reply: None });
-    shared.ready.notify_all();
+    wait_for_memory(
+        shared,
+        slot,
+        MemoryService::OutputStaging { previous_bytes },
+        bytes,
+    )
+}
+
+unsafe extern "C" fn native_acquire_suite_memory(context: *const c_void, bytes: usize) -> bool {
+    if context.is_null() || bytes == 0 {
+        return false;
+    }
+    // SAFETY: this uses the same child-pump borrow as native_abort. The native
+    // scope discards the pointer before it publishes its settled capacity.
+    let shared = unsafe { &*context.cast::<Shared>() };
+    let Some(mut slot) = wait_for_memory_slot(shared, false) else {
+        return false;
+    };
+    if slot.meter_suite_memory != Some(true) || slot.staging_memory_refused.is_some() {
+        return false;
+    }
+    let Some(ordinal) = slot.suite_memory_ordinal.checked_add(1) else {
+        return false;
+    };
+    slot.suite_memory_ordinal = ordinal;
+    wait_for_memory(shared, slot, MemoryService::PluginSuite { ordinal }, bytes) == 1
+}
+
+fn wait_for_memory_slot(
+    shared: &Shared,
+    viewport: bool,
+) -> Option<std::sync::MutexGuard<'_, Slot>> {
+    let mut slot = shared.gate.lock().ok()?;
+    loop {
+        if shared.is_canceled()
+            || shared.stopping.load(Ordering::Acquire)
+            || slot.fault.is_some()
+            || slot.phase != Phase::Executing
+            || slot.render_invocation == 0
+        {
+            return None;
+        }
+        if slot.memory.is_none() && (!viewport || slot.input.is_none()) {
+            return Some(slot);
+        }
+        slot = shared.ready.wait(slot).ok()?;
+    }
+}
+
+fn wait_for_memory(
+    shared: &Shared,
+    mut slot: std::sync::MutexGuard<'_, Slot>,
+    service: MemoryService,
+    bytes: usize,
+) -> c_int {
+    slot.memory = Some(MemoryRequest { service, bytes, sent: false, reply: None });
+    shared.wake_outbound();
     loop {
         if shared.is_canceled()
             || shared.stopping.load(Ordering::Acquire)
@@ -427,16 +994,26 @@ unsafe extern "C" fn native_acquire_memory(context: *const c_void, bytes: usize)
             || slot.phase != Phase::Executing
         {
             slot.memory = None;
+            shared.ready.notify_all();
             return -1;
         }
         if let Some(granted) = slot.memory.and_then(|value| value.reply) {
+            if matches!(service, MemoryService::OutputStaging { .. }) {
+                if granted {
+                    slot.staging_memory_bytes = bytes;
+                } else {
+                    slot.staging_memory_refused = Some(bytes);
+                }
+            }
             slot.memory = None;
+            shared.ready.notify_all();
             return c_int::from(granted);
         }
         slot = match shared.ready.wait(slot) {
             Ok(slot) => slot,
             Err(poison) => {
                 poison.into_inner().memory = None;
+                shared.ready.notify_all();
                 return -1;
             }
         };
@@ -476,7 +1053,7 @@ unsafe extern "C" fn native_progress(
     // One fixed POD assignment; no callback-side heap/string/frame allocation.
     slot.progress = Some(value);
     slot.progress_revision = revision;
-    shared.ready.notify_all();
+    shared.wake_outbound();
     0
 }
 
@@ -506,7 +1083,7 @@ unsafe extern "C" fn native_question(
     let Some(identity) = slot.questions.reserve(value) else {
         return 1;
     };
-    shared.ready.notify_all();
+    shared.wake_outbound();
     loop {
         if shared.is_canceled()
             || shared.stopping.load(Ordering::Acquire)
@@ -561,6 +1138,31 @@ impl PacketReader {
     pub(super) const fn made_io_progress(&self) -> bool {
         self.did_io
     }
+
+    /// Receive one parent-side response on the existing nonblocking socket.
+    /// The caller checks its deadline and lifecycle between bounded reads.
+    pub(super) fn receive_parent(
+        &mut self,
+        stream: &mut TcpStream,
+        deadline: Instant,
+        checkpoint: &mut dyn FnMut() -> Result<(), OpenFxHostError>,
+    ) -> Result<Response, OpenFxHostError> {
+        loop {
+            checkpoint()?;
+            if let Some(response) = self.step(stream)? {
+                return Ok(response);
+            }
+            if !self.made_io_progress() {
+                let wait = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(1));
+                if !wait.is_zero() {
+                    wait_readable(stream, wait).map_err(control_error)?;
+                }
+            }
+        }
+    }
+
     fn reserve_body(&mut self, expected: usize) -> Result<(), OpenFxHostError> {
         self.body.clear();
         if self.body.capacity() < expected {
@@ -575,7 +1177,7 @@ impl PacketReader {
     }
     pub(super) fn step<T: DeserializeOwned>(
         &mut self,
-        stream: &mut TcpStream,
+        stream: &mut impl Read,
     ) -> Result<Option<T>, OpenFxHostError> {
         self.did_io = false;
         if self.started.is_some_and(|started| started.elapsed() >= DEADLINE) {
@@ -587,11 +1189,18 @@ impl PacketReader {
             let end = self.body_count.saturating_add(IO_QUANTUM_BYTES).min(self.expected);
             &mut self.body[self.body_count..end]
         };
-        let count = match stream.read(target) {
-            Ok(0) => return Err(unavailable("native control closed during work")),
-            Ok(count) => count,
-            Err(error) if retry(&error) => return Ok(None),
-            Err(error) => return Err(control_error(error)),
+        let count = loop {
+            match stream.read(target) {
+                Ok(0) => return Err(unavailable("native control closed during work")),
+                Ok(count) => break count,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    if self.started.is_some_and(|started| started.elapsed() >= DEADLINE) {
+                        return Err(OpenFxHostError::DeadlineExceeded);
+                    }
+                }
+                Err(error) => return Err(control_error(error)),
+            }
         };
         self.did_io = true;
         self.started.get_or_insert_with(Instant::now);
@@ -690,39 +1299,72 @@ fn encode_packet<T: Serialize>(bytes: &mut Vec<u8>, value: &T) -> Result<(), Ope
 pub(super) struct PacketWriter {
     bytes: Vec<u8>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PacketWriteProgress {
+    Unstarted,
+    Partial,
+    Complete,
+}
+
 impl PacketWriter {
     pub(super) fn acquire() -> Result<Self, OpenFxHostError> {
         Ok(Self { bytes: packet_owner(MAX_WORKER_REQUEST_BYTES + 4)? })
     }
+
+    pub(super) fn encode<T: Serialize>(&mut self, value: &T) -> Result<(), OpenFxHostError> {
+        encode_packet(&mut self.bytes, value)
+    }
+
     pub(super) fn write<T: Serialize>(
         &mut self,
         stream: &mut TcpStream,
         value: &T,
         deadline: Instant,
         checkpoint: &mut dyn FnMut() -> Result<(), OpenFxHostError>,
-        committed: &mut bool,
+        progress: &mut PacketWriteProgress,
     ) -> Result<(), OpenFxHostError> {
+        *progress = PacketWriteProgress::Unstarted;
         check_owner(checkpoint, deadline)?;
-        encode_packet(&mut self.bytes, value)?;
+        self.encode(value)?;
         stream.set_nonblocking(true).map_err(control_error)?;
         let mut offset = 0;
-        while offset < self.bytes.len() {
+        let result = self.send_from(stream, &mut offset, deadline, checkpoint);
+        *progress = if offset == self.bytes.len() {
+            PacketWriteProgress::Complete
+        } else if offset != 0 {
+            PacketWriteProgress::Partial
+        } else {
+            PacketWriteProgress::Unstarted
+        };
+        result
+    }
+
+    /// Continue the already encoded packet on the same nonblocking stream.
+    /// The caller owns its offset and must retain both on a resumable stop.
+    pub(super) fn send_from(
+        &self,
+        stream: &mut TcpStream,
+        offset: &mut usize,
+        deadline: Instant,
+        checkpoint: &mut dyn FnMut() -> Result<(), OpenFxHostError>,
+    ) -> Result<(), OpenFxHostError> {
+        while *offset < self.bytes.len() {
             check_owner(checkpoint, deadline)?;
             let end = offset.saturating_add(IO_QUANTUM_BYTES).min(self.bytes.len());
-            match stream.write(&self.bytes[offset..end]) {
+            match stream.write(&self.bytes[*offset..end]) {
                 Ok(0) => return Err(unavailable("native control closed mid-packet")),
-                Ok(count) => offset += count,
+                Ok(count) => *offset += count,
                 Err(error) if retry(&error) => {
                     check_owner(checkpoint, deadline)?;
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if !remaining.is_zero() {
-                        thread::sleep(remaining.min(IDLE_POLL));
+                        thread::sleep(remaining.min(PARENT_WRITE_RETRY));
                     }
                 }
                 Err(error) => return Err(control_error(error)),
             }
         }
-        *committed = true;
         check_owner(checkpoint, deadline)
     }
 }
@@ -749,30 +1391,39 @@ impl PendingWrite {
             blocked: false,
         })
     }
-    fn step(&mut self, stream: &mut TcpStream) -> Result<bool, OpenFxHostError> {
-        if Instant::now() >= self.deadline {
-            return Err(OpenFxHostError::DeadlineExceeded);
-        }
+    fn step(&mut self, stream: &mut impl Write) -> Result<bool, OpenFxHostError> {
         let end = self.offset.saturating_add(IO_QUANTUM_BYTES).min(self.bytes.len());
-        match stream.write(&self.bytes[self.offset..end]) {
-            Ok(0) => return Err(unavailable("native control closed mid-response")),
-            Ok(count) => self.offset += count,
-            Err(error) if retry(&error) => {
-                #[cfg(test)]
-                {
-                    self.blocked = error.kind() == io::ErrorKind::WouldBlock;
-                }
+        loop {
+            if Instant::now() >= self.deadline {
+                return Err(OpenFxHostError::DeadlineExceeded);
             }
-            Err(error) => return Err(control_error(error)),
+            match stream.write(&self.bytes[self.offset..end]) {
+                Ok(0) => return Err(unavailable("native control closed mid-response")),
+                Ok(count) => {
+                    self.offset += count;
+                    return Ok(self.offset == self.bytes.len());
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    #[cfg(test)]
+                    {
+                        self.blocked = true;
+                    }
+                    return Ok(false);
+                }
+                Err(error) => return Err(control_error(error)),
+            }
         }
-        Ok(self.offset == self.bytes.len())
     }
 }
 
 pub(super) struct WorkerPump {
     pub(super) shared: Arc<Shared>,
-    shutdown: TcpStream,
     worker: Option<JoinHandle<()>>,
+    #[cfg(target_os = "linux")]
+    verified_binary: Option<ResidentBinary>,
+    #[cfg(target_os = "linux")]
+    stopped: std::sync::mpsc::SyncSender<()>,
 }
 impl WorkerPump {
     #[cfg(test)]
@@ -781,22 +1432,54 @@ impl WorkerPump {
         owner: mondrian_core::EffectProcessorOwnerId,
         ready: Response,
     ) -> Result<Self, OpenFxHostError> {
-        Self::start_observed(stream, owner, ready, close_observation::Trace::default())
+        Self::start_observed(
+            stream,
+            owner,
+            ready,
+            close_observation::Trace::default(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+        )
     }
     pub(super) fn start_observed(
-        mut stream: TcpStream,
+        stream: TcpStream,
         owner: mondrian_core::EffectProcessorOwnerId,
         ready: Response,
         close_trace: close_observation::Trace,
+        #[cfg(target_os = "macos")] source_transfer: Option<source_transfer::Receiver>,
+        #[cfg(target_os = "linux")] descriptors: Option<descriptor_channel::Receiver>,
+        #[cfg(target_os = "linux")] binary: Option<WorkerSelection>,
     ) -> Result<Self, OpenFxHostError> {
         stream.set_nonblocking(true).map_err(control_error)?;
-        // This clone is ONLY a shutdown capability, never another reader/writer.
         let shutdown = stream.try_clone().map_err(control_error)?;
+        let mut poll = Poll::new().map_err(control_error)?;
+        let mut stream = PollingStream::from_std(stream);
+        poll.registry()
+            .register(
+                &mut stream,
+                CONTROL_SOCKET,
+                Interest::READABLE | Interest::WRITABLE,
+            )
+            .map_err(control_error)?;
+        let waker = Waker::new(poll.registry(), LOCAL_WORK).map_err(control_error)?;
         // Acquire both controlled packet owners before the thread/native
         // instance exists. Response encoding reuses this owner after every ack.
         let reader = PacketReader::acquire()?;
         let writer = packet_owner(MAX_WORKER_REQUEST_BYTES + 4)?;
-        let shared = Arc::new(Shared::new(owner));
+        let mut shared = Shared::new(owner);
+        #[cfg(target_os = "macos")]
+        {
+            shared.source_transfer = source_transfer;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            shared.descriptors = descriptors;
+        }
+        shared.control_wake =
+            Some(ControlWake { waker, pending: AtomicBool::new(false), shutdown });
+        let shared = Arc::new(shared);
         // Ready is encoded and committed only by the successfully started sole
         // pump after all declared packet owners and the thread are acquired.
         shared
@@ -804,25 +1487,85 @@ impl WorkerPump {
             .lock()
             .map_err(|_| unavailable("native startup gate poisoned"))?
             .phase = Phase::Executing;
+        #[cfg(not(target_os = "linux"))]
         shared.complete(ready)?;
+        #[cfg(target_os = "linux")]
+        let (verified, verification) = std::sync::mpsc::sync_channel(1);
+        #[cfg(target_os = "linux")]
+        let (stopped, retirement) = std::sync::mpsc::sync_channel(1);
         let state = Arc::clone(&shared);
         let worker = thread::Builder::new()
             .name("mondrian-ofx-control".to_owned())
             .stack_size(PUMP_STACK_BYTES)
             .spawn(move || {
-                if let Err(error) = pump_loop(&mut stream, &state, reader, writer, &close_trace) {
+                #[cfg(target_os = "linux")]
+                let lease = {
+                    let result = binary
+                        .map(|binary| binary.verify(poll.registry(), BINARY_LEASE))
+                        .transpose()
+                        .and_then(|selection| {
+                            state.complete(ready)?;
+                            Ok(selection
+                                .map_or((None, None), |(proof, lease)| (Some(proof), lease)))
+                        });
+                    match result {
+                        Ok((proof, lease)) => {
+                            if verified.send(Ok(proof)).is_err() {
+                                return;
+                            }
+                            lease
+                        }
+                        Err(error) => {
+                            let _ = verified.send(Err(error));
+                            return;
+                        }
+                    }
+                };
+                if let Err(error) = pump_loop(
+                    &mut poll,
+                    &mut stream,
+                    &state,
+                    reader,
+                    writer,
+                    &close_trace,
+                    #[cfg(target_os = "linux")]
+                    lease.as_ref().map(|lease| (lease, &retirement)),
+                ) {
                     state.fail(&error);
                 }
             })
             .map_err(control_error)?;
-        Ok(Self { shared, shutdown, worker: Some(worker) })
+        let pump = Self {
+            shared,
+            worker: Some(worker),
+            #[cfg(target_os = "linux")]
+            verified_binary: None,
+            #[cfg(target_os = "linux")]
+            stopped,
+        };
+        #[cfg(target_os = "linux")]
+        let pump = {
+            let mut pump = pump;
+            pump.verified_binary = verification
+                .recv()
+                .map_err(|_| unavailable("native control exited before binary verification"))??;
+            pump
+        };
+        Ok(pump)
     }
+    #[cfg(target_os = "linux")]
+    pub(super) fn take_verified_binary(&mut self) -> Result<ResidentBinary, OpenFxHostError> {
+        self.verified_binary
+            .take()
+            .ok_or_else(|| unavailable("native control returned no binary proof"))
+    }
+
     pub(super) fn stop_and_join(&mut self) {
-        self.shared.stopping.store(true, Ordering::Release);
-        self.shared.canceled.store(true, Ordering::Release);
-        self.shared.ready.notify_all();
-        let _ = self.shutdown.shutdown(Shutdown::Both);
         if let Some(worker) = self.worker.take() {
+            self.shared.stop();
+            self.shared.wake_outbound();
+            #[cfg(target_os = "linux")]
+            let _ = self.stopped.try_send(());
             // Unwinding with an active invocation/borrow is forbidden. A pump
             // panic retires this supervised process rather than detach a reader.
             if worker.join().is_err() {
@@ -838,12 +1581,15 @@ impl Drop for WorkerPump {
 }
 
 fn pump_loop(
-    stream: &mut TcpStream,
+    poll: &mut Poll,
+    stream: &mut PollingStream,
     shared: &Shared,
     mut reader: PacketReader,
     writer: Vec<u8>,
     close_trace: &close_observation::Trace,
+    #[cfg(target_os = "linux")] lease: Option<(&LeaseEvents, &std::sync::mpsc::Receiver<()>)>,
 ) -> Result<(), OpenFxHostError> {
+    let mut events = Events::with_capacity(3);
     let mut available_writer = Some(writer);
     let mut pending: Option<PendingWrite> = None;
     let mut pending_is_closed = false;
@@ -858,8 +1604,69 @@ fn pump_loop(
             let (response, completion) = {
                 let mut slot =
                     shared.gate.lock().map_err(|_| unavailable("native pump gate poisoned"))?;
-                if let Some(response) = slot.response.take() {
+                if let Some(ordinal) = slot.render_returned.take() {
+                    (
+                        Some(Response::RenderReturned {
+                            owner: shared.owner,
+                            sequence: slot.serial,
+                            ordinal,
+                        }),
+                        false,
+                    )
+                } else if let Some(bytes) = slot.device_backing_release.take() {
+                    (
+                        Some(Response::DeviceBackingReleased {
+                            owner: shared.owner,
+                            sequence: slot.serial,
+                            bytes,
+                        }),
+                        false,
+                    )
+                } else if let Some(response) = slot.response.take() {
                     (Some(response), true)
+                } else if slot.phase == Phase::Executing
+                    && slot.output.as_ref().is_some_and(|v| !v.sent)
+                {
+                    let sequence = slot.serial;
+                    let output = slot.output.as_mut().expect("pending output request");
+                    output.sent = true;
+                    (
+                        Some(Response::OutputNeeded {
+                            owner: shared.owner,
+                            sequence,
+                            spec: output.spec,
+                            reusable_device_bytes: output.reusable_device_bytes,
+                        }),
+                        false,
+                    )
+                } else if slot.phase == Phase::Executing
+                    && slot.render_access.as_ref().is_some_and(|request| !request.sent)
+                {
+                    let sequence = slot.serial;
+                    let request = slot.render_access.as_mut().expect("pending render request");
+                    request.sent = true;
+                    (
+                        Some(Response::RenderNeeded {
+                            owner: shared.owner,
+                            sequence,
+                            ordinal: request.ordinal,
+                        }),
+                        false,
+                    )
+                } else if slot.phase == Phase::Executing
+                    && slot.instance.as_ref().is_some_and(|pending| !pending.sent)
+                {
+                    let sequence = slot.serial;
+                    let pending = slot.instance.as_mut().expect("pending creation request");
+                    pending.sent = true;
+                    (
+                        Some(Response::InstanceNeeded {
+                            owner: shared.owner,
+                            sequence,
+                            policy: pending.policy,
+                        }),
+                        false,
+                    )
                 } else if slot.phase == Phase::Executing
                     && slot.memory.is_some_and(|value| !value.sent)
                 {
@@ -870,6 +1677,7 @@ fn pump_loop(
                         Some(Response::MemoryNeeded {
                             owner: shared.owner,
                             sequence,
+                            service: memory.service,
                             required_bytes: memory.bytes,
                         }),
                         false,
@@ -932,7 +1740,7 @@ fn pump_loop(
                 }
             };
             if let Some(response) = response {
-                pending_is_closed = matches!(response, Response::Closed {});
+                pending_is_closed = matches!(response, Response::ActionsClosed {});
                 pending = Some(PendingWrite::new(
                     &response,
                     completion,
@@ -981,11 +1789,47 @@ fn pump_loop(
                 }
             }
         }
-        // No per-fragment sleep: large valid packets consume bounded quanta
-        // immediately while both directions remain serviced. Idle wake latency
-        // is the declared small poll policy, not hardware CPU permits.
+        // Every productive turn retries both directions. Only wait after both
+        // have drained to WouldBlock (or have no work), so edge-triggered
+        // readiness cannot strand a partially consumed packet.
         if !did_io {
-            thread::sleep(IDLE_POLL);
+            let read_deadline = reader.started.map(|started| started + DEADLINE);
+            let write_deadline = pending.as_ref().map(|packet| packet.deadline);
+            let wait = read_deadline
+                .into_iter()
+                .chain(write_deadline)
+                .min()
+                .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            match poll.poll(&mut events, wait) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(control_error(error)),
+            }
+            #[cfg(target_os = "linux")]
+            if let Some((lease, retirement)) = lease
+                && events.iter().any(|event| event.token() == BINARY_LEASE)
+                && lease.break_pending().map_err(control_error)?
+            {
+                shared.fail(&invalid("selected OpenFX binary lease was broken"));
+                shared.stop();
+                // Native dispatch owns destruction and the held file. If a
+                // foreign callback stalls, bound the writer's wait by exiting
+                // this isolated worker. The original parent still reaps it.
+                if retirement.recv_timeout(CHILD_EXIT_WAIT_BUDGET).is_err() {
+                    // SAFETY: only the isolated worker reaches this watchdog.
+                    // Its native teardown timed out. Exit without running
+                    // finalizers or starting a blocking core dump.
+                    unsafe { libc::_exit(libc::EXIT_FAILURE) }
+                }
+                return Ok(());
+            }
+            if events.iter().any(|event| event.token() == LOCAL_WORK)
+                && let Some(control) = &shared.control_wake
+            {
+                // The next iteration inspects the local slot after clearing this
+                // marker, so work coalesced with the consumed wake is visible.
+                control.pending.store(false, Ordering::Release);
+            }
         }
     }
     Ok(())
@@ -995,10 +1839,118 @@ fn pump_loop(
 mod tests {
     use super::*;
 
-    fn input_manifest() -> source_frames::Manifest {
-        serde_json::from_value(serde_json::json!({"path":"not-opened", "bytes":16,
-            "frames":[{"time":-1.5,"x":0,"y":0,"width":1,"height":1,"offset":0,"bytes":16}]}))
-        .unwrap()
+    #[test]
+    fn parent_receive_preserves_partial_terminal_packet_across_expiry() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut worker = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut parent, _) = listener.accept().unwrap();
+        let timeout = Duration::from_secs(1);
+        parent.set_read_timeout(Some(timeout)).unwrap();
+        let packet = serde_json::to_vec(&Response::ActionsClosed {}).unwrap();
+        let header = u32::try_from(packet.len()).unwrap().to_be_bytes();
+        worker.write_all(&header[..2]).unwrap();
+
+        let mut reader = PacketReader::acquire().unwrap();
+        assert!(reader.step::<Response>(&mut parent).unwrap().is_none());
+        assert!((1..=2).contains(&reader.header_count));
+        let header_count = reader.header_count;
+        parent.set_nonblocking(true).unwrap();
+        let result = reader.receive_parent(&mut parent, Instant::now() + timeout, &mut || {
+            Err(OpenFxHostError::DeadlineExceeded)
+        });
+        assert!(matches!(result, Err(OpenFxHostError::DeadlineExceeded)));
+        assert_eq!(reader.header_count, header_count);
+
+        let worker = thread::spawn(move || {
+            worker.write_all(&header[2..]).unwrap();
+            worker.write_all(&packet).unwrap();
+        });
+        assert!(matches!(
+            reader.receive_parent(&mut parent, Instant::now() + timeout, &mut || Ok(())),
+            Ok(Response::ActionsClosed {})
+        ));
+        worker.join().unwrap();
+    }
+
+    fn input_manifest() -> source_input::InputValue {
+        source_input::InputValue::Pixels(
+            serde_json::from_value(serde_json::json!({"backing":{"kind":"file","path":"not-opened"}, "bytes":16,
+            "layout":{"components":"rgba","depth":"float"},
+            "frames":[{"time":-1.5,"x":0,"y":0,"width":1,"height":1,"offset":0,"bytes":16,"rod":{"x1":0,"y1":0,"x2":1,"y2":1},"canonical_rod":[0.,0.,1.,1.]}]}))
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn regional_reply_requires_exact_bounds_on_both_request_identity_and_payload() {
+        use source_input::{InputBounds, InputPurpose, InputValue};
+        let owner = mondrian_core::EffectProcessorOwnerId::new();
+        let shared = Arc::new(Shared::new(owner));
+        shared.admit(render(owner, 1)).unwrap();
+        shared.take_request().unwrap();
+        let a = InputBounds { x1: 0, y1: 0, x2: 1, y2: 1 };
+        let b = InputBounds { x2: 2, ..a };
+        let foreign = Arc::clone(&shared);
+        let callback = thread::spawn(move || {
+            foreign.request_input(
+                source_input::InputClip::Source,
+                -1.5,
+                InputPurpose::Region { bounds: a },
+                Some(source_frames::SourceLayout::RGBA_FLOAT),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let identity = loop {
+            if let Some(input) = shared.gate.lock().unwrap().input.as_mut() {
+                input.sent = true;
+                break input.identity;
+            }
+            if Instant::now() >= deadline {
+                shared.admit(Request::Cancel { owner, sequence: 1 }).unwrap();
+                let _ = callback.join();
+                panic!("regional input did not reach its slot");
+            }
+            thread::yield_now();
+        };
+        let manifest = || match input_manifest() {
+            InputValue::Pixels(value) => value,
+            _ => unreachable!(),
+        };
+        for wrong_identity in [
+            identity,
+            source_input::InputIdentity {
+                layout: Some(source_frames::SourceLayout {
+                    components: OpenFxClipComponent::Alpha,
+                    ..source_frames::SourceLayout::RGBA_FLOAT
+                }),
+                ..identity
+            },
+            source_input::InputIdentity {
+                purpose: InputPurpose::Region { bounds: b },
+                ..identity
+            },
+        ] {
+            assert!(shared
+                .admit(Request::InputReply {
+                    owner,
+                    sequence: 1,
+                    identity: wrong_identity,
+                    source: InputValue::Region { bounds: b, source: manifest() }
+                })
+                .is_err());
+        }
+        shared
+            .admit(Request::InputReply {
+                owner,
+                sequence: 1,
+                identity,
+                source: InputValue::Region { bounds: a, source: manifest() },
+            })
+            .unwrap();
+        assert!(
+            matches!(callback.join().unwrap().unwrap(),InputValue::Region{bounds,..} if bounds==a)
+        );
+        assert!(shared.gate.lock().unwrap().input.is_none());
     }
 
     #[test]
@@ -1008,7 +1960,14 @@ mod tests {
         shared.admit(render(owner, 1)).unwrap();
         shared.take_request().unwrap();
         let foreign = Arc::clone(&shared);
-        let callback = thread::spawn(move || foreign.request_input(-1.5));
+        let callback = thread::spawn(move || {
+            foreign.request_input(
+                source_input::InputClip::Source,
+                -1.5,
+                source_input::InputPurpose::Pixels,
+                Some(source_frames::SourceLayout::RGBA_FLOAT),
+            )
+        });
         let deadline = Instant::now() + Duration::from_secs(1);
         let identity = loop {
             if let Some(input) = shared.gate.lock().unwrap().input.as_mut() {
@@ -1022,6 +1981,22 @@ mod tests {
             }
             thread::yield_now();
         };
+        assert!(shared
+            .admit(Request::InputReply {
+                owner,
+                sequence: 1,
+                identity,
+                source: source_input::InputValue::Geometry(source_input::InputGeometry {
+                    time: identity.time,
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                    pixel_aspect_ratio: 1.0,
+                    canonical_rod: [0., 0., 1., 1.],
+                }),
+            })
+            .is_err());
         for (owner, sequence, identity) in [
             (mondrian_core::EffectProcessorOwnerId::new(), 1, identity),
             (owner, 2, identity),
@@ -1034,6 +2009,33 @@ mod tests {
                 owner,
                 1,
                 source_input::InputIdentity { service: 2, ..identity },
+            ),
+            (
+                owner,
+                1,
+                source_input::InputIdentity {
+                    clip: source_input::InputClip::Named { slot: 0 },
+                    ..identity
+                },
+            ),
+            (
+                owner,
+                1,
+                source_input::InputIdentity {
+                    purpose: source_input::InputPurpose::Geometry,
+                    ..identity
+                },
+            ),
+            (
+                owner,
+                1,
+                source_input::InputIdentity {
+                    layout: Some(source_frames::SourceLayout {
+                        depth: NativePixelDepth::Short,
+                        ..source_frames::SourceLayout::RGBA_FLOAT
+                    }),
+                    ..identity
+                },
             ),
         ] {
             assert!(shared
@@ -1053,7 +2055,10 @@ mod tests {
                 source: input_manifest(),
             })
             .unwrap();
-        assert_eq!(callback.join().unwrap().unwrap().bytes(), 16);
+        let source_input::InputValue::Pixels(value) = callback.join().unwrap().unwrap() else {
+            panic!("pixel request received metadata");
+        };
+        assert_eq!(value.bytes(), 16);
         assert!(shared
             .admit(Request::InputReply {
                 owner,
@@ -1072,7 +2077,14 @@ mod tests {
         shared.admit(render(owner, 1)).unwrap();
         shared.take_request().unwrap();
         let foreign = Arc::clone(&shared);
-        let callback = thread::spawn(move || foreign.request_input(-1.5));
+        let callback = thread::spawn(move || {
+            foreign.request_input(
+                source_input::InputClip::Source,
+                -1.5,
+                source_input::InputPurpose::Pixels,
+                Some(source_frames::SourceLayout::RGBA_FLOAT),
+            )
+        });
         let deadline = Instant::now() + Duration::from_secs(1);
         let mut waiting = false;
         while Instant::now() < deadline {
@@ -1082,7 +2094,9 @@ mod tests {
             }
             thread::yield_now();
         }
-        let rejected = shared.complete(Response::Canceled { owner, sequence: 1 }).is_err();
+        let rejected = shared
+            .complete(Response::Canceled { owner, sequence: 1, actions_closed: true })
+            .is_err();
         shared.admit(Request::Cancel { owner, sequence: 1 }).unwrap();
         assert!(callback.join().unwrap().is_err());
         assert!(waiting && rejected);
@@ -1102,14 +2116,14 @@ mod tests {
 
     #[test]
     fn native_memory_barrier_binds_one_exact_reply_and_rejects_stale_or_duplicate_grants() {
-        for granted in [false, true] {
+        for (required_bytes, granted) in [(320, false), (72, true), (24, true), (320, true)] {
             let owner = mondrian_core::EffectProcessorOwnerId::new();
             let shared = Arc::new(Shared::new(owner));
             shared.admit(render(owner, 1)).unwrap();
             shared.take_request().unwrap();
             let foreign = Arc::clone(&shared);
             let callback = thread::spawn(move || unsafe {
-                native_acquire_memory(std::ptr::from_ref(&*foreign).cast(), 320)
+                native_acquire_memory(std::ptr::from_ref(&*foreign).cast(), 0, required_bytes)
             });
             let waiting = wait_memory_request(&shared);
             if !waiting {
@@ -1118,22 +2132,37 @@ mod tests {
                 panic!("memory callback did not reach its fixed slot");
             }
             shared.gate.lock().unwrap().memory.as_mut().unwrap().sent = true;
+            let service = MemoryService::OutputStaging { previous_bytes: 0 };
             let wrong = [
                 Request::MemoryReply {
                     owner: mondrian_core::EffectProcessorOwnerId::new(),
                     sequence: 1,
-                    required_bytes: 320,
+                    service,
+                    required_bytes,
                     granted,
                 },
-                Request::MemoryReply { owner, sequence: 2, required_bytes: 320, granted },
-                Request::MemoryReply { owner, sequence: 1, required_bytes: 304, granted },
+                Request::MemoryReply {
+                    owner,
+                    sequence: 2,
+                    service,
+                    required_bytes,
+                    granted,
+                },
+                Request::MemoryReply {
+                    owner,
+                    sequence: 1,
+                    service,
+                    required_bytes: required_bytes + 4,
+                    granted,
+                },
             ]
             .into_iter()
             .all(|request| shared.admit(request).is_err());
             let reply = shared.admit(Request::MemoryReply {
                 owner,
                 sequence: 1,
-                required_bytes: 320,
+                service,
+                required_bytes,
                 granted,
             });
             if reply.is_err() {
@@ -1144,14 +2173,122 @@ mod tests {
             assert!(reply.is_ok());
             assert_eq!(result, c_int::from(granted));
             assert!(shared
-                .admit(Request::MemoryReply { owner, sequence: 1, required_bytes: 320, granted })
+                .admit(Request::MemoryReply {
+                    owner,
+                    sequence: 1,
+                    service,
+                    required_bytes,
+                    granted
+                })
                 .is_err());
             assert_eq!(
-                unsafe { native_acquire_memory(std::ptr::from_ref(&*shared).cast(), 320) },
+                unsafe { native_acquire_memory(std::ptr::from_ref(&*shared).cast(), 0, 320) },
                 -1,
-                "one host allocation request per invocation"
+                "a second initial grant cannot replace the current attempt"
             );
             assert!(shared.gate.lock().unwrap().memory.is_none());
+        }
+    }
+
+    #[test]
+    fn refused_viewport_growth_keeps_its_previous_grant_and_stops_new_backing_requests() {
+        let owner = mondrian_core::EffectProcessorOwnerId::new();
+        let shared = Arc::new(Shared::new(owner));
+        let mut request = render(owner, 1);
+        let Request::Render { meter_suite_memory, .. } = &mut request else {
+            unreachable!()
+        };
+        *meter_suite_memory = true;
+        shared.admit(request).unwrap();
+        shared.take_request().unwrap();
+        let reply_to = |previous_bytes, required_bytes, granted| {
+            let foreign = Arc::clone(&shared);
+            let callback = thread::spawn(move || unsafe {
+                native_acquire_memory(
+                    std::ptr::from_ref(&*foreign).cast(),
+                    previous_bytes,
+                    required_bytes,
+                )
+            });
+            if !wait_memory_request(&shared) {
+                shared.admit(Request::Cancel { owner, sequence: 1 }).unwrap();
+                let _ = callback.join();
+                panic!("viewport request did not reach the pump");
+            }
+            shared.gate.lock().unwrap().memory.as_mut().unwrap().sent = true;
+            let reply = |previous_bytes| Request::MemoryReply {
+                owner,
+                sequence: 1,
+                service: MemoryService::OutputStaging { previous_bytes },
+                required_bytes,
+                granted,
+            };
+            let stale = shared.admit(reply(previous_bytes + 1));
+            let current = shared.admit(reply(previous_bytes));
+            if current.is_err() {
+                shared.admit(Request::Cancel { owner, sequence: 1 }).unwrap();
+            }
+            assert_eq!(callback.join().unwrap(), c_int::from(granted));
+            assert!(stale.is_err() && current.is_ok());
+        };
+        reply_to(0, 4096, true);
+        reply_to(4096, 8192, false);
+        assert_eq!(shared.gate.lock().unwrap().staging_memory_bytes, 4096);
+        let context = std::ptr::from_ref(&*shared).cast();
+        assert_eq!(unsafe { native_acquire_memory(context, 4096, 12288) }, -1);
+        assert!(!unsafe { native_acquire_suite_memory(context, 64) });
+        assert!(shared
+            .request_input(
+                source_input::InputClip::Source,
+                0.0,
+                source_input::InputPurpose::Geometry,
+                None,
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn suite_memory_retries_validate_the_exact_current_request() {
+        let owner = mondrian_core::EffectProcessorOwnerId::new();
+        let shared = Arc::new(Shared::new(owner));
+        let mut request = render(owner, 1);
+        let Request::Render { meter_suite_memory, .. } = &mut request else {
+            unreachable!();
+        };
+        *meter_suite_memory = true;
+        shared.admit(request).unwrap();
+        shared.take_request().unwrap();
+        let required_bytes = std::mem::size_of::<usize>() * 33;
+        for (ordinal, granted) in [(1, false), (2, true)] {
+            let foreign = Arc::clone(&shared);
+            let callback = thread::spawn(move || unsafe {
+                native_acquire_suite_memory(std::ptr::from_ref(&*foreign).cast(), required_bytes)
+            });
+            if !wait_memory_request(&shared) {
+                shared.admit(Request::Cancel { owner, sequence: 1 }).unwrap();
+                let _ = callback.join();
+                panic!("suite memory callback did not reach its slot");
+            }
+            shared.gate.lock().unwrap().memory.as_mut().unwrap().sent = true;
+            let reply = |service| Request::MemoryReply {
+                owner,
+                sequence: 1,
+                service,
+                required_bytes,
+                granted,
+            };
+            let rejected =
+                shared.admit(reply(MemoryService::OutputStaging { previous_bytes: 0 })).is_err()
+                    && shared
+                        .admit(reply(MemoryService::PluginSuite { ordinal: ordinal - 1 }))
+                        .is_err();
+            let current = shared.admit(reply(MemoryService::PluginSuite { ordinal }));
+            if current.is_err() {
+                shared.admit(Request::Cancel { owner, sequence: 1 }).unwrap();
+            }
+            assert_eq!(callback.join().unwrap(), granted);
+            assert!(rejected);
+            assert!(current.is_ok());
         }
     }
 
@@ -1163,7 +2300,7 @@ mod tests {
         shared.take_request().unwrap();
         let foreign = Arc::clone(&shared);
         let callback = thread::spawn(move || unsafe {
-            native_acquire_memory(std::ptr::from_ref(&*foreign).cast(), 16)
+            native_acquire_memory(std::ptr::from_ref(&*foreign).cast(), 0, 16)
         });
         let waiting = wait_memory_request(&shared);
         shared.admit(Request::Cancel { owner, sequence: 1 }).unwrap();
@@ -1176,11 +2313,13 @@ mod tests {
 
     fn render(owner: mondrian_core::EffectProcessorOwnerId, sequence: u64) -> Request {
         Request::Render {
+            purpose: FramePurpose::Pixels,
             owner,
             sequence,
             gui_open: false,
             interactive_render: false,
             question_work: false,
+            callback_workers: 1,
             timing: OpenFxRenderTiming {
                 frame: 0.0,
                 frame_rate: 24.0,
@@ -1189,10 +2328,269 @@ mod tests {
             },
             sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
             parameters: BTreeMap::new(),
+            parameter_bytes: None,
+            viewer_edit_sequence: None,
             diagnostic: false,
             sources: None,
+            named_inputs: None,
             resolve_input: false,
+            meter_suite_memory: false,
         }
+    }
+
+    fn output_spec() -> output_image::ImageSpec {
+        serde_json::from_value(serde_json::json!({
+            "domain":{"canonical_rod":[-2.,-2.,10.,4.],"pixel_rod":[-2,-2,10,4],
+                "alpha":"premultiplied_float","sampling":mondrian_core::ImageSampling::UNIT_SQUARE},
+            "bounds":[-2,-2,10,4],"bytes":12*6*16,"row_bytes":12*16,"components":"rgba","depth":"float",
+            "device_source_depth":"float","backend_bytes":2*12*6*16,"metal_device_registry_id":0
+        }))
+        .unwrap()
+    }
+
+    fn output_wait(shared: &Shared) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut slot = shared.gate.lock().unwrap();
+        while slot.output.is_none() {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            slot = shared.ready.wait_timeout(slot, remaining).unwrap().0;
+        }
+        true
+    }
+
+    #[test]
+    fn full_image_target_barrier_binds_exact_owner_serial_and_spec_once() {
+        let owner = mondrian_core::EffectProcessorOwnerId::new();
+        let shared = Arc::new(Shared::new(owner));
+        let mut request = render(owner, 1);
+        if let Request::Render { purpose, .. } = &mut request {
+            *purpose = FramePurpose::Image(ImageCoverage::Full);
+        }
+        shared.admit(request).unwrap();
+        shared.take_request().unwrap();
+        let spec = output_spec();
+        let foreign = Arc::clone(&shared);
+        let callback = thread::spawn(move || foreign.request_output(spec, 0));
+        let waiting = output_wait(&shared);
+        if !waiting {
+            shared.admit(Request::Cancel { owner, sequence: 1 }).unwrap();
+            let _ = callback.join();
+            panic!("target callback never reached its slot");
+        }
+        // No answer is legal before its actual request has been published.
+        assert!(shared
+            .admit(Request::OutputReply {
+                owner,
+                sequence: 1,
+                spec,
+                target: output_image::TargetReply::Refused,
+                retain_device: false,
+            })
+            .is_err());
+        shared.gate.lock().unwrap().output.as_mut().unwrap().sent = true;
+        let mut changed = serde_json::to_value(spec).unwrap();
+        changed["row_bytes"] = serde_json::json!(16);
+        let changed = serde_json::from_value(changed).unwrap();
+        let mut cpu_only = serde_json::to_value(spec).unwrap();
+        cpu_only["backend_bytes"] = serde_json::json!(0);
+        cpu_only.as_object_mut().unwrap().remove("device_source_depth");
+        let cpu_only = serde_json::from_value(cpu_only).unwrap();
+        for (reply_owner, sequence, spec) in [
+            (mondrian_core::EffectProcessorOwnerId::new(), 1, spec),
+            (owner, 2, spec),
+            (owner, 1, changed),
+            (owner, 1, cpu_only),
+        ] {
+            assert!(shared
+                .admit(Request::OutputReply {
+                    owner: reply_owner,
+                    sequence,
+                    spec,
+                    target: output_image::TargetReply::Refused,
+                    retain_device: false,
+                })
+                .is_err());
+        }
+        shared
+            .admit(Request::OutputReply {
+                owner,
+                sequence: 1,
+                spec,
+                target: output_image::TargetReply::Refused,
+                retain_device: false,
+            })
+            .unwrap();
+        assert!(matches!(
+            callback.join().unwrap().unwrap(),
+            (output_image::TargetReply::Refused, false)
+        ));
+        assert!(
+            shared.request_output(spec, 0).is_err(),
+            "one output target per invocation"
+        );
+        assert!(shared
+            .admit(Request::OutputReply {
+                owner,
+                sequence: 1,
+                spec,
+                target: output_image::TargetReply::Refused,
+                retain_device: false,
+            })
+            .is_err());
+        assert!(shared.gate.lock().unwrap().output.is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn output_reply_admits_opencl_handles_only_for_the_published_spec() {
+        use std::io::{Read, Seek, Write};
+
+        let owner = mondrian_core::EffectProcessorOwnerId::new();
+        let shared = Shared::new(owner);
+        #[cfg(target_os = "linux")]
+        let (shared, sender) = {
+            let (sender, receiver) = descriptor_channel::Receiver::test_channel();
+            (Shared { descriptors: Some(receiver), ..shared }, sender)
+        };
+        let shared = Arc::new(shared);
+        let mut request = render(owner, 1);
+        if let Request::Render { purpose, .. } = &mut request {
+            *purpose = FramePurpose::Image(ImageCoverage::Full);
+        }
+        shared.admit(request).unwrap();
+        shared.take_request().unwrap();
+        let ordinary = output_spec();
+        let mut value = serde_json::to_value(ordinary).unwrap();
+        let device_uuid = [1u8; 16];
+        let driver_uuid = [2u8; 16];
+        let import_handle = if cfg!(target_os = "linux") {
+            "opaque_fd"
+        } else {
+            "opaque_win32"
+        };
+        value["opencl_buffer_interop"] = serde_json::json!({
+            "device_uuid": device_uuid,
+            "driver_uuid": driver_uuid,
+            "import_handle": import_handle,
+        });
+        let spec: output_image::ImageSpec = serde_json::from_value(value).unwrap();
+        let bytes = spec.raster_byte_len();
+        let callback_shared = Arc::clone(&shared);
+        let callback = thread::spawn(move || callback_shared.request_output(spec, 0));
+        let waiting = output_wait(&shared);
+        if !waiting {
+            shared.admit(Request::Cancel { owner, sequence: 1 }).unwrap();
+            let _ = callback.join();
+            panic!("OpenCL output callback never reached its slot");
+        }
+        let input = [0x44, 0xA0];
+        let files = input.map(|byte| {
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(&[byte]).unwrap();
+            file.rewind().unwrap();
+            file
+        });
+        #[cfg(target_os = "linux")]
+        let descriptors = {
+            use std::os::fd::AsFd;
+            files.each_ref().map(|file| file.as_fd().try_clone_to_owned().unwrap())
+        };
+        #[cfg(target_os = "windows")]
+        let handles = {
+            use std::os::windows::io::AsHandle;
+            // Own the local test duplicates until issuing the exact reply.
+            files.each_ref().map(|file| file.as_handle().try_clone_to_owned().unwrap())
+        };
+        let reply = |sequence, spec, allocation_bytes, retain_device| Request::OutputReply {
+            owner,
+            sequence,
+            spec,
+            target: output_image::TargetReply::OpenCl {
+                allocation_bytes,
+                dedicated: true,
+                #[cfg(target_os = "windows")]
+                handles: handles.each_ref().map(|handle| {
+                    use std::os::windows::io::AsRawHandle;
+                    handle.as_raw_handle().addr() as u64
+                }),
+                admitted: None,
+            },
+            retain_device,
+        };
+        assert!(shared.admit(reply(1, spec, bytes, false)).is_err());
+        shared.gate.lock().unwrap().output.as_mut().unwrap().sent = true;
+        assert!(shared.admit(reply(2, spec, bytes, false)).is_err());
+        assert!(shared.admit(reply(1, ordinary, bytes, false)).is_err());
+        assert!(shared.admit(reply(1, spec, bytes - 1, false)).is_err());
+        assert!(shared.admit(reply(1, spec, bytes, true)).is_err());
+        let wire = serde_json::to_vec(&reply(1, spec, bytes, false)).unwrap();
+        let accepted = serde_json::from_slice(&wire).unwrap();
+        #[cfg(target_os = "linux")]
+        sender.send_output(1, &descriptors).unwrap();
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::io::IntoRawHandle;
+            // The serialized reply owns the two receiver-local values now.
+            let _ = handles.map(IntoRawHandle::into_raw_handle);
+        }
+        shared.admit(accepted).unwrap();
+        let (
+            output_image::TargetReply::OpenCl {
+                admitted: Some(attachment),
+                allocation_bytes,
+                dedicated: true,
+                ..
+            },
+            false,
+        ) = callback.join().unwrap().unwrap()
+        else {
+            panic!("callback did not receive the exact loan");
+        };
+        assert_eq!(allocation_bytes, bytes);
+        let output = attachment.raw_handles().map(|raw| {
+            #[cfg(target_os = "linux")]
+            use std::os::fd::BorrowedFd;
+            #[cfg(target_os = "windows")]
+            use std::os::windows::io::BorrowedHandle;
+            // SAFETY: attachment owns these two live handles through the reads.
+            #[cfg(target_os = "linux")]
+            let borrowed = unsafe { BorrowedFd::borrow_raw(raw as std::ffi::c_int) };
+            #[cfg(target_os = "windows")]
+            let borrowed =
+                unsafe { BorrowedHandle::borrow_raw(std::ptr::with_exposed_provenance_mut(raw)) };
+            let mut byte = [0];
+            std::fs::File::from(borrowed.try_clone_to_owned().unwrap())
+                .read_exact(&mut byte)
+                .unwrap();
+            byte[0]
+        });
+        assert_eq!(output, input);
+        drop(attachment);
+        assert!(shared.admit(serde_json::from_slice(&wire).unwrap()).is_err());
+    }
+
+    #[test]
+    fn full_image_target_cancel_releases_wait_without_grant_or_retained_slot() {
+        let owner = mondrian_core::EffectProcessorOwnerId::new();
+        let shared = Arc::new(Shared::new(owner));
+        let mut request = render(owner, 1);
+        if let Request::Render { purpose, .. } = &mut request {
+            *purpose = FramePurpose::Image(ImageCoverage::Full);
+        }
+        shared.admit(request).unwrap();
+        shared.take_request().unwrap();
+        let foreign = Arc::clone(&shared);
+        let callback = thread::spawn(move || foreign.request_output(output_spec(), 0));
+        let waiting = output_wait(&shared);
+        shared.admit(Request::Cancel { owner, sequence: 1 }).unwrap();
+        assert!(matches!(
+            callback.join().unwrap(),
+            Err(OpenFxHostError::Canceled)
+        ));
+        assert!(waiting);
+        assert!(shared.gate.lock().unwrap().output.is_none());
     }
 
     #[test]
@@ -1206,7 +2604,9 @@ mod tests {
             "diagnostic",
             "sampling",
             "sources",
+            "named_inputs",
             "resolve_input",
+            "meter_suite_memory",
         ] {
             let mut missing = canonical.clone();
             missing.as_object_mut().expect("request object").remove(field);
@@ -1219,11 +2619,22 @@ mod tests {
         assert!(serde_json::from_value::<Response>(response.clone()).is_err());
         let mut null = response;
         null["feedback"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<Response>(null.clone()).is_err());
+        null["suite_memory_bytes"] = serde_json::Value::Null;
         assert!(matches!(
             serde_json::from_value::<Response>(null),
             Ok(Response::GuiClosed { feedback: None, .. })
         ));
-        assert_eq!(VERSION, 17);
+        assert_eq!(
+            serde_json::to_value(Response::GuiClosed {
+                owner,
+                sequence: 2,
+                feedback: None,
+                suite_memory_bytes: None,
+            })
+            .expect("complete current terminal response"),
+            serde_json::json!({"kind":"gui_closed","owner":owner,"sequence":2,"feedback":null,"suite_memory_bytes":null})
+        );
     }
 
     #[test]
@@ -1275,7 +2686,7 @@ mod tests {
         shared.gate.lock().expect("slot").response.take();
         shared.acknowledged().expect("original response committed");
         shared
-            .admit(Request::CloseGui { owner, sequence: 2 })
+            .admit(Request::CloseGui { owner, sequence: 2, suite_limit: None })
             .expect("idle action wire 2");
         shared.take_request().expect("same action owner");
         {
@@ -1284,7 +2695,12 @@ mod tests {
             assert_eq!(slot.last_render_invocation, 1);
         }
         shared
-            .complete(Response::GuiClosed { owner, sequence: 2, feedback: None })
+            .complete(Response::GuiClosed {
+                owner,
+                sequence: 2,
+                feedback: None,
+                suite_memory_bytes: None,
+            })
             .expect("End completion");
         shared.gate.lock().expect("slot").response.take();
         shared.acknowledged().expect("End response committed");
@@ -1364,8 +2780,116 @@ mod tests {
             .expect("canceled native result");
         let slot = shared.gate.lock().expect("slot");
         assert!(
-            matches!(slot.response, Some(Response::Canceled { sequence: 1, owner: value }) if value == owner)
+            matches!(slot.response, Some(Response::Canceled { sequence: 1, owner: value, actions_closed: false }) if value == owner)
         );
+    }
+
+    #[test]
+    fn render_source_admission_finishes_the_canceled_request() {
+        let owner = mondrian_core::EffectProcessorOwnerId::new();
+        let shared = Shared::new(owner);
+        let prepare = Prepare {
+            viewer_overlay: OpenFxOverlayMode::Disabled,
+            context: OpenFxContext::Filter,
+            input_layout: OpenFxInputLayout::for_context(OpenFxContext::Filter).unwrap(),
+            render_mode: OpenFxRenderMode::Independent,
+            backend: OpenFxRenderBackend::Cpu,
+            opencl_device: None,
+            callback_workers: 1,
+            parameter_bytes_support: OpenFxBytesSupport::Disabled,
+            version: VERSION,
+            nonce: String::new(),
+            binary_path: "must-not-load.ofx".into(),
+            bundle_path: "must-not-load.ofx.bundle".into(),
+            binary_content: VerifiedBinaryContent::empty_fixture(),
+            plugin: OpenFxPluginDescriptor {
+                identifier: "test.source-cancel".into(),
+                api_version: 1,
+                version_major: 1,
+                version_minor: 0,
+            },
+            project_geometry: EffectProjectGeometry::new(
+                1,
+                1,
+                mondrian_core::SampleAspectRatio::SQUARE,
+            )
+            .unwrap(),
+            width: 1,
+            height: 1,
+            viewport: Some(ViewportStorage::File { path: "unused".into() }),
+            input_alpha: mondrian_core::ColorFrameAlpha::StraightFloat,
+            owner,
+        };
+        let mut request = render(owner, 1);
+        let Request::Render { sources, .. } = &mut request else {
+            unreachable!()
+        };
+        let source_input::InputValue::Pixels(manifest) = input_manifest() else {
+            unreachable!()
+        };
+        *sources = Some(manifest);
+        shared.admit(request).unwrap();
+        let Request::Render {
+            sequence,
+            timing,
+            sampling,
+            parameters,
+            sources,
+            purpose,
+            ..
+        } = shared.take_request().unwrap()
+        else {
+            unreachable!()
+        };
+        assert!(!shared.is_canceled());
+        shared.admit(Request::Cancel { owner, sequence }).unwrap();
+
+        let binary = CString::new("must-not-load.ofx").unwrap();
+        let binary_revision = super::ResidentBinary::without_held_proof(
+            prepare.binary_path.clone(),
+            prepare.binary_content,
+        );
+        let bundle = CString::new("must-not-load.ofx.bundle").unwrap();
+        let identifier = CString::new("test.source-cancel").unwrap();
+        let mut output = [0x5a; 16];
+        let context = WorkerRenderContext {
+            prepare: &prepare,
+            shared: &shared,
+            binary: &binary,
+            binary_revision: &binary_revision,
+            bundle: &bundle,
+            identifier: &identifier,
+            input: &[0; 16],
+            output: &mut output,
+            nominal_bytes: 16,
+            session: &mut None,
+            curves: &mut BTreeMap::new(),
+            parameter_bytes: None,
+            sources: sources.as_ref(),
+            named_inputs: None,
+            resolve_input: false,
+            callback_workers: 1,
+            purpose,
+            confirmed_viewer_edit: None,
+        };
+        let result =
+            render_worker_request(context, sequence, timing, sampling, parameters, &mut ())
+                .expect("Source admission must finish the canceled request");
+        assert!(result.stop);
+        assert!(matches!(
+            result.response,
+            Response::Canceled { owner: actual, sequence: serial, actions_closed: true }
+                if actual == owner && serial == sequence
+        ));
+        let completion = shared.complete(result.response).unwrap();
+        assert!(matches!(
+            shared.gate.lock().unwrap().response,
+            Some(Response::Canceled { owner: actual, sequence: serial, actions_closed: true })
+                if actual == owner && serial == sequence
+        ));
+        shared.acknowledged().unwrap();
+        shared.wait_acknowledged(completion).unwrap();
+        assert_eq!(output, [0x5a; 16]);
     }
 
     #[test]
@@ -1490,6 +3014,59 @@ mod tests {
     }
 
     #[test]
+    fn late_wire_cancel_after_render_receipt_allows_the_next_render() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut parent = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (worker, _) = listener.accept().unwrap();
+        let io_budget = Duration::from_secs(5);
+        parent.set_read_timeout(Some(io_budget)).unwrap();
+        parent.set_write_timeout(Some(io_budget)).unwrap();
+        let owner = mondrian_core::EffectProcessorOwnerId::new();
+        let mut pump = WorkerPump::start(
+            worker,
+            owner,
+            Response::Ready {
+                version: VERSION,
+                nonce: "cancel-after-receipt".to_owned(),
+            },
+        )
+        .unwrap();
+        let ready: Response = super::read_packet(&mut parent, &mut || Ok(())).unwrap();
+        assert!(matches!(ready, Response::Ready { .. }));
+        let mut writer = PacketWriter::acquire().unwrap();
+        let mut send = |parent: &mut TcpStream, request: Request| {
+            writer
+                .write(
+                    parent,
+                    &request,
+                    Instant::now() + io_budget,
+                    &mut || Ok(()),
+                    &mut PacketWriteProgress::Unstarted,
+                )
+                .unwrap()
+        };
+        for sequence in [1, 2] {
+            send(&mut parent, render(owner, sequence));
+            assert!(matches!(
+                pump.shared.take_request().unwrap(),
+                Request::Render { sequence: received, .. } if received == sequence
+            ));
+            assert!(!pump.shared.is_canceled());
+            let terminal =
+                pump.shared.complete(Response::Rejected { sequence, status: 5 }).unwrap();
+            let response: Response = super::read_packet(&mut parent, &mut || Ok(())).unwrap();
+            assert!(
+                matches!(response, Response::Rejected { sequence: returned, .. } if returned == sequence)
+            );
+            pump.shared.wait_acknowledged(terminal).unwrap();
+            if sequence == 1 {
+                send(&mut parent, Request::Cancel { owner, sequence });
+            }
+        }
+        pump.stop_and_join();
+    }
+
+    #[test]
     fn fixed_packet_encoder_refuses_before_capacity_growth() {
         let mut bytes = packet_owner(8).expect("owner");
         let capacity = bytes.capacity();
@@ -1508,7 +3085,8 @@ mod tests {
         stream.set_nonblocking(true).expect("nonblocking reader");
         let owner = mondrian_core::EffectProcessorOwnerId::new();
         let bytes =
-            serde_json::to_vec(&Response::Canceled { owner, sequence: 7 }).expect("bounded packet");
+            serde_json::to_vec(&Response::Canceled { owner, sequence: 7, actions_closed: false })
+                .expect("bounded packet");
         let header = (bytes.len() as u32).to_be_bytes();
         let mut reader = PacketReader::acquire().expect("one admitted reader");
         let allocation = reader.body.as_ptr();
@@ -1551,7 +3129,7 @@ mod tests {
             thread::yield_now();
         };
         assert!(
-            matches!(response, Response::Canceled { owner: actual, sequence: 7 } if actual == owner)
+            matches!(response, Response::Canceled { owner: actual, sequence: 7, actions_closed: false } if actual == owner)
         );
         assert_eq!(reader.body.as_ptr(), allocation);
         assert_eq!(reader.body.capacity(), capacity);
@@ -1598,7 +3176,7 @@ mod tests {
                 &render(owner, 1),
                 deadline,
                 &mut || Ok(()),
-                &mut false,
+                &mut PacketWriteProgress::Unstarted,
             )
             .expect("one actual main request");
         assert!(
@@ -1631,7 +3209,7 @@ mod tests {
                 &Request::Cancel { owner, sequence: 1 },
                 deadline,
                 &mut || Ok(()),
-                &mut false,
+                &mut PacketWriteProgress::Unstarted,
             )
             .expect("independent input direction");
         while !pump.shared.is_canceled() && Instant::now() < deadline {
@@ -1657,22 +3235,114 @@ mod tests {
         let (mut receiver, _) = listener.accept().expect("receiver");
         receiver.set_nonblocking(true).expect("receiver");
         let mut writer = PacketWriter::acquire().expect("owner");
-        let mut committed = false;
+        let mut progress = PacketWriteProgress::Unstarted;
         assert!(matches!(
             writer.write(
                 &mut sender,
                 &Request::Shutdown {},
                 Instant::now(),
                 &mut || Ok(()),
-                &mut committed
+                &mut progress
             ),
             Err(OpenFxHostError::DeadlineExceeded)
         ));
-        assert!(!committed);
+        assert_eq!(progress, PacketWriteProgress::Unstarted);
         assert_eq!(
             receiver.read(&mut [0_u8; 1]).expect_err("no output bytes").kind(),
             io::ErrorKind::WouldBlock
         );
+    }
+
+    #[test]
+    fn writer_stop_after_sending_a_prefix_reports_partial_progress() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("listener");
+        let mut sender =
+            TcpStream::connect(listener.local_addr().expect("address")).expect("sender");
+        let (mut receiver, _) = listener.accept().expect("receiver");
+        receiver.set_read_timeout(Some(Duration::from_secs(1))).expect("read bound");
+        let mut writer = PacketWriter::acquire().expect("owner");
+        let mut progress = PacketWriteProgress::Unstarted;
+        let body = "x".repeat(IO_QUANTUM_BYTES);
+        let mut checkpoints = 0;
+        assert!(matches!(
+            writer.write(
+                &mut sender,
+                &body,
+                Instant::now() + Duration::from_secs(2),
+                &mut || {
+                    checkpoints += 1;
+                    if checkpoints >= 3 {
+                        Err(OpenFxHostError::Canceled)
+                    } else {
+                        Ok(())
+                    }
+                },
+                &mut progress,
+            ),
+            Err(OpenFxHostError::Canceled)
+        ));
+        assert_eq!(progress, PacketWriteProgress::Partial);
+        let mut length = [0; 4];
+        receiver.read_exact(&mut length).expect("actual packet prefix");
+        assert!(u32::from_be_bytes(length) as usize + 4 > IO_QUANTUM_BYTES);
+    }
+
+    #[test]
+    fn writer_stop_after_sending_the_packet_reports_complete_progress() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut sender = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut receiver, _) = listener.accept().unwrap();
+        receiver.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut writer = PacketWriter::acquire().unwrap();
+        let mut progress = PacketWriteProgress::Unstarted;
+        let value = "output grant";
+        let mut checkpoints = 0;
+        let stop = writer.write(
+            &mut sender,
+            &value,
+            Instant::now() + Duration::from_secs(2),
+            &mut || {
+                checkpoints += 1;
+                if checkpoints < 3 {
+                    return Ok(());
+                }
+                let received: String = super::read_packet(&mut receiver, &mut || Ok(())).unwrap();
+                assert_eq!(received, value);
+                Err(OpenFxHostError::Canceled)
+            },
+            &mut progress,
+        );
+        assert!(matches!(stop, Err(OpenFxHostError::Canceled)));
+        assert_eq!(progress, PacketWriteProgress::Complete);
+    }
+
+    #[test]
+    fn prepared_packet_resumes_from_its_sent_prefix() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut sender = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        sender.set_nonblocking(true).unwrap();
+        let (mut receiver, _) = listener.accept().unwrap();
+        receiver.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let value = "x".repeat(IO_QUANTUM_BYTES);
+        let mut writer = PacketWriter::acquire().unwrap();
+        writer.encode(&value).unwrap();
+        let mut offset = 0;
+        let mut checkpoints = 0;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let stop = writer.send_from(&mut sender, &mut offset, deadline, &mut || {
+            checkpoints += 1;
+            if checkpoints > 1 {
+                Err(OpenFxHostError::DeadlineExceeded)
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(stop, Err(OpenFxHostError::DeadlineExceeded)));
+        assert!(offset > 0 && offset < writer.bytes.len());
+        writer.send_from(&mut sender, &mut offset, deadline, &mut || Ok(())).unwrap();
+        assert_eq!(offset, writer.bytes.len());
+        let received: String = super::read_packet(&mut receiver, &mut || Ok(())).unwrap();
+        assert_eq!(received, value);
     }
 
     #[test]
@@ -1711,6 +3381,22 @@ mod tests {
             slot.acknowledged_generation < second,
             "first acknowledgement is not second completion evidence"
         );
+    }
+
+    #[test]
+    fn cancel_for_a_returned_render_cannot_name_the_queued_shutdown() {
+        let owner = mondrian_core::EffectProcessorOwnerId::new();
+        let shared = Shared::new(owner);
+        shared.admit(render(owner, 1)).unwrap();
+        shared.take_request().unwrap();
+        shared.complete(Response::Rejected { sequence: 1, status: 5 }).unwrap();
+        shared.gate.lock().unwrap().response.take();
+        shared.acknowledged().unwrap();
+
+        shared.admit(Request::Shutdown {}).unwrap();
+        assert!(shared.admit(Request::Cancel { owner, sequence: 1 }).is_err());
+        assert!(!shared.is_canceled());
+        assert!(matches!(shared.take_request(), Ok(Request::Shutdown {})));
     }
 
     #[test]
@@ -1772,6 +3458,7 @@ mod tests {
         let identifier =
             CString::new("uk.co.thefoundry.BasicGainPlugin").expect("actual selected identifier");
         let info = NativeFrameInfo {
+            callback_workers: 1,
             source_alpha: 0,
             width: 1,
             height: 1,
@@ -1780,6 +3467,7 @@ mod tests {
             first_frame: 0.0,
             last_frame: 100.0,
             pixel_aspect_ratio: 1.0,
+            render_scale: [1.0; 2],
 
             project_width: 1,
             project_height: 1,

@@ -20,6 +20,12 @@
       "reason": "borrowed SDK storage observers; explicit Arc payload/provider boundary; actual dense entry cache owner; official generated 1.2.10 ABI/carrier source migration"
     },
     {
+      "path": "extensions/src/audio_ports/host.rs",
+      "upstream_sha256": "9cc950ebbc1af659f420bf422aa03c9d10c7e82a6579816e2b43334528705d2d",
+      "shipped_sha256": "3d7a1813e449c6d5e630f0c1ef1958ed283c9e73d68618ceb5bd723da6a60bb8",
+      "reason": "Expose the audio port count callback result so note-only host admission can distinguish zero ports from a missing callback."
+    },
+    {
       "path": "host/src/entry.rs",
       "upstream_sha256": "01eced874bf64be89dad76e1bf71f9c6752e0520eba77a87ddc6267c1f540f8a",
       "shipped_sha256": "0c8490fa42e5ddbeb66372a381252d40eabe468537eef9286bfe4bfb41c01380",
@@ -40,20 +46,20 @@
     {
       "path": "host/src/entry/library.rs",
       "upstream_sha256": "af351c69eb944311b2a738ed6359446b7180c4dd4cfec3fa945779f57461d9b8",
-      "shipped_sha256": "d2b85fafd0add7e5905a9bdd813f9ae247e8a5758506c8ae666b1aed9c7f14af",
-      "reason": "borrowed SDK storage observers; explicit Arc payload/provider boundary; actual dense entry cache owner; repository format replay and declared module documentation ordering correction"
+      "shipped_sha256": "5b3350c2744ea8a476bdb5e7903954a9cd3e25def56c0d8d5adf5e39adc08487",
+      "reason": "borrowed SDK storage observers; explicit Arc payload/provider boundary; actual dense entry cache owner; repository format replay and declared module documentation ordering correction; scoped macOS control/lifecycle autorelease drainage while native entry remains retained; document native constructor caller safety at the existing load boundary"
     },
     {
       "path": "host/src/entry/loaded_entry.rs",
       "upstream_sha256": "76c665caec701f0326ed523850a39ddb11dcc2b4e3c93b3c70cf3ab31052f969",
-      "shipped_sha256": "a1e263c2cd197322fc5cde179cf5486f56a5b2bd07f1e4a75d49f45117fd2c13",
-      "reason": "borrowed SDK storage observers; explicit Arc payload/provider boundary; actual dense entry cache owner; repository format replay and declared module documentation ordering correction"
+      "shipped_sha256": "a3688458ed06c4a17fb3db801fe03ccc539d012a428584ebf0bf10a87ba36142",
+      "reason": "borrowed SDK storage observers; explicit Arc payload/provider boundary; actual dense entry cache owner; repository format replay and declared module documentation ordering correction; scoped macOS control/lifecycle autorelease drainage while native entry remains retained"
     },
     {
       "path": "host/src/extensions/wrapper.rs",
       "upstream_sha256": "a7d72720717dc659947982c22c3523849302783bbe0252be1174ada21c72bb5c",
-      "shipped_sha256": "6cb04ba00342e5716bff8344d434ff59fe3d17143c4fa286d7edc1989d9a4117",
-      "reason": "borrowed SDK storage observers; explicit Arc payload/provider boundary; actual dense entry cache owner; bounded immutable Host Log callback and observer-only dispatch; repository format replay and declared module documentation ordering correction"
+      "shipped_sha256": "9f599f4f24df9646727b3cb4ac80ad010e663003ab0ca3ec9c84312f471881ce",
+      "reason": "borrowed SDK storage observers; explicit Arc payload/provider boundary; actual dense entry cache owner; bounded immutable Host Log callback and observer-only dispatch; repository format replay and declared module documentation ordering correction. Allow legal host callbacks to reenter plugin initialization."
     },
     {
       "path": "host/src/extensions/wrapper/descriptor.rs",
@@ -82,14 +88,14 @@
     {
       "path": "host/src/plugin/instance.rs",
       "upstream_sha256": "368f59a2fef654a02eec3b9e94b8a19663b8ea260c512cdede2e6fd4803020b6",
-      "shipped_sha256": "10cd0cfff9e45afb9455c3040066e5041774c3b37620532aa307c71cce327129",
-      "reason": "borrowed SDK storage observers; explicit Arc payload/provider boundary; actual dense entry cache owner; repository format replay and declared module documentation ordering correction"
+      "shipped_sha256": "1cc27d41cf2c19745dda40e3aae18465d469e242622bb4aa0f4b04a6a3229930",
+      "reason": "borrowed SDK storage observers; explicit Arc payload/provider boundary; actual dense entry cache owner; repository format replay and declared module documentation ordering correction; scoped macOS control/lifecycle autorelease drainage while native entry remains retained; own partial native instances before fallible host notification; shared cleanup for refusal/unwind; validate ten core callbacks before initialized publication"
     },
     {
       "path": "host/src/process/audio_buffers.rs",
       "upstream_sha256": "083996437e36c189a402a6ca9e9b44f98ef6dba768fa66b991329c0bbde8d38b",
-      "shipped_sha256": "2c46eb9c61c6e9e7f080edc4e606472e44b6c829946e48f3f07d9ac06c427398",
-      "reason": "AudioPorts immutable allocation observer; repository format replay and declared module documentation ordering correction"
+      "shipped_sha256": "5c2572d310cfcf3850d90c9cf700d5c026a54bc10b91261cbf412556390316db",
+      "reason": "AudioPorts immutable allocation observer; repository format replay and module documentation ordering; preserve the process frame count when there are no native audio inputs."
     },
     {
       "path": "host/src/storage.rs",
@@ -101,8 +107,8 @@
     {
       "path": "host/tests/sdk-storage.rs",
       "upstream_sha256": null,
-      "shipped_sha256": "dfcc06e9b65ccd355858e5e6c453391bf0c0f816b1eaa96928a947259e91b646",
-      "reason": "actual GlobalAlloc owner/payload/alias/cache qualification; not a runtime performance gate; repository format replay and declared module documentation ordering correction"
+      "shipped_sha256": "a807256797b25af5d8cee0c49069663c35352c9eb212dd6406366598ac1910f0",
+      "reason": "actual GlobalAlloc owner/payload/alias/cache qualification; not a runtime performance gate; repository format replay and declared module documentation ordering correction; document static entry callback safety"
     },
     {
       "path": "extensions/src/log.rs",
@@ -113,8 +119,8 @@
     {
       "path": "extensions/src/log/host.rs",
       "upstream_sha256": "67eb7f4f73a635071a1e55eeb2ca76a7b137225291bd143ae3a65d2a390ff4f6",
-      "shipped_sha256": "7aac383bb7289d2b78749ecfd9f5042da8563e75ebc2a4b52d2ae0e99c86f2a3",
-      "reason": "bounded immutable Host Log callback and observer-only dispatch; no lossy allocation, recursive logging or terminal fallback; repository format replay and declared module documentation ordering correction"
+      "shipped_sha256": "f139f07361d03340072d65e3cf399736c38d9ace23d1eac91e718370b1cb9953",
+      "reason": "bounded immutable Host Log callback and observer-only dispatch; no lossy allocation, recursive logging or terminal fallback; repository format replay and declared module documentation ordering correction; document pointer safety and preserve C log bytes across signed and unsigned c_char"
     },
     {
       "path": "host/examples/cpal/src/host.rs",
@@ -125,8 +131,8 @@
     {
       "path": "host/src/host.rs",
       "upstream_sha256": "1dec63c8118bcb20d090de93a7ef3e6f3583d3c592930a2f02e144b197d906dd",
-      "shipped_sha256": "167953a35fc126008324f437179513eeeeb9a98166271a70a9ce31d853d8850f",
-      "reason": "bounded immutable Host Log callback and observer-only dispatch; no lossy allocation, recursive logging or terminal fallback"
+      "shipped_sha256": "82d64770a8d860d7a1532c850d906152fad5304dd4484998a6baf26f0341463d",
+      "reason": "bounded immutable Host Log callback and observer-only dispatch; no lossy allocation, recursive logging or terminal fallback. Allow legal host callbacks to reenter plugin initialization."
     },
     {
       "path": "host/tests/instance.rs",
@@ -144,8 +150,8 @@
     {
       "path": "host/tests/log_observation.rs",
       "upstream_sha256": null,
-      "shipped_sha256": "adea3c77644c8d75627a6c3b665f0aed8d9608f8aa20f23c0d89337500bc4f15",
-      "reason": "owned bounded Host Log callback contract/oracle; no upstream byte-identity claim; repository format replay and declared module documentation ordering correction"
+      "shipped_sha256": "a2ac167b027b6a9568b687927d24c85f6acb38be4739fa4fbd2ae0228d67c45f",
+      "reason": "owned bounded Host Log callback contract/oracle; no upstream byte-identity claim; repository format replay and declared module documentation ordering correction; document matching live extension table lifetime"
     },
     {
       "path": "common/src/events/event_types/midi.rs",
@@ -246,8 +252,8 @@
     {
       "path": "extensions/src/posix_fd.rs",
       "upstream_sha256": "e0a4a22568669f7ee14d6925e794b1721bb4789029e21426c8d34a364b1dea7f",
-      "shipped_sha256": "1f30892076b68e7d065a03490fdc78a60863f996b24df4bdc7505e5c88d3ff68",
-      "reason": "official generated 1.2.10 ABI/carrier source migration; repository format replay and declared module documentation ordering correction"
+      "shipped_sha256": "e4a45c0b144d7f5df55529ec9d0c045fb07e836abd17f9a3fdbd5e0f43115365",
+      "reason": "official generated 1.2.10 ABI/carrier source migration; canonical POSIX flags_t alias, unknown-flag refusal and required callback validation through the matching initializing owner"
     },
     {
       "path": "extensions/src/preset_discovery/preset_data.rs",
@@ -258,8 +264,8 @@
     {
       "path": "extensions/src/state_context.rs",
       "upstream_sha256": "f142fefb69d99766185bbc22949f8453ce5d0eb49e285145330077daaed7fdb6",
-      "shipped_sha256": "0ab409e9e32204677cfa907e31aaa4d0ab7365c2925edafd728e58814a687b4b",
-      "reason": "official generated 1.2.10 ABI/carrier source migration; repository format replay and declared module documentation ordering correction"
+      "shipped_sha256": "0e988b2b794726a3c0a9b4a4b3e50972a094ca16b415e169aa28b91078444bee",
+      "reason": "Match the official uint32_t state-context callback argument, independently of the C enumeration carrier."
     },
     {
       "path": "extensions/src/surround.rs",
@@ -304,6 +310,42 @@
       "shipped_sha256": "9ee75ac5f19a98345f2a7822d14df72e276bdf9e1984cb03e3441141f2ae831c",
       "shipped_bytes": 27472,
       "reason": "local checked ABI value projection retained; const native-endian nonnegative u32 conversion and inline-const target-width guard fit MSRV 1.85 with identical predicates/carrier types"
+    },
+    {
+      "path": "host/Cargo.toml",
+      "upstream_sha256": "bf81d35e3abe686458ca8b4c180a97c0d02c5c59fe47ee0773e0f17f87566e8a",
+      "shipped_sha256": "eb2a041c69dff9a50558a848afba633a7bf7eacacce272b581f8637021248a9e",
+      "reason": "macOS objc2 dependency for scoped native control/lifecycle autorelease pools"
+    },
+    {
+      "path": "host/src/util.rs",
+      "upstream_sha256": "9965e5ef57ceeb16ea0352ee74f2b3fef73090805fd2ee90844c91b0e51a04c1",
+      "shipped_sha256": "9671b0888225d9474ed604fb31410423fe6c6a1fff90fd83edcbeeeb971e013c",
+      "reason": "scoped native control/lifecycle autorelease pool on macOS; caller retains native entry through drainage, never used on DSP"
+    },
+    {
+      "path": "host/src/plugin/error.rs",
+      "upstream_sha256": "9bcce420c8d86f239fb0ddd98a4f7bcab82f0b5bc40edbf1422f29b29029f1d1",
+      "shipped_sha256": "7e88bae8e368d65466da79ecc9d76b29df69a7651e346108858d6c7821cadfa0",
+      "reason": "precise mandatory callback admission errors; reuse existing activate/process errors"
+    },
+    {
+      "path": "host/tests/callback-admission.rs",
+      "upstream_sha256": null,
+      "shipped_sha256": "21d1ccc304720a2a2bccd0dda5c57e2e578940655c77663fae82e3c7c9b6e37a",
+      "reason": "owned raw ABI callback-hole, init refusal, host-notification unwind and original-owner retirement controls; not vendor compatibility"
+    },
+    {
+      "path": "extensions/src/tail.rs",
+      "upstream_sha256": "724dc9ed93158a28472dade72d82846c1770ee89212c5adf7fec246024c4c8cc",
+      "shipped_sha256": "67f791f4c5e6ce9f3a778cce2b7a3284e9a008f91be802c96169e48834952bb1",
+      "reason": "Borrow shared host state so a wrong-thread tail callback cannot alias the audio handler."
+    },
+    {
+      "path": "host/tests/reentrant-init.rs",
+      "upstream_sha256": "26520f9d28d9a955c06637ab0a38dd8c844d6b60dea476f1ceb4e4d3ea7f0099",
+      "shipped_sha256": "ebbe8eff6ffdb81ac321372e03a0084fa41ba0914241aa7762f5605156b89d3d",
+      "reason": "Exercise nested host extension lookup during native plugin initialization."
     }
   ],
   "shipped_files": [
@@ -604,8 +646,8 @@
     },
     {
       "path": "extensions/src/audio_ports/host.rs",
-      "sha256": "9cc950ebbc1af659f420bf422aa03c9d10c7e82a6579816e2b43334528705d2d",
-      "bytes": 3916
+      "sha256": "3d7a1813e449c6d5e630f0c1ef1958ed283c9e73d68618ceb5bd723da6a60bb8",
+      "bytes": 4111
     },
     {
       "path": "extensions/src/audio_ports/plugin.rs",
@@ -764,8 +806,8 @@
     },
     {
       "path": "extensions/src/log/host.rs",
-      "sha256": "7aac383bb7289d2b78749ecfd9f5042da8563e75ebc2a4b52d2ae0e99c86f2a3",
-      "bytes": 3165
+      "sha256": "f139f07361d03340072d65e3cf399736c38d9ace23d1eac91e718370b1cb9953",
+      "bytes": 3158
     },
     {
       "path": "extensions/src/note_name.rs",
@@ -819,8 +861,8 @@
     },
     {
       "path": "extensions/src/posix_fd.rs",
-      "sha256": "1f30892076b68e7d065a03490fdc78a60863f996b24df4bdc7505e5c88d3ff68",
-      "bytes": 10568
+      "sha256": "e4a45c0b144d7f5df55529ec9d0c045fb07e836abd17f9a3fdbd5e0f43115365",
+      "bytes": 11345
     },
     {
       "path": "extensions/src/preset_discovery.rs",
@@ -939,8 +981,8 @@
     },
     {
       "path": "extensions/src/state_context.rs",
-      "sha256": "0ab409e9e32204677cfa907e31aaa4d0ab7365c2925edafd728e58814a687b4b",
-      "bytes": 9707
+      "sha256": "0e988b2b794726a3c0a9b4a4b3e50972a094ca16b415e169aa28b91078444bee",
+      "bytes": 9598
     },
     {
       "path": "extensions/src/surround.rs",
@@ -959,8 +1001,8 @@
     },
     {
       "path": "extensions/src/tail.rs",
-      "sha256": "724dc9ed93158a28472dade72d82846c1770ee89212c5adf7fec246024c4c8cc",
-      "bytes": 6443
+      "sha256": "67f791f4c5e6ce9f3a778cce2b7a3284e9a008f91be802c96169e48834952bb1",
+      "bytes": 6589
     },
     {
       "path": "extensions/src/thread_check.rs",
@@ -994,8 +1036,8 @@
     },
     {
       "path": "host/Cargo.toml",
-      "sha256": "bf81d35e3abe686458ca8b4c180a97c0d02c5c59fe47ee0773e0f17f87566e8a",
-      "bytes": 1284
+      "sha256": "eb2a041c69dff9a50558a848afba633a7bf7eacacce272b581f8637021248a9e",
+      "bytes": 1298
     },
     {
       "path": "host/LICENSE-APACHE",
@@ -1129,13 +1171,13 @@
     },
     {
       "path": "host/src/entry/library.rs",
-      "sha256": "d2b85fafd0add7e5905a9bdd813f9ae247e8a5758506c8ae666b1aed9c7f14af",
-      "bytes": 6863
+      "sha256": "5b3350c2744ea8a476bdb5e7903954a9cd3e25def56c0d8d5adf5e39adc08487",
+      "bytes": 7222
     },
     {
       "path": "host/src/entry/loaded_entry.rs",
-      "sha256": "a1e263c2cd197322fc5cde179cf5486f56a5b2bd07f1e4a75d49f45117fd2c13",
-      "bytes": 2531
+      "sha256": "a3688458ed06c4a17fb3db801fe03ccc539d012a428584ebf0bf10a87ba36142",
+      "bytes": 2787
     },
     {
       "path": "host/src/extensions.rs",
@@ -1144,8 +1186,8 @@
     },
     {
       "path": "host/src/extensions/wrapper.rs",
-      "sha256": "6cb04ba00342e5716bff8344d434ff59fe3d17143c4fa286d7edc1989d9a4117",
-      "bytes": 18290
+      "sha256": "9f599f4f24df9646727b3cb4ac80ad010e663003ab0ca3ec9c84312f471881ce",
+      "bytes": 18302
     },
     {
       "path": "host/src/extensions/wrapper/descriptor.rs",
@@ -1159,8 +1201,8 @@
     },
     {
       "path": "host/src/host.rs",
-      "sha256": "167953a35fc126008324f437179513eeeeb9a98166271a70a9ce31d853d8850f",
-      "bytes": 15126
+      "sha256": "82d64770a8d860d7a1532c850d906152fad5304dd4484998a6baf26f0341463d",
+      "bytes": 14924
     },
     {
       "path": "host/src/host/error.rs",
@@ -1189,8 +1231,8 @@
     },
     {
       "path": "host/src/plugin/error.rs",
-      "sha256": "9bcce420c8d86f239fb0ddd98a4f7bcab82f0b5bc40edbf1422f29b29029f1d1",
-      "bytes": 3755
+      "sha256": "7e88bae8e368d65466da79ecc9d76b29df69a7651e346108858d6c7821cadfa0",
+      "bytes": 5145
     },
     {
       "path": "host/src/plugin/handle.rs",
@@ -1199,8 +1241,8 @@
     },
     {
       "path": "host/src/plugin/instance.rs",
-      "sha256": "10cd0cfff9e45afb9455c3040066e5041774c3b37620532aa307c71cce327129",
-      "bytes": 10273
+      "sha256": "1cc27d41cf2c19745dda40e3aae18465d469e242622bb4aa0f4b04a6a3229930",
+      "bytes": 12534
     },
     {
       "path": "host/src/process.rs",
@@ -1209,8 +1251,8 @@
     },
     {
       "path": "host/src/process/audio_buffers.rs",
-      "sha256": "2c46eb9c61c6e9e7f080edc4e606472e44b6c829946e48f3f07d9ac06c427398",
-      "bytes": 30246
+      "sha256": "5c2572d310cfcf3850d90c9cf700d5c026a54bc10b91261cbf412556390316db",
+      "bytes": 30495
     },
     {
       "path": "host/src/storage.rs",
@@ -1219,8 +1261,8 @@
     },
     {
       "path": "host/src/util.rs",
-      "sha256": "9965e5ef57ceeb16ea0352ee74f2b3fef73090805fd2ee90844c91b0e51a04c1",
-      "bytes": 2614
+      "sha256": "9671b0888225d9474ed604fb31410423fe6c6a1fff90fd83edcbeeeb971e013c",
+      "bytes": 3012
     },
     {
       "path": "host/tests/call-in-destruction.rs",
@@ -1249,13 +1291,13 @@
     },
     {
       "path": "host/tests/reentrant-init.rs",
-      "sha256": "26520f9d28d9a955c06637ab0a38dd8c844d6b60dea476f1ceb4e4d3ea7f0099",
-      "bytes": 3785
+      "sha256": "ebbe8eff6ffdb81ac321372e03a0084fa41ba0914241aa7762f5605156b89d3d",
+      "bytes": 6699
     },
     {
       "path": "host/tests/sdk-storage.rs",
-      "sha256": "dfcc06e9b65ccd355858e5e6c453391bf0c0f816b1eaa96928a947259e91b646",
-      "bytes": 15227
+      "sha256": "a807256797b25af5d8cee0c49069663c35352c9eb212dd6406366598ac1910f0",
+      "bytes": 15556
     },
     {
       "path": "host/tests/shared-state.rs",
@@ -1559,17 +1601,22 @@
     },
     {
       "path": "host/tests/log_observation.rs",
-      "sha256": "adea3c77644c8d75627a6c3b665f0aed8d9608f8aa20f23c0d89337500bc4f15",
-      "bytes": 6146
+      "sha256": "a2ac167b027b6a9568b687927d24c85f6acb38be4739fa4fbd2ae0228d67c45f",
+      "bytes": 6227
     },
     {
       "path": "common/src/utils/abi_field_values.rs",
       "sha256": "9ee75ac5f19a98345f2a7822d14df72e276bdf9e1984cb03e3441141f2ae831c",
       "bytes": 27472
+    },
+    {
+      "path": "host/tests/callback-admission.rs",
+      "sha256": "21d1ccc304720a2a2bccd0dda5c57e2e578940655c77663fae82e3c7c9b6e37a",
+      "bytes": 15799
     }
   ],
   "self_receipt": "PROVENANCE.json is independently hashed by collection/validation; it is not recursively listed in shipped_files",
-  "qualification": "source identities independently verified; Rust/native/allocator/platform/performance not run",
+  "qualification": "Source provenance only; runtime qualification and limits are maintained in docs/dev/native-plugin-compatibility.md.",
   "abi_source": {
     "path": "../clap-sys",
     "official_version": "1.2.10",

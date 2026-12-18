@@ -646,6 +646,7 @@ mod tests {
                     index: 0,
                     codec: VideoCodec::H264,
                     duration: Some(Duration::from_secs(2)),
+                    exact_duration: None,
                     codec_profile: VideoCodecProfile::H264High,
                     width: 1920,
                     height: 1080,

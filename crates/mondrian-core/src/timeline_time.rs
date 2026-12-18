@@ -70,6 +70,25 @@ impl TimelineTime {
         frame_rate: Rational,
         rounding: FrameRounding,
     ) -> Result<FramePosition, TimelineTimeError> {
+        let (numerator, denominator) = self.frame_ratio(frame_rate)?;
+        let frame = round_frame_ratio(numerator, denominator, rounding)?;
+        Ok(FramePosition::new(
+            i64::try_from(frame).map_err(|_| TimelineTimeError::Overflow)?,
+            Rational::new(frame_rate.den, frame_rate.num),
+        ))
+    }
+
+    /// Project the exact frame ratio for a floating-point ABI. Multiply and
+    /// reduce before conversion so representable grid samples do not drift
+    /// across frame boundaries. This projection is never a scheduling or cache
+    /// authority and need not fit a persisted time or integer frame position.
+    pub fn to_frame_coordinate(self, frame_rate: Rational) -> Result<f64, TimelineTimeError> {
+        let (numerator, denominator) = self.frame_ratio(frame_rate)?;
+        let divisor = gcd_u128(numerator.unsigned_abs(), denominator as u128) as i128;
+        Ok((numerator / divisor) as f64 / (denominator / divisor) as f64)
+    }
+
+    fn frame_ratio(self, frame_rate: Rational) -> Result<(i128, i128), TimelineTimeError> {
         if frame_rate.num <= 0 || frame_rate.den <= 0 {
             return Err(TimelineTimeError::InvalidFrameRate {
                 numerator: frame_rate.num,
@@ -82,11 +101,7 @@ impl TimelineTime {
         let denominator = i128::from(self.denominator)
             .checked_mul(i128::from(frame_rate.den))
             .ok_or(TimelineTimeError::Overflow)?;
-        let frame = round_frame_ratio(numerator, denominator, rounding)?;
-        Ok(FramePosition::new(
-            i64::try_from(frame).map_err(|_| TimelineTimeError::Overflow)?,
-            Rational::new(frame_rate.den, frame_rate.num),
-        ))
+        Ok((numerator, denominator))
     }
 
     /// Quantize a finite UI/runtime floating value onto an explicit exact grid.
@@ -544,7 +559,10 @@ fn round_frame_ratio(
     })
 }
 
-fn normalize_i128(numerator: i128, denominator: i128) -> Result<TimelineTime, TimelineTimeError> {
+pub(crate) fn normalize_i128(
+    numerator: i128,
+    denominator: i128,
+) -> Result<TimelineTime, TimelineTimeError> {
     if denominator == 0 {
         return Err(TimelineTimeError::ZeroDenominator);
     }
@@ -568,7 +586,7 @@ fn normalize_i128(numerator: i128, denominator: i128) -> Result<TimelineTime, Ti
     })
 }
 
-fn gcd_u128(mut left: u128, mut right: u128) -> u128 {
+pub(crate) fn gcd_u128(mut left: u128, mut right: u128) -> u128 {
     while right != 0 {
         let remainder = left % right;
         left = right;
@@ -581,6 +599,64 @@ fn gcd_u128(mut left: u128, mut right: u128) -> u128 {
 mod tests {
     use super::*;
     use crate::Rational;
+
+    #[test]
+    fn frame_projection_preserves_exact_integer_and_field_coordinates() {
+        for rate in [
+            Rational::new(16, 1),
+            Rational::new(60, 1),
+            Rational::new(24000, 1001),
+            Rational::new(30000, 1001),
+            Rational::new(60000, 1001),
+            Rational::new(60000, 2002),
+        ] {
+            for frame in [-1234, -123, -31, -15, -1, 0, 1, 9, 15, 31, 123, 1234] {
+                for quarter in 0..4 {
+                    let units = 4 * frame + quarter;
+                    let time = TimelineTime::new(units * rate.den, 4 * rate.num).unwrap();
+                    // Binary quarters are exact: no tolerance or repeated
+                    // seconds-to-FPS floating arithmetic is an oracle here.
+                    assert_eq!(time.to_frame_coordinate(rate).unwrap(), units as f64 / 4.0);
+                }
+            }
+        }
+        let largest_exact_integer = (1_i64 << f64::MANTISSA_DIGITS) - 1;
+        for frame in [-largest_exact_integer, largest_exact_integer] {
+            let time = TimelineTime::new(frame, 3).unwrap();
+            assert_eq!(
+                time.to_frame_coordinate(Rational::new(3, 1)).unwrap(),
+                frame as f64
+            );
+        }
+    }
+
+    #[test]
+    fn frame_projection_validates_the_grid_without_narrowing_the_exact_product() {
+        let time = TimelineTime::new(i64::MAX, 1).unwrap();
+        let rate = Rational::new(i64::MAX, 1);
+        assert_eq!(
+            time.to_frame_coordinate(rate).unwrap(),
+            (i128::from(i64::MAX) * i128::from(i64::MAX)) as f64
+        );
+        assert_eq!(
+            time.to_frame_position(rate, FrameRounding::Floor),
+            Err(TimelineTimeError::Overflow)
+        );
+        for rate in [
+            Rational::new(0, 1),
+            Rational::new(-1, 1),
+            Rational::new(1, 0),
+            Rational::new(1, -1),
+        ] {
+            assert_eq!(
+                time.to_frame_coordinate(rate),
+                Err(TimelineTimeError::InvalidFrameRate {
+                    numerator: rate.num,
+                    denominator: rate.den
+                })
+            );
+        }
+    }
 
     #[test]
     fn canonical_values_compare_and_hash_by_exact_time() {

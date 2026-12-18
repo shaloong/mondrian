@@ -52,8 +52,31 @@ impl<T> DecodedSurfaceWindow<T> {
         self.entries.back().is_some_and(|entry| entry.pts == pts)
     }
 
+    /// Insert a forward decoder output. Only expose the preceding entry when
+    /// both surfaces survived admission and the decoder confirms adjacency.
+    /// Insertion order alone cannot prove this after an oversized frame.
+    pub(super) fn insert_forward(
+        &mut self,
+        previous_pts: Option<i64>,
+        pts: i64,
+        reserved_bytes: usize,
+        value: T,
+    ) -> Option<&mut T> {
+        if !self.insert(pts, reserved_bytes, value) {
+            return None;
+        }
+        let previous = self.entries.iter_mut().nth_back(1)?;
+        (Some(previous.pts) == previous_pts && previous.pts < pts).then_some(&mut previous.value)
+    }
+
     pub(super) fn values(&self) -> impl Iterator<Item = &T> {
         self.entries.iter().map(|entry| &entry.value)
+    }
+
+    pub(super) fn pop_latest(&mut self) -> Option<T> {
+        let entry = self.entries.pop_back()?;
+        self.reserved_bytes -= entry.reserved_bytes;
+        Some(entry.value)
     }
 
     pub(super) fn clear(&mut self) {
@@ -86,6 +109,28 @@ mod tests {
             vec!["b", "c", "d"]
         );
         assert_eq!(window.reserved_bytes(), 8);
+    }
+
+    #[test]
+    fn forward_adjacency_requires_both_outputs_in_the_window() {
+        let mut window = DecodedSurfaceWindow::new(3, 8);
+        assert_eq!(window.insert_forward(None, 10, 2, "a"), None);
+        assert_eq!(
+            window.insert_forward(Some(10), 20, 2, "b").as_deref(),
+            Some(&"a")
+        );
+        assert_eq!(window.insert_forward(Some(20), 30, 9, "oversize"), None);
+        assert_eq!(window.insert_forward(Some(30), 40, 2, "d"), None);
+        assert_eq!(window.insert_forward(Some(40), 35, 2, "reordered"), None);
+        assert_eq!(window.insert_forward(Some(35), 35, 2, "duplicate"), None);
+        assert_eq!(
+            window.insert_forward(Some(35), 50, 8, "evicts predecessor"),
+            None
+        );
+        assert_eq!(
+            window.values().copied().collect::<Vec<_>>(),
+            vec!["evicts predecessor"]
+        );
     }
 
     #[test]

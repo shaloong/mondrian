@@ -11,6 +11,7 @@ pub(super) fn temporal_scalar_required_bytes(
     temporal_program: &PreparedTemporalValueProgram,
     demand: &EffectExecutionDemand,
     mask_rasters: &HashMap<usize, Arc<PreparedMaskRasterSet>>,
+    parallelism: std::num::NonZeroUsize,
 ) -> Result<TemporalScalarFootprint, EffectTemporalExecutionError> {
     let frame_bytes = checked_pixel_count(demand.input_roi().region())
         .and_then(|pixels| pixels.checked_mul(std::mem::size_of::<[f32; 4]>()))
@@ -42,11 +43,15 @@ pub(super) fn temporal_scalar_required_bytes(
                     EffectTemporalExecutionError::UnsupportedGraphNode { node_id, kind: "missing" },
                 )?;
                 match &node.kind {
-                    EffectGraphNodeKind::CustomSource { .. } => {
-                        return Err(EffectTemporalExecutionError::UnsupportedGraphNode {
-                            node_id,
-                            kind: "custom_source",
-                        })
+                    EffectGraphNodeKind::CustomSource { op, .. } => {
+                        working.reserve_frame()?;
+                        processor_charge = crate::processor_residency::frame_processor_charge(
+                            op,
+                            demand.input_roi().region().width(),
+                            demand.input_roi().region().height(),
+                            parallelism,
+                        )
+                        .map_err(EffectTemporalExecutionError::CustomProcessor)?;
                     }
                     EffectGraphNodeKind::Source => {
                         return Err(EffectTemporalExecutionError::InvalidGraphLiveness {
@@ -77,6 +82,7 @@ pub(super) fn temporal_scalar_required_bytes(
                                 op,
                                 demand.input_roi().region().width(),
                                 demand.input_roi().region().height(),
+                                parallelism,
                             )
                             .map_err(EffectTemporalExecutionError::CustomProcessor)?;
                         }
@@ -207,6 +213,7 @@ pub(super) fn plan_temporal_tiles(
     tile_budget: usize,
     total_budget: usize,
     mask_rasters: &HashMap<usize, Arc<PreparedMaskRasterSet>>,
+    parallelism: std::num::NonZeroUsize,
 ) -> Result<Vec<EffectPixelRoi>, EffectTemporalExecutionError> {
     let mut pending = vec![output_roi];
     let mut tiles = Vec::new();
@@ -227,7 +234,8 @@ pub(super) fn plan_temporal_tiles(
             tile_request.frame_extent,
             tile_request.output_roi,
         )?;
-        let required = temporal_scalar_required_bytes(temporal_program, &demand, mask_rasters)?;
+        let required =
+            temporal_scalar_required_bytes(temporal_program, &demand, mask_rasters, parallelism)?;
         if required.required_bytes <= tile_budget {
             tiles.push(candidate);
             if tiles.len() > MAX_TEMPORAL_SCALAR_TILES {

@@ -471,6 +471,7 @@ impl AppState {
                     self.consume_authoring_commit_with_audio_policy(
                         commit,
                         AuthoringAudioPolicy::HostOutputFaderRetained,
+                        Instant::now,
                     )
                     .inspect_err(|error| {
                         tracing::error!(
@@ -544,19 +545,23 @@ impl AppState {
         self.consume_authoring_commit_with_audio_policy(
             commit,
             AuthoringAudioPolicy::ReconcileAudibleClosure,
+            Instant::now,
         )
     }
 
     /// The captured native renderer installs this transaction on its existing
     /// serial handoff queue. Generic PCM replacement would retire that owner
     /// before the accepted native proposal can reach it.
+    /// The Playback poll owns the observation time for the author receipt.
     pub(super) fn consume_native_audio_authoring_commit(
         &mut self,
         commit: mondrian_editor_state::AuthoringCommit,
+        observed_at: Instant,
     ) -> mondrian_core::Result<()> {
         self.consume_authoring_commit_with_audio_policy(
             commit,
             AuthoringAudioPolicy::NativeParameterHandoff,
+            || observed_at,
         )
     }
 
@@ -564,6 +569,7 @@ impl AppState {
         &mut self,
         commit: mondrian_editor_state::AuthoringCommit,
         audio_policy: AuthoringAudioPolicy,
+        clock: impl FnOnce() -> Instant,
     ) -> mondrian_core::Result<()> {
         if !commit.undo_retained {
             self.set_status_hint(AppMessage::new("status-history-retired"), true);
@@ -579,7 +585,7 @@ impl AppState {
         }
         self.synchronize_audio_idle_warmup_binding();
         self.reconcile_timeline_targeting();
-        let playback_result = self.synchronize_playback_authoring_binding();
+        let playback_result = self.synchronize_playback_authoring_binding_at(clock());
         if matches!(audio_policy, AuthoringAudioPolicy::ReconcileAudibleClosure) {
             self.reconcile_audio_after_authoring_commit();
         }

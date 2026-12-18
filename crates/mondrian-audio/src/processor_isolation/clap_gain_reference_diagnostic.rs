@@ -158,41 +158,41 @@ fn direct_pcm(
     for block in 0..1024 {
         output.fill(f32::NAN);
         output_events.clear();
-        let input_audio = input_ports.with_input_buffers([AudioPortBuffer {
-            latency: 0,
-            channels: AudioPortBufferType::f32_input_only([InputChannel::variable(&mut input)]),
-        }]);
-        let mut output_audio = output_ports.with_output_buffers([AudioPortBuffer {
-            latency: 0,
-            channels: AudioPortBufferType::f32_output_only([&mut output[..]]),
-        }]);
-        let send = match phase {
-            ParameterPhase::ProcessEveryBlock => true,
-            ParameterPhase::ProcessOnce => block == 0,
-            ParameterPhase::InactiveMainFlush => false,
-        };
-        let input_events = if host_db.is_some() && send {
-            InputEvents::from_buffer(&events)
-        } else {
-            InputEvents::empty()
-        };
         {
-            let _audio_role = shared.enter_audio_thread();
-            processor
-                .ensure_processing_started()
-                .unwrap()
-                .process(
-                    &input_audio,
-                    &mut output_audio,
-                    &input_events,
-                    &mut output_events.as_output(),
-                    None,
-                    None,
-                )
-                .unwrap();
+            let input_audio = input_ports.with_input_buffers([AudioPortBuffer {
+                latency: 0,
+                channels: AudioPortBufferType::f32_input_only([InputChannel::variable(&mut input)]),
+            }]);
+            let mut output_audio = output_ports.with_output_buffers([AudioPortBuffer {
+                latency: 0,
+                channels: AudioPortBufferType::f32_output_only([&mut output[..]]),
+            }]);
+            let send = match phase {
+                ParameterPhase::ProcessEveryBlock => true,
+                ParameterPhase::ProcessOnce => block == 0,
+                ParameterPhase::InactiveMainFlush => false,
+            };
+            let input_events = if host_db.is_some() && send {
+                InputEvents::from_buffer(&events)
+            } else {
+                InputEvents::empty()
+            };
+            {
+                let _audio_role = shared.enter_audio_thread();
+                processor
+                    .ensure_processing_started()
+                    .unwrap()
+                    .process(
+                        &input_audio,
+                        &mut output_audio,
+                        &input_events,
+                        &mut output_events.as_output(),
+                        None,
+                        None,
+                    )
+                    .unwrap();
+            }
         }
-        drop(output_audio);
-        drop(input_audio);
         assert!(output_events.len() <= 64);
         assert!(output.iter().all(|v| v.is_finite()));
         pcm.extend_from_slice(&output);

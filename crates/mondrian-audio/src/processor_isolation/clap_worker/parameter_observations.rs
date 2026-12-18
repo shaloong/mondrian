@@ -35,7 +35,7 @@ impl ParameterSignature {
         info.flags.bits() & !ParamInfoFlags::all().bits() == 0 && *self == signature(info)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     pub(super) const fn id(self) -> u32 {
         self.id
     }
@@ -143,6 +143,57 @@ fn output_fact(
 }
 
 impl ClapWorker {
+    /// Compare actual parameter facts across a stopped reconfiguration. The
+    /// pre-deactivate observation substitutes explicitly requested constants;
+    /// every native-owned writable lane must retain its actual value. Display
+    /// metadata participates so a changed presentation stays in the author queue.
+    pub(super) fn restart_parameter_facts(
+        &mut self,
+        constants: Option<&[Option<f64>]>,
+    ) -> Option<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        let handle = self.instance.plugin_handle();
+        let params = handle.get_extension::<PluginParams>();
+        let count = params.as_ref().map_or(0, |params| params.count(&handle));
+        if count as usize != self.expected_parameters.len() {
+            return None;
+        }
+        let mut facts = Sha256::new();
+        facts.update(count.to_le_bytes());
+        if let Some(params) = params {
+            for ordinal in 0..count {
+                let mut buffer = ParamInfoBuffer::new();
+                let info = params.get_info(&handle, ordinal, &mut buffer)?;
+                if info.flags.bits() & !ParamInfoFlags::all().bits() != 0 {
+                    return None;
+                }
+                facts.update(info.id.get().to_le_bytes());
+                facts.update(info.flags.bits().to_le_bytes());
+                for field in [info.name, info.module] {
+                    facts.update((field.len() as u64).to_le_bytes());
+                    facts.update(field);
+                }
+                for value in [info.min_value, info.max_value, info.default_value] {
+                    facts.update(value.to_bits().to_le_bytes());
+                }
+                if !info.flags.contains(ParamInfoFlags::IS_READONLY) {
+                    let constant = constants.and_then(|constants| {
+                        self.parameter_lanes
+                            .iter()
+                            .zip(constants)
+                            .find(|(lane, _)| lane.id == info.id)
+                            .and_then(|(_, constant)| *constant)
+                    });
+                    let value = constant.or_else(|| params.get_value(&handle, info.id));
+                    let bits =
+                        author_value_bits(value, info.min_value, info.max_value, info.flags)?;
+                    facts.update(bits.to_le_bytes());
+                }
+            }
+        }
+        Some(facts.finalize().into())
+    }
+
     /// Full main owner after the same DSP role joined. Every requested scan is
     /// actually executed; its flags/revision remain attached to the result.
     pub(super) fn prepare_parameter_observations(

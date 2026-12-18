@@ -81,16 +81,19 @@ pub(super) fn geometry() {
             active: true,
         }],
     };
-    let (result, operations) = measure(|| buffers::caller_buffers(bounds, &layout, 5, 48000.0));
+    let (result, operations) =
+        measure(|| buffers::caller_buffers(bounds, &layout.inputs, &layout.outputs, 5, 48000.0));
     resource(result, Refusal::BlockFrames);
     assert_eq!(operations, 0);
     layout.inputs[0].channel_count = 3;
-    let (result, operations) = measure(|| buffers::caller_buffers(bounds, &layout, 4, 48000.0));
+    let (result, operations) =
+        measure(|| buffers::caller_buffers(bounds, &layout.inputs, &layout.outputs, 4, 48000.0));
     resource(result, Refusal::ChannelCount);
     assert_eq!(operations, 0);
     layout.inputs[0].channel_count = 2;
     let total = Bounds::new(2, 2, 3, 4).unwrap();
-    let (result, operations) = measure(|| buffers::caller_buffers(total, &layout, 4, 48000.0));
+    let (result, operations) =
+        measure(|| buffers::caller_buffers(total, &layout.inputs, &layout.outputs, 4, 48000.0));
     resource(result, Refusal::TotalChannels);
     assert_eq!(operations, 0);
     let (result, operations) = measure(|| {

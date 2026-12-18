@@ -17,19 +17,28 @@ pulp.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
+blake3.workspace = true
 base64.workspace = true
 tempfile.workspace = true
 memmap2.workspace = true
 bytemuck.workspace = true
+arrayvec = "0.7"
 uuid.workspace = true
 clap-sys.workspace = true
 clack-host.workspace = true
-clack-extensions.workspace = true
+clack-extensions = { workspace = true, features = ["configurable-audio-ports", "state-context", "surround"] }
 vst3-host.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # Actual pthread identity for the scoped CLAP audio role; already used by the workspace.
 libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Bound autoreleased foreign objects across native load, main service and unload.
+objc2 = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Security", "Win32_System_IO", "Win32_System_Pipes"] }
 
 [dev-dependencies]
 crossbeam-queue.workspace = true
@@ -42,7 +51,7 @@ clack-extensions = { workspace = true, features = ["clack-plugin", "note-ports",
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Observe the real foreign GUI through its public X11 server, not host internals.
-xcb = "1.7"
+xcb = { version = "1.7", features = ["xtest"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 # Joint native-owner closure tests use the real Media retirement worker.

@@ -187,6 +187,7 @@ mod ordered_prefix_contracts {
             enumeration: false,
             read_only: false,
             hidden: false,
+            per_note_modulation: false,
         }
     }
     fn value(owner: &mut ClapOutputEvents, value: f64) {

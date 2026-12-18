@@ -19,9 +19,9 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::slice;
 
-const PROTOCOL_MAGIC: [u8; 8] = *b"MDPDMX05";
-const REQUEST_MAGIC: [u8; 8] = *b"MDPDMXR5";
-pub(super) const PROTOCOL_VERSION: u32 = 5;
+const PROTOCOL_MAGIC: [u8; 8] = *b"MDPDMX06";
+const REQUEST_MAGIC: [u8; 8] = *b"MDPDMXR6";
+pub(super) const PROTOCOL_VERSION: u32 = 6;
 const BUILD_IDENTITY: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
 
 const MESSAGE_OPEN_PHASE: u8 = 1;
@@ -31,6 +31,7 @@ const MESSAGE_PACKET: u8 = 4;
 const MESSAGE_END: u8 = 5;
 const MESSAGE_CLOSED: u8 = 6;
 const MESSAGE_ERROR: u8 = 7;
+const MESSAGE_INPUT_RELEASED: u8 = 8;
 
 const OPEN_PHASE_INPUT_OPEN: u8 = 1;
 const OPEN_PHASE_STREAM_INFO: u8 = 2;
@@ -38,6 +39,8 @@ const OPEN_PHASE_STREAM_INFO: u8 = 2;
 const COMMAND_SEEK: u8 = 1;
 const COMMAND_READ: u8 = 2;
 const COMMAND_CLOSE: u8 = 3;
+const COMMAND_RELEASE_INPUT: u8 = 4;
+const COMMAND_REOPEN: u8 = 5;
 
 const MAX_CODEC_NAME_BYTES: usize = 128;
 const MAX_EXTRADATA_BYTES: usize = 16 * 1024 * 1024;
@@ -76,6 +79,12 @@ pub(super) enum DemuxWorkerCommand {
     Read {
         command_id: u64,
     },
+    ReleaseInput {
+        command_id: u64,
+    },
+    Reopen {
+        command_id: u64,
+    },
     Close {
         command_id: u64,
     },
@@ -86,6 +95,8 @@ impl DemuxWorkerCommand {
         match self {
             Self::Seek { command_id, .. }
             | Self::Read { command_id }
+            | Self::ReleaseInput { command_id }
+            | Self::Reopen { command_id }
             | Self::Close { command_id } => command_id,
         }
     }
@@ -97,6 +108,7 @@ pub(super) enum DemuxProtocolMessage {
     SeekComplete { command_id: u64, error_code: i32 },
     Packet(DemuxPacket),
     End { command_id: u64 },
+    InputReleased { command_id: u64 },
     Closed { command_id: u64 },
     Error { command_id: u64, message: String },
 }
@@ -315,28 +327,27 @@ pub(super) fn write_worker_command(
     writer: &mut impl Write,
     command: DemuxWorkerCommand,
 ) -> io::Result<()> {
-    match command {
-        DemuxWorkerCommand::Seek { command_id, min_ts, target_ts, max_ts, flags } => {
-            validate_command_id(command_id)?;
+    let command_id = command.command_id();
+    validate_command_id(command_id)?;
+    let tag = match command {
+        DemuxWorkerCommand::Seek { min_ts, target_ts, max_ts, flags, .. } => {
             validate_seek_command(min_ts, target_ts, max_ts, flags)?;
-            writer.write_all(&[COMMAND_SEEK])?;
-            write_u64(writer, command_id)?;
-            write_i64(writer, min_ts)?;
-            write_i64(writer, target_ts)?;
-            write_i64(writer, max_ts)?;
-            write_i32(writer, flags)
+            COMMAND_SEEK
         }
-        DemuxWorkerCommand::Read { command_id } => {
-            validate_command_id(command_id)?;
-            writer.write_all(&[COMMAND_READ])?;
-            write_u64(writer, command_id)
-        }
-        DemuxWorkerCommand::Close { command_id } => {
-            validate_command_id(command_id)?;
-            writer.write_all(&[COMMAND_CLOSE])?;
-            write_u64(writer, command_id)
-        }
+        DemuxWorkerCommand::Read { .. } => COMMAND_READ,
+        DemuxWorkerCommand::ReleaseInput { .. } => COMMAND_RELEASE_INPUT,
+        DemuxWorkerCommand::Reopen { .. } => COMMAND_REOPEN,
+        DemuxWorkerCommand::Close { .. } => COMMAND_CLOSE,
+    };
+    writer.write_all(&[tag])?;
+    write_u64(writer, command_id)?;
+    if let DemuxWorkerCommand::Seek { min_ts, target_ts, max_ts, flags, .. } = command {
+        write_i64(writer, min_ts)?;
+        write_i64(writer, target_ts)?;
+        write_i64(writer, max_ts)?;
+        write_i32(writer, flags)?;
     }
+    Ok(())
 }
 
 pub(super) fn read_worker_command(reader: &mut impl Read) -> io::Result<DemuxWorkerCommand> {
@@ -354,6 +365,8 @@ pub(super) fn read_worker_command(reader: &mut impl Read) -> io::Result<DemuxWor
             Ok(DemuxWorkerCommand::Seek { command_id, min_ts, target_ts, max_ts, flags })
         }
         COMMAND_READ => Ok(DemuxWorkerCommand::Read { command_id }),
+        COMMAND_RELEASE_INPUT => Ok(DemuxWorkerCommand::ReleaseInput { command_id }),
+        COMMAND_REOPEN => Ok(DemuxWorkerCommand::Reopen { command_id }),
         COMMAND_CLOSE => Ok(DemuxWorkerCommand::Close { command_id }),
         other => Err(invalid_data(format!(
             "unknown Preview demux worker command {other}"
@@ -496,14 +509,43 @@ pub(super) fn write_packet_message(
     packet: &ffmpeg::Packet,
 ) -> io::Result<()> {
     validate_command_id(command_id)?;
+    // SAFETY: Packet owns a live AVPacket for this borrow.
+    let raw = unsafe { &*packet.as_ptr() };
+    if raw.flags & ffmpeg::ffi::AV_PKT_FLAG_TRUSTED != 0 {
+        return Err(invalid_data(
+            "process-local AV_PKT_FLAG_TRUSTED packet cannot cross the demux boundary",
+        ));
+    }
+    let bytes = packet.data().unwrap_or_default();
+    if bytes.len() > MAX_PACKET_BYTES {
+        return Err(invalid_data(
+            "compressed packet exceeds Preview demux limit",
+        ));
+    }
+    let side_data = copy_side_data(raw.side_data, raw.side_data_elems)?;
     writer.write_all(&[MESSAGE_PACKET])?;
     write_u64(writer, command_id)?;
-    WirePacket::from_ffmpeg(packet)?.write_to(writer)
+    write_i64(writer, raw.pts)?;
+    write_i64(writer, raw.dts)?;
+    write_i32(writer, raw.stream_index)?;
+    write_i32(writer, raw.flags)?;
+    write_i64(writer, raw.duration)?;
+    write_i64(writer, raw.pos)?;
+    write_i32(writer, raw.time_base.num)?;
+    write_i32(writer, raw.time_base.den)?;
+    write_side_data(writer, &side_data)?;
+    write_bounded_bytes(writer, bytes, MAX_PACKET_BYTES, "compressed packet")
 }
 
 pub(super) fn write_end_message(writer: &mut impl Write, command_id: u64) -> io::Result<()> {
     validate_command_id(command_id)?;
     writer.write_all(&[MESSAGE_END])?;
+    write_u64(writer, command_id)
+}
+
+pub(super) fn write_input_released(writer: &mut impl Write, command_id: u64) -> io::Result<()> {
+    validate_command_id(command_id)?;
+    writer.write_all(&[MESSAGE_INPUT_RELEASED])?;
     write_u64(writer, command_id)
 }
 
@@ -589,6 +631,11 @@ pub(super) fn read_message(reader: &mut impl Read) -> io::Result<DemuxProtocolMe
             let command_id = read_u64(reader)?;
             validate_command_id(command_id)?;
             Ok(DemuxProtocolMessage::End { command_id })
+        }
+        MESSAGE_INPUT_RELEASED => {
+            let command_id = read_u64(reader)?;
+            validate_command_id(command_id)?;
+            Ok(DemuxProtocolMessage::InputReleased { command_id })
         }
         MESSAGE_CLOSED => {
             let command_id = read_u64(reader)?;
@@ -911,33 +958,6 @@ impl WireCodecParameters {
 }
 
 impl WirePacket {
-    fn from_ffmpeg(packet: &ffmpeg::Packet) -> io::Result<Self> {
-        // SAFETY: Packet owns a live AVPacket for this borrow.
-        let raw = unsafe { &*packet.as_ptr() };
-        if raw.flags & ffmpeg::ffi::AV_PKT_FLAG_TRUSTED != 0 {
-            return Err(invalid_data(
-                "process-local AV_PKT_FLAG_TRUSTED packet cannot cross the demux boundary",
-            ));
-        }
-        let bytes = packet.data().unwrap_or_default().to_vec();
-        if bytes.len() > MAX_PACKET_BYTES {
-            return Err(invalid_data(
-                "compressed packet exceeds Preview demux limit",
-            ));
-        }
-        Ok(Self {
-            pts: raw.pts,
-            dts: raw.dts,
-            stream_index: raw.stream_index,
-            flags: raw.flags,
-            duration: raw.duration,
-            position: raw.pos,
-            time_base: (raw.time_base.num, raw.time_base.den),
-            side_data: copy_side_data(raw.side_data, raw.side_data_elems)?,
-            bytes,
-        })
-    }
-
     fn into_ffmpeg(self) -> io::Result<ffmpeg::Packet> {
         if self.flags & ffmpeg::ffi::AV_PKT_FLAG_TRUSTED != 0 {
             return Err(invalid_data(
@@ -985,19 +1005,6 @@ impl WirePacket {
             )?;
         }
         Ok(packet)
-    }
-
-    fn write_to(&self, writer: &mut impl Write) -> io::Result<()> {
-        write_i64(writer, self.pts)?;
-        write_i64(writer, self.dts)?;
-        write_i32(writer, self.stream_index)?;
-        write_i32(writer, self.flags)?;
-        write_i64(writer, self.duration)?;
-        write_i64(writer, self.position)?;
-        write_i32(writer, self.time_base.0)?;
-        write_i32(writer, self.time_base.1)?;
-        write_side_data(writer, &self.side_data)?;
-        write_bounded_bytes(writer, &self.bytes, MAX_PACKET_BYTES, "compressed packet")
     }
 
     fn read_from(reader: &mut impl Read) -> io::Result<Self> {
@@ -1403,6 +1410,19 @@ mod tests {
     }
 
     #[test]
+    fn process_local_packet_is_refused_before_message_header() {
+        let mut packet = ffmpeg::Packet::copy(&[1, 2, 3]);
+        // SAFETY: packet owns the AVPacket and this is its sole mutable borrow.
+        unsafe {
+            (*packet.as_mut_ptr()).flags |= ffmpeg::ffi::AV_PKT_FLAG_TRUSTED;
+        }
+        let mut bytes = Vec::new();
+        let error = write_packet_message(&mut bytes, 7, &packet).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(bytes.is_empty());
+    }
+
+    #[test]
     fn packet_round_trip_preserves_timing_flags_payload_and_side_data() {
         let mut packet = ffmpeg::Packet::copy(&[1, 2, 3, 4, 5]);
         packet.set_pts(Some(101));
@@ -1492,7 +1512,9 @@ mod tests {
                 flags: ffmpeg::ffi::AVSEEK_FLAG_BACKWARD,
             },
             DemuxWorkerCommand::Read { command_id: 2 },
-            DemuxWorkerCommand::Close { command_id: 3 },
+            DemuxWorkerCommand::ReleaseInput { command_id: 3 },
+            DemuxWorkerCommand::Reopen { command_id: 4 },
+            DemuxWorkerCommand::Close { command_id: 5 },
         ];
         let mut bytes = Vec::new();
         for command in commands {

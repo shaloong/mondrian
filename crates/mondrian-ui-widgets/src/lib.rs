@@ -87,6 +87,7 @@ pub use slider::Slider;
 pub use text_input::{
     MultilineTextInput, TabBehavior, TextInput, TextInputChangeAction, TextInputCommitAction,
 };
+pub use text_metrics::measure_viewer_overlay_text;
 pub use timeline_view::{
     TimelineAssetDrop, TimelineAssetDropAction, TimelineClip, TimelineClipAction, TimelineClipKind,
     TimelineClipMove, TimelineClipMoveAction, TimelineClipRef, TimelineClipSelectionMode,
@@ -106,7 +107,7 @@ pub use video_scopes_surface::{
     VideoScopesLayout, VideoScopesSettings, VideoScopesSurface, VideoScopesTextureSet,
 };
 pub use viewer_surface::{
-    ViewerCanvasBackground, ViewerClipTransform, ViewerClipTransformAction,
+    ViewerCanvasBackground, ViewerCanvasOverlay, ViewerClipTransform, ViewerClipTransformAction,
     ViewerClipTransformEdit, ViewerComparisonLayout, ViewerComparisonReference, ViewerControl,
     ViewerControlAction, ViewerExternalTextureFrame, ViewerExternalTexturePresentation,
     ViewerFrameContent, ViewerFrameImage, ViewerPowerWindow, ViewerPowerWindowAction,

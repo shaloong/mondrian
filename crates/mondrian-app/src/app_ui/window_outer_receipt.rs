@@ -1322,6 +1322,16 @@ mod tests {
             ),
             (
                 "host_shutdown",
+                "/auxiliary/clap_port_preset_query_joined",
+                json!(false),
+            ),
+            (
+                "host_shutdown",
+                "/auxiliary/native_audio_discovery_joined",
+                json!(false),
+            ),
+            (
+                "host_shutdown",
                 "/auxiliary/waveform/worker_owner_abandonments",
                 json!(1),
             ),

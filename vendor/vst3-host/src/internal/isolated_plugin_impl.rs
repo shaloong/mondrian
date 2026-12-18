@@ -11,7 +11,6 @@ use crate::{
     plugin::{PluginInfo, PluginInternal, StateContext},
     process_isolation::{HostCommand, HostResponse, PluginHostProcess},
 };
-use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -50,10 +49,6 @@ pub struct IsolatedPluginImpl {
     /// MIDI the plugin has emitted across the boundary, buffered for the host to poll
     /// (mirrors PluginImpl::output_midi). Capped to bound growth if never read.
     output_events: Mutex<Vec<PluginEvent>>,
-    /// Explicit helper-binary path override (re-used when respawning after a crash).
-    helper_path: Option<PathBuf>,
-    /// Per-command IPC response timeout (re-used when respawning after a crash).
-    response_timeout: Duration,
     /// When true, a crashed/hung helper is transparently respawned+reloaded and the command
     /// retried (on the control plane only — never on the audio-thread `process()` path).
     auto_recover: bool,
@@ -87,8 +82,6 @@ impl IsolatedPluginImpl {
         time_sig_numerator: i32,
         time_sig_denominator: i32,
         output_channels: usize,
-        helper_path: Option<PathBuf>,
-        response_timeout: Duration,
         auto_recover: bool,
         auto_recover_max_retries: u32,
     ) -> Self {
@@ -107,8 +100,6 @@ impl IsolatedPluginImpl {
             editor_size: None,
             output_channels,
             output_events: Mutex::new(Vec::new()),
-            helper_path,
-            response_timeout,
             auto_recover,
             auto_recover_max_retries,
             recovery_count: std::sync::atomic::AtomicU64::new(0),
@@ -617,12 +608,25 @@ impl PluginInternal for IsolatedPluginImpl {
         channel: i16,
     ) -> Result<Vec<crate::midi::NoteExpressionInfo>> {
         match self.send_command(HostCommand::NoteExpressions { bus, channel })? {
-            HostResponse::NoteExpressions { expressions } => Ok(expressions),
+            HostResponse::NoteExpressions { expressions } => {
+                crate::midi::validate_note_expression_rows(&expressions)?;
+                Ok(expressions)
+            }
             HostResponse::Error { message } => {
                 Err(Error::Other(format!("NoteExpressions: {message}")))
             }
             _ => Err(Error::Other(
                 "NoteExpressions: unexpected response".to_string(),
+            )),
+        }
+    }
+
+    fn note_expression_revision(&self) -> Result<Option<u64>> {
+        match self.send_command(HostCommand::NoteExpressionRevision)? {
+            HostResponse::NoteExpressionRevision { revision } => Ok(revision),
+            HostResponse::Error { message } => Err(Error::Other(message)),
+            _ => Err(Error::Other(
+                "NoteExpressionRevision: unexpected response".into(),
             )),
         }
     }
@@ -1064,7 +1068,8 @@ impl IsolatedPluginImpl {
             .map_err(|e| Error::Other(format!("Failed to lock process: {}", e)))?;
 
         // Spawn a fresh helper and reload the plugin from the original path + settings.
-        let mut fresh = PluginHostProcess::new(self.helper_path.clone(), self.response_timeout)
+        let mut fresh = process
+            .spawn_replacement()
             .map_err(|e| Error::ProcessError(format!("Failed to respawn helper: {e}")))?;
         match fresh.send_command(HostCommand::LoadPlugin {
             path: self.info.path.display().to_string(),
@@ -1118,7 +1123,7 @@ unsafe impl Send for IsolatedPluginImpl {}
 mod tests {
     use super::*;
     use std::io::Write as _;
-    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
 
     /// Response deadline for the fake helper below.
     ///
@@ -1165,8 +1170,6 @@ mod tests {
             )
             .expect("write script");
             drop(f);
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod");
             Self { dir, script, log }
         }
 
@@ -1186,8 +1189,9 @@ mod tests {
     }
 
     fn isolated(fake: &FakeHelper) -> IsolatedPluginImpl {
-        let process = PluginHostProcess::new(Some(fake.script.clone()), FAKE_HELPER_TIMEOUT)
-            .expect("spawn fake helper");
+        let process =
+            PluginHostProcess::spawn_shell_fixture(fake.script.clone(), FAKE_HELPER_TIMEOUT)
+                .expect("spawn fake helper");
         let info = PluginInfo {
             path: PathBuf::from("/tmp/fake.vst3"),
             name: "n".to_string(),
@@ -1201,20 +1205,7 @@ mod tests {
             has_midi_output: false,
             has_gui: false,
         };
-        IsolatedPluginImpl::new(
-            process,
-            info,
-            44100.0,
-            512,
-            120.0,
-            4,
-            4,
-            2,
-            Some(fake.script.clone()),
-            FAKE_HELPER_TIMEOUT,
-            false,
-            0,
-        )
+        IsolatedPluginImpl::new(process, info, 44100.0, 512, 120.0, 4, 4, 2, false, 0)
     }
 
     #[test]

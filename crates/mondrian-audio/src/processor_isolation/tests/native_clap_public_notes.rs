@@ -1,7 +1,8 @@
 //! Canonical authored Score through public Runtime, installed owner and Product IPC.
-//! Explicit owned PCM-input fixture; this does not qualify zero-input instruments.
-#![cfg(windows)]
+//! Owned PCM-input and fixed zero-input NoteGate classes.
 
+use super::super::supervisor::RetainedWorkerExits;
+use super::native_runtime_owner::{owner, Cursors};
 use super::*;
 use crate::{
     AudioContinuityEpoch, AudioDecodedSource, AudioMediaResolver, AudioProgramRuntime,
@@ -17,23 +18,18 @@ use mondrian_timeline::audio::{AudioNote, AudioNoteLane, AudioNoteTarget};
 use mondrian_timeline::{Clip, Sequence};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const FIXTURE_PATH: &str = "E:/codex-artifact-storage/mondrian-3349-plugin-host-sprint/clap-note-gate-build-target-r2/debug/mondrian_clap_note_gate_fixture.dll";
-const FIXTURE_SHA: &str = "B239C594F9547EE3A9F3FA107622A6FE663AAF73425E11248BDB1E0A0F32AF1D";
-
-fn fixture() -> PathBuf {
+pub(super) fn note_gate_fixture() -> PathBuf {
     let path = PathBuf::from(
-        std::env::var_os("MONDRIAN_INTERNAL_NOTE_GATE_DLL")
-            .expect("explicit original B239 owned DLL env"),
+        std::env::var_os("MONDRIAN_CLAP_NOTE_GATE_TEST_PLUGIN")
+            .expect("explicit owned NoteGate library"),
     );
-    assert!(path.is_absolute());
-    assert_eq!(
-        std::fs::canonicalize(&path).unwrap(),
-        std::fs::canonicalize(FIXTURE_PATH).unwrap()
-    );
-    assert_eq!(std::fs::metadata(&path).unwrap().len(), 214_528);
+    assert!(path.is_absolute() && path.is_file());
+    let expected = std::env::var("MONDRIAN_CLAP_NOTE_GATE_TEST_PLUGIN_SHA256")
+        .expect("fingerprint of the separately built NoteGate library");
+    assert!(expected.len() == 64 && expected.bytes().all(|byte| byte.is_ascii_hexdigit()));
     let fingerprint = super::super::clap_discovery::fingerprint_clap_binary(&path).unwrap();
-    let hash: String = fingerprint.iter().map(|byte| format!("{byte:02X}")).collect();
-    assert_eq!(hash, FIXTURE_SHA);
+    let hash: String = fingerprint.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(hash, expected.to_ascii_lowercase());
     path
 }
 
@@ -126,6 +122,11 @@ fn authored(
                 key: 60,
                 on_velocity,
                 off_velocity,
+                initial_pressure: None,
+                pressure_points: None,
+                initial_tuning: None,
+                parameter_modulations: None,
+                tuning_points: None,
             }]),
         });
     }
@@ -146,7 +147,7 @@ fn accept_actual_gain_outputs(
     };
     let count = proposal.callbacks().len();
     assert!(count > 0);
-    // B239 emits two real Gain Values around each NoteEnd. These already equal
+    // NoteGate emits two real Gain Values around each NoteEnd. These already equal
     // the canonical constant; verify every callback rather than discarding one.
     for callback in proposal.callbacks() {
         match callback {
@@ -213,7 +214,7 @@ fn accept_actual_gain_outputs(
 }
 
 #[test]
-#[ignore = "requires pinned B239 DLL and fresh normal Product helper; canonical public Note gate"]
+#[ignore = "requires current normal Product and owned NoteGate library"]
 fn installed_clap_canonical_public_notes_produce_literal_pcm_across_partitions() {
     let helper = PathBuf::from(
         std::env::var_os("MONDRIAN_CLAP_TEST_HELPER")
@@ -221,12 +222,14 @@ fn installed_clap_canonical_public_notes_produce_literal_pcm_across_partitions()
     );
     assert!(helper.is_absolute());
     assert!(std::fs::metadata(&helper).unwrap().is_file());
-    let dll = fixture();
+    let library = note_gate_fixture();
     let catalog = Arc::new(
-        DiscoveredClapAudioProcessorSpecResolver::discover(helper, [dll])
+        DiscoveredClapAudioProcessorSpecResolver::discover(helper, [library.clone()])
             .expect("real Product descriptor discovery"),
     );
-    let processors = IsolatedAudioProcessorResolver::new(catalog.clone());
+    let exits = RetainedWorkerExits::default();
+    let mut processors = IsolatedAudioProcessorResolver::new(catalog.clone());
+    processors.retained_create_test_hook = Some(exits.hook());
     // Independent literal dyadics from native Gate: port0 weight1/32,
     // port1 weight1/8, gain1/2, input1, four-sample linear release.
     // Native IDs are intentionally absent from the oracle and input: canonical
@@ -293,6 +296,7 @@ fn installed_clap_canonical_public_notes_produce_literal_pcm_across_partitions()
                     start_sample: 0,
                 })
                 .expect("installed confirmed cold origin zero");
+            let object = runtime.observe_native_owner_object(owner(&runtime)).unwrap();
             let mut rendered = Vec::new();
             let mut start = 0_usize;
             let mut parameter_outputs = 0_usize;
@@ -314,14 +318,23 @@ fn installed_clap_canonical_public_notes_produce_literal_pcm_across_partitions()
                     accept_actual_gain_outputs(&mut runtime, &mut sequence, &source);
             }
             assert_eq!(start, expected.len());
-            assert_eq!(rendered, expected, "rate={rate}, partition={partition:?}");
+            assert_eq!(
+                rendered.as_slice(),
+                &expected[..],
+                "rate={rate}, partition={partition:?}"
+            );
             assert_eq!(
                 parameter_outputs, 4,
                 "two genuine Gain outputs around each actual End"
             );
             assert!(reads.load(Ordering::SeqCst) > 0);
+            assert_eq!(
+                runtime.observe_native_owner_object(owner(&runtime)).unwrap(),
+                object
+            );
             drop(runtime);
-            fixture(); // Recheck the original actual DLL after native retirement.
+            exits.take(object.process_id().get()).assert_exit_zero();
+            assert_eq!(note_gate_fixture(), library);
         }
     }
 }
@@ -341,82 +354,9 @@ impl AudioMediaResolver for ZeroInputNoMedia {
     }
 }
 
-fn zero_input_fixture() -> PathBuf {
-    let path = PathBuf::from(
-        std::env::var_os("MONDRIAN_ZERO_INPUT_NOTE_GATE_DLL")
-            .expect("separately retained zero-input fixture DLL"),
-    );
-    assert!(path.is_absolute());
-    let expected = std::env::var("MONDRIAN_ZERO_INPUT_NOTE_GATE_DLL_SHA256")
-        .expect("explicit separately produced fixture SHA256");
-    assert!(expected.len() == 64 && expected.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    let actual = super::super::clap_discovery::fingerprint_clap_binary(&path)
-        .expect("current real zero-input fixture fingerprint");
-    let actual: String = actual.iter().map(|byte| format!("{byte:02x}")).collect();
-    assert_eq!(actual, expected.to_ascii_lowercase());
-    path
-}
-
-#[derive(Default)]
-struct ZeroInputCursors {
-    sessions: Vec<crate::AudioSessionCursorEvidence>,
-    processors: Vec<crate::AudioProcessorCursorEvidence>,
-}
-impl crate::AudioContinuityEvidenceVisitor for ZeroInputCursors {
-    fn session(
-        &mut self,
-        evidence: crate::AudioSessionCursorEvidence,
-    ) -> Result<(), crate::AudioExecutionError> {
-        self.sessions.push(evidence);
-        Ok(())
-    }
-    fn processor(
-        &mut self,
-        evidence: crate::AudioProcessorCursorEvidence,
-    ) -> Result<(), crate::AudioExecutionError> {
-        self.processors.push(evidence);
-        Ok(())
-    }
-}
-fn zero_input_owner(runtime: &AudioProgramRuntime) -> crate::AudioNativeProcessorOwnerLease {
-    let mut cursors = ZeroInputCursors::default();
-    runtime.visit_continuity_evidence(&mut cursors).unwrap();
-    assert_eq!((cursors.sessions.len(), cursors.processors.len()), (1, 1));
-    let processor = cursors.processors[0];
-    let epoch = match processor.state {
-        crate::AudioProcessorCursorState::Unentered => None,
-        crate::AudioProcessorCursorState::Active { epoch, .. } => Some(epoch),
-        _ => panic!("zero-input Note occurrence has no current native owner"),
-    };
-    runtime
-        .native_owner_lease(crate::AudioNativeProcessorAddress {
-            root: cursors.sessions[0].identity,
-            local: processor.identity,
-            occurrence: processor.occurrence,
-            epoch,
-        })
-        .expect("lease issued by this actual installed Runtime")
-}
-
 #[test]
-#[ignore = "requires separately pinned zero-input NoteGate DLL and fresh normal Product helper"]
+#[ignore = "requires current normal Product and owned NoteGate library"]
 fn installed_clap_zero_input_public_notes_produce_literal_pcm_without_media() {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, WaitForSingleObject,
-    };
-
-    let helper = PathBuf::from(
-        std::env::var_os("MONDRIAN_CLAP_TEST_HELPER")
-            .expect("fresh normal Product bound by external producer/owner gate"),
-    );
-    assert!(helper.is_absolute() && std::fs::metadata(&helper).unwrap().is_file());
-    let dll = zero_input_fixture();
-    let catalog = Arc::new(
-        DiscoveredClapAudioProcessorSpecResolver::discover(helper, [dll.clone()])
-            .expect("actual Product discovers the fixed zero-input native definition"),
-    );
-    let processors = IsolatedAudioProcessorResolver::new(catalog.clone());
     // Same independent literal note weights/release as the original public
     // gate, now with the fixture's own carrier1 and NO media Clip/source.
     // Do not call Gate or calculate expected PCM from the native implementation.
@@ -436,13 +376,108 @@ fn installed_clap_zero_input_public_notes_produce_literal_pcm_without_media() {
         1.0 / 64.0,
         0.0,
     ];
+    verify_zero_input_note_gate(
+        "org.mondrian.fixture.note-gate.zero-input",
+        &[(0, 5, 0.0, 0.25), (0x8000_0017, 9, 1.0, 1.0)],
+        &expected,
+        4,
+    );
+}
+
+#[test]
+#[ignore = "requires current normal Product and owned mixed-dialect NoteGate library"]
+fn installed_clap_mixed_note_dialects_keep_native_address_through_public_render() {
+    verify_zero_input_note_gate(
+        "org.mondrian.fixture.note-gate.mixed-note-inputs",
+        &[(0, 5, 1.0, 0.25), (0x8000_0017, 9, 1.0, 1.0)],
+        &[
+            0.0,
+            0.0,
+            3.0 / 32.0,
+            3.0 / 32.0,
+            3.0 / 32.0,
+            3.0 / 32.0,
+            11.0 / 128.0,
+            5.0 / 64.0,
+            9.0 / 128.0,
+            1.0 / 16.0,
+            3.0 / 64.0,
+            1.0 / 32.0,
+            1.0 / 64.0,
+            0.0,
+        ],
+        2,
+    );
+}
+
+#[test]
+#[ignore = "requires current normal Product and owned MIDI 1 NoteGate library"]
+fn installed_clap_midi1_only_instrument_outputs_pcm_and_releases_without_note_end() {
+    verify_zero_input_note_gate(
+        "org.mondrian.fixture.note-gate.midi1-input",
+        &[(0x8000_0017, 9, 1.0, 1.0)],
+        &single_note_on_native_port_one(),
+        0,
+    );
+}
+
+#[test]
+#[ignore = "requires current normal Product and owned MIDI 2 NoteGate library"]
+fn installed_clap_midi2_instrument_preserves_native_port_and_pcm() {
+    verify_zero_input_note_gate(
+        "org.mondrian.fixture.note-gate.midi2-input",
+        &[(0x8000_0017, 9, 1.0, 1.0)],
+        &single_note_on_native_port_one(),
+        0,
+    );
+}
+
+fn single_note_on_native_port_one() -> [f32; 14] {
+    [
+        0.0,
+        0.0,
+        1.0 / 16.0,
+        1.0 / 16.0,
+        1.0 / 16.0,
+        1.0 / 16.0,
+        1.0 / 16.0,
+        1.0 / 16.0,
+        1.0 / 16.0,
+        1.0 / 16.0,
+        3.0 / 64.0,
+        1.0 / 32.0,
+        1.0 / 64.0,
+        0.0,
+    ]
+}
+
+fn verify_zero_input_note_gate(
+    plugin_id: &str,
+    notes: &[(u32, i64, f64, f64)],
+    expected: &[f32; 14],
+    expected_parameter_outputs: usize,
+) {
+    let helper = PathBuf::from(
+        std::env::var_os("MONDRIAN_CLAP_TEST_HELPER")
+            .expect("fresh normal Product bound by external producer/owner gate"),
+    );
+    assert!(helper.is_absolute() && std::fs::metadata(&helper).unwrap().is_file());
+    let library = note_gate_fixture();
+    let catalog = Arc::new(
+        DiscoveredClapAudioProcessorSpecResolver::discover(helper, [library.clone()])
+            .expect("actual Product discovers the fixed zero-input native definition"),
+    );
+    let exits = RetainedWorkerExits::default();
+    let mut processors = IsolatedAudioProcessorResolver::new(catalog.clone());
+    processors.retained_create_test_hook = Some(exits.hook());
     for rate in [44_100, 48_000] {
         let render = AudioRenderContract {
             sample_rate: rate,
             channel_layout: AudioChannelLayout::Mono,
             max_block_frames: 14,
             processing_mode: AudioProcessingMode::Offline,
-            processor_session_scratch_budget_bytes: 16 * 1024 * 1024,
+            processor_session_scratch_budget_bytes:
+                AudioRenderContract::DEFAULT_PROCESSOR_SESSION_SCRATCH_BUDGET_BYTES,
             public_output_lookahead_budget_frames: 4096,
             compensation_delay_scratch_budget_bytes: 1024 * 1024,
         };
@@ -450,11 +485,7 @@ fn installed_clap_zero_input_public_notes_produce_literal_pcm_without_media() {
         state[..4].copy_from_slice(b"MNG1");
         state[4..12].copy_from_slice(&0.5_f64.to_le_bytes());
         let instance = catalog
-            .create_instance(
-                "org.mondrian.fixture.note-gate.zero-input",
-                render,
-                Some(state.clone()),
-            )
+            .create_instance(plugin_id, render, Some(state.clone()))
             .expect("real zero-input native MNG1 restore and ordinary author snapshot");
         assert!(!instance.bypassed);
         assert_eq!(
@@ -474,9 +505,7 @@ fn installed_clap_zero_input_public_notes_produce_literal_pcm_without_media() {
             .pre_fader
             .processors
             .push(instance);
-        for (port, end, on_velocity, off_velocity) in
-            [(0_u32, 5, 0.0, 0.25), (0x8000_0017, 9, 1.0, 1.0)]
-        {
+        for &(port, end, on_velocity, off_velocity) in notes {
             authored.audio_program.note_lanes.push(AudioNoteLane {
                 schema_version: 1,
                 id: AudioNoteLaneId::new(),
@@ -493,6 +522,11 @@ fn installed_clap_zero_input_public_notes_produce_literal_pcm_without_media() {
                     key: 60,
                     on_velocity,
                     off_velocity,
+                    initial_pressure: None,
+                    pressure_points: None,
+                    initial_tuning: None,
+                    parameter_modulations: None,
+                    tuning_points: None,
                 }]),
             });
         }
@@ -538,7 +572,7 @@ fn installed_clap_zero_input_public_notes_produce_literal_pcm_without_media() {
             runtime
                 .install_native_owner_bindings(&claim, &ExecutionCancellationToken::new())
                 .expect("actual zero-input child acknowledges the sole installed root");
-            let cold_lease = zero_input_owner(&runtime);
+            let cold_lease = owner(&runtime);
             assert!(cold_lease.editor_target().continuity_epoch.is_none());
             assert_eq!(cold_lease.editor_target().instance, processor_id);
             let cold = runtime
@@ -553,22 +587,12 @@ fn installed_clap_zero_input_public_notes_produce_literal_pcm_without_media() {
                     start_sample: 0,
                 })
                 .expect("installed zero-input native Session enters real origin zero");
-            let entered_lease = zero_input_owner(&runtime);
+            let entered_lease = owner(&runtime);
             let entered = runtime.observe_native_owner_object(entered_lease).unwrap();
             assert_eq!(entered, cold);
             assert_eq!(entered_lease.editor_target().continuity_epoch, Some(1));
             let pid = entered.process_id().get();
             assert_ne!(pid, std::process::id());
-            // SAFETY: only this current installed Runtime's authenticated native
-            // object supplies PID. HANDLE has query/synchronize rights only and
-            // stays live through real PCM, Source handoffs and Runtime Drop.
-            let raw = unsafe { OpenProcess(0x0010_0000 | 0x1000, 0, pid) };
-            assert!(!raw.is_null());
-            let handle = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
-            assert_eq!(
-                unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), 0) },
-                258
-            );
             let mut rendered = Vec::new();
             let mut start = 0;
             let mut parameter_outputs = 0;
@@ -583,7 +607,7 @@ fn installed_clap_zero_input_public_notes_produce_literal_pcm_without_media() {
                 // Ack, validating each actual Gain callback around native End.
                 parameter_outputs +=
                     accept_actual_gain_outputs(&mut runtime, &mut sequence, &source);
-                let current = zero_input_owner(&runtime);
+                let current = owner(&runtime);
                 assert_eq!(
                     runtime.observe_native_owner_object(current).unwrap(),
                     entered
@@ -592,10 +616,14 @@ fn installed_clap_zero_input_public_notes_produce_literal_pcm_without_media() {
                 assert_eq!(resolves.load(Ordering::SeqCst), 0);
             }
             assert_eq!(start, expected.len());
-            assert_eq!(rendered, expected, "rate={rate}, partition={partition:?}");
             assert_eq!(
-                parameter_outputs, 4,
-                "the same two actual Gain callbacks around each native End"
+                rendered.as_slice(),
+                &expected[..],
+                "rate={rate}, partition={partition:?}"
+            );
+            assert_eq!(
+                parameter_outputs, expected_parameter_outputs,
+                "the fixture emits two Gain callbacks around each native End"
             );
             assert!(sequence.audio_tracks.iter().all(|track| track.clips.is_empty()));
             assert_eq!(resolves.load(Ordering::SeqCst), 0);
@@ -604,67 +632,33 @@ fn installed_clap_zero_input_public_notes_produce_literal_pcm_without_media() {
                 .expect(
                     "all actual native author Source was canonically accepted and acknowledged",
                 );
-            let current = zero_input_owner(&runtime);
+            let current = owner(&runtime);
             assert_eq!(
                 runtime.observe_native_owner_object(current).unwrap(),
                 entered
             );
-            let footprint = runtime.resource_footprint();
-            assert_eq!(footprint.media_window_bytes, 0);
-            let alive = unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), 0) };
+            assert_eq!(runtime.resource_footprint().media_window_bytes, 0);
             drop(runtime);
-            let settled = unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), 0) };
-            let mut exit_code = 0;
-            let queried =
-                unsafe { GetExitCodeProcess(handle.as_raw_handle().cast(), &mut exit_code) };
-            let evidence=serde_json::to_string(&serde_json::json!({
-                "case":"owned-fixed-zero-input-public-notes", "sample_rate":rate,
-                "partitions":partition,"completed_frames":start,"media_resolve_calls":resolves.load(Ordering::SeqCst),
-                "media_window_bytes":footprint.media_window_bytes,"parameter_callbacks_accepted":parameter_outputs,
-                "native_pid":pid,"native_object_serial":entered.object_serial().get(),
-                "same_object_through_pcm_and_source_handoffs":true,
-                "alive_before_drop_wait_status":alive,"post_drop_wait_status":settled,
-                "exit_query_succeeded":queried!=0,"exit_code":exit_code,
-                "root_resource_footprint":format!("{footprint:?}"),
-                "root_grant_is_original_explicit_unbounded":true,
-                "fixture_enforces_native_audio_inputs_count_zero":true,
-                "native_process_callback_count_instrumented":false,
-                "third_party_instrument_qualified":false,"realtime_or_performance_qualified":false
-            })).unwrap();
-            assert!(evidence.len() <= 16 * 1024);
-            println!("{evidence}");
-            assert_eq!(alive, 258);
-            assert_eq!(
-                settled, 0,
-                "existing Runtime Drop settles the exact native child"
-            );
-            assert_ne!(queried, 0);
-            assert_eq!(exit_code, 0);
-            assert_eq!(
-                std::fs::canonicalize(zero_input_fixture()).unwrap(),
-                std::fs::canonicalize(&dll).unwrap()
-            );
+            exits.take(pid).assert_exit_zero();
+            assert_eq!(note_gate_fixture(), library);
         }
     }
 }
 
 #[test]
-#[ignore = "requires existing pinned zero-input NoteGate DLL and fresh normal Product helper"]
+#[ignore = "requires current normal Product and owned NoteGate library"]
 fn installed_clap_nonzero_public_notes_chase_and_reset_same_object() {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, WaitForSingleObject,
-    };
-
     let helper = PathBuf::from(
         std::env::var_os("MONDRIAN_CLAP_TEST_HELPER").expect("fresh normal Product helper"),
     );
     assert!(helper.is_absolute() && helper.is_file());
-    let dll = zero_input_fixture();
+    let library = note_gate_fixture();
     let catalog = Arc::new(
-        DiscoveredClapAudioProcessorSpecResolver::discover(helper, [dll.clone()]).unwrap(),
+        DiscoveredClapAudioProcessorSpecResolver::discover(helper, [library.clone()]).unwrap(),
     );
-    let processors = IsolatedAudioProcessorResolver::new(catalog.clone());
+    let exits = RetainedWorkerExits::default();
+    let mut processors = IsolatedAudioProcessorResolver::new(catalog.clone());
+    processors.retained_create_test_hook = Some(exits.hook());
     let render = AudioRenderContract {
         sample_rate: 48_000,
         channel_layout: AudioChannelLayout::Mono,
@@ -728,6 +722,11 @@ fn installed_clap_nonzero_public_notes_chase_and_reset_same_object() {
                 key,
                 on_velocity: velocity,
                 off_velocity: 0.25,
+                initial_pressure: None,
+                pressure_points: None,
+                initial_tuning: None,
+                parameter_modulations: None,
+                tuning_points: None,
             }]),
         });
     }
@@ -751,19 +750,14 @@ fn installed_clap_nonzero_public_notes_chase_and_reset_same_object() {
     runtime
         .install_native_owner_bindings(&claim, &ExecutionCancellationToken::new())
         .unwrap();
-    let cold = zero_input_owner(&runtime);
+    let cold = owner(&runtime);
     let object = runtime.observe_native_owner_object(cold).unwrap();
     assert_eq!(cold.editor_target().instance, id);
     assert!(cold.editor_target().continuity_epoch.is_none());
     let pid = object.process_id().get();
     assert_ne!(pid, std::process::id());
-    // SAFETY: the authenticated installed object supplies this PID. This handle
-    // observes that exact process and never becomes another native lifetime owner.
-    let raw = unsafe { OpenProcess(0x0010_0000 | 0x1000, 0, pid) };
-    assert!(!raw.is_null());
-    let handle = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
     let cursors = |runtime: &AudioProgramRuntime| {
-        let mut result = ZeroInputCursors::default();
+        let mut result = Cursors::default();
         runtime.visit_continuity_evidence(&mut result).unwrap();
         assert_eq!((result.sessions.len(), result.processors.len()), (1, 1));
         assert_eq!(result.sessions[0].public_output_lookahead_frames, 0);
@@ -797,7 +791,7 @@ fn installed_clap_nonzero_public_notes_chase_and_reset_same_object() {
                 .unwrap();
             let before = cursors(&runtime);
             let root = runtime.resource_root_identity();
-            let old = zero_input_owner(&runtime);
+            let old = owner(&runtime);
             let claim = source.current_claim().unwrap().unwrap();
             let canceled = ExecutionCancellationToken::new();
             canceled.cancel();
@@ -814,14 +808,14 @@ fn installed_clap_nonzero_public_notes_chase_and_reset_same_object() {
             let unchanged = cursors(&runtime);
             assert_eq!(unchanged.sessions, before.sessions);
             assert_eq!(unchanged.processors, before.processors);
-            assert_eq!(zero_input_owner(&runtime), old);
+            assert_eq!(owner(&runtime), old);
             runtime
                 .enter_state(AudioStateEntry {
                     epoch: AudioContinuityEpoch::new(epoch),
                     start_sample: 5,
                 })
                 .expect("public nonzero Note entry must chase at S and reset this CLAP object");
-            let current = zero_input_owner(&runtime);
+            let current = owner(&runtime);
             assert_eq!(
                 runtime.observe_native_owner_object(current).unwrap(),
                 object
@@ -879,7 +873,7 @@ fn installed_clap_nonzero_public_notes_chase_and_reset_same_object() {
                     .unwrap();
                 rendered.extend(pcm);
                 callbacks += accept_actual_gain_outputs(&mut runtime, &mut sequence, &source);
-                let current = zero_input_owner(&runtime);
+                let current = owner(&runtime);
                 assert_eq!(
                     runtime.observe_native_owner_object(current).unwrap(),
                     object
@@ -914,22 +908,10 @@ fn installed_clap_nonzero_public_notes_chase_and_reset_same_object() {
                 .unwrap();
         }
     }));
-    // Consume the original Runtime before resuming any target panic, including
-    // baseline unsupported. The same HANDLE must already be settled after Drop.
+    // Retire the original Runtime before resuming any test panic.
     let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let alive = unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), 0) };
         drop(runtime);
-        assert_eq!(alive, 258);
-        assert_eq!(
-            unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), 0) },
-            0
-        );
-        let mut exit = u32::MAX;
-        assert_ne!(
-            unsafe { GetExitCodeProcess(handle.as_raw_handle().cast(), &mut exit) },
-            0
-        );
-        assert_eq!(exit, 0);
+        exits.take(pid).assert_exit_zero();
         drop(source);
     }));
     if let Err(failure) = target {
@@ -938,8 +920,5 @@ fn installed_clap_nonzero_public_notes_chase_and_reset_same_object() {
     if let Err(failure) = cleanup {
         std::panic::resume_unwind(failure);
     }
-    assert_eq!(
-        std::fs::canonicalize(zero_input_fixture()).unwrap(),
-        std::fs::canonicalize(dll).unwrap()
-    );
+    assert_eq!(note_gate_fixture(), library);
 }

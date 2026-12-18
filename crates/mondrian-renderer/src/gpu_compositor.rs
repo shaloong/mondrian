@@ -867,10 +867,16 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
             let exposure = exp2(clamp(effect.params.x, -4.0, 4.0));
             let contrast = clamp(effect.params.y, 0.0, 3.0);
             let saturation = clamp(effect.params.z, 0.0, 3.0);
-            let pivot = vec3<f32>(0.18);
-            var rgb = (pixel.rgb * exposure - pivot) * contrast + pivot;
-            let luma = dot(rgb, effect.color.xyz);
-            pixel = vec4<f32>(vec3<f32>(luma) + (rgb - vec3<f32>(luma)) * saturation, pixel.a);
+            var rgb = pixel.rgb * exposure;
+            if (contrast != 1.0) {
+                let pivot = vec3<f32>(0.18);
+                rgb = (rgb - pivot) * contrast + pivot;
+            }
+            if (saturation != 1.0) {
+                let luma = vec3<f32>(dot(rgb, effect.color.xyz));
+                rgb = luma + (rgb - luma) * saturation;
+            }
+            pixel = vec4<f32>(rgb, pixel.a);
         } else if (effect.header.x == 2u) {
             let intensity = clamp(effect.params.x, 0.0, 1.0);
             if (intensity > 0.0001) {
@@ -1399,6 +1405,8 @@ pub enum GpuCompositingBlockerReason {
     EffectRequiresCpu,
     /// The layer has a transform the GPU compositor cannot sample correctly.
     UnsupportedTransform,
+    /// Composition requires the exact CPU extended-alpha algebra.
+    AlphaRequiresCpu,
     /// A source frame is not already GPU-resident and uploads were disallowed.
     FrameNotGpuResident,
     /// GPU compositor is not initialized (device/queue unavailable).
@@ -1411,6 +1419,7 @@ impl GpuCompositingBlockerReason {
         match self {
             Self::EffectRequiresCpu => "effect_requires_cpu",
             Self::UnsupportedTransform => "unsupported_transform",
+            Self::AlphaRequiresCpu => "alpha_requires_cpu",
             Self::FrameNotGpuResident => "frame_not_gpu_resident",
             Self::GpuUnavailable => "gpu_unavailable",
         }
@@ -1423,6 +1432,7 @@ impl GpuCompositingBlockerReason {
                 "Effect graph requires CPU execution or has no GPU shader lowering"
             }
             Self::UnsupportedTransform => "Transform cannot be represented by GPU compositor",
+            Self::AlphaRequiresCpu => "Timeline working alpha requires exact CPU composition",
             Self::FrameNotGpuResident => "Frame requires CPU-to-GPU upload before compositing",
             Self::GpuUnavailable => "GPU device/queue not available for compositing",
         }
@@ -2132,8 +2142,9 @@ impl GpuFrameCompositor {
         resource_pool: Option<&GpuColorFrameWgpuResourcePool>,
         request: GpuCompositeRequest<'_>,
     ) -> Result<GpuCompositeRecord, GpuCompositeError> {
-        validate_request(&request)?;
-        if let Some(output) = single_layer_gpu_passthrough(&request) {
+        let passthrough = single_layer_gpu_passthrough(&request);
+        validate_request_with_passthrough(&request, passthrough)?;
+        if let Some(output) = passthrough {
             table.get(output).map_err(GpuCompositeError::ResourceTable)?;
             return Ok(GpuCompositeRecord {
                 output: output.clone(),
@@ -3782,16 +3793,31 @@ fn single_layer_gpu_passthrough<'a>(
         return None;
     };
     let descriptor = handle.descriptor();
-    // Straight coverage must still composite over transparent black at exact zero alpha.
-    let preserves_pixels = layer.opacity.clamp(0.0, 1.0) == 1.0
-        && layer.blend_policy == mondrian_effects::EffectPassBlendPolicy::Blend(BlendMode::Normal)
-        && is_identity_transform(layer.transform)
-        && layer.effect_plan.is_none_or(CompiledEffectGpuPlan::is_identity)
-        && descriptor.alpha == ColorFrameAlpha::Opaque
+    // An associated layer over transparent black retains its stored light
+    // and alpha. Straight coverage still needs to canonicalize hidden RGB.
+    let preserves_pixels = preserves_single_layer_geometry(
+        layer.opacity,
+        layer.blend_policy,
+        layer.transform,
+        layer.effect_plan,
+    ) && (descriptor.alpha == ColorFrameAlpha::Opaque
+        || descriptor.alpha.is_premultiplied())
         && descriptor.width == request.width
         && descriptor.height == request.height
         && handle.texture_format() == product_gpu_working_texture_format();
     preserves_pixels.then_some(handle)
+}
+
+pub(crate) fn preserves_single_layer_geometry(
+    opacity: f32,
+    blend_policy: mondrian_effects::EffectPassBlendPolicy,
+    transform: [f32; 6],
+    plan: Option<&CompiledEffectGpuPlan>,
+) -> bool {
+    opacity == 1.0
+        && blend_policy == mondrian_effects::EffectPassBlendPolicy::Blend(BlendMode::Normal)
+        && is_identity_transform(transform)
+        && plan.is_none_or(CompiledEffectGpuPlan::is_identity)
 }
 
 fn adjustment_output_alpha(
@@ -4046,6 +4072,13 @@ fn effect_uniforms(
 }
 
 fn validate_request(request: &GpuCompositeRequest<'_>) -> Result<(), GpuCompositeError> {
+    validate_request_with_passthrough(request, None)
+}
+
+fn validate_request_with_passthrough(
+    request: &GpuCompositeRequest<'_>,
+    passthrough: Option<&GpuColorFrameHandle>,
+) -> Result<(), GpuCompositeError> {
     if request.width == 0 || request.height == 0 {
         return Err(GpuCompositeError::EmptyExtent {
             width: request.width,
@@ -4122,7 +4155,10 @@ fn validate_request(request: &GpuCompositeRequest<'_>) -> Result<(), GpuComposit
                     alpha: actual.alpha,
                 },
             };
-            require_straight_compatible_alpha(actual.alpha)?;
+            if !matches!(layer.source, GpuCompositeLayerSource::GpuFrame(handle) if Some(handle) == passthrough)
+            {
+                require_straight_compatible_alpha(actual.alpha)?;
+            }
             if actual != expected {
                 return Err(GpuCompositeError::SourceDescriptorMismatch { expected, actual });
             }
@@ -5958,11 +5994,90 @@ mod tests {
         assert_eq!(single_layer_gpu_passthrough(&request), None);
     }
 
+    #[tokio::test]
+    async fn associated_gpu_layer_reuses_exact_identity_without_blend() {
+        let Ok(context) = crate::GpuContext::new().await else {
+            return;
+        };
+        let compositor = GpuFrameCompositor::new(&context.device).unwrap();
+        let mut ids = GpuColorFrameIdAllocator::new(1).unwrap();
+        let mut table = GpuColorFrameResourceTable::new();
+        let mut encoder = context.device.create_command_encoder(&Default::default());
+
+        for alpha in [
+            ColorFrameAlpha::PremultipliedCoverage,
+            ColorFrameAlpha::PremultipliedFloat,
+        ] {
+            let frame = CpuColorFrame::working(mondrian_core::WorkingRgbaF32Frame {
+                sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+                alpha,
+                width: 2,
+                height: 1,
+                data: vec![[4.0, -1.0, 0.125, 0.0], [0.25, 0.5, 2.0, 0.5]],
+                color_space: WorkingColorSpace::LinearRec709,
+            });
+            let upload = GpuColorFrameUploadPlan::from_cpu_color_frame(
+                ids.allocate().unwrap(),
+                &frame,
+                product_gpu_working_texture_format(),
+                "associated-passthrough-input",
+            )
+            .unwrap();
+            let resident = GpuColorFrameUploader::upload(&context.device, &context.queue, &upload);
+            let handle = resident.handle().clone();
+            table.insert(resident).unwrap();
+            let layer = GpuCompositeLayer {
+                source: GpuCompositeLayerSource::GpuFrame(&handle),
+                opacity: 1.0,
+                blend_policy: mondrian_effects::EffectPassBlendPolicy::Blend(BlendMode::Normal),
+                transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                effect_plan: None,
+                frame_seed: 0,
+            };
+            let mut record = |layers: &[GpuCompositeLayer<'_>]| {
+                compositor.record(
+                    &context.device,
+                    &context.queue,
+                    &mut encoder,
+                    &mut ids,
+                    &mut table,
+                    None,
+                    GpuCompositeRequest {
+                        width: 2,
+                        height: 1,
+                        working_color_space: WorkingColorSpace::LinearRec709,
+                        layers,
+                    },
+                )
+            };
+
+            let result = record(&[layer]).expect("identity consumes no associated pixel data");
+            assert_eq!(result.output, handle);
+            assert_eq!(result.diagnostics.gpu_passthrough_frames, 1);
+            assert_eq!(result.diagnostics.execution.render_passes, 0);
+
+            let changed_opacity = GpuCompositeLayer { opacity: 0.5, ..layer };
+            let translated =
+                GpuCompositeLayer { transform: [1.0, 0.0, 1.0, 0.0, 1.0, 0.0], ..layer };
+            for layers in [
+                &[changed_opacity][..],
+                &[translated][..],
+                &[layer, layer][..],
+            ] {
+                assert!(matches!(
+                    record(layers),
+                    Err(GpuCompositeError::InputNotStraightCompatibleAlpha { actual }) if actual == alpha
+                ));
+            }
+        }
+    }
+
     #[test]
     fn gpu_compositing_blocker_codes_are_stable() {
         let reasons = [
             GpuCompositingBlockerReason::EffectRequiresCpu,
             GpuCompositingBlockerReason::UnsupportedTransform,
+            GpuCompositingBlockerReason::AlphaRequiresCpu,
             GpuCompositingBlockerReason::FrameNotGpuResident,
             GpuCompositingBlockerReason::GpuUnavailable,
         ];
@@ -6203,6 +6318,58 @@ mod tests {
                 actual: crate::ColorFrameAlpha::PremultipliedCoverage,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn gpu_exposure_preserves_low_rgb_channels_alongside_hdr_highlights() {
+        use mondrian_effects::{
+            compile_reference_render_graph, lower_effect_graph_to_gpu_plan,
+            EffectGraphBuilderState, EffectRenderOp,
+        };
+        let Ok(context) = crate::GpuContext::new().await else {
+            eprintln!("skipping GPU exposure test: no GPU adapter available");
+            return;
+        };
+        // All inputs and expected outputs are exactly representable, even in Half.
+        let space = WorkingColorSpace::LinearRec709;
+        let sample = [1.0 / 8192.0, 4096.0, -1.0 / 16384.0, 1.0];
+        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+            sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+            alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
+            width: 4,
+            height: 4,
+            color_space: space,
+            data: vec![sample; 16],
+        });
+        let mut builder = EffectGraphBuilderState::new();
+        builder.append_unary(EffectRenderOp::ColorAdjust {
+            exposure: 1.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            working_color_space: space,
+        });
+        let graph = compile_reference_render_graph(builder.finish()).unwrap();
+        let plan = lower_effect_graph_to_gpu_plan(&graph).unwrap();
+        let layer = GpuCompositeLayer {
+            source: GpuCompositeLayerSource::CpuFrame(&frame),
+            opacity: 1.0,
+            blend_policy: mondrian_effects::EffectPassBlendPolicy::Blend(BlendMode::Normal),
+            transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            effect_plan: Some(&plan),
+            frame_seed: 0,
+        };
+        let actual = readback_test_composite(&context, &[layer]);
+        assert_eq!(actual.len(), frame.rgba_f32().data.len());
+        for pixel in actual {
+            for channel in 0..3 {
+                let expected = sample[channel] * 2.0;
+                assert!(
+                    (pixel[channel] - expected).abs() <= expected.abs() * 1.0e-5,
+                    "channel {channel}: {pixel:?} vs {expected}"
+                );
+            }
+            assert_eq!(pixel[3], sample[3]);
+        }
     }
 
     #[tokio::test]

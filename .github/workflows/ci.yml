@@ -99,7 +99,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             ffmpeg libavcodec-dev libavformat-dev libavfilter-dev \
             libavdevice-dev libswscale-dev libswresample-dev \
-            libasound2-dev libdbus-1-dev libxcb1-dev pkg-config
+            libasound2-dev libdbus-1-dev libxcb1-dev libegl-dev libgl-dev pkg-config
 
       - name: 运行 clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
@@ -131,7 +131,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             ffmpeg libavcodec-dev libavformat-dev libavfilter-dev \
             libavdevice-dev libswscale-dev libswresample-dev \
-            libasound2-dev libdbus-1-dev libxcb1-dev pkg-config
+            libasound2-dev libdbus-1-dev libxcb1-dev libegl-dev libgl-dev pkg-config
 
       - name: 编译 workspace（验证 MSRV 兼容性）
         run: cargo build --workspace --exclude mondrian-app
@@ -199,6 +199,29 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libxcb1-dev xvfb xauth
 
+      - name: Test OpenFX native memory ownership
+        shell: python
+        timeout-minutes: 5
+        run: |
+          import os, runpy, subprocess, tempfile
+          from pathlib import Path
+
+          reference = runpy.run_path("scripts/validation/build-openfx-reference.py")
+          revision = reference["SDK_REVISION"]
+          upstream = "https://github.com/AcademySoftwareFoundation/openfx.git"
+          with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"], prefix="openfx-contract-") as temporary:
+              workspace = Path(temporary)
+              sdk, build = workspace / "sdk", workspace / "build"
+              subprocess.run(["git", "init", "--quiet", str(sdk)], check=True)
+              subprocess.run(["git", "-C", str(sdk), "fetch", "--depth", "1", upstream, revision], check=True)
+              subprocess.run(["git", "-C", str(sdk), "checkout", "--quiet", "--detach", "FETCH_HEAD"], check=True)
+              subprocess.run(["cmake", "-S", "tests/openfx_reference", "-B", str(build),
+                              "-DOPENFX_SOURCE_DIR=" + str(sdk), "-DCMAKE_BUILD_TYPE=Release"], check=True)
+              subprocess.run(["cmake", "--build", str(build), "--config", "Release",
+                              "--target", "ImageMemoryOwnership", "--parallel", "1"], check=True)
+              subprocess.run(["ctest", "--test-dir", str(build), "-C", "Release",
+                              "--output-on-failure", "--no-tests=error", "-R", "^OpenFxImageMemoryOwnership$"], check=True)
+
       - name: Test vendored VST3 host contracts
         run: cargo test --manifest-path vendor/vst3-host/Cargo.toml --locked --no-default-features --lib -j1 -- --test-threads=1
 
@@ -216,6 +239,11 @@ jobs:
         if: runner.os == 'Linux'
         timeout-minutes: 5
         run: xvfb-run --auto-servernum --server-args="-screen 0 640x480x24 -nolisten tcp" cargo test --manifest-path vendor/vst3-host/Cargo.toml --locked --no-default-features --lib -j1 window::linux_scoped::tests::real_parent_preserves_close_intent_until_explicit_retirement -- --exact --ignored --test-threads=1
+
+      - name: Test actual XEmbed focus and key routing
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        run: xvfb-run --auto-servernum --server-args="-screen 0 640x480x24 -nolisten tcp" cargo test --manifest-path vendor/vst3-host/Cargo.toml --locked --no-default-features --lib -j1 window::linux_scoped::focus_tests::xembed_focus_proxy_preserves_activation_and_forwards_key_pairs -- --exact --ignored --test-threads=1
 
   test:
     name: Test (${{ matrix.os }})
@@ -236,6 +264,11 @@ jobs:
           toolchain: 1.97.1
           components: clippy
 
+      # Apple dyld can reject stripped Rust proc-macros with a misaligned LINKEDIT pool.
+      - name: Keep macOS test proc-macros loadable
+        if: runner.os == 'macOS'
+        run: echo "CARGO_PROFILE_TEST_STRIP=none" >> "$GITHUB_ENV"
+
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           cache-on-failure: true
@@ -249,7 +282,7 @@ jobs:
             nasm libx264-dev libx265-dev libaom-dev libdav1d-dev \
             libopenjp2-7-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev \
             libass-dev libssl-dev zlib1g-dev \
-            libasound2-dev libdbus-1-dev libxcb1-dev pkg-config
+            libasound2-dev libdbus-1-dev libxcb1-dev libegl-dev libgl-dev pkg-config
           ffmpeg_prefix="$RUNNER_TEMP/mondrian-ffmpeg"
           bash scripts/build-linux-ffmpeg.sh "$RUNNER_TEMP/mondrian-ffmpeg-build" "$ffmpeg_prefix" 2
           echo "$ffmpeg_prefix/bin" >> "$GITHUB_PATH"
@@ -444,10 +477,39 @@ jobs:
       - name: 测试
         run: cargo test --workspace --exclude mondrian-app
 
+      - name: Build official OpenFX references
+        shell: python
+        run: |
+          import json, os, pathlib, subprocess, sys
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as environment:
+              for example, variable in [("Basic", "MONDRIAN_OPENFX_REFERENCE_BINARY"), ("Rectangle", "MONDRIAN_OPENFX_RECTANGLE_BINARY")]:
+                  output = pathlib.Path(os.environ["RUNNER_TEMP"]) / "mondrian-openfx-reference" / example
+                  command = [sys.executable, "scripts/validation/build-openfx-reference.py", "--output-dir", str(output)]
+                  if example != "Basic":
+                      command += ["--example", example]
+                  subprocess.run(command, check=True)
+                  reference = json.loads((output / "reference.json").read_text(encoding="utf-8"))
+                  environment.write(variable + "=" + reference["binary"] + "\n")
+
       - name: 编译默认 App 产品入口
         env:
           CARGO_INCREMENTAL: "0"
-        run: cargo build -p mondrian-app --bin mondrian -j1
+        shell: python
+        run: |
+          import json, os, pathlib, shutil, subprocess
+          metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--offline", "--no-deps", "--format-version=1"], text=True))
+          directory = pathlib.Path(metadata["target_directory"]) / "debug"
+          suffix = ".exe" if os.name == "nt" else ""
+          executable = directory / ("mondrian" + suffix)
+          # A cached Cargo companion can occupy the same pathname. Materialize
+          # the normal build explicitly before retaining its stable test copy.
+          executable.unlink(missing_ok=True)
+          subprocess.run(["cargo", "build", "--locked", "-p", "mondrian-app", "--bin", "mondrian", "-j1"], check=True)
+          product = directory / ("mondrian-native-ofx-product" + suffix)
+          # A sibling retains Windows DLL lookup without replacing any Cargo output.
+          shutil.copy2(executable, product)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as environment:
+              environment.write("MONDRIAN_OPENFX_TEST_HELPER=" + str(product.resolve()) + "\n")
 
       - name: 测试完整 App 产品路径
         env:
@@ -456,6 +518,56 @@ jobs:
         # Runtime/deadline scopes. Isolate fixtures; their explicit worker and
         # child-process concurrency remains exercised inside each test.
         run: cargo test -p mondrian-app --all-targets -j1 -- --test-threads=1
+
+      # Keep compilation outside the original 180s native case budgets. These
+      # select only the finite Basic correctness/lifecycle gates, not the separate
+      # performance matrix. Every gate retains its original numeric assertions.
+      - name: Prepare native OpenFX parent
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: cargo test --locked -p mondrian-app --test openfx_host --no-run -j1
+
+      - name: Native OpenFX Basic authored Float32
+        timeout-minutes: 3
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: cargo test --locked -p mondrian-app --test openfx_host -j1 -- --exact official_basic_filter_renders_authored_float32_pixels_in_child --ignored --test-threads=1
+
+      - name: Native OpenFX Basic resident ownership
+        timeout-minutes: 3
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: cargo test --locked -p mondrian-app --test openfx_host -j1 -- --exact official_basic_resident_sessions_reuse_workers_and_isolate_frames --ignored --test-threads=1
+
+      - name: Native OpenFX Basic partial transfer
+        timeout-minutes: 3
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: cargo test --locked -p mondrian-app --test openfx_host -j1 -- --exact official_basic_resident_transfer_preserves_partial_blocks_and_changed_rasters --ignored --test-threads=1
+
+      - name: Native OpenFX Rectangle output-only Generator
+        timeout-minutes: 3
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: cargo test --locked -p mondrian-app --test openfx_host -j1 -- --exact generator::official_rectangle_generator_preserves_geometry_parameters_and_output_signal --ignored --test-threads=1
+
+      - name: Native OpenFX Rectangle sampling and owner continuity
+        timeout-minutes: 3
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: cargo test --locked -p mondrian-app --test openfx_host -j1 -- --exact generator::official_rectangle_generator_changes_sampling_without_changing_project_or_native_owner --ignored --test-threads=1
+
+      - name: Native OpenFX Basic sampling and identity
+        timeout-minutes: 3
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: cargo test --locked -p mondrian-app --test openfx_host -j1 -- --exact sampling::official_basic_filter_preserves_sampling_pixels_and_identity_in_one_native_owner --ignored --test-threads=1
+
+      - name: Native OpenFX Rectangle contextual defaults
+        timeout-minutes: 3
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: cargo test --locked -p mondrian-app --test openfx_host -j1 -- --exact contextual::official_rectangle_defaults_use_project_geometry_in_direct_and_authored_graph_execution --ignored --test-threads=1
 
       - name: 编译 Golden 验证入口 (Windows)
         if: runner.os == 'Windows'
@@ -491,7 +603,7 @@ jobs:
             nasm libx264-dev libx265-dev libaom-dev libdav1d-dev \
             libopenjp2-7-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev \
             libass-dev libssl-dev zlib1g-dev \
-            libasound2-dev libdbus-1-dev libxcb1-dev pkg-config
+            libasound2-dev libdbus-1-dev libxcb1-dev libegl-dev libgl-dev pkg-config
           ffmpeg_prefix="$RUNNER_TEMP/mondrian-ffmpeg"
           bash scripts/build-linux-ffmpeg.sh "$RUNNER_TEMP/mondrian-ffmpeg-build" "$ffmpeg_prefix" 2
           echo "$ffmpeg_prefix/bin" >> "$GITHUB_PATH"
@@ -552,7 +664,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             ffmpeg libavcodec-dev libavformat-dev libavfilter-dev \
             libavdevice-dev libswscale-dev libswresample-dev \
-            libasound2-dev libdbus-1-dev libxcb1-dev pkg-config
+            libasound2-dev libdbus-1-dev libxcb1-dev libegl-dev libgl-dev pkg-config
 
       - name: 构建文档
         run: cargo doc --workspace --no-deps --exclude mondrian-app

@@ -4,9 +4,13 @@ mod author_state_entry;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 mod controller_projection;
 mod initial_parameter_values;
+mod parameter_input_index;
+use parameter_input_index::ParameterInputIndex;
 #[cfg(test)]
 mod initial_parameter_values_tests;
 mod native_author;
+#[cfg(test)]
+mod parameter_benchmarks;
 mod parameter_observations;
 mod reprepare_payload;
 pub(super) use reprepare_payload::{
@@ -43,15 +47,15 @@ use std::path::{Path, PathBuf};
 use vst3_host::audio::{
     AudioBusLayout, AudioBusObservationError, AudioBusObservationRef, AudioBusQueryFrame,
     AudioBusRole, BusArrangements, BusAudioBuffers, BusDirection, MediaType, NativeAudioBusInfoSet,
-    SpeakerArrangement,
+    SpeakerArrangement, MAX_OBSERVED_AUDIO_BUSES,
 };
-use vst3_host::plugin::{Plugin, ProcessMode};
+use vst3_host::plugin::{Plugin, ProcessMode, RestartCohort};
 use vst3_host::{PluginEvent, PluginEventData, Vst3Host};
 
 /// Hidden application mode dedicated to the VST3 ABI.
 pub const VST3_AUDIO_WORKER_ARGUMENT: &str = "--internal-vst3-audio-worker-v1";
 const MAX_BINARY_BYTES: u64 = 512 * 1024 * 1024;
-pub(super) const MAX_STATE_BYTES: usize = 128 * 1024;
+pub(super) const MAX_STATE_BYTES: usize = crate::NATIVE_AUDIO_AUTHOR_CONFIGURATION_BYTES;
 const PAYLOAD_VERSION: u32 = 6;
 
 // VST3 has direction-local ordered bus indices. Keep these immutable keys in
@@ -100,41 +104,40 @@ pub(super) fn validate_audio_output_count(count: u8) -> Result<(), AudioProcesso
 }
 
 fn audio_output_contract(
-    count: u8,
-    layout: AudioChannelLayout,
+    layouts: impl IntoIterator<Item = AudioChannelLayout>,
 ) -> AudioProcessorAuxiliaryOutputContract {
     AudioProcessorAuxiliaryOutputContract {
         buses: AUDIO_OUTPUT_KEYS
             .iter()
-            .take(usize::from(count.saturating_sub(1)))
-            .map(|key| AudioProcessorAuxiliaryOutputBusContract {
-                bus_key: (*key).to_owned(),
-                channel_layout: layout,
-            })
+            .zip(layouts)
+            .map(
+                |(key, channel_layout)| AudioProcessorAuxiliaryOutputBusContract {
+                    bus_key: (*key).to_owned(),
+                    channel_layout,
+                },
+            )
             .collect(),
     }
 }
 
-fn validate_audio_output_contract(
-    count: u8,
+pub(super) fn validate_audio_output_contract(
     contract: &AudioProcessorAuxiliaryOutputContract,
-    layout: AudioChannelLayout,
+    main_outputs: u8,
 ) -> Result<(), AudioProcessorHostError> {
-    validate_audio_output_count(count)?;
-    contract.validate(layout)?;
-    if contract.buses.len() != usize::from(count - 1)
-        || contract
-            .buses
-            .iter()
-            .zip(AUDIO_OUTPUT_KEYS)
-            .any(|(bus, key)| bus.bus_key != key)
-    {
+    let count = u8::try_from(1 + contract.buses.len())
+        .map_err(|_| invalid("VST3 output count exceeds its domain"))?;
+    validate_main_audio_output_count(count, main_outputs)?;
+    if contract.buses.iter().zip(AUDIO_OUTPUT_KEYS).any(|(bus, key)| {
+        bus.bus_key != key || super::vst3_speaker_layout::arrangement(bus.channel_layout).is_none()
+    }) {
         return Err(invalid(
-            "VST3 output contract must retain the exact native bus order",
+            "VST3 output contract has an invalid native bus or layout",
         ));
     }
     Ok(())
 }
+
+use super::vst3_tuning;
 
 /// Actual product consumers, shared by discovery and every processing reload.
 pub(super) fn product_plugin_interfaces() -> vst3_host::PluginInterfaceSupport {
@@ -144,6 +147,9 @@ pub(super) fn product_plugin_interfaces() -> vst3_host::PluginInterfaceSupport {
         .with(Interface::AudioProcessor)
         .with(Interface::EditController)
         .with(Interface::ConnectionPoint)
+        .with(Interface::MidiMapping)
+        .with(Interface::UnitInfo)
+        .with(Interface::NoteExpressionController)
         .with(Interface::ProcessContextRequirements);
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     let interfaces = interfaces
@@ -154,7 +160,13 @@ pub(super) fn product_plugin_interfaces() -> vst3_host::PluginInterfaceSupport {
     interfaces
 }
 const MAX_PARAMETERS: usize = vst3_host::initial_parameter_input::MAX_INITIAL_PARAMETERS;
-const MAX_EVENTS_PER_BLOCK: usize = 4096;
+const LEGACY_PARAMETER_POINT_RESERVE: usize = 4096;
+// A typical plugin can publish a value for every parameter at every sample.
+// Large definitions share this explicit arena budget rather than reserving a
+// dense parameter-count × block-size allocation for every instance.
+const MAX_NATIVE_PARAMETER_OUTPUT_POINTS: usize = 65_536;
+#[cfg(test)]
+const MAX_EVENTS_PER_BLOCK: usize = LEGACY_PARAMETER_POINT_RESERVE;
 
 // This is only evidence for explicit canonical constants. An absent lane keeps
 // its original native-state authority; cached host delivery never fills it in.
@@ -188,6 +200,22 @@ pub struct Vst3ParameterDescriptor {
 }
 
 impl Vst3ParameterDescriptor {
+    pub(super) fn is_hidden(&self) -> bool {
+        self.flags & vst3_host::controller_parameters::PARAMETER_FLAG_HIDDEN != 0
+    }
+
+    /// Visibility may change while the same native processing contract survives.
+    /// Writable controls may become visible at activation. Becoming hidden only
+    /// preserves the contract if writes were already prohibited by read-only.
+    fn matches_native_flags(&self, observed: u32) -> bool {
+        use vst3_host::controller_parameters::PARAMETER_FLAG_HIDDEN;
+        let changed = self.flags ^ observed;
+        changed == 0
+            || (changed == PARAMETER_FLAG_HIDDEN
+                && !self.can_automate
+                && (self.read_only || self.is_hidden()))
+    }
+
     /// Stable authoring identity independent of discovery order.
     pub fn parameter_id(&self) -> Result<ParameterId, AudioProcessorHostError> {
         ParameterId::new(format!("vst3.param.{}", self.id))
@@ -305,23 +333,6 @@ impl Vst3MainAudioInput {
         }
         Ok(())
     }
-
-    fn validate_note_request(
-        self,
-        auxiliary: &AudioProcessorAuxiliaryInputContract,
-        reference: Option<mondrian_core::MusicalTimeReference>,
-        notes: &crate::AudioProcessorNoteInputContract,
-    ) -> Result<(), AudioProcessorHostError> {
-        if self == Self::Absent
-            && auxiliary.buses.is_empty()
-            && (reference.is_none() || notes.ports.is_empty())
-        {
-            return Err(unavailable(
-                "VST3 zero audio input requires musical reference and requested Note input",
-            ));
-        }
-        Ok(())
-    }
 }
 
 // Input Main is optional and can only occupy native zero. Other inputs
@@ -384,10 +395,8 @@ pub struct Vst3PluginRegistration {
     pub execution_contract: AudioProcessorExecutionContract,
     /// Main-input presence revalidated on the same restored/configured component.
     pub main_audio_input: Vst3MainAudioInput,
-    /// Total native outputs. Native zero is the graph Main; remaining native
-    /// Main/Auxiliary outputs use the existing additional-output keys.
-    /// This count is immutable across preparation, state entry and retained service.
-    pub audio_output_count: u8,
+    /// Ordered native outputs after bus zero, with their exact negotiated layouts.
+    pub auxiliary_outputs: AudioProcessorAuxiliaryOutputContract,
     /// Nonempty native Main prefix, followed only by native Auxiliary outputs.
     pub main_audio_output_count: u8,
     /// Ordered auxiliary input ports admitted after restoring the selected native state.
@@ -396,6 +405,15 @@ pub struct Vst3PluginRegistration {
     pub parameters: Vec<Vst3ParameterDescriptor>,
     /// Expected native event rows; revalidated after each actual restore/configuration.
     pub event_bus_contract: Vst3EventBusContractV1,
+    /// Native input bus index to tuning-channel bitmask from the restored probe.
+    pub tuning_channels: [u16; crate::AUDIO_NOTE_INPUT_PORTS],
+}
+
+impl Vst3PluginRegistration {
+    /// Native bus zero plus the ordered additional output inventory.
+    pub fn audio_output_count(&self) -> usize {
+        1 + self.auxiliary_outputs.buses.len()
+    }
 }
 
 /// Parent-side registry that packages a VST3 definition for supervised execution.
@@ -438,6 +456,16 @@ impl IsolatedAudioProcessorSpecResolver for Vst3AudioProcessorSpecResolver {
         &self,
         request: AudioProcessorPrepareRequest<'_>,
     ) -> Result<IsolatedAudioProcessorWorkerSpec, AudioProcessorHostError> {
+        self.resolve_with_prepared_state(request, None)
+    }
+}
+
+impl Vst3AudioProcessorSpecResolver {
+    pub(super) fn resolve_with_prepared_state(
+        &self,
+        request: AudioProcessorPrepareRequest<'_>,
+        prepared_state: Option<&[u8]>,
+    ) -> Result<IsolatedAudioProcessorWorkerSpec, AudioProcessorHostError> {
         let AudioProcessorDefinitionRef::Vst3 { class_id, vendor, schema_version, binary_sha256 } =
             request.definition()
         else {
@@ -457,31 +485,26 @@ impl IsolatedAudioProcessorSpecResolver for Vst3AudioProcessorSpecResolver {
                 "VST3 authored identity differs from the selected installation",
             ));
         }
-        plugin.auxiliary_inputs.validate(request.render_contract().channel_layout)?;
-        let auxiliary_outputs = audio_output_contract(
-            plugin.audio_output_count,
-            request.render_contract().channel_layout,
-        );
-        validate_audio_output_contract(
-            plugin.audio_output_count,
-            &auxiliary_outputs,
-            request.render_contract().channel_layout,
-        )?;
+        plugin.auxiliary_inputs.validate_keys()?;
         let note_input_contract = derived_note_input_contract(
             &plugin.event_bus_contract,
-            request.musical_time_reference(),
+            &plugin.tuning_channels,
+            request.prepared_musical_timeline().is_some(),
             request.note_input_requested(),
+            request.generated_note_capacity() != 0,
         )?;
-        plugin.main_audio_input.validate_note_request(
-            &plugin.auxiliary_inputs,
-            request.musical_time_reference(),
-            &note_input_contract,
-        )?;
+        let parameter_event_capacity = request.parameter_event_capacity()?;
         let native_lane = native_worker_lane_profile_for_preparation(
             &plugin.parameters,
+            parameter_event_capacity,
             &note_input_contract,
             request.render_contract(),
             &plugin.auxiliary_inputs,
+            &plugin.auxiliary_outputs,
+        )?;
+        let tempo_storage = tempo_change_storage(
+            request.prepared_musical_timeline(),
+            request.render_contract().max_block_frames,
         )?;
         if !note_input_contract.ports.is_empty() && native_lane.is_none() {
             return Err(unavailable(
@@ -504,7 +527,7 @@ impl IsolatedAudioProcessorSpecResolver for Vst3AudioProcessorSpecResolver {
             parameter_ids.push(id.clone());
             vst3_ids.push(descriptor.id);
         }
-        let state = request.opaque_state();
+        let state = prepared_state.or(request.opaque_state());
         if state.is_some_and(|state| state.len() > MAX_STATE_BYTES) {
             return Err(invalid("VST3 state exceeds the worker payload limit"));
         }
@@ -512,7 +535,7 @@ impl IsolatedAudioProcessorSpecResolver for Vst3AudioProcessorSpecResolver {
         let payload = super::encode_native_configuration_payload(&Vst3Payload {
             schema_version: PAYLOAD_VERSION,
             main_audio_input: plugin.main_audio_input,
-            audio_output_count: plugin.audio_output_count,
+            audio_output_count: plugin.audio_output_count() as u8,
             main_audio_output_count: plugin.main_audio_output_count,
             event_bus_contract: plugin.event_bus_contract,
             binary_path: plugin.binary_path.clone(),
@@ -527,14 +550,21 @@ impl IsolatedAudioProcessorSpecResolver for Vst3AudioProcessorSpecResolver {
         IsolatedAudioProcessorWorkerSpec::new(
             self.helper_executable.clone(),
             payload,
-            plugin.execution_contract,
+            plugin
+                .execution_contract
+                .with_additional_session_scratch_bytes(tempo_storage.size())?,
             plugin.auxiliary_inputs.clone(),
             parameter_ids,
             request.render_contract(),
         )?
-        .with_auxiliary_output_contract(auxiliary_outputs)?
-        .with_musical_time_reference(request.musical_time_reference())?
+        .with_parameter_event_capacity(parameter_event_capacity)?
+        .with_auxiliary_output_contract(plugin.auxiliary_outputs.clone())?
+        .with_prepared_musical_timeline(request.prepared_musical_timeline())?
         .with_note_input_contract(note_input_contract)?
+        .with_generated_note_output(derive_generated_note_output(
+            &plugin.event_bus_contract,
+            request.generated_note_capacity(),
+        ))?
         .with_native_worker_lane_resources(native_lane)
         .with_dispatch_argument(Some(OsString::from(VST3_AUDIO_WORKER_ARGUMENT)))
         .with_deadlines(
@@ -582,7 +612,7 @@ struct Vst3Payload {
     class_id: String,
     vendor: Option<String>,
     binary_sha256: [u8; 32],
-    #[serde(default, with = "super::vst3_state_json")]
+    #[serde(default, with = "super::native_state_json")]
     state: Option<Vec<u8>>,
     parameters: Vec<Vst3ParameterDescriptor>,
     parameter_ids: Vec<u32>,
@@ -617,16 +647,17 @@ fn validated_preparation_payload(
         auxiliary_inputs: request.auxiliary_inputs().clone(),
         parameters: payload.parameters.clone(),
         main_audio_input: payload.main_audio_input,
-        audio_output_count: payload.audio_output_count,
+        auxiliary_outputs: request.auxiliary_outputs().clone(),
         main_audio_output_count: payload.main_audio_output_count,
         event_bus_contract: payload.event_bus_contract,
+        tuning_channels: prepared_tuning_channels(request.note_input_contract())?,
     };
     validate_registration(&registration)?;
-    validate_audio_output_contract(
-        payload.audio_output_count,
-        request.auxiliary_outputs(),
-        request.render_contract().channel_layout,
-    )?;
+    if usize::from(payload.audio_output_count) != 1 + registration.auxiliary_outputs.buses.len() {
+        return Err(invalid(
+            "VST3 payload output count differs from the admitted output contract",
+        ));
+    }
     if payload.state.as_ref().is_some_and(|state| state.len() > MAX_STATE_BYTES)
         || payload.parameter_ids.len() != request.parameter_ids().len()
     {
@@ -662,9 +693,11 @@ impl IsolatedAudioProcessorWorkerFactory for Vst3AudioProcessorWorkerFactory {
         validate_note_preparation(request, &payload)?;
         native_worker_lane_profile_for_preparation(
             &payload.parameters,
+            request.parameter_event_capacity(),
             request.note_input_contract(),
             request.render_contract(),
             request.auxiliary_inputs(),
+            request.auxiliary_outputs(),
         )
     }
     fn prepare(
@@ -686,9 +719,11 @@ impl Vst3AudioProcessorWorkerFactory {
         if request.native_worker_lane_resources()
             != native_worker_lane_profile_for_preparation(
                 &payload.parameters,
+                request.parameter_event_capacity(),
                 request.note_input_contract(),
                 request.render_contract(),
                 request.auxiliary_inputs(),
+                request.auxiliary_outputs(),
             )?
         {
             return Err(invalid(
@@ -709,6 +744,30 @@ impl Vst3AudioProcessorWorkerFactory {
                 )
                 .map_err(AudioProcessorHostError::from)?;
         }
+        let channel_mapping = !request.note_input_contract().ports.is_empty();
+        let parameter_input = ParameterInputIndex::with_capacity(
+            &payload,
+            request.parameter_event_capacity(),
+            channel_mapping,
+        )?;
+        let tempo_capacity = request.prepared_musical_timeline().map_or(0, |timeline| {
+            timeline.maximum_interior_changes(request.render_contract().max_block_frames)
+        });
+        let mut tempo_changes = Vec::new();
+        tempo_changes
+            .try_reserve_exact(tempo_capacity)
+            .map_err(|_| unavailable("VST3 tempo change allocation failed"))?;
+        if tempo_changes.capacity() > tempo_capacity {
+            return Err(invalid("VST3 tempo change storage exceeds its reservation"));
+        }
+        let last_parameter_values = vec![None; payload.parameter_ids.len()];
+        if let Some(profile) = request.native_worker_lane_resources() {
+            profile
+                .admit_adapter_parameter_storage(
+                    parameter_input.observed_storage_layout(last_parameter_values.capacity())?,
+                )
+                .map_err(AudioProcessorHostError::from)?;
+        }
         let registration = Vst3PluginRegistration {
             class_id: payload.class_id.clone(),
             vendor: payload.vendor.clone(),
@@ -718,19 +777,16 @@ impl Vst3AudioProcessorWorkerFactory {
             auxiliary_inputs: request.auxiliary_inputs().clone(),
             parameters: payload.parameters.clone(),
             main_audio_input: payload.main_audio_input,
-            audio_output_count: payload.audio_output_count,
+            auxiliary_outputs: request.auxiliary_outputs().clone(),
             main_audio_output_count: payload.main_audio_output_count,
             event_bus_contract: payload.event_bus_contract,
+            tuning_channels: prepared_tuning_channels(request.note_input_contract())?,
         };
         if fingerprint(&payload.binary_path)? != payload.binary_sha256 {
             return Err(unavailable("VST3 binary changed since processor admission"));
         }
         let render = request.render_contract();
-        let channels = match render.channel_layout {
-            AudioChannelLayout::Mono => 1,
-            AudioChannelLayout::Stereo => 2,
-            _ => return Err(invalid("VST3 channel layout is not admitted")),
-        };
+        let channels = required_speaker_arrangement(render.channel_layout)?.channel_count();
         let mode = match render.processing_mode {
             AudioProcessingMode::Realtime => ProcessMode::Realtime,
             AudioProcessingMode::Offline => ProcessMode::Offline,
@@ -745,18 +801,22 @@ impl Vst3AudioProcessorWorkerFactory {
         );
         let mut host_builder = Vst3Host::builder()
             .plugin_interfaces(product_plugin_interfaces())
+            .load_preparation(vst3_host::host::PluginLoadPreparation::Deferred)
             .initial_process_mode(mode)
             .sample_rate(f64::from(render.sample_rate))
             .block_size(render.max_block_frames)
             .input_channels(channels)
             .output_channels(channels);
         if request.native_worker_lane_resources().is_some() {
-            host_builder = host_builder
-                .processing_resource_bounds(processing_audio_buffer_bounds(
+            host_builder =
+                host_builder.processing_resource_bounds(native_processing_buffer_bounds(
                     render,
                     request.auxiliary_inputs(),
-                )?)
-                .load_preparation(vst3_host::host::PluginLoadPreparation::Deferred);
+                    request.auxiliary_outputs(),
+                    payload.parameters.len(),
+                    request.parameter_event_capacity(),
+                    request.note_input_contract(),
+                )?);
         }
         let mut host = host_builder
             .build()
@@ -766,9 +826,9 @@ impl Vst3AudioProcessorWorkerFactory {
             .map_err(|error| unavailable(format!("VST3 class load failed: {error}")))?;
         #[cfg(all(test, target_os = "windows"))]
         startup_metadata_diagnostics::observe("after_load", &plugin, &payload.parameters);
-        if fingerprint(&payload.binary_path)? != payload.binary_sha256 {
-            return Err(unavailable("VST3 binary changed while loading the class"));
-        }
+        let binary_content =
+            VerifiedVst3Binary::admit(&payload.binary_path, payload.binary_sha256)?
+                .ok_or_else(|| unavailable("VST3 binary changed while loading the class"))?;
         if plugin.info().uid != payload.class_id
             || payload.vendor.as_deref().is_some_and(|vendor| plugin.info().vendor != vendor)
         {
@@ -783,96 +843,146 @@ impl Vst3AudioProcessorWorkerFactory {
         }
         #[cfg(all(test, target_os = "windows"))]
         startup_metadata_diagnostics::observe("after_restore", &plugin, &payload.parameters);
-        plugin
-            .set_process_mode(mode)
-            .map_err(|error| invalid(format!("VST3 processing mode is unsupported: {error}")))?;
+        let cold_configuration = cold_configuration_cohort(&plugin);
+        let buses = prepare_audio_buses(&mut plugin, render.channel_layout)?;
         #[cfg(all(test, target_os = "windows"))]
-        startup_metadata_diagnostics::observe(
-            "after_set_process_mode",
-            &plugin,
-            &payload.parameters,
-        );
-        let input_names =
-            prepare_loaded_metadata(&mut plugin, &registration, render.channel_layout)?;
+        startup_metadata_diagnostics::observe("after_prepare_audio", &plugin, &payload.parameters);
+        validate_loaded_metadata(&plugin, &registration, &buses)?;
         #[cfg(all(test, target_os = "windows"))]
         startup_metadata_diagnostics::observe("after_validate", &plugin, &payload.parameters);
         let buffers = plugin
             .create_bus_audio_buffers(render.max_block_frames)
             .map_err(|error| invalid(format!("VST3 bus buffer preparation failed: {error}")))?;
-        plugin
-            .start_processing()
-            .map_err(|error| unavailable(format!("VST3 processing start failed: {error}")))?;
-        validate_started_execution(&plugin, registration.execution_contract)?;
-        #[cfg(all(test, target_os = "windows"))]
-        startup_metadata_diagnostics::observe(
-            "after_start_processing",
-            &plugin,
-            &payload.parameters,
-        );
         Ok(Vst3Worker {
             native_lane: request.native_worker_lane_resources(),
             note_events,
-            last_parameter_values: vec![None; payload.parameter_ids.len()],
+            tempo_changes,
+            last_parameter_values,
+            parameter_input,
             configuration_phase:
                 super::native_configuration_control::NativeConfigurationPhase::Admitted,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             native_parent: None,
             plugin: Some(plugin),
+            retirement_unresolved: false,
             host,
             payload,
+            binary_content,
             contract: request.plugin_execution_contract(),
             render,
             buffers,
             auxiliary_inputs: registration.auxiliary_inputs,
-            input_names,
+            output_layouts: std::array::from_fn(|index| {
+                registration
+                    .auxiliary_outputs
+                    .buses
+                    .get(index)
+                    .map_or(render.channel_layout, |bus| bus.channel_layout)
+            }),
+            input_names: buses.auxiliary_inputs.names,
+            port_names: buses.port_names,
+            cold_configuration,
             last_end: None,
             initial_signal_phase: InitialSignalPhase::Unserviced,
             native_binding: None,
             native_author_delivery: None,
+            recheck_latency_after_author: None,
+            observed_latency_change: None,
             prepared_author_entry: None,
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             native_main,
             note_input_contract: request.note_input_contract,
+            tuning: super::vst3_tuning::PreparedTuning::EMPTY,
+            tuning_updates: super::vst3_tuning::TuningUpdateSlot::default(),
         })
     }
 }
 
+fn derive_generated_note_output(
+    raw: &Vst3EventBusContractV1,
+    capacity: usize,
+) -> crate::AudioProcessorGeneratedNoteContract {
+    if capacity == 0 {
+        return crate::AudioProcessorGeneratedNoteContract::default();
+    }
+    let ports = raw
+        .outputs
+        .as_slice()
+        .iter()
+        .filter(|bus| bus.host_active && bus.channel_count != 0)
+        .map(|bus| crate::AudioProcessorGeneratedNotePort {
+            port_key: format!("vst3.note-output.{}", bus.native_index),
+            native_index: bus.native_index,
+            channel_count: bus.channel_count.min(16) as u8,
+            ump_groups: false,
+            tuning: false,
+            pressure: true,
+            release_selectors: false,
+            choke_selectors: false,
+            channel_controls: true,
+            onset_pitch: true,
+        })
+        .collect();
+    crate::AudioProcessorGeneratedNoteContract { ports, capacity }
+}
+
 fn derived_note_input_contract(
     raw: &Vst3EventBusContractV1,
-    reference: Option<mondrian_core::MusicalTimeReference>,
+    tuning_channels: &super::vst3_tuning::TuningChannels,
+    has_music: bool,
     requested: bool,
+    output_requested: bool,
 ) -> Result<crate::AudioProcessorNoteInputContract, AudioProcessorHostError> {
+    if output_requested
+        && !raw
+            .outputs
+            .as_slice()
+            .iter()
+            .any(|bus| bus.host_active && bus.channel_count != 0)
+    {
+        return Err(unavailable(
+            "VST3 generated Note output requires an active event output bus",
+        ));
+    }
     if !requested {
         return Ok(crate::AudioProcessorNoteInputContract::default());
     }
-    if reference.is_none() {
+    if !has_music {
         return Err(unavailable(
             "VST3 Note input requires a musical time reference",
         ));
     }
     raw.validate()?;
-    let main = raw
+    super::vst3_tuning::validate_channels(raw, tuning_channels)?;
+    if !raw.outputs.is_empty() && !output_requested {
+        return Err(unavailable(
+            "VST3 Note input with event outputs requires output routing",
+        ));
+    }
+    let ports: Vec<_> = raw
         .inputs
         .as_slice()
-        .first()
-        .filter(|row| {
-            row.native_index == 0
-                && row.role == super::vst3_processing_metadata::Vst3EventBusRole::Main
-                && row.host_active
-                && row.channel_count > 0
+        .iter()
+        .filter(|row| row.host_active && row.channel_count > 0)
+        .map(|row| crate::AudioProcessorNoteInputPort {
+            completion: crate::AudioNoteCompletionPolicy::SuccessfulOffBlock,
+            supports_pressure: true,
+            supports_choke: false,
+            channel_input: crate::AudioChannelInput::Vst3Mapped,
+            tuning_channels: tuning_channels[usize::from(row.native_index)],
+            port_key: format!("vst3.note-input.{}", row.native_index),
+            native_id: u32::from(row.native_index),
+            native_index: row.native_index,
+            channel_count: row.channel_count.min(16) as u8,
         })
-        .filter(|_| raw.outputs.is_empty())
-        .ok_or_else(|| {
-            unavailable("VST3 Note input requires active Main event bus zero and no event outputs")
-        })?;
+        .collect();
+    if ports.is_empty() {
+        return Err(unavailable(
+            "VST3 Note input requires an active event input bus",
+        ));
+    }
     Ok(crate::AudioProcessorNoteInputContract {
-        completion: crate::AudioNoteCompletionPolicy::SuccessfulOffBlock,
-        ports: vec![crate::AudioProcessorNoteInputPort {
-            port_key: "vst3.note-input.0".to_owned(),
-            native_id: 0,
-            native_index: 0,
-            channel_count: main.channel_count.min(16) as u8,
-        }],
+        ports,
         limits: crate::AudioNoteExecutionLimits {
             input_events: crate::AUDIO_NOTE_EVENTS_PER_BLOCK,
             output_ends: 0,
@@ -887,15 +997,13 @@ fn validate_note_preparation(
     payload: &Vst3Payload,
 ) -> Result<(), AudioProcessorHostError> {
     let enabled = !request.note_input_contract().ports.is_empty();
-    payload.main_audio_input.validate_note_request(
-        request.auxiliary_inputs(),
-        request.musical_time_reference(),
-        request.note_input_contract(),
-    )?;
+    let tuning_channels = prepared_tuning_channels(request.note_input_contract())?;
     let expected = derived_note_input_contract(
         &payload.event_bus_contract,
-        request.musical_time_reference(),
+        &tuning_channels,
+        request.prepared_musical_timeline().is_some(),
         enabled,
+        request.generated_note_capacity() != 0,
     )?;
     if request.note_input_contract() != &expected {
         return Err(invalid(
@@ -910,6 +1018,17 @@ fn validate_note_preparation(
     Ok(())
 }
 
+fn prepared_tuning_channels(
+    notes: &crate::AudioProcessorNoteInputContract,
+) -> Result<super::vst3_tuning::TuningChannels, AudioProcessorHostError> {
+    notes.validate()?;
+    let mut masks = [0; crate::AUDIO_NOTE_INPUT_PORTS];
+    for port in &notes.ports {
+        masks[usize::from(port.native_index)] = port.tuning_channels;
+    }
+    Ok(masks)
+}
+
 fn note_storage_layout(
     count: usize,
 ) -> Result<crate::NativeHostBufferLayout, AudioProcessorHostError> {
@@ -922,6 +1041,8 @@ fn prepare_note_events(
     converted: &mut Vec<PluginEvent>,
     expected: &crate::AudioProcessorNoteInputContract,
     block: &IsolatedAudioProcessorWorkerBlock<'_>,
+    tuning: &super::vst3_tuning::PreparedTuning,
+    tuning_revision: Option<u64>,
 ) -> Result<(), AudioProcessorHostError> {
     if block.note_input_contract() != expected {
         return Err(invalid("VST3 block Note contract changed"));
@@ -933,44 +1054,86 @@ fn prepare_note_events(
         ));
     }
     let mut previous = 0;
-    for (count, event) in block.note_events().enumerate() {
+    for (count, event) in block.performance_events().enumerate() {
         if !enabled
             || count >= expected.limits.input_events
             || count >= converted.capacity()
-            || !expected.accepts_event(event, block.frames())
-            || i32::try_from(event.sample_offset).is_err()
-            || event.sample_offset < previous
+            || !expected.accepts_processor_event(event, block.frames())
+            || i32::try_from(event.sample_offset()).is_err()
+            || event.sample_offset() < previous
         {
             return Err(invalid(
                 "VST3 Note batch exceeds the admitted scalar contract",
             ));
         }
-        previous = event.sample_offset;
+        previous = event.sample_offset();
+        let Some(event) = event.note() else {
+            continue;
+        };
+        if !((event.payload.onset_semitones() * 100.0) as f32).is_finite() {
+            return Err(invalid("VST3 Note onset pitch exceeds native precision"));
+        }
+        match event.payload {
+            crate::AudioNoteInputPayload::ParameterModulation { .. } => {
+                return Err(unavailable(
+                    "VST3 has no negotiated per-note parameter modulation input",
+                ));
+            }
+            crate::AudioNoteInputPayload::Tuning(semitones)
+            | crate::AudioNoteInputPayload::TuningFromOnset { semitones, .. } => {
+                let port = &expected.ports[usize::from(event.port_index)];
+                tuning.normalize(tuning_revision, port.native_index, event.channel, semitones)?;
+            }
+            _ => {}
+        }
     }
     converted.clear();
-    for event in block.note_events() {
+    for event in block.performance_events().filter_map(|event| event.note()) {
         let channel = i16::from(event.channel);
         let pitch = i16::from(event.key);
-        let velocity = event.velocity as f32;
-        let data = match event.kind {
-            crate::AudioNoteEventKind::On => PluginEventData::NoteOn {
+        let bus = expected.ports[usize::from(event.port_index)].native_index;
+        let data = match event.payload {
+            crate::AudioNoteInputPayload::On(velocity)
+            | crate::AudioNoteInputPayload::OnTuned { velocity, .. } => PluginEventData::NoteOn {
                 channel,
                 pitch,
-                tuning: 0.0,
-                velocity,
+                tuning: (event.payload.onset_semitones() * 100.0) as f32,
+                velocity: velocity as f32,
                 length: 0,
                 note_id: event.native_note_id,
             },
-            crate::AudioNoteEventKind::Off => PluginEventData::NoteOff {
+            crate::AudioNoteInputPayload::Off(velocity) => PluginEventData::NoteOff {
                 channel,
                 pitch,
-                velocity,
+                velocity: velocity as f32,
                 note_id: event.native_note_id,
                 tuning: 0.0,
             },
+            crate::AudioNoteInputPayload::Pressure(pressure) => PluginEventData::PolyPressure {
+                channel,
+                pitch,
+                pressure: pressure as f32,
+                note_id: event.native_note_id,
+            },
+            crate::AudioNoteInputPayload::ParameterModulation { .. } => {
+                unreachable!("VST3 parameter modulation was refused before conversion")
+            }
+            crate::AudioNoteInputPayload::Choke => {
+                unreachable!("VST3 has no admitted immediate voice termination event")
+            }
+            crate::AudioNoteInputPayload::Tuning(semitones)
+            | crate::AudioNoteInputPayload::TuningFromOnset { semitones, .. } => {
+                PluginEventData::NoteExpressionValue {
+                    type_id: vst3_host::midi::NoteExpressionType::Tuning.type_id(),
+                    note_id: event.native_note_id,
+                    value: tuning
+                        .normalize(tuning_revision, bus, event.channel, semitones)
+                        .expect("immutable tuning declaration passed preflight"),
+                }
+            }
         };
         converted.push(PluginEvent {
-            bus_index: 0,
+            bus_index: i32::from(bus),
             sample_offset: event.sample_offset as i32,
             // The checked SDK replaces this local scalar with same-reference
             // absolute Note PPQ before exposure. No second projection is cached.
@@ -986,30 +1149,42 @@ fn prepare_note_events(
 enum InitialSignalPhase {
     Unserviced,
     AwaitingFirstSignal,
+    Reactivated { parameter_source_serviced: bool },
     Entered,
 }
 
 struct Vst3Worker {
     native_lane: Option<crate::NativeWorkerLaneResourceProfile>,
     note_events: Vec<PluginEvent>,
+    tempo_changes: Vec<vst3_host::audio::ProcessTempoChange>,
     note_input_contract: crate::AudioProcessorNoteInputContract,
+    tuning: super::vst3_tuning::PreparedTuning,
+    tuning_updates: super::vst3_tuning::TuningUpdateSlot,
     last_parameter_values: Vec<Option<f64>>,
+    parameter_input: ParameterInputIndex,
     configuration_phase: super::native_configuration_control::NativeConfigurationPhase,
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     native_parent: Option<vst3_host::window::PluginEditorParent>,
     plugin: Option<Plugin>,
+    retirement_unresolved: bool,
     host: Vst3Host,
     payload: Vst3Payload,
+    binary_content: VerifiedVst3Binary,
     contract: AudioProcessorExecutionContract,
     render: crate::AudioRenderContract,
     buffers: BusAudioBuffers,
     auxiliary_inputs: AudioProcessorAuxiliaryInputContract,
-    input_names: Vec<crate::AudioProcessorInputName>,
+    output_layouts: [AudioChannelLayout; AUDIO_OUTPUT_KEYS.len()],
+    input_names: Vec<crate::AudioProcessorPortName>,
+    port_names: super::NativePortNameUpdate,
+    cold_configuration: Option<RestartCohort>,
     last_end: Option<i64>,
     // One lifecycle authority: Bind may close initialization before first PCM.
     initial_signal_phase: InitialSignalPhase,
     native_binding: Option<crate::NativeAudioObjectBindReceipt>,
     native_author_delivery: Option<native_author::PendingDelivery>,
+    recheck_latency_after_author: Option<u64>,
+    observed_latency_change: Option<ObservedLatencyChange>,
     prepared_author_entry: Option<author_state_entry::PreparedAuthorEntry>,
     // Last fields: native main services survive the plugin, controller, module
     // and any explicitly removed native parent. They are never sent to DSP.
@@ -1017,8 +1192,66 @@ struct Vst3Worker {
     native_main: std::rc::Rc<vst3_host::window::NativeEditorMainThread>,
 }
 
+#[derive(Clone, Copy)]
+struct ObservedLatencyChange {
+    cohort: super::NativeRequestCohort,
+    sdk_cohort: RestartCohort,
+    latency_frames: usize,
+}
+
+impl ObservedLatencyChange {
+    fn pending(
+        self,
+        sdk_cohort: Option<RestartCohort>,
+        phase: &super::native_configuration_control::NativeConfigurationPhase,
+    ) -> Option<super::NativeRequestCohort> {
+        // A captured configuration still needs its SDK witness at seed
+        // installation. Capture has already consumed the live request.
+        (sdk_cohort == Some(self.sdk_cohort)
+            && matches!(phase, super::native_configuration_control::NativeConfigurationPhase::Blocked(request)
+                if *request == self.cohort.request))
+            .then_some(self.cohort)
+    }
+}
+
+fn vst3_pending_cohort(cohort: RestartCohort) -> Option<super::NativeRequestCohort> {
+    cohort.pending().then_some(super::NativeRequestCohort {
+        serial: cohort.serial(),
+        request: mondrian_core::NativeAudioReprepareRequest::Vst3Restart {
+            flags: cohort.flags().bits() as u32,
+        },
+    })
+}
+
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 impl Vst3Worker {
+    fn configuration_seed_cohort_current(
+        &self,
+        ticket: super::NativeConfigurationSeedTicket,
+    ) -> bool {
+        let Some(current) = self.plugin.as_ref().and_then(Plugin::pending_restart_cohort) else {
+            return false;
+        };
+        if current.pending() {
+            return false;
+        }
+        if let Some(masks) = ticket.vst3_tuning_channels
+            && (self.tuning.channels() != masks
+                || self.plugin.as_ref().and_then(VstNativeSignal::tuning_revision)
+                    != self.tuning.revision())
+        {
+            return false;
+        }
+        match ticket.serviced_cohort.request {
+            mondrian_core::NativeAudioReprepareRequest::Vst3ObservedLatencyChange => {
+                self.observed_latency_change.is_some_and(|change| {
+                    change.cohort == ticket.serviced_cohort && change.sdk_cohort == current
+                })
+            }
+            _ => current.serial() == ticket.serviced_cohort.serial,
+        }
+    }
+
     fn native_editor_binding_matches(
         &self,
         binding: crate::NativeAudioObjectBindRequest,
@@ -1044,6 +1277,197 @@ fn classify_editor_close_error(
             stage: crate::NativeAudioEditorCloseStage::ClearHostFrame,
         }),
         error => Err(native_editor_removal_failed(error)),
+    }
+}
+
+impl Vst3Worker {
+    fn retained_audio_routes_match(
+        &self,
+        io_changed: bool,
+    ) -> Result<bool, AudioProcessorHostError> {
+        let plugin = self
+            .plugin
+            .as_ref()
+            .ok_or_else(|| unavailable("VST3 retained processor is closed"))?;
+        let mut frame = AudioBusQueryFrame::default();
+        let observed = plugin
+            .observe_audio_buses_bounded(&mut frame)
+            .map_err(audio_bus_observation_error)?;
+        let compatible = audio_bus_observation_matches(
+            &observed,
+            self.render.channel_layout,
+            self.payload.main_audio_input,
+            &self.auxiliary_inputs,
+            &self.output_layouts[..usize::from(self.payload.audio_output_count - 1)],
+            self.payload.main_audio_output_count,
+        );
+        if io_changed {
+            Ok(compatible.unwrap_or(false))
+        } else {
+            compatible
+        }
+    }
+
+    fn observe_retained_width_change(
+        &self,
+        cohort: super::NativeRequestCohort,
+        control_token: std::num::NonZeroU64,
+    ) -> Result<Option<super::NativeAudioPortProposal>, AudioProcessorHostError> {
+        let plugin = self
+            .plugin
+            .as_ref()
+            .ok_or_else(|| unavailable("VST3 retained processor is closed"))?;
+        if Vst3EventBusContractV1::observe(plugin)? != self.payload.event_bus_contract {
+            return Ok(None);
+        }
+        let mut frame = AudioBusQueryFrame::default();
+        let observed = plugin
+            .observe_audio_buses_bounded(&mut frame)
+            .map_err(audio_bus_observation_error)?;
+        Ok(retained_width_proposal(
+            &observed,
+            self.render.channel_layout,
+            &self.payload,
+            self.auxiliary_inputs.buses.len(),
+            cohort,
+            control_token,
+        ))
+    }
+
+    fn activate_and_capture_retained(
+        &mut self,
+        request: super::NativeConfigurationControlRequest<'_>,
+        expected_native: RestartCohort,
+        proposal: Option<super::NativeAudioPortProposal>,
+    ) -> Result<super::NativeConfigurationControlOutcome, AudioProcessorHostError> {
+        use super::native_configuration_control::{
+            observed_contract, NativeConfigurationPhase as Phase,
+        };
+        use super::{
+            NativeConfigurationCandidate as Candidate,
+            NativeConfigurationControlOutcome as Outcome, NativeConfigurationFormat as Format,
+            NativeConfigurationRefusal as Refusal, NativeControlBufferReceipt as Buffers,
+        };
+        use vst3_host::configuration_capture::ConfigurationCaptureError as CaptureError;
+        let plugin = self
+            .plugin
+            .as_mut()
+            .ok_or_else(|| unavailable("VST3 retained processor is closed"))?;
+        self.retirement_unresolved = true;
+        let activation = plugin.activate_configuration_stopped();
+        self.retirement_unresolved = false;
+        activation.map_err(|error| {
+            unavailable(format!("VST3 configuration activation failed: {error}"))
+        })?;
+        if !self.retained_audio_routes_match(expected_native.flags().io_changed())? {
+            return Ok(Outcome::CapabilityRefused(Refusal::MetadataChanged));
+        }
+        let plugin = self
+            .plugin
+            .as_mut()
+            .ok_or_else(|| unavailable("VST3 retained processor is closed"))?;
+        if !retained_parameters_match(plugin, &self.payload.parameters)?
+            || Vst3EventBusContractV1::observe(plugin)? != self.payload.event_bus_contract
+        {
+            return Ok(Outcome::CapabilityRefused(Refusal::MetadataChanged));
+        }
+        let tail = match plugin.tail_samples() {
+            0 => AudioProcessorTail::None,
+            u32::MAX => AudioProcessorTail::Infinite,
+            frames => AudioProcessorTail::Finite(frames as usize),
+        };
+        let observed = observed_contract(self.contract, plugin.latency_samples() as usize, tail)?;
+        if matches!(
+            request.expected_cohort.request,
+            mondrian_core::NativeAudioReprepareRequest::Vst3ObservedLatencyChange
+        ) && !self.observed_latency_change.is_some_and(|change| {
+            change.cohort == request.expected_cohort
+                && change.latency_frames == observed.algorithmic_latency_frames()
+        }) {
+            return Ok(Outcome::CapabilityRefused(Refusal::MetadataChanged));
+        }
+        let capture_tuning = request.expected_cohort.request.includes_vst3_note_expression_change();
+        let tuning_revision = if capture_tuning {
+            plugin.note_expression_revision().map_err(|error| {
+                unavailable(format!(
+                    "VST3 stopped Note Expression revision failed: {error}"
+                ))
+            })?
+        } else {
+            None
+        };
+        let captured = match plugin.save_state_bounded(
+            request.configuration_limit_bytes,
+            request.control_buffer_grant_bytes,
+        ) {
+            Ok(state) => state,
+            Err(CaptureError::Unavailable) => {
+                return Ok(Outcome::CapabilityRefused(
+                    Refusal::ConfigurationUnavailable,
+                ))
+            }
+            Err(CaptureError::StateLimitExceeded { .. } | CaptureError::InvalidLimit { .. }) => {
+                return Ok(Outcome::CapabilityRefused(Refusal::ConfigurationTooLarge))
+            }
+            Err(
+                CaptureError::BufferGrantExceeded { .. }
+                | CaptureError::AllocationExtent { .. }
+                | CaptureError::AllocationFailed,
+            ) => return Ok(Outcome::CapabilityRefused(Refusal::BufferGrantExceeded)),
+            Err(error) => {
+                return Err(unavailable(format!(
+                    "VST3 bounded configuration capture failed: {error}"
+                )))
+            }
+        };
+        let buffer_receipt = captured.buffer_receipt();
+        let observed_tuning = if capture_tuning {
+            let tuning =
+                vst3_tuning::PreparedTuning::observe(plugin, &self.payload.event_bus_contract)?;
+            if tuning.revision() != tuning_revision {
+                return Ok(Outcome::StillPending(self.native_configuration_cohort()));
+            }
+            Some(tuning)
+        } else {
+            None
+        };
+        let candidate = Candidate {
+            serviced_cohort: request.expected_cohort,
+            control_token: request.control_token,
+            observed_contract: observed,
+            vst3_tuning_channels: observed_tuning
+                .as_ref()
+                .map(vst3_tuning::PreparedTuning::channels),
+            format: Format::Vst3ComponentAndController,
+            configuration: captured.into_bytes(),
+            buffers: Buffers {
+                request_value_capacity_bytes: 0,
+                capture_payload_bytes: buffer_receipt.stream_payload_bytes,
+                configuration_capacity_bytes: buffer_receipt.envelope_capacity_bytes,
+            },
+            parent_configuration_capacity_bytes: 0,
+            input_port_names: None,
+        };
+        let cohort_current = if expected_native.pending() {
+            plugin
+                .retire_restart_cohort(expected_native)
+                .map_err(|error| unavailable(format!("VST3 cohort retirement failed: {error}")))?
+        } else {
+            plugin.pending_restart_cohort() == Some(expected_native)
+        };
+        if !cohort_current {
+            return Ok(Outcome::StillPending(self.native_configuration_cohort()));
+        }
+        if let Some(tuning) = observed_tuning {
+            // The component is stopped. Retain this revision as the capture
+            // witness until the same-child seed is committed.
+            self.tuning = tuning;
+        }
+        self.configuration_phase = match proposal {
+            Some(proposal) => Phase::issued_ports(proposal, &candidate),
+            None => Phase::issued(&candidate),
+        };
+        Ok(Outcome::ReadyForInstall(candidate))
     }
 }
 
@@ -1093,9 +1517,11 @@ impl IsolatedAudioProcessorWorker for Vst3Worker {
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             native_parent: &mut self.native_parent,
             configuration_phase: &self.configuration_phase,
+            observed_latency_change: self.observed_latency_change,
             native_binding: &self.native_binding,
             native_author_delivery: &self.native_author_delivery,
             prepared_author_entry: &self.prepared_author_entry,
+            tuning_publication: None,
         })))
     }
 
@@ -1111,16 +1537,27 @@ impl IsolatedAudioProcessorWorker for Vst3Worker {
                 unavailable(format!("VST3 actual native thread split failed: {error}"))
             })?;
         let signal = VstSignalFields {
+            parameter_input: &mut self.parameter_input,
             last_parameter_values: &mut self.last_parameter_values,
             configuration_phase: &self.configuration_phase,
             payload: &self.payload,
             render: self.render,
             buffers: &mut self.buffers,
             auxiliary_inputs: &self.auxiliary_inputs,
+            output_layouts: &self.output_layouts
+                [..usize::from(self.payload.audio_output_count - 1)],
             last_end: &mut self.last_end,
             note_input_contract: &self.note_input_contract,
+            tuning: &super::vst3_tuning::PreparedTuning::EMPTY,
             note_events: &mut self.note_events,
+            tempo_changes: &mut self.tempo_changes,
         };
+        let tuning_publication = self.tuning.revision().map(|revision| VstTuningPublication {
+            topology: &self.payload.event_bus_contract,
+            prepared_channels: self.tuning.channels(),
+            revision,
+            slot: &self.tuning_updates,
+        });
         Ok(super::IsolatedAudioProcessorWorkerSplit {
             main: Box::new(VstMainRole {
                 editor,
@@ -1129,11 +1566,18 @@ impl IsolatedAudioProcessorWorker for Vst3Worker {
                 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
                 native_parent: &mut self.native_parent,
                 configuration_phase: &self.configuration_phase,
+                observed_latency_change: self.observed_latency_change,
                 native_binding: &self.native_binding,
                 native_author_delivery: &self.native_author_delivery,
                 prepared_author_entry: &self.prepared_author_entry,
+                tuning_publication,
             }),
-            processing: Box::new(VstDspRole { native: processor, signal }),
+            processing: Box::new(VstDspRole {
+                native: processor,
+                signal,
+                tuning: &mut self.tuning,
+                tuning_updates: &self.tuning_updates,
+            }),
         })
     }
 
@@ -1184,6 +1628,29 @@ impl IsolatedAudioProcessorWorker for Vst3Worker {
         .map_err(native_editor_removal_failed)?
     }
 
+    fn prepare_for_ready(&mut self) -> Result<(), AudioProcessorHostError> {
+        let observed = self.cold_configuration.take();
+        self.start_prepared_execution(observed, false)?;
+        #[cfg(all(test, target_os = "windows"))]
+        let plugin = self
+            .plugin
+            .as_ref()
+            .ok_or_else(|| unavailable("VST3 startup owner is closed"))?;
+        #[cfg(all(test, target_os = "windows"))]
+        startup_metadata_diagnostics::observe(
+            "after_start_processing",
+            plugin,
+            &self.payload.parameters,
+        );
+        Ok(())
+    }
+
+    fn retire_native_owner(&mut self) -> Result<(), AudioProcessorHostError> {
+        self.require_resolved_retirement()?;
+        self.close_native_editor_owner()?;
+        self.stop_for_retirement()
+    }
+
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     fn native_editor_detach_stage(&self) -> Option<crate::NativeAudioEditorCloseStage> {
         self.plugin.as_ref()?.native_editor_pending_detach().map(|stage| match stage {
@@ -1203,65 +1670,34 @@ impl IsolatedAudioProcessorWorker for Vst3Worker {
     ) -> Result<crate::NativeAudioEditorOutcome, AudioProcessorHostError> {
         let main = std::rc::Rc::clone(&self.native_main);
         main.with_native_scope(|| {
-            use crate::{NativeAudioEditorOutcome as Outcome, NativeAudioEditorRefusal as Refusal};
-            let binding = request.binding();
-            if !self.native_editor_binding_matches(binding)? {
-                return Ok(Outcome::Refused(Refusal::OwnerChanged));
+            if let Some(outcome) = self.prepare_editor_open(&request)? {
+                return Ok(outcome);
             }
-            if self.pending_reprepare().is_some()
-                || self.configuration_phase.ready_token().is_some()
-            {
-                return Ok(Outcome::Refused(Refusal::ConfigurationPending));
-            }
-            let plugin = self
-                .plugin
-                .as_mut()
-                .ok_or_else(|| unavailable("native editor processor owner is closed"))?;
-            if plugin.native_editor_pending_detach().is_some() {
-                return Ok(Outcome::Refused(Refusal::ConfigurationPending));
-            }
-            if !plugin.has_editor() {
-                return Ok(Outcome::Refused(Refusal::NoEditor));
-            }
-            if !self.project_idle_controller_values(&request)? {
-                return Ok(Outcome::Refused(Refusal::ConfigurationPending));
-            }
-            let projected = !request.static_parameter_values().is_empty();
             let plugin = self
                 .plugin
                 .as_mut()
                 .ok_or_else(|| unavailable("native controller owner closed"))?;
             let mut editor =
                 plugin.borrow_editor_control().map_err(native_editor_removal_failed)?;
-            if self.native_parent.is_none() {
-                match vst3_host::window::PluginEditorParent::open(
-                    std::rc::Rc::clone(&self.native_main),
-                    &mut editor,
-                    request.title(),
-                ) {
-                    Ok(parent) => self.native_parent = Some(parent),
-                    Err(error) if projected => return Err(native_editor_removal_failed(error)),
-                    Err(vst3_host::error::Error::EditorUnavailable) => {
-                        return Ok(Outcome::Refused(Refusal::NoEditor))
-                    }
-                    Err(vst3_host::error::Error::EditorPlatformUnsupported) => {
-                        return Ok(Outcome::Refused(Refusal::UnsupportedAdapter))
-                    }
-                    Err(error) => return classify_editor_close_error(binding, error),
-                }
-            }
-            let (width, height) = editor.editor_size().map_err(native_editor_removal_failed)?;
-            let width = u32::try_from(width)
-                .ok()
-                .filter(|value| *value > 0)
-                .ok_or_else(|| invalid("native view width is not positive"))?;
-            let height = u32::try_from(height)
-                .ok()
-                .filter(|value| *value > 0)
-                .ok_or_else(|| invalid("native view height is not positive"))?;
-            Ok(Outcome::Opened { binding, width, height })
+            open_native_view(
+                &self.native_main,
+                &mut self.native_parent,
+                &mut editor,
+                &request,
+                !request.static_parameter_values().is_empty(),
+            )
         })
         .map_err(native_editor_removal_failed)?
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    fn prepare_native_editor_projection(
+        &mut self,
+        request: &crate::NativeAudioEditorOpenRequest,
+    ) -> Result<Option<crate::NativeAudioEditorOutcome>, AudioProcessorHostError> {
+        let main = std::rc::Rc::clone(&self.native_main);
+        main.with_native_scope(|| self.prepare_editor_open(request))
+            .map_err(native_editor_removal_failed)?
     }
 
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -1310,6 +1746,62 @@ impl IsolatedAudioProcessorWorker for Vst3Worker {
             process,
             owner.serial(),
         )))
+    }
+
+    fn query_native_port_names(
+        &mut self,
+        binding: crate::NativeAudioObjectBindRequest,
+        after_revision: u64,
+    ) -> Result<Option<super::NativePortNameUpdate>, AudioProcessorHostError> {
+        if self.pending_reprepare().is_some() || !self.native_editor_binding_matches(binding)? {
+            return Ok(None);
+        }
+        let Some(plugin) = self.plugin.as_ref() else {
+            return Ok(None);
+        };
+        let Some(revision) = plugin.audio_bus_title_revision().and_then(std::num::NonZeroU64::new)
+        else {
+            return Ok(None);
+        };
+        if revision.get() <= after_revision {
+            return Ok(None);
+        }
+        if self.port_names.revision != revision {
+            let mut names = super::NativePortNameUpdate::new(revision);
+            let mut frame = AudioBusQueryFrame::default();
+            let main_input = self.payload.main_audio_input;
+            let observed = plugin.observe_audio_bus_titles_bounded(
+                &mut frame,
+                &mut |direction, index, title| match direction {
+                    BusDirection::Input if index >= main_input.port_offset() => {
+                        names.inputs.push_utf16_name(title);
+                    }
+                    BusDirection::Output => names.outputs.push_utf16_name(title),
+                    BusDirection::Input => {}
+                },
+            );
+            // Native getters may call back on this thread. Keep a newer notice
+            // pending and let any execution change reach its original owner.
+            if plugin.audio_bus_title_revision() != Some(revision.get())
+                || self.pending_reprepare().is_some()
+            {
+                return Ok(None);
+            }
+            if !audio_bus_observation_matches(
+                &observed.map_err(audio_bus_observation_error)?,
+                self.render.channel_layout,
+                main_input,
+                &self.auxiliary_inputs,
+                &self.output_layouts[..usize::from(self.payload.audio_output_count - 1)],
+                self.payload.main_audio_output_count,
+            )? {
+                return Err(invalid(
+                    "VST3 port title refresh observed a different bus layout",
+                ));
+            }
+            self.port_names = names;
+        }
+        Ok(Some(self.port_names.clone()))
     }
 
     fn query_native_parameter(
@@ -1416,14 +1908,9 @@ impl IsolatedAudioProcessorWorker for Vst3Worker {
 
     fn native_configuration_cohort(&self) -> Option<super::NativeRequestCohort> {
         let cohort = self.plugin.as_ref()?.pending_restart_cohort()?;
-        if !cohort.pending() {
-            return None;
-        }
-        Some(super::NativeRequestCohort {
-            serial: cohort.serial(),
-            request: mondrian_core::NativeAudioReprepareRequest::Vst3Restart {
-                flags: cohort.flags().bits() as u32,
-            },
+        vst3_pending_cohort(cohort).or_else(|| {
+            self.observed_latency_change
+                .and_then(|change| change.pending(Some(cohort), &self.configuration_phase))
         })
     }
 
@@ -1431,16 +1918,22 @@ impl IsolatedAudioProcessorWorker for Vst3Worker {
         &mut self,
         request: super::NativeConfigurationControlRequest<'_>,
     ) -> Result<super::NativeConfigurationControlOutcome, AudioProcessorHostError> {
-        use super::native_configuration_control::{
-            observed_contract, NativeConfigurationPhase as Phase,
-        };
+        use super::native_configuration_control::NativeConfigurationPhase as Phase;
         use super::{
-            NativeConfigurationCandidate as Candidate,
             NativeConfigurationControlOutcome as Outcome, NativeConfigurationFormat as Format,
-            NativeConfigurationRefusal as Refusal, NativeControlBufferReceipt as Buffers,
+            NativeConfigurationRefusal as Refusal,
         };
-        use vst3_host::configuration_capture::ConfigurationCaptureError as CaptureError;
-        if self.configuration_phase.ready_token().is_some() {
+        use vst3_host::configuration_capture::{
+            ConfigurationCaptureError as CaptureError, ConfigurationLifecyclePhase as Lifecycle,
+        };
+        if self.configuration_phase.ready_token().is_some()
+            || matches!(
+                self.configuration_phase,
+                Phase::AudioPortsProposed(_)
+                    | Phase::AudioPortsStaged(_)
+                    | Phase::PortReprepareHeld(_)
+            )
+        {
             return Ok(Outcome::CapabilityRefused(Refusal::AwaitingInstallation));
         }
         let Some(expected_native) = self
@@ -1451,12 +1944,7 @@ impl IsolatedAudioProcessorWorker for Vst3Worker {
         else {
             return Ok(Outcome::CapabilityRefused(Refusal::UnsupportedAdapter));
         };
-        let actual = expected_native.pending().then_some(super::NativeRequestCohort {
-            serial: expected_native.serial(),
-            request: mondrian_core::NativeAudioReprepareRequest::Vst3Restart {
-                flags: expected_native.flags().bits() as u32,
-            },
-        });
+        let actual = self.native_configuration_cohort();
         if actual != Some(request.expected_cohort) {
             return Ok(Outcome::StillPending(actual));
         }
@@ -1479,15 +1967,10 @@ impl IsolatedAudioProcessorWorker for Vst3Worker {
         if request.expected_cohort.exhausted() {
             return Ok(Outcome::CapabilityRefused(Refusal::SerialExhausted));
         }
-        let mondrian_core::NativeAudioReprepareRequest::Vst3Restart { flags } =
-            request.expected_cohort.request
-        else {
-            return Err(invalid(
-                "VST3 configuration control received a different ABI cohort",
-            ));
-        };
-        // This bounded slice admits latency only, not hidden bus/parameter changes.
-        if flags != 8 {
+        let flags = expected_native.flags();
+        if Format::for_retained_restart(request.expected_cohort.request)
+            != Some(Format::Vst3ComponentAndController)
+        {
             return Ok(Outcome::CapabilityRefused(Refusal::UnsupportedRequest));
         }
         if request.configuration_limit_bytes == 0
@@ -1507,7 +1990,7 @@ impl IsolatedAudioProcessorWorker for Vst3Worker {
                 Refusal::UnsupportedConstantProfile,
             ));
         }
-        if fingerprint(&self.payload.binary_path)? != self.payload.binary_sha256 {
+        if !self.binary_content.matches(&self.payload.binary_path)? {
             return Err(unavailable(
                 "VST3 binary changed before retained configuration service",
             ));
@@ -1516,87 +1999,213 @@ impl IsolatedAudioProcessorWorker for Vst3Worker {
             .plugin
             .as_mut()
             .ok_or_else(|| unavailable("VST3 retained processor is closed"))?;
-        plugin.reactivate_configuration_stopped().map_err(|error| {
-            unavailable(format!(
-                "VST3 legal configuration activation failed: {error}"
-            ))
+        // A refused stop or deactivation leaves the old native owner unresolved.
+        // The same exit path must retain custody if the lifecycle call unwinds.
+        self.retirement_unresolved = true;
+        let deactivation = plugin.deactivate_configuration_stopped();
+        self.retirement_unresolved = matches!(
+            &deactivation,
+            Err(CaptureError::LifecycleFailure {
+                phase: Lifecycle::StopProcessing | Lifecycle::Deactivate,
+                ..
+            })
+        );
+        deactivation.map_err(|error| {
+            unavailable(format!("VST3 configuration deactivation failed: {error}"))
         })?;
-        if !retained_audio_inputs_match(
-            plugin,
-            self.render.channel_layout,
-            self.payload.main_audio_input,
-            &self.auxiliary_inputs,
-            self.payload.audio_output_count,
-            self.payload.main_audio_output_count,
-        )? || !retained_parameters_match(plugin, &self.payload.parameters)?
-            || Vst3EventBusContractV1::observe(plugin)? != self.payload.event_bus_contract
-        {
-            return Ok(Outcome::CapabilityRefused(Refusal::MetadataChanged));
+        if flags.io_changed() {
+            if Vst3EventBusContractV1::observe(plugin)? != self.payload.event_bus_contract
+                || !confirm_retained_bus_arrangements(
+                    plugin,
+                    self.payload.main_audio_input,
+                    self.payload.main_audio_output_count,
+                    self.render.channel_layout,
+                    &self.auxiliary_inputs,
+                    &self.output_layouts[..usize::from(self.payload.audio_output_count - 1)],
+                )?
+            {
+                return Ok(Outcome::CapabilityRefused(Refusal::MetadataChanged));
+            }
+            if !self.retained_audio_routes_match(expected_native.flags().io_changed())? {
+                if !self.note_input_contract.ports.is_empty() {
+                    return Ok(Outcome::CapabilityRefused(Refusal::MetadataChanged));
+                }
+                let Some(proposal) = self.observe_retained_width_change(
+                    request.expected_cohort,
+                    request.control_token,
+                )?
+                else {
+                    return Ok(Outcome::CapabilityRefused(Refusal::MetadataChanged));
+                };
+                let actual = self.native_configuration_cohort();
+                if actual != Some(request.expected_cohort) {
+                    return Ok(Outcome::StillPending(actual));
+                }
+                self.configuration_phase = Phase::AudioPortsProposed(proposal);
+                return Ok(Outcome::AudioPortsChanged(proposal));
+            }
         }
-        let tail = match plugin.tail_samples() {
-            0 => AudioProcessorTail::None,
-            u32::MAX => AudioProcessorTail::Infinite,
-            frames => AudioProcessorTail::Finite(frames as usize),
+        self.activate_and_capture_retained(request, expected_native, None)
+    }
+
+    fn stage_native_audio_port_buffers(
+        &mut self,
+        request: super::NativeAudioPortBufferRequest,
+    ) -> Result<super::NativeAudioPortBufferOutcome, AudioProcessorHostError> {
+        use super::native_configuration_control::NativeConfigurationPhase as Phase;
+        use super::{
+            NativeAudioPortBufferOutcome as Outcome, NativeConfigurationRefusal as Refusal,
         };
-        let observed = observed_contract(self.contract, plugin.latency_samples() as usize, tail)?;
-        let captured = match plugin.save_state_bounded(
-            request.configuration_limit_bytes,
-            request.control_buffer_grant_bytes,
+        let proposal = request.proposal;
+        if !matches!(self.configuration_phase, Phase::AudioPortsProposed(p) if p == proposal)
+            || request.max_block_frames != self.render.max_block_frames
+        {
+            return Ok(Outcome::Refused(Refusal::UnsupportedRequest));
+        }
+        let Some(reservation_bytes) =
+            super::native_audio_port_buffer_reservation(&proposal, request.max_block_frames)
+        else {
+            return Ok(Outcome::Refused(Refusal::BufferGrantExceeded));
+        };
+        if reservation_bytes > request.buffer_grant_bytes {
+            return Ok(Outcome::Refused(Refusal::BufferGrantExceeded));
+        }
+        if self.native_configuration_cohort() != Some(proposal.observed_cohort)
+            || self
+                .observe_retained_width_change(proposal.observed_cohort, proposal.control_token)?
+                != Some(proposal)
+        {
+            return Ok(Outcome::Refused(Refusal::MetadataChanged));
+        }
+        let mut inputs = [SpeakerArrangement::MONO; MAX_OBSERVED_AUDIO_BUSES];
+        let mut outputs = [SpeakerArrangement::MONO; MAX_OBSERVED_AUDIO_BUSES];
+        proposal
+            .vst3_masks(&mut inputs, &mut outputs)
+            .ok_or_else(|| invalid("VST3 port proposal layout is unsupported"))?;
+
+        // An attempt after this point never reuses the old native shape.
+        self.configuration_phase = Phase::PortReprepareHeld(proposal.observed_cohort.request);
+        let plugin = self
+            .plugin
+            .as_mut()
+            .ok_or_else(|| unavailable("VST3 retained processor is closed"))?;
+        let allocated_bytes = match plugin.replace_stopped_audio_buffers(
+            &mut self.buffers,
+            &inputs[..proposal.inputs().len()],
+            &outputs[..proposal.outputs().len()],
+            reservation_bytes,
         ) {
-            Ok(state) => state,
-            Err(CaptureError::Unavailable) => {
-                return Ok(Outcome::CapabilityRefused(
-                    Refusal::ConfigurationUnavailable,
-                ))
+            Ok(bytes) => bytes,
+            Err(vst3_host::Error::ProcessingResources(_)) => {
+                return Ok(Outcome::Refused(Refusal::BufferGrantExceeded));
             }
-            Err(CaptureError::StateLimitExceeded { .. } | CaptureError::InvalidLimit { .. }) => {
-                return Ok(Outcome::CapabilityRefused(Refusal::ConfigurationTooLarge))
-            }
-            Err(
-                CaptureError::BufferGrantExceeded { .. }
-                | CaptureError::AllocationExtent { .. }
-                | CaptureError::AllocationFailed,
-            ) => return Ok(Outcome::CapabilityRefused(Refusal::BufferGrantExceeded)),
             Err(error) => {
-                return Err(unavailable(format!(
-                    "VST3 bounded configuration capture failed: {error}"
+                return Err(invalid(format!(
+                    "VST3 stopped audio buffer replacement failed: {error}"
                 )))
             }
         };
-        let buffer_receipt = captured.buffer_receipt();
-        let candidate = Candidate {
-            serviced_cohort: request.expected_cohort,
-            control_token: request.control_token,
-            observed_contract: observed,
-            format: Format::Vst3ComponentAndController,
-            configuration: captured.into_bytes(),
-            buffers: Buffers {
-                request_value_capacity_bytes: 0,
-                capture_payload_bytes: buffer_receipt.stream_payload_bytes,
-                configuration_capacity_bytes: buffer_receipt.envelope_capacity_bytes,
-            },
-            parent_configuration_capacity_bytes: 0,
-        };
-        if !plugin
-            .retire_restart_cohort(expected_native)
-            .map_err(|error| unavailable(format!("VST3 cohort retirement failed: {error}")))?
-        {
-            return Ok(Outcome::StillPending(self.native_configuration_cohort()));
+        plugin
+            .confirm_retained_bus_arrangements(
+                &inputs[..proposal.inputs().len()],
+                &outputs[..proposal.outputs().len()],
+            )
+            .map_err(|error| {
+                invalid(format!(
+                    "VST3 replacement arrangement negotiation failed: {error}"
+                ))
+            })?;
+        if self.native_configuration_cohort() != Some(proposal.observed_cohort) {
+            return Ok(Outcome::Refused(Refusal::MetadataChanged));
         }
-        self.configuration_phase = Phase::issued(&candidate);
-        Ok(Outcome::ReadyForInstall(candidate))
+        // Keys and the accepted native roster remain fixed. Only the widths of
+        // the existing arena rows change, with no new metadata allocation.
+        for (bus, port) in self.auxiliary_inputs.buses.iter_mut().zip(proposal.auxiliary_inputs()) {
+            bus.channel_layout = port.channel_layout;
+        }
+        for (layout, port) in self.output_layouts.iter_mut().zip(proposal.auxiliary_outputs()) {
+            *layout = port.channel_layout;
+        }
+        if !self.retained_audio_routes_match(true)?
+            || self.native_configuration_cohort() != Some(proposal.observed_cohort)
+        {
+            return Ok(Outcome::Refused(Refusal::MetadataChanged));
+        }
+        let receipt =
+            super::NativeAudioPortBufferReceipt { request, reservation_bytes, allocated_bytes };
+        self.configuration_phase = Phase::AudioPortsStaged(receipt);
+        Ok(Outcome::Staged(receipt))
     }
+
+    fn staged_native_audio_port_buffers(&mut self) -> Option<super::NativeAudioPortBufferReceipt> {
+        use super::native_configuration_control::NativeConfigurationPhase as Phase;
+        match &self.configuration_phase {
+            Phase::AudioPortsStaged(receipt) => Some(*receipt),
+            _ => None,
+        }
+    }
+
+    fn capture_native_audio_port_configuration(
+        &mut self,
+        mapping: super::NativeAudioPortMappingRequest,
+        request: super::NativeConfigurationControlRequest<'_>,
+    ) -> Result<super::NativeConfigurationControlOutcome, AudioProcessorHostError> {
+        use super::native_configuration_control::NativeConfigurationPhase as Phase;
+        use super::{
+            NativeConfigurationControlOutcome as Outcome, NativeConfigurationRefusal as Refusal,
+        };
+        let super::NativeAudioPortMappingBasis::Pcm(buffers) = mapping.basis else {
+            return Ok(Outcome::CapabilityRefused(Refusal::UnsupportedRequest));
+        };
+        let proposal = buffers.request.proposal;
+        if self.staged_native_audio_port_buffers() != Some(buffers)
+            || proposal.observed_cohort != request.expected_cohort
+            || proposal.control_token != request.control_token
+            || !retained_constants_match_successful_delivery(
+                request.canonical_constant_values,
+                &self.last_parameter_values,
+            )
+        {
+            return Ok(Outcome::CapabilityRefused(Refusal::MetadataChanged));
+        }
+        let expected_native = self
+            .plugin
+            .as_ref()
+            .and_then(Plugin::pending_restart_cohort)
+            .ok_or_else(|| unavailable("VST3 port restart cohort is missing"))?;
+        let actual = vst3_pending_cohort(expected_native);
+        if actual != Some(request.expected_cohort) {
+            return Ok(Outcome::StillPending(actual));
+        }
+        if !self.retained_audio_routes_match(true)? {
+            return Ok(Outcome::CapabilityRefused(Refusal::MetadataChanged));
+        }
+        self.configuration_phase = Phase::PortReprepareHeld(proposal.observed_cohort.request);
+        self.activate_and_capture_retained(request, expected_native, Some(proposal))
+    }
+
+    fn arm_native_audio_port_installation(
+        &mut self,
+        mapping: super::NativeAudioPortMappingRequest,
+        ticket: super::NativeConfigurationSeedTicket,
+    ) -> Result<bool, AudioProcessorHostError> {
+        let Some(cohort) = self.plugin.as_ref().and_then(Plugin::pending_restart_cohort) else {
+            return Ok(false);
+        };
+        if cohort.pending() || cohort.serial() != ticket.serviced_cohort.serial {
+            return Ok(false);
+        }
+        let super::NativeAudioPortMappingBasis::Pcm(buffers) = mapping.basis else {
+            return Ok(false);
+        };
+        Ok(self.configuration_phase.arm_ports(buffers.request.proposal, ticket))
+    }
+
     fn stage_native_configuration_seed(
         &mut self,
         seed: super::NativeConfigurationOwnedSeed,
     ) -> Result<super::NativeConfigurationSeedOutcome, AudioProcessorHostError> {
-        let Some(current) = self.plugin.as_ref().and_then(Plugin::pending_restart_cohort) else {
-            return Ok(super::NativeConfigurationSeedOutcome::Refused(
-                super::NativeConfigurationSeedRefusal::UnsupportedAdapter,
-            ));
-        };
-        if current.pending()
-            || current.serial() != seed.ticket.serviced_cohort.serial
+        if !self.configuration_seed_cohort_current(seed.ticket)
             || self.configuration_phase.seed_ticket() != Some(seed.ticket)
         {
             return Ok(super::NativeConfigurationSeedOutcome::Refused(
@@ -1613,16 +2222,30 @@ impl IsolatedAudioProcessorWorker for Vst3Worker {
         if let Err(refusal) = self.configuration_phase.seed_receipt(ticket) {
             return Ok(super::NativeConfigurationSeedOutcome::Refused(refusal));
         }
-        let plugin = self
-            .plugin
-            .as_mut()
-            .ok_or_else(|| unavailable("VST3 retained processor is closed"))?;
-        if !plugin
-            .claim_retired_restart_serial(ticket.serviced_cohort.serial)
-            .map_err(|error| {
-                unavailable(format!("VST3 seed request serial claim failed: {error}"))
-            })?
+        if ticket.vst3_tuning_channels.is_some() && !self.configuration_seed_cohort_current(ticket)
         {
+            return Ok(super::NativeConfigurationSeedOutcome::Refused(
+                super::NativeConfigurationSeedRefusal::StaleTicket,
+            ));
+        }
+        if let Some(masks) = ticket.vst3_tuning_channels {
+            vst3_tuning::validate_port_masks(&self.note_input_contract, &masks)?;
+        }
+        let cohort_current = if matches!(
+            ticket.serviced_cohort.request,
+            mondrian_core::NativeAudioReprepareRequest::Vst3ObservedLatencyChange
+        ) {
+            self.configuration_seed_cohort_current(ticket)
+        } else {
+            self.plugin
+                .as_mut()
+                .ok_or_else(|| unavailable("VST3 retained processor is closed"))?
+                .claim_retired_restart_serial(ticket.serviced_cohort.serial)
+                .map_err(|error| {
+                    unavailable(format!("VST3 seed request serial claim failed: {error}"))
+                })?
+        };
+        if !cohort_current {
             return Ok(super::NativeConfigurationSeedOutcome::Refused(
                 super::NativeConfigurationSeedRefusal::StaleTicket,
             ));
@@ -1631,11 +2254,44 @@ impl IsolatedAudioProcessorWorker for Vst3Worker {
             Ok(value) => value,
             Err(refusal) => return Ok(super::NativeConfigurationSeedOutcome::Refused(refusal)),
         };
-        // Future Enter destroys/reloads the component: its actual canonical
-        // payload must contain the new seed before accepting a fresh generation.
+        // Later continuity entries still reload from the committed configuration.
         let previous = self.payload.state.replace(seed);
+        if let Some(masks) = ticket.vst3_tuning_channels {
+            vst3_tuning::install_validated_port_masks(&mut self.note_input_contract, &masks);
+        }
+        let reuse_activation = matches!(
+            ticket.serviced_cohort.request,
+            mondrian_core::NativeAudioReprepareRequest::Vst3Restart {
+                flags: super::native_configuration_control::VST3_LATENCY_CHANGED
+            }
+        ) && ticket.observed_contract == self.contract
+            && self.note_input_contract.ports.is_empty()
+            && self.native_author_delivery.is_none()
+            && self.prepared_author_entry.is_none()
+            && self.native_editor_detach_stage().is_none();
         self.contract = ticket.observed_contract;
         self.last_end = None;
+        self.recheck_latency_after_author = None;
+        self.observed_latency_change = None;
+        // Capture already stopped processing and cycled setActive. Start this
+        // activation once for a cold owner or a latency-only refresh with
+        // unchanged execution facts. Reloading here can reproduce the very
+        // same first-process notice on every new component.
+        self.initial_signal_phase = match self.initial_signal_phase {
+            InitialSignalPhase::Unserviced => {
+                InitialSignalPhase::Reactivated { parameter_source_serviced: false }
+            }
+            InitialSignalPhase::AwaitingFirstSignal => {
+                InitialSignalPhase::Reactivated { parameter_source_serviced: true }
+            }
+            InitialSignalPhase::Entered if reuse_activation => {
+                // Start a new parameter delivery epoch without replaying the
+                // initial controller snapshot on this same component.
+                self.last_parameter_values.fill(None);
+                InitialSignalPhase::Reactivated { parameter_source_serviced: true }
+            }
+            phase => phase,
+        };
         self.configuration_phase =
             super::native_configuration_control::NativeConfigurationPhase::Admitted;
         drop(previous);
@@ -1655,6 +2311,41 @@ impl IsolatedAudioProcessorWorker for Vst3Worker {
         self.contract
     }
 
+    fn requires_joined_process_observation(&self) -> bool {
+        self.recheck_latency_after_author.is_some()
+    }
+
+    fn observe_joined_process(&mut self) -> Result<(), AudioProcessorHostError> {
+        let Some(revision) = self.recheck_latency_after_author.take() else {
+            return Ok(());
+        };
+        let plugin = self.plugin.as_ref().ok_or_else(|| unavailable("VST3 processor is closed"))?;
+        let installed = self.contract.algorithmic_latency_frames();
+        let observed = plugin.latency_samples() as usize;
+        if observed == installed {
+            return Ok(());
+        }
+        let sdk_cohort = plugin
+            .pending_restart_cohort()
+            .ok_or_else(|| invalid("VST3 joined latency observation has no restart source"))?;
+        if let Some(cohort) = vst3_pending_cohort(sdk_cohort) {
+            return Err(AudioProcessorHostError::ReprepareRequired(
+                crate::NativeObservedRequest::Cohort(cohort),
+            ));
+        }
+        let request = mondrian_core::NativeAudioReprepareRequest::Vst3ObservedLatencyChange;
+        let serial = u32::try_from(revision)
+            .map_err(|_| invalid("VST3 author revision exceeds latency reprepare capacity"))?;
+        let cohort = super::NativeRequestCohort::new(serial, request)?;
+        self.observed_latency_change =
+            Some(ObservedLatencyChange { cohort, sdk_cohort, latency_frames: observed });
+        self.configuration_phase =
+            super::native_configuration_control::NativeConfigurationPhase::Blocked(request);
+        Err(AudioProcessorHostError::ReprepareRequired(
+            crate::NativeObservedRequest::Cohort(cohort),
+        ))
+    }
+
     fn auxiliary_input_contract(&self) -> AudioProcessorAuxiliaryInputContract {
         self.auxiliary_inputs.clone()
     }
@@ -1662,11 +2353,15 @@ impl IsolatedAudioProcessorWorker for Vst3Worker {
     fn auxiliary_output_contract(&self) -> AudioProcessorAuxiliaryOutputContract {
         // The Ready/control query returns an owned snapshot. No getter is used
         // by DSP, and no extra output-contract Vec is retained by this Worker.
-        audio_output_contract(self.payload.audio_output_count, self.render.channel_layout)
+        audio_output_contract(
+            self.output_layouts[..usize::from(self.payload.audio_output_count - 1)]
+                .iter()
+                .copied(),
+        )
     }
 
-    fn auxiliary_input_names(&self) -> Vec<crate::AudioProcessorInputName> {
-        self.input_names.clone()
+    fn take_startup_input_names(&mut self) -> Vec<crate::AudioProcessorPortName> {
+        std::mem::take(&mut self.input_names)
     }
 
     fn prepare_native_author_state_entry(
@@ -1693,6 +2388,21 @@ impl IsolatedAudioProcessorWorker for Vst3Worker {
             self.native_binding = None;
             return Ok(());
         }
+        if let InitialSignalPhase::Reactivated { parameter_source_serviced } =
+            self.initial_signal_phase
+        {
+            if let Some(request) = self.pending_reprepare() {
+                return Err(AudioProcessorHostError::ReprepareRequired(request));
+            }
+            // The committed configuration witness already proved activation.
+            // Verify the admitted routes and start without another activation.
+            self.start_prepared_execution(None, true)?;
+            self.initial_signal_phase = if parameter_source_serviced {
+                InitialSignalPhase::AwaitingFirstSignal
+            } else {
+                InitialSignalPhase::Unserviced
+            };
+        }
         let initial_ready = self.service_first_parameter_values();
         if let Some(request) = self.pending_reprepare() {
             return Err(AudioProcessorHostError::ReprepareRequired(request));
@@ -1703,8 +2413,7 @@ impl IsolatedAudioProcessorWorker for Vst3Worker {
             ));
         }
         if self.initial_signal_phase == InitialSignalPhase::AwaitingFirstSignal {
-            // Anchor the initialized object without Stop, reset, reload, state
-            // capture or a synthetic Process. Its source and HWND stay owned.
+            // Consume the activation once. Later entries follow the ordinary reload path.
             self.native_binding = None;
             self.initial_signal_phase = InitialSignalPhase::Entered;
             self.last_end = Some(start_sample);
@@ -1773,19 +2482,29 @@ impl IsolatedAudioProcessorWorker for Vst3Worker {
         &mut self,
         block: IsolatedAudioProcessorWorkerBlock<'_>,
     ) -> Result<(), AudioProcessorHostError> {
+        if let Some(request) = self.pending_reprepare()
+            && request.request().includes_vst3_midi_assignment_change()
+        {
+            return Err(AudioProcessorHostError::ReprepareRequired(request));
+        }
         let native = self.plugin.as_mut().ok_or_else(|| {
             AudioProcessorHostError::Process("VST3 processor is closed".to_owned())
         })?;
         VstSignalFields {
+            parameter_input: &mut self.parameter_input,
             last_parameter_values: &mut self.last_parameter_values,
             configuration_phase: &self.configuration_phase,
             payload: &self.payload,
             render: self.render,
             buffers: &mut self.buffers,
             auxiliary_inputs: &self.auxiliary_inputs,
+            output_layouts: &self.output_layouts
+                [..usize::from(self.payload.audio_output_count - 1)],
             last_end: &mut self.last_end,
             note_input_contract: &self.note_input_contract,
+            tuning: &self.tuning,
             note_events: &mut self.note_events,
+            tempo_changes: &mut self.tempo_changes,
         }
         .process(native, block)
     }
@@ -1795,18 +2514,345 @@ impl IsolatedAudioProcessorWorker for Vst3Worker {
 /// Parameter domains, auxiliary wiring and sample continuity are interpreted
 /// exactly once here; native operations only differ in their thread capability.
 struct VstSignalFields<'a> {
+    parameter_input: &'a mut ParameterInputIndex,
     last_parameter_values: &'a mut Vec<Option<f64>>,
     configuration_phase: &'a super::native_configuration_control::NativeConfigurationPhase,
     payload: &'a Vst3Payload,
     render: crate::AudioRenderContract,
     buffers: &'a mut BusAudioBuffers,
     auxiliary_inputs: &'a AudioProcessorAuxiliaryInputContract,
+    output_layouts: &'a [AudioChannelLayout],
     last_end: &'a mut Option<i64>,
     note_input_contract: &'a crate::AudioProcessorNoteInputContract,
+    tuning: &'a super::vst3_tuning::PreparedTuning,
     note_events: &'a mut Vec<PluginEvent>,
+    tempo_changes: &'a mut Vec<vst3_host::audio::ProcessTempoChange>,
+}
+
+#[derive(Clone, Copy)]
+struct ActiveVstCycle {
+    music: Option<[f64; 2]>,
+}
+
+impl ActiveVstCycle {
+    fn project(
+        cycle: super::WorkerPlaybackCycle,
+        rate: u32,
+    ) -> Result<Self, AudioProcessorHostError> {
+        let [start, end] = cycle.samples;
+        let music = cycle
+            .musical_references
+            .map(|[first, last]| {
+                let beat = |reference, sample| {
+                    native_musical_reference(reference)?
+                        .quarter_notes_at(sample, rate)
+                        .map_err(|error| invalid(format!("VST3 cycle position: {error:?}")))
+                };
+                Ok::<_, AudioProcessorHostError>([beat(first, start)?, beat(last, end)?])
+            })
+            .transpose()?;
+        Ok(Self { music })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cycle_music_is_projected_at_each_endpoint() {
+    use mondrian_core::{MusicalTimeReference, TimelineTime};
+    let first =
+        MusicalTimeReference::new(TimelineTime::ZERO, TimelineTime::new(1, 2).unwrap()).unwrap();
+    let last =
+        MusicalTimeReference::new(TimelineTime::ZERO, TimelineTime::new(1, 1).unwrap()).unwrap();
+    let rate = 48_000;
+    let cycle = super::WorkerPlaybackCycle {
+        samples: [i64::from(rate), i64::from(rate) * 3],
+        musical_references: Some([first, last]),
+    };
+    assert_eq!(
+        ActiveVstCycle::project(cycle, rate).unwrap().music,
+        Some([2.0, 3.0])
+    );
+    let unscored = super::WorkerPlaybackCycle { musical_references: None, ..cycle };
+    assert_eq!(ActiveVstCycle::project(unscored, rate).unwrap().music, None);
+}
+
+/// Lower supported native output events into the existing generated-event stream.
+/// Legacy controller events are output-only in VST3. They have no native note ID,
+/// except that legacy poly pressure addresses any matching voice by channel/key.
+fn generated_vst3_event(event: PluginEvent) -> Result<Option<crate::AudioGeneratedEvent>, ()> {
+    use crate::{
+        AudioChannelEvent, AudioChannelPayload, AudioGeneratedEvent, AudioGeneratedNote,
+        AudioGeneratedNotePayload as Note, AudioMidiValue,
+    };
+
+    let sample_offset = u32::try_from(event.sample_offset).map_err(|_| ())?;
+    let port_index = u16::try_from(event.bus_index).map_err(|_| ())?;
+    let (payload, channel, pitch, native_note_id) = match event.data {
+        PluginEventData::NoteOn { channel, pitch, velocity, note_id, tuning, .. } => {
+            let velocity = f64::from(velocity);
+            let payload = if tuning == 0.0 {
+                Note::On(velocity)
+            } else {
+                Note::OnTuned { velocity, semitones: f64::from(tuning) / 100.0 }
+            };
+            (payload, channel, pitch, note_id)
+        }
+        PluginEventData::NoteOff { channel, pitch, velocity, note_id, .. } => {
+            (Note::Off(f64::from(velocity)), channel, pitch, note_id)
+        }
+        PluginEventData::PolyPressure { channel, pitch, pressure, note_id } => {
+            (Note::Pressure(f64::from(pressure)), channel, pitch, note_id)
+        }
+        PluginEventData::LegacyMidiCcOut { control_number, channel, value, value2 } => {
+            if control_number > 131 {
+                return Ok(None); // System messages are outside the channel-event contract.
+            }
+            let channel = u8::try_from(channel).map_err(|_| ())?;
+            if channel >= 16 || value > 127 || (matches!(control_number, 129 | 131) && value2 > 127)
+            {
+                return Err(());
+            }
+            if control_number == 131 {
+                return Ok(Some(
+                    AudioGeneratedNote {
+                        sample_offset,
+                        port_index,
+                        ump_group: 0,
+                        channel,
+                        key: value,
+                        native_note_id: -1,
+                        payload: Note::Pressure(f64::from(value2) / 127.0),
+                    }
+                    .into(),
+                ));
+            }
+            let payload = match control_number {
+                128 => AudioChannelPayload::ChannelPressure(AudioMidiValue::Bits7(value)),
+                129 => AudioChannelPayload::PitchBend(AudioMidiValue::Bits14(
+                    u16::from(value) | (u16::from(value2) << 7),
+                )),
+                130 => AudioChannelPayload::ProgramChangeMidi1(value),
+                controller => AudioChannelPayload::ControlChange {
+                    controller,
+                    value: AudioMidiValue::Bits7(value),
+                },
+            };
+            return Ok(Some(AudioGeneratedEvent::Channel(AudioChannelEvent {
+                sample_offset,
+                port_index,
+                ump_group: 0,
+                channel,
+                payload,
+            })));
+        }
+        _ => return Ok(None),
+    };
+    let channel = u8::try_from(channel).map_err(|_| ())?;
+    let key = u8::try_from(pitch).map_err(|_| ())?;
+    if channel >= 16 || key > 127 {
+        return Err(());
+    }
+    Ok(Some(
+        AudioGeneratedNote {
+            sample_offset,
+            port_index,
+            ump_group: 0,
+            channel,
+            key,
+            native_note_id,
+            payload,
+        }
+        .into(),
+    ))
+}
+
+#[test]
+fn legacy_vst3_controller_output_preserves_channel_data_and_scope() {
+    use crate::{
+        AudioChannelEvent, AudioChannelPayload as Payload, AudioGeneratedEvent,
+        AudioMidiValue as Value,
+    };
+    let legacy = |control_number, channel, value, value2| PluginEvent {
+        bus_index: 3,
+        sample_offset: 17,
+        ppq_position: 0.0,
+        flags: 0,
+        data: PluginEventData::LegacyMidiCcOut { control_number, channel, value, value2 },
+    };
+    for (native, payload) in [
+        (
+            legacy(7, 5, 117, 0),
+            Payload::ControlChange { controller: 7, value: Value::Bits7(117) },
+        ),
+        (
+            legacy(128, 5, 85, 0),
+            Payload::ChannelPressure(Value::Bits7(85)),
+        ),
+        (
+            legacy(129, 5, 9, 64),
+            Payload::PitchBend(Value::Bits14(8201)),
+        ),
+        (legacy(130, 5, 97, 0), Payload::ProgramChangeMidi1(97)),
+    ] {
+        assert_eq!(
+            generated_vst3_event(native),
+            Ok(Some(AudioGeneratedEvent::Channel(AudioChannelEvent {
+                sample_offset: 17,
+                port_index: 3,
+                ump_group: 0,
+                channel: 5,
+                payload,
+            })))
+        );
+    }
+    let pressure = generated_vst3_event(legacy(131, 5, 72, 91)).unwrap().unwrap().note().unwrap();
+    assert_eq!(
+        (
+            pressure.port_index,
+            pressure.sample_offset,
+            pressure.channel,
+            pressure.key,
+            pressure.native_note_id
+        ),
+        (3, 17, 5, 72, -1)
+    );
+    assert_eq!(
+        pressure.payload,
+        crate::AudioGeneratedNotePayload::Pressure(91.0 / 127.0)
+    );
+    for invalid in [
+        legacy(1, -1, 0, 0),
+        legacy(128, 16, 0, 0),
+        legacy(129, 0, 128, 0),
+        legacy(131, 0, 0, 128),
+    ] {
+        assert!(generated_vst3_event(invalid).is_err());
+    }
+    assert_eq!(generated_vst3_event(legacy(132, 0, 1, 0)), Ok(None));
+}
+
+fn channel_controller_values(payload: crate::AudioChannelPayload) -> [Option<(u16, f64)>; 3] {
+    use crate::AudioChannelPayload as Payload;
+    let normalized = |value: crate::AudioMidiValue| {
+        f64::from(value.integer()) / ((1_u64 << value.bits()) - 1) as f64
+    };
+    let single = |controller, value| [Some((controller, value)), None, None];
+    match payload {
+        Payload::ControlChange { controller, value } => {
+            single(u16::from(controller), normalized(value))
+        }
+        Payload::ChannelPressure(value) => single(128, normalized(value)),
+        Payload::PitchBend(value) => single(129, normalized(value)),
+        Payload::ProgramChangeMidi1(program)
+        | Payload::ProgramChangeMidi2 { program, bank: None } => {
+            single(130, f64::from(program) / 127.0)
+        }
+        Payload::ProgramChangeMidi2 { program, bank: Some(bank) } => [
+            Some((0, f64::from(bank >> 7) / 127.0)),
+            Some((32, f64::from(bank & 127) / 127.0)),
+            Some((130, f64::from(program) / 127.0)),
+        ],
+    }
+}
+
+#[test]
+fn vst3_mapped_controller_coordinates_preserve_width_and_program_order() {
+    use crate::{AudioChannelPayload as Payload, AudioMidiValue as Value};
+    assert_eq!(
+        channel_controller_values(Payload::ControlChange {
+            controller: 7,
+            value: Value::Bits7(90)
+        }),
+        [Some((7, 90.0 / 127.0)), None, None]
+    );
+    assert_eq!(
+        channel_controller_values(Payload::ChannelPressure(Value::Bits32(0x8123_4567))),
+        [
+            Some((128, f64::from(0x8123_4567_u32) / f64::from(u32::MAX))),
+            None,
+            None
+        ]
+    );
+    assert_eq!(
+        channel_controller_values(Payload::PitchBend(Value::Bits14(8192))),
+        [Some((129, 8192.0 / 16383.0)), None, None]
+    );
+    assert_eq!(
+        channel_controller_values(Payload::ProgramChangeMidi2 {
+            program: 48,
+            bank: Some((5 << 7) | 31)
+        }),
+        [
+            Some((0, 5.0 / 127.0)),
+            Some((32, 31.0 / 127.0)),
+            Some((130, 48.0 / 127.0))
+        ]
+    );
+}
+
+fn mapped_channel_parameters(
+    native: &dyn VstNativeSignal,
+    contract: &crate::AudioProcessorNoteInputContract,
+    parameters: &ParameterInputIndex,
+    event: crate::AudioChannelEvent,
+    program_routes: Option<&vst3_host::plugin::ProgramChangeRoutes>,
+) -> Result<[Option<(u32, f64)>; 3], AudioProcessorHostError> {
+    let bus = i32::from(contract.ports[usize::from(event.port_index)].native_index);
+    let mut points = [None; 3];
+    for (slot, point) in points.iter_mut().zip(channel_controller_values(event.payload)) {
+        let Some((controller, value)) = point else {
+            continue;
+        };
+        if controller == 130
+            && let Some(target) =
+                program_routes.and_then(|routes| routes.target(bus, i16::from(event.channel)))
+        {
+            use crate::AudioChannelPayload as Payload;
+            let program = match event.payload {
+                Payload::ProgramChangeMidi1(program)
+                | Payload::ProgramChangeMidi2 { program, .. } => program,
+                _ => unreachable!("only program events produce controller 130"),
+            };
+            if let Some(normalized) = target.normalized(u32::from(program))
+                && parameters.mapped_input_allowed(target.param_id)?
+            {
+                *slot = Some((target.param_id, normalized));
+            }
+            continue;
+        }
+        // The native controller is queried only during control-thread preparation.
+        // Unmapped messages have no VST3 processor input, as required by IMidiMapping.
+        let mapped = native.mapped_controller(bus, i16::from(event.channel), controller).map_err(
+            |error| unavailable(format!("VST3 controller assignment unavailable: {error}")),
+        )?;
+        if let Some(id) = mapped
+            && parameters.mapped_input_allowed(id)?
+        {
+            *slot = Some((id, value));
+        }
+    }
+    Ok(points)
 }
 
 trait VstNativeSignal {
+    fn program_change_routes(
+        &mut self,
+    ) -> vst3_host::error::Result<vst3_host::plugin::ProgramChangeRoutes> {
+        Ok(vst3_host::plugin::ProgramChangeRoutes::empty())
+    }
+    fn mapped_controller(
+        &self,
+        _bus: i32,
+        _channel: i16,
+        _controller: u16,
+    ) -> vst3_host::error::Result<Option<u32>> {
+        Err(vst3_host::error::Error::InterfaceNotConsumed(
+            vst3_host::PluginInterface::MidiMapping,
+        ))
+    }
+    fn tuning_revision(&self) -> Option<u64> {
+        None
+    }
     fn deliver_parameter_at(
         &mut self,
         id: u32,
@@ -1818,6 +2864,7 @@ trait VstNativeSignal {
         context: vst3_host::audio::ProcessTimelineContext,
         reference: Option<vst3_host::audio::ProcessMusicalReference>,
         activity: Option<mondrian_core::TimelineTransportActivity>,
+        cycle: Option<ActiveVstCycle>,
     ) -> vst3_host::error::Result<()>;
     fn process_buses(&mut self, buffers: &mut BusAudioBuffers) -> vst3_host::error::Result<()>;
     fn process_note_buses(
@@ -1825,9 +2872,46 @@ trait VstNativeSignal {
         buffers: &mut BusAudioBuffers,
         events: &[PluginEvent],
     ) -> vst3_host::error::Result<()>;
+    fn process_generated_note_buses(
+        &mut self,
+        _buffers: &mut BusAudioBuffers,
+        _events: Option<&[PluginEvent]>,
+        _changes: &[vst3_host::audio::ProcessTempoChange],
+        _output: &mut dyn FnMut(PluginEvent) -> bool,
+    ) -> vst3_host::error::Result<()> {
+        Err(vst3_host::error::Error::NativeEvent(
+            vst3_host::error::NativeEventError::UnsupportedBackend,
+        ))
+    }
+    fn process_tempo_buses(
+        &mut self,
+        _buffers: &mut BusAudioBuffers,
+        _events: Option<&[PluginEvent]>,
+        _changes: &[vst3_host::audio::ProcessTempoChange],
+    ) -> vst3_host::error::Result<()> {
+        Err(vst3_host::error::Error::MusicalTime(
+            vst3_host::error::MusicalTimeError::UnsupportedBackend,
+        ))
+    }
 }
 
 impl VstNativeSignal for Plugin {
+    fn program_change_routes(
+        &mut self,
+    ) -> vst3_host::error::Result<vst3_host::plugin::ProgramChangeRoutes> {
+        Plugin::program_change_routes(self)
+    }
+    fn mapped_controller(
+        &self,
+        bus: i32,
+        channel: i16,
+        controller: u16,
+    ) -> vst3_host::error::Result<Option<u32>> {
+        self.checked_midi_cc_to_parameter(bus, channel, controller)
+    }
+    fn tuning_revision(&self) -> Option<u64> {
+        self.note_expression_revision().ok().flatten()
+    }
     fn deliver_parameter_at(
         &mut self,
         id: u32,
@@ -1841,11 +2925,15 @@ impl VstNativeSignal for Plugin {
         context: vst3_host::audio::ProcessTimelineContext,
         reference: Option<vst3_host::audio::ProcessMusicalReference>,
         activity: Option<mondrian_core::TimelineTransportActivity>,
+        cycle: Option<ActiveVstCycle>,
     ) -> vst3_host::error::Result<()> {
         match reference {
             Some(reference) => self.set_process_musical_timeline_context(context, reference),
             None => self.set_process_timeline_context(context),
         }?;
+        if let Some(cycle) = cycle {
+            self.set_process_cycle(cycle.music)?;
+        }
         if let Some(activity) = activity {
             self.set_playing(activity == mondrian_core::TimelineTransportActivity::Playing)?;
         }
@@ -1861,9 +2949,42 @@ impl VstNativeSignal for Plugin {
     ) -> vst3_host::error::Result<()> {
         self.process_bus_audio_with_note_events(buffers, events)
     }
+    fn process_generated_note_buses(
+        &mut self,
+        buffers: &mut BusAudioBuffers,
+        events: Option<&[PluginEvent]>,
+        changes: &[vst3_host::audio::ProcessTempoChange],
+        output: &mut dyn FnMut(PluginEvent) -> bool,
+    ) -> vst3_host::error::Result<()> {
+        self.process_bus_audio_visiting_output_events(buffers, events, changes, output)
+    }
+    fn process_tempo_buses(
+        &mut self,
+        buffers: &mut BusAudioBuffers,
+        events: Option<&[PluginEvent]>,
+        changes: &[vst3_host::audio::ProcessTempoChange],
+    ) -> vst3_host::error::Result<()> {
+        self.process_bus_audio_with_tempo_changes(buffers, events, changes)
+    }
 }
 
 impl VstNativeSignal for vst3_host::plugin::PluginAudioProcessing<'_> {
+    fn program_change_routes(
+        &mut self,
+    ) -> vst3_host::error::Result<vst3_host::plugin::ProgramChangeRoutes> {
+        vst3_host::plugin::PluginAudioProcessing::program_change_routes(self)
+    }
+    fn mapped_controller(
+        &self,
+        bus: i32,
+        channel: i16,
+        controller: u16,
+    ) -> vst3_host::error::Result<Option<u32>> {
+        self.checked_midi_cc_to_parameter(bus, channel, controller)
+    }
+    fn tuning_revision(&self) -> Option<u64> {
+        self.note_expression_revision()
+    }
     fn deliver_parameter_at(
         &mut self,
         id: u32,
@@ -1877,11 +2998,15 @@ impl VstNativeSignal for vst3_host::plugin::PluginAudioProcessing<'_> {
         context: vst3_host::audio::ProcessTimelineContext,
         reference: Option<vst3_host::audio::ProcessMusicalReference>,
         activity: Option<mondrian_core::TimelineTransportActivity>,
+        cycle: Option<ActiveVstCycle>,
     ) -> vst3_host::error::Result<()> {
         match reference {
             Some(reference) => self.set_process_musical_timeline_context(context, reference),
             None => self.set_process_timeline_context(context),
         }?;
+        if let Some(cycle) = cycle {
+            self.set_process_cycle(cycle.music)?;
+        }
         if let Some(activity) = activity {
             self.set_process_playing(
                 activity == mondrian_core::TimelineTransportActivity::Playing,
@@ -1899,46 +3024,114 @@ impl VstNativeSignal for vst3_host::plugin::PluginAudioProcessing<'_> {
     ) -> vst3_host::error::Result<()> {
         self.process_bus_audio_with_note_events(buffers, events)
     }
+    fn process_generated_note_buses(
+        &mut self,
+        buffers: &mut BusAudioBuffers,
+        events: Option<&[PluginEvent]>,
+        changes: &[vst3_host::audio::ProcessTempoChange],
+        output: &mut dyn FnMut(PluginEvent) -> bool,
+    ) -> vst3_host::error::Result<()> {
+        self.process_bus_audio_visiting_output_events(buffers, events, changes, output)
+    }
+    fn process_tempo_buses(
+        &mut self,
+        buffers: &mut BusAudioBuffers,
+        events: Option<&[PluginEvent]>,
+        changes: &[vst3_host::audio::ProcessTempoChange],
+    ) -> vst3_host::error::Result<()> {
+        self.process_bus_audio_with_tempo_changes(buffers, events, changes)
+    }
+}
+
+fn native_musical_reference(
+    reference: mondrian_core::MusicalTimeReference,
+) -> Result<vst3_host::audio::ProcessMusicalReference, AudioProcessorHostError> {
+    let zero = reference.quarter_note_zero();
+    let duration = reference.quarter_note_duration();
+    let native = vst3_host::audio::ProcessMusicalReference::new(
+        zero.numerator(),
+        zero.denominator(),
+        duration.numerator(),
+        duration.denominator(),
+    )
+    .and_then(
+        |native| match (reference.time_signature(), reference.bar_anchor()) {
+            (Some(signature), Some(anchor)) => native.with_meter_anchor(
+                signature.numerator(),
+                signature.denominator(),
+                (
+                    anchor.quarter_note.numerator(),
+                    anchor.quarter_note.denominator(),
+                ),
+            ),
+            _ => Ok(native),
+        },
+    )
+    .map_err(|error| {
+        AudioProcessorHostError::Process(format!(
+            "VST3 musical reference delivery failed: {error:?}"
+        ))
+    })?;
+    Ok(native)
+}
+
+fn tempo_change_storage(
+    timeline: Option<&mondrian_core::PreparedMusicalTimeline>,
+    frames: usize,
+) -> Result<std::alloc::Layout, AudioProcessorHostError> {
+    let changes = timeline.map_or(0, |timeline| timeline.maximum_interior_changes(frames));
+    std::alloc::Layout::array::<vst3_host::audio::ProcessTempoChange>(changes)
+        .map_err(|_| invalid("VST3 tempo change storage overflowed"))
 }
 
 impl VstSignalFields<'_> {
     fn process(
         &mut self,
         native: &mut dyn VstNativeSignal,
+        block: IsolatedAudioProcessorWorkerBlock<'_>,
+    ) -> Result<(), AudioProcessorHostError> {
+        self.process_with_tuning(native, block, self.tuning)
+    }
+
+    fn process_with_tuning(
+        &mut self,
+        native: &mut dyn VstNativeSignal,
         mut block: IsolatedAudioProcessorWorkerBlock<'_>,
+        tuning: &super::vst3_tuning::PreparedTuning,
     ) -> Result<(), AudioProcessorHostError> {
         if let Some(request) = self.configuration_phase.blocked_request() {
             return Err(AudioProcessorHostError::ReprepareRequired(
                 crate::NativeObservedRequest::RequestOnly(request),
             ));
         }
-        self.payload.main_audio_input.validate_note_request(
-            self.auxiliary_inputs,
-            block.musical_time_reference(),
-            self.note_input_contract,
-        )?;
         let frames = block.frames();
         let signed_frames = i64::try_from(frames).map_err(|_| {
             AudioProcessorHostError::Process("VST3 sample extent is not representable".to_owned())
         })?;
-        let end_sample = block.start_sample().checked_add(signed_frames).ok_or_else(|| {
-            AudioProcessorHostError::Process("VST3 sample position overflowed".to_owned())
-        })?;
+        let end_sample =
+            block.execution_start_sample().checked_add(signed_frames).ok_or_else(|| {
+                AudioProcessorHostError::Process("VST3 sample position overflowed".to_owned())
+            })?;
         let channels = self.render.channel_count();
         let samples = frames.checked_mul(channels).ok_or_else(|| {
             AudioProcessorHostError::Process("VST3 output extent overflowed".to_owned())
         })?;
-        if *self.last_end != Some(block.start_sample())
+        if *self.last_end != Some(block.execution_start_sample())
             || frames == 0
             || frames > self.render.max_block_frames
             || block.main_interleaved().len() != samples
             || block.parameter_lane_count() != self.payload.parameter_ids.len()
+            || self.parameter_input.lane_count() != self.payload.parameter_ids.len()
+            || self.last_parameter_values.len() != self.payload.parameter_ids.len()
         {
             return Err(AudioProcessorHostError::Process(
                 "VST3 block violates continuity, extent, or parameter lanes".to_owned(),
             ));
         }
-        validate_audio_output_count(self.payload.audio_output_count)?;
+        let output_widths = || {
+            std::iter::once(channels)
+                .chain(self.output_layouts.iter().map(|layout| layout.channel_count()))
+        };
         if self.buffers.inputs.len()
             != self.payload.main_audio_input.port_offset() + self.auxiliary_inputs.buses.len()
             || self.buffers.inputs.iter().enumerate().any(|(index, bus)| {
@@ -1963,10 +3156,10 @@ impl VstSignalFields<'_> {
                 return Err(invalid("VST3 auxiliary PCM extent changed"));
             }
         }
-        if self.buffers.outputs.len() != usize::from(self.payload.audio_output_count)
-            || self.buffers.outputs.iter().any(|bus| {
+        if self.buffers.outputs.len() != 1 + self.output_layouts.len()
+            || self.buffers.outputs.iter().zip(output_widths()).any(|(bus, width)| {
                 !bus.active
-                    || bus.channels.len() != channels
+                    || bus.channels.len() != width
                     || bus.channels.iter().any(|channel| channel.capacity() < frames)
             })
         {
@@ -1974,9 +3167,11 @@ impl VstSignalFields<'_> {
         }
         // Check every destination, including currently unrouted native outputs,
         // before timeline/event delivery or any native call can consume input.
-        let output_keys = &AUDIO_OUTPUT_KEYS[..usize::from(self.payload.audio_output_count - 1)];
-        for key in output_keys {
-            if block.auxiliary_output(key).is_none_or(|output| output.len() != samples) {
+        for (key, layout) in AUDIO_OUTPUT_KEYS.into_iter().zip(self.output_layouts) {
+            if block
+                .auxiliary_output(key)
+                .is_none_or(|output| output.len() != frames * layout.channel_count())
+            {
                 return Err(invalid("VST3 auxiliary output destination changed extent"));
             }
         }
@@ -1985,31 +3180,58 @@ impl VstSignalFields<'_> {
         // by this adapter. Refuse the entire signed window/setter before enqueue
         // or PCM scratch writes. Later SDK ingress refusals are not a parameter
         // transaction rollback and still fail this worker operation normally.
-        let reference = block
-            .musical_time_reference()
-            .map(|reference| {
-                let zero = reference.quarter_note_zero();
-                let duration = reference.quarter_note_duration();
-                let native = vst3_host::audio::ProcessMusicalReference::new(
-                    zero.numerator(),
-                    zero.denominator(),
-                    duration.numerator(),
-                    duration.denominator(),
-                )?;
-                match reference.time_signature() {
-                    Some(signature) => {
-                        native.with_time_signature(signature.numerator(), signature.denominator())
-                    }
-                    None => Ok(native),
+        let records = block.parameter_event_records();
+        self.parameter_input.prepare(records)?;
+        let reference = block.musical_time_reference().map(native_musical_reference).transpose()?;
+        let cycle = block
+            .playback_cycle
+            .map(|cycle| ActiveVstCycle::project(cycle, block.sample_rate()))
+            .transpose()?;
+        self.tempo_changes.clear();
+        if block.tempo_changes().len() > self.tempo_changes.capacity() {
+            return Err(invalid("VST3 tempo changes exceed prepared capacity"));
+        }
+        for change in block.tempo_changes() {
+            self.tempo_changes.push(vst3_host::audio::ProcessTempoChange {
+                sample_offset: block.tempo_change_offset(change.sample)?,
+                reference: native_musical_reference(change.reference)?,
+            });
+        }
+        let tuning_revision = tuning.revision().and_then(|_| native.tuning_revision());
+        prepare_note_events(
+            self.note_events,
+            self.note_input_contract,
+            &block,
+            tuning,
+            tuning_revision,
+        )?;
+        // Use the immutable assignment cache to validate all mapped targets
+        // before any native parameter or PCM work. The second pass uses the
+        // same cache and the existing preallocated processor parameter ingress.
+        // Capture a unit-routing snapshot only on the first Program Change.
+        let mut program_routes = None;
+        for event in block.performance_events() {
+            if let crate::AudioProcessorEvent::Channel(event) = event {
+                if program_routes.is_none()
+                    && matches!(
+                        event.payload,
+                        crate::AudioChannelPayload::ProgramChangeMidi1(_)
+                            | crate::AudioChannelPayload::ProgramChangeMidi2 { .. }
+                    )
+                {
+                    program_routes = Some(native.program_change_routes().map_err(|error| {
+                        unavailable(format!("VST3 program routing unavailable: {error}"))
+                    })?);
                 }
-            })
-            .transpose()
-            .map_err(|error| {
-                AudioProcessorHostError::Process(format!(
-                    "VST3 musical reference delivery failed: {error:?}"
-                ))
-            })?;
-        prepare_note_events(self.note_events, self.note_input_contract, &block)?;
+                mapped_channel_parameters(
+                    native,
+                    self.note_input_contract,
+                    self.parameter_input,
+                    event,
+                    program_routes.as_ref(),
+                )?;
+            }
+        }
         native
             .deliver_timeline(
                 vst3_host::audio::ProcessTimelineContext {
@@ -2018,43 +3240,35 @@ impl VstSignalFields<'_> {
                 },
                 reference,
                 block.transport_activity(),
+                cycle,
             )
             .map_err(|error| {
                 AudioProcessorHostError::Process(format!("VST3 timeline delivery failed: {error}"))
             })?;
-        let mut event_count = 0;
         for (lane, native_id) in self.payload.parameter_ids.iter().copied().enumerate() {
             let descriptor = self
                 .payload
                 .parameters
-                .iter()
-                .find(|descriptor| descriptor.id == native_id)
+                .get(self.parameter_input.descriptor(lane))
+                .filter(|descriptor| descriptor.id == native_id)
                 .ok_or_else(|| {
                     AudioProcessorHostError::Process(
                         "VST3 parameter descriptor is missing".to_owned(),
                     )
                 })?;
-            let mut events = block.parameter_events(lane).ok_or_else(|| {
-                AudioProcessorHostError::Process("VST3 parameter lane is missing".to_owned())
-            })?;
-            let first = events.next();
-            let second = events.next();
+            let indices = self.parameter_input.indices(lane);
             // Author constant curves supply an offset-zero point every block.
             // VST3 carries an unchanged constant implicitly after its first point.
             // Multi-point curves and explicit nonzero-offset events stay intact.
-            let implicit_constant = second.is_none()
-                && first.is_some_and(|event| {
+            let implicit_constant = self.parameter_input.is_single(lane)
+                && indices.first().is_some_and(|index| {
+                    let event = &records[*index];
                     event.sample_offset == 0
                         && self.last_parameter_values[lane]
                             .is_some_and(|value| value.to_bits() == event.value.to_bits())
                 });
-            for event in first.into_iter().chain(second).chain(events) {
-                event_count += 1;
-                if event_count > MAX_EVENTS_PER_BLOCK {
-                    return Err(AudioProcessorHostError::Process(
-                        "VST3 parameter event capacity exceeded".to_owned(),
-                    ));
-                }
+            for index in indices {
+                let event = &records[*index];
                 let value = descriptor.normalized_from_author_scalar(event.value)?;
                 if event.sample_offset as usize >= frames
                     || !value.is_finite()
@@ -2074,6 +3288,26 @@ impl VstSignalFields<'_> {
                                 "VST3 parameter delivery failed: {error}"
                             ))
                         })?;
+                }
+            }
+        }
+        for event in block.performance_events() {
+            if let crate::AudioProcessorEvent::Channel(event) = event {
+                let points = mapped_channel_parameters(
+                    native,
+                    self.note_input_contract,
+                    self.parameter_input,
+                    event,
+                    program_routes.as_ref(),
+                )?;
+                for (id, value) in points.into_iter().flatten() {
+                    native.deliver_parameter_at(id, value, event.sample_offset as i32).map_err(
+                        |error| {
+                            AudioProcessorHostError::Process(format!(
+                                "VST3 mapped parameter delivery failed: {error}"
+                            ))
+                        },
+                    )?;
                 }
             }
         }
@@ -2108,11 +3342,26 @@ impl VstSignalFields<'_> {
             }
         }
         self.buffers.block_size = frames;
-        let result = if self.note_input_contract.ports.is_empty() {
-            native.process_buses(self.buffers)
-        } else {
+        let notes =
+            (!self.note_input_contract.ports.is_empty()).then_some(self.note_events.as_slice());
+        let result = if block.generated_note_capacity() != 0 {
+            native.process_generated_note_buses(
+                self.buffers,
+                notes,
+                self.tempo_changes,
+                &mut |event| match generated_vst3_event(event) {
+                    Ok(Some(event)) => block.try_push_generated_event(event),
+                    Ok(None) => true,
+                    Err(()) => false,
+                },
+            )
+        } else if !self.tempo_changes.is_empty() {
+            native.process_tempo_buses(self.buffers, notes, self.tempo_changes)
+        } else if let Some(notes) = notes {
             // Empty Note batches also use the checked API with the same reference.
-            native.process_note_buses(self.buffers, self.note_events)
+            native.process_note_buses(self.buffers, notes)
+        } else {
+            native.process_buses(self.buffers)
         };
         self.note_events.clear(); // A failed batch is never retained for replay.
         result.map_err(|error| {
@@ -2121,9 +3370,9 @@ impl VstSignalFields<'_> {
         // Validate all native sources before exposing any Main or Aux PCM.
         // A successful native call with unusable PCM still poisons the parent
         // operation and must not advance this signal cursor.
-        if self.buffers.outputs.len() != usize::from(self.payload.audio_output_count)
-            || self.buffers.outputs.iter().any(|bus| {
-                bus.channels.len() != channels
+        if self.buffers.outputs.len() != 1 + self.output_layouts.len()
+            || self.buffers.outputs.iter().zip(output_widths()).any(|(bus, width)| {
+                bus.channels.len() != width
                     || bus.channels.iter().any(|channel| {
                         channel.len() != frames || channel.iter().any(|sample| !sample.is_finite())
                     })
@@ -2138,11 +3387,13 @@ impl VstSignalFields<'_> {
                 *sample = self.buffers.outputs[0].channels[channel][frame];
             }
         }
-        for (index, key) in output_keys.iter().enumerate() {
+        for (index, (key, layout)) in
+            AUDIO_OUTPUT_KEYS.into_iter().zip(self.output_layouts).enumerate()
+        {
             // Native code cannot mutate this parent's frozen shared-output view.
             // The complete destination set was checked before native exposure.
             let output = block.auxiliary_output(key).expect("validated frozen VST3 output view");
-            for (frame, values) in output.chunks_exact_mut(channels).enumerate() {
+            for (frame, values) in output.chunks_exact_mut(layout.channel_count()).enumerate() {
                 for (channel, sample) in values.iter_mut().enumerate() {
                     *sample = self.buffers.outputs[index + 1].channels[channel][frame];
                 }
@@ -2153,20 +3404,22 @@ impl VstSignalFields<'_> {
             // prior delivery so a later explicit same-value override is sent.
             // Like the cursor, this evidence changes only after successful DSP
             // and validation of every native output.
-            self.last_parameter_values[lane] = block
-                .parameter_events(lane)
-                .and_then(|events| events.last().map(|event| event.value));
+            self.last_parameter_values[lane] = self
+                .parameter_input
+                .indices(lane)
+                .last()
+                .map(|index| block.parameter_event_records()[*index].value);
         }
         *self.last_end = Some(end_sample);
         Ok(())
     }
 }
 
-fn prepare_loaded_metadata(
-    plugin: &mut Plugin,
+fn validate_loaded_metadata(
+    plugin: &Plugin,
     registration: &Vst3PluginRegistration,
-    channel_layout: AudioChannelLayout,
-) -> Result<Vec<crate::AudioProcessorInputName>, AudioProcessorHostError> {
+    buses: &PreparedAudioBuses,
+) -> Result<(), AudioProcessorHostError> {
     if plugin.info().uid != registration.class_id
         || registration
             .vendor
@@ -2175,16 +3428,14 @@ fn prepare_loaded_metadata(
     {
         return Err(invalid("VST3 class identity changed after preparation"));
     }
-    let (main_audio_input, metadata, audio_output_count, main_audio_output_count) =
-        prepare_audio_inputs(plugin, channel_layout)?;
-    if main_audio_input != registration.main_audio_input {
+    if buses.main_input != registration.main_audio_input {
         return Err(invalid("VST3 main audio input changed since probe"));
     }
-    if metadata.contract != registration.auxiliary_inputs {
+    if buses.auxiliary_inputs.contract != registration.auxiliary_inputs {
         return Err(invalid("VST3 auxiliary bus contract changed since probe"));
     }
-    if audio_output_count != registration.audio_output_count
-        || main_audio_output_count != registration.main_audio_output_count
+    if buses.auxiliary_outputs != registration.auxiliary_outputs
+        || buses.main_output_count != registration.main_audio_output_count
     {
         return Err(invalid("VST3 audio output shape changed since probe"));
     }
@@ -2200,7 +3451,7 @@ fn prepare_loaded_metadata(
                 || actual.step_count != expected.step_count
                 || actual.can_automate != expected.can_automate
                 || actual.read_only != expected.read_only
-                || actual.flags != expected.flags
+                || !expected.matches_native_flags(actual.flags)
         })
     {
         return Err(invalid(
@@ -2210,7 +3461,20 @@ fn prepare_loaded_metadata(
     if Vst3EventBusContractV1::observe(plugin)? != registration.event_bus_contract {
         return Err(invalid("VST3 event-bus contract changed since probe"));
     }
-    Ok(metadata.names)
+    Ok(())
+}
+
+/// Take the generation before any bus negotiation on the new component.
+fn cold_configuration_cohort(plugin: &Plugin) -> Option<RestartCohort> {
+    use super::NativeConfigurationFormat;
+    plugin.pending_restart_cohort().filter(|cohort| {
+        !cohort.exhausted()
+            && NativeConfigurationFormat::for_retained_restart(
+                mondrian_core::NativeAudioReprepareRequest::Vst3Restart {
+                    flags: cohort.flags().bits() as u32,
+                },
+            ) == Some(NativeConfigurationFormat::Vst3ComponentAndController)
+    })
 }
 
 /// Read activated execution facts after the original native start, before any
@@ -2235,17 +3499,159 @@ fn validate_started_execution(
     Ok(())
 }
 
-/// Compare stopped, already activated buses without collecting another inventory.
-fn retained_audio_inputs_match(
-    plugin: &Plugin,
-    channel_layout: AudioChannelLayout,
+/// Ask the inactive plugin to keep the arrangement owned by the installed graph.
+/// Only widths may be renegotiated. A new ordered roster needs a graph transaction.
+fn confirm_retained_bus_arrangements(
+    plugin: &mut Plugin,
     admitted_main: Vst3MainAudioInput,
-    admitted_auxiliary: &AudioProcessorAuxiliaryInputContract,
-    admitted_outputs: u8,
     admitted_main_outputs: u8,
+    render: AudioChannelLayout,
+    admitted_inputs: &AudioProcessorAuxiliaryInputContract,
+    admitted_outputs: &[AudioChannelLayout],
 ) -> Result<bool, AudioProcessorHostError> {
+    use SpeakerArrangement as Speakers;
     let mut frame = AudioBusQueryFrame::default();
-    let observed = plugin.observe_audio_buses_bounded(&mut frame).map_err(|error| match error {
+    let observed = plugin
+        .observe_audio_buses_bounded(&mut frame)
+        .map_err(audio_bus_observation_error)?;
+    let mut inputs = [Speakers::MONO; MAX_OBSERVED_AUDIO_BUSES];
+    let mut outputs = [Speakers::MONO; MAX_OBSERVED_AUDIO_BUSES];
+    if observed.native_inputs.len() != admitted_main.port_offset() + admitted_inputs.buses.len()
+        || observed.native_outputs.len() != 1 + admitted_outputs.len()
+    {
+        return Ok(false);
+    }
+    for (direction, native, requested, prepared, target) in [
+        (
+            BusDirection::Input,
+            observed.native_inputs,
+            observed.input_arrangements,
+            observed.layout_inputs,
+            &mut inputs,
+        ),
+        (
+            BusDirection::Output,
+            observed.native_outputs,
+            observed.output_arrangements,
+            observed.layout_outputs,
+            &mut outputs,
+        ),
+    ] {
+        if native.len() != prepared.len() || requested.len() != native.len() {
+            return Ok(false);
+        }
+        for (index, ((bus, arrangement), (prepared, target))) in
+            native.iter().zip(requested).zip(prepared.iter().zip(target)).enumerate()
+        {
+            if bus.role
+                != expected_audio_bus_role(
+                    direction,
+                    index,
+                    admitted_main,
+                    usize::from(admitted_main_outputs),
+                )
+                || bus.channel_count != arrangement.channel_count()
+                || !prepared.active
+            {
+                return Ok(false);
+            }
+            let layout = match direction {
+                BusDirection::Input if index >= admitted_main.port_offset() => {
+                    admitted_inputs.buses[index - admitted_main.port_offset()].channel_layout
+                }
+                BusDirection::Output if index != 0 => admitted_outputs[index - 1],
+                _ => render,
+            };
+            *target = required_speaker_arrangement(layout)?;
+            if target.channel_count() != prepared.channel_count {
+                return Ok(false);
+            }
+        }
+    }
+    plugin
+        .confirm_retained_bus_arrangements(
+            &inputs[..observed.layout_inputs.len()],
+            &outputs[..observed.layout_outputs.len()],
+        )
+        .map_err(|error| invalid(format!("VST3 retained bus negotiation failed: {error}")))?;
+    Ok(true)
+}
+
+/// Admit an actual width difference only while the existing direction/index
+/// roster, role and Main routes can be retained within the worker's lane bound.
+fn retained_width_proposal(
+    observed: &AudioBusObservationRef<'_>,
+    render: AudioChannelLayout,
+    payload: &Vst3Payload,
+    auxiliary_input_count: usize,
+    cohort: super::NativeRequestCohort,
+    control_token: std::num::NonZeroU64,
+) -> Option<super::NativeAudioPortProposal> {
+    let main = payload.main_audio_input;
+    let main_outputs = usize::from(payload.main_audio_output_count);
+    if observed.native_inputs.len() != main.port_offset() + auxiliary_input_count
+        || observed.native_outputs.len() != usize::from(payload.audio_output_count)
+    {
+        return None;
+    }
+
+    let mut proposal = super::NativeAudioPortProposal::new(cohort, control_token).ok()?;
+    let mut changed = false;
+    for (direction, native, prepared, masks) in [
+        (
+            BusDirection::Input,
+            observed.native_inputs,
+            observed.layout_inputs,
+            observed.input_arrangements,
+        ),
+        (
+            BusDirection::Output,
+            observed.native_outputs,
+            observed.layout_outputs,
+            observed.output_arrangements,
+        ),
+    ] {
+        if native.len() != prepared.len() || native.len() != masks.len() {
+            return None;
+        }
+        for (index, ((record, prepared), mask)) in
+            native.iter().zip(prepared).zip(masks).enumerate()
+        {
+            let role = expected_audio_bus_role(direction, index, main, main_outputs);
+            let graph_main = match direction {
+                BusDirection::Input => role == AudioBusRole::Main,
+                BusDirection::Output => index == 0,
+            };
+            let layout = super::vst3_speaker_layout::layout(*mask)?;
+            if record.role != role
+                || record.channel_count != layout.channel_count()
+                || !prepared.active
+            {
+                return None;
+            }
+            let width_changed = prepared.channel_count != record.channel_count;
+            if (graph_main && layout != render)
+                || (width_changed && role != AudioBusRole::Auxiliary)
+            {
+                return None;
+            }
+            changed |= width_changed;
+            let row = super::NativeAudioPort {
+                native_id: index as u32,
+                channel_layout: layout,
+                is_main: graph_main,
+            };
+            match direction {
+                BusDirection::Input => proposal.push(row).ok()?,
+                BusDirection::Output => proposal.push_output(row).ok()?,
+            }
+        }
+    }
+    changed.then_some(proposal)
+}
+
+fn audio_bus_observation_error(error: AudioBusObservationError) -> AudioProcessorHostError {
+    match error {
         AudioBusObservationError::Metadata(error) => {
             invalid(format!("VST3 active bus metadata failed: {error}"))
         }
@@ -2255,15 +3661,7 @@ fn retained_audio_inputs_match(
         AudioBusObservationError::Arrangements(error) => {
             invalid(format!("VST3 active arrangements failed: {error}"))
         }
-    })?;
-    audio_bus_observation_matches(
-        &observed,
-        channel_layout,
-        admitted_main,
-        admitted_auxiliary,
-        admitted_outputs,
-        admitted_main_outputs,
-    )
+    }
 }
 
 fn audio_bus_observation_matches(
@@ -2271,17 +3669,12 @@ fn audio_bus_observation_matches(
     channel_layout: AudioChannelLayout,
     admitted_main: Vst3MainAudioInput,
     admitted_auxiliary: &AudioProcessorAuxiliaryInputContract,
-    admitted_outputs: u8,
+    admitted_outputs: &[AudioChannelLayout],
     admitted_main_outputs: u8,
 ) -> Result<bool, AudioProcessorHostError> {
     // All three SDK stages must finish before domain validation. Preserve the
     // cold contract's shape errors before inactivity, then compare identity.
-    if !matches!(
-        channel_layout,
-        AudioChannelLayout::Mono | AudioChannelLayout::Stereo
-    ) {
-        return Err(invalid("VST3 audio channel layout is unsupported"));
-    }
+    required_speaker_arrangement(channel_layout)?;
     if observed.native_inputs.len() > 32
         || !(1..=32).contains(&observed.native_outputs.len())
         || observed.layout_inputs.len() != observed.native_inputs.len()
@@ -2319,12 +3712,8 @@ fn audio_bus_observation_matches(
         {
             let role = expected_audio_bus_role(direction, index, main, main_outputs);
             let port_layout =
-                negotiated_audio_bus_layout(direction, role, *arrangement, channel_layout);
-            let port_speakers = if port_layout == AudioChannelLayout::Mono {
-                SpeakerArrangement::MONO
-            } else {
-                SpeakerArrangement::STEREO
-            };
+                negotiated_audio_bus_layout(direction, index, role, *arrangement, channel_layout);
+            let port_speakers = required_speaker_arrangement(port_layout)?;
             if bus.role != role
                 || bus.channel_count != port_layout.channel_count()
                 || prepared.channel_count != bus.channel_count
@@ -2365,7 +3754,17 @@ fn audio_bus_observation_matches(
     // Cold preparation admitted these exact keys/layouts. Reconstruct their
     // scalar identity here without allocating keys, a Vec, or a validation set.
     Ok(main == admitted_main
-        && observed.native_outputs.len() == usize::from(admitted_outputs)
+        && observed.native_outputs.len() == 1 + admitted_outputs.len()
+        && admitted_outputs.iter().enumerate().all(|(index, layout)| {
+            *layout
+                == negotiated_audio_bus_layout(
+                    BusDirection::Output,
+                    index + 1,
+                    observed.native_outputs[index + 1].role,
+                    observed.output_arrangements[index + 1],
+                    channel_layout,
+                )
+        })
         && main_outputs == usize::from(admitted_main_outputs)
         && admitted_auxiliary.buses.len() == auxiliary_count
         && admitted_auxiliary.buses.iter().enumerate().all(|(index, bus)| {
@@ -2373,6 +3772,7 @@ fn audio_bus_observation_matches(
                 && bus.channel_layout
                     == negotiated_audio_bus_layout(
                         BusDirection::Input,
+                        index + offset,
                         AudioBusRole::Auxiliary,
                         observed.input_arrangements[index + offset],
                         channel_layout,
@@ -2384,17 +3784,17 @@ fn audio_bus_observation_matches(
 // render shape only as a diagnostic expectation and fail the exact-mask check.
 fn negotiated_audio_bus_layout(
     direction: BusDirection,
+    index: usize,
     role: AudioBusRole,
     arrangement: SpeakerArrangement,
     render: AudioChannelLayout,
 ) -> AudioChannelLayout {
-    if direction == BusDirection::Input && role == AudioBusRole::Auxiliary {
-        if arrangement == SpeakerArrangement::MONO {
-            return AudioChannelLayout::Mono;
-        }
-        if arrangement == SpeakerArrangement::STEREO {
-            return AudioChannelLayout::Stereo;
-        }
+    let keeps_native_layout = match direction {
+        BusDirection::Input => role == AudioBusRole::Auxiliary,
+        BusDirection::Output => index != 0,
+    };
+    if keeps_native_layout {
+        return super::vst3_speaker_layout::layout(arrangement).unwrap_or(render);
     }
     render
 }
@@ -2443,19 +3843,44 @@ fn audio_bus_shape_refusal(facts: AudioBusShapeFailure) -> AudioProcessorHostErr
         BusDirection::Output => "output",
     };
     invalid(format!(
-        "VST3 host requires optional Main input zero, typed Mono/Stereo Auxiliary inputs and a nonempty Main output prefix followed by Auxiliary outputs with the exact render layout; stage={} reason={reason} direction={direction} index={} native_role={:?} expected_role={:?} native_channels={} prepared_channels={} host_active={} actual_arrangement_raw={:016X} expected_arrangement_raw={:016X} expected_layout={:?} expected_channels={expected_channels}",
+        "VST3 host requires optional Main input zero, typed Auxiliary inputs and a nonempty Main output prefix followed by Auxiliary outputs with the exact render layout; stage={} reason={reason} direction={direction} index={} native_role={:?} expected_role={:?} native_channels={} prepared_channels={} host_active={} actual_arrangement_raw={:016X} expected_arrangement_raw={:016X} expected_layout={:?} expected_channels={expected_channels}",
         facts.stage, facts.index, facts.native_role, facts.expected_role,
         facts.native_channels, facts.prepared_channels, facts.host_active,
         facts.arrangement.raw(), facts.expected_arrangement.raw(), facts.expected_layout,
     ))
 }
 
-/// Read roles from the actual restored component and activate admitted audio ports.
-pub(super) fn prepare_audio_inputs(
+pub(super) struct PreparedAudioBuses {
+    pub(super) main_input: Vst3MainAudioInput,
+    pub(super) auxiliary_inputs: super::NativeAudioInputMetadata,
+    pub(super) auxiliary_outputs: AudioProcessorAuxiliaryOutputContract,
+    pub(super) main_output_count: u8,
+    port_names: super::NativePortNameUpdate,
+}
+
+/// Prepare the restored, stopped component in its configured render mode.
+pub(super) fn prepare_audio_buses(
     plugin: &mut Plugin,
     channel_layout: AudioChannelLayout,
-) -> Result<(Vst3MainAudioInput, super::NativeAudioInputMetadata, u8, u8), AudioProcessorHostError>
-{
+) -> Result<PreparedAudioBuses, AudioProcessorHostError> {
+    let requested = {
+        let declared = plugin
+            .native_audio_bus_info()
+            .map_err(|error| invalid(format!("VST3 audio bus declaration failed: {error}")))?;
+        let arrangements = plugin
+            .bus_arrangements()
+            .map_err(|error| invalid(format!("VST3 speaker arrangement query failed: {error}")))?;
+        audio_arrangement_request(&declared, arrangements, channel_layout)?
+    };
+    if let Some(requested) = &requested {
+        plugin
+            .set_bus_arrangements(&requested.inputs, &requested.outputs)
+            .map_err(|error| invalid(format!("VST3 audio layout negotiation failed: {error}")))?;
+    } else {
+        plugin
+            .reconfigure(plugin.sample_rate(), plugin.block_size())
+            .map_err(|error| invalid(format!("VST3 processing setup failed: {error}")))?;
+    }
     let metadata = plugin
         .native_audio_bus_info()
         .map_err(|error| invalid(format!("VST3 native bus query failed: {error}")))?;
@@ -2472,7 +3897,11 @@ pub(super) fn prepare_audio_inputs(
         channel_layout,
         "before_activation",
     )?;
-    let audio_output_count = metadata.outputs.len() as u8; // Validated within 1..=32 above.
+    if requested.is_some_and(|requested| requested != arrangements) {
+        return Err(invalid(
+            "VST3 negotiated arrangements differ from the request",
+        ));
+    }
     for (direction, buses) in [
         (BusDirection::Input, &layout.inputs),
         (BusDirection::Output, &layout.outputs),
@@ -2502,26 +3931,77 @@ pub(super) fn prepare_audio_inputs(
         "after_activation",
     )?;
     if active.inputs.iter().chain(&active.outputs).any(|bus| !bus.active)
-        || current_metadata.outputs.len() != usize::from(audio_output_count)
+        || current_arrangements.outputs != arrangements.outputs
         || current != expected
     {
         return Err(invalid("VST3 bus contract changed during activation"));
     }
-    let names = current_metadata
+    let mut port_names = super::NativePortNameUpdate::new(std::num::NonZeroU64::MIN);
+    for bus in current_metadata.inputs.iter().skip(expected.0.port_offset()) {
+        port_names.inputs.push_native_name(bus.name.as_bytes());
+    }
+    for bus in &current_metadata.outputs {
+        port_names.outputs.push_native_name(bus.name.as_bytes());
+    }
+    let names = port_names.inputs.realize_for_inputs(&expected.1)?;
+    Ok(PreparedAudioBuses {
+        main_input: expected.0,
+        auxiliary_inputs: super::NativeAudioInputMetadata { contract: expected.1, names },
+        auxiliary_outputs: audio_output_contract(
+            current_arrangements
+                .outputs
+                .iter()
+                .enumerate()
+                .skip(1)
+                .map(|(index, arrangement)| {
+                    negotiated_audio_bus_layout(
+                        BusDirection::Output,
+                        index,
+                        current_metadata.outputs[index].role,
+                        *arrangement,
+                        channel_layout,
+                    )
+                }),
+        ),
+        main_output_count: expected.2,
+        port_names,
+    })
+}
+
+fn required_speaker_arrangement(
+    layout: AudioChannelLayout,
+) -> Result<SpeakerArrangement, AudioProcessorHostError> {
+    super::vst3_speaker_layout::arrangement(layout)
+        .ok_or_else(|| invalid("VST3 audio channel layout is unsupported"))
+}
+
+fn audio_arrangement_request(
+    declared: &NativeAudioBusInfoSet,
+    mut arrangements: BusArrangements,
+    layout: AudioChannelLayout,
+) -> Result<Option<BusArrangements>, AudioProcessorHostError> {
+    let speakers = required_speaker_arrangement(layout)?;
+    if arrangements.inputs.len() != declared.inputs.len()
+        || arrangements.outputs.len() != declared.outputs.len()
+        || arrangements.outputs.is_empty()
+    {
+        return Err(invalid(
+            "VST3 audio declarations disagree with speaker arrangements",
+        ));
+    }
+    // Keep the plugin's arrangements on all sidechain inputs and additional
+    // outputs. The graph's in-place Main binds only the primary output.
+    let main_inputs = declared
         .inputs
         .iter()
-        .enumerate()
-        .skip(expected.0.port_offset())
-        .filter_map(|(index, bus)| {
-            crate::AudioProcessorInputName::capture(format!("vst3.audio-input.{index}"), &bus.name)
-        })
-        .collect();
-    Ok((
-        expected.0,
-        super::NativeAudioInputMetadata { contract: expected.1, names },
-        audio_output_count,
-        expected.2,
-    ))
+        .zip(&mut arrangements.inputs)
+        .filter_map(|(bus, arrangement)| (bus.role == AudioBusRole::Main).then_some(arrangement));
+    let mut changed = false;
+    for arrangement in main_inputs.chain(arrangements.outputs.first_mut()) {
+        changed |= *arrangement != speakers;
+        *arrangement = speakers;
+    }
+    Ok(changed.then_some(arrangements))
 }
 
 fn audio_inputs_from_metadata(
@@ -2532,12 +4012,7 @@ fn audio_inputs_from_metadata(
     stage: &'static str,
 ) -> Result<(Vst3MainAudioInput, AudioProcessorAuxiliaryInputContract, u8), AudioProcessorHostError>
 {
-    if !matches!(
-        channel_layout,
-        AudioChannelLayout::Mono | AudioChannelLayout::Stereo
-    ) {
-        return Err(invalid("VST3 audio channel layout is unsupported"));
-    }
+    required_speaker_arrangement(channel_layout)?;
     if metadata.inputs.len() > 32
         || !(1..=32).contains(&metadata.outputs.len())
         || layout.inputs.len() != metadata.inputs.len()
@@ -2575,12 +4050,8 @@ fn audio_inputs_from_metadata(
         {
             let role = expected_audio_bus_role(direction, index, main, main_outputs);
             let port_layout =
-                negotiated_audio_bus_layout(direction, role, *arrangement, channel_layout);
-            let port_speakers = if port_layout == AudioChannelLayout::Mono {
-                SpeakerArrangement::MONO
-            } else {
-                SpeakerArrangement::STEREO
-            };
+                negotiated_audio_bus_layout(direction, index, role, *arrangement, channel_layout);
+            let port_speakers = required_speaker_arrangement(port_layout)?;
             if bus.role != role
                 || bus.channel_count != port_layout.channel_count()
                 || prepared.channel_count != bus.channel_count
@@ -2609,6 +4080,7 @@ fn audio_inputs_from_metadata(
                 bus_key: format!("vst3.audio-input.{index}"),
                 channel_layout: negotiated_audio_bus_layout(
                     BusDirection::Input,
+                    index,
                     AudioBusRole::Auxiliary,
                     arrangements.inputs[index],
                     channel_layout,
@@ -2616,7 +4088,7 @@ fn audio_inputs_from_metadata(
             })
             .collect(),
     };
-    result.validate(channel_layout)?;
+    result.validate_keys()?;
     main_audio_input.validate_auxiliary(&result)?;
     Ok((main_audio_input, result, main_outputs as u8))
 }
@@ -2646,7 +4118,7 @@ fn retained_parameters_match(
                     && observed.step_count() == expected.step_count
                     && observed.can_automate() == expected.can_automate
                     && observed.is_read_only() == expected.read_only
-                    && observed.flags() == expected.flags
+                    && expected.matches_native_flags(observed.flags())
             });
             // The legacy descriptor discards current values and units. The SDK
             // still queries each successful row's value, without new validation.
@@ -2710,8 +4182,8 @@ pub(super) fn parameter_descriptors(
 fn validate_registration(
     registration: &Vst3PluginRegistration,
 ) -> Result<(), AudioProcessorHostError> {
-    validate_main_audio_output_count(
-        registration.audio_output_count,
+    validate_audio_output_contract(
+        &registration.auxiliary_outputs,
         registration.main_audio_output_count,
     )?;
     if registration.class_id.len() != 32
@@ -2729,6 +4201,10 @@ fn validate_registration(
         .main_audio_input
         .validate_auxiliary(&registration.auxiliary_inputs)?;
     registration.event_bus_contract.validate()?;
+    super::vst3_tuning::validate_channels(
+        &registration.event_bus_contract,
+        &registration.tuning_channels,
+    )?;
     let mut ids = BTreeSet::new();
     for parameter in &registration.parameters {
         validate_parameter(parameter)?;
@@ -2753,6 +4229,56 @@ fn validate_parameter(parameter: &Vst3ParameterDescriptor) -> Result<(), AudioPr
 }
 
 pub(super) fn fingerprint(path: &Path) -> Result<[u8; 32], AudioProcessorHostError> {
+    let mut hash = Sha256::new();
+    read_binary_chunks(path, |bytes| hash.update(bytes))?;
+    Ok(hash.finalize().into())
+}
+
+/// The Worker admits this content from the same file bytes that matched the
+/// catalogue SHA-256. Each later check reopens and hashes the whole file.
+enum VerifiedVst3Binary {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Sha256([u8; 32]),
+    Blake3(blake3::Hash),
+}
+
+impl VerifiedVst3Binary {
+    fn admit(path: &Path, expected: [u8; 32]) -> Result<Option<Self>, AudioProcessorHostError> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if std::arch::is_aarch64_feature_detected!("sha2") {
+            // The same-file OpenFX control favored hardware SHA-256 on Apple Silicon.
+            return Ok((fingerprint(path)? == expected).then_some(Self::Sha256(expected)));
+        }
+
+        let mut sha256 = Sha256::new();
+        let mut blake3 = blake3::Hasher::new();
+        read_binary_chunks(path, |bytes| {
+            sha256.update(bytes);
+            blake3.update(bytes);
+        })?;
+        let actual: [u8; 32] = sha256.finalize().into();
+        Ok((actual == expected).then(|| Self::Blake3(blake3.finalize())))
+    }
+
+    fn matches(&self, path: &Path) -> Result<bool, AudioProcessorHostError> {
+        match self {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            Self::Sha256(expected) => Ok(fingerprint(path)? == *expected),
+            Self::Blake3(expected) => {
+                let mut hash = blake3::Hasher::new();
+                read_binary_chunks(path, |bytes| {
+                    hash.update(bytes);
+                })?;
+                Ok(hash.finalize() == *expected)
+            }
+        }
+    }
+}
+
+fn read_binary_chunks(
+    path: &Path,
+    mut update: impl FnMut(&[u8]),
+) -> Result<(), AudioProcessorHostError> {
     let mut file = File::open(path)
         .map_err(|error| unavailable(format!("VST3 binary is unavailable: {error}")))?;
     let expected = file
@@ -2761,7 +4287,6 @@ pub(super) fn fingerprint(path: &Path) -> Result<[u8; 32], AudioProcessorHostErr
     if !expected.is_file() || expected.len() > MAX_BINARY_BYTES {
         return Err(invalid("VST3 binary must be a bounded regular file"));
     }
-    let mut hash = Sha256::new();
     let mut bytes = 0_u64;
     let mut buffer = [0_u8; 64 * 1024];
     loop {
@@ -2775,12 +4300,60 @@ pub(super) fn fingerprint(path: &Path) -> Result<[u8; 32], AudioProcessorHostErr
         if bytes > MAX_BINARY_BYTES {
             return Err(invalid("VST3 binary exceeds the fingerprint limit"));
         }
-        hash.update(&buffer[..count]);
+        update(&buffer[..count]);
     }
     if bytes != expected.len() {
         return Err(unavailable("VST3 binary changed during fingerprinting"));
     }
-    Ok(hash.finalize().into())
+    Ok(())
+}
+
+#[test]
+fn retained_vst3_binary_digest_refuses_same_length_replacement() {
+    let fixture = tempfile::NamedTempFile::new().unwrap();
+    let path = fixture.path();
+    let original = b"original VST3 content";
+    let replacement = b"modified VST3 content";
+    assert_eq!(original.len(), replacement.len());
+    std::fs::write(path, original).unwrap();
+    let sha256 = Sha256::digest(original).into();
+    let verified = VerifiedVst3Binary::admit(path, sha256).unwrap().unwrap();
+    assert!(verified.matches(path).unwrap());
+
+    std::fs::write(path, replacement).unwrap();
+    assert!(!verified.matches(path).unwrap());
+    assert!(VerifiedVst3Binary::admit(path, sha256).unwrap().is_none());
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+impl Vst3Worker {
+    fn prepare_editor_open(
+        &mut self,
+        request: &crate::NativeAudioEditorOpenRequest,
+    ) -> Result<Option<crate::NativeAudioEditorOutcome>, AudioProcessorHostError> {
+        use crate::{NativeAudioEditorOutcome as Outcome, NativeAudioEditorRefusal as Refusal};
+        let binding = request.binding();
+        if !self.native_editor_binding_matches(binding)? {
+            return Ok(Some(Outcome::Refused(Refusal::OwnerChanged)));
+        }
+        if self.pending_reprepare().is_some() || self.configuration_phase.ready_token().is_some() {
+            return Ok(Some(Outcome::Refused(Refusal::ConfigurationPending)));
+        }
+        let plugin = self
+            .plugin
+            .as_mut()
+            .ok_or_else(|| unavailable("native editor processor owner is closed"))?;
+        if plugin.native_editor_pending_detach().is_some() {
+            return Ok(Some(Outcome::Refused(Refusal::ConfigurationPending)));
+        }
+        if !plugin.has_editor() {
+            return Ok(Some(Outcome::Refused(Refusal::NoEditor)));
+        }
+        if !self.project_idle_controller_values(request)? {
+            return Ok(Some(Outcome::Refused(Refusal::ConfigurationPending)));
+        }
+        Ok(None)
+    }
 }
 
 fn invalid(detail: impl Into<String>) -> AudioProcessorHostError {
@@ -2799,6 +4372,45 @@ fn native_editor_removal_failed(error: vst3_host::error::Error) -> AudioProcesso
     }
 }
 
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+fn open_native_view(
+    main: &std::rc::Rc<vst3_host::window::NativeEditorMainThread>,
+    parent: &mut Option<vst3_host::window::PluginEditorParent>,
+    editor: &mut vst3_host::plugin::PluginEditorControl<'_>,
+    request: &crate::NativeAudioEditorOpenRequest,
+    projected: bool,
+) -> Result<crate::NativeAudioEditorOutcome, AudioProcessorHostError> {
+    use crate::{NativeAudioEditorOutcome as Outcome, NativeAudioEditorRefusal as Refusal};
+    let binding = request.binding();
+    if parent.is_none() {
+        match vst3_host::window::PluginEditorParent::open(
+            std::rc::Rc::clone(main),
+            editor,
+            request.title(),
+        ) {
+            Ok(window) => *parent = Some(window),
+            Err(error) if projected => return Err(native_editor_removal_failed(error)),
+            Err(vst3_host::error::Error::EditorUnavailable) => {
+                return Ok(Outcome::Refused(Refusal::NoEditor))
+            }
+            Err(vst3_host::error::Error::EditorPlatformUnsupported) => {
+                return Ok(Outcome::Refused(Refusal::UnsupportedAdapter))
+            }
+            Err(error) => return classify_editor_close_error(binding, error),
+        }
+    }
+    let (width, height) = editor.editor_size().map_err(native_editor_removal_failed)?;
+    let width = u32::try_from(width)
+        .ok()
+        .filter(|value| *value > 0)
+        .ok_or_else(|| invalid("native view width is not positive"))?;
+    let height = u32::try_from(height)
+        .ok()
+        .filter(|value| *value > 0)
+        .ok_or_else(|| invalid("native view height is not positive"))?;
+    Ok(Outcome::Opened { binding, width, height })
+}
+
 /// Same native controller/view storage remains confined to its real main.
 /// This role cannot reach the DSP processor or replacement/configuration APIs.
 struct VstMainRole<'a> {
@@ -2808,9 +4420,110 @@ struct VstMainRole<'a> {
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     native_parent: &'a mut Option<vst3_host::window::PluginEditorParent>,
     configuration_phase: &'a super::native_configuration_control::NativeConfigurationPhase,
+    observed_latency_change: Option<ObservedLatencyChange>,
     native_binding: &'a Option<crate::NativeAudioObjectBindReceipt>,
     native_author_delivery: &'a Option<native_author::PendingDelivery>,
     prepared_author_entry: &'a Option<author_state_entry::PreparedAuthorEntry>,
+    tuning_publication: Option<VstTuningPublication<'a>>,
+}
+
+struct VstTuningPublication<'a> {
+    topology: &'a Vst3EventBusContractV1,
+    prepared_channels: super::vst3_tuning::TuningChannels,
+    revision: u64,
+    slot: &'a super::vst3_tuning::TuningUpdateSlot,
+}
+
+impl VstTuningPublication<'_> {
+    fn refresh(&mut self, editor: &vst3_host::plugin::PluginEditorControl<'_>) -> Option<u64> {
+        let current = editor.note_expression_revision().ok().flatten()?;
+        if self.revision == current {
+            return None;
+        }
+        let tuning = vst3_tuning::PreparedTuning::observe_live(editor, self.topology).ok()?;
+        if tuning.revision() != Some(current) {
+            return None;
+        }
+        // A range edit fits this installed port contract. A capability change
+        // must go through graph preparation instead of replacing that offer.
+        if tuning.channels() != self.prepared_channels {
+            return Some(current);
+        }
+        if self.slot.try_publish(tuning) {
+            self.revision = current;
+        }
+        None
+    }
+}
+
+impl VstMainRole<'_> {
+    fn editor_binding_matches(
+        &self,
+        binding: crate::NativeAudioObjectBindRequest,
+    ) -> Result<bool, AudioProcessorHostError> {
+        let owner = self.editor.attachment_owner().map_err(|error| {
+            unavailable(format!("VST3 editor object observation failed: {error}"))
+        })?;
+        Ok(self.native_binding.is_some_and(|receipt| {
+            receipt.binding() == binding.binding && receipt.object() == binding.expected_object
+        }) && binding.expected_object.process_id().get() == std::process::id()
+            && binding.expected_object.object_serial() == owner.serial())
+    }
+
+    fn editor_author_delivery(
+        &self,
+        controller_pending: bool,
+    ) -> crate::NativeAudioAuthorDeliveryState {
+        if self.prepared_author_entry.as_ref().is_some_and(|entry| entry.awaiting_ack()) {
+            crate::NativeAudioAuthorDeliveryState::Refused(
+                crate::NativeAudioAuthorRefusal::AwaitingAcceptance,
+            )
+        } else {
+            native_author::pending_projection(
+                self.native_author_delivery.as_ref(),
+                controller_pending,
+            )
+        }
+    }
+
+    fn service_display_feedback(&mut self) -> Result<(), AudioProcessorHostError> {
+        let editor = &mut self.editor;
+        let service = || {
+            editor.service_output_parameter_feedback()?;
+            editor.acknowledge_observed_unit_notifications()
+        };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let result = self.native_main.with_native_scope(service).and_then(|result| result);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let result = {
+            let mut service = service;
+            service()
+        };
+        result.map_err(|error| {
+            unavailable(format!("VST3 controller display feedback failed: {error}"))
+        })
+    }
+
+    fn observe_author_source(
+        &self,
+    ) -> Result<crate::NativeAudioAuthorObservation, AudioProcessorHostError> {
+        Ok(crate::NativeAudioAuthorObservation {
+            source: native_author::status(self.editor.editor_event_source_status().map_err(
+                |error| {
+                    unavailable(format!(
+                        "VST3 main author source observation failed: {error}"
+                    ))
+                },
+            )?)?,
+            delivery: self.editor_author_delivery(
+                self.editor.pending_controller_parameter_input().map_err(|error| {
+                    unavailable(format!(
+                        "VST3 main controller input observation failed: {error}"
+                    ))
+                })?,
+            ),
+        })
+    }
 }
 
 impl super::IsolatedAudioProcessorMainRole for VstMainRole<'_> {
@@ -2871,6 +4584,38 @@ impl super::IsolatedAudioProcessorMainRole for VstMainRole<'_> {
             .map_err(|error| {
                 unavailable(format!("VST3 actual controller service failed: {error}"))
             })?;
+        self.service_display_feedback()?;
+        let changed = if let Some(publication) = self.tuning_publication.as_mut() {
+            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+            let changed = self
+                .native_main
+                .with_native_scope(|| publication.refresh(&self.editor))
+                .map_err(|error| {
+                    unavailable(format!("VST3 Note Expression UI scope failed: {error}"))
+                })?;
+            #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+            let changed = publication.refresh(&self.editor);
+            changed
+        } else {
+            None
+        };
+        if let Some(revision) = changed
+            && crate::native_audio_author_runtime::closed_source(
+                Some(&self.observe_author_source()?),
+                false,
+            )
+            .is_ok()
+            && self.editor.retain_note_expression_restart(revision).map_err(|error| {
+                unavailable(format!(
+                    "VST3 Note Expression restart enrollment failed: {error}"
+                ))
+            })?
+        {
+            self.tuning_publication
+                .as_mut()
+                .expect("observed from this publication")
+                .revision = revision;
+        }
         Ok(())
     }
 
@@ -2880,8 +4625,7 @@ impl super::IsolatedAudioProcessorMainRole for VstMainRole<'_> {
         // state/processor replacement is inferred from temporary role lifetime.
         #[cfg(target_os = "macos")]
         {
-            return self
-                .native_main
+            self.native_main
                 .with_native_scope(|| {
                     self.editor.service_controller().and_then(|_| self.editor.service_run_loop())
                 })
@@ -2890,7 +4634,7 @@ impl super::IsolatedAudioProcessorMainRole for VstMainRole<'_> {
                     unavailable(format!(
                         "VST3 joined controller main finish failed: {error}"
                     ))
-                });
+                })?;
         }
         #[cfg(not(target_os = "macos"))]
         self.editor
@@ -2900,7 +4644,8 @@ impl super::IsolatedAudioProcessorMainRole for VstMainRole<'_> {
                 unavailable(format!(
                     "VST3 joined controller main finish failed: {error}"
                 ))
-            })
+            })?;
+        self.service_display_feedback()
     }
 
     fn native_configuration_cohort(
@@ -2909,14 +4654,10 @@ impl super::IsolatedAudioProcessorMainRole for VstMainRole<'_> {
         let cohort = self.editor.pending_restart_cohort().map_err(|error| {
             unavailable(format!("VST3 main cohort observation failed: {error}"))
         })?;
-        Ok(cohort
-            .filter(|cohort| cohort.pending())
-            .map(|cohort| super::NativeRequestCohort {
-                serial: cohort.serial(),
-                request: mondrian_core::NativeAudioReprepareRequest::Vst3Restart {
-                    flags: cohort.flags().bits() as u32,
-                },
-            }))
+        Ok(project_vst_restart_cohort(cohort).or_else(|| {
+            self.observed_latency_change
+                .and_then(|change| change.pending(cohort, self.configuration_phase))
+        }))
     }
 
     fn pending_reprepare(
@@ -2932,40 +4673,11 @@ impl super::IsolatedAudioProcessorMainRole for VstMainRole<'_> {
     fn preserve_native_observations(
         &self,
     ) -> Result<crate::NativeAudioObservations, AudioProcessorHostError> {
-        let owner = self.editor.attachment_owner().map_err(|error| {
-            unavailable(format!(
-                "VST3 main native object observation failed: {error}"
-            ))
-        })?;
-        let pid = std::num::NonZeroU32::new(std::process::id())
-            .ok_or_else(|| unavailable("actual native main PID is zero"))?;
-        let author = Some(crate::NativeAudioAuthorObservation {
-            source: native_author::status(self.editor.editor_event_source_status().map_err(
-                |error| {
-                    unavailable(format!(
-                        "VST3 main author source observation failed: {error}"
-                    ))
-                },
-            )?)?,
-            delivery: if self
-                .prepared_author_entry
-                .as_ref()
-                .is_some_and(|entry| entry.awaiting_ack())
-            {
-                crate::NativeAudioAuthorDeliveryState::Refused(
-                    crate::NativeAudioAuthorRefusal::AwaitingAcceptance,
-                )
-            } else {
-                native_author::pending_projection(self.native_author_delivery.as_ref())
-            },
-        });
+        let author = Some(self.observe_author_source()?);
         // Attachment cleanup is a full-owner transition after this borrow joins.
         // Live role service never closes/replaces the canonical native object.
         Ok(crate::NativeAudioObservations {
-            object: Some(crate::NativeAudioObjectObservation::new(
-                pid,
-                owner.serial(),
-            )),
+            object: Some(self.observe_editor_object()?),
             author,
             ..Default::default()
         })
@@ -2975,16 +4687,84 @@ impl super::IsolatedAudioProcessorMainRole for VstMainRole<'_> {
         &self,
         binding: crate::NativeAudioObjectBindRequest,
     ) -> Result<bool, AudioProcessorHostError> {
-        let owner = self.editor.attachment_owner().map_err(|error| {
-            unavailable(format!("VST3 author object observation failed: {error}"))
-        })?;
-        let pid = std::process::id();
-        Ok(self.native_binding.as_ref().is_some_and(|receipt| {
-            receipt.binding() == binding.binding && receipt.object() == binding.expected_object
-        }) && binding.expected_object.process_id().get() == pid
-            && binding.expected_object.object_serial() == owner.serial()
+        Ok(self.editor_binding_matches(binding)?
             && self.native_author_delivery.is_none()
             && !self.prepared_author_entry.as_ref().is_some_and(|entry| entry.awaiting_ack()))
+    }
+
+    fn native_editor_open_delivery(
+        &self,
+        binding: crate::NativeAudioObjectBindRequest,
+    ) -> Result<Option<crate::NativeAudioAuthorDeliveryState>, AudioProcessorHostError> {
+        Ok(self
+            .editor_binding_matches(binding)?
+            .then(|| self.editor_author_delivery(false)))
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    fn attached_editor_source(
+        &self,
+    ) -> Result<
+        Option<(
+            crate::NativeAudioObjectObservation,
+            crate::NativeAudioAuthorDeliveryState,
+        )>,
+        AudioProcessorHostError,
+    > {
+        if self.native_parent.is_none() {
+            return Ok(None);
+        }
+        Ok(Some((
+            self.observe_editor_object()?,
+            self.editor_author_delivery(false),
+        )))
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    fn open_native_editor_view(
+        &mut self,
+        request: &crate::NativeAudioEditorOpenRequest,
+        projected: bool,
+    ) -> Option<Result<crate::NativeAudioEditorOutcome, AudioProcessorHostError>> {
+        if !request.static_parameter_values().is_empty() {
+            return None;
+        }
+        let main = std::rc::Rc::clone(self.native_main);
+        Some(
+            main.with_native_scope(|| {
+                use crate::{
+                    NativeAudioEditorOutcome as Outcome, NativeAudioEditorRefusal as Refusal,
+                };
+                let binding = request.binding();
+                if !self.editor_binding_matches(binding)? {
+                    if projected {
+                        return Err(invalid(
+                            "native editor binding changed after static projection",
+                        ));
+                    }
+                    return Ok(Outcome::Refused(Refusal::OwnerChanged));
+                }
+                if self.pending_reprepare()?.is_some()
+                    || self.configuration_phase.ready_token().is_some()
+                {
+                    if projected {
+                        return Err(invalid(
+                            "native editor configuration changed after static projection",
+                        ));
+                    }
+                    return Ok(Outcome::Refused(Refusal::ConfigurationPending));
+                }
+                open_native_view(
+                    &main,
+                    self.native_parent,
+                    &mut self.editor,
+                    request,
+                    projected,
+                )
+            })
+            .map_err(native_editor_removal_failed)
+            .and_then(|result| result),
+        )
     }
 
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
@@ -2999,11 +4779,44 @@ impl super::IsolatedAudioProcessorMainRole for VstMainRole<'_> {
     }
 }
 
+impl VstMainRole<'_> {
+    fn observe_editor_object(
+        &self,
+    ) -> Result<crate::NativeAudioObjectObservation, AudioProcessorHostError> {
+        let owner = self.editor.attachment_owner().map_err(|error| {
+            unavailable(format!(
+                "VST3 main native object observation failed: {error}"
+            ))
+        })?;
+        let pid = std::num::NonZeroU32::new(std::process::id())
+            .ok_or_else(|| unavailable("actual native main PID is zero"))?;
+        Ok(crate::NativeAudioObjectObservation::new(
+            pid,
+            owner.serial(),
+        ))
+    }
+}
+
+fn project_vst_restart_cohort(
+    cohort: Option<vst3_host::plugin::RestartCohort>,
+) -> Option<super::NativeRequestCohort> {
+    cohort
+        .filter(|cohort| cohort.pending())
+        .map(|cohort| super::NativeRequestCohort {
+            serial: cohort.serial(),
+            request: mondrian_core::NativeAudioReprepareRequest::Vst3Restart {
+                flags: cohort.flags().bits() as u32,
+            },
+        })
+}
+
 /// The one loaded processor and canonical signal fields, exclusively borrowed
 /// into the scoped DSP thread. No controller/window/main storage is reachable.
 struct VstDspRole<'a> {
     native: vst3_host::plugin::PluginAudioProcessing<'a>,
     signal: VstSignalFields<'a>,
+    tuning: &'a mut super::vst3_tuning::PreparedTuning,
+    tuning_updates: &'a super::vst3_tuning::TuningUpdateSlot,
 }
 
 impl super::IsolatedAudioProcessorProcessingRole for VstDspRole<'_> {
@@ -3017,8 +4830,51 @@ impl super::IsolatedAudioProcessorProcessingRole for VstDspRole<'_> {
         &mut self,
         block: IsolatedAudioProcessorWorkerBlock<'_>,
     ) -> Result<(), AudioProcessorHostError> {
-        self.signal.process(&mut self.native, block)
+        if let Some(cohort) = project_vst_restart_cohort(self.native.pending_restart_cohort())
+            && (cohort.request.includes_vst3_note_expression_change()
+                || cohort.request.includes_vst3_midi_assignment_change())
+        {
+            return Err(AudioProcessorHostError::ReprepareRequired(
+                crate::NativeObservedRequest::Cohort(cohort),
+            ));
+        }
+        if self
+            .tuning
+            .revision()
+            .is_some_and(|revision| self.native.note_expression_revision() != Some(revision))
+            && let Some(tuning) = self.tuning_updates.take()
+        {
+            *self.tuning = tuning;
+        }
+        self.signal.process_with_tuning(&mut self.native, block, self.tuning)
     }
+    fn try_editor_open_source(
+        &self,
+    ) -> Result<Option<(crate::NativeAudioAuthorSourceStatus, bool)>, AudioProcessorHostError> {
+        self.native
+            .try_controller_source_snapshot()
+            .map_err(|error| {
+                unavailable(format!("VST3 editor source observation failed: {error}"))
+            })?
+            .map(|snapshot| {
+                Ok((
+                    native_author::status(snapshot.source)?,
+                    snapshot.controller_sync_pending,
+                ))
+            })
+            .transpose()
+    }
+
+    fn pending_reprepare(&self) -> Option<crate::NativeObservedRequest> {
+        project_vst_restart_cohort(self.native.pending_restart_cohort())
+            .map(crate::NativeObservedRequest::Cohort)
+            .or(self
+                .signal
+                .configuration_phase
+                .blocked_request()
+                .map(crate::NativeObservedRequest::RequestOnly))
+    }
+
     fn flush_native_author_parameters(
         &mut self,
     ) -> Result<crate::NativeAudioAuthorParameterFlushOutcome, AudioProcessorHostError> {
@@ -3099,10 +4955,13 @@ pub(super) fn native_worker_lane_profile_for_parameters(
     let storage =
         vst3_host::initial_parameter_input::InitialParameterStorage::for_parameter_count(count)
             .map_err(|error| invalid(format!("VST3 input storage request is invalid: {error}")))?;
+    let parameter_storage =
+        ParameterInputIndex::prepared_storage_layout(count, LEGACY_PARAMETER_POINT_RESERVE, false)?;
     native_worker_lane_profile()?
         .map(|profile| {
             profile
                 .with_processor_input_storage(storage.vector_bytes, storage.com_payload_bytes)
+                .and_then(|profile| profile.with_adapter_parameter_storage(parameter_storage))
                 .map_err(AudioProcessorHostError::from)
         })
         .transpose()
@@ -3125,43 +4984,100 @@ fn native_worker_lane_profile_for_notes(
 fn processing_audio_buffer_bounds(
     render: crate::AudioRenderContract,
     inputs: &AudioProcessorAuxiliaryInputContract,
+    outputs: &AudioProcessorAuxiliaryOutputContract,
 ) -> Result<vst3_host::audio::ProcessingResourceBounds, AudioProcessorHostError> {
-    let mut channels = match render.channel_layout {
-        AudioChannelLayout::Mono => 1,
-        AudioChannelLayout::Stereo => 2,
-        _ => return Err(invalid("VST3 channel layout is not admitted")),
-    };
-    for bus in &inputs.buses {
-        let width = match bus.channel_layout {
-            AudioChannelLayout::Mono => 1,
-            AudioChannelLayout::Stereo => 2,
-            _ => return Err(invalid("VST3 auxiliary channel layout is not admitted")),
-        };
-        channels = channels.max(width);
+    let mut width = AudioChannelLayout::Stereo.channel_count();
+    for layout in std::iter::once(render.channel_layout).chain(
+        inputs
+            .buses
+            .iter()
+            .map(|bus| bus.channel_layout)
+            .chain(outputs.buses.iter().map(|bus| bus.channel_layout)),
+    ) {
+        width = width.max(required_speaker_arrangement(layout)?.channel_count());
     }
+    vst3_processing_buffer_bounds(render.max_block_frames, width)
+}
+
+/// Budget the native lane for the installed width envelope. Allocation uses
+/// the actual bus geometry and remains bounded in a stopped reconfiguration.
+pub(super) fn vst3_processing_buffer_bounds(
+    max_block_frames: usize,
+    channels: usize,
+) -> Result<vst3_host::audio::ProcessingResourceBounds, AudioProcessorHostError> {
     let buses = vst3_host::audio::MAX_OBSERVED_AUDIO_BUSES;
     let total = buses
         .checked_mul(2)
         .and_then(|count| count.checked_mul(channels))
         .ok_or_else(|| invalid("VST3 audio-buffer channel bound overflowed"))?;
-    vst3_host::audio::ProcessingResourceBounds::new(buses, channels, total, render.max_block_frames)
+    vst3_host::audio::ProcessingResourceBounds::new(buses, channels, total, max_block_frames)
         .map_err(|error| invalid(format!("VST3 audio-buffer bounds are invalid: {error}")))
+}
+
+fn native_parameter_event_capacity(
+    authored: usize,
+    notes: &crate::AudioProcessorNoteInputContract,
+) -> Result<usize, AudioProcessorHostError> {
+    // A banked MIDI 2 program message can become two bank CCs and a program point.
+    let mapped = if notes.ports.is_empty() {
+        0
+    } else {
+        notes.limits.input_events
+    };
+    mapped
+        .checked_mul(3)
+        .and_then(|count| authored.checked_add(count))
+        .ok_or_else(|| invalid("VST3 combined parameter input extent overflowed"))
+}
+
+fn native_processing_buffer_bounds(
+    render: crate::AudioRenderContract,
+    inputs: &AudioProcessorAuxiliaryInputContract,
+    outputs: &AudioProcessorAuxiliaryOutputContract,
+    parameter_count: usize,
+    authored_points: usize,
+    notes: &crate::AudioProcessorNoteInputContract,
+) -> Result<vst3_host::audio::ProcessingResourceBounds, AudioProcessorHostError> {
+    let output_points = parameter_count
+        .checked_mul(render.max_block_frames)
+        .ok_or_else(|| invalid("VST3 parameter output extent overflowed"))?
+        .min(MAX_NATIVE_PARAMETER_OUTPUT_POINTS);
+    let input_points = native_parameter_event_capacity(authored_points, notes)?;
+    processing_audio_buffer_bounds(render, inputs, outputs)?
+        .with_parameter_input(parameter_count, input_points)
+        .and_then(|bounds| bounds.with_parameter_output(parameter_count, output_points))
+        .map_err(|error| invalid(format!("VST3 parameter storage is invalid: {error}")))
 }
 
 fn native_worker_lane_profile_for_preparation(
     parameters: &[Vst3ParameterDescriptor],
+    parameter_event_capacity: usize,
     notes: &crate::AudioProcessorNoteInputContract,
     render: crate::AudioRenderContract,
     inputs: &AudioProcessorAuxiliaryInputContract,
+    outputs: &AudioProcessorAuxiliaryOutputContract,
 ) -> Result<Option<crate::NativeWorkerLaneResourceProfile>, AudioProcessorHostError> {
     native_worker_lane_profile_for_notes(parameters, notes)?
         .map(|profile| {
-            let peak = processing_audio_buffer_bounds(render, inputs)?
-                .host_buffer_peak_bytes()
-                .map_err(|error| {
-                    invalid(format!("VST3 audio-buffer request overflowed: {error}"))
-                })?;
+            let peak = native_processing_buffer_bounds(
+                render,
+                inputs,
+                outputs,
+                parameters.len(),
+                parameter_event_capacity,
+                notes,
+            )?
+            .host_buffer_peak_bytes()
+            .map_err(|error| invalid(format!("VST3 audio-buffer request overflowed: {error}")))?;
+            let count = parameters.iter().filter(|parameter| !parameter.read_only).count();
+            let adapter = ParameterInputIndex::prepared_storage_layout(
+                count,
+                parameter_event_capacity,
+                !notes.ports.is_empty(),
+            )?;
             profile
+                .with_adapter_parameter_storage(adapter)
+                .map_err(AudioProcessorHostError::from)?
                 .with_processing_audio_buffer_peak_bytes(peak)
                 .map_err(AudioProcessorHostError::from)
         })
@@ -3186,6 +5102,8 @@ pub(super) fn native_worker_lane_profile(
             super::worker::WorkerProcessContext<'static>,
             super::native_worker_processing::NativeDspDispatch<'static>,
             crate::NativeAudioObservations,
+            Option<super::NativePortNameUpdate>,
+            [u8; super::native_audio_port_names::NAME_BYTES],
             vst3_host::controller_parameters::ControllerParameterQueryFrame,
             AudioBusQueryFrame,
             initial_parameter_values::InitialParameterFrame,
@@ -3212,14 +5130,49 @@ pub(super) fn native_worker_lane_profile(
         staged_seed: byte_limit,
     };
     Ok(Some(
-        crate::NativeWorkerLaneResourceProfile::scoped_main_dsp(owners, control)
-            .map_err(AudioProcessorHostError::from)?
+        crate::NativeWorkerLaneResourceProfile::scoped_main_dsp(owners, control)?
+            .with_editor_open_relay(cfg!(any(
+                target_os = "windows",
+                target_os = "linux",
+                target_os = "macos"
+            )))?
             .with_adapter_note_input_storage(note_storage_layout(0)?)
             .map_err(AudioProcessorHostError::from)?,
     ))
 }
 
 impl Vst3Worker {
+    fn require_resolved_retirement(&self) -> Result<(), AudioProcessorHostError> {
+        if self.retirement_unresolved {
+            return Err(AudioProcessorHostError::StateEntry(
+                "VST3 owner retirement remains unresolved".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn stop_for_retirement(&mut self) -> Result<(), AudioProcessorHostError> {
+        self.require_resolved_retirement()?;
+        let Some(plugin) = self.plugin.as_mut() else {
+            return Ok(());
+        };
+        // Keep the only native owner in the Worker across an error or unwind.
+        // The process exit path retains custody if the transition failed.
+        self.retirement_unresolved = true;
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+        let result = self
+            .native_main
+            .with_native_scope(|| plugin.stop_processing())
+            .and_then(|result| result);
+        #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+        let result = plugin.stop_processing();
+        result.map_err(|error| {
+            AudioProcessorHostError::StateEntry(format!("VST3 stop failed: {error}"))
+        })?;
+        self.retirement_unresolved = false;
+        Ok(())
+    }
+
     fn require_delivered_parameter_input(&self) -> Result<(), AudioProcessorHostError> {
         if self
             .plugin
@@ -3269,15 +5222,13 @@ impl Vst3Worker {
         self.native_binding = None;
         self.initial_signal_phase = InitialSignalPhase::Entered;
         self.last_parameter_values.fill(None);
-        let mut previous = self.plugin.take().ok_or_else(|| {
+        let previous = self.plugin.as_ref().ok_or_else(|| {
             AudioProcessorHostError::StateEntry("VST3 processor is closed".to_owned())
         })?;
         let previous_owner = previous.native_editor_attachment_owner();
-        previous.stop_processing().map_err(|error| {
-            AudioProcessorHostError::StateEntry(format!("VST3 stop failed: {error}"))
-        })?;
-        drop(previous);
-        if fingerprint(&self.payload.binary_path)? != self.payload.binary_sha256 {
+        self.stop_for_retirement()?;
+        drop(self.plugin.take());
+        if !self.binary_content.matches(&self.payload.binary_path)? {
             return Err(AudioProcessorHostError::StateEntry(
                 "VST3 binary changed before continuity entry".to_owned(),
             ));
@@ -3290,7 +5241,7 @@ impl Vst3Worker {
                     "VST3 state-entry load failed: {error}"
                 ))
             })?;
-        if fingerprint(&self.payload.binary_path)? != self.payload.binary_sha256 {
+        if !self.binary_content.matches(&self.payload.binary_path)? {
             return Err(AudioProcessorHostError::StateEntry(
                 "VST3 binary changed while rebuilding the class".to_owned(),
             ));
@@ -3302,15 +5253,10 @@ impl Vst3Worker {
                 ))
             })?;
         }
-        let mode = match self.render.processing_mode {
-            AudioProcessingMode::Realtime => ProcessMode::Realtime,
-            AudioProcessingMode::Offline => ProcessMode::Offline,
-        };
-        fresh.set_process_mode(mode).map_err(|error| {
-            AudioProcessorHostError::StateEntry(format!("VST3 state-entry mode failed: {error}"))
-        })?;
-        prepare_loaded_metadata(
-            &mut fresh,
+        let cold_configuration = cold_configuration_cohort(&fresh);
+        let buses = prepare_audio_buses(&mut fresh, self.render.channel_layout)?;
+        validate_loaded_metadata(
+            &fresh,
             &Vst3PluginRegistration {
                 class_id: self.payload.class_id.clone(),
                 vendor: self.payload.vendor.clone(),
@@ -3320,17 +5266,20 @@ impl Vst3Worker {
                 auxiliary_inputs: self.auxiliary_inputs.clone(),
                 parameters: self.payload.parameters.clone(),
                 main_audio_input: self.payload.main_audio_input,
-                audio_output_count: self.payload.audio_output_count,
+                auxiliary_outputs: self.auxiliary_output_contract(),
                 main_audio_output_count: self.payload.main_audio_output_count,
                 event_bus_contract: self.payload.event_bus_contract,
+                tuning_channels: prepared_tuning_channels(&self.note_input_contract)?,
             },
-            self.render.channel_layout,
+            &buses,
         )?;
-        fresh.start_processing().map_err(|error| {
+        // Retain the new native owner before activation. A failure during
+        // start or validation follows the same retirement path as Ready.
+        self.plugin = Some(fresh);
+        self.start_prepared_execution(cold_configuration, false).map_err(|error| {
             AudioProcessorHostError::StateEntry(format!("VST3 state-entry start failed: {error}"))
         })?;
-        validate_started_execution(&fresh, self.contract)?;
-        let fresh_owner = fresh.native_editor_attachment_owner();
+        let fresh_owner = self.plugin.as_ref().and_then(Plugin::native_editor_attachment_owner);
         if !self.note_input_contract.ports.is_empty()
             && !matches!((previous_owner, fresh_owner), (Some(old), Some(new)) if new.serial() > old.serial())
         {
@@ -3340,7 +5289,7 @@ impl Vst3Worker {
         }
         // Install before inspecting callbacks. Refused fresh source/cohorts stay
         // on this actual object rather than being dropped/reloaded to erase them.
-        self.plugin = Some(fresh);
+        self.port_names = buses.port_names;
         if let Some(request) = author_request {
             let object = self.native_audio_object_observation()?.ok_or_else(|| {
                 AudioProcessorHostError::StateEntry(
@@ -3371,11 +5320,119 @@ impl Vst3Worker {
         drop(retired_seed);
         Ok(())
     }
+
+    fn start_prepared_execution(
+        &mut self,
+        configuration: Option<RestartCohort>,
+        retained_activated: bool,
+    ) -> Result<(), AudioProcessorHostError> {
+        self.tuning_updates.clear();
+        let plugin = self
+            .plugin
+            .as_mut()
+            .ok_or_else(|| unavailable("VST3 startup owner is closed"))?;
+        let expected_tuning = prepared_tuning_channels(&self.note_input_contract)?;
+        // An admitted Note route with an empty mask is still a contract.
+        // Observe it after activation and keep its revision for live changes.
+        let has_note_input = !self.note_input_contract.ports.is_empty();
+        if retained_activated || configuration.is_some() || has_note_input {
+            if retained_activated {
+                if plugin.is_processing() {
+                    return Err(invalid("VST3 reactivated owner is already processing"));
+                }
+            } else {
+                self.retirement_unresolved = true;
+                let activation = plugin.activate_configuration_stopped();
+                self.retirement_unresolved = false;
+                activation.map_err(|error| {
+                    unavailable(format!(
+                        "VST3 restored configuration activation failed: {error}"
+                    ))
+                })?;
+            }
+            let mut frame = AudioBusQueryFrame::default();
+            let observed = plugin
+                .observe_audio_buses_bounded(&mut frame)
+                .map_err(audio_bus_observation_error)?;
+            if !audio_bus_observation_matches(
+                &observed,
+                self.render.channel_layout,
+                self.payload.main_audio_input,
+                &self.auxiliary_inputs,
+                &self.output_layouts[..usize::from(self.payload.audio_output_count - 1)],
+                self.payload.main_audio_output_count,
+            )? || Vst3EventBusContractV1::observe(plugin)? != self.payload.event_bus_contract
+            {
+                return Err(invalid(
+                    "VST3 restored bus contract changed during activation",
+                ));
+            }
+        }
+        self.tuning = if has_note_input {
+            let tuning = super::vst3_tuning::PreparedTuning::observe(
+                plugin,
+                &self.payload.event_bus_contract,
+            )?;
+            if tuning.channels() != expected_tuning {
+                return Err(invalid(
+                    "VST3 restored tuning channels differ from the prepared offer",
+                ));
+            }
+            tuning
+        } else {
+            super::vst3_tuning::PreparedTuning::EMPTY
+        };
+        plugin
+            .start_processing()
+            .map_err(|error| unavailable(format!("VST3 processing start failed: {error}")))?;
+        validate_started_execution(plugin, self.contract)?;
+        if has_note_input && plugin.tuning_revision() != self.tuning.revision() {
+            return Err(invalid(
+                "VST3 tuning declaration changed during native start",
+            ));
+        }
+        if let Some(observed) = configuration {
+            // A newer notification during negotiation, activation, start or
+            // validation still belongs to the pending source, even if its
+            // flags are identical to the generation we have just serviced.
+            plugin.retire_restart_cohort(observed).map_err(|error| {
+                unavailable(format!(
+                    "VST3 restored configuration settlement failed: {error}"
+                ))
+            })?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod retained_parameter_contracts {
     use super::*;
+
+    #[test]
+    fn visibility_only_preserves_the_same_vst3_write_contract() {
+        use vst3_host::controller_parameters::PARAMETER_FLAG_HIDDEN;
+        let title = [65; 128];
+        let writable = Vst3ParameterDescriptor {
+            can_automate: false,
+            flags: 0,
+            ..descriptor(&title, 0.5, 0)
+        };
+        assert!(!writable.matches_native_flags(PARAMETER_FLAG_HIDDEN));
+        let hidden = Vst3ParameterDescriptor { flags: PARAMETER_FLAG_HIDDEN, ..writable };
+        assert!(hidden.matches_native_flags(0));
+        assert!(!hidden.matches_native_flags(u32::MAX));
+        let read_only = Vst3ParameterDescriptor { read_only: true, flags: 2, ..hidden };
+        assert!(read_only.matches_native_flags(2 | PARAMETER_FLAG_HIDDEN));
+        assert!(!read_only.matches_native_flags(PARAMETER_FLAG_HIDDEN));
+        let automated = Vst3ParameterDescriptor {
+            can_automate: true,
+            read_only: false,
+            flags: 1 | PARAMETER_FLAG_HIDDEN,
+            ..read_only
+        };
+        assert!(!automated.matches_native_flags(1));
+    }
 
     fn descriptor(title: &[u16; 128], default: f64, steps: i32) -> Vst3ParameterDescriptor {
         let end = title.iter().position(|code| *code == 0).unwrap_or(title.len());
@@ -3427,6 +5484,55 @@ mod retained_parameter_contracts {
 #[cfg(test)]
 mod bus_contract_tests {
     use super::*;
+
+    #[test]
+    fn captured_vst3_latency_observation_is_kept_for_the_seed_but_is_no_longer_pending() {
+        use super::super::native_configuration_control::NativeConfigurationPhase as Phase;
+        use super::super::{
+            NativeConfigurationCandidate, NativeConfigurationFormat, NativeControlBufferReceipt,
+            NativeRequestCohort,
+        };
+        use mondrian_core::NativeAudioReprepareRequest as Request;
+
+        let cohort = NativeRequestCohort::new(7, Request::Vst3ObservedLatencyChange).unwrap();
+        let change = ObservedLatencyChange {
+            cohort,
+            sdk_cohort: RestartCohort::default(),
+            latency_frames: 17,
+        };
+        let sdk_cohort = Some(change.sdk_cohort);
+        let blocked = Phase::Blocked(cohort.request);
+        assert_eq!(change.pending(sdk_cohort, &blocked), Some(cohort));
+        assert_eq!(change.pending(None, &blocked), None);
+
+        let captured = Phase::issued(&NativeConfigurationCandidate {
+            serviced_cohort: cohort,
+            control_token: std::num::NonZeroU64::MIN,
+            observed_contract: AudioProcessorExecutionContract::new(
+                change.latency_frames,
+                AudioProcessorTail::None,
+                true,
+                true,
+                true,
+                0,
+            )
+            .unwrap(),
+            format: NativeConfigurationFormat::Vst3ComponentAndController,
+            configuration: vec![1],
+            buffers: NativeControlBufferReceipt {
+                request_value_capacity_bytes: 0,
+                capture_payload_bytes: 0,
+                configuration_capacity_bytes: 1,
+            },
+            parent_configuration_capacity_bytes: 0,
+            input_port_names: None,
+            vst3_tuning_channels: None,
+        });
+        assert_eq!(change.pending(sdk_cohort, &captured), None);
+        assert_eq!(captured.blocked_request(), Some(cohort.request));
+        assert_eq!(captured.seed_ticket().unwrap().serviced_cohort, cohort);
+    }
+
     #[test]
     fn retained_vst3_native_owned_profile_does_not_invent_successful_parameter_delivery() {
         let delivered = [None, Some(0.5), Some(0.75)];
@@ -3508,11 +5614,59 @@ mod bus_contract_tests {
                 channels,
                 admitted_main,
                 admitted_auxiliary,
-                admitted_outputs,
+                &vec![channels; usize::from(admitted_outputs.saturating_sub(1))],
                 1,
             ),
             owned,
             "borrowed shape, activation and identity must preserve the cold owned contract",
+        );
+    }
+
+    #[test]
+    fn cold_audio_arrangement_request_preserves_additional_bus_layouts() {
+        use SpeakerArrangement as Speakers;
+        let (mut native, _, mut declared) = metadata();
+        native.inputs[1].channel_count = 1;
+        declared.inputs[1] = Speakers::MONO;
+        for width in [1, 2] {
+            let mut bus = native.outputs[0].clone();
+            bus.role = AudioBusRole::Auxiliary;
+            bus.channel_count = width;
+            native.outputs.push(bus);
+        }
+        declared.outputs.extend([Speakers::MONO, Speakers::STEREO]);
+        assert_eq!(
+            audio_arrangement_request(&native, declared.clone(), AudioChannelLayout::Stereo)
+                .unwrap(),
+            None
+        );
+        let mono = audio_arrangement_request(&native, declared.clone(), AudioChannelLayout::Mono)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            mono.inputs,
+            [Speakers::MONO, Speakers::MONO, Speakers::STEREO]
+        );
+        assert_eq!(
+            mono.outputs,
+            [Speakers::MONO, Speakers::MONO, Speakers::STEREO]
+        );
+
+        native.inputs.remove(0);
+        declared.inputs.remove(0);
+        let mono = audio_arrangement_request(&native, declared.clone(), AudioChannelLayout::Mono)
+            .unwrap()
+            .unwrap();
+        assert_eq!(mono.inputs, [Speakers::MONO, Speakers::STEREO]);
+        native.inputs.clear();
+        declared.inputs.clear();
+        let mono = audio_arrangement_request(&native, declared, AudioChannelLayout::Mono)
+            .unwrap()
+            .unwrap();
+        assert!(mono.inputs.is_empty());
+        assert_eq!(
+            mono.outputs,
+            [Speakers::MONO, Speakers::MONO, Speakers::STEREO]
         );
     }
 
@@ -3591,7 +5745,7 @@ mod bus_contract_tests {
     }
 
     #[test]
-    fn vst3_mixed_input_resource_geometry_covers_the_widest_admitted_port() {
+    fn vst3_buffer_grant_covers_widening_even_when_every_cold_port_is_mono() {
         use vst3_host::audio::ProcessingResourceBounds;
         let render = crate::AudioRenderContract {
             sample_rate: 48_000,
@@ -3609,19 +5763,24 @@ mod bus_contract_tests {
                 channel_layout: AudioChannelLayout::Stereo,
             }],
         };
-        let mono = processing_audio_buffer_bounds(render, &empty).unwrap();
+        let mono = processing_audio_buffer_bounds(render, &empty, &Default::default()).unwrap();
         assert_eq!(
             mono,
-            ProcessingResourceBounds::new(32, 1, 64, render.max_block_frames).unwrap()
+            ProcessingResourceBounds::new(32, 2, 128, render.max_block_frames).unwrap()
         );
-        let mixed = processing_audio_buffer_bounds(render, &inputs).unwrap();
+        let mixed = processing_audio_buffer_bounds(render, &inputs, &Default::default()).unwrap();
         assert_eq!(
             mixed,
             ProcessingResourceBounds::new(32, 2, 128, render.max_block_frames).unwrap()
         );
-        assert!(mixed.host_buffer_peak_bytes().unwrap() > mono.host_buffer_peak_bytes().unwrap());
+        assert_eq!(mixed, mono);
+        let stereo_output = audio_output_contract([AudioChannelLayout::Stereo]);
+        assert_eq!(
+            processing_audio_buffer_bounds(render, &empty, &stereo_output).unwrap(),
+            mixed
+        );
         inputs.buses[0].channel_layout = AudioChannelLayout::discrete(2).unwrap();
-        assert!(processing_audio_buffer_bounds(render, &inputs).is_err());
+        assert!(processing_audio_buffer_bounds(render, &inputs, &Default::default()).is_err());
     }
 
     #[test]
@@ -3808,13 +5967,17 @@ mod bus_contract_tests {
                 parameters: vec![],
                 parameter_ids: vec![],
             };
-            let outputs = audio_output_contract(count, render.channel_layout);
+            let outputs = audio_output_contract(std::iter::repeat_n(
+                render.channel_layout,
+                usize::from(count - 1),
+            ));
             assert_eq!(outputs.buses.len(), usize::from(count - 1));
             for (index, bus) in outputs.buses.iter().enumerate() {
                 assert_eq!(bus.bus_key, format!("vst3.audio-output.{}", index + 1));
             }
             let request = || IsolatedAudioProcessorWorkerPrepareRequest {
-                musical_time_reference: None,
+                generated_note_capacity: 0,
+                prepared_musical_timeline: None,
                 native_lane: None,
                 payload: serde_json::to_vec(&payload).unwrap(),
                 plugin_execution_contract: AudioProcessorExecutionContract::new(
@@ -3829,10 +5992,16 @@ mod bus_contract_tests {
                 auxiliary_inputs: AudioProcessorAuxiliaryInputContract::default(),
                 auxiliary_outputs: outputs.clone(),
                 note_input_contract: Default::default(),
+                parameter_event_capacity: 0,
                 parameter_ids: vec![],
                 render_contract: render,
             };
             assert!(validated_preparation_payload(&request()).is_ok());
+            let mut mixed = request();
+            if let Some(bus) = mixed.auxiliary_outputs.buses.first_mut() {
+                bus.channel_layout = AudioChannelLayout::Mono;
+                assert!(validated_preparation_payload(&mixed).is_ok());
+            }
             for change in 0..5 {
                 let mut bad = request();
                 match change {
@@ -3849,7 +6018,8 @@ mod bus_contract_tests {
                         bad.auxiliary_outputs.buses[0].bus_key = "vst3.audio-output.01".into()
                     }
                     3 if count > 1 => {
-                        bad.auxiliary_outputs.buses[0].channel_layout = AudioChannelLayout::Mono
+                        bad.auxiliary_outputs.buses[0].channel_layout =
+                            AudioChannelLayout::discrete(2).unwrap();
                     }
                     4 if count > 1 => bad.auxiliary_outputs.buses.reverse(),
                     _ => continue,
@@ -4049,11 +6219,26 @@ mod bus_contract_tests {
                             channels,
                             main,
                             &auxiliary,
-                            outputs as u8,
+                            &vec![channels; outputs - 1],
                             main_outputs as u8
                         )
                         .unwrap());
                         if outputs > 1 {
+                            let mut changed_widths = vec![channels; outputs - 1];
+                            changed_widths[0] = if channels == AudioChannelLayout::Mono {
+                                AudioChannelLayout::Stereo
+                            } else {
+                                AudioChannelLayout::Mono
+                            };
+                            assert!(!audio_bus_observation_matches(
+                                &observed,
+                                channels,
+                                main,
+                                &auxiliary,
+                                &changed_widths,
+                                main_outputs as u8,
+                            )
+                            .unwrap());
                             let different_prefix = if main_outputs == 1 { 2 } else { 1 };
                             assert!(
                                 !audio_bus_observation_matches(
@@ -4061,7 +6246,7 @@ mod bus_contract_tests {
                                     channels,
                                     main,
                                     &auxiliary,
-                                    outputs as u8,
+                                    &vec![channels; outputs - 1],
                                     different_prefix
                                 )
                                 .unwrap(),
@@ -4078,7 +6263,7 @@ mod bus_contract_tests {
                             channels,
                             changed_main,
                             &auxiliary,
-                            outputs as u8,
+                            &vec![channels; outputs - 1],
                             main_outputs as u8
                         )
                         .unwrap());
@@ -4201,6 +6386,8 @@ mod bus_contract_tests {
             super::super::worker::WorkerProcessContext<'static>,
             super::super::native_worker_processing::NativeDspDispatch<'static>,
             crate::NativeAudioObservations,
+            Option<super::super::NativePortNameUpdate>,
+            [u8; super::super::native_audio_port_names::NAME_BYTES],
             vst3_host::controller_parameters::ControllerParameterQueryFrame,
             initial_parameter_values::InitialParameterFrame,
             parameter_observations::ParameterPresentationFrame,
@@ -4210,6 +6397,8 @@ mod bus_contract_tests {
             super::super::worker::WorkerProcessContext<'static>,
             super::super::native_worker_processing::NativeDspDispatch<'static>,
             crate::NativeAudioObservations,
+            Option<super::super::NativePortNameUpdate>,
+            [u8; super::super::native_audio_port_names::NAME_BYTES],
             vst3_host::controller_parameters::ControllerParameterQueryFrame,
             AudioBusQueryFrame,
             initial_parameter_values::InitialParameterFrame,
@@ -4228,9 +6417,13 @@ mod bus_contract_tests {
             profile.control_overlap(),
         )
         .unwrap()
+        .with_editor_open_relay(profile.editor_open_relay())
+        .unwrap()
         .with_adapter_note_input_storage(profile.adapter_note_input_storage())
         .unwrap()
         .with_processor_input_storage(vectors, com)
+        .unwrap()
+        .with_adapter_parameter_storage(profile.adapter_parameter_storage())
         .unwrap();
         let delta = current.size().checked_sub(original.size()).unwrap();
         assert!(
@@ -4279,7 +6472,8 @@ mod bus_contract_tests {
             parameter_ids: vec![0],
         };
         let request = IsolatedAudioProcessorWorkerPrepareRequest {
-            musical_time_reference: None,
+            generated_note_capacity: 0,
+            prepared_musical_timeline: None,
             auxiliary_outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
             native_lane: native_worker_lane_profile().unwrap(),
             payload: serde_json::to_vec(&payload).unwrap(),
@@ -4294,6 +6488,7 @@ mod bus_contract_tests {
             .unwrap(),
             auxiliary_inputs: AudioProcessorAuxiliaryInputContract::default(),
             note_input_contract: crate::AudioProcessorNoteInputContract::default(),
+            parameter_event_capacity: 8,
             parameter_ids: vec![parameter_id],
             render_contract: crate::AudioRenderContract {
                 sample_rate: 48000,
@@ -4312,9 +6507,11 @@ mod bus_contract_tests {
             expected,
             native_worker_lane_profile_for_preparation(
                 &payload.parameters,
+                request.parameter_event_capacity(),
                 request.note_input_contract(),
                 request.render_contract(),
                 request.auxiliary_inputs(),
+                request.auxiliary_outputs(),
             )
             .unwrap()
         );
@@ -4329,9 +6526,11 @@ mod bus_contract_tests {
             larger_render.max_block_frames += 1;
             let larger = native_worker_lane_profile_for_preparation(
                 &payload.parameters,
+                request.parameter_event_capacity(),
                 request.note_input_contract(),
                 larger_render,
                 request.auxiliary_inputs(),
+                request.auxiliary_outputs(),
             )
             .unwrap()
             .unwrap();
@@ -4362,13 +6561,15 @@ mod bus_contract_tests {
                 request.native_lane = wrong;
                 let refused = Vst3AudioProcessorWorkerFactory.prepare_native(
                     IsolatedAudioProcessorWorkerPrepareRequest {
-                        musical_time_reference: request.musical_time_reference,
+                        generated_note_capacity: 0,
+                        prepared_musical_timeline: request.prepared_musical_timeline.clone(),
                         native_lane: request.native_lane,
                         payload: request.payload.clone(),
                         plugin_execution_contract: request.plugin_execution_contract,
                         auxiliary_inputs: request.auxiliary_inputs.clone(),
                         auxiliary_outputs: request.auxiliary_outputs.clone(),
                         note_input_contract: request.note_input_contract.clone(),
+                        parameter_event_capacity: request.parameter_event_capacity,
                         parameter_ids: request.parameter_ids.clone(),
                         render_contract: original_render,
                     },
@@ -4597,8 +6798,8 @@ mod bus_contract_tests {
         layout.outputs[0].active = false;
         arrangements.outputs[0] = SpeakerArrangement::MONO;
         for (stage, expected) in [
-            ("before_activation", "VST3 host requires optional Main input zero, typed Mono/Stereo Auxiliary inputs and a nonempty Main output prefix followed by Auxiliary outputs with the exact render layout; stage=before_activation reason=prepared_channels direction=output index=0 native_role=Main expected_role=Main native_channels=2 prepared_channels=4 host_active=false actual_arrangement_raw=0000000000080000 expected_arrangement_raw=0000000000000003 expected_layout=Speakers(AudioSpeakerSet(3)) expected_channels=2"),
-            ("after_activation", "VST3 host requires optional Main input zero, typed Mono/Stereo Auxiliary inputs and a nonempty Main output prefix followed by Auxiliary outputs with the exact render layout; stage=after_activation reason=prepared_channels direction=output index=0 native_role=Main expected_role=Main native_channels=2 prepared_channels=4 host_active=false actual_arrangement_raw=0000000000080000 expected_arrangement_raw=0000000000000003 expected_layout=Speakers(AudioSpeakerSet(3)) expected_channels=2"),
+            ("before_activation", "VST3 host requires optional Main input zero, typed Auxiliary inputs and a nonempty Main output prefix followed by Auxiliary outputs with the exact render layout; stage=before_activation reason=prepared_channels direction=output index=0 native_role=Main expected_role=Main native_channels=2 prepared_channels=4 host_active=false actual_arrangement_raw=0000000000080000 expected_arrangement_raw=0000000000000003 expected_layout=Speakers(AudioSpeakerSet(3)) expected_channels=2"),
+            ("after_activation", "VST3 host requires optional Main input zero, typed Auxiliary inputs and a nonempty Main output prefix followed by Auxiliary outputs with the exact render layout; stage=after_activation reason=prepared_channels direction=output index=0 native_role=Main expected_role=Main native_channels=2 prepared_channels=4 host_active=false actual_arrangement_raw=0000000000080000 expected_arrangement_raw=0000000000000003 expected_layout=Speakers(AudioSpeakerSet(3)) expected_channels=2"),
         ] {
             assert_eq!(
                 audio_inputs_from_metadata(&native, &layout, &arrangements,
@@ -4691,7 +6892,12 @@ mod bus_contract_tests {
 
     #[test]
     fn vst3_zero_audio_input_requires_empty_native_prepared_and_arrangement_inputs() {
-        for channel_layout in [AudioChannelLayout::Mono, AudioChannelLayout::Stereo] {
+        for channel_layout in [
+            AudioChannelLayout::Mono,
+            AudioChannelLayout::Stereo,
+            AudioChannelLayout::Surround51Side,
+            AudioChannelLayout::Surround71,
+        ] {
             let (mut native, mut layout, mut arrangements) = metadata();
             native.inputs.truncate(1);
             layout.inputs.truncate(1);
@@ -4701,11 +6907,7 @@ mod bus_contract_tests {
             native.outputs[0].channel_count = channels;
             layout.inputs[0].channel_count = channels;
             layout.outputs[0].channel_count = channels;
-            let speakers = if channels == 1 {
-                SpeakerArrangement::MONO
-            } else {
-                SpeakerArrangement::STEREO
-            };
+            let speakers = required_speaker_arrangement(channel_layout).unwrap();
             arrangements.inputs[0] = speakers;
             arrangements.outputs[0] = speakers;
             let present = audio_inputs_from_metadata(
@@ -4922,6 +7124,7 @@ mod musical_effect_tests {
             context: ProcessTimelineContext,
             reference: Option<ProcessMusicalReference>,
             activity: Option<mondrian_core::TimelineTransportActivity>,
+            _cycle: Option<ActiveVstCycle>,
         ) -> vst3_host::error::Result<()> {
             self.calls.push("timeline");
             if self.reject_timeline {
@@ -5004,15 +7207,19 @@ mod musical_effect_tests {
         let mut pcm = [11.0; 8];
         let start = last_end.expect("the test starts at an entered signal cursor");
         VstSignalFields {
+            parameter_input: &mut ParameterInputIndex::new(payload).unwrap(),
             last_parameter_values: values,
             configuration_phase: &NativeConfigurationPhase::Admitted,
             payload,
             render: render(),
             buffers: scratch,
             auxiliary_inputs: &auxiliary,
+            output_layouts: &[],
             last_end,
             note_input_contract: &Default::default(),
+            tuning: &super::vst3_tuning::PreparedTuning::EMPTY,
             note_events: &mut Vec::new(),
+            tempo_changes: &mut Vec::new(),
         }
         .process(
             native,
@@ -5231,11 +7438,8 @@ mod musical_effect_tests {
             error,
             AudioProcessorHostError::Process("VST3 parameter event capacity exceeded".to_owned())
         );
-        assert_eq!(native.calls, ["timeline", "parameter"]);
-        assert_eq!(
-            native.parameters,
-            [(MAX_EVENTS_PER_BLOCK as u32 - 1, 0.25, 0)]
-        );
+        assert!(native.calls.is_empty());
+        assert!(native.parameters.is_empty());
         assert!(values.iter().all(|value| *value == Some(0.25)));
         assert_eq!(last_end, Some(4));
     }
@@ -5255,7 +7459,8 @@ mod musical_effect_tests {
         payload.audio_output_count = 3;
         let ids = [payload.parameters[0].parameter_id().unwrap()];
         let auxiliary = AudioProcessorAuxiliaryInputContract::default();
-        let outputs = audio_output_contract(3, AudioChannelLayout::Stereo);
+        let output_layouts = [AudioChannelLayout::Mono, AudioChannelLayout::Stereo];
+        let outputs = audio_output_contract(output_layouts);
         let render = render();
         // Missing/short destinations must precede timeline, parameter, Note or
         // process exposure. Failed native PCM must leave all destinations intact.
@@ -5269,7 +7474,9 @@ mod musical_effect_tests {
             let mut scratch = BusAudioBuffers::new(
                 &AudioBusLayout {
                     inputs: vec![AudioBusConfig { channel_count: 2, active: true }],
-                    outputs: vec![AudioBusConfig { channel_count: 2, active: true }; 3],
+                    outputs: [2, 1, 2]
+                        .map(|channel_count| AudioBusConfig { channel_count, active: true })
+                        .to_vec(),
                 },
                 4,
                 48_000.0,
@@ -5281,20 +7488,24 @@ mod musical_effect_tests {
                 ..Default::default()
             };
             let mut pcm = [11.0; 8];
-            let mut output_pcm = vec![13.0; if short { 15 } else { 16 }];
+            let mut output_pcm = vec![13.0; if short { 11 } else { 12 }];
             let before = output_pcm.clone();
             let mut values = vec![None];
             let mut last_end = Some(0);
             let result = VstSignalFields {
+                parameter_input: &mut ParameterInputIndex::new(&payload).unwrap(),
                 last_parameter_values: &mut values,
                 configuration_phase: &NativeConfigurationPhase::Admitted,
                 payload: &payload,
                 render,
                 buffers: &mut scratch,
                 auxiliary_inputs: &auxiliary,
+                output_layouts: &output_layouts,
                 last_end: &mut last_end,
                 note_input_contract: &Default::default(),
+                tuning: &super::vst3_tuning::PreparedTuning::EMPTY,
                 note_events: &mut Vec::new(),
+                tempo_changes: &mut Vec::new(),
             }
             .process(
                 &mut native,
@@ -5324,7 +7535,9 @@ mod musical_effect_tests {
         let mut scratch = BusAudioBuffers::new(
             &AudioBusLayout {
                 inputs: vec![AudioBusConfig { channel_count: 2, active: true }],
-                outputs: vec![AudioBusConfig { channel_count: 2, active: true }; 3],
+                outputs: [2, 1, 2]
+                    .map(|channel_count| AudioBusConfig { channel_count, active: true })
+                    .to_vec(),
             },
             4,
             48_000.0,
@@ -5335,17 +7548,21 @@ mod musical_effect_tests {
         let mut start = 0;
         for frames in [4, 1, 3] {
             let mut pcm = vec![11.0; frames * 2];
-            let mut output_pcm = vec![13.0; frames * 4];
+            let mut output_pcm = vec![13.0; frames * 3];
             VstSignalFields {
+                parameter_input: &mut ParameterInputIndex::new(&payload).unwrap(),
                 last_parameter_values: &mut values,
                 configuration_phase: &NativeConfigurationPhase::Admitted,
                 payload: &payload,
                 render,
                 buffers: &mut scratch,
                 auxiliary_inputs: &auxiliary,
+                output_layouts: &output_layouts,
                 last_end: &mut last_end,
                 note_input_contract: &Default::default(),
+                tuning: &super::vst3_tuning::PreparedTuning::EMPTY,
                 note_events: &mut Vec::new(),
+                tempo_changes: &mut Vec::new(),
             }
             .process(
                 &mut native,
@@ -5363,8 +7580,8 @@ mod musical_effect_tests {
             )
             .unwrap();
             assert!(pcm.chunks_exact(2).all(|frame| frame == [16.0, 16.5]));
-            assert!(output_pcm[..frames * 2].chunks_exact(2).all(|frame| frame == [32.0, 32.5]));
-            assert!(output_pcm[frames * 2..].chunks_exact(2).all(|frame| frame == [48.0, 48.5]));
+            assert!(output_pcm[..frames].iter().all(|sample| *sample == 32.0));
+            assert!(output_pcm[frames..].chunks_exact(2).all(|frame| frame == [48.0, 48.5]));
             start += frames as i64;
             assert_eq!(last_end, Some(start));
         }
@@ -5393,7 +7610,532 @@ mod musical_effect_tests {
     }
 
     #[test]
-    fn vst3_zero_audio_input_cold_admission_requires_some_and_explicit_formal_note_input() {
+    #[ignore = "requires the Steinberg SDK Note Expression Synth reference binary"]
+    fn product_vst3_tuning_reaches_sdk_voice_through_checked_signal_block() {
+        use super::super::protocol::SharedNoteEvent;
+        use crate::{AudioNoteEvent, AudioNoteInputPayload};
+        use std::cell::Cell;
+
+        const FRAMES: usize = 4096;
+        const RATE: u32 = 48_000;
+        let path = std::env::var_os("MONDRIAN_VST3_NOTE_EXPRESSION_TEST_PLUGIN")
+            .expect("provide the SDK Note Expression Synth bundle path");
+        let mut render = render();
+        render.sample_rate = RATE;
+        render.max_block_frames = FRAMES;
+        let mut host = Vst3Host::builder()
+            .with_process_isolation(false)
+            .plugin_interfaces(product_plugin_interfaces())
+            .load_preparation(vst3_host::host::PluginLoadPreparation::Deferred)
+            .sample_rate(f64::from(RATE))
+            .block_size(FRAMES)
+            .build()
+            .unwrap();
+        let mut plugin = host
+            .load_plugin_class(
+                std::path::Path::new(&path),
+                "6EE65CD1B83A4AF480AA7929AEA6B8A0",
+            )
+            .unwrap();
+        prepare_audio_buses(&mut plugin, render.channel_layout).unwrap();
+        plugin.activate_configuration_stopped().unwrap();
+        for (name, value) in [
+            ("Master Tuning", 0.5),
+            ("Tuning Range", 0.0),
+            ("Noise Volume", 0.0),
+            ("Sinus Volume", 1.0),
+            ("Triangle Volume", 0.0),
+            ("Square Volume", 0.0),
+        ] {
+            plugin.set_parameter_by_name(name, value).unwrap();
+        }
+        let mut payload = payload();
+        payload.main_audio_input = Vst3MainAudioInput::Absent;
+        payload.event_bus_contract = Vst3EventBusContractV1::observe(&plugin).unwrap();
+        payload.parameters.clear();
+        payload.parameter_ids.clear();
+        let tuning =
+            vst3_tuning::PreparedTuning::observe(&plugin, &payload.event_bus_contract).unwrap();
+        let notes = derived_note_input_contract(
+            &payload.event_bus_contract,
+            &tuning.channels(),
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        let on = AudioNoteEvent {
+            ump_group: 0,
+            sample_offset: 0,
+            port_index: 0,
+            channel: 0,
+            key: 69,
+            native_note_id: 73,
+            payload: AudioNoteInputPayload::On(1.0),
+        };
+        let tuning_event = AudioNoteEvent { payload: AudioNoteInputPayload::Tuning(7.0), ..on };
+        let capture = |event| SharedNoteEvent::capture(event, FRAMES, notes.ports.len()).unwrap();
+        let input = [on, tuning_event].map(capture);
+        let mut scratch = plugin.create_bus_audio_buffers(FRAMES).unwrap();
+        let mut pcm = vec![0.0; FRAMES * 2];
+        let auxiliary = AudioProcessorAuxiliaryInputContract::default();
+        let mut end = Some(0);
+        let mut converted = Vec::with_capacity(notes.limits.input_events);
+        let mut parameter_input = ParameterInputIndex::new(&payload).unwrap();
+        let mut last_parameter_values = Vec::new();
+        let mut tempo_changes = Vec::new();
+        let mut process = |plugin: &mut Plugin,
+                           start,
+                           pcm: &mut [f32],
+                           input: &[SharedNoteEvent],
+                           tuning: &vst3_tuning::PreparedTuning| {
+            let result = VstSignalFields {
+                parameter_input: &mut parameter_input,
+                last_parameter_values: &mut last_parameter_values,
+                configuration_phase: &NativeConfigurationPhase::Admitted,
+                payload: &payload,
+                render,
+                buffers: &mut scratch,
+                auxiliary_inputs: &auxiliary,
+                output_layouts: &[],
+                last_end: &mut end,
+                note_input_contract: &notes,
+                tuning,
+                note_events: &mut converted,
+                tempo_changes: &mut tempo_changes,
+            }
+            .process(
+                plugin,
+                IsolatedAudioProcessorWorkerBlock::new(
+                    start,
+                    FRAMES,
+                    render,
+                    pcm,
+                    &auxiliary,
+                    &[],
+                    &[],
+                    &[],
+                )
+                .with_musical_time_reference(Some(note_reference()))
+                .with_note_regions(
+                    &notes,
+                    input,
+                    &mut [],
+                    &Cell::new(0),
+                    &Cell::new(false),
+                ),
+            );
+            (result, end)
+        };
+        let power = |pcm: &[f32], hz: f64| {
+            let (real, imag) = pcm.chunks_exact(2).skip(2048).enumerate().fold(
+                (0.0, 0.0),
+                |(real, imag), (index, frame)| {
+                    let (sin, cos) =
+                        (std::f64::consts::TAU * hz * index as f64 / f64::from(RATE)).sin_cos();
+                    (
+                        real + f64::from(frame[0]) * cos,
+                        imag + f64::from(frame[0]) * sin,
+                    )
+                },
+            );
+            real * real + imag * imag
+        };
+        let pitched = |semitones: f64| 440.0 * 2.0_f64.powf(semitones / 12.0);
+        let step = FRAMES as i64;
+
+        plugin.start_processing().unwrap();
+        assert_eq!(
+            process(&mut plugin, 0, &mut pcm, &input, &tuning),
+            (Ok(()), Some(step))
+        );
+        let target = power(&pcm, pitched(7.0));
+        assert!(target > 1e-4 && target > 16.0 * power(&pcm, 440.0));
+
+        // The controller invalidates the observed range while DSP remains
+        // active. A refused expression must leave this time window retryable.
+        plugin.set_parameter_by_name("Tuning Range", 1.0).unwrap();
+        pcm.fill(123.0);
+        let (result, end) = process(&mut plugin, step, &mut pcm, &input[1..], &tuning);
+        assert!(
+            matches!(result, Err(AudioProcessorHostError::InvalidContract(ref detail))
+            if detail == "VST3 tuning declaration is no longer current")
+        );
+        assert_eq!(end, Some(step));
+        assert!(pcm.iter().all(|&sample| sample == 123.0));
+        assert_eq!(
+            process(&mut plugin, step, &mut pcm, &[], &tuning),
+            (Ok(()), Some(2 * step))
+        );
+        assert!(pcm.iter().all(|sample| sample.is_finite()));
+        assert!(power(&pcm, pitched(7.0)) > 1e-4);
+
+        // The connected UI role can query the new declaration while the
+        // processor and its original voice remain active.
+        let updates = vst3_tuning::TuningUpdateSlot::default();
+        let mut publication = VstTuningPublication {
+            topology: &payload.event_bus_contract,
+            prepared_channels: tuning.channels(),
+            revision: tuning.revision().unwrap(),
+            slot: &updates,
+        };
+        {
+            let split = plugin.split_editor_processing().unwrap();
+            assert!(publication.refresh(&split.editor).is_none());
+            assert!(publication.refresh(&split.editor).is_none());
+        }
+        let narrowed = updates.take().expect("UI service publishes the new range to DSP");
+        assert!(updates.take().is_none());
+        assert_eq!(narrowed.channels(), tuning.channels());
+        pcm.fill(123.0);
+        let (result, end) = process(&mut plugin, 2 * step, &mut pcm, &input[1..], &narrowed);
+        assert!(
+            matches!(result, Err(AudioProcessorHostError::InvalidContract(ref detail))
+            if detail == "VST3 tuning is outside the declared range")
+        );
+        assert_eq!(end, Some(2 * step));
+        assert!(pcm.iter().all(|&sample| sample == 123.0));
+
+        let in_range =
+            capture(AudioNoteEvent { payload: AudioNoteInputPayload::Tuning(1.0), ..on });
+        assert_eq!(
+            process(&mut plugin, 2 * step, &mut pcm, &[in_range], &narrowed),
+            (Ok(()), Some(3 * step)),
+        );
+        let target = power(&pcm, pitched(1.0));
+        let previous_pitch = power(&pcm, pitched(7.0));
+        assert!(
+            target > 1e-4 && target > 16.0 * previous_pitch,
+            "{target}/{previous_pitch}"
+        );
+        plugin.stop_processing().unwrap();
+    }
+
+    fn tuning_probe_spec(
+        helper: &std::path::Path,
+        registration: Vst3PluginRegistration,
+        state: Option<&[u8]>,
+        requested: bool,
+    ) -> IsolatedAudioProcessorWorkerSpec {
+        use crate::{
+            AudioProcessorInsertionPoint, AudioProcessorOccurrence, AudioProcessorOccurrenceOwner,
+        };
+        use mondrian_core::{AudioProcessorInstanceId, ProgramOutputId};
+
+        let definition = AudioProcessorDefinitionRef::Vst3 {
+            class_id: registration.class_id.clone(),
+            vendor: registration.vendor.clone(),
+            schema_version: 1,
+            binary_sha256: Some(registration.binary_sha256),
+        };
+        let resolver =
+            Vst3AudioProcessorSpecResolver::new(helper.to_owned(), [registration]).unwrap();
+        resolver
+            .resolve(
+                AudioProcessorPrepareRequest::new(
+                    AudioProcessorOccurrence {
+                        instance_id: AudioProcessorInstanceId::new(),
+                        owner: AudioProcessorOccurrenceOwner::Output(ProgramOutputId::new()),
+                        insertion: AudioProcessorInsertionPoint::PreFader,
+                    },
+                    &definition,
+                    &BTreeMap::new(),
+                    state,
+                    render(),
+                )
+                .with_musical_time_reference(Some(note_reference()))
+                .with_note_input_requested(requested),
+            )
+            .unwrap()
+    }
+
+    fn prepare_tuning_worker(spec: IsolatedAudioProcessorWorkerSpec) -> Vst3Worker {
+        Vst3AudioProcessorWorkerFactory
+            .prepare_native(IsolatedAudioProcessorWorkerPrepareRequest {
+                generated_note_capacity: 0,
+                prepared_musical_timeline: spec.prepared_musical_timeline,
+                payload: spec.preparation_payload,
+                plugin_execution_contract: spec.plugin_execution_contract,
+                auxiliary_inputs: spec.auxiliary_inputs,
+                auxiliary_outputs: spec.auxiliary_outputs,
+                note_input_contract: spec.note_input_contract,
+                parameter_event_capacity: spec.parameter_event_capacity,
+                parameter_ids: spec.parameter_ids,
+                render_contract: spec.render_contract,
+                native_lane: spec.native_lane,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires the current Product probe and the Steinberg SDK Note Expression Synth"]
+    fn product_vst3_tuning_checks_empty_admitted_masks_at_startup() {
+        use crate::processor_isolation::vst3_discovery::probe_vst3_plugin_registration;
+
+        let material = |key| std::path::PathBuf::from(std::env::var_os(key).expect(key));
+        let binary = material("MONDRIAN_VST3_NOTE_EXPRESSION_TEST_PLUGIN");
+        let helper = material("MONDRIAN_VST3_TEST_HELPER");
+        let actual = probe_vst3_plugin_registration(
+            &helper,
+            &binary,
+            "6EE65CD1B83A4AF480AA7929AEA6B8A0",
+            render(),
+            None,
+        )
+        .unwrap();
+        assert!(actual.tuning_channels.iter().any(|&mask| mask != 0));
+        let prepare = |registration, requested| {
+            prepare_tuning_worker(tuning_probe_spec(&helper, registration, None, requested))
+        };
+
+        let mut worker = prepare(actual.clone(), true);
+        worker.prepare_for_ready().unwrap();
+        assert_eq!(worker.tuning.channels(), actual.tuning_channels);
+        drop(worker);
+
+        // The same native class can still be used without a graph Note route.
+        let mut worker = prepare(actual.clone(), false);
+        worker.prepare_for_ready().unwrap();
+        assert!(worker.note_input_contract.ports.is_empty());
+        drop(worker);
+
+        let mut stale = actual;
+        stale.tuning_channels.fill(0);
+        let mut worker = prepare(stale, true);
+        assert!(!worker.note_input_contract.ports.is_empty());
+        assert_eq!(
+            worker.prepare_for_ready(),
+            Err(invalid(
+                "VST3 restored tuning channels differ from the prepared offer"
+            )),
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the current Product probe and the owned VST3 Note oracle"]
+    fn owned_vst3_tuning_capability_retires_and_restores_the_exact_declaration() {
+        use crate::processor_isolation::{
+            native_configuration_wire::{self, ControlReply},
+            vst3_discovery::probe_vst3_plugin_registration,
+            IsolatedAudioProcessorFactory, NativeConfigurationControlOutcome,
+            NativeConfigurationControlRequest, NativeConfigurationOwnedSeed,
+            NativeConfigurationSeedOutcome, NativeConfigurationSeedTicket, SharedNoteEvent,
+        };
+        use crate::{AudioNoteEvent, AudioNoteInputPayload, AudioProcessorFactory};
+        use std::cell::Cell;
+        use std::num::NonZeroU64;
+
+        let material = |key| PathBuf::from(std::env::var_os(key).expect(key));
+        let binary = material("MONDRIAN_VST3_NOTE_ORACLE_PLUGIN");
+        let helper = material("MONDRIAN_VST3_TEST_HELPER");
+        let mut state = b"VST3HOST_STATE\0\0".to_vec();
+        for value in [1_u32, 12, 12] {
+            state.extend_from_slice(&value.to_le_bytes());
+        }
+        state.extend_from_slice(b"MNE6\x06\0\0\0\0\0\0\0");
+        state.extend_from_slice(b"MNT1\x01\0\0\0\0\0\0\0");
+        let registration = probe_vst3_plugin_registration(
+            &helper,
+            &binary,
+            "6E4F05A12D8B4C639F017B42A4C2E611",
+            render(),
+            Some(&state),
+        )
+        .unwrap();
+        let parameter = registration
+            .parameters
+            .iter()
+            .find(|p| p.name == "Tuning declaration")
+            .unwrap()
+            .id;
+        assert_eq!(registration.main_audio_input, Vst3MainAudioInput::Absent);
+        let spec = tuning_probe_spec(&helper, registration, Some(&state), true);
+        let mut factory: std::sync::Arc<dyn AudioProcessorFactory> =
+            IsolatedAudioProcessorFactory::prepare(
+                spec.clone().with_native_probe_input_names(None, Vec::new()).unwrap(),
+            )
+            .unwrap();
+        let mut worker = prepare_tuning_worker(spec);
+        worker.prepare_for_ready().unwrap();
+        worker.enter_state(0).unwrap();
+        let initial = worker.note_input_contract.clone();
+        assert_eq!(initial.ports[0].tuning_channels, 0);
+        for (token, mask) in [(1, 1_u16), (2, 0)] {
+            let object = worker.native_audio_object_observation().unwrap().unwrap();
+            let binding = crate::NativeAudioObjectBindRequest {
+                binding: mondrian_core::AudioProcessorBindingId::new(),
+                expected_object: object,
+            };
+            assert!(matches!(
+                worker.bind_native_audio_object(binding).unwrap(),
+                crate::NativeAudioObjectBindOutcome::Bound(_)
+            ));
+            worker
+                .plugin
+                .as_mut()
+                .unwrap()
+                .borrow_editor_control()
+                .unwrap()
+                .project_controller_parameter(parameter, f64::from(mask), false)
+                .unwrap();
+            assert!(worker.pending_reprepare().is_none());
+            let cohort = {
+                let mut split = worker.split_native_processing().unwrap();
+                split.main.service_native_main_thread().unwrap();
+                let cohort = split.main.native_configuration_cohort().unwrap().unwrap();
+                assert!(cohort.request.includes_vst3_note_expression_change());
+                let mut untouched = [123.0; 8];
+                let auxiliary = AudioProcessorAuxiliaryInputContract::default();
+                assert_eq!(
+                    split.processing.process(IsolatedAudioProcessorWorkerBlock::new(
+                        0,
+                        4,
+                        render(),
+                        &mut untouched,
+                        &auxiliary,
+                        &[],
+                        &[],
+                        &[],
+                    )),
+                    Err(AudioProcessorHostError::ReprepareRequired(
+                        crate::NativeObservedRequest::Cohort(cohort)
+                    )),
+                );
+                assert_eq!(untouched, [123.0; 8]);
+                split.main.finish_processing_scope().unwrap();
+                cohort
+            };
+            let request = || NativeConfigurationControlRequest {
+                expected_cohort: cohort,
+                control_token: NonZeroU64::new(token).unwrap(),
+                canonical_constant_values: &[],
+                configuration_limit_bytes: 4096,
+                control_buffer_grant_bytes: 16 * 1024,
+            };
+            let result = worker.service_native_configuration(request()).unwrap();
+            let mut encoded = Vec::new();
+            native_configuration_wire::write_reply(&mut encoded, ControlReply::Outcome(result))
+                .unwrap();
+            let ControlReply::Outcome(NativeConfigurationControlOutcome::ReadyForInstall(
+                candidate,
+            )) =
+                native_configuration_wire::read_reply(&mut encoded.as_slice(), &request()).unwrap()
+            else {
+                panic!("changed declaration should be captured with stopped native state");
+            };
+            let ticket = NativeConfigurationSeedTicket::from_candidate(&candidate);
+            let mut expected = [0; crate::AUDIO_NOTE_INPUT_PORTS];
+            expected[usize::from(initial.ports[0].native_index)] = mask;
+            assert_eq!(ticket.vst3_tuning_channels, Some(expected));
+            let mut notes = factory.note_input_contract();
+            vst3_tuning::validate_port_masks(&notes, &expected).unwrap();
+            vst3_tuning::install_validated_port_masks(&mut notes, &expected);
+            assert!(factory
+                .native_reprepare_factory_bound(
+                    ticket,
+                    candidate.configuration.len(),
+                    None,
+                    Some(&notes)
+                )
+                .is_some());
+            factory = factory
+                .with_native_reprepare_configuration(
+                    ticket,
+                    &candidate.configuration,
+                    None,
+                    None,
+                    Some(&notes),
+                    &mut |_| {},
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(factory.note_input_contract(), notes);
+            assert!(matches!(
+                worker
+                    .stage_native_configuration_seed(NativeConfigurationOwnedSeed {
+                        ticket,
+                        seed_capacity_grant_bytes: candidate.configuration.capacity(),
+                        configuration: candidate.configuration,
+                    })
+                    .unwrap(),
+                NativeConfigurationSeedOutcome::Accepted(_)
+            ));
+            assert!(matches!(
+                worker.commit_native_configuration_seed(ticket).unwrap(),
+                NativeConfigurationSeedOutcome::Accepted(_)
+            ));
+            assert_eq!(
+                worker.native_audio_object_observation().unwrap(),
+                Some(object)
+            );
+            assert_eq!(
+                worker.last_end, None,
+                "install alone cannot start processing"
+            );
+            worker.enter_state(0).unwrap();
+            assert_ne!(
+                worker.native_audio_object_observation().unwrap(),
+                Some(object)
+            );
+            assert_eq!(worker.tuning.channels(), expected);
+            assert!(vst3_tuning::matches_tuning_replacement(
+                &initial,
+                &worker.note_input_contract,
+                &expected
+            ));
+
+            let on = AudioNoteEvent {
+                ump_group: 0,
+                sample_offset: 0,
+                port_index: 0,
+                channel: 0,
+                key: 69,
+                native_note_id: 17,
+                payload: AudioNoteInputPayload::On(1.0),
+            };
+            let tuning = AudioNoteEvent {
+                sample_offset: 2,
+                payload: AudioNoteInputPayload::Tuning(12.0),
+                ..on
+            };
+            assert_eq!(notes.accepts_event(tuning, 4), mask != 0);
+            let input = [on, tuning]
+                .map(|event| SharedNoteEvent::capture(event, 4, notes.ports.len()).unwrap());
+            let mut pcm = [0.0; 8];
+            let auxiliary = AudioProcessorAuxiliaryInputContract::default();
+            worker
+                .process(
+                    IsolatedAudioProcessorWorkerBlock::new(
+                        0,
+                        4,
+                        render(),
+                        &mut pcm,
+                        &auxiliary,
+                        &[],
+                        &[],
+                        &[],
+                    )
+                    .with_musical_time_reference(Some(note_reference()))
+                    .with_note_regions(
+                        &notes,
+                        &input[..if mask == 0 { 1 } else { 2 }],
+                        &mut [],
+                        &Cell::new(0),
+                        &Cell::new(false),
+                    ),
+                )
+                .unwrap();
+            let last = if mask == 0 { 0.5 } else { 0.55 };
+            assert_eq!(
+                pcm,
+                [0.5, -0.25, 0.5, -0.25, last, -last * 0.5, last, -last * 0.5]
+            );
+        }
+        assert_eq!(worker.note_input_contract, initial);
+    }
+
+    #[test]
+    fn vst3_zero_audio_input_preparation_keeps_note_admission_independent() {
         use crate::{
             AudioProcessorInsertionPoint, AudioProcessorOccurrence, AudioProcessorOccurrenceOwner,
         };
@@ -5422,11 +8164,12 @@ mod musical_effect_tests {
                 )
                 .unwrap(),
                 main_audio_input: Vst3MainAudioInput::Absent,
-                audio_output_count: 1,
+                auxiliary_outputs: AudioProcessorAuxiliaryOutputContract::default(),
                 main_audio_output_count: 1,
                 auxiliary_inputs: AudioProcessorAuxiliaryInputContract::default(),
                 parameters: payload.parameters,
                 event_bus_contract: note_metadata(1),
+                tuning_channels: [0; crate::AUDIO_NOTE_INPUT_PORTS],
             }],
         )
         .unwrap();
@@ -5449,13 +8192,11 @@ mod musical_effect_tests {
                     .with_musical_time_reference(reference)
                     .with_note_input_requested(requested),
                 );
-                if reference.is_none() || !requested {
-                    let expected = if reference.is_none() && requested {
-                        "VST3 Note input requires a musical time reference"
-                    } else {
-                        "VST3 zero audio input requires musical reference and requested Note input"
-                    };
-                    assert_eq!(result.unwrap_err(), unavailable(expected));
+                if requested && reference.is_none() {
+                    assert_eq!(
+                        result.unwrap_err(),
+                        unavailable("VST3 Note input requires a musical time reference")
+                    );
                     continue;
                 }
                 let spec = result.unwrap();
@@ -5465,33 +8206,41 @@ mod musical_effect_tests {
                 );
                 let decoded = decode_payload(&spec.preparation_payload).unwrap();
                 assert_eq!(decoded.main_audio_input, Vst3MainAudioInput::Absent);
-                assert_eq!(spec.note_input_contract.ports.len(), 1);
-                assert_eq!(spec.note_input_contract.ports[0].channel_count, 1);
-                let child = || IsolatedAudioProcessorWorkerPrepareRequest {
-                    musical_time_reference: spec.musical_time_reference,
-                    payload: spec.preparation_payload.clone(),
+                assert!(spec.auxiliary_inputs.buses.is_empty());
+                if requested {
+                    let [port] = spec.note_input_contract.ports.as_slice() else {
+                        panic!("the requested Note input must retain its native port");
+                    };
+                    assert_eq!(port.channel_count, 1);
+                } else {
+                    assert_eq!(spec.note_input_contract, Default::default());
+                }
+                let mut child = IsolatedAudioProcessorWorkerPrepareRequest {
+                    generated_note_capacity: 0,
+                    prepared_musical_timeline: spec.prepared_musical_timeline,
+                    payload: spec.preparation_payload,
                     plugin_execution_contract: spec.plugin_execution_contract,
-                    auxiliary_inputs: spec.auxiliary_inputs.clone(),
-                    auxiliary_outputs: spec.auxiliary_outputs.clone(),
-                    note_input_contract: spec.note_input_contract.clone(),
-                    parameter_ids: spec.parameter_ids.clone(),
+                    auxiliary_inputs: spec.auxiliary_inputs,
+                    auxiliary_outputs: spec.auxiliary_outputs,
+                    note_input_contract: spec.note_input_contract,
+                    parameter_event_capacity: spec.parameter_event_capacity,
+                    parameter_ids: spec.parameter_ids,
                     render_contract: spec.render_contract,
                     native_lane: spec.native_lane,
                 };
-                assert!(Vst3AudioProcessorWorkerFactory
-                    .native_worker_lane_resources_for_preparation(&child())
-                    .is_ok());
-                for missing in [0, 1] {
-                    let mut refused = child();
-                    if missing == 0 {
-                        refused.musical_time_reference = None;
-                    } else {
-                        refused.note_input_contract = Default::default();
-                    }
-                    assert!(
-                        matches!(Vst3AudioProcessorWorkerFactory.prepare_native(refused),
-                        Err(AudioProcessorHostError::Unavailable(ref reason))
-                            if reason == "VST3 zero audio input requires musical reference and requested Note input")
+                assert_eq!(
+                    Vst3AudioProcessorWorkerFactory
+                        .native_worker_lane_resources_for_preparation(&child)
+                        .unwrap(),
+                    child.native_lane
+                );
+                if requested {
+                    child.prepared_musical_timeline = None;
+                    assert_eq!(
+                        Vst3AudioProcessorWorkerFactory
+                            .native_worker_lane_resources_for_preparation(&child)
+                            .unwrap_err(),
+                        unavailable("VST3 Note input requires a musical time reference")
                     );
                 }
             }
@@ -5536,11 +8285,12 @@ mod musical_effect_tests {
                 )
                 .unwrap(),
                 main_audio_input: Vst3MainAudioInput::Absent,
-                audio_output_count: 1,
+                auxiliary_outputs: AudioProcessorAuxiliaryOutputContract::default(),
                 main_audio_output_count: 1,
                 auxiliary_inputs: auxiliary.clone(),
                 parameters: payload.parameters.clone(),
                 event_bus_contract: payload.event_bus_contract,
+                tuning_channels: [0; crate::AUDIO_NOTE_INPUT_PORTS],
             }],
         )
         .unwrap();
@@ -5577,12 +8327,14 @@ mod musical_effect_tests {
                 );
                 assert_eq!(spec.auxiliary_inputs, auxiliary);
                 let child = IsolatedAudioProcessorWorkerPrepareRequest {
-                    musical_time_reference: spec.musical_time_reference,
+                    generated_note_capacity: 0,
+                    prepared_musical_timeline: spec.prepared_musical_timeline.clone(),
                     payload: spec.preparation_payload.clone(),
                     plugin_execution_contract: spec.plugin_execution_contract,
                     auxiliary_inputs: spec.auxiliary_inputs.clone(),
                     auxiliary_outputs: spec.auxiliary_outputs.clone(),
                     note_input_contract: spec.note_input_contract.clone(),
+                    parameter_event_capacity: spec.parameter_event_capacity,
                     parameter_ids: spec.parameter_ids.clone(),
                     render_contract: spec.render_contract,
                     native_lane: spec.native_lane,
@@ -5616,9 +8368,14 @@ mod musical_effect_tests {
                 if requested && reference.is_none() {
                     continue;
                 }
-                let contract =
-                    derived_note_input_contract(&payload.event_bus_contract, reference, requested)
-                        .unwrap();
+                let contract = derived_note_input_contract(
+                    &payload.event_bus_contract,
+                    &[0; crate::AUDIO_NOTE_INPUT_PORTS],
+                    reference.is_some(),
+                    requested,
+                    false,
+                )
+                .unwrap();
                 for silence in [false, true] {
                     let mut native = Native::default();
                     let mut scratch = buffers();
@@ -5635,15 +8392,19 @@ mod musical_effect_tests {
                             (0..frames * 2).map(|i| i as f32 - 3.0).collect()
                         };
                         VstSignalFields {
+                            parameter_input: &mut ParameterInputIndex::new(&payload).unwrap(),
                             last_parameter_values: &mut values,
                             configuration_phase: &NativeConfigurationPhase::Admitted,
                             payload: &payload,
                             render: render(),
                             buffers: &mut scratch,
                             auxiliary_inputs: &auxiliary,
+                            output_layouts: &[],
                             last_end: &mut last_end,
                             note_input_contract: &contract,
+                            tuning: &super::vst3_tuning::PreparedTuning::EMPTY,
                             note_events: &mut converted,
+                            tempo_changes: &mut Vec::new(),
                         }
                         .process(
                             &mut native,
@@ -5692,9 +8453,14 @@ mod musical_effect_tests {
         let mut payload = payload();
         payload.main_audio_input = Vst3MainAudioInput::Absent;
         payload.event_bus_contract = note_metadata(1);
-        let contract =
-            derived_note_input_contract(&payload.event_bus_contract, Some(note_reference()), true)
-                .unwrap();
+        let contract = derived_note_input_contract(
+            &payload.event_bus_contract,
+            &[0; crate::AUDIO_NOTE_INPUT_PORTS],
+            true,
+            true,
+            false,
+        )
+        .unwrap();
         let ids = [payload.parameters[0].parameter_id().unwrap()];
         let auxiliary = AudioProcessorAuxiliaryInputContract::default();
         for rate in [44_100, 48_000] {
@@ -5715,13 +8481,16 @@ mod musical_effect_tests {
                 for (block_index, frames) in [4, 1, 2].into_iter().enumerate() {
                     let mut pcm = vec![19.0; frames * 2];
                     let events = [SharedNoteEvent {
+                        ump_group: 0,
+                        onset_semitones: 0.0,
+                        modulation_lane: 0,
                         sample_offset: 0,
                         native_id: 7,
                         port_index: 0,
                         channel: 0,
                         key: 60,
                         kind: if block_index == 0 { 1 } else { 0 },
-                        velocity: 0.5,
+                        value: 0.5,
                     }];
                     let notes = if all_empty || block_index == 1 {
                         &[][..]
@@ -5729,15 +8498,19 @@ mod musical_effect_tests {
                         &events[..]
                     };
                     VstSignalFields {
+                        parameter_input: &mut ParameterInputIndex::new(&payload).unwrap(),
                         last_parameter_values: &mut values,
                         configuration_phase: &NativeConfigurationPhase::Admitted,
                         payload: &payload,
                         render,
                         buffers: &mut scratch,
                         auxiliary_inputs: &auxiliary,
+                        output_layouts: &[],
                         last_end: &mut last_end,
                         note_input_contract: &contract,
+                        tuning: &super::vst3_tuning::PreparedTuning::EMPTY,
                         note_events: &mut converted,
+                        tempo_changes: &mut Vec::new(),
                     }
                     .process(
                         &mut native,
@@ -5784,19 +8557,31 @@ mod musical_effect_tests {
     }
 
     #[test]
-    fn vst3_note_contract_requires_some_active_main_zero_and_preserves_raw_metadata() {
+    fn vst3_note_contract_preserves_active_native_indices_and_raw_metadata() {
         let raw = note_metadata(32);
         let snapshot = raw;
-        let contract = derived_note_input_contract(&raw, Some(note_reference()), true).unwrap();
+        let contract = derived_note_input_contract(
+            &raw,
+            &[0; crate::AUDIO_NOTE_INPUT_PORTS],
+            true,
+            true,
+            false,
+        )
+        .unwrap();
         contract.validate().unwrap();
         assert_eq!(raw, snapshot);
         assert_eq!(
-            contract.completion,
+            contract.ports[0].completion,
             crate::AudioNoteCompletionPolicy::SuccessfulOffBlock
         );
         assert_eq!(
             contract.ports,
             [crate::AudioProcessorNoteInputPort {
+                completion: crate::AudioNoteCompletionPolicy::SuccessfulOffBlock,
+                supports_pressure: true,
+                supports_choke: false,
+                channel_input: crate::AudioChannelInput::Vst3Mapped,
+                tuning_channels: 0,
                 port_key: "vst3.note-input.0".to_owned(),
                 native_id: 0,
                 native_index: 0,
@@ -5813,47 +8598,154 @@ mod musical_effect_tests {
             }
         );
         assert_eq!(
-            derived_note_input_contract(&note_metadata(2), Some(note_reference()), true)
-                .unwrap()
-                .ports[0]
+            derived_note_input_contract(
+                &note_metadata(2),
+                &[0; crate::AUDIO_NOTE_INPUT_PORTS],
+                true,
+                true,
+                false
+            )
+            .unwrap()
+            .ports[0]
                 .channel_count,
             2
         );
         assert_eq!(
-            derived_note_input_contract(&raw, None, true).unwrap_err(),
+            derived_note_input_contract(
+                &raw,
+                &[0; crate::AUDIO_NOTE_INPUT_PORTS],
+                false,
+                true,
+                false
+            )
+            .unwrap_err(),
             unavailable("VST3 Note input requires a musical time reference")
         );
         assert_eq!(
-            derived_note_input_contract(&raw, None, false).unwrap(),
+            derived_note_input_contract(
+                &raw,
+                &[0; crate::AUDIO_NOTE_INPUT_PORTS],
+                false,
+                false,
+                false
+            )
+            .unwrap(),
             crate::AudioProcessorNoteInputContract::default()
         );
-        for variant in 0..4 {
-            let mut bad = note_metadata(16);
-            match variant {
-                0 => bad.inputs.as_mut_slice()[0].host_active = false,
-                1 => bad.inputs.as_mut_slice()[0].channel_count = 0,
-                2 => {
-                    bad.inputs.as_mut_slice()[0].role =
-                        super::super::vst3_processing_metadata::Vst3EventBusRole::Auxiliary
-                }
-                _ => bad.outputs = bad.inputs,
-            }
-            assert!(derived_note_input_contract(&bad, Some(note_reference()), true).is_err());
-        }
+        use super::super::vst3_processing_metadata::{Vst3EventBusContractRows, Vst3EventBusRole};
+        let main = raw.inputs.as_slice()[0];
+        let inactive = super::super::vst3_processing_metadata::Vst3EventBusContractRow {
+            native_index: 1,
+            role: Vst3EventBusRole::Auxiliary,
+            channel_count: 16,
+            default_active: true,
+            host_active: false,
+        };
+        let auxiliary = super::super::vst3_processing_metadata::Vst3EventBusContractRow {
+            native_index: 2,
+            channel_count: 3,
+            default_active: false,
+            host_active: true,
+            ..inactive
+        };
+        let empty = super::super::vst3_processing_metadata::Vst3EventBusContractRow {
+            native_index: 3,
+            channel_count: 0,
+            ..auxiliary
+        };
+        let mut multiple = raw;
+        multiple.inputs =
+            Vst3EventBusContractRows::try_from_slice(&[main, inactive, auxiliary, empty]).unwrap();
+        let contract = derived_note_input_contract(
+            &multiple,
+            &[0; crate::AUDIO_NOTE_INPUT_PORTS],
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        contract.validate().unwrap();
+        assert_eq!(contract.ports.len(), 2);
+        let port = &contract.ports[1];
+        assert_eq!(port.port_key, "vst3.note-input.2");
+        assert_eq!(
+            (port.native_id, port.native_index, port.channel_count),
+            (2, 2, 3)
+        );
+        assert_eq!(
+            port.completion,
+            crate::AudioNoteCompletionPolicy::SuccessfulOffBlock
+        );
+
+        multiple.inputs.as_mut_slice()[0].host_active = false;
+        let only_auxiliary = derived_note_input_contract(
+            &multiple,
+            &[0; crate::AUDIO_NOTE_INPUT_PORTS],
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(only_auxiliary.ports, contract.ports[1..]);
+
+        multiple.inputs.as_mut_slice()[2].host_active = false;
+        assert_eq!(
+            derived_note_input_contract(
+                &multiple,
+                &[0; crate::AUDIO_NOTE_INPUT_PORTS],
+                true,
+                true,
+                false
+            )
+            .unwrap_err(),
+            unavailable("VST3 Note input requires an active event input bus")
+        );
+        multiple.outputs =
+            Vst3EventBusContractRows::try_from_slice(&[main, inactive, auxiliary, empty]).unwrap();
+        assert_eq!(
+            derived_note_input_contract(
+                &multiple,
+                &[0; crate::AUDIO_NOTE_INPUT_PORTS],
+                true,
+                true,
+                false
+            )
+            .unwrap_err(),
+            unavailable("VST3 Note input with event outputs requires output routing")
+        );
+        let output = derive_generated_note_output(&multiple, 2);
+        assert_eq!(output.ports.len(), 2);
+        let port = &output.ports[1];
+        assert_eq!(port.port_key, "vst3.note-output.2");
+        assert_eq!(
+            (port.native_index, port.channel_count),
+            (2, auxiliary.channel_count as u8)
+        );
+        let admitted_channels = [main.channel_count.min(16) as u8, 0, port.channel_count, 0];
+        let ports = output.port_extents().unwrap();
+        assert!(ports[..4].iter().map(|port| port.channels).eq(admitted_channels));
+        assert!(ports.iter().all(|port| !port.ump_groups));
     }
 
     #[test]
     fn vst3_note_alignment_mismatch_refuses_before_allocation_or_native_binary_access() {
         let mut payload = payload();
         payload.event_bus_contract = note_metadata(16);
-        let note_input_contract =
-            derived_note_input_contract(&payload.event_bus_contract, Some(note_reference()), true)
-                .unwrap();
+        let note_input_contract = derived_note_input_contract(
+            &payload.event_bus_contract,
+            &[0; crate::AUDIO_NOTE_INPUT_PORTS],
+            true,
+            true,
+            false,
+        )
+        .unwrap();
         let expected = native_worker_lane_profile_for_preparation(
             &payload.parameters,
+            render().max_block_frames,
             &note_input_contract,
             render(),
             &AudioProcessorAuxiliaryInputContract::default(),
+            &crate::AudioProcessorAuxiliaryOutputContract::default(),
         )
         .unwrap()
         .unwrap();
@@ -5865,7 +8757,11 @@ mod musical_effect_tests {
             })
             .unwrap();
         let request = IsolatedAudioProcessorWorkerPrepareRequest {
-            musical_time_reference: Some(note_reference()),
+            generated_note_capacity: 0,
+            prepared_musical_timeline: Some(mondrian_core::PreparedMusicalTimeline::constant(
+                mondrian_core::AudioSampleRate::new(render().sample_rate).unwrap(),
+                note_reference(),
+            )),
             native_lane: Some(wrong),
             payload: serde_json::to_vec(&payload).unwrap(),
             plugin_execution_contract: AudioProcessorExecutionContract::new(
@@ -5880,6 +8776,7 @@ mod musical_effect_tests {
             auxiliary_inputs: AudioProcessorAuxiliaryInputContract::default(),
             auxiliary_outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
             note_input_contract,
+            parameter_event_capacity: render().max_block_frames,
             parameter_ids: vec![payload.parameters[0].parameter_id().unwrap()],
             render_contract: render(),
         };
@@ -5908,26 +8805,38 @@ mod musical_effect_tests {
         let payload = payload();
         let ids = [payload.parameters[0].parameter_id().unwrap()];
         let auxiliary = AudioProcessorAuxiliaryInputContract::default();
-        let contract =
-            derived_note_input_contract(&note_metadata(2), Some(note_reference()), true).unwrap();
+        let contract = derived_note_input_contract(
+            &note_metadata(2),
+            &[0; crate::AUDIO_NOTE_INPUT_PORTS],
+            true,
+            true,
+            false,
+        )
+        .unwrap();
         let notes = [
             SharedNoteEvent {
+                ump_group: 0,
+                onset_semitones: 0.0,
+                modulation_lane: 0,
                 sample_offset: 0,
                 native_id: 73,
                 port_index: 0,
                 channel: 1,
                 key: 61,
                 kind: 1,
-                velocity: 0.75,
+                value: 0.75,
             },
             SharedNoteEvent {
+                ump_group: 0,
+                onset_semitones: 0.0,
+                modulation_lane: 0,
                 sample_offset: 3,
                 native_id: 73,
                 port_index: 0,
                 channel: 1,
                 key: 61,
                 kind: 0,
-                velocity: 0.25,
+                value: 0.25,
             },
         ];
         let parameters = [SharedParameterEvent { lane: 0, sample_offset: 0, value: 0.25 }];
@@ -5948,15 +8857,19 @@ mod musical_effect_tests {
                 let count = Cell::new(0);
                 let refused = Cell::new(false);
                 let result = VstSignalFields {
+                    parameter_input: &mut ParameterInputIndex::new(&payload).unwrap(),
                     last_parameter_values: &mut values,
                     configuration_phase: &NativeConfigurationPhase::Admitted,
                     payload: &payload,
                     render: render(),
                     buffers: &mut scratch,
                     auxiliary_inputs: &auxiliary,
+                    output_layouts: &[],
                     last_end: &mut last_end,
                     note_input_contract: &contract,
+                    tuning: &super::vst3_tuning::PreparedTuning::EMPTY,
                     note_events: &mut converted,
+                    tempo_changes: &mut Vec::new(),
                 }
                 .process(
                     &mut native,
@@ -6046,26 +8959,38 @@ mod musical_effect_tests {
         let payload = payload();
         let ids = [payload.parameters[0].parameter_id().unwrap()];
         let auxiliary = AudioProcessorAuxiliaryInputContract::default();
-        let contract =
-            derived_note_input_contract(&note_metadata(2), Some(note_reference()), true).unwrap();
+        let contract = derived_note_input_contract(
+            &note_metadata(2),
+            &[0; crate::AUDIO_NOTE_INPUT_PORTS],
+            true,
+            true,
+            false,
+        )
+        .unwrap();
         let notes = [
             SharedNoteEvent {
+                ump_group: 0,
+                onset_semitones: 0.0,
+                modulation_lane: 0,
                 sample_offset: 0,
                 native_id: 73,
                 port_index: 0,
                 channel: 1,
                 key: 61,
                 kind: 1,
-                velocity: 0.75,
+                value: 0.75,
             },
             SharedNoteEvent {
+                ump_group: 0,
+                onset_semitones: 0.0,
+                modulation_lane: 0,
                 sample_offset: 3,
                 native_id: 73,
                 port_index: 0,
                 channel: 2,
                 key: 61,
                 kind: 0,
-                velocity: 0.25,
+                value: 0.25,
             },
         ];
         let mut native = Native::default();
@@ -6075,15 +9000,19 @@ mod musical_effect_tests {
         let mut last_end = Some(-3);
         let mut converted = Vec::with_capacity(contract.limits.input_events);
         let result = VstSignalFields {
+            parameter_input: &mut ParameterInputIndex::new(&payload).unwrap(),
             last_parameter_values: &mut values,
             configuration_phase: &NativeConfigurationPhase::Admitted,
             payload: &payload,
             render: render(),
             buffers: &mut scratch,
             auxiliary_inputs: &auxiliary,
+            output_layouts: &[],
             last_end: &mut last_end,
             note_input_contract: &contract,
+            tuning: &super::vst3_tuning::PreparedTuning::EMPTY,
             note_events: &mut converted,
+            tempo_changes: &mut Vec::new(),
         }
         .process(
             &mut native,
@@ -6150,9 +9079,10 @@ mod musical_effect_tests {
                 auxiliary_inputs: AudioProcessorAuxiliaryInputContract::default(),
                 parameters: payload.parameters,
                 main_audio_input: payload.main_audio_input,
-                audio_output_count: payload.audio_output_count,
+                auxiliary_outputs: AudioProcessorAuxiliaryOutputContract::default(),
                 main_audio_output_count: payload.main_audio_output_count,
                 event_bus_contract: payload.event_bus_contract,
+                tuning_channels: [0; crate::AUDIO_NOTE_INPUT_PORTS],
             }],
         )
         .unwrap();
@@ -6183,7 +9113,12 @@ mod musical_effect_tests {
                 .with_musical_time_reference(reference)
             };
             let spec = resolver.resolve(request()).unwrap();
-            assert_eq!(spec.musical_time_reference, reference);
+            assert_eq!(
+                spec.prepared_musical_timeline
+                    .as_ref()
+                    .and_then(mondrian_core::PreparedMusicalTimeline::constant_reference),
+                reference
+            );
             assert!(spec.note_input_contract.ports.is_empty());
             assert_eq!(
                 decode_payload(&spec.preparation_payload).unwrap().state,
@@ -6194,7 +9129,7 @@ mod musical_effect_tests {
                 unavailable(if reference.is_none() {
                     "VST3 Note input requires a musical time reference"
                 } else {
-                    "VST3 Note input requires active Main event bus zero and no event outputs"
+                    "VST3 Note input requires an active event input bus"
                 })
             );
         }
@@ -6232,15 +9167,19 @@ mod musical_effect_tests {
                     let mut values = vec![None];
                     let mut last_end = Some(start);
                     VstSignalFields {
+                        parameter_input: &mut ParameterInputIndex::new(&payload).unwrap(),
                         last_parameter_values: &mut values,
                         configuration_phase: &NativeConfigurationPhase::Admitted,
                         payload: &payload,
                         render,
                         buffers: &mut scratch,
                         auxiliary_inputs: &auxiliary,
+                        output_layouts: &[],
                         last_end: &mut last_end,
                         note_input_contract: &crate::AudioProcessorNoteInputContract::default(),
+                        tuning: &super::vst3_tuning::PreparedTuning::EMPTY,
                         note_events: &mut Vec::new(),
+                        tempo_changes: &mut Vec::new(),
                     }
                     .process(
                         &mut native,
@@ -6327,15 +9266,19 @@ mod musical_effect_tests {
             let mut values = vec![Some(0.75)];
             let mut last_end = Some(start);
             let error = VstSignalFields {
+                parameter_input: &mut ParameterInputIndex::new(&payload).unwrap(),
                 last_parameter_values: &mut values,
                 configuration_phase: &NativeConfigurationPhase::Admitted,
                 payload: &payload,
                 render: render(),
                 buffers: &mut scratch,
                 auxiliary_inputs: &auxiliary,
+                output_layouts: &[],
                 last_end: &mut last_end,
                 note_input_contract: &crate::AudioProcessorNoteInputContract::default(),
+                tuning: &super::vst3_tuning::PreparedTuning::EMPTY,
                 note_events: &mut Vec::new(),
+                tempo_changes: &mut Vec::new(),
             }
             .process(
                 &mut native,

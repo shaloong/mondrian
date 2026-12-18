@@ -6,9 +6,10 @@
 //! payload nor completion authority: it only advances a monotonic revision so
 //! Window and Headless Adapters can wake without inventing a second queue.
 
+pub(crate) use mondrian_core::work_revision::WorkRevision as PreviewWorkRevision;
+use mondrian_core::work_revision::WorkRevisionSignal;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 #[cfg(any(test, feature = "validation"))]
 use std::time::Duration;
 use std::time::Instant;
@@ -18,10 +19,6 @@ mod callbacks;
 use callbacks::CallbackOwner;
 pub(crate) use callbacks::RegistrationRejected;
 pub use callbacks::{PreviewCallbackShutdownRejection, PreviewWorkCallbackEvidence};
-
-/// Monotonic process-local revision of actionable Preview worker progress.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct PreviewWorkRevision(u64);
 
 /// Worker-side publisher for the Preview progress-notification seam.
 ///
@@ -53,30 +50,13 @@ pub(crate) struct PreviewWorkerExitNotification {
 }
 
 struct PreviewWorkNotificationState {
-    revision: AtomicU64,
-    wait_gate: Mutex<()>,
-    changed: Condvar,
+    progress: Arc<WorkRevisionSignal>,
     callbacks: CallbackOwner,
 }
 
 impl PreviewWorkNotificationState {
     fn publish_revision_only(&self) -> PreviewWorkRevision {
-        let gate = lock_unpoisoned(&self.wait_gate);
-        let next = self.revision.load(Ordering::Relaxed).saturating_add(1);
-        self.revision.store(next, Ordering::Release);
-        // Publish under the wait gate, then release it before waking consumers.
-        // Their predicate sees this revision even if they acquire the gate
-        // before the notification; a woken realtime thread never waits for the
-        // publisher to finish its OS wake call while holding the same gate.
-        drop(gate);
-        #[cfg(windows)]
-        unsafe {
-            // WaitOnAddress compares the value before sleeping, so this wake
-            // cannot be lost if publication races the consumer's wait entry.
-            windows_sys::Win32::System::Threading::WakeByAddressAll(self.revision.as_ptr().cast());
-        }
-        self.changed.notify_all();
-        PreviewWorkRevision(next)
+        self.progress.publish()
     }
 }
 
@@ -84,7 +64,7 @@ impl fmt::Debug for PreviewWorkNotifier {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("PreviewWorkNotifier")
-            .field("revision", &self.shared.revision.load(Ordering::Acquire))
+            .field("revision", &self.shared.progress.revision())
             .finish_non_exhaustive()
     }
 }
@@ -107,9 +87,7 @@ impl Default for PreviewWorkNotifier {
 /// Create one paired worker notifier and consumer watch.
 pub(crate) fn preview_work_notification_channel() -> (PreviewWorkNotifier, PreviewWorkWatch) {
     let shared = Arc::new(PreviewWorkNotificationState {
-        revision: AtomicU64::new(0),
-        wait_gate: Mutex::new(()),
-        changed: Condvar::new(),
+        progress: Arc::new(WorkRevisionSignal::default()),
         callbacks: CallbackOwner::default(),
     });
     (
@@ -159,6 +137,16 @@ impl PreviewWorkNotifier {
     }
 }
 
+impl std::task::Wake for PreviewWorkNotifier {
+    fn wake(self: Arc<Self>) {
+        self.retry_became_actionable();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.retry_became_actionable();
+    }
+}
+
 impl Drop for PreviewWorkerExitNotification {
     fn drop(&mut self) {
         self.notifier.publish_progress();
@@ -175,16 +163,22 @@ impl PreviewWorkWatch {
         }
     }
 
+    /// Subscribe a payload-free producer without installing a Window callback.
+    #[cfg(any(test, feature = "validation"))]
+    pub(crate) fn progress_signal(&self) -> &Arc<WorkRevisionSignal> {
+        &self.shared.progress
+    }
+
     /// Return the latest published completion revision without blocking.
     pub(crate) fn revision(&self) -> PreviewWorkRevision {
-        PreviewWorkRevision(self.shared.revision.load(Ordering::Acquire))
+        self.shared.progress.revision()
     }
 
     /// Wait for a revision different from `observed`, bounded by `timeout`.
     ///
     /// The comparison occurs while holding the same gate used by publishers,
     /// so a publication immediately before or during the wait cannot be lost.
-    /// Returning the unchanged revision means only that the timeout elapsed.
+    /// The unchanged revision does not prove that any worker completed.
     #[cfg(any(test, feature = "validation"))]
     pub(crate) fn wait_for_change(
         &self,
@@ -193,31 +187,7 @@ impl PreviewWorkWatch {
     ) -> PreviewWorkRevision {
         #[cfg(windows)]
         {
-            if self.revision() == observed {
-                let timeout_ms = if timeout.is_zero() {
-                    0
-                } else {
-                    timeout
-                        .as_nanos()
-                        .saturating_add(999_999)
-                        .checked_div(1_000_000)
-                        .unwrap_or(u128::MAX)
-                        .min(u128::from(u32::MAX)) as u32
-                };
-                unsafe {
-                    // Windows condition-variable timeouts inherit the system
-                    // timer tick. Wait on the monotonic revision itself so a
-                    // GPU/decoder publication wakes immediately while the
-                    // timeout remains bounded for clock progress.
-                    let _ = windows_sys::Win32::System::Threading::WaitOnAddress(
-                        self.shared.revision.as_ptr().cast(),
-                        (&observed.0 as *const u64).cast(),
-                        std::mem::size_of::<u64>(),
-                        timeout_ms,
-                    );
-                }
-            }
-            self.revision()
+            self.shared.progress.wait_for_change(observed, timeout)
         }
         #[cfg(not(windows))]
         {
@@ -235,22 +205,7 @@ impl PreviewWorkWatch {
             let cpu_before =
                 thread_diagnostics.then(mondrian_platform::observe_macos_playback_thread);
             let started = Instant::now();
-            let gate = lock_unpoisoned(&self.shared.wait_gate);
-            let acquired = Instant::now();
-            let (revision, timed_out) = if self.revision() != observed {
-                let revision = self.revision();
-                drop(gate);
-                (revision, false)
-            } else {
-                let (gate, result) = self
-                    .shared
-                    .changed
-                    .wait_timeout_while(gate, timeout, |_| self.revision() == observed)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let revision = self.revision();
-                drop(gate);
-                (revision, result.timed_out())
-            };
+            let revision = self.shared.progress.wait_for_change(observed, timeout);
             let finished = Instant::now();
             #[cfg(target_os = "macos")]
             let cpu_after =
@@ -262,10 +217,7 @@ impl PreviewWorkWatch {
                 tracing::warn!(
                     requested_wait_us = timeout.as_micros(),
                     total_us = finished.duration_since(started).as_micros(),
-                    lock_acquisition_us = acquired.duration_since(started).as_micros(),
-                    wait_and_reacquire_us = finished.duration_since(acquired).as_micros(),
                     revision_changed = revision != observed,
-                    timed_out,
                     "Preview work revision wait exceeded requested timeout"
                 );
             }
@@ -289,7 +241,6 @@ impl PreviewWorkWatch {
                     ?cpu_before,
                     ?cpu_after,
                     revision_changed = revision != observed,
-                    timed_out,
                     "macOS Preview wait thread observation; CPU time is not Playback Clock"
                 );
             }

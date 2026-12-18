@@ -32,7 +32,7 @@ fn installed_vst3_legal_latency_restart_reference() {
 }
 
 #[test]
-#[ignore = "current product worker + rebuilt owned VST3 fixture state 4; existing API behavior RED"]
+#[ignore = "current product worker + rebuilt owned VST3 fixture state 4; retained restart contract"]
 fn installed_vst3_latency_restart_invalidates_prepared_contract() {
     let (helper, binary) = restart_paths();
     let catalog = DiscoveredVst3AudioProcessorSpecResolver::discover(helper, [binary.clone()])
@@ -128,10 +128,8 @@ fn installed_vst3_latency_restart_invalidates_prepared_contract() {
             next.main, unpublished,
             "next-window preflight must not touch unpublished PCM"
         );
-        // This RED intentionally uses existing APIs. The production fix must add a
-        // recoverable typed outcome and non-RT reprepare, then extend this oracle
-        // to retained state, fresh latency/PDC and child liveness. A fatal error
-        // alone does not complete the dynamic lifecycle feature.
+        // This gate covers the completed old window and retained typed request.
+        // Configuration capture and fresh PDC installation have separate gates.
     }
 }
 
@@ -146,7 +144,10 @@ fn restart_paths() -> (PathBuf, PathBuf) {
     )
 }
 
-fn restart_context(start_sample: i64, mode: AudioProcessingMode) -> AudioProcessorProcessContext {
+fn restart_context(
+    start_sample: i64,
+    mode: AudioProcessingMode,
+) -> AudioProcessorProcessContext<'static> {
     AudioProcessorProcessContext::new(
         AudioRenderRequest { transport_activity: None, start_sample, frames: 4 },
         AudioSampleRate::new(48_000).expect("reference sample grid"),
@@ -257,7 +258,7 @@ fn assert_reference_pcm(channels: &[Vec<f32>], delay: usize, signal: f32) {
 }
 
 #[test]
-#[ignore = "current native worker + rebuilt state4 fixture; nested root-window behavior RED"]
+#[ignore = "current native worker + rebuilt state4 fixture; nested root-window atomicity"]
 fn installed_vst3_latency_restart_finishes_nested_root_window_before_reprepare() {
     let (helper, binary) = restart_paths();
     for mode in [AudioProcessingMode::Realtime, AudioProcessingMode::Offline] {
@@ -267,6 +268,9 @@ fn installed_vst3_latency_restart_finishes_nested_root_window_before_reprepare()
         let render = AudioRenderContract {
             max_block_frames: 8,
             processing_mode: mode,
+            // This finite lifecycle oracle deliberately excludes scratch-grant
+            // limits. Exact budget admission is exercised by the resource tests.
+            processor_session_scratch_budget_bytes: usize::MAX,
             ..test_render_contract()
         };
         let mut native = catalog
@@ -311,12 +315,13 @@ fn installed_vst3_latency_restart_finishes_nested_root_window_before_reprepare()
         )
         .expect("sibling media authoring");
         let scope = root.audio_tracks[0].clips[0].audio_components[0].processing.scope_id;
+        let sibling_delay_frames = 2;
         let mut delay = AudioProcessorInstance::built_in(BUILTIN_SAMPLE_DELAY_DEFINITION_ID, 1);
         delay
             .set_parameter_automation(
                 ExactAutomationCurve::new(
                     ParameterId::new_static(SAMPLE_DELAY_FRAMES_PARAMETER_ID),
-                    2.0,
+                    sibling_delay_frames as f64,
                 )
                 .expect("sibling delay"),
             )
@@ -382,8 +387,12 @@ fn installed_vst3_latency_restart_finishes_nested_root_window_before_reprepare()
         for (sample, pair) in admitted.chunks_exact(2).enumerate() {
             let child_sample = sample * 3;
             let gain = if child_sample < 9 { 0.5 } else { 0.75 };
+            // Sample Delay is intentional audible delay, not compensable latency.
+            let sibling = sample
+                .checked_sub(sibling_delay_frames)
+                .map_or(0.0, |source_sample| (source_sample + 1) as f32);
             // The fixture's native main input coefficient is exactly two.
-            let expected = (sample + 1) as f32 + (child_sample + 1) as f32 * 2.0 * gain;
+            let expected = sibling + (child_sample + 1) as f32 * 2.0 * gain;
             assert_eq!(
                 pair,
                 [expected, -expected * 0.5],

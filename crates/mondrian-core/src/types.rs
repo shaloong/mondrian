@@ -1599,7 +1599,7 @@ impl AcesConfigPreset {
 
 /// 如何定位 OCIO 配置。
 ///
-/// 类似达芬奇的色彩科学选择器（预设）和 Nuke 的显式 OCIO 来源。
+/// 支持色彩科学预设和显式指定的 OCIO 配置来源。
 /// 每个来源都必须独立解析成功，不能静默回退到其他来源。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]

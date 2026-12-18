@@ -15,8 +15,8 @@ use std::thread::{self, ThreadId};
 use winapi::shared::windef::HWND;
 use winapi::um::winuser::{
     DispatchMessageW, GetDpiForWindow, MsgWaitForMultipleObjectsEx, PeekMessageW,
-    PostThreadMessageW, ShowWindow, TranslateMessage, UpdateWindow, MSG, MWMO_INPUTAVAILABLE,
-    PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT, SW_SHOW, WM_APP, WM_QUIT,
+    PostThreadMessageW, RedrawWindow, ShowWindow, TranslateMessage, MSG, MWMO_INPUTAVAILABLE,
+    PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT, RDW_ALLCHILDREN, RDW_INVALIDATE, SW_SHOW, WM_APP, WM_QUIT,
 };
 
 const MAX_MESSAGES_PER_STEP: usize = 64;
@@ -261,8 +261,19 @@ impl WindowsNativeEditorContainer {
                     winapi::um::winuser::SW_HIDE
                 },
             );
-            if visible {
-                UpdateWindow(hwnd);
+            // The attached view may own child HWNDs created while this
+            // parent was hidden. Queue their first paint on the native loop.
+            if visible
+                && RedrawWindow(
+                    hwnd,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    RDW_INVALIDATE | RDW_ALLCHILDREN,
+                ) == 0
+            {
+                return Err(Error::Other(
+                    "native editor first paint could not be scheduled".into(),
+                ));
             }
         }
         Ok(())

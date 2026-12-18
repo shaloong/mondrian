@@ -702,6 +702,7 @@ fn method_label(method: VideoColorDetectionMethod, localizer: &Localizer) -> Str
         VideoColorDetectionMethod::MetadataHint => "interpret-method-metadata-hint",
         VideoColorDetectionMethod::IccProfile => "interpret-method-icc-profile",
         VideoColorDetectionMethod::CicpTags => "interpret-method-cicp-tags",
+        VideoColorDetectionMethod::OpenExrHeader => "interpret-method-openexr-header",
         VideoColorDetectionMethod::MissingMetadata => "interpret-method-missing-metadata",
         VideoColorDetectionMethod::UnsupportedCicpTags => "interpret-method-unsupported-cicp",
         VideoColorDetectionMethod::DecoderUnavailable => "interpret-method-decoder-unavailable",
@@ -958,6 +959,23 @@ fn evidence_summary(evidence: &VideoColorInterpretationEvidence, localizer: &Loc
                 ("space", color_space_label(*detected_color_space).to_owned()),
             ],
         ),
+        VideoColorInterpretationEvidence::OpenExrChromaticities { value } => match value {
+            Some(value) => value.scene_linear_color_space().map_or_else(
+                || localizer.text("interpret-evidence-openexr-unknown"),
+                |space| {
+                    localizer.format_text(
+                        "interpret-evidence-openexr",
+                        "space",
+                        color_space_label(space),
+                    )
+                },
+            ),
+            None => localizer.format_text(
+                "interpret-evidence-openexr-default",
+                "space",
+                color_space_label(ColorSpace::LinearRec709),
+            ),
+        },
         VideoColorInterpretationEvidence::ExactCicpTags {
             primaries,
             transfer,

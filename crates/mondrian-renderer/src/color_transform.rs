@@ -134,6 +134,13 @@ impl RenderColorTransformGpuPlan {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum OutputAlphaPolicy {
+    StraightCoverage,
+    PreserveLinearAssociation,
+    AssociatedOverBlack,
+}
+
 /// Color transform requested by a render graph boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RenderColorTransform {
@@ -149,6 +156,7 @@ pub struct RenderColorTransform {
     pub engine: ColorEngine,
     /// Execution backend selected for this transform.
     pub backend: RenderColorTransformBackend,
+    pub(crate) output_alpha_policy: OutputAlphaPolicy,
 }
 
 /// Identity-to-identity transform used for a color-managed render-graph intermediate.
@@ -416,6 +424,32 @@ impl RenderInputTransform {
             backend: RenderColorTransformBackend::OcioGpuShaderPlan,
         }
     }
+
+    pub(crate) fn preserves_associated_linear_source(&self, space: ColorFrameSpace) -> bool {
+        // Use the exact processor selected by the Float source stage. Association
+        // commutes only with finite zero-offset RGB matrices and unchanged Alpha.
+        frame_space_identity(space).is_some_and(|source| {
+            mondrian_core::ocio::ocio_processor_preserves_linear_rgb_association(
+                &self.engine,
+                source,
+                self.working_color_space.into(),
+            )
+            .unwrap_or(false)
+        })
+    }
+
+    pub(crate) fn validate_input_alpha(
+        &self,
+        input: ColorFrameDescriptor,
+    ) -> Result<(), RenderColorTransformError> {
+        if input.alpha.is_premultiplied()
+            && input.encoding == ColorFrameEncoding::LinearFloat
+            && self.preserves_associated_linear_source(input.color_space)
+        {
+            return Ok(());
+        }
+        require_straight_compatible_color_alpha(input)
+    }
 }
 
 impl RenderColorTransform {
@@ -428,6 +462,7 @@ impl RenderColorTransform {
             tone_map,
             engine,
             backend: RenderColorTransformBackend::CpuOcioRgba8Boundary,
+            output_alpha_policy: OutputAlphaPolicy::StraightCoverage,
         }
     }
 
@@ -440,6 +475,7 @@ impl RenderColorTransform {
             tone_map,
             engine,
             backend: RenderColorTransformBackend::CpuOcioRgba8Boundary,
+            output_alpha_policy: OutputAlphaPolicy::StraightCoverage,
         }
     }
 
@@ -464,6 +500,7 @@ impl RenderColorTransform {
             tone_map,
             engine,
             backend: RenderColorTransformBackend::CpuOcioRgba8Boundary,
+            output_alpha_policy: OutputAlphaPolicy::StraightCoverage,
         }
     }
 
@@ -482,7 +519,92 @@ impl RenderColorTransform {
             tone_map,
             engine,
             backend: RenderColorTransformBackend::CpuOcioRgba8Boundary,
+            output_alpha_policy: OutputAlphaPolicy::StraightCoverage,
         }
+    }
+
+    pub(crate) fn float_output_alpha(&self, input: ColorFrameDescriptor) -> crate::ColorFrameAlpha {
+        if self.output_alpha_policy == OutputAlphaPolicy::AssociatedOverBlack
+            && input.alpha.is_premultiplied()
+        {
+            return crate::ColorFrameAlpha::Opaque;
+        }
+        // Resolve the same OCIO graph used for pixel execution. A zero-offset
+        // RGB matrix commutes with association and also carries zero-coverage light.
+        if self.output_alpha_policy == OutputAlphaPolicy::PreserveLinearAssociation
+            && input.alpha != coverage_output_alpha(input)
+            && input.encoding == ColorFrameEncoding::LinearFloat
+            && self.display_view.is_none()
+            && !self.tone_map
+            && self.output_color_space.is_scene_linear()
+            && input.color_space.working().is_some_and(|working| {
+                mondrian_core::ocio::ocio_processor_preserves_linear_rgb_association(
+                    &self.engine,
+                    working.into(),
+                    self.output_color_space.into(),
+                )
+                .unwrap_or(false)
+            })
+        {
+            input.alpha
+        } else {
+            coverage_output_alpha(input)
+        }
+    }
+
+    /// An associated Float image can cross this GPU boundary only when the
+    /// delivery requests its original association and the exact resolved
+    /// processor preserves linear RGB association and alpha.
+    pub(crate) fn gpu_output_alpha(
+        &self,
+        input: ColorFrameDescriptor,
+        encoding: ColorFrameEncoding,
+    ) -> Result<crate::ColorFrameAlpha, RenderColorTransformError> {
+        if encoding == ColorFrameEncoding::EncodedFloat
+            && self.output_alpha_policy == OutputAlphaPolicy::PreserveLinearAssociation
+            && self.float_output_alpha(input) == input.alpha
+        {
+            return Ok(input.alpha);
+        }
+        require_straight_compatible_color_alpha(input)?;
+        Ok(input.alpha)
+    }
+}
+
+pub(crate) fn coverage_output_alpha(input: ColorFrameDescriptor) -> crate::ColorFrameAlpha {
+    if input.alpha == crate::ColorFrameAlpha::Opaque {
+        input.alpha
+    } else {
+        crate::ColorFrameAlpha::StraightCoverage
+    }
+}
+
+/// Shared CPU/GPU working-space association decision for nested color
+/// boundaries. An identity or a proven zero-offset RGB matrix with unchanged
+/// alpha carries the original complete Float value through the conversion.
+pub(crate) fn working_conversion_output_alpha(
+    input: ColorFrameDescriptor,
+    destination: WorkingColorSpace,
+    engine: &ColorEngine,
+) -> crate::ColorFrameAlpha {
+    let coverage = coverage_output_alpha(input);
+    if coverage == input.alpha {
+        return input.alpha;
+    }
+    if input.encoding == ColorFrameEncoding::LinearFloat
+        && input.color_space.working().is_some_and(|source| {
+            source == destination
+                || mondrian_core::ocio::ocio_processor_preserves_linear_rgb_association(
+                    engine,
+                    source.into(),
+                    destination.into(),
+                )
+                .unwrap_or(false)
+        })
+    {
+        input.alpha
+    } else {
+        coverage
     }
 }
 
@@ -495,6 +617,7 @@ impl RenderColorTransform {
 /// surrounding execution Session.
 pub struct RenderCpuColorExecutionSession {
     ocio_processors: OcioCpuProcessorSession,
+    pub(crate) input_workers: Option<(crate::TimelineCpuVisualExecutionLease, usize)>,
 }
 
 impl Default for RenderCpuColorExecutionSession {
@@ -511,6 +634,7 @@ impl RenderCpuColorExecutionSession {
     pub fn new(processor_capacity: usize) -> Self {
         Self {
             ocio_processors: OcioCpuProcessorSession::new(processor_capacity),
+            input_workers: None,
         }
     }
 
@@ -536,6 +660,19 @@ impl RenderCpuColorExecutionSession {
         src: OcioColorSpaceIdentity,
         dst: OcioColorSpaceIdentity,
     ) -> Result<(), String> {
+        if matches!(src, OcioColorSpaceIdentity::Color(_))
+            && matches!(dst, OcioColorSpaceIdentity::Working(_))
+            && let Some((workers, lanes)) = &self.input_workers
+        {
+            return workers.convert_source_color(
+                *lanes,
+                &mut self.ocio_processors,
+                engine,
+                data,
+                src,
+                dst,
+            );
+        }
         self.ocio_processors.convert_identity_float(engine, data, src, dst)
     }
 
@@ -558,9 +695,9 @@ pub struct CpuColorTransformExecutor;
 impl CpuColorTransformExecutor {
     /// Convert a complete CPU working value through the shared OCIO Session.
     ///
-    /// The one output allocation retains the actual association. A genuine
-    /// working-identity change requires normalized independent RGB at this
-    /// consumer; an identity request keeps emission and extended alpha intact.
+    /// The one output allocation retains the actual association whenever the
+    /// selected processor has a proven linear RGB/alpha contract. Other
+    /// transforms require representable normalized independent RGB.
     pub fn working_to_working_with_session(
         frame: &CpuColorFrame,
         destination: WorkingColorSpace,
@@ -590,7 +727,8 @@ impl CpuColorTransformExecutor {
             frame.rgba_f32().sampling,
             frame.rgba_f32().data.clone(),
         )?;
-        let mut output = if source == destination {
+        let output_alpha = working_conversion_output_alpha(descriptor, destination, engine);
+        let mut output = if output_alpha == descriptor.alpha {
             output
         } else {
             mondrian_effects::materialize_straight_coverage(
@@ -761,7 +899,7 @@ impl CpuColorTransformExecutor {
                 domain: descriptor.domain,
             });
         }
-        require_straight_compatible_color_alpha(descriptor)?;
+        transform.validate_input_alpha(descriptor)?;
         if descriptor.encoding != ColorFrameEncoding::LinearFloat {
             return Err(RenderColorTransformError::execution_failed(
                 RenderColorTransformDirection::InputToWorking,
@@ -809,8 +947,8 @@ impl CpuColorTransformExecutor {
                 ));
             }
         };
-        let samples = frame.data().chunks_exact(4);
-        if !samples.remainder().is_empty() {
+        let (samples, remainder) = frame.data().as_chunks::<4>();
+        if !remainder.is_empty() {
             return Err(RenderColorTransformError::execution_failed(
                 RenderColorTransformDirection::InputToWorking,
                 descriptor,
@@ -818,7 +956,7 @@ impl CpuColorTransformExecutor {
                 "linear Float source storage contains an incomplete RGBA sample",
             ));
         }
-        let mut pixels = mondrian_effects::EffectFloatFrame::from_samples(
+        let mut pixels = mondrian_effects::EffectFloatFrameView::new(
             mondrian_effects::EffectFrameExtent::new(descriptor.width, descriptor.height),
             mondrian_effects::EffectValueFormat::new(
                 mondrian_effects::EffectWorkingPrecision::Float32,
@@ -826,8 +964,9 @@ impl CpuColorTransformExecutor {
                 descriptor.alpha,
             ),
             sampling,
-            samples.map(|pixel| [pixel[0], pixel[1], pixel[2], pixel[3]]),
-        )?;
+            samples,
+        )
+        .to_owned()?;
         session
             .convert_identity_float_for_renderer(
                 &transform.engine,
@@ -908,15 +1047,22 @@ impl CpuColorTransformExecutor {
                 "encoded input frame is missing an encoded color-space identity",
             )
         })?;
-        let mut flat = frame
+        let mut pixels: Vec<[f32; 4]> = frame
             .rgba()
             .chunks_exact(4)
-            .flat_map(|pixel| pixel.iter().map(|channel| *channel as f32 / 255.0))
-            .collect::<Vec<_>>();
+            .map(|pixel| {
+                [
+                    f32::from(pixel[0]) / 255.0,
+                    f32::from(pixel[1]) / 255.0,
+                    f32::from(pixel[2]) / 255.0,
+                    f32::from(pixel[3]) / 255.0,
+                ]
+            })
+            .collect();
         session
             .convert_identity_float_for_renderer(
                 &transform.engine,
-                &mut flat,
+                pixels.as_flattened_mut(),
                 OcioColorSpaceIdentity::Color(source),
                 OcioColorSpaceIdentity::Working(transform.working_color_space),
             )
@@ -929,10 +1075,6 @@ impl CpuColorTransformExecutor {
                 )
             })?;
 
-        let pixels = flat
-            .chunks_exact(4)
-            .map(|pixel| [pixel[0], pixel[1], pixel[2], pixel[3]])
-            .collect();
         let mut frame = CpuColorFrame::working(WorkingRgbaF32Frame {
             sampling,
             alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
@@ -987,7 +1129,8 @@ impl CpuColorTransformExecutor {
             alpha: output_alpha,
         };
 
-        let rgba = crate::cpu_quantization::quantize_rgba8(&encoded_float.frame.rgba_f32().data);
+        let rgba =
+            mondrian_core::rgba8_quantization::quantize_rgba8(&encoded_float.frame.rgba_f32().data);
 
         let mut frame = CpuEncodedColorFrame::rgba8(
             descriptor.width,
@@ -1036,10 +1179,7 @@ impl CpuColorTransformExecutor {
                 domain: descriptor.domain,
             });
         }
-        // Clone directly into the sole typed output allocation. The ordinary
-        // Basic/native route can materialize normalized straight values here;
-        // zero-alpha emission or extended alpha requires an earlier explicit
-        // opaque composite and returns a typed consumer refusal otherwise.
+        // Encode into one typed allocation with the association chosen by the output stage.
         let extent = mondrian_effects::EffectFrameExtent::new(descriptor.width, descriptor.height);
         let format = mondrian_effects::EffectValueFormat::new(
             mondrian_effects::EffectWorkingPrecision::Float32,
@@ -1052,11 +1192,30 @@ impl CpuColorTransformExecutor {
             frame.rgba_f32().sampling,
             frame.rgba_f32().data.clone(),
         )?;
-        let mut output = mondrian_effects::materialize_straight_coverage(
-            output,
-            mondrian_effects::EffectAlphaConsumer::OutputEncoding,
-        )?;
-        let output_alpha = output.alpha();
+        let output_alpha = transform.float_output_alpha(descriptor);
+        let mut output = if output_alpha == descriptor.alpha {
+            output
+        } else if transform.output_alpha_policy == OutputAlphaPolicy::AssociatedOverBlack
+            && descriptor.alpha.is_premultiplied()
+        {
+            // Stored associated RGB is the exact signal over black. Reuse
+            // the validated output allocation and resolve only its alpha.
+            let (extent, format, sampling, mut pixels) = output.into_parts();
+            for pixel in &mut pixels {
+                pixel[3] = 1.0;
+            }
+            mondrian_effects::EffectFloatFrame::from_pixels(
+                extent,
+                format.with_alpha(output_alpha),
+                sampling,
+                pixels,
+            )?
+        } else {
+            mondrian_effects::materialize_straight_coverage(
+                output,
+                mondrian_effects::EffectAlphaConsumer::OutputEncoding,
+            )?
+        };
 
         let output_descriptor = ColorFrameDescriptor {
             width: descriptor.width,
@@ -1279,7 +1438,7 @@ pub(crate) fn input_to_working_gpu_contract(
     if input.domain != ColorFrameDomain::Source {
         return Err(RenderColorTransformError::UnsupportedInputDomain { domain: input.domain });
     }
-    require_straight_compatible_color_alpha(input)?;
+    transform.validate_input_alpha(input)?;
 
     let output = ColorFrameDescriptor {
         width: input.width,
@@ -1353,7 +1512,7 @@ impl<'a> RenderColorTransformGpuPlanner<'a> {
         if input.domain != ColorFrameDomain::Working {
             return Err(RenderColorTransformError::UnsupportedInputDomain { domain: input.domain });
         }
-        require_straight_compatible_color_alpha(input)?;
+        let output_alpha = transform.gpu_output_alpha(input, output_encoding)?;
 
         let output = ColorFrameDescriptor {
             width: input.width,
@@ -1362,7 +1521,7 @@ impl<'a> RenderColorTransformGpuPlanner<'a> {
             domain: transform.output_domain,
             encoding: output_encoding,
             residency: self.options.output_residency,
-            alpha: input.alpha,
+            alpha: output_alpha,
         };
         let working = input.color_space.working().ok_or_else(|| {
             RenderColorTransformError::execution_failed(
@@ -1405,7 +1564,23 @@ impl<'a> RenderColorTransformGpuPlanner<'a> {
         input: ColorFrameDescriptor,
         transform: &RenderIntermediateColorTransform,
     ) -> Result<RenderColorTransformGpuPlan, RenderColorTransformError> {
-        require_straight_compatible_color_alpha(input)?;
+        // Working-to-working matrices can operate directly on associated HDR
+        // light. Other intermediate domains still require their existing
+        // normalized straight representation.
+        let preserve_working_alpha = input.domain == ColorFrameDomain::Working
+            && transform.output_domain == ColorFrameDomain::Working
+            && transform.output_encoding == ColorFrameEncoding::LinearFloat
+            && input.encoding == ColorFrameEncoding::LinearFloat
+            && match transform.output_identity {
+                OcioColorSpaceIdentity::Working(destination) => {
+                    working_conversion_output_alpha(input, destination, &transform.engine)
+                        == input.alpha
+                }
+                _ => false,
+            };
+        if !preserve_working_alpha {
+            require_straight_compatible_color_alpha(input)?;
+        }
         let source_identity = frame_space_identity(input.color_space).ok_or_else(|| {
             RenderColorTransformError::execution_failed(
                 RenderColorTransformDirection::Intermediate,
@@ -3163,52 +3338,64 @@ colorspaces:
     }
 
     #[test]
-    fn working_module_cross_identity_materializes_actual_association_before_ocio() {
+    fn working_module_linear_cross_identity_preserves_associated_hdr_and_alpha() {
         use crate::color::working::WorkingColorModule;
-        let make = |pixel| {
+        let make = |pixel, alpha| {
             CpuColorFrame::working(WorkingRgbaF32Frame {
                 sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
-                alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
+                alpha,
                 width: 1,
                 height: 1,
                 data: vec![pixel],
                 color_space: WorkingColorSpace::LinearRec709,
             })
         };
-        let straight = make([1.0, -0.5, 0.25, 0.5]);
-        let mut associated = make([0.5, -0.25, 0.125, 0.5]);
-        associated.set_alpha_contract(crate::ColorFrameAlpha::PremultipliedCoverage);
-        let expected = WorkingColorModule::execute_cpu(
-            &straight,
-            WorkingColorSpace::LinearRec2020,
-            ColorEngine::mondrian_standard(),
-            &mut RenderCpuColorExecutionSession::new(0),
-        )
-        .expect("independent straight working conversion");
-        let actual = WorkingColorModule::execute_cpu(
-            &associated,
-            WorkingColorSpace::LinearRec2020,
-            ColorEngine::mondrian_standard(),
-            &mut RenderCpuColorExecutionSession::new(0),
-        )
-        .expect("representable association is materialized at the sole color consumer");
-        assert_eq!(actual.frame().descriptor(), expected.frame().descriptor());
-        assert_eq!(
-            actual.frame().rgba_f32().data,
-            expected.frame().rgba_f32().data
-        );
-        let mut emission = make([7.0, -3.0, 11.0, 0.0]);
-        emission.set_alpha_contract(crate::ColorFrameAlpha::PremultipliedCoverage);
-        assert!(
-            WorkingColorModule::execute_cpu(
-                &emission,
+        for pixel in [
+            [0.5, -0.25, 0.125, 0.5],
+            [7.0, -3.0, 11.0, 0.0],
+            [7.0, -3.0, 11.0, -0.5],
+            [7.0, -3.0, 11.0, 1.5],
+        ] {
+            let (straight_alpha, associated_alpha) = if (0.0..=1.0).contains(&pixel[3]) {
+                (
+                    crate::ColorFrameAlpha::StraightCoverage,
+                    crate::ColorFrameAlpha::PremultipliedCoverage,
+                )
+            } else {
+                (
+                    crate::ColorFrameAlpha::StraightFloat,
+                    crate::ColorFrameAlpha::PremultipliedFloat,
+                )
+            };
+            // The independent RGB input contains the exact same stored RGB,
+            // proving a direct linear transform rather than divide/re-associate.
+            let straight = make(pixel, straight_alpha);
+            let associated = make(pixel, associated_alpha);
+            let expected = WorkingColorModule::execute_cpu(
+                &straight,
                 WorkingColorSpace::LinearRec2020,
                 ColorEngine::mondrian_standard(),
-                &mut RenderCpuColorExecutionSession::new(0)
+                &mut RenderCpuColorExecutionSession::new(0),
             )
-            .is_err(),
-            "a coverage-only OCIO conversion cannot erase associated zero-alpha emission"
-        );
+            .expect("independent straight Float matrix conversion");
+            let actual = WorkingColorModule::execute_cpu(
+                &associated,
+                WorkingColorSpace::LinearRec2020,
+                ColorEngine::mondrian_standard(),
+                &mut RenderCpuColorExecutionSession::new(0),
+            )
+            .expect("proven linear nested working transform retains associated Float");
+            assert_eq!(actual.frame().descriptor().alpha, associated_alpha);
+            assert_eq!(
+                actual.frame().rgba_f32().data,
+                expected.frame().rgba_f32().data
+            );
+            assert_eq!(
+                actual.frame().rgba_f32().data[0][3].to_bits(),
+                pixel[3].to_bits()
+            );
+            assert!(actual.frame().rgba_f32().data[0][..3].iter().any(|sample| *sample != 0.0));
+        }
     }
 
     #[test]

@@ -12,7 +12,11 @@ enum Admission {
 
 fn completion_owner_retirement(admission: Admission) {
     let (mut playback, _output, renderer, target) = setup(false);
-    let retirement_thread = playback.render_retirement_worker.as_ref().unwrap().thread().id();
+    let retirement_thread = playback.render_retirement_workers
+        [RenderOwnerRetirementLane::General as usize]
+        .handle
+        .thread()
+        .id();
     let caller_thread = thread::current().id();
     let request_drops = Arc::clone(&renderer.request_drops);
     let request = renderer.request(target, 19, false);

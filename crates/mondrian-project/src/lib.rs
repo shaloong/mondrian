@@ -1,6 +1,6 @@
 //! Project document and `.mdp` container contract.
 //!
-//! Mondrian uses a Premiere-style lightweight project file. The `.mdp`
+//! Mondrian uses a lightweight project file. The `.mdp`
 //! archive stores the canonical project document and the project asset-library
 //! index; generated caches, proxies, waveforms, and preview renders live
 //! outside the project archive.
@@ -35,7 +35,7 @@ use migration::{JsonMigrationRegistry, JsonMigrationStep};
 /// Current `.mdp` container format version.
 pub const PROJECT_FORMAT_VERSION: u32 = 1;
 /// Current canonical project document schema version.
-pub const PROJECT_DOCUMENT_SCHEMA_VERSION: u32 = 35;
+pub const PROJECT_DOCUMENT_SCHEMA_VERSION: u32 = 36;
 /// Current embedded asset-library SQLite schema version.
 pub const PROJECT_LIBRARY_SCHEMA_VERSION: u32 = 6;
 
@@ -353,6 +353,11 @@ const DOCUMENT_MIGRATIONS: JsonMigrationRegistry = JsonMigrationRegistry::new(
             to: 35,
             migrate: migrate_document_v34_to_v35,
         },
+        JsonMigrationStep {
+            from: 35,
+            to: 36,
+            migrate: migrate_document_v35_to_v36,
+        },
     ],
 );
 
@@ -455,6 +460,38 @@ fn migrate_document_v34_to_v35(mut value: serde_json::Value) -> anyhow::Result<s
         }
     }
     value["schema_version"] = serde_json::json!(35);
+    Ok(value)
+}
+
+// Named image topology is author data. A schema-35 reader must reject a new
+// document instead of dropping its edges. Genuine legacy documents have no
+// such field; do not reinterpret even an empty/malformed new field as legacy.
+fn migrate_document_v35_to_v36(mut value: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    let sequences = value
+        .get("sequences")
+        .and_then(|collection| collection.get("sequences"))
+        .and_then(serde_json::Value::as_array)
+        .context("schema-35 document has no Sequence collection")?;
+    for sequence in sequences {
+        for key in ["video_tracks", "audio_tracks"] {
+            let tracks = sequence
+                .get(key)
+                .and_then(serde_json::Value::as_array)
+                .context("schema-35 Sequence has no Track collection")?;
+            for track in tracks {
+                let clips = track
+                    .get("clips")
+                    .and_then(serde_json::Value::as_array)
+                    .context("schema-35 Track has no Clip collection")?;
+                if clips.iter().any(|clip| clip.get("effect_image_inputs").is_some()) {
+                    anyhow::bail!(
+                        "schema-35 document cannot contain authored image input connections"
+                    );
+                }
+            }
+        }
+    }
+    value["schema_version"] = serde_json::json!(36);
     Ok(value)
 }
 
@@ -1829,6 +1866,7 @@ fn ensure_direct_runtime_library_root(root: &Path) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    mod image_inputs;
     use super::*;
     use mondrian_core::automation::{
         InterpolationType, Keyframe, NormalizedCurve, NormalizedCurvePoint, PropertyDescriptor,
@@ -1883,6 +1921,23 @@ mod tests {
                 key: 60,
                 on_velocity: f64::from_bits(0x3fd5_5555_5555_5556),
                 off_velocity: -0.0,
+                initial_pressure: Some(f64::from_bits(0x3fe5_5555_5555_5556)),
+                initial_tuning: Some(-1.75),
+                parameter_modulations: None,
+                tuning_points: Some(
+                    [mondrian_timeline::audio::AudioNoteExpressionPoint {
+                        offset: TimelineTime::new(1, 96_000).unwrap(),
+                        value: 2.375,
+                    }]
+                    .into(),
+                ),
+                pressure_points: Some(
+                    [mondrian_timeline::audio::AudioNoteExpressionPoint {
+                        offset: TimelineTime::new(1, 48_000).unwrap(),
+                        value: f64::from_bits(0x3fd5_5555_5555_5556),
+                    }]
+                    .into(),
+                ),
             }]),
         };
         sequence.audio_program.note_lanes.push(lane.clone());
@@ -1908,6 +1963,14 @@ mod tests {
             lane.notes[0].on_velocity.to_bits()
         );
         assert_eq!(actual.notes[0].off_velocity.to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(
+            actual.notes[0].initial_pressure.map(f64::to_bits),
+            lane.notes[0].initial_pressure.map(f64::to_bits)
+        );
+        assert_eq!(
+            actual.notes[0].initial_tuning.map(f64::to_bits),
+            lane.notes[0].initial_tuning.map(f64::to_bits)
+        );
         assert_eq!(
             project_document_fingerprint(reopened).expect("reopened fingerprint"),
             project_document_fingerprint(document).expect("author fingerprint")
@@ -2890,6 +2953,60 @@ mod tests {
     }
 
     #[test]
+    fn opaque_static_parameter_round_trips_through_project_archive() {
+        let root = unique_temp_dir("opaque-parameter-round-trip");
+        let project_path = root.join("opaque-parameter.mdp");
+        let db_path = root.join("index.db");
+        fs::write(&db_path, b"sqlite placeholder").expect("write library");
+        let mut document = test_document();
+
+        let parameter_id = ParameterId::new_static("test.openfx.binary");
+        let mut effect = EffectNode::new(EffectType::External("test.openfx.bytes".to_owned()));
+        let empty = mondrian_core::ParameterBytes::new(Vec::new()).unwrap();
+        effect.define_property(
+            PropertyDescriptor::new("binary", "Binary", PropertyValue::Bytes(empty.clone()))
+                .with_parameter_id(parameter_id.clone()),
+        );
+        // Match the 10 MiB payload in the OpenFX SDK example, including NUL
+        // bytes and values that cannot be represented as UTF-8.
+        let bytes = (0..10 * 1024 * 1024).map(|offset| (offset % 251) as u8).collect();
+        let payload = mondrian_core::ParameterBytes::new(bytes).unwrap();
+        effect
+            .set_static_value_by_parameter(&parameter_id, PropertyValue::Bytes(payload.clone()))
+            .expect("author binary parameter");
+        let mut clip = Clip::new(
+            AssetId::new(),
+            TimelineTime::ZERO,
+            TimelineTime::new(5, 1).unwrap(),
+        )
+        .expect("clip");
+        let effect_id = clip.add_effect_node(effect);
+        document.sequences.active_mut().expect("active sequence").video_tracks[0]
+            .add_clip(clip)
+            .expect("add clip");
+
+        save_project_archive(&document, &db_path, &project_path).expect("save Project");
+        let reopened = read_project_document_from_archive(&project_path);
+        fs::remove_file(project_path).expect("remove temporary archive");
+        fs::remove_file(db_path).expect("remove temporary library");
+        fs::remove_dir(root).expect("remove temporary directory");
+        let reopened = reopened.expect("reopen Project");
+        let effect = &reopened.sequences.active().unwrap().video_tracks[0].clips[0].effects[0];
+        let (_, property) = effect.properties.iter().next().expect("persisted binary parameter");
+        assert_eq!(effect.id, effect_id);
+        assert_eq!(property.descriptor.parameter_id(), &parameter_id);
+        assert_eq!(
+            property.descriptor.schema.default_value,
+            PropertyValue::Bytes(empty)
+        );
+        let PropertyValue::Bytes(reopened_bytes) = property.static_value() else {
+            panic!("payload must remain a binary parameter");
+        };
+        assert_eq!(reopened_bytes.as_slice(), payload.as_slice());
+        assert_eq!(reopened_bytes.sha256(), payload.sha256());
+    }
+
+    #[test]
     fn asc_cdl_vec3_animation_round_trips_through_project_archive() {
         fn vec3(x: f64, y: f64, z: f64) -> PropertyValue {
             PropertyValue::from_channel_values(
@@ -3093,6 +3210,107 @@ mod tests {
             &PropertyValue::Curve(authored_curve)
         );
         reopened_effect.validate_author_state().expect("reopened Curves author state");
+    }
+
+    #[test]
+    fn parametric_parameter_keeps_its_shape_through_project_round_trip() {
+        use mondrian_core::{ParametricCurves, ParametricPoint};
+
+        let root = unique_temp_dir("parametric-curves-round-trip");
+        let db_path = root.join("index.db");
+        fs::write(&db_path, b"sqlite placeholder").expect("write db");
+        let project_path = root.join("parametric-curves.mdp");
+        let mut document = test_document();
+        let mut effect = EffectNode::new(EffectType::External("test.parametric".into()));
+        let identity = vec![
+            ParametricPoint { x: -1.0, y: -1.0 },
+            ParametricPoint { x: 2.0, y: 2.0 },
+        ];
+        let default = ParametricCurves::new([-1.0, 2.0], vec![identity.clone(), identity]).unwrap();
+        effect.define_property(PropertyDescriptor::new(
+            "curves",
+            "Curves",
+            PropertyValue::ParametricCurves(default.clone()),
+        ));
+        let changed = ParametricCurves::new(
+            default.domain(),
+            vec![
+                vec![
+                    ParametricPoint { x: -1.0, y: -2.5 },
+                    ParametricPoint { x: 3.0, y: 6.5 },
+                ],
+                vec![ParametricPoint { x: 0.5, y: 1.1250000000002274 }],
+            ],
+        )
+        .unwrap();
+        effect
+            .apply_property_mutation(PropertyMutation::SetStaticValue {
+                path: "curves".into(),
+                value: PropertyValue::ParametricCurves(changed.clone()),
+            })
+            .unwrap();
+        let incompatible = ParametricCurves::new(default.domain(), vec![vec![]]).unwrap();
+        assert!(effect
+            .apply_property_mutation(PropertyMutation::SetStaticValue {
+                path: "curves".into(),
+                value: PropertyValue::ParametricCurves(incompatible),
+            })
+            .is_err());
+
+        effect.define_property(
+            PropertyDescriptor::new(
+                "animated_curves",
+                "Animated curves",
+                PropertyValue::ParametricCurves(default.clone()),
+            )
+            .with_animatable(true),
+        );
+        let start = TimelineTime::ZERO;
+        let end = TimelineTime::new(1, 2).unwrap();
+        effect
+            .apply_property_mutation(PropertyMutation::EnableAnimation {
+                path: "animated_curves".into(),
+                time: start,
+            })
+            .unwrap();
+        let key = Keyframe::from_preset(
+            end,
+            PropertyValue::ParametricCurves(changed.clone()),
+            InterpolationType::Hold,
+        );
+        let key_id = key.id;
+        effect
+            .apply_property_mutation(PropertyMutation::SetKeyframe {
+                path: "animated_curves".into(),
+                keyframe: key,
+            })
+            .unwrap();
+
+        let mut clip = Clip::new(AssetId::new(), TimelineTime::ZERO, TimelineTime::ONE).unwrap();
+        let effect_id = clip.add_effect_node(effect);
+        document.sequences.active_mut().unwrap().video_tracks[0].add_clip(clip).unwrap();
+        save_project_archive(&document, &db_path, &project_path).unwrap();
+        let reopened = read_project_document_from_archive(&project_path).unwrap();
+        let effect = &reopened.sequences.active().unwrap().video_tracks[0].clips[0].effects[0];
+        let path = mondrian_core::effect_data::namespaced_effect_path(effect_id, "curves");
+        let property = effect.properties.property(&path).unwrap();
+        assert_eq!(
+            property.static_value(),
+            &PropertyValue::ParametricCurves(changed.clone())
+        );
+        assert!(!property.descriptor.schema.is_animatable);
+        let path = mondrian_core::effect_data::namespaced_effect_path(effect_id, "animated_curves");
+        let property = effect.properties.property(&path).unwrap();
+        assert_eq!(property.keyframe_at(end).unwrap().id, key_id);
+        assert_eq!(
+            property.evaluate(start),
+            PropertyValue::ParametricCurves(default)
+        );
+        assert_eq!(
+            property.evaluate(end),
+            PropertyValue::ParametricCurves(changed)
+        );
+        effect.validate_author_state().unwrap();
     }
 
     #[test]
@@ -3951,36 +4169,46 @@ mod tests {
         );
     }
     #[test]
-    fn musical_time_reference_current_archive_roundtrip_preserves_meter_some_and_none() {
-        let reference = mondrian_core::MusicalTimeReference::new(
-            mondrian_core::TimelineTime::new(-1001, 30000).unwrap(),
-            mondrian_core::TimelineTime::new(1001, 2000).unwrap(),
+    fn musical_timeline_current_archive_roundtrip_preserves_exact_author_data() {
+        use mondrian_core::{
+            MusicalTempoChange, MusicalTimeReference, MusicalTimeSignature, MusicalTimeline,
+            TimelineTime,
+        };
+        let reference = MusicalTimeReference::new(
+            TimelineTime::new(-1001, 30_000).unwrap(),
+            TimelineTime::new(1001, 2000).unwrap(),
         )
         .unwrap();
-        let root = unique_temp_dir("musical-reference-schema34");
+        let meter = reference.with_time_signature(Some(MusicalTimeSignature::new(7, 8).unwrap()));
+        let steps = [
+            MusicalTempoChange::new(TimelineTime::new(-1, 2).unwrap(), TimelineTime::ONE).unwrap(),
+            MusicalTempoChange::new(
+                TimelineTime::new(2401, 48_000).unwrap(),
+                TimelineTime::new(1, 3).unwrap(),
+            )
+            .unwrap(),
+        ];
+        let variable = MusicalTimeline::with_tempo_changes(meter, steps.into()).unwrap();
+        let root = unique_temp_dir("musical-timeline");
         let database = root.join("index.db");
         fs::write(&database, b"sqlite fixture").unwrap();
-        for (name, reference) in [
+        for (name, timeline) in [
             ("none", None),
-            ("some", Some(reference)),
-            (
-                "meter",
-                Some(reference.with_time_signature(Some(
-                    mondrian_core::MusicalTimeSignature::new(7, 8).unwrap(),
-                ))),
-            ),
+            ("some", Some(reference.into())),
+            ("meter", Some(meter.into())),
+            ("steps", Some(variable)),
         ] {
             let mut document = test_document();
             insert_note_archive_fixture(&mut document);
-            document.sequences.active_mut().unwrap().audio_program.musical_time_reference =
-                reference;
+            document.sequences.active_mut().unwrap().audio_program.musical_timeline =
+                timeline.clone();
             let archive = root.join(format!("{name}.mdp"));
             save_project_archive(&document, &database, &archive).unwrap();
             let reopened = read_project_document_from_archive(&archive).unwrap();
             assert_eq!(reopened.schema_version, PROJECT_DOCUMENT_SCHEMA_VERSION);
             assert_eq!(
-                reopened.sequences.active().unwrap().audio_program.musical_time_reference,
-                reference
+                reopened.sequences.active().unwrap().audio_program.musical_timeline,
+                timeline
             );
             assert_eq!(
                 serde_json::to_value(&reopened).unwrap(),
@@ -4002,7 +4230,10 @@ mod tests {
                 ProjectArchiveReadBudget::default(),
             )
             .expect_err("old reader must refuse the new authored value schema");
-            assert!(error.to_string().contains("unsupported project document version: 35"));
+            assert!(error.to_string().contains(&format!(
+                "unsupported project document version: {}",
+                PROJECT_DOCUMENT_SCHEMA_VERSION
+            )));
         }
         fs::remove_dir_all(root).unwrap();
     }
@@ -4015,8 +4246,12 @@ mod tests {
         )
         .unwrap();
         let mut document = test_document();
-        document.sequences.active_mut().unwrap().audio_program.musical_time_reference =
-            Some(reference);
+        document
+            .sequences
+            .active_mut()
+            .unwrap()
+            .audio_program
+            .set_constant_musical_time_reference(Some(reference));
         let mut legacy = serde_json::to_value(&document).unwrap();
         legacy["schema_version"] = serde_json::json!(34);
         let current = DOCUMENT_MIGRATIONS.migrate(legacy.clone()).unwrap();
@@ -4089,7 +4324,7 @@ mod tests {
                     .sequences
                     .sequences
                     .iter()
-                    .all(|sequence| sequence.audio_program.musical_time_reference.is_none()));
+                    .all(|sequence| sequence.audio_program.musical_time_reference().is_none()));
                 assert_eq!(
                     reopened,
                     serde_json::from_value::<ProjectDocument>(expected).unwrap()
@@ -4159,6 +4394,7 @@ mod tests {
             definition: AudioProcessorDefinitionRef::Clap {
                 plugin_id: "not.installed.output.fixture".into(),
                 schema_version: 1,
+                audio_port_config: None,
                 binary_sha256: None,
             },
             bypassed: false,

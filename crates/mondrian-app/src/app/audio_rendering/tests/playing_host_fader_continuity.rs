@@ -3,9 +3,16 @@
 //! create/Enter counts, the complete UI pump, arbitrary tails or a physical DAC.
 
 use super::*;
+mod duskverb_device;
+mod native_rack_editor;
 mod native_reprepare;
 mod native_reprepare_seek;
 mod native_vst3_reprepare;
+mod playback_refill;
+mod surge_note_release;
+#[cfg(target_os = "linux")]
+mod surround_device;
+mod vst3_automation_device;
 mod zam_transport;
 use crate::app::playback::{poll_audio_playback_at_for_test, AppAudioPlayback};
 use crate::app::product_action::{AudioProductAction, ProductAction};
@@ -16,9 +23,9 @@ use mondrian_audio::{
 };
 use mondrian_media::{
     AudioBuffer, AudioOutputAdapter, AudioPlayback, AudioPlaybackConfig, AudioPlaybackSnapshot,
-    AudioPlaybackState, RealtimeAudioOutputContract, RealtimeAudioOutputControlError,
-    RealtimeAudioOutputEnqueueError, RealtimeAudioOutputEvent, RealtimeAudioOutputQuiescenceToken,
-    RealtimeAudioOutputSnapshot,
+    AudioPlaybackState, RealtimeAudioOutputActivation, RealtimeAudioOutputActivationOutcome,
+    RealtimeAudioOutputContract, RealtimeAudioOutputControlError, RealtimeAudioOutputEnqueueError,
+    RealtimeAudioOutputEvent, RealtimeAudioOutputQuiescenceToken, RealtimeAudioOutputSnapshot,
 };
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -118,12 +125,15 @@ impl CaptureState {
                 },
                 callback_consumed_frames: 0,
                 active_callback_consumed_frames: 0,
+                inactive_callback_frames: 0,
                 active_duration: None,
                 callback_count: 0,
-                underrun_frames: 0,
+                stream_sample_rate: RATE,
+                stream_underrun_frames: 0,
                 last_callback_frames: 0,
                 last_callback_playback_delay: Some(Duration::ZERO),
                 last_callback_playback_delay_uncertainty: Some(Duration::ZERO),
+                last_callback_clock_offset_ns: None,
                 last_callback_age: None,
                 buffered_frames: 0,
                 stream_failed: false,
@@ -295,14 +305,23 @@ impl AudioOutputAdapter for CaptureOutput {
     fn activate_after_discard(
         &self,
         token: RealtimeAudioOutputQuiescenceToken,
-        frames: usize,
-    ) -> Result<(), RealtimeAudioOutputControlError> {
+        activation: RealtimeAudioOutputActivation,
+    ) -> Result<RealtimeAudioOutputActivationOutcome, RealtimeAudioOutputControlError> {
         if !self.is_quiescent(token)? {
             return Err(RealtimeAudioOutputControlError::CallbackNotQuiescent {
                 revision: token.revision(),
             });
         }
         let mut state = self.0.lock();
+        if state.snapshot.callback_count != activation.observed_callback_count {
+            return Ok(RealtimeAudioOutputActivationOutcome::CallbackAdvanced {
+                discarded_frames: activation.discarded_frames,
+            });
+        }
+        let frames = activation
+            .discard_through
+            .checked_sub(activation.discarded_frames)
+            .ok_or(RealtimeAudioOutputControlError::SampleCoordinateOverflow)?;
         if frames > state.queue.len() {
             return Err(
                 RealtimeAudioOutputControlError::InsufficientBufferedFrames {
@@ -319,7 +338,7 @@ impl AudioOutputAdapter for CaptureOutput {
         // Activation resets only the active interval, preserving the stream's
         // most recent callback metadata until a real next callback updates it.
         state.snapshot.active = true;
-        Ok(())
+        Ok(RealtimeAudioOutputActivationOutcome::Activated)
     }
 
     fn buffered_frames(&self) -> usize {
@@ -404,15 +423,21 @@ fn assert_healthy(snapshot: AudioPlaybackSnapshot, generation: u64) {
         snapshot.generation, generation,
         "no silent recovery rotation"
     );
-    assert!(matches!(
-        snapshot.state,
-        AudioPlaybackState::Active | AudioPlaybackState::Prerolling
-    ));
+    assert!(
+        matches!(
+            snapshot.state,
+            AudioPlaybackState::Active | AudioPlaybackState::Prerolling
+        ),
+        "unexpected software playback state: {snapshot:?}"
+    );
     assert_eq!(snapshot.render_substitution_count, 0);
     assert_eq!(snapshot.render_generation_recovery_count, 0);
     assert_eq!(snapshot.underrun_recovery_count, 0);
     assert_eq!(snapshot.active_interval_underrun_frames, 0);
-    assert_eq!(snapshot.output.expect("software output").underrun_frames, 0);
+    assert_eq!(
+        snapshot.output.expect("software output").underrun_frames(),
+        0
+    );
     assert!(!snapshot.output.unwrap().stream_failed);
 }
 
@@ -604,6 +629,19 @@ fn native_fader_fixture(
     native_fader_fixture_with_configuration(scenario, None)
 }
 
+fn discover_clap_sidechain_fixture() -> DiscoveredClapAudioProcessorSpecResolver {
+    let helper = std::env::var_os("MONDRIAN_CLAP_TEST_HELPER")
+        .map(std::path::PathBuf::from)
+        .expect("current normal Product");
+    let plugin = std::env::var_os("MONDRIAN_CLAP_SIDECHAIN_TEST_PLUGIN")
+        .map(std::path::PathBuf::from)
+        .expect("owned CLAP sidechain DLL");
+    assert!(helper.is_absolute() && helper.is_file());
+    assert!(plugin.is_absolute() && plugin.is_file());
+    DiscoveredClapAudioProcessorSpecResolver::discover(helper, [plugin])
+        .expect("actual owned CLAP discovery")
+}
+
 fn native_fader_fixture_with_configuration(
     scenario: Scenario,
     configuration: Option<Vec<u8>>,
@@ -613,16 +651,7 @@ fn native_fader_fixture_with_configuration(
     Arc<Mutex<CaptureState>>,
     mondrian_core::ProgramOutputId,
 ) {
-    let helper = std::env::var_os("MONDRIAN_CLAP_TEST_HELPER")
-        .map(std::path::PathBuf::from)
-        .expect("current normal Product");
-    let plugin = std::env::var_os("MONDRIAN_CLAP_SIDECHAIN_TEST_PLUGIN")
-        .map(std::path::PathBuf::from)
-        .expect("owned CLAP sidechain DLL");
-    assert!(helper.is_absolute() && helper.is_file());
-    assert!(plugin.is_absolute() && plugin.is_file());
-    let installed = DiscoveredClapAudioProcessorSpecResolver::discover(helper, [plugin])
-        .expect("actual owned CLAP discovery");
+    let installed = discover_clap_sidechain_fixture();
     let opaque = configuration.unwrap_or_else(|| {
         let mut opaque = vec![scenario.mode];
         opaque.extend_from_slice(&0.5_f32.to_le_bytes());
@@ -656,7 +685,7 @@ fn native_fader_fixture_with_processor(
     let (directory, library, mut sequence) =
         native_gain_media_fixture_with_samples(SOURCE_FRAMES, input_sample);
     let output_id = sequence.audio_program.outputs[0].id;
-    if matches!(scenario.mode, 19 | 20) {
+    if matches!(scenario.mode, 19..=22 | 37 | 38 | 41 | 42 | 43) {
         use mondrian_timeline::audio::{
             AudioChannelStripOutputPort, AudioProcessorSidechainRoute, AudioRouteSource,
         };
@@ -669,59 +698,182 @@ fn native_fader_fixture_with_processor(
             "clap.audio-input.11",
         ));
     }
-    sequence.audio_program.outputs[0].strip.pre_fader.processors.push(instance);
-    let mut state = AppState::with_audio_processor_resolver(resolver);
-    assert!(state.shutdown_audio_playback_and_wait().all_workers_terminated());
-    let output = Arc::new(Mutex::new(CaptureState::new(scenario)));
-    state.audio_playback = AppAudioPlayback::Available(Box::new(
-        AudioPlayback::with_output(
-            AudioPlaybackConfig {
-                chunk_frames: scenario.chunk,
-                preroll_frames: scenario.chunk,
-                high_watermark_frames: scenario.watermark,
-                max_in_flight: 1,
-                ..AudioPlaybackConfig::product_default()
+    if matches!(scenario.mode, 32..=35 | 44 | 45) {
+        use mondrian_timeline::audio::{
+            AudioProcessorOutputPort, AudioRoute, AudioRouteDestination, AudioRouteSource,
+        };
+        let track = sequence.audio_tracks[0].id;
+        let processor_id = instance.id;
+        sequence
+            .audio_program
+            .track_channels
+            .get_mut(&track)
+            .unwrap()
+            .strip
+            .pre_fader
+            .processors
+            .push(instance);
+        sequence.audio_program.routes.clear();
+        sequence.audio_program.routes.push(AudioRoute::new(
+            AudioRouteSource::ProcessorOutput {
+                processor_id,
+                port: AudioProcessorOutputPort::Auxiliary {
+                    bus_key: "clap.audio-output.11".into(),
+                },
             },
-            Box::new(CaptureOutput(Arc::clone(&output))),
-        )
-        .expect("original no-device Media workers"),
-    ));
+            AudioRouteDestination::Output(output_id),
+        ));
+    } else {
+        sequence.audio_program.outputs[0].strip.pre_fader.processors.push(instance);
+    }
+    let mut state = AppState::with_audio_processor_resolver(resolver);
+    let output = install_software_output(
+        &mut state,
+        AudioPlaybackConfig {
+            chunk_frames: scenario.chunk,
+            preroll_frames: scenario.chunk,
+            high_watermark_frames: scenario.watermark,
+            max_in_flight: 1,
+            ..AudioPlaybackConfig::product_default()
+        },
+        scenario,
+    );
     state.test_set_sequence(Some(sequence));
     state.test_set_asset_library(Some(library));
 
     (directory, state, output, output_id)
 }
 
-fn warm_native_fader_source(
+fn install_software_output(
     state: &mut AppState,
-    output: &Arc<Mutex<CaptureState>>,
+    config: AudioPlaybackConfig,
     scenario: Scenario,
-) -> (u64, AudioPlaybackSnapshot) {
-    state.play().expect("original App play prepares the actual native Source");
-    // The existing headless video model supplies both prerequisites of
-    // original play_ready: Ready delivery, then the matching preroll.
-    assert!(!state.observe_viewer_frame_delivery(mondrian_playback::FrameDeliveryKind::Ready));
-    // Ready consumes the pending terminal ticket; preroll still names the
-    // same Engine demand, as the original play_ready fixture does.
-    let demand = state
-        .playback_engine
-        .frame_demand()
-        .map(|demand| demand.identity())
-        .expect("original Engine video demand after Ready");
-    // Existing deterministic video-preroll seam only; this audio gate does
-    // not assert actual Viewer/GPU presentation or full public UI pumping.
-    assert!(state.observe_video_preroll_at_wall(
-        demand,
-        0,
-        0,
-        true,
-        true,
-        state.playback_observation_instant_anchor,
+) -> Arc<Mutex<CaptureState>> {
+    assert!(state.shutdown_audio_playback_and_wait().all_workers_terminated());
+    let output = Arc::new(Mutex::new(CaptureState::new(scenario)));
+    state.audio_playback = AppAudioPlayback::Available(Box::new(
+        AudioPlayback::with_output(config, Box::new(CaptureOutput(Arc::clone(&output))))
+            .expect("original no-device Media workers"),
     ));
-    assert_eq!(
-        state.playback_engine.snapshot().state,
-        mondrian_playback::TransportState::Playing
+    output
+}
+
+pub(in crate::app) fn capture_cold_preroll_pcm(
+    state: &mut AppState,
+    expected_restart: Option<mondrian_core::NativeAudioReprepareRequest>,
+) -> anyhow::Result<Vec<f32>> {
+    use crate::app::AudioPlaybackEvent;
+    use anyhow::Context;
+    use mondrian_core::{AudioSamplePosition, AudioSampleRate};
+    use mondrian_media::{AudioPcmNativeReprepareStatus, AudioPlaybackMode};
+
+    let chunk = DELAY.chunk;
+    let output = install_software_output(
+        state,
+        AudioPlaybackConfig {
+            chunk_frames: chunk,
+            preroll_frames: chunk,
+            high_watermark_frames: chunk,
+            max_in_flight: 1,
+            ..AudioPlaybackConfig::product_default()
+        },
+        DELAY,
     );
+    state.synchronize_playback_authoring_binding()?;
+    let anchor = AudioSamplePosition::new(0, AudioSampleRate::new(RATE)?);
+    if expected_restart.is_some() {
+        // A raw override can change latency at first process. Only the playing
+        // transport can retire and replace this generation through the App.
+        start_software_playback(state, &output);
+    } else {
+        let action = "cold archive preroll";
+        let source = state.audio_playback_renderer(action)?.context("archive playback source")?;
+        state.commit_audio_playback(action, anchor, Some(source))?;
+    }
+    let mut pending = None;
+    let mut settled = false;
+    // No device callback consumes audio during this cold comparison. Advancing
+    // the transport by wall time would seek the replacement DSP according to
+    // worker startup latency. Keep the deadline on real time.
+    let tick = state.playback_observation_instant_anchor;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let samples = loop {
+        if let Some(expected) = &expected_restart {
+            state.pump_audio_output_clocked_for_test(
+                &mut || tick,
+                &mut |_, event| match event {
+                    AudioPlaybackEvent::NativeReprepareRequired {
+                        pending_generation,
+                        start_sample,
+                        notice,
+                        ..
+                    } => {
+                        assert_eq!(&notice.request, expected);
+                        assert_eq!(*start_sample, 0);
+                        assert!(pending.replace(*pending_generation).is_none());
+                        assert!(output.lock().windows.is_empty());
+                    }
+                    AudioPlaybackEvent::NativeReprepareObserved { generation, status, .. } => {
+                        assert_eq!(Some(*generation), pending);
+                        assert!(matches!(
+                            status,
+                            AudioPcmNativeReprepareStatus::Settled { .. }
+                        ));
+                        assert!(!settled && output.lock().windows.is_empty());
+                        settled = true;
+                    }
+                    _ => {}
+                },
+            )?;
+        } else {
+            let AppAudioPlayback::Available(playback) = &mut state.audio_playback else {
+                anyhow::bail!("archive playback is unavailable");
+            };
+            let poll = playback.poll(AudioPlaybackMode::Preroll, anchor)?;
+            anyhow::ensure!(
+                !poll.events.iter().any(|event| matches!(
+                    event,
+                    AudioPlaybackEvent::NativeReprepareRequired { .. }
+                )),
+                "restored instance requested a startup reprepare",
+            );
+        }
+        if let Some(window) = output.lock().windows.first() {
+            break window.samples.clone();
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "archive playback did not enqueue PCM"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let snapshot = state.audio_playback_snapshot();
+    anyhow::ensure!(snapshot.render_substitution_count == 0);
+    anyhow::ensure!(snapshot.render_generation_recovery_count == 0);
+    anyhow::ensure!(
+        snapshot.next_start_sample == chunk as i64,
+        "cold archive window must start at zero, ended at {}",
+        snapshot.next_start_sample
+    );
+    if expected_restart.is_some() {
+        anyhow::ensure!(
+            settled && state.playback_engine.native_audio_control_hold_ticket().is_none(),
+            "archive restart did not settle before first PCM"
+        );
+        state.pause()?;
+    }
+    anyhow::ensure!(
+        samples.len() == chunk * 2
+            && samples.iter().all(|sample| sample.is_finite())
+            && samples.iter().any(|sample| *sample != 0.0),
+        "archive playback must emit a complete finite, non-silent stereo window",
+    );
+    Ok(samples)
+}
+
+fn start_software_playback(state: &mut AppState, output: &Arc<Mutex<CaptureState>>) -> u64 {
+    state.play().expect("original App play prepares the actual native Source");
+    finish_software_video_preroll(state);
     {
         let mut capture = output.lock();
         assert!(!capture.snapshot.active);
@@ -751,7 +903,42 @@ fn warm_native_fader_source(
         );
         assert!(!capture.snapshot.active);
     }
-    let generation = state.audio_playback_snapshot().generation;
+    state.audio_playback_snapshot().generation
+}
+
+fn finish_software_video_preroll(state: &mut AppState) {
+    // The existing headless video model supplies both prerequisites of
+    // original play_ready: Ready delivery, then the matching preroll.
+    assert!(!state.observe_viewer_frame_delivery(mondrian_playback::FrameDeliveryKind::Ready));
+    // Ready consumes the pending terminal ticket; preroll still names the
+    // same Engine demand, as the original play_ready fixture does.
+    let demand = state
+        .playback_engine
+        .frame_demand()
+        .map(|demand| demand.identity())
+        .expect("original Engine video demand after Ready");
+    // Existing deterministic video-preroll seam only; this audio gate does
+    // not assert actual Viewer/GPU presentation or full public UI pumping.
+    assert!(state.observe_video_preroll_at_wall(
+        demand,
+        0,
+        0,
+        true,
+        mondrian_playback::VideoPrerollSuccessor::Ready,
+        state.playback_observation_instant_anchor,
+    ));
+    assert_eq!(
+        state.playback_engine.snapshot().state,
+        mondrian_playback::TransportState::Playing
+    );
+}
+
+fn warm_native_fader_source(
+    state: &mut AppState,
+    output: &Arc<Mutex<CaptureState>>,
+    scenario: Scenario,
+) -> (u64, AudioPlaybackSnapshot) {
+    let generation = start_software_playback(state, output);
     let warmed = fill_to_watermark(state, generation, scenario);
     assert_eq!(warmed.media_anchor.unwrap().sample(), 0);
     assert_eq!(warmed.next_start_sample, scenario.watermark as i64);

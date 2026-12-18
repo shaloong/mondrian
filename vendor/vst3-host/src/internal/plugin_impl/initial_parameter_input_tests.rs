@@ -53,6 +53,7 @@ fn native_initial_input_barriers_and_real_paused_flush_share_the_existing_queue(
             source,
             &[current],
             InitialParameterStorage::for_parameter_count(1).unwrap(),
+            false,
         )
         .unwrap();
     assert!(native.pending_processor_parameter_input().unwrap());
@@ -384,6 +385,7 @@ fn native_deferred_controller_mode13_retains_source_until_explicit_service() {
                 initial_source,
                 &[current],
                 InitialParameterStorage::for_parameter_count(1).unwrap(),
+                false,
             )
             .unwrap();
         assert!(!native.pending_processor_parameter_input().unwrap());
@@ -423,6 +425,9 @@ fn native_deferred_controller_mode13_retains_source_until_explicit_service() {
                     .spawn(|| {
                         processor.queue_parameter_at(0, 0.75, 3).unwrap();
                         processor.process_bus_audio(&mut buffers).unwrap();
+                        let snapshot = processor.try_controller_source_snapshot().unwrap().unwrap();
+                        assert_eq!(snapshot.source, source);
+                        assert!(snapshot.controller_sync_pending);
                     })
                     .join()
                     .unwrap();
@@ -631,6 +636,7 @@ fn native_initial_com_origin_flushes_real_handoff_without_context_or_source_repl
             source,
             &[current],
             InitialParameterStorage::for_parameter_count(1).unwrap(),
+            false,
         )
         .unwrap();
     let source = native.editor_event_source_status().unwrap();

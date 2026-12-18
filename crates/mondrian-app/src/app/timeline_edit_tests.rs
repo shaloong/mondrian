@@ -41,6 +41,7 @@ fn install_drag_video_asset(state: &mut AppState) -> (PathBuf, AssetId) {
                 index: 0,
                 codec: mondrian_core::VideoCodec::H264,
                 duration: Some(Duration::from_secs(2)),
+                exact_duration: None,
                 codec_profile: mondrian_media::VideoCodecProfile::H264High,
                 width: 1920,
                 height: 1080,
@@ -1605,7 +1606,7 @@ fn removing_track_prunes_stale_app_selection() {
         })
         .expect("opacity property address");
     let property_selection = AnimationPropertySelection {
-        clip_id: removed_clip_id,
+        owner: crate::app::AnimationOwner::Clip(removed_clip_id),
         property: opacity_property,
     };
     state.animation_selection.active_property = Some(property_selection.clone());
@@ -2610,7 +2611,7 @@ fn cross_track_move_is_undoable_and_restores_original() {
 
 #[test]
 fn cross_track_move_relative_offset_across_different_source_tracks() {
-    // Premiere-style: dragging V2→V3 gives a +1 track delta. A V1 clip should
+    // Dragging V2→V3 gives a +1 track delta. A V1 clip should
     // move to V2, not V3. Each selected clip shifts by the same track offset.
     let mut state = create_state_with_sequence();
     let tb = state.active_sequence().expect("sequence should exist").time_base();

@@ -11,7 +11,8 @@ use mondrian_core::ParameterId;
 /// Maximum callbacks retained in one complete native author delivery.
 pub const NATIVE_AUDIO_AUTHOR_EVENTS: usize = 4096;
 /// Maximum component/controller configuration bytes in an author delivery.
-pub const NATIVE_AUDIO_AUTHOR_CONFIGURATION_BYTES: usize = 128 * 1024;
+pub const NATIVE_AUDIO_AUTHOR_CONFIGURATION_BYTES: usize =
+    mondrian_core::NATIVE_AUDIO_AUTHOR_STATE_BYTES;
 
 /// Lifetime-sticky incompleteness reported by the actual native callback source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +41,8 @@ pub enum NativeAudioAuthorSourceFailure {
 pub struct NativeAudioAuthorSourceStatus {
     pub(crate) revision: u64,
     pub(crate) pending_events: u32,
+    /// Every retained author event is an explicit opaque-state dirty notice.
+    pub(crate) pending_state_dirty_only: bool,
     pub(crate) pending_parameter_observations: u32,
     pub(crate) pending_dsp_feedback_values: u32,
     pub(crate) open_parameter_edits: u32,
@@ -120,6 +123,7 @@ impl NativeAudioAuthorSourceStatus {
                 .map_or(true, |count| count > NATIVE_AUDIO_AUTHOR_EVENTS)
             || usize::try_from(self.pending_dsp_feedback_values)
                 .map_or(true, |count| count > NATIVE_AUDIO_AUTHOR_EVENTS)
+            || (self.pending_state_dirty_only && self.pending_events == 0)
             || u64::from(pending_source) > self.revision
         {
             return Err(NativeAudioAuthorRefusal::InvalidSource);
@@ -259,6 +263,9 @@ pub enum NativeAudioAuthorRefusal {
     SourceChanged,
     /// Real native parameter feedback still needs a DSP flush before capture.
     DspFeedbackPending,
+    /// Delivered processor values still await the existing control-thread mirror.
+    /// Keep the object and Source; a later bounded Main service may complete it.
+    ControllerSynchronizationPending,
     /// The actual component/controller provides no bounded coherent state.
     ConfigurationUnavailable,
     /// Native state/capture or event storage exceeds its admitted byte extent.

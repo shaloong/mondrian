@@ -37,11 +37,40 @@ impl<'a> WindowPreviewSnapshot<'a> {
     ) -> Self {
         Self { state, adapter }
     }
+
+    pub(crate) fn presented_openfx_frame(
+        &self,
+        state: &AppState,
+        occurrence: mondrian_effects::EffectProcessorOccurrenceId,
+    ) -> Option<crate::app::preview_viewer_overlay::PresentedOpenFxFrame> {
+        let ViewerPreviewState::Ready(frame) = self.state else {
+            return None;
+        };
+        let snapshot = state.preview_execution_snapshot(std::time::Instant::now());
+        match frame {
+            ViewerFrameContent::ExternalTexture(texture) => {
+                self.adapter.presented_native_frame(&snapshot, occurrence, |registered| {
+                    registered.key == texture.key
+                })
+            }
+            ViewerFrameContent::Raster(raster) => {
+                self.adapter.presented_raster_native_frame(&snapshot, occurrence, &raster.key)
+            }
+        }
+    }
 }
 
 impl ViewerPreviewSource for WindowPreviewSnapshot<'_> {
     fn viewer_preview_for_state(&self, _state: &AppState) -> ViewerPreviewState {
         self.state.clone()
+    }
+
+    fn presented_native_effect_frame(
+        &self,
+        state: &AppState,
+        occurrence: mondrian_effects::EffectProcessorOccurrenceId,
+    ) -> Option<crate::openfx_host::OpenFxNativeFrameIdentity> {
+        self.presented_openfx_frame(state, occurrence).map(|frame| frame.origin())
     }
 
     fn viewer_color_rejection(&self) -> Option<ViewerPreviewColorRejectionModel> {

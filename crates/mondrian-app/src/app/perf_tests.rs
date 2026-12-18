@@ -360,8 +360,16 @@ struct ProfessionalNativeVideoGpuTimingReport {
     decode_fence_ready_at_admission: NativeVideoGpuFenceReadinessStatistics,
 }
 
+#[derive(Debug, Default)]
+struct ActivationReadinessTiming {
+    pcm_ready_at: Option<Instant>,
+    video_ready_at: Option<Instant>,
+}
+
 #[derive(Debug, Serialize, Default)]
 struct HeadlessViewerGpuExecutionSummary {
+    #[serde(skip)]
+    activation_readiness: Option<ActivationReadinessTiming>,
     adapter: Option<HeadlessViewerGpuAdapterInfo>,
     /// Newly rendered GPU submissions whose completion was observed.
     rendered_frames: usize,
@@ -920,6 +928,17 @@ impl HeadlessGpuExecutionObserver for HeadlessViewerGpuExecutionSummary {
         completed_demand: Option<mondrian_playback::FrameDemandIdentity>,
     ) {
         self.record_current_output_presentation(completed_demand);
+    }
+
+    fn av_activation_readiness(&mut self, pcm_ready: bool, video_ready: bool) {
+        if let Some(timing) = &mut self.activation_readiness {
+            if pcm_ready {
+                timing.pcm_ready_at.get_or_insert_with(Instant::now);
+            }
+            if video_ready {
+                timing.video_ready_at.get_or_insert_with(Instant::now);
+            }
+        }
     }
 
     fn successor_preparation(&mut self, ready: bool) {
@@ -4880,6 +4899,7 @@ fn audio_bounded_source_external_render_smoke() -> anyhow::Result<()> {
             let rendered = renderer.render(
                 AudioPcmRenderRequest {
                     transport_activity: None,
+                    loop_position: None,
                     start_sample,
                     frame_count: 2_048,
                     sample_rate: 48_000,
@@ -4969,6 +4989,8 @@ fn playback_cpal_av_external_smoke() -> anyhow::Result<()> {
         media_path,
         "playback_cpal_av_external",
         false,
+        None,
+        |_, _| Ok(()),
         |state, realtime, gpu_summary, stream_generation| {
             #[cfg(feature = "validation")]
             {
@@ -5025,14 +5047,608 @@ fn playback_cpal_av_physical_default_device_roundtrip() -> anyhow::Result<()> {
         media_path,
         "playback_cpal_av_physical_default_device_roundtrip",
         true,
+        None,
+        |_, _| Ok(()),
         physical_cpal_av_default_device_roundtrip,
     )
+}
+
+#[path = "perf_native_eq.rs"]
+mod perf_native_eq;
+
+#[path = "perf_native_clap_device.rs"]
+mod perf_native_clap_device;
+
+#[path = "perf_native_vst3_device.rs"]
+mod perf_native_vst3_device;
+
+#[test]
+#[ignore = "requires a physical output, current Product, VST3 sidechain fixture and external audio"]
+fn playback_native_vst3_aux_restart_physical_output_smoke() -> anyhow::Result<()> {
+    run_native_vst3_aux_device(
+        "app::perf_tests::playback_native_vst3_aux_restart_physical_output_smoke",
+        NativeVst3AuxDeviceCase::Startup,
+    )
+}
+
+#[test]
+#[ignore = "requires a physical output, current Product, VST3 sidechain fixture and external audio"]
+fn playback_native_vst3_aux_restart_after_device_output() -> anyhow::Result<()> {
+    run_native_vst3_aux_device(
+        "app::perf_tests::playback_native_vst3_aux_restart_after_device_output",
+        NativeVst3AuxDeviceCase::Live,
+    )
+}
+
+#[test]
+#[ignore = "requires a physical output, current Product, VST3 sidechain fixture and external audio"]
+fn playback_native_vst3_aux_restart_inside_loop() -> anyhow::Result<()> {
+    run_native_vst3_aux_device(
+        "app::perf_tests::playback_native_vst3_aux_restart_inside_loop",
+        NativeVst3AuxDeviceCase::Loop,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeVst3AuxDeviceCase {
+    Startup,
+    Live,
+    Loop,
+}
+
+fn run_native_vst3_aux_device(test: &str, case: NativeVst3AuxDeviceCase) -> anyhow::Result<()> {
+    use mondrian_audio::{
+        AudioProcessingMode, AudioRenderContract, DiscoveredVst3AudioProcessorSpecResolver,
+        IsolatedAudioProcessorResolver,
+    };
+    #[cfg(target_os = "macos")]
+    if run_macos_graphics_test_entry(test)? {
+        return Ok(());
+    }
+    let path = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .with_context(|| format!("{name} is required"))
+    };
+    let catalog = Arc::new(DiscoveredVst3AudioProcessorSpecResolver::discover(
+        path("MONDRIAN_VST3_TEST_HELPER")?,
+        [path("MONDRIAN_VST3_SIDECHAIN_TEST_PLUGIN")?],
+    )?);
+    let render = AudioRenderContract {
+        sample_rate: 48_000,
+        channel_layout: mondrian_core::AudioChannelLayout::Stereo,
+        max_block_frames: crate::app::audio_rendering::MAX_AUDIO_RENDER_BLOCK_FRAMES,
+        processing_mode: AudioProcessingMode::Realtime,
+        processor_session_scratch_budget_bytes:
+            AudioRenderContract::DEFAULT_PROCESSOR_SESSION_SCRATCH_BUDGET_BYTES,
+        public_output_lookahead_budget_frames:
+            AudioRenderContract::DEFAULT_PUBLIC_OUTPUT_LOOKAHEAD_BUDGET_FRAMES,
+        compensation_delay_scratch_budget_bytes:
+            AudioRenderContract::DEFAULT_COMPENSATION_DELAY_SCRATCH_BUDGET_BYTES,
+    };
+    let mut state = b"MSS1".to_vec();
+    state.extend_from_slice(&1_u32.to_le_bytes());
+    state.extend_from_slice(&0.5_f64.to_le_bytes());
+    // The fixture requests the same narrower Aux bus in all three cases.
+    let fixture_mode: u32 = match case {
+        NativeVst3AuxDeviceCase::Startup => 21,
+        NativeVst3AuxDeviceCase::Live => 28,
+        NativeVst3AuxDeviceCase::Loop => 29,
+    };
+    state.extend_from_slice(&fixture_mode.to_le_bytes());
+    let class = &catalog.descriptors()[0].class_id;
+    let instance = catalog.create_instance(class, render, Some(state))?;
+    let request = mondrian_core::NativeAudioReprepareRequest::Vst3Restart { flags: 2 | 8 };
+    let playback_loop = if case == NativeVst3AuxDeviceCase::Loop {
+        Some(mondrian_core::TimelineTimeRange::new(
+            TimelineTime::new(1, 2)?,
+            TimelineTime::new(5, 2)?,
+        )?)
+    } else {
+        None
+    };
+    run_cpal_av_external_smoke(
+        path("MONDRIAN_AUDIO_EXTERNAL_MEDIA_PATH")?,
+        test,
+        false,
+        Some(NativeCpalSmokeProcessor {
+            instance,
+            resolver: Arc::new(IsolatedAudioProcessorResolver::new(catalog)),
+            startup_reprepare: (case == NativeVst3AuxDeviceCase::Startup).then_some(request),
+            note: None,
+            playback_loop,
+        }),
+        |_, _| Ok(()),
+        |state, realtime, gpu_summary, generation| {
+            if case == NativeVst3AuxDeviceCase::Startup {
+                return Ok((generation, serde_json::Value::Null));
+            }
+            let loop_before = if playback_loop.is_some() {
+                let range = state.playback_engine.sample_loop().context("VST3 playback loop")?;
+                verify_physical_loop_wrap(state, realtime, gpu_summary, range, generation)?;
+                Some((
+                    range,
+                    loop_output_sample(state, range)?,
+                    state.audio_playback_snapshot().generation,
+                ))
+            } else {
+                None
+            };
+            let callback_interval = if let Some((range, first_wrap, _)) = loop_before {
+                let rate = i64::from(range.start().rate().hz());
+                let cycle_samples = range.end().samples_since(range.start())?;
+                let next_wrap =
+                    first_wrap.checked_add(cycle_samples).context("loop sample overflow")?;
+                (
+                    TimelineTime::new(first_wrap, rate)?,
+                    TimelineTime::new(next_wrap, rate)?,
+                )
+            } else {
+                (TimelineTime::new(1, 1)?, TimelineTime::new(3, 1)?)
+            };
+            let frame_before = state.current_frame();
+            realtime.finish_realtime()?;
+            let authority = wait_for_native_cpal_reprepare(
+                state,
+                Instant::now() + Duration::from_secs(30),
+                request,
+                Some(callback_interval),
+                None,
+                None,
+            )?;
+            anyhow::ensure!(
+                state.is_playing()
+                    && (loop_before.is_some() || state.current_frame() >= frame_before)
+            );
+            gpu_summary.activation_readiness = Some(ActivationReadinessTiming::default());
+            let resumed_generation = wait_for_production_av_qualification(
+                realtime,
+                state,
+                gpu_summary,
+                Duration::from_secs(30),
+            )?;
+            anyhow::ensure!(
+                resumed_generation == generation,
+                "Aux configuration change replaced the physical stream"
+            );
+            authority.verifier.validate(&authority.resumed)?;
+            let NativeCpalReprepareRetirement { quiesced, held_anchor, installation_observed_at } =
+                authority
+                    .retirement
+                    .context("live Aux restart must finalize the retiring callback interval")?;
+            let audio = state.audio_playback_snapshot();
+            let resumed = audio.output.context("no resumed physical callback snapshot")?;
+            let resumed_anchor = audio.media_anchor.context("new PCM has no media anchor")?;
+            anyhow::ensure!(
+                quiesced.stream_generation == resumed.stream_generation
+                    && quiesced.contract == resumed.contract,
+                "native restart changed the physical device contract"
+            );
+            // The frozen project position and the device activation sample
+            // name different instants. Media aligns the latter to the
+            // projected playback time of the next callback.
+            let activation_advance_samples = resumed_anchor.samples_since(held_anchor)?;
+            anyhow::ensure!(
+                activation_advance_samples >= 0,
+                "new PCM started before the finalized hold: {held_anchor:?} -> {resumed_anchor:?}"
+            );
+            let resumed_activation = resumed
+                .captured_at
+                .checked_sub(resumed.active_duration.context("resumed output was inactive")?)
+                .context("resumed activation timestamp underflowed")?;
+            let quiesced_to_installation = installation_observed_at
+                .checked_duration_since(quiesced.captured_at)
+                .context("installation was observed before output quiescence")?;
+            let installation_to_activation = resumed_activation
+                .checked_duration_since(installation_observed_at)
+                .context("output became active before native installation was observed")?;
+            let quiesced_to_activation = quiesced_to_installation + installation_to_activation;
+            let timing = gpu_summary.activation_readiness.take().context("no readiness probe")?;
+            let observed_since_installation = |at: Option<Instant>| {
+                at.and_then(|at| at.checked_duration_since(installation_observed_at))
+                    .map(|elapsed| elapsed.as_micros())
+            };
+            let installation_to_pcm_observation =
+                observed_since_installation(timing.pcm_ready_at).context("no PCM readiness")?;
+            let installation_to_video_gate =
+                observed_since_installation(timing.video_ready_at).context("no video gate")?;
+            anyhow::ensure!(
+                installation_to_video_gate <= installation_to_activation.as_micros(),
+                "output activated before the exact picture and startup horizon were ready"
+            );
+            // The quiesced snapshot can already include inactive callbacks.
+            // Counting only those after it gives a lower bound on submitted
+            // silence. It excludes device buffering and acoustic latency.
+            let inactive_callback_frames = resumed
+                .inactive_callback_frames
+                .checked_sub(quiesced.inactive_callback_frames)
+                .context("same-stream inactive callback counter moved backwards")?;
+            let loop_restart = if let Some((range, before, old_pcm)) = loop_before {
+                let after = loop_output_sample(state, range)?;
+                anyhow::ensure!(
+                    audio.generation != old_pcm && after >= before,
+                    "VST3 loop restart did not advance PCM ownership on the continuous clock"
+                );
+                verify_physical_loop_wrap(state, realtime, gpu_summary, range, generation)?;
+                Some(serde_json::json!({
+                    "first_wrap_sample": before,
+                    "resumed_sample": after,
+                    "next_wrap_sample": loop_output_sample(state, range)?,
+                }))
+            } else {
+                None
+            };
+            Ok((
+                resumed_generation,
+                serde_json::json!({
+                    "old_stream": generation,
+                    "held_sample": held_anchor.sample(),
+                    "resumed_sample": resumed_anchor.sample(),
+                    "activation_advance_samples": activation_advance_samples,
+                    "quiesced_to_installation_us": quiesced_to_installation.as_micros(),
+                    "installation_to_first_pcm_ready_observation_us": installation_to_pcm_observation,
+                    "installation_to_first_video_gate_ready_us": installation_to_video_gate,
+                    "installation_to_activation_us": installation_to_activation.as_micros(),
+                    "quiesced_to_activation_us": quiesced_to_activation.as_micros(),
+                    "inactive_callback_frames_lower_bound": inactive_callback_frames,
+                    "native_generations": authority.generations,
+                    "prior_callback_sample": authority.prior_callback_sample,
+                    "frame_before": frame_before,
+                    "frame_after": state.current_frame(),
+                    "loop_restart": loop_restart,
+                }),
+            ))
+        },
+    )
+}
+
+fn loop_output_sample(
+    state: &AppState,
+    range: mondrian_core::AudioSampleLoop,
+) -> anyhow::Result<i64> {
+    let clock = &state.playback_engine;
+    anyhow::ensure!(
+        clock.sample_loop() == Some(range),
+        "native reprepare lost the loop range"
+    );
+    Ok(clock
+        .authoritative_audio_sample_position_at(
+            state.playback_epoch(),
+            clock.monotonic_high_water(),
+            range.start().rate(),
+        )?
+        .sample())
+}
+
+fn verify_physical_loop_wrap(
+    state: &mut AppState,
+    realtime: &mut HeadlessRealtimePlaybackSession,
+    gpu: &mut HeadlessViewerGpuExecutionSummary,
+    range: mondrian_core::AudioSampleLoop,
+    stream: u64,
+) -> anyhow::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let pcm = state.audio_playback_snapshot().generation;
+    let epoch = state.playback_epoch();
+    let mut previous_frame = state.current_frame();
+    let mut previous_sample = loop_output_sample(state, range)?;
+    while Instant::now() < deadline {
+        realtime.run_production_av_interval(
+            state,
+            gpu,
+            deadline.saturating_duration_since(Instant::now()),
+        )?;
+        let audio = state.audio_playback_snapshot();
+        let output = audio.output.context("physical output after loop reprepare")?;
+        let sample = loop_output_sample(state, range)?;
+        anyhow::ensure!(
+            output.active
+                && output.stream_generation == stream
+                && output.stream_underrun_frames == 0
+                && audio.generation == pcm
+                && state.playback_epoch() == epoch
+                && sample >= previous_sample,
+            "loop continuation changed the device or clock: {audio:?}"
+        );
+        let frame = state.current_frame();
+        if frame < previous_frame {
+            return Ok(());
+        }
+        previous_frame = frame;
+        previous_sample = sample;
+    }
+    anyhow::bail!("physical playback did not wrap")
+}
+
+struct NativeCpalSmokeProcessor {
+    instance: mondrian_timeline::audio::AudioProcessorInstance,
+    resolver: Arc<dyn mondrian_audio::AudioProcessorResolver>,
+    startup_reprepare: Option<mondrian_core::NativeAudioReprepareRequest>,
+    note: Option<NativeCpalNote>,
+    playback_loop: Option<mondrian_core::TimelineTimeRange>,
+}
+
+struct NativeCpalNote {
+    port_key: String,
+    start: TimelineTime,
+    end: TimelineTime,
+    expected_opaque_state: Option<Vec<u8>>,
+}
+
+struct NativeCpalReprepare {
+    verifier: mondrian_core::AudioOwnerInstallationVerifier,
+    resumed: mondrian_core::AudioOwnerInstallationClaim,
+    generations: [u64; 3],
+    prior_callback_sample: Option<i64>,
+    retirement: Option<NativeCpalReprepareRetirement>,
+    required_output: Option<mondrian_media::RealtimeAudioOutputSnapshot>,
+    quiescence_observed_at: Option<Instant>,
+    installed_output: Option<mondrian_media::RealtimeAudioOutputSnapshot>,
+    pending_poll_wait: Duration,
+}
+
+struct NativeCpalReprepareRetirement {
+    quiesced: mondrian_media::RealtimeAudioOutputSnapshot,
+    held_anchor: mondrian_core::AudioSamplePosition,
+    installation_observed_at: Instant,
+}
+
+fn wait_for_native_cpal_reprepare(
+    state: &mut AppState,
+    deadline: Instant,
+    expected_request: mondrian_core::NativeAudioReprepareRequest,
+    retiring_callback_interval: Option<(TimelineTime, TimelineTime)>,
+    editor: Option<&crate::app::product_action::AudioNativeEditorPayload>,
+    outgoing_registration: Option<&mondrian_core::AudioOwnerInstallationVerifier>,
+) -> anyhow::Result<NativeCpalReprepare> {
+    observe_native_cpal_reprepare(
+        state,
+        deadline,
+        Some(expected_request),
+        retiring_callback_interval,
+        editor,
+        outgoing_registration,
+    )?
+    .context("required native restart was not observed")
+}
+
+/// Before pinning an exact startup A/V epoch, settle any actual native restart
+/// or prove that the initial PCM is ready. Required edit/Note restarts still
+/// demand their exact request and cannot complete on mere PCM readiness.
+fn observe_native_cpal_reprepare(
+    state: &mut AppState,
+    deadline: Instant,
+    expected_request: Option<mondrian_core::NativeAudioReprepareRequest>,
+    retiring_callback_interval: Option<(TimelineTime, TimelineTime)>,
+    editor: Option<&crate::app::product_action::AudioNativeEditorPayload>,
+    outgoing_registration: Option<&mondrian_core::AudioOwnerInstallationVerifier>,
+) -> anyhow::Result<Option<NativeCpalReprepare>> {
+    use mondrian_media::{
+        AudioPcmNativeAuthorHandoffStatus, AudioPcmNativeReprepareStatus, AudioPcmRenderer,
+        AudioPlaybackEvent,
+    };
+    let mut verifier = state
+        .native_audio_renderer
+        .as_ref()
+        .and_then(|source| source.upgrade())
+        .and_then(|source| source.owner_installation_verifier())
+        .context("physical reprepare requires the original native playback Source")?;
+    let mut author_seed = None;
+    let mut pending = None;
+    let mut terminal = None;
+    let mut quiesced_output = None;
+    let mut required_output = None;
+    let mut quiescence_observed_at = None;
+    let mut installed_output = None;
+    let mut pending_poll_wait = Duration::ZERO;
+    let speedy_poll_limit = std::env::var_os("MONDRIAN_TEST_REPREPARE_YIELD")
+        .is_some()
+        .then(|| Duration::from_millis(150));
+    while terminal.is_none() {
+        state.pump_audio_output_without_clock_commit_observed(&mut |state, event| {
+            if terminal.is_some() {
+                return;
+            }
+            match event {
+                AudioPlaybackEvent::NativeAuthorHandoffObserved {
+                    proposal,
+                    status: AudioPcmNativeAuthorHandoffStatus::Acknowledged { .. },
+                    ..
+                } if editor.is_some_and(|editor| proposal.target().instance == editor.processor_id) => {
+                    author_seed = proposal.state().cloned();
+                }
+                AudioPlaybackEvent::NativeReprepareRequired {
+                    pending_generation, notice, final_output, final_media_anchor, ..
+                } => {
+                    let observation = (|| -> anyhow::Result<_> {
+                        anyhow::ensure!(pending.is_none(), "unexpected second native restart");
+                        anyhow::ensure!(
+                            expected_request.is_none_or(|expected| notice.request == expected),
+                            "unexpected native restart: {notice:?}"
+                        );
+                        if let Some(editor) = editor {
+                            let seed = author_seed.as_ref().context("no saved state acknowledged before restart")?;
+                            let sequence = state.active_sequence().context("active native editor sequence")?;
+                            let processor = sequence.audio_program.outputs[0].strip.pre_fader.processors
+                                .iter().find(|processor| processor.id == editor.processor_id)
+                                .context("project processor after the native editor edit")?;
+                            anyhow::ensure!(
+                                processor.opaque_state.as_ref() == Some(seed),
+                                "the project did not commit the acknowledged plugin state"
+                            );
+                            let current = state.native_audio_renderer
+                                .as_ref()
+                                .and_then(|source| source.upgrade())
+                                .and_then(|source| source.owner_installation_verifier())
+                                .context("native Source after the author edit")?;
+                            anyhow::ensure!(
+                                current.same_source(&verifier) && !current.same_registration(&verifier),
+                                "expected a fresh author registration on the same Source"
+                            );
+                            verifier = current;
+                        } else if let Some(replaced) = outgoing_registration {
+                            // Rack authoring can prepare a new Source in the background.
+                            // The Required event is the first proof that this Source is
+                            // installed and actually requested native reconfiguration.
+                            let current = state.native_audio_renderer
+                                .as_ref()
+                                .and_then(|source| source.upgrade())
+                                .and_then(|source| source.owner_installation_verifier())
+                                .context("native Source that requested reprepare after Rack edit")?;
+                            anyhow::ensure!(
+                                current.same_source(replaced)
+                                    && !current.same_registration(replaced)
+                                    && matches!(
+                                        replaced.current_claim(),
+                                        Err(mondrian_core::AudioOwnerInstallationError::Superseded)
+                                    ),
+                                "Rack restart did not supersede the outgoing Runtime registration"
+                            );
+                            verifier = current;
+                        }
+                        let prior_callback_sample = if let Some((start, end)) = retiring_callback_interval {
+                            let output = final_output.context("native restart has no retiring device")?;
+                            let anchor = final_media_anchor.context("native restart has no media anchor")?;
+                            anyhow::ensure!(
+                                output.active && !output.stream_failed && output.stream_underrun_frames == 0
+                                    && output.active_callback_consumed_frames > 0
+                                    && output.contract.sample_rate == anchor.rate().hz(),
+                                "retiring physical output lacked continuous callback evidence: {output:?}"
+                            );
+                            let sample = anchor.sample()
+                                .checked_add(i64::try_from(output.active_callback_consumed_frames)?)
+                                .context("retiring device callback position overflowed")?;
+                            let time = TimelineTime::new(sample, i64::from(anchor.rate().hz()))?;
+                            anyhow::ensure!(
+                                start < time && time < end,
+                                "device callback consumption at {time:?} missed the required interval {start:?}..{end:?}"
+                            );
+                            Some(sample)
+                        } else {
+                            None
+                        };
+                        Ok((*pending_generation, verifier.current_claim()?.generation(), prior_callback_sample))
+                    })();
+                    match observation {
+                        Ok(observed) => {
+                            pending = Some(observed);
+                            required_output = state.audio_playback_snapshot().output;
+                        }
+                        Err(error) => terminal = Some(Err(error)),
+                    }
+                }
+                AudioPlaybackEvent::NativeReprepareOutputQuiesced {
+                    pending_generation,
+                    final_output,
+                    final_media_anchor,
+                } if pending.as_ref().is_some_and(|(expected, _, _)| expected == pending_generation) =>
+                {
+                    quiescence_observed_at = Some(Instant::now());
+                    if let (Some(output), Some(_)) = (final_output, final_media_anchor)
+                        && !output.active && !output.stream_failed && output.stream_underrun_frames == 0
+                    {
+                        quiesced_output = Some(*output);
+                    }
+                }
+                AudioPlaybackEvent::NativeReprepareObserved { generation, status, .. } => {
+                    let installation_observed_at = Instant::now();
+                    installed_output = state.audio_playback_snapshot().output;
+                    terminal = Some((|| -> anyhow::Result<_> {
+                        let Some((expected, before, prior_callback_sample)) = pending else {
+                            anyhow::bail!("native restart settled without a pending notice");
+                        };
+                        let AudioPcmNativeReprepareStatus::Settled { installed_generation } =
+                            status
+                        else {
+                            anyhow::bail!("native restart did not settle: {status:?}");
+                        };
+                        anyhow::ensure!(
+                            expected == *generation
+                                && before < *installed_generation
+                                && verifier.current_claim()?.generation() == *installed_generation,
+                            "native restart settled a different generation: {status:?}"
+                        );
+                        // This observer runs before the terminal App handler
+                        // releases the finalized hold and starts fresh PCM.
+                        let retirement = quiesced_output
+                            .map(|output| {
+                                let clock = &state.playback_engine;
+                                state.authoritative_audio_anchor(
+                                    clock,
+                                    clock.monotonic_high_water(),
+                                    "qualify_native_reprepare_hold",
+                                ).map(|held_anchor| NativeCpalReprepareRetirement {
+                                    quiesced: output,
+                                    held_anchor,
+                                    installation_observed_at,
+                                })
+                            })
+                            .transpose()?;
+                        Ok((before, *installed_generation, prior_callback_sample, retirement))
+                    })());
+                }
+                _ => {}
+            }
+        })?;
+        if expected_request.is_none()
+            && pending.is_none()
+            && terminal.is_none()
+            && state.audio_playback_snapshot().activation_preroll_satisfied
+        {
+            return Ok(None);
+        }
+        if terminal.is_none() && Instant::now() >= deadline {
+            anyhow::bail!(
+                "timed out awaiting {expected_request:?}: pending={pending:?}, hold={:?}, audio={:?}",
+                state.playback_engine.native_audio_control_hold_ticket(),
+                state.audio_playback_snapshot(),
+            );
+        }
+        if terminal.is_none() {
+            let start = Instant::now();
+            if speedy_poll_limit.zip(required_output).is_some_and(|(limit, output)| {
+                start.saturating_duration_since(output.captured_at) < limit
+            }) {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if pending.is_some() {
+                pending_poll_wait += start.elapsed();
+            }
+        }
+    }
+    let (before, installed, prior_callback_sample, retirement) =
+        terminal.expect("observed terminal event")?;
+    anyhow::ensure!(
+        state.playback_engine.native_audio_control_hold_ticket().is_none(),
+        "native restart settlement left transport held"
+    );
+    let resumed = verifier.current_claim()?;
+    // The new PCM continuity has a fresh claim on the same runtime.
+    anyhow::ensure!(
+        resumed.generation() > installed,
+        "physical playback did not enter fresh PCM continuity after native installation"
+    );
+    Ok(Some(NativeCpalReprepare {
+        generations: [before.get(), installed.get(), resumed.generation().get()],
+        prior_callback_sample,
+        retirement,
+        required_output,
+        quiescence_observed_at,
+        installed_output,
+        pending_poll_wait,
+        verifier,
+        resumed,
+    }))
 }
 
 fn run_cpal_av_external_smoke(
     media_path: PathBuf,
     scenario: &str,
     require_video: bool,
+    native: Option<NativeCpalSmokeProcessor>,
+    after_playback: impl FnOnce(&mut AppState, &Path) -> anyhow::Result<()>,
     recover: impl FnOnce(
         &mut AppState,
         &mut HeadlessRealtimePlaybackSession,
@@ -5052,7 +5668,24 @@ fn run_cpal_av_external_smoke(
         .primary_audio()
         .and_then(|audio| audio.duration)
         .context("CPAL smoke requires a proven primary-audio stream duration")?;
-    let frame_count = env_usize_clamped("MONDRIAN_AUDIO_EXTERNAL_SMOKE_FRAMES", 8, 8, 3_600);
+    let exercise_native = native.is_some();
+    let startup_reprepare = native.as_ref().and_then(|processor| processor.startup_reprepare);
+    let playback_loop = native.as_ref().and_then(|processor| processor.playback_loop);
+    let note = native
+        .as_ref()
+        .and_then(|processor| processor.note.as_ref())
+        .map(|note| (note.start, note.end));
+    let expected_native_state = native.as_ref().and_then(|processor| {
+        let expected = processor.note.as_ref()?.expected_opaque_state.as_ref()?;
+        Some((processor.instance.id, expected.clone()))
+    });
+    let minimum_frames = if exercise_native { 120 } else { 8 };
+    let frame_count = env_usize_clamped(
+        "MONDRIAN_AUDIO_EXTERNAL_SMOKE_FRAMES",
+        minimum_frames,
+        minimum_frames,
+        3_600,
+    );
     let frame_interval_ns = 1_000_000_000u64
         .saturating_mul(1_001)
         .checked_div(30_000)
@@ -5086,6 +5719,7 @@ fn run_cpal_av_external_smoke(
             &media_path,
             media_info,
             sequence_frame_count,
+            native,
         )?;
         let (mut report, closure) = run_with_realtime_perf_gpu_factory(
             state,
@@ -5110,14 +5744,74 @@ fn run_cpal_av_external_smoke(
                         Duration::from_secs(30),
                     )?;
                 }
-                state.play()?;
-                let stream_generation = {
-                    wait_for_production_av_qualification(
-                        realtime,
+                if let Some(range) = playback_loop {
+                    state.play_with_loop(range)?;
+                } else {
+                    state.play()?;
+                }
+                let mut native_before = if let Some(request) = startup_reprepare {
+                    // A native restart intentionally starts a fresh transport epoch.
+                    // Settle startup control before asking the A/V driver to pin the
+                    // exact current picture and physical clock to that epoch.
+                    Some(wait_for_native_cpal_reprepare(
+                        state,
+                        Instant::now() + Duration::from_secs(30),
+                        request,
+                        None,
+                        None,
+                        None,
+                    )?)
+                } else if exercise_native && note.is_none() {
+                    let deadline = Instant::now() + Duration::from_secs(30);
+                    let mut startup = None;
+                    while let Some(restart) =
+                        observe_native_cpal_reprepare(state, deadline, None, None, None, None)?
+                    {
+                        startup = Some(restart);
+                    }
+                    startup
+                } else {
+                    None
+                };
+                if let Some(note) = note {
+                    // Establish the exact initial picture and an advancing audio
+                    // clock before observing the one-shot native event. The full
+                    // stability window belongs to the resumed epoch below.
+                    realtime.begin_realtime(state, None)?;
+                    realtime.complete_current_av_opportunity(
                         state,
                         &mut gpu_summary,
                         Duration::from_secs(30),
-                    )?
+                    )?;
+                    realtime.finish_realtime()?;
+                    native_before = Some(wait_for_native_cpal_reprepare(
+                        state,
+                        Instant::now() + Duration::from_secs(30),
+                        mondrian_core::NativeAudioReprepareRequest::ClapRestart,
+                        Some(note),
+                        None,
+                        None,
+                    )?);
+                }
+                let stream_generation = wait_for_production_av_qualification(
+                    realtime,
+                    state,
+                    &mut gpu_summary,
+                    Duration::from_secs(30),
+                )?;
+                // Optional startup control is qualified at the initial stable
+                // physical output. The subsequent recovery callback may
+                // deliberately replace that exact installation registration.
+                // Its own oracle qualifies the new owner independently.
+                let startup_generations = if startup_reprepare.is_none() && note.is_none() {
+                    if let Some(reprepare) = native_before.take() {
+                        reprepare.verifier.validate(&reprepare.resumed)?;
+                        Some(reprepare.generations)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 };
                 let (stream_generation, recovery) =
                     recover(state, realtime, &mut gpu_summary, stream_generation)?;
@@ -5159,6 +5853,60 @@ fn run_cpal_av_external_smoke(
                         && !output.stream_failed,
                     "{output:?}"
                 );
+                if exercise_native {
+                    anyhow::ensure!(
+                        output.stream_underrun_frames == 0
+                            && audio.render_substitution_count == 0
+                            && audio.render_generation_recovery_count == 0
+                            && audio.underrun_recovery_count == 0
+                            && state
+                                .native_audio_renderer
+                                .as_ref()
+                                .and_then(|owner| owner.upgrade())
+                                .is_some(),
+                        "native audio did not sustain the physical callback: {audio:?}",
+                    );
+                }
+                let prior_note_callback_sample =
+                    native_before.as_ref().and_then(|reprepare| reprepare.prior_callback_sample);
+                let mut state_publication_generation = None;
+                let native_reprepare = if let Some(reprepare) = native_before {
+                    if let Some((processor_id, expected)) = &expected_native_state {
+                        use mondrian_media::AudioPcmRenderer;
+                        let current = state
+                            .native_audio_renderer
+                            .as_ref()
+                            .and_then(|owner| owner.upgrade())
+                            .and_then(|owner| owner.owner_installation_verifier())
+                            .context("dirty restart lost its native Source")?;
+                        let claim = current.current_claim()?;
+                        anyhow::ensure!(
+                            current.same_source(&reprepare.verifier)
+                                && claim.generation() > reprepare.resumed.generation(),
+                            "dirty restart did not advance the resumed native Source"
+                        );
+                        let instance = state
+                            .active_sequence()
+                            .context("dirty restart lost its sequence")?
+                            .audio_program
+                            .track_channels
+                            .values()
+                            .flat_map(|track| track.strip.pre_fader.processors.iter())
+                            .find(|instance| instance.id == *processor_id)
+                            .context("dirty restart lost its authored processor")?;
+                        anyhow::ensure!(
+                            instance.opaque_state.as_ref().map(AsRef::as_ref)
+                                == Some(expected.as_slice()),
+                            "dirty restart did not write the expected state to its authored processor"
+                        );
+                        state_publication_generation = Some(claim.generation().get());
+                    } else {
+                        reprepare.verifier.validate(&reprepare.resumed)?;
+                    }
+                    Some(reprepare.generations)
+                } else {
+                    startup_generations
+                };
                 anyhow::ensure!(
                     state.playback_clock_master()
                         == Some(mondrian_playback::ClockMaster::AudioDevice),
@@ -5201,16 +5949,20 @@ fn run_cpal_av_external_smoke(
                 }
                 state.pause()?;
                 let coordinator_timing = realtime.finish_realtime()?;
+                after_playback(state, &root_dir)?;
                 Ok(serde_json::json!({
                     "scenario": scenario,
                     "audio_recovery": recovery,
+                    "native_reprepare_generations": native_reprepare,
+                    "prior_note_callback_sample": prior_note_callback_sample,
+                    "state_publication_generation": state_publication_generation,
                     "video_source": video_source,
                     "gpu_execution": gpu_summary,
                     "preview_diagnostics": realtime.preview()?.diagnostics(),
                     "stream_generation": stream_generation,
                     "active_callback_consumed_frames": output.active_callback_consumed_frames,
                     "callback_count": output.callback_count,
-                    "underrun_frames": output.underrun_frames,
+                    "underrun_frames": output.underrun_frames(),
                     "gpu_output_observations": gpu_summary.published_output_observations,
                     "gpu_presented_demand_completions": gpu_summary.presented_demand_completions,
                     "gpu_presented_unique_frame_completions":
@@ -5314,8 +6066,13 @@ fn run_professional_cpal_av_probe(
     frame_count: usize,
     sequence_frame_count: usize,
 ) -> anyhow::Result<()> {
-    let state =
-        build_professional_cpal_av_state(root_dir, media_path, media_info, sequence_frame_count)?;
+    let state = build_professional_cpal_av_state(
+        root_dir,
+        media_path,
+        media_info,
+        sequence_frame_count,
+        None,
+    )?;
     let ((report, coordinator_timing), closure) = run_with_realtime_perf_gpu_factory(
         state,
         HeadlessViewerGpuAdapter::new,
@@ -5842,6 +6599,7 @@ fn build_professional_cpal_av_state(
     media_path: &Path,
     media_info: MediaInfo,
     frame_count: usize,
+    native: Option<NativeCpalSmokeProcessor>,
 ) -> anyhow::Result<AppState> {
     let library = AssetLibrary::open(root_dir.join("library"))?;
     let video_extent = media_info
@@ -5874,21 +6632,100 @@ fn build_professional_cpal_av_state(
         )?)?;
     }
     let audio_track_id = sequence.audio_tracks[0].id;
-    sequence.add_media_audio_clip(
-        audio_track_id,
-        Clip::new(media_asset_id, TimelineTime::ZERO, duration)?,
-        AudioSourceComponentId::primary(),
-    )?;
+    if native.as_ref().is_none_or(|processor| processor.note.is_none()) {
+        sequence.add_media_audio_clip(
+            audio_track_id,
+            Clip::new(media_asset_id, TimelineTime::ZERO, duration)?,
+            AudioSourceComponentId::primary(),
+        )?;
+    }
     sequence.playhead = TimelineTime::ZERO;
     sequence.mark_out(duration);
     let sequence_id = sequence.id;
-    let mut state = AppState::new();
+    let mut state = if let Some(NativeCpalSmokeProcessor { instance, resolver, note, .. }) = native
+    {
+        let strip = &mut sequence.audio_program.outputs[0].strip;
+        // Keep the fixture's output marker quiet on the developer's device.
+        strip.fader_db = -72.0;
+        if let Some(note) = note {
+            wire_cpal_note(&mut sequence, audio_track_id, instance, note)?;
+        } else {
+            strip.pre_fader.processors.push(instance);
+        }
+        AppState::with_audio_processor_resolver(resolver)
+    } else {
+        AppState::new()
+    };
     state.test_set_asset_library(Some(library));
     state.test_set_active_sequence(sequence_id);
     state.test_set_default_sequence(sequence_id);
     state.test_set_sequences(vec![sequence.clone()]);
     state.test_set_sequence(Some(sequence));
     Ok(state)
+}
+
+fn wire_cpal_note(
+    sequence: &mut Sequence,
+    track_id: mondrian_core::TrackId,
+    instance: mondrian_timeline::audio::AudioProcessorInstance,
+    note: NativeCpalNote,
+) -> anyhow::Result<()> {
+    use mondrian_core::{
+        AudioChannelLayout, AudioNoteId, AudioNoteLaneId, AuthoringList, MusicalTimeReference,
+    };
+    use mondrian_timeline::audio::{
+        AudioNote, AudioNoteLane, AudioNoteTarget, AudioRoute, AudioRouteDestination,
+        AudioRouteSource,
+    };
+    let processor_id = instance.id;
+    sequence.settings.audio_sample_rate = 48_000;
+    sequence.settings.audio_channel_layout = AudioChannelLayout::Mono;
+    let program = &mut sequence.audio_program;
+    program
+        .track_channels
+        .get_mut(&track_id)
+        .context("CPAL Note track missing")?
+        .strip
+        .pre_fader
+        .processors
+        .push(instance);
+    program.set_constant_musical_time_reference(Some(MusicalTimeReference::new(
+        TimelineTime::ZERO,
+        TimelineTime::new(1, 2)?,
+    )?));
+    program.note_lanes.push(AudioNoteLane {
+        schema_version: 1,
+        id: AudioNoteLaneId::new(),
+        target: AudioNoteTarget {
+            track_id,
+            processor_id,
+            input_port_key: note.port_key,
+        },
+        notes: AuthoringList::from(vec![AudioNote {
+            id: AudioNoteId::new(),
+            start: note.start,
+            end: note.end,
+            channel: 0,
+            key: 60,
+            on_velocity: 0.75,
+            off_velocity: 0.25,
+            initial_pressure: None,
+            pressure_points: None,
+            initial_tuning: None,
+            parameter_modulations: None,
+            tuning_points: None,
+        }]),
+    });
+    let output = program.outputs[0].id;
+    program.routes.clear();
+    program.routes.push(AudioRoute::new(
+        AudioRouteSource::ProcessorOutput {
+            processor_id,
+            port: mondrian_timeline::AudioProcessorOutputPort::Main,
+        },
+        AudioRouteDestination::Output(output),
+    ));
+    Ok(())
 }
 
 #[test]
@@ -8647,13 +9484,16 @@ fn adaptive_scaling_validation_uses_observed_scale_transitions_and_separate_gpu_
 #[test]
 fn submitted_current_frame_can_fill_the_bounded_successor_slot() {
     assert!(headless_candidate_may_prepare_successor(
-        HeadlessGpuCandidateStatus::Ready
+        HeadlessGpuCandidateStatus::Ready,
+        || false,
     ));
     assert!(headless_candidate_may_prepare_successor(
-        HeadlessGpuCandidateStatus::QueuedReady
+        HeadlessGpuCandidateStatus::QueuedReady,
+        || false,
     ));
     assert!(headless_candidate_may_prepare_successor(
-        HeadlessGpuCandidateStatus::InFlight
+        HeadlessGpuCandidateStatus::InFlight,
+        || false,
     ));
     for status in [
         HeadlessGpuCandidateStatus::Loading,
@@ -8662,10 +9502,18 @@ fn submitted_current_frame_can_fill_the_bounded_successor_slot() {
         HeadlessGpuCandidateStatus::Unavailable,
     ] {
         assert!(
-            !headless_candidate_may_prepare_successor(status),
+            !headless_candidate_may_prepare_successor(status, || false),
             "{status:?} has no submitted current-frame owner for bounded successor work"
         );
     }
+    assert!(headless_candidate_may_prepare_successor(
+        HeadlessGpuCandidateStatus::DroppedLate,
+        || true,
+    ));
+    assert!(!headless_candidate_may_prepare_successor(
+        HeadlessGpuCandidateStatus::Unavailable,
+        || true,
+    ));
 }
 
 #[test]

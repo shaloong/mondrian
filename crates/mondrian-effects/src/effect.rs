@@ -15,12 +15,14 @@ use crate::{
 use mondrian_core::NormalizedCurvePoint;
 use mondrian_core::{
     automation::{
-        AnimatablePropertyUiMetadata, NormalizedCurve, ParameterCacheImpact, ParameterEnumOption,
-        ParameterInvalidValuePolicy, ParameterNumericContract, ParameterNumericRange,
-        ParameterResourceReference, ParameterUnit, PropertyBag, PropertyDescriptor, PropertyValue,
+        AnimatablePropertyUiMetadata, AnimatedProperty, AnimationChannelValue, NormalizedCurve,
+        ParameterCacheImpact, ParameterEnumOption, ParameterInvalidValuePolicy,
+        ParameterNumericContract, ParameterNumericRange, ParameterResourceReference, ParameterUnit,
+        PropertyBag, PropertyDescriptor, PropertyValue,
     },
     types::{Color, ColorSpace, EffectId, WorkingColorSpace},
-    FrameRounding, ParameterId, Rational, SampleAspectRatio, TimelineTime, TimelineTimeRange,
+    FrameRounding, ParameterBytes, ParameterId, Rational, SampleAspectRatio, TimelineTime,
+    TimelineTimeRange,
 };
 // Re-export effect data types from mondrian-core.
 pub use mondrian_core::effect_data::{namespaced_effect_path, EffectNode, EffectType};
@@ -32,7 +34,7 @@ const OPAQUE_EFFECT_EVALUATOR_BASE_CHARGE_BYTES: usize = 512;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     panic::{catch_unwind, AssertUnwindSafe},
     path::PathBuf,
     sync::{
@@ -125,7 +127,7 @@ impl TryFrom<EffectProjectGeometryWire> for EffectProjectGeometry {
 }
 
 /// Exact sequence facts needed by effects that execute in a frame-based ABI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EffectFrameContext {
     frame_rate: Rational,
     project_geometry: EffectProjectGeometry,
@@ -204,7 +206,8 @@ impl EffectFrameContext {
 
     /// Lower an exact owner time to the OpenFX-style double frame coordinate.
     pub fn frame_coordinate(self, time: TimelineTime) -> f64 {
-        time.to_f64() * self.frame_rate.to_f64()
+        time.to_frame_coordinate(self.frame_rate)
+            .expect("EffectFrameContext validates its immutable frame rate on construction")
     }
 }
 
@@ -236,6 +239,13 @@ pub enum EffectResourceRecovery {
 /// error, disable or repair the effect explicitly, or abort export.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum EffectGraphBuildError {
+    /// An external Transition cannot be compiled for its actual author identity.
+    #[error("video Transition {transition_id} definition `{definition_key}`: {reason}")]
+    VideoTransitionDefinition {
+        definition_key: String,
+        transition_id: mondrian_core::VideoTransitionId,
+        reason: String,
+    },
     /// The project references an effect key that has no registered definition.
     #[error("effect `{effect_key}` ({effect_id}) has no registered definition")]
     DefinitionUnavailable {
@@ -372,6 +382,13 @@ pub type EffectRenderParamsBuilder = Arc<
 pub type EffectCacheKeyBuilder =
     Arc<dyn Fn(&EffectNode, EffectEvalContext) -> Option<String> + Send + Sync>;
 
+mod transition_definition;
+pub use transition_definition::{
+    instantiate_video_transition_definition, prepare_video_transition_evaluator,
+    video_transition_library_definitions, EffectTransitionEvalContext,
+    EffectTransitionRenderParamsBuilder, PreparedVideoTransitionEvaluator,
+};
+
 /// One immutable dependency retained by a prepared effect evaluator.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum EffectResourceDependency {
@@ -399,6 +416,7 @@ pub struct PreparedEffectEvaluator {
     evaluator: EffectGraphBuilder,
     dependencies: Vec<EffectResourceDependency>,
     retained_resource_bytes: usize,
+    named_image_inputs: Option<Arc<crate::EffectProcessorNamedInputBinding>>,
 }
 
 impl PreparedEffectEvaluator {
@@ -408,6 +426,7 @@ impl PreparedEffectEvaluator {
             evaluator,
             dependencies: Vec::new(),
             retained_resource_bytes: 0,
+            named_image_inputs: None,
         }
     }
 
@@ -431,6 +450,10 @@ impl PreparedEffectEvaluator {
         &self.evaluator
     }
 
+    pub(crate) fn named_image_inputs(&self) -> Option<&crate::EffectProcessorNamedInputBinding> {
+        self.named_image_inputs.as_deref()
+    }
+
     pub(crate) fn dependencies(&self) -> &[EffectResourceDependency] {
         &self.dependencies
     }
@@ -450,6 +473,10 @@ impl PreparedEffectEvaluator {
                     .fold(0_usize, usize::saturating_add),
             )
             .saturating_add(self.retained_resource_bytes)
+            .saturating_add(self.named_image_inputs.as_ref().map_or(0, |_| {
+                std::mem::size_of::<crate::EffectProcessorNamedInputBinding>()
+                    .saturating_add(2 * std::mem::size_of::<usize>())
+            }))
     }
 }
 
@@ -468,11 +495,23 @@ fn effect_resource_dependency_retained_bytes(dependency: &EffectResourceDependen
 #[derive(Clone, Copy)]
 pub struct EffectPreparationContext<'a> {
     lut_cache: &'a LutPreparationCache,
+    image_inputs: &'a [PreparedEffectImageInputs],
 }
 
 impl<'a> EffectPreparationContext<'a> {
-    pub(crate) const fn new(lut_cache: &'a LutPreparationCache) -> Self {
-        Self { lut_cache }
+    pub const fn new(lut_cache: &'a LutPreparationCache) -> Self {
+        Self { lut_cache, image_inputs: &[] }
+    }
+
+    /// Borrow compiler-selected factory metadata for this preparation only.
+    /// Returned evaluators retain immutable selections, never this context.
+    pub const fn with_image_inputs(mut self, inputs: &'a [PreparedEffectImageInputs]) -> Self {
+        self.image_inputs = inputs;
+        self
+    }
+
+    pub(crate) const fn image_inputs(self) -> &'a [PreparedEffectImageInputs] {
+        self.image_inputs
     }
 
     /// Prepare one external `.cube` LUT through the caller-owned bounded cache.
@@ -915,6 +954,137 @@ impl std::fmt::Debug for EffectRenderOp {
     }
 }
 
+pub(crate) type EffectBinaryParameters = BTreeMap<ParameterId, EffectBinaryParameter>;
+
+#[derive(Clone)]
+pub(crate) struct EffectBinaryParameter {
+    pub(crate) value: ParameterBytes,
+    pub(crate) curve: Option<Arc<EffectBinaryCurve>>,
+}
+
+/// Immutable snapshot of an enabled, exact-hold Bytes curve.
+#[derive(Debug)]
+pub struct EffectBinaryCurve {
+    property: AnimatedProperty,
+    digest: [u8; 32],
+    payload_bytes: usize,
+}
+
+impl EffectBinaryCurve {
+    /// Capture an enabled animated Bytes property, preserving its immutable keys.
+    pub fn from_property(property: &AnimatedProperty) -> Option<Self> {
+        if !matches!(property.static_value(), PropertyValue::Bytes(_)) || !property.is_enabled() {
+            return None;
+        }
+        let [channel] = property.channels() else {
+            return None;
+        };
+        let keys = channel.keyframes();
+        if keys.is_empty()
+            || keys.iter().any(|key| !matches!(key.value, AnimationChannelValue::Bytes(_)))
+        {
+            return None;
+        }
+        let mut curve = Self {
+            property: property.clone(),
+            digest: [0; 32],
+            payload_bytes: 0,
+        };
+        curve.payload_bytes = curve.keys().fold(0_usize, |bytes, (_, key)| {
+            bytes.saturating_add(key.as_slice().len())
+        });
+        curve.digest =
+            Self::content_digest(curve.keys().map(|(time, value)| (time, value.sha256())));
+        Some(curve)
+    }
+
+    /// Exact author times and opaque payloads, in increasing time order.
+    pub fn keys(&self) -> impl ExactSizeIterator<Item = (TimelineTime, &ParameterBytes)> {
+        self.property.channels()[0].keyframes().iter().map(|key| {
+            let AnimationChannelValue::Bytes(value) = &key.value else {
+                unreachable!("a validated binary channel contains only Bytes keys");
+            };
+            (key.time, value)
+        })
+    }
+
+    /// Total opaque key payload size before transport.
+    pub fn payload_bytes(&self) -> usize {
+        self.payload_bytes
+    }
+
+    /// Content identity independent of allocations and the sampled frame.
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    /// Shared identity algorithm for an ordered, validated key list.
+    pub fn content_digest(keys: impl IntoIterator<Item = (TimelineTime, [u8; 32])>) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        digest.update(b"mondrian-held-binary-curve-v1");
+        for (time, payload_digest) in keys {
+            digest.update(time.numerator().to_le_bytes());
+            digest.update(time.denominator().to_le_bytes());
+            digest.update(payload_digest);
+        }
+        digest.finalize().into()
+    }
+}
+
+impl PartialEq for EffectBinaryCurve {
+    fn eq(&self, other: &Self) -> bool {
+        self.digest == other.digest
+    }
+}
+
+fn binary_value_at(property: &AnimatedProperty, time: TimelineTime) -> ParameterBytes {
+    let PropertyValue::Bytes(value) = property.evaluate(time) else {
+        unreachable!("a validated binary property always evaluates to Bytes");
+    };
+    value
+}
+
+/// Bind each binary parameter's immutable author state once for a prepared program.
+pub(crate) fn bind_binary_parameters(
+    properties: &PropertyBag,
+) -> Option<Arc<EffectBinaryParameters>> {
+    let values = properties
+        .iter()
+        .filter_map(|(_, property)| {
+            if !matches!(property.static_value(), PropertyValue::Bytes(_)) {
+                return None;
+            }
+            let curve = EffectBinaryCurve::from_property(property).map(Arc::new);
+            Some((
+                property.descriptor.parameter_id().clone(),
+                EffectBinaryParameter {
+                    value: binary_value_at(property, TimelineTime::ZERO),
+                    curve,
+                },
+            ))
+        })
+        .collect::<EffectBinaryParameters>();
+    (!values.is_empty()).then(|| Arc::new(values))
+}
+
+/// Replace only the sampled values, keeping the prepared curve and its identity.
+pub(crate) fn sample_binary_parameters(
+    prepared: Option<&EffectBinaryParameters>,
+    time: TimelineTime,
+) -> Option<Arc<EffectBinaryParameters>> {
+    let prepared = prepared?;
+    if time == TimelineTime::ZERO || !prepared.values().any(|parameter| parameter.curve.is_some()) {
+        return None;
+    }
+    let mut sampled = prepared.clone();
+    for parameter in sampled.values_mut() {
+        if let Some(curve) = &parameter.curve {
+            parameter.value = binary_value_at(&curve.property, time);
+        }
+    }
+    Some(Arc::new(sampled))
+}
+
 /// Immutable in-process processor implementation retained by executable IR.
 #[derive(Clone)]
 pub struct CustomEffectProcessorBinding {
@@ -922,11 +1092,17 @@ pub struct CustomEffectProcessorBinding {
     input_role: crate::EffectFloatProcessorInputRole,
     image_scale_requirement: crate::EffectImageScaleRequirement,
     requires_input_service: bool,
+    supports_image_layout: bool,
+    supports_image_output: bool,
+    supports_interactive_preview: bool,
+    permits_independent_cpu_owners: bool,
     revision: u64,
     processor: CustomEffectProcessor,
     runtime_owner: Option<CustomEffectRuntimeOwner>,
-    occurrence_id: Option<EffectId>,
+    occurrence_id: Option<crate::EffectProcessorOccurrenceId>,
+    named_inputs: Option<crate::EffectProcessorNamedInputBinding>,
     project_geometry: Option<EffectProjectGeometry>,
+    binary_parameters: Option<Arc<EffectBinaryParameters>>,
 }
 
 #[derive(Clone)]
@@ -946,17 +1122,28 @@ struct CustomEffectRuntimeOwner {
 }
 
 impl CustomEffectProcessorBinding {
+    /// Whether the retained provider supports simultaneous CPU frame owners.
+    pub const fn permits_independent_cpu_owners(&self) -> bool {
+        self.permits_independent_cpu_owners
+    }
+
     pub(crate) fn new(processor: CustomEffectRenderProcessor) -> Self {
         Self {
             alpha_contract: crate::EffectAlphaContract::COVERAGE_OPERATION,
             input_role: crate::EffectFloatProcessorInputRole::SingleImage,
             image_scale_requirement: crate::EffectImageScaleRequirement::Any,
             requires_input_service: false,
+            supports_image_layout: false,
+            supports_image_output: false,
+            supports_interactive_preview: false,
+            permits_independent_cpu_owners: false,
             revision: NEXT_CUSTOM_PROCESSOR_REVISION.fetch_add(1, Ordering::AcqRel),
             processor: CustomEffectProcessor::Rgba8(processor),
             runtime_owner: None,
             occurrence_id: None,
+            named_inputs: None,
             project_geometry: None,
+            binary_parameters: None,
         }
     }
 
@@ -966,11 +1153,17 @@ impl CustomEffectProcessorBinding {
             input_role: crate::EffectFloatProcessorInputRole::SingleImage,
             image_scale_requirement: crate::EffectImageScaleRequirement::Any,
             requires_input_service: false,
+            supports_image_layout: false,
+            supports_image_output: false,
+            supports_interactive_preview: false,
+            permits_independent_cpu_owners: false,
             revision: NEXT_CUSTOM_PROCESSOR_REVISION.fetch_add(1, Ordering::AcqRel),
             processor: CustomEffectProcessor::Float32(processor),
             runtime_owner: None,
             occurrence_id: None,
+            named_inputs: None,
             project_geometry: None,
+            binary_parameters: None,
         }
     }
 
@@ -999,6 +1192,20 @@ impl CustomEffectProcessorBinding {
         self.requires_input_service
     }
 
+    /// Frozen optional allocation-query capability; this does not grant execution.
+    pub const fn supports_image_layout(&self) -> bool {
+        self.supports_image_layout
+    }
+
+    /// Frozen complete-image output capability, separate from layout queries.
+    pub const fn supports_image_output(&self) -> bool {
+        self.supports_image_output
+    }
+
+    pub(crate) const fn supports_interactive_preview(&self) -> bool {
+        self.supports_interactive_preview
+    }
+
     pub(crate) fn rgba8_processor(&self) -> Option<&CustomEffectRenderProcessor> {
         match &self.processor {
             CustomEffectProcessor::Rgba8(processor) => Some(processor),
@@ -1015,7 +1222,88 @@ impl CustomEffectProcessorBinding {
 
     /// Author identity of the exact compiled occurrence, when compiler-bound.
     pub const fn occurrence_id(&self) -> Option<EffectId> {
+        match self.occurrence_id {
+            Some(crate::EffectProcessorOccurrenceId::Effect(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Actual author family retained by a compiled provider. A Transition never
+    /// acquires an invented EffectId or a Clip Definition stage.
+    pub const fn author_occurrence_id(&self) -> Option<crate::EffectProcessorOccurrenceId> {
         self.occurrence_id
+    }
+
+    pub fn named_inputs(&self) -> Option<&crate::EffectProcessorNamedInputBinding> {
+        self.named_inputs.as_ref()
+    }
+
+    /// Freeze a host compiler's named-image recipe. This is an executable
+    /// binding, not author state, a registry or a native instance. The original
+    /// host source service must additionally validate the binding's compiler
+    /// origin and frame scope before resolving any of its slots.
+    /// As with standalone IR, this constructor has no registered extension fault
+    /// policy. A Product definition compiler must retain that original policy.
+    pub fn bind_named_float_factory(
+        factory: Arc<dyn crate::EffectFloatProcessorFactory>,
+        occurrence: crate::EffectProcessorOccurrenceId,
+        clock: crate::EffectProcessorInputClock,
+        project_geometry: Option<EffectProjectGeometry>,
+    ) -> Result<Self, EffectGraphBuildError> {
+        Self::bind_named_float_factory_with_revision(
+            factory,
+            NEXT_CUSTOM_PROCESSOR_REVISION.fetch_add(1, Ordering::AcqRel),
+            occurrence,
+            clock,
+            project_geometry,
+        )
+    }
+
+    fn bind_named_float_factory_with_revision(
+        factory: Arc<dyn crate::EffectFloatProcessorFactory>,
+        revision: u64,
+        occurrence: crate::EffectProcessorOccurrenceId,
+        clock: crate::EffectProcessorInputClock,
+        project_geometry: Option<EffectProjectGeometry>,
+    ) -> Result<Self, EffectGraphBuildError> {
+        let crate::EffectFloatProcessorInputRole::NamedImages(slots) = factory.input_role() else {
+            return Err(EffectGraphBuildError::InvalidExecutionContract {
+                reason: "named binding requires an explicit named-image provider role".into(),
+            });
+        };
+        let alpha_contract = factory.alpha_contract();
+        if factory.occurrence_kind() != occurrence.kind()
+            || !factory.requires_input_service()
+            || !alpha_contract.is_valid_named()
+            || (occurrence.kind() == crate::EffectProcessorOccurrenceKind::VideoTransition
+                && clock != crate::EffectProcessorInputClock::Sequence)
+        {
+            return Err(EffectGraphBuildError::InvalidExecutionContract {
+                reason: "named provider family, clock or explicit image contract is invalid".into(),
+            });
+        }
+        Ok(Self {
+            alpha_contract,
+            input_role: crate::EffectFloatProcessorInputRole::NamedImages(slots),
+            image_scale_requirement: factory.image_scale_requirement(),
+            requires_input_service: true,
+            supports_image_layout: factory.supports_image_layout(),
+            supports_image_output: factory.supports_image_output(),
+            supports_interactive_preview: factory.supports_interactive_preview(),
+            permits_independent_cpu_owners: factory.permits_independent_cpu_owners(),
+            revision,
+            processor: CustomEffectProcessor::Float32Factory(factory),
+            runtime_owner: None,
+            occurrence_id: Some(occurrence),
+            named_inputs: Some(crate::EffectProcessorNamedInputBinding::new(
+                occurrence,
+                slots,
+                clock,
+                alpha_contract.inputs(),
+            )),
+            project_geometry,
+            binary_parameters: None,
+        })
     }
 
     /// Compiler-bound owner coordinates; absent for standalone literal effects.
@@ -1034,10 +1322,52 @@ impl CustomEffectProcessorBinding {
     /// A provider cannot change any declaration after its binding is frozen.
     pub(crate) fn factory_contract_matches(&self) -> bool {
         self.float32_factory().is_none_or(|factory| {
-            factory.input_role() == self.input_role
+            factory.occurrence_kind()
+                == self
+                    .occurrence_id
+                    .map_or(crate::EffectProcessorOccurrenceKind::Effect, |id| id.kind())
+                && factory.input_role() == self.input_role
                 && factory.alpha_contract() == self.alpha_contract
                 && factory.image_scale_requirement() == self.image_scale_requirement
                 && factory.requires_input_service() == self.requires_input_service
+                && factory.supports_image_layout() == self.supports_image_layout
+                && factory.supports_image_output() == self.supports_image_output
+                && factory.supports_interactive_preview() == self.supports_interactive_preview
+                && factory.permits_independent_cpu_owners() == self.permits_independent_cpu_owners
+        })
+    }
+
+    /// Complete image producers have no eager graph input. Named producers
+    /// additionally require the real compiler's slot/occurrence proof; a
+    /// factory's arity declaration alone never grants input-service access.
+    pub(crate) fn image_source_contract(&self) -> Option<crate::EffectAlphaContract> {
+        if self.float32_factory().is_none() || !self.factory_contract_matches() {
+            return None;
+        }
+        let valid = match self.input_role {
+            crate::EffectFloatProcessorInputRole::NoImage => {
+                self.named_inputs.is_none() && self.alpha_contract.is_valid_source()
+            }
+            crate::EffectFloatProcessorInputRole::NamedImages(_) => {
+                // Clip graphs carry Effect occurrences. VideoTransition keeps
+                // its separate original two-endpoint execution contract.
+                self.occurrence_id().is_some() && self.checked_named_inputs().is_some()
+            }
+            crate::EffectFloatProcessorInputRole::SingleImage => false,
+        };
+        valid.then_some(self.alpha_contract)
+    }
+
+    pub(crate) fn checked_named_inputs(&self) -> Option<&crate::EffectProcessorNamedInputBinding> {
+        let crate::EffectFloatProcessorInputRole::NamedImages(slots) = self.input_role else {
+            return None;
+        };
+        self.named_inputs.as_ref().filter(|input| {
+            self.requires_input_service
+                && self.alpha_contract.is_valid_named()
+                && self.author_occurrence_id() == Some(input.occurrence_id())
+                && slots == input.slot_count()
+                && self.alpha_contract.inputs() == input.alpha_formats()
         })
     }
 
@@ -1067,16 +1397,56 @@ impl CustomEffectProcessorBinding {
             input_role: self.input_role,
             image_scale_requirement: self.image_scale_requirement,
             requires_input_service: self.requires_input_service,
+            supports_image_layout: self.supports_image_layout,
+            supports_image_output: self.supports_image_output,
+            supports_interactive_preview: self.supports_interactive_preview,
+            permits_independent_cpu_owners: self.permits_independent_cpu_owners,
             revision: self.revision,
             processor: self.processor.clone(),
-            occurrence_id: Some(occurrence_id),
+            occurrence_id: Some(occurrence_id.into()),
+            named_inputs: self.named_inputs.clone(),
             project_geometry,
+            binary_parameters: self.binary_parameters.clone(),
             runtime_owner: contract.cloned().map(|contract| CustomEffectRuntimeOwner {
                 effect_key: effect_key.to_owned(),
                 definition_registry_revision,
                 contract,
             }),
         }
+    }
+
+    pub(crate) fn with_binary_parameters(
+        mut self,
+        values: Option<Arc<EffectBinaryParameters>>,
+    ) -> Self {
+        self.binary_parameters = values;
+        self
+    }
+
+    pub(crate) fn binary_parameters(&self) -> Option<&EffectBinaryParameters> {
+        self.binary_parameters.as_deref()
+    }
+
+    pub(crate) fn binary_parameters_retained_bytes(&self) -> usize {
+        self.binary_parameters.as_ref().map_or(0, |values| {
+            values.iter().fold(0_usize, |total, (id, parameter)| {
+                let payload = parameter.curve.as_ref().map_or_else(
+                    || parameter.value.as_slice().len(),
+                    |curve| {
+                        let mut owner = mondrian_core::AuthoringFootprintCollector::new();
+                        owner.collect(&curve.property).map_or(usize::MAX, |()| {
+                            usize::try_from(owner.finish().total_bytes())
+                                .unwrap_or(usize::MAX)
+                                .saturating_add(std::mem::size_of::<EffectBinaryCurve>())
+                        })
+                    },
+                );
+                total
+                    .saturating_add(std::mem::size_of::<(ParameterId, EffectBinaryParameter)>())
+                    .saturating_add(id.as_str().len())
+                    .saturating_add(payload)
+            })
+        })
     }
 
     pub(crate) fn record_runtime_failure(&self, reason: impl Into<String>) {
@@ -1144,7 +1514,8 @@ impl EffectRenderOp {
                 saturation,
                 working_color_space,
             } => {
-                0u8.hash(state);
+                // Tag 0 included lossy neutral contrast and saturation round trips.
+                21u8.hash(state);
                 exposure.to_bits().hash(state);
                 contrast.to_bits().hash(state);
                 saturation.to_bits().hash(state);
@@ -1287,6 +1658,19 @@ impl EffectRenderOp {
                 // Omitting `params` here would let animated values reuse a
                 // compiled graph containing an earlier frame's payload.
                 hash_json_value(params, state);
+                if let Some(values) =
+                    processor.as_ref().and_then(|binding| binding.binary_parameters())
+                {
+                    // The following cache-key tag is 0 or 1. A distinct tag
+                    // keeps the ordinary parameter signature unchanged.
+                    2u8.hash(state);
+                    values.len().hash(state);
+                    for (id, parameter) in values {
+                        id.hash(state);
+                        parameter.value.sha256().hash(state);
+                        parameter.curve.as_ref().map(|curve| curve.digest).hash(state);
+                    }
+                }
                 if let Some(cache_key) = cache_key {
                     1u8.hash(state);
                     cache_key.hash(state);
@@ -1378,10 +1762,57 @@ fn hash_json_value<H: std::hash::Hasher>(value: &serde_json::Value, state: &mut 
     }
 }
 
+#[path = "image_input_preparation.rs"]
+mod image_input_preparation;
+pub use image_input_preparation::{
+    EffectImageInputDeclaration, EffectImageInputFactoryPreparer, EffectImageInputNominalRange,
+    EffectImageInputPort, EffectImageInputRenderParamsBuilder, PreparedEffectImageInputs,
+};
+
 #[derive(Clone)]
 enum EffectEvaluatorFactory {
-    Frame(EffectGraphBuilder),
+    Frame {
+        build: EffectGraphBuilder,
+        complete_image_processor: bool,
+    },
     Prepared(EffectGraphPreparer),
+    ImageInputs(Arc<image_input_preparation::ImageInputFactory>),
+    Transition(transition_definition::TransitionFactory),
+}
+
+/// A momentary command declared by an effect on its user interface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectButtonDescription {
+    /// Stable command name within this effect definition.
+    pub name: String,
+    /// User-visible caption.
+    pub label: String,
+    /// Whether the definition enables the command.
+    pub enabled: bool,
+}
+
+/// One row in a definition-owned, depth-first Inspector layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectInspectorEntry {
+    pub depth: usize,
+    pub item: EffectInspectorItem,
+}
+
+/// Layout references the original author controls and carries no parameter values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffectInspectorItem {
+    Group(EffectInspectorGroup),
+    Parameter(ParameterId),
+    Button(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectInspectorGroup {
+    pub id: String,
+    pub label: String,
+    pub initially_open: bool,
+    pub secret: bool,
+    pub enabled: bool,
 }
 
 #[derive(Clone)]
@@ -1390,6 +1821,9 @@ pub struct EffectDefinition {
     display_name: String,
     category_path: Vec<String>,
     default_properties: PropertyBag,
+    buttons: Vec<EffectButtonDescription>,
+    inspector_layout: Option<Arc<[EffectInspectorEntry]>>,
+    timeline_marker_parameters: Vec<(String, bool)>,
     project_property_initializer: Option<crate::EffectProjectPropertyInitializer>,
     project_property_initializer_retained_bytes: usize,
     evaluator_factory: Option<EffectEvaluatorFactory>,
@@ -1422,6 +1856,9 @@ pub enum EffectDefinitionError {
         first_address: String,
         second_address: String,
     },
+    /// Ruler markers must refer to a unique scalar frame parameter.
+    #[error("effect `{effect_key}` has an invalid ruler marker parameter `{path}`")]
+    InvalidTimelineMarkerParameter { effect_key: String, path: String },
     /// The typed execution contract is internally inconsistent.
     #[error("effect `{effect_key}` has an invalid execution contract: {reason}")]
     InvalidExecutionContract { effect_key: String, reason: String },
@@ -1465,6 +1902,9 @@ impl EffectDefinition {
             display_name: display_name.into(),
             category_path: Vec::new(),
             default_properties,
+            buttons: Vec::new(),
+            inspector_layout: None,
+            timeline_marker_parameters: Vec::new(),
             project_property_initializer: None,
             project_property_initializer_retained_bytes: 0,
             evaluator_factory: None,
@@ -1533,18 +1973,40 @@ impl EffectDefinition {
         Ok(std::borrow::Cow::Owned(properties))
     }
 
+    /// Materialize defaults and their project binding with fresh author identities.
+    /// The caller still selects and admits the appropriate author family.
+    pub fn instantiate_author_state(
+        &self,
+        geometry: Option<EffectProjectGeometry>,
+    ) -> Result<(PropertyBag, serde_json::Value), EffectDefinitionError> {
+        let mut properties = self.resolved_properties(geometry)?.into_owned();
+        properties.fork_author_identities();
+        let params = if self.project_property_initializer.is_some() {
+            crate::project_properties::encode_binding(geometry.ok_or_else(|| {
+                EffectDefinitionError::ProjectGeometryRequired { effect_key: self.key.clone() }
+            })?)
+            .map_err(|reason| EffectDefinitionError::InvalidProjectProperties {
+                effect_key: self.key.clone(),
+                reason,
+            })?
+        } else {
+            serde_json::json!({})
+        };
+        Ok((properties, params))
+    }
+
     pub(crate) fn project_geometry_for_instance(
         &self,
-        effect: &EffectNode,
+        params: &serde_json::Value,
         current: Option<EffectProjectGeometry>,
     ) -> Result<Option<EffectProjectGeometry>, String> {
         if self.project_property_initializer.is_none() {
-            if crate::project_properties::has_binding(&effect.params) {
+            if crate::project_properties::has_binding(params) {
                 return Err("definition no longer declares project-dependent defaults".into());
             }
             return Ok(None);
         }
-        let bound = crate::project_properties::decode_binding(&effect.params)?;
+        let bound = crate::project_properties::decode_binding(params)?;
         if current != Some(bound) {
             return Err("effect defaults require the original owner project geometry".into());
         }
@@ -1552,13 +2014,19 @@ impl EffectDefinition {
     }
 
     pub fn with_graph_builder(mut self, graph_builder: EffectGraphBuilder) -> Self {
-        self.evaluator_factory = Some(EffectEvaluatorFactory::Frame(graph_builder));
+        self.evaluator_factory = Some(EffectEvaluatorFactory::Frame {
+            build: graph_builder,
+            complete_image_processor: false,
+        });
         self.execution_contract.topology = EffectGraphTopology::LinearChain;
         self
     }
 
     pub fn with_branching_graph_builder(mut self, graph_builder: EffectGraphBuilder) -> Self {
-        self.evaluator_factory = Some(EffectEvaluatorFactory::Frame(graph_builder));
+        self.evaluator_factory = Some(EffectEvaluatorFactory::Frame {
+            build: graph_builder,
+            complete_image_processor: false,
+        });
         self.execution_contract.topology = EffectGraphTopology::GeneralDag;
         self
     }
@@ -1638,10 +2106,16 @@ impl EffectDefinition {
                 input_role: factory.input_role(),
                 image_scale_requirement: factory.image_scale_requirement(),
                 requires_input_service: factory.requires_input_service(),
+                supports_image_layout: factory.supports_image_layout(),
+                supports_image_output: factory.supports_image_output(),
+                supports_interactive_preview: factory.supports_interactive_preview(),
+                permits_independent_cpu_owners: factory.permits_independent_cpu_owners(),
                 processor: CustomEffectProcessor::Float32Factory(factory),
                 runtime_owner: None,
                 occurrence_id: None,
+                named_inputs: None,
                 project_geometry: None,
+                binary_parameters: None,
             },
         )
     }
@@ -1655,35 +2129,80 @@ impl EffectDefinition {
     ) -> Self {
         let effect_key = self.key.clone();
         let role = processor.input_role();
-        self.evaluator_factory = Some(EffectEvaluatorFactory::Frame(Arc::new(
-            move |effect, context, graph| {
-                if let Some(params) = params_builder(effect, context)? {
-                    let cache_key =
-                        cache_key_builder.as_ref().and_then(|builder| builder(effect, context));
-                    let op = EffectRenderOp::Custom {
-                        key: effect_key.clone(),
-                        params,
-                        cache_key,
-                        cache_policy,
-                        processor: Some(processor.clone()),
-                    };
-                    match role {
-                        crate::EffectFloatProcessorInputRole::SingleImage => {
-                            graph.append_unary(op);
-                        }
-                        crate::EffectFloatProcessorInputRole::NoImage => {
-                            graph.append_custom_source(op);
-                        }
+        let complete_image_processor = processor.supports_image_output()
+            && !matches!(role, crate::EffectFloatProcessorInputRole::NamedImages(_));
+        let build: EffectGraphBuilder = Arc::new(move |effect, context, graph| {
+            if matches!(role, crate::EffectFloatProcessorInputRole::NamedImages(_)) {
+                return Err(EffectGraphBuildError::InvalidExecutionContract {
+                        reason: "named image processors require their compiled host layout, not a Clip effect graph".into(),
+                    });
+            }
+            if let Some(params) = params_builder(effect, context)? {
+                let cache_key =
+                    cache_key_builder.as_ref().and_then(|builder| builder(effect, context));
+                let op = EffectRenderOp::Custom {
+                    key: effect_key.clone(),
+                    params,
+                    cache_key,
+                    cache_policy,
+                    processor: Some(processor.clone()),
+                };
+                match role {
+                    crate::EffectFloatProcessorInputRole::SingleImage => {
+                        graph.append_unary(op);
+                    }
+                    crate::EffectFloatProcessorInputRole::NoImage => {
+                        graph.append_custom_source(op);
+                    }
+                    crate::EffectFloatProcessorInputRole::NamedImages(_) => {
+                        return Err(EffectGraphBuildError::InvalidExecutionContract {
+                                reason: "named image processors require their compiled host layout, not a Clip effect graph".into(),
+                            });
                     }
                 }
-                Ok(())
-            },
-        )));
+            }
+            Ok(())
+        });
+        self.evaluator_factory =
+            Some(EffectEvaluatorFactory::Frame { build, complete_image_processor });
         self.execution_contract.topology = match role {
             crate::EffectFloatProcessorInputRole::SingleImage => EffectGraphTopology::LinearChain,
             crate::EffectFloatProcessorInputRole::NoImage => EffectGraphTopology::GeneralDag,
+            crate::EffectFloatProcessorInputRole::NamedImages(_) => EffectGraphTopology::GeneralDag,
         };
         self
+    }
+
+    /// Display commands available from this definition's native owner.
+    pub fn with_buttons(mut self, buttons: Vec<EffectButtonDescription>) -> Self {
+        self.buttons = buttons;
+        self
+    }
+
+    /// Button captions and identities in declaration order.
+    pub fn buttons(&self) -> &[EffectButtonDescription] {
+        &self.buttons
+    }
+
+    /// Attach validated presentation order for the definition's existing controls.
+    pub fn with_inspector_layout(mut self, entries: Vec<EffectInspectorEntry>) -> Self {
+        self.inspector_layout = (!entries.is_empty()).then(|| entries.into());
+        self
+    }
+
+    pub fn inspector_layout(&self) -> Option<&Arc<[EffectInspectorEntry]>> {
+        self.inspector_layout.as_ref()
+    }
+
+    /// Mark existing scalar frame parameters by canonical property path and
+    /// their initial visibility. Frame values are relative to the effect origin.
+    pub fn with_timeline_marker_parameters(mut self, parameters: Vec<(String, bool)>) -> Self {
+        self.timeline_marker_parameters = parameters;
+        self
+    }
+
+    pub fn timeline_marker_parameters(&self) -> &[(String, bool)] {
+        &self.timeline_marker_parameters
     }
 
     /// Bind the Effect Extension version and availability contract.
@@ -1710,7 +2229,14 @@ impl EffectDefinition {
     }
 
     pub(crate) fn has_evaluator(&self) -> bool {
-        self.evaluator_factory.is_some()
+        matches!(
+            self.evaluator_factory,
+            Some(
+                EffectEvaluatorFactory::Frame { .. }
+                    | EffectEvaluatorFactory::Prepared(_)
+                    | EffectEvaluatorFactory::ImageInputs(_)
+            )
+        )
     }
 
     /// Complete execution contract owned by this definition.
@@ -1724,9 +2250,24 @@ impl EffectDefinition {
     }
 
     pub fn supports_visual_evaluation(&self) -> bool {
-        self.evaluator_factory.is_some()
-            && !self.execution_contract.execution_modes.is_empty()
-            && self.execution_contract.state_model == crate::EffectStateModel::Stateless
+        self.has_evaluator() && self.has_visible_execution_contract()
+    }
+
+    fn has_visible_execution_contract(&self) -> bool {
+        let contract = self.execution_contract;
+        let ordered_image = matches!(
+            self.evaluator_factory,
+            Some(
+                EffectEvaluatorFactory::Frame { complete_image_processor: true, .. }
+                    | EffectEvaluatorFactory::ImageInputs(_)
+            )
+        ) && contract.execution_modes.contains(
+            crate::EffectProcessingBackend::Cpu,
+            crate::EffectWorkingPrecision::Float32,
+        ) && contract.temporal_input
+            == crate::EffectTemporalInputExtent::CURRENT_FRAME;
+        !contract.execution_modes.is_empty()
+            && (contract.state_model == crate::EffectStateModel::Stateless || ordered_image)
             && effect_extension_is_library_visible(
                 self.key(),
                 self.definition_registry_revision,
@@ -1749,9 +2290,10 @@ impl EffectDefinition {
             .iter()
             .map(String::capacity)
             .fold(0_usize, usize::saturating_add);
-        let property_floor = self.default_properties.iter().count().saturating_mul(512);
-        let property_bytes = serde_json::to_vec(&self.default_properties)
-            .map_or(property_floor, |bytes| bytes.len().max(property_floor));
+        let mut author = mondrian_core::AuthoringFootprintCollector::new();
+        let property_bytes = author.collect(&self.default_properties).map_or(usize::MAX, |()| {
+            usize::try_from(author.finish().total_bytes()).unwrap_or(usize::MAX)
+        });
         let extension_bytes = self
             .extension_contract
             .as_ref()
@@ -1764,6 +2306,33 @@ impl EffectDefinition {
             )
             .saturating_add(category_bytes)
             .saturating_add(property_bytes)
+            .saturating_add(
+                self.buttons.iter().fold(
+                    self.buttons
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<EffectButtonDescription>()),
+                    |bytes, button| {
+                        bytes
+                            .saturating_add(button.name.capacity())
+                            .saturating_add(button.label.capacity())
+                    },
+                ),
+            )
+            .saturating_add(self.inspector_layout.as_ref().map_or(0, |layout| {
+                layout.iter().fold(
+                    layout.len().saturating_mul(std::mem::size_of::<EffectInspectorEntry>()),
+                    |bytes, row| {
+                        let text = match &row.item {
+                            EffectInspectorItem::Group(group) => {
+                                group.id.capacity().saturating_add(group.label.capacity())
+                            }
+                            EffectInspectorItem::Parameter(id) => id.storage_owner().capacity(),
+                            EffectInspectorItem::Button(name) => name.capacity(),
+                        };
+                        bytes.saturating_add(text)
+                    },
+                )
+            }))
             .saturating_add(self.project_property_initializer_retained_bytes)
             .saturating_add(if self.project_property_initializer.is_some() {
                 OPAQUE_EFFECT_EVALUATOR_BASE_CHARGE_BYTES
@@ -1772,6 +2341,13 @@ impl EffectDefinition {
             })
             .saturating_add(extension_bytes)
             .saturating_add(OPAQUE_EFFECT_EVALUATOR_BASE_CHARGE_BYTES)
+            .saturating_add(match &self.evaluator_factory {
+                Some(EffectEvaluatorFactory::Transition(factory)) => {
+                    factory.retained_resource_bytes
+                }
+                Some(EffectEvaluatorFactory::ImageInputs(factory)) => factory.retained_bytes,
+                _ => 0,
+            })
     }
 
     /// Validate stable schema identity before registry publication.
@@ -1785,7 +2361,22 @@ impl EffectDefinition {
                 reason: error.to_string(),
             }
         })?;
-        self.validate_properties(&self.default_properties)
+        self.validate_properties(&self.default_properties)?;
+        let mut marker_paths = std::collections::BTreeSet::new();
+        for (path, _) in &self.timeline_marker_parameters {
+            if !marker_paths.insert(path)
+                || !self.default_properties.property(path).is_some_and(|property| {
+                    property.descriptor.schema.unit == ParameterUnit::Frames
+                        && matches!(property.static_value(), PropertyValue::Double(_))
+                })
+            {
+                return Err(EffectDefinitionError::InvalidTimelineMarkerParameter {
+                    effect_key: self.key.clone(),
+                    path: path.clone(),
+                });
+            }
+        }
+        self.validate_transition_factory()
     }
 
     fn validate_properties(&self, properties: &PropertyBag) -> Result<(), EffectDefinitionError> {
@@ -1825,8 +2416,17 @@ impl EffectDefinition {
                 effect_id: effect.id,
             }
         })?;
+        if resources.image_inputs().iter().any(|input| input.effect_id() == effect.id)
+            && !matches!(factory, EffectEvaluatorFactory::ImageInputs(_))
+        {
+            return Err(EffectGraphBuildError::InvalidAuthorState {
+                effect_key: self.key.clone(),
+                effect_id: effect.id,
+                reason: "definition does not consume the supplied image input layout".into(),
+            });
+        }
         if self.execution_contract.resource_lifetime == EffectResourceLifetime::PreparedProgram
-            && matches!(factory, EffectEvaluatorFactory::Frame(_))
+            && matches!(factory, EffectEvaluatorFactory::Frame { .. })
         {
             return Err(EffectGraphBuildError::ResourcePreparationUnsupported {
                 effect_key: self.key.clone(),
@@ -1834,8 +2434,17 @@ impl EffectDefinition {
             });
         }
         match factory {
-            EffectEvaluatorFactory::Frame(evaluator) => {
-                Ok(PreparedEffectEvaluator::new(Arc::clone(evaluator)))
+            EffectEvaluatorFactory::Transition(_) => {
+                Err(EffectGraphBuildError::EvaluationUnsupported {
+                    effect_key: self.key.clone(),
+                    effect_id: effect.id,
+                })
+            }
+            EffectEvaluatorFactory::Frame { build, .. } => {
+                Ok(PreparedEffectEvaluator::new(Arc::clone(build)))
+            }
+            EffectEvaluatorFactory::ImageInputs(factory) => {
+                image_input_preparation::prepare_evaluator(self, factory, effect, resources)
             }
             EffectEvaluatorFactory::Prepared(preparer) => {
                 match catch_unwind(AssertUnwindSafe(|| {
@@ -1917,28 +2526,49 @@ pub fn effect_registry_revision() -> u64 {
 }
 
 pub fn register_effect_definition(
-    mut definition: EffectDefinition,
+    definition: EffectDefinition,
 ) -> Result<(), EffectDefinitionError> {
+    publish_effect_definition(definition, true).map(|_| ())
+}
+
+/// Discover an installed definition without replacing an existing owner of
+/// the same key or advancing its registry revision.
+pub fn register_effect_definition_if_absent(
+    definition: EffectDefinition,
+) -> Result<bool, EffectDefinitionError> {
+    publish_effect_definition(definition, false)
+}
+
+fn publish_effect_definition(
+    mut definition: EffectDefinition,
+    replace_existing: bool,
+) -> Result<bool, EffectDefinitionError> {
     definition.validate()?;
     let key = definition.key.clone();
     let mut registry = effect_registry().write().unwrap_or_else(|e| e.into_inner());
+    if !replace_existing && registry.contains_key(&key) {
+        return Ok(false);
+    }
     let previous_revision = effect_registry_revision_counter()
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |revision| {
             revision.checked_add(1)
         })
         .map_err(|_| EffectDefinitionError::RegistryRevisionExhausted)?;
     definition.definition_registry_revision = previous_revision + 1;
+    if let Some(EffectEvaluatorFactory::Transition(factory)) = &mut definition.evaluator_factory {
+        factory.revision = NEXT_CUSTOM_PROCESSOR_REVISION.fetch_add(1, Ordering::AcqRel);
+    }
     registry.insert(key, Arc::new(definition));
-    Ok(())
+    Ok(true)
 }
 
 pub fn effect_definition(effect_type: &EffectType) -> Option<Arc<EffectDefinition>> {
-    let key = effect_type.key();
-    effect_registry()
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(key.as_str())
-        .cloned()
+    effect_definition_by_key(&effect_type.key())
+}
+
+/// Resolve the original definition without assigning a Clip EffectType family.
+pub fn effect_definition_by_key(key: &str) -> Option<Arc<EffectDefinition>> {
+    effect_registry().read().unwrap_or_else(|e| e.into_inner()).get(key).cloned()
 }
 
 /// Instantiate one Effect author node from the current registered definition.
@@ -1974,19 +2604,7 @@ fn instantiate_effect_node_in_project(
     if !definition.supports_visual_evaluation() {
         return Err(EffectInstantiationError::DefinitionNotAuthorable { effect_key });
     }
-    let mut properties = definition.resolved_properties(project_geometry)?.into_owned();
-    let params = if definition.project_property_initializer.is_some() {
-        crate::project_properties::encode_binding(project_geometry.ok_or_else(|| {
-            EffectDefinitionError::ProjectGeometryRequired { effect_key: effect_key.clone() }
-        })?)
-        .map_err(|reason| EffectDefinitionError::InvalidProjectProperties {
-            effect_key: effect_key.clone(),
-            reason,
-        })?
-    } else {
-        serde_json::json!({})
-    };
-    properties.fork_author_identities();
+    let (properties, params) = definition.instantiate_author_state(project_geometry)?;
     Ok(EffectNode {
         id: EffectId::new(),
         effect_type,
@@ -2822,7 +3440,11 @@ fn define_builtin_property(
     descriptor.ui_metadata = AnimatablePropertyUiMetadata {
         group_name: Some(group.to_string()),
         supports_spatial: false,
+        initially_disabled: false,
+        hidden_in_inspector: false,
         display_order: Some(properties.iter().count() as u32),
+        parametric_channel_labels: None,
+        parametric_background: None,
     };
     properties.define(descriptor);
 }
@@ -2845,7 +3467,11 @@ fn define_builtin_enum_property(
     descriptor.ui_metadata = AnimatablePropertyUiMetadata {
         group_name: Some(group.to_owned()),
         supports_spatial: false,
+        initially_disabled: false,
+        hidden_in_inspector: false,
         display_order: Some(properties.iter().count() as u32),
+        parametric_channel_labels: None,
+        parametric_background: None,
     };
     properties.define(descriptor);
 }
@@ -2865,7 +3491,11 @@ fn define_builtin_curve_property(
     descriptor.ui_metadata = AnimatablePropertyUiMetadata {
         group_name: Some(group.to_owned()),
         supports_spatial: false,
+        initially_disabled: false,
+        hidden_in_inspector: false,
         display_order: Some(properties.iter().count() as u32),
+        parametric_channel_labels: None,
+        parametric_background: None,
     };
     properties.define(descriptor);
 }
@@ -3860,6 +4490,34 @@ mod tests {
 
     fn tt(frame: i64) -> TimelineTime {
         TimelineTime::new(frame, 25).expect("valid test time")
+    }
+
+    #[test]
+    fn frame_projection_preserves_exact_native_image_periods_on_sequence_grids() {
+        let geometry = EffectProjectGeometry::new(1, 1, SampleAspectRatio::SQUARE).unwrap();
+        for (rate, start) in [
+            (Rational::new(30000, 1001), 15),
+            (Rational::new(24000, 1001), 9),
+            (Rational::new(60000, 1001), -15),
+            (Rational::new(60, 1), 123),
+        ] {
+            let first = TimelineTime::new(start * rate.den, rate.num).unwrap();
+            let period = TimelineTime::new(rate.den, rate.num).unwrap();
+            let range = TimelineTimeRange::new(first, period).unwrap();
+            let context = EffectFrameContext::new(rate, geometry, range).unwrap();
+            assert_eq!(context.available_frames().unwrap(), (start, start));
+            for quarter in -1..=4 {
+                let coordinate = 4 * start + quarter;
+                let time = TimelineTime::new(coordinate * rate.den, 4 * rate.num).unwrap();
+                let projected = context.frame_coordinate(time);
+                assert_eq!(projected, coordinate as f64 / 4.0, "{rate:?} at {time:?}");
+                assert_eq!(
+                    projected >= start as f64 && projected < (start + 1) as f64,
+                    range.contains(time).unwrap(),
+                    "exact image-period ownership must survive Double lowering"
+                );
+            }
+        }
     }
 
     #[test]
@@ -5611,6 +6269,7 @@ mod image_scale_requirement_tests {
     #[derive(Debug)]
     struct Factory {
         role: EffectFloatProcessorInputRole,
+        transition_owner: AtomicBool,
         unit: AtomicBool,
         source_service: AtomicBool,
         storage_calls: AtomicUsize,
@@ -5621,6 +6280,7 @@ mod image_scale_requirement_tests {
         fn new(role: EffectFloatProcessorInputRole, unit: bool) -> Arc<Self> {
             Arc::new(Self {
                 role,
+                transition_owner: AtomicBool::new(false),
                 unit: AtomicBool::new(unit),
                 source_service: AtomicBool::new(false),
                 storage_calls: AtomicUsize::new(0),
@@ -5630,6 +6290,13 @@ mod image_scale_requirement_tests {
     }
 
     impl EffectFloatProcessorFactory for Factory {
+        fn occurrence_kind(&self) -> crate::EffectProcessorOccurrenceKind {
+            if self.transition_owner.load(Ordering::SeqCst) {
+                crate::EffectProcessorOccurrenceKind::VideoTransition
+            } else {
+                crate::EffectProcessorOccurrenceKind::Effect
+            }
+        }
         fn requires_input_service(&self) -> bool {
             self.source_service.load(Ordering::SeqCst)
         }
@@ -5676,11 +6343,17 @@ mod image_scale_requirement_tests {
             input_role: factory.input_role(),
             image_scale_requirement: factory.image_scale_requirement(),
             requires_input_service: factory.requires_input_service(),
+            supports_image_layout: factory.supports_image_layout(),
+            supports_image_output: factory.supports_image_output(),
+            supports_interactive_preview: factory.supports_interactive_preview(),
+            permits_independent_cpu_owners: factory.permits_independent_cpu_owners(),
             revision: NEXT_CUSTOM_PROCESSOR_REVISION.fetch_add(1, Ordering::AcqRel),
             processor: CustomEffectProcessor::Float32Factory(factory),
             runtime_owner: None,
-            occurrence_id: Some(EffectId::new()),
+            occurrence_id: Some(EffectId::new().into()),
+            named_inputs: None,
             project_geometry: None,
+            binary_parameters: None,
         }
     }
 
@@ -5692,6 +6365,24 @@ mod image_scale_requirement_tests {
             cache_policy: EffectCachePolicy::Uncacheable,
             processor: Some(binding),
         }
+    }
+
+    #[test]
+    fn clip_binding_rejects_transition_recipe_before_storage_or_prepare() {
+        let factory = Factory::new(EffectFloatProcessorInputRole::SingleImage, false);
+        let binding = binding(factory.clone());
+        assert!(binding.factory_contract_matches());
+        factory.transition_owner.store(true, Ordering::SeqCst);
+        assert!(!binding.factory_contract_matches());
+        assert!(crate::processor_residency::frame_processor_charge(
+            &op(binding),
+            1,
+            1,
+            std::num::NonZeroUsize::MIN
+        )
+        .is_err());
+        assert_eq!(factory.storage_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(factory.prepare_calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -5940,7 +6631,12 @@ mod image_scale_requirement_tests {
         assert!(crate::compile_reference_effect_graph(&plan).is_none());
         assert!(topology.bind(graph.graph().clone()).is_none());
         assert!(matches!(
-            crate::processor_residency::frame_processor_charge(&operation, 1, 1),
+            crate::processor_residency::frame_processor_charge(
+                &operation,
+                1,
+                1,
+                std::num::NonZeroUsize::MIN
+            ),
             Err(crate::EffectExecutionError::CustomProcessorUnavailable { .. })
         ));
         let mut pixels = crate::EffectFloatFrame::from_pixels(

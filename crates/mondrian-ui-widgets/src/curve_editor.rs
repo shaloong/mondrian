@@ -439,6 +439,7 @@ impl CurveEditorViewState {
 pub struct CurveEditor {
     id: WidgetId,
     view_key: Option<String>,
+    plot_background: Option<crate::RasterImage>,
     accessible_name: Option<String>,
     keyboard_help: Option<String>,
     frame_time_step: Option<mondrian_core::TimelineTime>,
@@ -450,6 +451,7 @@ pub struct CurveEditor {
     points: Vec<CurvePoint>,
     fixed_value: Option<f64>,
     value_axis: Option<CurveValueAxis>,
+    anchored_endpoints: bool,
     point_insertion_limit: Option<usize>,
     point_metadata: Vec<CurvePointMetadata>,
     keyframe_indices: std::collections::HashMap<mondrian_core::KeyframeId, usize>,
@@ -501,7 +503,7 @@ impl CurveEditor {
 
     /// Create a curve editor from normalized points.
     pub fn with_points(points: Vec<CurvePoint>) -> Self {
-        Self::from_points(points, None)
+        Self::from_points(points, None, true)
     }
 
     /// Show owner-domain seconds and absolute value rulers for a temporal curve.
@@ -516,6 +518,24 @@ impl CurveEditor {
         self.plot_rect()
     }
 
+    /// X uses the widget's normalized input space. Y uses the displayed author units.
+    pub fn plot_model_bounds(&self) -> [f64; 4] {
+        [
+            self.viewport.time_start,
+            self.viewport.value_at(0.0),
+            self.viewport.time_start + self.viewport.time_span,
+            self.viewport.value_at(1.0),
+        ]
+    }
+
+    pub fn view_key(&self) -> Option<&str> {
+        self.view_key.as_deref()
+    }
+
+    pub fn set_plot_background(&mut self, background: Option<crate::RasterImage>) {
+        self.plot_background = background;
+    }
+
     /// Project a displayed curve coordinate into the current screen viewport.
     pub fn point_position(&self, point: CurvePoint) -> Point {
         self.to_screen(point)
@@ -523,13 +543,24 @@ impl CurveEditor {
 
     /// Create a temporal curve with absolute f64 author values and a soft initial view.
     pub fn with_author_points(points: Vec<CurvePoint>, axis: CurveValueAxis) -> Self {
-        Self::from_points(points, Some(axis))
+        Self::from_points(points, Some(axis), true)
     }
 
-    fn from_points(points: Vec<CurvePoint>, value_axis: Option<CurveValueAxis>) -> Self {
+    /// Create a graph with absolute author values and no mandatory endpoint knots.
+    /// An empty point list is valid. The owner can supply separate evaluated samples.
+    pub fn with_unanchored_points(points: Vec<CurvePoint>, axis: CurveValueAxis) -> Self {
+        Self::from_points(points, Some(axis), false)
+    }
+
+    fn from_points(
+        points: Vec<CurvePoint>,
+        value_axis: Option<CurveValueAxis>,
+        anchored_endpoints: bool,
+    ) -> Self {
         let mut editor = Self {
             id: WidgetId::new(),
             view_key: None,
+            plot_background: None,
             accessible_name: None,
             keyboard_help: None,
             frame_time_step: None,
@@ -545,6 +576,7 @@ impl CurveEditor {
                 .filter(|axis| axis.hard.min == axis.hard.max)
                 .map(|axis| axis.hard.min),
             value_axis,
+            anchored_endpoints,
             point_insertion_limit: None,
             point_metadata: Vec::new(),
             keyframe_indices: std::collections::HashMap::new(),
@@ -854,7 +886,8 @@ impl CurveEditor {
 
     /// Replace the read-only sampled curve used for painting.
     pub fn set_display_points(&mut self, points: Vec<CurvePoint>) {
-        let mut points = normalize_points(points, self.value_axis.is_some());
+        let mut points =
+            normalize_points(points, self.value_axis.is_some(), self.anchored_endpoints);
         Self::constrain_values(&mut points, self.fixed_value);
         self.display_points = Some(points);
     }
@@ -953,9 +986,9 @@ impl CurveEditor {
         self.tangents.clear();
         self.selected_tangent = None;
         self.tangent_origin = None;
-        self.points = normalize_points(points, self.value_axis.is_some());
+        self.points = normalize_points(points, self.value_axis.is_some(), self.anchored_endpoints);
         Self::constrain_values(&mut self.points, self.fixed_value);
-        self.point_metadata = default_point_policies(self.points.len())
+        self.point_metadata = default_point_policies(self.points.len(), self.anchored_endpoints)
             .into_iter()
             .enumerate()
             .map(|(index, policy)| CurvePointMetadata {
@@ -1659,7 +1692,7 @@ impl CurveEditor {
         if !self.move_point(index, point) {
             return false;
         }
-        if self.on_gesture.is_some()
+        if (self.on_gesture.is_some() || self.preview_projection.is_some())
             && let Some(drag) = self.dragging
             && !self.dispatch_gesture(
                 CurveGestureEvent::Edit {
@@ -1673,7 +1706,7 @@ impl CurveEditor {
             return false;
         }
         if self.dragging.is_some() {
-            if self.on_gesture.is_none() {
+            if self.on_gesture.is_none() && self.preview_projection.is_none() {
                 self.reorder_temporal_points(None);
             }
             self.dispatch_change(ctx);
@@ -1844,8 +1877,10 @@ impl CurveEditor {
                     })
             }));
         }
-        if self.on_gesture.is_some() {
+        if self.on_gesture.is_some() || self.preview_projection.is_some() {
             self.drag_display_origin = Some(self.display_points.clone());
+        }
+        if self.on_gesture.is_some() {
             let id = mondrian_core::AuthoringGestureId::new();
             self.gesture = Some(id);
             self.dispatch_gesture(CurveGestureEvent::Begin(id), ctx);
@@ -1870,7 +1905,7 @@ impl CurveEditor {
             keyframe_id,
         });
         if inserted
-            && self.on_gesture.is_some()
+            && (self.on_gesture.is_some() || self.preview_projection.is_some())
             && let Some(drag) = self.dragging
             && !self.dispatch_gesture(
                 CurveGestureEvent::Edit {
@@ -2530,9 +2565,20 @@ impl CurveEditor {
     }
 
     fn insertion_at(&self, position: Point) -> Option<(usize, CurvePoint)> {
-        self.geometry()
-            .insertion_at(&self.points, position, self.point_spacing())
-            .map(|(index, point)| (index, self.constrained_value(point)))
+        let geometry = self.geometry();
+        let (index, point) = if self.anchored_endpoints {
+            geometry.insertion_at(&self.points, position, self.point_spacing())?
+        } else {
+            if !self.plot_rect().contains(position) {
+                return None;
+            }
+            let point = geometry.screen_to_curve(position);
+            (
+                self.points.partition_point(|candidate| candidate.x < point.x),
+                point,
+            )
+        };
+        Some((index, self.constrained_value(point)))
     }
 
     fn insert_point_from_input(
@@ -2656,10 +2702,10 @@ impl CurveEditor {
     }
 }
 
-fn default_point_policies(point_count: usize) -> Vec<CurvePointPolicy> {
+fn default_point_policies(point_count: usize, anchored_endpoints: bool) -> Vec<CurvePointPolicy> {
     (0..point_count)
         .map(|index| {
-            if index == 0 || index + 1 == point_count {
+            if anchored_endpoints && (index == 0 || index + 1 == point_count) {
                 CurvePointPolicy::anchor()
             } else {
                 CurvePointPolicy::editable()
@@ -3196,6 +3242,17 @@ impl Widget for CurveEditor {
             color_with_alpha(colors.surface, v.plot_surface_alpha),
             spacing.radius_sm,
         );
+        if let Some(image) = &self.plot_background {
+            ctx.encoder.draw_raster_image(
+                &image.key,
+                plot,
+                image.width,
+                image.height,
+                image.color_space,
+                image.rgba.clone(),
+                mondrian_core::Color::WHITE,
+            );
+        }
 
         if self.focus_visible {
             paint_focus_ring(ctx, self.bounds, spacing.radius_md);
@@ -6328,6 +6385,38 @@ mod tests {
             editor.points(),
             &[CurvePoint::new(0.0, 0.25), CurvePoint::new(1.0, 0.25)]
         );
+    }
+
+    #[test]
+    fn unanchored_curve_can_insert_and_remove_its_only_point() {
+        let range = mondrian_core::automation::ParameterNumericRange::new(-1.0, 2.0).unwrap();
+        let axis = CurveValueAxis::new(range, range, None).unwrap();
+        let mut editor = CurveEditor::with_unanchored_points(Vec::new(), axis);
+        editor.layout(Rect::new(0.0, 0.0, 220.0, 120.0));
+        assert!(editor.points().is_empty());
+
+        let point = CurvePoint { x: 0.25, y: 1.25 };
+        let position = editor.point_position(point);
+        let mut ctx = event_ctx();
+        editor.event(
+            &UiEvent::MouseDown {
+                position,
+                button: MouseButton::Left,
+                modifiers: Modifiers::none(),
+            },
+            &mut ctx,
+        );
+        editor.event(
+            &UiEvent::MouseUp {
+                position,
+                button: MouseButton::Left,
+                modifiers: Modifiers::none(),
+            },
+            &mut ctx,
+        );
+        assert_eq!(editor.points(), &[point]);
+        assert!(editor.delete_selected_from_input(&mut ctx));
+        assert!(editor.points().is_empty());
     }
 
     #[test]

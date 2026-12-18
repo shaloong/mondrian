@@ -31,9 +31,9 @@ impl ColorReferenceDecoder for StubDecoder {
 fn descriptor() -> ColorReferenceDescriptor {
     ColorReferenceDescriptor {
         schema_version: 1,
-        reference_id: "resolve-pq-reference-001".to_owned(),
+        reference_id: "fixture-pq-reference-001".to_owned(),
         origin: ColorReferenceOrigin::IndependentApplication,
-        producer: "DaVinci Resolve".to_owned(),
+        producer: "External test renderer".to_owned(),
         producer_version: "fixture-version".to_owned(),
         source_uri: None,
         source_artifact_sha256: ABC_SHA256.to_owned(),
@@ -137,7 +137,7 @@ fn external_reference_contract_is_strict_and_records_independent_provenance() {
         serde_json::from_str(&json).expect("deserialize strict reference descriptor");
 
     assert!(parsed.is_independent_quality_reference());
-    assert_eq!(parsed.reference_id, "resolve-pq-reference-001");
+    assert_eq!(parsed.reference_id, "fixture-pq-reference-001");
 
     let with_unknown = json.replacen('{', "{\"unexpected\":true,", 1);
     assert!(serde_json::from_str::<ColorReferenceDescriptor>(&with_unknown).is_err());

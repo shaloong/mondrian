@@ -1,4 +1,4 @@
-//! Stable-identity authoring for Clip-owned numeric automation.
+//! Stable-identity authoring for visual-owner numeric automation.
 //!
 //! UI Adapters submit exact typed insertion and move targets. This module resolves
 //! the current property path and keyframe time from stable identities, prepares
@@ -15,11 +15,13 @@ use mondrian_core::{EffectId, KeyframeId, MondrianError, Result, TimeScale, Time
 
 const CURVE_QUANTIZATION_DENOMINATOR: u32 = 1_000_000;
 
-/// Exact Clip-owner coordinates submitted by a product author adapter.
+/// Exact owner coordinates submitted by a product author adapter.
+/// The existing Clip-prefixed codec is coordinate-only; the resolved owner
+/// supplies its clock and legal time bounds.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClipCurveAuthorPoint {
-    /// Absolute author time in the owning Clip domain.
+    /// Absolute author time in the resolved owner domain.
     pub time: TimelineTime,
     /// Canonical scalar channel value; evaluation derives the native scalar type.
     pub value: AnimationChannelValue,
@@ -121,6 +123,59 @@ struct PreparedCurveEdit {
 }
 
 impl AppState {
+    /// Edit the canonical Sequence Transition bag. Its render span is not a
+    /// bound on author key time; no UI display interval is accepted as authority.
+    pub fn edit_video_transition_numeric_curve(
+        &mut self,
+        id: mondrian_core::VideoTransitionId,
+        address: AnimationParameterAddress,
+        edit: ClipNumericCurveEdit,
+    ) -> Result<ClipNumericCurveEditOutcome> {
+        let transition = super::video_transitions::editable_transition(self, id)?;
+        let (edit, source_key) = complete_curve_targets(&transition.properties, &address, edit)?;
+        let generation = self.project_author_generation();
+        let keyframe_id = self.commit_active_sequence_edit("调整转场关键帧", |sequence| {
+            let transition = sequence
+                .video_transitions
+                .iter_mut()
+                .find(|transition| transition.id == id)
+                .ok_or_else(|| curve_error("Transition curve owner is stale"))?;
+            let prepared = prepare_resolved_curve_edit(
+                &transition.properties,
+                None,
+                &address,
+                edit,
+                source_key,
+            )?;
+            for mutation in prepared.mutations {
+                transition.properties.apply_mutation(mutation)?;
+            }
+            Ok(prepared.keyframe_id)
+        })?;
+        Ok(ClipNumericCurveEditOutcome {
+            changed: self.project_author_generation() != generation,
+            keyframe_id,
+        })
+    }
+
+    pub fn video_transition_numeric_curve_edit_would_change(
+        &self,
+        id: mondrian_core::VideoTransitionId,
+        address: &AnimationParameterAddress,
+        edit: ClipNumericCurveEdit,
+    ) -> Result<bool> {
+        let transition = super::video_transitions::editable_transition(self, id)?;
+        let (path, property) = transition
+            .properties
+            .property_by_address(address)
+            .ok_or_else(|| curve_error("Transition curve parameter is stale"))?;
+        Ok(
+            !prepare_property_curve_edit(path, property, None, address, edit)?
+                .mutations
+                .is_empty(),
+        )
+    }
+
     /// Apply one exact numeric curve edit through stable author identities.
     ///
     /// The current property path and key time are resolved from the canonical
@@ -143,7 +198,7 @@ impl AppState {
                 .ok_or_else(|| MondrianError::ClipNotFound { clip_id: clip_id.to_string() })?;
             let prepared = prepare_resolved_curve_edit(
                 &clip.intrinsic_parameter_bag(),
-                clip,
+                Some(numeric_curve_owner_range(clip)?),
                 &address,
                 edit,
                 source_key,
@@ -203,7 +258,7 @@ impl AppState {
                 })?;
             let prepared = prepare_resolved_curve_edit(
                 &clip.effects[index].properties,
-                clip,
+                Some(numeric_curve_owner_range(clip)?),
                 &address,
                 edit,
                 source_key,
@@ -412,7 +467,7 @@ fn complete_curve_targets(
                 ClipNumericCurveEdit::Move {
                     keyframe_id,
                     time: Some(time.unwrap_or(author_key.time)),
-                    value: Some(value.unwrap_or(author_key.value)),
+                    value: Some(value.unwrap_or_else(|| author_key.value.clone())),
                 },
                 Some(author_key),
             ))
@@ -435,21 +490,22 @@ fn complete_curve_targets(
 // author metadata into the origin candidate at the requested final position.
 fn prepare_resolved_curve_edit(
     properties: &PropertyBag,
-    clip: &mondrian_timeline::Clip,
+    bounds: Option<mondrian_core::TimelineTimeRange>,
     address: &AnimationParameterAddress,
     edit: ClipNumericCurveEdit,
     source_key: Option<Keyframe<AnimationChannelValue>>,
 ) -> Result<PreparedCurveEdit> {
-    if let ClipNumericCurveEdit::Move { keyframe_id, time: Some(time), value: Some(value) } = edit
+    if let ClipNumericCurveEdit::Move { keyframe_id, time: Some(time), value: Some(value) } = &edit
         && let Some(mut key) = source_key
-        && key.id == keyframe_id
+        && key.id == *keyframe_id
     {
         let (path, property) = properties
             .property_by_address(address)
             .ok_or_else(|| curve_error("curve parameter is not owned by this target"))?;
         validate_numeric_curve_property(property, address)?;
-        let range = numeric_curve_owner_range(clip)?;
-        if time < range.start || time > range.end()? {
+        if let Some(range) = bounds
+            && (*time < range.start || *time > range.end()?)
+        {
             return Err(curve_error("curve move time is outside the owner interval"));
         }
         // Existing gesture keys retain origin controls; a late inserted key
@@ -457,15 +513,18 @@ fn prepare_resolved_curve_edit(
         key = property
             .channel(0)
             .and_then(|channel| {
-                channel.keyframes().iter().find(|original| original.id == keyframe_id)
+                channel.keyframes().iter().find(|original| original.id == *keyframe_id)
             })
             .cloned()
             .unwrap_or(key);
-        key.time = time;
-        key.value = value;
+        key.time = *time;
+        key.value = value.clone();
         return prepare_channel_key_position_edit(property, path, key);
     }
-    prepare_curve_edit(properties, clip, address, edit)
+    let (path, property) = properties
+        .property_by_address(address)
+        .ok_or_else(|| curve_error("curve parameter is not owned by this target"))?;
+    prepare_property_curve_edit(path, property, bounds, address, edit)
 }
 
 fn prepare_channel_key_position_edit(
@@ -516,13 +575,13 @@ fn prepare_curve_edit(
         ))
     })?;
     let range = numeric_curve_owner_range(clip)?;
-    prepare_property_curve_edit(path, property, range, address, edit)
+    prepare_property_curve_edit(path, property, Some(range), address, edit)
 }
 
 /// Derive display author state through the same preparation used by visual author commands.
 pub(crate) fn preview_numeric_curve_edit(
     property: &mondrian_core::automation::AnimatedProperty,
-    range: mondrian_core::TimelineTimeRange,
+    bounds: Option<mondrian_core::TimelineTimeRange>,
     edit: &crate::app::product_action::ClipCurveEditPayload,
 ) -> Result<mondrian_core::automation::AnimatedProperty> {
     property.validate()?;
@@ -530,7 +589,7 @@ pub(crate) fn preview_numeric_curve_edit(
     let prepared = prepare_property_curve_edit(
         &property.descriptor.path,
         property,
-        range,
+        bounds,
         &property.address(),
         edit,
     )?;
@@ -568,8 +627,11 @@ fn validate_numeric_curve_property(
 fn validate_curve_group_times(
     property: &mondrian_core::automation::AnimatedProperty,
     ids: &[KeyframeId],
-    range: mondrian_core::TimelineTimeRange,
+    range: Option<mondrian_core::TimelineTimeRange>,
 ) -> Result<()> {
+    let Some(range) = range else {
+        return Ok(());
+    };
     let end = range.end()?;
     let identities = ids.iter().copied().collect::<std::collections::HashSet<_>>();
     if property.channels()[0]
@@ -586,7 +648,7 @@ fn validate_curve_group_times(
 fn prepare_property_curve_edit(
     path: &str,
     property: &mondrian_core::automation::AnimatedProperty,
-    range: mondrian_core::TimelineTimeRange,
+    range: Option<mondrian_core::TimelineTimeRange>,
     address: &AnimationParameterAddress,
     edit: ClipNumericCurveEdit,
 ) -> Result<PreparedCurveEdit> {
@@ -648,7 +710,9 @@ fn prepare_property_curve_edit(
             })
         }
         ClipNumericCurveEdit::RemoveMany { keyframe_ids, retain_time } => {
-            if retain_time < range.start || retain_time > range.end()? {
+            if let Some(range) = range
+                && (retain_time < range.start || retain_time > range.end()?)
+            {
                 return Err(curve_error(
                     "retained evaluation time is outside the owner interval",
                 ));
@@ -770,8 +834,8 @@ fn prepare_property_curve_edit(
                 .and_then(|channel| channel.keyframes().iter().find(|key| key.id == keyframe_id))
                 .cloned()
                 .ok_or_else(|| curve_error("canonical channel key is stale"))?;
-            if let Some(time) = time {
-                let end = range.start.checked_add(range.duration)?;
+            if let (Some(time), Some(range)) = (time, range) {
+                let end = range.end()?;
                 if time < range.start || time > end {
                     return Err(curve_error("curve move time is outside the owner interval"));
                 }
@@ -781,7 +845,9 @@ fn prepare_property_curve_edit(
             prepare_channel_key_position_edit(property, path, keyframe)
         }
         ClipNumericCurveEdit::Upsert { keyframe_id, point } => {
-            if point.time < range.start || point.time > range.end()? {
+            if let Some(range) = range
+                && (point.time < range.start || point.time > range.end()?)
+            {
                 return Err(curve_error(
                     "curve insert time is outside the owner interval",
                 ));
@@ -956,7 +1022,7 @@ mod tests {
                 ids.iter()
                     .map(|id| super::super::AnimationKeyframeSelection {
                         property: super::super::AnimationPropertySelection {
-                            clip_id: selection.clip_id,
+                            owner: crate::app::AnimationOwner::Clip(selection.clip_id),
                             property: address.clone(),
                         },
                         keyframe_id: *id,
@@ -1145,13 +1211,13 @@ mod tests {
             let time = TimelineTime::new(1, 7).expect("free exact time");
             let payload = ClipCurveEditPayload::Upsert {
                 keyframe_id: Some(id),
-                point: ClipCurveAuthorPoint { time, value: author_value },
+                point: ClipCurveAuthorPoint { time, value: author_value.clone() },
             };
             let decoded: ClipCurveEditPayload =
                 serde_json::from_value(serde_json::to_value(&payload).expect("encode"))
                     .expect("decode exact coordinates");
             assert_eq!(decoded, payload);
-            let preview = preview_numeric_curve_edit(&property, range, &decoded)
+            let preview = preview_numeric_curve_edit(&property, Some(range), &decoded)
                 .expect("legal absolute value beyond soft view");
             let key = preview.keyframe_by_id(id).expect("reserved stable key");
             assert_eq!(key.time, time);
@@ -1159,7 +1225,7 @@ mod tests {
             assert_eq!(preview.evaluate(time), value);
             assert!(preview_numeric_curve_edit(
                 &property,
-                range,
+                Some(range),
                 &ClipCurveEditPayload::Upsert {
                     keyframe_id: None,
                     point: ClipCurveAuthorPoint { time, value: invalid }
@@ -1168,7 +1234,7 @@ mod tests {
             .is_err());
             assert!(preview_numeric_curve_edit(
                 &property,
-                range,
+                Some(range),
                 &ClipCurveEditPayload::Upsert {
                     keyframe_id: None,
                     point: ClipCurveAuthorPoint {
@@ -1200,8 +1266,10 @@ mod tests {
             let value = AnimationChannelValue::Number(author_value);
             let preview = preview_numeric_curve_edit(
                 &property,
-                mondrian_core::TimelineTimeRange::new(TimelineTime::ZERO, TimelineTime::ONE)
-                    .expect("owner range"),
+                Some(
+                    mondrian_core::TimelineTimeRange::new(TimelineTime::ZERO, TimelineTime::ONE)
+                        .expect("owner range"),
+                ),
                 &ClipCurveEditPayload::Upsert {
                     keyframe_id: None,
                     point: ClipCurveAuthorPoint { time, value },

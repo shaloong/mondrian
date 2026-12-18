@@ -158,11 +158,22 @@ enum ProjectOpenPoll {
 /// One exact Session's close, ordered through Audio before persistence.
 pub(super) struct PendingProjectClose {
     session_id: AuthoringSessionId,
+    native_settlement_deadline: Instant,
     phase: PendingProjectClosePhase,
     required_manual_save: Option<ProjectPersistenceRequestId>,
 }
 
+#[derive(Clone)]
+enum ProjectCloseNativeSettlement {
+    Editor(super::native_audio_editor::ProjectNativeEditorClose),
+    Author {
+        previous_ticket: mondrian_media::AudioPcmSourceCloseTicket,
+        poll_queued: bool,
+    },
+}
+
 enum PendingProjectClosePhase {
+    SettlingNative(ProjectCloseNativeSettlement),
     AwaitingAudio(mondrian_media::AudioPcmSourceCloseTicket),
     Quiescing(ProjectPersistencePauseTicket),
 }
@@ -200,6 +211,11 @@ fn autosave_archive_leaf(saved_at_unix_ms: u64, generation: u64) -> String {
         generation,
         uuid::Uuid::new_v4()
     )
+}
+
+pub(crate) struct ConfirmedProjectSaveAs {
+    pub(super) target_file: PathBuf,
+    publication: ProjectArchivePublication,
 }
 
 impl AppState {
@@ -719,16 +735,32 @@ impl AppState {
         let Some(session_id) = self.authoring.as_ref().map(AuthoringSession::session_id) else {
             return Ok(false);
         };
-        let phase = match self.begin_project_audio_close()? {
+        let native_settlement_deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let phase = if let Some(editor) = self.begin_project_native_editor_close()? {
+            PendingProjectClosePhase::SettlingNative(ProjectCloseNativeSettlement::Editor(editor))
+        } else {
+            self.begin_project_close_audio_phase(session_id)?
+        };
+        self.pending_project_close = Some(PendingProjectClose {
+            session_id,
+            native_settlement_deadline,
+            phase,
+            required_manual_save,
+        });
+        self.set_status_hint(AppMessage::new("status-closing"), false);
+        Ok(true)
+    }
+
+    fn begin_project_close_audio_phase(
+        &mut self,
+        session_id: AuthoringSessionId,
+    ) -> anyhow::Result<PendingProjectClosePhase> {
+        Ok(match self.begin_project_audio_close()? {
             Some(ticket) => PendingProjectClosePhase::AwaitingAudio(ticket),
             None => PendingProjectClosePhase::Quiescing(
                 self.begin_project_persistence_pause(session_id)?,
             ),
-        };
-        self.pending_project_close =
-            Some(PendingProjectClose { session_id, phase, required_manual_save });
-        self.set_status_hint(AppMessage::new("status-closing"), false);
-        Ok(true)
+        })
     }
 
     fn begin_project_persistence_pause(
@@ -743,8 +775,26 @@ impl AppState {
 
     pub(super) fn project_close_awaiting_audio(&self) -> bool {
         self.pending_project_close.as_ref().is_some_and(|pending| {
-            matches!(pending.phase, PendingProjectClosePhase::AwaitingAudio(_))
+            matches!(
+                pending.phase,
+                PendingProjectClosePhase::SettlingNative(_)
+                    | PendingProjectClosePhase::AwaitingAudio(_)
+            )
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn project_audio_close_status_for_test(
+        &self,
+    ) -> Option<
+        Result<mondrian_media::AudioPcmSourceCloseStatus<'_>, mondrian_media::AudioPlaybackError>,
+    > {
+        let PendingProjectClosePhase::AwaitingAudio(ticket) =
+            &self.pending_project_close.as_ref()?.phase
+        else {
+            return None;
+        };
+        Some(self.audio_playback.source_close_status(ticket))
     }
 
     fn reject_project_audio_close(
@@ -876,6 +926,7 @@ impl AppState {
             let mut reason =
                 "active Authoring Session changed while Project close was quiescing".to_owned();
             match &pending.phase {
+                PendingProjectClosePhase::SettlingNative(_) => {}
                 PendingProjectClosePhase::Quiescing(ticket) => {
                     self.project_persistence.poison_pause_ticket(ticket)
                 }
@@ -895,6 +946,50 @@ impl AppState {
             return ProjectClosePoll::Faulted(reason);
         }
 
+        if let PendingProjectClosePhase::SettlingNative(settlement) = &pending.phase {
+            // Retain the lifecycle gate during the ordinary native author
+            // transaction. The phase remains owned by this one Close.
+            let mut settlement = settlement.clone();
+            self.pending_project_close = Some(pending);
+            let settled = match &mut settlement {
+                ProjectCloseNativeSettlement::Editor(editor) => {
+                    self.poll_native_editor_before_project_close(editor)
+                }
+                ProjectCloseNativeSettlement::Author { previous_ticket, poll_queued } => {
+                    self.poll_project_close_author_drain(previous_ticket, poll_queued)
+                }
+            };
+            pending = self.pending_project_close.take().expect("native settlement phase");
+            let failure = match settled {
+                Ok(true) => match self.begin_project_close_audio_phase(pending.session_id) {
+                    Ok(phase) => {
+                        pending.phase = phase;
+                        self.pending_project_close = Some(pending);
+                        return ProjectClosePoll::Pending;
+                    }
+                    Err(error) => error.to_string(),
+                },
+                Ok(false) if Instant::now() < pending.native_settlement_deadline => {
+                    pending.phase = PendingProjectClosePhase::SettlingNative(settlement);
+                    self.pending_project_close = Some(pending);
+                    return ProjectClosePoll::Pending;
+                }
+                Ok(false) => {
+                    "Native editor or final author work did not settle before Project close".into()
+                }
+                Err(error) => error.to_string(),
+            };
+            self.set_status_hint(
+                AppMessage::new("status-close-failed").with_text("reason", failure.clone()),
+                true,
+            );
+            return if self.project_close_fault.is_some() {
+                ProjectClosePoll::Faulted(failure)
+            } else {
+                ProjectClosePoll::AudioRejected(failure)
+            };
+        }
+
         if let PendingProjectClosePhase::AwaitingAudio(ticket) = &pending.phase {
             if let Err(error) = self.poll_project_audio_close_queue() {
                 return self.reject_project_audio_close(
@@ -905,6 +1000,33 @@ impl AppState {
             }
             match self.audio_playback.source_close_status(ticket) {
                 Ok(mondrian_media::AudioPcmSourceCloseStatus::Pending) => {
+                    self.pending_project_close = Some(pending);
+                    return ProjectClosePoll::Pending;
+                }
+                Ok(mondrian_media::AudioPcmSourceCloseStatus::PendingCallbacks) => {
+                    let reason =
+                        "Native author callbacks did not settle before Project close".to_owned();
+                    if Instant::now() >= pending.native_settlement_deadline {
+                        return self.reject_project_audio_close(pending.session_id, ticket, reason);
+                    }
+                    let previous_ticket = ticket.clone();
+                    if let Err(error) = self.audio_playback.cancel_source_close(ticket) {
+                        let reason =
+                            format!("failed to release close admission for author drain: {error}");
+                        self.retain_project_close_fault(pending.session_id, reason.clone());
+                        self.set_status_hint(
+                            AppMessage::new("status-close-failed")
+                                .with_text("reason", reason.clone()),
+                            true,
+                        );
+                        return ProjectClosePoll::Faulted(reason);
+                    }
+                    pending.phase = PendingProjectClosePhase::SettlingNative(
+                        ProjectCloseNativeSettlement::Author {
+                            previous_ticket,
+                            poll_queued: false,
+                        },
+                    );
                     self.pending_project_close = Some(pending);
                     return ProjectClosePoll::Pending;
                 }
@@ -949,10 +1071,10 @@ impl AppState {
                 // current authority, then retire it permanently.
                 self.drain_quiesced_project_persistence_completions();
                 if let Some(required_request) = pending.required_manual_save {
-                    let save_is_durable = self
-                        .manual_project_file_applied_request
-                        .as_ref()
-                        .is_some_and(|(_, applied_request)| *applied_request == required_request);
+                    let save_is_durable =
+                        self.manual_project_file_applied_request.as_ref().is_some_and(
+                            |(_, applied_request)| *applied_request == required_request,
+                        ) && self.authoring.as_ref().is_some_and(|session| !session.is_dirty());
                     if !save_is_durable {
                         let reason = format!(
                             "required manual save request {} did not establish the durable baseline; Project remains open",
@@ -1387,6 +1509,12 @@ impl AppState {
         &mut self,
         target_file: PathBuf,
     ) -> anyhow::Result<ProjectPersistenceRequestId> {
+        self.submit_confirmed_project_save_as(Self::confirm_project_save_as(target_file)?)
+    }
+
+    pub(crate) fn confirm_project_save_as(
+        target_file: PathBuf,
+    ) -> anyhow::Result<ConfirmedProjectSaveAs> {
         let target_file = super::ensure_project_extension(target_file);
         let publication = match fs::symlink_metadata(&target_file) {
             Ok(_) => ProjectArchivePublication::ReplaceExisting,
@@ -1401,13 +1529,21 @@ impl AppState {
                     .with_context(|| format!("无法检查另存为目标：{}", target_file.display()));
             }
         };
-        self.submit_project_save(Some((target_file, publication)))
+        Ok(ConfirmedProjectSaveAs { target_file, publication })
+    }
+
+    pub(crate) fn submit_confirmed_project_save_as(
+        &mut self,
+        target: ConfirmedProjectSaveAs,
+    ) -> anyhow::Result<ProjectPersistenceRequestId> {
+        self.submit_project_save(Some((target.target_file, target.publication)))
     }
 
     fn submit_project_save(
         &mut self,
         target: Option<(PathBuf, ProjectArchivePublication)>,
     ) -> anyhow::Result<ProjectPersistenceRequestId> {
+        self.cancel_native_viewer_parameter_gesture()?;
         let runtime_lease = self.ensure_open_project_runtime_lease()?;
         let session =
             self.authoring.as_ref().ok_or_else(|| anyhow::anyhow!("当前没有打开的项目"))?;
@@ -1457,6 +1593,10 @@ impl AppState {
         max_recovery_points: usize,
         retention_days: u32,
     ) -> anyhow::Result<(ProjectPersistenceRequestId, PathBuf)> {
+        anyhow::ensure!(
+            self.native_viewer_parameter_gesture().is_none(),
+            "cannot autosave a provisional OpenFX Viewer edit"
+        );
         let runtime_lease = self.ensure_open_project_runtime_lease()?;
         let session = self
             .authoring
@@ -1751,6 +1891,9 @@ impl AppState {
     }
 
     fn maybe_request_autosave(&mut self) -> bool {
+        if self.native_viewer_parameter_gesture().is_some() {
+            return false;
+        }
         let Some(session) = self.authoring.as_ref() else {
             return false;
         };
@@ -2763,6 +2906,46 @@ mod persistence_lifecycle_tests {
             .expect("retry establishes the retained Save As destination");
         assert_eq!(state.current_project_path(), Some(target.as_path()));
         state.close_project().expect("close retried Project");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn save_before_close_keeps_author_changes_after_the_saved_snapshot() {
+        let root = unique_root("required-save-close-late-edit");
+        let mut state = test_state(&root);
+        let gate = state.project_persistence.gate_next_request();
+        let required_save = state.request_project_save().expect("capture manual Save");
+        gate.wait_until_running();
+        assert!(state.begin_project_close_after_save(required_save).unwrap());
+
+        // The same authoring transaction used by final native editor delivery
+        // can advance the Session after a manual Save has captured its input.
+        state
+            .authoring
+            .as_mut()
+            .unwrap()
+            .edit_active_sequence("settle editor", |sequence| {
+                sequence.name = "Final editor values".into();
+                Ok(())
+            })
+            .unwrap();
+        gate.release();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match state.poll_project_close() {
+                ProjectClosePoll::Pending => {
+                    assert!(Instant::now() < deadline, "save-before-close timed out");
+                    std::thread::yield_now();
+                }
+                ProjectClosePoll::SaveRejected(_) => break,
+                result => panic!("newer unsaved authoring must keep the Project open: {result:?}"),
+            }
+        }
+        assert!(state.authoring.as_ref().unwrap().is_dirty());
+        assert_eq!(state.active_sequence().unwrap().name, "Final editor values");
+        assert!(!state.project_lifecycle_blocks_actions());
+        state.close_project().expect("admit an explicit discard-close");
         let _ = fs::remove_dir_all(root);
     }
 

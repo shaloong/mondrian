@@ -8,28 +8,34 @@
 mod clap_audio_config;
 mod clap_audio_role;
 mod clap_discovery;
-#[cfg(windows)]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 mod clap_gui_owner;
 mod clap_gui_requests;
 mod clap_main_services;
 mod clap_metadata;
 mod clap_note_input_contract;
-mod clap_note_input_metadata;
+mod clap_note_port_metadata;
+mod clap_speaker_layout;
 pub use clap_discovery::probe_clap_note_input_contract;
 pub use clap_discovery::probe_clap_note_processing_offer;
 pub use clap_note_input_contract::ClapNoteInputContractProbe;
-pub use clap_note_input_contract::ClapNoteProcessingOfferV6;
-mod clap_audio_input_buffers;
-mod clap_audio_input_mapping;
-mod clap_audio_input_proposal;
+pub use clap_note_input_contract::ClapNoteProcessingOfferV9;
+mod clap_audio_port_buffers;
 /// Bounded typed ownership of the actual CLAP output callbacks.
 /// These source facts do not grant an author Session or installed runtime lease.
-pub mod clap_output_events;
+pub mod clap_generated_notes;
+mod clap_output_events;
+// The allocation probe observes this same bounded callback owner.
+#[doc(hidden)]
+pub use clap_output_events::{ClapOutputEvents, ClapOutputOrigin, CLAP_OUTPUT_EVENTS};
+mod channel_event_wire;
 mod clap_parameter_events;
 mod clap_parameter_prefix;
 pub mod clap_parameter_source;
+mod clap_project_state;
 mod clap_signal_fields;
 mod clap_worker;
+mod control_stream;
 mod native_audio_author_state_entry_wire;
 mod native_audio_author_wire;
 mod native_audio_editor_wire;
@@ -37,11 +43,15 @@ mod native_audio_log;
 mod native_audio_object_wire;
 mod native_audio_parameter_query_wire;
 mod native_audio_parameter_wire;
+mod native_audio_port_mapping;
+mod native_audio_port_names;
+mod native_audio_port_proposal;
 mod native_configuration_control;
 mod native_configuration_seed;
 mod native_configuration_seed_wire;
 mod native_configuration_wire;
 mod native_request_cohort;
+mod native_state_json;
 mod native_worker_command;
 mod native_worker_lane_wire;
 mod protocol;
@@ -49,7 +59,8 @@ mod supervisor;
 mod vst3_catalog;
 mod vst3_discovery;
 mod vst3_processing_metadata;
-mod vst3_state_json;
+mod vst3_speaker_layout;
+pub(crate) mod vst3_tuning;
 mod vst3_worker;
 mod worker;
 
@@ -85,30 +96,32 @@ pub use native_configuration_seed::{
 };
 
 pub use native_configuration_control::{
-    NativeConfigurationCandidate, NativeConfigurationControlOutcome,
-    NativeConfigurationControlRequest, NativeConfigurationFormat, NativeConfigurationRefusal,
-    NativeControlBufferReceipt, NativeObservedRequest, NativeRequestCohort,
+    NativeClapNoteInput, NativeClapNoteInputProposal, NativeConfigurationCandidate,
+    NativeConfigurationControlOutcome, NativeConfigurationControlRequest,
+    NativeConfigurationFormat, NativeConfigurationRefusal, NativeControlBufferReceipt,
+    NativeObservedRequest, NativeRequestCohort,
 };
 
-pub(crate) use clap_audio_input_buffers::reservation as clap_audio_input_buffer_reservation;
-pub use clap_audio_input_buffers::{
-    ClapAudioInputBufferOutcome, ClapAudioInputBufferReceipt, ClapAudioInputBufferRequest,
+pub(crate) use clap_audio_port_buffers::reservation as native_audio_port_buffer_reservation;
+pub use clap_audio_port_buffers::{
+    NativeAudioPortBufferOutcome, NativeAudioPortBufferReceipt, NativeAudioPortBufferRequest,
 };
-pub(crate) use clap_audio_input_mapping::reservation as clap_audio_input_mapping_reservation;
-pub(crate) use clap_audio_input_mapping::shared_bytes as clap_audio_input_mapping_shared_bytes;
-pub use clap_audio_input_mapping::{
-    ClapAudioInputMappingOutcome, ClapAudioInputMappingReceipt, ClapAudioInputMappingRequest,
+pub(crate) use native_audio_port_mapping::reservation as native_audio_port_mapping_reservation;
+pub(crate) use native_audio_port_mapping::shared_bytes as native_audio_port_mapping_shared_bytes;
+pub use native_audio_port_mapping::{
+    NativeAudioPortMappingBasis, NativeAudioPortMappingOutcome, NativeAudioPortMappingReceipt,
+    NativeAudioPortMappingRequest,
 };
-pub use clap_audio_input_proposal::{ClapAudioInputPort, ClapAudioInputProposal};
+pub use native_audio_port_names::{NativeAudioPortNameRows, NativePortNameUpdate};
+pub use native_audio_port_proposal::{NativeAudioPort, NativeAudioPortProposal};
 
 pub use clap_discovery::{
-    probe_clap_note_input_metadata, probe_clap_plugin_registration, run_clap_discovery_worker,
-    scan_clap_library_descriptors, ClapParameterDescriptor, ClapPluginDescriptor,
-    CLAP_DISCOVERY_WORKER_ARGUMENT,
+    probe_clap_note_port_metadata, probe_clap_plugin_registration, run_clap_discovery_worker,
+    scan_clap_library_descriptors, ClapAudioPortPreset, ClapParameterDescriptor,
+    ClapPluginDescriptor, CLAP_DISCOVERY_WORKER_ARGUMENT,
 };
-pub use clap_note_input_metadata::{
-    ClapNoteExecution, ClapNoteInputDescriptor, ClapNoteInputMetadata,
-    ClapNotePreferredDialectStatus,
+pub use clap_note_port_metadata::{
+    ClapNoteExecution, ClapNotePortDescriptor, ClapNotePortMetadata, ClapNotePreferredDialectStatus,
 };
 pub use clap_worker::{
     ClapAudioProcessorSpecResolver, ClapAudioProcessorWorkerFactory, ClapMainAudioInput,
@@ -130,6 +143,44 @@ pub use vst3_worker::{
     Vst3ParameterDescriptor, Vst3PluginRegistration, VST3_AUDIO_WORKER_ARGUMENT,
 };
 
+pub(crate) fn clap_note_end_storage_bytes(capacity: usize) -> Option<usize> {
+    std::alloc::Layout::array::<crate::AudioNoteEndEvent>(capacity)
+        .ok()
+        .map(|layout| layout.size())
+}
+
+fn replace_clap_note_native_scratch(
+    bytes: usize,
+    before: &crate::AudioProcessorNoteInputContract,
+    after: &crate::AudioProcessorNoteInputContract,
+) -> Option<usize> {
+    let binding_bytes = |contract: &crate::AudioProcessorNoteInputContract| {
+        clap_note_input_contract::RestoredNoteInputs::reservation_bytes(contract.ports.len())
+            .ok()?
+            .checked_add(clap_note_end_storage_bytes(contract.limits.output_ends)?)
+    };
+    (before.limits.input_events == after.limits.input_events).then_some(())?;
+    bytes.checked_sub(binding_bytes(before)?)?.checked_add(binding_bytes(after)?)
+}
+
+pub(crate) fn replace_note_input_isolated_scratch(
+    bytes: usize,
+    before: &crate::AudioProcessorNoteInputContract,
+    after: &crate::AudioProcessorNoteInputContract,
+) -> Option<usize> {
+    if before.ports.len() == after.ports.len() && before.limits == after.limits {
+        return Some(bytes);
+    }
+    let wire_bytes = |capacity: usize| {
+        std::alloc::Layout::array::<protocol::SharedNoteEnd>(capacity)
+            .ok()
+            .map(|layout| layout.size())
+    };
+    replace_clap_note_native_scratch(bytes, before, after)?
+        .checked_sub(wire_bytes(before.limits.output_ends)?)?
+        .checked_add(wire_bytes(after.limits.output_ends)?)
+}
+
 /// Hidden endpoint environment used only between a parent Adapter and its Worker.
 pub const ISOLATED_AUDIO_PROCESSOR_ENDPOINT_ENV: &str =
     "MONDRIAN_INTERNAL_AUDIO_PROCESSOR_ENDPOINT";
@@ -138,23 +189,28 @@ pub const ISOLATED_AUDIO_PROCESSOR_NONCE_ENV: &str = "MONDRIAN_INTERNAL_AUDIO_PR
 /// Recommended product-executable dispatch argument for an audio Processor Worker.
 pub const ISOLATED_AUDIO_PROCESSOR_WORKER_ARGUMENT: &str = "--internal-audio-processor-worker-v1";
 
+/// Processing wire advertised by the packaged CLAP/VST3 companion.
+pub const AUDIO_PROCESSOR_PROTOCOL_VERSION: u32 = protocol::PROTOCOL_VERSION;
+
 pub(super) struct NativeAudioInputMetadata {
     pub(super) contract: AudioProcessorAuxiliaryInputContract,
-    pub(super) names: Vec<crate::AudioProcessorInputName>,
+    pub(super) names: Vec<crate::AudioProcessorPortName>,
 }
 
 #[derive(Clone)]
 enum PreparationEvidence {
     Unprobed,
     NativeProbed {
-        input_names: Vec<crate::AudioProcessorInputName>,
+        main_input_name: Option<String>,
+        input_names: Vec<crate::AudioProcessorPortName>,
     },
 }
 
 /// Immutable launch and capacity facts for one process-isolated processor definition.
 #[derive(Clone)]
 pub struct IsolatedAudioProcessorWorkerSpec {
-    musical_time_reference: Option<mondrian_core::MusicalTimeReference>,
+    generated_note_output: crate::AudioProcessorGeneratedNoteContract,
+    prepared_musical_timeline: Option<mondrian_core::PreparedMusicalTimeline>,
     helper_executable: PathBuf,
     helper_arguments: Vec<OsString>,
     dispatch_argument: Option<OsString>,
@@ -164,7 +220,9 @@ pub struct IsolatedAudioProcessorWorkerSpec {
     auxiliary_inputs: AudioProcessorAuxiliaryInputContract,
     auxiliary_outputs: AudioProcessorAuxiliaryOutputContract,
     note_input_contract: crate::AudioProcessorNoteInputContract,
+    note_modulation_lanes: Vec<u16>,
     parameter_ids: Vec<ParameterId>,
+    parameter_event_capacity: usize,
     render_contract: AudioRenderContract,
     startup_timeout: Duration,
     state_entry_timeout: Duration,
@@ -187,12 +245,17 @@ impl IsolatedAudioProcessorWorkerSpec {
         parameter_ids: Vec<ParameterId>,
         render_contract: AudioRenderContract,
     ) -> Result<Self, AudioProcessorHostError> {
+        let parameter_event_capacity = render_contract
+            .max_block_frames
+            .checked_mul(parameter_ids.len())
+            .ok_or_else(|| invalid_contract("isolated parameter-event capacity overflowed"))?;
         let operation_timeout = match render_contract.processing_mode {
             AudioProcessingMode::Realtime => Duration::from_millis(100),
             AudioProcessingMode::Offline => Duration::from_secs(30),
         };
         let spec = Self {
-            musical_time_reference: None,
+            generated_note_output: Default::default(),
+            prepared_musical_timeline: None,
             helper_executable,
             helper_arguments: Vec::new(),
             dispatch_argument: Some(OsString::from(ISOLATED_AUDIO_PROCESSOR_WORKER_ARGUMENT)),
@@ -202,7 +265,9 @@ impl IsolatedAudioProcessorWorkerSpec {
             auxiliary_inputs,
             auxiliary_outputs: AudioProcessorAuxiliaryOutputContract::default(),
             note_input_contract: crate::AudioProcessorNoteInputContract::default(),
+            note_modulation_lanes: Vec::new(),
             parameter_ids,
+            parameter_event_capacity,
             render_contract,
             startup_timeout: Duration::from_secs(5),
             state_entry_timeout: Duration::from_secs(5),
@@ -213,15 +278,30 @@ impl IsolatedAudioProcessorWorkerSpec {
         Ok(spec)
     }
 
+    /// Bound event storage separately from the immutable parameter directory and
+    /// maximum PCM block size. Custom workers keep the conservative dense default;
+    /// native resolvers supply the canonical authored/static preparation bound.
+    pub fn with_parameter_event_capacity(
+        mut self,
+        capacity: usize,
+    ) -> Result<Self, AudioProcessorHostError> {
+        self.parameter_event_capacity = capacity;
+        self.validate()?;
+        Ok(self)
+    }
+
     // Only a fresh format-specific native probe may supply this evidence. It is
     // consumed into the Factory's existing presentation snapshot, not a second
     // retained owner or permission to skip the actual instance's Ready checks.
     pub(crate) fn with_native_probe_input_names(
         mut self,
-        input_names: Vec<crate::AudioProcessorInputName>,
+        main_input_name: Option<String>,
+        input_names: Vec<crate::AudioProcessorPortName>,
     ) -> Result<Self, AudioProcessorHostError> {
-        crate::AudioProcessorInputName::validate_all(&input_names, &self.auxiliary_inputs)?;
-        self.preparation_evidence = PreparationEvidence::NativeProbed { input_names };
+        crate::validate_main_input_label(main_input_name.as_deref())?;
+        crate::validate_auxiliary_input_names(&input_names, &self.auxiliary_inputs)?;
+        self.preparation_evidence =
+            PreparationEvidence::NativeProbed { main_input_name, input_names };
         Ok(self)
     }
 
@@ -234,14 +314,34 @@ impl IsolatedAudioProcessorWorkerSpec {
         self
     }
 
-    /// Bind the owning Sequence's immutable musical reference, separate from
-    /// the opaque plugin configuration and any native capability declaration.
-    pub fn with_musical_time_reference(
+    #[cfg(test)]
+    fn with_musical_time_reference(
         mut self,
         reference: Option<mondrian_core::MusicalTimeReference>,
     ) -> Result<Self, AudioProcessorHostError> {
         crate::processor::musical_tempo(reference)?;
-        self.musical_time_reference = reference;
+        self.prepared_musical_timeline = reference.map(|reference| {
+            mondrian_core::PreparedMusicalTimeline::constant(
+                mondrian_core::AudioSampleRate::new(self.render_contract.sample_rate).unwrap(),
+                reference,
+            )
+        });
+        Ok(self)
+    }
+
+    /// Bind the complete sample-grid timeline selected during preparation.
+    pub fn with_prepared_musical_timeline(
+        mut self,
+        timeline: Option<&mondrian_core::PreparedMusicalTimeline>,
+    ) -> Result<Self, AudioProcessorHostError> {
+        if timeline
+            .is_some_and(|timeline| timeline.sample_rate().hz() != self.render_contract.sample_rate)
+        {
+            return Err(invalid_contract(
+                "invalid isolated processor tempo map binding",
+            ));
+        }
+        self.prepared_musical_timeline = timeline.cloned();
         Ok(self)
     }
 
@@ -262,19 +362,28 @@ impl IsolatedAudioProcessorWorkerSpec {
         Ok(self)
     }
 
+    pub(super) fn with_note_modulation_lanes(mut self, lanes: Vec<u16>) -> Self {
+        self.note_modulation_lanes = lanes;
+        self
+    }
+
     /// Bind every additional output, including currently unrouted native ports.
     pub fn with_auxiliary_output_contract(
         mut self,
         contract: AudioProcessorAuxiliaryOutputContract,
     ) -> Result<Self, AudioProcessorHostError> {
-        contract.validate(self.render_contract.channel_layout)?;
-        if contract.buses.len() > 31 {
-            return Err(invalid_contract(
-                "isolated output contract exceeds 31 auxiliary ports",
-            ));
-        }
         self.auxiliary_outputs = contract;
         self.validate()?;
+        Ok(self)
+    }
+
+    /// Bind active native output ports and reserve their shared transport.
+    pub fn with_generated_note_output(
+        mut self,
+        contract: crate::AudioProcessorGeneratedNoteContract,
+    ) -> Result<Self, AudioProcessorHostError> {
+        contract.port_extents()?;
+        self.generated_note_output = contract;
         Ok(self)
     }
 
@@ -313,7 +422,6 @@ impl IsolatedAudioProcessorWorkerSpec {
     }
 
     fn validate(&self) -> Result<(), AudioProcessorHostError> {
-        crate::processor::musical_tempo(self.musical_time_reference)?;
         if self.helper_executable.as_os_str().is_empty()
             || self.preparation_payload.len() > MAX_PREPARATION_PAYLOAD_BYTES
             || self.render_contract.sample_rate == 0
@@ -322,21 +430,24 @@ impl IsolatedAudioProcessorWorkerSpec {
             || self.state_entry_timeout.is_zero()
             || self.operation_timeout.is_zero()
             || self.parameter_ids.len() > 4096
+            || self
+                .render_contract
+                .max_block_frames
+                .checked_mul(self.parameter_ids.len())
+                .is_none_or(|dense| self.parameter_event_capacity > dense)
         {
             return Err(invalid_contract(
                 "isolated Worker path, payload, render extent, deadlines, or parameter capacity is invalid",
             ));
         }
-        self.auxiliary_inputs.validate(self.render_contract.channel_layout)?;
-        self.auxiliary_outputs.validate(self.render_contract.channel_layout)?;
-        if self.auxiliary_outputs.buses.len() > 31 {
-            return Err(invalid_contract(
-                "isolated output contract exceeds 31 auxiliary ports",
-            ));
-        }
+        self.auxiliary_inputs.validate_keys()?;
+        protocol::validate_auxiliary_outputs(&self.auxiliary_outputs)?;
         self.note_input_contract.validate()?;
-        if let PreparationEvidence::NativeProbed { input_names } = &self.preparation_evidence {
-            crate::AudioProcessorInputName::validate_all(input_names, &self.auxiliary_inputs)?;
+        if let PreparationEvidence::NativeProbed { main_input_name, input_names } =
+            &self.preparation_evidence
+        {
+            crate::validate_main_input_label(main_input_name.as_deref())?;
+            crate::validate_auxiliary_input_names(input_names, &self.auxiliary_inputs)?;
         }
         let mut parameter_ids = BTreeSet::new();
         if self
@@ -460,16 +571,24 @@ impl AudioProcessorResolver for IsolatedAudioProcessorResolver {
         let expected_contract = request.render_contract();
         let expected_parameter_ids = request.parameters().keys().cloned().collect::<Vec<_>>();
         let note_input_requested = request.note_input_requested();
-        let expected_reference = request.musical_time_reference();
-        let spec = self.external.resolve(request)?;
+        let expected_generated_note_capacity = request.generated_note_capacity();
+        let expected_timeline = request.prepared_musical_timeline().cloned();
+        let mut spec = self.external.resolve(request)?;
         if spec.render_contract != expected_contract
             || spec.parameter_ids != expected_parameter_ids
-            || spec.musical_time_reference != expected_reference
+            || spec.prepared_musical_timeline != expected_timeline
         {
             return Err(invalid_contract(
-                "external resolver changed the prepared render contract or parameter-lane identity",
+                "external resolver changed the prepared render, parameter lanes or musical timeline",
             ));
         }
+        if spec.generated_note_output.capacity != expected_generated_note_capacity {
+            return Err(invalid_contract(
+                "external resolver changed the generated Note grant",
+            ));
+        }
+        // Use the Schedule's immutable preparation for every hosted occurrence.
+        spec.prepared_musical_timeline = expected_timeline;
         if note_input_requested && spec.note_input_contract.ports.is_empty() {
             return Err(invalid_contract(
                 "external adapter does not admit requested Note input",
@@ -496,7 +615,8 @@ impl fmt::Debug for IsolatedAudioProcessorResolver {
 
 /// Render-contract-bound Factory backed by one supervised Worker per instance.
 pub struct IsolatedAudioProcessorFactory {
-    input_names: Vec<crate::AudioProcessorInputName>,
+    main_input_name: Option<String>,
+    input_names: Vec<crate::AudioProcessorPortName>,
     spec: IsolatedAudioProcessorWorkerSpec,
     execution_contract: AudioProcessorExecutionContract,
     layout: SharedBlockLayout,
@@ -530,7 +650,8 @@ impl IsolatedAudioProcessorFactory {
             ));
         }
         let spec = IsolatedAudioProcessorWorkerSpec {
-            musical_time_reference: self.spec.musical_time_reference,
+            generated_note_output: self.spec.generated_note_output.clone(),
+            prepared_musical_timeline: self.spec.prepared_musical_timeline.clone(),
             helper_executable: self.spec.helper_executable.clone(),
             helper_arguments: self.spec.helper_arguments.clone(),
             dispatch_argument: self.spec.dispatch_argument.clone(),
@@ -540,7 +661,9 @@ impl IsolatedAudioProcessorFactory {
             auxiliary_inputs: self.spec.auxiliary_inputs.clone(),
             auxiliary_outputs: self.spec.auxiliary_outputs.clone(),
             note_input_contract: self.spec.note_input_contract.clone(),
+            note_modulation_lanes: self.spec.note_modulation_lanes.clone(),
             parameter_ids: self.spec.parameter_ids.clone(),
+            parameter_event_capacity: self.spec.parameter_event_capacity,
             render_contract: self.spec.render_contract,
             startup_timeout: self.spec.startup_timeout,
             state_entry_timeout: self.spec.state_entry_timeout,
@@ -548,6 +671,7 @@ impl IsolatedAudioProcessorFactory {
             native_lane: self.spec.native_lane,
         };
         Ok(Self {
+            main_input_name: self.main_input_name.clone(),
             input_names: self.input_names.clone(),
             spec,
             execution_contract: self.execution_contract,
@@ -561,31 +685,75 @@ impl IsolatedAudioProcessorFactory {
         &self,
         identity: NativeConfigurationSeedTicket,
         configuration_bytes: usize,
-        inputs: Option<&ClapAudioInputProposal>,
+        inputs: Option<&NativeAudioPortProposal>,
+        notes: Option<&crate::AudioProcessorNoteInputContract>,
     ) -> bool {
         let old = self.spec.plugin_execution_contract;
         let next = identity.observed_contract;
+        let tuning_restart =
+            identity.serviced_cohort.request.includes_vst3_note_expression_change();
+        let note_adjusted = match notes {
+            Some(notes) if identity.format == NativeConfigurationFormat::ClapState => {
+                replace_clap_note_native_scratch(
+                    old.session_scratch_bytes(),
+                    &self.spec.note_input_contract,
+                    notes,
+                )
+            }
+            Some(notes)
+                if tuning_restart
+                    && identity.vst3_tuning_channels.as_ref().is_some_and(|masks| {
+                        vst3_tuning::matches_tuning_replacement(
+                            &self.spec.note_input_contract,
+                            notes,
+                            masks,
+                        )
+                    }) =>
+            {
+                Some(old.session_scratch_bytes())
+            }
+            None if !tuning_restart && identity.vst3_tuning_channels.is_none() => {
+                Some(old.session_scratch_bytes())
+            }
+            _ => None,
+        };
         NativeConfigurationFormat::for_retained_restart(identity.serviced_cohort.request)
             == Some(identity.format)
             && identity.configuration_bytes == configuration_bytes
             && identity.serviced_cohort.serial != 0
             && !identity.serviced_cohort.exhausted()
-            && self.spec.note_input_contract.ports.is_empty()
+            && (self.spec.note_input_contract.ports.is_empty()
+                || identity.format == NativeConfigurationFormat::ClapState
+                || tuning_restart
+                || identity.serviced_cohort.request.includes_vst3_midi_assignment_change())
             && old.requires_state_entry() == next.requires_state_entry()
             && old.realtime_capable() == next.realtime_capable()
             && old.offline_capable() == next.offline_capable()
             && match inputs {
-                None => old.session_scratch_bytes() == next.session_scratch_bytes(),
+                None => note_adjusted == Some(next.session_scratch_bytes()),
                 Some(p) => {
-                    identity.format == NativeConfigurationFormat::ClapState
-                        && p.observed_cohort == identity.serviced_cohort
+                    p.observed_cohort == identity.serviced_cohort
+                        && (p.is_clap()
+                            || (p.preserves_input_keys(&self.spec.auxiliary_inputs)
+                                && p.auxiliary_outputs().len()
+                                    == self.spec.auxiliary_outputs.buses.len()
+                                && self
+                                    .spec
+                                    .auxiliary_outputs
+                                    .buses
+                                    .iter()
+                                    .all(|bus| p.retains_output_route(&bus.bus_key))))
                         && p.control_token == identity.control_token
-                        && p.native_scratch_bytes(
-                            old.session_scratch_bytes(),
-                            self.spec.render_contract.max_block_frames,
-                            &self.spec.auxiliary_inputs,
-                        ) == Some(next.session_scratch_bytes())
-                        && p.ports()
+                        && note_adjusted.and_then(|bytes| {
+                            p.native_scratch_bytes(
+                                bytes,
+                                self.spec.render_contract.max_block_frames,
+                                &self.spec.auxiliary_inputs,
+                                &self.spec.auxiliary_outputs,
+                            )
+                        }) == Some(next.session_scratch_bytes())
+                        && p.inputs()
+                            .chain(p.outputs())
                             .filter(|p| p.is_main)
                             .all(|p| p.channel_layout == self.spec.render_contract.channel_layout)
                 }
@@ -610,11 +778,18 @@ impl IsolatedAudioProcessorFactory {
         &self,
         identity: NativeConfigurationSeedTicket,
         configuration: &[u8],
-        inputs: Option<&ClapAudioInputProposal>,
+        inputs: Option<&NativeAudioPortProposal>,
+        observed_names: Option<&NativeAudioPortNameRows>,
+        notes: Option<&crate::AudioProcessorNoteInputContract>,
         report_peak: &mut dyn FnMut(usize),
     ) -> Result<Option<Arc<Self>>, AudioProcessorHostError> {
         use sha2::{Digest, Sha256};
-        if !self.admits_reprepare_identity(identity, configuration.len(), inputs) {
+        if !self.admits_reprepare_identity(identity, configuration.len(), inputs, notes)
+            || (identity.format == NativeConfigurationFormat::ClapState
+                && notes.is_some_and(|notes| {
+                    clap_note_input_contract::validate_clap_contract(notes).is_err()
+                }))
+        {
             return Ok(None);
         }
         if <[u8; 32]>::from(Sha256::digest(configuration)) != identity.configuration_sha256 {
@@ -639,19 +814,26 @@ impl IsolatedAudioProcessorFactory {
                 }
             })
         })?;
+        let changed_outputs = inputs.filter(|proposal| proposal.outputs().len() != 0);
+        let auxiliary_outputs = match changed_outputs {
+            Some(proposal) => proposal.output_contract()?.expect("complete observed output list"),
+            None => self.spec.auxiliary_outputs.clone(),
+        };
+        let live_outputs = isolated_output_contract_allocated_bytes(&auxiliary_outputs)?;
         let preparation_payload = match identity.format {
             NativeConfigurationFormat::ClapState => {
                 clap_worker::payload_with_reprepare_configuration(
                     &self.spec.preparation_payload,
                     configuration,
-                    report_peak,
+                    changed_outputs.map(|_| &auxiliary_outputs),
+                    &mut |peak| report_peak(peak.saturating_add(live_outputs)),
                 )
             }
             NativeConfigurationFormat::Vst3ComponentAndController => {
                 vst3_worker::payload_with_reprepare_configuration(
                     &self.spec.preparation_payload,
                     configuration,
-                    report_peak,
+                    &mut |peak| report_peak(peak.saturating_add(live_outputs)),
                 )
             }
         }?;
@@ -659,24 +841,30 @@ impl IsolatedAudioProcessorFactory {
         // a worker. For the concrete format, original immutable metadata passed
         // its typed worker/catalog admission; this is not external JSON admission
         // or a claim about arbitrary custom helper implementations.
-        let mut auxiliary_inputs = self.spec.auxiliary_inputs.clone();
-        if let Some(proposal) = inputs {
-            for (bus, port) in
-                auxiliary_inputs.buses.iter_mut().zip(proposal.ports().filter(|p| !p.is_main))
-            {
-                bus.channel_layout = port.channel_layout;
+        let (auxiliary_inputs, input_names) = match (inputs, observed_names) {
+            (Some(proposal), Some(names)) if proposal.is_clap() => {
+                (proposal.input_contract()?, names.realize(proposal)?)
             }
-        }
-        let layout = SharedBlockLayout::new(
-            self.spec.render_contract.max_block_frames,
-            self.spec.render_contract.channel_count(),
-            &auxiliary_inputs,
-            self.spec.parameter_ids.len(),
-        )?
-        .with_auxiliary_outputs(self.spec.auxiliary_outputs.buses.len())?
-        .with_notes(0, 0)?;
+            (Some(proposal), None) if !proposal.is_clap() => {
+                (proposal.input_contract()?, self.input_names.clone())
+            }
+            (None, None) => (self.spec.auxiliary_inputs.clone(), self.input_names.clone()),
+            _ => {
+                return Err(invalid_contract(
+                    "native restart port observation is incomplete",
+                ))
+            }
+        };
+        let render = self.spec.render_contract;
+        let layout = self.layout.with_replaced_ports(
+            render,
+            protocol::auxiliary_input_samples(&auxiliary_inputs, render.max_block_frames)?,
+            auxiliary_outputs.channel_count(),
+            notes.map(|notes| notes.limits),
+        )?;
         let spec = IsolatedAudioProcessorWorkerSpec {
-            musical_time_reference: self.spec.musical_time_reference,
+            generated_note_output: self.spec.generated_note_output.clone(),
+            prepared_musical_timeline: self.spec.prepared_musical_timeline.clone(),
             helper_executable: self.spec.helper_executable.clone(),
             helper_arguments: self.spec.helper_arguments.clone(),
             dispatch_argument: self.spec.dispatch_argument.clone(),
@@ -684,9 +872,11 @@ impl IsolatedAudioProcessorFactory {
             preparation_evidence: PreparationEvidence::Unprobed,
             plugin_execution_contract: identity.observed_contract,
             auxiliary_inputs,
-            auxiliary_outputs: self.spec.auxiliary_outputs.clone(),
-            note_input_contract: self.spec.note_input_contract.clone(),
+            auxiliary_outputs,
+            note_input_contract: notes.unwrap_or(&self.spec.note_input_contract).clone(),
+            note_modulation_lanes: self.spec.note_modulation_lanes.clone(),
             parameter_ids: self.spec.parameter_ids.clone(),
+            parameter_event_capacity: self.spec.parameter_event_capacity,
             render_contract: self.spec.render_contract,
             startup_timeout: self.spec.startup_timeout,
             state_entry_timeout: self.spec.state_entry_timeout,
@@ -694,7 +884,8 @@ impl IsolatedAudioProcessorFactory {
             native_lane: self.spec.native_lane,
         };
         let mut next = Self {
-            input_names: self.input_names.clone(),
+            main_input_name: self.main_input_name.clone(),
+            input_names,
             spec,
             execution_contract: self.execution_contract,
             layout,
@@ -724,23 +915,29 @@ impl IsolatedAudioProcessorFactory {
         native_child_settlement: Option<&mondrian_core::NativeChildSettlementRegistrar>,
     ) -> Result<Arc<Self>, AudioProcessorHostError> {
         spec.validate()?;
-        let layout = SharedBlockLayout::new(
+        let layout = SharedBlockLayout::with_parameter_event_capacity(
             spec.render_contract.max_block_frames,
             spec.render_contract.channel_count(),
             &spec.auxiliary_inputs,
-            spec.parameter_ids.len(),
+            spec.parameter_event_capacity,
         )?
-        .with_auxiliary_outputs(spec.auxiliary_outputs.buses.len())?
+        .with_auxiliary_outputs(
+            spec.render_contract.max_block_frames,
+            spec.auxiliary_outputs.channel_count(),
+        )?
         .with_notes(
             spec.note_input_contract.limits.input_events,
             spec.note_input_contract.limits.output_ends,
-        )?;
+        )?
+        .with_generated_notes(spec.generated_note_output.capacity)?;
         let execution_contract = Self::requested_execution_contract(&spec, layout)?;
-        let input_names = match std::mem::replace(
+        let (main_input_name, input_names) = match std::mem::replace(
             &mut spec.preparation_evidence,
             PreparationEvidence::Unprobed,
         ) {
-            PreparationEvidence::NativeProbed { input_names } => input_names,
+            PreparationEvidence::NativeProbed { main_input_name, input_names } => {
+                (main_input_name, input_names)
+            }
             PreparationEvidence::Unprobed => {
                 let (mut validation, input_names) = SupervisedAudioWorker::launch(
                     &spec,
@@ -750,13 +947,14 @@ impl IsolatedAudioProcessorFactory {
                     native_child_settlement,
                 )?;
                 validation.shutdown_observed().validation_result()?;
-                input_names
+                (None, input_names)
             }
         };
         Ok(Arc::new(Self {
             spec,
             execution_contract,
             layout,
+            main_input_name,
             input_names,
             #[cfg(test)]
             retained_create_test_hook: None,
@@ -770,13 +968,26 @@ impl IsolatedAudioProcessorFactory {
         spec.plugin_execution_contract
             .with_additional_session_scratch_bytes(layout.total_bytes)?
             .with_additional_session_scratch_bytes(
-                isolated_output_contract_clone_reservation_bytes(&spec.auxiliary_outputs)?,
+                input_contract_bytes(&spec.auxiliary_inputs, false)
+                    .and_then(|bytes| bytes.checked_mul(2))
+                    .ok_or_else(|| {
+                        invalid_contract("isolated input transport metadata overflowed")
+                    })?,
+            )?
+            .with_additional_session_scratch_bytes(
+                isolated_transport_output_contract_reservation_bytes(&spec.auxiliary_outputs)?,
             )?
             .with_additional_session_scratch_bytes(spec.native_lane.map_or(
                 0,
                 crate::NativeWorkerLaneResourceProfile::additional_session_reservation_bytes,
             ))?
-            .with_additional_session_scratch_bytes(supervisor::child_settlement_slot_bytes())
+            .with_additional_session_scratch_bytes(supervisor::child_settlement_slot_bytes())?
+            .with_additional_session_scratch_bytes(
+                spec.prepared_musical_timeline
+                    .as_ref()
+                    .map_or(Some(0), |timeline| timeline.change_storage_bytes())
+                    .ok_or_else(|| invalid_contract("worker tempo map storage overflow"))?,
+            )
     }
 }
 
@@ -794,6 +1005,9 @@ impl AudioProcessorFactory for IsolatedAudioProcessorFactory {
         ) -> Result<(), crate::AudioProcessorFactoryStorageError>,
     ) -> Result<(), crate::AudioProcessorFactoryStorageError> {
         use crate::AudioProcessorFactoryStorageBorrow as Storage;
+        if let Some(name) = &self.main_input_name {
+            visitor(Storage::complete(name)?)?;
+        }
         visitor(Storage::complete(&self.input_names)?)?;
         for name in &self.input_names {
             visitor(Storage::complete(&name.bus_key)?)?;
@@ -816,11 +1030,18 @@ impl AudioProcessorFactory for IsolatedAudioProcessorFactory {
         for bus in &self.spec.auxiliary_outputs.buses {
             visitor(Storage::complete(&bus.bus_key)?)?;
         }
+        visitor(Storage::complete(&self.spec.generated_note_output.ports)?)?;
+        for port in &self.spec.generated_note_output.ports {
+            visitor(Storage::complete(&port.port_key)?)?;
+        }
         visitor(Storage::complete(&self.spec.note_input_contract.ports)?)?;
         for port in &self.spec.note_input_contract.ports {
             visitor(Storage::complete(&port.port_key)?)?;
         }
         visitor(Storage::complete(&self.spec.parameter_ids)?)?;
+        if self.spec.note_modulation_lanes.capacity() != 0 {
+            visitor(Storage::complete(&self.spec.note_modulation_lanes)?)?;
+        }
         for id in &self.spec.parameter_ids {
             visitor(Storage::complete(id.storage_owner())?)?;
         }
@@ -837,20 +1058,37 @@ impl AudioProcessorFactory for IsolatedAudioProcessorFactory {
         )))
     }
 
+    fn matches_native_configuration(
+        &self,
+        format: NativeConfigurationFormat,
+        configuration: &[u8],
+    ) -> bool {
+        format == NativeConfigurationFormat::ClapState
+            && clap_worker::payload_matches_configuration(
+                &self.spec.preparation_payload,
+                configuration,
+            )
+    }
+
     fn native_reprepare_factory_bound(
         &self,
         identity: NativeConfigurationSeedTicket,
         configuration_bytes: usize,
-        inputs: Option<&ClapAudioInputProposal>,
+        inputs: Option<&NativeAudioPortProposal>,
+        notes: Option<&crate::AudioProcessorNoteInputContract>,
     ) -> Option<usize> {
-        if !self.admits_reprepare_identity(identity, configuration_bytes, inputs) {
+        if !self.admits_reprepare_identity(identity, configuration_bytes, inputs, notes) {
             return None;
         }
         let n = self.spec.preparation_payload.len();
         let (codec, output) = match identity.format {
             NativeConfigurationFormat::ClapState => (
                 clap_worker::reprepare_codec_bound(n)?,
-                clap_worker::reprepare_payload_output_bound(n, configuration_bytes)?,
+                clap_worker::reprepare_payload_output_bound(
+                    n,
+                    configuration_bytes,
+                    inputs.map_or(0, |p| p.auxiliary_outputs().len()),
+                )?,
             ),
             NativeConfigurationFormat::Vst3ComponentAndController => (
                 vst3_worker::reprepare_codec_bound(n)?,
@@ -860,18 +1098,50 @@ impl AudioProcessorFactory for IsolatedAudioProcessorFactory {
         let clones = self
             .known_reprepare_factory_bytes()?
             .checked_sub(self.spec.preparation_payload.capacity())?;
-        codec.checked_add(output)?.checked_add(clones)
+        let output_metadata = match inputs {
+            Some(proposal) => proposal.output_metadata_bytes()?,
+            None => 0,
+        };
+        let input_metadata = match inputs {
+            Some(proposal) if proposal.is_clap() => proposal
+                .input_metadata_bytes()?
+                .checked_add(NativeAudioPortNameRows::reservation(proposal)?)?,
+            Some(proposal) => proposal.input_metadata_bytes()?,
+            None => 0,
+        };
+        let note_metadata = match (notes, identity.format) {
+            (Some(notes), NativeConfigurationFormat::ClapState) => {
+                clap_note_input_contract::RestoredNoteInputs::reservation_bytes(notes.ports.len())
+                    .ok()?
+            }
+            _ => 0,
+        };
+        codec
+            .checked_add(note_metadata)?
+            .checked_add(output)?
+            .checked_add(clones)?
+            .checked_add(output_metadata)?
+            .checked_add(input_metadata)
     }
 
     fn with_native_reprepare_configuration(
         &self,
         identity: NativeConfigurationSeedTicket,
         configuration: &[u8],
-        inputs: Option<&ClapAudioInputProposal>,
+        inputs: Option<&NativeAudioPortProposal>,
+        observed_names: Option<&NativeAudioPortNameRows>,
+        notes: Option<&crate::AudioProcessorNoteInputContract>,
         report_peak: &mut dyn FnMut(usize),
     ) -> Result<Option<Arc<dyn AudioProcessorFactory>>, AudioProcessorHostError> {
-        self.rebind_execution_configuration(identity, configuration, inputs, report_peak)
-            .map(|factory| factory.map(|factory| factory as Arc<dyn AudioProcessorFactory>))
+        self.rebind_execution_configuration(
+            identity,
+            configuration,
+            inputs,
+            observed_names,
+            notes,
+            report_peak,
+        )
+        .map(|factory| factory.map(|factory| factory as Arc<dyn AudioProcessorFactory>))
     }
 
     fn execution_contract(&self) -> AudioProcessorExecutionContract {
@@ -890,8 +1160,27 @@ impl AudioProcessorFactory for IsolatedAudioProcessorFactory {
         self.spec.note_input_contract.clone()
     }
 
-    fn auxiliary_input_names(&self) -> Vec<crate::AudioProcessorInputName> {
+    fn supports_note_parameter_modulation(&self, lane: u16) -> bool {
+        self.spec.note_modulation_lanes.binary_search(&lane).is_ok()
+    }
+
+    fn generated_note_output_contract(
+        &self,
+    ) -> Option<&crate::AudioProcessorGeneratedNoteContract> {
+        let contract = &self.spec.generated_note_output;
+        (contract.capacity != 0).then_some(contract)
+    }
+
+    fn parameter_event_capacity(&self) -> Option<usize> {
+        Some(self.spec.parameter_event_capacity)
+    }
+
+    fn auxiliary_input_names(&self) -> Vec<crate::AudioProcessorPortName> {
         self.input_names.clone()
+    }
+
+    fn main_input_name(&self) -> Option<String> {
+        self.main_input_name.clone()
     }
 
     fn create(
@@ -924,8 +1213,10 @@ impl AudioProcessorFactory for IsolatedAudioProcessorFactory {
             }
             worker
         };
+        let generated_note_ports = self.spec.generated_note_output.port_extents()?;
         Ok(Box::new(IsolatedAudioProcessor {
-            musical_time_reference: self.spec.musical_time_reference,
+            generated_note_ports,
+            prepared_musical_timeline: self.spec.prepared_musical_timeline.clone(),
             worker,
             parameter_ids: self.spec.parameter_ids.clone(),
             auxiliary_inputs: self.spec.auxiliary_inputs.clone(),
@@ -935,6 +1226,7 @@ impl AudioProcessorFactory for IsolatedAudioProcessorFactory {
             failed: false,
             pending_reprepare: None,
             staged_configuration_seed: None,
+            staged_note_input_contract: None,
             native_plugin_contract: self.spec.plugin_execution_contract,
         }))
     }
@@ -1030,8 +1322,37 @@ impl fmt::Debug for IsolatedAudioProcessorFactory {
     }
 }
 
-// Private parent instance metadata only; the Factory/spec and native child
-// are separate owners charged by their existing visitors/reservations.
+fn input_contract_bytes(
+    contract: &AudioProcessorAuxiliaryInputContract,
+    allocated: bool,
+) -> Option<usize> {
+    let rows = if allocated {
+        contract.buses.capacity()
+    } else {
+        contract.buses.len()
+    };
+    contract.buses.iter().try_fold(
+        rows.checked_mul(size_of::<crate::AudioProcessorAuxiliaryInputBusContract>())?,
+        |bytes, bus| {
+            bytes.checked_add(if allocated {
+                bus.bus_key.capacity()
+            } else {
+                bus.bus_key.len()
+            })
+        },
+    )
+}
+
+// IPC parent and child each own a port table. Factory/spec and plugin
+// adapter storage are charged separately.
+fn isolated_transport_output_contract_reservation_bytes(
+    contract: &AudioProcessorAuxiliaryOutputContract,
+) -> Result<usize, AudioProcessorHostError> {
+    isolated_output_contract_clone_reservation_bytes(contract)?
+        .checked_mul(2)
+        .ok_or_else(|| invalid_contract("isolated output transport metadata overflowed"))
+}
+
 fn isolated_output_contract_clone_reservation_bytes(
     contract: &AudioProcessorAuxiliaryOutputContract,
 ) -> Result<usize, AudioProcessorHostError> {
@@ -1064,7 +1385,9 @@ fn isolated_output_contract_allocated_bytes(
 }
 
 struct IsolatedAudioProcessor {
-    musical_time_reference: Option<mondrian_core::MusicalTimeReference>,
+    generated_note_ports:
+        [crate::processor_notes::GeneratedNotePortExtent; crate::AUDIO_GENERATED_NOTE_OUTPUT_PORTS],
+    prepared_musical_timeline: Option<mondrian_core::PreparedMusicalTimeline>,
     worker: SupervisedAudioWorker,
     parameter_ids: Vec<ParameterId>,
     auxiliary_inputs: AudioProcessorAuxiliaryInputContract,
@@ -1074,6 +1397,7 @@ struct IsolatedAudioProcessor {
     failed: bool,
     pending_reprepare: Option<crate::NativeObservedRequest>,
     staged_configuration_seed: Option<NativeConfigurationSeedReceipt>,
+    staged_note_input_contract: Option<crate::AudioProcessorNoteInputContract>,
     native_plugin_contract: AudioProcessorExecutionContract,
 }
 
@@ -1094,11 +1418,7 @@ fn retire_acknowledged_reprepare(
         && *acknowledgement == expected
         && original.serial != 0
         && !original.exhausted()
-        && matches!(
-            original.request,
-            mondrian_core::NativeAudioReprepareRequest::Vst3Restart { flags: 4 }
-                | mondrian_core::NativeAudioReprepareRequest::Vst3Restart { flags: 16 }
-        )
+        && original.is_vst3_parameter_refresh()
     {
         // Only this exact successful Ack retires its original A from the
         // adapter cache. A later/unknown fact stays held; Poll/None cannot
@@ -1109,7 +1429,72 @@ fn retire_acknowledged_reprepare(
     }
 }
 
+/// Exclusive borrow of one isolated processor. Only the host may issue a
+/// Preserve request. The borrow covers the entire request/reply pair.
+pub struct NativePreflightLane<'a>(&'a mut IsolatedAudioProcessor);
+
+pub(crate) struct PendingPreflight<'a>(&'a mut IsolatedAudioProcessor);
+
+impl<'a> NativePreflightLane<'a> {
+    pub(crate) fn begin(self) -> Result<PendingPreflight<'a>, AudioProcessorHostError> {
+        if self.0.failed {
+            return Err(AudioProcessorHostError::PoisonedInstance);
+        }
+        // No other operation can reuse an interrupted exchange.
+        self.0.failed = true;
+        self.0.worker.begin_preflight()?;
+        Ok(PendingPreflight(self.0))
+    }
+}
+
+impl PendingPreflight<'_> {
+    pub(crate) fn finish(self) -> Result<crate::NativeAudioObservations, AudioProcessorHostError> {
+        let mut observations = self
+            .0
+            .worker
+            .receive_observations(crate::NativeAudioObservationConsumption::Preserve)?;
+        self.0.failed = false;
+        // An empty poll cannot retire an outstanding graph/PDC request.
+        let pending = observations.pending_reprepare.or(self.0.pending_reprepare);
+        self.0.pending_reprepare = pending;
+        observations.pending_reprepare = pending;
+        Ok(observations)
+    }
+}
+
 impl AudioProcessor for IsolatedAudioProcessor {
+    fn query_native_port_names(
+        &mut self,
+        binding: crate::NativeAudioObjectBindRequest,
+        after_revision: u64,
+    ) -> Result<Option<crate::NativeAudioPortNames>, AudioProcessorHostError> {
+        if self.failed {
+            return Err(AudioProcessorHostError::PoisonedInstance);
+        }
+        let result =
+            self.worker.query_native_port_names(binding, after_revision).and_then(|update| {
+                update
+                    .map(|update| {
+                        let auxiliary_inputs =
+                            update.inputs.realize_for_inputs(&self.auxiliary_inputs)?;
+                        let (main_output, auxiliary_outputs) =
+                            update.outputs.realize_for_outputs(&self.auxiliary_outputs)?;
+                        Ok(crate::NativeAudioPortNames {
+                            revision: update.revision,
+                            main_input: update.main_input().map(str::to_owned),
+                            auxiliary_inputs,
+                            main_output,
+                            auxiliary_outputs,
+                        })
+                    })
+                    .transpose()
+            });
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
     fn query_native_parameter(
         &mut self,
         binding: crate::NativeAudioObjectBindRequest,
@@ -1152,6 +1537,20 @@ impl AudioProcessor for IsolatedAudioProcessor {
                 Err(error)
             }
         }
+    }
+
+    fn advance_native_audio_editor_open(
+        &mut self,
+        step: crate::NativeAudioEditorOpenStep,
+    ) -> Result<crate::NativeAudioEditorOpenProgress, AudioProcessorHostError> {
+        if self.failed {
+            return Err(AudioProcessorHostError::PoisonedInstance);
+        }
+        let result = self.worker.advance_native_audio_editor_open(step);
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
     }
 
     fn close_native_audio_editor(
@@ -1212,26 +1611,15 @@ impl AudioProcessor for IsolatedAudioProcessor {
         }
     }
 
+    fn native_preflight_lane(&mut self) -> Option<NativePreflightLane<'_>> {
+        Some(NativePreflightLane(self))
+    }
+
     fn preflight_native_observations(
         &mut self,
         _expected_object: crate::NativeAudioObjectObservation,
     ) -> Result<crate::NativeAudioObservations, AudioProcessorHostError> {
-        if self.failed {
-            return Err(AudioProcessorHostError::PoisonedInstance);
-        }
-        match self.worker.preflight_native_observations() {
-            Ok(mut observations) => {
-                // Preserve the adapter's existing sticky request: a serviced
-                // native callback becoming empty is not graph/PDC installation.
-                self.pending_reprepare = observations.pending_reprepare.or(self.pending_reprepare);
-                observations.pending_reprepare = self.pending_reprepare;
-                Ok(observations)
-            }
-            Err(error) => {
-                self.failed = true;
-                Err(error)
-            }
-        }
+        NativePreflightLane(self).begin()?.finish()
     }
 
     fn bind_native_audio_object(
@@ -1308,14 +1696,44 @@ impl AudioProcessor for IsolatedAudioProcessor {
         }
     }
 
-    fn stage_clap_audio_input_buffers(
+    fn stage_clap_note_inputs(
         &mut self,
-        request: ClapAudioInputBufferRequest,
-    ) -> Result<ClapAudioInputBufferOutcome, AudioProcessorHostError> {
+        proposal: NativeClapNoteInputProposal,
+        grant: usize,
+    ) -> Result<Result<usize, NativeConfigurationRefusal>, AudioProcessorHostError> {
         if self.failed {
             return Err(AudioProcessorHostError::PoisonedInstance);
         }
-        match self.worker.stage_clap_audio_input_buffers(request) {
+        let bound = proposal.contract_storage_bound()?;
+        let Some(child_grant) = grant.checked_sub(bound) else {
+            return Ok(Err(NativeConfigurationRefusal::BufferGrantExceeded));
+        };
+        let next = proposal.realize_contract(self.note_input_contract.limits)?;
+        let parent_bytes = next.allocated_bytes()?;
+        if parent_bytes > bound {
+            return Ok(Err(NativeConfigurationRefusal::BufferGrantExceeded));
+        }
+        match self.worker.stage_clap_note_inputs(proposal, child_grant) {
+            Ok(Ok(child_bytes)) => {
+                self.staged_note_input_contract = Some(next);
+                Ok(Ok(child_bytes + parent_bytes))
+            }
+            Ok(Err(refusal)) => Ok(Err(refusal)),
+            Err(error) => {
+                self.failed = true;
+                Err(error)
+            }
+        }
+    }
+
+    fn stage_native_audio_port_buffers(
+        &mut self,
+        request: NativeAudioPortBufferRequest,
+    ) -> Result<NativeAudioPortBufferOutcome, AudioProcessorHostError> {
+        if self.failed {
+            return Err(AudioProcessorHostError::PoisonedInstance);
+        }
+        match self.worker.stage_native_audio_port_buffers(request) {
             Ok(outcome) => Ok(outcome),
             Err(AudioProcessorHostError::InvalidContract(detail)) => {
                 Err(AudioProcessorHostError::InvalidContract(detail))
@@ -1327,14 +1745,17 @@ impl AudioProcessor for IsolatedAudioProcessor {
         }
     }
 
-    fn stage_clap_audio_input_mapping(
+    fn stage_native_audio_port_mapping(
         &mut self,
-        request: ClapAudioInputMappingRequest,
-    ) -> Result<ClapAudioInputMappingOutcome, AudioProcessorHostError> {
+        request: NativeAudioPortMappingRequest,
+    ) -> Result<NativeAudioPortMappingOutcome, AudioProcessorHostError> {
         if self.failed {
             return Err(AudioProcessorHostError::PoisonedInstance);
         }
-        match self.worker.stage_clap_audio_input_mapping(request) {
+        match self.worker.stage_native_audio_port_mapping(
+            request,
+            self.staged_note_input_contract.as_ref().map(|notes| notes.limits),
+        ) {
             Ok(outcome) => Ok(outcome),
             Err(AudioProcessorHostError::InvalidContract(detail)) => {
                 Err(AudioProcessorHostError::InvalidContract(detail))
@@ -1352,6 +1773,9 @@ impl AudioProcessor for IsolatedAudioProcessor {
     ) -> Result<NativeConfigurationSeedOutcome, AudioProcessorHostError> {
         if self.failed {
             return Err(AudioProcessorHostError::PoisonedInstance);
+        }
+        if let Some(masks) = request.ticket.vst3_tuning_channels {
+            vst3_tuning::validate_port_masks(&self.note_input_contract, &masks)?;
         }
         match self.worker.stage_native_configuration_seed(request) {
             Ok(outcome) => {
@@ -1382,20 +1806,26 @@ impl AudioProcessor for IsolatedAudioProcessor {
                 NativeConfigurationSeedRefusal::SeedNotStaged,
             ));
         };
-        match self.worker.commit_native_configuration_seed(staged, &self.auxiliary_inputs) {
+        match self
+            .worker
+            .commit_native_configuration_seed(staged, &mut self.auxiliary_outputs)
+        {
             Ok((outcome, inputs)) => {
                 if let NativeConfigurationSeedOutcome::Accepted(_) = outcome {
                     // The authenticated reply matched this exact staged ticket.
                     // Keep the parent aligned with the committed native contract;
                     // this does not install a Runtime plan or authorize PCM.
                     if let Some(inputs) = inputs {
-                        // Stable keys were checked before RPC. Preserve the
-                        // original metadata capacities; staging owners retire.
-                        for (current, next) in
-                            self.auxiliary_inputs.buses.iter_mut().zip(inputs.buses)
-                        {
-                            current.channel_layout = next.channel_layout;
-                        }
+                        self.auxiliary_inputs = inputs;
+                    }
+                    if let Some(notes) = self.staged_note_input_contract.take() {
+                        self.note_input_contract = notes;
+                    }
+                    if let Some(masks) = ticket.vst3_tuning_channels {
+                        vst3_tuning::install_validated_port_masks(
+                            &mut self.note_input_contract,
+                            &masks,
+                        );
                     }
                     self.native_plugin_contract = ticket.observed_contract;
                     self.staged_configuration_seed = None;
@@ -1409,6 +1839,10 @@ impl AudioProcessor for IsolatedAudioProcessor {
                 Err(error)
             }
         }
+    }
+
+    fn observed_reprepare_after_process(&self) -> bool {
+        self.pending_reprepare.is_some()
     }
 
     fn preflight_reprepare(
@@ -1481,7 +1915,15 @@ impl AudioProcessor for IsolatedAudioProcessor {
         }
         // Pure caller-contract refusal precedes foreign polling and every
         // shared PCM/event write. Equal tempo with a different zero is drift.
-        if context.musical_time_reference() != self.musical_time_reference {
+        let same_timeline = match (
+            context.prepared_musical_timeline(),
+            self.prepared_musical_timeline.as_ref(),
+        ) {
+            (None, None) => true,
+            (Some(requested), Some(installed)) => requested.shares_preparation_with(installed),
+            _ => false,
+        };
+        if !same_timeline {
             return Err(invalid_contract(
                 "isolated processor musical reference changed",
             ));
@@ -1511,13 +1953,20 @@ impl AudioProcessor for IsolatedAudioProcessor {
             .checked_mul(channel_count)
             .ok_or_else(|| invalid_contract("isolated processor block extent overflowed"))?;
         let layout = self.worker.layout();
-        for bus in &self.auxiliary_outputs.buses {
+        let output_bytes = protocol::auxiliary_output_samples(
+            request.frames,
+            self.auxiliary_outputs.channel_count(),
+        )?
+        .checked_mul(size_of::<f32>())
+        .ok_or_else(|| invalid_contract("isolated output byte extent overflowed"))?;
+        let ranges = || protocol::auxiliary_output_ranges(&self.auxiliary_outputs, request.frames);
+        for (bus, range) in ranges() {
             let output = audio.auxiliary_output(&bus.bus_key).ok_or_else(|| {
                 invalid_contract("isolated output bus is absent from the prepared callback")
             })?;
             if output.channel_layout != bus.channel_layout
                 || output.frames != request.frames
-                || output.interleaved.len() != samples
+                || output.interleaved.len() != range.len()
             {
                 self.failed = true;
                 return Err(invalid_contract(
@@ -1527,7 +1976,7 @@ impl AudioProcessor for IsolatedAudioProcessor {
         }
         let note_count =
             {
-                let notes = audio.note_events();
+                let notes = audio.performance_events();
                 let note_count = notes.len();
                 if note_count > layout.note_event_capacity {
                     return Err(invalid_contract(
@@ -1536,20 +1985,15 @@ impl AudioProcessor for IsolatedAudioProcessor {
                 }
                 let mut previous_note = None;
                 for event in notes {
-                    if !self.note_input_contract.accepts_event(*event, request.frames) {
+                    if !self.note_input_contract.accepts_processor_event(*event, request.frames) {
                         return Err(invalid_contract(
-                            "isolated Note channel exceeds admitted input channels",
+                            "isolated Note event is outside the admitted port contract",
                         ));
                     }
-                    let packed = SharedNoteEvent::capture(
-                        *event,
-                        request.frames,
-                        self.note_input_contract.ports.len(),
-                    )?;
-                    let order = (packed.sample_offset, packed.kind);
+                    let order = event.sample_offset();
                     if previous_note.is_some_and(|previous| previous > order) {
                         return Err(invalid_contract(
-                            "isolated Note input is not in prepared sample/phase order",
+                            "isolated Note input is not in sample order",
                         ));
                     }
                     previous_note = Some(order);
@@ -1571,7 +2015,7 @@ impl AudioProcessor for IsolatedAudioProcessor {
                 )
                 .map_err(|_| invalid_contract("isolated Note input storage is not aligned"))?;
                 for (destination, event) in storage.iter_mut().zip(notes) {
-                    *destination = SharedNoteEvent::capture(
+                    *destination = SharedNoteEvent::capture_event(
                         *event,
                         request.frames,
                         self.note_input_contract.ports.len(),
@@ -1582,6 +2026,10 @@ impl AudioProcessor for IsolatedAudioProcessor {
         let mut event_count = 0_usize;
         {
             let shared = self.worker.shared_mut();
+            if layout.generated_note_capacity != 0 {
+                shared[layout.generated_notes_offset..][..generated_note_wire::HEADER_BYTES]
+                    .fill(0);
+            }
             let (before_events, events_and_after) = shared.split_at_mut(layout.events_offset);
             let main_bytes = layout
                 .main_offset
@@ -1589,10 +2037,6 @@ impl AudioProcessor for IsolatedAudioProcessor {
                 .ok_or_else(|| invalid_contract("isolated main range overflowed"))?;
             let (inputs_and_gap, outputs_and_gap) =
                 before_events.split_at_mut(layout.auxiliary_outputs_offset);
-            let output_bytes = samples
-                .checked_mul(self.auxiliary_outputs.buses.len())
-                .and_then(|samples| samples.checked_mul(size_of::<f32>()))
-                .ok_or_else(|| invalid_contract("isolated output extent overflowed"))?;
             outputs_and_gap
                 .get_mut(..output_bytes)
                 .ok_or_else(|| invalid_contract("isolated output range is unavailable"))?
@@ -1685,7 +2129,18 @@ impl AudioProcessor for IsolatedAudioProcessor {
             "block processing",
             WorkerCommand {
                 transport_activity: context.transport_activity(),
-                kind: CommandKind::Process,
+                kind: if let Some(range) = context.sample_loop() {
+                    CommandKind::ProcessLoop {
+                        execution_start_sample: context.execution_start_sample(),
+                        loop_samples: [range.start().sample(), range.end().sample()],
+                    }
+                } else if context.execution_start_sample() == request.start_sample {
+                    CommandKind::Process
+                } else {
+                    CommandKind::ProcessAt {
+                        execution_start_sample: context.execution_start_sample(),
+                    }
+                },
                 start_sample: request.start_sample,
                 frames: u32::try_from(request.frames)
                     .map_err(|_| invalid_contract("block extent is not protocol-representable"))?,
@@ -1695,10 +2150,10 @@ impl AudioProcessor for IsolatedAudioProcessor {
                     .map_err(|_| invalid_contract("Note count is not protocol-representable"))?,
             },
         );
-        let note_end_count = match result {
-            Ok((pending, note_end_count)) => {
+        let (note_end_count, tail) = match result {
+            Ok((pending, note_end_count, tail)) => {
                 self.pending_reprepare = pending.or(self.pending_reprepare);
-                note_end_count
+                (note_end_count, tail)
             }
             Err(AudioProcessorHostError::ReprepareRequired(request)) => {
                 self.pending_reprepare = Some(request);
@@ -1712,112 +2167,155 @@ impl AudioProcessor for IsolatedAudioProcessor {
         // Native DSP has returned. Every subsequent refusal must retire this
         // adapter; no retry can repeat the already delivered input events.
         self.failed = true;
-        let note_mode = !self.note_input_contract.ports.is_empty();
-        if note_mode != note_end_count.is_some()
-            || note_end_count.is_some_and(|count| count as usize > layout.note_end_capacity)
-        {
-            self.failed = true;
-            return Err(invalid_contract(
-                "isolated Process reply has another Note mode/count",
-            ));
-        }
-        let end_count = note_end_count.unwrap_or(0) as usize;
-        let end_bytes = end_count
-            .checked_mul(size_of::<SharedNoteEnd>())
-            .ok_or_else(|| invalid_contract("isolated Note End bytes overflowed"))?;
-        let end_range = layout
-            .note_ends_offset
-            .checked_add(end_bytes)
-            .ok_or_else(|| invalid_contract("isolated Note End range overflowed"))?;
-        let copied_ends: &[SharedNoteEnd] = bytemuck::try_cast_slice(
-            self.worker
-                .shared_mut()
-                .get(layout.note_ends_offset..end_range)
-                .ok_or_else(|| invalid_contract("isolated Note End range is unavailable"))?,
-        )
-        .map_err(|_| invalid_contract("isolated Note End storage is not aligned"))?;
-        // Validate the entire copied prefix before pushing any observation. Its
-        // origin is the retained actual command, never a field in these events.
-        for end in copied_ends {
-            if let Err(error) = end.realize(self.note_input_contract.ports.len()) {
-                self.failed = true;
-                return Err(error);
-            }
-        }
-        for end in copied_ends {
-            if !audio.try_push_note_end(end.realize(self.note_input_contract.ports.len())?) {
-                self.failed = true;
-                return Err(invalid_contract(
-                    "parent refused copied Note End output after native processing",
-                ));
-            }
-        }
-        let shared = self.worker.shared_mut();
-        let main_end = layout
-            .main_offset
-            .checked_add(samples * size_of::<f32>())
-            .ok_or_else(|| invalid_contract("isolated output range overflowed"))?;
-        let output: &[f32] = bytemuck::try_cast_slice(
-            shared
-                .get(layout.main_offset..main_end)
-                .ok_or_else(|| invalid_contract("isolated output range is unavailable"))?,
-        )
-        .map_err(|_| invalid_contract("isolated output storage is not aligned"))?;
-        if output.iter().any(|sample| !sample.is_finite()) {
-            self.failed = true;
-            return Err(invalid_contract(
-                "isolated main output contains nonfinite PCM",
-            ));
-        }
-        let outputs_end = samples
-            .checked_mul(self.auxiliary_outputs.buses.len())
-            .and_then(|samples| samples.checked_mul(size_of::<f32>()))
-            .and_then(|bytes| layout.auxiliary_outputs_offset.checked_add(bytes))
-            .ok_or_else(|| invalid_contract("isolated output range overflowed"))?;
-        let auxiliary: &[f32] = bytemuck::try_cast_slice(
-            shared
-                .get(layout.auxiliary_outputs_offset..outputs_end)
-                .ok_or_else(|| invalid_contract("isolated output range is unavailable"))?,
-        )
-        .map_err(|_| invalid_contract("isolated output storage is not aligned"))?;
-        if auxiliary.iter().any(|sample| !sample.is_finite()) {
-            self.failed = true;
-            return Err(invalid_contract(
-                "isolated auxiliary output contains nonfinite PCM",
-            ));
-        }
-        // The host owns these destinations; validate the entire view set before copying any PCM.
-        for bus in &self.auxiliary_outputs.buses {
-            let destination = audio
-                .auxiliary_output(&bus.bus_key)
-                .ok_or_else(|| invalid_contract("isolated output destination disappeared"))?;
-            if destination.channel_layout != bus.channel_layout
-                || destination.frames != request.frames
-                || destination.interleaved.len() != samples
-            {
-                self.failed = true;
-                return Err(invalid_contract(
-                    "isolated output destination changed extent",
-                ));
-            }
-        }
-        audio.main_interleaved().copy_from_slice(output);
-        for (index, bus) in self.auxiliary_outputs.buses.iter().enumerate() {
-            let destination = audio
-                .auxiliary_output(&bus.bus_key)
-                .ok_or_else(|| invalid_contract("isolated output destination disappeared"))?;
-            destination
-                .interleaved
-                .copy_from_slice(&auxiliary[index * samples..(index + 1) * samples]);
-        }
+        publish_process_block(
+            audio,
+            self.worker.shared_mut(),
+            layout,
+            context,
+            &self.auxiliary_outputs,
+            &self.note_input_contract,
+            &self.generated_note_ports,
+            worker::WorkerProcessCompletion { note_end_count, tail },
+        )?;
         self.failed = false;
         Ok(())
     }
 }
 
+/// Validate the complete shared output and the host destinations before publishing
+/// any facts from this native operation.
+fn publish_process_block(
+    audio: &mut dyn AudioProcessorAudioIo,
+    shared: &[u8],
+    layout: SharedBlockLayout,
+    context: AudioProcessorProcessContext,
+    outputs: &AudioProcessorAuxiliaryOutputContract,
+    notes: &crate::AudioProcessorNoteInputContract,
+    generated_note_ports: &[crate::processor_notes::GeneratedNotePortExtent;
+         crate::AUDIO_GENERATED_NOTE_OUTPUT_PORTS],
+    completion: worker::WorkerProcessCompletion,
+) -> Result<(), AudioProcessorHostError> {
+    let note_ports = notes.ports.len();
+    let end_count = completion.note_end_count.unwrap_or(0) as usize;
+    if (note_ports != 0) != completion.note_end_count.is_some()
+        || end_count > layout.note_end_capacity
+    {
+        return Err(invalid_contract(
+            "isolated Process reply has another Note mode/count",
+        ));
+    }
+    let read_bytes = |offset: usize, size: usize| {
+        offset
+            .checked_add(size)
+            .and_then(|end| shared.get(offset..end))
+            .ok_or_else(|| invalid_contract("isolated output range is unavailable"))
+    };
+    let end_bytes = end_count
+        .checked_mul(size_of::<SharedNoteEnd>())
+        .ok_or_else(|| invalid_contract("isolated Note End bytes overflowed"))?;
+    let ends: &[SharedNoteEnd] =
+        bytemuck::try_cast_slice(read_bytes(layout.note_ends_offset, end_bytes)?)
+            .map_err(|_| invalid_contract("isolated Note End storage is not aligned"))?;
+    for end in ends {
+        end.realize(note_ports)?;
+    }
+
+    let frames = context.request().frames;
+    let samples = frames
+        .checked_mul(context.channel_layout().channel_count())
+        .ok_or_else(|| invalid_contract("isolated output sample extent overflowed"))?;
+    let main_bytes = samples
+        .checked_mul(size_of::<f32>())
+        .ok_or_else(|| invalid_contract("isolated main output byte extent overflowed"))?;
+    let output_bytes = protocol::auxiliary_output_samples(frames, outputs.channel_count())?
+        .checked_mul(size_of::<f32>())
+        .ok_or_else(|| invalid_contract("isolated auxiliary output byte extent overflowed"))?;
+    let main: &[f32] = bytemuck::try_cast_slice(read_bytes(layout.main_offset, main_bytes)?)
+        .map_err(|_| invalid_contract("isolated main output storage is not aligned"))?;
+    let auxiliary: &[f32] =
+        bytemuck::try_cast_slice(read_bytes(layout.auxiliary_outputs_offset, output_bytes)?)
+            .map_err(|_| invalid_contract("isolated auxiliary output storage is not aligned"))?;
+    if main.iter().any(|sample| !sample.is_finite()) {
+        return Err(invalid_contract(
+            "isolated main output contains nonfinite PCM",
+        ));
+    }
+    if auxiliary.iter().any(|sample| !sample.is_finite()) {
+        return Err(invalid_contract(
+            "isolated auxiliary output contains nonfinite PCM",
+        ));
+    }
+    if audio.main_interleaved().len() != main.len() {
+        return Err(invalid_contract(
+            "isolated main output destination changed extent",
+        ));
+    }
+    let ranges = || protocol::auxiliary_output_ranges(outputs, frames);
+    for (bus, range) in ranges() {
+        let destination = audio
+            .auxiliary_output(&bus.bus_key)
+            .ok_or_else(|| invalid_contract("isolated output destination disappeared"))?;
+        if destination.channel_layout != bus.channel_layout
+            || destination.frames != frames
+            || destination.interleaved.len() != range.len()
+        {
+            return Err(invalid_contract(
+                "isolated output destination changed extent",
+            ));
+        }
+    }
+
+    let generated = generated_note_wire::read(
+        shared
+            .get(layout.generated_notes_offset..)
+            .ok_or_else(|| invalid_contract("missing generated Note region"))?,
+        layout.generated_note_capacity,
+    )?;
+    for event in generated {
+        let note = event.realize_event(frames)?;
+        if !generated_note_ports
+            .get(usize::from(note.port_index()))
+            .is_some_and(|port| port.accepts(note))
+        {
+            return Err(invalid_contract(
+                "generated Note address exceeds the prepared output port",
+            ));
+        }
+    }
+    let mut generated = generated.iter().map(|event| {
+        event
+            .realize_event(frames)
+            .expect("validated immutable generated performance event")
+    });
+    if generated.len() != 0
+        && (!audio.try_push_generated_events(&mut generated) || generated.len() != 0)
+    {
+        return Err(invalid_contract("parent refused generated Note output"));
+    }
+    for end in ends {
+        if !audio.try_push_note_end(end.realize(note_ports)?) {
+            return Err(invalid_contract(
+                "parent refused copied Note End output after native processing",
+            ));
+        }
+    }
+    audio.main_interleaved().copy_from_slice(main);
+    for (bus, range) in ranges() {
+        let destination = audio
+            .auxiliary_output(&bus.bus_key)
+            .ok_or_else(|| invalid_contract("isolated output destination disappeared"))?;
+        destination.interleaved.copy_from_slice(&auxiliary[range]);
+    }
+    if let Some(tail) = completion.tail {
+        audio.report_tail(tail);
+    }
+    Ok(())
+}
+
 /// Immutable request received by a child-side native plugin Adapter.
 pub struct IsolatedAudioProcessorWorkerPrepareRequest {
-    musical_time_reference: Option<mondrian_core::MusicalTimeReference>,
+    generated_note_capacity: usize,
+    prepared_musical_timeline: Option<mondrian_core::PreparedMusicalTimeline>,
     native_lane: Option<crate::NativeWorkerLaneResourceProfile>,
     payload: Vec<u8>,
     plugin_execution_contract: AudioProcessorExecutionContract,
@@ -1825,13 +2323,16 @@ pub struct IsolatedAudioProcessorWorkerPrepareRequest {
     auxiliary_outputs: AudioProcessorAuxiliaryOutputContract,
     note_input_contract: crate::AudioProcessorNoteInputContract,
     parameter_ids: Vec<ParameterId>,
+    parameter_event_capacity: usize,
     render_contract: AudioRenderContract,
 }
 
 impl IsolatedAudioProcessorWorkerPrepareRequest {
-    /// Same immutable Sequence reference carried in the startup envelope.
-    pub const fn musical_time_reference(&self) -> Option<mondrian_core::MusicalTimeReference> {
-        self.musical_time_reference
+    /// Prepared musical timeline of the owning Sequence.
+    pub const fn prepared_musical_timeline(
+        &self,
+    ) -> Option<&mondrian_core::PreparedMusicalTimeline> {
+        self.prepared_musical_timeline.as_ref()
     }
     /// Matching known native lane request, never a complete grant or owner lease.
     pub const fn native_worker_lane_resources(
@@ -1864,6 +2365,11 @@ impl IsolatedAudioProcessorWorkerPrepareRequest {
         &self.auxiliary_outputs
     }
 
+    /// Capacity of the generated Note region admitted by both peers.
+    pub const fn generated_note_capacity(&self) -> usize {
+        self.generated_note_capacity
+    }
+
     /// Exact admitted input-port and fixed Note capacities, including empty.
     pub const fn note_input_contract(&self) -> &crate::AudioProcessorNoteInputContract {
         &self.note_input_contract
@@ -1872,6 +2378,11 @@ impl IsolatedAudioProcessorWorkerPrepareRequest {
     /// Stable prepared parameter-lane order.
     pub fn parameter_ids(&self) -> &[ParameterId] {
         &self.parameter_ids
+    }
+
+    /// Parent-admitted fixed parameter-event storage for this exact Worker.
+    pub const fn parameter_event_capacity(&self) -> usize {
+        self.parameter_event_capacity
     }
 
     /// Exact render contract for every later block.
@@ -1907,6 +2418,12 @@ pub trait IsolatedAudioProcessorWorkerFactory {
 
 /// Exclusive native processor instance owned entirely by one Worker process.
 pub trait IsolatedAudioProcessorWorker {
+    /// Complete native startup under the supervised owner, before Ready. On
+    /// refusal the owner is still available for explicit retirement.
+    fn prepare_for_ready(&mut self) -> Result<(), AudioProcessorHostError> {
+        Ok(())
+    }
+
     /// Revalidated restored instance's Note input contract; empty by default.
     fn note_input_contract(&self) -> crate::AudioProcessorNoteInputContract {
         crate::AudioProcessorNoteInputContract::default()
@@ -1965,6 +2482,12 @@ pub trait IsolatedAudioProcessorWorker {
         Ok(())
     }
 
+    /// Resolve native lifecycle work before the isolated process releases the
+    /// owner. A failed native transition requires process retirement.
+    fn retire_native_owner(&mut self) -> Result<(), AudioProcessorHostError> {
+        self.close_native_editor_owner()
+    }
+
     /// Actual current load facts on this child owner; no installed/author permission.
     fn native_audio_object_observation(
         &self,
@@ -1994,6 +2517,15 @@ pub trait IsolatedAudioProcessorWorker {
         Ok(crate::NativeAudioObjectBindOutcome::Refused(
             crate::NativeAudioObjectBindRefusal::UnsupportedAdapter,
         ))
+    }
+
+    /// Read newer names from this exact native object on the joined control owner.
+    fn query_native_port_names(
+        &mut self,
+        _binding: crate::NativeAudioObjectBindRequest,
+        _after_revision: u64,
+    ) -> Result<Option<NativePortNameUpdate>, AudioProcessorHostError> {
+        Ok(None)
     }
 
     /// Query one admitted native ID on the joined full owner, without author
@@ -2026,6 +2558,17 @@ pub trait IsolatedAudioProcessorWorker {
         Ok(crate::NativeAudioEditorOutcome::Refused(
             crate::NativeAudioEditorRefusal::UnsupportedAdapter,
         ))
+    }
+
+    /// Project the exact canonical values on the joined owner before an
+    /// asynchronous view attach. None means controller projection succeeded.
+    fn prepare_native_editor_projection(
+        &mut self,
+        _request: &crate::NativeAudioEditorOpenRequest,
+    ) -> Result<Option<crate::NativeAudioEditorOutcome>, AudioProcessorHostError> {
+        Ok(Some(crate::NativeAudioEditorOutcome::Refused(
+            crate::NativeAudioEditorRefusal::UnsupportedAdapter,
+        )))
     }
 
     /// Read only the sole actual native attachment's unresolved detach state.
@@ -2061,9 +2604,9 @@ pub trait IsolatedAudioProcessorWorker {
 
     /// Capture activated configuration only after the actual joined transport
     /// owner supplies its matching staged map; graph/seed permission stays held.
-    fn capture_clap_audio_input_configuration(
+    fn capture_native_audio_port_configuration(
         &mut self,
-        _mapping: ClapAudioInputMappingRequest,
+        _mapping: NativeAudioPortMappingRequest,
         _request: NativeConfigurationControlRequest<'_>,
     ) -> Result<NativeConfigurationControlOutcome, AudioProcessorHostError> {
         Ok(NativeConfigurationControlOutcome::CapabilityRefused(
@@ -2071,27 +2614,36 @@ pub trait IsolatedAudioProcessorWorker {
         ))
     }
 
+    /// Prepare a stopped CLAP binding without installing it or activating DSP.
+    fn stage_clap_note_inputs(
+        &mut self,
+        _proposal: NativeClapNoteInputProposal,
+        _grant: usize,
+    ) -> Result<Result<usize, NativeConfigurationRefusal>, AudioProcessorHostError> {
+        Ok(Err(NativeConfigurationRefusal::UnsupportedAdapter))
+    }
+
     /// Exact inactive owner retained by this adapter; not activation authority.
-    fn staged_clap_audio_input_buffers(&mut self) -> Option<ClapAudioInputBufferReceipt> {
+    fn staged_native_audio_port_buffers(&mut self) -> Option<NativeAudioPortBufferReceipt> {
         None
     }
 
     /// Only the actual transport owner may arm its captured matching layout.
     /// This still leaves processing blocked until Commit and root installation.
-    fn arm_clap_audio_input_installation(
+    fn arm_native_audio_port_installation(
         &mut self,
-        _mapping: ClapAudioInputMappingRequest,
+        _mapping: NativeAudioPortMappingRequest,
         _ticket: NativeConfigurationSeedTicket,
     ) -> Result<bool, AudioProcessorHostError> {
         Ok(false)
     }
 
     /// Allocate only admitted replacement inputs; no activation or graph publication.
-    fn stage_clap_audio_input_buffers(
+    fn stage_native_audio_port_buffers(
         &mut self,
-        _request: ClapAudioInputBufferRequest,
-    ) -> Result<ClapAudioInputBufferOutcome, AudioProcessorHostError> {
-        Ok(ClapAudioInputBufferOutcome::Refused(
+        _request: NativeAudioPortBufferRequest,
+    ) -> Result<NativeAudioPortBufferOutcome, AudioProcessorHostError> {
+        Ok(NativeAudioPortBufferOutcome::Refused(
             NativeConfigurationRefusal::UnsupportedAdapter,
         ))
     }
@@ -2121,6 +2673,18 @@ pub trait IsolatedAudioProcessorWorker {
         None
     }
 
+    /// The next completed signal block requires an owner-thread observation
+    /// before the reply grants access to its PCM.
+    fn requires_joined_process_observation(&self) -> bool {
+        false
+    }
+
+    /// Validate a successful signal block with the exclusive native owner,
+    /// after the scoped DSP has joined and before the shared PCM is published.
+    fn observe_joined_process(&mut self) -> Result<(), AudioProcessorHostError> {
+        Ok(())
+    }
+
     /// Revalidated native scheduling and mode facts.
     fn execution_contract(&self) -> AudioProcessorExecutionContract;
 
@@ -2132,8 +2696,8 @@ pub trait IsolatedAudioProcessorWorker {
         AudioProcessorAuxiliaryOutputContract::default()
     }
 
-    /// Optional native display names captured during control-side preparation.
-    fn auxiliary_input_names(&self) -> Vec<crate::AudioProcessorInputName> {
+    /// Transfers presentation names from the cold preparation to the Ready reply.
+    fn take_startup_input_names(&mut self) -> Vec<crate::AudioProcessorPortName> {
         Vec::new()
     }
 
@@ -2164,34 +2728,25 @@ pub struct IsolatedAudioParameterEvents<'a> {
 }
 
 /// Allocation-free ordered input Note view, validated before native dispatch.
-pub struct IsolatedAudioNoteEvents<'a> {
+pub struct IsolatedAudioPerformanceEvents<'a> {
     events: std::slice::Iter<'a, SharedNoteEvent>,
 }
 
-impl Iterator for IsolatedAudioNoteEvents<'_> {
-    type Item = crate::AudioNoteEvent;
+impl Iterator for IsolatedAudioPerformanceEvents<'_> {
+    type Item = crate::AudioProcessorEvent;
 
     fn next(&mut self) -> Option<Self::Item> {
         let event = *self.events.next()?;
-        Some(crate::AudioNoteEvent {
-            sample_offset: event.sample_offset,
-            native_note_id: event.native_id,
-            port_index: event.port_index as u16,
-            channel: event.channel as u8,
-            key: event.key as u8,
-            kind: if event.kind == 0 {
-                crate::AudioNoteEventKind::Off
-            } else {
-                crate::AudioNoteEventKind::On
-            },
-            velocity: event.velocity,
-        })
+        Some(
+            event
+                .decode_event()
+                .expect("worker performance inputs were validated before dispatch"),
+        )
     }
 }
 
 static EMPTY_NOTE_INPUT_CONTRACT: crate::AudioProcessorNoteInputContract =
     crate::AudioProcessorNoteInputContract {
-        completion: crate::AudioNoteCompletionPolicy::NativeEnd,
         ports: Vec::new(),
         limits: crate::AudioNoteExecutionLimits {
             input_events: 0,
@@ -2203,6 +2758,12 @@ static EMPTY_NOTE_INPUT_CONTRACT: crate::AudioProcessorNoteInputContract =
 
 struct WorkerNoteOutput<'a> {
     events: &'a mut [SharedNoteEnd],
+    count: &'a std::cell::Cell<usize>,
+    refused: &'a std::cell::Cell<bool>,
+}
+
+struct WorkerGeneratedNoteOutput<'a> {
+    events: &'a mut [generated_note_wire::SharedGeneratedNote],
     count: &'a std::cell::Cell<usize>,
     refused: &'a std::cell::Cell<bool>,
 }
@@ -2224,11 +2785,20 @@ impl Iterator for IsolatedAudioParameterEvents<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WorkerPlaybackCycle {
+    samples: [i64; 2],
+    musical_references: Option<[mondrian_core::MusicalTimeReference; 2]>,
+}
+
 /// Borrowed fixed-capacity audio and parameter views inside one Worker callback.
 pub struct IsolatedAudioProcessorWorkerBlock<'a> {
+    playback_cycle: Option<WorkerPlaybackCycle>,
     transport_activity: Option<mondrian_core::TimelineTransportActivity>,
     musical_time_reference: Option<mondrian_core::MusicalTimeReference>,
+    tempo_changes: &'a [mondrian_core::SampleMusicalChange],
     start_sample: i64,
+    execution_start_sample: i64,
     frames: usize,
     render_contract: AudioRenderContract,
     main: &'a mut [f32],
@@ -2241,6 +2811,8 @@ pub struct IsolatedAudioProcessorWorkerBlock<'a> {
     note_input_contract: Option<&'a crate::AudioProcessorNoteInputContract>,
     note_events: &'a [SharedNoteEvent],
     note_output: Option<WorkerNoteOutput<'a>>,
+    generated_note_output: Option<WorkerGeneratedNoteOutput<'a>>,
+    tail: Option<&'a std::cell::Cell<Option<crate::AudioProcessorTail>>>,
 }
 
 impl<'a> IsolatedAudioProcessorWorkerBlock<'a> {
@@ -2257,8 +2829,11 @@ impl<'a> IsolatedAudioProcessorWorkerBlock<'a> {
     ) -> Self {
         Self {
             start_sample,
+            execution_start_sample: start_sample,
+            playback_cycle: None,
             transport_activity: None,
             musical_time_reference: None,
+            tempo_changes: &[],
             frames,
             render_contract,
             main,
@@ -2271,6 +2846,8 @@ impl<'a> IsolatedAudioProcessorWorkerBlock<'a> {
             note_input_contract: None,
             note_events: &[],
             note_output: None,
+            generated_note_output: None,
+            tail: None,
         }
     }
 
@@ -2284,11 +2861,35 @@ impl<'a> IsolatedAudioProcessorWorkerBlock<'a> {
         self
     }
 
+    fn with_tail_observation(
+        mut self,
+        observation: &'a std::cell::Cell<Option<crate::AudioProcessorTail>>,
+    ) -> Self {
+        self.tail = Some(observation);
+        self
+    }
+
+    fn report_tail(&self, tail: crate::AudioProcessorTail) {
+        if let Some(observation) = self.tail {
+            observation.set(Some(tail));
+        }
+    }
+
     fn with_musical_time_reference(
         mut self,
         reference: Option<mondrian_core::MusicalTimeReference>,
     ) -> Self {
         self.musical_time_reference = reference;
+        self
+    }
+
+    fn with_tempo_changes(mut self, changes: &'a [mondrian_core::SampleMusicalChange]) -> Self {
+        self.tempo_changes = changes;
+        self
+    }
+
+    fn with_playback_cycle(mut self, cycle: Option<WorkerPlaybackCycle>) -> Self {
+        self.playback_cycle = cycle;
         self
     }
 
@@ -2305,17 +2906,33 @@ impl<'a> IsolatedAudioProcessorWorkerBlock<'a> {
         self.transport_activity
     }
 
-    /// Prepared Sequence reference; no beat or bar facts are implied.
+    /// Exact musical reference effective at the first signal sample.
     pub const fn musical_time_reference(&self) -> Option<mondrian_core::MusicalTimeReference> {
         self.musical_time_reference
     }
 
+    /// Exact prepared changes strictly inside this signal block.
+    pub const fn tempo_changes(&self) -> &'a [mondrian_core::SampleMusicalChange] {
+        self.tempo_changes
+    }
+
+    fn tempo_change_offset(&self, sample: i64) -> Result<u32, AudioProcessorHostError> {
+        sample
+            .checked_sub(self.start_sample)
+            .and_then(|offset| u32::try_from(offset).ok())
+            .filter(|offset| *offset != 0 && (*offset as usize) < self.frames)
+            .ok_or_else(|| {
+                AudioProcessorHostError::InvalidContract(
+                    "tempo change is outside the interior of the signal block".to_owned(),
+                )
+            })
+    }
+
     /// Mutable additional output in the frozen native order, keyed by definition identity.
     pub fn auxiliary_output(&mut self, bus_key: &str) -> Option<&mut [f32]> {
-        let index = self.auxiliary_outputs?.buses.iter().position(|bus| bus.bus_key == bus_key)?;
-        let samples = self.frames.checked_mul(self.render_contract.channel_count())?;
-        let start = index.checked_mul(samples)?;
-        self.output.get_mut(start..start.checked_add(samples)?)
+        let (_, range) = protocol::auxiliary_output_ranges(self.auxiliary_outputs?, self.frames)
+            .find(|(bus, _)| bus.bus_key == bus_key)?;
+        self.output.get_mut(range)
     }
 
     fn with_note_regions(
@@ -2332,14 +2949,48 @@ impl<'a> IsolatedAudioProcessorWorkerBlock<'a> {
         self
     }
 
+    fn with_generated_note_region(
+        mut self,
+        events: &'a mut [generated_note_wire::SharedGeneratedNote],
+        count: &'a std::cell::Cell<usize>,
+        refused: &'a std::cell::Cell<bool>,
+    ) -> Self {
+        self.generated_note_output = Some(WorkerGeneratedNoteOutput { events, count, refused });
+        self
+    }
+
+    /// Maximum generated notes that can be returned in this block.
+    pub fn generated_note_capacity(&self) -> usize {
+        self.generated_note_output.as_ref().map_or(0, |output| output.events.len())
+    }
+
+    /// Retain a generated Note in the bounded output of this process call.
+    pub fn try_push_generated_event(&mut self, note: crate::AudioGeneratedEvent) -> bool {
+        let Some(output) = &mut self.generated_note_output else {
+            return false;
+        };
+        let count = output.count.get();
+        if let Ok(note) = generated_note_wire::SharedGeneratedNote::capture_event(note, self.frames)
+            && !output.refused.get()
+            && let Some(slot) = output.events.get_mut(count)
+        {
+            *slot = note;
+            output.count.set(count + 1);
+            true
+        } else {
+            output.refused.set(true);
+            false
+        }
+    }
+
     /// Exact restored Note input metadata borrowed from this prepared operation.
     pub fn note_input_contract(&self) -> &crate::AudioProcessorNoteInputContract {
         self.note_input_contract.unwrap_or(&EMPTY_NOTE_INPUT_CONTRACT)
     }
 
     /// Iterate original f64 Note values in the admitted prepared order.
-    pub fn note_events(&self) -> IsolatedAudioNoteEvents<'_> {
-        IsolatedAudioNoteEvents { events: self.note_events.iter() }
+    pub fn performance_events(&self) -> IsolatedAudioPerformanceEvents<'_> {
+        IsolatedAudioPerformanceEvents { events: self.note_events.iter() }
     }
 
     /// Copy a bounded End address without a worker-side voice ledger. Any
@@ -2368,6 +3019,16 @@ impl<'a> IsolatedAudioProcessorWorkerBlock<'a> {
     /// First absolute Sequence-domain sample in this block.
     pub const fn start_sample(&self) -> i64 {
         self.start_sample
+    }
+
+    fn with_execution_start_sample(mut self, sample: i64) -> Self {
+        self.execution_start_sample = sample;
+        self
+    }
+
+    /// First sample on the processor's continuous execution grid.
+    pub const fn execution_start_sample(&self) -> i64 {
+        self.execution_start_sample
     }
 
     /// Exact frame count in this block.
@@ -2438,6 +3099,12 @@ impl<'a> IsolatedAudioProcessorWorkerBlock<'a> {
             index: 0,
         })
     }
+
+    /// Original borrowed event storage for internal format adapters. The Worker
+    /// validates these records before dispatch; no second event owner is created.
+    fn parameter_event_records(&self) -> &[SharedParameterEvent] {
+        self.events
+    }
 }
 
 /// Run one packaged isolated Worker mode in the current process.
@@ -2465,7 +3132,8 @@ mod note_spec_contracts {
             .checked_add(layout.total_bytes)
             .unwrap()
             .checked_add(
-                isolated_output_contract_clone_reservation_bytes(&spec.auxiliary_outputs).unwrap(),
+                isolated_transport_output_contract_reservation_bytes(&spec.auxiliary_outputs)
+                    .unwrap(),
             )
             .unwrap();
         assert!(spec.native_lane.is_none());
@@ -2522,8 +3190,12 @@ mod note_spec_contracts {
 
     fn contract() -> crate::AudioProcessorNoteInputContract {
         crate::AudioProcessorNoteInputContract {
-            completion: crate::AudioNoteCompletionPolicy::NativeEnd,
             ports: vec![crate::AudioProcessorNoteInputPort {
+                completion: crate::AudioNoteCompletionPolicy::NativeEnd,
+                supports_pressure: true,
+                supports_choke: true,
+                channel_input: crate::AudioChannelInput::Unsupported,
+                tuning_channels: u16::MAX,
                 channel_count: 16,
                 port_key: "main-notes".to_owned(),
                 native_id: 27,
@@ -2536,6 +3208,157 @@ mod note_spec_contracts {
                 live_voices: 2,
             },
         }
+    }
+
+    #[test]
+    fn failed_output_validation_publishes_no_note_ends_or_pcm() {
+        struct Io {
+            main: [f32; 2],
+            auxiliary: [f32; 2],
+            ends: usize,
+        }
+        impl AudioProcessorAudioIo for Io {
+            fn try_push_note_end(&mut self, _: crate::AudioNoteEndEvent) -> bool {
+                self.ends += 1;
+                true
+            }
+            fn main_layout(&self) -> AudioChannelLayout {
+                AudioChannelLayout::Mono
+            }
+            fn frames(&self) -> usize {
+                self.main.len()
+            }
+            fn main_interleaved(&mut self) -> &mut [f32] {
+                &mut self.main
+            }
+            fn auxiliary_output(
+                &mut self,
+                key: &str,
+            ) -> Option<crate::AudioProcessorOutputBus<'_>> {
+                (key == "aux").then_some(crate::AudioProcessorOutputBus {
+                    bus_key: "aux",
+                    channel_layout: AudioChannelLayout::Mono,
+                    frames: self.auxiliary.len(),
+                    interleaved: &mut self.auxiliary,
+                })
+            }
+            fn auxiliary_input(&self, _: &str) -> Option<crate::AudioProcessorInputBus<'_>> {
+                None
+            }
+            fn main_and_auxiliary_input(
+                &mut self,
+                _: &str,
+            ) -> Option<crate::AudioProcessorMainAndInputBuses<'_>> {
+                None
+            }
+        }
+        let layout = SharedBlockLayout::uniform(2, 1, 0, 0)
+            .unwrap()
+            .with_auxiliary_outputs(2, 1)
+            .unwrap()
+            .with_notes(2, 2)
+            .unwrap();
+        let mut backing = vec![0_u64; layout.total_bytes.div_ceil(size_of::<u64>())];
+        let shared = &mut bytemuck::cast_slice_mut(&mut backing)[..layout.total_bytes];
+        let end = SharedNoteEnd {
+            native_id: 17,
+            port_index: 0,
+            channel: 0,
+            key: 60,
+            reserved: 0,
+            flags: 0,
+        };
+        shared[layout.note_ends_offset..][..size_of::<SharedNoteEnd>()]
+            .copy_from_slice(bytemuck::bytes_of(&end));
+        let render = spec().render_contract;
+        let context = AudioProcessorProcessContext::new(
+            crate::AudioRenderRequest {
+                transport_activity: None,
+                start_sample: 0,
+                frames: 2,
+            },
+            mondrian_core::AudioSampleRate::new(render.sample_rate).unwrap(),
+            render.channel_layout,
+            render.processing_mode,
+            crate::AudioKernelBackend::ScalarReference,
+        );
+        let outputs = AudioProcessorAuxiliaryOutputContract {
+            buses: vec![crate::AudioProcessorAuxiliaryOutputBusContract {
+                bus_key: "aux".to_owned(),
+                channel_layout: render.channel_layout,
+            }],
+        };
+        let mut io = Io { main: [0.25; 2], auxiliary: [0.5; 2], ends: 0 };
+        let completion = worker::WorkerProcessCompletion { note_end_count: Some(1), tail: None };
+        for offset in [layout.main_offset, layout.auxiliary_outputs_offset] {
+            shared[offset..][..size_of::<f32>()].copy_from_slice(bytemuck::bytes_of(&f32::NAN));
+            assert!(publish_process_block(
+                &mut io,
+                shared,
+                layout,
+                context,
+                &outputs,
+                &contract(),
+                &Default::default(),
+                completion
+            )
+            .is_err());
+            assert_eq!((io.main, io.auxiliary, io.ends), ([0.25; 2], [0.5; 2], 0));
+            shared[offset..][..size_of::<f32>()].fill(0);
+        }
+        let layout = layout.with_generated_notes(2).unwrap();
+        let mut enlarged = vec![0_u64; layout.total_bytes.div_ceil(size_of::<u64>())];
+        let bytes = &mut bytemuck::cast_slice_mut(&mut enlarged)[..layout.total_bytes];
+        bytes[..shared.len()].copy_from_slice(shared);
+        let generated = &mut bytes[layout.generated_notes_offset..];
+        let header_size = generated_note_wire::HEADER_BYTES;
+        generated[..header_size].copy_from_slice(&1_u64.to_le_bytes());
+        let mut ports = [crate::processor_notes::GeneratedNotePortExtent::default();
+            crate::AUDIO_GENERATED_NOTE_OUTPUT_PORTS];
+        ports[2].channels = 1;
+        for (port_index, channel, ump_group) in [(1, 0, 0), (2, 1, 0), (2, 0, 1)] {
+            let note = generated_note_wire::SharedGeneratedNote::capture(
+                crate::AudioGeneratedNote {
+                    ump_group,
+                    sample_offset: 1,
+                    payload: crate::AudioGeneratedNotePayload::On(0.5),
+                    port_index,
+                    channel,
+                    key: 61,
+                    native_note_id: -1,
+                },
+                2,
+            )
+            .unwrap();
+            let range = header_size..header_size + size_of_val(&note);
+            bytes[layout.generated_notes_offset..][range]
+                .copy_from_slice(bytemuck::bytes_of(&note));
+            let result = publish_process_block(
+                &mut io,
+                bytes,
+                layout,
+                context,
+                &outputs,
+                &contract(),
+                &ports,
+                completion,
+            );
+            assert!(result.is_err_and(|error| error.to_string().contains("prepared output port")));
+            assert_eq!((io.main, io.auxiliary, io.ends), ([0.25; 2], [0.5; 2], 0));
+        }
+        bytes[layout.generated_notes_offset..][..header_size].fill(0);
+        publish_process_block(
+            &mut io,
+            bytes,
+            layout,
+            context,
+            &outputs,
+            &contract(),
+            &Default::default(),
+            completion,
+        )
+        .unwrap();
+        assert_eq!((io.main, io.auxiliary, io.ends), ([0.0; 2], [0.0; 2], 1));
     }
 
     #[test]
@@ -2556,7 +3379,7 @@ mod note_spec_contracts {
         invalid.limits.output_ends = 4097;
         assert!(spec().with_note_input_contract(invalid).is_err());
         let mut invalid = valid.clone();
-        invalid.ports[0].native_index = 1;
+        invalid.ports[0].native_index = crate::AUDIO_NOTE_INPUT_PORTS as u16;
         assert!(spec().with_note_input_contract(invalid).is_err());
         let mut invalid = crate::AudioProcessorNoteInputContract::default();
         invalid.limits.input_events = 1;
@@ -2585,8 +3408,8 @@ mod note_spec_contracts {
             "main_audio_input": clap_worker::ClapMainAudioInput::Present,
             "main_audio_output_id": 0, "auxiliary_outputs": [],
             "library_path": "unchanged.clap", "plugin_id": "unchanged",
-            "binary_sha256": vec![7;32], "state": [0,1],
-            "parameters": [], "parameter_ids": []
+            "binary_sha256": vec![7;32], "state": "AAE=",
+            "parameters": [], "parameter_ids": [], "generated_outputs": []
         }))
         .unwrap();
         let layout = SharedBlockLayout::uniform(2, 1, 0, 0).unwrap();
@@ -2597,6 +3420,7 @@ mod note_spec_contracts {
             .unwrap(),
             spec,
             layout,
+            main_input_name: None,
             input_names: Vec::new(),
             retained_create_test_hook: None,
         };
@@ -2624,9 +3448,10 @@ mod note_spec_contracts {
             format: NativeConfigurationFormat::ClapState,
             configuration_bytes: configuration.len(),
             configuration_sha256: Sha256::digest(configuration).into(),
+            vst3_tuning_channels: None,
         };
         let (bound, counts) = measure_host_allocations_for_test(|| {
-            factory.native_reprepare_factory_bound(identity, configuration.len(), None)
+            factory.native_reprepare_factory_bound(identity, configuration.len(), None, None)
         });
         let bound = bound.unwrap();
         assert_eq!(
@@ -2642,14 +3467,22 @@ mod note_spec_contracts {
                 + clones
                 + clap_worker::reprepare_payload_output_bound(
                     old_payload.len(),
-                    configuration.len()
+                    configuration.len(),
+                    0,
                 )
                 .unwrap()
         );
         let mut wrong = identity;
         wrong.configuration_sha256[0] ^= 1;
         assert!(factory
-            .with_native_reprepare_configuration(wrong, &configuration, None, &mut |_| {})
+            .with_native_reprepare_configuration(
+                wrong,
+                &configuration,
+                None,
+                None,
+                None,
+                &mut |_| {}
+            )
             .is_err());
         wrong = identity;
         wrong.observed_contract = AudioProcessorExecutionContract::new(
@@ -2662,17 +3495,29 @@ mod note_spec_contracts {
         )
         .unwrap();
         assert!(factory
-            .native_reprepare_factory_bound(wrong, configuration.len(), None)
+            .native_reprepare_factory_bound(wrong, configuration.len(), None, None)
             .is_none());
         assert!(factory
-            .with_native_reprepare_configuration(wrong, &configuration, None, &mut |_| {})
+            .with_native_reprepare_configuration(
+                wrong,
+                &configuration,
+                None,
+                None,
+                None,
+                &mut |_| {}
+            )
             .unwrap()
             .is_none());
         let mut peak = 0;
         let next = factory
-            .rebind_execution_configuration(identity, &configuration, None, &mut |bytes| {
-                peak = peak.max(bytes)
-            })
+            .rebind_execution_configuration(
+                identity,
+                &configuration,
+                None,
+                None,
+                None,
+                &mut |bytes| peak = peak.max(bytes),
+            )
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -2694,13 +3539,20 @@ mod note_spec_contracts {
         let before: serde_json::Value = serde_json::from_slice(&old_payload).unwrap();
         let mut after: serde_json::Value =
             serde_json::from_slice(&next.spec.preparation_payload).unwrap();
-        assert_eq!(after["state"], serde_json::json!(configuration));
+        assert_eq!(after["state"], serde_json::json!("/wAJ"));
         after["state"] = before["state"].clone();
         assert_eq!(after, before, "all eight non-state fields remain identical");
         assert_eq!(next.spec.helper_arguments, factory.spec.helper_arguments);
         assert_eq!(next.spec.render_contract, factory.spec.render_contract);
         let public = factory
-            .with_native_reprepare_configuration(identity, &configuration, None, &mut |_| {})
+            .with_native_reprepare_configuration(
+                identity,
+                &configuration,
+                None,
+                None,
+                None,
+                &mut |_| {},
+            )
             .unwrap()
             .unwrap();
         assert_eq!(public.execution_contract(), next.execution_contract());
@@ -2738,6 +3590,7 @@ mod note_spec_contracts {
             .unwrap(),
             spec,
             layout,
+            main_input_name: None,
             input_names: Vec::new(),
             retained_create_test_hook: None,
         };
@@ -2765,9 +3618,10 @@ mod note_spec_contracts {
             format: NativeConfigurationFormat::Vst3ComponentAndController,
             configuration_bytes: configuration.len(),
             configuration_sha256: Sha256::digest(configuration).into(),
+            vst3_tuning_channels: None,
         };
         let (bound, counts) = measure_host_allocations_for_test(|| {
-            factory.native_reprepare_factory_bound(identity, configuration.len(), None)
+            factory.native_reprepare_factory_bound(identity, configuration.len(), None, None)
         });
         let bound = bound.unwrap();
         assert_eq!(counts, [0; 4], "Factory bound is a pure read");
@@ -2783,8 +3637,17 @@ mod note_spec_contracts {
                 + factory.known_reprepare_factory_bytes().unwrap()
                 - factory.spec.preparation_payload.capacity()
         );
+        for flags in [2, 2 | 8] {
+            let mut io = identity;
+            io.serviced_cohort.request =
+                mondrian_core::NativeAudioReprepareRequest::Vst3Restart { flags };
+            assert_eq!(
+                factory.native_reprepare_factory_bound(io, configuration.len(), None, None),
+                Some(bound)
+            );
+        }
         let mut rejected = Vec::new();
-        for flags in [2, 9, u32::MAX] {
+        for flags in [2 | 4, 9, u32::MAX] {
             let mut wrong = identity;
             wrong.serviced_cohort = NativeRequestCohort::new(
                 1,
@@ -2858,13 +3721,18 @@ mod note_spec_contracts {
         }
         for wrong in rejected {
             assert!(factory
-                .native_reprepare_factory_bound(wrong, configuration.len(), None)
+                .native_reprepare_factory_bound(wrong, configuration.len(), None, None)
                 .is_none());
             let mut queried = false;
             assert!(factory
-                .with_native_reprepare_configuration(wrong, &configuration, None, &mut |_| {
-                    queried = true
-                })
+                .with_native_reprepare_configuration(
+                    wrong,
+                    &configuration,
+                    None,
+                    None,
+                    None,
+                    &mut |_| { queried = true }
+                )
                 .unwrap()
                 .is_none());
             assert!(!queried);
@@ -2872,11 +3740,18 @@ mod note_spec_contracts {
         wrong = identity;
         wrong.configuration_sha256[0] ^= 1;
         assert!(factory
-            .with_native_reprepare_configuration(wrong, &configuration, None, &mut |_| {})
+            .with_native_reprepare_configuration(
+                wrong,
+                &configuration,
+                None,
+                None,
+                None,
+                &mut |_| {}
+            )
             .is_err());
         let mut peak = 0;
         let next = factory
-            .rebind_execution_configuration(identity, &configuration, None, &mut |n| {
+            .rebind_execution_configuration(identity, &configuration, None, None, None, &mut |n| {
                 peak = peak.max(n)
             })
             .unwrap()
@@ -2903,7 +3778,14 @@ mod note_spec_contracts {
         after["state"] = before["state"].clone();
         assert_eq!(after, before, "all non-state fields remain identical");
         let public = factory
-            .with_native_reprepare_configuration(identity, &configuration, None, &mut |_| {})
+            .with_native_reprepare_configuration(
+                identity,
+                &configuration,
+                None,
+                None,
+                None,
+                &mut |_| {},
+            )
             .unwrap()
             .unwrap();
         assert_eq!(public.execution_contract(), next.execution_contract());
@@ -2923,6 +3805,7 @@ mod note_spec_contracts {
         let layout = SharedBlockLayout::uniform(2, 1, 0, 0).unwrap().with_notes(2, 2).unwrap();
         // Manual metadata fixture: no validation launch or native qualification.
         let factory = IsolatedAudioProcessorFactory {
+            main_input_name: None,
             input_names: Vec::new(),
             execution_contract: spec.plugin_execution_contract,
             spec,
@@ -2955,6 +3838,7 @@ fn invalid_contract(detail: &str) -> AudioProcessorHostError {
     AudioProcessorHostError::InvalidContract(detail.to_owned())
 }
 
+mod generated_note_wire;
 mod native_worker_ingress;
 mod native_worker_processing;
 mod native_worker_roles;

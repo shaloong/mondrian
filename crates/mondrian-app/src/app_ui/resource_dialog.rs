@@ -1,8 +1,9 @@
 //! Typed, cancellable Inspector resource drafts. Only confirmation emits an author action.
 
 use crate::app::ui_actions::{
-    clip_write_parameter_values_action, visual_effect_set_parameter_value_action,
-    visual_mask_set_parameter_value_action, ClipWriteParameterValuesPayload, ParameterValueWrite,
+    clip_write_parameter_values_action, video_transition_set_parameter_value_action,
+    visual_effect_set_parameter_value_action, visual_mask_set_parameter_value_action,
+    ClipWriteParameterValuesPayload, ParameterValueWrite, VideoTransitionSetParameterValuePayload,
     VisualEffectSetParameterValuePayload, VisualMaskSetParameterValuePayload, APP_SHELL_NAMESPACE,
 };
 use crate::app_ui::localization::{AppUiLocale, Localizer};
@@ -10,7 +11,7 @@ use crate::app_ui::panels::{InspectorEffectPropertyModel, InspectorPanelModel};
 use mondrian_core::{
     AnimationParameterAddress, AssetId, ClipId, EffectId, MaskId, ParameterResourceKind,
     ParameterResourceReference, ParameterSchema, PropertyValue, ResourcePathKind,
-    ResourcePathSelection, SequenceId,
+    ResourcePathSelection, SequenceId, VideoTransitionId,
 };
 use mondrian_editor_state::{Action, AuthoringSessionId};
 use mondrian_ui_core::types::*;
@@ -52,61 +53,87 @@ pub(crate) const RESOURCE_EDITOR: &str = "resource_editor";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum InspectorPropertyTarget {
     Clip {
+        clip_id: ClipId,
         parameter: AnimationParameterAddress,
     },
     Effect {
+        clip_id: ClipId,
         effect_id: EffectId,
         parameter: AnimationParameterAddress,
     },
     Mask {
+        clip_id: ClipId,
         mask_id: MaskId,
+        parameter: AnimationParameterAddress,
+    },
+    VideoTransition {
+        transition_id: VideoTransitionId,
         parameter: AnimationParameterAddress,
     },
 }
 impl InspectorPropertyTarget {
     pub(crate) fn write_action(
         &self,
-        clip_id: ClipId,
         write: impl FnOnce(AnimationParameterAddress) -> ParameterValueWrite,
     ) -> Action {
         match self {
-            Self::Clip { parameter } => {
+            Self::Clip { clip_id, parameter } => {
                 clip_write_parameter_values_action(ClipWriteParameterValuesPayload {
-                    clip_id,
+                    clip_id: *clip_id,
                     writes: vec![write(parameter.clone())],
                 })
             }
-            Self::Effect { effect_id, parameter } => {
+            Self::Effect { clip_id, effect_id, parameter } => {
                 visual_effect_set_parameter_value_action(VisualEffectSetParameterValuePayload {
-                    clip_id,
+                    clip_id: *clip_id,
                     effect_id: *effect_id,
                     write: write(parameter.clone()),
                 })
             }
-            Self::Mask { mask_id, parameter } => {
+            Self::Mask { clip_id, mask_id, parameter } => {
                 visual_mask_set_parameter_value_action(VisualMaskSetParameterValuePayload {
-                    clip_id,
+                    clip_id: *clip_id,
                     mask_id: *mask_id,
                     write: write(parameter.clone()),
                 })
             }
+            Self::VideoTransition { transition_id, parameter } => {
+                video_transition_set_parameter_value_action(
+                    VideoTransitionSetParameterValuePayload {
+                        transition_id: *transition_id,
+                        write: write(parameter.clone()),
+                    },
+                )
+            }
+        }
+    }
+    fn clip_id(&self) -> Option<ClipId> {
+        match self {
+            Self::Clip { clip_id, .. }
+            | Self::Effect { clip_id, .. }
+            | Self::Mask { clip_id, .. } => Some(*clip_id),
+            Self::VideoTransition { .. } => None,
         }
     }
     pub(crate) fn property<'a>(
         &self,
-        clip_id: ClipId,
         model: &'a InspectorPanelModel,
     ) -> Option<&'a InspectorEffectPropertyModel> {
-        if !model.is_editable || model.selected_clip?.clip_id != clip_id {
+        if !model.is_editable {
+            return None;
+        }
+        if let Some(clip_id) = self.clip_id()
+            && model.selected_clip?.clip_id != clip_id
+        {
             return None;
         }
         let (parameter, properties) = match self {
-            Self::Clip { parameter } => (parameter, &model.clip_properties),
-            Self::Effect { effect_id, parameter } => (
+            Self::Clip { parameter, .. } => (parameter, &model.clip_properties),
+            Self::Effect { effect_id, parameter, .. } => (
                 parameter,
                 &model.effects.iter().find(|effect| effect.effect_id == *effect_id)?.properties,
             ),
-            Self::Mask { mask_id, parameter } => (
+            Self::Mask { mask_id, parameter, .. } => (
                 parameter,
                 &model
                     .masks
@@ -114,8 +141,56 @@ impl InspectorPropertyTarget {
                     .find(|mask| mask.mask_id == *mask_id && !mask.locked)?
                     .properties,
             ),
+            Self::VideoTransition { transition_id, parameter } => {
+                let transition = model.video_transition.as_ref()?;
+                if transition.transition_id != *transition_id {
+                    return None;
+                }
+                (parameter, &transition.properties)
+            }
         };
         properties.iter().find(|property| property.address == *parameter)
+    }
+
+    pub(super) fn property_mut<'a>(
+        &self,
+        model: &'a mut InspectorPanelModel,
+    ) -> Option<&'a mut InspectorEffectPropertyModel> {
+        if !model.is_editable
+            || self.clip_id().is_some_and(|clip_id| {
+                model.selected_clip.is_none_or(|selection| selection.clip_id != clip_id)
+            })
+        {
+            return None;
+        }
+        let (parameter, properties) = match self {
+            Self::Clip { parameter, .. } => (parameter, &mut model.clip_properties),
+            Self::Effect { effect_id, parameter, .. } => (
+                parameter,
+                &mut model
+                    .effects
+                    .iter_mut()
+                    .find(|effect| effect.effect_id == *effect_id)?
+                    .properties,
+            ),
+            Self::Mask { mask_id, parameter, .. } => (
+                parameter,
+                &mut model
+                    .masks
+                    .iter_mut()
+                    .find(|mask| mask.mask_id == *mask_id && !mask.locked)?
+                    .properties,
+            ),
+            Self::VideoTransition { transition_id, parameter } => (
+                parameter,
+                &mut model
+                    .video_transition
+                    .as_mut()
+                    .filter(|transition| transition.transition_id == *transition_id)?
+                    .properties,
+            ),
+        };
+        properties.iter_mut().find(|property| property.address == *parameter)
     }
 }
 
@@ -150,7 +225,6 @@ pub(crate) enum ResourceUpdate {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) enum ResourceEditorAction {
     Open {
-        clip_id: ClipId,
         target: InspectorPropertyTarget,
     },
     Update {
@@ -200,7 +274,6 @@ pub(crate) struct ResourceDraft {
     pub(crate) session: Option<AuthoringSessionId>,
     pub(crate) sequence: Option<SequenceId>,
     project_file: Option<PathBuf>,
-    pub(crate) clip_id: ClipId,
     pub(crate) target: InspectorPropertyTarget,
     pub(crate) original: ParameterResourceReference,
     pub(crate) schema: ParameterSchema,
@@ -212,7 +285,6 @@ pub(crate) struct ResourceDraft {
 }
 impl ResourceDraft {
     pub(crate) fn new(
-        clip_id: ClipId,
         target: InspectorPropertyTarget,
         original: ParameterResourceReference,
         schema: ParameterSchema,
@@ -243,7 +315,6 @@ impl ResourceDraft {
             session,
             sequence,
             project_file,
-            clip_id,
             target,
             original,
             schema,
@@ -428,22 +499,10 @@ impl ResourceDraft {
         }
         if self.session != state.authoring_session_id()
             || self.sequence != state.active_sequence_id()
-            || state
-                .primary_selected_clip()
-                .is_none_or(|selection| selection.clip_id != self.clip_id)
         {
             return false;
         }
         let Some(sequence) = state.active_sequence() else {
-            return false;
-        };
-        if sequence
-            .clip_track_location(self.clip_id)
-            .is_none_or(|location| location.is_locked)
-        {
-            return false;
-        }
-        let Some(clip) = sequence.find_clip(self.clip_id) else {
             return false;
         };
         let matches = |bag: &mondrian_core::automation::PropertyBag, parameter| {
@@ -452,23 +511,50 @@ impl ResourceDraft {
                     && matches!(property.static_value(), PropertyValue::Resource(reference) if reference == &self.original)
             })
         };
+        if let InspectorPropertyTarget::VideoTransition { transition_id, parameter } = &self.target
+        {
+            return state
+                .selected_video_transition()
+                .is_some_and(|selection| selection.transition_id == *transition_id)
+                && state.video_transition_edit_available(*transition_id)
+                && sequence
+                    .video_transitions
+                    .iter()
+                    .find(|transition| transition.id == *transition_id)
+                    .is_some_and(|transition| matches(&transition.properties, parameter));
+        }
+        let Some(clip_id) = self.target.clip_id() else {
+            return false;
+        };
+        if state
+            .primary_selected_clip()
+            .is_none_or(|selection| selection.clip_id != clip_id)
+            || sequence.clip_track_location(clip_id).is_none_or(|location| location.is_locked)
+        {
+            return false;
+        }
+        let Some(clip) = sequence.find_clip(clip_id) else {
+            return false;
+        };
         match &self.target {
-            InspectorPropertyTarget::Clip { parameter } => clip
+            InspectorPropertyTarget::Clip { parameter, .. } => clip
                 .content
                 .basic_title()
                 .is_some_and(|title| matches(&title.property_bag(), parameter)),
-            InspectorPropertyTarget::Effect { effect_id, parameter } => clip
+            InspectorPropertyTarget::Effect { effect_id, parameter, .. } => clip
                 .effects
                 .iter()
                 .find(|effect| effect.id == *effect_id)
                 .is_some_and(|effect| matches(&effect.properties, parameter)),
-            InspectorPropertyTarget::Mask { mask_id, parameter } => clip
+            InspectorPropertyTarget::Mask { mask_id, parameter, .. } => clip
                 .mask(*mask_id)
                 .is_some_and(|mask| !mask.locked && matches(&mask.properties, parameter)),
+            InspectorPropertyTarget::VideoTransition { .. } => unreachable!("handled above"),
         }
     }
+
     pub(crate) fn matches_model(&self, model: &InspectorPanelModel) -> bool {
-        self.target.property(self.clip_id, model).is_some_and(|property| {
+        self.target.property(model).is_some_and(|property| {
             property.schema == self.schema
                 && matches!(&property.value, PropertyValue::Resource(reference) if reference == &self.original)
         })
@@ -478,7 +564,7 @@ impl ResourceDraft {
             return None;
         }
         Some(
-            self.target.write_action(self.clip_id, |parameter| ParameterValueWrite::Value {
+            self.target.write_action(|parameter| ParameterValueWrite::Value {
                 parameter,
                 value: PropertyValue::Resource(value),
             }),
@@ -866,8 +952,8 @@ mod tests {
         )
         .with_cache_impact(mondrian_core::ParameterCacheImpact::Resource);
         ResourceDraft::new(
-            ClipId::new(),
             InspectorPropertyTarget::Clip {
+                clip_id: ClipId::new(),
                 parameter: AnimationParameterAddress {
                     animation_track_id: AnimationTrackId::new(),
                     parameter_id: schema.parameter_id.clone(),

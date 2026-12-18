@@ -548,6 +548,7 @@ impl AppUiHostStartupOwner {
         app_state
             .schedule_native_audio_catalog_restore(preferences.installed_audio_plugins.clone());
         app_state.schedule_openfx_catalog_restore(preferences.installed_openfx_bundles.clone());
+        app_state.schedule_standard_openfx_catalog_discovery();
         let preferences_path = self.preferences_path.take().expect("preferences path installed");
         let asset_thumbnails = self.thumbnail.take().expect("Thumbnail installed");
         let waveform_service = match self.waveform.take().expect("Waveform installed") {
@@ -569,11 +570,16 @@ impl AppUiHostStartupOwner {
             asset_thumbnails,
             audio_device_catalog,
             resource_inspector: None,
+            clap_port_preset_query: None,
             waveform_service,
             preview_service,
             window_preview_state: RefCell::new(window_preview_state),
+            openfx_overlay_selection: None,
+            parametric_backgrounds: Default::default(),
+            live_openfx_edit: None,
+            pending_openfx_state_command: None,
             playback_feedback,
-            last_playback_frame_advance_at: Cell::new(None),
+            last_playback_frame_advance: Cell::new(None),
             mode,
             system_theme_preset,
             ui_dirty: Cell::new(false),
@@ -809,8 +815,7 @@ impl AppUiHost {
         Self::try_new_owned(app_state, None, None)
     }
 
-    #[cfg(any(test, feature = "validation"))]
-    pub(super) fn try_new_with_preferences_path(
+    pub(in crate::app_ui) fn try_new_with_preferences_path(
         app_state: AppState,
         preferences: AppUiPreferences,
         preferences_path: PathBuf,

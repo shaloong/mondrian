@@ -197,7 +197,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         // the next Priming window can wait for capacity held only by an
         // obsolete evaluation. Frame Store entries and in-flight clones keep
         // their independent physical ownership.
-        self.evaluation_working_set.borrow_mut().retire_media_work();
+        self.evaluation_working_set.borrow_mut().retire_transport_work();
         self.decode_residency_waiting.set(None);
         self.media_aggregate_capacity_waiting.set(false);
         self.media_existing_work_waiters.borrow_mut().clear();
@@ -205,19 +205,22 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         self.media_retry_pending.set(false);
         let pending_requests = self.scheduler.diagnostics().pending_requests as u64;
         let (generation, queued_jobs) = self.scheduler.cancel_all();
-        if let Some(task) = &self.visual_execution {
-            task.prune_before(generation);
-        }
         self.visual_ready.borrow_mut().clear();
         self.visual_failures.borrow_mut().clear();
         self.visual_terminal_candidates.borrow_mut().clear();
-        self.cpu_fallback_in_flight.borrow_mut().take();
+        self.retire_cpu_fallback_pending();
         self.cpu_fallback_failure.borrow_mut().take();
         let queued_jobs = queued_jobs as u64;
         if preserve_output {
             self.execution.borrow_mut().retire_scheduling(|| generation);
         } else {
             self.execution.borrow_mut().invalidate(|| generation);
+        }
+        if let Some(task) = &self.visual_execution {
+            task.prune_before(generation);
+        }
+        if let Some(task) = &self.cpu_fallback_task {
+            task.prune_overlay_before(generation);
         }
         // Both original execution domains now observe cancellation. Retire
         // their source replies and partial Ready leases before decoder joins.

@@ -41,10 +41,15 @@ pub(super) fn apply_value(node: &mut Node, role: AccessibilityRole, value: Acces
         AccessibilityValue::Collection { total_count, selected_count, .. } => {
             node.set_description(format!("{total_count} items; {selected_count} selected"));
         }
-        AccessibilityValue::Viewer { source_width, source_height, has_frame, .. } => {
-            node.set_description(format!(
-                "{source_width} by {source_height}; frame available: {has_frame}"
-            ));
+        AccessibilityValue::Viewer { source_width, source_height, frame_size, .. } => {
+            let description = match frame_size {
+                Some((width, height)) if (width, height) != (source_width, source_height) => {
+                    format!("Canvas {source_width} by {source_height}; preview {width} by {height}")
+                }
+                Some(_) => format!("{source_width} by {source_height}; frame available: true"),
+                None => format!("{source_width} by {source_height}; frame available: false"),
+            };
+            node.set_description(description);
         }
     }
 }
@@ -53,6 +58,28 @@ pub(super) fn apply_value(node: &mut Node, role: AccessibilityRole, value: Acces
 mod tests {
     use super::*;
     use accesskit::Role;
+
+    #[test]
+    fn viewer_announces_the_visible_preview_extent() {
+        for (frame_size, description) in [
+            (Some((960, 540)), "Canvas 1920 by 1080; preview 960 by 540"),
+            (Some((1920, 1080)), "1920 by 1080; frame available: true"),
+            (None, "1920 by 1080; frame available: false"),
+        ] {
+            let mut node = Node::new(Role::Canvas);
+            apply_value(
+                &mut node,
+                AccessibilityRole::Canvas,
+                AccessibilityValue::Viewer {
+                    source_width: 1920,
+                    source_height: 1080,
+                    frame_size,
+                    zoom_scale: None,
+                },
+            );
+            assert_eq!(node.description(), Some(description));
+        }
+    }
 
     #[test]
     fn integer_text_value_and_range_never_roundtrip_through_float() {

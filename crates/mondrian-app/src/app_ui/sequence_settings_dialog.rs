@@ -254,9 +254,11 @@ const TIMELINE_DISPLAY_FORMAT_OPTIONS: [TimelineDisplayFormat; 3] = [
     TimelineDisplayFormat::Frames,
 ];
 
-const AUDIO_CHANNEL_LAYOUT_OPTIONS: [AudioChannelLayout; 3] = [
+const AUDIO_CHANNEL_LAYOUT_OPTIONS: [AudioChannelLayout; 5] = [
     AudioChannelLayout::Mono,
     AudioChannelLayout::Stereo,
+    AudioChannelLayout::Front30,
+    AudioChannelLayout::Front31,
     AudioChannelLayout::Surround51Side,
 ];
 
@@ -411,6 +413,12 @@ fn audio_channel_layout_label(value: AudioChannelLayout, localizer: Option<&Loca
     match value {
         AudioChannelLayout::Mono => sequence_text(localizer, "sequence-audio-mono", "单声道"),
         AudioChannelLayout::Stereo => sequence_text(localizer, "sequence-audio-stereo", "立体声"),
+        AudioChannelLayout::Front30 => {
+            sequence_text(localizer, "sequence-audio-front-30", "3.0 前置扬声器")
+        }
+        AudioChannelLayout::Front31 => {
+            sequence_text(localizer, "sequence-audio-front-31", "3.1 前置扬声器与低频")
+        }
         AudioChannelLayout::Surround51Side => "5.1 Surround (Side)".to_owned(),
         AudioChannelLayout::Speakers(_) => {
             sequence_text(localizer, "sequence-audio-speakers", "自定义扬声器布局")
@@ -1006,7 +1014,7 @@ fn audio_channel_layout_dropdown_for(
         audio_channel_layout_label(draft.settings.audio_channel_layout, localizer),
         audio_channel_layout_items(localizer),
     )
-    .with_max_visible_items(3)
+    .with_max_visible_items(AUDIO_CHANNEL_LAYOUT_OPTIONS.len())
 }
 
 fn audio_display_format_dropdown_for(
@@ -1945,6 +1953,27 @@ impl Widget for SequenceSettingsDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn front_audio_options_update_the_exact_program_layout() {
+        let draft = AppUiSequenceSettingsDraft::from_sequence(&Sequence::new("Front speakers"));
+        let mut dialog = SequenceSettingsDialog::with_locale(draft, AppUiLocale::EnUs);
+        for (layout, label) in [
+            (AudioChannelLayout::Front30, "3.0 Front"),
+            (AudioChannelLayout::Front31, "3.1 Front + LFE"),
+        ] {
+            assert!(dialog
+                .audio_channel_layout_dropdown
+                .items()
+                .iter()
+                .any(|item| item.label == label));
+            dialog.apply_update(SequenceSettingsDraftUpdatePayload::AudioChannelLayout(
+                layout,
+            ));
+            assert_eq!(dialog.draft().settings.audio_channel_layout, layout);
+            assert_eq!(dialog.audio_channel_layout_dropdown.label(), label);
+        }
+    }
 
     #[test]
     fn english_sequence_settings_reprojects_values_and_keeps_draft() {

@@ -2,30 +2,76 @@
 
 mod curves;
 mod description;
+mod parametric;
+pub(crate) use description::group_layout::preorder as openfx_group_preorder;
+pub use description::group_layout::{OpenFxParameterGroup, OpenFxParameterLayoutItem};
+pub(crate) use parametric::MAX_POINTS as MAX_PARAMETRIC_CONTROL_POINTS;
+mod float_samples;
+#[cfg(test)]
+pub(crate) use description::clips::fixture as openfx_description_clips_fixture;
 #[cfg(test)]
 use description::{describe_in_worker, DescribeRequest, DescribeResponse};
 pub use description::{
     describe_openfx_filter, describe_openfx_filter_with_checkpoint, describe_openfx_generator,
     describe_openfx_selected, run_openfx_catalog_describe_worker, run_openfx_describe_worker,
-    OPENFX_CATALOG_DESCRIBE_WORKER_ARGUMENT,
+    OpenFxClipComponent, OpenFxClipDescription, OPENFX_CATALOG_DESCRIBE_WORKER_ARGUMENT,
 };
 pub(crate) use description::{
-    observe_openfx_catalog_with_checkpoint, observe_openfx_with_checkpoint,
-    observe_selected_openfx_with_checkpoint, OpenFxDescribeNotices, OpenFxDescriptionObservation,
+    observe_openfx_catalog_with_declarations, observe_openfx_with_checkpoint,
+    observe_selected_openfx_with_checkpoint, OpenFxDeclaredCpuContexts, OpenFxDescribeNotices,
+    OpenFxDescriptionObservation,
 };
+mod overlay;
+mod parametric_background;
+pub use parametric_background::{OpenFxParametricBackgroundView, OpenFxParametricRaster};
 mod resident;
-pub(crate) use resident::source_input::{
-    graph_error as map_openfx_input_error, InputRequest as OpenFxInputRequest,
-    RenderOwner as OpenFxRenderOwner, ResolvedInput as OpenFxResolvedInput,
+
+/// Processing wire advertised by the packaged OpenFX companion.
+pub const OPENFX_RESIDENT_PROTOCOL_VERSION: u16 = resident::VERSION;
+pub(crate) use overlay::OverlayParameterChange;
+pub use overlay::{
+    OverlayCommand, OverlayGeometry, OverlayInput, OverlayKeyEditGroup, OverlayKeyPhase,
+    OverlayParameterEdit, OverlayPen, OverlayPenPhase, OverlayResult,
 };
+#[cfg(test)]
+pub(crate) use resident::class_has_live_instance;
+pub(crate) use resident::image_input::{native_input_domain, native_source_y, source_geometry};
+pub(crate) use resident::image_scratch::OpenFxImageScratch;
+#[cfg(test)]
+pub(crate) use resident::refuse_next_packet_allocation;
+pub(crate) use resident::source_input::{
+    graph_error as map_openfx_input_error, ImageBackingAdmission as OpenFxImageBackingAdmission,
+    InputBounds as OpenFxInputBounds, InputClip as OpenFxInputClip,
+    InputGeometry as OpenFxInputGeometry, InputPreparation as OpenFxInputPreparation,
+    InputRequest as OpenFxInputRequest, RenderOwner as OpenFxRenderOwner,
+    ResolvedInput as OpenFxResolvedInput,
+};
+pub(crate) use resident::OpenFxInstanceWait;
+pub(crate) use resident::OpenFxKeyEdit;
 #[cfg(any(test, feature = "validation"))]
 pub use resident::{
     diagnose_openfx_output_materialization, OpenFxChildRenderDiagnostic, OpenFxChildRenderPhase,
     OpenFxNativeRenderPhase, OpenFxRenderDiagnostic, OpenFxRenderPhase,
 };
+#[cfg(test)]
+pub(crate) use resident::{measure_graph_image, refuse_next_full_image_target};
 pub use resident::{
     run_openfx_resident_worker, OpenFxFilterSession, OpenFxRenderObservation,
     OPENFX_RESIDENT_WORKER_ARGUMENT,
+};
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) use resident::{OpenClOutputOffer, OpenClRendererOutput};
+pub(crate) use resident::{
+    OpenFxFrameTransport, OpenFxImageDelivery, OpenFxOverlayRaster, OpenFxStartup,
+    TransitionInputRanges as OpenFxTransitionInputRanges,
+};
+pub use resident::{
+    OpenFxImageLayout, OpenFxInputLayout, OpenFxInputPort, OpenFxInputRange, OpenFxOutputDomain,
+    OpenFxProducedImage,
+};
+pub use resident::{
+    OpenFxNativeFrameIdentity, OpenFxOverlayCompletion, OpenFxOverlayFeedback, OpenFxOverlayFrame,
+    OpenFxPrivateStateProposal,
 };
 
 use mondrian_effects::EffectProjectGeometry;
@@ -34,7 +80,9 @@ use std::ffi::{c_char, c_int, c_void, CString};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(test)]
+use std::process::Stdio;
 #[cfg(test)]
 use std::thread;
 use std::time::{Duration, Instant};
@@ -42,17 +90,32 @@ use std::time::{Duration, Instant};
 use memmap2::MmapOptions;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
+#[cfg(test)]
+use crate::openfx_adapter::resolve_openfx_binary;
 use crate::openfx_adapter::{
-    resolve_openfx_binary, sha256_file, sha256_file_with_checkpoint, OpenFxBinaryInspection,
-    OpenFxDiscoveryError, OpenFxPluginDescriptor,
+    resolve_openfx_bundle, sha256_file, OpenFxBinaryInspection, OpenFxDiscoveryError,
+    OpenFxPluginDescriptor, VerifiedBinaryContent,
 };
 
 /// Hidden product executable mode for selected filter description.
 pub const OPENFX_DESCRIBE_WORKER_ARGUMENT: &str = "--internal-openfx-describe-v2";
 const REQUEST_ENV: &str = "MONDRIAN_INTERNAL_OPENFX_DESCRIBE_REQUEST";
 const RESPONSE_ENV: &str = "MONDRIAN_INTERNAL_OPENFX_DESCRIBE_RESPONSE";
-const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
+include!(concat!(env!("OUT_DIR"), "/openfx_raster_limits.rs"));
+// The extent bounds a single Float32 raster. Allocation still needs the
+// existing execution owner's grant for the complete working set.
+const MAX_FRAME_BYTES: usize =
+    MAX_FRAME_AXIS as usize * MAX_FRAME_AXIS as usize * size_of::<[f32; 4]>();
+// These staging buffer counts match render.h.
+#[cfg(test)]
+const METAL_STAGING_BUFFERS: usize = 2;
+const OPENCL_STAGING_BUFFERS: usize = 3;
 const MAX_PARAMETERS: usize = 4096;
+pub(crate) const MAX_OPENFX_BYTES_KEYS: usize = 1024;
+const MAX_PARAMETER_NAME_BYTES: usize = 256;
+// Help text can contain multiline descriptions and operation tables. Keep its
+// byte limit independent of identifiers and enforce it on both IPC endpoints.
+const MAX_PARAMETER_HINT_BYTES: usize = 4 * 1024;
 const DEADLINE: Duration = Duration::from_secs(30);
 const MAX_WORKER_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_WORKER_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
@@ -63,7 +126,7 @@ const MAX_PARAMETER_STRING_BYTES: usize = MAX_WORKER_REQUEST_BYTES / 2;
 /// An OFX parameter value supported by the current CPU filter host.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
-pub enum OpenFxParameterValue {
+pub enum OpenFxParameterValue<Bytes = mondrian_core::ParameterBytes> {
     /// A finite OFX Double parameter value.
     Double(f64),
     /// Exact ordered SDK components of an OFX Double2 parameter.
@@ -88,9 +151,68 @@ pub enum OpenFxParameterValue {
     StrChoice(String),
     /// Exact UTF-8 contents of an OFX String control, including empty values.
     String(String),
+    /// Opaque UTF-8 state carried by a static OFX Custom parameter.
+    Custom(String),
+    /// Opaque static parameter data. Metadata IPC supplies a file span here.
+    Bytes(Bytes),
+    /// A fixed set of ordered, double-precision transfer curves.
+    ParametricCurves(mondrian_core::ParametricCurves),
 }
 
-impl OpenFxParameterValue {
+pub(crate) const MAX_STR_CHOICE_KEY_BYTES: usize = 256;
+const NATIVE_PARAMETER_PARAMETRIC: c_int = 17;
+pub(crate) const MAX_CHOICE_OPTIONS: u16 = 4096;
+
+fn valid_str_choice_key(key: &str) -> bool {
+    key.len() <= MAX_STR_CHOICE_KEY_BYTES
+        && !key.trim().is_empty()
+        && !key.chars().any(char::is_control)
+}
+
+impl<Bytes> OpenFxParameterValue<Bytes> {
+    pub(crate) fn valid_parameter_edit(&self) -> bool {
+        match self {
+            Self::StrChoice(key) => valid_str_choice_key(key),
+            Self::String(text) | Self::Custom(text) => {
+                text.len() <= OPENFX_MAX_STRING_BYTES && !text.contains('\0')
+            }
+            Self::Bytes(_) => true,
+            Self::ParametricCurves(curves) => parametric::admits(curves),
+            _ => self.valid_numeric_wire_value(),
+        }
+    }
+
+    fn from_native_numeric(kind: c_int, [a, b, c, d]: [f64; 4]) -> Option<Self> {
+        let value = match kind {
+            1 => Self::Double(a),
+            2 if a == 0.0 || a == 1.0 => Self::Boolean(a == 1.0),
+            3 => Self::Integer(checked_openfx_integer(a)?),
+            4 => Self::Choice(checked_openfx_integer(a)?),
+            7 => Self::Double2([a, b]),
+            8 => Self::Double3([a, b, c]),
+            9 => Self::Rgb([a, b, c]),
+            10 => Self::Rgba([a, b, c, d]),
+            11 => Self::Integer2([checked_openfx_integer(a)?, checked_openfx_integer(b)?]),
+            12 => Self::Integer3([
+                checked_openfx_integer(a)?,
+                checked_openfx_integer(b)?,
+                checked_openfx_integer(c)?,
+            ]),
+            _ => return None,
+        };
+        value.valid_numeric_wire_value().then_some(value)
+    }
+
+    pub(crate) fn valid_numeric_wire_value(&self) -> bool {
+        match self {
+            Self::Boolean(_) => true,
+            Self::Choice(index) => *index >= 0,
+            _ => self.numeric_layout().is_some_and(|(arity, _)| {
+                self.native_fields().1[..arity].iter().all(|value| value.is_finite())
+            }),
+        }
+    }
+
     fn native_fields(&self) -> (c_int, [f64; 4]) {
         match self {
             Self::Double(value) => (1, [*value, 0.0, 0.0, 0.0]),
@@ -99,6 +221,9 @@ impl OpenFxParameterValue {
             Self::Choice(value) => (4, [f64::from(*value), 0.0, 0.0, 0.0]),
             Self::StrChoice(_) => (5, [0.0; 4]),
             Self::String(_) => (6, [0.0; 4]),
+            Self::Custom(_) => (13, [0.0; 4]),
+            Self::Bytes(_) => (14, [0.0; 4]),
+            Self::ParametricCurves(_) => (NATIVE_PARAMETER_PARAMETRIC, [0.0; 4]),
             Self::Double2([x, y]) => (7, [*x, *y, 0.0, 0.0]),
             Self::Double3([x, y, z]) => (8, [*x, *y, *z, 0.0]),
             Self::Rgb([r, g, b]) => (9, [*r, *g, *b, 0.0]),
@@ -117,9 +242,24 @@ impl OpenFxParameterValue {
             Self::Rgba(_) => Some((4, false)),
             Self::Integer2(_) => Some((2, true)),
             Self::Integer3(_) => Some((3, true)),
-            Self::Boolean(_) | Self::Choice(_) | Self::StrChoice(_) | Self::String(_) => None,
+            Self::Boolean(_)
+            | Self::Choice(_)
+            | Self::StrChoice(_)
+            | Self::String(_)
+            | Self::Custom(_)
+            | Self::Bytes(_)
+            | Self::ParametricCurves(_) => None,
         }
     }
+}
+
+/// Bytes capability reserved at native session startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OpenFxBytesSupport {
+    Disabled,
+    Static,
+    Animated,
 }
 
 /// Temporal authority supplied with an OpenFX parameter value.
@@ -130,11 +270,28 @@ pub enum OpenFxParameterQueryMode {
     Constant {},
     /// Only the requested render frame has been evaluated; no curve is supplied.
     CurrentFrame {},
+    /// Host-derived scalar Double f(t) = t in the native Effect-input frame grid.
+    /// This source has no authored keys and does not apply Clip/media retiming.
+    IdentityTime {},
+    /// Execution-only host progress function, clamped to 0..1. The exact
+    /// current author ratio is anchored on its native Sequence frame; duration
+    /// is projected once to that same grid. There are no authored keys.
+    TransitionProgress {
+        at_frame: f64,
+        duration_frames: f64,
+        progress: f64,
+    },
     /// Frozen canonical author property on the SDK's frame time grid.
     Curve {
         /// Complete author curve, including sparse compound channels.
         property: Box<mondrian_core::AnimatedProperty>,
         /// Exact sequence frames per author second.
+        time_scale: mondrian_core::TimeScale,
+    },
+    /// Typed binary curve. The resident worker uses the read-only attachment.
+    #[serde(skip)]
+    HeldBytes {
+        curve: std::sync::Arc<mondrian_effects::effect::EffectBinaryCurve>,
         time_scale: mondrian_core::TimeScale,
     },
 }
@@ -150,6 +307,16 @@ pub struct OpenFxParameterBinding {
 }
 
 impl OpenFxParameterBinding {
+    pub(crate) fn transition_progress(at_frame: f64, duration_frames: f64, progress: f64) -> Self {
+        Self {
+            value: OpenFxParameterValue::Double(progress),
+            query_mode: OpenFxParameterQueryMode::TransitionProgress {
+                at_frame,
+                duration_frames,
+                progress,
+            },
+        }
+    }
     /// Bind a value which is known to be constant across time.
     pub fn constant(value: OpenFxParameterValue) -> Self {
         Self {
@@ -163,6 +330,15 @@ impl OpenFxParameterBinding {
         Self {
             value,
             query_mode: OpenFxParameterQueryMode::CurrentFrame {},
+        }
+    }
+
+    /// Bind host frame time. The worker derives every value from its query time;
+    /// this binding carries neither an author curve nor a separately stored clock.
+    pub fn identity_time() -> Self {
+        Self {
+            value: OpenFxParameterValue::Double(0.0),
+            query_mode: OpenFxParameterQueryMode::IdentityTime {},
         }
     }
 
@@ -262,10 +438,75 @@ pub enum OpenFxDoubleType {
     Xy,
     /// A two-dimensional absolute position in canonical coordinates.
     XyAbsolute,
+    /// A size along the canonical horizontal axis.
+    X,
+    /// A position along the canonical horizontal axis.
+    XAbsolute,
+    /// A size along the canonical vertical axis.
+    Y,
+    /// A position along the canonical vertical axis.
+    YAbsolute,
+    /// A duration or offset in fractional frames.
+    Time,
+    /// A fractional frame coordinate relative to the start of the effect.
+    AbsoluteTime,
+    /// Legacy size in project-relative horizontal units.
+    NormalisedX,
+    /// Legacy position in project-relative horizontal units.
+    NormalisedXAbsolute,
+    /// Legacy size in project-relative vertical units.
+    NormalisedY,
+    /// Legacy position in project-relative vertical units.
+    NormalisedYAbsolute,
+    /// Legacy two-dimensional size in project-relative units.
+    NormalisedXy,
+    /// Legacy two-dimensional position in project-relative units.
+    NormalisedXyAbsolute,
 }
 
-/// Coordinate system of a spatial parameter's declared default only.
-/// Explicit values, keys, bounds and derivatives always remain canonical.
+impl OpenFxDoubleType {
+    pub(crate) const fn spatial_axes(self) -> Option<&'static [usize]> {
+        match self {
+            Self::X | Self::XAbsolute => Some(&[0]),
+            Self::Y | Self::YAbsolute => Some(&[1]),
+            Self::Xy | Self::XyAbsolute => Some(&[0, 1]),
+            Self::Plain
+            | Self::Scale
+            | Self::Angle
+            | Self::Time
+            | Self::AbsoluteTime
+            | Self::NormalisedX
+            | Self::NormalisedXAbsolute
+            | Self::NormalisedY
+            | Self::NormalisedYAbsolute
+            | Self::NormalisedXy
+            | Self::NormalisedXyAbsolute => None,
+        }
+    }
+
+    const fn required_arity(self) -> Option<usize> {
+        match self {
+            Self::X
+            | Self::XAbsolute
+            | Self::Y
+            | Self::YAbsolute
+            | Self::Time
+            | Self::AbsoluteTime
+            | Self::NormalisedX
+            | Self::NormalisedXAbsolute
+            | Self::NormalisedY
+            | Self::NormalisedYAbsolute => Some(1),
+            Self::Xy | Self::XyAbsolute | Self::NormalisedXy | Self::NormalisedXyAbsolute => {
+                Some(2)
+            }
+            Self::Plain | Self::Scale | Self::Angle => None,
+        }
+    }
+}
+
+/// Coordinate system of a modern canonical spatial parameter's declared default.
+/// Legacy Normalised subtypes declare defaults in the same space as their
+/// values and bounds and have no separate default-coordinate contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpenFxSpatialDefaults {
@@ -273,20 +514,11 @@ pub enum OpenFxSpatialDefaults {
     Normalised,
 }
 
-/// One declared choice key, caption and optional rank in native option order.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OpenFxChoiceOption {
-    /// Canonical index string for Choice, or plugin-declared enum for StrChoice.
-    pub key: String,
-    /// Plugin-provided caption, independent of the stored key.
-    pub label: String,
-    /// Optional signed visual rank; absent ranks preserve original index order.
-    pub display_rank: Option<i32>,
-}
+pub use mondrian_effects::EffectProcessorChoiceOption as OpenFxChoiceOption;
 
 /// A parameter admitted by the selected Float32 Filter host.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OpenFxParameterDescription {
+pub struct OpenFxParameterDescription<Bytes = mondrian_core::ParameterBytes> {
     /// Stable identifier supplied to the OFX parameter suite.
     pub name: String,
     /// Plugin-provided display label.
@@ -295,26 +527,40 @@ pub struct OpenFxParameterDescription {
     pub hint: String,
     /// Provider-declared default. Normalised spatial seeds require owner
     /// project geometry before becoming an instance default or author schema.
-    pub default_value: OpenFxParameterValue,
+    pub default_value: OpenFxParameterValue<Bytes>,
     /// Choice options in original native index order; empty for other kinds.
     pub choices: Vec<OpenFxChoiceOption>,
     /// Definition-preferred interpolation for newly authored keys.
     pub preferred_interpolation: mondrian_core::automation::ParameterInterpolation,
     /// Semantic kind of a Double control.
     pub double_type: Option<OpenFxDoubleType>,
-    /// Present only for XY/XYAbsolute Double2D parameters.
+    /// Initial ruler marker visibility for a scalar AbsoluteTime parameter.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub show_time_marker: bool,
+    /// Present only for spatial Double parameters.
     pub spatial_defaults: Option<OpenFxSpatialDefaults>,
     /// Required for String parameters and absent for every other kind.
     pub string_mode: Option<OpenFxStringMode>,
     /// Complete ordered numeric component bounds; empty for discrete controls.
     pub numeric_channels: Vec<OpenFxNumericChannel>,
+    /// Optional authored-curve channel captions in native channel order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parametric_channel_labels: Vec<String>,
+    /// Declares a parameter-space Interact background. Never carries a native pointer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub parametric_background: bool,
     /// Whether this parameter permits authored animation.
     pub can_animate: bool,
     /// Whether the plugin marks this parameter hidden.
     pub secret: bool,
+    /// Whether the plugin declares this value part of its saved parameter set.
+    pub persistent: bool,
     /// Whether the plugin initially enables this parameter.
     pub enabled: bool,
 }
+
+pub(crate) const OPENFX_RETIMER_SOURCE_TIME: &str = "SourceTime";
+pub(crate) const OPENFX_TRANSITION_PROGRESS: &str = "Transition";
 
 /// Context retained by the immutable selection and both supervised protocols.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -325,25 +571,267 @@ pub enum OpenFxContext {
     Filter,
     /// No Source image is supplied; Output uses the explicit execution canvas.
     Generator,
+    /// One Source image with host-controlled source-frame mapping.
+    Retimer,
+    /// Two declared inputs on the owning Sequence clock, with host progress.
+    Transition,
+    /// Arbitrary declared Clip connections supplied by an explicit host layout.
+    General,
 }
 impl OpenFxContext {
+    /// Select the legacy Source ABI, not the number of connected named images.
+    pub(crate) const fn has_source(self) -> bool {
+        matches!(self, Self::Filter | Self::Retimer)
+    }
+
+    fn validate_host_bindings(
+        self,
+        parameters: &BTreeMap<String, OpenFxParameterBinding>,
+    ) -> Result<(), OpenFxHostError> {
+        for (name, binding) in parameters {
+            if matches!(
+                binding.query_mode,
+                OpenFxParameterQueryMode::TransitionProgress { .. }
+            ) && (self != Self::Transition || name != OPENFX_TRANSITION_PROGRESS)
+            {
+                return Err(invalid(
+                    "host progress function requires the Transition pseudo-parameter",
+                ));
+            }
+        }
+        if self == Self::Retimer
+            && !matches!(
+                parameters.get(OPENFX_RETIMER_SOURCE_TIME).map(|binding| &binding.value),
+                Some(OpenFxParameterValue::Double(_))
+            )
+        {
+            return Err(invalid(
+                "Retimer requires an explicit scalar host SourceTime binding",
+            ));
+        }
+        if self == Self::Transition
+            && !matches!(
+                parameters.get(OPENFX_TRANSITION_PROGRESS).map(|binding| &binding.value),
+                Some(OpenFxParameterValue::Double(value)) if value.is_finite() && (0.0..=1.0).contains(value)
+            )
+        {
+            return Err(invalid(
+                "Transition requires explicit bounded scalar host progress",
+            ));
+        }
+        Ok(())
+    }
+
     const fn native(self) -> c_int {
         match self {
             Self::Filter => 0,
             Self::Generator => 1,
+            Self::Retimer => 2,
+            Self::Transition => 3,
+            Self::General => 4,
         }
     }
 }
 
-/// Descriptor of one selected installed Filter context.
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+
+    #[test]
+    fn metal_failures_are_distinct_from_plugin_rejection_and_backend_admission() {
+        let metal = OpenFxRenderBackend::MetalBuffers;
+        let cpu = OpenFxRenderBackend::Cpu;
+        assert!(matches!(
+            metal.render_rejection(METAL_STAGING_FAILED),
+            OpenFxHostError::MetalStagingFailed
+        ));
+        assert!(matches!(
+            metal.render_rejection(METAL_READBACK_FAILED),
+            OpenFxHostError::MetalReadbackFailed
+        ));
+        for status in [5, NATIVE_GPU_REQUIRED] {
+            assert!(matches!(
+                metal.render_rejection(status),
+                OpenFxHostError::WorkerFailed(_)
+            ));
+        }
+        for status in [METAL_STAGING_FAILED, METAL_READBACK_FAILED] {
+            assert!(matches!(
+                cpu.render_rejection(status),
+                OpenFxHostError::WorkerFailed(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn viewport_transient_refusals_follow_the_selected_backend_and_raster() {
+        let viewport = 3840 * 2160 * std::mem::size_of::<[f32; 4]>();
+        let metal_buffers = METAL_STAGING_BUFFERS * viewport;
+        let opencl_buffers = OPENCL_STAGING_BUFFERS * viewport;
+        let metal = OpenFxRenderBackend::MetalBuffers;
+        let opencl = OpenFxRenderBackend::OpenClBuffers;
+        let cpu = OpenFxRenderBackend::Cpu;
+
+        assert!(metal.admits_viewport_transient(metal_buffers, viewport));
+        assert!(metal.admits_viewport_transient(viewport, viewport));
+        assert!(metal.admits_viewport_transient(viewport + viewport / 2, viewport));
+        assert!(opencl.admits_viewport_transient(viewport + viewport / 2, viewport));
+        assert!(opencl.admits_viewport_transient(2 * viewport + viewport / 2, viewport));
+        assert!(!metal.admits_viewport_transient(viewport / 2, viewport));
+        assert!(
+            !metal.admits_viewport_transient(metal_buffers + std::mem::size_of::<f32>(), viewport)
+        );
+        assert!(opencl.admits_viewport_transient(opencl_buffers, viewport));
+        assert!(!opencl.admits_viewport_transient(metal_buffers, viewport));
+        assert!(!metal.admits_viewport_transient(opencl_buffers, viewport));
+        assert!(!opencl.admits_viewport_transient(opencl_buffers - 1, viewport));
+        assert!(cpu.admits_viewport_transient(1, viewport));
+        assert!(cpu.admits_viewport_transient(9, viewport));
+        assert!(cpu.admits_viewport_transient(MAX_FRAME_BYTES, viewport));
+        assert!(!cpu.admits_viewport_transient(MAX_FRAME_BYTES + 1, viewport));
+        assert!(!cpu.admits_viewport_transient(0, viewport));
+    }
+
+    #[test]
+    fn selected_contexts_keep_wire_identity_and_require_host_retimer_time() {
+        for (name, context, native, source) in [
+            ("filter", OpenFxContext::Filter, 0, true),
+            ("generator", OpenFxContext::Generator, 1, false),
+            ("retimer", OpenFxContext::Retimer, 2, true),
+            ("transition", OpenFxContext::Transition, 3, false),
+            ("general", OpenFxContext::General, 4, false),
+        ] {
+            assert_eq!(serde_json::to_value(context).unwrap(), name);
+            assert_eq!(
+                serde_json::from_value::<OpenFxContext>(name.into()).unwrap(),
+                context
+            );
+            assert_eq!(context.native(), native);
+            assert_eq!(context.has_source(), source);
+        }
+        let mut bindings = BTreeMap::new();
+        assert!(OpenFxContext::Filter.validate_host_bindings(&bindings).is_ok());
+        assert!(OpenFxContext::Generator.validate_host_bindings(&bindings).is_ok());
+        assert!(OpenFxContext::Retimer.validate_host_bindings(&bindings).is_err());
+        bindings.insert(
+            OPENFX_RETIMER_SOURCE_TIME.into(),
+            OpenFxParameterBinding::identity_time(),
+        );
+        assert!(OpenFxContext::Retimer.validate_host_bindings(&bindings).is_ok());
+        bindings.insert(
+            OPENFX_RETIMER_SOURCE_TIME.into(),
+            OpenFxParameterBinding::constant(OpenFxParameterValue::Boolean(false)),
+        );
+        assert!(OpenFxContext::Retimer.validate_host_bindings(&bindings).is_err());
+    }
+
+    #[test]
+    fn transition_requires_host_scalar_progress_before_native_actions() {
+        let mut bindings = BTreeMap::new();
+        assert!(OpenFxContext::Transition.validate_host_bindings(&bindings).is_err());
+        for value in [-0.01, f64::NAN, f64::INFINITY, 1.01] {
+            bindings.insert(
+                OPENFX_TRANSITION_PROGRESS.into(),
+                OpenFxParameterBinding::constant(OpenFxParameterValue::Double(value)),
+            );
+            assert!(OpenFxContext::Transition.validate_host_bindings(&bindings).is_err());
+        }
+        for value in [0.0, 0.375, 1.0] {
+            bindings.insert(
+                OPENFX_TRANSITION_PROGRESS.into(),
+                OpenFxParameterBinding::constant(OpenFxParameterValue::Double(value)),
+            );
+            assert!(OpenFxContext::Transition.validate_host_bindings(&bindings).is_ok());
+        }
+        bindings.insert(
+            OPENFX_TRANSITION_PROGRESS.into(),
+            OpenFxParameterBinding::constant(OpenFxParameterValue::Boolean(true)),
+        );
+        assert!(OpenFxContext::Transition.validate_host_bindings(&bindings).is_err());
+    }
+}
+
+/// Frame order declared by one selected OpenFX image-effect context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenFxFrameOrder {
+    /// Arbitrary order is correct.
+    Independent,
+    /// Final output needs one instance rendered from its first to last frame.
+    Required,
+    /// Arbitrary order is correct, with a preference for sequential execution.
+    Preferred,
+}
+
+/// Class-wide instance and Render limits for the exact described context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenFxInstancePolicy {
+    /// Only one instance of the class may be live.
+    pub single: bool,
+    /// Render invocations must be serialized across all instances.
+    pub exclusive_render: bool,
+}
+
+impl OpenFxInstancePolicy {
+    /// Independent owners can render concurrently using distinct instances.
+    pub const fn permits_concurrent_instances(self) -> bool {
+        !self.single && !self.exclusive_render
+    }
+
+    fn from_native(single: c_int, exclusive_render: c_int) -> Option<Self> {
+        match (single, exclusive_render) {
+            (0..=1, 0..=1) => Some(Self {
+                single: single == 1,
+                exclusive_render: exclusive_render == 1,
+            }),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const MULTI_INSTANCE_FIXTURE: Self = Self { single: false, exclusive_render: false };
+}
+
+/// One declared OpenFX button. It has no value in the project schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenFxButtonDescription {
+    /// Native parameter name passed to the action.
+    pub name: String,
+    /// Inspector label.
+    pub label: String,
+    /// Optional plugin-provided help text.
+    pub hint: String,
+    /// Whether the button is hidden by the descriptor.
+    pub secret: bool,
+    /// Whether the button is enabled in the descriptor.
+    pub enabled: bool,
+}
+
+/// Descriptor of one selected installed image-effect context.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OpenFxFilterDescription {
+pub struct OpenFxFilterDescription<Bytes = mondrian_core::ParameterBytes> {
     /// Identifier pinned by the prior binary inspection.
     pub identifier: String,
     /// Plugin-provided display name, with the identifier as fallback.
     pub label: String,
+    /// Render ordering from the same selected DescribeInContext epoch.
+    pub frame_order: OpenFxFrameOrder,
+    /// Native instance and Render limits from that same descriptor.
+    pub instance_policy: OpenFxInstancePolicy,
+    /// The backend used to obtain this exact description and required for Render.
+    pub backend: OpenFxRenderBackend,
     /// Parameters in the order declared by the plugin.
-    pub parameters: Vec<OpenFxParameterDescription>,
+    pub parameters: Vec<OpenFxParameterDescription<Bytes>>,
+    /// Buttons in declaration order, independent of author-owned values.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buttons: Vec<OpenFxButtonDescription>,
+    /// Ordered native parameter hierarchy from the same DescribeInContext.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_layout: Vec<OpenFxParameterLayoutItem>,
+    /// Required copied inventory from the same description epoch, in declaration order.
+    pub clips: Vec<OpenFxClipDescription>,
 }
 
 /// Canonical complete image value owned by Effects, including association.
@@ -363,15 +851,286 @@ pub struct OpenFxRenderTiming {
     pub last_frame: f64,
 }
 
+/// Inclusive, unit-step native frame range for one ordered worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OpenFxSequentialRange {
+    pub(crate) first_frame: i64,
+    pub(crate) last_frame: i64,
+}
+
+impl OpenFxSequentialRange {
+    fn is_valid(self) -> bool {
+        // Every integer frame in this range survives projection to OFX doubles.
+        const MAX_EXACT_FRAME: i64 = 1 << 53;
+        self.first_frame >= -MAX_EXACT_FRAME
+            && self.first_frame <= self.last_frame
+            && self.last_frame <= MAX_EXACT_FRAME
+    }
+}
+
+/// Immutable frame-order authority for one native worker. A worker's mode
+/// cannot change when it receives a different render time or opens an editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OpenFxRenderMode {
+    Independent,
+    Ordered(OpenFxSequentialRange),
+    Interactive,
+}
+
+/// Device selection belongs to the resident execution owner, outside Project state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(i32)]
+pub enum OpenFxRenderBackend {
+    /// Normal CPU image handles.
+    Cpu = 0,
+    /// Metal buffers borrowed from a macOS resident.
+    MetalBuffers = 1,
+    /// OpenCL buffer objects borrowed from a resident GPU queue.
+    OpenClBuffers = 2,
+}
+
+impl OpenFxRenderBackend {
+    pub(crate) fn supports_profile(self, context: OpenFxContext, ordered: bool) -> bool {
+        match self {
+            Self::Cpu => true,
+            Self::MetalBuffers | Self::OpenClBuffers => {
+                context == OpenFxContext::Filter
+                    && !ordered
+                    && (self != Self::MetalBuffers || cfg!(target_os = "macos"))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn staging_buffers(self) -> usize {
+        match self {
+            Self::Cpu => 0,
+            Self::MetalBuffers => METAL_STAGING_BUFFERS,
+            Self::OpenClBuffers => OPENCL_STAGING_BUFFERS,
+        }
+    }
+
+    fn device_staging_bytes(self, source: usize, output: usize) -> Option<usize> {
+        let staging = source.max(output);
+        match self {
+            Self::Cpu => None,
+            Self::MetalBuffers => staging.checked_add(output),
+            Self::OpenClBuffers => staging.checked_add(output)?.checked_add(source),
+        }
+    }
+
+    fn admits_viewport_transient(self, requested: usize, viewport: usize) -> bool {
+        if requested == 0 {
+            return false;
+        }
+        if self == Self::Cpu {
+            return requested <= MAX_FRAME_BYTES;
+        }
+        if viewport > MAX_FRAME_BYTES || !viewport.is_multiple_of(size_of::<[f32; 4]>()) {
+            return false;
+        }
+        // The fixed viewport publishes Float32. Its transient memory request
+        // can describe either negotiated depth for each native device plane.
+        let sizes = [viewport / 2, viewport];
+        sizes.into_iter().any(|source| {
+            sizes
+                .into_iter()
+                .any(|output| self.device_staging_bytes(source, output) == Some(requested))
+        })
+    }
+
+    fn render_rejection(self, status: c_int) -> OpenFxHostError {
+        match (self, status) {
+            (_, 10) => OpenFxHostError::InteractiveFrameUnavailable,
+            (Self::MetalBuffers, METAL_STAGING_FAILED) => OpenFxHostError::MetalStagingFailed,
+            (Self::MetalBuffers, METAL_READBACK_FAILED) => OpenFxHostError::MetalReadbackFailed,
+            (Self::OpenClBuffers, OPENCL_STAGING_FAILED) => OpenFxHostError::OpenClStagingFailed,
+            (Self::OpenClBuffers, OPENCL_READBACK_FAILED) => OpenFxHostError::OpenClReadbackFailed,
+            (_, NATIVE_GPU_REQUIRED) => OpenFxHostError::WorkerFailed(format!(
+                "native status {status}: {NATIVE_GPU_REQUIRED_REASON}"
+            )),
+            _ => OpenFxHostError::WorkerFailed(format!("native status {status}")),
+        }
+    }
+}
+
+impl OpenFxRenderMode {
+    fn validate(self) -> Result<(), OpenFxHostError> {
+        match self {
+            Self::Ordered(range) if !range.is_valid() => {
+                Err(invalid("invalid ordered native frame range"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn native(
+        self,
+        overlay: OpenFxOverlayMode,
+        backend: OpenFxRenderBackend,
+        callback_workers: u32,
+        parameter_bytes_budget: usize,
+        opencl_device: Option<OpenFxOpenClDevice>,
+    ) -> Option<NativeSessionOptions> {
+        // Discriminants match MondrianOpenFxRenderModeKind in render.h.
+        let (kind, first_frame, last_frame) = match self {
+            Self::Independent
+                if overlay == OpenFxOverlayMode::Disabled
+                    && backend == OpenFxRenderBackend::Cpu
+                    && callback_workers == 1
+                    && parameter_bytes_budget == 0 =>
+            {
+                return None;
+            }
+            Self::Independent => (0, 0, 0),
+            Self::Ordered(range) => (1, range.first_frame, range.last_frame),
+            Self::Interactive => (2, 0, 0),
+        };
+        let (vulkan_gl_device, dx12_adapter_luid) = match opencl_device {
+            Some(OpenFxOpenClDevice::VulkanGl(device)) => (device, 0),
+            Some(OpenFxOpenClDevice::Dx12(luid)) => (OpenFxVulkanDevice::default(), luid.get()),
+            None => (OpenFxVulkanDevice::default(), 0),
+        };
+        Some(NativeSessionOptions {
+            kind,
+            overlay: overlay as c_int,
+            first_frame,
+            last_frame,
+            backend: backend as c_int,
+            callback_workers,
+            parameter_bytes_budget,
+            vulkan_gl_device,
+            dx12_adapter_luid,
+        })
+    }
+}
+
+/// Immutable host suite profile plus the session's distinct Draw authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(i32)]
+pub(crate) enum OpenFxOverlayMode {
+    Disabled = 0,
+    AdvertiseV2 = 1,
+    DrawV2 = 2,
+}
+
+impl OpenFxOverlayMode {
+    /// The shared registration and render profile for the desktop Effect
+    /// registry. Drawing is a separate privilege of the presentation worker.
+    pub(super) const EFFECT_SCHEMA: Self = Self::AdvertiseV2;
+
+    const fn advertises_v2(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    const fn allows_draw(self) -> bool {
+        matches!(self, Self::DrawV2)
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OpenFxVulkanDevice {
+    device_uuid: [u8; 16],
+    driver_uuid: [u8; 16],
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum OpenFxOpenClDevice {
+    VulkanGl(OpenFxVulkanDevice),
+    Dx12(std::num::NonZeroU64),
+}
+
+impl OpenFxOpenClDevice {
+    pub(crate) fn from_frontier(device: mondrian_effects::EffectGpuFrameDevice) -> Option<Self> {
+        match device {
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            mondrian_effects::EffectGpuFrameDevice::Vulkan { device_uuid, driver_uuid } => {
+                Some(Self::VulkanGl(OpenFxVulkanDevice {
+                    device_uuid,
+                    driver_uuid,
+                }))
+            }
+            #[cfg(target_os = "windows")]
+            mondrian_effects::EffectGpuFrameDevice::Dx12 { adapter_luid } => {
+                Some(Self::Dx12(adapter_luid))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[repr(C)]
+struct NativeSessionOptions {
+    kind: c_int,
+    overlay: c_int,
+    first_frame: i64,
+    last_frame: i64,
+    backend: c_int,
+    callback_workers: u32,
+    parameter_bytes_budget: usize,
+    vulkan_gl_device: OpenFxVulkanDevice,
+    dx12_adapter_luid: u64,
+}
+
+// Matches MONDRIAN_OPENFX_NATIVE_GPU_REQUIRED in render.h.
+const NATIVE_GPU_REQUIRED: c_int = 11;
+const METAL_STAGING_FAILED: c_int = 12;
+const METAL_READBACK_FAILED: c_int = 13;
+const OPENCL_STAGING_FAILED: c_int = 15;
+const OPENCL_READBACK_FAILED: c_int = 16;
+const INSTANCE_BUSY: c_int = 17;
+const INCONSISTENT_RENDER_SAFETY: c_int = 18;
+const OUTPUT_GROWTH_REFUSED: c_int = 19;
+const NATIVE_GPU_REQUIRED_REASON: &str =
+    "plugin requires an unavailable native OpenFX GPU render backend";
+
 /// Native host failure that leaves the caller's input frame unchanged.
 #[derive(Debug, thiserror::Error)]
 pub enum OpenFxHostError {
+    /// Another resident worker is holding this class's instance admission.
+    #[error("OpenFX plugin {identifier} already has an incompatible live instance")]
+    SingleInstanceBusy {
+        identifier: String,
+        class_origin: mondrian_core::EffectProcessorOwnerId,
+    },
+    /// Admission facts disagree with the registered or another live descriptor.
+    #[error("OpenFX plugin {0} declared conflicting instance or render policies")]
+    InconsistentRenderSafety(String),
+    /// Recursive Source resolution cannot re-enter a RenderUnsafe class.
+    #[error("OpenFX RenderUnsafe dependency cycle waiting for {0}")]
+    RenderDependencyCycle(String),
+    /// Input rejected before submitting this instance's native invocation.
+    /// Its worker/session remains valid; the original bank decides retention.
+    #[error("OpenFX input rejected before native processing: {0}")]
+    PreflightInputFailed(Box<mondrian_effects::EffectExecutionError>),
     /// Original typed upstream graph error; never a fault of the waiting plugin.
     #[error("OpenFX upstream image resolution failed: {0}")]
     InputFailed(Box<mondrian_effects::EffectExecutionError>),
     /// A valid instance awaits authored repair; its worker is not a fault.
     #[error("OpenFX effect is blocked by a persistent user error")]
     UserBlocked(Box<mondrian_effects::EffectProcessorFeedback>),
+    /// The plugin declined to approximate this interactive frame.
+    #[error("OpenFX plugin did not produce an interactive approximation for this frame")]
+    InteractiveFrameUnavailable,
+    /// The Metal bridge could not prepare its image buffers.
+    #[error("OpenFX Metal staging failed")]
+    MetalStagingFailed,
+    /// The Metal bridge could not synchronize or read the submitted output.
+    #[error("OpenFX Metal readback failed")]
+    MetalReadbackFailed,
+    /// The OpenCL bridge could not prepare its image buffers.
+    #[error("OpenFX OpenCL staging failed")]
+    OpenClStagingFailed,
+    /// The OpenCL bridge could not synchronize or read the submitted output.
+    #[error("OpenFX OpenCL readback failed")]
+    OpenClReadbackFailed,
     /// A parent-owned output allocation was refused before any native action.
     /// The same live instance can be retained only by the Effects resource bank.
     #[error(transparent)]
@@ -385,14 +1144,19 @@ pub enum OpenFxHostError {
         /// Actual current native owner/invocation feedback.
         feedback: Box<mondrian_effects::EffectProcessorFeedback>,
     },
+    /// An explicit Output fetch exceeded the viewport grant during Render.
+    #[error("OpenFX Output fetch requires {required_bytes} transient bytes")]
+    OutputGrowthRefused { required_bytes: usize },
+    /// Native metadata preflight completed; host target allocation failed before
+    /// DSP. Retains current feedback and the valid instance for the original bank.
+    #[error("OpenFX complete-image target allocation refused: {refusal}")]
+    PreflightResourceRefused {
+        refusal: mondrian_effects::EffectProcessorHostResourceRefusal,
+        feedback: Box<mondrian_effects::EffectProcessorFeedback>,
+    },
     /// The complete Float image cannot satisfy its declared representation.
     #[error(transparent)]
     Frame(#[from] mondrian_effects::EffectFloatFrameError),
-    /// The actual image cannot enter this host's unit render-scale contract.
-    #[error("OpenFX requires unit image render scale, got {sampling:?}")]
-    UnsupportedImageSampling {
-        sampling: mondrian_core::ImageSampling,
-    },
     /// The request cannot be represented by the admitted filter contract.
     #[error("invalid OpenFX host request: {0}")]
     Invalid(String),
@@ -408,6 +1172,9 @@ pub enum OpenFxHostError {
     /// The owning execution request was canceled before output publication.
     #[error("OpenFX native worker request was canceled")]
     Canceled,
+    /// An uninvoked startup yielded to another frame in the same Preview scope.
+    #[error("OpenFX startup yielded to a replacement frame")]
+    PreparationReplaced,
     /// The native process exited without a valid result.
     #[error("OpenFX native worker failed: {0}")]
     WorkerFailed(String),
@@ -422,13 +1189,15 @@ fn checked_openfx_integer(value: f64) -> Option<i32> {
 }
 
 #[repr(C)]
+#[derive(Default)]
 struct NativeParameter {
     name: *const c_char,
     query_mode: c_int,
     kind: c_int,
+    viewer_edit_confirmed: c_int,
     value: [f64; 4],
-    string_value: *const c_char,
-    string_length: usize,
+    payload: *const c_void,
+    payload_length: usize,
     query: Option<curves::NativeQuery>,
     query_context: *const c_void,
     query_revision: u64,
@@ -447,6 +1216,8 @@ struct NativeFrameInfo {
     first_frame: f64,
     last_frame: f64,
     pixel_aspect_ratio: f64,
+    render_scale: [f64; 2],
+    callback_workers: u32,
 }
 
 #[repr(C)]
@@ -471,6 +1242,7 @@ struct NativeParameterInfo {
     preferred_interpolation: c_int,
     double_type: c_int,
     spatial_default_coordinates: c_int,
+    show_time_marker: c_int,
     default_value: [f64; 4],
     minimum: [f64; 4],
     maximum: [f64; 4],
@@ -478,6 +1250,7 @@ struct NativeParameterInfo {
     display_maximum: [f64; 4],
     can_animate: c_int,
     secret: c_int,
+    persistent: c_int,
     enabled: c_int,
     choices: *const NativeChoiceOption,
     choice_count: usize,
@@ -485,31 +1258,54 @@ struct NativeParameterInfo {
     string_default_length: usize,
     string_mode: c_int,
     string_file_path_exists: c_int,
+    bytes_default: *const u8,
+    bytes_default_length: usize,
+    parent: *const c_char,
+    parent_length: usize,
+    group_open: c_int,
+    parametric_default: *const mondrian_core::ParametricCurves,
+    parametric_channel_labels: *const NativeParameterText,
+    parametric_channel_label_count: usize,
+    parametric_background: c_int,
+}
+
+#[repr(C)]
+struct NativeParameterText {
+    data: *const c_char,
+    length: usize,
 }
 
 #[derive(Default)]
-struct ParameterSink {
+struct DescriptionSink {
     parameters: Vec<OpenFxParameterDescription>,
+    buttons: Vec<OpenFxButtonDescription>,
+    group_layout: Vec<OpenFxParameterLayoutItem>,
+    clips: Vec<OpenFxClipDescription>,
     error: Option<String>,
 }
 
 /// Controlled owned CPU-suite storage, without loading a native plugin.
-pub(crate) fn native_thread_resident_bytes() -> Result<usize, OpenFxHostError> {
+pub(crate) fn native_thread_resident_bytes(
+    callback_workers: u32,
+) -> Result<usize, OpenFxHostError> {
     // SAFETY: this linked host getter computes owned storage only. It does not
     // load a plugin, create a thread or retain pointers from the application.
-    let bytes = unsafe { mondrian_openfx_thread_resident_bytes() };
+    let bytes = unsafe { mondrian_openfx_thread_resident_bytes(callback_workers) };
     if bytes == 0 {
-        return Err(unavailable("native callback stack cannot be configured"));
+        return Err(unavailable(
+            "native callback worker reservation cannot be configured",
+        ));
     }
     Ok(bytes)
 }
 
-/// Known fixed auxiliary report storage, without creating/loading a plugin.
-pub(crate) fn native_auxiliary_resident_bytes() -> Result<usize, OpenFxHostError> {
+/// Known fixed session and report storage, without creating/loading a plugin.
+pub(crate) fn native_session_resident_bytes() -> Result<usize, OpenFxHostError> {
     // SAFETY: the linked getter reads only the host's static sizing policy.
-    let native = unsafe { mondrian_openfx_aux_resident_bytes() };
+    let native = unsafe { mondrian_openfx_session_resident_bytes() };
     native
         .checked_add(std::mem::size_of::<NativeRenderReport>())
+        .and_then(|value| value.checked_add(std::mem::size_of::<OpenFxRenderMode>()))
         .and_then(|value| {
             value.checked_add(
                 mondrian_effects::EffectProcessorFeedbackSnapshot::maximum_retained_bytes() * 3,
@@ -521,7 +1317,8 @@ pub(crate) fn native_auxiliary_resident_bytes() -> Result<usize, OpenFxHostError
         .and_then(|value| value.checked_add(resident::pump::storage_bytes()?))
         .and_then(|value| value.checked_add(resident::child_diagnostic::storage_bytes()?))
         .and_then(|value| value.checked_add(resident::source_frames::storage_bytes()))
-        .ok_or_else(|| unavailable("OpenFX auxiliary storage charge overflows"))
+        .and_then(|value| value.checked_add(overlay::RETAINED_EDIT_PROPOSAL_BYTES))
+        .ok_or_else(|| unavailable("OpenFX session storage charge overflows"))
 }
 
 const NATIVE_NOTICE_SLOTS: usize = 32;
@@ -548,7 +1345,11 @@ struct NativeInvocationControl {
     interactive_render: c_int,
     question_work: c_int,
     question: Option<unsafe extern "C" fn(*const c_void, *const NativeLiveQuestion) -> c_int>,
-    acquire_memory: Option<unsafe extern "C" fn(*const c_void, usize) -> c_int>,
+    acquire_memory: Option<unsafe extern "C" fn(*const c_void, usize, usize) -> c_int>,
+    device_backing_released: Option<unsafe extern "C" fn(*const c_void, usize) -> c_int>,
+    acquire_suite_memory: Option<unsafe extern "C" fn(*const c_void, usize) -> bool>,
+    admit_instance: Option<unsafe extern "C" fn(*const c_void, c_int, c_int) -> c_int>,
+    render_access: Option<unsafe extern "C" fn(*const c_void, c_int) -> c_int>,
 }
 
 /// Mirrors the borrowed C ABI span; never sent as pointers through IPC.
@@ -556,7 +1357,7 @@ struct NativeInvocationControl {
 #[derive(Clone, Copy)]
 struct NativeSourceFrame {
     time: f64,
-    pixels: *const [f32; 4],
+    pixels: *const c_void,
     bytes: usize,
     x: c_int,
     y: c_int,
@@ -564,14 +1365,65 @@ struct NativeSourceFrame {
     height: c_int,
     alpha: c_int,
     pixel_aspect_ratio: f64,
+    rod: OpenFxInputBounds,
+    canonical_rod: [f64; 4],
+}
+
+/// Geometry has no pixel pointer, file, or image lease. Mirrors render.h.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NativeSourceGeometry {
+    time: f64,
+    x: c_int,
+    y: c_int,
+    width: c_int,
+    height: c_int,
+    pixel_aspect_ratio: f64,
+    canonical_rod: [f64; 4],
 }
 
 #[repr(C)]
 struct NativeSourceProvider {
     context: *const c_void,
     fetch: Option<
-        unsafe extern "C" fn(*const c_void, f64, *mut NativeSourceFrame, *mut usize) -> c_int,
+        unsafe extern "C" fn(
+            *const c_void,
+            f64,
+            c_int,
+            c_int,
+            *mut NativeSourceFrame,
+            *mut usize,
+        ) -> c_int,
     >,
+    geometry: Option<unsafe extern "C" fn(*const c_void, f64, *mut NativeSourceGeometry) -> c_int>,
+    fetch_region: Option<
+        unsafe extern "C" fn(
+            *const c_void,
+            f64,
+            c_int,
+            c_int,
+            *const OpenFxInputBounds,
+            *mut NativeSourceFrame,
+            *mut usize,
+        ) -> c_int,
+    >,
+    repack_only: c_int,
+}
+
+/// Exact render.h view. Names, frame spans and per-clip provider contexts are
+/// borrowed only through one serialized named creation/render call.
+#[repr(C)]
+struct NativeNamedInput {
+    clip_name: *const c_char,
+    clip_name_length: usize,
+    first_frame: f64,
+    last_frame: f64,
+    frames: *const NativeSourceFrame,
+    frame_count: usize,
+    provider: *const NativeSourceProvider,
+    alpha: c_int,
+    current: NativeSourceGeometry,
+    components: c_int,
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -620,10 +1472,20 @@ struct NativeFeedback {
     notices: [NativeNotice; NATIVE_NOTICE_SLOTS],
 }
 #[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct NativeOutputDomain {
+    canonical_rod: [f64; 4],
+    pixel_rod: [c_int; 4],
+}
+
+#[repr(C)]
 struct NativeRenderReport {
     completion: c_int,
     output_alpha: c_int,
     required_transient_bytes: usize,
+    retained_parameter_bytes: usize,
+    retained_device_bytes: usize,
+    retained_suite_memory_bytes: usize,
     feedback: NativeFeedback,
 }
 
@@ -710,9 +1572,9 @@ impl NativeFeedback {
 }
 
 unsafe extern "C" {
-    fn mondrian_openfx_aux_resident_bytes() -> usize;
-    fn mondrian_openfx_thread_resident_bytes() -> usize;
-    fn mondrian_openfx_describe(
+    fn mondrian_openfx_session_resident_bytes() -> usize;
+    fn mondrian_openfx_thread_resident_bytes(callback_workers: u32) -> usize;
+    fn mondrian_openfx_describe_with_clips(
         binary: *const c_char,
         bundle: *const c_char,
         identifier: *const c_char,
@@ -723,8 +1585,19 @@ unsafe extern "C" {
         label_capacity: usize,
         label_length: *mut usize,
         callback: unsafe extern "C" fn(*mut c_void, *const NativeParameterInfo) -> c_int,
+        clip_callback: unsafe extern "C" fn(
+            *mut c_void,
+            *const description::clips::NativeClipInfo,
+        ) -> c_int,
         context: *mut c_void,
         notices: *mut description::NativeDescribeNotices,
+        frame_order: *mut c_int,
+        advertise_overlay_v2: c_int,
+        describe_backend: c_int,
+        descriptor_bytes: usize,
+        numeric_issue: *mut description::NativeDescribeNumericIssue,
+        single_source_cpu_contexts: *mut c_int,
+        instance_policy: *mut description::NativeDescribeInstancePolicy,
     ) -> c_int;
     fn mondrian_openfx_session_create(
         binary: *const c_char,
@@ -739,7 +1612,10 @@ unsafe extern "C" {
         frame_info: *const NativeFrameInfo,
         parameters: *const NativeParameter,
         parameter_count: c_int,
+        render_mode: *const NativeSessionOptions,
         session: *mut *mut c_void,
+        control: *const NativeInvocationControl,
+        retired: *mut *mut c_void,
     ) -> c_int;
     fn mondrian_openfx_session_render_resolved(
         session: *mut c_void,
@@ -756,24 +1632,215 @@ unsafe extern "C" {
         source_count: usize,
         provider: *const NativeSourceProvider,
     ) -> c_int;
+    fn mondrian_openfx_session_create_named(
+        binary: *const c_char,
+        bundle: *const c_char,
+        identifier: *const c_char,
+        version_major: u32,
+        version_minor: u32,
+        selected_context: c_int,
+        image_namespace: *const u8,
+        output_frame_bytes: usize,
+        frame_info: *const NativeFrameInfo,
+        inputs: *const NativeNamedInput,
+        input_count: usize,
+        parameters: *const NativeParameter,
+        parameter_count: c_int,
+        control: *const NativeInvocationControl,
+        render_mode: *const NativeSessionOptions,
+        session: *mut *mut c_void,
+        retired: *mut *mut c_void,
+    ) -> c_int;
+    fn mondrian_openfx_session_render_named(
+        session: *mut c_void,
+        output: *mut c_void,
+        output_frame_bytes: usize,
+        frame_info: *const NativeFrameInfo,
+        inputs: *const NativeNamedInput,
+        input_count: usize,
+        parameters: *const NativeParameter,
+        parameter_count: c_int,
+        report: *mut NativeRenderReport,
+        control: *const NativeInvocationControl,
+        diagnostic: *mut resident::child_diagnostic::NativeRenderDiagnostic,
+    ) -> c_int;
+    fn mondrian_openfx_canonical_region_from_pixel_bounds(
+        pixels: *const OpenFxInputBounds,
+        par: f64,
+        sx: f64,
+        sy: f64,
+        canonical: *mut f64,
+    ) -> c_int;
+    fn mondrian_openfx_source_support_matches_pixel_bounds(
+        pixels: *const OpenFxInputBounds,
+        canonical: *const f64,
+        par: f64,
+        sx: f64,
+        sy: f64,
+    ) -> c_int;
+    fn mondrian_openfx_output_domain_matches_sampling(
+        domain: *const NativeOutputDomain,
+        par: f64,
+        sx: f64,
+        sy: f64,
+    ) -> c_int;
+    fn mondrian_openfx_session_query_output_domain(
+        session: *mut c_void,
+        input: *const c_void,
+        frame_bytes: usize,
+        frame_info: *const NativeFrameInfo,
+        parameters: *const NativeParameter,
+        parameter_count: c_int,
+        report: *mut NativeRenderReport,
+        control: *const NativeInvocationControl,
+        diagnostic: *mut resident::child_diagnostic::NativeRenderDiagnostic,
+        sources: *const NativeSourceFrame,
+        source_count: usize,
+        provider: *const NativeSourceProvider,
+        inputs: *const NativeNamedInput,
+        input_count: usize,
+        domain: *mut NativeOutputDomain,
+    ) -> c_int;
+    fn mondrian_openfx_session_parameter_presentation(
+        session: *const c_void,
+        option_limit: usize,
+        callback: unsafe extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            usize,
+            *const NativeChoiceOption,
+            usize,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+            c_int,
+        ) -> c_int,
+        context: *mut c_void,
+    ) -> c_int;
     fn mondrian_openfx_session_close_gui(
         session: *mut c_void,
         feedback: *mut NativeFeedback,
         invoked: *mut c_int,
     ) -> c_int;
+    fn mondrian_openfx_session_close_actions(session: *mut c_void);
+    fn mondrian_openfx_session_release_idle_device_backing(session: *mut c_void) -> usize;
+    fn mondrian_openfx_session_begin_idle_suite_grant(session: *mut c_void, limit: usize) -> bool;
+    fn mondrian_openfx_session_settle_idle_suite_grant(
+        session: *mut c_void,
+        retained: *mut usize,
+    ) -> bool;
     fn mondrian_openfx_session_destroy(session: *mut c_void);
 
 }
 
 // A native handle stays in the isolated child and is neither Send nor Sync.
-// Its owner destroys the instance before unloading its selected plugin binary.
+#[derive(Debug)]
+struct NativeSessionHandle(std::ptr::NonNull<c_void>);
+
+impl NativeSessionHandle {
+    fn as_ptr(&self) -> *mut c_void {
+        self.0.as_ptr()
+    }
+}
+
+#[derive(Debug)]
+struct NativeCreationError {
+    status: c_int,
+    closed: Option<ClosedNativeSession>,
+}
+
+impl From<c_int> for NativeCreationError {
+    fn from(status: c_int) -> Self {
+        Self { status, closed: None }
+    }
+}
+
 struct NativeSession {
-    handle: std::ptr::NonNull<c_void>,
+    handle: NativeSessionHandle,
+    backend: OpenFxRenderBackend,
     report: Box<NativeRenderReport>,
+    parameter_bytes_budget: usize,
     feedback: Option<mondrian_effects::EffectProcessorFeedbackSnapshot>,
 }
 
 impl NativeSession {
+    #[allow(clippy::too_many_arguments)]
+    fn create_named(
+        owner: mondrian_core::EffectProcessorOwnerId,
+        context: OpenFxContext,
+        binary: &CString,
+        bundle: &CString,
+        identifier: &CString,
+        version: (u32, u32),
+        output_bytes: usize,
+        info: &NativeFrameInfo,
+        inputs: &[NativeNamedInput],
+        parameters: &[NativeParameter],
+        control: &NativeInvocationControl,
+        render_mode: OpenFxRenderMode,
+        backend: OpenFxRenderBackend,
+        viewer_overlay: OpenFxOverlayMode,
+        callback_workers: u32,
+        parameter_bytes_budget: usize,
+        opencl_device: Option<OpenFxOpenClDevice>,
+    ) -> Result<Self, NativeCreationError> {
+        if owner.0.is_nil()
+            || !matches!(
+                context,
+                OpenFxContext::Filter
+                    | OpenFxContext::Retimer
+                    | OpenFxContext::Transition
+                    | OpenFxContext::General
+            )
+        {
+            return Err(2.into());
+        }
+        // SAFETY: identical bounded POD/all-zero report policy to legacy
+        // creation. Allocate off the stack, before any native owner is created.
+        let report = unsafe { Box::<NativeRenderReport>::new_zeroed().assume_init() };
+        let mut pointer = std::ptr::null_mut();
+        let mut retired = std::ptr::null_mut();
+        let render_mode = render_mode.native(
+            viewer_overlay,
+            backend,
+            callback_workers,
+            parameter_bytes_budget,
+            opencl_device,
+        );
+        // SAFETY: all C strings, metadata/spans/providers and their contexts
+        // remain live and stationary through this call and joined callbacks.
+        // Native creation copies metadata and mode and retains no image/provider pointer.
+        let status = unsafe {
+            mondrian_openfx_session_create_named(
+                binary.as_ptr(),
+                bundle.as_ptr(),
+                identifier.as_ptr(),
+                version.0,
+                version.1,
+                context.native(),
+                owner.0.as_bytes().as_ptr(),
+                output_bytes,
+                info,
+                inputs.as_ptr(),
+                inputs.len(),
+                parameters.as_ptr(),
+                parameters.len() as c_int,
+                control,
+                render_mode.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+                &mut pointer,
+                &mut retired,
+            )
+        };
+        Self::from_creation(
+            status,
+            pointer,
+            retired,
+            backend,
+            report,
+            parameter_bytes_budget,
+        )
+    }
     #[cfg(test)]
     fn create(
         owner: mondrian_core::EffectProcessorOwnerId,
@@ -794,7 +1861,15 @@ impl NativeSession {
             input,
             info,
             parameters,
+            OpenFxRenderMode::Independent,
+            OpenFxRenderBackend::Cpu,
+            OpenFxOverlayMode::Disabled,
+            1,
+            0,
+            None,
+            None,
         )
+        .map_err(|error| error.status)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -808,17 +1883,35 @@ impl NativeSession {
         input: &[u8],
         info: &NativeFrameInfo,
         parameters: &[NativeParameter],
-    ) -> Result<Self, c_int> {
-        if owner.0.is_nil() || (context == OpenFxContext::Generator && !input.is_empty()) {
-            return Err(2);
+        render_mode: OpenFxRenderMode,
+        backend: OpenFxRenderBackend,
+        viewer_overlay: OpenFxOverlayMode,
+        callback_workers: u32,
+        parameter_bytes_budget: usize,
+        opencl_device: Option<OpenFxOpenClDevice>,
+        control: Option<&NativeInvocationControl>,
+    ) -> Result<Self, NativeCreationError> {
+        if owner.0.is_nil()
+            || matches!(context, OpenFxContext::Transition | OpenFxContext::General)
+            || (context == OpenFxContext::Generator && !input.is_empty())
+        {
+            return Err(2.into());
         }
         // SAFETY: every field is an integer, float or fixed integer array;
         // all-zero has a valid representation. Allocate once, off the hot frame
         // path, without constructing a 150 KiB temporary on the Rust stack.
         let report = unsafe { Box::<NativeRenderReport>::new_zeroed().assume_init() };
         let mut pointer = std::ptr::null_mut();
+        let mut retired = std::ptr::null_mut();
+        let render_mode = render_mode.native(
+            viewer_overlay,
+            backend,
+            callback_workers,
+            parameter_bytes_budget,
+            opencl_device,
+        );
         // SAFETY: C strings, frame bytes and parameter names stay live throughout
-        // this call. The native host copies frame data and parameter values.
+        // this call. The native host copies frame data, parameters and mode.
         let status = unsafe {
             mondrian_openfx_session_create(
                 binary.as_ptr(),
@@ -833,7 +1926,7 @@ impl NativeSession {
                 } else {
                     input.as_ptr().cast()
                 },
-                if context == OpenFxContext::Filter {
+                if context.has_source() {
                     input.len()
                 } else {
                     (info.width as usize).saturating_mul(info.height as usize).saturating_mul(16)
@@ -841,15 +1934,43 @@ impl NativeSession {
                 info,
                 parameters.as_ptr(),
                 parameters.len() as c_int,
+                render_mode.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
                 &mut pointer,
+                control.map_or(std::ptr::null(), std::ptr::from_ref),
+                &mut retired,
             )
         };
+        Self::from_creation(
+            status,
+            pointer,
+            retired,
+            backend,
+            report,
+            parameter_bytes_budget,
+        )
+    }
+
+    fn from_creation(
+        status: c_int,
+        pointer: *mut c_void,
+        retired: *mut c_void,
+        backend: OpenFxRenderBackend,
+        report: Box<NativeRenderReport>,
+        parameter_bytes_budget: usize,
+    ) -> Result<Self, NativeCreationError> {
         if status != 0 {
-            return Err(status);
+            let closed = std::ptr::NonNull::new(retired)
+                .map(|handle| ClosedNativeSession { _handle: NativeSessionHandle(handle) });
+            return Err(NativeCreationError { status, closed });
         }
-        std::ptr::NonNull::new(pointer)
-            .map(|handle| Self { handle, report, feedback: None })
-            .ok_or(6)
+        let handle = std::ptr::NonNull::new(pointer).ok_or(6)?;
+        Ok(Self {
+            handle: NativeSessionHandle(handle),
+            backend,
+            report,
+            parameter_bytes_budget,
+            feedback: None,
+        })
     }
 
     #[cfg(test)]
@@ -945,19 +2066,116 @@ impl NativeSession {
                 provider.map_or(std::ptr::null(), std::ptr::from_ref),
             )
         };
+        self.finish_frame_action(status, 1, Some(output.len()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_named(
+        &mut self,
+        inputs: &[NativeNamedInput],
+        output: &mut [u8],
+        info: &NativeFrameInfo,
+        parameters: &[NativeParameter],
+        control: &NativeInvocationControl,
+        diagnostic: Option<&mut resident::child_diagnostic::NativeRenderDiagnostic>,
+    ) -> Result<mondrian_core::ColorFrameAlpha, NativeRenderError> {
+        self.feedback = None;
+        // SAFETY: this same exclusive native handle serializes the action.
+        // Read-only input spans/maps are disjoint from writable output and live
+        // through all legal callbacks/error teardown. The C ABI validates them.
+        let status = unsafe {
+            mondrian_openfx_session_render_named(
+                self.handle.as_ptr(),
+                output.as_mut_ptr().cast(),
+                output.len(),
+                info,
+                inputs.as_ptr(),
+                inputs.len(),
+                parameters.as_ptr(),
+                parameters.len() as c_int,
+                self.report.as_mut(),
+                control,
+                diagnostic.map_or(std::ptr::null_mut(), std::ptr::from_mut),
+            )
+        };
+        self.finish_frame_action(status, 1, Some(output.len()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn query_output_domain(
+        &mut self,
+        input: &[u8],
+        bytes: usize,
+        info: &NativeFrameInfo,
+        parameters: &[NativeParameter],
+        control: &NativeInvocationControl,
+        diagnostic: Option<&mut resident::child_diagnostic::NativeRenderDiagnostic>,
+        sources: &[NativeSourceFrame],
+        provider: Option<&NativeSourceProvider>,
+        named: Option<&[NativeNamedInput]>,
+        domain: &mut NativeOutputDomain,
+    ) -> Result<mondrian_core::ColorFrameAlpha, NativeRenderError> {
+        self.feedback = None;
+        // SAFETY: the same exclusive live instance performs preparation only.
+        // All input/query arenas and the writable POD remain live through native
+        // callbacks and cleanup. No output raster or native pointer is returned.
+        let status = unsafe {
+            mondrian_openfx_session_query_output_domain(
+                self.handle.as_ptr(),
+                if input.is_empty() {
+                    std::ptr::null()
+                } else {
+                    input.as_ptr().cast()
+                },
+                bytes,
+                info,
+                parameters.as_ptr(),
+                parameters.len() as c_int,
+                self.report.as_mut(),
+                control,
+                diagnostic.map_or(std::ptr::null_mut(), std::ptr::from_mut),
+                if sources.is_empty() {
+                    std::ptr::null()
+                } else {
+                    sources.as_ptr()
+                },
+                sources.len(),
+                provider.map_or(std::ptr::null(), std::ptr::from_ref),
+                named.map_or(std::ptr::null(), |inputs| inputs.as_ptr()),
+                named.map_or(0, <[NativeNamedInput]>::len),
+                domain,
+            )
+        };
+        self.finish_frame_action(status, 4, None)
+    }
+
+    fn finish_frame_action(
+        &mut self,
+        status: c_int,
+        expected_completion: c_int,
+        viewport_bytes: Option<usize>,
+    ) -> Result<mondrian_core::ColorFrameAlpha, NativeRenderError> {
         if status != 0 {
             return Err(NativeRenderError::Rejected(status));
         }
-        let feedback = self.report.feedback.decode().map_err(NativeRenderError::Rejected)?;
+        if self.report.retained_parameter_bytes > self.parameter_bytes_budget {
+            return Err(NativeRenderError::Rejected(6));
+        }
+        let mut feedback = self.report.feedback.decode().map_err(NativeRenderError::Rejected)?;
+        let required_bytes = self.report.required_transient_bytes;
+        let valid_refusal_size = match viewport_bytes {
+            Some(viewport) => self.backend.admits_viewport_transient(required_bytes, viewport),
+            // Image-target refusals report the mapping size. The caller pairs
+            // it with the full working-set specification it actually requested.
+            None => OpenFxRenderBackend::Cpu.admits_viewport_transient(required_bytes, 0),
+        };
         if self.report.completion == 3
             && !feedback.is_blocked()
             && self.report.output_alpha == -1
-            && self.report.required_transient_bytes > 0
-            && self.report.required_transient_bytes <= MAX_FRAME_BYTES
-            && self.report.required_transient_bytes.is_multiple_of(16)
+            && valid_refusal_size
         {
             return Err(NativeRenderError::PreflightBudgetRefused {
-                required_bytes: self.report.required_transient_bytes,
+                required_bytes,
                 feedback: Box::new(feedback),
             });
         }
@@ -968,8 +2186,11 @@ impl NativeSession {
             2 if feedback.is_blocked() => {
                 return Err(NativeRenderError::UserBlocked(Box::new(feedback)))
             }
-            1 if !feedback.is_blocked() => {}
+            completion if completion == expected_completion && !feedback.is_blocked() => {}
             _ => return Err(NativeRenderError::Rejected(6)),
+        }
+        if matches!(expected_completion, 1 | 5) {
+            self.capture_parameter_presentation(&mut feedback);
         }
         self.feedback = Some(feedback);
         match self.report.output_alpha {
@@ -977,6 +2198,33 @@ impl NativeSession {
             1 => Ok(mondrian_core::ColorFrameAlpha::PremultipliedFloat),
             2 => Ok(mondrian_core::ColorFrameAlpha::Opaque),
             _ => Err(NativeRenderError::Rejected(6)),
+        }
+    }
+
+    fn capture_parameter_presentation(
+        &self,
+        feedback: &mut mondrian_effects::EffectProcessorFeedbackSnapshot,
+    ) {
+        use mondrian_effects::EFFECT_PROCESSOR_PARAMETER_PRESENTATION_BYTES;
+        let mut sink = ParameterPresentationSink {
+            remaining_bytes: EFFECT_PROCESSOR_PARAMETER_PRESENTATION_BYTES,
+            rows: Vec::new(),
+        };
+        // SAFETY: The child still exclusively owns this completed native action.
+        // The callback copies the live property buffers before returning.
+        let status = unsafe {
+            mondrian_openfx_session_parameter_presentation(
+                self.handle.as_ptr(),
+                EFFECT_PROCESSOR_PARAMETER_PRESENTATION_BYTES
+                    / std::mem::size_of::<OpenFxChoiceOption>(),
+                capture_native_parameter_presentation,
+                (&raw mut sink).cast(),
+            )
+        };
+        if status == 0 {
+            // Malformed or over-budget optional display metadata leaves the
+            // definition available and must not change the frame's outcome.
+            let _ = feedback.set_parameter_presentation(sink.rows.into_boxed_slice());
         }
     }
 
@@ -998,7 +2246,11 @@ impl NativeSession {
         }
         match invoked {
             0 => Ok(None),
-            1 => self.report.feedback.decode().map(Some),
+            1 => {
+                let mut feedback = self.report.feedback.decode()?;
+                self.capture_parameter_presentation(&mut feedback);
+                Ok(Some(feedback))
+            }
             _ => Err(6),
         }
     }
@@ -1008,11 +2260,60 @@ impl NativeSession {
     }
 }
 
-impl Drop for NativeSession {
+// Carries the original module and host until process cleanup. No SDK action
+// may follow the close receipt.
+#[derive(Debug)]
+struct ClosedNativeSession {
+    _handle: NativeSessionHandle,
+}
+
+impl NativeSession {
+    fn close_actions(self) -> ClosedNativeSession {
+        // SAFETY: The worker owns this session exclusively with no action active. Consuming it
+        // prevents admission of another native action after this call.
+        unsafe { mondrian_openfx_session_close_actions(self.handle.as_ptr()) };
+        ClosedNativeSession { _handle: self.handle }
+    }
+}
+
+impl NativeSession {
+    fn release_idle_device_backing(&mut self) -> usize {
+        // SAFETY: the worker dispatches this command only while the session is
+        // idle on its owning thread, with no outstanding image/native loans.
+        unsafe { mondrian_openfx_session_release_idle_device_backing(self.handle.as_ptr()) }
+    }
+
+    fn begin_idle_suite_grant(&mut self, limit: usize) -> Result<(), OpenFxHostError> {
+        // SAFETY: this is the serialized owner of the native handle.
+        if unsafe { mondrian_openfx_session_begin_idle_suite_grant(self.handle.as_ptr(), limit) } {
+            Ok(())
+        } else {
+            Err(OpenFxHostError::Unavailable(
+                "invalid idle suite memory limit".into(),
+            ))
+        }
+    }
+
+    fn settle_idle_suite_grant(&mut self) -> Result<usize, OpenFxHostError> {
+        let mut retained = 0;
+        // SAFETY: this is the serialized owner, lending an initialized scalar.
+        if unsafe {
+            mondrian_openfx_session_settle_idle_suite_grant(self.handle.as_ptr(), &mut retained)
+        } {
+            Ok(retained)
+        } else {
+            Err(OpenFxHostError::Unavailable(
+                "could not settle idle suite memory".into(),
+            ))
+        }
+    }
+}
+
+impl Drop for NativeSessionHandle {
     fn drop(&mut self) {
         // SAFETY: This handle was created once, has no aliases and is retired once.
         unsafe {
-            mondrian_openfx_session_destroy(self.handle.as_ptr());
+            mondrian_openfx_session_destroy(self.as_ptr());
         }
     }
 }
@@ -1030,7 +2331,7 @@ pub fn render_openfx_filter_frame(
     project_geometry: EffectProjectGeometry,
 ) -> Result<EffectFloatFrame, OpenFxHostError> {
     let mut checkpoint = || Ok(());
-    validate_render_request(timing, parameters, frame, &mut checkpoint)?;
+    validate_render_request(timing, parameters, frame.view(), &mut checkpoint)?;
     let mut session = OpenFxFilterSession::prepare(
         helper_executable,
         inspection,
@@ -1086,13 +2387,10 @@ fn invoke_worker_with_budget<T: Serialize, R: DeserializeOwned>(
     fs::write(&request_path, request_bytes)
         .map_err(|error| unavailable(format!("request staging failed: {error}")))?;
     checkpoint()?;
-    let mut child = Command::new(helper_executable)
+    let mut child = crate::openfx_adapter::child_supervision::worker_command(helper_executable)
         .arg(argument)
         .env(REQUEST_ENV, request_path)
         .env(RESPONSE_ENV, &response_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
         .spawn()
         .map_err(|error| unavailable(format!("OpenFX worker start failed: {error}")))?;
     let deadline = Instant::now() + budget;
@@ -1132,22 +2430,231 @@ unsafe extern "C" fn collect_native_parameter(
         return 1;
     }
     // SAFETY: The C++ call owns both values until this callback returns.
-    let sink = unsafe { &mut *context.cast::<ParameterSink>() };
-    // SAFETY: The pointed-to descriptor and its strings remain live for this call.
-    match unsafe { decode_native_parameter(&*parameter) } {
-        Ok(value) if sink.parameters.len() < MAX_PARAMETERS => {
-            sink.parameters.push(value);
-            0
-        }
-        Ok(_) => {
-            sink.error = Some("too many OpenFX parameters".to_owned());
-            1
-        }
-        Err(error) => {
-            sink.error = Some(error);
-            1
-        }
+    let sink = unsafe { &mut *context.cast::<DescriptionSink>() };
+    if sink.group_layout.len() >= MAX_PARAMETERS {
+        sink.error = Some("too many OpenFX parameters".to_owned());
+        return 1;
     }
+    // SAFETY: The pointed-to descriptor and all borrowed labels remain live
+    // through the callback.
+    let raw = unsafe { &*parameter };
+    const DESCRIPTION_PUSH_BUTTON: c_int = 15;
+    const DESCRIPTION_GROUP: c_int = 16;
+    let result = (|| {
+        // SAFETY: The matched native callback lends the parameter and parent
+        // names from the live descriptor for the duration of this callback.
+        let name =
+            unsafe { copy_native_text(raw.name, raw.name_length, MAX_PARAMETER_NAME_BYTES)? };
+        let parent =
+            unsafe { copy_native_text(raw.parent, raw.parent_length, MAX_PARAMETER_NAME_BYTES)? };
+        let group = match raw.kind {
+            DESCRIPTION_PUSH_BUTTON => {
+                sink.buttons.push(unsafe { decode_native_button(raw)? });
+                None
+            }
+            DESCRIPTION_GROUP => {
+                if !matches!(raw.secret, 0 | 1)
+                    || !matches!(raw.enabled, 0 | 1)
+                    || !matches!(raw.group_open, 0 | 1)
+                {
+                    return Err("invalid OpenFX Group flags".into());
+                }
+                // SAFETY: The label has the same callback lifetime as the names.
+                let label = unsafe { copy_native_text(raw.label, raw.label_length, 256)? };
+                Some(OpenFxParameterGroup {
+                    label: if label.is_empty() {
+                        name.clone()
+                    } else {
+                        label
+                    },
+                    initially_open: raw.group_open == 1,
+                    secret: raw.secret == 1,
+                    enabled: raw.enabled == 1,
+                })
+            }
+            _ => {
+                sink.parameters.push(unsafe { decode_native_parameter(raw)? });
+                None
+            }
+        };
+        sink.group_layout.push(OpenFxParameterLayoutItem {
+            name,
+            parent: (!parent.is_empty()).then_some(parent),
+            group,
+        });
+        Ok::<_, String>(())
+    })();
+    if let Err(error) = result {
+        sink.error = Some(error);
+        return 1;
+    }
+    0
+}
+
+unsafe fn decode_native_button(
+    raw: &NativeParameterInfo,
+) -> Result<OpenFxButtonDescription, String> {
+    if !matches!(raw.secret, 0 | 1) || !matches!(raw.enabled, 0 | 1) {
+        return Err("invalid OpenFX button flags".into());
+    }
+    // SAFETY: The native collector lends these bounded string spans.
+    let name = unsafe { copy_native_text(raw.name, raw.name_length, MAX_PARAMETER_NAME_BYTES)? };
+    let label = unsafe { copy_native_text(raw.label, raw.label_length, 256)? };
+    let hint = unsafe { copy_native_text(raw.hint, raw.hint_length, MAX_PARAMETER_HINT_BYTES)? };
+    Ok(OpenFxButtonDescription {
+        name,
+        label,
+        hint,
+        secret: raw.secret == 1,
+        enabled: raw.enabled == 1,
+    })
+}
+
+/// The caller lends the C++ option array and its strings for this callback.
+unsafe fn copy_native_choice_options(
+    options: *const NativeChoiceOption,
+    count: usize,
+    string_choice: bool,
+) -> Result<Vec<OpenFxChoiceOption>, String> {
+    if count == 0 || count > usize::from(MAX_CHOICE_OPTIONS) || options.is_null() {
+        return Err("invalid OpenFX Choice option array".to_owned());
+    }
+    // SAFETY: The caller keeps the bounded array and its strings valid.
+    let options = unsafe { std::slice::from_raw_parts(options, count) };
+    options
+        .iter()
+        .enumerate()
+        .map(|(index, option)| {
+            // SAFETY: Copy the caption before the native property set can change.
+            let label = unsafe { copy_native_text(option.label, option.label_length, 256)? };
+            let display_rank = match option.rank_present {
+                0 => None,
+                1 => Some(option.display_rank),
+                _ => return Err("invalid OpenFX Choice rank flag".to_owned()),
+            };
+            let key = if string_choice {
+                // SAFETY: The matched host owns each enum string for this callback.
+                unsafe {
+                    copy_native_text(option.key, option.key_length, MAX_STR_CHOICE_KEY_BYTES)?
+                }
+            } else {
+                index.to_string()
+            };
+            Ok(OpenFxChoiceOption { key, label, display_rank })
+        })
+        .collect()
+}
+
+struct ParameterPresentationSink {
+    remaining_bytes: usize,
+    rows: Vec<mondrian_effects::EffectProcessorParameterPresentation>,
+}
+
+unsafe extern "C" fn capture_native_parameter_presentation(
+    context: *mut c_void,
+    name: *const c_char,
+    name_length: usize,
+    options: *const NativeChoiceOption,
+    count: usize,
+    string_choice: c_int,
+    enabled: c_int,
+    group: c_int,
+    group_secret: c_int,
+    show_time_marker: c_int,
+) -> c_int {
+    use mondrian_effects::{
+        EffectProcessorParameterPresentation, EffectProcessorPresentationTarget,
+    };
+    let option_bytes = std::mem::size_of::<OpenFxChoiceOption>();
+    let enabled = match enabled {
+        -1 => None,
+        0 => Some(false),
+        1 => Some(true),
+        _ => return 1,
+    };
+    let group_secret = match group_secret {
+        -1 => None,
+        0 => Some(false),
+        1 => Some(true),
+        _ => return 1,
+    };
+    let show_time_marker = match show_time_marker {
+        -1 => None,
+        0 => Some(false),
+        1 => Some(true),
+        _ => return 1,
+    };
+    if context.is_null()
+        || (count == 0 && enabled.is_none() && group_secret.is_none() && show_time_marker.is_none())
+        || (count != 0 && options.is_null())
+        || !matches!(string_choice, 0 | 1)
+        || !matches!(group, 0 | 1)
+        || (group == 1 && (count != 0 || show_time_marker.is_some()))
+        || (group == 0 && group_secret.is_some())
+    {
+        return 1;
+    }
+    // SAFETY: The native walk calls synchronously with this unique sink.
+    let sink = unsafe { &mut *context.cast::<ParameterPresentationSink>() };
+    if count > sink.remaining_bytes / option_bytes {
+        return 1;
+    }
+    // SAFETY: The matched native host retains the name and rows for the callback.
+    let Ok(name) = (unsafe { copy_native_text(name, name_length, 256) }) else {
+        return 1;
+    };
+    let (target, name_len) = if group == 1 {
+        if !valid_parameter_name(&name) {
+            return 1;
+        }
+        let len = name.len();
+        (EffectProcessorPresentationTarget::Group(name), len)
+    } else {
+        let path = crate::openfx_effect::openfx_parameter_path(&name);
+        let len = path.len();
+        (EffectProcessorPresentationTarget::Parameter(path), len)
+    };
+    let borrowed = if count == 0 {
+        &[]
+    } else {
+        // SAFETY: The matched host retains this nonempty bounded array.
+        unsafe { std::slice::from_raw_parts(options, count) }
+    };
+    let bytes = borrowed.iter().fold(
+        std::mem::size_of::<EffectProcessorParameterPresentation>()
+            + name_len
+            + count * option_bytes,
+        |bytes, option| {
+            bytes.saturating_add(option.label_length).saturating_add(if string_choice == 1 {
+                option.key_length
+            } else {
+                4
+            })
+        },
+    );
+    let Some(remaining) = sink.remaining_bytes.checked_sub(bytes) else {
+        return 1;
+    };
+    let options = if borrowed.is_empty() {
+        Box::default()
+    } else {
+        // SAFETY: The same native rows still live and fit the remaining owned budget.
+        let Ok(options) =
+            (unsafe { copy_native_choice_options(options, count, string_choice == 1) })
+        else {
+            return 1;
+        };
+        options.into_boxed_slice()
+    };
+    sink.remaining_bytes = remaining;
+    sink.rows.push(EffectProcessorParameterPresentation {
+        target,
+        enabled,
+        group_secret,
+        show_time_marker,
+        options,
+    });
+    0
 }
 
 unsafe fn decode_native_parameter(
@@ -1158,32 +2665,10 @@ unsafe fn decode_native_parameter(
     // SAFETY: The native host passes std::string storage valid for this callback.
     let label = unsafe { copy_native_text(raw.label, raw.label_length, 256)? };
     // SAFETY: The native host passes std::string storage valid for this callback.
-    let hint = unsafe { copy_native_text(raw.hint, raw.hint_length, 1024)? };
+    let hint = unsafe { copy_native_text(raw.hint, raw.hint_length, MAX_PARAMETER_HINT_BYTES)? };
     let choices = if matches!(raw.kind, 4 | 5) {
-        if raw.choice_count == 0 || raw.choice_count > 4096 || raw.choices.is_null() {
-            return Err("invalid OpenFX Choice option array".to_owned());
-        }
-        // SAFETY: The matched C++ host owns this bounded array for the callback.
-        unsafe { std::slice::from_raw_parts(raw.choices, raw.choice_count) }
-            .iter()
-            .enumerate()
-            .map(|(index, option)| {
-                // SAFETY: Each caption's std::string storage outlives this callback.
-                let label = unsafe { copy_native_text(option.label, option.label_length, 256)? };
-                let display_rank = match option.rank_present {
-                    0 => None,
-                    1 => Some(option.display_rank),
-                    _ => return Err("invalid OpenFX Choice rank flag".to_owned()),
-                };
-                let key = if raw.kind == 5 {
-                    // SAFETY: The matched host owns each enum string for this callback.
-                    unsafe { copy_native_text(option.key, option.key_length, 256)? }
-                } else {
-                    index.to_string()
-                };
-                Ok(OpenFxChoiceOption { key, label, display_rank })
-            })
-            .collect::<Result<Vec<_>, String>>()?
+        // SAFETY: The matched C++ host owns the array for this callback.
+        unsafe { copy_native_choice_options(raw.choices, raw.choice_count, raw.kind == 5)? }
     } else {
         if raw.choice_count != 0 {
             return Err("non-Choice parameter has choices".to_owned());
@@ -1194,18 +2679,27 @@ unsafe fn decode_native_parameter(
         1 | 7 | 8 => Some(match raw.double_type {
             0 => OpenFxDoubleType::Plain,
             1 => OpenFxDoubleType::Scale,
-            2 if raw.kind == 1 => OpenFxDoubleType::Angle,
+            2 => OpenFxDoubleType::Angle,
             3 if raw.kind == 7 => OpenFxDoubleType::Xy,
             4 if raw.kind == 7 => OpenFxDoubleType::XyAbsolute,
+            5 if raw.kind == 1 => OpenFxDoubleType::X,
+            6 if raw.kind == 1 => OpenFxDoubleType::XAbsolute,
+            7 if raw.kind == 1 => OpenFxDoubleType::Y,
+            8 if raw.kind == 1 => OpenFxDoubleType::YAbsolute,
+            9 if raw.kind == 1 => OpenFxDoubleType::Time,
+            10 if raw.kind == 1 => OpenFxDoubleType::AbsoluteTime,
+            11 if raw.kind == 1 => OpenFxDoubleType::NormalisedX,
+            12 if raw.kind == 1 => OpenFxDoubleType::NormalisedXAbsolute,
+            13 if raw.kind == 1 => OpenFxDoubleType::NormalisedY,
+            14 if raw.kind == 1 => OpenFxDoubleType::NormalisedYAbsolute,
+            15 if raw.kind == 7 => OpenFxDoubleType::NormalisedXy,
+            16 if raw.kind == 7 => OpenFxDoubleType::NormalisedXyAbsolute,
             _ => return Err("unsupported OpenFX Double interpretation".to_owned()),
         }),
         _ if raw.double_type == -1 => None,
         _ => return Err("non-Double parameter has Double metadata".to_owned()),
     };
-    let spatial_defaults = if matches!(
-        double_type,
-        Some(OpenFxDoubleType::Xy | OpenFxDoubleType::XyAbsolute)
-    ) {
+    let spatial_defaults = if double_type.and_then(OpenFxDoubleType::spatial_axes).is_some() {
         Some(match raw.spatial_default_coordinates {
             0 => OpenFxSpatialDefaults::Canonical,
             1 => OpenFxSpatialDefaults::Normalised,
@@ -1217,18 +2711,41 @@ unsafe fn decode_native_parameter(
         }
         None
     };
-    let integer = |index: usize| {
-        checked_openfx_integer(raw.default_value[index])
-            .ok_or_else(|| "invalid OpenFX Integer default".to_owned())
-    };
+    if raw.kind != 14 && (!raw.bytes_default.is_null() || raw.bytes_default_length != 0) {
+        return Err("non-Bytes parameter declares binary storage".to_owned());
+    }
+    if raw.kind != NATIVE_PARAMETER_PARAMETRIC && !raw.parametric_default.is_null() {
+        return Err("non-parametric parameter declares curve defaults".to_owned());
+    }
     let default_value = match raw.kind {
-        1 => OpenFxParameterValue::Double(raw.default_value[0]),
-        2 if raw.default_value[0] == 0.0 || raw.default_value[0] == 1.0 => {
-            OpenFxParameterValue::Boolean(raw.default_value[0] == 1.0)
+        NATIVE_PARAMETER_PARAMETRIC => {
+            // SAFETY: The native descriptor retains the typed Rust handle
+            // throughout this synchronous description callback.
+            let curves = unsafe { raw.parametric_default.as_ref() }
+                .filter(|curves| parametric::admits(curves))
+                .ok_or_else(|| "invalid OpenFX parametric default".to_owned())?;
+            OpenFxParameterValue::ParametricCurves(curves.clone())
         }
-        3 => OpenFxParameterValue::Integer(integer(0)?),
-        4 => OpenFxParameterValue::Choice(integer(0)?),
-        5 | 6 => {
+        14 => {
+            let length = raw.bytes_default_length;
+            if length > mondrian_core::MAX_PARAMETER_BYTES
+                || (length != 0 && raw.bytes_default.is_null())
+            {
+                return Err("invalid OpenFX Bytes default extent".to_owned());
+            }
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(length).map_err(|error| error.to_string())?;
+            if length != 0 {
+                // SAFETY: the matched host owns this bounded range for the synchronous callback.
+                bytes.extend_from_slice(unsafe {
+                    std::slice::from_raw_parts(raw.bytes_default, length)
+                });
+            }
+            OpenFxParameterValue::Bytes(
+                mondrian_core::ParameterBytes::new(bytes).map_err(|error| error.to_string())?,
+            )
+        }
+        5 | 6 | 13 => {
             // SAFETY: Native storage remains borrowed and live throughout this callback.
             let text = unsafe {
                 copy_native_text(
@@ -1241,27 +2758,14 @@ unsafe fn decode_native_parameter(
                     },
                 )?
             };
-            if raw.kind == 5 {
-                OpenFxParameterValue::StrChoice(text)
-            } else {
-                OpenFxParameterValue::String(text)
+            match raw.kind {
+                5 => OpenFxParameterValue::StrChoice(text),
+                13 => OpenFxParameterValue::Custom(text),
+                _ => OpenFxParameterValue::String(text),
             }
         }
-        7 => OpenFxParameterValue::Double2([raw.default_value[0], raw.default_value[1]]),
-        8 => OpenFxParameterValue::Double3([
-            raw.default_value[0],
-            raw.default_value[1],
-            raw.default_value[2],
-        ]),
-        9 => OpenFxParameterValue::Rgb([
-            raw.default_value[0],
-            raw.default_value[1],
-            raw.default_value[2],
-        ]),
-        10 => OpenFxParameterValue::Rgba(raw.default_value),
-        11 => OpenFxParameterValue::Integer2([integer(0)?, integer(1)?]),
-        12 => OpenFxParameterValue::Integer3([integer(0)?, integer(1)?, integer(2)?]),
-        _ => return Err("unsupported OpenFX parameter kind or default".to_owned()),
+        kind => OpenFxParameterValue::from_native_numeric(kind, raw.default_value)
+            .ok_or_else(|| "unsupported OpenFX parameter kind or default".to_owned())?,
     };
     let numeric_channels = default_value.numeric_layout().map_or_else(Vec::new, |(arity, _)| {
         (0..arity)
@@ -1273,6 +2777,24 @@ unsafe fn decode_native_parameter(
             })
             .collect()
     });
+    let label_count = raw.parametric_channel_label_count;
+    let parametric_channel_labels = if label_count == 0 {
+        Vec::new()
+    } else {
+        let OpenFxParameterValue::ParametricCurves(curves) = &default_value else {
+            return Err("non-parametric parameter declares curve channel labels".to_owned());
+        };
+        if label_count > curves.channels().len() || raw.parametric_channel_labels.is_null() {
+            return Err("invalid OpenFX parametric channel label count".to_owned());
+        }
+        // SAFETY: The native descriptor and label views stay live through the callback.
+        let labels =
+            unsafe { std::slice::from_raw_parts(raw.parametric_channel_labels, label_count) };
+        labels
+            .iter()
+            .map(|label| unsafe { copy_native_text(label.data, label.length, 256) })
+            .collect::<Result<Vec<_>, _>>()?
+    };
     let flag = |value| match value {
         0 => Ok(false),
         1 => Ok(true),
@@ -1313,10 +2835,14 @@ unsafe fn decode_native_parameter(
             _ => return Err("invalid OpenFX preferred interpolation".to_owned()),
         },
         double_type,
+        show_time_marker: flag(raw.show_time_marker)?,
         string_mode,
         numeric_channels,
+        parametric_channel_labels,
+        parametric_background: flag(raw.parametric_background)?,
         can_animate: flag(raw.can_animate)?,
         secret: flag(raw.secret)?,
+        persistent: flag(raw.persistent)?,
         enabled: flag(raw.enabled)?,
     })
 }
@@ -1382,27 +2908,31 @@ fn write_worker_response<T: Serialize>(
 fn validate_render_request(
     timing: &OpenFxRenderTiming,
     parameters: &BTreeMap<String, OpenFxParameterBinding>,
-    frame: &EffectFloatFrame,
+    frame: mondrian_effects::EffectFloatFrameView<'_>,
     checkpoint: &mut dyn FnMut() -> Result<(), OpenFxHostError>,
 ) -> Result<(), OpenFxHostError> {
     checkpoint()?;
-    validate_frame(frame.width(), frame.height(), frame.pixels().len())?;
+    let extent = frame.extent();
+    validate_frame(extent.width(), extent.height(), frame.pixels().len())?;
     validate_timing(timing)?;
-    validate_native_sampling(frame.width(), frame.sampling())?;
+    validate_native_sampling(extent.width(), extent.height(), frame.sampling())?;
     validate_parameters(parameters)?;
-    frame.view().validate_controlled(&mut || checkpoint())
+    frame.validate_controlled(&mut || checkpoint())
 }
 
-// The native ABI advertises unit render scale. PAR is the original sample
-// shape; it must never absorb a Reduced or nonuniform raster density.
+// Project only the actual invocation's checked sampling into the native ABI.
+// PAR is sample shape and must never absorb a Reduced/nonuniform density.
 fn validate_native_sampling(
     width: u32,
+    height: u32,
     sampling: mondrian_core::ImageSampling,
 ) -> Result<(), OpenFxHostError> {
-    if !sampling.is_unit_scale() {
-        return Err(OpenFxHostError::UnsupportedImageSampling { sampling });
-    }
-    if !(f64::from(width) * sampling.sample_aspect_ratio().to_f64()).is_finite() {
+    let [sx, sy] = sampling.render_scale().map(|axis| axis.to_f64());
+    let canonical = [
+        f64::from(width) * sampling.sample_aspect_ratio().to_f64() / sx,
+        f64::from(height) / sy,
+    ];
+    if canonical.iter().any(|axis| !axis.is_finite() || *axis <= 0.0) {
         return Err(invalid(
             "OpenFX canonical frame extent is not representable",
         ));
@@ -1414,29 +2944,51 @@ fn validate_frame(width: u32, height: u32, pixels: usize) -> Result<usize, OpenF
     let count = (width as usize)
         .checked_mul(height as usize)
         .ok_or_else(|| invalid("frame dimensions overflow"))?;
-    let bytes = count.checked_mul(16).ok_or_else(|| invalid("frame size overflows"))?;
     if width == 0
         || height == 0
-        || width > 8192
-        || height > 8192
-        || bytes > MAX_FRAME_BYTES
+        || width > MAX_FRAME_AXIS
+        || height > MAX_FRAME_AXIS
         || pixels != count
     {
         return Err(invalid(
             "frame dimensions or pixel count exceed the admitted contract",
         ));
     }
-    Ok(bytes)
+    count
+        .checked_mul(size_of::<[f32; 4]>())
+        .ok_or_else(|| invalid("frame size overflows"))
+}
+
+fn valid_native_frame_range(first: f64, last: f64) -> bool {
+    first.is_finite() && last.is_finite() && first <= last
+}
+
+/// Nominal Clip metadata can be unbounded. An endpoint must still leave at
+/// least one finite time in the domain. This does not admit a render time or
+/// authorize an upstream fetch; those retain their original owner checks.
+fn valid_native_nominal_frame_range(first: f64, last: f64) -> bool {
+    !first.is_nan()
+        && !last.is_nan()
+        && first != f64::INFINITY
+        && last != f64::NEG_INFINITY
+        && first <= last
+}
+
+/// Inclusive image-frame coordinates cover the last image's full unit period.
+/// Native render/query time stays fractional. Subtraction avoids losing the
+/// exclusive edge when `last + 1` rounds back to a large absolute frame origin.
+/// This image-grid check does not replace the exact Timeline/source capability.
+fn admits_native_frame_sample(first: f64, last: f64, time: f64) -> bool {
+    valid_native_frame_range(first, last)
+        && time.is_finite()
+        && time >= first
+        && (time <= last || time - last < 1.0)
 }
 
 fn validate_timing(timing: &OpenFxRenderTiming) -> Result<(), OpenFxHostError> {
-    if !timing.frame.is_finite()
-        || !timing.frame_rate.is_finite()
-        || !timing.first_frame.is_finite()
-        || !timing.last_frame.is_finite()
+    if !timing.frame_rate.is_finite()
         || timing.frame_rate <= 0.0
-        || timing.first_frame > timing.frame
-        || timing.frame > timing.last_frame
+        || !admits_native_frame_sample(timing.first_frame, timing.last_frame, timing.frame)
     {
         return Err(invalid("OpenFX frame timing is invalid"));
     }
@@ -1446,7 +2998,45 @@ fn validate_timing(timing: &OpenFxRenderTiming) -> Result<(), OpenFxHostError> {
 fn validate_parameters(
     parameters: &BTreeMap<String, OpenFxParameterBinding>,
 ) -> Result<(), OpenFxHostError> {
-    validate_parameter_values(parameters.iter().map(|(name, binding)| (name, &binding.value)))
+    validate_parameter_values(parameters.iter().map(|(name, binding)| (name, &binding.value)))?;
+    for binding in parameters.values() {
+        if matches!(
+            binding.query_mode,
+            OpenFxParameterQueryMode::HeldBytes { .. }
+        ) && !matches!(binding.value, OpenFxParameterValue::Bytes(_))
+        {
+            return Err(invalid("held Bytes curve requires a Bytes binding"));
+        }
+        match &binding.value {
+            OpenFxParameterValue::Custom(_)
+                if !matches!(binding.query_mode, OpenFxParameterQueryMode::Constant {}) =>
+            {
+                return Err(invalid("OpenFX Custom requires a constant binding"));
+            }
+            OpenFxParameterValue::ParametricCurves(_)
+                if !matches!(
+                    binding.query_mode,
+                    OpenFxParameterQueryMode::Constant {} | OpenFxParameterQueryMode::Curve { .. }
+                ) =>
+            {
+                return Err(invalid(
+                    "OpenFX Parametric requires a constant or complete author curve",
+                ));
+            }
+            _ => {}
+        }
+        if matches!(
+            binding.query_mode,
+            OpenFxParameterQueryMode::IdentityTime {}
+                | OpenFxParameterQueryMode::TransitionProgress { .. }
+        ) && !matches!(binding.value, OpenFxParameterValue::Double(_))
+        {
+            return Err(invalid(
+                "host time function requires a scalar Double parameter",
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1454,6 +3044,12 @@ fn validate_parameter_values_map(
     parameters: &BTreeMap<String, OpenFxParameterValue>,
 ) -> Result<(), OpenFxHostError> {
     validate_parameter_values(parameters.iter())
+}
+
+fn valid_parameter_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_PARAMETER_NAME_BYTES
+        && name.bytes().all(|byte| (b' '..=b'~').contains(&byte))
 }
 
 fn validate_parameter_values<'a>(
@@ -1464,11 +3060,15 @@ fn validate_parameter_values<'a>(
     }
     let mut string_bytes = 0;
     for (name, value) in parameters {
-        if name.is_empty()
-            || name.len() > 256
-            || !name.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
-        {
+        if !valid_parameter_name(name) {
             return Err(invalid("OpenFX parameter name is invalid"));
+        }
+        if let OpenFxParameterValue::ParametricCurves(curves) = value
+            && !parametric::admits(curves)
+        {
+            return Err(invalid(
+                "OpenFX Parametric shape exceeds its binding budget",
+            ));
         }
         if let Some((arity, _)) = value.numeric_layout()
             && value.native_fields().1[..arity].iter().any(|value| !value.is_finite())
@@ -1476,7 +3076,7 @@ fn validate_parameter_values<'a>(
             return Err(invalid("OpenFX parameter value must be finite"));
         }
         if let OpenFxParameterValue::StrChoice(value) = value
-            && (value.trim().is_empty() || value.len() > 256 || value.chars().any(char::is_control))
+            && !valid_str_choice_key(value)
         {
             return Err(invalid("OpenFX StrChoice key is invalid"));
         }
@@ -1485,12 +3085,16 @@ fn validate_parameter_values<'a>(
         {
             return Err(invalid("OpenFX Choice index must be nonnegative"));
         }
-        if let OpenFxParameterValue::String(value) = value
+        if let OpenFxParameterValue::String(value) | OpenFxParameterValue::Custom(value) = value
             && (value.len() > OPENFX_MAX_STRING_BYTES || value.contains('\0'))
         {
-            return Err(invalid("OpenFX String is oversized or contains NUL"));
+            return Err(invalid(
+                "OpenFX String or Custom value is oversized or contains NUL",
+            ));
         }
-        if let OpenFxParameterValue::String(value) | OpenFxParameterValue::StrChoice(value) = value
+        if let OpenFxParameterValue::String(value)
+        | OpenFxParameterValue::StrChoice(value)
+        | OpenFxParameterValue::Custom(value) = value
         {
             string_bytes += value.len();
             if string_bytes > MAX_PARAMETER_STRING_BYTES {
@@ -1508,23 +3112,34 @@ fn verified_plugin_selection(
     plugin: &OpenFxPluginDescriptor,
     checkpoint: &mut impl FnMut() -> Result<(), OpenFxHostError>,
 ) -> Result<PathBuf, OpenFxHostError> {
-    inspection.require_plugin(plugin)?;
-    let bundle = bundle_for_binary(&inspection.binary_path)?;
-    if resolve_openfx_binary(&bundle)? != inspection.binary_path
-        || sha256_file_with_checkpoint(&inspection.binary_path, checkpoint)?
-            != inspection.binary_sha256
+    let bundle = selected_plugin_bundle(inspection, plugin)?;
+    if !inspection
+        .binary_content()
+        .matches_with_checkpoint(&inspection.binary_path, checkpoint)?
     {
         return Err(invalid("selected OpenFX binary changed since discovery"));
     }
     Ok(bundle)
 }
 
+fn selected_plugin_bundle(
+    inspection: &OpenFxBinaryInspection,
+    plugin: &OpenFxPluginDescriptor,
+) -> Result<PathBuf, OpenFxHostError> {
+    inspection.require_plugin(plugin)?;
+    let bundle = bundle_for_binary(&inspection.binary_path)?;
+    if resolve_openfx_bundle(&bundle)? != inspection.binary_path {
+        return Err(invalid("selected OpenFX binary changed since discovery"));
+    }
+    Ok(bundle)
+}
+
+fn worker_binary_selection_matches(binary: &Path, bundle: &Path) -> Result<bool, OpenFxHostError> {
+    Ok(binary.is_absolute() && bundle.is_absolute() && resolve_openfx_bundle(bundle)? == binary)
+}
+
 fn verify_worker_binary(binary: &Path, bundle: &Path, sha256: &str) -> Result<(), OpenFxHostError> {
-    if !binary.is_absolute()
-        || !bundle.is_absolute()
-        || resolve_openfx_binary(bundle)? != binary
-        || sha256_file(binary)? != sha256
-    {
+    if !worker_binary_selection_matches(binary, bundle)? || sha256_file(binary)? != sha256 {
         return Err(invalid(
             "worker received an invalid or changed OpenFX binary",
         ));
@@ -1532,11 +3147,22 @@ fn verify_worker_binary(binary: &Path, bundle: &Path, sha256: &str) -> Result<()
     Ok(())
 }
 
+fn valid_control_labels(label: &str, hint: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 256
+        && !label.chars().any(char::is_control)
+        && hint.len() <= MAX_PARAMETER_HINT_BYTES
+        && !hint.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+}
+
 fn validate_description(
     description: &OpenFxFilterDescription,
     identifier: &str,
 ) -> Result<(), OpenFxHostError> {
-    if description.identifier != identifier || description.parameters.len() > MAX_PARAMETERS {
+    description::clips::validate(&description.clips)?;
+    if description.identifier != identifier
+        || description.parameters.len().saturating_add(description.buttons.len()) > MAX_PARAMETERS
+    {
         return Err(invalid(
             "OpenFX filter description has an invalid identity or size",
         ));
@@ -1548,6 +3174,14 @@ fn validate_description(
         return Err(invalid("OpenFX filter display name is invalid"));
     }
     let mut names = std::collections::BTreeSet::new();
+    for button in &description.buttons {
+        if !names.insert(&button.name)
+            || !valid_parameter_name(&button.name)
+            || !valid_control_labels(&button.label, &button.hint)
+        {
+            return Err(invalid("invalid OpenFX button description"));
+        }
+    }
     validate_parameter_values(
         description
             .parameters
@@ -1555,32 +3189,21 @@ fn validate_description(
             .map(|parameter| (&parameter.name, &parameter.default_value)),
     )?;
     for parameter in &description.parameters {
-        if parameter.spatial_defaults.is_some()
-            != matches!(
-                parameter.double_type,
-                Some(OpenFxDoubleType::Xy | OpenFxDoubleType::XyAbsolute)
-            )
+        let spatial_axes = parameter.double_type.and_then(OpenFxDoubleType::spatial_axes);
+        if parameter.show_time_marker
+            && parameter.double_type != Some(OpenFxDoubleType::AbsoluteTime)
         {
+            return Err(invalid(
+                "OpenFX time marker requires a scalar AbsoluteTime parameter",
+            ));
+        }
+        if parameter.spatial_defaults.is_some() != spatial_axes.is_some() {
             return Err(invalid(
                 "OpenFX spatial metadata does not match its interpretation",
             ));
         }
         let name = &parameter.name;
-        if name.is_empty()
-            || name.len() > 256
-            || !name.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
-            || !names.insert(name)
-            || parameter.label.is_empty()
-            || parameter.label.len() > 256
-            || parameter.label.chars().any(char::is_control)
-            || parameter.hint.len() > 1024
-            || parameter.hint.chars().any(|character| {
-                character.is_control()
-                    && character != '\n'
-                    && character != '\r'
-                    && character != '\t'
-            })
-        {
+        if !names.insert(name) || !valid_control_labels(&parameter.label, &parameter.hint) {
             return Err(invalid("OpenFX filter parameter text is invalid"));
         }
         if !matches!(
@@ -1597,6 +3220,16 @@ fn validate_description(
                 "OpenFX String metadata does not match its parameter kind",
             ));
         }
+        let labels = &parameter.parametric_channel_labels;
+        if !labels.is_empty()
+            && !matches!(&parameter.default_value, OpenFxParameterValue::ParametricCurves(curves)
+                if labels.len() <= curves.channels().len()
+                    && labels.iter().all(|label| label.len() <= 256 && !label.contains('\0')))
+        {
+            return Err(invalid(
+                "OpenFX curve channel labels do not match the parameter",
+            ));
+        }
         match &parameter.default_value {
             OpenFxParameterValue::Choice(_) | OpenFxParameterValue::StrChoice(_) => {
                 let default_key = match &parameter.default_value {
@@ -1607,7 +3240,7 @@ fn validate_description(
                 let mut keys = std::collections::BTreeSet::new();
                 let mut ranks = std::collections::BTreeSet::new();
                 if parameter.choices.is_empty()
-                    || parameter.choices.len() > 4096
+                    || parameter.choices.len() > usize::from(MAX_CHOICE_OPTIONS)
                     || !parameter.choices.iter().any(|option| option.key == default_key)
                     || parameter.preferred_interpolation
                         != mondrian_core::automation::ParameterInterpolation::Hold
@@ -1633,7 +3266,11 @@ fn validate_description(
                     ));
                 }
             }
-            OpenFxParameterValue::Boolean(_) | OpenFxParameterValue::String(_) => {
+            OpenFxParameterValue::Boolean(_)
+            | OpenFxParameterValue::String(_)
+            | OpenFxParameterValue::Custom(_)
+            | OpenFxParameterValue::Bytes(_)
+            | OpenFxParameterValue::ParametricCurves(_) => {
                 if parameter.preferred_interpolation
                     != mondrian_core::automation::ParameterInterpolation::Hold
                     || parameter.double_type.is_some()
@@ -1654,17 +3291,10 @@ fn validate_description(
                         | OpenFxParameterValue::Double3(_)
                 );
                 if parameter.double_type.is_some() != needs_semantic
-                    || (parameter.double_type == Some(OpenFxDoubleType::Angle)
-                        && !matches!(value, OpenFxParameterValue::Double(_)))
-                    || (matches!(
-                        parameter.double_type,
-                        Some(OpenFxDoubleType::Xy | OpenFxDoubleType::XyAbsolute)
-                    ) && !matches!(value, OpenFxParameterValue::Double2(_)))
-                    || parameter.spatial_defaults.is_some()
-                        != matches!(
-                            parameter.double_type,
-                            Some(OpenFxDoubleType::Xy | OpenFxDoubleType::XyAbsolute)
-                        )
+                    || parameter
+                        .double_type
+                        .and_then(OpenFxDoubleType::required_arity)
+                        .is_some_and(|required| required != arity)
                     || parameter.numeric_channels.len() != arity
                 {
                     return Err(invalid(
@@ -1697,7 +3327,7 @@ fn validate_description(
             }
         }
     }
-    Ok(())
+    description::group_layout::validate(&description.group_layout, &names)
 }
 
 fn bundle_for_binary(binary: &Path) -> Result<PathBuf, OpenFxHostError> {
@@ -1740,7 +3370,38 @@ pub(crate) mod shared_frame_tests {
     use super::*;
 
     #[test]
-    fn actual_sampling_requires_unit_density_and_admits_maximum_typed_par() {
+    fn raster_extent_controls_float32_storage_size() {
+        let cinema_pixels = 4096 * 2160;
+        assert_eq!(
+            validate_frame(4096, 2160, cinema_pixels).unwrap(),
+            cinema_pixels * size_of::<[f32; 4]>()
+        );
+        assert!(validate_frame(4096, 2160, cinema_pixels - 1).is_err());
+        assert!(validate_frame(0, 2160, 0).is_err());
+
+        let limit = MAX_FRAME_AXIS as usize;
+        assert_eq!(
+            validate_frame(MAX_FRAME_AXIS, MAX_FRAME_AXIS, limit * limit).unwrap(),
+            MAX_FRAME_BYTES
+        );
+        assert!(validate_frame(MAX_FRAME_AXIS + 1, 1, limit + 1).is_err());
+        assert!(validate_frame(1, MAX_FRAME_AXIS + 1, limit + 1).is_err());
+    }
+
+    pub(crate) fn expected_viewport_extent(bytes: usize) -> usize {
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: sysconf queries the platform page size.
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            assert!(page > 0);
+            bytes.next_multiple_of(page as usize)
+        }
+        #[cfg(not(target_os = "macos"))]
+        bytes
+    }
+
+    #[test]
+    fn actual_sampling_admits_reduced_nonuniform_and_maximum_typed_par() {
         let format = mondrian_effects::EffectValueFormat::new(
             mondrian_effects::EffectWorkingPrecision::Float32,
             mondrian_effects::EffectColorDomain::SceneLinearRgb,
@@ -1754,6 +3415,7 @@ pub(crate) mod shared_frame_tests {
         };
         let par = mondrian_core::SampleAspectRatio::new(u32::MAX, 1).unwrap();
         for scale in [
+            [mondrian_core::Rational::new(1, 1); 2],
             [mondrian_core::Rational::new(1, 2); 2],
             [
                 mondrian_core::Rational::new(1, 1),
@@ -1768,21 +3430,9 @@ pub(crate) mod shared_frame_tests {
                 vec![[0.0; 4]; 6],
             )
             .unwrap();
-            assert!(matches!(
-                validate_render_request(&timing, &BTreeMap::new(), &frame, &mut || Ok(())),
-                Err(OpenFxHostError::UnsupportedImageSampling { sampling: actual }) if actual == sampling
-            ));
+            validate_render_request(&timing, &BTreeMap::new(), frame.view(), &mut || Ok(()))
+                .expect("positive typed density and sample shape have finite canonical extents");
         }
-        let frame = EffectFloatFrame::from_pixels(
-            mondrian_effects::EffectFrameExtent::new(3, 2),
-            format,
-            mondrian_core::ImageSampling::new(par, [mondrian_core::Rational::new(1, 1); 2])
-                .unwrap(),
-            vec![[0.0; 4]; 6],
-        )
-        .unwrap();
-        validate_render_request(&timing, &BTreeMap::new(), &frame, &mut || Ok(()))
-            .expect("maximum typed SAR is valid; raw f64 ABI overflow remains separately rejected");
     }
 
     #[test]
@@ -1797,7 +3447,8 @@ pub(crate) mod shared_frame_tests {
         let bytes = unsafe {
             std::slice::from_raw_parts(input.as_ptr().cast(), std::mem::size_of_val(&input))
         };
-        let info = NativeFrameInfo {
+        let mut info = NativeFrameInfo {
+            callback_workers: 1,
             source_alpha: 0,
             width: 3,
             height: 2,
@@ -1806,6 +3457,7 @@ pub(crate) mod shared_frame_tests {
             first_frame: 0.0,
             last_frame: 1.0,
             pixel_aspect_ratio: f64::MAX,
+            render_scale: [1.0; 2],
 
             project_width: 3,
             project_height: 2,
@@ -1824,6 +3476,30 @@ pub(crate) mod shared_frame_tests {
             .err(),
             Some(2)
         );
+        info.pixel_aspect_ratio = 1.0;
+        for scale in [
+            [0.0, 1.0],
+            [-1.0, 1.0],
+            [f64::NAN, 1.0],
+            [1.0, f64::INFINITY],
+            [f64::from_bits(1), 1.0],
+        ] {
+            info.render_scale = scale;
+            assert_eq!(
+                NativeSession::create(
+                    mondrian_core::EffectProcessorOwnerId::new(),
+                    &binary,
+                    &bundle,
+                    &identifier,
+                    bytes,
+                    &info,
+                    &[],
+                )
+                .err(),
+                Some(2),
+                "invalid raw ABI scale refuses before binary loading: {scale:?}"
+            );
+        }
     }
 
     #[test]
@@ -1845,6 +3521,7 @@ pub(crate) mod shared_frame_tests {
             (10, 7, f64::INFINITY),
         ] {
             let info = NativeFrameInfo {
+                callback_workers: 1,
                 source_alpha: 0,
                 width: 3,
                 height: 5,
@@ -1856,6 +3533,7 @@ pub(crate) mod shared_frame_tests {
                 first_frame: 0.0,
                 last_frame: 100.0,
                 pixel_aspect_ratio: 1.0,
+                render_scale: [1.0; 2],
             };
             assert_eq!(
                 NativeSession::create(
@@ -1898,10 +3576,11 @@ pub(crate) mod shared_frame_tests {
             query_mode: 0,
             kind: 1,
             value: [0.5, 0.0, 0.0, 0.0],
-            string_value: std::ptr::null(),
-            string_length: 0,
+            payload: std::ptr::null(),
+            payload_length: 0,
             query: None,
             query_context: std::ptr::null(),
+            viewer_edit_confirmed: 0,
             query_revision: 0,
         }];
         let input = [[-0.25_f32, 0.5, 2.0, 0.25]; 15];
@@ -1910,6 +3589,7 @@ pub(crate) mod shared_frame_tests {
             std::slice::from_raw_parts(input.as_ptr().cast(), std::mem::size_of_val(&input))
         };
         let mut info = NativeFrameInfo {
+            callback_workers: 1,
             source_alpha: 0,
             width: 3,
             height: 5,
@@ -1921,6 +3601,7 @@ pub(crate) mod shared_frame_tests {
             first_frame: 0.0,
             last_frame: 100.0,
             pixel_aspect_ratio: 1.0,
+            render_scale: [1.0; 2],
         };
         let mut session = NativeSession::create(
             mondrian_core::EffectProcessorOwnerId::new(),
@@ -1975,7 +3656,7 @@ pub(crate) mod shared_frame_tests {
     }
 
     #[test]
-    fn scalar_angle_description_preserves_raw_units_and_rejects_compound_or_forged_semantics() {
+    fn angle_description_preserves_degree_values_and_rejects_non_double_shapes() {
         let mut raw = NativeParameterInfo {
             name: c"angle".as_ptr(),
             name_length: 5,
@@ -1987,6 +3668,7 @@ pub(crate) mod shared_frame_tests {
             preferred_interpolation: 1,
             double_type: 2,
             spatial_default_coordinates: -1,
+            show_time_marker: 0,
             default_value: [350.0; 4],
             minimum: [-1440.0; 4],
             maximum: [1440.0; 4],
@@ -1994,6 +3676,7 @@ pub(crate) mod shared_frame_tests {
             display_maximum: [720.0; 4],
             can_animate: 1,
             secret: 0,
+            persistent: 1,
             enabled: 1,
             choices: core::ptr::null(),
             choice_count: 0,
@@ -2001,6 +3684,15 @@ pub(crate) mod shared_frame_tests {
             string_default_length: 0,
             string_mode: 0,
             string_file_path_exists: -1,
+            bytes_default: core::ptr::null(),
+            bytes_default_length: 0,
+            parent: c"".as_ptr(),
+            parent_length: 0,
+            group_open: 0,
+            parametric_default: std::ptr::null(),
+            parametric_channel_labels: std::ptr::null(),
+            parametric_channel_label_count: 0,
+            parametric_background: 0,
         };
         // SAFETY: all text points to the exact declared static byte extents;
         // this scalar has no native choices or string-value storage.
@@ -2018,6 +3710,12 @@ pub(crate) mod shared_frame_tests {
             }
         );
         let description = OpenFxFilterDescription {
+            backend: OpenFxRenderBackend::Cpu,
+            frame_order: crate::openfx_host::OpenFxFrameOrder::Independent,
+            instance_policy: crate::openfx_host::OpenFxInstancePolicy::MULTI_INSTANCE_FIXTURE,
+            buttons: Vec::new(),
+            group_layout: Vec::new(),
+            clips: crate::openfx_host::openfx_description_clips_fixture(),
             identifier: "test.angle".into(),
             label: "Angle".into(),
             parameters: vec![parameter],
@@ -2036,37 +3734,38 @@ pub(crate) mod shared_frame_tests {
             );
         }
         raw.double_type = 2;
-        for native_kind in [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] {
+        for native_kind in [2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14] {
             raw.kind = native_kind;
             assert!(
                 decode(&raw).is_err(),
-                "Angle is scalar Double only, kind={native_kind}"
+                "Angle requires Double components, kind={native_kind}"
             );
+        }
+        raw.default_value = [350.0, 370.0, -720.0, 0.0];
+        for (kind, value) in [
+            (7, OpenFxParameterValue::Double2([350.0, 370.0])),
+            (8, OpenFxParameterValue::Double3([350.0, 370.0, -720.0])),
+        ] {
+            raw.kind = kind;
+            let parameter = decode(&raw).unwrap();
+            assert_eq!(parameter.default_value, value);
+            assert_eq!(parameter.double_type, Some(OpenFxDoubleType::Angle));
+            let mut compound = description.clone();
+            compound.parameters[0] = parameter;
+            let roundtrip: OpenFxFilterDescription =
+                serde_json::from_slice(&serde_json::to_vec(&compound).unwrap()).unwrap();
+            validate_description(&roundtrip, "test.angle").unwrap();
+
+            let mut forged = roundtrip;
+            forged.parameters[0].double_type = Some(OpenFxDoubleType::Time);
+            assert!(validate_description(&forged, "test.angle").is_err());
         }
         raw.kind = 1;
         for code in [-1, 3, i32::MAX] {
             raw.double_type = code;
             assert!(decode(&raw).is_err());
         }
-        for tag in ["time", "absolute_time", "x", "y", "unknown"] {
-            assert!(serde_json::from_value::<OpenFxDoubleType>(serde_json::json!(tag)).is_err());
-        }
-        for value in [
-            OpenFxParameterValue::Double2([350.0, 370.0]),
-            OpenFxParameterValue::Double3([350.0, 360.0, 370.0]),
-        ] {
-            let mut forged = description.clone();
-            let arity = value.numeric_layout().unwrap().0;
-            forged.parameters[0].default_value = value;
-            forged.parameters[0].numeric_channels =
-                vec![description.parameters[0].numeric_channels[0].clone(); arity];
-            let roundtrip: OpenFxFilterDescription =
-                serde_json::from_slice(&serde_json::to_vec(&forged).unwrap()).unwrap();
-            assert!(
-                validate_description(&roundtrip, "test.angle").is_err(),
-                "JSON cannot bypass scalar-only admission"
-            );
-        }
+        assert!(serde_json::from_value::<OpenFxDoubleType>(serde_json::json!("unknown")).is_err());
         for value in [-1080.0, 370.0, 1080.0] {
             let mut unwrapped = description.clone();
             unwrapped.parameters[0].default_value = OpenFxParameterValue::Double(value);
@@ -2082,6 +3781,12 @@ pub(crate) mod shared_frame_tests {
     fn spatial_descriptor_defaults_require_paired_semantics_and_defer_only_normalised_seed_bounds()
     {
         let mut description = OpenFxFilterDescription {
+            backend: OpenFxRenderBackend::Cpu,
+            frame_order: crate::openfx_host::OpenFxFrameOrder::Independent,
+            instance_policy: crate::openfx_host::OpenFxInstancePolicy::MULTI_INSTANCE_FIXTURE,
+            buttons: Vec::new(),
+            group_layout: Vec::new(),
+            clips: crate::openfx_host::openfx_description_clips_fixture(),
             identifier: "test.spatial".into(),
             label: "Spatial".into(),
             parameters: vec![OpenFxParameterDescription {
@@ -2093,7 +3798,10 @@ pub(crate) mod shared_frame_tests {
                 preferred_interpolation: mondrian_core::automation::ParameterInterpolation::Linear,
                 double_type: Some(OpenFxDoubleType::XyAbsolute),
                 spatial_defaults: Some(OpenFxSpatialDefaults::Normalised),
+                show_time_marker: false,
                 string_mode: None,
+                parametric_channel_labels: Vec::new(),
+                parametric_background: false,
                 numeric_channels: vec![
                     OpenFxNumericChannel {
                         minimum: 1.0,
@@ -2110,11 +3818,21 @@ pub(crate) mod shared_frame_tests {
                 ],
                 can_animate: true,
                 secret: false,
+                persistent: true,
                 enabled: true,
             }],
         };
         validate_description(&description, "test.spatial")
             .expect("raw Normalised seed is not a canonical default");
+        let mut legacy = description.clone();
+        let parameter = &mut legacy.parameters[0];
+        parameter.double_type = Some(OpenFxDoubleType::NormalisedXyAbsolute);
+        parameter.spatial_defaults = None;
+        assert!(validate_description(&legacy, "test.spatial").is_err());
+        legacy.parameters[0].numeric_channels[0].minimum = 0.0;
+        validate_description(&legacy, "test.spatial").expect("in-range legacy default");
+        legacy.parameters[0].double_type = Some(OpenFxDoubleType::NormalisedXAbsolute);
+        assert!(validate_description(&legacy, "test.spatial").is_err());
         description.parameters[0].spatial_defaults = Some(OpenFxSpatialDefaults::Canonical);
         assert!(
             validate_description(&description, "test.spatial").is_err(),
@@ -2166,6 +3884,12 @@ pub(crate) mod shared_frame_tests {
                 value
             );
             let mut description = OpenFxFilterDescription {
+                backend: OpenFxRenderBackend::Cpu,
+                frame_order: crate::openfx_host::OpenFxFrameOrder::Independent,
+                instance_policy: crate::openfx_host::OpenFxInstancePolicy::MULTI_INSTANCE_FIXTURE,
+                buttons: Vec::new(),
+                group_layout: Vec::new(),
+                clips: crate::openfx_host::openfx_description_clips_fixture(),
                 identifier: "test.compound".into(),
                 label: "Compound".into(),
                 parameters: vec![OpenFxParameterDescription {
@@ -2178,11 +3902,14 @@ pub(crate) mod shared_frame_tests {
                     )
                     .then_some(OpenFxDoubleType::Plain),
                     spatial_defaults: None,
+                    show_time_marker: false,
                     default_value: value,
                     choices: Vec::new(),
                     preferred_interpolation:
                         mondrian_core::automation::ParameterInterpolation::Linear,
                     string_mode: None,
+                    parametric_channel_labels: Vec::new(),
+                    parametric_background: false,
                     numeric_channels: (0..arity)
                         .map(|channel| OpenFxNumericChannel {
                             minimum: if integer {
@@ -2201,6 +3928,7 @@ pub(crate) mod shared_frame_tests {
                         .collect(),
                     can_animate: false,
                     secret: false,
+                    persistent: true,
                     enabled: true,
                 }],
             };
@@ -2241,6 +3969,12 @@ pub(crate) mod shared_frame_tests {
             assert_eq!(checked_openfx_integer(value), None);
         }
         let mut description = OpenFxFilterDescription {
+            backend: OpenFxRenderBackend::Cpu,
+            frame_order: crate::openfx_host::OpenFxFrameOrder::Independent,
+            instance_policy: crate::openfx_host::OpenFxInstancePolicy::MULTI_INSTANCE_FIXTURE,
+            buttons: Vec::new(),
+            group_layout: Vec::new(),
+            clips: crate::openfx_host::openfx_description_clips_fixture(),
             identifier: "test.integer".into(),
             label: "Integer".into(),
             parameters: vec![OpenFxParameterDescription {
@@ -2252,7 +3986,10 @@ pub(crate) mod shared_frame_tests {
                 preferred_interpolation: mondrian_core::automation::ParameterInterpolation::Linear,
                 double_type: None,
                 spatial_defaults: None,
+                show_time_marker: false,
                 string_mode: None,
+                parametric_channel_labels: Vec::new(),
+                parametric_background: false,
                 numeric_channels: vec![OpenFxNumericChannel {
                     minimum: 0.0,
                     maximum: 9.0,
@@ -2261,6 +3998,7 @@ pub(crate) mod shared_frame_tests {
                 }],
                 can_animate: true,
                 secret: false,
+                persistent: true,
                 enabled: true,
             }],
         };
@@ -2287,6 +4025,12 @@ pub(crate) mod shared_frame_tests {
 
     fn choice_description_fixture() -> OpenFxFilterDescription {
         OpenFxFilterDescription {
+            backend: OpenFxRenderBackend::Cpu,
+            frame_order: crate::openfx_host::OpenFxFrameOrder::Independent,
+            instance_policy: crate::openfx_host::OpenFxInstancePolicy::MULTI_INSTANCE_FIXTURE,
+            buttons: Vec::new(),
+            group_layout: Vec::new(),
+            clips: crate::openfx_host::openfx_description_clips_fixture(),
             identifier: "test.choice".into(),
             label: "Choice".into(),
             parameters: vec![OpenFxParameterDescription {
@@ -2309,13 +4053,36 @@ pub(crate) mod shared_frame_tests {
                 preferred_interpolation: mondrian_core::automation::ParameterInterpolation::Hold,
                 double_type: None,
                 spatial_defaults: None,
+                show_time_marker: false,
                 string_mode: None,
+                parametric_channel_labels: Vec::new(),
+                parametric_background: false,
                 numeric_channels: Vec::new(),
                 can_animate: false,
                 secret: false,
+                persistent: true,
                 enabled: true,
             }],
         }
+    }
+
+    #[test]
+    fn parameter_hint_accepts_multiline_text_within_its_utf8_byte_limit() {
+        let mut description = choice_description_fixture();
+        description.parameters[0].hint = "a".repeat(MAX_PARAMETER_HINT_BYTES - 2);
+        description.parameters[0].hint.push_str("\n\t");
+        assert_eq!(
+            description.parameters[0].hint.len(),
+            MAX_PARAMETER_HINT_BYTES
+        );
+        validate_description(&description, "test.choice").unwrap();
+
+        description.parameters[0].hint.pop();
+        description.parameters[0].hint.push('é');
+        assert!(validate_description(&description, "test.choice").is_err());
+
+        description.parameters[0].hint = "Invalid\0help".into();
+        assert!(validate_description(&description, "test.choice").is_err());
     }
 
     #[test]
@@ -2506,9 +4273,13 @@ pub(crate) mod shared_frame_tests {
         if std::env::var(CHILD).ok().as_deref() == Some(test) {
             // A test may supervise several fixture modes. Each child executes
             // only its selected mode, retaining process-local native state.
-            return environment
+            let entered = environment
                 .iter()
                 .all(|(key, value)| std::env::var(key).ok().as_deref() == Some(*value));
+            if entered && let Some(path) = std::env::var_os("MONDRIAN_OPENFX_QUALIFICATION_ENTRY") {
+                std::fs::write(path, test).expect("native qualification entry receipt");
+            }
+            return entered;
         }
         let mut command = Command::new(std::env::current_exe().expect("test executable"));
         command
@@ -2568,8 +4339,10 @@ pub(crate) mod shared_frame_tests {
             .find(|path| path.extension().is_some_and(|extension| extension == "bundle"))
             .expect("probe bundle");
         let described = describe_in_worker(&DescribeRequest {
-            schema_version: 3,
+            schema_version: description::DESCRIBE_SCHEMA,
             context: OpenFxContext::Filter,
+            advertise_overlay_v2: false,
+            preferred_backend: OpenFxRenderBackend::Cpu,
             binary_path: path.clone(),
             bundle_path: bundle.to_path_buf(),
             binary_sha256: sha256_file(&path).expect("fixture identity"),
@@ -2598,6 +4371,7 @@ pub(crate) mod shared_frame_tests {
         let bundle = native_string(bundle).expect("native bundle");
         let identifier = CString::new("uk.co.thefoundry.BasicGainPlugin").expect("identifier");
         let info = NativeFrameInfo {
+            callback_workers: 1,
             source_alpha: 0,
             width: 1,
             height: 1,
@@ -2606,6 +4380,7 @@ pub(crate) mod shared_frame_tests {
             first_frame: 0.0,
             last_frame: 100.0,
             pixel_aspect_ratio: 1.0,
+            render_scale: [1.0; 2],
 
             project_width: 1,
             project_height: 1,
@@ -2694,13 +4469,14 @@ pub(crate) mod shared_frame_tests {
                 NativeParameter {
                     query: None,
                     query_context: std::ptr::null(),
+                    viewer_edit_confirmed: 0,
                     query_revision: 0,
                     query_mode: i32::from(mode == "compound_frame_sample"),
                     name: name.as_ptr(),
                     kind: native_kind,
                     value: native_value,
-                    string_value: std::ptr::null(),
-                    string_length: 0,
+                    payload: std::ptr::null(),
+                    payload_length: 0,
                 }
             })
             .collect::<Vec<_>>();
@@ -2768,6 +4544,8 @@ pub(crate) mod shared_frame_tests {
             let description = describe_in_worker(&DescribeRequest {
                 schema_version: description::DESCRIBE_SCHEMA,
                 context: OpenFxContext::Filter,
+                advertise_overlay_v2: false,
+                preferred_backend: OpenFxRenderBackend::Cpu,
                 binary_path: path.clone(),
                 bundle_path: bundle_path.to_path_buf(),
                 binary_sha256: sha256_file(&path).expect("probe fingerprint"),
@@ -2779,20 +4557,21 @@ pub(crate) mod shared_frame_tests {
                 },
             })
             .expect("probe description");
-            let descriptor_rejected = mode == "required";
-            if descriptor_rejected {
-                assert!(matches!(
-                    description,
-                    DescribeResponse::Rejected { status: 7, .. }
-                ));
-            } else {
-                assert!(matches!(description, DescribeResponse::Success { .. }));
-            }
+            let DescribeResponse::Success { description, .. } = description else {
+                panic!("valid frame-order declarations must survive selected Describe");
+            };
+            let expected_order = match mode.as_str() {
+                "required" => OpenFxFrameOrder::Required,
+                "optional" => OpenFxFrameOrder::Preferred,
+                _ => OpenFxFrameOrder::Independent,
+            };
+            assert_eq!(description.frame_order, expected_order);
             let binary = native_string(&path).expect("binary path");
             let bundle = native_string(bundle_path).expect("bundle path");
             let identifier = CString::new(identifier).expect("identifier");
             let name = CString::new("scale").expect("parameter");
             let info = NativeFrameInfo {
+                callback_workers: 1,
                 source_alpha: 0,
                 width: 1,
                 height: 1,
@@ -2801,6 +4580,7 @@ pub(crate) mod shared_frame_tests {
                 first_frame: 0.0,
                 last_frame: 100.0,
                 pixel_aspect_ratio: 1.0,
+                render_scale: [1.0; 2],
 
                 project_width: 1,
                 project_height: 1,
@@ -2812,13 +4592,14 @@ pub(crate) mod shared_frame_tests {
                 [NativeParameter {
                     query: None,
                     query_context: std::ptr::null(),
+                    viewer_edit_confirmed: 0,
                     query_revision: 0,
                     query_mode: 0,
                     name: name.as_ptr(),
                     kind: 1,
                     value: [gain, 0.0, 0.0, 0.0],
-                    string_value: std::ptr::null(),
-                    string_length: 0,
+                    payload: std::ptr::null(),
+                    payload_length: 0,
                 }]
             };
             let created = NativeSession::create(
@@ -2830,7 +4611,7 @@ pub(crate) mod shared_frame_tests {
                 &info,
                 &parameters(1.5),
             );
-            if descriptor_rejected || mode == "instance_required" {
+            if matches!(mode.as_str(), "required" | "instance_required") {
                 assert_eq!(created.err(), Some(7));
                 return;
             }
@@ -2905,6 +4686,7 @@ pub(crate) mod shared_frame_tests {
         let identifier = CString::new("uk.co.thefoundry.BasicGainPlugin").expect("identifier");
         let name = CString::new("scale").expect("parameter name");
         let mut info = NativeFrameInfo {
+            callback_workers: 1,
             source_alpha: 0,
             width: 2,
             height: 3,
@@ -2913,6 +4695,7 @@ pub(crate) mod shared_frame_tests {
             first_frame: 0.0,
             last_frame: 100.0,
             pixel_aspect_ratio: 1.0,
+            render_scale: [1.0; 2],
 
             project_width: 2,
             project_height: 3,
@@ -2930,13 +4713,14 @@ pub(crate) mod shared_frame_tests {
             [NativeParameter {
                 query: None,
                 query_context: std::ptr::null(),
+                viewer_edit_confirmed: 0,
                 query_revision: 0,
                 query_mode: 0,
                 name: name.as_ptr(),
                 kind: 1,
                 value: [gain, 0.0, 0.0, 0.0],
-                string_value: std::ptr::null(),
-                string_length: 0,
+                payload: std::ptr::null(),
+                payload_length: 0,
             }]
         };
         // Repeated destruction/recreation also checks cache handler ownership.
@@ -2991,8 +4775,34 @@ pub(crate) mod shared_frame_tests {
                 "failed instance is retired"
             );
         }
-        // Nonfinite input cannot produce or retain a usable native instance.
-        input[..4].copy_from_slice(&f32::NAN.to_ne_bytes());
+        // The source remains finite. Basic overflows the final RGB sample
+        // during Render, so the native output check must reject it.
+        let mut overflowing = original;
+        overflowing.last_mut().unwrap()[2] = f32::MAX;
+        let overflowing = encode(&overflowing);
+        let mut session = NativeSession::create(
+            mondrian_core::EffectProcessorOwnerId::new(),
+            &binary,
+            &bundle,
+            &identifier,
+            &overflowing,
+            &info,
+            &parameters(2.0),
+        )
+        .expect("finite HDR source is admitted");
+        assert_eq!(
+            session.render(
+                &overflowing,
+                &mut vec![0xa5; overflowing.len()],
+                &info,
+                &parameters(2.0),
+            ),
+            Err(NativeRenderError::Rejected(5))
+        );
+        drop(session);
+        // Nonfinite input at the end of the raster cannot create an instance.
+        let last_sample = input.len() - size_of::<f32>();
+        input[last_sample..].copy_from_slice(&f32::NAN.to_ne_bytes());
         assert!(NativeSession::create(
             mondrian_core::EffectProcessorOwnerId::new(),
             &binary,
@@ -3003,6 +4813,32 @@ pub(crate) mod shared_frame_tests {
             &parameters(1.0)
         )
         .is_err());
+
+        // Straight alpha can vary, but an opaque input must remain canonical
+        // on every invocation, including the last sample in a reused session.
+        info.source_alpha = 2;
+        let opaque = encode(&original.map(|[r, g, b, _]| [r, g, b, 1.0]));
+        let mut session = NativeSession::create(
+            mondrian_core::EffectProcessorOwnerId::new(),
+            &binary,
+            &bundle,
+            &identifier,
+            &opaque,
+            &info,
+            &parameters(1.0),
+        )
+        .expect("canonical opaque source is admitted");
+        let mut bad_alpha = opaque.clone();
+        bad_alpha[last_sample..].copy_from_slice(&0.5f32.to_ne_bytes());
+        let sentinel = vec![0xa5; opaque.len()];
+        let mut output = sentinel.clone();
+        for source in [&bad_alpha, &opaque] {
+            assert_eq!(
+                session.render(source, &mut output, &info, &parameters(1.0)),
+                Err(NativeRenderError::Rejected(2))
+            );
+            assert_eq!(output, sentinel);
+        }
     }
     #[test]
     #[ignore = "requires current SessionProbe identity_output_clip and a new empty action directory"]
@@ -3045,12 +4881,14 @@ pub(crate) mod shared_frame_tests {
             value: [1.0, 0.0, 0.0, 0.0],
             query: None,
             query_context: std::ptr::null(),
+            viewer_edit_confirmed: 0,
             query_revision: 0,
             query_mode: 0,
-            string_value: std::ptr::null(),
-            string_length: 0,
+            payload: std::ptr::null(),
+            payload_length: 0,
         }];
         let info = NativeFrameInfo {
+            callback_workers: 1,
             source_alpha: 0,
             width: 3,
             height: 2,
@@ -3059,6 +4897,7 @@ pub(crate) mod shared_frame_tests {
             first_frame: 0.0,
             last_frame: 2.0,
             pixel_aspect_ratio: 2.0,
+            render_scale: [1.0; 2],
 
             project_width: 3,
             project_height: 2,
@@ -3230,10 +5069,11 @@ pub(crate) mod shared_frame_tests {
                     value: [gain, 0.0, 0.0, 0.0],
                     query: None,
                     query_context: std::ptr::null(),
+                    viewer_edit_confirmed: 0,
                     query_revision: 0,
                     query_mode: 0,
-                    string_value: std::ptr::null(),
-                    string_length: 0,
+                    payload: std::ptr::null(),
+                    payload_length: 0,
                 },
                 NativeParameter {
                     name: alpha.as_ptr(),
@@ -3241,14 +5081,16 @@ pub(crate) mod shared_frame_tests {
                     value: [f64::from(choice), 0.0, 0.0, 0.0],
                     query: None,
                     query_context: std::ptr::null(),
+                    viewer_edit_confirmed: 0,
                     query_revision: 0,
                     query_mode: 0,
-                    string_value: std::ptr::null(),
-                    string_length: 0,
+                    payload: std::ptr::null(),
+                    payload_length: 0,
                 },
             ]
         };
         let mut info = NativeFrameInfo {
+            callback_workers: 1,
             source_alpha: 0,
             width: 2,
             height: 2,
@@ -3257,6 +5099,7 @@ pub(crate) mod shared_frame_tests {
             first_frame: 0.0,
             last_frame: 100.0,
             pixel_aspect_ratio: 2.0,
+            render_scale: [1.0; 2],
 
             project_width: 2,
             project_height: 2,
@@ -3343,12 +5186,14 @@ pub(crate) mod shared_frame_tests {
             value: [3.0, 0.0, 0.0, 0.0],
             query: None,
             query_context: std::ptr::null(),
+            viewer_edit_confirmed: 0,
             query_revision: 0,
             query_mode: 0,
-            string_value: std::ptr::null(),
-            string_length: 0,
+            payload: std::ptr::null(),
+            payload_length: 0,
         }];
         let info = NativeFrameInfo {
+            callback_workers: 1,
             source_alpha: 0,
             width: 1,
             height: 1,
@@ -3357,6 +5202,7 @@ pub(crate) mod shared_frame_tests {
             first_frame: 0.0,
             last_frame: 100.0,
             pixel_aspect_ratio: 1.0,
+            render_scale: [1.0; 2],
 
             project_width: 1,
             project_height: 1,
@@ -3437,10 +5283,11 @@ pub(crate) mod shared_frame_tests {
             query_mode: 0,
             kind: 1,
             value: [1.0, 0.0, 0.0, 0.0],
-            string_value: std::ptr::null(),
-            string_length: 0,
+            payload: std::ptr::null(),
+            payload_length: 0,
             query: None,
             query_context: std::ptr::null(),
+            viewer_edit_confirmed: 0,
             query_revision: 0,
         }];
         // The fixture analysis cache deliberately stays loaded across native
@@ -3472,6 +5319,7 @@ pub(crate) mod shared_frame_tests {
             pixel.iter().flat_map(|value| value.to_ne_bytes()).collect::<Vec<_>>()
         };
         let mut info = NativeFrameInfo {
+            callback_workers: 1,
             source_alpha: 0,
             width: 1,
             height: 1,
@@ -3480,6 +5328,7 @@ pub(crate) mod shared_frame_tests {
             first_frame: 0.0,
             last_frame: 100.0,
             pixel_aspect_ratio: 2.0,
+            render_scale: [1.0; 2],
 
             project_width: 1,
             project_height: 1,
@@ -3539,7 +5388,7 @@ pub(crate) mod shared_frame_tests {
     #[test]
     fn native_curve_query_snapshot_is_safe_for_shared_callback_reads() {
         fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<super::curves::CurveContext>();
+        assert_send_sync::<super::curves::QueryContext>();
     }
     #[test]
     #[ignore = "requires the owned SessionProbe mutex_contract native bundle"]
@@ -3616,24 +5465,38 @@ pub(crate) mod shared_frame_tests {
 
     #[test]
     fn callback_thread_and_mutex_storage_are_charged_before_native_loading() {
-        let suite = native_thread_resident_bytes().expect("supported platform reservation");
+        let suite = native_thread_resident_bytes(1).expect("supported platform reservation");
+        let one_worker = native_thread_resident_bytes(2).unwrap() - suite;
+        assert!(one_worker >= 8 * 1024 * 1024);
+        assert_eq!(
+            native_thread_resident_bytes(4).unwrap(),
+            suite + 3 * one_worker
+        );
+        assert!(native_thread_resident_bytes(0).is_err());
+        assert!(native_thread_resident_bytes(u32::MAX).is_err());
         assert!(
             suite > 8 * 1024 * 1024,
             "stack, guard and fixed owner state are charged"
         );
-        let auxiliary = native_auxiliary_resident_bytes().expect("known auxiliary policy");
+        let native_session = native_session_resident_bytes().expect("known session policy");
+        let pixel_bytes = std::mem::size_of::<[f32; 4]>();
         let small = OpenFxFilterSession::storage(1, 1).expect("small charge").active_peak_bytes();
         let large = OpenFxFilterSession::storage(2, 3).expect("large charge").active_peak_bytes();
+        let small_shared = expected_viewport_extent(2 * pixel_bytes);
+        let large_shared = expected_viewport_extent(2 * 6 * pixel_bytes);
         assert_eq!(
             small,
             suite
-                + auxiliary
+                + native_session
                 + 3 * std::mem::size_of::<mondrian_core::EffectProcessorOwnerId>()
-                + 3 * 16
+                + 2 * std::mem::size_of::<VerifiedBinaryContent>()
+                + 2 * std::mem::size_of::<OpenFxInputLayout>()
+                + small_shared
+                + pixel_bytes
         );
         assert_eq!(
             large - small,
-            (6 - 1) * 3 * 16,
+            large_shared - small_shared + (6 - 1) * pixel_bytes,
             "owner reservation is charged once, independent of raster extent"
         );
     }
@@ -3676,13 +5539,15 @@ pub(crate) mod shared_frame_tests {
             query_mode: 0,
             kind: 1,
             value: [2.0, 0.0, 0.0, 0.0],
-            string_value: std::ptr::null(),
-            string_length: 0,
+            payload: std::ptr::null(),
+            payload_length: 0,
             query: None,
             query_context: std::ptr::null(),
+            viewer_edit_confirmed: 0,
             query_revision: 0,
         }];
         let info = NativeFrameInfo {
+            callback_workers: 1,
             source_alpha: 0,
             width: 1,
             height: 1,
@@ -3691,6 +5556,7 @@ pub(crate) mod shared_frame_tests {
             first_frame: 0.0,
             last_frame: 100.0,
             pixel_aspect_ratio: 1.0,
+            render_scale: [1.0; 2],
 
             project_width: 1,
             project_height: 1,
@@ -3745,6 +5611,7 @@ pub(crate) mod shared_frame_tests {
         let bundle = native_string(bundle).expect("bundle");
         let identifier = CString::new("uk.co.thefoundry.BasicGainPlugin").expect("identifier");
         let info = NativeFrameInfo {
+            callback_workers: 1,
             source_alpha: 0,
             width: 1,
             height: 1,
@@ -3753,6 +5620,7 @@ pub(crate) mod shared_frame_tests {
             first_frame: 0.0,
             last_frame: 10.0,
             pixel_aspect_ratio: 1.0,
+            render_scale: [1.0; 2],
 
             project_width: 1,
             project_height: 1,
@@ -3794,7 +5662,10 @@ pub(crate) mod shared_frame_tests {
                     &info,
                     std::ptr::null(),
                     0,
+                    std::ptr::null(),
                     &mut handle,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
                 )
             };
             assert_eq!(status, 2);
@@ -3957,7 +5828,7 @@ pub(crate) mod shared_frame_tests {
         }
         native_actual_image_metadata_cases(false);
     }
-    fn qualify_native_legacy_render_priority(test: &str, selected: &str) {
+    fn qualify_native_render_outcome(test: &str, selected: &str) {
         if !qualification_child(test, &[("MONDRIAN_OPENFX_SESSION_PROBE_MODE", selected)]) {
             return;
         }
@@ -3980,10 +5851,11 @@ pub(crate) mod shared_frame_tests {
             value: [1.5, 0.0, 0.0, 0.0],
             query: None,
             query_context: std::ptr::null(),
+            viewer_edit_confirmed: 0,
             query_revision: 0,
             query_mode: 0,
-            string_value: std::ptr::null(),
-            string_length: 0,
+            payload: std::ptr::null(),
+            payload_length: 0,
         }];
         let pixels = [
             [-0.0_f32, -0.25, 2.0, 0.0],
@@ -4000,6 +5872,7 @@ pub(crate) mod shared_frame_tests {
         let input = encode(&pixels);
         let expected = |gain: f32| encode(&pixels.map(|pixel| pixel.map(|lane| lane * gain)));
         let info = NativeFrameInfo {
+            callback_workers: 1,
             source_alpha: 0,
             width: 2,
             height: 2,
@@ -4008,11 +5881,181 @@ pub(crate) mod shared_frame_tests {
             first_frame: 0.0,
             last_frame: 100.0,
             pixel_aspect_ratio: 1.5,
+            render_scale: [1.0; 2],
 
             project_width: 2,
             project_height: 2,
             project_pixel_aspect_ratio: 1.5,
         };
+        if selected.starts_with("render_purge_") {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            unsafe extern "C" fn admit_suite_bytes(context: *const c_void, total: usize) -> bool {
+                // SAFETY: the test lends this meter through both serialized C ABI
+                // calls and keeps it alive until all native callbacks return.
+                let peak = unsafe { &*context.cast::<AtomicUsize>() };
+                peak.fetch_max(total, Ordering::Relaxed);
+                true
+            }
+
+            let peak = AtomicUsize::new(0);
+            let control = NativeInvocationControl {
+                context: std::ptr::from_ref(&peak).cast(),
+                abort: None,
+                progress: None,
+                gui_open: 0,
+                interactive_render: 0,
+                question_work: 0,
+                question: None,
+                acquire_memory: None,
+                device_backing_released: None,
+                acquire_suite_memory: Some(admit_suite_bytes),
+                admit_instance: None,
+                render_access: None,
+            };
+            let control = (selected == "render_purge_recover").then_some(&control);
+            let mut session = NativeSession::create_in_context(
+                mondrian_core::EffectProcessorOwnerId::new(),
+                OpenFxContext::Filter,
+                &binary,
+                &bundle,
+                &identifier,
+                (1, 0),
+                &input,
+                &info,
+                &parameters,
+                OpenFxRenderMode::Independent,
+                OpenFxRenderBackend::Cpu,
+                OpenFxOverlayMode::Disabled,
+                1,
+                0,
+                None,
+                control,
+            )
+            .expect("native memory recovery owner");
+            let creation_peak = peak.load(Ordering::Relaxed);
+            unsafe extern "C" fn refuse_source_geometry(
+                _: *const c_void,
+                _: f64,
+                _: *mut NativeSourceGeometry,
+            ) -> c_int {
+                8 // kOfxStatErrMemory
+            }
+            let provider = NativeSourceProvider {
+                context: std::ptr::null(),
+                fetch: None,
+                geometry: Some(refuse_source_geometry),
+                fetch_region: None,
+                repack_only: 0,
+            };
+            let mut output = vec![0xa5; input.len()];
+            let result = session.render_with_source_provider(
+                &input,
+                &mut output,
+                &info,
+                &parameters,
+                control,
+                None,
+                &[],
+                (selected == "render_purge_source_refused").then_some(&provider),
+            );
+            if control.is_some() {
+                let render_peak = peak.load(Ordering::Relaxed);
+                assert!(
+                    render_peak > creation_peak,
+                    "Render acquired backing for the plugin cache",
+                );
+                assert_eq!(
+                    session.report.retained_suite_memory_bytes, creation_peak,
+                    "PurgeCaches returned to the empty suite-registry baseline",
+                );
+            }
+            let completion = session.report.completion;
+            let feedback = session.take_feedback();
+            drop(session);
+
+            let directory = std::env::var_os("MONDRIAN_OPENFX_DESCRIBE_ACTION_RECEIPT_DIRECTORY")
+                .expect("memory recovery action directory");
+            let receipt = std::fs::read_to_string(
+                PathBuf::from(directory).join(format!("actions-{}.txt", std::process::id())),
+            )
+            .expect("actual native action receipt");
+            let returned = receipt
+                .lines()
+                .filter_map(|line| {
+                    let parts = line.split_ascii_whitespace().collect::<Vec<_>>();
+                    assert_eq!(parts[8], "complete=1");
+                    (parts[4] == "return").then(|| {
+                        let action = parts[3].trim_start_matches("Ofx");
+                        let status = parts[7].trim_start_matches("status=");
+                        (action, status.parse::<i32>().expect("numeric OFX status"))
+                    })
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                returned.first().map(|row| row.0),
+                Some("ActionCreateInstance")
+            );
+            assert_eq!(
+                returned.last().map(|row| row.0),
+                Some("ActionDestroyInstance")
+            );
+            let mut expected_actions = vec![
+                ("ImageEffectActionBeginSequenceRender", 14),
+                ("ImageEffectActionRender", 8),
+                (
+                    "ImageEffectActionEndSequenceRender",
+                    if selected == "render_purge_end_failed" {
+                        1
+                    } else {
+                        14
+                    },
+                ),
+            ];
+            if !matches!(
+                selected,
+                "render_purge_end_failed" | "render_purge_source_refused"
+            ) {
+                expected_actions.push((
+                    "ActionPurgeCaches",
+                    if selected == "render_purge_default" {
+                        14
+                    } else {
+                        0
+                    },
+                ));
+            }
+            if matches!(
+                selected,
+                "render_purge_recover" | "render_purge_second_failure"
+            ) {
+                expected_actions.extend([
+                    ("ImageEffectActionBeginSequenceRender", 14),
+                    (
+                        "ImageEffectActionRender",
+                        if selected == "render_purge_recover" {
+                            0
+                        } else {
+                            8
+                        },
+                    ),
+                    ("ImageEffectActionEndSequenceRender", 14),
+                ]);
+            }
+            assert_eq!(&returned[1..returned.len() - 1], expected_actions);
+            if selected == "render_purge_recover" {
+                assert_eq!(result, Ok(mondrian_core::ColorFrameAlpha::StraightFloat));
+                assert_eq!(completion, 1);
+                assert_eq!(output, expected(1.5));
+                assert!(feedback.is_some());
+            } else {
+                assert_eq!(result, Err(NativeRenderError::Rejected(5)));
+                assert_eq!(completion, 0);
+                assert!(feedback.is_none());
+            }
+            assert_eq!(input, encode(&pixels), "immutable Source bits");
+            return;
+        }
         for _ in 0..2 {
             parameters[0].value[0] = 1.5;
             let mut session = NativeSession::create(
@@ -4125,6 +6168,21 @@ pub(crate) mod shared_frame_tests {
     }
 
     #[test]
+    #[ignore = "requires the owned SessionProbe and its action receipt directory"]
+    fn native_render_recovers_once_from_plugin_cache_pressure() {
+        const TEST: &str = "openfx_host::shared_frame_tests::native_render_recovers_once_from_plugin_cache_pressure";
+        for selected in [
+            "render_purge_recover",
+            "render_purge_default",
+            "render_purge_second_failure",
+            "render_purge_end_failed",
+            "render_purge_source_refused",
+        ] {
+            qualify_native_render_outcome(TEST, selected);
+        }
+    }
+
+    #[test]
     #[ignore = "requires newly built owned legacy Render priority SessionProbe"]
     fn native_render_failures_dominate_persistent_error_without_publication() {
         const TEST: &str = "openfx_host::shared_frame_tests::native_render_failures_dominate_persistent_error_without_publication";
@@ -4133,7 +6191,7 @@ pub(crate) mod shared_frame_tests {
             "legacy_priority_roi_failed_error",
             "legacy_priority_end_failed_error",
         ] {
-            qualify_native_legacy_render_priority(TEST, selected);
+            qualify_native_render_outcome(TEST, selected);
         }
     }
 
@@ -4141,7 +6199,7 @@ pub(crate) mod shared_frame_tests {
     #[ignore = "requires newly built owned complete-frame Error/recovery SessionProbe"]
     fn native_complete_render_error_recovers_same_owner_after_author_change() {
         const TEST: &str = "openfx_host::shared_frame_tests::native_complete_render_error_recovers_same_owner_after_author_change";
-        qualify_native_legacy_render_priority(TEST, "legacy_priority_error_only");
+        qualify_native_render_outcome(TEST, "legacy_priority_error_only");
     }
 
     #[test]
@@ -4169,13 +6227,15 @@ pub(crate) mod shared_frame_tests {
             query_mode: 0,
             kind: 1,
             value: [1.0, 0.0, 0.0, 0.0],
-            string_value: std::ptr::null(),
-            string_length: 0,
+            payload: std::ptr::null(),
+            payload_length: 0,
             query: None,
             query_context: std::ptr::null(),
+            viewer_edit_confirmed: 0,
             query_revision: 0,
         }];
         let info = NativeFrameInfo {
+            callback_workers: 1,
             source_alpha: 0,
             width: 1,
             height: 1,
@@ -4184,6 +6244,7 @@ pub(crate) mod shared_frame_tests {
             first_frame: 0.0,
             last_frame: 100.0,
             pixel_aspect_ratio: 2.0,
+            render_scale: [1.0; 2],
 
             project_width: 1,
             project_height: 1,
@@ -4285,13 +6346,15 @@ pub(crate) mod shared_frame_tests {
             query_mode: 0,
             kind: 1,
             value: [2.0, 0.0, 0.0, 0.0],
-            string_value: std::ptr::null(),
-            string_length: 0,
+            payload: std::ptr::null(),
+            payload_length: 0,
             query: None,
             query_context: std::ptr::null(),
+            viewer_edit_confirmed: 0,
             query_revision: 0,
         }];
         let info = NativeFrameInfo {
+            callback_workers: 1,
             source_alpha: 0,
             width: 1,
             height: 1,
@@ -4300,6 +6363,7 @@ pub(crate) mod shared_frame_tests {
             first_frame: 0.0,
             last_frame: 100.0,
             pixel_aspect_ratio: 2.0,
+            render_scale: [1.0; 2],
 
             project_width: 1,
             project_height: 1,

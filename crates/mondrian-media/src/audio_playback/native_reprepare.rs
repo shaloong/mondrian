@@ -14,7 +14,7 @@ pub trait AudioPcmNativeReprepareHandoff: Send + 'static {
         authorization: &mut mondrian_core::AudioOwnerRuntimeInstallationAuthorization,
         cancellation: &ExecutionCancellationToken,
     ) -> Result<AudioOwnerInstallationClaim, AudioPcmNativeReprepareRefusal>;
-    /// Called only on the original retirement thread. Do not upgrade a renderer,
+    /// Called on the installed-restart retirement lane. Do not upgrade a renderer,
     /// acquire Runtime/Source locks, normalize credit, or enter DSP here.
     fn retire(&mut self) -> Result<(), AudioPcmNativeReprepareRefusal>;
     /// Consume the actual retirement completion on the original producer.
@@ -156,7 +156,7 @@ impl AudioPlayback {
         self.validate_reprime_anchor_pure(anchor)?;
         self.validate_reprime_output()?;
         let renderer = self.renderer.as_ref().expect("checked retained Source");
-        renderer.continuity_model.validate_fresh_entry(anchor)?;
+        renderer.validate_fresh_entry(anchor)?;
         self.reprime_prevalidated(
             anchor,
             false,
@@ -185,6 +185,24 @@ impl AudioPlayback {
             && self.native_control_output_retirement.is_none()
     }
 
+    /// Is this exact restart still unstarted with current output retirement?
+    /// The producer must also wait for its accepted editor commands to settle.
+    pub fn native_reprepare_can_prepare(&self, pending_generation: u64) -> bool {
+        pending_generation == self.generation
+            && matches!(self.native_control_hold,
+                Some(NativeControlHold::Reprepare {
+                    phase: NativeRepreparePhase::OutputRetired(proof),
+                    admission: NativeReprepareAdmission::Unstarted, ..
+                }) if self.current_reprepare_output(proof))
+    }
+
+    /// Exact attachment held by the currently bound renderer.
+    pub fn native_reprepare_editor_target(&self) -> Option<mondrian_core::NativeAudioEditorTarget> {
+        let (renderer_id, target) = self.native_editor_attachment?;
+        self.renderer.as_ref().filter(|r| r.materialization_id == renderer_id)?;
+        Some(target)
+    }
+
     /// Consume one privately finalized output proof; no native work runs here.
     /// Even rejected opaque providers retire on the original retirement queue.
     pub fn request_native_reprepare(
@@ -205,7 +223,10 @@ impl AudioPlayback {
             else {
                 return Ok(None);
             };
-            if pending_generation != self.generation || !self.current_reprepare_output(proof) {
+            if pending_generation != self.generation
+                || !self.current_reprepare_output(proof)
+                || self.native_reprepare_editor_target().is_some()
+            {
                 return Ok(None);
             }
             let renderer = self.renderer.as_ref().expect("actual output proof renderer");
@@ -429,6 +450,10 @@ pub(super) fn complete(
     result: Execution,
     queue: &RenderWorkQueue,
 ) -> Option<NativeReprepareCompletion> {
+    let lane = match &result {
+        Execution::Retire => RenderOwnerRetirementLane::InstalledNativeReprepare,
+        Execution::Finished(_) => RenderOwnerRetirementLane::General,
+    };
     let completion = match result {
         Execution::Retire => {
             work.step = Step::Retire;
@@ -444,13 +469,14 @@ pub(super) fn complete(
             })
         }
     };
-    enqueue_retired_render_owners(
+    enqueue_retired_render_owners_on(
         &queue.retirement_queue,
         &queue.retirement_tracker,
         RetiredRenderOwners {
             pending: VecDeque::from([RenderWork::NativeReprepare(work)]),
             ..Default::default()
         },
+        lane,
     );
     completion
 }
@@ -529,6 +555,7 @@ mod tests {
         scope: Mutex<Option<mondrian_core::NativeChildSettlementRegistrar>>,
         notice: mondrian_core::NativeAudioReprepareNotice,
         restarted: AtomicBool,
+        editor_closes: AtomicUsize,
         requests: Mutex<Vec<AudioPcmRenderRequest>>,
     }
     impl AudioPcmRenderer for Renderer {
@@ -560,17 +587,39 @@ mod tests {
         ) -> mondrian_core::Result<AudioPcmNativeOwnerBindingStatus> {
             Ok(AudioPcmNativeOwnerBindingStatus::Ready)
         }
+        fn control_native_editor(
+            &self,
+            intent: mondrian_core::NativeAudioEditorControlIntent,
+            _: &ExecutionCancellationToken,
+        ) -> mondrian_core::Result<mondrian_core::NativeAudioEditorControlOutcome> {
+            use mondrian_core::{
+                NativeAudioEditorControlIntent as Intent,
+                NativeAudioEditorControlOutcome as Outcome,
+            };
+            let Intent::Close { target } = intent else {
+                panic!("fixture expects only close");
+            };
+            if target.instance == self.notice.instance_id
+                && self.editor_closes.fetch_add(1, Ordering::AcqRel) == 0
+            {
+                return Ok(Outcome::ClosePending {
+                    target,
+                    stage: mondrian_core::NativeAudioEditorDetachStage::ClearHostFrame,
+                });
+            }
+            Ok(Outcome::Closed { target })
+        }
         fn validate_native_author_source_closed(
             &self,
             _: &ExecutionCancellationToken,
-        ) -> mondrian_core::Result<()> {
+        ) -> mondrian_core::Result<AudioPcmSourceCloseVerification> {
             self.source_closed_queries.lock().push(thread::current().id());
             if self.refuse_source_close.load(Ordering::Acquire) {
                 Err(source_close::refusal(
                     "portable Source still has a native obligation",
                 ))
             } else {
-                Ok(())
+                Ok(AudioPcmSourceCloseVerification::Closed)
             }
         }
         fn render(
@@ -585,8 +634,15 @@ mod tests {
                 ordinal
             };
             let late = self.late.lock().clone();
+            if late.is_some() && ordinal == 0 {
+                return Ok(AudioPcmRenderOutcome::Rendered(AudioBuffer::silent(
+                    request.sample_rate,
+                    request.channel_layout,
+                    request.frame_count,
+                )));
+            }
             if let Some(late) = late
-                && ordinal == 1
+                && ordinal == 2
             {
                 late.entered.store(true, Ordering::Release);
                 let deadline = Instant::now() + Duration::from_secs(2);
@@ -715,6 +771,7 @@ mod tests {
                 request: mondrian_core::NativeAudioReprepareRequest::ClapRestart,
             },
             restarted: AtomicBool::new(false),
+            editor_closes: AtomicUsize::new(0),
             requests: Mutex::new(Vec::new()),
         })
     }
@@ -825,6 +882,55 @@ mod tests {
     }
 
     #[test]
+    fn restart_settles_while_a_replaced_renderer_is_being_destroyed() {
+        struct ReplacedRenderer {
+            entered: mpsc::Sender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+        impl AudioPcmRenderer for ReplacedRenderer {
+            fn render(
+                &self,
+                _: AudioPcmRenderRequest,
+                _: &ExecutionCancellationToken,
+            ) -> mondrian_core::Result<AudioPcmRenderOutcome> {
+                panic!("retired renderer cannot produce new PCM");
+            }
+        }
+        impl Drop for ReplacedRenderer {
+            fn drop(&mut self) {
+                let _ = self.entered.send(());
+                let _ = self.release.get_mut().recv();
+            }
+        }
+
+        let (mut playback, renderer) = held();
+        let (entered, dropping) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        playback.handoff_retired_render_owners(
+            VecDeque::new(),
+            Some(Arc::new(ReplacedRenderer {
+                entered,
+                release: Mutex::new(released),
+            })),
+        );
+        dropping.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let facts = Arc::new(Facts::default());
+        facts.release_retirement.store(true, Ordering::Release);
+        let generation = playback.generation;
+        assert!(playback
+            .request_native_reprepare(generation, request(&renderer, &facts, 0))
+            .unwrap());
+        pump(&mut playback, settled);
+        assert_eq!(facts.settle.load(Ordering::SeqCst), 1);
+        assert!(playback.finish_native_reprepare(generation, anchor(0)).unwrap());
+
+        release.send(()).unwrap();
+        drop(renderer);
+        assert!(playback.shutdown_and_wait().all_workers_terminated());
+    }
+
+    #[test]
     fn restart_uses_original_producer_retirement_and_settlement_before_fresh_entry() {
         let (mut playback, renderer) = held();
         let facts = Arc::new(Facts::default());
@@ -867,6 +973,103 @@ mod tests {
         assert_eq!(
             renderer.requests.lock()[old_requests].continuity,
             AudioPcmContinuity::Enter(AudioPcmRenderGeneration::new(fresh))
+        );
+    }
+
+    #[test]
+    fn restart_waits_for_exact_editor_detachment_without_rotating_the_output_hold() {
+        use mondrian_core::{
+            NativeAudioEditorControlIntent as Intent, NativeAudioEditorControlOutcome as Outcome,
+            NativeAudioEditorControlSubmission as Submission,
+        };
+        let (mut playback, renderer) = held();
+        let facts = Arc::new(Facts::default());
+        facts.release_retirement.store(true, Ordering::Release);
+        let generation = playback.generation;
+        let renderer_id = playback.renderer.as_ref().unwrap().materialization_id;
+        let installed_generation =
+            playback.owner_installation.current_claim().unwrap().unwrap().generation();
+        let plan = mondrian_core::AudioPreparedPlanId::new();
+        let session = mondrian_core::AudioRenderSessionId::new();
+        let target = mondrian_core::NativeAudioEditorTarget {
+            root_plan: plan,
+            root_session: session,
+            local_plan: plan,
+            local_session: session,
+            instance: renderer.notice.instance_id,
+            owner: mondrian_core::NativeAudioEditorOccurrenceOwner::Output(
+                mondrian_core::ProgramOutputId::new(),
+            ),
+            insertion: mondrian_core::NativeAudioEditorInsertion::PreFader,
+            continuity_epoch: None,
+            binding: mondrian_core::AudioProcessorBindingId::new(),
+            installed_generation,
+        };
+        playback.native_editor_attachment = Some((renderer_id, target));
+        let original_hold = playback.native_control_hold;
+        let old_requests = renderer.requests.lock().len();
+        let other = mondrian_core::NativeAudioEditorTarget {
+            instance: mondrian_core::AudioProcessorInstanceId::new(),
+            ..target
+        };
+
+        for (close, detached) in [(other, false), (target, false), (target, true)] {
+            assert!(playback.native_reprepare_can_prepare(generation));
+            assert_eq!(playback.native_reprepare_editor_target(), Some(target));
+            assert!(!playback
+                .request_native_reprepare(generation, request(&renderer, &facts, 0))
+                .unwrap());
+            let intent = Intent::Close { target: close };
+            assert_eq!(
+                playback.request_native_audio_editor(intent.clone()).unwrap(),
+                Submission::Queued
+            );
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let outcome = loop {
+                let poll = playback.poll(AudioPlaybackMode::Preroll, anchor(0)).unwrap();
+                if let Some(outcome) = poll.events.into_iter().find_map(|event| match event {
+                    AudioPlaybackEvent::NativeEditorObserved {
+                        intent: actual, outcome, ..
+                    } if actual == intent => Some(outcome),
+                    _ => None,
+                }) {
+                    break outcome;
+                }
+                assert!(Instant::now() < deadline, "editor close outcome");
+                thread::yield_now();
+            };
+            if close == target && !detached {
+                assert!(
+                    matches!(outcome, Outcome::ClosePending { target: actual, .. } if actual == target)
+                );
+            } else {
+                assert_eq!(outcome, Outcome::Closed { target: close });
+            }
+            assert_eq!(playback.native_control_hold, original_hold);
+            assert_eq!(playback.generation, generation);
+            assert_eq!(
+                playback.native_reprepare_editor_target(),
+                (!detached).then_some(target)
+            );
+            assert_eq!(facts.install.load(Ordering::Acquire), 0);
+            assert_eq!(renderer.requests.lock().len(), old_requests);
+        }
+
+        assert!(playback
+            .request_native_reprepare(generation, request(&renderer, &facts, 0))
+            .unwrap());
+        pump(&mut playback, settled);
+        assert_eq!(facts.install.load(Ordering::Acquire), 1);
+        assert_eq!(renderer.requests.lock().len(), old_requests);
+        assert!(playback.finish_native_reprepare(generation, anchor(0)).unwrap());
+        pump(&mut playback, |_| {
+            renderer.requests.lock().len() > old_requests
+        });
+        let fresh = renderer.requests.lock()[old_requests];
+        assert_eq!(fresh.start_sample, 0);
+        assert_eq!(
+            fresh.continuity,
+            AudioPcmContinuity::Enter(AudioPcmRenderGeneration::new(playback.generation))
         );
     }
 
@@ -1584,7 +1787,7 @@ mod tests {
                 renderer: actual.clone(),
                 cancellation: ExecutionCancellationToken::new(),
                 installation_generation: Some(claim.generation()),
-                operation: NativeObservationOperation::Poll,
+                operation: NativeObservationOperation::Poll(None),
             }))
             .is_ok());
         assert!(playback
@@ -1624,6 +1827,7 @@ mod tests {
                     renderer: actual.clone(),
                     request: AudioPcmRenderRequest {
                         transport_activity: None,
+                        loop_position: None,
                         start_sample: start,
                         frame_count: 4,
                         sample_rate: playback.config.sample_rate,
@@ -1732,6 +1936,7 @@ mod tests {
                 renderer_id: mondrian_core::AudioPcmRendererMaterializationId::new(),
                 request: AudioPcmRenderRequest {
                     transport_activity: None,
+                    loop_position: None,
                     start_sample: 0,
                     frame_count: 4,
                     sample_rate: 48_000,
@@ -1901,12 +2106,15 @@ mod tests {
                     AudioPcmContinuityModel::GenerationState,
                 )
                 .unwrap();
-            playback.poll(AudioPlaybackMode::Preroll, anchor(0)).unwrap();
+            // A generation-owned renderer must complete Enter before the
+            // producer can queue the two old Continue windows under test.
+            super::super::tests::settle_native_installation(&mut playback);
+            pump(&mut playback, |p| !p.generation_entry_pending);
             let deadline = Instant::now() + Duration::from_secs(2);
             while !late.entered.load(Ordering::Acquire) {
                 assert!(
                     Instant::now() < deadline,
-                    "actual second old render must be popped before HOLD"
+                    "the second Continue must be popped before HOLD"
                 );
                 thread::yield_now();
             }
@@ -1920,6 +2128,10 @@ mod tests {
             );
             assert!(playback.pcm_journal.old_work_unsettled());
             let source_generation = renderer.requests.lock()[0].continuity.generation().get();
+            let late_window = AudioSamplePosition::new(
+                renderer.requests.lock()[2].start_sample,
+                anchor(0).rate(),
+            );
             let renderer_id = playback.renderer.as_ref().unwrap().materialization_id;
             for target in [20, 40] {
                 assert!(playback
@@ -1944,10 +2156,10 @@ mod tests {
             );
             assert!(!playback.pcm_journal.expects_old_completion(renderer_id, source_generation));
             assert_eq!(
-                playback.visit_native_retained_pcm(current, anchor(0), |_| panic!("discarded")),
+                playback.visit_native_retained_pcm(current, late_window, |_| panic!("discarded")),
                 Err(crate::AudioRetainedPcmError::CoverageUnavailable)
             );
-            assert_eq!(renderer.requests.lock().len(), 2);
+            assert_eq!(renderer.requests.lock().len(), 3);
             assert!(matches!(
                 playback.native_control_hold,
                 Some(NativeControlHold::Reprepare {

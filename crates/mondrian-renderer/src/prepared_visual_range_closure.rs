@@ -7,13 +7,19 @@
 //! reachability implementation.
 
 use crate::{
-    BasicTitleFontQuery, PreparedVisualNestedRange, PreparedVisualProgram,
+    prepared_visual_frame_closure::prepare_visual_frame_closure_from_programs, BasicTitleFontQuery,
+    PreparedVisualChildCanvasPolicy, PreparedVisualFrameClosure, PreparedVisualFrameClosureError,
+    PreparedVisualFrameEvaluation, PreparedVisualNestedRange, PreparedVisualProgram,
     PreparedVisualProgramBinding,
 };
 use mondrian_core::{
-    AssetId, FramePosition, SequenceId, SequenceRevision, TimelineTime, VideoTransitionId,
+    AssetId, FramePosition, Resolution, SequenceId, SequenceRevision, TimelineTime,
+    VideoTransitionId,
 };
-use mondrian_timeline::{sequence::MAX_NESTED_SEQUENCE_RENDER_DEPTH, Sequence};
+use mondrian_timeline::{
+    sequence::{ProgramColorContext, MAX_NESTED_SEQUENCE_RENDER_DEPTH},
+    Sequence,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -21,6 +27,8 @@ use std::sync::Arc;
 #[derive(Debug, Clone)]
 pub struct PreparedVisualRangeClosure {
     root_sequence_id: SequenceId,
+    first: TimelineTime,
+    last: TimelineTime,
     effect_registry_revision: u64,
     sequence_ids: BTreeSet<SequenceId>,
     programs: BTreeMap<SequenceId, Arc<PreparedVisualProgram>>,
@@ -30,9 +38,114 @@ pub struct PreparedVisualRangeClosure {
 }
 
 impl PreparedVisualRangeClosure {
+    /// Prepare one root sample using only the Programs selected for this range.
+    /// Source availability and stateful frame order are admitted by the consumer.
+    pub fn prepare_frame<T>(
+        &self,
+        position: FramePosition,
+        resolution: Resolution,
+        color: ProgramColorContext,
+        child_canvas_policy: PreparedVisualChildCanvasPolicy,
+        evaluate: impl FnMut(
+            &Arc<PreparedVisualProgram>,
+            FramePosition,
+            Resolution,
+            &ProgramColorContext,
+            f32,
+        ) -> Result<PreparedVisualFrameEvaluation<T>, String>,
+    ) -> Result<PreparedVisualFrameClosure<T>, PreparedVisualFrameClosureError> {
+        let time = TimelineTime::from_frame_position(position).map_err(|error| {
+            PreparedVisualFrameClosureError::FrameTimeProjection {
+                sequence_id: self.root_sequence_id,
+                frame: position.frame,
+                reason: error.to_string(),
+            }
+        })?;
+        if time < self.first || time > self.last {
+            return Err(PreparedVisualFrameClosureError::Evaluation {
+                sequence_id: self.root_sequence_id,
+                frame: position.frame,
+                reason: "root sample is outside the admitted visual range".to_owned(),
+            });
+        }
+        prepare_visual_frame_closure_from_programs(
+            self.root_sequence_id(),
+            position,
+            resolution,
+            color,
+            child_canvas_policy,
+            |id| Ok(self.program(id).cloned()),
+            evaluate,
+        )
+    }
+
     /// Root Sequence whose requested range produced this closure.
     pub const fn root_sequence_id(&self) -> SequenceId {
         self.root_sequence_id
+    }
+
+    /// Inclusive root bounds on the supplied Evaluation Grid.
+    pub fn frame_bounds(
+        &self,
+        time_base: mondrian_core::Rational,
+    ) -> Result<std::ops::RangeInclusive<i64>, mondrian_core::TimelineTimeError> {
+        let frame_rate = mondrian_core::Rational::new(time_base.den, time_base.num);
+        let first = self.first.to_frame_position(frame_rate, mondrian_core::FrameRounding::Ceil)?;
+        let last = self.last.to_frame_position(frame_rate, mondrian_core::FrameRounding::Floor)?;
+        Ok(first.frame..=last.frame)
+    }
+
+    /// Merge the root schedule's occupied intervals on the evaluation grid.
+    /// Includes the selected sample even on an empty canvas. Windows are
+    /// conservative: exact frame preparation still resolves transition sides,
+    /// dynamic visibility and each nested placement's sampled child.
+    pub fn occupied_frame_windows(
+        &self,
+        selected: FramePosition,
+    ) -> Result<Vec<std::ops::RangeInclusive<i64>>, PreparedVisualRangeClosureError> {
+        use mondrian_core::FrameRounding;
+        let error = |reason| PreparedVisualRangeClosureError::Dependency {
+            sequence_id: self.root_sequence_id,
+            reason,
+        };
+        let grid = selected.time_base;
+        let rate = mondrian_core::Rational::new(grid.den, grid.num);
+        let frame_bounds = self.frame_bounds(grid).map_err(|err| error(err.to_string()))?;
+        if !frame_bounds.contains(&selected.frame) {
+            return Err(error(
+                "selected sample is outside the prepared visual range".to_owned(),
+            ));
+        }
+        let mut windows = vec![(selected.frame, selected.frame)];
+        let root = self.program(self.root_sequence_id).expect("frozen root Program");
+        for (first, last) in root
+            .occupied_visual_windows(self.first, self.last)
+            .map_err(|err| error(err.to_string()))?
+        {
+            let first = first
+                .to_frame_position(rate, FrameRounding::Ceil)
+                .map_err(|err| error(err.to_string()))?
+                .frame;
+            let last = last
+                .to_frame_position(rate, FrameRounding::Floor)
+                .map_err(|err| error(err.to_string()))?
+                .frame;
+            if first <= last {
+                windows.push((first, last));
+            }
+        }
+        windows.sort_unstable();
+        let mut merged: Vec<std::ops::RangeInclusive<i64>> = Vec::with_capacity(windows.len());
+        for (first, last) in windows {
+            if let Some(previous) = merged.last_mut()
+                && first <= previous.end().saturating_add(1)
+            {
+                *previous = *previous.start()..=last.max(*previous.end());
+                continue;
+            }
+            merged.push(first..=last);
+        }
+        Ok(merged)
     }
 
     /// Exact Effect-definition registry revision shared by every Program.
@@ -430,6 +543,7 @@ where
     Prepare: FnMut(&Sequence) -> Result<PreparedVisualProgramBinding, String>,
 {
     let sequence_index = sequence_index(root_sequence, sequences)?;
+    let (first, last) = visual_range_bounds(root_sequence, root_range)?;
     let mut builder = PreparedVisualRangeClosureBuilder {
         sequence_index,
         programs,
@@ -460,6 +574,8 @@ where
     }
     Ok(PreparedVisualRangeClosure {
         root_sequence_id: root_sequence.id,
+        first,
+        last,
         effect_registry_revision,
         sequence_ids: selected_sequence_ids,
         programs: selected_programs,
@@ -743,6 +859,34 @@ mod tests {
     }
 
     #[test]
+    fn occupied_windows_keep_nested_placements_and_selected_blank_on_the_root_grid() {
+        let mut root = Sequence::new("sparse root");
+        let mut child = Sequence::new("offset child");
+        let rate = root.time_base();
+        let t = |frame| tt(frame, rate);
+        child.video_tracks[0]
+            .add_clip(Clip::new_solid_color(AssetId::new(), Color::BLACK, t(0), t(8)).unwrap())
+            .unwrap();
+        root.video_tracks[0]
+            .add_clip(Clip::new_nested_sequence(child.id, t(36_000), t(4), None).unwrap())
+            .unwrap();
+        let mut disabled =
+            Clip::new_solid_color(AssetId::new(), Color::BLACK, t(100), t(400)).unwrap();
+        disabled.is_disabled = true;
+        root.video_tracks[0].add_clip(disabled).unwrap();
+        let range = stable_range_closure(
+            &root,
+            &[child],
+            PreparedVisualNestedRange::Bounded { first: t(0), last: t(50_000) },
+        );
+        assert_eq!(
+            range.occupied_frame_windows(FramePosition::new(200, rate)).unwrap(),
+            [200..=200, 36_000..=36_004]
+        );
+        assert!(range.occupied_frame_windows(FramePosition::new(50_001, rate)).is_err());
+    }
+
+    #[test]
     fn range_closure_collects_only_selected_nested_media_and_programs() {
         let mut child = Sequence::new("child");
         child.video_tracks.clear();
@@ -806,6 +950,71 @@ mod tests {
                 style: BasicTitleFontStyle::Normal,
             }])
         );
+
+        let mut scratch = crate::TimelineCompositeScratch::default();
+        let resolution = root.settings.resolution;
+        let color = root
+            .settings
+            .root_program_color_context(&mondrian_core::ProjectColorEnvironment::default())
+            .unwrap();
+        let prepared = closure
+            .prepare_frame(
+                FramePosition::new(6, rate),
+                resolution,
+                color,
+                PreparedVisualChildCanvasPolicy::Authored,
+                |program, position, resolution, _, _| {
+                    assert!(Arc::ptr_eq(
+                        program,
+                        closure.program(program.sequence_id()).unwrap()
+                    ));
+                    let extent = mondrian_effects::EffectFrameExtent::new(
+                        resolution.width,
+                        resolution.height,
+                    );
+                    scratch
+                        .prepare_timeline_frame_execution(
+                            program,
+                            crate::TimelineFrameExecutionRequest::new(
+                                crate::TimelineEvaluationRequest::export(position),
+                                1,
+                                mondrian_effects::EffectExecutionContinuity::Discontinuous,
+                                extent,
+                                extent.full_frame_roi(),
+                                mondrian_core::ExecutionCancellationToken::new(),
+                            ),
+                        )
+                        .map(|frame| PreparedVisualFrameEvaluation::new(frame, ()))
+                        .map_err(|error| error.to_string())
+                },
+            )
+            .unwrap();
+        let [root_node, child_node] = prepared.nodes() else {
+            panic!("expected the root and its selected child");
+        };
+        assert_eq!(root_node.sequence_id(), root.id);
+        assert_eq!(child_node.sequence_id(), child.id);
+        assert_eq!(child_node.frame(), 6);
+        assert!(
+            child_node.evaluation().plan().elements.iter().any(|element| matches!(
+                element,
+                crate::TimelineRenderPlanElement::Media(media) if media.asset_id == selected_asset
+            ))
+        );
+
+        let error = closure
+            .prepare_frame::<()>(
+                FramePosition::new(40, rate),
+                resolution,
+                root_node.color_context().clone(),
+                PreparedVisualChildCanvasPolicy::Authored,
+                |_, _, _, _, _| panic!("outside-range sample entered the evaluator"),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            PreparedVisualFrameClosureError::Evaluation { frame: 40, .. }
+        ));
     }
 
     #[test]

@@ -502,6 +502,11 @@ pub struct Clip {
     /// 效果链（实例级，属性路径已按 effect id 做命名空间隔离）
     #[serde(default)]
     pub effects: AuthoringList<EffectNode>,
+    /// Explicit named image edges for selected Effect occurrences. A missing row
+    /// preserves the definition's fixed-input contract; a present empty row is
+    /// an authored zero-connection choice. EffectNode still owns parameters.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effect_image_inputs: AuthoringList<crate::EffectImageInputConnections>,
     /// 蒙版列表（按顺序叠加渲染）
     #[serde(default)]
     pub masks: AuthoringList<MaskComponent>,
@@ -509,7 +514,7 @@ pub struct Clip {
     /// Clip effect stack. The strong reference is validated by `Sequence`.
     #[serde(default)]
     pub grade: Option<mondrian_core::GradeDefinitionId>,
-    /// Optional Resolve-style grade group. A Clip belongs to at most one group;
+    /// Optional grade group. A Clip belongs to at most one group;
     /// the group contributes pre-Clip and post-Clip shared grade scopes.
     #[serde(default)]
     pub grade_group: Option<mondrian_core::GradeGroupId>,
@@ -543,6 +548,7 @@ impl AuthoringFootprint for Clip {
             source_time_map,
             transform,
             effects,
+            effect_image_inputs,
             masks,
             grade: _,
             grade_group: _,
@@ -556,6 +562,7 @@ impl AuthoringFootprint for Clip {
         collector.collect(source_time_map)?;
         collector.collect(transform)?;
         collector.collect(effects)?;
+        collector.collect(effect_image_inputs)?;
         collector.collect(masks)?;
         collector.collect(audio_components)?;
         collector.collect(label)
@@ -608,6 +615,7 @@ impl Clip {
             source_time_map: ClipSourceTimeMap::default(),
             transform: Transform2D::identity(),
             effects: AuthoringList::new(),
+            effect_image_inputs: AuthoringList::new(),
             masks: AuthoringList::new(),
             grade: None,
             grade_group: None,
@@ -816,9 +824,10 @@ impl Clip {
 
     /// Replace the complete canonical source-time mapping.
     ///
-    /// The replacement is checked against the current Clip duration before it
-    /// becomes author state.
+    /// Sampling ownership and the current Clip duration are checked before the
+    /// replacement becomes author state.
     pub fn replace_source_time_map(&mut self, source_time_map: ClipSourceTimeMap) -> Result<()> {
+        source_time_map.validate_boundary()?;
         source_time_map.map(self.duration)?;
         self.source_time_map = source_time_map;
         Ok(())
@@ -936,9 +945,21 @@ impl Clip {
         self.id = ClipId::new();
         self.content.fork_author_identities();
         self.transform.fork_author_identities();
+        let mut effect_ids = std::collections::HashMap::new();
+        let has_image_inputs = !self.effect_image_inputs.is_empty();
         for effect in &mut self.effects {
-            effect.id = EffectId::new();
-            effect.properties.fork_author_identities();
+            let old_id = effect.id;
+            effect.fork_author_identities();
+            if has_image_inputs {
+                effect_ids.insert(old_id, effect.id);
+            }
+        }
+        if has_image_inputs {
+            for row in &mut self.effect_image_inputs {
+                if let Some(id) = effect_ids.get(&row.effect_id) {
+                    row.effect_id = *id;
+                }
+            }
         }
         for mask in &mut self.masks {
             mask.id = MaskId::new();
@@ -1040,6 +1061,9 @@ impl Clip {
                 }
             })?;
         self.effects.remove(index);
+        if !self.effect_image_inputs.is_empty() {
+            self.effect_image_inputs.retain(|row| row.effect_id != effect_id);
+        }
         Ok(())
     }
 
@@ -1869,7 +1893,7 @@ mod tests {
         let clip = Clip::new(AssetId::new(), tt(0), tt(10)).expect("valid clip");
         let interpretation = clip.media_interpretation().expect("media interpretation");
         assert_eq!(interpretation.color_space_override, None);
-        assert_eq!(interpretation.alpha, AlphaInterpretation::Straight);
+        assert_eq!(interpretation.alpha, AlphaInterpretation::Auto);
     }
 
     #[test]
@@ -2025,6 +2049,24 @@ mod tests {
 
         assert_ne!(copied.id, original.id);
         assert_ne!(copied.effects[0].id, original.effects[0].id);
+        for (old_path, original_parameter) in original.effects[0].properties.iter() {
+            let parameter = original_parameter.descriptor.parameter_id();
+            let new_path = copied
+                .effect_parameter_address(copied.effects[0].id, parameter)
+                .expect("copied schema parameter");
+            assert_eq!(
+                mondrian_core::effect_data::parse_effect_id_from_property_path(&new_path),
+                Some(copied.effects[0].id),
+            );
+            let properties = &copied.effects[0].properties;
+            assert!(properties.property(old_path).is_none());
+            let copied_parameter = properties.property(&new_path).expect("new effect namespace");
+            assert_eq!(
+                copied_parameter.static_value(),
+                original_parameter.static_value()
+            );
+            assert_ne!(copied_parameter.track_id, original_parameter.track_id);
+        }
         assert_ne!(copied.masks[0].id, original.masks[0].id);
         assert_ne!(
             copied

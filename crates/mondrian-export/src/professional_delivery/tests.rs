@@ -222,7 +222,7 @@ fn package_build_reimport_and_digest_tamper_are_independently_verified() {
             metadata: ProfessionalDeliveryMetadata::default(),
             composition_id: CompositionPlaylistId::new(),
             packing_list_id: PackingListId::new(),
-            issued_at: chrono::Utc::now(),
+            issued_at: jiff::Timestamp::now(),
             document_ids: ProfessionalPackageDocumentIds::new(),
             picture: ProfessionalPackageTrack {
                 id: PackageAssetId::new(),
@@ -412,9 +412,7 @@ fn real_imf_rdd45_track_files_and_package_pass_photon_reimport() {
         metadata: ProfessionalDeliveryMetadata::default(),
         composition_id: CompositionPlaylistId::new(),
         packing_list_id: PackingListId::new(),
-        issued_at: chrono::DateTime::parse_from_rfc3339("2026-08-30T00:00:00Z")
-            .expect("issue date")
-            .with_timezone(&chrono::Utc),
+        issued_at: "2026-08-30T00:00:00Z".parse().expect("issue date"),
         document_ids: ProfessionalPackageDocumentIds::new(),
         picture: ProfessionalPackageTrack {
             id: picture_id,
@@ -536,9 +534,7 @@ fn real_smpte_dcp_tracks_and_package_pass_independent_verifier() {
         metadata: ProfessionalDeliveryMetadata::default(),
         composition_id: CompositionPlaylistId::new(),
         packing_list_id: PackingListId::new(),
-        issued_at: chrono::DateTime::parse_from_rfc3339("2026-08-30T00:00:00Z")
-            .expect("issue date")
-            .with_timezone(&chrono::Utc),
+        issued_at: "2026-08-30T00:00:00Z".parse().expect("issue date"),
         document_ids: ProfessionalPackageDocumentIds::new(),
         picture: ProfessionalPackageTrack {
             id: picture_id,

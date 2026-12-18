@@ -2,6 +2,7 @@
 use super::cuda_driver::{self as cu, CudaDriver};
 use super::direct_backend::{DirectNativeBufferSynchronization, DirectNativeYuvBuffer};
 use super::native_release::{DeferredNativeOwner, NativeReleaseOwner, ReleaseError};
+use crate::context::{VulkanOpaqueStorage, VulkanOpaqueStorageAllocator};
 use crate::{
     GpuNativeDecodedFrameImportError, GpuNativeDecodedFrameImportSupport,
     GpuNativeDecodedFrameTextureFormat,
@@ -12,7 +13,7 @@ use mondrian_media::{
     PreviewNativeDecodedFrameHandle,
 };
 use std::ffi::c_void;
-use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::IntoRawFd;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc,
@@ -76,70 +77,19 @@ impl CudaTransferLifecycle {
 pub(super) struct CudaPlaneAdapter {
     pub support: GpuNativeDecodedFrameImportSupport,
     driver: Arc<CudaDriver>,
-    raw: ash::Device,
-    memory_fd: ash::khr::external_memory_fd::Device,
-    semaphore_fd: ash::khr::external_semaphore_fd::Device,
-    memory_properties: vk::PhysicalDeviceMemoryProperties,
-    family: u32,
+    storage: Arc<VulkanOpaqueStorageAllocator>,
     uuid: [u8; 16],
-    dedicated: bool,
     lifecycle: Arc<CudaTransferLifecycle>,
     release: NativeReleaseOwner,
 }
 impl CudaPlaneAdapter {
     pub fn new(device: &wgpu::Device) -> Result<Self, GpuNativeDecodedFrameImportError> {
-        let hal = unsafe { device.as_hal::<wgpu::hal::api::Vulkan>() }
-            .ok_or_else(|| rejected("CUDA import requires Vulkan"))?;
-        let required = [
-            ash::khr::external_memory_fd::NAME,
-            ash::khr::external_semaphore_fd::NAME,
-        ];
-        if !required.iter().all(|name| hal.enabled_device_extensions().contains(name)) {
-            return Err(rejected(
-                "Vulkan device lacks CUDA external-memory/semaphore FD extensions",
-            ));
-        }
-        let instance = hal.shared_instance().raw_instance();
-        let physical = hal.raw_physical_device();
-        let mut id = vk::PhysicalDeviceIDProperties::default();
-        let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
-        unsafe { instance.get_physical_device_properties2(physical, &mut props) };
+        let storage = VulkanOpaqueStorageAllocator::new(device).map_err(rejected)?;
+        let capability = storage.capability();
         let driver = CudaDriver::load().map_err(rejected)?;
-        let ordinal = u16::try_from(driver.matching_ordinal(id.device_uuid).map_err(rejected)?)
-            .map_err(|_| rejected("CUDA ordinal exceeds the device-selector contract"))?;
-        let info = vk::PhysicalDeviceExternalBufferInfo::default()
-            .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
-            .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
-        let mut external = vk::ExternalBufferProperties::default();
-        unsafe {
-            instance.get_physical_device_external_buffer_properties(physical, &info, &mut external)
-        };
-        if !external
-            .external_memory_properties
-            .external_memory_features
-            .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
-        {
-            return Err(rejected(
-                "Vulkan storage-buffer memory is not exportable as OPAQUE_FD",
-            ));
-        }
-        let sem_info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
-            .handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
-        let mut sem_props = vk::ExternalSemaphoreProperties::default();
-        unsafe {
-            instance.get_physical_device_external_semaphore_properties(
-                physical,
-                &sem_info,
-                &mut sem_props,
-            )
-        };
-        if !sem_props
-            .external_semaphore_features
-            .contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE)
-        {
-            return Err(rejected("Vulkan semaphore cannot be exported to CUDA"));
-        }
-        let raw = hal.raw_device().clone();
+        let ordinal =
+            u16::try_from(driver.matching_ordinal(capability.device_uuid).map_err(rejected)?)
+                .map_err(|_| rejected("CUDA ordinal exceeds the device-selector contract"))?;
         Ok(Self {
             support: GpuNativeDecodedFrameImportSupport::ready_gpu_bridge_copy(
                 vec![DecodedGpuFrameHandleKind::CudaDeviceMemory],
@@ -152,17 +102,9 @@ impl CudaPlaneAdapter {
             .with_hardware_decode_device_selector(
                 mondrian_media::HwAccelDeviceSelector::CudaDeviceOrdinal(ordinal),
             ),
-            memory_fd: ash::khr::external_memory_fd::Device::new(instance, &raw),
-            semaphore_fd: ash::khr::external_semaphore_fd::Device::new(instance, &raw),
-            memory_properties: unsafe { instance.get_physical_device_memory_properties(physical) },
-            raw,
+            storage,
             driver,
-            family: hal.queue_family_index(),
-            uuid: id.device_uuid,
-            dedicated: external
-                .external_memory_properties
-                .external_memory_features
-                .contains(vk::ExternalMemoryFeatureFlags::DEDICATED_ONLY),
+            uuid: capability.device_uuid,
             lifecycle: Arc::new(CudaTransferLifecycle::default()),
             release: NativeReleaseOwner::new().map_err(rejected)?,
         })
@@ -216,11 +158,9 @@ impl CudaPlaneAdapter {
         };
         let (row, offset, capacity) = cuda_buffer_layout(view.width, view.height, component)
             .ok_or_else(|| rejected("CUDA buffer extent overflow"))?;
-        if capacity > device.limits().max_storage_buffer_binding_size
-            || capacity > device.limits().max_buffer_size
-        {
+        if !self.storage.is_device(device) {
             return Err(rejected(
-                "CUDA buffer exceeds the active renderer's storage limits",
+                "CUDA bridge belongs to a different logical Vulkan device",
             ));
         }
         let release = self.release.admit().map_err(|error| match error {
@@ -231,8 +171,7 @@ impl CudaPlaneAdapter {
         })?;
         self.lifecycle.admit()?;
         let mut owner = release.retain(TransferAllocation {
-            device: device.clone(),
-            raw: self.raw.clone(),
+            storage: None,
             driver: Arc::clone(&self.driver),
             context: view.context,
             stream: std::ptr::null_mut(),
@@ -240,62 +179,27 @@ impl CudaPlaneAdapter {
             cuda_memory: std::ptr::null_mut(),
             cuda_semaphore: std::ptr::null_mut(),
             mapped: 0,
-            buffer: vk::Buffer::null(),
-            memory: vk::DeviceMemory::null(),
-            semaphore: vk::Semaphore::null(),
             source: Some(native.handle.clone()),
             lifecycle: Arc::clone(&self.lifecycle),
         });
-        let mut external = vk::ExternalMemoryBufferCreateInfo::default()
-            .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
-        let info = vk::BufferCreateInfo::default()
-            .size(capacity)
-            .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE)
-            .push_next(&mut external);
-        owner.buffer = unsafe { self.raw.create_buffer(&info, None) }.map_err(rejected)?;
-        let requirements = unsafe { self.raw.get_buffer_memory_requirements(owner.buffer) };
-        if requirements.size > capacity {
-            return Err(rejected(
-                "native buffer allocation exceeds its admitted byte capacity",
-            ));
-        }
-        let memory_type = (0..self.memory_properties.memory_type_count)
-            .find(|index| {
-                requirements.memory_type_bits & (1 << index) != 0
-                    && self.memory_properties.memory_types[*index as usize]
-                        .property_flags
-                        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
-            })
-            .ok_or_else(|| rejected("no device-local CUDA bridge memory type"))?;
-        let mut export = vk::ExportMemoryAllocateInfo::default()
-            .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
-        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().buffer(owner.buffer);
-        let mut allocate = vk::MemoryAllocateInfo::default()
-            .allocation_size(capacity)
-            .memory_type_index(memory_type)
-            .push_next(&mut export);
-        if self.dedicated {
-            allocate = allocate.push_next(&mut dedicated);
-        }
-        owner.memory = unsafe { self.raw.allocate_memory(&allocate, None) }.map_err(rejected)?;
-        unsafe { self.raw.bind_buffer_memory(owner.buffer, owner.memory, 0) }.map_err(rejected)?;
-        let fd = unsafe {
-            self.memory_fd.get_memory_fd(
-                &vk::MemoryGetFdInfoKHR::default()
-                    .memory(owner.memory)
-                    .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD),
-            )
-        }
-        .map_err(rejected)?;
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         let guard = unsafe { self.driver.enter(view.context) }.map_err(rejected)?;
         self.driver.require_current_uuid(self.uuid).map_err(rejected)?;
+        owner.storage = Some(
+            self.storage
+                .plan(capacity)
+                .map_err(rejected)?
+                .allocate(capacity)
+                .map_err(rejected)?,
+        );
+        let allocation_bytes = owner.storage().allocation_bytes();
+        let dedicated = owner.storage().dedicated();
+        // SAFETY: the exact-device TransferAllocation owns the storage through both Vulkan and CUDA use.
+        let (fd, semaphore_fd) = unsafe { owner.storage().export_handles() }.map_err(rejected)?;
         let descriptor = cu::MemoryHandle {
             kind: 1,
             handle: cu::ExternalHandle { fd: std::os::fd::AsRawFd::as_raw_fd(&fd) },
-            size: capacity,
-            flags: u32::from(self.dedicated),
+            size: allocation_bytes,
+            flags: u32::from(dedicated),
             reserved: [0; 16],
         };
         cu::acquire(
@@ -323,27 +227,9 @@ impl CudaPlaneAdapter {
             },
         )
         .map_err(rejected)?;
-        let mut export_sem = vk::ExportSemaphoreCreateInfo::default()
-            .handle_types(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
-        owner.semaphore = unsafe {
-            self.raw.create_semaphore(
-                &vk::SemaphoreCreateInfo::default().push_next(&mut export_sem),
-                None,
-            )
-        }
-        .map_err(rejected)?;
-        let fd = unsafe {
-            self.semaphore_fd.get_semaphore_fd(
-                &vk::SemaphoreGetFdInfoKHR::default()
-                    .semaphore(owner.semaphore)
-                    .handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD),
-            )
-        }
-        .map_err(rejected)?;
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
         let descriptor = cu::SemaphoreHandle {
             kind: 1,
-            handle: cu::ExternalHandle { fd: std::os::fd::AsRawFd::as_raw_fd(&fd) },
+            handle: cu::ExternalHandle { fd: std::os::fd::AsRawFd::as_raw_fd(&semaphore_fd) },
             flags: 0,
             reserved: [0; 16],
         };
@@ -353,7 +239,7 @@ impl CudaPlaneAdapter {
             |output| unsafe { (self.driver.import_semaphore)(output, &descriptor) },
         )
         .map_err(rejected)?;
-        let _transferred_fd = fd.into_raw_fd();
+        let _transferred_fd = semaphore_fd.into_raw_fd();
         cu::acquire("cuStreamCreate", &mut owner.stream, |output| unsafe {
             (self.driver.stream_create)(output, 1)
         })
@@ -424,7 +310,7 @@ impl CudaPlaneAdapter {
         // semaphore wait; the callback consumes native handles after last GPU use.
         let hal_buffer = unsafe {
             wgpu::hal::vulkan::Buffer::from_raw_externally_owned(
-                owner.buffer,
+                owner.storage().buffer(),
                 native_buffer_drop_callback(retained),
             )
         };
@@ -443,7 +329,7 @@ impl CudaPlaneAdapter {
             buffer,
             row_pitch: row,
             chroma_offset: offset,
-            synchronization: Box::new(TransferSubmission { owner, family: self.family }),
+            synchronization: Box::new(TransferSubmission { owner }),
         })
     }
 }
@@ -451,8 +337,7 @@ impl CudaPlaneAdapter {
 type TransferOwner = DeferredNativeOwner<TransferAllocation>;
 
 struct TransferAllocation {
-    device: wgpu::Device,
-    raw: ash::Device,
+    storage: Option<VulkanOpaqueStorage>,
     driver: Arc<CudaDriver>,
     context: *mut c_void,
     stream: *mut c_void,
@@ -460,9 +345,6 @@ struct TransferAllocation {
     cuda_memory: *mut c_void,
     cuda_semaphore: *mut c_void,
     mapped: usize,
-    buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
-    semaphore: vk::Semaphore,
     source: Option<PreviewNativeDecodedFrameHandle>,
     lifecycle: Arc<CudaTransferLifecycle>,
 }
@@ -471,6 +353,12 @@ struct TransferAllocation {
 // work is stream-ordered and Vulkan use retains this owner through completion.
 unsafe impl Send for TransferAllocation {}
 unsafe impl Sync for TransferAllocation {}
+impl TransferAllocation {
+    fn storage(&self) -> &VulkanOpaqueStorage {
+        self.storage.as_ref().expect("CUDA bridge retains its Vulkan allocation")
+    }
+}
+
 impl Drop for TransferAllocation {
     fn drop(&mut self) {
         let mut failed = false;
@@ -521,22 +409,12 @@ impl Drop for TransferAllocation {
             // the remaining raw handles and their parent lifetimes; the sticky
             // owner count rejects a successful Renderer shutdown receipt. This
             // exceptional quarantine intentionally cannot be recycled or retried.
-            std::mem::forget(self.device.clone());
+            std::mem::forget(self.storage.take());
             std::mem::forget(Arc::clone(&self.driver));
             std::mem::forget(self.source.clone());
             return;
         }
-        unsafe {
-            if self.semaphore != vk::Semaphore::null() {
-                self.raw.destroy_semaphore(self.semaphore, None);
-            }
-            if self.buffer != vk::Buffer::null() {
-                self.raw.destroy_buffer(self.buffer, None);
-            }
-            if self.memory != vk::DeviceMemory::null() {
-                self.raw.free_memory(self.memory, None);
-            }
-        }
+        drop(self.storage.take());
         finish_successful_transfer(&self.lifecycle, &mut self.source);
     }
 }
@@ -563,81 +441,28 @@ fn run_cleanup_steps(
 
 struct TransferSubmission {
     owner: Arc<TransferOwner>,
-    family: u32,
 }
-impl TransferSubmission {
-    fn record_acquire(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-    ) -> Result<(), GpuNativeDecodedFrameImportError> {
-        // SAFETY: exclusive command-encoder borrow, exact device and private buffer.
-        unsafe {
-            encoder.as_hal_mut::<wgpu::hal::api::Vulkan, _, _>(|hal| {
-                let hal = hal.ok_or_else(|| rejected("CUDA bridge encoder is not Vulkan"))?;
-                let barrier = vk::BufferMemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::empty())
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
-                    .dst_queue_family_index(self.family)
-                    .buffer(self.owner.buffer)
-                    .offset(0)
-                    .size(vk::WHOLE_SIZE);
-                self.owner.raw.cmd_pipeline_barrier(
-                    hal.raw_handle(),
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[barrier],
-                    &[],
-                );
-                Ok(())
-            })
-        }
-    }
-}
+
 impl DirectNativeBufferSynchronization for TransferSubmission {
     fn submit(
         &self,
-        device: &wgpu::Device,
+        _device: &wgpu::Device,
         queue: &wgpu::Queue,
         command: wgpu::CommandBuffer,
     ) -> Result<(), GpuNativeDecodedFrameImportError> {
-        let mut acquire = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("mondrian.cuda-native-acquire"),
-        });
-        self.record_acquire(&mut acquire)?;
-        let acquire = acquire.finish();
-        let hal = unsafe { queue.as_hal::<wgpu::hal::api::Vulkan>() }
-            .ok_or_else(|| rejected("CUDA bridge queue is not Vulkan"))?;
-        hal.add_wait_semaphore(
-            self.owner.semaphore,
-            None,
-            vk::PipelineStageFlags::TOP_OF_PIPE,
-        );
-        drop(hal);
-        let _pending = PendingWait {
-            queue: queue.clone(),
-            owner: Arc::clone(&self.owner),
-        };
-        queue.submit([acquire, command]);
-        Ok(())
-    }
-}
-struct PendingWait {
-    queue: wgpu::Queue,
-    owner: Arc<TransferOwner>,
-}
-impl Drop for PendingWait {
-    fn drop(&mut self) {
-        let removed = unsafe { self.queue.as_hal::<wgpu::hal::api::Vulkan>() }
-            .is_some_and(|hal| hal.remove_wait_semaphore(self.owner.semaphore));
-        if !removed {
-            // Another concurrent submit may have consumed the wait. Preserve its
-            // semaphore owner until actual queue completion, including unwind.
-            let owner = Arc::clone(&self.owner);
-            self.queue.on_submitted_work_done(move || drop(owner));
+        // SAFETY: this transfer enters the graph after CUDA has queued the
+        // signal of this exact semaphore. Its owner retains the foreign
+        // writes and allocation through the rendering submission.
+        unsafe {
+            self.owner.storage().submit_shader_acquire(
+                queue,
+                Arc::clone(&self.owner),
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                || command,
+            )
         }
+        .map(|_| ())
+        .map_err(rejected)
     }
 }
 

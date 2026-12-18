@@ -194,6 +194,11 @@ pub(crate) enum EvaluationUnavailableReason {
 /// evaluation working set must stay tiny so these handles never become an
 /// invisible decoded-frame cache.
 pub(crate) struct ResolvedFrameEvaluation {
+    /// The original frozen source recipe, without pixels or attempt authority.
+    /// A consumer rebinds only its dispatch policy when scheduling late inputs.
+    pub(crate) processor_sources:
+        Option<crate::app::preview_processor_sources::PreviewProcessorSourceWork>,
+    pub(crate) working: Option<crate::app::preview_frame_store::PreviewOwnedWorkingFrame>,
     /// Complete CPU closure estimate retained for actual CPU backend admission.
     pub(crate) cpu_materialization_active_bytes: u64,
     pub(crate) key: FrameEvaluationKey,
@@ -202,10 +207,21 @@ pub(crate) struct ResolvedFrameEvaluation {
     pub(crate) color_context: ProgramColorContext,
     pub(crate) resolved_quality: ResolvedFrameQuality,
     pub(crate) reuse_policy: EvaluationReusePolicy,
+    pub(crate) approximation: crate::app::preview_timeline_execution::PreviewEffectApproximation,
     pub(crate) dependencies: Arc<[EvaluationDependency]>,
     /// Persistent post-composite cache identity, only for reusable enabled plans.
     pub(crate) render_cache_identity: Option<TimelineRenderCacheIdentity>,
     pub(crate) sampling: mondrian_core::ImageSampling,
+}
+
+impl ResolvedFrameEvaluation {
+    pub(crate) fn presentation_quality(&self) -> mondrian_playback::FramePresentationQuality {
+        if self.approximation.is_interactive() {
+            mondrian_playback::FramePresentationQuality::Degraded
+        } else {
+            crate::app::preview_viewer_plan::resolved_preview_presentation_quality(&self.elements)
+        }
+    }
 }
 
 /// Spatial quality of the resolved evaluation itself.
@@ -329,9 +345,10 @@ impl EvaluationWorkingSet {
             .retain(|entry| entry.evaluation.reuse_policy == EvaluationReusePolicy::Reusable);
     }
 
-    /// Retire scheduling-owned media leases while preserving resource-free semantics.
-    pub(crate) fn retire_media_work(&mut self) {
-        self.retire_producer_waits();
+    /// Transport and device retirement discard generation-bound results and
+    /// release decoder leases. Exact resource-free evaluations remain reusable.
+    pub(crate) fn retire_transport_work(&mut self) {
+        self.retire_generation_work();
         self.entries
             .retain(|entry| !entry.evaluation.elements.iter().any(element_retains_media_residency));
     }
@@ -377,10 +394,7 @@ impl EvaluationWorkingSet {
                 CompletedEvaluationProof {
                     key: entry.key,
                     output_key: entry.evaluation.output_key.clone(),
-                    presentation_quality:
-                        crate::app::preview_viewer_plan::resolved_preview_presentation_quality(
-                            &entry.evaluation.elements,
-                        ),
+                    presentation_quality: entry.evaluation.presentation_quality(),
                     dependencies: Arc::clone(&entry.evaluation.dependencies),
                 }
             });
@@ -455,7 +469,18 @@ impl EvaluationWorkingSet {
         if priority == MediaPreviewRequestPriority::Current
             && self.waiting[index].priority == MediaPreviewRequestPriority::Prefetch
         {
-            self.waiting.remove(index);
+            // Re-admit a media producer at Current priority, but keep an
+            // ordered Render that already owns the native cursor. The
+            // resolver polls it under the new current picture's authority.
+            if self.waiting[index]
+                .preparation
+                .as_ref()
+                .is_some_and(|prepared| prepared.executing_ordered_render())
+            {
+                self.waiting[index].priority = priority;
+            } else {
+                self.waiting.remove(index);
+            }
             return None;
         }
         if !self.waiting[index].memoized {
@@ -672,6 +697,7 @@ fn element_retains_media_residency(element: &ResolvedPreviewElement) -> bool {
             .any(|input| matches!(input.as_ref(), ResolvedPreviewTransitionInput::Media { frame, .. } if frame.retains_media_residency())),
         ResolvedPreviewElement::SolidColor(_)
         | ResolvedPreviewElement::HeterogeneousSolidColor { .. }
+        | ResolvedPreviewElement::RegisteredTransition { .. }
         | ResolvedPreviewElement::Adjustment(_) => false,
     }
 }
@@ -685,6 +711,7 @@ fn element_pins_decoder_resource(element: &ResolvedPreviewElement) -> bool {
         }
         ResolvedPreviewElement::SolidColor(_)
         | ResolvedPreviewElement::HeterogeneousSolidColor { .. }
+        | ResolvedPreviewElement::RegisteredTransition { .. }
         | ResolvedPreviewElement::Adjustment(_) => false,
     }
 }

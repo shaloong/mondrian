@@ -10,8 +10,8 @@ pub use alpha_contract::{
     ColorFrameAlphaFormats, EffectAlphaConsumer, EffectAlphaContract, EffectAlphaOutputContract,
 };
 pub use float_frame::{
-    blend_float_frames_controlled, blend_float_frames_in_place, convert_alpha_sample,
-    materialize_finite_coverage_controlled, materialize_straight_coverage,
+    blend_float_frames_controlled, blend_float_frames_in_place, blend_float_samples_controlled,
+    convert_alpha_sample, materialize_finite_coverage_controlled, materialize_straight_coverage,
     mix_float_frames_controlled, normal_over_output_alpha, over_float_sample,
     validate_float32_frame_storage, EffectAlphaConversionFailure, EffectFloatFrame,
     EffectFloatFrameError, EffectFloatFrameView,
@@ -34,23 +34,40 @@ pub mod graph;
 pub mod hdr_grading;
 pub mod heterogeneous_execution;
 pub mod hsl;
+mod image_support;
 pub mod lut;
 pub mod mask;
 pub mod mask_raster;
 pub mod prepared;
 pub mod primary_grade;
 mod processor_feedback;
+pub use image_support::{EffectImageSupport, EffectImageSupportError};
+mod processor_image_layout;
 mod processor_question;
 pub use processor_feedback::*;
+pub use processor_image_layout::{
+    EffectFloatImage, EffectFloatImageInput, EffectFloatImageLayout, EffectFloatImageOutput,
+    EffectFloatImageRegion, EffectFloatImageView,
+};
 mod processor_residency;
+mod sequential_render;
 pub use processor_residency::{
     EffectFloatProcessorFactory, EffectFloatProcessorInputRole, EffectFloatProcessorInstance,
     EffectFloatProcessorPreparation, EffectFloatProcessorSizing, EffectFloatProcessorStorage,
     EffectImageScaleRequirement, EffectProcessorControl, EffectProcessorHostResourceRefusal,
-    EffectProcessorHostResourceRefusalReceipt, EffectProcessorInputRequest,
-    EffectProcessorInputService, EffectProcessorInvocationError, EffectProcessorResources,
-    EffectProcessorRetention, EffectProcessorStopReason, EffectProcessorTransientMemoryRefusal,
-    PreparedEffectProcessorInput,
+    EffectProcessorHostResourceRefusalReceipt, EffectProcessorInputClock,
+    EffectProcessorInputImage, EffectProcessorInputPreparation,
+    EffectProcessorInputPreparationContext, EffectProcessorInputPreparationWork,
+    EffectProcessorInputRegion, EffectProcessorInputRequest, EffectProcessorInputService,
+    EffectProcessorInputSupport, EffectProcessorInputWork, EffectProcessorInvocationError,
+    EffectProcessorNamedInputBinding, EffectProcessorOccurrenceId, EffectProcessorOccurrenceKind,
+    EffectProcessorResources, EffectProcessorRetention, EffectProcessorSharedInput,
+    EffectProcessorStopReason, EffectProcessorTransientMemoryRefusal, PreparedEffectProcessorInput,
+    ResolvedEffectProcessorInput,
+};
+pub use sequential_render::{
+    EffectSequentialFrameRange, EffectSequentialRender, EffectSequentialRenderError,
+    EffectSequentialRenderPreflight, EffectSequentialRenderScope,
 };
 pub mod qualifier;
 pub mod temporal_execution;
@@ -68,15 +85,21 @@ pub use color_curves::{
 pub use coverage::{has_positive_coverage, mix_straight_rgba, straight_rgba_from_premultiplied};
 pub use effect::{
     build_effect_render_graph, compile_clip_effect_graph, effect_category_tree, effect_definition,
-    effect_display_name, effect_library_types, effect_registry_revision, instantiate_effect_node,
-    instantiate_effect_node_with_project_geometry, register_effect_definition,
-    CustomEffectProcessorBinding, EffectCacheKeyBuilder, EffectCachePolicy, EffectCategoryNode,
-    EffectColorDomain, EffectColorDomainContract, EffectDefinition, EffectDefinitionError,
-    EffectEvalContext, EffectFrameContext, EffectFrameContextError, EffectGraphBuildError,
-    EffectGraphBuilder, EffectGraphPreparer, EffectInstantiationError, EffectNode, EffectNodeExt,
-    EffectPreparationContext, EffectProjectGeometry, EffectProjectGeometryError, EffectRenderOp,
-    EffectRenderParamsBuilder, EffectRenderPlan, EffectResourceDependency, EffectResourceRecovery,
-    EffectType, PreparedEffectEvaluator, PreparedLut3D,
+    effect_definition_by_key, effect_display_name, effect_library_types, effect_registry_revision,
+    instantiate_effect_node, instantiate_effect_node_with_project_geometry,
+    instantiate_video_transition_definition, prepare_video_transition_evaluator,
+    register_effect_definition, register_effect_definition_if_absent,
+    video_transition_library_definitions, CustomEffectProcessorBinding, EffectCacheKeyBuilder,
+    EffectCachePolicy, EffectCategoryNode, EffectColorDomain, EffectColorDomainContract,
+    EffectDefinition, EffectDefinitionError, EffectEvalContext, EffectFrameContext,
+    EffectFrameContextError, EffectGraphBuildError, EffectGraphBuilder, EffectGraphPreparer,
+    EffectImageInputDeclaration, EffectImageInputFactoryPreparer, EffectImageInputNominalRange,
+    EffectImageInputPort, EffectImageInputRenderParamsBuilder, EffectInstantiationError,
+    EffectNode, EffectNodeExt, EffectPreparationContext, EffectProjectGeometry,
+    EffectProjectGeometryError, EffectRenderOp, EffectRenderParamsBuilder, EffectRenderPlan,
+    EffectResourceDependency, EffectResourceRecovery, EffectTransitionEvalContext,
+    EffectTransitionRenderParamsBuilder, EffectType, PreparedEffectEvaluator,
+    PreparedEffectImageInputs, PreparedLut3D, PreparedVideoTransitionEvaluator,
 };
 pub use execution::{
     apply_compiled_effect_graph, apply_compiled_effect_graph_pass,
@@ -87,8 +110,9 @@ pub use execution::{
     compiled_effect_graph_has_resolvable_rgba_f32_domain,
     compiled_effect_graph_has_rgba_f32_execution_shape, compiled_effect_graph_supports_rgba_f32,
     compiled_effect_graph_supports_rgba_f32_with_domain_processor,
-    CustomEffectFloatRenderProcessor, CustomEffectRenderProcessor, EffectDomainProcessorCacheKey,
-    EffectExecutionError, EffectFloatExecutionError, EffectFloatUnsupportedReason,
+    CustomEffectFloatRenderProcessor, CustomEffectRenderProcessor, EffectDomainProcessor,
+    EffectDomainProcessorCacheKey, EffectExecutionError, EffectFloatExecutionError,
+    EffectFloatUnsupportedReason,
 };
 pub use execution_contract::{
     EffectDeterminism, EffectExecutionAdmissionError, EffectExecutionContract,
@@ -135,12 +159,13 @@ pub use hdr_grading::{
 };
 pub use heterogeneous_execution::{
     plan_effect_graph_value_execution, CompiledEffectValueExecutionPlan,
-    EffectAlphaMaterializationAdmission, EffectCompletionToken, EffectGraphExecutionBudget,
-    EffectGraphExecutionBudgetKind, EffectGraphExecutionPlanError, EffectGraphExecutionRequest,
-    EffectGraphExecutionStep, EffectMaterializationId, EffectPlannedAlpha,
-    EffectPlannedValueFormat, EffectValueFormat, EffectValueMaterialization, EffectValueResidency,
-    HeterogeneousCpuCompletionEvidence, HeterogeneousCpuExecutionStopReason,
-    HeterogeneousCpuTransferEvidence, HeterogeneousEffectShapeIdentity,
+    EffectAlphaMaterializationAdmission, EffectCompletionToken, EffectGpuFrameDevice,
+    EffectGpuFrontierFrame, EffectGpuFrontierOutput, EffectGpuFrontierRequest,
+    EffectGraphExecutionBudget, EffectGraphExecutionBudgetKind, EffectGraphExecutionPlanError,
+    EffectGraphExecutionRequest, EffectGraphExecutionStep, EffectMaterializationId,
+    EffectPlannedAlpha, EffectPlannedValueFormat, EffectValueFormat, EffectValueMaterialization,
+    EffectValueResidency, HeterogeneousCpuCompletionEvidence, HeterogeneousCpuExecutionStopReason,
+    HeterogeneousCpuTransferEvidence, HeterogeneousEffectShapeIdentity, HeterogeneousFrontierFrame,
     PreparedHeterogeneousCpuCompletion, PreparedHeterogeneousEffectWork,
     PreparedHeterogeneousEffectWorkError, PreparedHeterogeneousGpuDispatch,
     PreparedHeterogeneousGpuStep, PreparedHeterogeneousGpuSuffix,

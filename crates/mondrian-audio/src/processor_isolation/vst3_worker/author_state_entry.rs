@@ -133,17 +133,14 @@ impl Vst3Worker {
                 .checked_add(accepted.capacity())
                 .ok_or_else(|| invalid("native staged author-state owner extent overflow"))?;
             profile
-                .admit_observed_lane_owners(
-                    profile.owning_layouts(),
-                    crate::NativeWorkerControlOverlapLayout {
-                        decoded_input: crate::NativeHostBufferLayout { bytes: 0, alignment: 1 },
-                        reply_storage: crate::NativeHostBufferLayout { bytes: 0, alignment: 1 },
-                        staged_seed: crate::NativeHostBufferLayout {
-                            bytes: staged_bytes,
-                            alignment: 1,
-                        },
+                .admit_control_overlap(crate::NativeWorkerControlOverlapLayout {
+                    decoded_input: crate::NativeHostBufferLayout { bytes: 0, alignment: 1 },
+                    reply_storage: crate::NativeHostBufferLayout { bytes: 0, alignment: 1 },
+                    staged_seed: crate::NativeHostBufferLayout {
+                        bytes: staged_bytes,
+                        alignment: 1,
                     },
-                )
+                })
                 .map_err(AudioProcessorHostError::from)?;
         } else {
             // This first state-entry adapter is qualified only with the actual

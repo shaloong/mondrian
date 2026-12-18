@@ -203,6 +203,9 @@ fn cpu_job_available_sources_never_substitute_current_media_for_missing_history(
 use mondrian_timeline::{Clip, Sequence, Track};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[path = "timeline_processor_input_tests/scoped_composite.rs"]
+mod scoped_composite;
+
 #[test]
 fn borrowed_clip_service_uses_original_attempt_grid_and_admits_before_source_materialization() {
     use mondrian_effects::{
@@ -277,6 +280,7 @@ fn borrowed_clip_service_uses_original_attempt_grid_and_admits_before_source_mat
     let request = EffectProcessorInputRequest {
         time: TimelineTime::new(-1, 48).unwrap(),
         frame_extent: extent,
+        region: mondrian_effects::EffectProcessorInputRegion::FullFrame,
         format: mondrian_effects::EffectValueFormat::new(
             mondrian_effects::EffectWorkingPrecision::Float32,
             mondrian_effects::EffectColorDomain::SceneLinearRgb,
@@ -293,26 +297,178 @@ fn borrowed_clip_service_uses_original_attempt_grid_and_admits_before_source_mat
             &mut EffectProcessorControl::uncancelled(),
         )
         .unwrap();
+    let mondrian_effects::PreparedEffectProcessorInput::Temporal { execution, origin, .. } =
+        prepared
+    else {
+        panic!("Clip temporal input must retain its bounded program");
+    };
     assert_eq!(
-        prepared.execution.request().output_frame_seed(),
+        execution.request().output_frame_seed(),
         95,
         "original doubled field grid, not base-frame hash"
     );
-    assert_eq!(prepared.execution.request().generation(), 89);
+    assert_eq!(execution.request().generation(), 89);
     assert_eq!(
-        prepared.execution.request().continuity(),
+        execution.request().continuity(),
         EffectExecutionContinuity::Discontinuous
     );
-    assert_eq!(
-        prepared.execution.request().cancellation().deadline(),
-        Some(earlier)
-    );
-    assert_eq!(prepared.execution.request().sampling(), sampling);
-    assert_eq!(prepared.execution.request().frame_extent(), extent);
-    assert_eq!(prepared.origin, [0, 0]);
+    assert_eq!(execution.request().cancellation().deadline(), Some(earlier));
+    assert_eq!(execution.request().sampling(), sampling);
+    assert_eq!(execution.request().frame_extent(), extent);
+    assert_eq!(origin, [0, 0]);
     assert_eq!(calls.get(), 1);
     cancellation.cancel();
-    assert!(prepared.execution.request().cancellation().is_canceled());
+    assert!(execution.request().cancellation().is_canceled());
+}
+
+#[test]
+fn borrowed_clip_service_materializes_only_requested_pixels_on_the_original_graph() {
+    use mondrian_effects::{
+        EffectProcessorControl, EffectProcessorInputRegion, EffectProcessorInputRequest,
+        EffectProcessorInputService,
+    };
+    use std::{
+        cell::Cell,
+        time::{Duration, Instant},
+    };
+    let (mut sequence, _) = processor_input_scene(ClipContent::Media {
+        asset_id: AssetId::new(),
+        interpretation: Default::default(),
+    });
+    let extent = EffectFrameExtent::new(8, 5);
+    sequence.settings.resolution = mondrian_core::Resolution { width: 8, height: 5 };
+    let program = PreparedVisualProgram::prepare(&sequence).unwrap();
+    let plan = input_scene_plan(&program);
+    let (placement, graph, _) = input_scene_binding(&plan);
+    let owner = TimelineFrameExecutionRequest::new(
+        crate::TimelineEvaluationRequest::export(FramePosition::new(48, Rational::new(1, 24))),
+        89,
+        EffectExecutionContinuity::Continuous,
+        extent,
+        extent.full_frame_roi(),
+        ExecutionCancellationToken::new(),
+    );
+    let sampling = mondrian_core::ImageSampling::new(
+        mondrian_core::SampleAspectRatio::new(3, 2).unwrap(),
+        [Rational::new(1, 2), Rational::new(3, 4)],
+    )
+    .unwrap();
+    let time = TimelineTime::new(-1, 48).unwrap();
+    let past = time.checked_sub(TimelineTime::new(1, 8).unwrap()).unwrap();
+    for (region, expected) in [
+        (
+            EffectProcessorInputRegion::FullFrame,
+            EffectPixelRoi::new(0, 0, 8, 5),
+        ),
+        (
+            EffectProcessorInputRegion::PixelBounds { min: [2, 1], max: [5, 3] },
+            EffectPixelRoi::new(2, 1, 3, 2),
+        ),
+        (
+            EffectProcessorInputRegion::PixelBounds { min: [-2, 1], max: [3, 4] },
+            EffectPixelRoi::new(0, 1, 3, 3),
+        ),
+        (
+            EffectProcessorInputRegion::PixelBounds { min: [9, 1], max: [11, 3] },
+            EffectPixelRoi::new(8, 1, 0, 2),
+        ),
+    ] {
+        let granted = Cell::new(0);
+        let expected_bytes = expected.width() as usize * expected.height() as usize * 16 * 2;
+        let mut resolve = |batch: &TimelineTemporalDemandBatch,
+                           _: &mut dyn FnMut(usize) -> Result<(), EffectTemporalExecutionError>,
+                           control: &mut EffectProcessorControl<'_>| {
+            control.check().map_err(|_| EffectTemporalExecutionError::Canceled)?;
+            assert_eq!(batch.effect_demands().coverage_bytes(), expected_bytes);
+            assert_eq!(
+                granted.get(),
+                expected_bytes,
+                "admitted before constructing source pixels"
+            );
+            let tiles = batch
+                .source_demands()
+                .iter()
+                .map(|demand| {
+                    let r = demand.effect_request;
+                    assert_eq!(r.input_roi().region(), expected);
+                    assert!(r.time() == time || r.time() == past);
+                    let mut pixels = Vec::new();
+                    for y in expected.y()..expected.y() + expected.height() {
+                        for x in expected.x()..expected.x() + expected.width() {
+                            pixels.push(if r.time() == past {
+                                [x as f32 + 4.0, y as f32 + 8.0, 0.0, 1.0]
+                            } else {
+                                [x as f32, y as f32, 8.0, 1.0]
+                            });
+                        }
+                    }
+                    (
+                        r,
+                        EffectFrameTileF32::new(r.time(), extent, sampling, expected, 0, pixels)
+                            .unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            Ok(PreparedTemporalFrameSet::prepare(
+                EffectTemporalSourceIdentity::from_complete_semantic_fingerprint([91; 32]),
+                batch.effect_demands().clone(),
+                tiles,
+            )
+            .unwrap())
+        };
+        let mut service = program.clip_processor_inputs(placement, &owner, &mut resolve).unwrap();
+        let mut admit = |bytes| {
+            granted.set(bytes);
+            Ok(())
+        };
+        let prepared = service
+            .prepare_input(
+                &graph.stage_bindings()[1],
+                EffectProcessorInputRequest {
+                    time,
+                    frame_extent: extent,
+                    region,
+                    format: mondrian_effects::EffectValueFormat::new(
+                        mondrian_effects::EffectWorkingPrecision::Float32,
+                        mondrian_effects::EffectColorDomain::SceneLinearRgb,
+                        mondrian_core::ColorFrameAlpha::StraightCoverage,
+                    ),
+                    sampling,
+                    deadline: Instant::now() + Duration::from_secs(30),
+                },
+                &mut admit,
+                &mut EffectProcessorControl::uncancelled(),
+            )
+            .unwrap();
+        let mondrian_effects::PreparedEffectProcessorInput::Temporal {
+            execution,
+            mut frames,
+            origin,
+            support,
+        } = prepared
+        else {
+            panic!("Clip temporal input must retain its bounded program");
+        };
+        assert_eq!(
+            support,
+            mondrian_effects::EffectProcessorInputSupport::Raster
+        );
+        assert_eq!(execution.request().output_roi(), expected);
+        assert_eq!(execution.request().sampling(), sampling);
+        assert_eq!(origin, [0, 0]);
+        let mut session =
+            EffectExecutionSession::new(EffectExecutionSessionConfig::uncached(1024 * 1024));
+        let output = session.execute_prepared_temporal_f32(&execution, &mut frames).unwrap();
+        assert_eq!(output.tile().roi(), expected);
+        let mut oracle = Vec::new();
+        for y in expected.y()..expected.y() + expected.height() {
+            for x in expected.x()..expected.x() + expected.width() {
+                // Independent literal mix: 3/4 current + 1/4 previous.
+                oracle.push([x as f32 + 1.0, y as f32 + 2.0, 6.0, 1.0]);
+            }
+        }
+        assert_eq!(output.tile().pixels(), oracle);
+    }
 }
 
 #[test]
@@ -362,6 +518,7 @@ fn borrowed_clip_service_rejects_foreign_scope_and_native_float_alpha_before_sou
     let mut request = EffectProcessorInputRequest {
         time: TimelineTime::ZERO,
         frame_extent: extent,
+        region: mondrian_effects::EffectProcessorInputRegion::FullFrame,
         format: mondrian_effects::EffectValueFormat::new(
             mondrian_effects::EffectWorkingPrecision::Float32,
             mondrian_effects::EffectColorDomain::SceneLinearRgb,
@@ -390,6 +547,21 @@ fn borrowed_clip_service_rejects_foreign_scope_and_native_float_alpha_before_sou
         )
         .is_err());
     assert_eq!(calls.get(), 0);
+    request.region =
+        mondrian_effects::EffectProcessorInputRegion::PixelBounds { min: [1, 0], max: [0, 1] };
+    assert!(service
+        .prepare_input(
+            &graph.stage_bindings()[1],
+            request,
+            &mut admit,
+            &mut EffectProcessorControl::uncancelled(),
+        )
+        .is_err());
+    assert_eq!(
+        calls.get(),
+        0,
+        "invalid bounds refuse before source materialization"
+    );
 }
 
 #[test]

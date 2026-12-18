@@ -13,19 +13,31 @@ use output_rate_converter::OutputSampleRateConverter;
 use parking_lot::Mutex;
 #[cfg(test)]
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
+#[cfg(target_os = "macos")]
+mod coreaudio_output;
 mod cpal_output;
+#[cfg(target_os = "linux")]
+mod linux_alsa_output;
 mod output_rate_converter;
 #[cfg(target_os = "windows")]
 mod windows_wasapi_output;
 
 enum RealtimeAudioOutputStream {
+    #[cfg(target_os = "macos")]
+    MacCoreAudioNamed {
+        _stream: coreaudio_output::NamedStream,
+    },
     Cpal {
         _stream: cpal::Stream,
+    },
+    #[cfg(target_os = "linux")]
+    LinuxAlsaNamed {
+        _stream: linux_alsa_output::LinuxAlsaNamedOutputStream,
     },
     #[cfg(target_os = "windows")]
     WindowsWasapiNamed {
@@ -206,6 +218,29 @@ impl RealtimeAudioOutputQuiescenceToken {
     }
 }
 
+/// Prefix and callback evidence for one attempt to activate a quiescent stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RealtimeAudioOutputActivation {
+    /// Most recent completed callback used to predict the next audible sample.
+    pub observed_callback_count: u64,
+    /// Frames already removed from this generation's staged prefix.
+    pub discarded_frames: usize,
+    /// Total frames to remove from the generation origin before consumption.
+    pub discard_through: usize,
+}
+
+/// Outcome at the single queue/first-callback boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RealtimeAudioOutputActivationOutcome {
+    /// The next callback may consume from the selected queue head.
+    Activated,
+    /// A newer callback took the boundary. Retry using this exact queue head.
+    CallbackAdvanced {
+        /// Total prefix already removed, including any trim during this attempt.
+        discarded_frames: usize,
+    },
+}
+
 /// Checked failures at the realtime output control/queue boundary.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 pub enum RealtimeAudioOutputControlError {
@@ -232,6 +267,9 @@ pub enum RealtimeAudioOutputControlError {
     /// Activation was attempted before every active callback block completed.
     #[error("callback quiescence revision {revision} has not been confirmed")]
     CallbackNotQuiescent { revision: u64 },
+    /// An activation request addressed an active callback interval.
+    #[error("cannot activate a realtime output stream that is already active")]
+    AlreadyActive,
     /// A frame-to-interleaved-sample calculation overflowed.
     #[error("realtime output interleaved sample coordinate overflow")]
     SampleCoordinateOverflow,
@@ -324,8 +362,13 @@ pub struct RealtimeAudioOutputSnapshot {
     pub active_duration: Option<Duration>,
     /// Number of output callbacks observed.
     pub callback_count: u64,
-    /// Active callback frames filled with silence because PCM was unavailable.
-    pub underrun_frames: u64,
+    /// Frames submitted as silence while playback was disabled, since stream creation.
+    /// Expressed at the negotiated contract sample rate, like the consumption counters.
+    pub inactive_callback_frames: u64,
+    /// Actual callback rate, which can differ from the Program contract.
+    pub stream_sample_rate: u32,
+    /// Missing active PCM since stream creation, in physical callback frames.
+    pub stream_underrun_frames: u64,
     /// Frame count requested by the latest callback.
     pub last_callback_frames: u32,
     /// Predicted delay until the endpoint of the latest callback reaches the
@@ -336,6 +379,9 @@ pub struct RealtimeAudioOutputSnapshot {
     /// clocks publish query/quantization uncertainty; portable callbacks retain
     /// their complete callback span.
     pub last_callback_playback_delay_uncertainty: Option<Duration>,
+    /// Device position in nanoseconds minus its correlated host clock time.
+    /// Only differences within one stream generation have meaning.
+    pub last_callback_clock_offset_ns: Option<i64>,
     /// Runtime age of the latest callback, or `None` before the first callback.
     pub last_callback_age: Option<Duration>,
     /// PCM frames currently waiting in the output queue.
@@ -346,6 +392,36 @@ pub struct RealtimeAudioOutputSnapshot {
     pub active: bool,
 }
 
+impl RealtimeAudioOutputSnapshot {
+    /// Program frames affected by missing PCM, rounded up once per stream.
+    pub fn underrun_frames(&self) -> u64 {
+        self.underrun_frames_since(0)
+    }
+
+    /// Subtract in device units first. A fractional frame from a retired
+    /// interval must never hide the first loss after reactivation.
+    pub(crate) fn underrun_frames_since(&self, stream_baseline: u64) -> u64 {
+        self.missing_program_frames(self.stream_underrun_frames.saturating_sub(stream_baseline))
+    }
+
+    pub(crate) fn missing_program_frames(&self, stream_frames: u64) -> u64 {
+        scale_frames_ceil_u64(
+            stream_frames,
+            self.stream_sample_rate,
+            self.contract.sample_rate,
+        )
+    }
+
+    /// A partial Program frame is observable but cannot trigger early recovery.
+    pub(crate) fn underrun_reaches(&self, stream_baseline: u64, threshold: u64) -> bool {
+        scale_frames_floor_u64(
+            self.stream_underrun_frames.saturating_sub(stream_baseline),
+            self.stream_sample_rate,
+            self.contract.sample_rate,
+        ) >= threshold
+    }
+}
+
 struct RealtimeAudioOutputTelemetry {
     stream_generation: u64,
     origin: Instant,
@@ -354,10 +430,13 @@ struct RealtimeAudioOutputTelemetry {
     callback_consumed_frames: AtomicU64,
     active_callback_consumed_frames: AtomicU64,
     callback_count: AtomicU64,
+    inactive_callback_frames: AtomicU64,
     underrun_frames: AtomicU64,
     last_callback_frames: AtomicU64,
     last_callback_playback_delay_ns: AtomicU64,
     last_callback_playback_delay_uncertainty_ns: AtomicU64,
+    last_callback_clock_offset_ns: AtomicI64,
+    last_callback_clock_offset_available: AtomicBool,
     last_callback_elapsed_ns: AtomicU64,
     stream_failed: AtomicBool,
 }
@@ -366,22 +445,31 @@ struct RealtimeAudioCallbackControl {
     control_transition: Mutex<()>,
     snapshot_update_in_progress: AtomicBool,
     snapshot_revision: AtomicU64,
-    active: AtomicBool,
+    // The upper bits count arrivals, including callbacks that emit silence.
+    // Admission and activation order against the same word, so the queue
+    // cannot be made active for a callback that already chose silence.
+    callback_entry: AtomicU64,
     deactivation_revision: AtomicU64,
     confirmed_quiescence_revision: AtomicU64,
-    active_blocks_in_flight: AtomicU64,
 }
 
 impl RealtimeAudioCallbackControl {
+    const ACTIVE: u64 = 1;
+    const CLAIMED: u64 = 2;
+    const ENTRY_INCREMENT: u64 = 4;
+
+    fn is_active(&self) -> bool {
+        self.callback_entry.load(Ordering::Acquire) & Self::ACTIVE != 0
+    }
+
     fn new() -> Self {
         Self {
             control_transition: Mutex::new(()),
             snapshot_update_in_progress: AtomicBool::new(false),
             snapshot_revision: AtomicU64::new(0),
-            active: AtomicBool::new(false),
+            callback_entry: AtomicU64::new(0),
             deactivation_revision: AtomicU64::new(0),
             confirmed_quiescence_revision: AtomicU64::new(0),
-            active_blocks_in_flight: AtomicU64::new(0),
         }
     }
 
@@ -392,7 +480,7 @@ impl RealtimeAudioCallbackControl {
     ) -> std::result::Result<RealtimeAudioOutputQuiescenceToken, RealtimeAudioOutputControlError>
     {
         let _transition = self.control_transition.lock();
-        let revision = if self.active.load(Ordering::Acquire) {
+        let revision = if self.is_active() {
             let previous = match self.deactivation_revision.fetch_update(
                 Ordering::AcqRel,
                 Ordering::Acquire,
@@ -402,7 +490,7 @@ impl RealtimeAudioCallbackControl {
                 Err(_) => {
                     // Identity exhaustion cannot permit further PCM
                     // consumption even though no reusable token can be issued.
-                    self.active.store(false, Ordering::Release);
+                    self.callback_entry.fetch_and(!Self::ACTIVE, Ordering::AcqRel);
                     return Err(
                         RealtimeAudioOutputControlError::QuiescenceRevisionExhausted {
                             stream_generation,
@@ -412,11 +500,11 @@ impl RealtimeAudioCallbackControl {
             };
             let revision = previous + 1;
             if !self.begin_snapshot_update(telemetry) {
-                self.active.store(false, Ordering::Release);
+                self.callback_entry.fetch_and(!Self::ACTIVE, Ordering::AcqRel);
                 self.confirm_if_quiescent();
                 return Ok(RealtimeAudioOutputQuiescenceToken { stream_generation, revision });
             }
-            self.active.store(false, Ordering::Release);
+            self.callback_entry.fetch_and(!Self::ACTIVE, Ordering::AcqRel);
             self.finish_snapshot_update();
             revision
         } else {
@@ -431,9 +519,7 @@ impl RealtimeAudioCallbackControl {
         stream_generation: u64,
     ) -> std::result::Result<(), RealtimeAudioOutputControlError> {
         let _transition = self.control_transition.lock();
-        if self.active.load(Ordering::Acquire)
-            && self.deactivation_revision.load(Ordering::Acquire) == u64::MAX
-        {
+        if self.is_active() && self.deactivation_revision.load(Ordering::Acquire) == u64::MAX {
             Err(RealtimeAudioOutputControlError::QuiescenceRevisionExhausted { stream_generation })
         } else {
             Ok(())
@@ -441,36 +527,29 @@ impl RealtimeAudioCallbackControl {
     }
 
     fn begin_callback_block(&self, telemetry: &RealtimeAudioOutputTelemetry) -> bool {
-        // Read the revision on both sides of the active/reservation
-        // observation. This closes the deactivate -> acknowledge ->
-        // reactivate ABA race: a callback that began under the retired
-        // revision can never consume PCM queued for the new interval.
-        let observed_revision = self.deactivation_revision.load(Ordering::Acquire);
-        if !self.active.load(Ordering::Acquire) {
-            return false;
+        // Output callbacks for a stream are serialized. Claim an active block
+        // in the same transition that takes the callback boundary. Deactivation
+        // can then close admission while acknowledging this exact block only
+        // after it has finished consuming the old queue.
+        let entry =
+            self.callback_entry.fetch_update(Ordering::AcqRel, Ordering::Acquire, |entry| {
+                if entry & Self::CLAIMED != 0 {
+                    return None;
+                }
+                let claim = if entry & Self::ACTIVE != 0 {
+                    Self::CLAIMED
+                } else {
+                    0
+                };
+                entry.checked_add(Self::ENTRY_INCREMENT).map(|next| next | claim)
+            });
+        match entry {
+            Ok(previous) => previous & Self::ACTIVE != 0,
+            Err(_) => {
+                telemetry.stream_failed.store(true, Ordering::Release);
+                false
+            }
         }
-        if self
-            .active_blocks_in_flight
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                current.checked_add(1)
-            })
-            .is_err()
-        {
-            telemetry.stream_failed.store(true, Ordering::Release);
-            return false;
-        }
-        if self.active.load(Ordering::Acquire)
-            && self.deactivation_revision.load(Ordering::Acquire) == observed_revision
-        {
-            return true;
-        }
-        let previous = self.active_blocks_in_flight.fetch_sub(1, Ordering::AcqRel);
-        if previous == 0 {
-            telemetry.stream_failed.store(true, Ordering::Release);
-            self.active_blocks_in_flight.store(0, Ordering::Release);
-        }
-        self.confirm_if_quiescent();
-        false
     }
 
     fn finish_callback_block(
@@ -478,21 +557,19 @@ impl RealtimeAudioCallbackControl {
         consumed_active_pcm: bool,
         telemetry: &RealtimeAudioOutputTelemetry,
     ) {
-        if consumed_active_pcm {
-            let previous = self.active_blocks_in_flight.fetch_sub(1, Ordering::AcqRel);
-            if previous == 0 {
-                telemetry.stream_failed.store(true, Ordering::Release);
-                self.active_blocks_in_flight.store(0, Ordering::Release);
-            }
+        if consumed_active_pcm
+            && self.callback_entry.fetch_and(!Self::CLAIMED, Ordering::AcqRel) & Self::CLAIMED == 0
+        {
+            telemetry.stream_failed.store(true, Ordering::Release);
         }
         self.confirm_if_quiescent();
     }
 
     fn confirm_if_quiescent(&self) {
-        if !self.active.load(Ordering::Acquire)
-            && self.active_blocks_in_flight.load(Ordering::Acquire) == 0
-        {
-            let requested = self.deactivation_revision.load(Ordering::Acquire);
+        // An idle observation can acknowledge only a revision sampled before
+        // it. A later deactivation may already own another active block.
+        let requested = self.deactivation_revision.load(Ordering::Acquire);
+        if self.callback_entry.load(Ordering::Acquire) & (Self::ACTIVE | Self::CLAIMED) == 0 {
             self.confirmed_quiescence_revision.fetch_max(requested, Ordering::AcqRel);
         }
     }
@@ -509,11 +586,15 @@ impl RealtimeAudioCallbackControl {
     fn activate_with_preparation(
         &self,
         token: RealtimeAudioOutputQuiescenceToken,
-        stream_generation: u64,
+        activation: RealtimeAudioOutputActivation,
         telemetry: &RealtimeAudioOutputTelemetry,
         activation_elapsed_ns: &AtomicU64,
         prepare: impl FnOnce() -> std::result::Result<(), RealtimeAudioOutputControlError>,
-    ) -> std::result::Result<(), RealtimeAudioOutputControlError> {
+    ) -> std::result::Result<RealtimeAudioOutputActivationOutcome, RealtimeAudioOutputControlError>
+    {
+        use RealtimeAudioOutputActivationOutcome::{Activated, CallbackAdvanced};
+
+        let stream_generation = telemetry.stream_generation;
         let _transition = self.control_transition.lock();
         validate_quiescence_token(token, stream_generation, self)?;
         if self.confirmed_quiescence_revision.load(Ordering::Acquire) < token.revision {
@@ -521,18 +602,47 @@ impl RealtimeAudioCallbackControl {
                 revision: token.revision,
             });
         }
-        prepare()?;
+        let entry = self.callback_entry.load(Ordering::Acquire);
+        if entry & (Self::ACTIVE | Self::CLAIMED) != 0 {
+            return Err(RealtimeAudioOutputControlError::AlreadyActive);
+        }
+        if entry / Self::ENTRY_INCREMENT != activation.observed_callback_count {
+            return Ok(CallbackAdvanced { discarded_frames: activation.discarded_frames });
+        }
         if !self.begin_snapshot_update(telemetry) {
             return Err(
                 RealtimeAudioOutputControlError::QuiescenceRevisionExhausted { stream_generation },
             );
         }
-        telemetry.active_callback_consumed_frames.store(0, Ordering::Release);
+        if let Err(error) = prepare() {
+            self.finish_snapshot_update();
+            return Err(error);
+        }
+        // Any callback that raced this reset was inactive and cannot change
+        // these interval counters. Restore them if its entry beat our CAS.
+        let previous_consumed = telemetry.active_callback_consumed_frames.swap(0, Ordering::AcqRel);
         let elapsed_ns = telemetry.origin.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        activation_elapsed_ns.store(elapsed_ns, Ordering::Release);
-        self.active.store(true, Ordering::Release);
+        let previous_activation = activation_elapsed_ns.swap(elapsed_ns, Ordering::AcqRel);
+        let outcome = if self
+            .callback_entry
+            .compare_exchange(
+                entry,
+                entry | Self::ACTIVE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            Activated
+        } else {
+            telemetry
+                .active_callback_consumed_frames
+                .store(previous_consumed, Ordering::Release);
+            activation_elapsed_ns.store(previous_activation, Ordering::Release);
+            CallbackAdvanced { discarded_frames: activation.discard_through }
+        };
         self.finish_snapshot_update();
-        Ok(())
+        Ok(outcome)
     }
 
     fn begin_snapshot_update(&self, telemetry: &RealtimeAudioOutputTelemetry) -> bool {
@@ -605,10 +715,13 @@ impl RealtimeAudioOutputTelemetry {
             callback_consumed_frames: AtomicU64::new(0),
             active_callback_consumed_frames: AtomicU64::new(0),
             callback_count: AtomicU64::new(0),
+            inactive_callback_frames: AtomicU64::new(0),
             underrun_frames: AtomicU64::new(0),
             last_callback_frames: AtomicU64::new(0),
             last_callback_playback_delay_ns: AtomicU64::new(0),
             last_callback_playback_delay_uncertainty_ns: AtomicU64::new(0),
+            last_callback_clock_offset_ns: AtomicI64::new(0),
+            last_callback_clock_offset_available: AtomicBool::new(false),
             last_callback_elapsed_ns: AtomicU64::new(0),
             stream_failed: AtomicBool::new(false),
         })
@@ -624,6 +737,7 @@ impl RealtimeAudioOutputTelemetry {
         underrun_frames: usize,
         playback_delay: Duration,
         playback_delay_uncertainty: Duration,
+        clock_offset_ns: Option<i64>,
     ) {
         // Every physical Adapter serializes callbacks for one stream. The checked writer flag
         // makes that contract observable and lets readers reject a torn set of
@@ -649,15 +763,18 @@ impl RealtimeAudioOutputTelemetry {
         saturating_atomic_add(&self.callback_count, 1);
         saturating_atomic_add(&self.underrun_frames, underrun_frames);
         self.last_callback_frames.store(frames, Ordering::Relaxed);
-        if active_block
-            && self
+        if active_block {
+            if self
                 .active_callback_consumed_frames
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                     current.checked_add(frames)
                 })
                 .is_err()
-        {
-            self.stream_failed.store(true, Ordering::Release);
+            {
+                self.stream_failed.store(true, Ordering::Release);
+            }
+        } else {
+            saturating_atomic_add(&self.inactive_callback_frames, frames);
         }
         self.last_callback_playback_delay_ns.store(
             playback_delay.as_nanos().min(u64::MAX as u128) as u64,
@@ -667,6 +784,10 @@ impl RealtimeAudioOutputTelemetry {
             playback_delay_uncertainty.as_nanos().min(u64::MAX as u128) as u64,
             Ordering::Relaxed,
         );
+        self.last_callback_clock_offset_ns
+            .store(clock_offset_ns.unwrap_or_default(), Ordering::Relaxed);
+        self.last_callback_clock_offset_available
+            .store(clock_offset_ns.is_some(), Ordering::Relaxed);
         let elapsed_ns =
             observed_at.duration_since(self.origin).as_nanos().min(u64::MAX as u128) as u64;
         self.last_callback_elapsed_ns.store(elapsed_ns, Ordering::Release);
@@ -699,7 +820,7 @@ impl RealtimeAudioOutput {
         RealtimeAudioOutputCreateError,
     > {
         let prepared = prepare_realtime_audio_output(selection, sample_rate, channel_layout)?;
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
         let mut prepared = prepared;
         let contract = prepared.evidence.contract;
         #[cfg(target_os = "windows")]
@@ -752,6 +873,23 @@ impl RealtimeAudioOutput {
             },
         )?);
         let (stream, stream_sample_rate) = match prepared.backend {
+            #[cfg(target_os = "macos")]
+            PreparedRealtimeAudioOutputBackend::MacCoreAudioNamed { uid } => {
+                let rate = prepared.evidence.stream_sample_rate;
+                let (stream, frames) = coreaudio_output::NamedStream::start(
+                    &uid,
+                    contract,
+                    rate,
+                    Arc::clone(&queue),
+                    Arc::clone(&callback_control),
+                    Arc::clone(&telemetry),
+                )?;
+                prepared.evidence.buffer_frames = Some(frames);
+                (
+                    RealtimeAudioOutputStream::MacCoreAudioNamed { _stream: stream },
+                    rate,
+                )
+            }
             PreparedRealtimeAudioOutputBackend::Cpal { device, config, sample_format } => {
                 let stream = cpal_output::build_and_start(
                     &device,
@@ -764,7 +902,23 @@ impl RealtimeAudioOutput {
                 )?;
                 (
                     RealtimeAudioOutputStream::Cpal { _stream: stream },
-                    contract.sample_rate,
+                    config.sample_rate,
+                )
+            }
+            #[cfg(target_os = "linux")]
+            PreparedRealtimeAudioOutputBackend::LinuxAlsaNamed { pcm_name } => {
+                let (stream, buffer_frames) = linux_alsa_output::LinuxAlsaNamedOutputStream::start(
+                    &pcm_name,
+                    contract,
+                    prepared.evidence.stream_sample_rate,
+                    Arc::clone(&queue),
+                    Arc::clone(&callback_control),
+                    Arc::clone(&telemetry),
+                )?;
+                prepared.evidence.buffer_frames = Some(buffer_frames);
+                (
+                    RealtimeAudioOutputStream::LinuxAlsaNamed { _stream: stream },
+                    prepared.evidence.stream_sample_rate,
                 )
             }
             #[cfg(target_os = "windows")]
@@ -876,7 +1030,9 @@ impl RealtimeAudioOutput {
     pub(crate) fn force_inactive_for_retirement(&self) {
         let _transition = self.callback_control.control_transition.lock();
         let snapshot_update = self.callback_control.begin_snapshot_update(&self.telemetry);
-        self.callback_control.active.store(false, Ordering::Release);
+        self.callback_control
+            .callback_entry
+            .fetch_and(!RealtimeAudioCallbackControl::ACTIVE, Ordering::AcqRel);
         self.telemetry.stream_failed.store(true, Ordering::Release);
         if snapshot_update {
             self.callback_control.finish_snapshot_update();
@@ -929,7 +1085,7 @@ impl RealtimeAudioOutputHandle {
             .capacity()
             .checked_sub(self.queue.len())
             .ok_or(RealtimeAudioOutputEnqueueError::InvalidQueueOccupancy)?;
-        let converted_samples = if let Some(converter) = self.rate_converter.as_mut() {
+        let samples = if let Some(converter) = self.rate_converter.as_mut() {
             let maximum_samples =
                 converter.maximum_output_samples(buffer.samples.len()).map_err(|detail| {
                     RealtimeAudioOutputEnqueueError::SampleRateConversionFailed { detail }
@@ -940,13 +1096,12 @@ impl RealtimeAudioOutputHandle {
                     available_samples,
                 });
             }
-            Some(converter.process(&buffer.samples).map_err(|detail| {
+            converter.process(&buffer.samples).map_err(|detail| {
                 RealtimeAudioOutputEnqueueError::SampleRateConversionFailed { detail }
-            })?)
+            })?
         } else {
-            None
+            &buffer.samples
         };
-        let samples = converted_samples.as_deref().unwrap_or(&buffer.samples);
         if samples.len() > available_samples {
             return Err(RealtimeAudioOutputEnqueueError::InsufficientCapacity {
                 required_samples: samples.len(),
@@ -997,37 +1152,50 @@ impl RealtimeAudioOutputHandle {
         &self,
         token: RealtimeAudioOutputQuiescenceToken,
     ) -> std::result::Result<(), RealtimeAudioOutputControlError> {
-        self.callback_control.activate_with_preparation(
-            token,
-            self.telemetry.stream_generation,
-            &self.telemetry,
-            &self.activation_elapsed_ns,
-            || Ok(()),
-        )
+        let activation = RealtimeAudioOutputActivation {
+            observed_callback_count: self.callback_control.callback_entry.load(Ordering::Acquire)
+                / RealtimeAudioCallbackControl::ENTRY_INCREMENT,
+            discarded_frames: 0,
+            discard_through: 0,
+        };
+        assert_eq!(
+            self.activate_after_discard(token, activation)?,
+            RealtimeAudioOutputActivationOutcome::Activated
+        );
+        Ok(())
     }
 
     pub(crate) fn activate_after_discard(
         &self,
         token: RealtimeAudioOutputQuiescenceToken,
-        frames: usize,
-    ) -> std::result::Result<(), RealtimeAudioOutputControlError> {
+        activation: RealtimeAudioOutputActivation,
+    ) -> std::result::Result<RealtimeAudioOutputActivationOutcome, RealtimeAudioOutputControlError>
+    {
         self.callback_control.activate_with_preparation(
             token,
-            self.telemetry.stream_generation,
+            activation,
             &self.telemetry,
             &self.activation_elapsed_ns,
-            || self.discard_frames(frames),
+            || self.discard_frames(activation.discarded_frames, activation.discard_through),
         )
     }
 
-    pub(crate) fn discard_frames(
+    fn discard_frames(
         &self,
-        frames: usize,
+        discarded_frames: usize,
+        discard_through: usize,
     ) -> std::result::Result<(), RealtimeAudioOutputControlError> {
         let channels = self.contract.channel_layout.channel_count();
-        let physical_frames =
+        let scale = |frames| {
             scale_frames_ceil_usize(frames, self.contract.sample_rate, self.stream_sample_rate)
-                .ok_or(RealtimeAudioOutputControlError::SampleCoordinateOverflow)?;
+                .ok_or(RealtimeAudioOutputControlError::SampleCoordinateOverflow)
+        };
+        let frames = discard_through
+            .checked_sub(discarded_frames)
+            .ok_or(RealtimeAudioOutputControlError::SampleCoordinateOverflow)?;
+        // Round the cumulative buffer positions once. Retrying a partial trim
+        // otherwise adds a rounding error at every attempt on resampled output.
+        let physical_frames = scale(discard_through)? - scale(discarded_frames)?;
         let requested_samples = physical_frames
             .checked_mul(channels)
             .ok_or(RealtimeAudioOutputControlError::SampleCoordinateOverflow)?;
@@ -1166,15 +1334,20 @@ fn capture_output_snapshot(
         let active_callback_consumed_frames =
             telemetry.active_callback_consumed_frames.load(Ordering::Relaxed);
         let callback_count = telemetry.callback_count.load(Ordering::Relaxed);
+        let inactive_callback_frames = telemetry.inactive_callback_frames.load(Ordering::Relaxed);
         let underrun_frames = telemetry.underrun_frames.load(Ordering::Relaxed);
         let last_callback_frames = telemetry.last_callback_frames.load(Ordering::Relaxed);
         let last_callback_playback_delay_ns =
             telemetry.last_callback_playback_delay_ns.load(Ordering::Relaxed);
         let last_callback_playback_delay_uncertainty_ns =
             telemetry.last_callback_playback_delay_uncertainty_ns.load(Ordering::Relaxed);
+        let last_callback_clock_offset_ns = telemetry
+            .last_callback_clock_offset_available
+            .load(Ordering::Relaxed)
+            .then(|| telemetry.last_callback_clock_offset_ns.load(Ordering::Relaxed));
         let last_callback_elapsed_ns = telemetry.last_callback_elapsed_ns.load(Ordering::Relaxed);
         let stream_failed = telemetry.stream_failed.load(Ordering::Acquire);
-        let active = callback_control.active.load(Ordering::Acquire);
+        let active = callback_control.is_active();
         let activation_elapsed_ns = activation_elapsed_ns.load(Ordering::Acquire);
         // Capture time comes after the observed counters. A stable revision
         // therefore proves that no consumed frame can lie in this instant's
@@ -1207,11 +1380,13 @@ fn capture_output_snapshot(
             active_duration: active
                 .then(|| Duration::from_nanos(now_ns.saturating_sub(activation_elapsed_ns))),
             callback_count,
-            underrun_frames: scale_frames_floor_u64(
-                underrun_frames,
+            inactive_callback_frames: scale_frames_floor_u64(
+                inactive_callback_frames,
                 stream_sample_rate,
                 contract.sample_rate,
             ),
+            stream_sample_rate,
+            stream_underrun_frames: underrun_frames,
             last_callback_frames: scale_frames_ceil_u64(
                 last_callback_frames,
                 stream_sample_rate,
@@ -1222,6 +1397,7 @@ fn capture_output_snapshot(
                 .then(|| Duration::from_nanos(last_callback_playback_delay_ns)),
             last_callback_playback_delay_uncertainty: (last_callback_elapsed_ns > 0)
                 .then(|| Duration::from_nanos(last_callback_playback_delay_uncertainty_ns)),
+            last_callback_clock_offset_ns,
             last_callback_age: (last_callback_elapsed_ns > 0)
                 .then(|| Duration::from_nanos(now_ns.saturating_sub(last_callback_elapsed_ns))),
             buffered_frames: scale_frames_floor_usize(
@@ -1254,10 +1430,13 @@ fn capture_output_snapshot(
         active_callback_consumed_frames: 0,
         active_duration: None,
         callback_count: 0,
-        underrun_frames: 0,
+        inactive_callback_frames: 0,
+        stream_sample_rate,
+        stream_underrun_frames: 0,
         last_callback_frames: 0,
         last_callback_playback_delay: None,
         last_callback_playback_delay_uncertainty: None,
+        last_callback_clock_offset_ns: None,
         last_callback_age: None,
         buffered_frames: queue.len() / contract.channel_layout.channel_count(),
         stream_failed: true,
@@ -1275,6 +1454,7 @@ fn render_f32_output_block(
     telemetry: &RealtimeAudioOutputTelemetry,
     playback_delay: Duration,
     playback_delay_uncertainty: Duration,
+    clock_offset_ns: Option<i64>,
 ) {
     let frames = data.len() / channels.max(1);
     let active_block = callback_control.begin_callback_block(telemetry);
@@ -1287,6 +1467,7 @@ fn render_f32_output_block(
             0,
             playback_delay,
             playback_delay_uncertainty,
+            clock_offset_ns,
         );
         callback_control.finish_callback_block(false, telemetry);
         return;
@@ -1308,6 +1489,7 @@ fn render_f32_output_block(
         missing_samples / channels.max(1),
         playback_delay,
         playback_delay_uncertainty,
+        clock_offset_ns,
     );
     callback_control.finish_callback_block(true, telemetry);
 }
@@ -1487,14 +1669,32 @@ mod tests {
         }
         handle.enqueue(&pcm).expect("queue converted program PCM");
         let token = handle.deactivate().expect("obtain inactive generation token");
-        handle
-            .activate_after_discard(token, 0)
-            .expect("activate converted physical stream");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let activation = RealtimeAudioOutputActivation {
+                observed_callback_count: handle.snapshot().callback_count,
+                discarded_frames: 0,
+                discard_through: 0,
+            };
+            match handle
+                .activate_after_discard(token, activation)
+                .expect("activate converted physical stream")
+            {
+                RealtimeAudioOutputActivationOutcome::Activated => break,
+                RealtimeAudioOutputActivationOutcome::CallbackAdvanced { .. } => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "callback boundary never became available"
+                    );
+                    std::thread::yield_now();
+                }
+            }
+        }
         std::thread::sleep(Duration::from_millis(250));
         let snapshot = handle.snapshot();
         assert!(snapshot.active);
         assert!(!snapshot.stream_failed);
-        assert_eq!(snapshot.underrun_frames, 0);
+        assert_eq!(snapshot.underrun_frames(), 0);
         assert!(snapshot.callback_count > 0);
         assert!(snapshot.active_callback_consumed_frames > 0);
         assert_eq!(snapshot.contract.sample_rate, 48_000);
@@ -1527,6 +1727,7 @@ mod tests {
             0,
             Duration::from_millis(50),
             Duration::from_millis(10),
+            None,
         );
         let queue = ArrayQueue::new(2);
         let callback_control = RealtimeAudioCallbackControl::new();
@@ -1560,6 +1761,7 @@ mod tests {
             0,
             Duration::from_millis(10),
             Duration::from_millis(10),
+            None,
         );
         telemetry.record_callback(
             Instant::now(),
@@ -1568,6 +1770,7 @@ mod tests {
             32,
             Duration::from_millis(12),
             Duration::from_millis(10),
+            None,
         );
 
         assert_eq!(
@@ -1580,6 +1783,10 @@ mod tests {
             480
         );
         assert_eq!(telemetry.underrun_frames.load(Ordering::Relaxed), 32);
+        assert_eq!(
+            telemetry.inactive_callback_frames.load(Ordering::Relaxed),
+            480
+        );
         assert_eq!(telemetry.last_callback_frames.load(Ordering::Relaxed), 480);
         assert_eq!(
             telemetry.last_callback_playback_delay_ns.load(Ordering::Relaxed),
@@ -1607,7 +1814,7 @@ mod tests {
         assert_eq!(initial.callback_count, 0);
         let writer_telemetry = Arc::clone(&telemetry);
         let writer = std::thread::spawn(move || {
-            for _ in 0..100_000 {
+            for callback in 1..=100_000 {
                 writer_telemetry.record_callback(
                     Instant::now(),
                     true,
@@ -1615,6 +1822,7 @@ mod tests {
                     1,
                     Duration::from_millis(3),
                     Duration::from_millis(1),
+                    (callback % 2 == 0).then_some(-callback),
                 );
                 // A physical backend always has a non-callback interval. Yield
                 // explicitly so this stress test preserves that contract while
@@ -1642,7 +1850,12 @@ mod tests {
                 snapshot.active_callback_consumed_frames,
                 snapshot.callback_count * 2
             );
-            assert_eq!(snapshot.underrun_frames, snapshot.callback_count);
+            assert_eq!(snapshot.underrun_frames(), snapshot.callback_count);
+            let callback = snapshot.callback_count as i64;
+            assert_eq!(
+                snapshot.last_callback_clock_offset_ns,
+                (callback > 0 && callback % 2 == 0).then_some(-callback)
+            );
             if snapshot.callback_count > 0 {
                 assert_eq!(snapshot.last_callback_frames, 2);
                 assert_eq!(
@@ -1665,7 +1878,8 @@ mod tests {
         assert_eq!(snapshot.callback_count, 100_000);
         assert_eq!(snapshot.callback_consumed_frames, 200_000);
         assert_eq!(snapshot.active_callback_consumed_frames, 200_000);
-        assert_eq!(snapshot.underrun_frames, 100_000);
+        assert_eq!(snapshot.underrun_frames(), 100_000);
+        assert_eq!(snapshot.last_callback_clock_offset_ns, Some(-100_000));
     }
 
     #[test]
@@ -1685,6 +1899,7 @@ mod tests {
             0,
             Duration::ZERO,
             Duration::ZERO,
+            None,
         );
         handle.callback_control.finish_callback_block(true, &handle.telemetry);
         assert!(handle.is_quiescent(deactivation).expect("query quiescence"));
@@ -1695,26 +1910,71 @@ mod tests {
     }
 
     #[test]
-    fn inactive_callbacks_never_advance_the_active_media_counter() {
-        let telemetry =
-            RealtimeAudioOutputTelemetry::new().expect("allocate test stream generation");
+    fn output_snapshot_never_rounds_a_physical_underrun_down_to_zero() {
+        let (mut handle, _) = output_handle(16);
+        handle.stream_sample_rate = handle.contract.sample_rate * 2;
+        let observe = || {
+            handle.telemetry.record_callback(
+                Instant::now(),
+                true,
+                1,
+                1,
+                Duration::ZERO,
+                Duration::ZERO,
+                None,
+            );
+            handle.snapshot()
+        };
+        let first = observe();
+        assert_eq!(first.active_callback_consumed_frames, 0);
+        assert_eq!(first.stream_underrun_frames, 1);
+        assert_eq!(first.underrun_frames(), 1);
+        assert!(!first.underrun_reaches(0, 1));
+        let second = observe();
+        assert_eq!(second.active_callback_consumed_frames, 1);
+        assert_eq!(second.underrun_frames(), 1);
+        assert!(second.underrun_reaches(0, 1));
+        assert_eq!(
+            second.underrun_frames_since(first.stream_underrun_frames),
+            1
+        );
+        assert!(!second.underrun_reaches(first.stream_underrun_frames, 1));
+    }
 
-        telemetry.record_callback(
+    #[test]
+    fn inactive_callbacks_never_advance_the_active_media_counter() {
+        let (mut handle, _) = output_handle(16);
+        handle.stream_sample_rate = handle.contract.sample_rate / 2;
+        let retirement = handle.deactivate().expect("test output is quiesced");
+        assert!(!handle.callback_control.begin_callback_block(&handle.telemetry));
+        let silent_frames = 512;
+        handle.telemetry.record_callback(
             Instant::now(),
             false,
-            512,
+            silent_frames,
             0,
             Duration::ZERO,
             Duration::ZERO,
+            None,
         );
 
+        handle.callback_control.finish_callback_block(false, &handle.telemetry);
+        let before = handle.snapshot();
+        assert_eq!(before.callback_consumed_frames, 2 * silent_frames as u64);
         assert_eq!(
-            telemetry.callback_consumed_frames.load(Ordering::Acquire),
-            512
+            before.inactive_callback_frames,
+            before.callback_consumed_frames
         );
+        assert_eq!(before.active_callback_consumed_frames, 0);
+        assert_eq!(before.underrun_frames(), 0);
+
+        handle.activate(retirement).expect("reactivate the same stream");
+        let resumed = handle.snapshot();
+        assert!(resumed.active);
+        assert_eq!(resumed.stream_generation, before.stream_generation);
         assert_eq!(
-            telemetry.active_callback_consumed_frames.load(Ordering::Acquire),
-            0
+            resumed.inactive_callback_frames,
+            before.inactive_callback_frames
         );
     }
 
@@ -1724,7 +1984,15 @@ mod tests {
             RealtimeAudioOutputTelemetry::new().expect("allocate test stream generation");
         telemetry.active_callback_consumed_frames.store(u64::MAX - 1, Ordering::Release);
 
-        telemetry.record_callback(Instant::now(), true, 2, 0, Duration::ZERO, Duration::ZERO);
+        telemetry.record_callback(
+            Instant::now(),
+            true,
+            2,
+            0,
+            Duration::ZERO,
+            Duration::ZERO,
+            None,
+        );
 
         assert_eq!(
             telemetry.active_callback_consumed_frames.load(Ordering::Acquire),
@@ -1737,7 +2005,10 @@ mod tests {
     fn exhausted_quiescence_revision_forces_inactive_without_reusing_identity() {
         let (handle, _) = output_handle(16);
         handle.callback_control.deactivation_revision.store(u64::MAX, Ordering::Release);
-        handle.callback_control.active.store(true, Ordering::Release);
+        handle
+            .callback_control
+            .callback_entry
+            .fetch_or(RealtimeAudioCallbackControl::ACTIVE, Ordering::AcqRel);
 
         assert!(matches!(
             handle.validate_deactivation(),
@@ -1747,7 +2018,7 @@ mod tests {
             handle.deactivate(),
             Err(RealtimeAudioOutputControlError::QuiescenceRevisionExhausted { .. })
         ));
-        assert!(!handle.callback_control.active.load(Ordering::Acquire));
+        assert!(!handle.callback_control.is_active());
         assert_eq!(
             handle.callback_control.deactivation_revision.load(Ordering::Acquire),
             u64::MAX
@@ -1791,6 +2062,41 @@ mod tests {
     }
 
     #[test]
+    fn resampled_enqueue_preserves_pending_frames_on_capacity_refusal() {
+        let mut reference = OutputSampleRateConverter::new(48_000, 44_100, 2).unwrap();
+        let mut buffer = AudioBuffer::silent(48_000, AudioChannelLayout::Stereo, 1024);
+        for (index, sample) in buffer.samples.iter_mut().enumerate() {
+            *sample = (index % 71) as f32 / 71.0;
+        }
+        let capacity = reference.maximum_output_samples(buffer.samples.len()).unwrap();
+        let expected = reference.process(&buffer.samples).unwrap();
+        assert!(!expected.is_empty());
+        let (mut handle, queue) = output_handle(capacity);
+        handle.stream_sample_rate = 44_100;
+        handle.rate_converter = Some(OutputSampleRateConverter::new(48_000, 44_100, 2).unwrap());
+        let mut prefix = buffer.clone();
+        buffer.samples = prefix.samples.split_off(2);
+        handle.enqueue(&prefix).unwrap();
+        assert!(queue.is_empty());
+        queue.push(0.125).unwrap();
+        queue.push(0.25).unwrap();
+        assert_eq!(
+            handle.enqueue(&buffer),
+            Err(RealtimeAudioOutputEnqueueError::InsufficientCapacity {
+                required_samples: capacity,
+                available_samples: capacity - 2,
+            })
+        );
+        assert_eq!(queue.pop(), Some(0.125));
+        assert_eq!(queue.pop(), Some(0.25));
+        handle.enqueue(&buffer).unwrap();
+        assert_eq!(queue.len(), expected.len());
+        for &sample in expected {
+            assert_eq!(queue.pop(), Some(sample));
+        }
+    }
+
+    #[test]
     fn output_enqueue_rejects_rate_layout_and_partial_frames_without_mutation() {
         let (mut handle, queue) = output_handle(16);
         let wrong_rate = AudioBuffer::silent(44_100, AudioChannelLayout::Stereo, 1);
@@ -1816,6 +2122,49 @@ mod tests {
     }
 
     #[test]
+    fn activation_missed_while_trimming_keeps_the_remaining_prefix_exact() {
+        use RealtimeAudioOutputActivationOutcome::{Activated, CallbackAdvanced};
+
+        let (mut handle, queue) = output_handle(16);
+        handle.stream_sample_rate = handle.contract.sample_rate / 2;
+        for sample in [0.1, 0.1, 0.2, 0.2, 0.3, 0.3] {
+            queue.push(sample).expect("queue complete stereo frames");
+        }
+        let token = handle.deactivate().expect("quiescent output");
+        let activation = RealtimeAudioOutputActivation {
+            observed_callback_count: 0,
+            discarded_frames: 0,
+            discard_through: 1,
+        };
+        let raced = handle.callback_control.activate_with_preparation(
+            token,
+            activation,
+            &handle.telemetry,
+            &handle.activation_elapsed_ns,
+            || {
+                handle.discard_frames(0, 1)?;
+                assert!(!handle.callback_control.begin_callback_block(&handle.telemetry));
+                handle.callback_control.finish_callback_block(false, &handle.telemetry);
+                Ok(())
+            },
+        );
+        assert_eq!(raced, Ok(CallbackAdvanced { discarded_frames: 1 }));
+        assert!(!handle.callback_control.is_active());
+        assert_eq!(queue.len(), 4);
+
+        // Two logical frames at this rate still name one physical frame.
+        let retry = RealtimeAudioOutputActivation {
+            observed_callback_count: 1,
+            discarded_frames: 1,
+            discard_through: 2,
+        };
+        assert_eq!(handle.activate_after_discard(token, retry), Ok(Activated));
+        assert!(handle.callback_control.begin_callback_block(&handle.telemetry));
+        assert_eq!((queue.pop(), queue.pop()), (Some(0.2), Some(0.2)));
+        handle.callback_control.finish_callback_block(true, &handle.telemetry);
+    }
+
+    #[test]
     fn exact_prefix_discard_rejects_shortage_without_partial_mutation() {
         let (handle, queue) = output_handle(16);
         for sample in [0.1, 0.2, 0.3, 0.4] {
@@ -1823,7 +2172,7 @@ mod tests {
         }
 
         assert_eq!(
-            handle.discard_frames(3),
+            handle.discard_frames(0, 3),
             Err(
                 RealtimeAudioOutputControlError::InsufficientBufferedFrames {
                     requested_frames: 3,

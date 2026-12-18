@@ -47,14 +47,14 @@ pub(super) fn position(
         .ok_or(BeatPositionError::OutOfRange)
 }
 
-/// Bar zero begins at quarter note zero. Determine the bar from the exact
-/// sample/reference ratio, before CLAP beat-tick rounding can cross a boundary.
+/// Determine the bar before CLAP beat-tick rounding can cross a boundary.
 pub(super) fn bar_position(
     sample: i64,
     rate: u32,
     reference: MusicalTimeReference,
 ) -> Result<Option<(i32, BeatTime)>, BeatPositionError> {
-    let Some(signature) = reference.time_signature() else {
+    let (Some(signature), Some(anchor)) = (reference.time_signature(), reference.bar_anchor())
+    else {
         return Ok(None);
     };
     if rate == 0 {
@@ -64,45 +64,70 @@ pub(super) fn bar_position(
     let duration = reference.quarter_note_duration();
     let difference = i128::from(sample) * i128::from(zero.denominator())
         - i128::from(zero.numerator()) * i128::from(rate);
-    let numerator = BeatMagnitude::from_u128(difference.unsigned_abs())
-        .checked_mul(duration.denominator() as u64)
-        .and_then(|value| value.checked_mul(u64::from(signature.denominator())))
-        .ok_or(BeatPositionError::OutOfRange)?;
-    let denominator = BeatMagnitude::from_u128(u128::from(rate))
+    let origin = anchor.quarter_note;
+    let origin_n = origin.numerator();
+    let origin_d = origin.denominator() as u64;
+    let beat_denominator = BeatMagnitude::from_u128(u128::from(rate))
         .checked_mul(zero.denominator() as u64)
         .and_then(|value| value.checked_mul(duration.numerator() as u64))
-        .and_then(|value| value.checked_mul(4 * u64::from(signature.numerator())))
         .ok_or(BeatPositionError::OutOfRange)?;
-    let number = numerator
-        .signed_ratio(denominator, difference < 0, true)
-        .and_then(|value| i32::try_from(value).ok())
+    let absolute = BeatMagnitude::from_u128(difference.unsigned_abs())
+        .checked_mul(duration.denominator() as u64)
+        .and_then(|value| value.checked_mul(origin_d))
         .ok_or(BeatPositionError::OutOfRange)?;
-    // The i32 bar and u16 signature need at most 80 bits after tick scaling.
-    let start =
-        i128::from(number) * 4 * i128::from(signature.numerator()) * i128::from(BeatTime::FACTOR);
-    let ticks = BeatMagnitude::from_u128(start.unsigned_abs())
-        .rounded_signed_ratio(
-            BeatMagnitude::from_u128(u128::from(signature.denominator())),
-            start < 0,
-        )
+    let origin_scaled = beat_denominator
+        .checked_mul(origin_n.unsigned_abs())
+        .ok_or(BeatPositionError::OutOfRange)?;
+    let (relative, negative) = absolute
+        .signed_sum(difference < 0, origin_scaled, origin_n > 0)
+        .ok_or(BeatPositionError::OutOfRange)?;
+    let bar_n = 4 * u64::from(signature.numerator());
+    let bar_d = u64::from(signature.denominator());
+    let numerator = relative.checked_mul(bar_d).ok_or(BeatPositionError::OutOfRange)?;
+    let denominator = beat_denominator
+        .checked_mul(origin_d)
+        .and_then(|value| value.checked_mul(bar_n))
+        .ok_or(BeatPositionError::OutOfRange)?;
+    let offset = numerator
+        .signed_ratio(denominator, negative, true, 1_u128 << 64)
+        .ok_or(BeatPositionError::OutOfRange)?;
+    let number = i32::try_from(i128::from(anchor.number) + offset)
+        .map_err(|_| BeatPositionError::OutOfRange)?;
+    // An i32 result and i64 anchor bound the offset; no float enters this sum.
+    let relative_start = BeatMagnitude::from_u128(offset.unsigned_abs())
+        .checked_mul(bar_n)
+        .and_then(|value| value.checked_mul(origin_d))
+        .ok_or(BeatPositionError::OutOfRange)?;
+    let anchor_start =
+        BeatMagnitude::from_u128(u128::from(origin_n.unsigned_abs()) * u128::from(bar_d));
+    let (start, negative) = relative_start
+        .signed_sum(offset < 0, anchor_start, origin_n < 0)
+        .ok_or(BeatPositionError::OutOfRange)?;
+    let ticks = start
+        .checked_mul(BeatTime::FACTOR as u64)
+        .and_then(|start| {
+            start.rounded_signed_ratio(
+                BeatMagnitude::from_u128(u128::from(origin_d) * u128::from(bar_d)),
+                negative,
+            )
+        })
         .ok_or(BeatPositionError::OutOfRange)?;
     Ok(Some((number, BeatTime::from_bits(ticks))))
 }
 
 /// Fixed scratch for this one ratio. No arbitrary-width storage or allocator.
 #[derive(Clone, Copy)]
-struct BeatMagnitude([u64; 4]);
+struct BeatMagnitude([u64; 5]);
 
 impl BeatMagnitude {
-    const ZERO: Self = Self([0; 4]);
+    const ZERO: Self = Self([0; 5]);
 
     fn from_u128(value: u128) -> Self {
-        Self([value as u64, (value >> 64) as u64, 0, 0])
+        Self([value as u64, (value >> 64) as u64, 0, 0, 0])
     }
 
     fn as_u128(self) -> Option<u128> {
-        (self.0[2] == 0 && self.0[3] == 0)
-            .then_some(u128::from(self.0[0]) | (u128::from(self.0[1]) << 64))
+        (self.0[2..] == [0; 3]).then_some(u128::from(self.0[0]) | (u128::from(self.0[1]) << 64))
     }
 
     fn checked_mul(self, factor: u64) -> Option<Self> {
@@ -137,6 +162,32 @@ impl BeatMagnitude {
         debug_assert!(!borrow);
     }
 
+    fn signed_sum(
+        mut self,
+        negative: bool,
+        mut other: Self,
+        other_negative: bool,
+    ) -> Option<(Self, bool)> {
+        if other.compare(Self::ZERO) == Ordering::Equal {
+            return Some((self, negative));
+        }
+        if negative == other_negative {
+            let mut carry = 0_u128;
+            for (limb, rhs) in self.0.iter_mut().zip(other.0) {
+                let sum = u128::from(*limb) + u128::from(rhs) + carry;
+                *limb = sum as u64;
+                carry = sum >> 64;
+            }
+            (carry == 0).then_some((self, negative))
+        } else if self.compare(other) == Ordering::Less {
+            other.subtract(self);
+            Some((other, other_negative))
+        } else {
+            self.subtract(other);
+            Some((self, negative))
+        }
+    }
+
     fn push_bit(&mut self, bit: u64) {
         let mut carry = bit;
         for limb in &mut self.0 {
@@ -144,36 +195,39 @@ impl BeatMagnitude {
             *limb = (*limb << 1) | carry;
             carry = next_carry;
         }
-        // A division remainder is below the at-most-176-bit denominator;
-        // doubling it cannot reach the end of this 256-bit scratch.
+        // A division remainder is below the at-most-239-bit denominator;
+        // doubling it cannot reach the end of this 320-bit scratch.
         debug_assert_eq!(carry, 0);
     }
 
     fn rounded_signed_ratio(self, denominator: Self, negative: bool) -> Option<i64> {
-        self.signed_ratio(denominator, negative, false)
+        let limit = i64::MAX as u128 + u128::from(negative);
+        self.signed_ratio(denominator, negative, false, limit)
+            .and_then(|value| i64::try_from(value).ok())
     }
 
-    fn signed_ratio(self, denominator: Self, negative: bool, floor: bool) -> Option<i64> {
-        let limit = if negative {
-            1_u64 << 63
-        } else {
-            i64::MAX as u64
-        };
+    fn signed_ratio(
+        self,
+        denominator: Self,
+        negative: bool,
+        floor: bool,
+        limit: u128,
+    ) -> Option<i128> {
         let (mut quotient, remainder) =
             if let (Some(dividend), Some(divisor)) = (self.as_u128(), denominator.as_u128()) {
                 // Common small coordinates need no multi-limb division. The
                 // remainder enters the same rounding and signed-range check below.
                 let quotient = dividend / divisor;
-                if quotient > u128::from(limit) {
+                if quotient > limit {
                     return None;
                 }
-                (quotient as u64, Self::from_u128(dividend % divisor))
+                (quotient, Self::from_u128(dividend % divisor))
             } else {
                 let mut remainder = Self::ZERO;
-                let mut quotient = 0_u64;
+                let mut quotient = 0_u128;
                 // Bounded binary division. Stop as soon as the monotonically growing
                 // quotient cannot fit the final signed magnitude; never saturate it.
-                for bit in (0..256).rev() {
+                for bit in (0..self.0.len() * 64).rev() {
                     remainder.push_bit((self.0[bit / 64] >> (bit % 64)) & 1);
                     let quotient_bit = if remainder.compare(denominator) != Ordering::Less {
                         remainder.subtract(denominator);
@@ -201,15 +255,8 @@ impl BeatMagnitude {
                 return None;
             }
         }
-        if negative {
-            if quotient == 1_u64 << 63 {
-                Some(i64::MIN)
-            } else {
-                Some(-(quotient as i64))
-            }
-        } else {
-            Some(quotient as i64)
-        }
+        let quotient = i128::try_from(quotient).ok()?;
+        Some(if negative { -quotient } else { quotient })
     }
 }
 

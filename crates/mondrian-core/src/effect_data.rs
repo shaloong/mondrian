@@ -206,6 +206,17 @@ impl EffectNode {
         }
     }
 
+    /// Fork a placed effect's ownership and automation identities. Parameter
+    /// definitions keep their stable IDs and move to the new instance address.
+    pub fn fork_author_identities(&mut self) {
+        let old_id = self.id;
+        self.id = EffectId::new();
+        self.properties.fork_author_identities_in_namespace(
+            &format!("effect.{old_id}."),
+            &format!("effect.{}.", self.id),
+        );
+    }
+
     /// Validate one effect instance's parameter schemas and stable identities.
     pub fn validate_author_state(&self) -> crate::Result<()> {
         self.properties.validate()?;

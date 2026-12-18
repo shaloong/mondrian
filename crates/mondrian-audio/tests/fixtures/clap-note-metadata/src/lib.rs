@@ -130,10 +130,13 @@ unsafe extern "C" fn on_main(plugin: *const clap_plugin) {
 }
 
 unsafe extern "C" fn count(plugin: *const clap_plugin, input: bool) -> u32 {
-    if !unsafe { main_role(plugin) } || !input {
+    if !unsafe { main_role(plugin) } {
         return u32::MAX;
     }
     let owner = unsafe { instance(plugin) };
+    if !input {
+        return u32::from(owner.mode != 2);
+    }
     match owner.mode {
         2 | 15 => 0,
         8 => 33,
@@ -151,10 +154,29 @@ unsafe extern "C" fn get(
     input: bool,
     out: *mut clap_note_port_info,
 ) -> bool {
-    if out.is_null() || !input || index >= 2 || !unsafe { main_role(plugin) } {
+    if out.is_null() || !unsafe { main_role(plugin) } {
         return false;
     }
     let owner = unsafe { instance(plugin) };
+    if !input {
+        if index != 0 || owner.mode == 2 {
+            return false;
+        }
+        let mut info = clap_note_port_info {
+            id: 0,
+            name: [0; 256],
+            supported_dialects: 3,
+            preferred_dialect: 2,
+        };
+        for (slot, byte) in info.name.iter_mut().zip(b"owned note output") {
+            *slot = *byte as c_char;
+        }
+        unsafe { out.write(info) };
+        return true;
+    }
+    if index >= 2 {
+        return false;
+    }
     if owner.mode == 8 {
         // Any get before the excessive count is refused is a host defect.
         std::process::abort();

@@ -117,7 +117,7 @@ fn fact(
         || name.chars().any(char::is_control)
         || expected.default_normalized.to_bits() != value.default.to_bits()
         || expected.step_count != value.steps
-        || expected.flags != value.flags
+        || !expected.matches_native_flags(value.flags)
         || !value.normalized.is_finite()
         || !(0.0..=1.0).contains(&value.normalized)
         || value.plain.is_some_and(|plain| !plain.is_finite())
@@ -310,6 +310,7 @@ mod tests {
             source: crate::NativeAudioAuthorSourceStatus {
                 revision: 3,
                 pending_events: 0,
+                pending_state_dirty_only: false,
                 pending_parameter_observations: 0,
                 pending_dsp_feedback_values: 0,
                 open_parameter_edits: 0,
@@ -757,6 +758,8 @@ mod tests {
                 ..prepared
             },
         )
+        .unwrap()
+        .with_editor_open_relay(profile.editor_open_relay())
         .unwrap();
         assert!(matches!(
             old_byte_only.admit_observed_lane_owners(profile.owning_layouts(), observed),
@@ -974,17 +977,20 @@ mod tests {
             .map(Vst3ParameterDescriptor::parameter_id)
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
+        let parameter_event_capacity = render.max_block_frames * parameter_ids.len();
         let native_lane = native_worker_lane_profile_for_preparation(
             &registration.parameters,
+            parameter_event_capacity,
             &crate::AudioProcessorNoteInputContract::default(),
             render,
             &registration.auxiliary_inputs,
+            &registration.auxiliary_outputs,
         )
         .unwrap();
         let payload = Vst3Payload {
             schema_version: PAYLOAD_VERSION,
             main_audio_input: registration.main_audio_input,
-            audio_output_count: registration.audio_output_count,
+            audio_output_count: registration.audio_output_count() as u8,
             main_audio_output_count: registration.main_audio_output_count,
             event_bus_contract: registration.event_bus_contract,
             binary_path: registration.binary_path,
@@ -997,17 +1003,20 @@ mod tests {
         };
         let mut worker = Vst3AudioProcessorWorkerFactory
             .prepare_native(IsolatedAudioProcessorWorkerPrepareRequest {
-                musical_time_reference: None,
+                generated_note_capacity: 0,
+                prepared_musical_timeline: None,
                 auxiliary_outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
                 note_input_contract: crate::AudioProcessorNoteInputContract::default(),
                 native_lane,
                 payload: serde_json::to_vec(&payload).unwrap(),
                 plugin_execution_contract: registration.execution_contract,
                 auxiliary_inputs: registration.auxiliary_inputs,
+                parameter_event_capacity,
                 parameter_ids,
                 render_contract: render,
             })
             .expect("actual owned DLL worker");
+        worker.prepare_for_ready().expect("native start and execution contract");
         let actual = worker.native_audio_object_observation().unwrap().unwrap();
         assert_eq!(actual.process_id().get(), std::process::id());
         let binding = crate::NativeAudioObjectBindRequest {

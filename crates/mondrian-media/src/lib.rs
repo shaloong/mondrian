@@ -46,7 +46,8 @@ mod resident_encode;
 pub mod waveform;
 
 pub use audio::{
-    probe_realtime_audio_output_contract, AudioBuffer, RealtimeAudioOutputControlError,
+    probe_realtime_audio_output_contract, AudioBuffer, RealtimeAudioOutputActivation,
+    RealtimeAudioOutputActivationOutcome, RealtimeAudioOutputControlError,
     RealtimeAudioOutputEnqueueError, RealtimeAudioOutputQuiescenceToken,
     RealtimeAudioOutputSnapshot,
 };
@@ -67,21 +68,24 @@ pub use audio_output::{
 pub use audio_playback::AudioPlaybackValidationError;
 pub use audio_playback::{
     handoff_unqualified_audio_pcm_renderer, validate_audio_playback_anchor,
-    AudioNativeObservationPollRefusal, AudioNativeParameterQueryCompletion, AudioOutputAdapter,
-    AudioOutputLifecycleDiagnostics, AudioOutputLossSnapshot, AudioPcmContinuity,
-    AudioPcmContinuityModel, AudioPcmNativeAuthorHandoff, AudioPcmNativeAuthorHandoffContinuity,
-    AudioPcmNativeAuthorHandoffIntent, AudioPcmNativeAuthorHandoffMode,
-    AudioPcmNativeAuthorHandoffOutcome, AudioPcmNativeAuthorHandoffRefusal,
-    AudioPcmNativeAuthorHandoffStatus, AudioPcmNativeAuthorResumeKey,
-    AudioPcmNativeAuthorTerminalBatchOutcome, AudioPcmNativeAuthorTerminalBatchStatus,
+    AudioNativeObservationPollRefusal, AudioNativeParameterQueryCompletion,
+    AudioNativePortNamesSource, AudioOutputAdapter, AudioOutputLifecycleDiagnostics,
+    AudioOutputLossSnapshot, AudioPcmCompletionSubscription, AudioPcmContinuity,
+    AudioPcmContinuityModel, AudioPcmLoopPosition, AudioPcmNativeAuthorHandoff,
+    AudioPcmNativeAuthorHandoffContinuity, AudioPcmNativeAuthorHandoffIntent,
+    AudioPcmNativeAuthorHandoffMode, AudioPcmNativeAuthorHandoffOutcome,
+    AudioPcmNativeAuthorHandoffRefusal, AudioPcmNativeAuthorHandoffStatus,
+    AudioPcmNativeAuthorResumeKey, AudioPcmNativeAuthorTerminalBatchOutcome,
+    AudioPcmNativeAuthorTerminalBatchStatus, AudioPcmNativeAuthorTerminalPrepareError,
     AudioPcmNativeOwnerBindingRefusal, AudioPcmNativeOwnerBindingStatus,
     AudioPcmNativeReprepareHandoff, AudioPcmNativeReprepareRefusal, AudioPcmNativeReprepareStatus,
     AudioPcmRenderGeneration, AudioPcmRenderOutcome, AudioPcmRenderRequest, AudioPcmRenderer,
-    AudioPcmSourceCloseStatus, AudioPcmSourceCloseTicket, AudioPlayback, AudioPlaybackConfig,
-    AudioPlaybackConfigError, AudioPlaybackCreateError, AudioPlaybackError, AudioPlaybackEvent,
-    AudioPlaybackMode, AudioPlaybackPoll, AudioPlaybackProducerScheduling,
-    AudioPlaybackShutdownError, AudioPlaybackShutdownEvidence, AudioPlaybackSnapshot,
-    AudioPlaybackState, AudioRenderRecoveryDisposition, AUDIO_PLAYBACK_PRODUCER_STACK_BYTES,
+    AudioPcmSourceCloseStatus, AudioPcmSourceCloseTicket, AudioPcmSourceCloseVerification,
+    AudioPlayback, AudioPlaybackConfig, AudioPlaybackConfigError, AudioPlaybackCreateError,
+    AudioPlaybackError, AudioPlaybackEvent, AudioPlaybackMode, AudioPlaybackPoll,
+    AudioPlaybackProducerScheduling, AudioPlaybackShutdownError, AudioPlaybackShutdownEvidence,
+    AudioPlaybackSnapshot, AudioPlaybackState, AudioRenderRecoveryDisposition,
+    AUDIO_PLAYBACK_PRODUCER_STACK_BYTES,
 };
 pub use audio_source::{
     AudioDecoderStartupShutdownEvidence, AudioSourceCache, AudioSourceCacheConfig,

@@ -21,11 +21,9 @@
 #include "ofxhImageEffectAPI.h"
 #include "ofxhUtilities.h"
 #ifdef OFX_SUPPORTS_PARAMETRIC
-#include "ofxhParametricParam.h"
+#include "parametric_parameter.h"
 #endif
-#ifdef OFX_SUPPORTS_OPENGLRENDER
 #include "ofxGPURender.h"
-#endif
 #include "ofxOld.h" // old plugins may rely on deprecated properties being present
 
 #include <string.h>
@@ -65,13 +63,14 @@ namespace OFX {
         { kOfxImageEffectPropClipPreferencesSlaveParam, Property::eString, 0, false, "" },
         { kOfxImageEffectInstancePropSequentialRender, Property::eInt, 1, false, "0" },
         { kOfxPluginPropFilePath, Property::eString, 1, true, ""},
-#ifdef OFX_SUPPORTS_OPENGLRENDER
-        { kOfxImageEffectPropOpenGLRenderSupported, Property::eString, 1, false, "false"}, // OFX 1.3
-	{ kOfxImageEffectPropCudaRenderSupported, Property::eString, 1, false, "false" },
-	{ kOfxImageEffectPropCudaStreamSupported, Property::eString, 1, false, "false" },
-	{ kOfxImageEffectPropMetalRenderSupported, Property::eString, 1, false, "false" },
-	{ kOfxImageEffectPropOpenCLRenderSupported, Property::eString, 1, false, "false" },
-#endif
+        { kOfxImageEffectPropNoSpatialAwareness, Property::eString, 1, false, "false" },
+        // Capability metadata is present even when no GPU suite is compiled.
+        { kOfxImageEffectPropOpenGLRenderSupported, Property::eString, 1, false, "false" },
+        { kOfxImageEffectPropCudaRenderSupported, Property::eString, 1, false, "false" },
+        { kOfxImageEffectPropCudaStreamSupported, Property::eString, 1, false, "false" },
+        { kOfxImageEffectPropMetalRenderSupported, Property::eString, 1, false, "false" },
+        { kOfxImageEffectPropOpenCLRenderSupported, Property::eString, 1, false, "false" },
+        { kOfxImageEffectPropOpenCLSupported, Property::eString, 1, false, "false" },
 
         Property::propSpecEnd
       };
@@ -321,13 +320,12 @@ namespace OFX {
         { kOfxImageEffectPropInAnalysis,        Property::eInt,        1, false, "0" }, // removed in OFX 1.4
 #     endif
         { kOfxImageEffectPropSupportsTiles,     Property::eInt,        1, false, "1" }, // OFX 1.4
-#ifdef OFX_SUPPORTS_OPENGLRENDER
-        { kOfxImageEffectPropOpenGLRenderSupported, Property::eString, 1, false, "false"}, // OFX 1.4
-	{ kOfxImageEffectPropCudaRenderSupported, Property::eString, 1, false, "false" },
-	{ kOfxImageEffectPropCudaStreamSupported, Property::eString, 1, false, "false" },
-	{ kOfxImageEffectPropMetalRenderSupported, Property::eString, 1, false, "false" },
-	{ kOfxImageEffectPropOpenCLRenderSupported, Property::eString, 1, false, "false" },
-#endif
+        { kOfxImageEffectPropOpenGLRenderSupported, Property::eString, 1, false, "false" },
+        { kOfxImageEffectPropCudaRenderSupported, Property::eString, 1, false, "false" },
+        { kOfxImageEffectPropCudaStreamSupported, Property::eString, 1, false, "false" },
+        { kOfxImageEffectPropMetalRenderSupported, Property::eString, 1, false, "false" },
+        { kOfxImageEffectPropOpenCLRenderSupported, Property::eString, 1, false, "false" },
+        { kOfxImageEffectPropOpenCLSupported, Property::eString, 1, false, "false" },
         Property::propSpecEnd
       };
 
@@ -362,17 +360,16 @@ namespace OFX {
         };
         for (const char *name : inheritedIntProps)
           _properties.setIntProperty(name, other.getProps().getIntProperty(name));
-#ifdef OFX_SUPPORTS_OPENGLRENDER
         static const char *const inheritedStringProps[] = {
           kOfxImageEffectPropOpenGLRenderSupported,
           kOfxImageEffectPropCudaRenderSupported,
           kOfxImageEffectPropCudaStreamSupported,
           kOfxImageEffectPropMetalRenderSupported,
           kOfxImageEffectPropOpenCLRenderSupported,
+          kOfxImageEffectPropOpenCLSupported,
         };
         for (const char *name : inheritedStringProps)
           _properties.setStringProperty(name, other.getProps().getStringProperty(name));
-#endif
 
         while(effectInstanceStuff[i].name) {
 
@@ -623,23 +620,6 @@ namespace OFX {
       // override this to make processing abort, return 1 to abort processing
       int Instance::abort() {
         return 0;
-      }
-
-      // override this to use your own memory instance - must inherit from memory::instance
-      Memory::Instance* Instance::newMemoryInstance(size_t /*nBytes*/) {
-        return 0;
-      }
-
-      // return an memory::instance calls makeMemoryInstance that can be overridden
-      Memory::Instance* Instance::imageMemoryAlloc(size_t nBytes){
-        Memory::Instance* instance = newMemoryInstance(nBytes);
-        if(instance)
-          return instance;
-        else{
-          auto instance = std::make_unique<Memory::Instance>();
-          instance->alloc(nBytes);
-          return instance.release();
-        }
       }
 
       // call the effect entry point
@@ -902,7 +882,9 @@ namespace OFX {
                                             bool     interactive,
                                             OfxPointD   renderScale,
                                             bool     sequentialRender,
-                                            bool     interactiveRender
+                                            bool     interactiveRender,
+                                            void*    metalQueue,
+                                            void*    openclQueue
                                             )
       {
         Property::PropSpec stuff[] = {
@@ -912,6 +894,10 @@ namespace OFX {
           { kOfxImageEffectPropRenderScale, Property::eDouble, 2, true, "0" },
           { kOfxImageEffectPropSequentialRenderStatus, Property::eInt, 1, true, "0" },
           { kOfxImageEffectPropInteractiveRenderStatus, Property::eInt, 1, true, "0" },
+          { kOfxImageEffectPropMetalEnabled, Property::eInt, 1, true, "0" },
+          { kOfxImageEffectPropMetalCommandQueue, Property::ePointer, 1, true, 0 },
+          { kOfxImageEffectPropOpenCLEnabled, Property::eInt, 1, true, "0" },
+          { kOfxImageEffectPropOpenCLCommandQueue, Property::ePointer, 1, true, 0 },
           Property::propSpecEnd
         };
 
@@ -929,6 +915,10 @@ namespace OFX {
 
         inArgs.setIntProperty(kOfxImageEffectPropSequentialRenderStatus,sequentialRender);
         inArgs.setIntProperty(kOfxImageEffectPropInteractiveRenderStatus,interactiveRender);
+        inArgs.setIntProperty(kOfxImageEffectPropMetalEnabled, metalQueue != nullptr);
+        inArgs.setPointerProperty(kOfxImageEffectPropMetalCommandQueue, metalQueue);
+        inArgs.setIntProperty(kOfxImageEffectPropOpenCLEnabled, openclQueue != nullptr);
+        inArgs.setPointerProperty(kOfxImageEffectPropOpenCLCommandQueue, openclQueue);
 
 #       ifdef OFX_DEBUG_ACTIONS
           std::cout << "OFX: "<<(void*)this<<"->"<<kOfxImageEffectActionBeginSequenceRender<<"(("<<startFrame<<","<<endFrame<<"),"<<step<<","<<interactive<<",("<<renderScale.x<<","<<renderScale.y<<"),"<<sequentialRender<<","<<interactiveRender
@@ -949,7 +939,9 @@ namespace OFX {
                                        OfxPointD   renderScale,
                                        bool     sequentialRender,
                                        bool     interactiveRender,
-                                       bool     draftRender
+                                       bool     draftRender,
+                                       void*    metalQueue,
+                                       void*    openclQueue
                                        )
       {
         static const Property::PropSpec inStuff[] = {
@@ -960,6 +952,10 @@ namespace OFX {
           { kOfxImageEffectPropSequentialRenderStatus, Property::eInt, 1, true, "0" },
           { kOfxImageEffectPropInteractiveRenderStatus, Property::eInt, 1, true, "0" },
           { kOfxImageEffectPropRenderQualityDraft, Property::eInt, 1, true, "0" },
+          { kOfxImageEffectPropMetalEnabled, Property::eInt, 1, true, "0" },
+          { kOfxImageEffectPropMetalCommandQueue, Property::ePointer, 1, true, 0 },
+          { kOfxImageEffectPropOpenCLEnabled, Property::eInt, 1, true, "0" },
+          { kOfxImageEffectPropOpenCLCommandQueue, Property::ePointer, 1, true, 0 },
           Property::propSpecEnd
         };
 
@@ -971,6 +967,10 @@ namespace OFX {
         inArgs.setDoublePropertyN(kOfxImageEffectPropRenderScale, &renderScale.x, 2);
         inArgs.setIntProperty(kOfxImageEffectPropSequentialRenderStatus,sequentialRender);
         inArgs.setIntProperty(kOfxImageEffectPropInteractiveRenderStatus,interactiveRender);
+        inArgs.setIntProperty(kOfxImageEffectPropMetalEnabled, metalQueue != nullptr);
+        inArgs.setPointerProperty(kOfxImageEffectPropMetalCommandQueue, metalQueue);
+        inArgs.setIntProperty(kOfxImageEffectPropOpenCLEnabled, openclQueue != nullptr);
+        inArgs.setPointerProperty(kOfxImageEffectPropOpenCLCommandQueue, openclQueue);
         inArgs.setIntProperty(kOfxImageEffectPropRenderQualityDraft,draftRender);
 
 #       ifdef OFX_DEBUG_ACTIONS
@@ -992,7 +992,9 @@ namespace OFX {
                                           bool     interactive,
                                           OfxPointD   renderScale,
                                           bool     sequentialRender,
-                                          bool     interactiveRender
+                                          bool     interactiveRender,
+                                          void*    metalQueue,
+                                          void*    openclQueue
                                           )
       {
         static const Property::PropSpec inStuff[] = {
@@ -1002,6 +1004,10 @@ namespace OFX {
           { kOfxImageEffectPropRenderScale, Property::eDouble, 2, true, "0" },
           { kOfxImageEffectPropSequentialRenderStatus, Property::eInt, 1, true, "0" },
           { kOfxImageEffectPropInteractiveRenderStatus, Property::eInt, 1, true, "0" },
+          { kOfxImageEffectPropMetalEnabled, Property::eInt, 1, true, "0" },
+          { kOfxImageEffectPropMetalCommandQueue, Property::ePointer, 1, true, 0 },
+          { kOfxImageEffectPropOpenCLEnabled, Property::eInt, 1, true, "0" },
+          { kOfxImageEffectPropOpenCLCommandQueue, Property::ePointer, 1, true, 0 },
           Property::propSpecEnd
         };
 
@@ -1015,6 +1021,10 @@ namespace OFX {
         inArgs.setDoublePropertyN(kOfxImageEffectPropRenderScale, &renderScale.x, 2);
         inArgs.setIntProperty(kOfxImageEffectPropSequentialRenderStatus,sequentialRender);
         inArgs.setIntProperty(kOfxImageEffectPropInteractiveRenderStatus,interactiveRender);
+        inArgs.setIntProperty(kOfxImageEffectPropMetalEnabled, metalQueue != nullptr);
+        inArgs.setPointerProperty(kOfxImageEffectPropMetalCommandQueue, metalQueue);
+        inArgs.setIntProperty(kOfxImageEffectPropOpenCLEnabled, openclQueue != nullptr);
+        inArgs.setPointerProperty(kOfxImageEffectPropOpenCLCommandQueue, openclQueue);
 #       ifdef OFX_DEBUG_ACTIONS
           std::cout << "OFX: "<<(void*)this<<"->"<<kOfxImageEffectActionEndSequenceRender<<"(("<<startFrame<<","<<endFrame<<"),"<<step<<","<<interactive<<",("<<renderScale.x<<","<<renderScale.y<<"),"<<sequentialRender<<","<<interactiveRender
           <<")"<<std::endl;
@@ -1092,8 +1102,18 @@ namespace OFX {
           if(clip) {
             Param::DoubleInstance *param = dynamic_cast<Param::DoubleInstance *>(getParam(kOfxImageEffectRetimerParamName));
             if(param) {
-              rod = clip->getRegionOfDefinition(floor(time));
-              rod = Union(rod, clip->getRegionOfDefinition(floor(time) + 1));
+              double sourceTime = 0;
+              const OfxStatus status = param->get(time, sourceTime);
+              if (status != kOfxStatOK) { throw Property::Exception(status); }
+              if (!std::isfinite(sourceTime)) { throw Property::Exception(kOfxStatErrValue); }
+              const double first = floor(sourceTime), next = first + 1.0;
+              // Both neighboring integer frames must be representable in the
+              // OFX double time ABI; rounding must not repeat or skip a frame.
+              if (!std::isfinite(next) || next - first != 1.0) {
+                throw Property::Exception(kOfxStatErrValue);
+              }
+              rod = clip->getRegionOfDefinition(first);
+              rod = Union(rod, clip->getRegionOfDefinition(next));
             } else {
                 throw Property::Exception(kOfxStatFailed);
             }
@@ -1132,6 +1152,11 @@ namespace OFX {
         inArgs.setDoubleProperty(kOfxPropTime,time);
         inArgs.setDoublePropertyN(kOfxImageEffectPropRenderScale, &renderScale.x, 2);
 
+        // The action's outArgs start at this query's context default. Keep an
+        // immutable copy so ReplyDefault ignores any residual plugin writes.
+        const OfxRectD defaultRod = calcDefaultRegionOfDefinition(time, renderScale);
+        outArgs.setDoublePropertyN(kOfxImageEffectPropRegionOfDefinition, &defaultRod.x1, 4);
+
 #       ifdef OFX_DEBUG_ACTIONS
           std::cout << "OFX: "<<(void*)this<<"->"<<kOfxImageEffectActionGetRegionOfDefinition<<"("<<time<<",("<<renderScale.x<<","<<renderScale.y<<"))"<<std::endl;
 #       endif
@@ -1143,7 +1168,7 @@ namespace OFX {
           outArgs.getDoublePropertyN(kOfxImageEffectPropRegionOfDefinition, &rod.x1, 4);
         }
         else if(stat == kOfxStatReplyDefault) {
-          rod = calcDefaultRegionOfDefinition(time, renderScale);
+          rod = defaultRod;
         }
 
 
@@ -1474,11 +1499,9 @@ namespace OFX {
         if(!hostSupports || !pluginSupports)
           return false;
 
-        /// if filter context, no support, tempted to change this though
-        if(_context == kOfxImageEffectContextFilter)
-          return false;
-
-        /// if filter context, no support
+        // The Filter context constrains components. Clip depth follows the
+        // host and plug-in capabilities, and is independently mapped by the host.
+        // Keep the existing single-depth policy for the contexts below.
         if(_context == kOfxImageEffectContextGenerator ||
            _context == kOfxImageEffectContextTransition ||
            _context == kOfxImageEffectContextPaint ||
@@ -1547,7 +1570,8 @@ namespace OFX {
         _outputFrameRate           = frameRate;
         _outputFielding            = getDefaultOutputFielding();
         _outputPreMultiplication   = premult;
-        _continuousSamples         = false;
+        // Retimers implicitly support sub-frame output sampling.
+        _continuousSamples         = _context == kOfxImageEffectContextRetimer;
         _frameVarying              = false;
 
         /// now find the best depth that the plugin supports
@@ -1610,6 +1634,7 @@ namespace OFX {
           };
 
         outArgs.addProperties(clipPrefsStuffs);
+        outArgs.setIntProperty(kOfxImageClipPropContinuousSamples, _continuousSamples ? 1 : 0);
 
         /// set the default for those
 
@@ -1653,7 +1678,11 @@ namespace OFX {
 
           Property::PropSpec specDep = {depthParamName.c_str(),       Property::eString, 1, !multiBitDepth, clip->getPixelDepth().c_str()};
           outArgs.createProperty(specDep);
-
+          // Some single-depth generators reassert the negotiated depth in their
+          // preferences action. Acknowledge an identical value without remapping.
+          if (!multiBitDepth && clip->isOutput() && _context == kOfxImageEffectContextGenerator) {
+            outArgs.fetchProperty(depthParamName)->allowPluginReassertion();
+          }
           Property::PropSpec specPAR = {parParamName.c_str(),         Property::eDouble, 1, false,          "1"};
           outArgs.createProperty(specPAR);
           if (!clip->isOutput()) {
@@ -1801,6 +1830,8 @@ namespace OFX {
           return depth;
 
         if(depth == floats) {
+          if(isPixelDepthSupported(halfs))
+            return halfs;
           if(isPixelDepthSupported(shorts))
             return shorts;
           if(isPixelDepthSupported(bytes))
@@ -1819,6 +1850,8 @@ namespace OFX {
         if(depth == shorts) {
           if(isPixelDepthSupported(floats))
             return floats;
+          if(isPixelDepthSupported(halfs))
+            return halfs;
           if(isPixelDepthSupported(bytes))
             return bytes;
         }
@@ -1828,6 +1861,8 @@ namespace OFX {
             return shorts;
           if(isPixelDepthSupported(floats))
             return floats;
+          if(isPixelDepthSupported(halfs))
+            return halfs;
         }
 
         /// WTF? Something wrong here
@@ -1894,6 +1929,11 @@ namespace OFX {
       ////////////////////////////////////////////////////////////////////////////////
       ////////////////////////////////////////////////////////////////////////////////
       /// The image effect suite functions
+      static Base* effectFromHandle(OfxImageEffectHandle handle)
+      {
+        return gImageEffectHost ? gImageEffectHost->effectFromHandle(handle) : nullptr;
+      }
+
       static OfxStatus getPropertySet(OfxImageEffectHandle h1,
                                       OfxPropertySetHandle *h2)
       {
@@ -1902,9 +1942,9 @@ namespace OFX {
           return kOfxStatErrBadHandle;
         }
 
-        Base *effectBase = reinterpret_cast<Base*>(h1);
+        auto* effectBase = effectFromHandle(h1);
 
-        if (!effectBase || !effectBase->verifyMagic()) {
+        if (!effectBase) {
           *h2 = NULL;
 
           return kOfxStatErrBadHandle;
@@ -1928,9 +1968,9 @@ namespace OFX {
           return kOfxStatErrBadHandle;
         }
 
-        ImageEffect::Base *effectBase = reinterpret_cast<ImageEffect::Base*>(h1);
+        auto* effectBase = effectFromHandle(h1);
 
-        if (!effectBase || !effectBase->verifyMagic()) {
+        if (!effectBase) {
           *h2 = NULL;
 
           return kOfxStatErrBadHandle;
@@ -1971,9 +2011,9 @@ namespace OFX {
           return kOfxStatErrBadHandle;
         }
 
-        ImageEffect::Base *effectBase = reinterpret_cast<ImageEffect::Base*>(h1);
+        auto* effectBase = effectFromHandle(h1);
 
-        if (!effectBase || !effectBase->verifyMagic()) {
+        if (!effectBase) {
           *h2 = NULL;
 
           return kOfxStatErrBadHandle;
@@ -2105,9 +2145,9 @@ namespace OFX {
         *clip = NULL;
         if (propertySet) { *propertySet = NULL; }
 
-        ImageEffect::Base *effectBase = reinterpret_cast<ImageEffect::Base*>(imageEffect);
+        auto* effectBase = effectFromHandle(imageEffect);
 
-        if (!effectBase || !effectBase->verifyMagic()) {
+        if (!effectBase) {
           return kOfxStatErrBadHandle;
         }
 
@@ -2182,9 +2222,9 @@ namespace OFX {
       static int abort(OfxImageEffectHandle imageEffect)
       {
         try {
-        ImageEffect::Base *effectBase = reinterpret_cast<ImageEffect::Base*>(imageEffect);
+        auto* effectBase = effectFromHandle(imageEffect);
 
-        if (!effectBase || !effectBase->verifyMagic()) {
+        if (!effectBase) {
           return kOfxStatErrBadHandle;
         }
 
@@ -2203,102 +2243,57 @@ namespace OFX {
                                         size_t nBytes,
                                         OfxImageMemoryHandle *memoryHandle)
       {
-        try {
         if (!memoryHandle) {
           return kOfxStatErrBadHandle;
         }
-
-        ImageEffect::Base *effectBase = reinterpret_cast<ImageEffect::Base*>(instanceHandle);
-        Memory::Instance* memory;
-
-        if(effectBase){
-          if (!effectBase->verifyMagic()) {
-            *memoryHandle = NULL;
-            return kOfxStatErrBadHandle;
-          }
-          // A live descriptor is also a Base handle, but cannot own an
-          // instance allocation. Admit its actual type before instance calls.
-          ImageEffect::Instance *effectInstance = dynamic_cast<ImageEffect::Instance*>(effectBase);
-          if (!effectInstance) {
-            *memoryHandle = NULL;
-            return kOfxStatErrBadHandle;
-          }
-
-          memory = effectInstance->imageMemoryAlloc(nBytes);
-        }
-        else {
-          memory = gImageEffectHost->imageMemoryAlloc(nBytes);
-        }
-
-        if (memory) {
-          *memoryHandle = memory->getHandle();
-          return kOfxStatOK;
-        } else {
-          *memoryHandle = NULL;
-          return kOfxStatErrMemory;
-        }
-        } catch (std::bad_alloc&) {
-          *memoryHandle = NULL;
-          return kOfxStatErrMemory;
-        } catch (...) {
-          *memoryHandle = NULL;
+        *memoryHandle = nullptr;
+        auto* host = gImageEffectHost;
+        if (!host) {
           return kOfxStatErrBadHandle;
         }
-      }
-
-      static OfxStatus imageMemoryFree(OfxImageMemoryHandle memoryHandle){
         try {
-        Memory::Instance *memoryInstance = reinterpret_cast<Memory::Instance*>(memoryHandle);
-
-        if(memoryInstance && memoryInstance->verifyMagic()) {
-          memoryInstance->freeMem();
-          delete memoryInstance;
-          return kOfxStatOK;
-        }
-        else
-          return kOfxStatErrBadHandle;
+          // A live descriptor is a Base handle but can't own instance memory.
+          if (instanceHandle && !dynamic_cast<ImageEffect::Instance*>(host->effectFromHandle(instanceHandle))) {
+            return kOfxStatErrBadHandle;
+          }
+          *memoryHandle = host->imageMemoryPool().allocate(nBytes);
+          return *memoryHandle ? kOfxStatOK : kOfxStatErrMemory;
+        } catch (const std::bad_alloc&) {
+          return kOfxStatErrMemory;
         } catch (...) {
           return kOfxStatErrBadHandle;
         }
       }
 
-      static
-      OfxStatus imageMemoryLock(OfxImageMemoryHandle memoryHandle,
-                                void **returnedPtr){
+      static OfxStatus imageMemoryFree(OfxImageMemoryHandle memoryHandle)
+      {
         try {
+          auto* host = gImageEffectHost;
+          return host ? host->imageMemoryPool().free(memoryHandle) : kOfxStatErrBadHandle;
+        } catch (...) {
+          return kOfxStatErrBadHandle;
+        }
+      }
+
+      static OfxStatus imageMemoryLock(OfxImageMemoryHandle memoryHandle, void** returnedPtr)
+      {
         if (!returnedPtr) {
           return kOfxStatErrBadHandle;
         }
-
-        Memory::Instance *memoryInstance = reinterpret_cast<Memory::Instance*>(memoryHandle);
-
-        if(memoryInstance && memoryInstance->verifyMagic()) {
-          memoryInstance->lock();
-          *returnedPtr = memoryInstance->getPtr();
-
-          return (*returnedPtr) ? kOfxStatOK : kOfxStatErrMemory;
-        }
-
-        *returnedPtr = NULL;
-
-        return kOfxStatErrBadHandle;
+        *returnedPtr = nullptr;
+        try {
+          auto* host = gImageEffectHost;
+          return host ? host->imageMemoryPool().lock(memoryHandle, returnedPtr) : kOfxStatErrBadHandle;
         } catch (...) {
-          *returnedPtr = NULL;
           return kOfxStatErrBadHandle;
         }
       }
 
-      static OfxStatus imageMemoryUnlock(OfxImageMemoryHandle memoryHandle){
+      static OfxStatus imageMemoryUnlock(OfxImageMemoryHandle memoryHandle)
+      {
         try {
-        Memory::Instance *memoryInstance = reinterpret_cast<Memory::Instance*>(memoryHandle);
-
-        if(memoryInstance && memoryInstance->verifyMagic()){
-          memoryInstance->unlock();
-
-          return kOfxStatOK;
-        }
-
-        return kOfxStatErrBadHandle;
+          auto* host = gImageEffectHost;
+          return host ? host->imageMemoryPool().unlock(memoryHandle) : kOfxStatErrBadHandle;
         } catch (...) {
           return kOfxStatErrBadHandle;
         }
@@ -2756,20 +2751,20 @@ namespace OFX {
         { kOfxParamHostPropMaxPages, Property::eInt, 1, true, "0" },
         { kOfxParamHostPropPageRowColumnCount, Property::eInt, 2, true, "0" },
         { kOfxImageEffectInstancePropSequentialRender, Property::eInt, 1, true, "0" }, // OFX 1.2
-#ifdef OFX_SUPPORTS_OPENGLRENDER
-        { kOfxImageEffectPropOpenGLRenderSupported, Property::eString, 1, true, "false"}, // OFX 1.3
-	{ kOfxImageEffectPropCudaRenderSupported, Property::eString, 1, false, "false" },
-	{ kOfxImageEffectPropCudaStreamSupported, Property::eString, 1, false, "false" },
-	{ kOfxImageEffectPropMetalRenderSupported, Property::eString, 1, false, "false" },
-	{ kOfxImageEffectPropOpenCLRenderSupported, Property::eString, 1, false, "false" },
-#endif
+        { kOfxImageEffectPropOpenGLRenderSupported, Property::eString, 1, true, "false" },
+        { kOfxImageEffectPropCudaRenderSupported, Property::eString, 1, true, "false" },
+        { kOfxImageEffectPropCudaStreamSupported, Property::eString, 1, true, "false" },
+        { kOfxImageEffectPropMetalRenderSupported, Property::eString, 1, true, "false" },
+        { kOfxImageEffectPropOpenCLRenderSupported, Property::eString, 1, true, "false" },
+        { kOfxImageEffectPropOpenCLSupported, Property::eString, 1, true, "false" },
         { kOfxImageEffectPropRenderQualityDraft, Property::eInt, 1, true, "0" }, // OFX 1.4
         { kOfxImageEffectHostPropNativeOrigin, Property::eString, 0, true, kOfxHostNativeOriginBottomLeft }, // OFX 1.4
         Property::propSpecEnd
       };
 
       /// ctor
-      Host::Host()
+      Host::Host(const void* memoryContext, Memory::SuiteBudget::GrantScope::Acquire acquireMemory)
+          : _constructionMemory(_suiteBudget, memoryContext, acquireMemory)
       {
         /// add the properties for an image effect host, derived classes to set most of them
         _properties.addProperties(hostStuffs);
@@ -2788,23 +2783,6 @@ namespace OFX {
       bool Host::pluginSupported(ImageEffectPlugin */*plugin*/, std::string &/*reason*/) const
       {
         return true;
-      }
-
-      // override this to use your own memory instance - must inherit from memory::instance
-      Memory::Instance* Host::newMemoryInstance(size_t /*nBytes*/) {
-        return 0;
-      }
-
-      // return an memory::instance calls makeMemoryInstance that can be overridden
-      Memory::Instance* Host::imageMemoryAlloc(size_t nBytes){
-        Memory::Instance* instance = newMemoryInstance(nBytes);
-        if(instance)
-          return instance;
-        else{
-          auto instance = std::make_unique<Memory::Instance>();
-          instance->alloc(nBytes);
-          return instance.release();
-        }
       }
 
       /// our suite fetcher
@@ -2859,7 +2837,7 @@ namespace OFX {
 #     endif
 #     ifdef OFX_SUPPORTS_PARAMETRIC
         else if (strcmp(suiteName, kOfxParametricParameterSuite)==0) {
-          return ParametricParam::GetSuite(suiteVersion);
+          return MondrianOpenFx::parametricSuite(suiteVersion);
         }
 #     endif
         else  /// otherwise just grab the base class one, which is props and memory

@@ -15,6 +15,8 @@ pub enum OpenFxRenderPhase {
     InputAdmission,
     /// Acquisition and admission of the single output owner before native DSP.
     OutputAllocation,
+    /// Staging of explicitly supplied temporal Source images and their ownership checks.
+    SourceStaging,
     /// Complete selected binary fingerprint before request submission.
     IdentityBefore,
     /// Complete admitted input copy to the exclusive shared source range.
@@ -40,9 +42,10 @@ pub enum OpenFxRenderPhase {
 impl OpenFxRenderPhase {
     /// Stable order for fixed diagnostic storage; these spans do not overlap.
     #[cfg(any(test, feature = "validation"))]
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::InputAdmission,
         Self::OutputAllocation,
+        Self::SourceStaging,
         Self::IdentityBefore,
         Self::InputCopy,
         Self::RequestSubmission,
@@ -61,6 +64,7 @@ impl OpenFxRenderPhase {
         match self {
             Self::InputAdmission => "input_admission",
             Self::OutputAllocation => "output_allocation",
+            Self::SourceStaging => "source_staging",
             Self::IdentityBefore => "identity_before",
             Self::InputCopy => "input_copy",
             Self::RequestSubmission => "request_submission",
@@ -77,9 +81,17 @@ impl OpenFxRenderPhase {
 
 pub(super) enum ProbeEvent {
     Sequence(u64),
+    #[cfg(test)]
+    RequestStaged(usize),
     RequestCommitted,
+    #[cfg(test)]
+    ExternalOutputReplyCommitted,
+    #[cfg(test)]
+    CancelCommitted,
     InputCopied(usize),
     OutputCopied(usize),
+    OutputBackingReused,
+    CurrentSourceBackingReused,
     OpaquePixels(usize),
     PollStep,
     ReadMadeProgress,
@@ -97,6 +109,8 @@ pub(super) trait ParentProbe {
     fn finish(&mut self, phase: OpenFxRenderPhase, start: Self::Stamp);
     fn event(&mut self, event: ProbeEvent);
     fn slept(&mut self, requested: Duration, start: Self::Stamp);
+    fn prepared_output_pages(&mut self, bytes: usize, start: Self::Stamp);
+    fn serviced_input(&mut self, _start: Self::Stamp) {}
     fn output_admission_checkpoint(
         &mut self,
         checkpoint: &mut dyn FnMut() -> Result<(), super::OpenFxHostError>,
@@ -116,9 +130,39 @@ impl ParentProbe for () {
     #[inline(always)]
     fn finish(&mut self, _phase: OpenFxRenderPhase, _start: ()) {}
     #[inline(always)]
-    fn event(&mut self, _event: ProbeEvent) {}
+    fn event(&mut self, event: ProbeEvent) {
+        // The disabled sink consumes each typed payload without recording it.
+        // Copy-only destructuring adds no clocks, counters or retained state.
+        match event {
+            #[cfg(test)]
+            ProbeEvent::RequestStaged(sources) => {
+                let _ = sources;
+            }
+            #[cfg(test)]
+            ProbeEvent::ExternalOutputReplyCommitted | ProbeEvent::CancelCommitted => {}
+            ProbeEvent::Sequence(value) => {
+                let _ = value;
+            }
+            ProbeEvent::InputCopied(bytes)
+            | ProbeEvent::OutputCopied(bytes)
+            | ProbeEvent::OpaquePixels(bytes) => {
+                let _ = bytes;
+            }
+            ProbeEvent::OutputAlpha(alpha) => {
+                let _ = alpha;
+            }
+            ProbeEvent::RequestCommitted
+            | ProbeEvent::OutputBackingReused
+            | ProbeEvent::CurrentSourceBackingReused
+            | ProbeEvent::PollStep
+            | ProbeEvent::ReadMadeProgress
+            | ProbeEvent::ProgressPacket => {}
+        }
+    }
     #[inline(always)]
     fn slept(&mut self, _requested: Duration, _start: ()) {}
+    #[inline(always)]
+    fn prepared_output_pages(&mut self, _bytes: usize, _start: ()) {}
     #[inline(always)]
     fn output_admission_checkpoint(
         &mut self,
@@ -149,6 +193,9 @@ pub struct OpenFxRenderDiagnostic {
     pub child: Option<super::child_diagnostic::OpenFxChildRenderDiagnostic>,
     /// Whether all bytes of this actual request committed to the original socket.
     pub request_committed: bool,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(super) committed_at: Option<Instant>,
     /// Whether this call returned an admitted output; errors preserve their own type.
     pub accepted_output: bool,
     /// Actual accepted native output representation, not a requested label.
@@ -157,6 +204,12 @@ pub struct OpenFxRenderDiagnostic {
     pub input_copy_bytes: usize,
     /// Bytes actually copied to this output owner, including a stopped partial copy.
     pub output_copy_bytes: usize,
+    /// Whether this result used the already admitted parent output mapping.
+    #[serde(skip)]
+    pub(crate) output_backing_reused: bool,
+    /// Whether the current Source reused its admitted parent mapping.
+    #[serde(skip)]
+    pub(crate) current_source_backing_reused: bool,
     /// Original checkpoint calls inside OutputAdmission, including a refused call.
     pub output_admission_checkpoint_calls: usize,
     /// Time inside those callbacks, nested in OutputAdmission, never additive.
@@ -176,11 +229,20 @@ pub struct OpenFxRenderDiagnostic {
     pub idle_sleep_requested: Duration,
     /// Observed elapsed time around those parent sleeps, including timer overhead.
     pub idle_sleep_elapsed: Duration,
+    /// Output capacity covered by page preparation during the response wait.
+    pub output_page_preparation_bytes: usize,
+    /// Time spent preparing those pages, nested within AwaitCompletion.
+    pub output_page_preparation_elapsed: Duration,
+    /// Correlated geometry and pixel requests serviced, including failed attempts.
+    pub input_service_calls: usize,
+    /// Parent resolution, validation and staging before the reply write. Nested
+    /// in AwaitCompletion and potentially in native plug-in time, never additive.
+    pub input_service_elapsed: Duration,
     /// Sole owned invocation interval after report reset, including failure retirement.
     pub owned_invocation_elapsed: Option<Duration>,
     /// Checked diagnostic counters overflowed; never affects native work/error types.
     pub counter_overflowed: bool,
-    phases: [Option<Duration>; 12],
+    phases: [Option<Duration>; OpenFxRenderPhase::ALL.len()],
 }
 
 #[cfg(any(test, feature = "validation"))]
@@ -225,10 +287,24 @@ impl ParentProbe for OpenFxRenderDiagnostic {
     #[inline]
     fn event(&mut self, event: ProbeEvent) {
         match event {
+            #[cfg(test)]
+            ProbeEvent::RequestStaged(sources) => {
+                let _ = sources;
+            }
+            #[cfg(test)]
+            ProbeEvent::ExternalOutputReplyCommitted | ProbeEvent::CancelCommitted => {}
             ProbeEvent::Sequence(value) => self.sequence = Some(value),
-            ProbeEvent::RequestCommitted => self.request_committed = true,
+            ProbeEvent::RequestCommitted => {
+                self.request_committed = true;
+                #[cfg(test)]
+                {
+                    self.committed_at = Some(Instant::now());
+                }
+            }
             ProbeEvent::InputCopied(bytes) => self.add_count(|p| &mut p.input_copy_bytes, bytes),
             ProbeEvent::OutputCopied(bytes) => self.add_count(|p| &mut p.output_copy_bytes, bytes),
+            ProbeEvent::OutputBackingReused => self.output_backing_reused = true,
+            ProbeEvent::CurrentSourceBackingReused => self.current_source_backing_reused = true,
             ProbeEvent::OpaquePixels(count) => self.add_count(|p| &mut p.opaque_pixels, count),
             ProbeEvent::PollStep => self.add_count(|p| &mut p.await_poll_steps, 1),
             ProbeEvent::ReadMadeProgress => self.add_count(|p| &mut p.await_reads_made_progress, 1),
@@ -246,6 +322,25 @@ impl ParentProbe for OpenFxRenderDiagnostic {
         }
         if let Some(value) = self.idle_sleep_elapsed.checked_add(start.elapsed()) {
             self.idle_sleep_elapsed = value;
+        } else {
+            self.counter_overflowed = true;
+        }
+    }
+    #[inline]
+    fn serviced_input(&mut self, start: Instant) {
+        let elapsed = start.elapsed();
+        self.add_count(|p| &mut p.input_service_calls, 1);
+        if let Some(value) = self.input_service_elapsed.checked_add(elapsed) {
+            self.input_service_elapsed = value;
+        } else {
+            self.counter_overflowed = true;
+        }
+    }
+    #[inline]
+    fn prepared_output_pages(&mut self, bytes: usize, start: Instant) {
+        self.add_count(|p| &mut p.output_page_preparation_bytes, bytes);
+        if let Some(value) = self.output_page_preparation_elapsed.checked_add(start.elapsed()) {
+            self.output_page_preparation_elapsed = value;
         } else {
             self.counter_overflowed = true;
         }
@@ -319,6 +414,7 @@ mod tests {
             let measured = materialize_native_output_profiled(
                 bytemuck::cast_slice(&source),
                 make_owner(),
+                super::super::RGBA_FLOAT_OUTPUT,
                 frame_format(alpha),
                 mondrian_core::ImageSampling::UNIT_SQUARE,
                 &mut || {
@@ -396,6 +492,7 @@ mod tests {
                 let measured = materialize_native_output_profiled(
                     bytemuck::cast_slice(&source),
                     make_owner(),
+                    super::super::RGBA_FLOAT_OUTPUT,
                     frame_format(alpha),
                     mondrian_core::ImageSampling::UNIT_SQUARE,
                     &mut || {
@@ -427,6 +524,14 @@ mod tests {
 
     #[test]
     fn diagnostic_counter_exhaustion_is_explicit_and_never_wraps() {
+        let mut service = OpenFxRenderDiagnostic {
+            input_service_calls: usize::MAX,
+            ..Default::default()
+        };
+        service.serviced_input(Instant::now());
+        assert!(service.counter_overflowed);
+        assert_eq!(service.input_service_calls, usize::MAX);
+
         let mut report = OpenFxRenderDiagnostic {
             output_copy_bytes: usize::MAX,
             ..Default::default()

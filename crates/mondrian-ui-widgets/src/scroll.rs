@@ -75,6 +75,12 @@ impl ScrollView {
         self.scroll_offset
     }
 
+    /// Swap contents and clamp the existing position to the new scroll range.
+    pub fn replace_child(&mut self, child: Box<dyn Widget>) {
+        self.child = Some(child);
+        self.layout(self.bounds);
+    }
+
     fn viewport_rect(&self) -> Rect {
         self.scrollbar_layout().viewport_rect()
     }

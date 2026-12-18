@@ -170,7 +170,7 @@ struct ProjectMetaRestorePoint {
     name: String,
     description: String,
     author: String,
-    created_at: chrono::DateTime<chrono::Utc>,
+    created_at: jiff::Timestamp,
 }
 
 impl ProjectMetaRestorePoint {
@@ -2858,7 +2858,7 @@ mod tests {
             .record_project("rename Project", &[], &before, &after)
             .expect("record Project");
         let mut current = after.clone();
-        let saved_at = current.meta.updated_at + chrono::Duration::seconds(1);
+        let saved_at = current.meta.updated_at + std::time::Duration::from_secs(1);
         current.meta.updated_at = saved_at;
 
         let restore = history.prepare_undo(&current).expect("prepare Undo").expect("Undo entry");
@@ -2866,7 +2866,7 @@ mod tests {
         history.commit_prepared_undo().expect("commit Undo");
         assert_eq!(current.meta.name, before.meta.name);
         assert_eq!(current.meta.updated_at, saved_at);
-        let saved_after_undo_at = saved_at + chrono::Duration::seconds(1);
+        let saved_after_undo_at = saved_at + std::time::Duration::from_secs(1);
         current.meta.updated_at = saved_after_undo_at;
 
         let restore = history.prepare_redo(&current).expect("prepare Redo").expect("Redo entry");

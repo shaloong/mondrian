@@ -781,14 +781,22 @@ fn apply_to_rack(
                     AudioProcessorDefinitionRef::Clap {
                         plugin_id: old_id,
                         schema_version: old_version,
-                        ..
+                        audio_port_config: old_configuration,
+                        binary_sha256: old_hash,
                     },
                     AudioProcessorDefinitionRef::Clap {
                         plugin_id: new_id,
                         schema_version: new_version,
                         binary_sha256: Some(new_hash),
+                        audio_port_config: new_configuration,
                     },
-                ) => old_id == new_id && old_version == new_version && *new_hash != [0; 32],
+                ) => {
+                    old_id == new_id
+                        && old_version == new_version
+                        && *new_hash != [0; 32]
+                        && old_configuration == new_configuration
+                        && (old_configuration.is_none() || old_hash.as_ref() == Some(new_hash))
+                }
                 (
                     AudioProcessorDefinitionRef::Vst3 {
                         class_id: old_id,
@@ -1265,6 +1273,7 @@ mod tests {
         processor.definition = AudioProcessorDefinitionRef::Clap {
             plugin_id: "org.example.gain".to_owned(),
             schema_version: 1,
+            audio_port_config: None,
             binary_sha256: None,
         };
         processor.opaque_state = Some(vec![1, 2, 3].into());
@@ -1273,6 +1282,7 @@ mod tests {
         let next = AudioProcessorDefinitionRef::Clap {
             plugin_id: "org.example.gain".to_owned(),
             schema_version: 1,
+            audio_port_config: None,
             binary_sha256: Some([7; 32]),
         };
         let rebind = |expected_definition, new_definition| {
@@ -1294,6 +1304,7 @@ mod tests {
                     AudioProcessorDefinitionRef::Clap {
                         plugin_id: "org.example.other".to_owned(),
                         schema_version: 1,
+                        audio_port_config: None,
                         binary_sha256: Some([7; 32]),
                     }
                 ),

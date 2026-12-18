@@ -1708,6 +1708,11 @@ mod tests {
                 key: 60,
                 on_velocity: -0.0,
                 off_velocity: 0.5,
+                initial_pressure: None,
+                pressure_points: None,
+                initial_tuning: None,
+                parameter_modulations: None,
+                tuning_points: None,
             }]),
         };
         sequence.audio_program.note_lanes.push(lane.clone());
@@ -3476,7 +3481,7 @@ mod tests {
         forged.sequences.sequence_mut(sequence_id).expect("default Sequence").revision =
             SequenceRevision::new(u64::MAX).expect("forged revision");
         forged.document_revision = u64::MAX;
-        forged.meta.updated_at += chrono::Duration::seconds(1);
+        forged.meta.updated_at += std::time::Duration::from_secs(1);
         forged.sequences.active_sequence_id = forged
             .sequences
             .sequences

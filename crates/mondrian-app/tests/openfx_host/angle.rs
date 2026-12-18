@@ -376,11 +376,11 @@ fn canonical_graph_preserves_unwrapped_angle_degrees_across_seeks() {
 }
 
 #[test]
-#[ignore = "requires current Product, SessionProbe angle_time or angle_compound and fresh action receipts"]
+#[ignore = "requires current Product, SessionProbe angle_time and fresh action receipts"]
 fn product_worker_rejects_unadmitted_double_semantics_before_create() {
     let directory = fresh_actions();
     let mode = std::env::var("MONDRIAN_OPENFX_SESSION_PROBE_MODE").expect("mode");
-    assert!(matches!(mode.as_str(), "angle_time" | "angle_compound"));
+    assert_eq!(mode, "angle_time");
     let inspection = cpu_contract_probe(&mode);
     let error = describe_openfx_filter(product_executable(), &inspection, IDENTIFIER)
         .expect_err("unadmitted Double semantics must fail Describe");

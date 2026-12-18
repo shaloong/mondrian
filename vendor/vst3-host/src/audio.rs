@@ -22,7 +22,7 @@ pub struct ProcessTimelineContext {
 /// Immutable exact seconds reference supplied by the embedding host.
 ///
 /// This SDK copy contains no playhead, transport state or tempo curve. An
-/// optional constant meter anchors bar zero at quarter note zero. It projects
+/// optional meter can anchor a bar boundary at any exact project beat. It projects
 /// absolute signal samples to quarter notes with one
 /// correctly rounded binary64 conversion, including signed PDC positions.
 /// Checked Note batches project Event.ppqPosition from this same reference and
@@ -35,7 +35,13 @@ pub struct ProcessMusicalReference {
     zero_denominator: i64,
     duration_numerator: i64,
     duration_denominator: i64,
-    time_signature: Option<(u16, u16)>,
+    meter: Option<ProcessMeter>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProcessMeter {
+    signature: (u16, u16),
+    origin: (i64, i64),
 }
 
 impl ProcessMusicalReference {
@@ -55,26 +61,42 @@ impl ProcessMusicalReference {
             zero_denominator,
             duration_numerator,
             duration_denominator,
-            time_signature: None,
+            meter: None,
         })
     }
 
-    /// Supply an explicit constant meter; zero scalars refuse before publication.
+    /// Supply an explicit constant meter anchored at quarter note zero.
     pub fn with_time_signature(
-        mut self,
+        self,
         numerator: u16,
         denominator: u16,
     ) -> std::result::Result<Self, crate::error::MusicalTimeError> {
-        if numerator == 0 || denominator == 0 {
+        self.with_meter_anchor(numerator, denominator, (0, 1))
+    }
+
+    /// Supply an explicit meter with a bar boundary at the exact project PPQ ratio.
+    ///
+    /// The meter origin is independent of the affine tempo reference. Time and
+    /// note PPQ still use the reference's original project quarter-note zero.
+    pub fn with_meter_anchor(
+        mut self,
+        numerator: u16,
+        denominator: u16,
+        origin: (i64, i64),
+    ) -> std::result::Result<Self, crate::error::MusicalTimeError> {
+        if numerator == 0 || denominator == 0 || origin.1 <= 0 {
             return Err(crate::error::MusicalTimeError::InvalidReference);
         }
-        self.time_signature = Some((numerator, denominator));
+        self.meter = Some(ProcessMeter {
+            signature: (numerator, denominator),
+            origin,
+        });
         Ok(self)
     }
 
     /// The caller's explicit meter, without an inferred default.
     pub fn time_signature(self) -> Option<(u16, u16)> {
-        self.time_signature
+        self.meter.map(|meter| meter.signature)
     }
 
     /// Last bar start in quarter notes. Floor precedes binary64 conversion,
@@ -84,7 +106,7 @@ impl ProcessMusicalReference {
         sample: i64,
         rate: u32,
     ) -> std::result::Result<Option<f64>, crate::error::MusicalTimeError> {
-        let Some((numerator, denominator)) = self.time_signature else {
+        let Some(meter) = self.meter else {
             return Ok(None);
         };
         musical_time::bar_start(
@@ -94,8 +116,7 @@ impl ProcessMusicalReference {
             self.zero_denominator,
             self.duration_numerator,
             self.duration_denominator,
-            numerator,
-            denominator,
+            meter,
         )
         .map(Some)
         .ok_or(crate::error::MusicalTimeError::SampleRate)
@@ -124,6 +145,15 @@ impl ProcessMusicalReference {
     pub fn tempo_bpm(self) -> f64 {
         musical_time::tempo(self.duration_numerator, self.duration_denominator)
     }
+}
+
+/// Absolute musical reference in effect from an interior sample of a caller's block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessTempoChange {
+    /// Sample offset from the beginning of the caller's block.
+    pub sample_offset: u32,
+    /// Exact reference for the tempo segment starting at this offset.
+    pub reference: ProcessMusicalReference,
 }
 
 /// Audio buffers for plugin processing
@@ -223,6 +253,9 @@ pub struct NativeAudioBusConstraint {
     /// Positive channel count returned by the component.
     pub channel_count: usize,
 }
+
+/// Receives a bus's raw UTF-16 title on its owning control thread.
+pub type AudioBusTitleVisitor<'a> = dyn FnMut(BusDirection, usize, &[u16; 128]) + 'a;
 
 /// One control owner's reusable output slot and bounded three-stage observations.
 /// No plugin-sized allocation, activation, cache or install authority is created.
@@ -583,6 +616,14 @@ impl SpeakerArrangement {
     pub const STEREO: Self = Self(0x3);
     /// Stereo surround Ls/Rs (`kStereoSurround`).
     pub const STEREO_SURROUND: Self = Self(0x30);
+    /// Front left, right and center (`k30Cine`).
+    pub const FRONT_3_0: Self = Self(vst3::Steinberg::Vst::SpeakerArr::k30Cine);
+    /// Front left, right and center plus LFE (`k31Cine`).
+    pub const FRONT_3_1: Self = Self(vst3::Steinberg::Vst::SpeakerArr::k31Cine);
+    /// ITU System B surround (`k51`).
+    pub const SURROUND_5_1: Self = Self(vst3::Steinberg::Vst::SpeakerArr::k51);
+    /// ITU System I surround (`k71Music`).
+    pub const SURROUND_7_1_MUSIC: Self = Self(vst3::Steinberg::Vst::SpeakerArr::k71Music);
 
     /// Wrap a raw VST3 `SpeakerArrangement` bitmask.
     pub fn from_raw(bits: u64) -> Self {

@@ -7,6 +7,8 @@
     "format": "zip",
     "required_root_files": [
       "mondrian.exe",
+      "mondrian-audio-worker.exe",
+      "mondrian-openfx-worker.exe",
       "ffmpeg.exe",
       "ffprobe.exe",
       "LICENSE",

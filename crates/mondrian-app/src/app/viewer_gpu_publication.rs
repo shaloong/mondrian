@@ -141,6 +141,18 @@ impl<K: PartialEq, O, L> ViewerGpuPublicationSlots<K, O, L> {
         self.current.as_ref()
     }
 
+    /// Whether either retained physical slot owns the exact output artifact.
+    pub(crate) fn retains_artifact(
+        &self,
+        output_key: &K,
+        matches_artifact: impl Fn(&O) -> bool,
+    ) -> bool {
+        [self.current.as_ref(), self.prepared.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|slot| slot.output_key() == output_key && matches_artifact(slot.artifact()))
+    }
+
     /// Number of move-only physical output leases retained by this Adapter.
     #[cfg(any(test, feature = "validation"))]
     pub(crate) fn active_count(&self) -> usize {

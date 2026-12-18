@@ -1,7 +1,8 @@
 //! Program Output Module.
 
 use crate::{
-    color_stage::RenderOutputColorBoundary, CpuColorFrame, RenderCpuColorExecutionSession,
+    color_stage::RenderOutputColorBoundary, ColorFrameDescriptor, ColorFrameEncoding,
+    CpuColorFrame, RenderCpuColorExecutionSession,
 };
 use mondrian_core::{OcioColorSpaceIdentity, OutputTransformIntentResolutionError};
 use mondrian_timeline::sequence::ProgramColorContext;
@@ -33,6 +34,15 @@ pub enum ProgramOutputBoundaryError {
 pub struct ProgramOutputModule;
 
 impl ProgramOutputModule {
+    /// Check the GPU planner's input-alpha contract before admitting an upload.
+    pub fn gpu_accepts_input_alpha(
+        input: ColorFrameDescriptor,
+        boundary: &ProgramOutputBoundary,
+        encoding: ColorFrameEncoding,
+    ) -> bool {
+        boundary.gpu_accepts_input_alpha(input, encoding)
+    }
+
     /// Derive one closed Program Output boundary from the canonical Timeline context.
     pub fn boundary(
         role: ProgramOutputRole,

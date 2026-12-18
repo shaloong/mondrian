@@ -61,6 +61,9 @@ use super::preview_viewer_plan::{
     ResolvedPreviewElement, ResolvedPreviewTransitionInput,
 };
 
+mod ordered;
+pub(super) use ordered::{OrderedPlayback, OrderedPreviewSources};
+
 /// Complete media-layer request emitted while materializing a prepared node.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PreviewTimelineMediaRequest {
@@ -75,11 +78,17 @@ pub(crate) struct PreviewTimelineMediaRequest {
     pub(crate) source_sample: mondrian_core::SourceSampleTarget,
     pub(crate) target_resolution: Resolution,
     pub(crate) input_color: MediaInputColorContext,
-    /// Temporal CPU execution and renderer-owned heterogeneous Effect
-    /// execution require a working-memory result and therefore cannot accept
-    /// an opaque native decoder surface. Ordinary full-GPU graphs retain the
-    /// native/source-domain path.
+    /// Temporal execution, renderer-owned CPU prefixes and the existing nested
+    /// CPU compositor require a working-memory result. Root full-GPU graphs
+    /// retain the native/source-domain path.
     pub(crate) cpu_working_required: bool,
+}
+
+impl PreviewTimelineMediaRequest {
+    pub(crate) fn requires_cpu_working_frame(&self) -> bool {
+        self.cpu_working_required
+            || self.image_scale_requirement == mondrian_effects::EffectImageScaleRequirement::Unit
+    }
 }
 
 /// Exhaustive Adapter response for one media layer needed by Timeline execution.
@@ -151,14 +160,39 @@ pub(crate) enum PreviewTimelinePendingDependency {
     },
 }
 
+/// Where the current Viewer demand needs an interactive Effect approximation.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreviewEffectApproximation {
+    #[default]
+    None,
+    Nested,
+    Root,
+}
+
+impl PreviewEffectApproximation {
+    pub(crate) const fn is_interactive(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    pub(crate) const fn needs_root_cpu(self) -> bool {
+        matches!(self, Self::Root)
+    }
+}
+
 /// Resolved root Viewer plan with an always-present semantic output identity
 /// and separate cross-call reuse evidence.
 pub(crate) struct ResolvedPreviewPlan {
+    /// Original immutable recipes for late root CPU inputs; contains no pixels
+    /// or execution bank and must not be reconstructed from current images.
+    pub(crate) processor_sources:
+        Option<super::preview_processor_sources::PreviewProcessorSourceWork>,
+    pub(crate) working: Option<super::preview_frame_store::PreviewOwnedWorkingFrame>,
     /// Whole-closure CPU cost, admitted only if the root actually executes on CPU.
     pub(crate) cpu_materialization_active_bytes: u64,
     pub(crate) elements: Vec<ResolvedPreviewElement>,
     pub(crate) cache_key: PreviewOutputKey,
     pub(crate) cache_reusable: bool,
+    pub(crate) approximation: PreviewEffectApproximation,
     pub(crate) color_context: ProgramColorContext,
     pub(crate) render_cache_identity: Option<TimelineRenderCacheIdentity>,
     pub(crate) sampling: mondrian_core::ImageSampling,
@@ -219,6 +253,8 @@ pub(crate) struct PreviewTimelineFrameRequest<'a> {
     target_resolution: Resolution,
     runtime_scale: PreviewResolutionScale,
     raster_requirement: PreviewRasterRequirement,
+    allow_interactive_approximation: bool,
+    allow_ordered: bool,
     color_context: ProgramColorContext,
 }
 
@@ -239,12 +275,24 @@ impl<'a> PreviewTimelineFrameRequest<'a> {
             target_resolution,
             runtime_scale,
             raster_requirement: PreviewRasterRequirement::Viewer,
+            allow_interactive_approximation: false,
+            allow_ordered: false,
             color_context,
         }
     }
 
     pub(crate) fn with_raster_requirement(mut self, requirement: PreviewRasterRequirement) -> Self {
         self.raster_requirement = requirement;
+        self
+    }
+
+    pub(crate) fn with_interactive_approximation(mut self, allow: bool) -> Self {
+        self.allow_interactive_approximation = allow;
+        self
+    }
+
+    pub(crate) fn with_ordered(mut self, allow: bool) -> Self {
+        self.allow_ordered = allow;
         self
     }
 }
@@ -360,7 +408,7 @@ pub(crate) fn collect_preview_timeline_media_demands_with_programs(
         author_snapshot,
         heterogeneous_graph_budget,
     };
-    let closure = prepare_preview_frame_closure(
+    let (closure, _) = prepare_preview_frame_closure_with_admission(
         graph,
         sequence,
         sequences,
@@ -369,6 +417,8 @@ pub(crate) fn collect_preview_timeline_media_demands_with_programs(
         color_context,
         runtime_scale,
         raster_requirement,
+        false,
+        false,
     )?;
     collect_prepared_visual_source_demands(&closure).map(|demands| {
         demands
@@ -503,6 +553,8 @@ where
         target_resolution,
         runtime_scale,
         raster_requirement,
+        allow_interactive_approximation,
+        allow_ordered,
         color_context,
     } = request;
     let PreviewTimelineSourceAdapters { media_frame, title_frame, execute } = adapters;
@@ -510,7 +562,8 @@ where
     let mut preparation = match preparation {
         Some(prepared) => prepared,
         None => {
-            let closure = match prepare_preview_frame_closure(
+            let mut ordered = None;
+            let closure = match prepare_preview_frame_closure_with_admission(
                 graph,
                 sequence,
                 sequences,
@@ -519,15 +572,77 @@ where
                 color_context.clone(),
                 runtime_scale,
                 raster_requirement,
+                allow_interactive_approximation,
+                allow_ordered,
             ) {
-                Ok(closure) => closure,
+                Ok((closure, needs_ordered)) => {
+                    if needs_ordered {
+                        let planned = sequence
+                            .last_content_frame()
+                            .map_err(|error| {
+                                PreviewUnavailability::blocked(
+                                    PreviewOutputStage::TimelineEvaluation,
+                                    error.to_string(),
+                                )
+                            })
+                            .and_then(|last| {
+                                ordered::OrderedPreview::capture(
+                                    graph,
+                                    sequence,
+                                    sequences,
+                                    preview_child_canvas_policy(runtime_scale, raster_requirement)?,
+                                    frame.max(last),
+                                )
+                            });
+                        match planned {
+                            Ok(planned) => ordered = Some(planned),
+                            Err(reason) => {
+                                return PreviewTimelineResolution::Unavailable { reason }
+                            }
+                        }
+                    }
+                    closure
+                }
                 Err(reason) => return PreviewTimelineResolution::Unavailable { reason },
             };
-            let demands = match collect_prepared_visual_source_demands(&closure) {
-                Ok(demands) => demands,
-                Err(reason) => return PreviewTimelineResolution::Unavailable { reason },
+            let demands = if ordered.is_some() {
+                Vec::new()
+            } else {
+                match collect_prepared_visual_source_demands(&closure) {
+                    Ok(demands) => demands,
+                    Err(reason) => return PreviewTimelineResolution::Unavailable { reason },
+                }
+            };
+            let source_sequence_index = std::cell::OnceCell::new();
+            let source_definitions = if ordered.is_some() {
+                None
+            } else {
+                match super::preview_processor_sources::PreviewProcessorSourceDefinitions::capture(
+                    &closure,
+                    preview_child_canvas_policy(runtime_scale, raster_requirement)
+                        .expect("validated child policy"),
+                    |id| {
+                        let index = source_sequence_index.get_or_init(|| {
+                            sequences
+                                .iter()
+                                .map(|sequence| (sequence.id, sequence))
+                                .collect::<HashMap<_, _>>()
+                        });
+                        let child = index.get(&id).copied().ok_or_else(|| {
+                            PreviewUnavailability::failed(
+                                PreviewOutputStage::TimelineEvaluation,
+                                "declared child is outside the original author snapshot",
+                            )
+                        })?;
+                        graph.resolve_program(child).map(|binding| binding.program().clone())
+                    },
+                ) {
+                    Ok(definitions) => definitions,
+                    Err(reason) => return PreviewTimelineResolution::Unavailable { reason },
+                }
             };
             Box::new(PreviewTimelinePreparation {
+                source_definitions,
                 closure: Arc::new(closure),
                 demands,
                 state: PreviewPreparationState::Sources(PreviewSourcePreparation::default()),
@@ -535,6 +650,9 @@ where
                 graph_budget: graph.heterogeneous_graph_budget,
                 runtime_scale,
                 raster_requirement,
+                allow_interactive_approximation,
+                allow_ordered,
+                ordered,
             })
         }
     };
@@ -617,21 +735,15 @@ where
             return PreviewTimelineResolution::Unavailable { reason }
         }
     };
-    if pending.is_none() {
+    if pending.is_none() && preparation.ordered.is_none() {
         let sources = match &preparation.state {
             PreviewPreparationState::Sources(sources) => sources,
             PreviewPreparationState::Executing(_) => unreachable!("handled dispatched work"),
         };
-        let bound = Arc::make_mut(&mut preparation.closure).bind_temporal_media_image_domains(
-            |node, batch| preview_temporal_media_image_domain(node, batch, sources),
-        );
-        if let Err(error) = bound {
-            return PreviewTimelineResolution::Unavailable {
-                reason: PreviewUnavailability::blocked(
-                    PreviewOutputStage::InputAdaptation,
-                    error.to_string(),
-                ),
-            };
+        if let Err(reason) =
+            bind_ready_preview_domains(Arc::make_mut(&mut preparation.closure), sources)
+        {
+            return PreviewTimelineResolution::Unavailable { reason };
         }
         let bound = &preparation.closure;
         materialization_bytes = match bound.conservative_cpu_materialization_active_bytes() {
@@ -721,6 +833,7 @@ where
     let interest =
         Arc::new(PreviewTimelineWorkInterest { cancellation: std::sync::OnceLock::new() });
     let work = Arc::new(PreparedPreviewTimelineWork {
+        source_definitions: preparation.source_definitions.clone(),
         key: super::preview_visual_execution_task::VisualExecutionTaskKey::from_complete_semantic_fingerprint(
             identity.finish_identity().semantic_fingerprint()),
         closure: Arc::clone(&preparation.closure),
@@ -728,7 +841,9 @@ where
         materialization_bytes,
         sampling,
         cache_enabled: sequence.settings.preview.cache_enabled,
+        processor_source_snapshot: std::sync::OnceLock::new(),
         interest: Arc::downgrade(&interest),
+        ordered: preparation.ordered.take(),
         #[cfg(test)]
         semantic_trace,
     });
@@ -745,15 +860,7 @@ fn poll_prepared_preview_work(
     scratch: &RefCell<TimelineCompositeScratch>,
     execute: Option<&mut dyn FnMut(Arc<PreparedPreviewTimelineWork>) -> PreviewTimelineWorkPoll>,
 ) -> PreviewTimelineResolution {
-    // Ordinary root frames keep their cheap synchronous planning path. Any
-    // temporal/nested DSP belongs to the existing visual worker in production.
-    let needs_worker = work
-        .closure
-        .nodes()
-        .iter()
-        .any(|node| !node.evaluation().temporal_batches().is_empty())
-        || work.closure.nodes().len() > 1;
-    match execute.filter(|_| needs_worker) {
+    match execute {
         Some(execute) => match execute(Arc::clone(&work)) {
             PreviewTimelineWorkPoll::Pending => PreviewTimelineResolution::Pending {
                 dependency: PreviewTimelinePendingDependency::Execution { key: work.key },
@@ -761,16 +868,7 @@ fn poll_prepared_preview_work(
             },
             PreviewTimelineWorkPoll::Finished(output) => output,
         },
-        None => {
-            let mut checkpoint = || {
-                work.request()
-                    .cancellation()
-                    .is_canceled()
-                    .then_some(mondrian_effects::EffectProcessorStopReason::Canceled)
-            };
-            let mut control = mondrian_effects::EffectProcessorControl::new(&mut checkpoint);
-            work.execute(scratch, &mut control, None, &mut None)
-        }
+        None => work.execute_inline(scratch),
     }
 }
 
@@ -786,13 +884,19 @@ pub(crate) enum PreviewTimelineWorkPoll {
 /// Immutable, source-ready work. Its owners survive producer/Broker waits;
 /// execution never reopens author state or calls the initial source adapters.
 pub(crate) struct PreparedPreviewTimelineWork {
+    source_definitions:
+        Option<Arc<super::preview_processor_sources::PreviewProcessorSourceDefinitions>>,
     key: super::preview_visual_execution_task::VisualExecutionTaskKey,
     closure: Arc<PreparedVisualFrameClosure<PreparedTimelinePreviewEffectRoutes>>,
     sources: PreviewSourcePreparation,
     materialization_bytes: u64,
     sampling: mondrian_core::ImageSampling,
     cache_enabled: bool,
+    processor_source_snapshot: std::sync::OnceLock<
+        Result<super::preview_processor_sources::PreviewProcessorSourceWork, PreviewUnavailability>,
+    >,
     interest: std::sync::Weak<PreviewTimelineWorkInterest>,
+    ordered: Option<ordered::OrderedPreview>,
     #[cfg(test)]
     semantic_trace: PreparedVisualExecutionSemanticTrace,
 }
@@ -807,38 +911,203 @@ impl std::fmt::Debug for PreparedPreviewTimelineWork {
 }
 
 impl PreparedPreviewTimelineWork {
+    /// Keep the exact editor and Question authority out of an approximate task.
+    pub(crate) fn materializes_interactive_approximation(&self) -> bool {
+        self.closure.nodes().iter().any(|node| {
+            node.id() != self.closure.root()
+                && node.evaluation().payload().uses_interactive_approximation()
+        })
+    }
+
+    /// Ordinary root planning is inline. This predicate only selects work
+    /// that can execute an Effect or materialize a child during preparation.
+    pub(crate) fn needs_visual_worker(&self) -> bool {
+        self.ordered.is_some()
+            || self.closure.nodes().len() > 1
+            || self.closure.nodes().iter().any(|node| {
+                !node.evaluation().temporal_batches().is_empty()
+                    || node.evaluation().plan().elements.iter().any(|element| {
+                        matches!(element, TimelineRenderPlanElement::RegisteredTransition(_))
+                    })
+            })
+    }
+
+    pub(crate) fn ordered_media_assets(&self) -> Option<&std::collections::BTreeSet<AssetId>> {
+        self.ordered.as_ref().map(ordered::OrderedPreview::media_assets)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn execute_ordered(
+        &self,
+        sources: &OrderedPreviewSources,
+        scratch: &RefCell<TimelineCompositeScratch>,
+        control: &mut mondrian_effects::EffectProcessorControl<'_>,
+        client: &mut super::preview_processor_sources::PreviewProcessorSourceClient<'_>,
+        blocked: &mut Option<Arc<mondrian_effects::EffectProcessorFeedbackReceipt>>,
+        playback: Option<&mut Option<OrderedPlayback>>,
+    ) -> PreviewTimelineResolution {
+        self.ordered
+            .as_ref()
+            .expect("ordered Preview work")
+            .execute(self, sources, scratch, control, client, blocked, playback)
+    }
+
+    /// An inline root still hands off its original source recipes when a later
+    /// CPU route can fetch an original image producer after inline preparation.
+    pub(crate) fn needs_processor_source_handoff(&self) -> bool {
+        self.source_definitions.is_some()
+    }
+
+    pub(crate) fn execute_inline(
+        &self,
+        scratch: &RefCell<TimelineCompositeScratch>,
+    ) -> PreviewTimelineResolution {
+        let mut checkpoint = || {
+            self.request()
+                .cancellation()
+                .is_canceled()
+                .then_some(mondrian_effects::EffectProcessorStopReason::Canceled)
+        };
+        let mut control = mondrian_effects::EffectProcessorControl::new(&mut checkpoint);
+        let mut result = self.execute(scratch, &mut control, None, &mut None);
+        if let PreviewTimelineResolution::Ready(resolved) = &mut result {
+            resolved.plan.processor_sources = self
+                .processor_source_snapshot
+                .get()
+                .and_then(|sources| sources.as_ref().ok())
+                .cloned();
+        }
+        result
+    }
+
+    /// Capture immutable source facts once per prepared attempt. Repeated Broker
+    /// submissions share them while retaining their actual scheduling policy.
     pub(crate) fn processor_sources(
+        &self,
+        policy: super::preview_access_mode::PreviewMediaWorkPolicy,
+        freeze: impl FnMut(
+            PreviewTimelineMediaRequest,
+        )
+            -> Result<super::preview_access_mode::MediaPreviewKey, PreviewUnavailability>,
+    ) -> Result<super::preview_processor_sources::PreviewProcessorSourceWork, PreviewUnavailability>
+    {
+        self.processor_source_snapshot
+            .get_or_init(|| {
+                let mut sources = self.resolved_processor_sources(policy)?;
+                sources.freeze_processor_sources(freeze)?;
+                Ok(sources)
+            })
+            .as_ref()
+            .map(|sources| sources.clone().with_policy(policy))
+            .map_err(Clone::clone)
+    }
+
+    fn resolved_processor_sources(
         &self,
         policy: super::preview_access_mode::PreviewMediaWorkPolicy,
     ) -> Result<super::preview_processor_sources::PreviewProcessorSourceWork, PreviewUnavailability>
     {
-        let mut bindings = Vec::new();
-        let mut bind = |plan: Arc<mondrian_renderer::PreparedTimelineClipInputPlan>,
-                        request: PreviewTimelineMediaRequest| {
-            let key = match self.sources.media.get(&request) {
-                Some(PreviewTimelineMediaFrame::Ready(frame)) => frame.source_key(),
-                _ => None,
-            }
-            .ok_or_else(|| {
-                PreviewUnavailability::failed(
-                    PreviewOutputStage::TimelineEvaluation,
-                    "prepared processor input lost its original media source key",
-                )
-            })?;
-            bindings.push((plan, key.clone()));
-            Ok::<_, PreviewUnavailability>(())
+        resolved_processor_sources(
+            &self.closure,
+            &self.sources,
+            self.source_definitions.clone(),
+            policy,
+        )
+    }
+
+    pub(crate) fn key(&self) -> super::preview_visual_execution_task::VisualExecutionTaskKey {
+        self.key
+    }
+}
+
+fn resolved_processor_sources(
+    closure: &Arc<PreparedVisualFrameClosure<PreparedTimelinePreviewEffectRoutes>>,
+    sources: &PreviewSourcePreparation,
+    definitions: Option<Arc<super::preview_processor_sources::PreviewProcessorSourceDefinitions>>,
+    policy: super::preview_access_mode::PreviewMediaWorkPolicy,
+) -> Result<super::preview_processor_sources::PreviewProcessorSourceWork, PreviewUnavailability> {
+    let mut bindings = Vec::new();
+    let mut bind = |node: PreparedVisualFrameNodeId,
+                    plan: Arc<mondrian_renderer::PreparedTimelineClipInputPlan>,
+                    request: PreviewTimelineMediaRequest,
+                    required: bool| {
+        let key = match sources.media.get(&request) {
+            Some(PreviewTimelineMediaFrame::Ready(frame)) => frame.source_key(),
+            _ => None,
         };
-        for node in self.closure.nodes() {
-            let color = node.color_context();
-            let resolution = node.execution_resolution();
-            for batch in node.evaluation().temporal_batches() {
-                if !batch.graph().requires_processor_input_service() {
-                    continue;
+        if let Some(key) = key {
+            bindings.push((node, plan, key.clone()));
+        } else if required {
+            return Err(PreviewUnavailability::failed(
+                PreviewOutputStage::TimelineEvaluation,
+                "prepared processor input lost its original media source key",
+            ));
+        }
+        Ok::<_, PreviewUnavailability>(())
+    };
+    for node in closure.nodes() {
+        let color = node.color_context();
+        let resolution = node.execution_resolution();
+        for batch in node.evaluation().temporal_batches() {
+            let input_plan = Arc::new(
+                node.program()
+                    .clip_processor_input_plan(
+                        batch.placement(),
+                        node.evaluation().execution_request(),
+                    )
+                    .map_err(|error| {
+                        PreviewUnavailability::failed(
+                            PreviewOutputStage::TimelineEvaluation,
+                            error.to_string(),
+                        )
+                    })?,
+            );
+            for demand in batch.source_demands() {
+                if let TimelineTemporalSource::Media {
+                    asset_id,
+                    source_sample,
+                    color_space_override,
+                    alpha_interpretation,
+                    picture_overrides,
+                    auto_tone_map,
+                } = demand.source
+                {
+                    bind(
+                        node.id(),
+                        Arc::clone(&input_plan),
+                        preview_temporal_media_request(
+                            asset_id,
+                            source_sample,
+                            color_space_override,
+                            alpha_interpretation,
+                            picture_overrides,
+                            auto_tone_map,
+                            resolution,
+                            color,
+                            batch.graph().image_scale_requirement(),
+                        ),
+                        batch.graph().requires_processor_input_service(),
+                    )?;
                 }
-                let input_plan = Arc::new(
+            }
+        }
+        let routes = node.evaluation().payload();
+        let mut media = |media: &TimelineMediaPlan| -> Result<(), PreviewUnavailability> {
+            let plan = routes
+                .processor_input_plan_for(media.placement, &media.effect_graph)
+                .map_err(|error| {
+                    PreviewUnavailability::failed(
+                        PreviewOutputStage::TimelineEvaluation,
+                        error.to_string(),
+                    )
+                })?;
+            let required = plan.is_some();
+            let plan = match plan {
+                Some(plan) => Arc::clone(plan),
+                None => Arc::new(
                     node.program()
                         .clip_processor_input_plan(
-                            batch.placement(),
+                            media.placement,
                             node.evaluation().execution_request(),
                         )
                         .map_err(|error| {
@@ -847,80 +1116,42 @@ impl PreparedPreviewTimelineWork {
                                 error.to_string(),
                             )
                         })?,
-                );
-                for demand in batch.source_demands() {
-                    if let TimelineTemporalSource::Media {
-                        asset_id,
-                        source_sample,
-                        color_space_override,
-                        alpha_interpretation,
-                        picture_overrides,
-                        auto_tone_map,
-                    } = demand.source
-                    {
-                        bind(
-                            Arc::clone(&input_plan),
-                            preview_temporal_media_request(
-                                asset_id,
-                                source_sample,
-                                color_space_override,
-                                alpha_interpretation,
-                                picture_overrides,
-                                auto_tone_map,
-                                resolution,
-                                color,
-                                batch.graph().image_scale_requirement(),
-                            ),
-                        )?;
-                    }
-                }
-            }
-            let routes = node.evaluation().payload();
-            let mut media = |media: &TimelineMediaPlan| -> Result<(), PreviewUnavailability> {
-                let plan = routes
-                    .processor_input_plan_for(media.placement, &media.effect_graph)
-                    .map_err(|error| {
-                        PreviewUnavailability::failed(
-                            PreviewOutputStage::TimelineEvaluation,
-                            error.to_string(),
-                        )
-                    })?;
-                if let Some(plan) = plan {
-                    let request = preview_timeline_media_request(media, resolution, color, routes)
-                        .map_err(|error| {
-                            PreviewUnavailability::failed(
-                                PreviewOutputStage::TimelineEvaluation,
-                                error.to_string(),
-                            )
-                        })?;
-                    bind(Arc::clone(plan), request)?;
-                }
-                Ok(())
+                ),
             };
-            for element in &node.evaluation().plan().elements {
-                match element {
-                    TimelineRenderPlanElement::Media(input) => media(input)?,
-                    TimelineRenderPlanElement::CrossDissolve(transition) => {
-                        for input in [&transition.left, &transition.right] {
-                            if let TimelineTransitionInputPlan::Media(input) = input {
-                                media(input)?;
-                            }
+            let request =
+                preview_timeline_media_request(media, node, closure.root()).map_err(|error| {
+                    PreviewUnavailability::failed(
+                        PreviewOutputStage::TimelineEvaluation,
+                        error.to_string(),
+                    )
+                })?;
+            bind(node.id(), plan, request, required)?;
+            Ok(())
+        };
+        for element in &node.evaluation().plan().elements {
+            match element {
+                TimelineRenderPlanElement::Media(input) => media(input)?,
+                TimelineRenderPlanElement::CrossDissolve(transition) => {
+                    for input in [&transition.left, &transition.right] {
+                        if let TimelineTransitionInputPlan::Media(input) = input {
+                            media(input)?;
                         }
                     }
-                    _ => {}
                 }
+                _ => {}
             }
         }
-        Ok(
-            super::preview_processor_sources::PreviewProcessorSourceWork::from_bindings(
-                policy, bindings,
-            ),
+    }
+    Ok(
+        super::preview_processor_sources::PreviewProcessorSourceWork::from_node_bindings(
+            policy, bindings,
         )
-    }
+        .with_visual_closure(Arc::clone(closure))
+        .with_source_definitions(definitions),
+    )
+}
 
-    pub(crate) fn key(&self) -> super::preview_visual_execution_task::VisualExecutionTaskKey {
-        self.key
-    }
+impl PreparedPreviewTimelineWork {
     pub(crate) fn sequence_id(&self) -> SequenceId {
         self.closure
             .node(self.closure.root())
@@ -952,75 +1183,37 @@ impl PreparedPreviewTimelineWork {
         &self,
         scratch: &RefCell<TimelineCompositeScratch>,
         control: &mut mondrian_effects::EffectProcessorControl<'_>,
-        inputs: Option<&mut mondrian_renderer::TimelineProcessorInputExecution<'_>>,
+        client: Option<&mut super::preview_processor_sources::PreviewProcessorSourceClient<'_>>,
         blocked: &mut Option<Arc<mondrian_effects::EffectProcessorFeedbackReceipt>>,
     ) -> PreviewTimelineResolution {
         let work = self;
         let closure = &self.closure;
         let root_node = closure.node(closure.root()).expect("prepared closure root");
+        let processor_sources =
+            match client.as_deref().map(|client| client.snapshot_for_node(root_node)).transpose() {
+                Ok(sources) => sources,
+                Err(reason) => {
+                    return PreviewTimelineResolution::Unavailable {
+                        reason: PreviewUnavailability::failed(
+                            PreviewOutputStage::TimelineEvaluation,
+                            reason,
+                        ),
+                    }
+                }
+            };
         let target_resolution = root_node.execution_resolution();
         let color_context = root_node.color_context().clone();
         let sampling = self.sampling;
-        let sources = &work.sources;
-        let mut admitted_media =
-            |demand: PreviewTimelineMediaRequest| match sources.media.get(&demand) {
-                Some(PreviewTimelineMediaFrame::Ready(frame)) => {
-                    PreviewTimelineMediaFrame::Ready(frame.clone())
-                }
-                _ => PreviewTimelineMediaFrame::Unavailable {
-                    reason: PreviewUnavailability::failed(
-                        PreviewOutputStage::TimelineEvaluation,
-                        "prepared media execution requested an input outside its ready closure",
-                    ),
-                },
-            };
-        let mut admitted_title =
-            |demand: PreviewTimelineTitleRequest| match sources.titles.get(&demand.identity()) {
-                Some(PreviewTimelineTitleFrame::Ready(frame)) => {
-                    PreviewTimelineTitleFrame::Ready(frame.clone())
-                }
-                _ => PreviewTimelineTitleFrame::Unavailable {
-                    reason: PreviewUnavailability::failed(
-                        PreviewOutputStage::TimelineEvaluation,
-                        "prepared title execution requested an input outside its ready closure",
-                    ),
-                },
-            };
-        let mut adapter = PreviewTimelineExecutionAdapter {
+        let (root, facts) = match execute_preview_closure(
             closure,
-            media_frame: &mut admitted_media,
-            title_frame: &mut admitted_title,
+            &work.sources,
             scratch,
             control,
-            processor_inputs: inputs,
+            client,
             blocked,
-            facts: Vec::new(),
-        };
-        let root = match execute_prepared_visual_closure(closure, &mut adapter) {
-            Ok(root) => root,
-            Err(PreparedVisualExecutionError::Adapter(PreviewTimelineAbort::Pending {
-                ..
-            })) => {
-                return PreviewTimelineResolution::Unavailable {
-                    reason: PreviewUnavailability::failed(
-                        PreviewOutputStage::TimelineEvaluation,
-                        "prepared graph requested an unresolved input after source readiness",
-                    ),
-                };
-            }
-            Err(PreparedVisualExecutionError::Adapter(PreviewTimelineAbort::Unavailable(
-                reason,
-            ))) => {
-                return PreviewTimelineResolution::Unavailable { reason };
-            }
-            Err(PreparedVisualExecutionError::Structure(error)) => {
-                return PreviewTimelineResolution::Unavailable {
-                    reason: PreviewUnavailability::failed(
-                        PreviewOutputStage::TimelineEvaluation,
-                        format!("Preview prepared visual execution failed closed: {error}"),
-                    ),
-                };
-            }
+        ) {
+            Ok(output) => output,
+            Err(reason) => return PreviewTimelineResolution::Unavailable { reason },
         };
         let PreparedPreviewVisualOutput::Root { elements, resolved_visual_identity } = root else {
             return PreviewTimelineResolution::Unavailable {
@@ -1041,7 +1234,15 @@ impl PreparedPreviewTimelineWork {
             &color_context,
             sampling,
         );
-        let cache_reusable = viewer_preview_plan_allows_cross_call_reuse(&elements);
+        let approximation = if root_node.evaluation().payload().uses_interactive_approximation() {
+            PreviewEffectApproximation::Root
+        } else if work.materializes_interactive_approximation() {
+            PreviewEffectApproximation::Nested
+        } else {
+            PreviewEffectApproximation::None
+        };
+        let cache_reusable = !approximation.is_interactive()
+            && viewer_preview_plan_allows_cross_call_reuse(&elements);
         let render_cache_identity = (cache_reusable && work.cache_enabled)
             .then_some(resolved_visual_identity)
             .flatten()
@@ -1057,19 +1258,91 @@ impl PreparedPreviewTimelineWork {
             });
         PreviewTimelineResolution::Ready(ResolvedPreviewTimeline {
             plan: ResolvedPreviewPlan {
+                processor_sources,
+                working: None,
                 sampling,
                 cpu_materialization_active_bytes: work.materialization_bytes,
                 elements,
                 cache_key,
                 cache_reusable,
+                approximation,
                 color_context,
                 render_cache_identity,
             },
-            facts: adapter.facts,
+            facts,
             #[cfg(test)]
             semantic_trace: work.semantic_trace.clone(),
         })
     }
+}
+
+fn execute_preview_closure(
+    closure: &PreparedVisualFrameClosure<PreparedTimelinePreviewEffectRoutes>,
+    sources: &PreviewSourcePreparation,
+    scratch: &RefCell<TimelineCompositeScratch>,
+    control: &mut mondrian_effects::EffectProcessorControl<'_>,
+    client: Option<&mut super::preview_processor_sources::PreviewProcessorSourceClient<'_>>,
+    blocked: &mut Option<Arc<mondrian_effects::EffectProcessorFeedbackReceipt>>,
+) -> Result<
+    (
+        PreparedPreviewVisualOutput,
+        Vec<PreviewTimelineExecutionFact>,
+    ),
+    PreviewUnavailability,
+> {
+    let mut admitted_media = |demand: PreviewTimelineMediaRequest| match sources.media.get(&demand)
+    {
+        Some(PreviewTimelineMediaFrame::Ready(frame)) => {
+            PreviewTimelineMediaFrame::Ready(frame.clone())
+        }
+        _ => PreviewTimelineMediaFrame::Unavailable {
+            reason: PreviewUnavailability::failed(
+                PreviewOutputStage::TimelineEvaluation,
+                "prepared media execution requested an input outside its ready closure",
+            ),
+        },
+    };
+    let mut admitted_title =
+        |demand: PreviewTimelineTitleRequest| match sources.titles.get(&demand.identity()) {
+            Some(PreviewTimelineTitleFrame::Ready(frame)) => {
+                PreviewTimelineTitleFrame::Ready(frame.clone())
+            }
+            _ => PreviewTimelineTitleFrame::Unavailable {
+                reason: PreviewUnavailability::failed(
+                    PreviewOutputStage::TimelineEvaluation,
+                    "prepared title execution requested an input outside its ready closure",
+                ),
+            },
+        };
+    let mut adapter = PreviewTimelineExecutionAdapter {
+        closure,
+        media_frame: &mut admitted_media,
+        title_frame: &mut admitted_title,
+        scratch,
+        control,
+        processor_client: client,
+        blocked,
+        facts: Vec::new(),
+    };
+    let root = match execute_prepared_visual_closure(closure, &mut adapter) {
+        Ok(root) => root,
+        Err(PreparedVisualExecutionError::Adapter(PreviewTimelineAbort::Pending { .. })) => {
+            return Err(PreviewUnavailability::failed(
+                PreviewOutputStage::TimelineEvaluation,
+                "prepared graph requested an unresolved input after source readiness",
+            ));
+        }
+        Err(PreparedVisualExecutionError::Adapter(PreviewTimelineAbort::Unavailable(reason))) => {
+            return Err(reason);
+        }
+        Err(PreparedVisualExecutionError::Structure(error)) => {
+            return Err(PreviewUnavailability::failed(
+                PreviewOutputStage::TimelineEvaluation,
+                format!("Preview prepared visual execution failed closed: {error}"),
+            ));
+        }
+    };
+    Ok((root, adapter.facts))
 }
 
 #[derive(Clone, Copy)]
@@ -1202,7 +1475,8 @@ struct PreviewTimelineExecutionAdapter<'a, 'control, 'input, MediaFrame, TitleFr
     scratch: &'a RefCell<TimelineCompositeScratch>,
     facts: Vec<PreviewTimelineExecutionFact>,
     control: &'a mut mondrian_effects::EffectProcessorControl<'control>,
-    processor_inputs: Option<&'a mut mondrian_renderer::TimelineProcessorInputExecution<'input>>,
+    processor_client:
+        Option<&'a mut super::preview_processor_sources::PreviewProcessorSourceClient<'input>>,
     blocked: &'a mut Option<Arc<mondrian_effects::EffectProcessorFeedbackReceipt>>,
 }
 
@@ -1256,22 +1530,61 @@ where
                 ),
             ))
         })?;
-        let frame = materialize_prepared_nested_node(
-            node.sequence_id(),
-            node.author_resolution(),
-            node.frame(),
-            node.execution_resolution(),
-            node.materialization_contract(),
-            inbound.parent_working_color_space(),
-            node.color_context().clone(),
-            resolved.unwrap_or_default(),
-            resolved_visual_identity,
-            self.scratch,
-            &mut self.facts,
-            self.control,
-            self.processor_inputs.as_deref_mut(),
-            self.blocked,
-        )?;
+        let owner = node.evaluation().execution_request();
+        let authority = mondrian_renderer::TimelineFrameExecutionAuthority::new(
+            owner.generation(),
+            owner.continuity(),
+            owner.cancellation().clone(),
+        );
+        let cpu = self.scratch.borrow().cpu_visual_execution_lease();
+        let mut sources = self.processor_client.as_deref_mut().map(|client| {
+            super::preview_processor_sources::PreviewTimelineProcessorSources::new(
+                client,
+                Some(node),
+                cpu,
+            )
+        });
+        let mut processor_inputs = sources.as_mut().map(|sources| {
+            mondrian_renderer::TimelineProcessorInputExecution::with_sources(authority, sources)
+        });
+        let approximate = node.evaluation().payload().uses_interactive_approximation();
+        let ordered = self.scratch.borrow().has_sequential_render();
+        let scope = node.sequential_render_scope();
+        let materialize = |control: &mut mondrian_effects::EffectProcessorControl<'_>| {
+            materialize_prepared_nested_node(
+                node.sequence_id(),
+                node.author_resolution(),
+                node.frame(),
+                node.execution_resolution(),
+                node.materialization_contract(),
+                inbound.parent_working_color_space(),
+                node.color_context().clone(),
+                resolved.unwrap_or_default(),
+                resolved_visual_identity,
+                self.scratch,
+                &mut self.facts,
+                control,
+                processor_inputs.as_mut(),
+                self.blocked,
+            )
+        };
+        let frame = if approximate {
+            let scope = scope.ok_or_else(|| {
+                PreviewTimelineAbort::Unavailable(PreviewUnavailability::failed(
+                    PreviewOutputStage::TimelineEvaluation,
+                    "interactive approximation requires a current sample",
+                ))
+            })?;
+            self.control.with_interactive_preview_in_scope(scope, materialize)?
+        } else if ordered {
+            let previous = self.control.sequential_scope().clone();
+            self.control.bind_sequential_scope(scope.unwrap_or_default());
+            let result = materialize(self.control);
+            self.control.bind_sequential_scope(previous);
+            result?
+        } else {
+            materialize(self.control)?
+        };
         Ok(PreparedPreviewVisualOutput::Nested(frame))
     }
 }
@@ -1352,6 +1665,9 @@ struct ResolvedPreviewTemporalSource {
     cross_call_reusable: bool,
 }
 
+// Keep resolved tile metadata inline. Boxing Ready would allocate for every
+// temporal source demand solely to shrink this short-lived selection status.
+#[allow(clippy::large_enum_variant)]
 enum PreviewTemporalSourceResolution {
     Ready(ResolvedPreviewTemporalSource),
     Pending,
@@ -1365,6 +1681,33 @@ struct ReadyPreviewTemporalBatch {
     presentation_quality: FramePresentationQuality,
     decode_execution: PreviewDecodeExecutionSummary,
     cross_call_reusable: bool,
+}
+
+fn bind_ready_preview_domains(
+    closure: &mut PreparedVisualFrameClosure<PreparedTimelinePreviewEffectRoutes>,
+    sources: &PreviewSourcePreparation,
+) -> Result<(), PreviewUnavailability> {
+    let blocked = |error: mondrian_renderer::TimelineTemporalPreparationError| {
+        PreviewUnavailability::blocked(PreviewOutputStage::InputAdaptation, error.to_string())
+    };
+    closure
+        .bind_temporal_media_image_domains(|node, batch| {
+            preview_temporal_media_image_domain(node, batch, sources)
+        })
+        .map_err(blocked)?;
+    closure.bind_temporal_title_images(|node, input| {
+        input.source_samples().map(|(_, title)| {
+            let request = preview_timeline_title_request(input.materialization_contract(), title,
+                input.producer_resolution(), node.color_context().working_color_space());
+            match sources.titles.get(&request.identity()) {
+                Some(PreviewTimelineTitleFrame::Ready(raster)) => Ok(raster.clone()),
+                _ => Err(mondrian_renderer::TimelineTemporalPreparationError::SourceSampling {
+                    clip_id: input.title().placement.clip_id,
+                    reason: "original prepared title replies do not cover the frozen source wave".into(),
+                }),
+            }
+        }).collect()
+    }).map_err(blocked)
 }
 
 fn preview_temporal_media_image_domain(
@@ -1563,10 +1906,18 @@ where
             .graph()
             .requires_processor_input_service()
             .then(|| {
-                node.program().clip_processor_input_plan(
-                    batch.placement(),
-                    node.evaluation().execution_request(),
-                )
+                node.program()
+                    .clip_processor_input_plan(
+                        batch.placement(),
+                        node.evaluation().execution_request(),
+                    )
+                    .and_then(|plan| {
+                        if let Some(domain) = batch.title_image_domain() {
+                            plan.with_title_image_domain(domain)
+                        } else {
+                            Ok(plan)
+                        }
+                    })
             })
             .transpose()
             .map_err(|error| {
@@ -1576,6 +1927,23 @@ where
                 ))
             })?;
         let mut scratch = execution.scratch.borrow_mut();
+        let cpu = scratch.cpu_visual_execution_lease();
+        let owner = node.evaluation().execution_request();
+        let authority = mondrian_renderer::TimelineFrameExecutionAuthority::new(
+            owner.generation(),
+            owner.continuity(),
+            owner.cancellation().clone(),
+        );
+        let mut sources = execution.processor_client.as_deref_mut().map(|client| {
+            super::preview_processor_sources::PreviewTimelineProcessorSources::new(
+                client,
+                Some(node),
+                cpu,
+            )
+        });
+        let mut processor_inputs = sources.as_mut().map(|sources| {
+            mondrian_renderer::TimelineProcessorInputExecution::with_sources(authority, sources)
+        });
         let mut run = |control: &mut mondrian_effects::EffectProcessorControl<'_>| {
             scratch.execute_prepared_temporal_batch_with_control(
                 batch,
@@ -1583,8 +1951,7 @@ where
                 control,
             )
         };
-        let result = if let (Some(plan), Some(inputs)) =
-            (plan.as_ref(), execution.processor_inputs.as_deref_mut())
+        let result = if let (Some(plan), Some(inputs)) = (plan.as_ref(), processor_inputs.as_mut())
         {
             inputs
                 .with_clip_inputs(
@@ -1604,17 +1971,25 @@ where
             run(execution.control)
         };
         let output = result.map_err(|error| {
-            if let mondrian_effects::EffectTemporalExecutionError::CustomProcessor(source) = &error
-            {
-                *execution.blocked = source.processor_blocked().map(Arc::clone);
-            }
-            PreviewTimelineAbort::Unavailable(PreviewUnavailability::failed(
-                PreviewOutputStage::TimelineComposite,
-                format!(
-                    "Clip {} temporal Effect execution failed: {error}",
-                    batch.placement().clip_id
-                ),
-            ))
+            let exclusive_instance_wait =
+                if let mondrian_effects::EffectTemporalExecutionError::CustomProcessor(source) =
+                    &error
+                {
+                    *execution.blocked = source.processor_blocked().map(Arc::clone);
+                    source.exclusive_instance_wait()
+                } else {
+                    None
+                };
+            PreviewTimelineAbort::Unavailable(
+                PreviewUnavailability::failed(
+                    PreviewOutputStage::TimelineComposite,
+                    format!(
+                        "Clip {} temporal Effect execution failed: {error}",
+                        batch.placement().clip_id
+                    ),
+                )
+                .with_exclusive_instance_wait(exclusive_instance_wait),
+            )
         })?;
         let tile = output.tile();
         if tile.roi() != tile.frame_extent().full_frame_roi() {
@@ -1625,17 +2000,24 @@ where
                 ),
             ));
         }
+        let identity = output.cache_identity().ok_or_else(|| {
+            PreviewTimelineAbort::Unavailable(PreviewUnavailability::failed(
+                PreviewOutputStage::TimelineComposite,
+                "Preview temporal Clip output has no complete source identity",
+            ))
+        })?;
+        let tile = output.into_tile();
         let frame = MediaPreviewFrame::from_working(
             CpuColorFrame::working(WorkingRgbaF32Frame {
                 alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
                 sampling: tile.sampling(),
                 width: tile.frame_extent().width(),
                 height: tile.frame_extent().height(),
-                data: tile.pixels().to_vec(),
+                data: tile.try_into_pixels().unwrap_or_else(|shared| shared.pixels().to_vec()),
                 color_space: color_context.working_color_space(),
             }),
             ready.logical_resolution,
-            PreviewSemanticIdentity::from_complete_fingerprint(output.cache_identity()),
+            PreviewSemanticIdentity::from_complete_fingerprint(identity),
             ready.presentation_quality,
             ready.decode_execution,
         )
@@ -1673,6 +2055,100 @@ where
     TitleFrame: FnMut(PreviewTimelineTitleRequest) -> PreviewTimelineTitleFrame,
 {
     match &demand.source {
+        TimelineTemporalSource::BasicTitle { title } => {
+            let domain = inputs
+                .node()
+                .evaluation()
+                .temporal_batches()
+                .iter()
+                .find(|batch| batch.placement() == demand.placement)
+                .and_then(TimelineTemporalDemandBatch::title_image_domain)
+                .ok_or_else(|| {
+                    PreviewTimelineAbort::Unavailable(PreviewUnavailability::failed(
+                        PreviewOutputStage::GeneratedSource,
+                        "temporal title lost its original bound image domain",
+                    ))
+                })?;
+            let request = preview_timeline_title_request(
+                materialization,
+                title,
+                domain.producer_resolution(),
+                color_context.working_color_space(),
+            );
+            let request_identity = request.identity();
+            let raster = match (execution.title_frame)(request) {
+                PreviewTimelineTitleFrame::Ready(raster) => raster,
+                PreviewTimelineTitleFrame::Pending => {
+                    return Err(PreviewTimelineAbort::Pending {
+                        dependency: PreviewTimelinePendingDependency::BasicTitle(request_identity),
+                    })
+                }
+                PreviewTimelineTitleFrame::Unavailable { reason } => {
+                    return Err(PreviewTimelineAbort::Unavailable(reason))
+                }
+            };
+            if !raster.matches_request(request_identity)
+                || raster.diagnostics().face_fingerprint != domain.font_fingerprint()
+            {
+                return Err(PreviewTimelineAbort::Unavailable(
+                    PreviewUnavailability::failed(
+                        PreviewOutputStage::GeneratedSource,
+                        "temporal title reply changed the original request or font",
+                    ),
+                ));
+            }
+            let mut identity =
+                PreviewSemanticIdentityBuilder::new(b"mondrian.preview.temporal-title.v1");
+            raster.identity().digest().hash(&mut identity);
+            demand.effect_request.hash(&mut identity);
+            domain.image().origin().hash(&mut identity);
+            let scratch = execution.scratch;
+            let control = &mut *execution.control;
+            let frame = domain.image().materialize::<PreviewTimelineAbort>(
+                &raster,
+                |bytes| {
+                    scratch
+                        .borrow()
+                        .admit_cpu_active_working_set(
+                            bytes as u64,
+                            TimelineCpuCompositePrecision::Float32,
+                        )
+                        .map_err(|error| {
+                            PreviewTimelineAbort::Unavailable(PreviewUnavailability::blocked(
+                                PreviewOutputStage::GeneratedSource,
+                                error.to_string(),
+                            ))
+                        })
+                },
+                || {
+                    control.check().map_err(|_| {
+                        PreviewTimelineAbort::Unavailable(PreviewUnavailability::stopped(
+                            PreviewOutputStage::GeneratedSource,
+                            "temporal title materialization stopped",
+                        ))
+                    })
+                },
+            )?;
+            let source_plane = Resolution {
+                width: domain.image().extent().width(),
+                height: domain.image().extent().height(),
+            };
+            let frame = MediaPreviewFrame::from_working(
+                frame,
+                source_plane,
+                identity.finish_identity(),
+                FramePresentationQuality::Ready,
+                PreviewDecodeExecutionSummary::default(),
+            )
+            .with_source_to_display_affine(domain.image().sampled_source_to_author());
+            preview_temporal_source_from_media_frame(
+                execution,
+                demand,
+                frame,
+                color_context.working_color_space(),
+            )
+            .map(PreviewTemporalSourceResolution::Ready)
+        }
         TimelineTemporalSource::Media {
             asset_id,
             source_sample,
@@ -1812,7 +2288,7 @@ where
             }
             Ok(PreviewTemporalSourceResolution::Ready(
                 ResolvedPreviewTemporalSource {
-                    tile: preview_temporal_tile(&frame, demand)?,
+                    tile: preview_temporal_tile(&frame, demand, execution.control)?,
                     logical_resolution: materialization.author_resolution(),
                     source_to_display_affine: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
                     identity: identity.finish_identity(),
@@ -1872,7 +2348,7 @@ fn preview_temporal_source_from_media_frame<MediaFrame, TitleFrame>(
         ));
     }
     Ok(ResolvedPreviewTemporalSource {
-        tile: preview_temporal_tile(&working.frame, demand)?,
+        tile: preview_temporal_tile(&working.frame, demand, execution.control)?,
         logical_resolution,
         source_to_display_affine,
         identity,
@@ -1885,63 +2361,38 @@ fn preview_temporal_source_from_media_frame<MediaFrame, TitleFrame>(
 fn preview_temporal_tile(
     frame: &CpuColorFrame,
     demand: &TimelineTemporalSourceDemand,
+    control: &mut mondrian_effects::EffectProcessorControl<'_>,
 ) -> Result<EffectFrameTileF32, PreviewTimelineAbort> {
-    let roi = demand.effect_request.input_roi().region();
-    let source = frame.rgba_f32();
-    let mut pixels = Vec::with_capacity(roi.width() as usize * roi.height() as usize);
-    for y in roi.y()..roi.y().saturating_add(roi.height()) {
-        let start = y as usize * source.width as usize + roi.x() as usize;
-        let end = start.saturating_add(roi.width() as usize);
-        let row = source.data.get(start..end).ok_or_else(|| {
-            PreviewTimelineAbort::Unavailable(PreviewUnavailability::failed(
-                PreviewOutputStage::InputAdaptation,
-                "temporal ROI exceeded its resolved Preview source frame",
-            ))
-        })?;
-        for sample in row {
-            pixels.push(
-                mondrian_effects::convert_alpha_sample(
-                    *sample,
-                    source.alpha,
-                    mondrian_core::ColorFrameAlpha::StraightCoverage,
-                )
-                .map_err(|error| {
-                    PreviewTimelineAbort::Unavailable(PreviewUnavailability::failed(
-                        PreviewOutputStage::InputAdaptation,
-                        format!("temporal Coverage source materialization refused: {error}"),
-                    ))
-                })?,
-            );
-        }
-    }
-    EffectFrameTileF32::new(
-        demand.effect_request.time(),
-        demand.effect_request.frame_extent(),
-        source.sampling,
-        roi,
-        demand.effect_request.time().numerator(),
-        pixels,
+    use mondrian_effects::EffectTemporalFrameProviderError;
+
+    let request = demand.effect_request;
+    EffectFrameTileF32::from_working_frame(
+        frame.rgba_f32(),
+        request,
+        request.time().numerator(),
+        &mut || control.check().map_err(|_| EffectTemporalFrameProviderError::Canceled),
     )
     .map_err(|error| {
-        PreviewTimelineAbort::Unavailable(PreviewUnavailability::failed(
-            PreviewOutputStage::InputAdaptation,
-            format!("Preview temporal source tile is invalid: {error}"),
-        ))
+        let reason = if matches!(error, EffectTemporalFrameProviderError::Canceled) {
+            PreviewUnavailability::stopped(
+                PreviewOutputStage::InputAdaptation,
+                "temporal source tile materialization was stopped",
+            )
+        } else {
+            PreviewUnavailability::failed(
+                PreviewOutputStage::InputAdaptation,
+                format!("Preview temporal source tile is invalid: {error}"),
+            )
+        };
+        PreviewTimelineAbort::Unavailable(reason)
     })
 }
 
-fn prepare_preview_frame_closure(
-    graph: PreviewTimelineGraph<'_>,
-    root_sequence: &Sequence,
-    sequences: &[Sequence],
-    frame: i64,
-    root_resolution: Resolution,
-    root_color_context: ProgramColorContext,
+fn preview_child_canvas_policy(
     runtime_scale: PreviewResolutionScale,
     raster_requirement: PreviewRasterRequirement,
-) -> Result<PreparedVisualFrameClosure<PreparedTimelinePreviewEffectRoutes>, PreviewUnavailability>
-{
-    let child_canvas_policy = match raster_requirement {
+) -> Result<PreparedVisualChildCanvasPolicy, PreviewUnavailability> {
+    Ok(match raster_requirement {
         PreviewRasterRequirement::CanonicalProgram => PreparedVisualChildCanvasPolicy::Authored,
         PreviewRasterRequirement::Viewer => {
             PreparedVisualChildCanvasPolicy::preview_scaled(runtime_scale.dimension_divisor())
@@ -1952,7 +2403,29 @@ fn prepare_preview_frame_closure(
                     )
                 })?
         }
-    };
+    })
+}
+
+#[allow(clippy::type_complexity)]
+fn prepare_preview_frame_closure_with_admission(
+    graph: PreviewTimelineGraph<'_>,
+    root_sequence: &Sequence,
+    sequences: &[Sequence],
+    frame: i64,
+    root_resolution: Resolution,
+    root_color_context: ProgramColorContext,
+    runtime_scale: PreviewResolutionScale,
+    raster_requirement: PreviewRasterRequirement,
+    allow_interactive_approximation: bool,
+    allow_ordered: bool,
+) -> Result<
+    (
+        PreparedVisualFrameClosure<PreparedTimelinePreviewEffectRoutes>,
+        bool,
+    ),
+    PreviewUnavailability,
+> {
+    let child_canvas_policy = preview_child_canvas_policy(runtime_scale, raster_requirement)?;
     let closure = prepare_bound_visual_frame_closure(
         PreparedVisualFrameClosureRequest {
             root_sequence,
@@ -1977,9 +2450,16 @@ fn prepare_preview_frame_closure(
     .map_err(|error| {
         PreviewUnavailability::blocked(PreviewOutputStage::TimelineEvaluation, error.to_string())
     })?;
+    let needs_ordered = allow_ordered
+        && closure.nodes().iter().filter(|node| node.is_current_sample()).any(|node| {
+            mondrian_renderer::timeline_plan_requires_continuity(node.evaluation().plan())
+        });
     let mut scratch = graph.scratch.borrow_mut();
     let closure = closure
         .try_map_payload(|node, closure| {
+            if needs_ordered {
+                return Ok(PreparedTimelinePreviewEffectRoutes::default());
+            }
             // Temporal extraction rewrites the current Clip graph. Inspect the
             // retained original graph before any source demand can be materialized.
             for batch in node.evaluation().temporal_batches() {
@@ -1994,7 +2474,12 @@ fn prepare_preview_frame_closure(
                 }
             }
             let node_resolution = node.execution_resolution();
-            PreparedTimelinePreviewEffectRoutes::prepare(
+            let prepare_routes = if allow_interactive_approximation && node.is_current_sample() {
+                PreparedTimelinePreviewEffectRoutes::prepare_interactive
+            } else {
+                PreparedTimelinePreviewEffectRoutes::prepare
+            };
+            prepare_routes(
                 node.evaluation().plan(),
                 EffectFrameExtent::new(node_resolution.width, node_resolution.height),
                 graph.heterogeneous_graph_budget,
@@ -2024,6 +2509,11 @@ fn prepare_preview_frame_closure(
         })?;
     drop(scratch);
     let root = closure.root();
+    // The ordered worker must establish range coverage before admitting its
+    // CPU routes. A single arbitrary sample cannot establish that coverage.
+    if needs_ordered {
+        return Ok((closure, true));
+    }
     for node in closure.nodes() {
         let admission = if node.id() == root {
             node.evaluation().payload().admit_root()
@@ -2041,13 +2531,14 @@ fn prepare_preview_frame_closure(
             )
         })?;
     }
-    Ok(closure)
+    Ok((closure, false))
 }
 
 enum PreparedPreviewSourceDemand {
     Media {
         request: PreviewTimelineMediaRequest,
         role: PreviewMediaSourceRole,
+        root_composite_input: bool,
     },
     BasicTitle(PreviewTimelineTitleRequest),
 }
@@ -2078,6 +2569,8 @@ impl PreviewMediaSourceRole {
 /// resume producer waits before DSP; Executing only polls the same owned work
 /// and never replays a partially executed graph.
 pub(crate) struct PreviewTimelinePreparation {
+    source_definitions:
+        Option<Arc<super::preview_processor_sources::PreviewProcessorSourceDefinitions>>,
     closure: Arc<PreparedVisualFrameClosure<PreparedTimelinePreviewEffectRoutes>>,
     demands: Vec<PreparedPreviewSourceDemand>,
     state: PreviewPreparationState,
@@ -2085,6 +2578,9 @@ pub(crate) struct PreviewTimelinePreparation {
     graph_budget: EffectGraphExecutionBudget,
     runtime_scale: PreviewResolutionScale,
     raster_requirement: PreviewRasterRequirement,
+    allow_interactive_approximation: bool,
+    allow_ordered: bool,
+    ordered: Option<ordered::OrderedPreview>,
 }
 
 /// Only the evaluation owns this interest. Worker/result payloads hold Weak,
@@ -2112,6 +2608,10 @@ enum PreviewPreparationState {
 }
 
 impl PreviewTimelinePreparation {
+    pub(crate) fn executing_ordered_render(&self) -> bool {
+        matches!(&self.state, PreviewPreparationState::Executing(owner) if owner.work.ordered.is_some())
+    }
+
     pub(crate) fn retained_title_bytes(&self) -> Option<u64> {
         match &self.state {
             PreviewPreparationState::Sources(sources) => sources.title_bytes(),
@@ -2156,6 +2656,8 @@ impl PreviewTimelinePreparation {
             || root.color_context() != &request.color_context
             || self.runtime_scale != request.runtime_scale
             || self.raster_requirement != request.raster_requirement
+            || self.allow_interactive_approximation != request.allow_interactive_approximation
+            || self.allow_ordered != request.allow_ordered
         {
             return false;
         }
@@ -2185,6 +2687,7 @@ impl PreviewTimelinePreparation {
 #[derive(Default)]
 struct PreviewSourcePreparation {
     media: HashMap<PreviewTimelineMediaRequest, PreviewTimelineMediaFrame>,
+    cpu_root_media: HashSet<PreviewTimelineMediaRequest>,
     titles: HashMap<BasicTitleRasterRequestIdentity, PreviewTimelineTitleFrame>,
 }
 
@@ -2205,7 +2708,54 @@ fn admit_prepared_preview_sources(
     media_frame: &mut impl FnMut(PreviewTimelineMediaRequest) -> PreviewTimelineMediaFrame,
     title_frame: &mut impl FnMut(PreviewTimelineTitleRequest) -> PreviewTimelineTitleFrame,
 ) -> Result<(), PreviewTimelineAbort> {
-    let PreviewSourcePreparation { media, titles } = sources;
+    admit_preview_source_wave(sources, demands, media_frame, title_frame)?;
+    if sources.rebind_mixed_root_media(demands) {
+        admit_preview_source_wave(sources, demands, media_frame, title_frame)?;
+    }
+    Ok(())
+}
+
+impl PreviewSourcePreparation {
+    /// A root stack with finite extended alpha and another GPU-only image
+    /// requires CPU composition. Choose CPU-addressable producers for those
+    /// dependency slots before dispatching any Timeline processing.
+    fn rebind_mixed_root_media(&mut self, demands: &[PreparedPreviewSourceDemand]) -> bool {
+        let root_media = demands.iter().filter_map(|demand| match demand {
+            PreparedPreviewSourceDemand::Media { request, root_composite_input: true, .. } => {
+                Some(request)
+            }
+            _ => None,
+        });
+        let has_extended_alpha = root_media.clone().any(|request| {
+            matches!(self.media.get(request), Some(PreviewTimelineMediaFrame::Ready(frame))
+                if frame.requires_exact_alpha_composition())
+        });
+        if !has_extended_alpha {
+            return false;
+        }
+
+        let mut rebound = false;
+        for request in root_media {
+            if !request.cpu_working_required
+                && matches!(self.media.get(request), Some(PreviewTimelineMediaFrame::Ready(frame))
+                    if frame.requires_gpu_for_working_pixels())
+                && self.cpu_root_media.insert(request.clone())
+            {
+                self.media.remove(request);
+                rebound = true;
+            }
+        }
+        rebound
+    }
+}
+
+fn admit_preview_source_wave(
+    sources: &mut PreviewSourcePreparation,
+    demands: &[PreparedPreviewSourceDemand],
+    media_frame: &mut impl FnMut(PreviewTimelineMediaRequest) -> PreviewTimelineMediaFrame,
+    title_frame: &mut impl FnMut(PreviewTimelineTitleRequest) -> PreviewTimelineTitleFrame,
+) -> Result<(), PreviewTimelineAbort> {
+    let PreviewSourcePreparation { media, cpu_root_media, titles } = sources;
     let mut pending = None;
     let mut retry_admission = None;
     let mut unavailable = None;
@@ -2216,21 +2766,26 @@ fn admit_prepared_preview_sources(
     // This lets the original media/raster producers make progress together.
     for demand in demands {
         match demand {
-            PreparedPreviewSourceDemand::Media { request, role } => {
+            PreparedPreviewSourceDemand::Media { request, role, .. } => {
                 let role = *role;
                 let asset_id = request.asset_id;
                 let first_query = queried_media.insert(request);
+                let carrier_request = || PreviewTimelineMediaRequest {
+                    cpu_working_required: request.cpu_working_required
+                        || cpu_root_media.contains(request),
+                    ..request.clone()
+                };
                 let response = match media.entry(request.clone()) {
                     Entry::Occupied(mut entry) => {
                         if first_query
                             && !matches!(entry.get(), PreviewTimelineMediaFrame::Ready(frame)
                             if frame.presentation_quality() == FramePresentationQuality::Ready)
                         {
-                            entry.insert(media_frame(request.clone()));
+                            entry.insert(media_frame(carrier_request()));
                         }
                         entry.into_mut()
                     }
-                    Entry::Vacant(entry) => entry.insert(media_frame(request.clone())),
+                    Entry::Vacant(entry) => entry.insert(media_frame(carrier_request())),
                 };
                 match response {
                     PreviewTimelineMediaFrame::Ready(_) => {}
@@ -2324,6 +2879,12 @@ fn collect_prepared_visual_source_demands(
                     .iter()
                     .map(|input| input.media().placement),
             )
+            .chain(
+                node.evaluation()
+                    .temporal_title_inputs()
+                    .iter()
+                    .map(|input| input.title().placement),
+            )
             .collect::<HashSet<_>>();
         // Time discovery is image-domain independent. Admit the complete
         // original source wave now, including signed history and lookahead.
@@ -2352,6 +2913,7 @@ fn collect_prepared_visual_source_demands(
                         color_context,
                         input.media().effect_graph.image_scale_requirement(),
                     ),
+                    root_composite_input: false,
                     role: PreviewMediaSourceRole::Temporal {
                         clip_id: input.media().placement.clip_id,
                         time,
@@ -2359,28 +2921,41 @@ fn collect_prepared_visual_source_demands(
                 });
             }
         }
+        for input in node.evaluation().temporal_title_inputs() {
+            for (_, title) in input.source_samples() {
+                demands.push(PreparedPreviewSourceDemand::BasicTitle(
+                    preview_timeline_title_request(
+                        input.materialization_contract(),
+                        title,
+                        input.producer_resolution(),
+                        color_context.working_color_space(),
+                    ),
+                ));
+            }
+        }
         for element in &node.evaluation().plan().elements {
             match element {
                 TimelineRenderPlanElement::Media(media) => {
                     if !temporal_placements.contains(&media.placement) {
                         demands.push(PreparedPreviewSourceDemand::Media {
-                            request: preview_timeline_media_request(
-                                media,
-                                target_resolution,
-                                color_context,
-                                node.evaluation().payload(),
-                            )
-                            .map_err(preview_route_unavailability)?,
+                            request: preview_timeline_media_request(media, node, closure.root())
+                                .map_err(preview_route_unavailability)?,
                             role: PreviewMediaSourceRole::Current,
+                            root_composite_input: node.id() == closure.root()
+                                && media.opacity > 0.0,
                         });
                     }
                 }
-                TimelineRenderPlanElement::NestedSequence(_) => {}
+                TimelineRenderPlanElement::NestedSequence(_)
+                | TimelineRenderPlanElement::RegisteredTransition(_) => {}
                 TimelineRenderPlanElement::BasicTitle(title) => {
+                    if temporal_placements.contains(&title.placement) {
+                        continue;
+                    }
                     demands.push(PreparedPreviewSourceDemand::BasicTitle(
                         preview_timeline_title_request(
                             node.materialization_contract(),
-                            title,
+                            &title.title,
                             target_resolution,
                             color_context.working_color_space(),
                         ),
@@ -2392,19 +2967,17 @@ fn collect_prepared_visual_source_demands(
                 TimelineRenderPlanElement::CrossDissolve(transition) => {
                     collect_prepared_transition_input_source_demand(
                         &transition.left,
-                        node.materialization_contract(),
-                        target_resolution,
-                        color_context,
-                        node.evaluation().payload(),
+                        node,
+                        closure.root(),
+                        transition.progress < 1.0,
                         &temporal_placements,
                         &mut demands,
                     )?;
                     collect_prepared_transition_input_source_demand(
                         &transition.right,
-                        node.materialization_contract(),
-                        target_resolution,
-                        color_context,
-                        node.evaluation().payload(),
+                        node,
+                        closure.root(),
+                        transition.progress > 0.0,
                         &temporal_placements,
                         &mut demands,
                     )?;
@@ -2454,6 +3027,29 @@ where
     let mut resolved = Vec::with_capacity(elements.len());
     for element in elements {
         match element {
+            TimelineRenderPlanElement::RegisteredTransition(plan) => {
+                let unavailable = |reason| {
+                    PreviewTimelineAbort::Unavailable(PreviewUnavailability::failed(
+                        PreviewOutputStage::TimelineEvaluation,
+                        reason,
+                    ))
+                };
+                let sources = execution
+                    .processor_client
+                    .as_deref()
+                    .ok_or_else(|| {
+                        unavailable(
+                            "registered Preview lost its original source transport".to_owned(),
+                        )
+                    })?
+                    .snapshot_for_node(inputs.node())
+                    .map_err(unavailable)?;
+                resolved.push(ResolvedPreviewElement::RegisteredTransition {
+                    plan,
+                    node: node_id,
+                    sources,
+                });
+            }
             TimelineRenderPlanElement::SolidColor(solid) => {
                 if let Some(temporal) = temporal_layers.get(&solid.placement) {
                     let transform = project_preview_media_transform(
@@ -2519,9 +3115,8 @@ where
                 } else {
                     let request = preview_timeline_media_request(
                         &media,
-                        target_resolution,
-                        &color_context,
-                        &routes,
+                        inputs.node(),
+                        execution.closure.root(),
                     )
                     .map_err(preview_route_abort)?;
                     match (execution.media_frame)(request) {
@@ -2568,23 +3163,39 @@ where
                 });
             }
             TimelineRenderPlanElement::BasicTitle(title) => {
-                let (frame, transform) = resolve_basic_title_frame(
-                    execution,
-                    materialization,
-                    &title,
-                    target_resolution,
-                    color_context.working_color_space(),
-                )?;
+                let mut prepared_effect_route =
+                    prepared_preview_effect_route(&routes, title.placement, &title.effect_graph)?;
+                let (frame, transform) =
+                    if let Some(temporal) = temporal_layers.get(&title.placement) {
+                        let transform = project_preview_media_transform(
+                            title.transform,
+                            &temporal.frame,
+                            author_resolution,
+                            target_resolution,
+                        )
+                        .ok_or_else(|| {
+                            PreviewTimelineAbort::Unavailable(PreviewUnavailability::failed(
+                                PreviewOutputStage::GeneratedSource,
+                                "temporal title has invalid source-to-author geometry",
+                            ))
+                        })?;
+                        (temporal.frame.clone(), transform)
+                    } else {
+                        resolve_basic_title_frame(
+                            execution,
+                            materialization,
+                            &title,
+                            target_resolution,
+                            color_context.working_color_space(),
+                            &mut prepared_effect_route,
+                        )?
+                    };
                 resolved.push(ResolvedPreviewElement::Media {
                     frame,
                     opacity: title.opacity,
                     blend_mode: title.blend_mode,
                     transform,
-                    prepared_effect_route: prepared_preview_effect_route(
-                        &routes,
-                        title.placement,
-                        &title.effect_graph,
-                    )?,
+                    prepared_effect_route,
                     effect_graph: title.effect_graph,
                     frame_seed: title.frame_seed,
                 });
@@ -2592,6 +3203,11 @@ where
             TimelineRenderPlanElement::Adjustment(adjustment) => {
                 resolved.push(ResolvedPreviewElement::Adjustment(
                     TimelineAdjustmentLayer {
+                        processor_input_plan: prepared_preview_processor_input_plan(
+                            &routes,
+                            adjustment.placement,
+                            &adjustment.effect_graph,
+                        )?,
                         effect_graph: adjustment.effect_graph,
                         opacity: adjustment.opacity,
                         blend_policy: adjustment.blend_policy,
@@ -2602,6 +3218,7 @@ where
             TimelineRenderPlanElement::TimelineGrade(grade) => {
                 resolved.push(ResolvedPreviewElement::Adjustment(
                     TimelineAdjustmentLayer {
+                        processor_input_plan: None,
                         effect_graph: grade.effect_graph,
                         opacity: 1.0,
                         blend_policy: mondrian_effects::EffectPassBlendPolicy::Mix,
@@ -2671,7 +3288,7 @@ where
                 resolved.push(ResolvedPreviewElement::CrossDissolve {
                     left: Box::new(left),
                     right: Box::new(right),
-                    progress: transition.progress,
+                    progress: transition.progress as f32,
                 });
             }
         }
@@ -2681,10 +3298,9 @@ where
 
 fn collect_prepared_transition_input_source_demand(
     input: &TimelineTransitionInputPlan,
-    materialization: PreparedVisualMaterializationContract,
-    target_resolution: Resolution,
-    color_context: &ProgramColorContext,
-    routes: &PreparedTimelinePreviewEffectRoutes,
+    node: &mondrian_renderer::PreparedVisualFrameNode<PreparedTimelinePreviewEffectRoutes>,
+    root: PreparedVisualFrameNodeId,
+    contributes: bool,
     temporal_placements: &HashSet<TimelineClipExecutionRef>,
     demands: &mut Vec<PreparedPreviewSourceDemand>,
 ) -> Result<(), PreviewUnavailability> {
@@ -2699,22 +3315,18 @@ fn collect_prepared_transition_input_source_demand(
         | TimelineTransitionInputPlan::NestedSequence(_) => {}
         TimelineTransitionInputPlan::BasicTitle(title) => demands.push(
             PreparedPreviewSourceDemand::BasicTitle(preview_timeline_title_request(
-                materialization,
-                title,
-                target_resolution,
-                color_context.working_color_space(),
+                node.materialization_contract(),
+                &title.title,
+                node.execution_resolution(),
+                node.color_context().working_color_space(),
             )),
         ),
         TimelineTransitionInputPlan::Media(media) => {
             demands.push(PreparedPreviewSourceDemand::Media {
-                request: preview_timeline_media_request(
-                    media,
-                    target_resolution,
-                    color_context,
-                    routes,
-                )
-                .map_err(preview_route_unavailability)?,
+                request: preview_timeline_media_request(media, node, root)
+                    .map_err(preview_route_unavailability)?,
                 role: PreviewMediaSourceRole::Transition,
+                root_composite_input: contributes && node.id() == root && media.opacity > 0.0,
             })
         }
     }
@@ -2853,7 +3465,7 @@ where
         TimelineTransitionInputPlan::Media(media) => {
             let asset_id = media.asset_id;
             let request =
-                preview_timeline_media_request(&media, target_resolution, &color_context, &routes)
+                preview_timeline_media_request(&media, inputs.node(), execution.closure.root())
                     .map_err(preview_route_abort)?;
             let frame = match (execution.media_frame)(request) {
                 PreviewTimelineMediaFrame::Ready(frame) => frame,
@@ -2895,23 +3507,22 @@ where
             }
         }
         TimelineTransitionInputPlan::BasicTitle(title) => {
+            let mut prepared_effect_route =
+                prepared_preview_effect_route(&routes, title.placement, &title.effect_graph)?;
             let (frame, transform) = resolve_basic_title_frame(
                 execution,
                 parent_materialization,
                 &title,
                 target_resolution,
                 color_context.working_color_space(),
+                &mut prepared_effect_route,
             )?;
             ResolvedPreviewTransitionInput::Media {
                 frame,
                 opacity: title.opacity,
                 blend_mode: title.blend_mode,
                 transform,
-                prepared_effect_route: prepared_preview_effect_route(
-                    &routes,
-                    title.placement,
-                    &title.effect_graph,
-                )?,
+                prepared_effect_route,
                 effect_graph: title.effect_graph,
                 frame_seed: title.frame_seed,
             }
@@ -2957,12 +3568,12 @@ where
 
 fn preview_timeline_title_request(
     materialization: PreparedVisualMaterializationContract,
-    title: &TimelineBasicTitlePlan,
+    title: &mondrian_core::EvaluatedBasicTitle,
     target_resolution: Resolution,
     working_color_space: mondrian_core::WorkingColorSpace,
 ) -> PreviewTimelineTitleRequest {
     PreviewTimelineTitleRequest {
-        title: title.title.clone(),
+        title: title.clone(),
         author_resolution: materialization.author_resolution(),
         sample_aspect_ratio: materialization.sample_aspect_ratio(),
         title_safe_margin: materialization.title_safe_margin(),
@@ -2977,6 +3588,7 @@ fn resolve_basic_title_frame<MediaFrame, TitleFrame>(
     title: &TimelineBasicTitlePlan,
     target_resolution: Resolution,
     working_color_space: mondrian_core::WorkingColorSpace,
+    route: &mut Option<Box<mondrian_renderer::PreparedTimelinePreviewEffectRoute>>,
 ) -> Result<(MediaPreviewFrame, [f32; 6]), PreviewTimelineAbort>
 where
     MediaFrame: FnMut(PreviewTimelineMediaRequest) -> PreviewTimelineMediaFrame,
@@ -2985,7 +3597,7 @@ where
     let author_resolution = materialization.author_resolution();
     let request = preview_timeline_title_request(
         materialization,
-        title,
+        &title.title,
         target_resolution,
         working_color_space,
     );
@@ -3003,6 +3615,14 @@ where
             )));
         }
     };
+    if let Some(route) = route {
+        route.bind_title_raster(&raster, target_resolution).map_err(|error| {
+            PreviewTimelineAbort::Unavailable(PreviewUnavailability::failed(
+                PreviewOutputStage::GeneratedSource,
+                error.to_string(),
+            ))
+        })?;
+    }
     let transform = project_basic_title_transform(
         title.transform,
         raster.sampled_source_to_author(),
@@ -3050,7 +3670,12 @@ fn materialize_prepared_nested_node(
     inputs: Option<&mut mondrian_renderer::TimelineProcessorInputExecution<'_>>,
     blocked: &mut Option<Arc<mondrian_effects::EffectProcessorFeedbackReceipt>>,
 ) -> Result<MediaPreviewFrame, PreviewTimelineAbort> {
-    let presentation_quality = resolved_preview_presentation_quality(&resolved);
+    let approximate = control.allows_interactive_preview();
+    let presentation_quality = if approximate {
+        FramePresentationQuality::Degraded
+    } else {
+        resolved_preview_presentation_quality(&resolved)
+    };
     let decode_execution = resolved_preview_decode_execution(&resolved);
     let nested_plan_identity = viewer_preview_cache_key_for_resolved_plan(
         sequence_id,
@@ -3066,7 +3691,8 @@ fn materialize_prepared_nested_node(
         })?,
     )
     .plan_identity;
-    let cross_call_reusable = viewer_preview_plan_allows_cross_call_reuse(&resolved);
+    let cross_call_reusable =
+        !approximate && viewer_preview_plan_allows_cross_call_reuse(&resolved);
     let mut scratch = scratch.borrow_mut();
     let output = super::preview_cpu_execution::composite_resolved_preview_working_with_inputs(
         target_resolution.width,
@@ -3082,6 +3708,7 @@ fn materialize_prepared_nested_node(
         &mut scratch,
         control,
         inputs,
+        None,
     )
     .map_err(|error| {
         *blocked = error.processor_blocked().map(Arc::clone);
@@ -3156,18 +3783,19 @@ fn materialize_prepared_nested_node(
         decode_execution,
     )
     .with_render_cache_source_fingerprint(
-        resolved_visual_identity.map(|identity| identity.digest()),
+        resolved_visual_identity
+            .filter(|_| !approximate)
+            .map(|identity| identity.digest()),
     )
     .with_cross_call_reuse(cross_call_reusable))
 }
 
 fn preview_timeline_media_request(
     media: &TimelineMediaPlan,
-    target_resolution: Resolution,
-    color_context: &ProgramColorContext,
-    routes: &PreparedTimelinePreviewEffectRoutes,
+    node: &mondrian_renderer::PreparedVisualFrameNode<PreparedTimelinePreviewEffectRoutes>,
+    root: PreparedVisualFrameNodeId,
 ) -> Result<PreviewTimelineMediaRequest, TimelinePreviewEffectRouteError> {
-    let route = routes.route_for(media.placement, &media.effect_graph)?;
+    let route = node.evaluation().payload().route_for(media.placement, &media.effect_graph)?;
     Ok(PreviewTimelineMediaRequest {
         asset_id: media.asset_id,
         color_space_override: media.color_space_override,
@@ -3177,10 +3805,14 @@ fn preview_timeline_media_request(
             field_order: media.field_order_override,
         },
         source_sample: media.source_sample,
-        target_resolution,
-        input_color: color_context.media_input(media.auto_tone_map),
+        target_resolution: node.execution_resolution(),
+        input_color: node.color_context().media_input(media.auto_tone_map),
         image_scale_requirement: media.effect_graph.image_scale_requirement(),
-        cpu_working_required: route.requires_cpu_working_frame(),
+        // This Adapter materializes non-root nodes with the existing CPU
+        // compositor. Its media must be CPU-addressable even when the Clip's
+        // own graph has a complete GPU route. Derive preparation, frozen keys
+        // and execution requests from the same node and consumer boundary.
+        cpu_working_required: node.id() != root || route.requires_cpu_working_frame(),
     })
 }
 
@@ -3229,7 +3861,7 @@ fn prepared_preview_heterogeneous_route(
         .map(Box::new))
 }
 
-fn preview_temporal_media_request(
+pub(super) fn preview_temporal_media_request(
     asset_id: AssetId,
     source_sample: mondrian_core::SourceSampleTarget,
     color_space_override: Option<ColorSpace>,
@@ -3289,6 +3921,15 @@ enum PreviewTimelineAbort {
         dependency: PreviewTimelinePendingDependency,
     },
     Unavailable(PreviewUnavailability),
+}
+
+impl From<mondrian_renderer::BasicTitleRasterError> for PreviewTimelineAbort {
+    fn from(error: mondrian_renderer::BasicTitleRasterError) -> Self {
+        Self::Unavailable(PreviewUnavailability::failed(
+            PreviewOutputStage::GeneratedSource,
+            error.to_string(),
+        ))
+    }
 }
 
 #[cfg(test)]

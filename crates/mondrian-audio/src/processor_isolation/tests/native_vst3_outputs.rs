@@ -2,6 +2,7 @@
 //! of this host graph: one native Note/latency3 advance feeds every output.
 //! Offline software PCM only; no device, retained topology change, GUI, third-
 //! party algorithm, complete heap, realtime or 100ms graceful-exit claim.
+use super::super::supervisor::RetainedWorkerExits;
 use super::*;
 use crate::{
     AudioContinuityEpoch, AudioContinuityEvidenceVisitor, AudioExecutionError, AudioMediaResolver,
@@ -20,9 +21,7 @@ use mondrian_timeline::{
     AudioChannelStripOutputPort, AudioMixBus, AudioProcessorOutputPort, AudioRoute,
     AudioRouteDestination, AudioRouteSource, Sequence,
 };
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, WaitForSingleObject};
 
 const CLASS: &str = "6E4F05A12D8B4C639F017B42A4C2E611";
 const SIDECHAIN_CLASS: &str = "7486AF22234A480B9DF13173F12EB620";
@@ -37,6 +36,7 @@ struct Materials {
     binary: PathBuf,
     directory: PathBuf,
     catalog: Arc<DiscoveredVst3AudioProcessorSpecResolver>,
+    exits: RetainedWorkerExits,
 }
 impl Materials {
     fn load() -> Self {
@@ -61,7 +61,18 @@ impl Materials {
             )
             .expect("actual current normal Product discovery, never a relabeled JSON snapshot"),
         );
-        Self { helper, binary, directory, catalog }
+        Self {
+            helper,
+            binary,
+            directory,
+            catalog,
+            exits: RetainedWorkerExits::default(),
+        }
+    }
+    fn processors(&self) -> IsolatedAudioProcessorResolver {
+        let mut resolver = IsolatedAudioProcessorResolver::new(self.catalog.clone());
+        resolver.retained_create_test_hook = Some(self.exits.hook());
+        resolver
     }
     fn probe(
         &self,
@@ -73,7 +84,7 @@ impl Materials {
         let channels = render.channel_count() as u32;
         let registration =
             self.probe_state(render, &configuration(outputs, channels, input, nan_call));
-        assert_eq!(registration.audio_output_count, outputs as u8);
+        assert_eq!(registration.audio_output_count(), outputs as usize);
         assert_eq!(registration.main_audio_output_count, 1);
         assert_eq!(
             registration.main_audio_input,
@@ -111,25 +122,29 @@ impl Materials {
         case: u8,
         nan_call: u32,
     ) -> (Sequence, AudioProcessorInstanceId) {
-        let instance = self
-            .catalog
-            .create_instance(
-                CLASS,
-                render,
-                Some(configuration(
-                    3,
-                    render.channel_count() as u32,
-                    false,
-                    nan_call,
-                )),
-            )
-            .unwrap();
+        let mut state = configuration(3, render.channel_count() as u32, false, nan_call);
+        if case == 5 {
+            state = mixed_output_configuration(nan_call);
+            let registration = self.probe_state(render, &state);
+            assert_eq!(
+                registration
+                    .auxiliary_outputs
+                    .buses
+                    .iter()
+                    .map(|bus| bus.channel_layout)
+                    .collect::<Vec<_>>(),
+                [AudioChannelLayout::Mono, AudioChannelLayout::Stereo]
+            );
+        }
+        let instance = self.catalog.create_instance(CLASS, render, Some(state)).unwrap();
         assert!(instance.parameters.is_empty());
         let id = instance.id;
         let mut sequence = Sequence::new("actual native VST3 multiple outputs");
         sequence.settings.audio_channel_layout = render.channel_layout;
         sequence.settings.audio_sample_rate = render.sample_rate;
-        sequence.audio_program.musical_time_reference = Some(reference(render.sample_rate));
+        sequence
+            .audio_program
+            .set_constant_musical_time_reference(Some(reference(render.sample_rate)));
         let track = sequence.audio_tracks[0].id;
         sequence
             .audio_program
@@ -159,6 +174,11 @@ impl Materials {
                         key: 61,
                         on_velocity: velocity,
                         off_velocity: 0.125,
+                        initial_pressure: None,
+                        pressure_points: None,
+                        initial_tuning: None,
+                        parameter_modulations: None,
+                        tuning_points: None,
                     })
                     .collect::<Vec<_>>(),
             ),
@@ -167,13 +187,19 @@ impl Materials {
         sequence.audio_program.routes.clear();
         let port = match case {
             0 => AudioProcessorOutputPort::Main,
-            1 | 4 => auxiliary(1),
+            1 | 4 | 5 => auxiliary(1),
             _ => auxiliary(2),
         };
         sequence.audio_program.routes.push(AudioRoute::new(
             raw(id, port),
             AudioRouteDestination::Output(output),
         ));
+        if case == 5 {
+            sequence.audio_program.routes.push(AudioRoute::new(
+                raw(id, auxiliary(2)),
+                AudioRouteDestination::Output(output),
+            ));
+        }
         if case == 3 {
             for name in ["fanout A", "fanout B"] {
                 let bus = mondrian_core::MixBusId::new();
@@ -202,7 +228,7 @@ impl Materials {
                 .create_instance(
                     SIDECHAIN_CLASS,
                     render,
-                    Some(super::super::vst3_sidechain_snapshot(0.5, 0)),
+                    Some(super::vst3_sidechain_snapshot(0.5, 0)),
                 )
                 .expect(
                     "real existing stereo unity gain, native delay3, zero-filled detector inputs",
@@ -346,31 +372,23 @@ fn install(runtime: &mut AudioProgramRuntime) -> AudioOwnerInstallationSource {
 }
 struct Child {
     object: NativeAudioObjectObservation,
-    handle: OwnedHandle,
     audit: Option<(PathBuf, usize)>,
     active: u32,
     mode: u32,
 }
 impl Child {
     fn observe(object: NativeAudioObjectObservation, directory: Option<&std::path::Path>) -> Self {
-        Self::observe_mode(object, directory, 7)
+        Self::observe_mode(object, directory, 7, false)
     }
     fn observe_mode(
         object: NativeAudioObjectObservation,
         directory: Option<&std::path::Path>,
         mode: u32,
+        audio_input: bool,
     ) -> Self {
         assert!(matches!(mode, 7 | 8));
         let pid = object.process_id().get();
         assert_ne!(pid, std::process::id());
-        // Query/synchronize rights only; this is never a second lifetime owner.
-        let raw = unsafe { OpenProcess(0x0010_0000 | 0x1000, 0, pid) };
-        assert!(!raw.is_null());
-        let handle = unsafe { OwnedHandle::from_raw_handle(raw.cast()) };
-        assert_eq!(
-            unsafe { WaitForSingleObject(handle.as_raw_handle().cast(), 0) },
-            258
-        );
         let audit = directory.map(|directory| {
             let path = directory.join(format!("mne{mode}-{pid}.audit"));
             let prefix = std::fs::metadata(&path).map(|m| m.len() as usize).unwrap_or_else(|e| {
@@ -382,26 +400,19 @@ impl Child {
         });
         Self {
             object,
-            handle,
             audit,
-            active: if mode == 8 { 7 } else { 6 },
+            active: 0b110 | u32::from(audio_input),
             mode,
         }
     }
-    fn finish(self, rate: u32, calls: &[NativeCall], tuples: &[[u8; 48]]) {
-        assert_eq!(
-            unsafe { WaitForSingleObject(self.handle.as_raw_handle().cast(), 2_000) },
-            0
-        );
-        let mut exit = u32::MAX;
-        assert_ne!(
-            unsafe { GetExitCodeProcess(self.handle.as_raw_handle().cast(), &mut exit) },
-            0
-        );
-        assert_eq!(
-            exit, 0,
-            "complete actual Drop, without a claimed 100ms graceful receipt"
-        );
+    fn finish(
+        self,
+        exits: &RetainedWorkerExits,
+        rate: u32,
+        calls: &[NativeCall],
+        tuples: &[[u8; 48]],
+    ) {
+        exits.take(self.object.process_id().get()).assert_exit_zero();
         if let Some((path, prefix)) = self.audit {
             let bytes =
                 std::fs::read(path).expect("same native component termination publishes MNA4");
@@ -498,16 +509,16 @@ fn append_expected(
     ));
 }
 #[test]
-#[ignore = "fresh normal Product, MNE7 DLL, existing sidechain DLL and absolute audit directory; owned canonical multi-output/PDC PCM only"]
+#[ignore = "fresh normal Product, MNE7 and sidechain libraries, and absolute audit directory; canonical multi-output/PDC PCM"]
 fn installed_vst3_mne7_outputs_canonical_routes_ports_fanout_and_native_pdc_without_media() {
     let materials = Materials::load();
-    let processors = IsolatedAudioProcessorResolver::new(materials.catalog.clone());
+    let processors = materials.processors();
     for rate in [44_100, 48_000] {
         for layout in [AudioChannelLayout::Mono, AudioChannelLayout::Stereo] {
             let render = render(rate, layout);
             materials.probe(render, 3, false, 0);
             let count = if layout == AudioChannelLayout::Stereo {
-                5
+                6
             } else {
                 4
             };
@@ -549,13 +560,15 @@ fn installed_vst3_mne7_outputs_canonical_routes_ports_fanout_and_native_pdc_with
                                 .unwrap();
                             (
                                 p.occurrence.instance_id,
-                                Child::observe(
+                                Child::observe_mode(
                                     object,
                                     if p.occurrence.instance_id == id {
                                         Some(&materials.directory)
                                     } else {
                                         None
                                     },
+                                    if case == 5 { 8 } else { 7 },
+                                    false,
                                 ),
                             )
                         })
@@ -597,9 +610,16 @@ fn installed_vst3_mne7_outputs_canonical_routes_ports_fanout_and_native_pdc_with
                             .unwrap();
                         for (offset, pair) in pcm.chunks_exact(render.channel_count()).enumerate() {
                             for (channel, &actual) in pair.iter().enumerate() {
-                                let value = SIGNAL[start + offset]
-                                    * factor
-                                    * if channel == 0 { 1.0 } else { -0.5 };
+                                let gain = if case == 5 {
+                                    if channel == 0 {
+                                        -0.25
+                                    } else {
+                                        -0.625
+                                    }
+                                } else {
+                                    factor * if channel == 0 { 1.0 } else { -0.5 }
+                                };
+                                let value = SIGNAL[start + offset] * gain;
                                 assert_eq!(
                                     actual.to_bits(),
                                     if value == 0.0 {
@@ -644,7 +664,7 @@ fn installed_vst3_mne7_outputs_canonical_routes_ports_fanout_and_native_pdc_with
                         .unwrap();
                     drop(runtime);
                     for (_, child) in children {
-                        child.finish(rate, &calls, &tuples);
+                        child.finish(&materials.exits, rate, &calls, &tuples);
                     }
                     drop(source);
                 }
@@ -673,7 +693,7 @@ fn registered_factory(
 ) -> Arc<IsolatedAudioProcessorFactory> {
     use crate::{AudioProcessorFactory, AudioProcessorNoteInputContract};
     use mondrian_timeline::audio::AudioProcessorDefinitionRef;
-    let outputs = registration.audio_output_count;
+    let expected_outputs = registration.auxiliary_outputs.clone();
     let definition = AudioProcessorDefinitionRef::Vst3 {
         class_id: registration.class_id.clone(),
         vendor: registration.vendor.clone(),
@@ -700,25 +720,22 @@ fn registered_factory(
             .with_musical_time_reference(notes.then(|| reference(render.sample_rate))),
         )
         .unwrap();
-    let factory = IsolatedAudioProcessorFactory::prepare(spec).unwrap();
+    let mut factory = IsolatedAudioProcessorFactory::prepare(spec).unwrap();
+    Arc::get_mut(&mut factory).unwrap().retained_create_test_hook = Some(materials.exits.hook());
     assert_eq!(factory.execution_contract().algorithmic_latency_frames(), 3);
     assert_eq!(
         factory.note_input_contract() != AudioProcessorNoteInputContract::default(),
         notes
     );
     let contract = factory.auxiliary_output_contract();
-    assert_eq!(contract.buses.len(), outputs as usize - 1);
-    for (index, bus) in contract.buses.iter().enumerate() {
-        assert_eq!(bus.bus_key, format!("vst3.audio-output.{}", index + 1));
-        assert_eq!(bus.channel_layout, render.channel_layout);
-    }
+    assert_eq!(contract, expected_outputs);
     factory
 }
 struct Io {
     layout: AudioChannelLayout,
     main: Vec<f32>,
     auxiliary: Vec<(String, Vec<f32>)>,
-    notes: Vec<crate::AudioNoteEvent>,
+    notes: Vec<crate::AudioProcessorEvent>,
     input_pcm: Option<Vec<f32>>,
 }
 impl Io {
@@ -729,7 +746,7 @@ impl Io {
         frames: usize,
         input: bool,
     ) -> Self {
-        use crate::{AudioNoteEvent, AudioNoteEventKind};
+        use crate::{AudioNoteEvent, AudioNoteInputPayload};
         let mut main = vec![99.0; frames * render.channel_count()];
         if input {
             for (offset, pair) in main.chunks_exact_mut(render.channel_count()).enumerate() {
@@ -750,18 +767,19 @@ impl Io {
                     _ => unreachable!(),
                 };
                 AudioNoteEvent {
+                    ump_group: 0,
                     sample_offset: (sample - start) as u32,
-                    kind: if on {
-                        AudioNoteEventKind::On
+                    payload: if on {
+                        AudioNoteInputPayload::On(velocity)
                     } else {
-                        AudioNoteEventKind::Off
+                        AudioNoteInputPayload::Off(velocity)
                     },
                     port_index: 0,
                     channel: 3,
                     key: 61,
                     native_note_id: id,
-                    velocity,
                 }
+                .into()
             })
             .collect();
         Self {
@@ -781,7 +799,7 @@ impl Io {
     }
 }
 impl AudioProcessorAudioIo for Io {
-    fn note_events(&self) -> &[crate::AudioNoteEvent] {
+    fn performance_events(&self) -> &[crate::AudioProcessorEvent] {
         &self.notes
     }
     fn main_layout(&self) -> AudioChannelLayout {
@@ -845,6 +863,12 @@ fn process_io(
     musical_time_reference: Option<MusicalTimeReference>,
 ) -> Result<(), AudioProcessorHostError> {
     let frames = io.frames();
+    let timeline = musical_time_reference.map(|reference| {
+        mondrian_core::PreparedMusicalTimeline::constant(
+            AudioSampleRate::new(render.sample_rate).unwrap(),
+            reference,
+        )
+    });
     let context = crate::AudioProcessorProcessContext::new(
         AudioRenderRequest {
             transport_activity: None,
@@ -858,7 +882,7 @@ fn process_io(
     )
     // This must equal the factory's frozen reference, independently of
     // whether the current audio block contains any Note events.
-    .with_musical_time_reference(musical_time_reference);
+    .with_prepared_musical_timeline(timeline.as_ref());
     processor.process(
         context,
         io,
@@ -895,8 +919,7 @@ fn installed_vst3_mne7_outputs_product_covers_present_input_mono_and_32_bus_stor
             let factory = factory(&materials, render, outputs, input, 0);
             let mut processor = factory.create(None).expect("actual bounded complete-output Ready");
             let object = processor.native_audio_object_observation().unwrap().unwrap();
-            let mut child = Child::observe(object, Some(&materials.directory));
-            child.active = if input { 7 } else { 6 };
+            let child = Child::observe_mode(object, Some(&materials.directory), 7, input);
             processor.enter_state(0).unwrap();
             let mut calls = Vec::new();
             let mut tuples = Vec::new();
@@ -949,12 +972,12 @@ fn installed_vst3_mne7_outputs_product_covers_present_input_mono_and_32_bus_stor
             assert_eq!(start, TOTAL);
             assert_eq!(tuples.len(), 4);
             drop(processor);
-            child.finish(rate, &calls, &tuples);
+            child.finish(&materials.exits, rate, &calls, &tuples);
         }
     }
 }
 #[test]
-#[ignore = "fresh normal Product and MNE7; actual cold restored count mismatch on create, not activation or retained topology drift"]
+#[ignore = "fresh normal Product and MNE7; actual cold restored count or width mismatch on create"]
 fn installed_vst3_mne7_outputs_product_refuses_cold_native_shape_drift() {
     use crate::{AudioProcessorFactory, NativeConfigurationFormat};
     let materials = Materials::load();
@@ -963,32 +986,34 @@ fn installed_vst3_mne7_outputs_product_refuses_cold_native_shape_drift() {
     let mut original = factory.create(None).unwrap();
     let object = original.native_audio_object_observation().unwrap().unwrap();
     let child = Child::observe(object, Some(&materials.directory));
-    let seeded = factory
-        .with_native_configuration_seed(
-            NativeConfigurationFormat::Vst3ComponentAndController,
-            &configuration(2, 2, false, 0),
-        )
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        seeded.auxiliary_output_contract(),
-        factory.auxiliary_output_contract()
-    );
-    assert_eq!(seeded.execution_contract(), factory.execution_contract());
-    let error = seeded
-        .create(None)
-        .err()
-        .expect("actual two native outputs cannot satisfy original three-output Ready");
-    assert!(
-        matches!(error,AudioProcessorHostError::WorkerFailed {operation:"startup",detail}
-        if detail=="invalid audio processor execution contract: VST3 audio output shape changed since probe")
-    );
-    assert_eq!(
-        original.native_audio_object_observation().unwrap(),
-        Some(object)
-    );
+    for state in [configuration(2, 2, false, 0), mixed_output_configuration(0)] {
+        let seeded = factory
+            .with_native_configuration_seed(
+                NativeConfigurationFormat::Vst3ComponentAndController,
+                &state,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            seeded.auxiliary_output_contract(),
+            factory.auxiliary_output_contract()
+        );
+        assert_eq!(seeded.execution_contract(), factory.execution_contract());
+        let error = seeded
+            .create(None)
+            .err()
+            .expect("actual changed native output contract cannot satisfy original Ready");
+        assert!(
+            matches!(error,AudioProcessorHostError::WorkerFailed {operation:"startup",detail}
+            if detail=="invalid audio processor execution contract: VST3 audio output shape changed since probe")
+        );
+        assert_eq!(
+            original.native_audio_object_observation().unwrap(),
+            Some(object)
+        );
+    }
     drop(original);
-    child.finish(48_000, &[], &[]);
+    child.finish(&materials.exits, 48_000, &[], &[]);
 }
 #[test]
 #[ignore = "fresh normal Product and MNE7; last unrouted Aux NaN after successful native priming must poison without publishing a public window"]
@@ -999,7 +1024,7 @@ fn installed_vst3_mne7_outputs_unrouted_aux_nan_never_publishes_a_partial_window
     // same-slot storage and writes NaN only on callback2 after complete DSP.
     let (sequence, id) = materials.authored(render, 0, 2);
     let resolves = Arc::new(AtomicUsize::new(0));
-    let processors = IsolatedAudioProcessorResolver::new(materials.catalog.clone());
+    let processors = materials.processors();
     let mut runtime = AudioProgramRuntime::build_with_processor_resolver_and_resource_grant(
         &sequence,
         &[],
@@ -1071,24 +1096,23 @@ fn installed_vst3_mne7_outputs_unrouted_aux_nan_never_publishes_a_partial_window
     drop(runtime);
     // Terminal worker failure may be killed before MNA4 termination; this gate
     // claims settlement and non-publication, never complete failed-tail tuples.
-    assert_eq!(
-        unsafe { WaitForSingleObject(child.handle.as_raw_handle().cast(), 2_000) },
-        0
-    );
-    let mut exit = u32::MAX;
-    assert_ne!(
-        unsafe { GetExitCodeProcess(child.handle.as_raw_handle().cast(), &mut exit) },
-        0
-    );
+    let _ = materials.exits.take(child.object.process_id().get()).settled_status();
     drop(source);
 }
 
-// MNE8 changes roles only: all 20B envelopes are independent literal native
-// configurations, not a relabeled Product registration or CLAP state.
 fn roles_configuration(auxiliary_input: bool, main_outputs: u32) -> Vec<u8> {
-    let mut state = configuration(3, 2, true, 0);
     let shape =
         3 | (2 << 8) | (1 << 16) | (u32::from(auxiliary_input) << 17) | (main_outputs << 18);
+    native_shape_configuration(configuration(3, 2, true, 0), shape)
+}
+
+fn mixed_output_configuration(nan_call: u32) -> Vec<u8> {
+    let shape = 3 | (2 << 8) | (1 << 18) | (1 << 24);
+    native_shape_configuration(configuration(3, 2, false, nan_call), shape)
+}
+
+// MNE8 carries the native role prefix and optional mixed output widths.
+fn native_shape_configuration(mut state: Vec<u8>, shape: u32) -> Vec<u8> {
     for offset in [28, 48] {
         state[offset..offset + 4].copy_from_slice(b"MNE8");
         state[offset + 4..offset + 8].copy_from_slice(&8_u32.to_le_bytes());
@@ -1104,7 +1128,7 @@ fn roles_factory(materials: &Materials, notes: bool) -> Arc<IsolatedAudioProcess
     assert_eq!(registration.main_audio_input, Vst3MainAudioInput::Absent);
     assert_eq!(
         (
-            registration.audio_output_count,
+            registration.audio_output_count(),
             registration.main_audio_output_count
         ),
         (3, 3)
@@ -1185,7 +1209,7 @@ fn installed_vst3_mne8_roles_product_routes_aux0_for_none_and_some_without_main_
         for routed in [false, true] {
             let mut processor = factory.create(None).expect("actual MNE8 complete-output Ready");
             let object = processor.native_audio_object_observation().unwrap().unwrap();
-            let child = Child::observe_mode(object, Some(&materials.directory), 8);
+            let child = Child::observe_mode(object, Some(&materials.directory), 8, true);
             processor.enter_state(0).unwrap();
             let mut calls = Vec::new();
             let mut tuples = Vec::new();
@@ -1249,7 +1273,7 @@ fn installed_vst3_mne8_roles_product_routes_aux0_for_none_and_some_without_main_
             assert_eq!(start, TOTAL);
             assert_eq!(tuples.len(), if notes { 4 } else { 0 });
             drop(processor);
-            child.finish(48_000, &calls, &tuples);
+            child.finish(&materials.exits, 48_000, &calls, &tuples);
         }
     }
 }
@@ -1265,7 +1289,7 @@ fn installed_vst3_mne8_roles_canonical_preserves_aux_routing_and_native_pdc() {
         0.0, 0.0, 0.0, 0.0,
     ];
     let materials = Materials::load();
-    let processors = IsolatedAudioProcessorResolver::new(materials.catalog.clone());
+    let processors = materials.processors();
     let render = render(48_000, AudioChannelLayout::Stereo);
     for routed in [false, true] {
         let (mut sequence, producer) = materials.authored(render, 0, 0);
@@ -1346,8 +1370,9 @@ fn installed_vst3_mne8_roles_canonical_preserves_aux_routing_and_native_pdc() {
                 runtime.observe_native_owner_object(owner(&runtime, target)).unwrap();
             assert_ne!(producer_object, target_object);
             let producer_child =
-                Child::observe_mode(producer_object, Some(&materials.directory), 7);
-            let target_child = Child::observe_mode(target_object, Some(&materials.directory), 8);
+                Child::observe_mode(producer_object, Some(&materials.directory), 7, false);
+            let target_child =
+                Child::observe_mode(target_object, Some(&materials.directory), 8, true);
             runtime
                 .enter_state(AudioStateEntry {
                     epoch: AudioContinuityEpoch::new(1),
@@ -1453,8 +1478,8 @@ fn installed_vst3_mne8_roles_canonical_preserves_aux_routing_and_native_pdc() {
                 .validate_native_author_source_closed(&ExecutionCancellationToken::new())
                 .unwrap();
             drop(runtime);
-            producer_child.finish(48_000, &producer_calls, &producer_tuples);
-            target_child.finish(48_000, &target_calls, &target_tuples);
+            producer_child.finish(&materials.exits, 48_000, &producer_calls, &producer_tuples);
+            target_child.finish(&materials.exits, 48_000, &target_calls, &target_tuples);
             drop(source);
         }
     }
@@ -1472,7 +1497,7 @@ fn installed_vst3_mne8_roles_product_refuses_same_count_role_drift() {
     let prepared_contract = factory.execution_contract();
     let mut original = factory.create(None).expect("original Aux-only/three-Main Ready");
     let object = original.native_audio_object_observation().unwrap().unwrap();
-    let child = Child::observe_mode(object, Some(&materials.directory), 8);
+    let child = Child::observe_mode(object, Some(&materials.directory), 8, true);
     for (auxiliary_input, main_outputs, expected) in [
         (false, 3, "invalid audio processor execution contract: VST3 main audio input changed since probe"),
         (true, 1, "invalid audio processor execution contract: VST3 audio output shape changed since probe"),
@@ -1481,7 +1506,7 @@ fn installed_vst3_mne8_roles_product_refuses_same_count_role_drift() {
         // Native discovery independently accepts each alternative, with the
         // exact same bus counts/layout/latency. Rejection below is identity.
         let alternative = materials.probe_state(render, &state);
-        assert_eq!(alternative.audio_output_count, 3);
+        assert_eq!(alternative.audio_output_count(), 3);
         assert_eq!(alternative.main_audio_output_count, main_outputs as u8);
         assert_eq!(alternative.main_audio_input,
             if auxiliary_input { Vst3MainAudioInput::Absent } else { Vst3MainAudioInput::Present });
@@ -1533,5 +1558,5 @@ fn installed_vst3_mne8_roles_product_refuses_same_count_role_drift() {
         Some(object)
     );
     drop(original);
-    child.finish(48_000, &[(4, 0, 0, 0)], &[]);
+    child.finish(&materials.exits, 48_000, &[(4, 0, 0, 0)], &[]);
 }

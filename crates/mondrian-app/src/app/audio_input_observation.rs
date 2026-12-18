@@ -1,21 +1,31 @@
 //! Bounded, read-only processor input observations for product controls.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use mondrian_audio::{
     inspect_audio_processor_input_author, inspect_audio_processor_inputs,
     AudioProcessorInputInspection, AudioProcessorInputInspectionRequest, AudioProcessorResolver,
 };
-use mondrian_core::{MondrianError, Result};
-use mondrian_timeline::{audio::AudioProcessorInstance, Sequence};
+use mondrian_core::{
+    AudioProcessorInputObservationId, AudioProcessorInstanceId, MondrianError,
+    NativeAudioEditorLocator, NativeAudioEditorTarget, NativeAudioPortNames,
+    NativeAudioPortNamesObservation, NativeAudioPortNamesQuery, Result, SequenceId,
+};
+use mondrian_media::AudioNativePortNamesSource;
+use mondrian_timeline::{
+    audio::{AudioChannelStripOutputPort, AudioProcessorInstance, AudioRouteSource},
+    AudioChannelStripRack, AudioProcessorOutputPort, AudioProcessorRackAddress, Sequence,
+};
 
 use super::product_action::{AudioProcessorInputQueryOperation, AudioProcessorInputQueryPayload};
 use super::AppState;
 
 const INPUT_OBSERVATION_CACHE_CAPACITY: usize = 16;
 const INPUT_OBSERVATION_QUEUE_CAPACITY: usize = 16;
+const LIVE_PORT_NAMES_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, PartialEq)]
 struct ObservationKey {
@@ -45,6 +55,14 @@ pub(crate) enum AudioInputObservationFailure {
 
 struct CachedObservation {
     result: std::result::Result<Arc<ObservedProcessorInputs>, AudioInputObservationFailure>,
+}
+
+#[derive(PartialEq, Eq)]
+struct LivePortNames {
+    source: AudioNativePortNamesSource,
+    locator: NativeAudioEditorLocator,
+    target: NativeAudioEditorTarget,
+    labels: NativeAudioPortNames,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -77,6 +95,12 @@ pub(super) struct AudioInputObservationService {
     active: Option<Job>,
     queued: VecDeque<Work>,
     cache: VecDeque<(ObservationKey, CachedObservation)>,
+    live: HashMap<AudioProcessorInstanceId, LivePortNames>,
+    routed: HashMap<AudioProcessorInstanceId, NativeAudioEditorLocator>,
+    routed_author: Option<(mondrian_editor_state::AuthoringSessionId, SequenceId, u64)>,
+    live_view_dirty: bool,
+    next_live_poll: Option<Instant>,
+    live_cursor: usize,
 }
 
 impl AudioInputObservationService {
@@ -93,10 +117,10 @@ impl AudioInputObservationService {
             .find(|(cached, _)| cached == key)
             .map(|(_, cached)| cached)
         {
-            Some(CachedObservation { result: Ok(observed) }) => {
+            Some(CachedObservation { result: Ok(observed), .. }) => {
                 AudioInputObservation::Ready(Arc::clone(observed))
             }
-            Some(CachedObservation { result: Err(error) }) => {
+            Some(CachedObservation { result: Err(error), .. }) => {
                 AudioInputObservation::Failed(error.clone())
             }
             None => AudioInputObservation::Unknown,
@@ -199,6 +223,27 @@ impl AudioInputObservationService {
         }
         self.queued.clear();
         self.cache.clear();
+        self.live.clear();
+        self.routed.clear();
+        self.routed_author = None;
+    }
+
+    fn input_locator(
+        key: &ObservationKey,
+        observation: &CachedObservation,
+        session: mondrian_editor_state::AuthoringSessionId,
+        sequence: SequenceId,
+    ) -> Option<NativeAudioEditorLocator> {
+        let cold = observation.result.as_ref().ok()?;
+        (key.payload.session_id == session
+            && key.payload.sequence_id == sequence
+            && matches!(
+                key.processor.definition,
+                mondrian_timeline::AudioProcessorDefinitionRef::Clap { .. }
+                    | mondrian_timeline::AudioProcessorDefinitionRef::Vst3 { .. }
+            )
+            && !cold.inputs.auxiliary_inputs.buses.is_empty())
+        .then(|| key.payload.target.native_locator(sequence, key.payload.processor_id))
     }
 
     fn retain_session(
@@ -356,6 +401,180 @@ impl AppState {
         }
     }
 
+    fn live_port_names(&self, locator: NativeAudioEditorLocator) -> Option<&NativeAudioPortNames> {
+        let live = self.audio_input_observations.live.get(&locator.instance)?;
+        (live.locator == locator
+            && self.audio_playback.native_port_names_source() == Some(live.source))
+        .then_some(&live.labels)
+    }
+
+    /// Input names decorate only a current successful cold inspection.
+    pub(crate) fn live_audio_processor_input_port_names(
+        &self,
+        inspection: AudioProcessorInputObservationId,
+    ) -> Option<&NativeAudioPortNames> {
+        let locator = self.audio_input_observations.cache.iter().find_map(|(key, entry)| {
+            let cold = entry.result.as_ref().ok()?;
+            (cold.binding.observation_id == inspection).then(|| {
+                key.payload
+                    .target
+                    .native_locator(key.payload.sequence_id, key.payload.processor_id)
+            })
+        })?;
+        self.live_port_names(locator)
+    }
+
+    /// Routed producers supply independent output interest, including those with no auxiliary inputs.
+    pub(crate) fn live_audio_processor_output_name(
+        &self,
+        source: &AudioRouteSource,
+    ) -> Option<&str> {
+        let AudioRouteSource::ProcessorOutput { processor_id, port } = source else {
+            return None;
+        };
+        let (session, sequence) = (self.authoring_session_id()?, self.active_sequence_id()?);
+        let service = &self.audio_input_observations;
+        if service.routed_author != Some((session, sequence, self.project_author_generation())) {
+            return None;
+        }
+        let locator = service.routed.get(processor_id)?;
+        let labels = self.live_port_names(*locator)?;
+        match port {
+            AudioProcessorOutputPort::Main => labels.main_output.as_deref(),
+            AudioProcessorOutputPort::Auxiliary { bus_key } => labels
+                .auxiliary_outputs
+                .iter()
+                .find(|label| label.bus_key == *bus_key)
+                .map(|label| label.name.as_str()),
+        }
+    }
+
+    pub(super) fn schedule_live_audio_port_names(&mut self, now: Instant) {
+        if !self.is_playing()
+            || self.audio_input_observations.next_live_poll.is_some_and(|next| now < next)
+        {
+            return;
+        }
+        let Some(source) = self.audio_playback.native_port_names_source() else {
+            return;
+        };
+        let (Some(session), Some(sequence)) = (self.authoring_session_id(), self.active_sequence())
+        else {
+            return;
+        };
+        let author = (session, sequence.id, self.project_author_generation());
+        let routed = (self.audio_input_observations.routed_author != Some(author))
+            .then(|| routed_native_output_locators(sequence));
+        let service = &mut self.audio_input_observations;
+        if let Some(routed) = routed {
+            service.routed = routed;
+            service.routed_author = Some(author);
+        }
+        let inputs = service
+            .cache
+            .iter()
+            .filter_map(|(key, entry)| {
+                AudioInputObservationService::input_locator(key, entry, session, author.1)
+                    .filter(|locator| service.routed.get(&locator.instance) != Some(locator))
+            })
+            .collect::<Vec<_>>();
+        let count = service.routed.len() + inputs.len();
+        // The presentation cache is limited to the current routed producers and
+        // the existing bounded set of inspected inputs.
+        let before = service.live.len();
+        service.live.retain(|id, live| {
+            live.source == source
+                && (service.routed.get(id) == Some(&live.locator) || inputs.contains(&live.locator))
+        });
+        service.live_view_dirty |= service.live.len() != before;
+        if count == 0 {
+            // Empty documents also share the normal observation cadence.
+            service.next_live_poll = now.checked_add(LIVE_PORT_NAMES_POLL_INTERVAL);
+            return;
+        }
+        let index = service.live_cursor % count;
+        let locator = if index < inputs.len() {
+            inputs[index]
+        } else {
+            *service
+                .routed
+                .values()
+                .nth(index - inputs.len())
+                .expect("known candidate count")
+        };
+        let known = service
+            .live
+            .get(&locator.instance)
+            .filter(|live| live.locator == locator)
+            .map(|live| (live.target, live.labels.revision));
+        if self
+            .audio_playback
+            .request_native_port_names(NativeAudioPortNamesQuery { locator, known })
+        {
+            service.live_cursor = (index + 1) % count;
+            service.next_live_poll = now.checked_add(LIVE_PORT_NAMES_POLL_INTERVAL);
+        }
+    }
+
+    pub(super) fn observe_live_audio_port_names(
+        &mut self,
+        source: AudioNativePortNamesSource,
+        locator: NativeAudioEditorLocator,
+        observation: Option<NativeAudioPortNamesObservation>,
+    ) {
+        if self.audio_playback.native_port_names_source() != Some(source) {
+            return;
+        }
+        let (Some(session), Some(sequence)) =
+            (self.authoring_session_id(), self.active_sequence_id())
+        else {
+            return;
+        };
+        let author = (session, sequence, self.project_author_generation());
+        let service = &mut self.audio_input_observations;
+        let matches_output = service.routed_author == Some(author)
+            && service.routed.get(&locator.instance) == Some(&locator);
+        if !matches_output
+            && !service.cache.iter().any(|(key, entry)| {
+                AudioInputObservationService::input_locator(key, entry, session, sequence)
+                    == Some(locator)
+            })
+        {
+            return;
+        }
+        let old = service.live.get(&locator.instance);
+        let next = match observation {
+            Some(observation) if locator.matches_target(observation.target) => {
+                match observation.update {
+                    Some(labels) => Some(LivePortNames {
+                        source,
+                        locator,
+                        target: observation.target,
+                        labels,
+                    }),
+                    None if old.is_some_and(|live| {
+                        live.source == source
+                            && live.locator == locator
+                            && live.target == observation.target
+                    }) =>
+                    {
+                        return
+                    }
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        if old != next.as_ref() {
+            if let Some(value) = next {
+                service.live.insert(locator.instance, value);
+            } else {
+                service.live.remove(&locator.instance);
+            }
+            service.live_view_dirty = true;
+        }
+    }
+
     pub(crate) fn has_native_audio_control_work(&self) -> bool {
         self.native_audio_restore.is_some()
             || self.audio_input_observations.active.is_some()
@@ -368,9 +587,59 @@ impl AppState {
         let changed = service.poll(Arc::clone(&self.audio_processor_resolver), |key| {
             self.input_observation_key(key.payload).is_ok_and(|current| current == *key)
         });
+        if !service.live.is_empty() {
+            let source = self.audio_playback.native_port_names_source();
+            let before = service.live.len();
+            service.live.retain(|_, live| Some(live.source) == source);
+            service.live_view_dirty |= service.live.len() != before;
+        }
+        let presentation_changed = std::mem::take(&mut service.live_view_dirty);
         self.audio_input_observations = service;
-        changed || session_changed
+        changed || session_changed || presentation_changed
     }
+}
+
+fn routed_native_output_locators(
+    sequence: &Sequence,
+) -> HashMap<AudioProcessorInstanceId, NativeAudioEditorLocator> {
+    let mut seen = HashSet::new();
+    let routes = sequence.audio_program.routes.iter().map(|route| &route.source);
+    let sidechains = sequence.audio_program.sidechain_routes.iter().map(|route| &route.source);
+    routes
+        .chain(sidechains)
+        .filter_map(|source| {
+            let AudioRouteSource::ProcessorOutput { processor_id, .. } = source else {
+                return None;
+            };
+            if seen.contains(processor_id) {
+                return None;
+            }
+            let (owner, port) = sequence.audio_program.route_source_channel(source).ok()?;
+            let rack = match port {
+                AudioChannelStripOutputPort::PreFader => AudioChannelStripRack::PreFader,
+                AudioChannelStripOutputPort::PostFaderPreMute => AudioChannelStripRack::PostFader,
+                AudioChannelStripOutputPort::PostMute => return None,
+            };
+            let address = AudioProcessorRackAddress::ChannelStrip { owner, rack };
+            let rack_contents = mondrian_timeline::audio_processor_rack(sequence, &address).ok()?;
+            let processor = rack_contents
+                .processors
+                .iter()
+                .find(|processor| processor.id == *processor_id)?;
+            if !matches!(
+                processor.definition,
+                mondrian_timeline::AudioProcessorDefinitionRef::Clap { .. }
+                    | mondrian_timeline::AudioProcessorDefinitionRef::Vst3 { .. }
+            ) {
+                return None;
+            }
+            seen.insert(*processor_id);
+            let locator =
+                mondrian_audio::AudioProcessorInputInspectionTarget::ChannelStrip { owner, rack }
+                    .native_locator(sequence.id, *processor_id);
+            Some((*processor_id, locator))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -427,10 +696,10 @@ pub(crate) mod tests {
     struct ControlInputFactory(mondrian_core::AudioChannelLayout);
 
     impl AudioProcessorFactory for ControlInputFactory {
-        fn auxiliary_input_names(&self) -> Vec<mondrian_audio::AudioProcessorInputName> {
+        fn auxiliary_input_names(&self) -> Vec<mondrian_audio::AudioProcessorPortName> {
             [("detector.11", "压缩探测 🙂"), ("detector.7", "备用探测")]
                 .into_iter()
-                .map(|(key, name)| mondrian_audio::AudioProcessorInputName {
+                .map(|(key, name)| mondrian_audio::AudioProcessorPortName {
                     bus_key: key.to_owned(),
                     name: name.to_owned(),
                 })
@@ -787,6 +1056,7 @@ pub(crate) mod tests {
             .definition = mondrian_timeline::audio::AudioProcessorDefinitionRef::Clap {
             plugin_id: "fixture.inputs".to_owned(),
             schema_version: 1,
+            audio_port_config: None,
             binary_sha256: Some([7; 32]),
         };
         state.query_audio_processor_inputs(payloads[0]).expect("Inspect native author");
@@ -821,6 +1091,7 @@ pub(crate) mod tests {
         processor.definition = mondrian_timeline::audio::AudioProcessorDefinitionRef::Clap {
             plugin_id: "fixture.inputs".to_owned(),
             schema_version: 1,
+            audio_port_config: None,
             binary_sha256: Some([7; 32]),
         };
         let track_id = sequence.audio_tracks[0].id;
@@ -1298,6 +1569,7 @@ pub(crate) mod tests {
                             mondrian_timeline::audio::AudioProcessorDefinitionRef::Clap {
                                 plugin_id: "fixture.missing".to_owned(),
                                 schema_version: 1,
+                                audio_port_config: None,
                                 binary_sha256: Some([7; 32]),
                             };
                         state
@@ -1396,6 +1668,7 @@ pub(crate) mod tests {
         processor.definition = mondrian_timeline::audio::AudioProcessorDefinitionRef::Clap {
             plugin_id: "fixture.inputs".to_owned(),
             schema_version: 1,
+            audio_port_config: None,
             binary_sha256: Some([7; 32]),
         };
         sequence

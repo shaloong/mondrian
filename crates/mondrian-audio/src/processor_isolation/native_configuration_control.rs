@@ -4,15 +4,15 @@ use crate::{AudioProcessorExecutionContract, AudioProcessorHostError};
 use mondrian_core::NativeAudioReprepareRequest;
 use std::num::NonZeroU64;
 
-/// Exact serial and recorded request flags from one exclusive native owner.
+/// Exact request identity from one exclusive native owner.
 ///
 /// A cohort is only meaningful with the processor object that produced it. It is
 /// not an author-instance identity or an occurrence/session installation ticket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NativeRequestCohort {
-    /// Every nonempty callback increments this bounded serial.
+    /// Native callback serial, or author revision for a measured VST3 change.
     pub serial: u32,
-    /// Coalesced native request, including VST3 bits unknown to the host.
+    /// Retained cause, preserving any VST3 callback bits unknown to the host.
     pub request: NativeAudioReprepareRequest,
 }
 
@@ -35,6 +35,15 @@ impl NativeRequestCohort {
         Ok(Self { serial, request })
     }
 
+    /// Parameter values and processing-stable information use author
+    /// delivery. The flags alone do not prove that a particular prefix is valid.
+    pub(crate) const fn is_vst3_parameter_refresh(self) -> bool {
+        matches!(
+            self.request,
+            NativeAudioReprepareRequest::Vst3Restart { flags: 4 | 16 | 20 }
+        )
+    }
+
     /// Sticky exhaustion cannot be acknowledged or wrapped into a new cohort.
     pub const fn exhausted(self) -> bool {
         self.serial == u32::MAX
@@ -48,7 +57,7 @@ impl NativeRequestCohort {
 pub enum NativeObservedRequest {
     /// A generic adapter or retained phase exposes no actual callback serial.
     RequestOnly(NativeAudioReprepareRequest),
-    /// Exact callback generation observed on the same native owner.
+    /// Exact source generation observed on the same native owner.
     Cohort(NativeRequestCohort),
 }
 
@@ -120,12 +129,23 @@ pub enum NativeConfigurationFormat {
     ClapState,
 }
 
+pub(super) const VST3_LATENCY_CHANGED: u32 = 1 << 3;
+
 impl NativeConfigurationFormat {
-    // Exact first-capability ABI/request mapping, not observed-instance authority.
+    // Exact ABI/request mapping. The owning worker still validates the routes.
     pub(crate) const fn for_retained_restart(request: NativeAudioReprepareRequest) -> Option<Self> {
+        const VST3_RETAINED_RESTART_FLAGS: u32 = (1 << 1)
+            | VST3_LATENCY_CHANGED
+            | NativeAudioReprepareRequest::VST3_NOTE_EXPRESSION_CHANGED
+            | NativeAudioReprepareRequest::VST3_MIDI_ASSIGNMENT_CHANGED;
         match request {
             NativeAudioReprepareRequest::ClapRestart => Some(Self::ClapState),
-            NativeAudioReprepareRequest::Vst3Restart { flags: 8 } => {
+            NativeAudioReprepareRequest::Vst3ObservedLatencyChange => {
+                Some(Self::Vst3ComponentAndController)
+            }
+            NativeAudioReprepareRequest::Vst3Restart { flags }
+                if flags != 0 && flags & !VST3_RETAINED_RESTART_FLAGS == 0 =>
+            {
                 Some(Self::Vst3ComponentAndController)
             }
             _ => None,
@@ -175,6 +195,8 @@ pub struct NativeConfigurationCandidate {
     pub control_token: NonZeroU64,
     /// Real latency/tail facts queried after legal activation in the unchanged mode.
     pub observed_contract: AudioProcessorExecutionContract,
+    /// Activated VST3 Tuning capability by native event input ordinal.
+    pub vst3_tuning_channels: Option<[u16; crate::AUDIO_NOTE_INPUT_PORTS]>,
     /// Identifies the state codec without guessing from opaque bytes.
     pub format: NativeConfigurationFormat,
     /// Transferred owned state allocation; not cloned during service publication.
@@ -186,19 +208,95 @@ pub struct NativeConfigurationCandidate {
     /// Child and parent live in different processes and must be attributed to
     /// different accounting owners, even when their state bytes are identical.
     pub parent_configuration_capacity_bytes: usize,
+    /// Input labels from the correlated, inactive CLAP port capture.
+    pub input_port_names: Option<super::NativeAudioPortNameRows>,
+}
+
+/// One admissible input from the stopped CLAP instance, in actual ABI order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeClapNoteInput {
+    /// Stable ID declared by the plug-in for this input.
+    pub native_id: u32,
+    /// Current ABI index, which may differ from the prepared graph slot.
+    pub native_index: u16,
+    /// Delivery and completion policy selected by the adapter.
+    pub completion: crate::AudioNoteCompletionPolicy,
+    pub channel_input: crate::AudioChannelInput,
+}
+
+/// The complete eligible Note census of one stopped restart. An empty census
+/// means every previously admitted Note input was removed or lost its dialect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeClapNoteInputProposal {
+    /// The still-pending native restart.
+    pub observed_cohort: NativeRequestCohort,
+    /// The stopped service attempt which observed these inputs.
+    pub control_token: NonZeroU64,
+    ports: [Option<NativeClapNoteInput>; crate::AUDIO_NOTE_INPUT_PORTS],
+    count: u8,
+}
+
+impl NativeClapNoteInputProposal {
+    pub(super) fn new(
+        observed_cohort: NativeRequestCohort,
+        control_token: NonZeroU64,
+    ) -> Result<Self, &'static str> {
+        if observed_cohort.request != NativeAudioReprepareRequest::ClapRestart
+            || observed_cohort.serial == 0
+            || observed_cohort.exhausted()
+        {
+            return Err("invalid CLAP Note proposal cohort");
+        }
+        Ok(Self {
+            observed_cohort,
+            control_token,
+            ports: [None; crate::AUDIO_NOTE_INPUT_PORTS],
+            count: 0,
+        })
+    }
+
+    /// The complete eligible inputs in native order.
+    pub fn ports(&self) -> impl ExactSizeIterator<Item = &NativeClapNoteInput> {
+        self.ports[..usize::from(self.count)].iter().map(|row| row.as_ref().unwrap())
+    }
+
+    pub(super) fn push(&mut self, port: NativeClapNoteInput) -> Result<(), &'static str> {
+        if port.native_id == u32::MAX
+            || port.channel_input == crate::AudioChannelInput::Vst3Mapped
+            || usize::from(port.native_index) >= crate::AUDIO_NOTE_INPUT_PORTS
+            || self.ports().last().is_some_and(|prior| prior.native_index >= port.native_index)
+            || self.ports().any(|prior| prior.native_id == port.native_id)
+        {
+            return Err("invalid CLAP Note proposal port");
+        }
+        let row = self
+            .ports
+            .get_mut(usize::from(self.count))
+            .ok_or("CLAP Note proposal is full")?;
+        *row = Some(port);
+        self.count += 1;
+        Ok(())
+    }
 }
 
 /// Non-RT result; none of these variants unblocks DSP or installs a prepared plan.
 #[derive(Debug, PartialEq, Eq)]
 #[expect(
     clippy::large_enum_variant,
-    reason = "The bounded proposal is part of the admitted inline control owner; no hidden boxed allocation."
+    reason = "The bounded port observations are part of the admitted inline control owner."
 )]
 pub enum NativeConfigurationControlOutcome {
     /// Native component is activated but stopped; old contract remains blocked.
     ReadyForInstall(NativeConfigurationCandidate),
     /// Legally observed while inactive; no activation or mapping migration yet.
-    ClapAudioInputsChanged(super::ClapAudioInputProposal),
+    AudioPortsChanged(super::NativeAudioPortProposal),
+    /// The stopped CLAP instance requires replacement admission of its Note inputs.
+    ClapNoteInputsChanged {
+        /// Complete eligible Note census.
+        notes: NativeClapNoteInputProposal,
+        /// PCM geometry from the same stop, when it also changed.
+        audio: Option<super::NativeAudioPortProposal>,
+    },
     /// A newer callback invalidated the expected cohort; no automatic retry follows.
     StillPending(Option<NativeRequestCohort>),
     /// This bounded service cannot safely provide the requested capability.
@@ -211,14 +309,22 @@ pub(super) enum NativeConfigurationPhase {
     Admitted,
     /// A non-RT service has started; no further old-contract DSP is legal.
     Blocked(NativeAudioReprepareRequest),
-    /// An exact inactive input observation remains owned by the stopped child.
-    AudioInputsProposed(super::ClapAudioInputProposal),
-    /// Replacement inputs are owned but inactive and not bound to a shared mapping.
-    AudioInputsStaged(super::ClapAudioInputProposal),
+    /// An exact inactive port observation remains owned by the stopped child.
+    AudioPortsProposed(super::NativeAudioPortProposal),
+    /// This exact census owns the stopped instance until Note admission or teardown.
+    ClapNoteInputsProposed {
+        notes: NativeClapNoteInputProposal,
+        audio: Option<super::NativeAudioPortProposal>,
+    },
+    /// Replacement port buffers are inactive and have no right to a shared mapping.
+    AudioPortsStaged(super::NativeAudioPortBufferReceipt),
+    /// Native PCM may have been replaced. Only the staged-port transaction can
+    /// authorize a candidate, even if another service call arrives.
+    PortReprepareHeld(NativeAudioReprepareRequest),
     /// Native activation/state captured; graph and transport installation are
     /// still outstanding. An old-layout seed must never authorize processing.
-    AudioInputsCaptured {
-        proposal: super::ClapAudioInputProposal,
+    AudioPortsCaptured {
+        proposal: super::NativeAudioPortProposal,
         candidate: super::native_configuration_seed::ReadyNativeConfiguration,
     },
     /// A complete serviced candidate exists, awaiting exact plan installation.
@@ -230,17 +336,17 @@ pub(super) enum NativeConfigurationPhase {
 }
 
 impl NativeConfigurationPhase {
-    pub(super) fn arm_inputs(
+    pub(super) fn arm_ports(
         &mut self,
-        proposal: super::ClapAudioInputProposal,
+        proposal: super::NativeAudioPortProposal,
         ticket: super::NativeConfigurationSeedTicket,
     ) -> bool {
-        if !matches!(self, Self::AudioInputsCaptured { proposal: p, candidate }
+        if !matches!(self, Self::AudioPortsCaptured { proposal: p, candidate }
             if *p == proposal && candidate.ticket() == ticket)
         {
             return false;
         }
-        let Self::AudioInputsCaptured { candidate, .. } =
+        let Self::AudioPortsCaptured { candidate, .. } =
             std::mem::replace(self, Self::Blocked(proposal.observed_cohort.request))
         else {
             unreachable!()
@@ -253,11 +359,11 @@ impl NativeConfigurationPhase {
         true
     }
 
-    pub(super) fn issued_inputs(
-        proposal: super::ClapAudioInputProposal,
+    pub(super) fn issued_ports(
+        proposal: super::NativeAudioPortProposal,
         candidate: &NativeConfigurationCandidate,
     ) -> Self {
-        Self::AudioInputsCaptured {
+        Self::AudioPortsCaptured {
             proposal,
             candidate: super::native_configuration_seed::ReadyNativeConfiguration::issued(
                 candidate,
@@ -322,18 +428,27 @@ impl NativeConfigurationPhase {
     pub(super) const fn blocked_request(&self) -> Option<NativeAudioReprepareRequest> {
         match self {
             Self::Admitted => None,
-            Self::Blocked(request) | Self::ReadyForInstall { request, .. } => Some(*request),
-            Self::AudioInputsProposed(proposal) | Self::AudioInputsStaged(proposal) => {
+            Self::Blocked(request)
+            | Self::PortReprepareHeld(request)
+            | Self::ReadyForInstall { request, .. } => Some(*request),
+            Self::AudioPortsProposed(proposal) => Some(proposal.observed_cohort.request),
+            Self::ClapNoteInputsProposed { audio: Some(proposal), .. } => {
                 Some(proposal.observed_cohort.request)
             }
-            Self::AudioInputsCaptured { proposal, .. } => Some(proposal.observed_cohort.request),
+            Self::ClapNoteInputsProposed { notes, audio: None } => {
+                Some(notes.observed_cohort.request)
+            }
+            Self::AudioPortsStaged(receipt) => {
+                Some(receipt.request.proposal.observed_cohort.request)
+            }
+            Self::AudioPortsCaptured { proposal, .. } => Some(proposal.observed_cohort.request),
         }
     }
 
     pub(super) const fn ready_token(&self) -> Option<NonZeroU64> {
         match self {
             Self::ReadyForInstall { control_token, .. } => Some(*control_token),
-            Self::AudioInputsCaptured { candidate, .. } => Some(candidate.ticket().control_token),
+            Self::AudioPortsCaptured { candidate, .. } => Some(candidate.ticket().control_token),
             _ => None,
         }
     }
@@ -405,7 +520,7 @@ mod tests {
     fn captured_input_change_cannot_stage_or_commit_an_old_geometry_seed() {
         let cohort = NativeRequestCohort::new(3, NativeAudioReprepareRequest::ClapRestart).unwrap();
         let token = NonZeroU64::new(9).unwrap();
-        let proposal = super::super::ClapAudioInputProposal::new(cohort, token).unwrap();
+        let proposal = super::super::NativeAudioPortProposal::new(cohort, token).unwrap();
         let candidate = NativeConfigurationCandidate {
             serviced_cohort: cohort,
             control_token: token,
@@ -426,9 +541,11 @@ mod tests {
                 configuration_capacity_bytes: 1,
             },
             parent_configuration_capacity_bytes: 0,
+            input_port_names: None,
+            vst3_tuning_channels: None,
         };
         let ticket = super::super::NativeConfigurationSeedTicket::from_candidate(&candidate);
-        let mut phase = NativeConfigurationPhase::issued_inputs(proposal, &candidate);
+        let mut phase = NativeConfigurationPhase::issued_ports(proposal, &candidate);
         assert_eq!(phase.blocked_request(), Some(cohort.request));
         assert_eq!(phase.ready_token(), Some(token));
         assert_eq!(phase.seed_ticket(), None);
@@ -446,9 +563,9 @@ mod tests {
         assert!(phase.take_seed(ticket).is_err());
         let mut wrong = ticket;
         wrong.control_token = NonZeroU64::new(10).unwrap();
-        assert!(!phase.arm_inputs(proposal, wrong));
+        assert!(!phase.arm_ports(proposal, wrong));
         assert_eq!(phase.seed_ticket(), None);
-        assert!(phase.arm_inputs(proposal, ticket));
+        assert!(phase.arm_ports(proposal, ticket));
         assert_eq!(phase.seed_ticket(), Some(ticket));
         assert_eq!(phase.blocked_request(), Some(cohort.request));
         assert_eq!(
@@ -464,11 +581,15 @@ mod tests {
             NativeConfigurationFormat::for_retained_restart(ClapRestart),
             Some(NativeConfigurationFormat::ClapState)
         );
-        assert_eq!(
-            NativeConfigurationFormat::for_retained_restart(Vst3Restart { flags: 8 }),
-            Some(NativeConfigurationFormat::Vst3ComponentAndController)
-        );
-        for flags in [0, 1, 2, 4, 9, 12, u32::MAX] {
+        let note = NativeAudioReprepareRequest::VST3_NOTE_EXPRESSION_CHANGED;
+        let midi = NativeAudioReprepareRequest::VST3_MIDI_ASSIGNMENT_CHANGED;
+        for flags in [2, 8, 2 | 8, note, note | 8, midi, midi | note, midi | 2] {
+            assert_eq!(
+                NativeConfigurationFormat::for_retained_restart(Vst3Restart { flags }),
+                Some(NativeConfigurationFormat::Vst3ComponentAndController)
+            );
+        }
+        for flags in [0, 1, 4, 2 | 4, 9, 12, u32::MAX] {
             assert_eq!(
                 NativeConfigurationFormat::for_retained_restart(Vst3Restart { flags }),
                 None

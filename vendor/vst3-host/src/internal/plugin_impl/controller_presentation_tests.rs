@@ -17,6 +17,7 @@ struct Probe {
     begin_status: tresult,
     set_status: tresult,
     end_status: tresult,
+    replenish_mirrors: usize,
 }
 impl Default for Probe {
     fn default() -> Self {
@@ -31,6 +32,7 @@ impl Default for Probe {
             begin_status: kResultOk,
             set_status: kResultOk,
             end_status: kResultOk,
+            replenish_mirrors: 0,
         }
     }
 }
@@ -124,19 +126,24 @@ impl IEditControllerTrait for Controller {
         panic!("query cannot author")
     }
     unsafe fn setParamNormalized(&self, id: u32, value: f64) -> tresult {
-        let (result, callback) = {
+        let (result, callback, replenish) = {
             let mut p = self.probe.lock().unwrap();
             assert!(p.allow_projection, "query cannot drain a setter");
             p.calls.push(("set", id));
             if p.set_status == kResultOk {
                 p.value = value;
             }
-            (p.set_status, p.callback)
+            let replenish = p.replenish_mirrors != 0;
+            p.replenish_mirrors = p.replenish_mirrors.saturating_sub(1);
+            (p.set_status, p.callback, replenish)
         };
         if callback == 1 {
             unsafe {
                 assert_eq!(self.handler.performEdit(id, value), kResultOk);
             }
+        }
+        if replenish {
+            self.deferred.push((id + 1, value * 0.5)).unwrap();
         }
         result
     }
@@ -163,6 +170,87 @@ impl IEditControllerHostEditingTrait for Controller {
 }
 type ObservedPresentation = (u64, Option<u64>, Option<Vec<u16>>);
 
+#[test]
+fn output_feedback_projects_latest_valid_display_value_without_author_edits() {
+    let mut f = Fixture::new();
+    f.probe.lock().unwrap().allow_projection = true;
+    let source = f.handler.as_ref().unwrap().editor_event_source_status();
+    for point in [(7, 0.25), (7, 0.75), (8, f64::NAN), (8, 1.5)] {
+        f.output_feedback.push(point).unwrap();
+    }
+    f.fields().service_output_parameter_feedback().unwrap();
+    {
+        let probe = f.probe.lock().unwrap();
+        assert_eq!(probe.calls, [("set", 7)]);
+        assert_eq!(probe.value, 0.75);
+    }
+    assert!(f.output_feedback.is_empty());
+    assert!(f.deferred.is_empty());
+    assert_eq!(
+        f.handler.as_ref().unwrap().editor_event_source_status(),
+        source
+    );
+    f.fields().service_output_parameter_feedback().unwrap();
+    assert_eq!(f.probe.lock().unwrap().calls, [("set", 7)]);
+}
+
+#[test]
+fn controller_service_leaves_reentrant_mirrors_for_later_turns() {
+    let mut f = Fixture::new();
+    let turns = f.deferred.capacity() + 2;
+    {
+        let mut p = f.probe.lock().unwrap();
+        p.allow_projection = true;
+        p.replenish_mirrors = turns - 1;
+        p.calls.reserve(turns);
+    }
+    f.deferred.push((7, 0.5)).unwrap();
+    let source = f.handler.as_ref().unwrap().editor_event_source_status();
+    let mut expected = 0.5_f64;
+    for turn in 0..turns {
+        let before = f.probe.lock().unwrap().calls.len();
+        let admitted = f.deferred.len();
+        f.fields().service_controller().unwrap();
+        let p = f.probe.lock().unwrap();
+        assert_eq!(
+            p.calls.len() - before,
+            admitted,
+            "one controller service cannot consume a replenished suffix"
+        );
+        assert_eq!(
+            p.calls.last(),
+            Some(&("set", 7 + u32::try_from(turn).unwrap()))
+        );
+        assert_eq!(p.value.to_bits(), expected.to_bits());
+        assert_eq!(f.deferred.len(), usize::from(turn + 1 < turns));
+        assert_eq!(
+            f.handler.as_ref().unwrap().editor_event_source_status(),
+            source
+        );
+        drop(p);
+        let pending = turn + 1 < turns;
+        let before_query = f.probe.lock().unwrap().calls.len();
+        assert_eq!(
+            f.fields().pending_controller_parameter_input().unwrap(),
+            pending
+        );
+        if pending {
+            assert!(matches!(
+                f.fields().parameter(0),
+                Err(Error::NativeParameter(
+                    NativeParameterError::ControllerPending
+                ))
+            ));
+        }
+        assert_eq!(
+            f.probe.lock().unwrap().calls.len(),
+            before_query,
+            "pending observation must not call or service the controller"
+        );
+        expected *= 0.5;
+    }
+}
+
 struct Fixture {
     controller: Option<ComPtr<IEditController>>,
     probe: Arc<Mutex<Probe>>,
@@ -173,6 +261,7 @@ struct Fixture {
     frame: ComWrapper<HostPlugFrame>,
     resize: Arc<Mutex<Option<(i32, i32)>>>,
     deferred: Arc<ArrayQueue<(u32, f64)>>,
+    output_feedback: ArrayQueue<(u32, f64)>,
     host: HostApplication,
     #[cfg(target_os = "linux")]
     run_loop: Arc<Mutex<RunLoopRegistry>>,
@@ -204,6 +293,7 @@ impl Fixture {
             frame,
             resize,
             deferred,
+            output_feedback: ArrayQueue::new(8),
             host: HostApplication::default(),
             #[cfg(target_os = "linux")]
             run_loop,
@@ -213,12 +303,14 @@ impl Fixture {
         PluginEditorFields {
             controller: &self.controller,
             component_handler: &self.handler,
+            event_inputs: &[],
             native_editor_owner: self.owner,
             plugin_view: &mut self.view,
             editor_scale_factor: &mut self.scale,
             plug_frame: &self.frame,
             editor_resize: &self.resize,
             deferred_controller_sync: &self.deferred,
+            output_param_feedback: &self.output_feedback,
             host_app: &self.host,
             control_thread: thread::current().id(),
             #[cfg(target_os = "linux")]

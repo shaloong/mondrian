@@ -55,14 +55,17 @@ pub(super) fn prepare(gain: f64, mode: u32) -> Vst3Worker {
         parameter_ids: vec![0],
     };
     let request = IsolatedAudioProcessorWorkerPrepareRequest {
-        musical_time_reference: None,
+        generated_note_capacity: 0,
+        prepared_musical_timeline: None,
         auxiliary_outputs: crate::AudioProcessorAuxiliaryOutputContract::default(),
         note_input_contract: crate::AudioProcessorNoteInputContract::default(),
         native_lane: native_worker_lane_profile_for_preparation(
             &payload.parameters,
+            render_contract.max_block_frames,
             &crate::AudioProcessorNoteInputContract::default(),
             render_contract,
             &AudioProcessorAuxiliaryInputContract::default(),
+            &crate::AudioProcessorAuxiliaryOutputContract::default(),
         )
         .expect("actual known layout"),
         payload: serde_json::to_vec(&payload).expect("exact authored fixture payload"),
@@ -76,12 +79,22 @@ pub(super) fn prepare(gain: f64, mode: u32) -> Vst3Worker {
         )
         .expect("zero latency fixture"),
         auxiliary_inputs: AudioProcessorAuxiliaryInputContract::default(),
+        parameter_event_capacity: render_contract.max_block_frames,
         parameter_ids: vec![parameter_id],
         render_contract,
     };
     Vst3AudioProcessorWorkerFactory
         .prepare_native(request)
         .expect("real native factory prepare")
+}
+
+// Metadata diagnostics also use prepare() to inspect the stopped object.
+// Direct signal and binding controls must cross the production Ready
+// boundary before exercising controller callbacks or DSP.
+fn ready_worker(gain: f64, mode: u32) -> Vst3Worker {
+    let mut worker = prepare(gain, mode);
+    worker.prepare_for_ready().expect("start the native fixture before Ready");
+    worker
 }
 
 #[derive(Debug)]
@@ -155,7 +168,7 @@ fn pending(worker: &Vst3Worker, flags: u32) {
 #[ignore = "requires newly built owned SDK initial-values DLL under native lab runner"]
 fn native_initial_values_reads_controller_without_setter_or_synthetic_process() {
     for gain in [0.375, 0.8125] {
-        let mut worker = prepare(gain, 1);
+        let mut worker = ready_worker(gain, 1);
         pending(&worker, 4);
         let cohort = worker.plugin.as_ref().unwrap().pending_restart_cohort().unwrap();
         let object = worker.native_audio_object_observation().unwrap();
@@ -201,7 +214,7 @@ fn native_initial_values_reads_controller_without_setter_or_synthetic_process() 
 #[ignore = "requires newly built owned SDK initial-values DLL under native lab runner"]
 fn native_initial_values_refuses_mixed_schema_invalid_reentrant_and_count_controls() {
     for mode in 2..=12 {
-        let mut worker = prepare(0.375, mode);
+        let mut worker = ready_worker(0.375, mode);
         let flags = match mode {
             2 => 12,
             3 => 16,
@@ -283,7 +296,7 @@ fn native_initial_values_refuses_mixed_schema_invalid_reentrant_and_count_contro
 #[test]
 #[ignore = "requires newly built owned SDK initial-values DLL under native lab runner"]
 fn native_initial_values_runtime_reset_cannot_reenter_initial_phase() {
-    let mut worker = prepare(0.375, 1);
+    let mut worker = ready_worker(0.375, 1);
     worker.enter_state(73).unwrap();
     process(&mut worker, 73);
     worker
@@ -320,7 +333,7 @@ fn native_initial_values_runtime_reset_cannot_reenter_initial_phase() {
 #[test]
 #[ignore = "requires newly built owned SDK initial-values DLL under native lab runner"]
 fn native_initial_values_fresh_reload_uses_new_object_without_dsp_checkpoint() {
-    let mut worker = prepare(0.375, 1);
+    let mut worker = ready_worker(0.375, 1);
     worker.enter_state(73).unwrap();
     process(&mut worker, 73);
     let old = worker.native_audio_object_observation().unwrap().unwrap();
@@ -349,7 +362,7 @@ fn native_initial_values_fresh_reload_uses_new_object_without_dsp_checkpoint() {
 #[test]
 #[ignore = "requires newly built owned SDK initial-values DLL under native lab runner"]
 fn native_initial_values_retains_preexisting_author_source_without_querying() {
-    let mut worker = prepare(0.375, 9);
+    let mut worker = ready_worker(0.375, 9);
     worker
         .plugin
         .as_ref()
@@ -388,7 +401,7 @@ fn native_initial_values_retains_preexisting_author_source_without_querying() {
 #[test]
 #[ignore = "requires owned SDK fixture DLL under native lab runner"]
 fn native_initial_bind_rejects_wrong_object_before_metadata_or_phase_mutation() {
-    let mut worker = prepare(0.375, 1);
+    let mut worker = ready_worker(0.375, 1);
     let actual = worker.native_audio_object_observation().unwrap().unwrap();
     let wrong = crate::NativeAudioObjectObservation::new(
         actual.process_id(),
@@ -428,7 +441,7 @@ fn native_initial_bind_rejects_wrong_object_before_metadata_or_phase_mutation() 
 #[test]
 #[ignore = "requires owned SDK fixture DLL under native lab runner"]
 fn native_initial_paused_bind_closes_window_and_first_enter_keeps_same_object() {
-    let mut worker = prepare(0.375, 1);
+    let mut worker = ready_worker(0.375, 1);
     let actual = worker.native_audio_object_observation().unwrap().unwrap();
     let before = audit(&worker);
     let request = crate::NativeAudioObjectBindRequest {
@@ -472,7 +485,7 @@ fn native_initial_paused_bind_closes_window_and_first_enter_keeps_same_object() 
 #[test]
 #[ignore = "requires owned SDK fixture DLL under native lab runner"]
 fn native_initial_paused_bind_cannot_reclassify_later_native_callbacks_as_startup() {
-    let mut worker = prepare(0.375, 1);
+    let mut worker = ready_worker(0.375, 1);
     let actual = worker.native_audio_object_observation().unwrap().unwrap();
     let request = crate::NativeAudioObjectBindRequest {
         binding: mondrian_core::AudioProcessorBindingId::new(),
@@ -485,11 +498,17 @@ fn native_initial_paused_bind_cannot_reclassify_later_native_callbacks_as_startu
     // Real SDK restore emits a new runtime restart notification. This controlled
     // callback is not claimed to be physical GUI interaction.
     worker.plugin.as_mut().unwrap().load_state(&state(0.625, 9)).unwrap();
+    // The fixture requests a rescan from both setComponentState and setState.
+    let (restore, markers, cohort) = rescan_source_snapshot(&worker);
+    use vst3_host::plugin::{NativeEditorEvent, ParameterEditKind};
+    assert!(matches!(markers.as_slice(), [
+        NativeEditorEvent::ParameterRescanRequested { flags: 4, cohort: first },
+        NativeEditorEvent::ParameterRescanRequested { flags: 4, cohort: last },
+    ] if first.serial() < last.serial() && Some(*last) == cohort));
     worker.plugin.as_ref().unwrap().get_parameter(0).unwrap();
     let source = worker.plugin.as_ref().unwrap().editor_event_source_status().unwrap();
-    assert_eq!(source.pending_events(), 4);
+    assert_eq!(source.pending_events(), restore.pending_events() + 3);
     assert_eq!(source.pending_dsp_feedback_values(), 1);
-    let cohort = worker.plugin.as_ref().unwrap().pending_restart_cohort();
     let mut events = Vec::with_capacity(crate::NATIVE_AUDIO_AUTHOR_EVENTS);
     let mut feedback = Vec::with_capacity(crate::NATIVE_AUDIO_AUTHOR_EVENTS);
     assert_eq!(
@@ -505,10 +524,14 @@ fn native_initial_paused_bind_cannot_reclassify_later_native_callbacks_as_startu
             .unwrap(),
         source
     );
-    assert!(events.iter().any(|event| matches!(event,
-        vst3_host::plugin::NativeEditorEvent::ParameterRescanRequested { flags: 4, cohort: observed }
-            if Some(*observed) == cohort
-    )));
+    assert_eq!(&events[..markers.len()], markers.as_slice());
+    assert!(matches!(&events[markers.len()..], [
+        NativeEditorEvent::Parameter(begin),
+        NativeEditorEvent::Parameter(value),
+        NativeEditorEvent::Parameter(end),
+    ] if begin.kind == ParameterEditKind::BeginGesture
+        && value.kind == ParameterEditKind::ValueChange && value.value == Some(0.875)
+        && end.kind == ParameterEditKind::EndGesture));
     let before = audit(&worker);
     assert!(matches!(
         worker.enter_state(73),
@@ -571,7 +594,7 @@ fn native_initial_paused_bind_cannot_reclassify_later_native_callbacks_as_startu
             .editor_event_source_status()
             .unwrap()
             .pending_events(),
-        4
+        source.pending_events()
     );
     assert_eq!(
         worker.plugin.as_ref().unwrap().pending_restart_cohort(),
@@ -585,7 +608,7 @@ fn entered_rescan_worker() -> (Vst3Worker, crate::NativeAudioObjectBindRequest) 
 }
 
 fn entered_rescan_worker_for_mode(mode: u32) -> (Vst3Worker, crate::NativeAudioObjectBindRequest) {
-    let mut worker = prepare(0.375, mode);
+    let mut worker = ready_worker(0.375, mode);
     worker.enter_state(73).expect("real initial-only handoff and first Enter");
     let binding = crate::NativeAudioObjectBindRequest {
         binding: mondrian_core::AudioProcessorBindingId::new(),
@@ -649,7 +672,12 @@ fn late_rescan_dsp(worker: &mut Vst3Worker, changes: &[(i32, f64)]) -> Vec<f32> 
     }
     assert_eq!(worker.last_end, Some(start + 4));
     let editor = worker.plugin.as_mut().unwrap().borrow_editor_control().unwrap();
-    assert_eq!(editor.parameter(0).unwrap(), 0.375);
+    assert!(matches!(
+        editor.parameter(0),
+        Err(vst3_host::Error::NativeParameter(
+            vst3_host::error::NativeParameterError::ControllerPending
+        ))
+    ));
     assert!(editor.editor_event_source_status().unwrap().closed_empty());
     assert!(!editor.pending_restart_cohort().unwrap().unwrap().pending());
     for frame in pcm.chunks_exact(2) {
@@ -769,8 +797,8 @@ fn qualify_current_value_rescan(captured_caption: &str) {
     assert_eq!(after.process, before.process + 1);
     assert_eq!(after.setters, before.setters + 1);
     assert_eq!(after.metadata, before.metadata + 1);
-    // One deliberate unserviced role getter, then the actual bounded scan.
-    assert_eq!(after.values, before.values + 2);
+    // The refused pending observation never calls the native getter.
+    assert_eq!(after.values, before.values + 1);
     assert_eq!(after.observed.to_bits(), 0.75_f64.to_bits());
     assert_eq!(after.wrong_thread, 0);
     let source = rescan_source_snapshot(&worker);
@@ -1066,14 +1094,14 @@ fn native_late_rescan_ack_preserves_new_suffix_and_refuses_external_retirement()
 
 #[test]
 #[ignore = "requires rebuilt owned mode13 SDK fixture under native Job runner"]
-fn native_late_rescan_refuses_multiple_retired_and_metadata_drift_without_draining() {
+fn native_late_rescan_refuses_retired_and_metadata_drift_without_draining() {
     use crate::{
         NativeAudioAuthorDeliveryState as Delivery, NativeAudioAuthorRefusal as Refusal,
         NativeAudioObservationConsumption as Consumption,
     };
-    for case in ["multiple", "retired", "id", "flags"] {
+    for case in ["retired_run", "retired", "id", "flags"] {
         let (mut worker, binding) = entered_rescan_worker();
-        let changes: &[(i32, f64)] = if case == "multiple" {
+        let changes: &[(i32, f64)] = if case == "retired_run" {
             &[(0, 0.625), (2, 0.75)]
         } else {
             &[(2, 0.75)]
@@ -1087,7 +1115,8 @@ fn native_late_rescan_refuses_multiple_retired_and_metadata_drift_without_draini
             .unwrap()
             .service_controller()
             .unwrap();
-        if case == "retired" {
+        let retired = matches!(case, "retired" | "retired_run");
+        if retired {
             assert_eq!(
                 worker.plugin.as_mut().unwrap().take_restart_flags().bits(),
                 4
@@ -1100,12 +1129,12 @@ fn native_late_rescan_refuses_multiple_retired_and_metadata_drift_without_draini
         }
         let before = audit(&worker); // Mirror already served; no observation-induced callback.
         let snapshot = rescan_source_snapshot(&worker);
-        assert_eq!(snapshot.1.len(), if case == "multiple" { 2 } else { 1 });
+        assert_eq!(snapshot.1.len(), changes.len());
         let seed = worker.payload.state.clone();
         let cursor = worker.last_end;
         let object = worker.native_audio_object_observation().unwrap();
         let observed = worker.poll_native_observations(Consumption::DrainAuthor(binding)).unwrap();
-        let reason = if matches!(case, "multiple" | "retired") {
+        let reason = if retired {
             Refusal::UnsupportedAdapter
         } else {
             Refusal::SourceChanged
@@ -1122,7 +1151,7 @@ fn native_late_rescan_refuses_multiple_retired_and_metadata_drift_without_draini
         assert_eq!(worker.native_audio_object_observation().unwrap(), object);
         assert_eq!(worker.native_binding.unwrap().binding(), binding.binding);
         let after = audit(&worker);
-        let queries = u32::from(!matches!(case, "multiple" | "retired"));
+        let queries = u32::from(!retired);
         assert_eq!(after.metadata, before.metadata + queries);
         assert_eq!(after.values, before.values + queries);
         assert_eq!(
@@ -1133,12 +1162,13 @@ fn native_late_rescan_refuses_multiple_retired_and_metadata_drift_without_draini
 }
 
 #[test]
-#[ignore = "requires owned mode13/mode9 SDK fixture under native Job runner"]
+#[ignore = "requires owned initial-values SDK fixture under native Job runner"]
 fn native_late_rescan_existing_feedback_and_failure_refuse_before_deferred_service() {
     use crate::{
         NativeAudioAuthorDeliveryState as Delivery, NativeAudioAuthorRefusal as Refusal,
         NativeAudioObservationConsumption as Consumption,
     };
+    use vst3::Steinberg::{kResultOk, tresult};
 
     fn deferred_still_pending(worker: &Vst3Worker) {
         let mut frame = vst3_host::controller_parameters::ControllerParameterQueryFrame::default();
@@ -1156,30 +1186,38 @@ fn native_late_rescan_existing_feedback_and_failure_refuse_before_deferred_servi
         assert_eq!(callbacks, 0);
     }
 
+    let fixture_path = std::env::var_os("MONDRIAN_VST3_INITIAL_VALUES_TEST_PLUGIN").unwrap();
+    // SAFETY: this gate loads the owned SDK fixture. Keep its module and the
+    // typed symbol alive until all native controller instances have been dropped.
+    let fixture = unsafe { libloading::Library::new(fixture_path) }.unwrap();
+    let emit_edit = unsafe {
+        fixture.get::<unsafe extern "C" fn() -> tresult>(b"MondrianFixtureEmitEditorEdit\0")
+    }
+    .unwrap();
     for overflow in [false, true] {
         let (mut worker, binding) = entered_rescan_worker();
-        let before = audit(&worker); // Only before the original enqueue.
-        let _ = late_rescan_dsp(&mut worker, &[(2, 0.75)]);
+        let before = audit(&worker);
+        let sent_value = 0.75_f64;
+        let _ = late_rescan_dsp(&mut worker, &[(2, sent_value)]);
         deferred_still_pending(&worker);
-        // Test setup deliberately uses real Stop/Deactivate/restore/setup. It
-        // retains this SDK owner's deferred queue, proved again after setup.
-        // The collector itself performs none of these lifecycle operations.
-        worker.plugin.as_mut().unwrap().load_state(&state(0.375, 9)).unwrap();
-        {
-            let editor = worker.plugin.as_mut().unwrap().borrow_editor_control().unwrap();
-            let limit = if overflow { 1366 } else { 1 };
-            for _ in 0..limit {
-                assert_eq!(editor.parameter(0).unwrap(), 0.375);
-                if editor.editor_event_source_status().unwrap().failure().is_some() {
-                    break;
-                }
+        let limit = if overflow {
+            crate::NATIVE_AUDIO_AUTHOR_EVENTS + 1
+        } else {
+            1
+        };
+        for _ in 0..limit {
+            // An editor callback can arrive after the DSP role returned its
+            // block. A state restore or getter cannot supply that stimulus.
+            // SAFETY: this is the controller's thread and the worker owns
+            // the live handler registered by the same fixture module.
+            let result = unsafe { emit_edit() };
+            let source = worker.plugin.as_ref().unwrap().editor_event_source_status().unwrap();
+            if source.failure().is_some() {
+                assert!(overflow);
+                break;
             }
+            assert_eq!(result, kResultOk);
         }
-        if !overflow {
-            worker.plugin.as_mut().unwrap().load_state(&state(0.375, 13)).unwrap();
-        }
-        // The failure stimulus stays in getter mode9; it does not claim a
-        // mode13-specific failure or a successful post-failure state restore.
         deferred_still_pending(&worker);
         let plugin = worker.plugin.as_ref().unwrap();
         assert!(!plugin.pending_processor_parameter_input().unwrap());
@@ -1252,7 +1290,9 @@ fn native_late_rescan_existing_feedback_and_failure_refuse_before_deferred_servi
         assert_eq!(after.setters, before.setters + 1);
         assert_eq!(after.process, before.process + 1);
         assert_eq!(after.wrong_thread, 0);
-        assert_eq!(after.observed.to_bits(), 0.375_f64.to_bits());
+        assert_eq!(after.observed.to_bits(), before.observed.to_bits());
+        let editor = worker.plugin.as_mut().unwrap().borrow_editor_control().unwrap();
+        assert_eq!(editor.parameter(0).unwrap().to_bits(), sent_value.to_bits());
     }
 }
 
@@ -1402,11 +1442,35 @@ fn native_pending_zero_offset_flush_uses_same_worker_and_preserves_source() {
         assert_eq!(replay.native_audio_object_observation().unwrap(), object);
     }
 
-    for offset in [-1, 1] {
+    // Negative time is rejected before either the setter or the DSP queue.
+    // A positive future point is valid input but cannot be drained at zero.
+    {
+        let (mut worker, binding) = entered_rescan_worker();
+        let source = rescan_source_snapshot(&worker);
+        let before = audit(&worker);
+        let cursor = worker.last_end;
+        let object = worker.native_audio_object_observation().unwrap();
+        assert!(matches!(
+            worker.plugin.as_mut().unwrap().set_parameter_at(0, 0.875, -1),
+            Err(vst3_host::Error::NativeParameter(
+                vst3_host::error::NativeParameterError::InvalidSampleOffset
+            ))
+        ));
+        let after = audit(&worker);
+        assert_eq!(
+            (after.setters, after.process),
+            (before.setters, before.process)
+        );
+        assert_eq!(rescan_source_snapshot(&worker), source);
+        assert_eq!(worker.last_end, cursor);
+        assert_eq!(worker.native_audio_object_observation().unwrap(), object);
+        assert_eq!(worker.native_binding.unwrap().binding(), binding.binding);
+    }
+    {
         let (mut worker, binding) = entered_rescan_worker();
         let cursor = worker.last_end;
         let object = worker.native_audio_object_observation().unwrap();
-        worker.plugin.as_mut().unwrap().set_parameter_at(0, 0.875, offset).unwrap();
+        worker.plugin.as_mut().unwrap().set_parameter_at(0, 0.875, 1).unwrap();
         let source = rescan_source_snapshot(&worker);
         assert_eq!(
             flush(&mut worker),
@@ -1437,7 +1501,7 @@ fn native_initial_com_origin_survives_entry_and_joined_worker_poll() {
     // This is a real SDK DLL + joined Worker control, not Product IPC evidence.
     // Both sides of first Enter must use actual COM provenance, not phase rights.
     for enter_before_flush in [false, true] {
-        let mut worker = prepare(0.375, 14);
+        let mut worker = ready_worker(0.375, 14);
         let object = worker.native_audio_object_observation().unwrap().unwrap();
         let before = audit(&worker); // Only before initial COM publication.
         assert_eq!(before.process, 0);
@@ -1562,7 +1626,7 @@ fn native_rejected_author_delivery_blocks_an_extra_drain_flush() {
         NativeAudioAuthorDeliveryState as Delivery, NativeAudioAuthorRefusal as Refusal,
         NativeAudioObservationConsumption as Consumption,
     };
-    let mut worker = prepare(0.375, 0);
+    let mut worker = ready_worker(0.375, 0);
     worker.enter_state(73).unwrap();
     let object = worker.native_audio_object_observation().unwrap().unwrap();
     let binding = crate::NativeAudioObjectBindRequest {
@@ -1662,7 +1726,7 @@ fn native_canonical_peer_prepared_entry_keeps_author_flush_eligible() {
         NativeAudioAuthorDeliveryState as Delivery,
         NativeAudioObservationConsumption as Consumption,
     };
-    let mut worker = prepare(0.375, 0);
+    let mut worker = ready_worker(0.375, 0);
     worker.enter_state(73).unwrap();
     let old_object = worker.native_audio_object_observation().unwrap().unwrap();
     let binding = crate::NativeAudioObjectBindRequest {
@@ -1776,7 +1840,7 @@ fn native_selected_terminal_keeps_old_delivery_through_fresh_initial_input_and_r
         NativeAudioAuthorStateEntryRequest as Request, NativeAudioAuthorStateEntrySource as Source,
         NativeAudioObservationConsumption as Consumption,
     };
-    let mut worker = prepare(0.375, 0);
+    let mut worker = ready_worker(0.375, 0);
     worker.enter_state(73).unwrap();
     let old = worker.native_audio_object_observation().unwrap().unwrap();
     let binding = crate::NativeAudioObjectBindRequest {
@@ -2175,7 +2239,7 @@ fn qualify_processing_stable_info(mode: u32) -> (Vst3Worker, crate::NativeAudioO
     assert_eq!(after.process, before.process + 1);
     assert_eq!(after.setters, before.setters + 1);
     assert_eq!(after.metadata, before.metadata + 1);
-    assert_eq!(after.values, before.values + 2);
+    assert_eq!(after.values, before.values + 1);
     assert_eq!(after.observed.to_bits(), 0.75_f64.to_bits());
     assert_eq!(after.wrong_thread, 0);
     let source = rescan_source_snapshot(&worker);
@@ -2305,7 +2369,7 @@ fn native_caption_info_refreshes_facts_and_retained_contract_without_author_fill
 #[test]
 #[ignore = "requires owned mode1 SDK fixture under native Job runner"]
 fn native_initial_and_fresh_state_entry_keep_valid_saved_captions_out_of_processing_identity() {
-    let mut worker = prepare(0.375, 1);
+    let mut worker = ready_worker(0.375, 1);
     worker.payload.parameters[0].name = "Saved Gain Caption".to_owned();
     worker
         .enter_state(73)
