@@ -2224,7 +2224,7 @@ mod tests {
             .filter(|effect_type| !matches!(effect_type, EffectType::External(_)))
             .map(EffectType::key)
             .collect::<BTreeSet<_>>();
-        assert_eq!(builtins.len(), 185);
+        assert_eq!(builtins.len(), 186);
         assert!(builtins.contains("builtin.auto_correct"));
 
         let tree = crate::effect_category_tree();

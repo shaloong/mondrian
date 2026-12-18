@@ -254,6 +254,7 @@ pub(crate) fn effect_category_message_id(category: &str) -> Option<&'static str>
         "生成器" => Some("effect-category-generator"),
         "颜色/调色" => Some("effect-category-color-grading"),
         "边缘修补" => Some("effect-category-edge-repair"),
+        "擦除物体" => Some("effect-category-object-removal"),
         "粒子与模拟" => Some("effect-category-simulation"),
         _ => None,
     }
@@ -451,6 +452,7 @@ fn builtin_parameter_group_message_id(group: &str) -> Option<&'static str> {
         "反转后偏移" => Some("parameter-group-post-inversion-offset"),
         "颜色" => Some("parameter-group-color"),
         "等离子圆形" => Some("parameter-group-plasma-circles"),
+        "物体移除" => Some("parameter-group-object-removal"),
         "高品质" => Some("parameter-group-quality"),
         "蒙尘与划痕" => Some("parameter-group-dust-scratches"),
         "键控清理" => Some("parameter-group-key-cleaner"),
@@ -1761,11 +1763,12 @@ mod tests {
             .filter(|effect_type| effect_type.key().starts_with("builtin."))
             .map(|effect_type| effect_type.key())
             .collect::<BTreeSet<_>>();
-        assert_eq!(universe.len(), 185);
+        assert_eq!(universe.len(), 186);
         assert!(universe.contains("builtin.auto_correct"));
         assert!(universe.contains("builtin.paint_bucket"));
         assert!(universe.contains("builtin.pixel_polly"));
         assert!(universe.contains("builtin.plasma"));
+        assert!(universe.contains("builtin.object_removal"));
         assert!(universe.contains("builtin.vegas"));
 
         assert_eq!(

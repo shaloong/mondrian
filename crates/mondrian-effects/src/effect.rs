@@ -11,6 +11,7 @@ mod film_damage;
 mod light_rays;
 mod lighting_effects;
 mod liquify;
+mod object_removal;
 mod paint;
 mod radio_waves;
 mod scribble;
@@ -4473,7 +4474,7 @@ impl EffectDefinition {
     }
 }
 
-fn builtin_effect_types() -> [EffectType; 185] {
+fn builtin_effect_types() -> [EffectType; 186] {
     [
         EffectType::BasicCorrection,
         EffectType::WhiteBalance,
@@ -4640,6 +4641,7 @@ fn builtin_effect_types() -> [EffectType; 185] {
         EffectType::PixelPolly,
         EffectType::BallAction,
         EffectType::Plasma,
+        EffectType::ObjectRemoval,
         EffectType::VectorBlur,
         EffectType::LightRays,
         EffectType::CameraLensBlur,
@@ -4944,6 +4946,9 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
         EffectType::Liquify => liquify::define_properties(&mut properties, &effect_type),
         EffectType::FilmDamage => film_damage::define_properties(&mut properties, &effect_type),
         EffectType::CleanPlate => clean_plate::define_properties(&mut properties, &effect_type),
+        EffectType::ObjectRemoval => {
+            object_removal::define_properties(&mut properties, &effect_type)
+        }
         EffectType::DeadPixelFixer => {
             dead_pixel_fixer::define_properties(&mut properties, &effect_type)
         }
@@ -20182,6 +20187,7 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (EffectType::Liquify, key) => liquify::parameter_unit(key),
         (EffectType::FilmDamage, key) => film_damage::parameter_unit(key),
         (EffectType::CleanPlate, "edge_extension") => ParameterUnit::Pixels,
+        (EffectType::ObjectRemoval, "edge_extension" | "blend_soften") => ParameterUnit::Pixels,
         (EffectType::DeadPixelFixer, "patch_size") => ParameterUnit::Pixels,
         (EffectType::DeadPixelFixer, "patch_feather") => ParameterUnit::Percent,
         (EffectType::AdvancedLightning, "origin" | "context" | "forking" | "decay_main_core") => {
@@ -20379,6 +20385,7 @@ fn builtin_effect_definition(effect_type: EffectType) -> EffectDefinition {
                 | EffectType::Glass
                 | EffectType::VideoCollage
                 | EffectType::CleanPlate
+                | EffectType::ObjectRemoval
                 | EffectType::DifferenceMatte
                 | EffectType::Blend
                 | EffectType::CompoundArithmetic
@@ -20738,6 +20745,13 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         },
         EffectType::CleanPlate => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32.union(EffectExecutionModes::GPU_F32),
+            temporal_input: EffectTemporalInputExtent::UNBOUNDED,
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            topology: EffectGraphTopology::GeneralDag,
+            ..cpu_linear
+        },
+        EffectType::ObjectRemoval => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32,
             temporal_input: EffectTemporalInputExtent::UNBOUNDED,
             roi_propagation: EffectRoiPropagation::FullFrame,
             topology: EffectGraphTopology::GeneralDag,
@@ -21455,6 +21469,7 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
         EffectType::Liquify => Some(liquify::graph_builder()),
         EffectType::FilmDamage => Some(film_damage::graph_builder(effect_type)),
         EffectType::CleanPlate => Some(clean_plate::graph_builder(effect_type)),
+        EffectType::ObjectRemoval => Some(object_removal::graph_builder(effect_type)),
         EffectType::DeadPixelFixer => Some(dead_pixel_fixer::graph_builder(effect_type)),
         EffectType::BasicCorrection => {
             let exposure_id = builtin_parameter_id(effect_type, "exposure");
@@ -32519,6 +32534,7 @@ fn builtin_display_name(effect_type: &EffectType) -> &'static str {
         EffectType::Liquify => "液化",
         EffectType::FilmDamage => "胶片损坏",
         EffectType::CleanPlate => "清洁板",
+        EffectType::ObjectRemoval => "物体移除",
         EffectType::DeadPixelFixer => "坏点修复",
         EffectType::CompoundBlur => "复合模糊",
         EffectType::Texturize => "纹理化",
@@ -33966,6 +33982,7 @@ mod tests {
             EffectType::PixelPolly,
             EffectType::BallAction,
             EffectType::Plasma,
+            EffectType::ObjectRemoval,
             EffectType::VectorBlur,
             EffectType::LightRays,
             EffectType::CameraLensBlur,

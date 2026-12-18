@@ -273,6 +273,7 @@ impl PreparedEffectStack {
         let masks = if !masks.is_empty()
             && instances.iter().any(|instance| {
                 fill_may_use_masks(&instance.effect)
+                    || object_removal_may_use_masks(&instance.effect)
                     || mask_path_stroke_may_use_all_masks(&instance.effect)
                     || vegas_may_use_masks(&instance.effect)
                     || instance.effect.properties.iter().any(|(_, property)| {
@@ -597,6 +598,15 @@ fn fill_may_use_masks(effect: &EffectNode) -> bool {
     })
 }
 
+/// Object Removal consumes every enabled clip-local mask as its removal matte.
+///
+/// Unlike the parameter-selecting effects, there is no static switch that can
+/// prove masks unused: even a mask authored after preparation may matter on a
+/// later frame.
+fn object_removal_may_use_masks(effect: &EffectNode) -> bool {
+    effect.effect_type == crate::EffectType::ObjectRemoval
+}
+
 fn specialize_builtin_definition(
     effect: &EffectNode,
     definition: Arc<EffectDefinition>,
@@ -624,6 +634,11 @@ fn specialize_builtin_definition(
             ..contract
         },
         crate::EffectType::Fill if fill_may_use_masks(effect) => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32,
+            topology: EffectGraphTopology::GeneralDag,
+            ..contract
+        },
+        crate::EffectType::ObjectRemoval => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32,
             topology: EffectGraphTopology::GeneralDag,
             ..contract
