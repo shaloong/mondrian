@@ -46,7 +46,7 @@ use mondrian_core::{
 // Re-export effect data types from mondrian-core.
 pub use mondrian_core::effect_data::{namespaced_effect_path, EffectNode, EffectType};
 
-pub(crate) const GAUSSIAN_BLUR_AUTHOR_MAX_RADIUS_PIXELS: u32 = 200;
+pub(crate) const GAUSSIAN_BLUR_AUTHOR_MAX_RADIUS_PIXELS: u32 = 30000;
 pub(crate) const SHARPEN_BLUR_RADIUS_PIXELS: f32 = 1.0;
 const OPAQUE_EFFECT_EVALUATOR_BASE_CHARGE_BYTES: usize = 512;
 
@@ -829,6 +829,10 @@ pub enum EffectRenderOp {
     },
     GaussianBlur {
         radius: f32,
+    },
+    /// Builtin Gaussian blur with explicit direction and edge-repeat weight.
+    GaussianBlurControlled {
+        grade: crate::GaussianBlurGrade,
     },
     Sharpen {
         amount: f32,
@@ -1767,6 +1771,9 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::GaussianBlur { radius } => {
                 formatter.debug_struct("GaussianBlur").field("radius", radius).finish()
             }
+            Self::GaussianBlurControlled { grade } => {
+                formatter.debug_struct("GaussianBlurControlled").field("grade", grade).finish()
+            }
             Self::Sharpen { amount } => {
                 formatter.debug_struct("Sharpen").field("amount", amount).finish()
             }
@@ -2597,6 +2604,10 @@ impl EffectRenderOp {
             EffectRenderOp::GaussianBlur { radius } => {
                 1u8.hash(state);
                 radius.to_bits().hash(state);
+            }
+            EffectRenderOp::GaussianBlurControlled { grade } => {
+                183u8.hash(state);
+                grade.hash_controls(state);
             }
             EffectRenderOp::Sharpen { amount } => {
                 2u8.hash(state);
@@ -3894,7 +3905,9 @@ impl EffectRenderOp {
             EffectRenderOp::HueSaturation { .. } => 2,
             EffectRenderOp::UnsharpMask { .. } => 4,
             EffectRenderOp::Lut3D { .. } | EffectRenderOp::ColorProfileConverter { .. } => 2,
-            EffectRenderOp::GaussianBlur { .. } => 4,
+            EffectRenderOp::GaussianBlur { .. } | EffectRenderOp::GaussianBlurControlled { .. } => {
+                4
+            }
             EffectRenderOp::Sharpen { .. } => 4,
             EffectRenderOp::ChromaticAberration { .. } => 4,
             EffectRenderOp::TemporalFrameBlend { .. } => 2,
@@ -5420,6 +5433,36 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                 Some(0.0),
                 Some(GAUSSIAN_BLUR_AUTHOR_MAX_RADIUS_PIXELS as f64),
                 Some(0.1),
+            );
+            let directions = crate::BoxBlurDirection::ALL
+                .into_iter()
+                .map(|direction| {
+                    ParameterEnumOption::new(
+                        direction.key(),
+                        direction.label(),
+                        format!("builtin.gaussian_blur.direction.{}", direction.key()),
+                    )
+                })
+                .collect();
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "direction",
+                "模糊",
+                "模糊方向",
+                "horizontal_and_vertical",
+                directions,
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "repeat_edge_pixels",
+                "模糊",
+                "重复边缘像素",
+                PropertyValue::Float(1.0),
+                Some(0.0),
+                Some(1.0),
+                Some(0.01),
             );
         }
         EffectType::Sharpen => {
@@ -22024,10 +22067,76 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
         }
         EffectType::GaussianBlur => {
             let radius_id = builtin_parameter_id(effect_type, "radius");
+            let direction_id = builtin_parameter_id(effect_type, "direction");
+            let repeat_edge_pixels_id = builtin_parameter_id(effect_type, "repeat_edge_pixels");
             Some(Arc::new(move |effect, context, graph| {
                 let radius = effect.evaluate_f32_parameter(&radius_id, context.time, 0.0);
-                if radius.abs() > 1.0e-4 {
+                let maximum = GAUSSIAN_BLUR_AUTHOR_MAX_RADIUS_PIXELS as f32;
+                if !radius.is_finite() || !(0.0..=maximum).contains(&radius) {
+                    return Err(EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: format!(
+                            "gaussian blur radius {radius} is outside finite 0..={maximum}"
+                        ),
+                    });
+                }
+                let direction = match effect.evaluate_parameter(&direction_id, context.time) {
+                    Some(PropertyValue::Enum(direction_key)) => {
+                        crate::BoxBlurDirection::from_key(&direction_key).ok_or_else(|| {
+                            EffectGraphBuildError::InvalidAuthorState {
+                                effect_key: effect.effect_type.key(),
+                                effect_id: effect.id,
+                                reason: format!(
+                                    "unknown gaussian blur direction `{direction_key}`"
+                                ),
+                            }
+                        })?
+                    }
+                    Some(_) => {
+                        return Err(EffectGraphBuildError::InvalidAuthorState {
+                            effect_key: effect.effect_type.key(),
+                            effect_id: effect.id,
+                            reason: "gaussian blur direction must be an option".to_owned(),
+                        });
+                    }
+                    None => crate::BoxBlurDirection::HorizontalAndVertical,
+                };
+                let repeat_edge_pixels = match effect
+                    .evaluate_parameter(&repeat_edge_pixels_id, context.time)
+                {
+                    Some(PropertyValue::Float(repeat_edge_pixels)) => repeat_edge_pixels,
+                    Some(_) => {
+                        return Err(EffectGraphBuildError::InvalidAuthorState {
+                            effect_key: effect.effect_type.key(),
+                            effect_id: effect.id,
+                            reason: "gaussian blur repeat edge pixels must be a number".to_owned(),
+                        });
+                    }
+                    None => 1.0,
+                };
+                if !repeat_edge_pixels.is_finite() || !(0.0..=1.0).contains(&repeat_edge_pixels) {
+                    return Err(EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: format!(
+                            "gaussian blur repeat edge pixels {repeat_edge_pixels} is outside 0..=1"
+                        ),
+                    });
+                }
+                let grade = crate::GaussianBlurGrade::new(radius, direction, repeat_edge_pixels)
+                    .map_err(|_| EffectGraphBuildError::InvalidAuthorState {
+                        effect_key: effect.effect_type.key(),
+                        effect_id: effect.id,
+                        reason: "gaussian blur controls are invalid after validation".to_owned(),
+                    })?;
+                if radius <= 1.0e-4 {
+                    return Ok(());
+                }
+                if grade.is_legacy_default() {
                     graph.append_unary(EffectRenderOp::GaussianBlur { radius });
+                } else {
+                    graph.append_unary(EffectRenderOp::GaussianBlurControlled { grade });
                 }
                 Ok(())
             }))
@@ -35696,9 +35805,9 @@ mod tests {
         let radius_id = builtin_parameter_id(&EffectType::GaussianBlur, "radius");
 
         let mut addressed = PropertyBag::default();
-        for (_, property) in effect.properties.iter() {
+        for (index, (_, property)) in effect.properties.iter().enumerate() {
             let mut property = property.clone();
-            property.descriptor.path = "effect.instance.alias_changed".to_string();
+            property.descriptor.path = format!("effect.instance.alias_changed.{index}");
             addressed.upsert(property);
         }
         effect.properties = addressed;
@@ -57201,5 +57310,438 @@ mod image_scale_requirement_tests {
             restored.semantic_fingerprint(),
             graph.semantic_fingerprint()
         );
+    }
+}
+
+#[cfg(test)]
+mod gaussian_blur_render_tests {
+    use super::*;
+    use crate::graph::EffectGraphNodeKind;
+    use mondrian_core::{
+        automation::{PropertyHost, PropertyMutation, PropertyValue},
+        TimelineTime, WorkingColorSpace,
+    };
+
+    const TEST_WORKING_SPACE: WorkingColorSpace = WorkingColorSpace::LinearRec709;
+
+    fn tt(frame: i64) -> TimelineTime {
+        TimelineTime::new(frame, 25).expect("valid test time")
+    }
+
+    fn overwrite_static_value(
+        value: &mut serde_json::Value,
+        parameter_path_suffix: &str,
+        replacement: serde_json::Value,
+    ) {
+        match value {
+            serde_json::Value::Object(object) => {
+                let matches_parameter = object
+                    .get("descriptor")
+                    .and_then(|descriptor| descriptor.get("path"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|path| path.ends_with(parameter_path_suffix));
+                if matches_parameter && object.contains_key("static_value") {
+                    object.insert("static_value".to_owned(), replacement);
+                    return;
+                }
+                for nested in object.values_mut() {
+                    overwrite_static_value(nested, parameter_path_suffix, replacement.clone());
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for nested in items {
+                    overwrite_static_value(nested, parameter_path_suffix, replacement.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn gaussian_blur_for_test(
+        radius: f32,
+        direction: Option<&str>,
+        repeat_edge_pixels: Option<f32>,
+    ) -> EffectNode {
+        let mut effect =
+            instantiate_effect_node(EffectType::GaussianBlur).expect("registered Gaussian blur");
+        effect
+            .apply_property_mutation(PropertyMutation::SetStaticValue {
+                path: EffectType::GaussianBlur.property_path("radius"),
+                value: PropertyValue::Float(radius),
+            })
+            .expect("valid radius");
+        if let Some(direction) = direction {
+            effect
+                .apply_property_mutation(PropertyMutation::SetStaticValue {
+                    path: EffectType::GaussianBlur.property_path("direction"),
+                    value: PropertyValue::Enum(direction.to_owned()),
+                })
+                .expect("valid direction");
+        }
+        if let Some(repeat_edge_pixels) = repeat_edge_pixels {
+            effect
+                .apply_property_mutation(PropertyMutation::SetStaticValue {
+                    path: EffectType::GaussianBlur.property_path("repeat_edge_pixels"),
+                    value: PropertyValue::Float(repeat_edge_pixels),
+                })
+                .expect("valid repeat edge weight");
+        }
+        effect
+    }
+
+    fn gaussian_blur_render_op(graph: &EffectRenderGraph) -> Option<EffectRenderOp> {
+        graph.nodes.iter().find_map(|node| {
+            let op = match &node.kind {
+                EffectGraphNodeKind::UnaryEffect { op, .. }
+                | EffectGraphNodeKind::DomainEffect { op, .. } => op,
+                _ => return None,
+            };
+            match op {
+                op @ EffectRenderOp::GaussianBlur { .. }
+                | op @ EffectRenderOp::GaussianBlurControlled { .. } => Some(op.clone()),
+                _ => None,
+            }
+        })
+    }
+
+    fn gaussian_blur_tamper(
+        parameter: &str,
+        replacement: serde_json::Value,
+    ) -> EffectGraphBuildError {
+        let effect =
+            instantiate_effect_node(EffectType::GaussianBlur).expect("registered Gaussian blur");
+        let mut document = serde_json::to_value(effect).expect("serialize Gaussian blur");
+        overwrite_static_value(
+            &mut document,
+            &EffectType::GaussianBlur.property_path(parameter),
+            replacement,
+        );
+        let tampered: EffectNode =
+            serde_json::from_value(document).expect("reopen tampered Gaussian blur");
+        build_effect_render_graph(&[tampered], tt(0), TEST_WORKING_SPACE)
+            .expect_err("tampered Gaussian blur controls must be rejected")
+    }
+
+    #[test]
+    fn gaussian_blur_schema_exposes_direction_and_continuous_repeat_edge_pixels() {
+        let definition = effect_definition(&EffectType::GaussianBlur).expect("blur definition");
+        let properties = definition.default_properties();
+        let property = |parameter: &str| {
+            let id = builtin_parameter_id(&EffectType::GaussianBlur, parameter);
+            properties
+                .iter()
+                .find(|(_, property)| property.descriptor.parameter_id() == &id)
+                .map(|(_, property)| property)
+                .expect("Gaussian blur parameter")
+        };
+        assert_eq!(properties.iter().count(), 3);
+
+        let radius = property("radius");
+        assert_eq!(radius.static_value(), &PropertyValue::Float(12.0));
+        assert!(radius.descriptor.schema.is_animatable);
+        let radius_numeric = radius
+            .descriptor
+            .schema
+            .numeric
+            .as_ref()
+            .and_then(|contracts| contracts.first())
+            .copied()
+            .expect("radius numeric contract");
+        assert_eq!(radius_numeric.hard_range.min, 0.0);
+        assert_eq!(radius_numeric.hard_range.max, 30_000.0);
+        assert_eq!(radius_numeric.soft_range.min, 0.0);
+        assert_eq!(radius_numeric.soft_range.max, 30_000.0);
+        assert_eq!(radius_numeric.step, Some(0.1));
+
+        let direction = property("direction");
+        assert_eq!(
+            direction.descriptor.schema.value_type,
+            mondrian_core::automation::PropertyValueType::Enum
+        );
+        assert_eq!(
+            direction.static_value(),
+            &PropertyValue::Enum("horizontal_and_vertical".to_owned())
+        );
+        assert!(!direction.descriptor.schema.is_animatable);
+        let options = &direction.descriptor.schema.enum_options;
+        assert_eq!(
+            options.iter().map(|option| option.key.as_str()).collect::<Vec<_>>(),
+            ["horizontal_and_vertical", "horizontal", "vertical"]
+        );
+        assert_eq!(
+            options.iter().map(|option| option.message_id.as_str()).collect::<Vec<_>>(),
+            [
+                "builtin.gaussian_blur.direction.horizontal_and_vertical",
+                "builtin.gaussian_blur.direction.horizontal",
+                "builtin.gaussian_blur.direction.vertical",
+            ]
+        );
+        assert_eq!(
+            options.iter().map(|option| option.display_name.as_str()).collect::<Vec<_>>(),
+            ["水平和垂直", "水平", "垂直"]
+        );
+        assert_eq!(
+            direction.descriptor.ui_metadata.group_name.as_deref(),
+            Some("模糊")
+        );
+
+        let repeat = property("repeat_edge_pixels");
+        assert_eq!(
+            repeat.descriptor.schema.value_type,
+            mondrian_core::automation::PropertyValueType::Float
+        );
+        assert_eq!(repeat.static_value(), &PropertyValue::Float(1.0));
+        assert!(repeat.descriptor.schema.is_animatable);
+        let repeat_numeric = repeat
+            .descriptor
+            .schema
+            .numeric
+            .as_ref()
+            .and_then(|contracts| contracts.first())
+            .copied()
+            .expect("repeat edge numeric contract");
+        assert_eq!(repeat_numeric.hard_range.min, 0.0);
+        assert_eq!(repeat_numeric.hard_range.max, 1.0);
+        assert_eq!(repeat_numeric.soft_range.min, 0.0);
+        assert_eq!(repeat_numeric.soft_range.max, 1.0);
+        assert_eq!(repeat_numeric.step, Some(0.01));
+        assert_eq!(
+            repeat.descriptor.ui_metadata.group_name.as_deref(),
+            Some("模糊")
+        );
+    }
+
+    #[test]
+    fn gaussian_blur_builder_preserves_legacy_defaults_and_authors_controlled_values() {
+        let default_effect =
+            instantiate_effect_node(EffectType::GaussianBlur).expect("Gaussian blur default");
+        let default_graph = build_effect_render_graph(&[default_effect], tt(0), TEST_WORKING_SPACE)
+            .expect("default graph");
+        match gaussian_blur_render_op(&default_graph) {
+            Some(EffectRenderOp::GaussianBlur { radius }) => {
+                assert_eq!(radius.to_bits(), 12.0_f32.to_bits())
+            }
+            other => panic!("default Gaussian blur must stay the legacy op: {other:?}"),
+        }
+
+        let explicit_defaults =
+            gaussian_blur_for_test(12.0, Some("horizontal_and_vertical"), Some(1.0));
+        let graph = build_effect_render_graph(&[explicit_defaults], tt(0), TEST_WORKING_SPACE)
+            .expect("explicit default graph");
+        match gaussian_blur_render_op(&graph) {
+            Some(EffectRenderOp::GaussianBlur { radius }) => {
+                assert_eq!(radius.to_bits(), 12.0_f32.to_bits())
+            }
+            other => panic!("explicit defaults must stay the legacy op: {other:?}"),
+        }
+
+        for (direction, repeat) in [
+            (crate::BoxBlurDirection::Horizontal, 1.0_f32),
+            (crate::BoxBlurDirection::Vertical, 0.25),
+            (crate::BoxBlurDirection::HorizontalAndVertical, 0.5),
+        ] {
+            let effect = gaussian_blur_for_test(9.5, Some(direction.key()), Some(repeat));
+            let graph = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)
+                .expect("controlled graph");
+            match gaussian_blur_render_op(&graph) {
+                Some(EffectRenderOp::GaussianBlurControlled { grade }) => {
+                    assert_eq!(grade.radius().to_bits(), 9.5_f32.to_bits());
+                    assert_eq!(grade.direction(), direction);
+                    assert_eq!(grade.repeat_edge_pixels().to_bits(), repeat.to_bits());
+                }
+                other => panic!("non-default controls must use the controlled op: {other:?}"),
+            }
+        }
+
+        for direction in ["horizontal", "vertical", "horizontal_and_vertical"] {
+            let zero = gaussian_blur_for_test(0.0, Some(direction), Some(0.0));
+            let graph = build_effect_render_graph(&[zero], tt(0), TEST_WORKING_SPACE)
+                .expect("identity graph");
+            assert!(graph.is_identity(), "radius zero emits an identity graph");
+        }
+    }
+
+    #[test]
+    fn gaussian_blur_builder_rejects_invalid_author_state_with_identifiable_reasons() {
+        for radius in [-0.1, 30_001.0] {
+            let error = gaussian_blur_tamper("radius", serde_json::json!({"Float": radius}));
+            assert!(
+                matches!(
+                    &error,
+                    EffectGraphBuildError::InvalidAuthorState { reason, .. }
+                        if reason.contains("gaussian blur radius")
+                ),
+                "unexpected radius error: {error:?}"
+            );
+        }
+
+        let unknown_direction =
+            gaussian_blur_tamper("direction", serde_json::json!({"Enum": "diagonal"}));
+        assert!(matches!(
+            &unknown_direction,
+            EffectGraphBuildError::InvalidAuthorState { reason, .. }
+                if reason.contains("gaussian blur direction")
+        ));
+
+        for (parameter, replacement, expected_reason) in [
+            (
+                "repeat_edge_pixels",
+                serde_json::json!({"Float": -0.01}),
+                "repeat edge pixels",
+            ),
+            (
+                "repeat_edge_pixels",
+                serde_json::json!({"Float": 1.01}),
+                "repeat edge pixels",
+            ),
+            (
+                "repeat_edge_pixels",
+                serde_json::json!({"Bool": false}),
+                "repeat edge pixels",
+            ),
+            ("direction", serde_json::json!({"Float": 1.0}), "direction"),
+        ] {
+            let error = gaussian_blur_tamper(parameter, replacement);
+            assert!(
+                matches!(
+                    &error,
+                    EffectGraphBuildError::InvalidAuthorState { reason, .. }
+                        if reason.contains(expected_reason)
+                ),
+                "unexpected {parameter} error: {error:?}"
+            );
+        }
+
+        let zero_radius = gaussian_blur_for_test(0.0, None, None);
+        let mut document = serde_json::to_value(&zero_radius).expect("serialize zero radius");
+        overwrite_static_value(
+            &mut document,
+            &EffectType::GaussianBlur.property_path("direction"),
+            serde_json::json!({"Enum": "diagonal"}),
+        );
+        let tampered: EffectNode =
+            serde_json::from_value(document).expect("reopen zero-radius Gaussian blur");
+        let error = build_effect_render_graph(&[tampered], tt(0), TEST_WORKING_SPACE)
+            .expect_err("malformed controls are rejected even at an identity radius");
+        assert!(
+            matches!(
+                &error,
+                EffectGraphBuildError::InvalidAuthorState { reason, .. }
+                    if reason.contains("gaussian blur direction")
+            ),
+            "unexpected zero-radius direction error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn gaussian_blur_builder_rejects_a_non_finite_radius_from_a_reopened_node() {
+        let mut effect =
+            instantiate_effect_node(EffectType::GaussianBlur).expect("Gaussian blur node");
+        let path = EffectType::GaussianBlur.property_path("radius");
+        let mut descriptor =
+            effect.properties.property(&path).expect("radius property").descriptor.clone();
+        descriptor.schema.default_value = PropertyValue::Float(f32::NAN);
+        effect
+            .properties
+            .upsert(mondrian_core::automation::AnimatedProperty::from_descriptor(descriptor));
+        let error = build_effect_render_graph(&[effect], tt(0), TEST_WORKING_SPACE)
+            .expect_err("non-finite radius must be rejected before any op is emitted");
+        assert!(
+            matches!(
+                &error,
+                EffectGraphBuildError::InvalidAuthorState { reason, .. }
+                    if reason.contains("gaussian blur radius")
+            ),
+            "unexpected non-finite radius error: {error:?}"
+        );
+    }
+
+    #[test]
+    fn gaussian_blur_grade_validates_its_controls_and_detects_the_legacy_default() {
+        use crate::{BoxBlurDirection, GaussianBlurError};
+
+        for radius in [-0.1, 30_000.1, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                crate::GaussianBlurGrade::new(radius, BoxBlurDirection::Horizontal, 1.0),
+                Err(GaussianBlurError::Radius)
+            );
+        }
+        for repeat in [-0.01, 1.01, f32::NAN, f32::INFINITY] {
+            assert_eq!(
+                crate::GaussianBlurGrade::new(12.0, BoxBlurDirection::Vertical, repeat),
+                Err(GaussianBlurError::RepeatEdgePixels)
+            );
+        }
+        for radius in [0.0, 30_000.0] {
+            for direction in BoxBlurDirection::ALL {
+                for repeat in [0.0, 1.0] {
+                    assert!(crate::GaussianBlurGrade::new(radius, direction, repeat).is_ok());
+                }
+            }
+        }
+        let legacy =
+            crate::GaussianBlurGrade::new(12.0, BoxBlurDirection::HorizontalAndVertical, 1.0)
+                .unwrap();
+        assert!(legacy.is_legacy_default());
+        assert!(
+            !crate::GaussianBlurGrade::new(12.0, BoxBlurDirection::Horizontal, 1.0)
+                .unwrap()
+                .is_legacy_default()
+        );
+        assert!(
+            !crate::GaussianBlurGrade::new(12.0, BoxBlurDirection::HorizontalAndVertical, 0.5)
+                .unwrap()
+                .is_legacy_default()
+        );
+    }
+
+    #[test]
+    fn gaussian_blur_controlled_has_its_own_hash_and_shape_identity() {
+        use crate::{
+            heterogeneous_execution::effect_operation_shape_tag, BoxBlurDirection,
+            GaussianBlurGrade,
+        };
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        fn signature(op: &EffectRenderOp) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            op.hash_signature(&mut hasher);
+            hasher.finish()
+        }
+
+        let grade = GaussianBlurGrade::new(7.5, BoxBlurDirection::Vertical, 0.25).unwrap();
+        let op = EffectRenderOp::GaussianBlurControlled { grade };
+        let mut expected = DefaultHasher::new();
+        183_u8.hash(&mut expected);
+        7.5_f32.to_bits().hash(&mut expected);
+        BoxBlurDirection::Vertical.key().hash(&mut expected);
+        0.25_f32.to_bits().hash(&mut expected);
+        assert_eq!(signature(&op), expected.finish());
+        assert_eq!(effect_operation_shape_tag(&op), 184);
+        assert_eq!(op.estimated_cost(), 4);
+        assert_eq!(
+            signature(&op),
+            signature(&EffectRenderOp::GaussianBlurControlled { grade })
+        );
+
+        let mut grades = vec![
+            GaussianBlurGrade::new(7.5, BoxBlurDirection::HorizontalAndVertical, 1.0).unwrap(),
+            GaussianBlurGrade::new(7.5, BoxBlurDirection::Horizontal, 1.0).unwrap(),
+            GaussianBlurGrade::new(7.5, BoxBlurDirection::Vertical, 1.0).unwrap(),
+            GaussianBlurGrade::new(7.5, BoxBlurDirection::HorizontalAndVertical, 0.25).unwrap(),
+        ];
+        grades.push(
+            GaussianBlurGrade::new(8.5, BoxBlurDirection::HorizontalAndVertical, 0.25).unwrap(),
+        );
+        let mut signatures = grades
+            .into_iter()
+            .map(|grade| signature(&EffectRenderOp::GaussianBlurControlled { grade }))
+            .collect::<Vec<_>>();
+        signatures.push(signature(&EffectRenderOp::GaussianBlur { radius: 7.5 }));
+        signatures.sort_unstable();
+        let count = signatures.len();
+        signatures.dedup();
+        assert_eq!(signatures.len(), count);
     }
 }

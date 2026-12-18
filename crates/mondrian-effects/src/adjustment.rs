@@ -1075,6 +1075,16 @@ pub(crate) fn apply_render_op(
                 *working = gaussian_blur_rgba8(working, width as usize, height as usize, radius);
             }
         }
+        EffectRenderOp::GaussianBlurControlled { grade } => {
+            if grade.radius() > 1.0e-4 {
+                *working = gaussian_blur_rgba8_controlled(
+                    working,
+                    width as usize,
+                    height as usize,
+                    *grade,
+                );
+            }
+        }
         EffectRenderOp::Sharpen { amount } => {
             if *amount > 1.0e-4 {
                 let blurred = box_blur_rgb(working, width as usize, height as usize, 1);
@@ -1526,7 +1536,9 @@ pub(crate) fn render_op_f32_scratch_frames(op: &EffectRenderOp) -> usize {
 /// Scratch budget by operation kind, without inspecting shared prepared state.
 pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp) -> usize {
     match op {
-        EffectRenderOp::GaussianBlur { .. } | EffectRenderOp::Qualifier { .. } => 1,
+        EffectRenderOp::GaussianBlur { .. }
+        | EffectRenderOp::GaussianBlurControlled { .. }
+        | EffectRenderOp::Qualifier { .. } => 1,
         EffectRenderOp::BoxBlur { .. } => 1,
         EffectRenderOp::UnsharpMask { .. } => 1,
         EffectRenderOp::Flip { .. } => 0,
@@ -3289,6 +3301,18 @@ fn apply_render_op_f32_region_impl<E>(
             }
             Ok(true)
         }
+        EffectRenderOp::GaussianBlurControlled { grade } => {
+            if grade.radius() > 1.0e-4 {
+                gaussian_blur_rgba_f32_in_place_controlled_by_grade(
+                    working.as_mut_slice(),
+                    width as usize,
+                    height as usize,
+                    *grade,
+                    checkpoint,
+                )?;
+            }
+            Ok(true)
+        }
         EffectRenderOp::Sharpen { amount } => {
             let amount = amount.clamp(0.0, 2.0);
             if amount > 1.0e-4 {
@@ -3944,8 +3968,21 @@ fn valid_gaussian_radius(radius: f32) -> Option<f32> {
 }
 
 fn gaussian_blur_rgba8(input: &[u8], width: usize, height: usize, radius: f32) -> Vec<u8> {
+    match crate::GaussianBlurGrade::new(radius, crate::BoxBlurDirection::HorizontalAndVertical, 1.0)
+    {
+        Ok(grade) => gaussian_blur_rgba8_controlled(input, width, height, grade),
+        Err(_) => input.to_vec(),
+    }
+}
+
+fn gaussian_blur_rgba8_controlled(
+    input: &[u8],
+    width: usize,
+    height: usize,
+    grade: crate::GaussianBlurGrade,
+) -> Vec<u8> {
     let required_len = width.saturating_mul(height).saturating_mul(4);
-    if radius <= 1.0e-4 || required_len == 0 || input.len() != required_len {
+    if grade.radius() <= 1.0e-4 || required_len == 0 || input.len() != required_len {
         return input.to_vec();
     }
 
@@ -3960,12 +3997,13 @@ fn gaussian_blur_rgba8(input: &[u8], width: usize, height: usize, radius: f32) -
             ]
         })
         .collect::<Vec<_>>();
-    gaussian_blur_rgba_f32(&float_input, width, height, radius)
+    gaussian_blur_rgba_f32_by_grade(&float_input, width, height, grade)
         .into_iter()
         .flat_map(|pixel| pixel.map(unit_to_u8))
         .collect()
 }
 
+#[cfg(test)]
 fn gaussian_blur_rgba_f32(
     input: &[[f32; 4]],
     width: usize,
@@ -3980,6 +4018,20 @@ fn gaussian_blur_rgba_f32(
     }
 }
 
+fn gaussian_blur_rgba_f32_by_grade(
+    input: &[[f32; 4]],
+    width: usize,
+    height: usize,
+    grade: crate::GaussianBlurGrade,
+) -> Vec<[f32; 4]> {
+    match gaussian_blur_rgba_f32_controlled_by_grade(input, width, height, grade, &mut || {
+        Ok::<(), Infallible>(())
+    }) {
+        Ok(output) => output,
+        Err(never) => match never {},
+    }
+}
+
 fn gaussian_blur_rgba_f32_controlled<E>(
     input: &[[f32; 4]],
     width: usize,
@@ -3987,14 +4039,30 @@ fn gaussian_blur_rgba_f32_controlled<E>(
     radius: f32,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<Vec<[f32; 4]>, E> {
+    let Ok(grade) =
+        crate::GaussianBlurGrade::new(radius, crate::BoxBlurDirection::HorizontalAndVertical, 1.0)
+    else {
+        checkpoint()?;
+        return Ok(input.to_vec());
+    };
+    gaussian_blur_rgba_f32_controlled_by_grade(input, width, height, grade, checkpoint)
+}
+
+fn gaussian_blur_rgba_f32_controlled_by_grade<E>(
+    input: &[[f32; 4]],
+    width: usize,
+    height: usize,
+    grade: crate::GaussianBlurGrade,
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<Vec<[f32; 4]>, E> {
     checkpoint()?;
     let mut output = input.to_vec();
     checkpoint()?;
-    gaussian_blur_rgba_f32_in_place_controlled(
+    gaussian_blur_rgba_f32_in_place_controlled_by_grade(
         output.as_mut_slice(),
         width,
         height,
-        radius,
+        grade,
         checkpoint,
     )?;
     Ok(output)
@@ -4007,7 +4075,24 @@ fn gaussian_blur_rgba_f32_in_place_controlled<E>(
     radius: f32,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<(), E> {
+    let Ok(grade) =
+        crate::GaussianBlurGrade::new(radius, crate::BoxBlurDirection::HorizontalAndVertical, 1.0)
+    else {
+        checkpoint()?;
+        return Ok(());
+    };
+    gaussian_blur_rgba_f32_in_place_controlled_by_grade(pixels, width, height, grade, checkpoint)
+}
+
+fn gaussian_blur_rgba_f32_in_place_controlled_by_grade<E>(
+    pixels: &mut [[f32; 4]],
+    width: usize,
+    height: usize,
+    grade: crate::GaussianBlurGrade,
+    checkpoint: &mut impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
     checkpoint()?;
+    let radius = grade.radius();
     if radius <= 1.0e-4 || width == 0 || height == 0 || pixels.len() != width * height {
         return Ok(());
     }
@@ -4026,15 +4111,55 @@ fn gaussian_blur_rgba_f32_in_place_controlled<E>(
     checkpoint()?;
 
     let kernel = gaussian_fractional_box_kernel(radius);
+    let repeat_edge_pixels = f64::from(grade.repeat_edge_pixels());
+    let blurs_horizontal = !matches!(grade.direction(), crate::BoxBlurDirection::Vertical);
+    let blurs_vertical = !matches!(grade.direction(), crate::BoxBlurDirection::Horizontal);
+    let kernel_is_identity = kernel.whole_radius == 0 && kernel.edge_weight <= f32::EPSILON;
     for _ in 0..GAUSSIAN_BOX_PASS_COUNT {
-        apply_fractional_box_blur_pass_controlled(
-            pixels,
-            &mut scratch,
-            width,
-            height,
-            kernel,
-            checkpoint,
-        )?;
+        if kernel_is_identity {
+            checkpoint()?;
+            continue;
+        }
+        if blurs_horizontal {
+            apply_fractional_box_axis_pass_controlled(
+                pixels,
+                &mut scratch,
+                width,
+                height,
+                kernel,
+                repeat_edge_pixels,
+                GaussianBlurAxis::Horizontal,
+                checkpoint,
+            )?;
+        }
+        if blurs_vertical {
+            if blurs_horizontal {
+                apply_fractional_box_axis_pass_controlled(
+                    &scratch,
+                    pixels,
+                    width,
+                    height,
+                    kernel,
+                    repeat_edge_pixels,
+                    GaussianBlurAxis::Vertical,
+                    checkpoint,
+                )?;
+            } else {
+                apply_fractional_box_axis_pass_controlled(
+                    pixels,
+                    &mut scratch,
+                    width,
+                    height,
+                    kernel,
+                    repeat_edge_pixels,
+                    GaussianBlurAxis::Vertical,
+                    checkpoint,
+                )?;
+                pixels.copy_from_slice(&scratch);
+            }
+        } else {
+            pixels.copy_from_slice(&scratch);
+        }
     }
 
     unpremultiply_rgba_controlled(pixels, checkpoint)
@@ -4082,12 +4207,20 @@ pub(crate) fn gaussian_blur_input_halo(radius: f32) -> Option<u32> {
     u32::try_from(per_pass.checked_mul(GAUSSIAN_BOX_PASS_COUNT)?).ok()
 }
 
-fn apply_fractional_box_blur_pass_controlled<E>(
-    pixels: &mut [[f32; 4]],
-    scratch: &mut [[f32; 4]],
+#[derive(Clone, Copy)]
+enum GaussianBlurAxis {
+    Horizontal,
+    Vertical,
+}
+
+fn apply_fractional_box_axis_pass_controlled<E>(
+    source: &[[f32; 4]],
+    destination: &mut [[f32; 4]],
     width: usize,
     height: usize,
     kernel: FractionalBoxKernel,
+    repeat_edge_pixels: f64,
+    axis: GaussianBlurAxis,
     checkpoint: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<(), E> {
     let radius = kernel.whole_radius;
@@ -4095,6 +4228,13 @@ fn apply_fractional_box_blur_pass_controlled<E>(
     if radius == 0 && edge_weight <= f32::EPSILON {
         return checkpoint();
     }
+    let edge_weight = f64::from(edge_weight);
+    let (line_count, line_len, stride, line_step) = match axis {
+        GaussianBlurAxis::Horizontal => (height, width, 1usize, width),
+        GaussianBlurAxis::Vertical => (width, height, width, 1usize),
+    };
+    let last = (line_len - 1) as i64;
+    let radius = radius as i64;
 
     // Keep the sliding accumulator wider than the stored frame. ROI execution
     // deliberately replaces pixels outside the exact finite halo with zero.
@@ -4104,51 +4244,114 @@ fn apply_fractional_box_blur_pass_controlled<E>(
     // the final Float32 rounding threshold without changing the public working
     // precision or the admitted halo.
     let normalization =
-        1.0 / (radius.saturating_mul(2).saturating_add(1) as f64 + 2.0 * f64::from(edge_weight));
-    for y in 0..height {
+        1.0 / (radius.saturating_mul(2).saturating_add(1) as f64 + 2.0 * edge_weight);
+    for line in 0..line_count {
         checkpoint()?;
-        let row_start = y * width;
+        let line_start = line * line_step;
         let mut sum = [0.0_f64; 4];
-        for offset in -(radius as isize)..=radius as isize {
-            let sample_x = offset.clamp(0, width as isize - 1) as usize;
-            add_rgba(&mut sum, pixels[row_start + sample_x]);
-        }
-        for x in 0..width {
-            let left_edge =
-                (x as isize - radius as isize - 1).clamp(0, width as isize - 1) as usize;
-            let right_edge =
-                (x as isize + radius as isize + 1).clamp(0, width as isize - 1) as usize;
-            let mut weighted = sum;
-            add_scaled_rgba(&mut weighted, pixels[row_start + left_edge], edge_weight);
-            add_scaled_rgba(&mut weighted, pixels[row_start + right_edge], edge_weight);
-            scratch[row_start + x] = weighted.map(|channel| (channel * normalization) as f32);
-            let remove_x = (x as isize - radius as isize).clamp(0, width as isize - 1) as usize;
-            let add_x = (x as isize + radius as isize + 1).clamp(0, width as isize - 1) as usize;
-            subtract_rgba(&mut sum, pixels[row_start + remove_x]);
-            add_rgba(&mut sum, pixels[row_start + add_x]);
-        }
-    }
-
-    for x in 0..width {
-        checkpoint()?;
-        let mut sum = [0.0_f64; 4];
-        for offset in -(radius as isize)..=radius as isize {
-            let sample_y = offset.clamp(0, height as isize - 1) as usize;
-            add_rgba(&mut sum, scratch[sample_y * width + x]);
-        }
-        for y in 0..height {
-            let upper_edge =
-                (y as isize - radius as isize - 1).clamp(0, height as isize - 1) as usize;
-            let lower_edge =
-                (y as isize + radius as isize + 1).clamp(0, height as isize - 1) as usize;
-            let mut weighted = sum;
-            add_scaled_rgba(&mut weighted, scratch[upper_edge * width + x], edge_weight);
-            add_scaled_rgba(&mut weighted, scratch[lower_edge * width + x], edge_weight);
-            pixels[y * width + x] = weighted.map(|channel| (channel * normalization) as f32);
-            let remove_y = (y as isize - radius as isize).clamp(0, height as isize - 1) as usize;
-            let add_y = (y as isize + radius as isize + 1).clamp(0, height as isize - 1) as usize;
-            subtract_rgba(&mut sum, scratch[remove_y * width + x]);
-            add_rgba(&mut sum, scratch[add_y * width + x]);
+        if repeat_edge_pixels == 1.0 && radius < line_len as i64 {
+            // The default path keeps the legacy operation order exactly.
+            for offset in -radius..=radius {
+                let sample = offset.clamp(0, last) as usize;
+                add_rgba(&mut sum, source[line_start + sample * stride]);
+            }
+            for position in 0..line_len {
+                let left_edge = position as i64 - radius - 1;
+                let right_edge = position as i64 + radius + 1;
+                let mut weighted = sum;
+                let left = left_edge.clamp(0, last) as usize;
+                let right = right_edge.clamp(0, last) as usize;
+                add_scaled_rgba(
+                    &mut weighted,
+                    source[line_start + left * stride],
+                    edge_weight,
+                );
+                add_scaled_rgba(
+                    &mut weighted,
+                    source[line_start + right * stride],
+                    edge_weight,
+                );
+                destination[line_start + position * stride] =
+                    weighted.map(|channel| (channel * normalization) as f32);
+                let remove = left_edge + 1;
+                let add = right_edge;
+                let remove = remove.clamp(0, last) as usize;
+                let add = add.clamp(0, last) as usize;
+                subtract_rgba(&mut sum, source[line_start + remove * stride]);
+                add_rgba(&mut sum, source[line_start + add * stride]);
+            }
+        } else {
+            // Out-of-frame buckets interpolate between the nearest edge pixel
+            // and transparent zero. Repeated boundary buckets are accumulated
+            // once so that a huge radius never causes a radius-sized loop.
+            if radius > 0 {
+                add_scaled_rgba(
+                    &mut sum,
+                    source[line_start],
+                    radius as f64 * repeat_edge_pixels,
+                );
+            }
+            let last_in_frame = radius.min(last);
+            for position in 0..=last_in_frame {
+                add_rgba(&mut sum, source[line_start + position as usize * stride]);
+            }
+            if radius > last {
+                add_scaled_rgba(
+                    &mut sum,
+                    source[line_start + last as usize * stride],
+                    (radius - last) as f64 * repeat_edge_pixels,
+                );
+            }
+            for position in 0..line_len {
+                let position_i64 = position as i64;
+                let left_edge = position_i64 - radius - 1;
+                let right_edge = position_i64 + radius + 1;
+                let mut weighted = sum;
+                if left_edge < 0 {
+                    add_scaled_rgba(
+                        &mut weighted,
+                        source[line_start],
+                        edge_weight * repeat_edge_pixels,
+                    );
+                } else {
+                    add_scaled_rgba(
+                        &mut weighted,
+                        source[line_start + left_edge as usize * stride],
+                        edge_weight,
+                    );
+                }
+                if right_edge > last {
+                    add_scaled_rgba(
+                        &mut weighted,
+                        source[line_start + last as usize * stride],
+                        edge_weight * repeat_edge_pixels,
+                    );
+                } else {
+                    add_scaled_rgba(
+                        &mut weighted,
+                        source[line_start + right_edge as usize * stride],
+                        edge_weight,
+                    );
+                }
+                destination[line_start + position * stride] =
+                    weighted.map(|channel| (channel * normalization) as f32);
+                let remove = position_i64 - radius;
+                if remove < 0 {
+                    subtract_scaled_rgba(&mut sum, source[line_start], repeat_edge_pixels);
+                } else {
+                    subtract_rgba(&mut sum, source[line_start + remove as usize * stride]);
+                }
+                let add = position_i64 + radius + 1;
+                if add > last {
+                    add_scaled_rgba(
+                        &mut sum,
+                        source[line_start + last as usize * stride],
+                        repeat_edge_pixels,
+                    );
+                } else {
+                    add_rgba(&mut sum, source[line_start + add as usize * stride]);
+                }
+            }
         }
     }
     checkpoint()
@@ -4160,15 +4363,21 @@ fn add_rgba(sum: &mut [f64; 4], pixel: [f32; 4]) {
     }
 }
 
-fn add_scaled_rgba(sum: &mut [f64; 4], pixel: [f32; 4], scale: f32) {
+fn add_scaled_rgba(sum: &mut [f64; 4], pixel: [f32; 4], scale: f64) {
     for channel in 0..4 {
-        sum[channel] += f64::from(pixel[channel]) * f64::from(scale);
+        sum[channel] += f64::from(pixel[channel]) * scale;
     }
 }
 
 fn subtract_rgba(sum: &mut [f64; 4], pixel: [f32; 4]) {
     for channel in 0..4 {
         sum[channel] -= f64::from(pixel[channel]);
+    }
+}
+
+fn subtract_scaled_rgba(sum: &mut [f64; 4], pixel: [f32; 4], scale: f64) {
+    for channel in 0..4 {
+        sum[channel] -= f64::from(pixel[channel]) * scale;
     }
 }
 
@@ -5049,7 +5258,7 @@ mod tests {
             &mut rgba8,
             1,
             1,
-            &EffectRenderOp::GaussianBlur { radius: 201.0 },
+            &EffectRenderOp::GaussianBlur { radius: 30001.0 },
             0,
         )
         .expect_err("out-of-contract radius must fail closed");
@@ -5069,6 +5278,246 @@ mod tests {
             &EffectRenderOp::GaussianBlur { radius: f32::NAN },
             0,
         ));
+    }
+
+    fn gaussian_test_grade(
+        radius: f32,
+        direction: crate::BoxBlurDirection,
+        repeat_edge_pixels: f32,
+    ) -> crate::GaussianBlurGrade {
+        crate::GaussianBlurGrade::new(radius, direction, repeat_edge_pixels)
+            .expect("valid Gaussian blur test grade")
+    }
+
+    #[test]
+    fn gaussian_controlled_directions_spread_only_along_selected_axes() {
+        const WIDTH: usize = 7;
+        const HEIGHT: usize = 7;
+        const CENTER: usize = HEIGHT / 2 * WIDTH + WIDTH / 2;
+        let mut input = vec![[0.0_f32; 4]; WIDTH * HEIGHT];
+        input[CENTER] = [0.8, 0.25, 0.5, 1.0];
+        let grade = |direction| gaussian_test_grade(3.5, direction, 1.0);
+        let both = gaussian_blur_rgba_f32_by_grade(
+            &input,
+            WIDTH,
+            HEIGHT,
+            grade(crate::BoxBlurDirection::HorizontalAndVertical),
+        );
+        let horizontal = gaussian_blur_rgba_f32_by_grade(
+            &input,
+            WIDTH,
+            HEIGHT,
+            grade(crate::BoxBlurDirection::Horizontal),
+        );
+        let vertical = gaussian_blur_rgba_f32_by_grade(
+            &input,
+            WIDTH,
+            HEIGHT,
+            grade(crate::BoxBlurDirection::Vertical),
+        );
+
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let index = y * WIDTH + x;
+                if y != HEIGHT / 2 {
+                    assert_eq!(horizontal[index][3], 0.0);
+                } else if x != WIDTH / 2 {
+                    assert!(horizontal[index][3] > 0.0);
+                }
+                if x != WIDTH / 2 {
+                    assert_eq!(vertical[index][3], 0.0);
+                } else if y != HEIGHT / 2 {
+                    assert!(vertical[index][3] > 0.0);
+                }
+                if x != WIDTH / 2 && y != HEIGHT / 2 {
+                    assert!(both[index][3] > 0.0);
+                }
+            }
+        }
+        assert_ne!(both, horizontal);
+        assert_ne!(both, vertical);
+        assert_ne!(horizontal, vertical);
+        assert_eq!(both, gaussian_blur_rgba_f32(&input, WIDTH, HEIGHT, 3.5));
+    }
+
+    #[test]
+    fn gaussian_controlled_repeat_edge_pixels_is_continuous_across_the_border() {
+        const SIZE: usize = 9;
+        let constant = [[0.25_f32, 0.5, 0.75, 1.0]; SIZE * SIZE];
+        let center = SIZE / 2 * SIZE + SIZE / 2;
+        let output = |repeat| {
+            gaussian_blur_rgba_f32_by_grade(
+                &constant,
+                SIZE,
+                SIZE,
+                gaussian_test_grade(3.0, crate::BoxBlurDirection::HorizontalAndVertical, repeat),
+            )
+        };
+        let zero = output(0.0);
+        let quarter = output(0.25);
+        let half = output(0.5);
+        let three_quarters = output(0.75);
+        let one = output(1.0);
+        let border_alpha =
+            [&zero, &quarter, &half, &three_quarters, &one].map(|pixels| pixels[0][3]);
+        for pair in border_alpha.windows(2) {
+            assert!(pair[0] < pair[1], "repeat weight must change continuously");
+        }
+        assert!(border_alpha[0] > 0.0);
+        assert!((border_alpha[4] - 1.0).abs() <= 1.0e-6);
+        let just_below_half = output(0.49);
+        let just_above_half = output(0.51);
+        assert!(just_below_half[0][3] < just_above_half[0][3]);
+        assert!(just_above_half[0][3] - just_below_half[0][3] < 0.02);
+        for pixels in [&zero, &quarter, &half, &three_quarters, &one] {
+            for channel in 0..4 {
+                assert!((pixels[center][channel] - constant[center][channel]).abs() <= 1.0e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn gaussian_controlled_huge_radius_preserves_constant_fields_in_every_direction() {
+        let input = vec![[1.75_f32, 0.25, -0.5, 0.4]; 5 * 5];
+        for direction in [
+            crate::BoxBlurDirection::HorizontalAndVertical,
+            crate::BoxBlurDirection::Horizontal,
+            crate::BoxBlurDirection::Vertical,
+        ] {
+            for repeat_edge_pixels in [0.0, 0.5, 1.0] {
+                let output = gaussian_blur_rgba_f32_by_grade(
+                    &input,
+                    5,
+                    5,
+                    gaussian_test_grade(30_000.0, direction, repeat_edge_pixels),
+                );
+                for pixel in &output {
+                    assert!(pixel.iter().all(|channel| channel.is_finite()));
+                }
+                if repeat_edge_pixels == 1.0 {
+                    for pixel in output {
+                        for (actual, expected) in pixel.into_iter().zip([1.75, 0.25, -0.5, 0.4]) {
+                            assert!((actual - expected).abs() <= 2.0e-4);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gaussian_controlled_legacy_defaults_match_legacy_outputs_bitwise() {
+        let float_input = (0..7 * 5)
+            .map(|index| {
+                let value = index as f32 / 35.0;
+                [value, 1.0 - value, value * 0.5, 0.25 + value * 0.75]
+            })
+            .collect::<Vec<_>>();
+        let legacy_float = gaussian_blur_rgba_f32(&float_input, 7, 5, 3.5);
+        let controlled_float = gaussian_blur_rgba_f32_by_grade(
+            &float_input,
+            7,
+            5,
+            gaussian_test_grade(3.5, crate::BoxBlurDirection::HorizontalAndVertical, 1.0),
+        );
+        assert_eq!(legacy_float.len(), controlled_float.len());
+        for (legacy, controlled) in legacy_float.iter().zip(&controlled_float) {
+            for channel in 0..4 {
+                assert_eq!(legacy[channel].to_bits(), controlled[channel].to_bits());
+            }
+        }
+
+        let byte_input =
+            (0..9 * 6 * 4).map(|index| ((index * 53 + 17) % 251) as u8).collect::<Vec<_>>();
+        assert_eq!(
+            gaussian_blur_rgba8(&byte_input, 9, 6, 2.25),
+            gaussian_blur_rgba8_controlled(
+                &byte_input,
+                9,
+                6,
+                gaussian_test_grade(2.25, crate::BoxBlurDirection::HorizontalAndVertical, 1.0,),
+            )
+        );
+    }
+
+    #[test]
+    fn gaussian_controlled_rgba8_executes_direction_and_repeat_edge_weight() {
+        const WIDTH: usize = 9;
+        const HEIGHT: usize = 9;
+        const CENTER: usize = HEIGHT / 2 * WIDTH + WIDTH / 2;
+        let mut impulse = vec![0_u8; WIDTH * HEIGHT * 4];
+        impulse[CENTER * 4..CENTER * 4 + 4].copy_from_slice(&[220, 100, 40, 255]);
+        let run = |mut pixels: Vec<u8>, direction, repeat| {
+            apply_render_op(
+                &mut pixels,
+                WIDTH as u32,
+                HEIGHT as u32,
+                &EffectRenderOp::GaussianBlurControlled {
+                    grade: gaussian_test_grade(2.0, direction, repeat),
+                },
+                0,
+            )
+            .expect("valid controlled Gaussian blur");
+            pixels
+        };
+        let horizontal = run(impulse.clone(), crate::BoxBlurDirection::Horizontal, 1.0);
+        let vertical = run(impulse.clone(), crate::BoxBlurDirection::Vertical, 1.0);
+        let both = run(
+            impulse.clone(),
+            crate::BoxBlurDirection::HorizontalAndVertical,
+            1.0,
+        );
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let alpha = |pixels: &[u8]| pixels[(y * WIDTH + x) * 4 + 3];
+                if y != HEIGHT / 2 {
+                    assert_eq!(alpha(&horizontal), 0);
+                }
+                if x != WIDTH / 2 {
+                    assert_eq!(alpha(&vertical), 0);
+                }
+            }
+        }
+        assert!(horizontal[(HEIGHT / 2 * WIDTH + WIDTH / 2 - 1) * 4 + 3] > 0);
+        assert!(vertical[((HEIGHT / 2 - 1) * WIDTH + WIDTH / 2) * 4 + 3] > 0);
+        assert!(both[((HEIGHT / 2 - 1) * WIDTH + WIDTH / 2 - 1) * 4 + 3] > 0);
+        assert_ne!(horizontal, vertical);
+        assert_ne!(both, horizontal);
+        assert_ne!(both, vertical);
+
+        let field = [200_u8, 100, 50, 255].repeat(WIDTH * HEIGHT);
+        let opaque = run(
+            field.clone(),
+            crate::BoxBlurDirection::HorizontalAndVertical,
+            1.0,
+        );
+        let transparent_edges = run(
+            field.clone(),
+            crate::BoxBlurDirection::HorizontalAndVertical,
+            0.0,
+        );
+        assert_eq!(opaque, field);
+        assert_eq!(opaque[CENTER * 4 + 3], 255);
+        assert_eq!(transparent_edges[CENTER * 4 + 3], 255);
+        assert!(transparent_edges[3] < 255);
+        assert_ne!(opaque, transparent_edges);
+    }
+
+    #[test]
+    fn gaussian_controlled_handles_empty_and_mismatched_buffers() {
+        let grade = gaussian_test_grade(2.0, crate::BoxBlurDirection::HorizontalAndVertical, 1.0);
+        assert!(gaussian_blur_rgba_f32_by_grade(&[], 0, 0, grade).is_empty());
+        assert!(gaussian_blur_rgba8_controlled(&[], 0, 0, grade).is_empty());
+        let mismatch = vec![[0.25_f32; 4]; 3];
+        assert_eq!(
+            gaussian_blur_rgba_f32_by_grade(&mismatch, 2, 2, grade),
+            mismatch
+        );
+        let mismatched_bytes = vec![1_u8, 2, 3, 4, 5];
+        assert_eq!(
+            gaussian_blur_rgba8_controlled(&mismatched_bytes, 2, 2, grade),
+            mismatched_bytes
+        );
     }
 
     #[test]

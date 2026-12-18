@@ -460,13 +460,19 @@ pub(crate) fn validate_effect_schema_in_project(
     definition: &EffectDefinition,
     project_geometry: Option<crate::EffectProjectGeometry>,
 ) -> Result<(), EffectGraphBuildError> {
-    effect
-        .validate_author_state()
-        .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+    effect.validate_author_state().map_err(|error| {
+        let reason = if effect.effect_type == crate::EffectType::GaussianBlur {
+            crate::gaussian_blur::authored_validation_reason(effect)
+                .unwrap_or_else(|| error.to_string())
+        } else {
+            error.to_string()
+        };
+        EffectGraphBuildError::InvalidAuthorState {
             effect_key: effect.effect_type.key(),
             effect_id: effect.id,
-            reason: error.to_string(),
-        })?;
+            reason,
+        }
+    })?;
 
     let geometry =
         definition

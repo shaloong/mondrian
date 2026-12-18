@@ -4156,6 +4156,7 @@ fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::Qualifier { .. } => "qualifier",
         crate::EffectRenderOp::MattePreview { .. } => "matte_preview",
         crate::EffectRenderOp::GaussianBlur { .. } => "gaussian_blur",
+        crate::EffectRenderOp::GaussianBlurControlled { .. } => "gaussian_blur_controlled",
         crate::EffectRenderOp::Sharpen { .. } => "sharpen",
         crate::EffectRenderOp::Vignette { .. } => "vignette",
         crate::EffectRenderOp::ChromaticAberration { .. } => "chromatic_aberration",

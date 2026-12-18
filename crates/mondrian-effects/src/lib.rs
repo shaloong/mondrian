@@ -119,6 +119,7 @@ pub use blend::{
     BLEND_MAX_LAYER, BLEND_MIN_LAYER, DEFAULT_BLEND_WITH_ORIGINAL,
 };
 pub mod box_blur;
+pub mod gaussian_blur;
 mod grain_color_match;
 pub use grain_color_match::GrainColorMatchMode;
 pub mod brightness_contrast;
@@ -484,6 +485,7 @@ pub use fractal::{
     FRACTAL_ITERATION_SAMPLE_BUDGET, FRACTAL_MAX_EDGE_WIDTH, FRACTAL_MAX_ITERATIONS,
     FRACTAL_MAX_SAMPLES, FRACTAL_MIN_BAILOUT_R2, FRACTAL_MIN_INVERSION_R2,
 };
+pub use gaussian_blur::{GaussianBlurError, GaussianBlurGrade};
 pub use paint_bucket::{
     paint_bucket_blend_mode_from_key, paint_bucket_blend_rgb, paint_bucket_core_blend_mode,
     paint_bucket_fill_selector_from_key, paint_bucket_frame_f32, paint_bucket_stroke_from_key,

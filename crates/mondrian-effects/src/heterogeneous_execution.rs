@@ -3004,6 +3004,7 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
     match operation {
         EffectRenderOp::ColorAdjust { .. } => 1,
         EffectRenderOp::GaussianBlur { .. } => 2,
+        EffectRenderOp::GaussianBlurControlled { .. } => 184,
         EffectRenderOp::Sharpen { .. } => 3,
         EffectRenderOp::Vignette { .. } => 4,
         EffectRenderOp::ChromaticAberration { .. } => 5,
@@ -5857,6 +5858,7 @@ fn cpu_node_scratch_frames(
         EffectGraphNodeKind::UnaryEffect { op, .. }
         | EffectGraphNodeKind::DomainEffect { op, .. } => match op {
             crate::EffectRenderOp::GaussianBlur { .. }
+            | crate::EffectRenderOp::GaussianBlurControlled { .. }
             | crate::EffectRenderOp::Sharpen { .. }
             | crate::EffectRenderOp::ChromaticAberration { .. }
             | crate::EffectRenderOp::ColorAdjust { .. }
