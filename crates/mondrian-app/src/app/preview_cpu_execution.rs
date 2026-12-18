@@ -240,6 +240,9 @@ fn timeline_composite_is_blocked(error: &TimelineCompositeError) -> bool {
         TimelineCompositeError::FloatEffect {
             reason: EffectFloatExecutionError::BallAction(_),
         } => false,
+        TimelineCompositeError::FloatEffect { reason: EffectFloatExecutionError::Plasma(_) } => {
+            false
+        }
         TimelineCompositeError::FloatEffect { reason: EffectFloatExecutionError::Vegas(_) } => {
             false
         }

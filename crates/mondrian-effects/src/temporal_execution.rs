@@ -1200,6 +1200,9 @@ pub enum EffectTemporalExecutionError {
     /// Ball Action admission or Float32 frame execution failed.
     #[error(transparent)]
     BallAction(crate::BallActionError),
+    /// Plasma admission or Float32 frame execution failed.
+    #[error(transparent)]
+    Plasma(crate::PlasmaError),
     /// Vegas admission or Float32 frame execution failed.
     #[error(transparent)]
     Vegas(crate::VegasError),
@@ -3101,6 +3104,7 @@ impl<'a> ScalarTemporalEvaluator<'a> {
                                             EffectTemporalExecutionError::PaintBucket,
                                             EffectTemporalExecutionError::PixelPolly,
                                             EffectTemporalExecutionError::BallAction,
+                                            EffectTemporalExecutionError::Plasma,
                                             EffectTemporalExecutionError::Vegas,
                                         )
                                     })
@@ -4203,6 +4207,7 @@ fn render_op_name(op: &crate::EffectRenderOp) -> &'static str {
         crate::EffectRenderOp::PaintBucket { .. } => "paint_bucket",
         crate::EffectRenderOp::PixelPolly { .. } => "pixel_polly",
         crate::EffectRenderOp::BallAction { .. } => "ball_action",
+        crate::EffectRenderOp::Plasma { .. } => "plasma",
         crate::EffectRenderOp::Vegas { .. } => "vegas",
         crate::EffectRenderOp::JpegDamage { .. } => "jpeg_damage",
         crate::EffectRenderOp::Colorama { .. } => "colorama",

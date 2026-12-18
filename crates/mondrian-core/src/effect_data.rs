@@ -352,6 +352,8 @@ pub enum EffectType {
     PixelPolly,
     /// Rebuild the frame as a grid of shaded disks with per-cell cell-mean sampling.
     BallAction,
+    /// Generate a bounded, project-defined partial CPU Float32 Plasma frame.
+    Plasma,
 }
 
 impl EffectType {
@@ -430,6 +432,7 @@ impl EffectType {
             Self::PaintBucket => "builtin.paint_bucket".to_string(),
             Self::PixelPolly => "builtin.pixel_polly".to_string(),
             Self::BallAction => "builtin.ball_action".to_string(),
+            Self::Plasma => "builtin.plasma".to_string(),
             Self::FilmDamage => "builtin.film_damage".to_string(),
             Self::CleanPlate => "builtin.clean_plate".to_string(),
             Self::DeadPixelFixer => "builtin.dead_pixel_fixer".to_string(),
@@ -620,6 +623,7 @@ impl EffectType {
             "builtin.paint_bucket" => Self::PaintBucket,
             "builtin.pixel_polly" => Self::PixelPolly,
             "builtin.ball_action" => Self::BallAction,
+            "builtin.plasma" => Self::Plasma,
             "builtin.film_damage" => Self::FilmDamage,
             "builtin.clean_plate" => Self::CleanPlate,
             "builtin.dead_pixel_fixer" => Self::DeadPixelFixer,
@@ -813,6 +817,7 @@ impl EffectType {
             Self::PaintBucket => "油漆桶",
             Self::PixelPolly => "像素爆散",
             Self::BallAction => "球阵",
+            Self::Plasma => "等离子",
             Self::FilmDamage => "胶片损坏",
             Self::CleanPlate => "清洁板",
             Self::DeadPixelFixer => "坏点修复",
@@ -1008,6 +1013,7 @@ impl EffectType {
             Self::PaintBucket => vec!["生成器"],
             Self::PixelPolly => vec!["粒子与模拟"],
             Self::BallAction => vec!["粒子与模拟"],
+            Self::Plasma => vec!["生成器"],
             Self::FilmDamage => vec!["胶片质感"],
             Self::CleanPlate => vec!["抠像"],
             Self::DeadPixelFixer => vec!["修复"],
@@ -1189,6 +1195,7 @@ impl EffectType {
             Self::PaintBucket => "paint_bucket".to_string(),
             Self::PixelPolly => "pixel_polly".to_string(),
             Self::BallAction => "ball_action".to_string(),
+            Self::Plasma => "plasma".to_string(),
             Self::FilmDamage => "film_damage".to_string(),
             Self::CleanPlate => "clean_plate".to_string(),
             Self::DeadPixelFixer => "dead_pixel_fixer".to_string(),
@@ -1753,6 +1760,7 @@ impl crate::AuthoringFootprint for EffectType {
             Self::PaintBucket => Ok(()),
             Self::PixelPolly => Ok(()),
             Self::BallAction => Ok(()),
+            Self::Plasma => Ok(()),
             Self::FilmDamage => Ok(()),
             Self::CleanPlate => Ok(()),
             Self::DeadPixelFixer => Ok(()),

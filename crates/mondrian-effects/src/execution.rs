@@ -268,6 +268,8 @@ pub enum EffectFloatExecutionError {
     PixelPolly(crate::PixelPollyError),
     /// Ball Action admission or Float32 frame execution failed.
     BallAction(crate::BallActionError),
+    /// Plasma admission or Float32 frame execution failed.
+    Plasma(crate::PlasmaError),
     /// Vegas admission or Float32 frame execution failed.
     Vegas(crate::VegasError),
     /// The full-frame Paint pass could not prepare its brush layout.
@@ -2034,6 +2036,7 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
                             EffectFloatExecutionError::PaintBucket,
                             EffectFloatExecutionError::PixelPolly,
                             EffectFloatExecutionError::BallAction,
+                            EffectFloatExecutionError::Plasma,
                             EffectFloatExecutionError::Vegas,
                         )
                     })?;
@@ -2217,6 +2220,7 @@ fn apply_compiled_effect_graph_rgba_f32_inner(
                             EffectFloatExecutionError::PaintBucket,
                             EffectFloatExecutionError::PixelPolly,
                             EffectFloatExecutionError::BallAction,
+                            EffectFloatExecutionError::Plasma,
                             EffectFloatExecutionError::Vegas,
                         )
                     })?
@@ -3474,6 +3478,7 @@ pub(crate) fn effect_render_op_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::PaintBucket { .. } => "paint_bucket",
         EffectRenderOp::PixelPolly { .. } => "pixel_polly",
         EffectRenderOp::BallAction { .. } => "ball_action",
+        EffectRenderOp::Plasma { .. } => "plasma",
         EffectRenderOp::Vegas { .. } => "vegas",
         EffectRenderOp::JpegDamage { .. } => "jpeg_damage",
         EffectRenderOp::Colorama { .. } => "colorama",

@@ -452,6 +452,12 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
+        EffectRenderOp::Plasma { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "plasma",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::Vegas { .. } => {
             return Err(EffectExecutionError::InvalidRenderParameter {
                 op: "vegas",
@@ -1553,6 +1559,8 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         EffectRenderOp::PixelPolly { .. } => 0,
         // Ball Action owns only its heap cell-mean table; no full-frame plane.
         EffectRenderOp::BallAction { .. } => 0,
+        // Plasma keeps no owned scratch at all: every per-pixel value is a scalar.
+        EffectRenderOp::Plasma { .. } => 0,
         EffectRenderOp::JpegDamage { .. } => 0,
         EffectRenderOp::Colorama { .. } => 0,
         EffectRenderOp::ChannelCombiner { .. } => 0,
@@ -1870,6 +1878,7 @@ pub(crate) enum ControlledRenderOpF32Error<E> {
     PaintBucket(crate::PaintBucketError),
     PixelPolly(crate::PixelPollyError),
     BallAction(crate::BallActionError),
+    Plasma(crate::PlasmaError),
     Vegas(crate::VegasError),
     Frame(crate::EffectFloatFrameError),
     Checkpoint(E),
@@ -1891,6 +1900,7 @@ impl<E> ControlledRenderOpF32Error<E> {
         paint_bucket: impl FnOnce(crate::PaintBucketError) -> E,
         pixel_polly: impl FnOnce(crate::PixelPollyError) -> E,
         ball_action: impl FnOnce(crate::BallActionError) -> E,
+        plasma: impl FnOnce(crate::PlasmaError) -> E,
         vegas: impl FnOnce(crate::VegasError) -> E,
     ) -> E
     where
@@ -1904,6 +1914,7 @@ impl<E> ControlledRenderOpF32Error<E> {
             Self::PaintBucket(error) => paint_bucket(error),
             Self::PixelPolly(error) => pixel_polly(error),
             Self::BallAction(error) => ball_action(error),
+            Self::Plasma(error) => plasma(error),
             Self::Vegas(error) => vegas(error),
             Self::Frame(error) => error.into(),
             Self::Checkpoint(error) => error,
@@ -2097,6 +2108,28 @@ pub(crate) fn apply_render_op_f32_region_controlled<E>(
                     ControlledRenderOpF32Error::BallAction(error)
                 }
                 crate::ball_action::BallActionControlledError::Checkpoint(error) => {
+                    ControlledRenderOpF32Error::Checkpoint(error)
+                }
+            })?;
+            let _ = changed;
+            Ok(true)
+        }
+        EffectRenderOp::Plasma { grade } => {
+            if !region.is_full_frame() {
+                return Ok(false);
+            }
+            let changed = crate::plasma::apply_plasma_f32_controlled(
+                working.as_mut_slice(),
+                region.width as usize,
+                region.height as usize,
+                grade,
+                checkpoint,
+            )
+            .map_err(|error| match error {
+                crate::plasma::PlasmaControlledError::Plasma(error) => {
+                    ControlledRenderOpF32Error::Plasma(error)
+                }
+                crate::plasma::PlasmaControlledError::Checkpoint(error) => {
                     ControlledRenderOpF32Error::Checkpoint(error)
                 }
             })?;
@@ -2502,6 +2535,9 @@ fn apply_render_op_f32_region_impl<E>(
         // Ball Action is full-frame only and is intercepted by the region
         // wrapper before the unary path is reached.
         EffectRenderOp::BallAction { .. } => Ok(false),
+        // Plasma is a full-frame generator and is intercepted by the region
+        // wrapper before the unary path is reached.
+        EffectRenderOp::Plasma { .. } => Ok(false),
         EffectRenderOp::JpegDamage { grade } => {
             crate::jpeg_damage::apply_jpeg_damage_f32_region_controlled(
                 working,

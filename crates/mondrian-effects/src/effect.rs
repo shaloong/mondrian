@@ -1690,6 +1690,11 @@ pub enum EffectRenderOp {
         /// The twelve authored controls, stored as validated f64 values.
         grade: crate::BallActionGrade,
     },
+    /// Whole-frame CPU Float32 plasma generator (project-defined partial v1).
+    Plasma {
+        /// The twenty-four authored controls, stored as validated f64 values.
+        grade: crate::PlasmaGrade,
+    },
     Lut3D {
         lut: Arc<PreparedLut3D>,
         intensity: f32,
@@ -2257,6 +2262,9 @@ impl std::fmt::Debug for EffectRenderOp {
             }
             Self::BallAction { grade } => {
                 formatter.debug_struct("BallAction").field("grade", grade).finish()
+            }
+            Self::Plasma { grade } => {
+                formatter.debug_struct("Plasma").field("grade", grade).finish()
             }
             Self::Lut3D { lut, intensity } => formatter
                 .debug_struct("Lut3D")
@@ -3693,6 +3701,10 @@ impl EffectRenderOp {
                 181u8.hash(state);
                 grade.hash_signature(state);
             }
+            EffectRenderOp::Plasma { grade } => {
+                183u8.hash(state);
+                grade.hash_signature(state);
+            }
             EffectRenderOp::Custom { key, params, cache_key, cache_policy, processor } => {
                 7u8.hash(state);
                 key.hash(state);
@@ -3776,6 +3788,7 @@ impl EffectRenderOp {
             EffectRenderOp::PaintBucket { .. } => 2,
             EffectRenderOp::PixelPolly { .. } => 2,
             EffectRenderOp::BallAction { .. } => 2,
+            EffectRenderOp::Plasma { .. } => 10,
             EffectRenderOp::Tint { .. } => 1,
             EffectRenderOp::Vibrance { .. } => 1,
             EffectRenderOp::Tritone { .. } => 1,
@@ -4460,7 +4473,7 @@ impl EffectDefinition {
     }
 }
 
-fn builtin_effect_types() -> [EffectType; 184] {
+fn builtin_effect_types() -> [EffectType; 185] {
     [
         EffectType::BasicCorrection,
         EffectType::WhiteBalance,
@@ -4626,6 +4639,7 @@ fn builtin_effect_types() -> [EffectType; 184] {
         EffectType::PaintBucket,
         EffectType::PixelPolly,
         EffectType::BallAction,
+        EffectType::Plasma,
         EffectType::VectorBlur,
         EffectType::LightRays,
         EffectType::CameraLensBlur,
@@ -6703,6 +6717,114 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                 None,
                 None,
                 Some(1.0),
+            );
+        }
+        EffectType::Plasma => {
+            let colors = "颜色";
+            let circles = "等离子圆形";
+            for (parameter, name, default) in [
+                (
+                    "alpha_phase",
+                    "Alpha 相位",
+                    crate::PLASMA_DEFAULT_ALPHA_PHASE,
+                ),
+                ("phase", "相位", crate::PLASMA_DEFAULT_PHASE),
+                ("red_phase", "红相位", crate::PLASMA_DEFAULT_RED_PHASE),
+                ("green_phase", "绿相位", crate::PLASMA_DEFAULT_GREEN_PHASE),
+                ("blue_phase", "蓝相位", crate::PLASMA_DEFAULT_BLUE_PHASE),
+            ] {
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    parameter,
+                    colors,
+                    name,
+                    PropertyValue::Double(default),
+                    None,
+                    None,
+                    Some(0.01),
+                );
+            }
+            // The writer's order is the canonical schema and hash order.
+            for (index, center, type_default) in [
+                (1, crate::PLASMA_DEFAULT_CIRCLE_1_CENTER, "1"),
+                (2, crate::PLASMA_DEFAULT_CIRCLE_2_CENTER, "2"),
+                (3, crate::PLASMA_DEFAULT_CIRCLE_3_CENTER, "2"),
+                (4, crate::PLASMA_DEFAULT_CIRCLE_4_CENTER, "2"),
+            ] {
+                define_builtin_plasma_center_property(
+                    &mut properties,
+                    &effect_type,
+                    &format!("circle_{index}_center"),
+                    circles,
+                    &format!("圆形 {index} 中心"),
+                    center,
+                );
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    &format!("circle_{index}"),
+                    circles,
+                    &format!("圆形 {index}"),
+                    PropertyValue::Double(crate::PLASMA_DEFAULT_CIRCLE_WEIGHT),
+                    Some(crate::PLASMA_MIN_CIRCLE_WEIGHT),
+                    Some(crate::PLASMA_MAX_CIRCLE_WEIGHT),
+                    Some(0.01),
+                );
+                define_builtin_property(
+                    &mut properties,
+                    &effect_type,
+                    &format!("circle_{index}_scale"),
+                    circles,
+                    &format!("圆形 {index} 缩放"),
+                    PropertyValue::Double(crate::PLASMA_DEFAULT_CIRCLE_SCALE),
+                    Some(crate::PLASMA_MIN_SCALE),
+                    Some(crate::PLASMA_MAX_SCALE),
+                    Some(0.01),
+                );
+                define_builtin_enum_property(
+                    &mut properties,
+                    &effect_type,
+                    &format!("circle_{index}_type"),
+                    circles,
+                    &format!("圆形 {index} 类型"),
+                    type_default,
+                    plasma_enum_options(
+                        &crate::PLASMA_CIRCLE_TYPE_OPTIONS,
+                        &format!("circle_{index}_type"),
+                    ),
+                );
+            }
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "scale",
+                circles,
+                "缩放",
+                PropertyValue::Double(crate::PLASMA_DEFAULT_SCALE),
+                Some(crate::PLASMA_MIN_SCALE),
+                Some(crate::PLASMA_MAX_SCALE),
+                Some(0.01),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "depth",
+                circles,
+                "深度",
+                PropertyValue::Int(crate::PLASMA_DEFAULT_DEPTH),
+                Some(crate::PLASMA_MIN_DEPTH as f64),
+                Some(crate::PLASMA_MAX_DEPTH as f64),
+                Some(1.0),
+            );
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "operation",
+                circles,
+                "运算",
+                "0",
+                plasma_enum_options(&crate::PLASMA_OPERATION_OPTIONS, "operation"),
             );
         }
         EffectType::Tint => {
@@ -19511,6 +19633,63 @@ fn define_builtin_enum_property(
     properties.define(descriptor);
 }
 
+fn plasma_enum_options(
+    options: &[crate::PlasmaOption],
+    parameter: &str,
+) -> Vec<ParameterEnumOption> {
+    options
+        .iter()
+        .map(|option| {
+            ParameterEnumOption::new(
+                option.key.to_string(),
+                option.zh.to_string(),
+                format!("mondrian.effect.plasma.{parameter}.{}", option.key),
+            )
+        })
+        .collect()
+}
+
+/// Plasma centers are the repository's authored f64 3-vector property.
+///
+/// X/Y accept the project-defined normalized canvas interval; the unused Z
+/// slot has its own singleton contract so authored non-zero Z values are
+/// rejected by schema-aware editors while the graph builder additionally
+/// validates every evaluated value.
+fn define_builtin_plasma_center_property(
+    properties: &mut PropertyBag,
+    effect_type: &EffectType,
+    parameter: &str,
+    group: &str,
+    name: &str,
+    center: [f64; 3],
+) {
+    let contract = |min: f64, max: f64, step: Option<f64>| {
+        let range = ParameterNumericRange::new(min, max)
+            .unwrap_or_else(|error| panic!("invalid plasma {parameter} hard range: {error}"));
+        ParameterNumericContract::new(range, range, step, ParameterInvalidValuePolicy::Reject)
+            .unwrap_or_else(|error| panic!("invalid plasma {parameter} numeric contract: {error}"))
+    };
+    let xy = contract(
+        crate::PLASMA_MIN_CENTER,
+        crate::PLASMA_MAX_CENTER,
+        Some(0.01),
+    );
+    let z = contract(0.0, 0.0, None);
+    let mut descriptor = PropertyDescriptor::new(
+        effect_type.property_path(parameter),
+        name,
+        PropertyValue::DoubleVec3(center),
+    )
+    .with_parameter_id(builtin_parameter_id(effect_type, parameter))
+    .with_channel_numeric_contracts(ParameterUnit::Unitless, [xy, xy, z]);
+    descriptor.ui_metadata = AnimatablePropertyUiMetadata {
+        group_name: Some(group.to_string()),
+        supports_spatial: false,
+        display_order: Some(properties.iter().count() as u32),
+    };
+    properties.define(descriptor);
+}
+
 fn define_builtin_curve_property(
     properties: &mut PropertyBag,
     effect_type: &EffectType,
@@ -19636,6 +19815,19 @@ fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> Paramete
         (
             EffectType::BallAction,
             "coloring" | "shading" | "displace_property" | "twist_property" | "rotation_axis",
+        ) => ParameterUnit::Unitless,
+        (
+            EffectType::Plasma,
+            "alpha_phase" | "phase" | "red_phase" | "green_phase" | "blue_phase",
+        ) => ParameterUnit::Unitless,
+        (EffectType::Plasma, "circle_1" | "circle_2" | "circle_3" | "circle_4") => {
+            ParameterUnit::Normalized
+        }
+        (
+            EffectType::Plasma,
+            "circle_1_center" | "circle_2_center" | "circle_3_center" | "circle_4_center"
+            | "circle_1_scale" | "circle_2_scale" | "circle_3_scale" | "circle_4_scale" | "depth"
+            | "circle_1_type" | "circle_2_type" | "circle_3_type" | "circle_4_type" | "operation",
         ) => ParameterUnit::Unitless,
         (EffectType::Timewarp, "speed") => ParameterUnit::Percent,
         (EffectType::ParticleSystem, "emitter_position") => ParameterUnit::Normalized,
@@ -20909,6 +21101,12 @@ fn builtin_effect_execution_contract(effect_type: &EffectType) -> EffectExecutio
         EffectType::BallAction => EffectExecutionContract {
             execution_modes: EffectExecutionModes::CPU_F32,
             // Every cell mean and every ball's coverage is derived from the whole frame.
+            roi_propagation: EffectRoiPropagation::FullFrame,
+            ..cpu_linear
+        },
+        EffectType::Plasma => EffectExecutionContract {
+            execution_modes: EffectExecutionModes::CPU_F32,
+            // A generator synthesizes every output pixel and reads no input image.
             roi_propagation: EffectRoiPropagation::FullFrame,
             ..cpu_linear
         },
@@ -31583,6 +31781,192 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
                 Ok(())
             }))
         }
+        EffectType::Plasma => {
+            let alpha_phase_id = builtin_parameter_id(effect_type, "alpha_phase");
+            let phase_id = builtin_parameter_id(effect_type, "phase");
+            let red_phase_id = builtin_parameter_id(effect_type, "red_phase");
+            let green_phase_id = builtin_parameter_id(effect_type, "green_phase");
+            let blue_phase_id = builtin_parameter_id(effect_type, "blue_phase");
+            let circle_1_center_id = builtin_parameter_id(effect_type, "circle_1_center");
+            let circle_1_id = builtin_parameter_id(effect_type, "circle_1");
+            let circle_1_scale_id = builtin_parameter_id(effect_type, "circle_1_scale");
+            let circle_1_type_id = builtin_parameter_id(effect_type, "circle_1_type");
+            let circle_2_center_id = builtin_parameter_id(effect_type, "circle_2_center");
+            let circle_2_id = builtin_parameter_id(effect_type, "circle_2");
+            let circle_2_scale_id = builtin_parameter_id(effect_type, "circle_2_scale");
+            let circle_2_type_id = builtin_parameter_id(effect_type, "circle_2_type");
+            let circle_3_center_id = builtin_parameter_id(effect_type, "circle_3_center");
+            let circle_3_id = builtin_parameter_id(effect_type, "circle_3");
+            let circle_3_scale_id = builtin_parameter_id(effect_type, "circle_3_scale");
+            let circle_3_type_id = builtin_parameter_id(effect_type, "circle_3_type");
+            let circle_4_center_id = builtin_parameter_id(effect_type, "circle_4_center");
+            let circle_4_id = builtin_parameter_id(effect_type, "circle_4");
+            let circle_4_scale_id = builtin_parameter_id(effect_type, "circle_4_scale");
+            let circle_4_type_id = builtin_parameter_id(effect_type, "circle_4_type");
+            let scale_id = builtin_parameter_id(effect_type, "scale");
+            let depth_id = builtin_parameter_id(effect_type, "depth");
+            let operation_id = builtin_parameter_id(effect_type, "operation");
+            Some(Arc::new(move |effect, context, graph| {
+                let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason,
+                };
+                let number = |id: &ParameterId,
+                              name: &str,
+                              fallback: f64|
+                 -> Result<f64, EffectGraphBuildError> {
+                    match effect.evaluate_parameter(id, context.time) {
+                        Some(PropertyValue::Double(value)) => Ok(value),
+                        Some(_) => Err(invalid(format!("plasma {name} must be a number"))),
+                        None => Ok(fallback),
+                    }
+                };
+                let center = |id: &ParameterId,
+                              name: &str,
+                              fallback: [f64; 3]|
+                 -> Result<[f64; 3], EffectGraphBuildError> {
+                    match effect.evaluate_parameter(id, context.time) {
+                        Some(PropertyValue::DoubleVec3(value)) => Ok(value),
+                        Some(_) => Err(invalid(format!("plasma {name} must be a 3D vector"))),
+                        None => Ok(fallback),
+                    }
+                };
+                let option = |id: &ParameterId,
+                              name: &str,
+                              fallback: u8|
+                 -> Result<u8, EffectGraphBuildError> {
+                    match effect.evaluate_parameter(id, context.time) {
+                        Some(PropertyValue::Enum(key)) => {
+                            let code = match name {
+                                "circle_1_type" | "circle_2_type" | "circle_3_type"
+                                | "circle_4_type" => crate::PlasmaCircleType::from_key(&key)
+                                    .map(crate::PlasmaCircleType::code),
+                                _ => crate::PlasmaOperation::from_key(&key)
+                                    .map(crate::PlasmaOperation::code),
+                            };
+                            code.ok_or_else(|| {
+                                invalid(format!("plasma {name} has an unknown option key"))
+                            })
+                        }
+                        Some(_) => Err(invalid(format!("plasma {name} must be an enumeration"))),
+                        None => Ok(fallback),
+                    }
+                };
+                let depth = match effect.evaluate_parameter(&depth_id, context.time) {
+                    Some(PropertyValue::Int(value)) => value,
+                    Some(_) => {
+                        return Err(invalid("plasma depth must be an integer".to_owned()));
+                    }
+                    None => crate::PLASMA_DEFAULT_DEPTH,
+                };
+                let grade = crate::PlasmaGrade::new(
+                    number(
+                        &alpha_phase_id,
+                        "alpha_phase",
+                        crate::PLASMA_DEFAULT_ALPHA_PHASE,
+                    )?,
+                    number(&phase_id, "phase", crate::PLASMA_DEFAULT_PHASE)?,
+                    number(&red_phase_id, "red_phase", crate::PLASMA_DEFAULT_RED_PHASE)?,
+                    number(
+                        &green_phase_id,
+                        "green_phase",
+                        crate::PLASMA_DEFAULT_GREEN_PHASE,
+                    )?,
+                    number(
+                        &blue_phase_id,
+                        "blue_phase",
+                        crate::PLASMA_DEFAULT_BLUE_PHASE,
+                    )?,
+                    center(
+                        &circle_1_center_id,
+                        "circle_1_center",
+                        crate::PLASMA_DEFAULT_CIRCLE_1_CENTER,
+                    )?,
+                    number(
+                        &circle_1_id,
+                        "circle_1",
+                        crate::PLASMA_DEFAULT_CIRCLE_WEIGHT,
+                    )?,
+                    number(
+                        &circle_1_scale_id,
+                        "circle_1_scale",
+                        crate::PLASMA_DEFAULT_CIRCLE_SCALE,
+                    )?,
+                    option(
+                        &circle_1_type_id,
+                        "circle_1_type",
+                        crate::PLASMA_DEFAULT_CIRCLE_1_TYPE,
+                    )?,
+                    center(
+                        &circle_2_center_id,
+                        "circle_2_center",
+                        crate::PLASMA_DEFAULT_CIRCLE_2_CENTER,
+                    )?,
+                    number(
+                        &circle_2_id,
+                        "circle_2",
+                        crate::PLASMA_DEFAULT_CIRCLE_WEIGHT,
+                    )?,
+                    number(
+                        &circle_2_scale_id,
+                        "circle_2_scale",
+                        crate::PLASMA_DEFAULT_CIRCLE_SCALE,
+                    )?,
+                    option(
+                        &circle_2_type_id,
+                        "circle_2_type",
+                        crate::PLASMA_DEFAULT_CIRCLE_2_TYPE,
+                    )?,
+                    center(
+                        &circle_3_center_id,
+                        "circle_3_center",
+                        crate::PLASMA_DEFAULT_CIRCLE_3_CENTER,
+                    )?,
+                    number(
+                        &circle_3_id,
+                        "circle_3",
+                        crate::PLASMA_DEFAULT_CIRCLE_WEIGHT,
+                    )?,
+                    number(
+                        &circle_3_scale_id,
+                        "circle_3_scale",
+                        crate::PLASMA_DEFAULT_CIRCLE_SCALE,
+                    )?,
+                    option(
+                        &circle_3_type_id,
+                        "circle_3_type",
+                        crate::PLASMA_DEFAULT_CIRCLE_3_TYPE,
+                    )?,
+                    center(
+                        &circle_4_center_id,
+                        "circle_4_center",
+                        crate::PLASMA_DEFAULT_CIRCLE_4_CENTER,
+                    )?,
+                    number(
+                        &circle_4_id,
+                        "circle_4",
+                        crate::PLASMA_DEFAULT_CIRCLE_WEIGHT,
+                    )?,
+                    number(
+                        &circle_4_scale_id,
+                        "circle_4_scale",
+                        crate::PLASMA_DEFAULT_CIRCLE_SCALE,
+                    )?,
+                    option(
+                        &circle_4_type_id,
+                        "circle_4_type",
+                        crate::PLASMA_DEFAULT_CIRCLE_4_TYPE,
+                    )?,
+                    number(&scale_id, "scale", crate::PLASMA_DEFAULT_SCALE)?,
+                    depth,
+                    option(&operation_id, "operation", crate::PLASMA_DEFAULT_OPERATION)?,
+                )
+                .map_err(|error| invalid(format!("plasma: {error}")))?;
+                graph.append_unary(EffectRenderOp::Plasma { grade });
+                Ok(())
+            }))
+        }
         EffectType::JpegDamage => {
             let quality_id = builtin_parameter_id(effect_type, "quality");
             let resolution_id = builtin_parameter_id(effect_type, "resolution");
@@ -32080,6 +32464,7 @@ fn builtin_display_name(effect_type: &EffectType) -> &'static str {
         EffectType::PaintBucket => "油漆桶",
         EffectType::PixelPolly => "像素爆散",
         EffectType::BallAction => "球阵",
+        EffectType::Plasma => "等离子",
         EffectType::JpegDamage => "JPEG 损坏",
         EffectType::Colorama => "色光",
         EffectType::ChannelCombiner => "通道合成器",
@@ -33580,6 +33965,7 @@ mod tests {
             EffectType::PaintBucket,
             EffectType::PixelPolly,
             EffectType::BallAction,
+            EffectType::Plasma,
             EffectType::VectorBlur,
             EffectType::LightRays,
             EffectType::CameraLensBlur,
