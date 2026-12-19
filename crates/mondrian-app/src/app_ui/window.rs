@@ -2948,6 +2948,9 @@ fn advance_surface_device_reopen_validation(
 
 /// Run the app UI Mondrian editor window.
 pub fn run_app_ui() -> Result<(), Box<dyn std::error::Error>> {
+    if let Err(error) = super::extensions::reload() {
+        tracing::warn!(%error, "extensions unavailable, starting with built-ins");
+    }
     use super::preferences_store::{app_ui_preferences_path, load_app_ui_preferences_from};
     let path = app_ui_preferences_path();
     let preferences = load_app_ui_preferences_from(&path);

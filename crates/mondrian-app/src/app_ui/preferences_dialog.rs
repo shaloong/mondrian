@@ -2596,6 +2596,12 @@ fn locale_message(locale: AppUiLocale, id: &str, fallback: &str) -> String {
 
 fn locale_label(model: &AppUiPreferencesModel) -> String {
     let (id, fallback) = match model.locale_preference {
+        AppUiLocalePreference::Pack(tag) => {
+            return super::extensions::languages()
+                .into_iter()
+                .find(|(id, _)| *id == tag)
+                .map_or_else(|| format!("{} (—)", tag.as_str()), |(_, label)| label)
+        }
         AppUiLocalePreference::System => ("preferences-language-system", "跟随系统"),
         AppUiLocalePreference::ZhCn => ("preferences-language-zh-cn", "简体中文"),
         AppUiLocalePreference::EnUs => ("preferences-language-en-us", "English"),
@@ -2635,6 +2641,16 @@ fn locale_items(model: &AppUiPreferencesModel) -> Vec<MenuItem> {
         )
         .checked(preference == model.locale_preference)
     })
+    .chain(
+        super::extensions::languages().into_iter().map(|(tag, name)| {
+            let preference = AppUiLocalePreference::Pack(tag);
+            MenuItem::new(
+                format!("{name} ({})", tag.as_str()),
+                app_shell_preferences_locale_changed_action(preference),
+            )
+            .checked(preference == model.locale_preference)
+        }),
+    )
     .collect()
 }
 

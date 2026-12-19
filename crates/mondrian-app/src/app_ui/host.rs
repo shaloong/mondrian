@@ -1999,7 +1999,30 @@ impl AppUiHost {
         }
 
         let mut needs_layout = false;
-        for action in actions {
+        let mut actions = std::collections::VecDeque::from(actions);
+        while let Some(action) = actions.pop_front() {
+            if self.mode == AppUiMode::Workspace && super::extensions::is_request(&action) {
+                let result = self.root.extension_request(&action, &self.app_state.borrow());
+                match result {
+                    Ok(Some(steps)) => {
+                        for step in steps.into_iter().rev() {
+                            actions.push_front(step);
+                        }
+                        self.force_model_refresh.set(true);
+                    }
+                    Ok(None) => continue,
+                    Err(error) => {
+                        self.app_state.borrow_mut().set_status_hint(
+                            AppMessage::new("status-shell-action-failed")
+                                .with_text("err", error.to_string()),
+                            true,
+                        );
+                    }
+                }
+                self.mark_dirty();
+                needs_layout = true;
+                continue;
+            }
             if self.take_pending_close_response(&mut commands, &action) {
                 if commands.quit {
                     return commands;

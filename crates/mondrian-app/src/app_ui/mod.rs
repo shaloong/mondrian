@@ -27,6 +27,7 @@ pub(crate) mod display_probe_impl;
 mod effect_image_inputs_dialog;
 #[cfg(feature = "validation")]
 mod event_loop_owner;
+pub mod extensions;
 pub mod host;
 pub mod icons;
 mod inspector_choice;

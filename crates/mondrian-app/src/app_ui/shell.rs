@@ -1780,6 +1780,36 @@ impl AppUiAppRoot {
             .and_then(|dialog| dialog.painted_delivery())
     }
 
+    pub(super) fn extension_request(
+        &mut self,
+        action: &Action,
+        state: &AppState,
+    ) -> anyhow::Result<Option<Vec<Action>>> {
+        use super::extensions::{self, Request};
+        let ticket = match self.modal.as_ref() {
+            Some(ShellModal::ExtensionTool(tool)) => Some(tool.ticket),
+            Some(_) => return Ok(None),
+            None => None,
+        };
+        match extensions::resolve(action, state, self.preferences_model.locale, ticket)? {
+            None => Ok(None),
+            Some(Request::Open(dialog)) => {
+                self.show_modal(ShellModal::ExtensionTool(dialog));
+                Ok(Some(Vec::new()))
+            }
+            Some(Request::Run(actions)) => {
+                if ticket.is_some() {
+                    self.modal = None;
+                }
+                Ok(Some(actions))
+            }
+            Some(Request::Reload) => {
+                extensions::reload()?;
+                Ok(Some(Vec::new()))
+            }
+        }
+    }
+
     fn show_modal(&mut self, modal: ShellModal) {
         cancel_keyboard_activations(self);
         self.modal = Some(modal);

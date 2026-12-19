@@ -215,7 +215,7 @@ pub fn default_menu_items_for_app_state_with_shortcut_overrides(
     state: &AppState,
     overrides: &[AppUiShortcutOverride],
 ) -> Vec<(&'static str, Vec<MenuItem>)> {
-    let items = default_menu_items()
+    let mut items = default_menu_items()
         .into_iter()
         .map(|(label, items)| {
             (
@@ -223,10 +223,24 @@ pub fn default_menu_items_for_app_state_with_shortcut_overrides(
                 items
                     .into_iter()
                     .map(|item| apply_app_state_menu_availability(item, state))
-                    .collect(),
+                    .collect::<Vec<_>>(),
             )
         })
         .collect::<Vec<_>>();
+    use super::extensions::{self, Slot};
+    for ((_, rows), menu) in items.iter_mut().zip(MENU_BAR_LABEL_IDS) {
+        let slot = match menu {
+            "menu-edit" => Slot::Edit,
+            "menu-view" => Slot::View,
+            "menu-window" => Slot::Window,
+            "menu-help" => {
+                rows.extend(extensions::reload_item());
+                continue;
+            }
+            _ => continue,
+        };
+        extensions::append(rows, slot, state, AppUiLocale::ZhCn);
+    }
     apply_shortcut_overrides_to_menu_items(items, overrides)
 }
 
@@ -398,7 +412,10 @@ impl MenuBar {
         };
         for (menu, message_id) in self.menus.iter_mut().zip(MENU_BAR_LABEL_IDS) {
             menu.set_label(localizer.text(message_id));
-            menu.localize_item_labels(|message_id| localizer.text(message_id));
+            menu.localize_item_labels(|message_id| {
+                super::extensions::menu_label(self.locale, message_id)
+                    .unwrap_or_else(|| localizer.text(message_id))
+            });
         }
     }
 

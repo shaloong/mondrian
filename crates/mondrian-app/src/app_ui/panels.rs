@@ -437,6 +437,12 @@ impl AppUiPanelModels {
                 inspector_localizer,
             ),
         };
+        super::extensions::append(
+            &mut models.assets.context_menu_items,
+            super::extensions::Slot::Assets,
+            state,
+            models.locale,
+        );
         models.inspector.refresh_parameter_presentation(state, preview, |_| {});
         models.project_audio_curve_selection(state);
         models

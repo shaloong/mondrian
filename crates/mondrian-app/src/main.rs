@@ -26,6 +26,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return mondrian_media::run_media_probe_worker().map_err(Into::into);
     }
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--extension")) {
+        let args = std::env::args_os().skip(2).collect::<Vec<_>>();
+        println!("{}", mondrian_app::app_ui::extensions::manage(&args)?);
+        return Ok(());
+    }
     if mode.as_deref() == Some(std::ffi::OsStr::new("--preview-cache")) {
         let arguments = std::env::args_os().skip(2).collect::<Vec<_>>();
         println!("{}", mondrian_app::app::manage_preview_cache(&arguments)?);
