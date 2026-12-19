@@ -530,8 +530,8 @@ impl AppUiHost {
         self.sync_native_visual_gui_presence();
         self.synchronize_preview_raster_requirement();
         let state = self.app_state.borrow();
-        self.preview_service
-            .gpu_preview_frame(state.preview_frame_execution_request(std::time::Instant::now()))
+        let request = state.preview_frame_execution_request(std::time::Instant::now());
+        self.preview_service.gpu_preview_frame(request.with_advancing_window_clock())
     }
 
     /// Bind an exact CPU-complete speculative candidate to the current Frame
@@ -553,8 +553,21 @@ impl AppUiHost {
         state
             .preview_successor_execution_request(std::time::Instant::now())
             .map_or(PreviewGpuFrameState::Loading, |request| {
-                self.preview_service.gpu_preview_frame(request)
+                self.preview_service.gpu_preview_frame(request.with_advancing_window_clock())
             })
+    }
+
+    /// Query the current Window pacing hint without taking a presentation ticket.
+    pub(super) fn preferred_cpu_lookahead(&self) -> Option<usize> {
+        let state = self.app_state.borrow();
+        let snapshot = state.preview_execution_snapshot(std::time::Instant::now());
+        self.preview_service.window_cpu_lookahead(&snapshot).map(|hint| hint.offset())
+    }
+
+    pub(super) fn can_stage_completed_successor(&self) -> bool {
+        let state = self.app_state.borrow();
+        let snapshot = state.preview_execution_snapshot(std::time::Instant::now());
+        self.preview_service.can_stage_completed_successor(&snapshot)
     }
 
     /// Build bounded ticketless CPU lookahead without touching the immediate

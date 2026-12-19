@@ -182,6 +182,8 @@ use mondrian_timeline::sequence::{
     InputColorResolution, InputColorResolutionSource, InputColorResolutionSourceCounts,
     MediaInputColorContext, MissingColorMetadataPolicy, ProgramColorContext, Sequence,
 };
+/// Default ticketless Window CPU staging horizon, in playback frames.
+pub(crate) const WINDOW_CPU_LOOKAHEAD: usize = 4;
 const MEDIA_PREVIEW_PLAYBACK_BUFFERING_STALL_TIMEOUT_US: u64 = 250_000;
 const MEDIA_PREVIEW_MAX_COMPLETED_RESULTS_PER_POLL: usize = 8;
 // Keep decoded payload ownership bounded independently of foreground polling.
@@ -374,6 +376,7 @@ pub struct PreviewProductionRuntime<O: Clone> {
         mondrian_core::ProgramScopesTap,
         mondrian_core::SignalMonitoringSettings,
     )>,
+    cpu_playback_cost: Cell<Option<request_scheduler::CpuPlaybackCost>>,
     cpu_fallback_in_flight:
         RefCell<Option<super::preview_cpu_fallback_task::PreviewCpuFallbackPending>>,
     cpu_fallback_failure: RefCell<Option<(PreviewOutputKey, VisualExecutionFailureView)>>,
@@ -744,6 +747,14 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         // Keep ready hits and matching jobs above authoritative.
         if source_policy.demand_identity.is_some()
             && self.report_expired_cpu_demand(snapshot.transport(), Instant::now())
+        {
+            return PreviewGpuFrameState::Loading;
+        }
+        // A ready current picture, a matching owner and terminal demand
+        // handling above always win. Only defer a new competing CPU job.
+        if target == PreviewCpuOutputTarget::WorkingGpu
+            && !resolved.approximation.is_interactive()
+            && self.defer_window_cpu_start(snapshot, semantic_key)
         {
             return PreviewGpuFrameState::Loading;
         }
@@ -3282,6 +3293,16 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                 && self.execution.borrow().is_pending();
             return outcome;
         }
+        // The first successor can exhaust preroll before a second
+        // picture finishes. Its elapsed time is a lower bound on cost.
+        // It cannot confer readiness or grant a replacement ticket.
+        if stopped.reason == mondrian_effects::EffectProcessorStopReason::DeadlineExpired
+            && let Some(attempt) = stopped.attempt.as_ref()
+            && attempt.speculative
+            && self.awaiting_first_cpu_successor(attempt)
+        {
+            self.observe_cpu_playback_cost(attempt, app_duration_us(stopped.elapsed));
+        }
         // The worker has already released its inputs and working grant. An
         // admission stop cannot consume Late before presentation grace ends.
         if stopped.reason == mondrian_effects::EffectProcessorStopReason::DeadlineExpired
@@ -3313,6 +3334,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             && identity.quality_revision == pending.attempt.intent.quality_revision
             && identity.target_frame == pending.attempt.intent.frame
         {
+            self.observe_cpu_demand_expiry(&pending.attempt, app_duration_us(stopped.elapsed));
             outcome.frame_delivery_candidates.push(
                 mondrian_playback::FrameDeliveryCandidate::for_demand(
                     identity,
@@ -3449,6 +3471,9 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                             .saturating_add(
                                 ready.execution.execution_durations.cpu_output_boundary_us,
                             );
+                        if let Some(attempt) = &ready.attempt {
+                            self.observe_cpu_playback_cost(attempt, total_duration_us);
+                        }
                         self.record_render_stage_durations(total_duration_us, stage_durations);
                         let admitted = match ready.frame {
                             super::preview_frame_store::PreviewViewerCpuFrame::Raster(frame) => {

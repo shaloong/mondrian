@@ -168,6 +168,8 @@ pub(crate) struct PreviewCpuFallbackFailed {
 
 #[derive(Debug)]
 pub(crate) struct PreviewCpuFallbackStopped {
+    /// Time already spent on this worker before the terminal receipt.
+    pub(crate) elapsed: std::time::Duration,
     pub(crate) delivery_deadline: Option<Instant>,
     pub(crate) attempt: Option<PreviewCpuFallbackAttempt>,
     pub(crate) generation: u64,
@@ -450,6 +452,7 @@ fn cpu_fallback_worker(
             }
             Err(mpsc::TryRecvError::Disconnected) => break,
         };
+        let started_at = Instant::now();
         scratch.reconcile_processor_guis();
         let result = catch_unwind(AssertUnwindSafe(|| {
             let scope = super::preview_processor_feedback::PreviewProcessorFeedbackScope::scalar(
@@ -496,7 +499,8 @@ fn cpu_fallback_worker(
                 }
             };
             let mut source_client = request.source_work.as_ref().map(|work|
-                super::preview_processor_sources::PreviewProcessorSourceClient::new(scope, work, &mut publish_source));
+                super::preview_processor_sources::PreviewProcessorSourceClient::new(scope, work, &mut publish_source)
+                    .with_resolved_inputs(&request.elements));
             let confirmation = request.viewer_edit_confirmation.filter(|confirmation| confirmation.arm(&mut scratch));
             let result = execute_cpu_fallback_observed(
                 &request,
@@ -519,6 +523,7 @@ fn cpu_fallback_worker(
         if let Err(PreviewCpuFallbackFailure::Stopped(reason)) = &result {
             let reason = *reason;
             let stopped = PreviewCpuFallbackStopped {
+                elapsed: started_at.elapsed(),
                 delivery_deadline: request.execution_deadline(),
                 attempt: request.attempt.take(),
                 generation: request.generation,

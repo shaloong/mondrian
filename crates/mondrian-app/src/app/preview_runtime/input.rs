@@ -313,6 +313,26 @@ impl PreviewTransportSnapshot {
         )
     }
 
+    fn forward_without_loop(self) -> bool {
+        self.rate == PlaybackRate::FORWARD_1X && self.frame_loop.is_none()
+    }
+
+    pub(super) fn priming_forward(self) -> bool {
+        self.is_priming() && self.forward_without_loop()
+    }
+
+    pub(super) fn recovering_forward(self) -> bool {
+        matches!(self.state, TransportState::Recovering) && self.forward_without_loop()
+    }
+
+    pub(super) fn steady_frame_period(self) -> Option<Duration> {
+        if matches!(self.state, TransportState::Playing) && self.forward_without_loop() {
+            self.frame_period
+        } else {
+            None
+        }
+    }
+
     /// Whether the Engine reached the authored terminal coordinate naturally.
     pub(crate) const fn is_ended(self) -> bool {
         matches!(self.state, TransportState::Ended)
@@ -462,6 +482,7 @@ impl PreviewTransportSnapshot {
 pub(crate) struct PreviewExecutionSnapshot<'a> {
     authoring: Option<PreviewAuthoringSnapshot<'a>>,
     transport: PreviewTransportSnapshot,
+    protect_cpu_lookahead: bool,
     viewer_display: &'a DisplayManagementPolicy,
 }
 
@@ -472,7 +493,16 @@ impl<'a> PreviewExecutionSnapshot<'a> {
         transport: PreviewTransportSnapshot,
         viewer_display: &'a DisplayManagementPolicy,
     ) -> Self {
-        Self { authoring, transport, viewer_display }
+        Self {
+            authoring,
+            transport,
+            viewer_display,
+            protect_cpu_lookahead: false,
+        }
+    }
+
+    pub(super) const fn protects_cpu_lookahead(&self) -> bool {
+        self.protect_cpu_lookahead
     }
 
     /// Open Project authoring view, if a Project is active.
@@ -517,6 +547,13 @@ impl<'a> PreviewFrameExecutionRequest<'a> {
         proxy_demands: &'a dyn PreviewProxyDemandSink,
     ) -> Self {
         Self { snapshot, proxy_demands }
+    }
+
+    /// Allow a continuously advancing Window clock to keep a bounded CPU
+    /// owner. Headless can wait for its current picture and never opts in.
+    pub(crate) fn with_advancing_window_clock(mut self) -> Self {
+        self.snapshot.protect_cpu_lookahead = true;
+        self
     }
 
     /// Bind the exact immediate successor as speculative, ticketless work.

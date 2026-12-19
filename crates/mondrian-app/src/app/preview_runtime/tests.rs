@@ -954,6 +954,731 @@ fn viewer_gpu_failure_executes_bounded_cpu_fallback_off_thread() {
 }
 
 #[test]
+fn window_cpu_lookahead_requires_steady_forward_playback() {
+    use mondrian_playback::{PlaybackRate, TransportState};
+    let mut state = state_with_solid_color_clip(Color::from_hex(0x244C7A));
+    let grid = state.active_sequence().unwrap().time_base();
+    state
+        .play_with_loop(mondrian_core::TimelineTimeRange::new(tt(2, grid), tt(3, grid)).unwrap())
+        .unwrap();
+    let frames = state.playback_engine.frame_loop().unwrap();
+    let p = state.playback_engine.snapshot();
+    let period = state.playback_engine.frame_period().ok();
+    let sample = |status, rate| {
+        PreviewTransportSnapshot::new(
+            status,
+            p.position,
+            rate,
+            p.epoch,
+            p.quality_revision,
+            state.playback_preview_resolution_scale(),
+            state.last_timeline_seek_source,
+            None,
+        )
+        .with_frame_period(period)
+    };
+    let forward = sample(TransportState::Playing, PlaybackRate::FORWARD_1X);
+    assert!(forward.steady_frame_period().is_some());
+    assert_eq!(
+        forward.with_frame_loop(Some(frames)).steady_frame_period(),
+        None
+    );
+    assert_eq!(
+        sample(TransportState::Playing, PlaybackRate::REVERSE_1X).steady_frame_period(),
+        None
+    );
+    assert_eq!(
+        sample(TransportState::Priming, PlaybackRate::FORWARD_1X).steady_frame_period(),
+        None
+    );
+    let recovery = sample(TransportState::Recovering, PlaybackRate::FORWARD_1X);
+    assert!(recovery.recovering_forward());
+    assert_eq!(recovery.steady_frame_period(), None);
+    assert!(!recovery.with_frame_loop(Some(frames)).recovering_forward());
+    assert!(!sample(TransportState::Recovering, PlaybackRate::REVERSE_1X).recovering_forward());
+    assert!(!forward.recovering_forward());
+}
+
+mod window_cpu_pacing {
+    use super::super::request_scheduler::CpuLookahead;
+    use super::*;
+    use crate::app::preview_cpu_fallback_task::{
+        PreviewCpuFallbackAttempt, PreviewCpuFallbackPending,
+    };
+
+    struct Playback {
+        state: AppState,
+        runtime: PreviewProductionRuntime<()>,
+        period: u64,
+        current: PreviewCpuFallbackAttempt,
+    }
+
+    impl Playback {
+        fn new() -> Self {
+            let mut state = state_with_solid_color_clip(Color::from_hex(0x244C7A));
+            crate::app::playback::tests::play_ready(&mut state);
+            Self::from_state(state)
+        }
+
+        fn from_state(state: AppState) -> Self {
+            let runtime = PreviewProductionRuntime::<()>::new_without_workers_for_test();
+            runtime.synchronize_transport_intent(state.preview_transport_intent());
+            let snapshot =
+                state.preview_execution_snapshot(state.playback_observation_instant_anchor);
+            let transport = snapshot.transport();
+            let intent = transport.playback_intent();
+            let sequence = state.active_sequence().unwrap();
+            let (width, height) = preview_dimensions_for_snapshot(
+                &snapshot,
+                sequence,
+                runtime.raster_requirement.get(),
+            );
+            let key = PreviewOutputKey::new(
+                sequence.id,
+                width,
+                height,
+                test_preview_semantic_identity(962),
+            );
+            let period = app_duration_us(transport.frame_period().unwrap());
+            let current = PreviewCpuFallbackAttempt {
+                generation: runtime.execution.borrow().generation(),
+                epoch: intent.epoch,
+                semantic_key: key.clone(),
+                output_key: key,
+                intent,
+                target: PreviewCpuOutputTarget::WorkingGpu,
+                candidate_id: Some(7),
+                reusable: false,
+                speculative: true,
+            };
+            Self { state, runtime, period, current }
+        }
+
+        fn enter_recovery(&mut self) {
+            for _ in 0..12 {
+                self.state.advance_playback_clock(std::time::Duration::from_millis(40));
+                let demand = self.state.pending_playback_frame_demand_identity().unwrap();
+                let observed = self.now();
+                self.state.observe_frame_delivery_candidate(
+                    mondrian_playback::FrameDeliveryCandidate::for_demand(
+                        demand,
+                        mondrian_playback::FrameDeliveryKind::Late,
+                    ),
+                    observed,
+                );
+            }
+        }
+
+        fn now(&self) -> Instant {
+            self.state.playback_observation_instant_anchor
+        }
+
+        fn attempt(&self, offset: i64) -> PreviewCpuFallbackAttempt {
+            let mut job = self.current.clone();
+            job.intent.frame += offset;
+            job
+        }
+
+        fn observe(&self, offset: i64, periods: u64) {
+            self.runtime
+                .observe_cpu_playback_cost(&self.attempt(offset), self.period * periods);
+        }
+
+        fn hold(&self, offset: i64) {
+            self.runtime.cpu_fallback_in_flight.replace(Some(PreviewCpuFallbackPending {
+                attempt: self.attempt(offset),
+                cancellation: mondrian_core::ExecutionCancellationToken::new(),
+                deferred_stop: None,
+                completion: None,
+            }));
+        }
+
+        fn hint(&self) -> Option<CpuLookahead> {
+            self.runtime
+                .window_cpu_lookahead(&self.state.preview_execution_snapshot(self.now()))
+        }
+    }
+
+    #[test]
+    fn first_demand_expiry_can_start_one_bounded_preparation_without_delivering() {
+        use crate::app::preview_cpu_fallback_task::PreviewCpuFallbackStopped;
+        use mondrian_effects::EffectProcessorStopReason::{DeadlineExpired, FrameReplaced};
+
+        let mut play = Playback::new();
+        play.state.advance_playback_clock(std::time::Duration::from_millis(40));
+        let request = play.state.preview_frame_execution_request(play.now());
+        let ordinary = play.state.preview_frame_execution_request(play.now());
+        let request = request.with_advancing_window_clock();
+        let snapshot = request.snapshot();
+        let intent = snapshot.transport().playback_intent();
+        let demand = play.state.pending_playback_frame_demand_identity().unwrap();
+        let rt = &play.runtime;
+        let mut job = play.current.clone();
+        job.intent = intent;
+        job.speculative = false;
+        let expire = |reason, demand_identity, elapsed| {
+            play.hold(0);
+            rt.cpu_fallback_in_flight.borrow_mut().as_mut().unwrap().attempt = job.clone();
+            let notice = PreviewCpuFallbackStopped {
+                generation: job.generation,
+                epoch: job.epoch,
+                output_key: job.output_key.clone(),
+                attempt: Some(job.clone()),
+                elapsed: std::time::Duration::from_micros(elapsed),
+                delivery_deadline: None,
+                demand_identity,
+                reason,
+            };
+            rt.observe_cpu_fallback_stopped(Box::new(notice), play.now())
+        };
+        let mut prior = job.clone();
+        prior.intent.epoch = AppState::new().playback_engine.snapshot().epoch;
+        assert_ne!(prior.intent.epoch, intent.epoch);
+        let period = play.period;
+        rt.observe_cpu_playback_cost(&prior, 3 * period);
+        expire(FrameReplaced, Some(demand), 8 * period);
+        assert_eq!(play.hint(), None);
+        let mut stale = demand;
+        stale.target_frame -= 1;
+        expire(DeadlineExpired, Some(stale), 8 * period);
+        assert_eq!(play.hint(), None);
+        for (elapsed, lead) in [
+            (2 * period, None),
+            (2 * period + 1, Some(4)),
+            (4 * period, Some(4)),
+            (4 * period + 1, Some(5)),
+            (8 * period, Some(6)),
+        ] {
+            rt.observe_cpu_playback_cost(&prior, 3 * period);
+            let result = expire(DeadlineExpired, Some(demand), elapsed);
+            assert_eq!(result.frame_delivery_candidates.len(), 1);
+            assert_eq!(play.hint(), lead.map(CpuLookahead::Prefer));
+            assert!(!rt.defer_window_cpu_start(snapshot, &job.semantic_key));
+        }
+        let offset = intent.frame - play.current.intent.frame;
+        play.hold(offset + 6);
+        assert_eq!(play.hint(), Some(CpuLookahead::Retain(6)));
+        assert!(rt.defer_window_cpu_start(snapshot, &job.semantic_key));
+        assert!(!rt.defer_window_cpu_start(ordinary.snapshot(), &job.semantic_key));
+        assert_eq!(
+            play.state.pending_playback_frame_demand_identity(),
+            Some(demand)
+        );
+        rt.cpu_fallback_in_flight.borrow_mut().take();
+        play.observe(offset + 6, 1);
+        assert_eq!(play.hint(), None);
+    }
+
+    #[test]
+    fn priming_keeps_the_completed_successor_only_if_both_working_jobs_were_slow() {
+        let mut state = state_with_solid_color_clip(Color::from_hex(0x244C7A));
+        state.play().unwrap();
+        assert!(!state.observe_viewer_frame_delivery(mondrian_playback::FrameDeliveryKind::Ready));
+        let play = Playback::from_state(state);
+        let request = play.state.preview_frame_execution_request(play.now());
+        assert!(request.snapshot().transport().is_priming());
+        let runtime = &play.runtime;
+        play.observe(0, 4);
+        play.observe(1, 4);
+        assert_eq!(play.hint(), None);
+        play.hold(1);
+        assert_eq!(play.hint(), None);
+        {
+            let mut slot = runtime.cpu_fallback_in_flight.borrow_mut();
+            slot.as_mut().unwrap().completion = Some(PreviewCpuFallbackCompletion::WorkingGpu {
+                _resource: runtime
+                    .frame_store
+                    .borrow_mut()
+                    .reserve_working_result(16)
+                    .unwrap()
+                    .finish(16)
+                    .unwrap(),
+                native_frames: None,
+            });
+        }
+        assert_eq!(play.hint(), Some(CpuLookahead::Prefer(1)));
+        assert!(!runtime.can_stage_completed_successor(request.snapshot()));
+        assert!(!runtime.defer_window_cpu_start(
+            request.with_advancing_window_clock().snapshot(),
+            &play.current.semantic_key,
+        ));
+        let boundary = play.period * 3 - play.period / 2;
+        play.observe(0, 4);
+        runtime.observe_cpu_playback_cost(&play.attempt(1), boundary);
+        assert_eq!(play.hint(), None);
+        play.observe(0, 4);
+        runtime.observe_cpu_playback_cost(&play.attempt(1), boundary + 1);
+        assert_eq!(play.hint(), Some(CpuLookahead::Prefer(1)));
+        play.observe(0, 2);
+        play.observe(1, 4);
+        assert_eq!(play.hint(), None);
+        play.observe(0, 4);
+        play.observe(1, 4);
+        assert_eq!(play.hint(), Some(CpuLookahead::Prefer(1)));
+        {
+            let mut slot = runtime.cpu_fallback_in_flight.borrow_mut();
+            let pending = slot.as_mut().unwrap();
+            pending.attempt.intent.quality_revision += 1;
+            assert!(!pending.cancellation.is_canceled());
+        }
+        assert_eq!(play.hint(), None);
+    }
+
+    #[test]
+    fn recovery_uses_only_a_current_expiry_after_the_prior_working_sample_ages_out() {
+        use crate::app::preview_cpu_fallback_task::PreviewCpuFallbackStopped;
+        use mondrian_effects::EffectProcessorStopReason::{
+            Canceled, DeadlineExpired, FrameReplaced,
+        };
+
+        let mut play = Playback::new();
+        play.enter_recovery();
+        play.state.advance_playback_clock(std::time::Duration::from_millis(40));
+        let runtime = &play.runtime;
+        let request = play
+            .state
+            .preview_frame_execution_request(play.now())
+            .with_advancing_window_clock();
+        let snapshot = request.snapshot();
+        let transport = snapshot.transport();
+        assert!(transport.recovering_forward());
+        let intent = transport.playback_intent();
+        let demand = play.state.pending_playback_frame_demand_identity().unwrap();
+        assert_eq!(demand.target_frame, intent.frame);
+        assert!(intent.quality_revision > play.current.intent.quality_revision);
+        let (width, height) = preview_dimensions_for_snapshot(
+            snapshot,
+            play.state.active_sequence().unwrap(),
+            runtime.raster_requirement.get(),
+        );
+        let key = PreviewOutputKey { width, height, ..play.current.semantic_key.clone() };
+        let attempt = PreviewCpuFallbackAttempt {
+            intent,
+            speculative: false,
+            semantic_key: key.clone(),
+            output_key: key.clone(),
+            ..play.current.clone()
+        };
+        let stop = |job: &PreviewCpuFallbackAttempt, reason, demand_identity, delivery_deadline| {
+            play.hold(0);
+            runtime.cpu_fallback_in_flight.borrow_mut().as_mut().unwrap().attempt = job.clone();
+            let receipt = PreviewCpuFallbackStopped {
+                generation: job.generation,
+                epoch: job.epoch,
+                output_key: job.output_key.clone(),
+                attempt: Some(job.clone()),
+                elapsed: std::time::Duration::from_micros(3 * play.period),
+                delivery_deadline,
+                demand_identity,
+                reason,
+            };
+            runtime.observe_cpu_fallback_stopped(Box::new(receipt), play.now())
+        };
+        // No prior working result, no permission to change recovery order.
+        stop(&attempt, DeadlineExpired, Some(demand), None);
+        assert_eq!(play.hint(), None);
+        let mut prior = play.current.clone();
+        prior.intent.frame = intent.frame - 19;
+        runtime.observe_cpu_playback_cost(&prior, play.period);
+        assert_eq!(play.hint(), None);
+        for reason in [Canceled, FrameReplaced] {
+            stop(&attempt, reason, Some(demand), None);
+            assert_eq!(play.hint(), None);
+        }
+        stop(&attempt, DeadlineExpired, None, None);
+        assert_eq!(play.hint(), None);
+        let mut other = attempt.clone();
+        other.semantic_key.width += 1;
+        other.output_key = other.semantic_key.clone();
+        stop(&other, DeadlineExpired, Some(demand), None);
+        assert_eq!(play.hint(), None);
+        let grace = play.now() + std::time::Duration::from_millis(2);
+        let outcome = stop(&attempt, DeadlineExpired, Some(demand), Some(grace));
+        assert!(outcome.frame_delivery_candidates.is_empty());
+        assert_eq!(play.hint(), None);
+        let ended = runtime
+            .poll_deferred_cpu_stop(|| grace + std::time::Duration::from_micros(1))
+            .unwrap();
+        assert_eq!(ended.frame_delivery_candidates.len(), 1);
+        assert_eq!(play.hint(), Some(CpuLookahead::Prefer(4)));
+        assert!(!runtime.defer_window_cpu_start(snapshot, &key));
+        assert_eq!(
+            play.state.pending_playback_frame_demand_identity(),
+            Some(demand)
+        );
+        let mut previous = attempt.clone();
+        previous.intent.frame -= 1;
+        runtime.observe_cpu_playback_cost(&previous, play.period);
+        assert_eq!(play.hint(), None);
+
+        // Completing a working image does not end transport recovery. A
+        // subsequent current deadline can interrupt that same run again.
+        let mut stale = demand;
+        stale.target_frame -= 1;
+        stop(&attempt, FrameReplaced, Some(demand), None);
+        assert_eq!(play.hint(), None);
+        stop(&attempt, DeadlineExpired, Some(stale), None);
+        assert_eq!(play.hint(), None);
+        stop(&attempt, DeadlineExpired, Some(demand), None);
+        assert_eq!(play.hint(), Some(CpuLookahead::Prefer(4)));
+        runtime.observe_cpu_playback_cost(&attempt, play.period);
+        assert_eq!(play.hint(), None);
+    }
+
+    #[test]
+    fn recovery_prefers_one_new_quality_frame_only_after_recent_working_cpu_output() {
+        let mut play = Playback::new();
+        let prior = play.current.clone();
+        play.enter_recovery();
+        let state = &play.state;
+        let runtime = &play.runtime;
+        let current = state.preview_frame_execution_request(play.now());
+        let ordinary = state.preview_frame_execution_request(play.now());
+        let window = current.with_advancing_window_clock();
+        let snapshot = window.snapshot();
+        let demand = snapshot.transport().demand();
+        let intent = snapshot.transport().playback_intent();
+        assert!(snapshot.transport().recovering_forward());
+        assert_ne!(intent.quality_revision, prior.intent.quality_revision);
+        assert_eq!(intent.epoch, prior.intent.epoch);
+        let sequence = state.active_sequence().unwrap();
+        let (width, height) =
+            preview_dimensions_for_snapshot(snapshot, sequence, runtime.raster_requirement.get());
+        let key = PreviewOutputKey { width, height, ..prior.semantic_key.clone() };
+        let observe = |attempt: &PreviewCpuFallbackAttempt| {
+            runtime.observe_cpu_playback_cost(attempt, play.period);
+        };
+        // An untouched GPU-only graph, an expired observation and another
+        // epoch must all keep their original recovery order.
+        assert_eq!(play.hint(), None);
+        let mut other = prior.clone();
+        other.intent.frame = intent.frame - 19;
+        observe(&other);
+        assert_eq!(play.hint(), None);
+        let mut other = prior.clone();
+        other.intent.epoch = AppState::new().playback_engine.snapshot().epoch;
+        assert_ne!(other.intent.epoch, intent.epoch);
+        observe(&other);
+        assert_eq!(play.hint(), None);
+        observe(&prior);
+        assert_eq!(play.hint(), Some(CpuLookahead::Prefer(4)));
+        assert!(!runtime.defer_window_cpu_start(snapshot, &key));
+        play.hold(1);
+        // An old owner is not protected, even when its coordinate is ahead.
+        {
+            let mut slot = runtime.cpu_fallback_in_flight.borrow_mut();
+            slot.as_mut().unwrap().attempt.intent.frame = intent.frame + 1;
+        }
+        assert!(!runtime.defer_window_cpu_start(snapshot, &key));
+        let mut first = prior.clone();
+        first.intent = PreviewPlaybackIntent { frame: intent.frame + 1, ..intent };
+        first.semantic_key = key.clone();
+        first.output_key = key.clone();
+        first.generation = runtime.execution.borrow().generation();
+        {
+            let mut slot = runtime.cpu_fallback_in_flight.borrow_mut();
+            slot.as_mut().unwrap().attempt = first.clone();
+        }
+        assert_eq!(play.hint(), Some(CpuLookahead::Retain(1)));
+        assert!(runtime.defer_window_cpu_start(snapshot, &key));
+        assert!(!runtime.defer_window_cpu_start(ordinary.snapshot(), &key));
+        let different = PreviewOutputKey { width: width + 1, ..key.clone() };
+        assert!(!runtime.defer_window_cpu_start(snapshot, &different));
+        // Success ends bootstrap. New requests follow ordinary scheduling,
+        // except while that exact completed picture awaits collection.
+        observe(&first);
+        assert_eq!(play.hint(), None);
+        {
+            let mut slot = runtime.cpu_fallback_in_flight.borrow_mut();
+            slot.as_mut().unwrap().completion = Some(PreviewCpuFallbackCompletion::WorkingGpu {
+                _resource: runtime
+                    .frame_store
+                    .borrow_mut()
+                    .reserve_working_result(16)
+                    .unwrap()
+                    .finish(16)
+                    .unwrap(),
+                native_frames: None,
+            });
+        }
+        assert_eq!(play.hint(), Some(CpuLookahead::Retain(1)));
+        assert!(runtime.defer_window_cpu_start(snapshot, &key));
+        first.intent.frame += 1;
+        observe(&first);
+        assert_eq!(play.hint(), None);
+        assert!(!runtime.defer_window_cpu_start(snapshot, &key));
+        runtime.cpu_fallback_in_flight.borrow_mut().take();
+        assert_eq!(play.hint(), None);
+        assert_eq!(
+            state.preview_execution_snapshot(play.now()).transport().demand(),
+            demand
+        );
+        assert_eq!(state.current_frame(), intent.frame);
+    }
+
+    #[test]
+    fn window_cpu_lookahead_keeps_an_early_result_only_in_its_own_playback_run() {
+        let play = Playback::new();
+        let runtime = &play.runtime;
+        let key = &play.current.semantic_key;
+        let ordinary = play.state.preview_frame_execution_request(play.now());
+        let window = play
+            .state
+            .preview_frame_execution_request(play.now())
+            .with_advancing_window_clock();
+        let snapshot = window.snapshot();
+        play.observe(-1, 2);
+        assert_eq!(runtime.window_cpu_lookahead(snapshot), None);
+        play.observe(0, 2);
+        assert_eq!(
+            runtime.window_cpu_lookahead(snapshot),
+            Some(CpuLookahead::Prefer(3))
+        );
+        assert!(!runtime.defer_window_cpu_start(snapshot, key));
+        let future = play.attempt(3);
+        play.hold(3);
+        assert_eq!(
+            runtime.window_cpu_lookahead(snapshot),
+            Some(CpuLookahead::Retain(3))
+        );
+        // An early completion updates the last observed coordinate before the
+        // clock reaches it. That slight lead does not indicate a reverse seek.
+        runtime.observe_cpu_playback_cost(&future, play.period * 3);
+        assert!(runtime.defer_window_cpu_start(snapshot, key));
+        assert!(!runtime.defer_window_cpu_start(ordinary.snapshot(), key));
+        let resized = PreviewOutputKey { width: key.width / 2, ..key.clone() };
+        assert!(!runtime.defer_window_cpu_start(snapshot, &resized));
+        {
+            let mut slot = runtime.cpu_fallback_in_flight.borrow_mut();
+            let pending = slot.as_mut().unwrap();
+            pending.attempt.intent.quality_revision += 1;
+            assert!(!pending.cancellation.is_canceled());
+        }
+        assert!(!runtime.defer_window_cpu_start(snapshot, key));
+        let adjacent = play.state.preview_successor_execution_request(play.now()).unwrap();
+        play.hold(1);
+        assert!(!runtime.can_stage_completed_successor(snapshot));
+        {
+            let mut slot = runtime.cpu_fallback_in_flight.borrow_mut();
+            let pending = slot.as_mut().unwrap();
+            pending.completion = Some(PreviewCpuFallbackCompletion::WorkingGpu {
+                _resource: runtime
+                    .frame_store
+                    .borrow_mut()
+                    .reserve_working_result(16)
+                    .unwrap()
+                    .finish(16)
+                    .unwrap(),
+                native_frames: None,
+            });
+        }
+        assert_eq!(
+            runtime.window_cpu_lookahead(snapshot),
+            Some(CpuLookahead::Retain(1))
+        );
+        assert!(runtime.can_stage_completed_successor(snapshot));
+        assert!(!runtime.can_stage_completed_successor(adjacent.snapshot()));
+        // The very same completed slot loses priority once its target is
+        // current and there is no open demand on that coordinate.
+        assert_eq!(
+            runtime.window_cpu_lookahead(adjacent.snapshot()),
+            Some(CpuLookahead::Prefer(4))
+        );
+        runtime.cpu_fallback_in_flight.borrow_mut().take();
+        assert_eq!(
+            runtime.window_cpu_lookahead(snapshot),
+            Some(CpuLookahead::Prefer(4))
+        );
+        play.observe(4, 1);
+        assert_eq!(runtime.window_cpu_lookahead(snapshot), None);
+
+        play.observe(5, 2);
+        play.observe(6, 2);
+        assert_eq!(play.hint(), Some(CpuLookahead::Prefer(3)));
+        runtime.invalidate_preview_generation();
+        assert_eq!(play.hint(), None);
+        assert_eq!(play.state.current_frame(), play.current.intent.frame);
+    }
+
+    #[test]
+    fn window_cpu_lookahead_uses_two_recent_measurements_in_the_same_scope() {
+        let play = Playback::new();
+        let runtime = &play.runtime;
+        let state = &play.state;
+        let sequence = state.active_sequence().unwrap();
+        let horizon = media_preview_forward_prefetch_window_frames(sequence.settings.frame_rate)
+            .unwrap()
+            .clamp(4, 6);
+        // One spike stays within the ordinary horizon.
+        play.observe(-1, 2);
+        play.observe(0, 7);
+        assert_eq!(play.hint(), Some(CpuLookahead::Prefer(4)));
+        play.observe(1, 7);
+        assert_eq!(play.hint(), Some(CpuLookahead::Prefer(horizon)));
+        play.hold(horizon as i64);
+        assert_eq!(play.hint(), Some(CpuLookahead::Retain(horizon)));
+        runtime.cpu_fallback_in_flight.borrow_mut().take();
+
+        // Raster-only work cannot override a working-frame measurement.
+        let mut raster = play.attempt(2);
+        raster.target = PreviewCpuOutputTarget::Raster;
+        runtime.observe_cpu_playback_cost(&raster, play.period);
+        assert_eq!(play.hint(), Some(CpuLookahead::Prefer(horizon)));
+        let mut resized = play.attempt(3);
+        resized.semantic_key.width /= 2;
+        resized.output_key = resized.semantic_key.clone();
+        runtime.observe_cpu_playback_cost(&resized, play.period * 3);
+        assert_eq!(play.hint(), None);
+        play.observe(4, 3);
+        assert_eq!(play.hint(), None);
+        play.observe(5, 3);
+        assert_eq!(play.hint(), Some(CpuLookahead::Prefer(4)));
+        let mut rotated = play.attempt(6);
+        rotated.intent.quality_revision += 1;
+        runtime.observe_cpu_playback_cost(&rotated, play.period * 3);
+        assert_eq!(play.hint(), None);
+    }
+
+    #[test]
+    fn window_cpu_lookahead_defers_only_competing_work_within_a_bounded_horizon() {
+        let play = Playback::new();
+        let state = &play.state;
+        let runtime = &play.runtime;
+        let now = play.now();
+        let key = &play.current.semantic_key;
+        let ordinary = state.preview_frame_execution_request(now);
+        let window = state.preview_frame_execution_request(now).with_advancing_window_clock();
+        let next = state
+            .preview_successor_execution_request(now)
+            .unwrap()
+            .with_advancing_window_clock();
+        let resized = PreviewOutputKey { width: key.width / 2, ..key.clone() };
+        play.observe(-2, 3);
+        play.observe(-1, 3);
+        assert!(runtime.defer_window_cpu_start(window.snapshot(), key));
+        assert!(!runtime.defer_window_cpu_start(ordinary.snapshot(), key));
+        assert!(!runtime.defer_window_cpu_start(window.snapshot(), &resized));
+        assert!(!runtime.defer_window_cpu_start(next.snapshot(), key));
+        let remote = state.preview_lookahead_execution_request(now, 18).unwrap();
+        assert_eq!(runtime.window_cpu_lookahead(remote.snapshot()), None);
+        assert!(runtime.defer_window_cpu_start(window.snapshot(), key));
+
+        // Repeating the same coordinate cannot establish two samples.
+        play.observe(-1, 3);
+        assert_eq!(play.hint(), None);
+        assert!(!runtime.defer_window_cpu_start(window.snapshot(), key));
+    }
+
+    #[test]
+    fn window_cpu_lookahead_recovers_after_a_staging_gap() {
+        let play = Playback::new();
+        let future = |n| play.state.preview_lookahead_execution_request(play.now(), n).unwrap();
+        play.observe(-4, 3);
+        play.observe(-3, 3);
+        assert_eq!(
+            play.runtime.window_cpu_lookahead(future(10).snapshot()),
+            Some(CpuLookahead::Prefer(4))
+        );
+        assert_eq!(
+            play.runtime.window_cpu_lookahead(future(16).snapshot()),
+            None
+        );
+        let successor = play
+            .state
+            .preview_successor_execution_request(play.now())
+            .unwrap()
+            .with_advancing_window_clock();
+        play.observe(3, 3);
+        assert!(play
+            .runtime
+            .defer_window_cpu_start(successor.snapshot(), &play.current.semantic_key));
+        play.observe(4, 1);
+        assert!(!play
+            .runtime
+            .defer_window_cpu_start(successor.snapshot(), &play.current.semantic_key));
+    }
+
+    #[test]
+    fn window_cpu_lookahead_uses_expiry_only_as_a_cost_lower_bound() {
+        use crate::app::preview_cpu_fallback_task::PreviewCpuFallbackStopped;
+        use mondrian_effects::EffectProcessorStopReason::{
+            Canceled, DeadlineExpired, FrameReplaced,
+        };
+
+        for reason in [DeadlineExpired, Canceled, FrameReplaced] {
+            let play = Playback::new();
+            let runtime = &play.runtime;
+            play.observe(-1, 3);
+            assert!(!runtime.awaiting_first_cpu_successor(&play.attempt(1)));
+            assert!(runtime.awaiting_first_cpu_successor(&play.current));
+            let mut other = play.current.clone();
+            other.intent.quality_revision += 1;
+            assert!(!runtime.awaiting_first_cpu_successor(&other));
+
+            play.hold(0);
+            let stop = PreviewCpuFallbackStopped {
+                generation: play.current.generation,
+                epoch: play.current.epoch,
+                output_key: play.current.output_key.clone(),
+                attempt: Some(play.current.clone()),
+                elapsed: std::time::Duration::from_micros(3 * play.period),
+                delivery_deadline: None,
+                demand_identity: None,
+                reason,
+            };
+            let outcome = runtime.observe_cpu_fallback_stopped(Box::new(stop), play.now());
+            assert!(outcome.frame_delivery_candidates.is_empty());
+            let expected = (reason == DeadlineExpired).then_some(CpuLookahead::Prefer(4));
+            assert_eq!(play.hint(), expected);
+            assert!(!runtime.awaiting_first_cpu_successor(&play.attempt(1)));
+        }
+    }
+
+    #[test]
+    fn window_cpu_lookahead_leaves_the_final_still_to_its_own_demand() {
+        let play = Playback::new();
+        let state = &play.state;
+        let now = play.now();
+        let runtime = &play.runtime;
+        let key = &play.current.semantic_key;
+        let snapshot = state.preview_execution_snapshot(now);
+        let last =
+            snapshot.authoring().unwrap().last_content_frame().unwrap() - play.current.intent.frame;
+        let future = |before_end: i64| {
+            state
+                .preview_lookahead_execution_request(
+                    now,
+                    usize::try_from(last - before_end).unwrap(),
+                )
+                .unwrap()
+        };
+        play.observe(last - 4, 3);
+        play.observe(last - 3, 3);
+        assert_eq!(
+            runtime.window_cpu_lookahead(future(4).snapshot()),
+            Some(CpuLookahead::Prefer(3))
+        );
+        assert_eq!(
+            runtime.window_cpu_lookahead(future(3).snapshot()),
+            Some(CpuLookahead::WaitForEnd)
+        );
+        let tail = future(1);
+        assert_eq!(
+            runtime.window_cpu_lookahead(tail.snapshot()),
+            Some(CpuLookahead::WaitForEnd)
+        );
+        assert!(!runtime.defer_window_cpu_start(tail.snapshot(), key));
+        let advancing = tail.with_advancing_window_clock();
+        assert!(runtime.defer_window_cpu_start(advancing.snapshot(), key));
+        play.hold(last);
+        assert_eq!(
+            runtime.window_cpu_lookahead(advancing.snapshot()),
+            Some(CpuLookahead::Retain(1))
+        );
+    }
+}
+
+#[test]
 fn overtaken_successor_cannot_start_cpu_work_before_the_next_clock_observation() {
     let mut state = state_with_solid_color_clip(Color::from_hex(0x244C7A));
     crate::app::playback::tests::play_ready(&mut state);
@@ -20951,6 +21676,113 @@ fn native_temporal_reuse_retains_one_allocation_and_exact_request_identity() {
     drop(reused);
     drop(protected);
     assert_eq!(store.diagnostics().media_aggregate_resource_units, 0);
+}
+
+#[test]
+fn later_decode_must_confirm_the_same_cpu_input_before_sharing_its_conversion() {
+    use crate::app::preview_media_task::MediaPreviewDecodedFrameEvidence;
+
+    let key = test_media_key(0);
+    let picture = |red: f32, alpha: f32, space, revision| {
+        let source = mondrian_renderer::CpuEncodedFloatColorFrame::source_flat_rgba_f32(
+            1,
+            1,
+            ColorSpace::Rec709,
+            vec![red, 0.25, 1.2, alpha],
+        );
+        let transform =
+            RenderInputTransform::to_working(space, false, ColorEngine::mondrian_standard());
+        MediaPreviewFrame::from_source(
+            MediaPreviewGpuSourceFrame::new(source, transform),
+            Resolution { width: 1, height: 1 },
+            test_preview_semantic_identity(revision),
+            mondrian_playback::FramePresentationQuality::Ready,
+            PreviewDecodeExecutionSummary::from_path(PreviewDecodeExecutionPath::SoftwareCpu),
+        )
+    };
+    let space = WorkingColorSpace::LinearRec709;
+    let source = picture(0.0, 1.0, space, 81);
+    let mut diagnostics = test_preview_decode_diagnostics(
+        PreviewDecodeAccessMode::PlaybackCursor,
+        PreviewHardwareDecodeDecision::CpuRgbaNotRequested,
+        PreviewHardwareDecodeBlocker::None,
+    );
+    diagnostics.requested_pts = Some(0);
+    diagnostics.selected_pts = Some(0);
+    diagnostics.selected_duration_pts = Some(1001);
+    diagnostics.selection_clock = mondrian_media::PreviewDecodeSelectionClock::new(1, 24000, 0, 1);
+    let evidence = MediaPreviewDecodedFrameEvidence::CpuRgbaF32 {
+        width: 1,
+        height: 1,
+        color_contract: mondrian_media::DecodedRgbaFrameContract {
+            source: key.decode.source_color(),
+            encoding: mondrian_media::DecodedRgbaEncoding::SourceEncodedRgb,
+            alpha_mode: mondrian_media::DecodedRgbaAlphaMode::Straight,
+            applied_matrix: mondrian_media::DecodedVideoMatrix::Bt709,
+            applied_range: DecodedVideoRange::Limited,
+        },
+        selected_pts: diagnostics.selected_pts,
+        surface_format: diagnostics.decoded_surface_format,
+        sampling: diagnostics.decoded_video_sampling,
+        execution: PreviewDecodeExecutionPath::SoftwareCpu,
+    };
+    let mut store = test_cpu_frame_store(8, 1024, 8);
+    let middle = test_media_key_with_source_time(
+        key.clone(),
+        mondrian_core::TimelineTime::new(1, 48).unwrap(),
+    );
+    diagnostics.selected_temporal_extent_source = PreviewTemporalExtentSource::FrameDuration;
+    assert!(admit_test_media_frame(
+        &mut store,
+        key.clone(),
+        source.with_decoded_picture(evidence, &diagnostics),
+        MediaPreviewRequestPriority::Prefetch,
+    ));
+    let original = store.media_frame(&key).unwrap();
+    assert!(store.media_frame(&middle).is_none());
+    diagnostics.requested_pts = Some(500);
+    diagnostics.selected_temporal_extent_source = PreviewTemporalExtentSource::SuccessorBoundary;
+    let later = picture(0.0, 1.0, space, 82);
+    assert!(admit_test_media_frame(
+        &mut store,
+        middle.clone(),
+        later.with_decoded_picture(evidence, &diagnostics),
+        MediaPreviewRequestPriority::Prefetch,
+    ));
+    let decoded = store.media_frame(&middle).unwrap();
+    assert!(decoded.confirms_resolved_input(&original));
+    assert!(!original.covers_decoded_key(&middle));
+    assert!(!original.confirms_resolved_input(&decoded));
+    assert!(!decoded.clone().with_source_key(key.clone()).confirms_resolved_input(&original));
+    assert!(!decoded.clone().into_unbound_store_payload().confirms_resolved_input(&original));
+    assert!(!decoded.confirms_resolved_input(&original.clone().into_unbound_store_payload()));
+    assert!(!decoded.clone().with_cross_call_reuse(false).confirms_resolved_input(&original));
+    assert!(!decoded.confirms_resolved_input(&original.clone().with_cross_call_reuse(false)));
+    diagnostics.selected_temporal_extent_source = PreviewTemporalExtentSource::FrameDuration;
+    assert!(!decoded
+        .clone()
+        .with_decoded_picture(evidence, &diagnostics)
+        .confirms_resolved_input(&original));
+    let mut changed = key.clone();
+    changed.asset_id = AssetId::new();
+    assert!(!decoded.confirms_resolved_input(&original.clone().with_source_key(changed)));
+    diagnostics.requested_pts = Some(0);
+    // The same PTS and video metadata cannot override a pixel or
+    // color-transform change. Compare signed zeros bitwise as well.
+    for other in [
+        picture(-0.0, 1.0, space, 83),
+        picture(0.0, 0.5, space, 84),
+        picture(0.0, 1.0, WorkingColorSpace::LinearRec2020, 85),
+    ] {
+        let mut different = test_cpu_frame_store(8, 1024, 8);
+        assert!(admit_test_media_frame(
+            &mut different,
+            key.clone(),
+            other.with_decoded_picture(evidence, &diagnostics),
+            MediaPreviewRequestPriority::Prefetch,
+        ));
+        assert!(!decoded.confirms_resolved_input(&different.media_frame(&key).unwrap()));
+    }
 }
 
 #[test]

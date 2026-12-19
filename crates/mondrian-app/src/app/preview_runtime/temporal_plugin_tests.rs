@@ -48,6 +48,7 @@ fn cpu_deadline_terminal_keeps_original_demand_and_never_poisons_frame_failure_m
         speculative: false,
     };
     let stopped = || PreviewCpuFallbackStopped {
+        elapsed: std::time::Duration::ZERO,
         delivery_deadline: None,
         attempt: Some(attempt.clone()),
         generation,

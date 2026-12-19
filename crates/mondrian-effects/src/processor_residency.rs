@@ -1807,6 +1807,13 @@ pub trait EffectFloatProcessorInstance: std::any::Any + std::fmt::Debug + Send {
         false
     }
 
+    /// Whether this idle instance may be destroyed concurrently with preparation
+    /// of its replacement at a different Viewer raster size. Requires a completed
+    /// action, no outstanding leases or interactive work, and safe off-thread drop.
+    fn allows_resize_retirement(&self) -> bool {
+        false
+    }
+
     /// Extra invocation backing still owned by a stopped processor that can
     /// settle on the bank's retirement worker. The static working charge is
     /// tracked separately by the bank. None keeps synchronous destruction.
@@ -2431,6 +2438,22 @@ enum ResourceRenderMode {
 }
 
 impl ResourceKey {
+    fn is_cpu_image_growth_of(&self, old: &Self) -> bool {
+        if self.mode != ResourceRenderMode::Independent
+            || !self.independent_image_owner
+            || self.preparation_device.is_some()
+            || self.request.width < old.request.width
+            || self.request.height < old.request.height
+            || self == old
+        {
+            return false;
+        }
+        let mut resized = old.clone();
+        resized.request.width = self.request.width;
+        resized.request.height = self.request.height;
+        *self == resized
+    }
+
     fn retains_on_stop(
         &self,
         stop: Option<EffectProcessorStopReason>,
@@ -2622,6 +2645,27 @@ impl FloatProcessorResidency {
             .saturating_add(
                 self.sequential.as_ref().map_or(0, EffectSequentialRender::retained_image_bytes),
             )
+    }
+
+    fn has_resize_headroom(
+        &self,
+        storage: EffectFloatProcessorStorage,
+        (max_instances, max_bytes): (usize, usize),
+        available_working_bytes: usize,
+    ) -> bool {
+        // Count the old owner until destruction completes. Do not displace a
+        // sibling or depend on reclaiming its backing to prepare the replacement.
+        let (instances, bytes) = self.counts();
+        let feedback = crate::EFFECT_PROCESSOR_FEEDBACK_SLOTS
+            * std::mem::size_of::<crate::EffectProcessorFeedbackReceipt>();
+        instances == 1
+            && max_instances >= 2
+            && bytes.checked_add(storage.retained_bytes()).is_some_and(|n| n <= max_bytes)
+            && self
+                .resident_bytes()
+                .checked_add(storage.active_peak_bytes())
+                .and_then(|n| n.checked_add(feedback))
+                .is_some_and(|n| n <= available_working_bytes)
     }
 
     fn retire_completed_sequence(
@@ -3571,8 +3615,27 @@ impl FloatProcessorResidency {
                 && self.entries[index].0.scope() == key.scope()
                 && self.entries[index].0 != key
             {
-                if let Some((_, bytes, _)) = self.entries.remove(index) {
+                // Preparing a larger Viewer image may overlap destruction of a
+                // lone, quiescent owner. When reducing resolution under load,
+                // reclaim the larger owner first, as for other binding changes.
+                let defer = control.owns_native_viewer_actions()
+                    && !control.is_processor_input_call()
+                    && self.sequential.is_none()
+                    && key.is_cpu_image_growth_of(&self.entries[index].0)
+                    && factory.permits_independent_cpu_owners()
+                    && self.entries[index].2.allows_resize_retirement()
+                    && image_storage.is_some_and(|storage| {
+                        self.has_resize_headroom(
+                            storage,
+                            (max_instances, max_bytes),
+                            available_working_bytes,
+                        )
+                    });
+                if let Some((_, bytes, instance)) = self.entries.remove(index) {
                     self.bytes -= bytes;
+                    if defer {
+                        self.retire_on_worker(instance, bytes, max_instances, max_bytes, false);
+                    }
                 }
             } else {
                 index += 1;
@@ -4317,6 +4380,37 @@ mod tests {
     }
 
     #[test]
+    fn only_raster_growth_can_overlap_independent_image_retirement() {
+        let original = ResourceKey {
+            request: resource_request(&coverage_frame(1, 1, vec![[0.0; 4]])),
+            revision: 2,
+            mode: ResourceRenderMode::Independent,
+            parallelism: NonZeroUsize::MIN,
+            independent_image_owner: true,
+            preparation_device: None,
+        };
+        let mut changed = original.clone();
+        assert!(!changed.is_cpu_image_growth_of(&original));
+        changed.request.width = 2;
+        assert!(changed.is_cpu_image_growth_of(&original));
+        assert!(!original.is_cpu_image_growth_of(&changed));
+        let mut taller = original.clone();
+        taller.request.height = 2;
+        assert!(!taller.is_cpu_image_growth_of(&changed));
+        assert!(!changed.is_cpu_image_growth_of(&taller));
+        changed.request.height = 2;
+        assert!(changed.is_cpu_image_growth_of(&original));
+        changed.revision += 1;
+        assert!(!changed.is_cpu_image_growth_of(&original));
+        changed.revision = original.revision;
+        changed.independent_image_owner = false;
+        assert!(!changed.is_cpu_image_growth_of(&original));
+        changed.independent_image_owner = true;
+        changed.mode = ResourceRenderMode::Ordered(EffectSequentialRenderScope::ROOT);
+        assert!(!changed.is_cpu_image_growth_of(&original));
+    }
+
+    #[test]
     fn retired_processor_is_charged_until_owner_destruction_finishes() {
         assert_retirement_charge(false);
         assert_retirement_charge(true);
@@ -4379,6 +4473,15 @@ mod tests {
         assert_ne!(worker, caller);
         assert_eq!(settled_expiry, expired);
         assert_eq!(bank.counts(), (1, bytes));
+        let storage = EffectFloatProcessorStorage::new(bytes, bytes / 2).unwrap();
+        let retained = bytes + storage.retained_bytes();
+        let working = bytes * 2
+            + crate::EFFECT_PROCESSOR_FEEDBACK_SLOTS
+                * std::mem::size_of::<crate::EffectProcessorFeedbackReceipt>();
+        assert!(bank.has_resize_headroom(storage, (2, retained), working));
+        assert!(!bank.has_resize_headroom(storage, (1, retained), working));
+        assert!(!bank.has_resize_headroom(storage, (2, retained - 1), working));
+        assert!(!bank.has_resize_headroom(storage, (2, retained), working - 1));
         assert_eq!(bank.admit_working(bytes * 2, bytes), Ok(bytes * 2));
         if expired {
             assert!(bank.admit_working(bytes, bytes).is_err());

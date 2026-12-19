@@ -14,7 +14,6 @@ use mondrian_media::{
     DecodedVideoSurfaceFormat, PreviewDecodeDiagnostics, PreviewNativeDecodedFrame,
 };
 use mondrian_playback::FramePresentationQuality;
-#[cfg(test)]
 use mondrian_renderer::CpuSourceColorFrame;
 use mondrian_renderer::{
     color::RenderColorStageDiagnostics, project_affine_to_sampled_extents,
@@ -214,6 +213,72 @@ impl MediaPreviewFrame {
         let mut retargeted = original.clone();
         retargeted.decode = key.decode.clone();
         retargeted == *key
+    }
+
+    /// A later decode can prove the end of an interval that was unknown when
+    /// the job acquired its first input. Share only the raw color conversion.
+    /// Keep both original reservations and every time-dependent graph step.
+    pub(super) fn confirms_resolved_input(&self, input: &Self) -> bool {
+        let (Some(decoded), Some(prior), Some(key), Some(target)) = (
+            self.decoded_picture.as_deref(),
+            input.decoded_picture.as_deref(),
+            input.source_key(),
+            self.source_key(),
+        ) else {
+            return false;
+        };
+        if decoded.selection.requested_pts == decoded.selection.selected_pts
+            || prior.selection.requested_pts != prior.selection.selected_pts
+            || prior.selection.selected_pts != decoded.selection.selected_pts
+            || prior.selection.selection_clock != decoded.selection.selection_clock
+            || decoded.evidence != prior.evidence
+            || prior.selection.extent_source
+                != mondrian_media::PreviewTemporalExtentSource::FrameDuration
+            || self.residency_resource.is_none()
+            || input.residency_resource.is_none()
+            || input.decoded_target_selection(key.source_sample()) != Some(prior.selection)
+            || self.decoded_target_selection(target.source_sample()) != Some(decoded.selection)
+            || !self.covers_decoded_key(key)
+        {
+            return false;
+        }
+        let (MediaPreviewPayload::Source(a), MediaPreviewPayload::Source(b)) =
+            (&self.payload, &input.payload)
+        else {
+            return false;
+        };
+        let (
+            PreparedSourceFrame::ColorManaged {
+                source: new,
+                transform: new_transform,
+                sampling: new_sampling,
+            },
+            PreparedSourceFrame::ColorManaged {
+                source: old,
+                transform: old_transform,
+                sampling: old_sampling,
+            },
+        ) = (a.prepared_source.source(), b.prepared_source.source())
+        else {
+            return false;
+        };
+        // PTS alone is not an allocation identity. Compare the decoded samples
+        // bit for bit, including alpha and signed zero, on the CPU worker.
+        fn samples(frame: &CpuSourceColorFrame) -> &[u8] {
+            match frame {
+                CpuSourceColorFrame::EncodedRgba8(rgba) => rgba.rgba(),
+                CpuSourceColorFrame::EncodedUnorm16(rgba) => bytemuck::cast_slice(rgba.rgba()),
+                CpuSourceColorFrame::EncodedFloat(rgba) => {
+                    bytemuck::cast_slice(&rgba.rgba_f32().data)
+                }
+                CpuSourceColorFrame::LinearFloat(rgba) => bytemuck::cast_slice(rgba.data()),
+            }
+        }
+        new_sampling == old_sampling
+            && new_transform == old_transform
+            && new.descriptor() == old.descriptor()
+            && std::mem::discriminant(new.as_ref()) == std::mem::discriminant(old.as_ref())
+            && (Arc::ptr_eq(new, old) || samples(new) == samples(old))
     }
 
     /// Borrow only a Store-owned CPU input. Its original demand may differ

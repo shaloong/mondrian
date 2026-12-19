@@ -7785,6 +7785,25 @@ fn prepare_viewer_gpu_preview(
         session.viewer_gpu_output_telemetry.record_non_workspace_skip();
         finish_prepare!();
     }
+    // Stage a measured slow CPU target first only when the Window has
+    // no matching staged picture to bind. Retaining the future horizon
+    // before that bind could otherwise evict the exact current candidate.
+    let preferred = host.preferred_cpu_lookahead();
+    let mut staged = false;
+    let mut stage_lookahead = |session: &mut AppUiWindowSession| {
+        // An exact current alias can request its successor on this same turn.
+        if !staged {
+            stage_window_viewer_gpu_lookahead(session, host, preferred);
+            staged = true;
+        }
+    };
+    if preferred.is_some_and(|offset| offset > 1)
+        && session.pending_viewer_backend_frame.is_none()
+        && !session.viewer_gpu_submissions.is_at_capacity()
+        && !session.staged_viewer_gpu_successors.contains(host.viewer_gpu_current_intent())
+    {
+        stage_lookahead(session);
+    }
     let current_candidate = take_window_viewer_gpu_candidate(
         host,
         preparation,
@@ -7793,7 +7812,7 @@ fn prepare_viewer_gpu_preview(
         session.viewer_gpu_submissions.is_at_capacity(),
     );
     if preparation == ViewerGpuPreparation::Successor || current_candidate.is_none() {
-        stage_window_viewer_gpu_lookahead(session, host);
+        stage_lookahead(session);
     }
     let Some(current_candidate) = current_candidate else {
         finish_prepare!();
@@ -7875,28 +7894,28 @@ fn prepare_viewer_gpu_preview(
                 session.viewer_gpu_submissions.is_at_capacity(),
             );
             let Some(successor) = successor else {
-                stage_window_viewer_gpu_lookahead(session, host);
+                stage_lookahead(session);
                 finish_prepare!();
             };
             match successor {
                 PreviewGpuFrameState::Ready(frame) => {
-                    stage_window_viewer_gpu_lookahead(session, host);
+                    stage_lookahead(session);
                     frame
                 }
                 PreviewGpuFrameState::Unavailable(reason) => {
                     host.observe_stopped_viewer_gpu_preroll(&reason);
-                    stage_window_viewer_gpu_lookahead(session, host);
+                    stage_lookahead(session);
                     finish_prepare!()
                 }
                 PreviewGpuFrameState::Prepared => {
                     observe_window_viewer_gpu_preroll(session, host);
-                    stage_window_viewer_gpu_lookahead(session, host);
+                    stage_lookahead(session);
                     finish_prepare!()
                 }
                 PreviewGpuFrameState::Current(_)
                 | PreviewGpuFrameState::Transparent(_)
                 | PreviewGpuFrameState::Loading => {
-                    stage_window_viewer_gpu_lookahead(session, host);
+                    stage_lookahead(session);
                     finish_prepare!()
                 }
             }
@@ -7926,6 +7945,22 @@ fn prepare_viewer_gpu_preview(
             finish_prepare!();
         }
         PreviewGpuFrameState::Loading => {
+            // An exact CPU result can be one frame early. Move it to
+            // existing staging after trying the current demand. A later
+            // turn can then use the same CPU slot for another coordinate.
+            if preparation == ViewerGpuPreparation::Current
+                && preferred == Some(1)
+                && !session.viewer_gpu_submissions.is_at_capacity()
+                && host.can_stage_completed_successor()
+                && let Some(intent) = host.viewer_gpu_successor_intent()
+                && !session.staged_viewer_gpu_successors.contains(intent)
+                && let PreviewGpuFrameState::Ready(frame) =
+                    host.gpu_preview_successor_for_current_state()
+                && frame.is_successor_preparation()
+                && frame.playback_intent() == intent
+            {
+                session.staged_viewer_gpu_successors.stage(frame);
+            }
             session.viewer_gpu_output_telemetry.record_preview_candidate_state(
                 AppUiViewerGpuOutputPreviewCandidateState::Loading,
                 None,
@@ -8655,19 +8690,25 @@ fn prepare_viewer_gpu_preview(
 ///
 /// The staged frame is deliberately not registered with Preview semantics and
 /// owns no physical Viewer output. Transport rotation drops it through RAII.
-fn stage_window_viewer_gpu_lookahead(session: &mut AppUiWindowSession, host: &AppUiHost) {
+fn stage_window_viewer_gpu_lookahead(
+    session: &mut AppUiWindowSession,
+    host: &AppUiHost,
+    preferred: Option<usize>,
+) {
+    use crate::app::preview_runtime::WINDOW_CPU_LOOKAHEAD as LAST_LOOKAHEAD_OFFSET;
     const FIRST_LOOKAHEAD_OFFSET: usize = 2;
-    const LAST_LOOKAHEAD_OFFSET: usize = 4;
+    let far = preferred.unwrap_or_default().max(LAST_LOOKAHEAD_OFFSET);
+    let offsets = [FIRST_LOOKAHEAD_OFFSET, FIRST_LOOKAHEAD_OFFSET + 1, far];
     let expected = std::iter::once(host.viewer_gpu_successor_intent())
-        .chain(
-            (FIRST_LOOKAHEAD_OFFSET..=LAST_LOOKAHEAD_OFFSET)
-                .map(|offset| host.viewer_gpu_lookahead_intent(offset)),
-        )
+        .chain(offsets.into_iter().map(|offset| host.viewer_gpu_lookahead_intent(offset)))
         .flatten()
         .collect::<Vec<_>>();
     session.staged_viewer_gpu_successors.retain_only(&expected);
 
-    for offset in FIRST_LOOKAHEAD_OFFSET..=LAST_LOOKAHEAD_OFFSET {
+    for offset in offsets {
+        if preferred.is_some_and(|target| target != offset) {
+            continue;
+        }
         let Some(intent) = host.viewer_gpu_lookahead_intent(offset) else {
             continue;
         };
@@ -8681,9 +8722,8 @@ fn stage_window_viewer_gpu_lookahead(session: &mut AppUiWindowSession, host: &Ap
         {
             session.staged_viewer_gpu_successors.stage(frame);
         }
-        // Preserve current-frame priority: each event-loop turn may fill only
-        // the nearest missing speculative coordinate. Later turns extend the
-        // same bounded horizon without a three-request burst.
+        // Start at most one speculative coordinate. Without a CPU
+        // preference we still pick the nearest missing frame.
         break;
     }
     if let Err(error) = session.viewer_gpu_execution.prewarm_cpu_yuv_upload_horizon(
@@ -11179,7 +11219,11 @@ mod tests {
                 });
                 host.mark_dirty();
                 host.refresh_if_dirty(candidate.session.current_bounds.get());
-                stage_window_viewer_gpu_lookahead(&mut candidate.session, &host);
+                stage_window_viewer_gpu_lookahead(
+                    &mut candidate.session,
+                    &host,
+                    host.preferred_cpu_lookahead(),
+                );
                 assert_eq!(candidate.session.staged_viewer_gpu_successors.len(), 1);
                 let normal = logical_size(1300.0, 800.0);
                 let _ = candidate.session.window.request_inner_size(normal);
