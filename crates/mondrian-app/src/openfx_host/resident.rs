@@ -1596,7 +1596,7 @@ pub struct OpenFxOverlayFeedback {
 
 #[derive(Debug)]
 enum ViewportFile {
-    #[cfg(any(not(target_os = "macos"), test))]
+    #[cfg(not(target_os = "macos"))]
     Named(tempfile::NamedTempFile),
     #[cfg(target_os = "macos")]
     Anonymous(fs::File),
@@ -1623,7 +1623,7 @@ impl ViewportBacking {
             ViewportFile::Named(backing)
         };
         let handle = match &file {
-            #[cfg(any(not(target_os = "macos"), test))]
+            #[cfg(not(target_os = "macos"))]
             ViewportFile::Named(file) => file.as_file(),
             #[cfg(target_os = "macos")]
             ViewportFile::Anonymous(file) => file,
@@ -1640,7 +1640,7 @@ impl ViewportBacking {
         #[cfg(target_os = "macos")] transfer: &mut source_transfer::Sender,
     ) -> Result<ViewportStorage, OpenFxHostError> {
         match &self.file {
-            #[cfg(any(not(target_os = "macos"), test))]
+            #[cfg(not(target_os = "macos"))]
             ViewportFile::Named(file) => Ok(ViewportStorage::File { path: file.path().to_owned() }),
             #[cfg(target_os = "macos")]
             ViewportFile::Anonymous(file) => {

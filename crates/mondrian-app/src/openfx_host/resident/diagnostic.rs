@@ -84,7 +84,7 @@ pub(super) enum ProbeEvent {
     #[cfg(test)]
     RequestStaged(usize),
     RequestCommitted,
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
     ExternalOutputReplyCommitted,
     #[cfg(test)]
     CancelCommitted,
@@ -138,8 +138,10 @@ impl ParentProbe for () {
             ProbeEvent::RequestStaged(sources) => {
                 let _ = sources;
             }
+            #[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+            ProbeEvent::ExternalOutputReplyCommitted => {}
             #[cfg(test)]
-            ProbeEvent::ExternalOutputReplyCommitted | ProbeEvent::CancelCommitted => {}
+            ProbeEvent::CancelCommitted => {}
             ProbeEvent::Sequence(value) => {
                 let _ = value;
             }
@@ -291,8 +293,10 @@ impl ParentProbe for OpenFxRenderDiagnostic {
             ProbeEvent::RequestStaged(sources) => {
                 let _ = sources;
             }
+            #[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+            ProbeEvent::ExternalOutputReplyCommitted => {}
             #[cfg(test)]
-            ProbeEvent::ExternalOutputReplyCommitted | ProbeEvent::CancelCommitted => {}
+            ProbeEvent::CancelCommitted => {}
             ProbeEvent::Sequence(value) => self.sequence = Some(value),
             ProbeEvent::RequestCommitted => {
                 self.request_committed = true;
