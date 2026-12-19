@@ -101,6 +101,10 @@ fn measure_text_width(text: &str, font_size: f32) -> f32 {
 }
 
 fn normalize_single_line_input(input: &str) -> Cow<'_, str> {
+    let bytes = input.as_bytes();
+    if input.is_ascii() && !bytes.contains(&b'\r') && !bytes.contains(&b'\n') {
+        return Cow::Borrowed(input);
+    }
     let mut output = None;
     let mut previous_was_cr = false;
     for (idx, ch) in input.char_indices() {
