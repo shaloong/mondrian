@@ -541,6 +541,15 @@ impl GpuContext {
     }
 }
 
+/// The physical registry identity of the actual Metal renderer device.
+#[cfg(target_os = "macos")]
+pub fn metal_device_registry_id(device: &wgpu::Device) -> Option<std::num::NonZeroU64> {
+    use objc2_metal::MTLDevice;
+    // SAFETY: only query immutable device identity while the HAL guard is live.
+    let hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }?;
+    std::num::NonZeroU64::new(hal.raw_device().registryID())
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(target_os = "windows")]
@@ -681,13 +690,4 @@ mod tests {
             ));
         }
     }
-}
-
-/// The physical registry identity of the actual Metal renderer device.
-#[cfg(target_os = "macos")]
-pub fn metal_device_registry_id(device: &wgpu::Device) -> Option<std::num::NonZeroU64> {
-    use objc2_metal::MTLDevice;
-    // SAFETY: only query immutable device identity while the HAL guard is live.
-    let hal = unsafe { device.as_hal::<wgpu::hal::api::Metal>() }?;
-    std::num::NonZeroU64::new(hal.raw_device().registryID())
 }

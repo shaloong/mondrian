@@ -118,9 +118,12 @@ pub(crate) fn resolved_preview_media_residency(
 /// `Ordinary` retains the existing full-GPU path. `Heterogeneous` carries an
 /// immutable renderer batch request plus address metadata; no CPU pixels are
 /// executed and no move-only completion exists at this planning seam.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "The transient frame plan moves once. Avoid allocating another box on every heterogeneous preview frame."
+#[cfg_attr(
+    not(target_os = "macos"),
+    expect(
+        clippy::large_enum_variant,
+        reason = "The transient frame plan moves once. Avoid allocating another box on every heterogeneous preview frame."
+    )
 )]
 pub(crate) enum PreparedPreviewViewerGpuLayers {
     Ordinary {
