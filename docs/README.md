@@ -8,6 +8,8 @@ These docs are the product and engineering contract for Mondrian's current self-
 - `specs/`: data contracts for project files, assets, sequences, clips, effects, masks, color, export, and shortcuts.
 - `ui/`: product UI design rules and interaction patterns for the self-hosted editor.
 - `dev/`: setup, build, testing, debugging, profiling, and module-boundary rules.
+- `domain/`: detailed vocabulary and cross-module contracts, indexed by
+  [CONTEXT.md](../CONTEXT.md) and read by topic.
 - `adr/`: accepted architectural decisions and their rationale.
 - [extensions/](extensions/README.md): the planned general Extension platform,
   including Web/Rust execution, contributions, and managed permissions.
@@ -33,6 +35,9 @@ Do not rewrite or reformat the CLA or its signing records for language cleanup.
 
 - Update docs when changing a public data shape, crate boundary, UI interaction contract, persistence format, render path, or extension-facing API.
 - Prefer documenting stable principles and current constraints over implementation trivia.
+- Keep AI entrypoints (`AGENTS.md`, `CONTEXT.md`, and skills) focused on stable
+  constraints and navigation. Keep each contract in its owning reference; a
+  routine internal fix does not require a documentation edit or a new prompt rule.
 - If code and docs disagree, either update the code or explicitly mark the doc section as a target direction with migration notes.
 - Do not resurrect legacy egui architecture as a compatibility target. The self-hosted UI is now the main product line.
 
