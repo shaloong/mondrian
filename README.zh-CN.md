@@ -96,11 +96,11 @@ cargo run -p mondrian-app
 ### 测试
 
 ```powershell
-# 运行全部测试
-cargo test --workspace
+# 通过 Python 3 运行工作区测试并自动回收本轮临时目录
+python scripts/cargo_test.py --workspace
 
 # 运行特定模块
-cargo test -p mondrian-timeline
+python scripts/cargo_test.py -p mondrian-timeline
 
 $perfRun = "target/perf/manual-$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"
 New-Item -ItemType Directory -Path $perfRun | Out-Null

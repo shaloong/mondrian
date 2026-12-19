@@ -87,11 +87,11 @@ cargo run -p mondrian-app
 ### Tests
 
 ```powershell
-# Run all tests
-cargo test --workspace
+# Run the workspace in a disposable scratch directory (Python 3)
+python scripts/cargo_test.py --workspace
 
 # Test a specific crate
-cargo test -p mondrian-timeline
+python scripts/cargo_test.py -p mondrian-timeline
 
 $perfRun = "target/perf/manual-$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())"
 New-Item -ItemType Directory -Path $perfRun | Out-Null
