@@ -24,7 +24,7 @@ pub(super) use dialog::ToolDialog;
 pub use language::Tag;
 pub(super) use manifest::Slot;
 use manifest::{Inventory, Labels};
-use plan::{available, steps, Plans};
+use plan::{available, Plans};
 
 const NAMESPACE: &str = "mondrian.extension.v1";
 const LABEL_PREFIX: &str = "extension:";
@@ -142,6 +142,7 @@ struct Invocation {
     session: Option<AuthoringSessionId>,
     sequence: Option<mondrian_core::SequenceId>,
     revision: u64,
+    target: Option<plan::EditTarget>,
     key: String,
     dialog: Option<Uuid>,
 }
@@ -156,6 +157,7 @@ impl Snapshot {
                 session: state.authoring_session_id(),
                 sequence: state.active_sequence_id(),
                 revision: state.project_author_generation(),
+                target: plan::target(self, &key, state),
                 key,
                 dialog
             }),
@@ -238,7 +240,8 @@ pub(super) fn resolve(
             && call.session == state.authoring_session_id()
             && call.sequence == state.active_sequence_id()
             && call.revision == state.project_author_generation()
-            && call.dialog == dialog,
+            && call.dialog == dialog
+            && call.target == plan::target(&snapshot, &call.key, state),
         "stale extension request"
     );
     let (owner, id) = call.key.split_once('#').context("invalid contribution")?;
@@ -249,11 +252,9 @@ pub(super) fn resolve(
         .find(|i| i.enabled && i.package.id == owner)
         .context("inactive package")?
         .package;
-    if snapshot.plans.contains_key(&call.key) {
+    if let Some(plan) = snapshot.plans.get(&call.key) {
         return Ok(Some(Request::Run(
-            steps(&snapshot, &call.key, state)
-                .and_then(|actions| actions.collect())
-                .context("command no longer available")?,
+            plan.resolve(state).context("command no longer available")?,
         )));
     }
     ensure!(dialog.is_none(), "nested extension dialog");

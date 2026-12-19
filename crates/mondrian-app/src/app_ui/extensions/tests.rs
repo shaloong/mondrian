@@ -229,19 +229,12 @@ fn actual_menu_and_asset_context_dispatch_through_the_workbench() {
     ACTIVE.with(|slot| slot.take());
 }
 
-#[test]
-fn approved_edit_uses_the_existing_authoring_session_and_one_undo() {
+fn selected_clip_state() -> (AppState, crate::app::SelectedClipRef) {
     use mondrian_core::{
         types::{AssetId, Color},
         FramePosition, TimelineTime,
     };
     use mondrian_timeline::{Clip, Sequence};
-    let _guard = crate::app_ui::test_utils::theme_test_guard();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("inventory");
-    let package = json!({"api":1,"id":"studio.cut","revision":1,"commands":[{"id":"copy-shot","title":"Duplicate selected clip","steps":["panel.timeline","edit.duplicate"],"when":"selection","menus":["edit"]}]});
-    install(&path, &package.to_string(), &["--allow-edit"]).unwrap();
-    activate(snapshot(&path)).unwrap();
     let mut state = AppState::new();
     let mut sequence = Sequence::new("cut");
     let duration =
@@ -261,6 +254,18 @@ fn approved_edit_uses_the_existing_authoring_session_and_one_undo() {
     sequence.video_tracks[0].add_clip(clip).unwrap();
     state.test_set_sequence(Some(sequence));
     state.selection.selected_clips = vec![selected];
+    (state, selected)
+}
+
+#[test]
+fn approved_edit_uses_the_existing_authoring_session_and_one_undo() {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let package = json!({"api":1,"id":"studio.cut","revision":1,"commands":[{"id":"copy-shot","title":"Duplicate selected clip","steps":["panel.timeline","edit.duplicate"],"when":"selection","menus":["edit"]}]});
+    install(&path, &package.to_string(), &["--allow-edit"]).unwrap();
+    activate(snapshot(&path)).unwrap();
+    let (state, selected) = selected_clip_state();
     let mut host = AppUiHost::new_with_preferences_path(
         state,
         AppUiPreferences::default(),
@@ -334,4 +339,63 @@ fn local_recipes_inherit_conditions_and_cannot_hide_edits_or_cycles() {
     package["commands"][1]["steps"] = json!(["edit.delete_selection"]);
     assert!(install(&path, &package.to_string(), &["--allow-language"]).is_err());
     install(&path, &package.to_string(), &["--allow-edit"]).unwrap();
+}
+
+#[test]
+fn clip_recipe_binds_the_selection_and_commits_multiple_properties_once() {
+    use mondrian_core::automation::PropertyValue;
+    use mondrian_timeline::clip::Transform2D;
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let mut package = json!({"id":"studio.shot","api":1,"revision":1,"commands":[
+        {"id":"look","title":"Look","steps":[{"set":{"opacity":0.3}},{"set":{"rotation_degrees":15.0}}],"menus":["edit"]}]});
+    assert!(install(&path, &package.to_string(), &[]).is_err());
+    install(&path, &package.to_string(), &["--allow-edit"]).unwrap();
+    package["revision"] = 2.into();
+    for bad in [
+        json!({"set":{"opacity":0.7}}),
+        json!("edit.duplicate"),
+        json!({"set":{"opacity":2.0}}),
+    ] {
+        package["commands"][0]["steps"][1] = bad;
+        assert!(install(&path, &package.to_string(), &["--allow-edit"]).is_err());
+    }
+    activate(snapshot(&path)).unwrap();
+    let (mut state, selected) = selected_clip_state();
+    let action = current().unwrap().action(&state, "studio.shot#look".into(), None);
+    state.selection.selected_clips.clear();
+    assert!(resolve(&action, &state, AppUiLocale::ZhCn, None).is_err());
+    state.selection.selected_clips.push(selected);
+    let read = |state: &AppState| {
+        let bag = state
+            .active_sequence()
+            .unwrap()
+            .find_clip(selected.clip_id)
+            .unwrap()
+            .intrinsic_parameter_bag();
+        [Transform2D::OPACITY_PATH, Transform2D::ROTATION_PATH].map(|path| {
+            let addr = bag.address_for_path(path).unwrap();
+            bag.property_by_address(&addr).unwrap().1.static_value().clone()
+        })
+    };
+    let before = read(&state);
+    let mut host = AppUiHost::new_with_preferences_path(
+        state,
+        AppUiPreferences::default(),
+        dir.path().join("prefs"),
+    );
+    let pending = PendingUiActions::default();
+    let bounds = Rect::new(0.0, 0.0, 1280.0, 720.0);
+    pending.push(action);
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    let after = [PropertyValue::Float(0.3), PropertyValue::Float(15.0)];
+    assert_eq!(read(&host.app_state()), after);
+    pending.push(Action::Undo);
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    assert_eq!(read(&host.app_state()), before);
+    pending.push(Action::Redo);
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    assert_eq!(read(&host.app_state()), after);
+    ACTIVE.with(|slot| slot.take());
 }

@@ -34,6 +34,7 @@ struct Dependency {
 #[serde(untagged, deny_unknown_fields)]
 pub(super) enum Step {
     Builtin(String),
+    Set { set: super::plan::Setting },
     Call { command: String },
     Seek { offset_frames: i32 },
 }

@@ -4,15 +4,54 @@ use super::{
     manifest::{Command, Package, Step, When},
     Snapshot,
 };
+use crate::app::{
+    product_action::{ClipWriteParameterValuesPayload, ParameterValueWrite},
+    ui_actions::clip_write_parameter_values_action,
+};
 use crate::{
     app::AppState,
     app_ui::action_availability::{app_state_action_enabled, has_timeline_selection},
 };
 use anyhow::{ensure, Context, Result};
+use mondrian_core::automation::PropertyValue;
 use mondrian_editor_state::Action;
+use mondrian_timeline::clip::Transform2D;
 use std::collections::BTreeMap;
 
 pub(super) type Plans = BTreeMap<String, Plan>;
+
+#[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Setting {
+    Position([f32; 2]),
+    Scale([f32; 2]),
+    RotationDegrees(f32),
+    Opacity(f32),
+    Anchor([f32; 2]),
+}
+
+impl Setting {
+    fn property(self) -> (&'static str, PropertyValue) {
+        match self {
+            Self::Position(v) => (Transform2D::POSITION_PATH, PropertyValue::Vec2(v.into())),
+            Self::Scale(v) => (Transform2D::SCALE_PATH, PropertyValue::Vec2(v.into())),
+            Self::Anchor(v) => (
+                Transform2D::ANCHOR_POINT_PATH,
+                PropertyValue::Vec2(v.into()),
+            ),
+            Self::RotationDegrees(v) => (Transform2D::ROTATION_PATH, PropertyValue::Float(v)),
+            Self::Opacity(v) => (Transform2D::OPACITY_PATH, PropertyValue::Float(v)),
+        }
+    }
+
+    fn valid(self) -> bool {
+        match self {
+            Self::Opacity(v) => (0.0..=1.0).contains(&v),
+            Self::RotationDegrees(v) => v.is_finite(),
+            Self::Position(v) | Self::Scale(v) | Self::Anchor(v) => v.iter().all(|n| n.is_finite()),
+        }
+    }
+}
 
 pub(super) enum Operation {
     Builtin(super::AppUiCommandDescriptor),
@@ -22,6 +61,7 @@ pub(super) enum Operation {
 #[derive(Default)]
 pub(super) struct Plan {
     pub operations: Vec<Operation>,
+    writes: Vec<Setting>,
     pub sequence: bool,
     pub selection: bool,
 }
@@ -41,7 +81,7 @@ impl Plan {
         // Check the flattened order. A call cannot smuggle an authoring operation
         // into a prefix, bypass consent or weaken its own availability condition.
         for (i, operation) in plan.operations.iter().enumerate() {
-            let last = i + 1 == plan.operations.len();
+            let last = i + 1 == plan.operations.len() && plan.writes.is_empty();
             let Operation::Builtin(descriptor) = operation else {
                 ensure!(last, "frame offset must be final");
                 continue;
@@ -78,6 +118,10 @@ impl Plan {
                 _ => anyhow::bail!("unavailable extension command {id}"),
             }
         }
+        ensure!(
+            allow_edit || plan.writes.is_empty(),
+            "clip settings require --allow-edit"
+        );
         Ok(plan)
     }
 
@@ -97,7 +141,19 @@ impl Plan {
                 "cyclic command or more than eight steps including calls"
             );
             *budget -= 1;
+            ensure!(
+                self.writes.is_empty() || matches!(step, Step::Set { .. } | Step::Call { .. }),
+                "settings must form one terminal batch"
+            );
             match step {
+                Step::Set { set } => {
+                    ensure!(
+                        set.valid()
+                            && !self.writes.iter().any(|s| s.property().0 == set.property().0),
+                        "invalid or repeated clip setting"
+                    );
+                    self.writes.push(*set);
+                }
                 Step::Call { command } => {
                     let target = package
                         .commands
@@ -120,30 +176,99 @@ impl Plan {
     }
 }
 
-pub(super) fn steps<'a>(
-    snapshot: &'a Snapshot,
-    key: &str,
-    state: &'a AppState,
-) -> Option<impl Iterator<Item = Option<Action>> + 'a> {
-    let plan = snapshot.plans.get(key)?;
-    if (plan.sequence && state.active_sequence_id().is_none())
-        || (plan.selection && !has_timeline_selection(state))
-    {
-        return None;
-    }
-    Some(plan.operations.iter().map(move |step| {
-        let action = match step {
-            Operation::Builtin(descriptor) => descriptor.action(),
-            Operation::Seek(offset_frames) => {
-                let seq = state.active_sequence()?;
-                let target = state.current_frame().checked_add(i64::from(*offset_frames))?.max(0);
-                Action::Seek(mondrian_core::FramePosition::new(target, seq.time_base()))
-            }
-        };
-        app_state_action_enabled(&action, state).then_some(action)
-    }))
+// Never resolve a queued setting against a different clip or a new playhead.
+// Read addresses from the current clip, never from the untrusted manifest.
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq, Debug)]
+#[serde(deny_unknown_fields)]
+pub(super) struct EditTarget {
+    clip: mondrian_core::types::ClipId,
+    time: mondrian_core::TimelineTime,
 }
 
+impl EditTarget {
+    fn capture(state: &AppState) -> Option<Self> {
+        let [selection] = state.selection.selected_clips.as_slice() else {
+            return None;
+        };
+        if !selection.is_video_track
+            || state.selection.selected_video_transition.is_some()
+            || !state.selection.selected_track_ids.is_empty()
+        {
+            return None;
+        }
+        let seq = state.active_sequence()?;
+        let track = seq.video_tracks.iter().find(|track| track.id == selection.track_id)?;
+        if track.is_locked || !track.clips.iter().any(|clip| clip.id == selection.clip_id) {
+            return None;
+        }
+        Some(Self {
+            clip: selection.clip_id,
+            time: state.current_timeline_time().ok()?.unwrap_or(seq.playhead),
+        })
+    }
+}
+
+pub(super) fn target(snapshot: &Snapshot, key: &str, state: &AppState) -> Option<EditTarget> {
+    if snapshot.plans.get(key)?.writes.is_empty() {
+        return None;
+    }
+    EditTarget::capture(state)
+}
+
+impl Plan {
+    fn applicable(&self, state: &AppState) -> bool {
+        (!self.sequence || state.active_sequence_id().is_some())
+            && (!self.selection || has_timeline_selection(state))
+            && (self.writes.is_empty() || EditTarget::capture(state).is_some())
+    }
+    fn actions<'a>(&'a self, state: &'a AppState) -> impl Iterator<Item = Option<Action>> + 'a {
+        self.operations.iter().map(move |step| {
+            let action = match step {
+                Operation::Builtin(descriptor) => descriptor.action(),
+                Operation::Seek(offset_frames) => {
+                    let seq = state.active_sequence()?;
+                    let target =
+                        state.current_frame().checked_add(i64::from(*offset_frames))?.max(0);
+                    Action::Seek(mondrian_core::FramePosition::new(target, seq.time_base()))
+                }
+            };
+            app_state_action_enabled(&action, state).then_some(action)
+        })
+    }
+    pub(super) fn resolve(&self, state: &AppState) -> Option<Vec<Action>> {
+        if !self.applicable(state) {
+            return None;
+        }
+        let mut actions = self.actions(state).collect::<Option<Vec<_>>>()?;
+        if !self.writes.is_empty() {
+            let clip_id = EditTarget::capture(state)?.clip;
+            let bag = state.active_sequence()?.find_clip(clip_id)?.intrinsic_parameter_bag();
+            let writes = self
+                .writes
+                .iter()
+                .map(|setting| {
+                    let (path, value) = setting.property();
+                    Some(ParameterValueWrite::Value {
+                        parameter: bag.address_for_path(path)?,
+                        value,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let action = clip_write_parameter_values_action(ClipWriteParameterValuesPayload {
+                clip_id,
+                writes,
+            });
+            if !app_state_action_enabled(&action, state) {
+                return None;
+            }
+            actions.push(action);
+        }
+        Some(actions)
+    }
+}
 pub(super) fn available(snapshot: &Snapshot, key: &str, state: &AppState) -> bool {
-    steps(snapshot, key, state).is_some_and(|mut actions| actions.all(|a| a.is_some()))
+    snapshot
+        .plans
+        .get(key)
+        .is_some_and(|plan| plan.applicable(state) && plan.actions(state).all(|a| a.is_some()))
 }
