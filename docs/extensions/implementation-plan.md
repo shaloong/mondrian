@@ -1,7 +1,7 @@
 # Extension 实施准备与验收计划
 
-> **状态：规划，尚未开始实施。** 本文把已接受的方向对应到当前代码入口与后续交付。
-> 先完成预定音视频插件宿主范围，再进入以下平台工作。它不是新 SDK、排期或运行时选型承诺。
+当前已实现 [Alpha API 1](README.md) 声明式包。下文区分现有入口与后续验收条件，
+可执行扩展、浏览器引擎和分发方式仍待验证。
 
 范围与约束以 [Extension 架构](../architecture/extension-system.md) 和
 [ADR 0011](../adr/0011-use-managed-extension-platform.md) 为准。以下代码入口按本次
@@ -13,10 +13,10 @@ develop 更新后的源码核对；开始实施时需重新确认，不能把当
 | --- | --- | --- |
 | [Authoring Session](../../crates/mondrian-editor-state/src/session.rs) | 项目快照、作者代、事务、Undo/Redo | 有界公开查询、异步结果的会话/版本校验、跨进程编辑请求；不外泄可变对象或内部 Rust 闭包 |
 | [Product Action](../../crates/mondrian-app/src/app/product_action.rs) | 类型化产品操作与外部消息解码 | 对外版本、参数校验、调用者授权和请求终态；未知消息不能自动获得任意操作权限 |
-| [命令描述符](../../crates/mondrian-app/src/app_ui/commands.rs) | 内置命令的稳定 ID、标题、绑定和 Action 工厂 | 动态注册、带参数调用、可用性上下文、归属与注销；当前静态字符串/函数指针不是扩展运行协议 |
+| [命令描述符](../../crates/mondrian-app/src/app_ui/commands.rs) | 内置命令的稳定 ID、标题、绑定和 Action 工厂 | 扩展可组合白名单动作并按上下文启停，公开的可执行命令协议待验证 |
 | [面板身份](../../crates/mondrian-editor-state/src/state.rs)与[工作台组装](../../crates/mondrian-app/src/app_ui/panels.rs) | 固定 PanelKind、停靠、面板内容组装 | 可扩展的类型化面板身份、布局恢复、隔离表面生命周期；保持已保存内置布局兼容 |
-| [Fluent 本地化](../../crates/mondrian-app/src/app_ui/localization.rs) | 内置语言、不可变 formatter、回退 | 外部语言发现、资源命名空间、冲突与启停；当前语言枚举和 include_str 资源仍是封闭的 |
-| [用户偏好](../../crates/mondrian-app/src/app_ui/preferences_store.rs) | 本机语言、工作区与原生插件选择等状态 | 为安装状态、授权与扩展私有数据确定各自所有者；不把它们混入 Project 作者数据 |
+| [Fluent 本地化](../../crates/mondrian-app/src/app_ui/localization.rs) | 内置与外置语言、不可变 formatter、回退 | 宿主语言包变更需要重启，扩展标题支持重载 |
+| [用户偏好](../../crates/mondrian-app/src/app_ui/preferences_store.rs) | 本机语言、工作区与原生插件选择等状态 | 安装与授权使用独立本机清单，扩展私有数据仍待设计 |
 | [PlatformService](../../crates/mondrian-platform-core/src/desktop.rs) | 平台对话框、剪贴板等内部接口 | 受授权的窄服务适配；不把整个内部服务或 OS handle 暴露给扩展 |
 | [效果 SDK](effects/README.md)与[原生格式宿主](../architecture/native-plugin-hosts.md) | 已注册效果与专业处理执行路径 | 贡献到领域准入的适配；不另建音视频解释器，也不把现有 Worker 当作已完成安全沙箱 |
 
@@ -26,7 +26,7 @@ develop 更新后的源码核对；开始实施时需重新确认，不能把当
 
 ### E0：音视频宿主前置范围收口
 
-由现有音视频工作确定并验证本轮支持范围，涵盖产品接入、参数/状态、实际厂商行为、
+已有[原生插件验收范围](../dev/plugin-host-sprint.md)，涵盖产品接入、参数/状态、实际厂商行为、
 原生编辑器、性能、失败恢复与 Preview/Export 一致性。使用现有领域验证与证据，
 明确哪些组合已支持、哪些明确拒绝，不要求在开始 Extension 前兼容所有厂商和功能。
 
@@ -35,12 +35,10 @@ develop 更新后的源码核对；开始实施时需重新确认，不能把当
 
 ### E1：包、身份与无代码资源
 
-先定义最小清单和版本/依赖检查、资源定位、安装/启停与诊断。以外置语言包验证通路，
-保留 Fluent 和当前产品回退；资源包无需启动可执行代码。包身份、贡献身份、运行实例
-和项目实例分别建模；现有效果 key 不直接作为未来包 ID 的格式约束。
-
-**退出条件：** 不重编译应用即可发现语言包；新增语言、缺失翻译、冲突资源、无效清单、
-禁用/更新和重启恢复都有明确结果。独立包加载前已处理解包越界、部分安装与归属问题。
+[工作台宿主](../../crates/mondrian-app/src/app_ui/extensions/mod.rs) 已实现单文件包、依赖检查、
+版本递增、显式授权、语言与命令贡献。包不含归档、资源路径或可执行入口。安装和启停由
+[产品 CLI 回归](../../crates/mondrian-app/tests/extension_cli.rs) 验证，菜单、撤销、冲突与失效请求见
+[工作台测试](../../crates/mondrian-app/src/app_ui/extensions/tests.rs)。图形化安装与异常清单修复仍待补齐。
 
 ### E2：执行容器与权限技术验证
 

@@ -1,8 +1,7 @@
 # UI Extension
 
-> **状态：已确定方向，尚未开放 API。** 本文是效果 Extension 手册中的
-> 导航与边界说明，正式平台设计见 [Extension 架构](../../architecture/extension-system.md)。
-> 旧 egui UI 不作为兼容目标。
+> 菜单、命令与原生模态工具窗口见[声明式扩展指南](../README.md)。
+> 下文介绍尚未开放的 Web 面板，详见 [Extension 架构](../../architecture/extension-system.md)。
 
 ## 1. 真实 Web UI
 

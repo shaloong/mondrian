@@ -11,8 +11,7 @@ These docs are the product and engineering contract for Mondrian's current self-
 - `domain/`: detailed vocabulary and cross-module contracts, indexed by
   [CONTEXT.md](../CONTEXT.md) and read by topic.
 - `adr/`: accepted architectural decisions and their rationale.
-- [extensions/](extensions/README.md): the planned general Extension platform,
-  including Web/Rust execution, contributions, and managed permissions.
+- [extensions/](extensions/README.md): local declarative packages, examples and plans for managed execution.
 - [extensions/effects/](extensions/effects/README.md): the existing source-integrated Effect SDK;
   [native-format plugin hosts](architecture/native-plugin-hosts.md) document
   OpenFX/VST3/CLAP separately. Source naming and project data compatibility have

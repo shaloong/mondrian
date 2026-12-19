@@ -2,23 +2,16 @@
 
 ## Status and scope
 
-This is the accepted target architecture from
-[ADR 0011](../adr/0011-use-managed-extension-platform.md), not an implemented SDK.
-Product terminology is **Extension**. Detailed vocabulary lives in
-[Extensions and Permissions](../domain/extensions.md); the developer entry is
-[Extension documentation](../extensions/README.md).
+[ADR 0011](../adr/0011-use-managed-extension-platform.md) describes the target.
+The [Alpha API 1 guide](../extensions/README.md) covers the shipped subset of
+that design. Local data packages contribute named commands, menus, modal tools,
+language packs and scoped translations. The workbench validates the complete
+inventory before replacing the UI-thread snapshot. Calls reuse host actions.
+No executable entry point, docked surface, publisher verification or general
+permission broker is available to packages yet.
 
-Implementation follows completion of the intended OpenFX/VST3/CLAP host scope,
-including the relevant product integration, state/automation, Preview/Export,
-vendor compatibility, editor, performance, and failure qualification work.
-General Extension runtime work does not run ahead of those domain lessons.
-
-Today there is an in-process source-integrated Effect SDK, supervised native
-plugin Workers, a built-in command table, closed panel identities, and bundled
-Fluent locales. There is no general Extension manifest implementation, package
-manager, Web panel runtime, Rust Extension sandbox, or common permission broker.
-A public Extension manifest type has not been introduced. Current
-format-host evidence remains in [Native-format Plugin Hosts](native-plugin-hosts.md).
+See [Extensions and Permissions](../domain/extensions.md) for terms and
+[Native-format Plugin Hosts](native-plugin-hosts.md) for processing boundaries.
 
 ## Product contract
 

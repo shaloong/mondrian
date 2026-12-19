@@ -9,7 +9,7 @@ English · [简体中文](README.zh-CN.md)
 Mondrian is a native non-linear video editor built in Rust, with a multitrack timeline, GPU preview, color processing, and media export.
 
 > [!NOTE]
-> Mondrian is in active development. The core editing, preview, and export pipeline is functional. Expect continued iteration on effect and audio APIs. The general Extension platform is planned.
+> Mondrian is in active development. The core editing, preview, and export pipeline is functional. Expect continued iteration on effect and audio APIs. Local declarative Extensions support commands, tool dialogs and language packs.
 
 ## 🏗️ Architecture overview
 
@@ -150,7 +150,7 @@ See [the roadmap](docs/ROADMAP.md).
 | [Execution resources](docs/architecture/execution-resource-coordination.md) | Media and CPU scheduling |
 | [Asset library](docs/architecture/project-model.md) | Reuse across projects |
 | [Effects](docs/architecture/effect-system.md) | LUTs / filters / transitions |
-| [Extension platform](docs/extensions/README.md) | Planned general extensibility, sandboxing and permissions |
+| [Extension platform](docs/extensions/README.md) | Declarative packages, examples and runtime plans |
 | [Effect SDK handbook](docs/extensions/effects/README.md) | Current source-integrated Rust Effect SDK |
 | [Delivery](docs/architecture/professional-delivery.md) | Render queues |
 | [Design system](docs/ui/design-system.md) | UI/UX rules |

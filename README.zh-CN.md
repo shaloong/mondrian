@@ -9,7 +9,7 @@
 Mondrian 是使用 Rust 构建的原生非线性视频编辑器，提供多轨时间线、GPU 预览、色彩处理和媒体导出。
 
 > [!NOTE]
-> Mondrian 正在积极开发中。核心编辑、预览和导出管线已可运行；效果与音频接口仍会持续演进；通用 Extension 平台尚在规划中。
+> Mondrian 正在积极开发中。核心编辑、预览和导出管线已可运行；效果与音频接口仍会持续演进；声明式 Extension 支持命令、工具对话框与语言包。
 
 ## 🏗️ 系统架构概览
 
@@ -158,7 +158,7 @@ cargo test -p mondrian-renderer golden
 | [执行资源协调](docs/architecture/execution-resource-coordination.md) | 媒体与 CPU 工作调度    |
 | [素材资产系统](docs/architecture/project-model.md)   | 跨项目复用架构    |
 | [效果系统](docs/architecture/effect-system.md)     | LUT / 滤镜 / 转场 |
-| [Extension 平台](docs/extensions/README.md) | 通用扩展、沙箱和权限规划（尚未实现） |
+| [Extension 平台](docs/extensions/README.md) | 声明式扩展、示例与运行时规划 |
 | [效果扩展开发手册](docs/extensions/effects/README.md) | 当前源码级 Rust Effect SDK |
 | [导出系统](docs/architecture/professional-delivery.md)      | 渲染队列设计      |
 | [设计准则](docs/ui/design-system.md)               | UI/UX 设计基线    |
