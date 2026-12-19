@@ -475,6 +475,9 @@ jobs:
         run: cargo clippy -p mondrian-platform-core -p mondrian-platform --all-targets -- -D warnings
 
       - name: 测试
+        run: python -B scripts/test_scratch.py
+
+      - name: Test workspace libraries and integration targets
         run: python scripts/cargo_test.py --workspace --exclude mondrian-app
 
       - name: Build official OpenFX references

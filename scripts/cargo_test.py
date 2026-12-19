@@ -17,5 +17,9 @@ def run_tests(command, *, parent=None):
         return result.returncode if result.returncode >= 0 else 128 - result.returncode
 
 
+def main(args):
+    return run_tests(["cargo", "test", *args])
+
+
 if __name__ == "__main__":
-    sys.exit(run_tests(["cargo", "test", *sys.argv[1:]]))
+    sys.exit(main(sys.argv[1:]))

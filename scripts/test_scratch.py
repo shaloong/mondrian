@@ -5,10 +5,20 @@ import sys
 import tempfile
 import unittest
 
-from cargo_test import run_tests
+from unittest.mock import patch
+
+from cargo_test import main, run_tests
 
 
 class ScratchTests(unittest.TestCase):
+    def test_cargo_receives_the_complete_invocation(self):
+        args = ["-p", "mondrian-app", "--all-targets", "-j1", "--", "--test-threads=1"]
+        with patch("cargo_test.subprocess.run") as run:
+            run.return_value.returncode = 13
+            self.assertEqual(main(args), 13)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.args[0], ["cargo", "test", *args])
+
     def test_owns_exactly_one_tree_even_on_failure(self):
         with tempfile.TemporaryDirectory() as parent:
             sentinel = Path(parent, "mdt-existing")
