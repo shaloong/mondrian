@@ -364,6 +364,7 @@ impl PersistentTimelinePlaybackPhase {
         })
     }
 
+    #[cfg(feature = "validation")]
     /// Refresh startup picture/Audio after other owners prepare, before measurement begins.
     pub(crate) fn refresh_pre_measurement_picture(
         &mut self,

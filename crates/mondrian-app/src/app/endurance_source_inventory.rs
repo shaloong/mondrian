@@ -1671,6 +1671,7 @@ mod tests {
     }
 }
 
+#[cfg(feature = "validation")]
 /// Native PSE installation and QC-file leases retained from phase admission through run close.
 #[derive(Debug)]
 pub(crate) struct PreparedEndurancePsePrerequisite {
@@ -1686,6 +1687,13 @@ pub(crate) enum EnduranceBmxAdmission {
         expect(
             dead_code,
             reason = "Native BMX admission returns NotRun on this platform."
+        )
+    )]
+    #[cfg_attr(
+        all(windows, test, not(feature = "validation")),
+        expect(
+            dead_code,
+            reason = "Only the validation runtime consumes the admitted BMX owner; rejection tests never acquire it."
         )
     )]
     Available(mondrian_media::PreparedBmxRuntime),
@@ -1816,6 +1824,7 @@ pub(crate) fn prepare_bmx_prerequisite(
     }
 }
 
+#[cfg(feature = "validation")]
 pub(crate) fn prepare_regulatory_pse_prerequisite(
     machine_plan: &PreparedCommercialEnduranceMachinePlan,
     phase_id: &str,

@@ -88,6 +88,7 @@ impl AudioPlaybackMediaProbeReport {
         Ok(())
     }
 
+    #[cfg(feature = "validation")]
     /// Duration jointly proven by the container and primary-audio stream.
     pub(crate) fn proven_duration_us(&self) -> anyhow::Result<u64> {
         let audio_stream_duration_us = self.audio_stream_duration_us.ok_or_else(|| {

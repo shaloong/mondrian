@@ -140,7 +140,7 @@ impl PreparedEnduranceAncillaryProgram {
     ) -> Result<Vec<mondrian_reference_output::NativeAncillaryJournalReceipt>, String> {
         self.journals.closed_for_phase(phase_id)
     }
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "validation"))]
     pub(crate) fn journal_binding(
         &self,
         phase_id: &str,
@@ -224,6 +224,14 @@ pub(crate) fn same_program(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn optional_program_absence_is_not_a_missing_prerequisite() {
+        let absent = EnduranceAncillaryAdmission::prepare(None).expect("optional program");
+        assert!(!absent.missing());
+        assert!(same_program(absent.program(), None));
+        assert!(EnduranceAncillaryAdmission::NotRun.missing());
+    }
+
     #[test]
     fn nonintegral_origin_and_noncanonical_program_fail_before_execution() {
         let program = FrozenAncillaryProgram::new(

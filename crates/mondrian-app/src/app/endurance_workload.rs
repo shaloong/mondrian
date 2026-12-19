@@ -755,6 +755,44 @@ mod tests {
     }
 
     #[test]
+    fn external_admission_reports_only_the_failed_prerequisite() {
+        use EndurancePreStartCapability as Cap;
+        for (receipt, expected) in [
+            (
+                EnduranceNotRunAdmission::missing_bmx("phase".into(), "job".into()),
+                Cap::ApprovedBmxRuntimePrepared,
+            ),
+            (
+                EnduranceNotRunAdmission::missing_ancillary("phase".into(), "job".into()),
+                Cap::FrozenAncillaryProgramPrepared,
+            ),
+            (
+                EnduranceNotRunAdmission::missing_regulatory_pse("phase".into(), "job".into()),
+                Cap::RegulatoryPseProviderPrepared,
+            ),
+        ] {
+            assert_eq!(receipt.phase_id(), "phase");
+            assert_eq!(receipt.workload_id(), "job");
+            assert_eq!(receipt.missing_capabilities(), &[expected]);
+        }
+    }
+
+    #[test]
+    fn preloader_revalidation_revokes_stale_evidence_without_losing_other_capabilities() {
+        use EndurancePreStartCapability as Cap;
+        let preloader = Cap::PreloaderMappedImageIdentityPrepared;
+        let required = [preloader, Cap::TimelinePlaybackFixtureDeclared];
+        let mut inventory = EndurancePreStartCapabilityInventory::new(required);
+        inventory.revoke(preloader);
+        assert_eq!(inventory.missing(&required), vec![preloader]);
+        #[cfg(windows)]
+        {
+            inventory.admit(preloader);
+            assert!(inventory.missing(&required).is_empty());
+        }
+    }
+
+    #[test]
     fn missing_capabilities_form_an_exact_not_run_receipt_before_start() {
         let requirement = profile()
             .phases
