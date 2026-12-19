@@ -1,0 +1,70 @@
+"""Development-only Wasmtime probe. Requires wasmtime==51.0.0. No user packages."""
+import json
+import subprocess
+import sys
+from time import perf_counter
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def run():
+    import wasmtime as wasm
+    from importlib.metadata import version
+
+    config = wasm.Config()
+    if sys.platform == "darwin":
+        config.target = "pulley64"
+    config.consume_fuel = True
+    engine = wasm.Engine(config)
+
+    def instantiate(module):
+        store = wasm.Store(engine)
+        store.set_limits(memory_size=65536, memories=1, instances=1, tables=0)
+        store.set_fuel(10000)
+        return store, wasm.Instance(store, module, []).exports(store)
+
+    start = perf_counter()
+    module = wasm.Module(engine, """
+        (module (memory 1)
+          (func (export "choose") (param i32) (result i32)
+            local.get 0 i32.const 1 i32.eq)
+          (func (export "grow") (result i32) i32.const 1 memory.grow)
+          (func (export "spin") (loop br 0))
+          (func (export "touch") (result i32)
+            i32.const 0 i32.load8_u
+            i32.const 0 i32.const 1 i32.store8))
+    """)
+    store, exports = instantiate(module)
+    cold = perf_counter() - start
+    require(exports["choose"](store, 1) == 1 and exports["choose"](store, 2) == 0,
+            "unexpected selection predicate")
+    require(exports["grow"](store) == -1, "memory limit not enforced")
+    require([exports["touch"](store) for _ in range(2)] == [0, 1], "invalid memory fixture")
+    try:
+        exports["spin"](store)
+    except wasm.Trap as trap:
+        require(trap.trap_code == wasm.TrapCode.OUT_OF_FUEL, "wrong trap")
+    else:
+        raise RuntimeError("unbounded execution")
+    other, fresh = instantiate(module)
+    require(fresh["touch"](other) == 0, "instance state leaked")
+    for namespace, function in [("wasi_snapshot_preview1", "path_open"),
+                                ("mondrian", "dispatch")]:
+        requested = wasm.Module(engine, f'(module (import "{namespace}" "{function}" (func)))')
+        try:
+            instantiate(requested)
+        except wasm.WasmtimeError:
+            continue
+        raise RuntimeError("unexpected host import")
+    print(json.dumps(dict(wasmtime=version("wasmtime"), checks="pass",
+                          compile_and_instantiate_ms=round(cold * 1000, 2))))
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--fixture"]:
+        run()
+    else:
+        subprocess.run([sys.executable, "-B", __file__, "--fixture"], timeout=15, check=True)
