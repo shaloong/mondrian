@@ -47,13 +47,27 @@ impl PreviewPlaybackRing {
                 best_index = Some(index);
             }
         }
-        let index = best_index?;
+        let entry = self.promote(best_index?)?;
+        Some((entry.extent, entry.frame.clone()))
+    }
 
+    fn promote(&mut self, index: usize) -> Option<&PreviewPlaybackRingEntry> {
         let entry = self.entries.remove(index)?;
-        let frame = entry.frame.clone();
-        let extent = entry.extent;
         self.entries.push_front(entry);
-        Some((extent, frame))
+        self.entries.front()
+    }
+
+    /// A confirmed output used in place of a decoded surface is a real
+    /// cache use. Otherwise the next insertion can evict both copies.
+    pub(super) fn promote_confirmed(&mut self, selected: DecodedTemporalExtent) -> bool {
+        if selected.source != PreviewTemporalExtentSource::SuccessorBoundary {
+            return false;
+        }
+        let index = self.entries.iter().position(|entry| {
+            entry.extent == selected
+                && !matches!(entry.frame, PreviewDecodedFramePayload::NativeGpu(_))
+        });
+        index.and_then(|i| self.promote(i)).is_some()
     }
 
     /// The decoder just proved which picture covers a subframe. Match the
