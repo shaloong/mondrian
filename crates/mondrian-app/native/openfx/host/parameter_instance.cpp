@@ -201,7 +201,6 @@ namespace MondrianOpenFx {
   //
 
   IntegerParameter::IntegerParameter(FilterEffectInstance* effect,
-                                       const std::string& name,
                                        OFX::Host::Param::Descriptor& descriptor)
     : ParameterQueryInstance<OFX::Host::Param::IntegerInstance>(descriptor, effect), _descriptor(descriptor), _value(descriptor.getProperties().getIntProperty(kOfxParamPropDefault))
   {
@@ -256,7 +255,6 @@ namespace MondrianOpenFx {
   //
 
   DoubleParameter::DoubleParameter(FilterEffectInstance* effect,
-                                     const std::string& name,
                                      OFX::Host::Param::Descriptor& descriptor)
     : ParameterQueryInstance<OFX::Host::Param::DoubleInstance>(descriptor, effect),
       _descriptor(descriptor),
@@ -370,7 +368,6 @@ namespace MondrianOpenFx {
   //
 
   BooleanParameter::BooleanParameter(FilterEffectInstance* effect,
-                                       const std::string& name,
                                        OFX::Host::Param::Descriptor& descriptor)
     : ParameterQueryInstance<OFX::Host::Param::BooleanInstance>(descriptor, effect), _descriptor(descriptor), _value(descriptor.getProperties().getIntProperty(kOfxParamPropDefault) != 0)
   {
@@ -422,7 +419,6 @@ namespace MondrianOpenFx {
   //
 
   ChoiceParameter::ChoiceParameter(FilterEffectInstance* effect,
-                                     const std::string& name,
                                      OFX::Host::Param::Descriptor& descriptor)
     : ParameterQueryInstance<OFX::Host::Param::ChoiceInstance>(descriptor, effect),
       _optionCount(descriptor.getProperties().getDimension(kOfxParamPropChoiceOption)),
@@ -1481,7 +1477,6 @@ namespace MondrianOpenFx {
   //
 
   PushbuttonParameter::PushbuttonParameter(FilterEffectInstance* effect,
-                                             const std::string& name,
                                              OFX::Host::Param::Descriptor& descriptor)
     : OFX::Host::Param::PushbuttonInstance(descriptor, effect), _effect(effect), _descriptor(descriptor)
   {

@@ -144,7 +144,7 @@ namespace MondrianOpenFx {
     FilterEffectInstance*   _effect;
     OFX::Host::Param::Descriptor& _descriptor;
   public:
-    PushbuttonParameter(FilterEffectInstance* effect, const std::string& name, OFX::Host::Param::Descriptor& descriptor);
+    PushbuttonParameter(FilterEffectInstance* effect, OFX::Host::Param::Descriptor& descriptor);
   };
 
   class IntegerParameter : public ParameterQueryInstance<OFX::Host::Param::IntegerInstance> {
@@ -152,11 +152,11 @@ namespace MondrianOpenFx {
     OFX::Host::Param::Descriptor& _descriptor;
     int _value;
   public:
-    IntegerParameter(FilterEffectInstance* effect, const std::string& name, OFX::Host::Param::Descriptor& descriptor);
-    OfxStatus get(int&);
-    OfxStatus get(OfxTime time, int&);
-    OfxStatus set(int);
-    OfxStatus set(OfxTime time, int);
+    IntegerParameter(FilterEffectInstance* effect, OFX::Host::Param::Descriptor& descriptor);
+    OfxStatus get(int&) override;
+    OfxStatus get(OfxTime time, int&) override;
+    OfxStatus set(int) override;
+    OfxStatus set(OfxTime time, int) override;
   };
 
   class DoubleParameter : public ParameterQueryInstance<OFX::Host::Param::DoubleInstance> {
@@ -167,14 +167,14 @@ namespace MondrianOpenFx {
     double _value;
   public:
     double defaultValue() const;
-    DoubleParameter(FilterEffectInstance* effect, const std::string& name, OFX::Host::Param::Descriptor& descriptor);
+    DoubleParameter(FilterEffectInstance* effect, OFX::Host::Param::Descriptor& descriptor);
     void notify(const std::string& name, bool single, int indexOrCount) override;
-    OfxStatus get(double&);
-    OfxStatus get(OfxTime time, double&);
-    OfxStatus set(double);
-    OfxStatus set(OfxTime time, double);
-    OfxStatus derive(OfxTime time, double&);
-    OfxStatus integrate(OfxTime time1, OfxTime time2, double&);
+    OfxStatus get(double&) override;
+    OfxStatus get(OfxTime time, double&) override;
+    OfxStatus set(double) override;
+    OfxStatus set(OfxTime time, double) override;
+    OfxStatus derive(OfxTime time, double&) override;
+    OfxStatus integrate(OfxTime time1, OfxTime time2, double&) override;
   };
 
   class BooleanParameter : public ParameterQueryInstance<OFX::Host::Param::BooleanInstance> {
@@ -182,11 +182,11 @@ namespace MondrianOpenFx {
     OFX::Host::Param::Descriptor& _descriptor;
     bool _value;
   public:
-    BooleanParameter(FilterEffectInstance* effect, const std::string& name, OFX::Host::Param::Descriptor& descriptor);
-    OfxStatus get(bool&);
-    OfxStatus get(OfxTime time, bool&);
-    OfxStatus set(bool);
-    OfxStatus set(OfxTime time, bool);
+    BooleanParameter(FilterEffectInstance* effect, OFX::Host::Param::Descriptor& descriptor);
+    OfxStatus get(bool&) override;
+    OfxStatus get(OfxTime time, bool&) override;
+    OfxStatus set(bool) override;
+    OfxStatus set(OfxTime time, bool) override;
   };
 
   class ChoiceParameter : public ParameterQueryInstance<OFX::Host::Param::ChoiceInstance> {
@@ -201,11 +201,11 @@ namespace MondrianOpenFx {
     void notify(const std::string& name, bool single, int indexOrCount) override;
     bool presentationChanged() const { return _presentationChanged.load(std::memory_order_relaxed); }
     void setOption(int index) override;
-    ChoiceParameter(FilterEffectInstance* effect,  const std::string& name, OFX::Host::Param::Descriptor& descriptor);
-    OfxStatus get(int&);
-    OfxStatus get(OfxTime time, int&);
-    OfxStatus set(int);
-    OfxStatus set(OfxTime time, int);
+    ChoiceParameter(FilterEffectInstance* effect, OFX::Host::Param::Descriptor& descriptor);
+    OfxStatus get(int&) override;
+    OfxStatus get(OfxTime time, int&) override;
+    OfxStatus set(int) override;
+    OfxStatus set(OfxTime time, int) override;
   };
 
   class StrChoiceParameter : public ParameterQueryInstance<OFX::Host::Param::StringInstance> {

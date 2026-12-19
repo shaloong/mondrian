@@ -84,61 +84,61 @@ namespace MondrianOpenFx {
 
     /// get default output fielding. This is passed into the clip prefs action
     /// and  might be mapped (if the host allows such a thing)
-    virtual const std::string &getDefaultOutputFielding() const;
+    const std::string &getDefaultOutputFielding() const override;
 
     /// make a clip
     OFX::Host::ImageEffect::ClipInstance* newClipInstance(OFX::Host::ImageEffect::Instance* plugin,
                                                           OFX::Host::ImageEffect::ClipDescriptor* descriptor,
-                                                          int index);
+                                                          int index) override;
 
 
     /// vmessage
-    virtual OfxStatus vmessage(const char* type,
-                               const char* id,
-                               const char* format,
-                               va_list args);
+    OfxStatus vmessage(const char* type,
+                       const char* id,
+                       const char* format,
+                       va_list args) override;
 
-    virtual OfxStatus setPersistentMessage(const char* type,
-                                           const char* id,
-                                           const char* format,
-                                           va_list args);
+    OfxStatus setPersistentMessage(const char* type,
+                                   const char* id,
+                                   const char* format,
+                                   va_list args) override;
 
-    virtual OfxStatus clearPersistentMessage();
+    OfxStatus clearPersistentMessage() override;
 
     // The size of the current project in canonical coordinates.
     // The size of a project is a sub set of the kOfxImageEffectPropProjectExtent. For example a
     // the size of this sub window.
-    virtual void getProjectSize(double& xSize, double& ySize) const;
+    void getProjectSize(double& xSize, double& ySize) const override;
 
     // The offset of the current project in canonical coordinates.
     // The offset is related to the kOfxImageEffectPropProjectSize and is the offset from the origin
     // project offset is the offset to the bottom left hand corner of the letter box. The project
     // offset is in canonical coordinates.
-    virtual void getProjectOffset(double& xOffset, double& yOffset) const;
+    void getProjectOffset(double& xOffset, double& yOffset) const override;
 
     // The extent of the current project in canonical coordinates.
     // The extent is the size of the 'output' for the current project. See ProjectCoordinateSystems
     // for more information on the project extent. The extent is in canonical coordinates and only
-    virtual void getProjectExtent(double& xSize, double& ySize) const;
+    void getProjectExtent(double& xSize, double& ySize) const override;
 
     // The pixel aspect ratio of the current project
-    virtual double getProjectPixelAspectRatio() const;
+    double getProjectPixelAspectRatio() const override;
 
     // The duration of the effect
     // This contains the duration of the plug-in effect, in frames.
-    virtual double getEffectDuration() const;
+    double getEffectDuration() const override;
 
     // For an instance, this is the frame rate of the project the effect is in.
-    virtual double getFrameRate() const;
+    double getFrameRate() const override;
 
     /// This is called whenever a param is changed by the plugin so that
     /// the recursive instanceChangedAction will be fed the correct frame
-    virtual double getFrameRecursive() const;
+    double getFrameRecursive() const override;
 
     /// This is called whenever a param is changed by the plugin so that
     /// the recursive instanceChangedAction will be fed the correct
     /// renderScale
-    virtual void getRenderScaleRecursive(double &x, double &y) const;
+    void getRenderScaleRecursive(double &x, double &y) const override;
 
 
     ////////////////////////////////////////////////////////////////////////////////
@@ -151,17 +151,17 @@ namespace MondrianOpenFx {
     /// make a parameter instance
     ///
     /// Client host code needs to implement this
-    virtual OFX::Host::Param::Instance* newParam(const std::string& name, OFX::Host::Param::Descriptor& Descriptor);
+    OFX::Host::Param::Instance* newParam(const std::string& name, OFX::Host::Param::Descriptor& Descriptor) override;
 
     /// Triggered when the plug-in calls OfxParameterSuiteV1::paramEditBegin
     ///
     /// Client host code needs to implement this
-    virtual OfxStatus editBegin(const std::string& name);
+    OfxStatus editBegin(const std::string& name) override;
 
     /// Triggered when the plug-in calls OfxParameterSuiteV1::paramEditEnd
     ///
     /// Client host code needs to implement this
-    virtual OfxStatus editEnd();
+    OfxStatus editEnd() override;
 
 
     ////////////////////////////////////////////////////////////////////////////////
@@ -172,14 +172,14 @@ namespace MondrianOpenFx {
     // overridden for Progress::ProgressI
 
     /// Start doing progress.
-    virtual void progressStart(const std::string &message, const std::string &messageid);
+    void progressStart(const std::string &message, const std::string &messageid) override;
 
     /// finish yer progress
-    virtual void progressEnd();
+    void progressEnd() override;
 
     /// set the progress to some level of completion, returns
     /// false if you should abandon processing, true to continue
-    virtual bool progressUpdate(double t);
+    bool progressUpdate(double t) override;
 
     ////////////////////////////////////////////////////////////////////////////////
     ////////////////////////////////////////////////////////////////////////////////
@@ -190,13 +190,13 @@ namespace MondrianOpenFx {
 
     /// get the current time on the timeline. This is not necessarily the same
     /// time as being passed to an action (eg render)
-    virtual double timeLineGetTime();
+    double timeLineGetTime() override;
 
     /// set the timeline to a specific time
-    virtual void timeLineGotoTime(double t);
+    void timeLineGotoTime(double t) override;
 
     /// get the first and last times available on the effect's timeline
-    virtual void timeLineGetBounds(double &t1, double &t2);
+    void timeLineGetBounds(double &t1, double &t2) override;
 
   };
 
