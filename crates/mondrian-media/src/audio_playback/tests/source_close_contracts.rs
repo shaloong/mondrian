@@ -377,12 +377,7 @@ fn pending_callbacks_require_a_new_proof_after_the_original_source_is_polled() {
         .owner_installation
         .reserve_install(&registration, Some(&initial_claim))
         .unwrap();
-    let advanced = playback
-        .owner_installation
-        .begin_commit(reservation)
-        .unwrap()
-        .commit()
-        .unwrap();
+    let advanced = playback.owner_installation.begin_commit(reservation).unwrap().commit().unwrap();
     assert_ne!(advanced.generation(), initial_claim.generation());
     assert!(!playback.source_close_author_poll_in_flight(&first).unwrap());
 
