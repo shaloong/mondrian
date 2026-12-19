@@ -1471,8 +1471,13 @@ parameter-mondrian-effect-builtin-qualifier-saturation-softness-label = 饱和�
 parameter-mondrian-effect-builtin-qualifier-three-d-softness-label = 3D 柔化
 parameter-mondrian-effect-builtin-qualifier-three-d-tolerance-label = 3D 容差
 parameter-mondrian-effect-builtin-sharpen-amount-label = 锐化强度
+parameter-mondrian-effect-builtin-vignette-amount-label = 数量
+parameter-mondrian-effect-builtin-vignette-angle-of-view-label = 视角
+parameter-mondrian-effect-builtin-vignette-center-x-label = 中心 X
+parameter-mondrian-effect-builtin-vignette-center-y-label = 中心 Y
 parameter-mondrian-effect-builtin-vignette-feather-label = 暗角羽化
 parameter-mondrian-effect-builtin-vignette-intensity-label = 暗角强度
+parameter-mondrian-effect-builtin-vignette-pin-highlights-label = 固定高光
 parameter-mondrian-effect-builtin-white-balance-temperature-label = 色温
 parameter-mondrian-effect-builtin-white-balance-tint-label = 色调
 parameter-mondrian-effect-qualifier-mode-three-dimensional = 三维颜色
@@ -5482,6 +5487,10 @@ parameter-mondrian-effect-builtin-object-removal-blend-soften-label = 混合柔�
 parameter-mondrian-effect-object-removal-sampling-median = 中值
 parameter-mondrian-effect-object-removal-sampling-average = 平均
 parameter-mondrian-effect-object-removal-sampling-maximum = 最大值
+
+inspector-vignette-legacy = 旧版暗角
+inspector-vignette-use-controlled-help = 此节点仍使用原始的强度和羽化控件。
+inspector-vignette-use-controlled = 改用受控暗角
 
 effect-auto-correct = 自动校正
 parameter-group-auto-correct = 自动校正

@@ -1160,6 +1160,12 @@ pub(crate) fn apply_render_op(
                 parameter: "requires_float32",
             });
         }
+        EffectRenderOp::VignetteControlled { .. } => {
+            return Err(EffectExecutionError::InvalidRenderParameter {
+                op: "vignette_controlled",
+                parameter: "requires_float32",
+            });
+        }
         EffectRenderOp::TemporalFrameBlend { .. }
         | EffectRenderOp::TemporalFrameResample { .. }
         | EffectRenderOp::TemporalGrain { .. } => {
@@ -1754,6 +1760,7 @@ pub(crate) const fn render_op_f32_scratch_frame_upper_bound(op: &EffectRenderOp)
         | EffectRenderOp::ChromaKey { .. }
         | EffectRenderOp::MattePreview { .. }
         | EffectRenderOp::Vignette { .. }
+        | EffectRenderOp::VignetteControlled { .. }
         | EffectRenderOp::Grain { .. }
         | EffectRenderOp::Invert { .. }
         | EffectRenderOp::Crop { .. }
@@ -3342,6 +3349,15 @@ fn apply_render_op_f32_region_impl<E>(
                     working, region, intensity, *feather, checkpoint,
                 )?;
             }
+            Ok(true)
+        }
+        EffectRenderOp::VignetteControlled { grade } => {
+            crate::vignette::apply_vignette_f32_controlled(
+                working.as_mut_slice(),
+                region,
+                *grade,
+                checkpoint,
+            )?;
             Ok(true)
         }
         EffectRenderOp::ChromaticAberration { amount } => {

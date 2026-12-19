@@ -1150,6 +1150,7 @@ pub(crate) fn operation_name(op: &EffectRenderOp) -> &'static str {
         EffectRenderOp::GaussianBlurControlled { .. } => "gaussian_blur_controlled",
         EffectRenderOp::Sharpen { .. } => "sharpen",
         EffectRenderOp::Vignette { .. } => "vignette",
+        EffectRenderOp::VignetteControlled { .. } => "vignette_controlled",
         EffectRenderOp::ChromaticAberration { .. } => "chromatic_aberration",
         EffectRenderOp::Grain { .. } => "grain",
         EffectRenderOp::Invert { .. } => "invert",

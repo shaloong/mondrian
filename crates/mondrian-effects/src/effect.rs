@@ -841,6 +841,14 @@ pub enum EffectRenderOp {
         intensity: f32,
         feather: f32,
     },
+    /// Builtin Vignette controlled dialect (FLM-04), CPU Float32 only.
+    ///
+    /// This is additive: the legacy `Vignette` op above keeps its old CPU/GPU
+    /// kernels and hash. A controlled op is selected structurally by the
+    /// presence of at least one of the five FLM-04 properties on the node.
+    VignetteControlled {
+        grade: crate::VignettePrepared,
+    },
     ChromaticAberration {
         amount: f32,
     },
@@ -1794,6 +1802,9 @@ impl std::fmt::Debug for EffectRenderOp {
                 .field("intensity", intensity)
                 .field("feather", feather)
                 .finish(),
+            Self::VignetteControlled { grade } => {
+                formatter.debug_struct("VignetteControlled").field("grade", grade).finish()
+            }
             Self::ChromaticAberration { amount } => {
                 formatter.debug_struct("ChromaticAberration").field("amount", amount).finish()
             }
@@ -2633,6 +2644,10 @@ impl EffectRenderOp {
                 3u8.hash(state);
                 intensity.to_bits().hash(state);
                 feather.to_bits().hash(state);
+            }
+            EffectRenderOp::VignetteControlled { grade } => {
+                186u8.hash(state);
+                grade.hash_controls(state);
             }
             EffectRenderOp::ChromaticAberration { amount } => {
                 4u8.hash(state);
@@ -3800,6 +3815,7 @@ impl EffectRenderOp {
             EffectRenderOp::ChromaKey { .. } => 2,
             EffectRenderOp::MattePreview { .. } => 1,
             EffectRenderOp::Vignette { .. } => 1,
+            EffectRenderOp::VignetteControlled { .. } => 1,
             EffectRenderOp::Grain { .. } => 2,
             EffectRenderOp::Crop { .. } => 1,
             EffectRenderOp::CropControlled { .. } => 2,
@@ -5539,6 +5555,65 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                 Some(0.0),
                 Some(1.0),
                 Some(0.01),
+            );
+            // FLM-04 controlled dialect. All five are part of the fresh
+            // builtin schema, so a freshly created node always selects the
+            // controlled path even though its legacy values still have
+            // descriptor defaults for old-project compatibility.
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "amount",
+                "暗角",
+                "数量",
+                PropertyValue::Float(100.0),
+                Some(-1000.0),
+                Some(1000.0),
+                Some(1.0),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "angle_of_view",
+                "暗角",
+                "视角",
+                PropertyValue::Float(45.0),
+                Some(0.0),
+                Some(120.0),
+                Some(1.0),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "center_x",
+                "暗角",
+                "中心 X",
+                PropertyValue::Float(128.0),
+                Some(0.0),
+                Some(256.0),
+                Some(1.0),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "center_y",
+                "暗角",
+                "中心 Y",
+                PropertyValue::Float(128.0),
+                Some(0.0),
+                Some(256.0),
+                Some(1.0),
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "pin_highlights",
+                "暗角",
+                "固定高光",
+                PropertyValue::Float(0.0),
+                Some(0.0),
+                Some(100.0),
+                Some(1.0),
             );
         }
         EffectType::ChromaticAberration => {
@@ -19876,6 +19951,11 @@ fn lut_processing_domain(key: &str) -> Option<EffectColorDomain> {
 
 fn builtin_parameter_unit(effect_type: &EffectType, parameter: &str) -> ParameterUnit {
     match (effect_type, parameter) {
+        (EffectType::Vignette, "angle_of_view") => ParameterUnit::Degrees,
+        (EffectType::Vignette, "pin_highlights") => ParameterUnit::Percent,
+        (EffectType::Vignette, "amount" | "center_x" | "center_y" | "intensity" | "feather") => {
+            ParameterUnit::Unitless
+        }
         (EffectType::AutoCorrect, "temporal_smoothing") => ParameterUnit::TimelineTime,
         (EffectType::AutoCorrect, "scene_detection") => ParameterUnit::Unitless,
         (EffectType::AutoCorrect, "trim_black" | "trim_white" | "blend_with_original") => {
@@ -22234,6 +22314,33 @@ fn builtin_graph_builder_for(effect_type: &EffectType) -> Option<EffectGraphBuil
             let intensity_id = builtin_parameter_id(effect_type, "intensity");
             let feather_id = builtin_parameter_id(effect_type, "feather");
             Some(Arc::new(move |effect, context, graph| {
+                if let Some(grade) =
+                    crate::vignette::controlled_grade_if_present(effect, context.time).map_err(
+                        |reason| EffectGraphBuildError::InvalidAuthorState {
+                            effect_key: effect.effect_type.key(),
+                            effect_id: effect.id,
+                            reason,
+                        },
+                    )?
+                {
+                    if grade.is_identity() {
+                        return Ok(());
+                    }
+                    let prepared = match context.frame_context {
+                        Some(frame_context) => {
+                            let geometry = frame_context.project_geometry();
+                            crate::VignettePrepared::new(grade, geometry.width(), geometry.height())
+                                .map_err(|error| EffectGraphBuildError::InvalidAuthorState {
+                                    effect_key: effect.effect_type.key(),
+                                    effect_id: effect.id,
+                                    reason: error.to_string(),
+                                })?
+                        }
+                        None => crate::VignettePrepared::deferred(grade),
+                    };
+                    graph.append_unary(EffectRenderOp::VignetteControlled { grade: prepared });
+                    return Ok(());
+                }
                 let intensity = effect.evaluate_f32_parameter(&intensity_id, context.time, 0.0);
                 let feather = effect.evaluate_f32_parameter(&feather_id, context.time, 0.65);
                 if intensity.abs() > 1.0e-4 {

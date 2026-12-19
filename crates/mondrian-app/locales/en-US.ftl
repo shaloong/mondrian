@@ -1540,8 +1540,13 @@ parameter-mondrian-effect-builtin-qualifier-saturation-softness-label = Saturati
 parameter-mondrian-effect-builtin-qualifier-three-d-softness-label = 3D softness
 parameter-mondrian-effect-builtin-qualifier-three-d-tolerance-label = 3D tolerance
 parameter-mondrian-effect-builtin-sharpen-amount-label = Sharpen amount
+parameter-mondrian-effect-builtin-vignette-amount-label = Amount
+parameter-mondrian-effect-builtin-vignette-angle-of-view-label = Angle of View
+parameter-mondrian-effect-builtin-vignette-center-x-label = Center X
+parameter-mondrian-effect-builtin-vignette-center-y-label = Center Y
 parameter-mondrian-effect-builtin-vignette-feather-label = Vignette feather
 parameter-mondrian-effect-builtin-vignette-intensity-label = Vignette intensity
+parameter-mondrian-effect-builtin-vignette-pin-highlights-label = Pin Highlights
 parameter-mondrian-effect-builtin-white-balance-temperature-label = Temperature
 parameter-mondrian-effect-builtin-white-balance-tint-label = Tint
 parameter-mondrian-effect-qualifier-mode-three-dimensional = 3D color
@@ -5554,6 +5559,10 @@ parameter-mondrian-effect-builtin-object-removal-blend-soften-label = Blend Soft
 parameter-mondrian-effect-object-removal-sampling-median = Median
 parameter-mondrian-effect-object-removal-sampling-average = Average
 parameter-mondrian-effect-object-removal-sampling-maximum = Maximum
+
+inspector-vignette-legacy = Legacy Vignette
+inspector-vignette-use-controlled-help = This node still uses the original intensity and feather controls.
+inspector-vignette-use-controlled = Use Controlled Vignette
 
 effect-auto-correct = Auto Correct
 parameter-group-auto-correct = Auto Correct

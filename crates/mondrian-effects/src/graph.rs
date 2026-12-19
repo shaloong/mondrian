@@ -2811,16 +2811,16 @@ impl EffectGraphBuilderState {
         Ok(())
     }
 
-    /// Crop's authored controls select between its CPU/GPU hard crop and its
-    /// CPU-Float32 controlled resample, so its definition contract is the
-    /// union of those backends rather than the requirements of every emitted
-    /// node. The per-node admission intersects each emitted node's
-    /// requirements with the declared modes and returns that narrowed contract
-    /// for the compiled stage, so a legacy hard crop keeps its PixelLocal ROI
-    /// and GPU admission instead of inheriting the definition's FullFrame
+    /// Crop and Vignette authoring controls select between a legacy CPU/GPU
+    /// implementation and a CPU-Float32 controlled implementation, so their
+    /// definition contract is the union of those backends rather than the
+    /// requirements of every emitted node. The per-node admission intersects
+    /// each emitted node's requirements with the declared modes and returns
+    /// that narrowed contract for the compiled stage, so a legacy node keeps
+    /// its old ROI and GPU admission instead of inheriting the definition's
     /// union envelope. Other contract fields still go through the strict
     /// validator. All other definitions use the strict validator directly.
-    pub(crate) fn crop_execution_contract_since(
+    pub(crate) fn dialect_execution_contract_since(
         &self,
         checkpoint: EffectGraphBuilderCheckpoint,
         declared: EffectExecutionContract,
@@ -3463,6 +3463,14 @@ pub(crate) fn render_op_requirements(op: &EffectRenderOp) -> EffectImplementatio
         | EffectRenderOp::Vignette { .. }
         | EffectRenderOp::Crop { .. } => EffectImplementationRequirements {
             execution_modes: cpu_float.execution_modes.union(EffectExecutionModes::GPU_F32),
+            ..cpu_float
+        },
+        // Controlled Vignette is CPU Float32-only and derives the focal field
+        // from frame-global Center coordinates, so it requires the complete
+        // frame rather than a spatially local region.
+        EffectRenderOp::VignetteControlled { .. } => EffectImplementationRequirements {
+            execution_modes: EffectExecutionModes::CPU_F32,
+            roi_from_effect_input: EffectRoiPropagation::FullFrame,
             ..cpu_float
         },
         // Controlled Crop is a CPU Float32-only operation. Zoom samples the

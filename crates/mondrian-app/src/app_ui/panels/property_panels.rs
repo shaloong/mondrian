@@ -1553,6 +1553,38 @@ pub(super) fn inspector_panel(model: &InspectorPanelModel, localizer: &Localizer
                     ),
                 ));
             }
+            if effect.legacy_vignette {
+                let action = selected_clip.filter(|_| can_edit).map(|selection| {
+                    crate::app::ui_actions::visual_effect_use_controlled_vignette_action(
+                        crate::app::product_action::VisualEffectTargetPayload {
+                            clip_id: selection.clip_id,
+                            effect_id,
+                        },
+                    )
+                });
+                section = section.with_row(PropertyRow::new(
+                    localizer.text("inspector-vignette-legacy"),
+                    Box::new(
+                        FlexContainer::row(vec![
+                            FlexChild::flex(
+                                Box::new(
+                                    Label::new(
+                                        localizer.text("inspector-vignette-use-controlled-help"),
+                                    )
+                                    .muted(),
+                                ),
+                                1.0,
+                            ),
+                            FlexChild::fixed(Box::new(
+                                Button::new(localizer.text("inspector-vignette-use-controlled"))
+                                    .enabled(can_edit)
+                                    .on_click(action),
+                            )),
+                        ])
+                        .with_gap(8.0),
+                    ),
+                ));
+            }
             for property in &effect.properties {
                 if property.group_name.as_deref() != previous_group {
                     if let Some(group_name) = &property.group_name {

@@ -466,6 +466,8 @@ pub(crate) fn validate_effect_schema_in_project(
                 .unwrap_or_else(|| error.to_string())
         } else if effect.effect_type == crate::EffectType::Crop {
             crate::crop::authored_validation_reason(effect).unwrap_or_else(|| error.to_string())
+        } else if effect.effect_type == crate::EffectType::Vignette {
+            crate::vignette::authored_validation_reason(effect).unwrap_or_else(|| error.to_string())
         } else {
             error.to_string()
         };
@@ -510,6 +512,37 @@ pub(crate) fn validate_effect_schema_in_project(
             )
         })
         .collect::<HashMap<_, _>>();
+    if effect.effect_type == crate::EffectType::Vignette {
+        // Vignette is additive: old projects carry only the legacy pair, and a
+        // controlled payload may omit members that default from the schema.
+        // Every descriptor that is present must still match the bound schema.
+        if !crate::vignette::vignette_is_controlled(effect) && actual.len() != 2 {
+            return Err(EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason: "legacy Vignette must carry exactly intensity and feather".to_string(),
+            });
+        }
+        for (parameter_id, actual_schema) in &actual {
+            let Some(expected_schema) = expected.get(parameter_id) else {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!("missing parameter schema `{parameter_id}`"),
+                });
+            };
+            if *actual_schema != *expected_schema {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!(
+                        "parameter schema `{parameter_id}` differs from the bound definition"
+                    ),
+                });
+            }
+        }
+        return Ok(());
+    }
     if expected.len() != actual.len() {
         return Err(EffectGraphBuildError::InvalidAuthorState {
             effect_key: effect.effect_type.key(),
@@ -860,8 +893,11 @@ fn evaluate_instance_into_builder(
                 });
             }
             let contract = instance.definition.execution_contract();
-            let binding_contract = if instance.effect.effect_type == crate::EffectType::Crop {
-                staged.crop_execution_contract_since(checkpoint, contract)
+            let binding_contract = if matches!(
+                instance.effect.effect_type,
+                crate::EffectType::Crop | crate::EffectType::Vignette
+            ) {
+                staged.dialect_execution_contract_since(checkpoint, contract)
             } else {
                 staged
                     .validate_execution_contract_since(checkpoint, contract)

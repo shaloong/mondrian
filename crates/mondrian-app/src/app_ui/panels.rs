@@ -2744,6 +2744,8 @@ pub struct InspectorEffectModel {
     pub label: String,
     /// Whether the effect is enabled.
     pub enabled: bool,
+    /// Whether this is a Vignette with no controlled-dialect keys yet.
+    pub legacy_vignette: bool,
     /// Per-property editor values, one per row in the PropertyBag.
     pub properties: Vec<InspectorEffectPropertyModel>,
 }
@@ -3309,6 +3311,8 @@ impl InspectorPanelModel {
                         && state.can_analyze_clip_stabilization(),
                     label: localized_effect_name(&effect.effect_type, Some(localizer)),
                     enabled: effect.is_enabled,
+                    legacy_vignette: effect.effect_type == EffectType::Vignette
+                        && !mondrian_effects::vignette::vignette_is_controlled(effect),
                     properties: {
                         let collage_grid =
                             (effect.effect_type == EffectType::VideoCollage).then(|| {
@@ -3324,6 +3328,8 @@ impl InspectorPanelModel {
                                     }
                                 })
                             });
+                        let vignette_controlled = effect.effect_type == EffectType::Vignette
+                            && mondrian_effects::vignette::vignette_is_controlled(effect);
                         let mut properties = effect.properties.iter().collect::<Vec<_>>();
                         properties.sort_by(|(left_path, left), (right_path, right)| {
                             left.descriptor
@@ -3338,6 +3344,23 @@ impl InspectorPanelModel {
                         properties
                             .into_iter()
                             .filter(|(_, property)| {
+                                if effect.effect_type == EffectType::Vignette {
+                                    let parameter = property.descriptor.parameter_id();
+                                    let name =
+                                        parameter.as_str().rsplit('.').next().unwrap_or_default();
+                                    let belongs = match name {
+                                        "intensity" | "feather" => !vignette_controlled,
+                                        "amount"
+                                        | "angle_of_view"
+                                        | "center_x"
+                                        | "center_y"
+                                        | "pin_highlights" => vignette_controlled,
+                                        _ => true,
+                                    };
+                                    if !belongs {
+                                        return false;
+                                    }
+                                }
                                 let Some([columns, rows]) = collage_grid else {
                                     return true;
                                 };

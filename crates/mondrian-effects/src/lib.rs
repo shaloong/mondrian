@@ -122,6 +122,7 @@ pub mod box_blur;
 pub mod crop;
 pub mod gaussian_blur;
 mod grain_color_match;
+pub mod vignette;
 pub use grain_color_match::GrainColorMatchMode;
 pub mod brightness_contrast;
 pub mod bulge;
@@ -548,6 +549,7 @@ pub use vegas::{
     VEGAS_MAX_WIDTH, VEGAS_MIN_MID_POSITION, VEGAS_MIN_THRESHOLD, VEGAS_MIN_WIDTH,
     VEGAS_RENDER_OPTIONS, VEGAS_SHORTER_OPTIONS, VEGAS_SIZE_OPTIONS, VEGAS_STROKE_OPTIONS,
 };
+pub use vignette::{VignetteError, VignetteGrade, VignettePrepared};
 
 pub use auxiliary::{
     render_op_auxiliary_scratch_frames, sample_auxiliary, sample_auxiliary_f32,

@@ -960,6 +960,12 @@ pub fn visual_effect_toggle_current_key_action(
         .into_external_action()
 }
 
+/// Build an action that atomically upgrades one legacy Vignette to the controlled dialect.
+pub fn visual_effect_use_controlled_vignette_action(payload: VisualEffectTargetPayload) -> Action {
+    ProductAction::VisualEffect(VisualEffectProductAction::UseControlledVignette(payload))
+        .into_external_action()
+}
+
 /// Build an action that appends one Mask to a video Clip.
 pub fn visual_mask_add_to_clip_action(payload: VisualMaskAddToClipPayload) -> Action {
     ProductAction::VisualMask(VisualMaskProductAction::AddToClip(payload)).into_external_action()

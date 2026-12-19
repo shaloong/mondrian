@@ -7622,6 +7622,7 @@ fn inspector_disabled_effect_property_row_remains_editable_for_unlocked_clip() {
         effect_id,
         label: "Gaussian Blur".to_string(),
         enabled: false,
+        legacy_vignette: false,
         properties: vec![property.clone()],
     };
     assert!(
@@ -11992,6 +11993,7 @@ fn inspector_effect_section_header_selects_effect_for_graph_sync() {
             effect_id,
             label: "Gaussian Blur".to_owned(),
             enabled: true,
+            legacy_vignette: false,
             properties: Vec::new(),
         }],
         grade: InspectorGradeHierarchyModel::default(),

@@ -3006,6 +3006,7 @@ pub(crate) const fn effect_operation_shape_tag(operation: &EffectRenderOp) -> u8
         EffectRenderOp::GaussianBlur { .. } => 2,
         EffectRenderOp::GaussianBlurControlled { .. } => 184,
         EffectRenderOp::CropControlled { .. } => 185,
+        EffectRenderOp::VignetteControlled { .. } => 186,
         EffectRenderOp::Sharpen { .. } => 3,
         EffectRenderOp::Vignette { .. } => 4,
         EffectRenderOp::ChromaticAberration { .. } => 5,
@@ -6036,6 +6037,7 @@ fn cpu_node_scratch_frames(
             | crate::EffectRenderOp::Emboss { .. }
             | crate::EffectRenderOp::Crop { .. }
             | crate::EffectRenderOp::CropControlled { .. }
+            | crate::EffectRenderOp::VignetteControlled { .. }
             | crate::EffectRenderOp::Lut3D { .. }
             | crate::EffectRenderOp::ColorProfileConverter { .. }
             | crate::EffectRenderOp::Custom { processor: Some(_), .. } => {

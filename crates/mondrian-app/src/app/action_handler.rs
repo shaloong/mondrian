@@ -1618,6 +1618,11 @@ impl AppState {
                 "visual_effect_toggle_current_key",
                 "Effect parameter key was not changed",
             ),
+            VisualEffectProductAction::UseControlledVignette(payload) => require_action_executed(
+                self.use_controlled_vignette(payload.clip_id, payload.effect_id)?,
+                "visual_effect_use_controlled_vignette",
+                "Effect is not a legacy Vignette",
+            ),
         }
     }
 
@@ -2042,6 +2047,86 @@ impl AppState {
         Ok(true)
     }
 
+    fn use_controlled_vignette(&mut self, clip_id: ClipId, effect_id: EffectId) -> Result<bool> {
+        const STEP: &str = "visual_effect_use_controlled_vignette";
+        self.ensure_clip_track_unlocked(STEP, clip_id)?;
+        let (_, is_video_track, _) = self.clip_action_location(STEP, clip_id)?;
+        if !is_video_track {
+            return Err(MondrianError::WorkflowStepFailed {
+                step_id: STEP.to_owned(),
+                reason: "visual Effects require a video Clip".to_owned(),
+            });
+        }
+        let Some(sequence_id) = self.active_sequence_id() else {
+            return Err(missing_sequence_error(STEP));
+        };
+        let is_legacy_vignette = {
+            let sequence = self.active_sequence().ok_or_else(|| missing_sequence_error(STEP))?;
+            let clip =
+                sequence.find_clip(clip_id).ok_or_else(|| missing_clip_error(STEP, clip_id))?;
+            let effect =
+                clip.effects.iter().find(|effect| effect.id == effect_id).ok_or_else(|| {
+                    MondrianError::WorkflowStepFailed {
+                        step_id: STEP.to_owned(),
+                        reason: format!("Effect {effect_id} does not belong to Clip {clip_id}"),
+                    }
+                })?;
+            effect.effect_type == mondrian_effects::EffectType::Vignette
+                && !mondrian_effects::vignette::vignette_is_controlled(effect)
+        };
+        if !is_legacy_vignette {
+            return Ok(false);
+        }
+        self.commit_sequence_edit(sequence_id, "改用受控暗角", |sequence| {
+            let clip = sequence
+                .find_clip_mut(clip_id)
+                .ok_or_else(|| missing_clip_error(STEP, clip_id))?;
+            let effect =
+                clip.effects.iter_mut().find(|effect| effect.id == effect_id).ok_or_else(|| {
+                    MondrianError::WorkflowStepFailed {
+                        step_id: STEP.to_owned(),
+                        reason: format!("Effect {effect_id} does not belong to Clip {clip_id}"),
+                    }
+                })?;
+            if effect.effect_type != mondrian_effects::EffectType::Vignette
+                || mondrian_effects::vignette::vignette_is_controlled(effect)
+            {
+                return Ok(sequence.id);
+            }
+            let defaults: mondrian_effects::EffectNode =
+                mondrian_effects::EffectNodeExt::with_defaults(
+                    mondrian_effects::EffectType::Vignette,
+                );
+            let mut missing = Vec::new();
+            for key in [
+                "amount",
+                "angle_of_view",
+                "center_x",
+                "center_y",
+                "pin_highlights",
+            ] {
+                let path = mondrian_effects::EffectType::Vignette.property_path(key);
+                if effect.properties.property(&path).is_none() {
+                    let property =
+                        defaults.properties.property(&path).cloned().ok_or_else(|| {
+                            MondrianError::WorkflowStepFailed {
+                                step_id: STEP.to_owned(),
+                                reason: format!(
+                                "controlled Vignette property `{key}` is not defined by the schema"
+                            ),
+                            }
+                        })?;
+                    missing.push(property);
+                }
+            }
+            for property in missing {
+                effect.properties.upsert(property);
+            }
+            Ok(sequence.id)
+        })?;
+        Ok(true)
+    }
+
     fn ensure_clip_track_unlocked(&self, step_id: &'static str, clip_id: ClipId) -> Result<()> {
         let Some(seq) = self.active_sequence() else {
             return Err(missing_sequence_error(step_id));
@@ -2279,22 +2364,22 @@ mod tests {
         viewer_set_preview_resolution_scale_action, visual_effect_add_to_clip_action,
         visual_effect_remove_action, visual_effect_reorder_action, visual_effect_select_action,
         visual_effect_set_enabled_action, visual_effect_set_parameter_value_action,
-        AssetsCreateAssetPayload, AssetsCreateFolderPayload, AssetsDeleteAssetPayload,
-        AssetsDeleteFolderPayload, AssetsDeleteSelectionPayload, AssetsImportFilesPayload,
-        AssetsMoveAssetPayload, AssetsMoveFolderPayload, AssetsMoveSelectionPayload,
-        AssetsPrepareDragPayload, AssetsRebindAudioComponentPayload,
-        AssetsRefreshAudioComponentsPayload, AssetsRelinkAssetPayload, AssetsRenameAssetPayload,
-        AssetsRenameFolderPayload, AssetsSetInterpretationPayload, AssetsSetProxyModePayload,
-        ClipCurveEditPayload, ClipEditNumericCurvePayload, ClipSetBlendModePayload,
-        ClipSetEnabledPayload, ClipSetSolidColorPayload, ClipWriteParameterValuesPayload,
-        ExportDraftEdit, ParameterValueWrite, ProjectCreateWithSettingsPayload,
-        ProjectRecoverFromAutosavePayload, ProjectUpdateColorEnvironmentPayload,
-        ProjectUpdateNewSequenceDefaultsPayload, SequenceTargetPayload,
-        SequenceUpdateSettingsPayload, TimelineDropAssetPayload, TimelineDropFilePayload,
-        TimelineExportRequest, TimelineInOutPointKind, TimelineInsertAssetPayload,
-        TimelineSeekSource, TimelineSetInOutPointPayload, TimelineTrimClipsPayload,
-        TimelineTrimPayloadEdge, TrackAddKind, TrackAddPayload, TrackAuthorControl,
-        TrackEditPolicyControl, TrackMovePayload, TrackSetAuthorControlPayload,
+        visual_effect_use_controlled_vignette_action, AssetsCreateAssetPayload,
+        AssetsCreateFolderPayload, AssetsDeleteAssetPayload, AssetsDeleteFolderPayload,
+        AssetsDeleteSelectionPayload, AssetsImportFilesPayload, AssetsMoveAssetPayload,
+        AssetsMoveFolderPayload, AssetsMoveSelectionPayload, AssetsPrepareDragPayload,
+        AssetsRebindAudioComponentPayload, AssetsRefreshAudioComponentsPayload,
+        AssetsRelinkAssetPayload, AssetsRenameAssetPayload, AssetsRenameFolderPayload,
+        AssetsSetInterpretationPayload, AssetsSetProxyModePayload, ClipCurveEditPayload,
+        ClipEditNumericCurvePayload, ClipSetBlendModePayload, ClipSetEnabledPayload,
+        ClipSetSolidColorPayload, ClipWriteParameterValuesPayload, ExportDraftEdit,
+        ParameterValueWrite, ProjectCreateWithSettingsPayload, ProjectRecoverFromAutosavePayload,
+        ProjectUpdateColorEnvironmentPayload, ProjectUpdateNewSequenceDefaultsPayload,
+        SequenceTargetPayload, SequenceUpdateSettingsPayload, TimelineDropAssetPayload,
+        TimelineDropFilePayload, TimelineExportRequest, TimelineInOutPointKind,
+        TimelineInsertAssetPayload, TimelineSeekSource, TimelineSetInOutPointPayload,
+        TimelineTrimClipsPayload, TimelineTrimPayloadEdge, TrackAddKind, TrackAddPayload,
+        TrackAuthorControl, TrackEditPolicyControl, TrackMovePayload, TrackSetAuthorControlPayload,
         TrackSetEditPolicyPayload, ViewerSetPreviewResolutionScalePayload,
         VisualEffectAddToClipPayload, VisualEffectReorderPayload, VisualEffectSetEnabledPayload,
         VisualEffectSetParameterValuePayload, VisualEffectTargetPayload,
@@ -9425,5 +9510,90 @@ mod tests {
             MondrianError::WorkflowStepFailed { ref step_id, .. }
                 if step_id == "dispatch_action"
         ));
+    }
+
+    #[test]
+    fn use_controlled_vignette_upgrades_once_atomically_and_undoes() {
+        let (mut state, _, clip_id) = state_with_two_video_tracks();
+        let mut legacy: mondrian_effects::EffectNode =
+            mondrian_effects::EffectNodeExt::with_defaults(EffectType::Vignette);
+        let controlled_keys = [
+            "amount",
+            "angle_of_view",
+            "center_x",
+            "center_y",
+            "pin_highlights",
+        ];
+        for key in controlled_keys {
+            assert!(legacy
+                .properties
+                .remove_property(&EffectType::Vignette.property_path(key))
+                .is_some());
+        }
+        assert_eq!(legacy.properties.iter().count(), 2);
+        assert!(!mondrian_effects::vignette::vignette_is_controlled(&legacy));
+        let effect_id = legacy.id;
+        state.active_sequence_mut_uncommitted().expect("sequence").video_tracks[0].clips[0]
+            .add_effect_node(legacy);
+        let action = || {
+            visual_effect_use_controlled_vignette_action(VisualEffectTargetPayload {
+                clip_id,
+                effect_id,
+            })
+        };
+
+        state.dispatch_action(action()).expect("upgrade legacy Vignette");
+
+        let effect = &state.active_sequence().expect("sequence").video_tracks[0].clips[0]
+            .effects
+            .iter()
+            .find(|effect| effect.id == effect_id)
+            .expect("upgraded effect");
+        assert_eq!(effect.properties.iter().count(), 7);
+        assert!(mondrian_effects::vignette::vignette_is_controlled(effect));
+        for (key, expected) in [
+            ("amount", 100.0_f32),
+            ("angle_of_view", 45.0),
+            ("center_x", 128.0),
+            ("center_y", 128.0),
+            ("pin_highlights", 0.0),
+        ] {
+            assert!(
+                matches!(
+                    effect.evaluate_property(
+                        &EffectType::Vignette.property_path(key),
+                        mondrian_core::TimelineTime::ZERO,
+                    ),
+                    Some(PropertyValue::Float(value)) if (value - expected).abs() < 1e-6
+                ),
+                "upgrade must materialize the schema default for {key}"
+            );
+        }
+        assert!(
+            effect.properties.iter().any(|(id, _)| id.ends_with(".vignette.intensity")),
+            "legacy intensity remains stored but inert"
+        );
+        assert!(
+            effect.properties.iter().any(|(id, _)| id.ends_with(".vignette.feather")),
+            "legacy feather remains stored but inert"
+        );
+        assert!(state.can_undo_action());
+
+        let error = state
+            .dispatch_action(action())
+            .expect_err("controlled Vignette must not upgrade again");
+        assert_action_not_executed(error, "visual_effect_use_controlled_vignette");
+
+        assert!(state.undo_timeline().expect("undo available"));
+        let restored = &state.active_sequence().expect("sequence").video_tracks[0].clips[0]
+            .effects
+            .iter()
+            .find(|effect| effect.id == effect_id)
+            .expect("restored effect");
+        assert_eq!(restored.properties.iter().count(), 2);
+        assert!(!mondrian_effects::vignette::vignette_is_controlled(
+            restored
+        ));
+        assert!(restored.properties.iter().any(|(id, _)| id.ends_with(".vignette.feather")));
     }
 }
