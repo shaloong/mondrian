@@ -229,7 +229,7 @@ mod tests {
     #[test]
     fn elision_respects_estimated_width_and_grapheme_boundaries() {
         let size = 13.7;
-        let width = |s| estimate_text_width(s, size);
+        let width = |s: &str| estimate_text_width(s, size);
         for cluster in ["e\u{301}", "山", "👩‍💻"] {
             let text = format!("a{cluster}long tail");
             let prefix = format!("a{cluster}...");
