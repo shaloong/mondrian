@@ -57,6 +57,8 @@ pub(super) struct Window {
     pub id: String,
     pub title: String,
     pub buttons: Vec<String>,
+    #[serde(default)]
+    pub dock: bool,
     pub menus: Vec<Slot>,
 }
 

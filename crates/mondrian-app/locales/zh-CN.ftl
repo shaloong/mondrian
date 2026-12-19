@@ -1661,3 +1661,6 @@ openfx-retimer-source-frame = 源帧（自定义）
 openfx-retimer-identity = 跟随当前帧
 openfx-retimer-custom = 自定义源帧
 menu-reload-extensions = 重新加载扩展
+
+extension-missing = 扩展不可用
+extension-close-panel = 关闭面板

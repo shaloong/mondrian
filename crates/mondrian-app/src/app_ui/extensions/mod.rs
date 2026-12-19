@@ -1,5 +1,7 @@
 //! UI-thread snapshot of validated declarative extensions. No execution on load.
 mod dialog;
+mod dock;
+pub(super) use dock::DockViews;
 mod language;
 mod manifest;
 mod plan;
@@ -44,7 +46,14 @@ impl Snapshot {
         let builtins = default_commands().into_iter().map(|c| (c.id, c)).collect();
         let (labels, plans) = inventory.validate(&builtins)?;
         let mut catalogs = language::Catalogs::new();
+        let mut panels = std::collections::BTreeSet::from([Uuid::nil()]);
         for item in &inventory.packages {
+            for window in item.package.windows.iter().filter(|w| w.dock) {
+                ensure!(
+                    panels.insert(dock::panel_id(&item.package.id, &window.id)),
+                    "duplicate panel identity"
+                );
+            }
             for language in &item.package.languages {
                 let catalog = language.compile()?;
                 if item.enabled {
@@ -259,23 +268,14 @@ pub(super) fn resolve(
     }
     ensure!(dialog.is_none(), "nested extension dialog");
     let w = p.windows.iter().find(|w| w.id == id).context("unknown contribution")?;
+    if w.dock {
+        return Ok(Some(Request::Run(vec![Action::FocusPanel(
+            mondrian_editor_state::state::PanelKind::Extension(dock::panel_id(owner, id)),
+        )])));
+    }
     let ticket = Uuid::new_v4();
     let title = snapshot.label(locale, &call.key, &w.title);
-    let buttons = w
-        .buttons
-        .iter()
-        .map(|key| {
-            let command =
-                p.commands.iter().find(|c| &c.id == key).expect("validated local reference");
-            let full = format!("{owner}#{key}");
-            let enabled = available(&snapshot, &full, state);
-            (
-                snapshot.label(locale, &full, &command.title),
-                snapshot.action(state, full, Some(ticket)),
-                enabled,
-            )
-        })
-        .collect();
+    let buttons = dock::buttons(&snapshot, p, w, state, locale, Some(ticket));
     Ok(Some(Request::Open(Box::new(ToolDialog::new(
         ticket,
         title,

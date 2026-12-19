@@ -446,8 +446,8 @@ fn sanitize_hidden_tabs(kind: PanelKind, hidden_tabs: Vec<PanelKind>) -> Vec<Pan
     sanitized
 }
 
-fn visible_tabs_for_panel(kind: PanelKind, hidden_tabs: &[PanelKind]) -> Vec<PanelKind> {
-    panel_tabs(kind)
+pub(super) fn visible_tabs_for_panel(kind: PanelKind, hidden_tabs: &[PanelKind]) -> Vec<PanelKind> {
+    panel_tabs(&kind)
         .iter()
         .copied()
         .filter(|tab| *tab == kind || !hidden_tabs.contains(tab))
@@ -531,17 +531,11 @@ fn grouped_tab_owner(panel: PanelKind) -> Option<PanelKind> {
     }
 }
 
-fn panel_tabs(kind: PanelKind) -> &'static [PanelKind] {
+fn panel_tabs(kind: &PanelKind) -> &[PanelKind] {
     match kind {
         PanelKind::Assets => &[PanelKind::Assets, PanelKind::Effects],
-        PanelKind::Viewer => &[PanelKind::Viewer],
-        PanelKind::Scopes => &[PanelKind::Scopes],
-        PanelKind::Timeline => &[PanelKind::Timeline],
-        PanelKind::Inspector => &[PanelKind::Inspector],
         PanelKind::Mixer => &[PanelKind::Mixer, PanelKind::Inspector],
-        PanelKind::Effects => &[PanelKind::Effects],
-        PanelKind::NodeGraph => &[PanelKind::NodeGraph],
-        PanelKind::Export => &[PanelKind::Export],
+        single => std::slice::from_ref(single),
     }
 }
 

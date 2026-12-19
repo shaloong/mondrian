@@ -17,6 +17,8 @@ pub enum PanelKind {
     Mixer,
     Effects,
     NodeGraph,
+    /// Stable contribution identity, independent of installation and tab order.
+    Extension(uuid::Uuid),
     Export,
 }
 
@@ -32,6 +34,7 @@ impl PanelKind {
             Self::Effects => "效果",
             Self::NodeGraph => "节点图",
             Self::Export => "导出",
+            Self::Extension(_) => "扩展",
         }
     }
 
@@ -46,9 +49,11 @@ impl PanelKind {
             Self::Effects => "effects",
             Self::NodeGraph => "node_graph",
             Self::Export => "export",
+            Self::Extension(_) => "extension",
         }
     }
 
+    /// Built-in panels. Dynamic contributions are enumerated by the workbench.
     pub const ALL: [Self; 9] = [
         Self::Viewer,
         Self::Scopes,

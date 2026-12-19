@@ -2339,9 +2339,7 @@ impl AppUiAppRoot {
 
     /// Activate a dock panel or grouped tab in the default app UI layout.
     pub fn activate_panel(&mut self, panel: PanelKind) -> bool {
-        let activated = dock_panel_locations(panel).into_iter().any(|(owner, active_index)| {
-            activate_panel_in_widget(&mut self.dock, owner, active_index)
-        });
+        let activated = activate_panel_in_widget(&mut self.dock, panel);
         if activated && self.bounds.width > 0.0 && self.bounds.height > 0.0 {
             self.layout(self.bounds);
         }
@@ -2352,6 +2350,17 @@ impl AppUiAppRoot {
     /// dock tree does not contain that panel.
     pub fn focus_panel(&mut self, panel: PanelKind) {
         if self.activate_panel(panel) {
+            return;
+        }
+        if matches!(panel, PanelKind::Extension(_)) {
+            if let Some(layout) = self.workspace_layout() {
+                let target = PanelKind::ALL.into_iter().find(|kind| layout.contains_panel(*kind));
+                if let Some(target) = target {
+                    self.relocate_panel(panel, target, DockDropArea::Center);
+                    self.activate_panel(panel);
+                    self.sync_custom_workspace_layout_from_dock();
+                }
+            }
             return;
         }
         self.switch_workspace(preferred_workspace_for_panel(panel));
@@ -3026,22 +3035,9 @@ fn dock_drop_area(area: DockDropAreaPayload) -> DockDropArea {
     }
 }
 
-fn dock_panel_locations(panel: PanelKind) -> Vec<(PanelKind, usize)> {
-    match panel {
-        PanelKind::Assets => vec![(PanelKind::Assets, 0)],
-        PanelKind::Effects => vec![(PanelKind::Assets, 1), (PanelKind::Effects, 0)],
-        PanelKind::Inspector => vec![(PanelKind::Inspector, 0), (PanelKind::Mixer, 1)],
-        PanelKind::Viewer
-        | PanelKind::Scopes
-        | PanelKind::Timeline
-        | PanelKind::Mixer
-        | PanelKind::NodeGraph
-        | PanelKind::Export => vec![(panel, 0)],
-    }
-}
-
 fn preferred_workspace_for_panel(panel: PanelKind) -> WorkspacePreset {
     match panel {
+        PanelKind::Extension(_) => WorkspacePreset::Custom,
         PanelKind::Export => WorkspacePreset::Export,
         PanelKind::NodeGraph => WorkspacePreset::Compositing,
         PanelKind::Scopes => WorkspacePreset::Color,
@@ -3054,24 +3050,17 @@ fn preferred_workspace_for_panel(panel: PanelKind) -> WorkspacePreset {
     }
 }
 
-fn activate_panel_in_widget(
-    widget: &mut dyn Widget,
-    owner: PanelKind,
-    active_index: usize,
-) -> bool {
+fn activate_panel_in_widget(widget: &mut dyn Widget, target: PanelKind) -> bool {
     if let Some(panel) = widget.as_any_mut().and_then(|any| any.downcast_mut::<DockPanel>())
-        && panel.kind() == owner
+        && let Some(active_index) = panel.tab_kinds().iter().position(|kind| *kind == target)
     {
-        if active_index >= panel.tab_count() {
-            return false;
-        }
         panel.set_active_index(active_index);
         return true;
     }
 
     for index in 0..widget.child_count() {
         if let Some(child) = widget.child_mut(index)
-            && activate_panel_in_widget(child, owner, active_index)
+            && activate_panel_in_widget(child, target)
         {
             return true;
         }
@@ -4497,9 +4486,7 @@ mod tests {
             let mut dock = build_dock_tree_for_preset(AppUiPanelModels::demo(), preset);
 
             assert!(
-                dock_panel_locations(panel).into_iter().any(|(owner, active_index)| {
-                    activate_panel_in_widget(&mut dock, owner, active_index)
-                }),
+                activate_panel_in_widget(&mut dock, panel),
                 "{panel:?} should be activatable in preferred {preset:?} workspace"
             );
         }

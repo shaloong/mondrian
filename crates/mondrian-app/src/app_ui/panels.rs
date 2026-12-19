@@ -220,7 +220,9 @@ use crate::app_ui::localization::{
 use crate::app_ui::preview_scale::normalize_preview_resolution_scale;
 use crate::app_ui::resource_dialog::InspectorPropertyTarget;
 use crate::app_ui::shortcuts::shortcut_label_for_action;
-use crate::app_ui::workspace_layout::AppUiWorkspaceLayout;
+use crate::app_ui::workspace_layout::{
+    visible_tabs_for_panel as visible_tabs_for_slot, AppUiWorkspaceLayout,
+};
 
 /// Supplies already-decoded thumbnails for asset-grid cards.
 ///
@@ -337,6 +339,7 @@ pub struct AppUiPanelModels {
         Option<(mondrian_editor_state::AuthoringSessionId, SequenceId)>,
     locale: AppUiLocale,
     panel_titles: HashMap<PanelKind, String>,
+    extensions: super::extensions::DockViews,
     pub assets: AssetGridModel,
     pub effects: PanelListModel,
     pub viewer: ViewerPanelModel,
@@ -417,6 +420,7 @@ impl AppUiPanelModels {
             author_control_scope: state.authoring_session_id().zip(state.active_sequence_id()),
             locale: inspector_localizer.locale(),
             panel_titles: localized_panel_titles(localizer),
+            extensions: super::extensions::DockViews::project(state, inspector_localizer),
             assets: AssetGridModel::from_asset_library_in_folder_with_thumbnails_and_locale(
                 state.asset_library(),
                 asset_folder_id,
@@ -507,6 +511,7 @@ impl AppUiPanelModels {
             author_control_scope: state.authoring_session_id().zip(state.active_sequence_id()),
             locale: localizer.locale(),
             panel_titles: localized_panel_titles(None),
+            extensions: Default::default(),
             assets: demo_asset_model(),
             effects: PanelListModel::from_app_effect_registry(state),
             viewer,
@@ -539,6 +544,9 @@ impl AppUiPanelModels {
     }
 
     fn panel_title(&self, kind: PanelKind) -> &str {
+        if let PanelKind::Extension(id) = kind {
+            return self.extensions.title(id);
+        }
         self.panel_titles
             .get(&kind)
             .map(String::as_str)
@@ -560,6 +568,7 @@ fn localized_panel_titles(localizer: Option<&Localizer>) -> HashMap<PanelKind, S
                 PanelKind::Effects => "panel-effects",
                 PanelKind::NodeGraph => "panel-node-graph",
                 PanelKind::Export => "panel-export",
+                PanelKind::Extension(_) => unreachable!("built-in titles only"),
             };
             (kind, asset_text(localizer, message_id, kind.display_name()))
         })
@@ -4118,28 +4127,6 @@ fn dock_drop_area_payload(area: DockPanelDropArea) -> DockDropAreaPayload {
     }
 }
 
-fn visible_tabs_for_slot(kind: PanelKind, hidden_tabs: &[PanelKind]) -> Vec<PanelKind> {
-    default_tabs_for_slot(kind)
-        .iter()
-        .copied()
-        .filter(|tab| *tab == kind || !hidden_tabs.contains(tab))
-        .collect()
-}
-
-fn default_tabs_for_slot(kind: PanelKind) -> &'static [PanelKind] {
-    match kind {
-        PanelKind::Assets => &[PanelKind::Assets, PanelKind::Effects],
-        PanelKind::Viewer => &[PanelKind::Viewer],
-        PanelKind::Scopes => &[PanelKind::Scopes],
-        PanelKind::Timeline => &[PanelKind::Timeline],
-        PanelKind::Inspector => &[PanelKind::Inspector],
-        PanelKind::Mixer => &[PanelKind::Mixer, PanelKind::Inspector],
-        PanelKind::Effects => &[PanelKind::Effects],
-        PanelKind::NodeGraph => &[PanelKind::NodeGraph],
-        PanelKind::Export => &[PanelKind::Export],
-    }
-}
-
 fn panel_content_for_slot(kind: PanelKind, models: &AppUiPanelModels) -> Box<dyn Widget> {
     match kind {
         PanelKind::Assets => Box::new(ScrollView::new(Some(Box::new(asset_grid(&models.assets))))),
@@ -4176,6 +4163,7 @@ fn panel_content_for_slot(kind: PanelKind, models: &AppUiPanelModels) -> Box<dyn
             )))))
         }
         PanelKind::NodeGraph => Box::new(node_graph_panel(&models.node_graph)),
+        PanelKind::Extension(id) => models.extensions.widget(id, models.locale),
     }
 }
 

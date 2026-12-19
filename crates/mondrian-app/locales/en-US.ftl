@@ -1729,3 +1729,6 @@ openfx-retimer-source-frame = Custom Source Frame
 openfx-retimer-identity = Use Current Frame
 openfx-retimer-custom = Custom Source Frame
 menu-reload-extensions = Reload Extensions
+
+extension-missing = Extension unavailable
+extension-close-panel = Close panel

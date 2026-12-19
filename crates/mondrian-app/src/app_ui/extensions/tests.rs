@@ -399,3 +399,54 @@ fn clip_recipe_binds_the_selection_and_commits_multiple_properties_once() {
     assert_eq!(read(&host.app_state()), after);
     ACTIVE.with(|slot| slot.take());
 }
+
+#[test]
+fn docked_tool_follows_layout_reorder_reload_and_removal() {
+    use crate::app_ui::workspace_layout::{AppUiWorkspaceLayout, DockDropArea};
+    use mondrian_editor_state::state::PanelKind;
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let source = include_str!("../../../../../docs/extensions/examples/shot-panel.json");
+    install(&path, source, &["--allow-edit"]).unwrap();
+    activate(snapshot(&path)).unwrap();
+    let (state, _) = selected_clip_state();
+    let panel = PanelKind::Extension(dock::panel_id("studio.shots", "shots"));
+    let action = current().unwrap().action(&state, "studio.shots#shots".into(), None);
+    let mut host = AppUiHost::new_with_preferences_path(
+        state,
+        AppUiPreferences::default(),
+        dir.path().join("prefs"),
+    );
+    let pending = PendingUiActions::default();
+    let bounds = Rect::new(0.0, 0.0, 1280.0, 720.0);
+    pending.push(action.clone());
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    let layout = host.root().workspace_layout().unwrap();
+    assert!(layout.is_panel_active(panel));
+    let moved = layout.relocate_panel(panel, PanelKind::Timeline, DockDropArea::Right).unwrap();
+    let serialized = serde_json::to_vec(&moved).unwrap();
+    let restored = serde_json::from_slice::<AppUiWorkspaceLayout>(&serialized)
+        .unwrap()
+        .sanitized()
+        .unwrap();
+    assert!(restored.is_panel_active(panel));
+    let localizer = Localizer::new(AppUiLocale::EnUs).unwrap();
+    let id = dock::panel_id("studio.shots", "shots");
+    assert_eq!(
+        DockViews::project(&host.app_state(), &localizer).title(id),
+        "Shot tools"
+    );
+    storage::manage(&path, &["disable".into(), "studio.shots".into()]).unwrap();
+    activate(snapshot(&path)).unwrap();
+    assert!(resolve(&action, &host.app_state(), AppUiLocale::EnUs, None).is_err());
+    let missing = DockViews::project(&host.app_state(), &localizer);
+    assert_eq!(missing.title(id), localizer.text("extension-missing"));
+    storage::manage(&path, &["enable".into(), "studio.shots".into()]).unwrap();
+    activate(snapshot(&path)).unwrap();
+    assert_eq!(
+        DockViews::project(&host.app_state(), &localizer).title(id),
+        "Shot tools"
+    );
+    ACTIVE.with(|slot| slot.take());
+}
