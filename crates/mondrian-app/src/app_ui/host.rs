@@ -8680,6 +8680,131 @@ mod tests {
         assert_viewer_export_frames(&mut state, job, &output, &frames);
     }
 
+    #[test]
+    #[ignore = "requires the native CustomCurveProbe and rebuilt Product"]
+    fn native_custom_copy_preserves_value_keys_and_transaction() {
+        use crate::app::product_action::{
+            VisualEffectPressButtonPayload, VisualEffectProductAction, VisualEffectTargetPayload,
+        };
+        use mondrian_core::{ParameterBytes, PropertyValue};
+
+        const TEST: &str = concat!(
+            "app_ui::host::tests::",
+            "native_custom_copy_preserves_value_keys_and_transaction",
+        );
+        if !crate::openfx_host::shared_frame_tests::qualification_child(TEST, &[]) {
+            return;
+        }
+        let binary =
+            PathBuf::from(std::env::var_os("MONDRIAN_OPENFX_CUSTOM_CURVE_BINARY").unwrap());
+        let extent = mondrian_timeline::SequenceSettings::MIN_WIDTH
+            .max(mondrian_timeline::SequenceSettings::MIN_HEIGHT);
+        let (mut state, clip_id, effect_id) = native_filter_project(extent, &binary);
+        state.seek(2).unwrap();
+        let bounds = Rect::new(0.0, 0.0, 1180.0, 680.0);
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = native_choice_host(state, dir.path().join("custom-copy.toml"), bounds);
+        let snapshot = |host: &AppUiHost| {
+            let state = host.app_state();
+            let sequence = state.active_sequence().unwrap();
+            let effect = sequence
+                .find_clip(clip_id)
+                .unwrap()
+                .effects
+                .iter()
+                .find(|effect| effect.id == effect_id)
+                .unwrap();
+            let property = |name| {
+                let path = mondrian_core::effect_data::namespaced_effect_path(
+                    effect_id,
+                    &crate::openfx_effect::openfx_parameter_path(name),
+                );
+                effect.properties.property(&path).unwrap()
+            };
+            let curve = property("curve");
+            let keys = curve.channels()[0].keyframes().to_vec();
+            (
+                property("constant").static_value().clone(),
+                curve.static_value().clone(),
+                keys,
+            )
+        };
+        let history = |host: &AppUiHost| {
+            host.app_state().authoring_history().unwrap().diagnostics().undo_entries
+        };
+        let press = |host: &mut AppUiHost, name: &str| {
+            // A completed command may invalidate presentation before its new frame arrives.
+            native_choice_picture(host, bounds, effect_id);
+            host.dispatch_editor_action(
+                ProductAction::VisualEffect(VisualEffectProductAction::PressButton(
+                    VisualEffectPressButtonPayload {
+                        target: VisualEffectTargetPayload { clip_id, effect_id },
+                        name: name.to_owned(),
+                    },
+                ))
+                .into_external_action(),
+            )
+            .unwrap();
+            assert!(host.pending_openfx_state_command.is_some());
+            settle_openfx_inspector_button(host, bounds);
+        };
+        press(&mut host, "plant-keys");
+        let seeded = snapshot(&host);
+        assert_eq!(seeded.2.len(), 2);
+        let planted_history = history(&host);
+        let planted_pixels = native_choice_picture(&mut host, bounds, effect_id);
+
+        press(&mut host, "copy-empty-range");
+        let copied = snapshot(&host);
+        assert_eq!(copied.0, PropertyValue::Text("0.25".into()));
+        assert_eq!((&copied.1, &copied.2), (&seeded.1, &seeded.2));
+        assert_eq!(history(&host), planted_history + 1);
+
+        assert_eq!(
+            native_choice_picture(&mut host, bounds, effect_id),
+            planted_pixels
+        );
+        let before_refusal = host.presented_openfx_frame(effect_id.into()).unwrap().origin();
+        press(&mut host, "refuse-present-key");
+        assert!(host.app_state().status_hint().is_some_and(|(_, error)| *error));
+        assert_eq!(snapshot(&host), copied);
+        assert_eq!(history(&host), planted_history + 1);
+        assert_eq!(
+            native_choice_picture(&mut host, bounds, effect_id),
+            planted_pixels
+        );
+        let recovered = host.presented_openfx_frame(effect_id.into()).unwrap().origin();
+        assert!(!before_refusal.same_instance(recovered));
+
+        press(&mut host, "copy-static");
+        let replaced = snapshot(&host);
+        assert_eq!(replaced.0, PropertyValue::Text("0.75".into()));
+        assert_eq!(
+            replaced.1,
+            PropertyValue::Bytes(ParameterBytes::new(b"0.75".to_vec()).unwrap())
+        );
+        assert!(replaced.2.is_empty());
+        assert_eq!(history(&host), planted_history + 2);
+        let replaced_pixels = native_choice_picture(&mut host, bounds, effect_id);
+        assert_ne!(replaced_pixels, planted_pixels);
+
+        host.dispatch_editor_action(Action::Undo).unwrap();
+        assert_eq!(snapshot(&host), copied);
+        assert_eq!(
+            native_choice_picture(&mut host, bounds, effect_id),
+            planted_pixels
+        );
+        host.dispatch_editor_action(Action::Undo).unwrap();
+        assert_eq!(snapshot(&host), seeded);
+        host.dispatch_editor_action(Action::Redo).unwrap();
+        host.dispatch_editor_action(Action::Redo).unwrap();
+        assert_eq!(snapshot(&host), replaced);
+        assert_eq!(
+            native_choice_picture(&mut host, bounds, effect_id),
+            replaced_pixels
+        );
+    }
+
     fn settle_openfx_inspector_button(host: &mut AppUiHost, bounds: Rect) {
         let deadline = Instant::now() + Duration::from_secs(8);
         while host.pending_openfx_state_command.is_some() {

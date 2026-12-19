@@ -104,6 +104,7 @@ namespace MondrianOpenFx {
                    const std::shared_ptr<OFX::Host::Param::BytesStorageBudget>&);
     virtual OfxStatus getAt(OfxTime time, OfxBytes& output) const;
     OfxStatus setAt(OfxTime time, const OfxBytes& source);
+    OfxStatus stageStaticReplacement(OverlayParameterEdits& edits, const OfxBytes& source);
 
   public:
     BytesParameter(FilterEffectInstance& effect, OFX::Host::Param::Descriptor& descriptor);
@@ -121,7 +122,9 @@ namespace MondrianOpenFx {
   };
 
   class AnimatedCustomParameter final : public BytesParameter {
+    friend class StringParameter;
     OfxCustomParamInterpFuncV1* const interpolation;
+    OfxStatus copyStaticValue(const OfxRangeD* range, std::string& value) const;
     OfxStatus getAt(OfxTime time, OfxBytes& output) const override;
     OfxStatus getString(OfxTime time, const char** output) const;
     OfxStatus setString(const char* value, std::optional<OfxTime> time);
@@ -129,6 +132,7 @@ namespace MondrianOpenFx {
   public:
     AnimatedCustomParameter(FilterEffectInstance&, OFX::Host::Param::Descriptor&,
                             const std::shared_ptr<OFX::Host::Param::BytesStorageBudget>&);
+    OfxStatus copyFrom(const OFX::Host::Param::Instance&, OfxTime, const OfxRangeD*) override;
     OfxStatus getV(va_list args) override;
     OfxStatus getV(OfxTime time, va_list args) override;
     OfxStatus setV(va_list args) override;
@@ -222,9 +226,12 @@ namespace MondrianOpenFx {
   };
 
   class StringParameter : public ParameterQueryInstance<OFX::Host::Param::StringInstance> {
+    friend class AnimatedCustomParameter;
     std::string _value;
+    const std::string& currentText() const noexcept;
   public:
     StringParameter(FilterEffectInstance* effect, OFX::Host::Param::Descriptor& descriptor);
+    OfxStatus copyFrom(const OFX::Host::Param::Instance&, OfxTime, const OfxRangeD*) override;
     OfxStatus get(std::string&) override;
     OfxStatus get(OfxTime time, std::string&) override;
     OfxStatus set(const char*) override;

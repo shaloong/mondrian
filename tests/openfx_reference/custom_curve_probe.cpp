@@ -209,8 +209,15 @@ OfxStatus run(const char* action, const void* handle, OfxPropertySetHandle in, O
         prop->propSetInt(properties, kOfxParamPropPersistant, 0, 1) != kOfxStatOK ||
         prop->propSetPointer(properties, kOfxParamPropCustomInterpCallbackV1, 0,
                             reinterpret_cast<void*>(&interpolate)) != kOfxStatOK ||
-        params->paramDefine(set, kOfxParamTypePushButton, "plant-keys", &properties) != kOfxStatOK)
+        params->paramDefine(set, kOfxParamTypeCustom, "constant", &properties) != kOfxStatOK ||
+        prop->propSetString(properties, kOfxParamPropDefault, 0, "0") != kOfxStatOK ||
+        prop->propSetInt(properties, kOfxParamPropAnimates, 0, 0) != kOfxStatOK ||
+        prop->propSetInt(properties, kOfxParamPropPersistant, 0, 1) != kOfxStatOK)
       return kOfxStatFailed;
+    for (const char* button : {"plant-keys", "copy-empty-range", "copy-static", "refuse-present-key"}) {
+      if (params->paramDefine(set, kOfxParamTypePushButton, button, &properties) != kOfxStatOK)
+        return kOfxStatFailed;
+    }
     return kOfxStatOK;
   }
   const bool changed = !std::strcmp(action, kOfxActionInstanceChanged);
@@ -224,6 +231,37 @@ OfxStatus run(const char* action, const void* handle, OfxPropertySetHandle in, O
     char* name = nullptr;
     if (prop->propGetString(in, kOfxPropName, 0, &name) != kOfxStatOK || !name) return kOfxStatFailed;
     if (parametric) return editParametric(name, parameter, set);
+    OfxParamHandle constant = nullptr;
+    if (params->paramGetHandle(set, "constant", &constant, nullptr) != kOfxStatOK) return kOfxStatFailed;
+    if (!std::strcmp(name, "copy-empty-range")) {
+      // [1, 3] selects neither planted key. The static destination should get
+      // the value sampled at the action frame, including plugin interpolation.
+      const OfxRangeD range{1, 3};
+      return params->paramCopy(constant, parameter, 2.0, &range);
+    }
+    if (!std::strcmp(name, "copy-static")) {
+      // Use a value staged earlier in this same action and discard every old
+      // destination key. The offset has no effect on an unanimated source.
+      const OfxRangeD range{1, 3};
+      if (params->paramSetValue(constant, const_cast<char*>("0.75")) != kOfxStatOK ||
+          params->paramCopy(parameter, constant, 2.0, &range) != kOfxStatOK) return kOfxStatFailed;
+      unsigned count = 0;
+      const char* text = nullptr;
+      double value = 0;
+      if (params->paramGetNumKeys(parameter, &count) != kOfxStatOK || count ||
+          params->paramGetValueAtTime(parameter, 4, &text) != kOfxStatOK ||
+          !number(text, value) || value != 0.75) return kOfxStatFailed;
+      return kOfxStatOK;
+    }
+    if (!std::strcmp(name, "refuse-present-key")) {
+      // The selected interval contains exactly one endpoint. Even if the
+      // plugin handles the failure, its earlier edit must remain provisional.
+      const OfxRangeD range{4, 4};
+      if (params->paramSetValue(constant, const_cast<char*>("0.625")) != kOfxStatOK ||
+          params->paramCopy(constant, parameter, 0.0, &range) != kOfxStatErrUnsupported)
+        return kOfxStatFailed;
+      return kOfxStatOK;
+    }
     if (std::strcmp(name, "plant-keys")) return kOfxStatReplyDefault;
     if (params->paramSetValueAtTime(parameter, 0.0, const_cast<char*>("0")) != kOfxStatOK ||
         params->paramSetValueAtTime(parameter, 4.0, const_cast<char*>("1")) != kOfxStatOK)
