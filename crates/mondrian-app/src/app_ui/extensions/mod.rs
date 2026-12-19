@@ -1,8 +1,10 @@
 //! UI-thread snapshot of validated declarative extensions. No execution on load.
+mod broker;
 mod dialog;
 mod dock;
 pub(super) use dock::DockViews;
 mod language;
+mod layout;
 mod manager;
 pub(super) use manager::Manager;
 mod manifest;
@@ -149,14 +151,14 @@ pub(super) fn menu_label(locale: AppUiLocale, id: &str) -> Option<String> {
     Some(snapshot.label(locale, key, title))
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Invocation {
     token: Uuid,
     session: Option<AuthoringSessionId>,
     sequence: Option<mondrian_core::SequenceId>,
     revision: u64,
-    target: Option<plan::EditTarget>,
+    target: Option<broker::EditTarget>,
     key: String,
     dialog: Option<Uuid>,
 }
@@ -260,16 +262,7 @@ pub(super) fn resolve(
     }
     ensure!(name == "invoke", "unknown extension request");
     let call: Invocation = serde_json::from_value(payload.clone())?;
-    let snapshot = current().context("inactive workbench")?;
-    ensure!(
-        call.token == snapshot.token
-            && call.session == state.authoring_session_id()
-            && call.sequence == state.active_sequence_id()
-            && call.revision == state.project_author_generation()
-            && call.dialog == dialog
-            && call.target == plan::target(&snapshot, &call.key, state),
-        "stale extension request"
-    );
+    let snapshot = call.check(state, dialog)?;
     let (owner, id) = call.key.split_once('#').context("invalid contribution")?;
     let p = &snapshot
         .inventory
@@ -279,9 +272,7 @@ pub(super) fn resolve(
         .context("inactive package")?
         .package;
     if let Some(plan) = snapshot.plans.get(&call.key) {
-        return Ok(Some(Request::Run(
-            plan.resolve(state).context("command no longer available")?,
-        )));
+        return Ok(Some(Request::Run(plan.resolve(state, &call, dialog)?)));
     }
     ensure!(dialog.is_none(), "nested extension dialog");
     let w = p.windows.iter().find(|w| w.id == id).context("unknown contribution")?;
@@ -304,4 +295,21 @@ pub(super) fn resolve(
 
 pub(super) fn is_request(action: &Action) -> bool {
     matches!(action,Action::Custom{namespace,..} if namespace==NAMESPACE)
+}
+
+impl Invocation {
+    fn check(&self, state: &AppState, dialog: Option<Uuid>) -> Result<Rc<Snapshot>> {
+        let snapshot = current().context("inactive workbench")?;
+        ensure!(
+            !state.project_lifecycle_blocks_actions()
+                && self.token == snapshot.token
+                && self.session == state.authoring_session_id()
+                && self.sequence == state.active_sequence_id()
+                && self.revision == state.project_author_generation()
+                && self.dialog == dialog
+                && self.target == plan::target(&snapshot, &self.key, state),
+            "stale extension request"
+        );
+        Ok(snapshot)
+    }
 }

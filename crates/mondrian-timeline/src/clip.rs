@@ -204,6 +204,11 @@ impl Transform2D {
         self.evaluate_vec2(Self::SCALE_PATH, time)
     }
 
+    /// Rotation at clip-local author time, in the parameter's native unit.
+    pub fn get_rotation_degrees(&self, time: TimelineTime) -> f32 {
+        self.evaluate_f32(Self::ROTATION_PATH, time)
+    }
+
     /// Set anchor point.
     pub fn set_anchor_point(&mut self, v: glam::Vec2) {
         let _ = self

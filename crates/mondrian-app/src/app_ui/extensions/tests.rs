@@ -450,3 +450,6 @@ fn docked_tool_follows_layout_reorder_reload_and_removal() {
     );
     ACTIVE.with(|slot| slot.take());
 }
+
+#[path = "authoring_tests.rs"]
+mod authoring;

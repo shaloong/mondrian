@@ -4,18 +4,12 @@ use super::{
     manifest::{Command, Package, Step, When},
     Snapshot,
 };
-use crate::app::{
-    product_action::{ClipWriteParameterValuesPayload, ParameterValueWrite},
-    ui_actions::clip_write_parameter_values_action,
-};
 use crate::{
     app::AppState,
     app_ui::action_availability::{app_state_action_enabled, has_timeline_selection},
 };
 use anyhow::{ensure, Context, Result};
-use mondrian_core::automation::PropertyValue;
 use mondrian_editor_state::Action;
-use mondrian_timeline::clip::Transform2D;
 use std::collections::BTreeMap;
 
 fn edits_project(id: &str) -> bool {
@@ -31,45 +25,14 @@ fn edits_project(id: &str) -> bool {
 }
 pub(super) fn requires_edit(package: &Package) -> bool {
     package.commands.iter().flat_map(|c| &c.steps).any(|s| {
-        matches!(s, Step::Set { .. }) || matches!(s,Step::Builtin(id) if edits_project(id))
+        matches!(s, Step::Set { .. } | Step::Adjust { .. })
+            || matches!(s,Step::Builtin(id) if edits_project(id))
     })
 }
 
 pub(super) type Plans = BTreeMap<String, Plan>;
 
-#[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Setting {
-    Position([f32; 2]),
-    Scale([f32; 2]),
-    RotationDegrees(f32),
-    Opacity(f32),
-    Anchor([f32; 2]),
-}
-
-impl Setting {
-    fn property(self) -> (&'static str, PropertyValue) {
-        match self {
-            Self::Position(v) => (Transform2D::POSITION_PATH, PropertyValue::Vec2(v.into())),
-            Self::Scale(v) => (Transform2D::SCALE_PATH, PropertyValue::Vec2(v.into())),
-            Self::Anchor(v) => (
-                Transform2D::ANCHOR_POINT_PATH,
-                PropertyValue::Vec2(v.into()),
-            ),
-            Self::RotationDegrees(v) => (Transform2D::ROTATION_PATH, PropertyValue::Float(v)),
-            Self::Opacity(v) => (Transform2D::OPACITY_PATH, PropertyValue::Float(v)),
-        }
-    }
-
-    fn valid(self) -> bool {
-        match self {
-            Self::Opacity(v) => (0.0..=1.0).contains(&v),
-            Self::RotationDegrees(v) => v.is_finite(),
-            Self::Position(v) | Self::Scale(v) | Self::Anchor(v) => v.iter().all(|n| n.is_finite()),
-        }
-    }
-}
-
+use super::broker::{EditTarget, Write};
 pub(super) enum Operation {
     Builtin(super::AppUiCommandDescriptor),
     Seek(i32),
@@ -78,7 +41,7 @@ pub(super) enum Operation {
 #[derive(Default)]
 pub(super) struct Plan {
     pub operations: Vec<Operation>,
-    writes: Vec<Setting>,
+    pub(super) writes: Vec<Write>,
     pub sequence: bool,
     pub selection: bool,
 }
@@ -154,17 +117,24 @@ impl Plan {
             );
             *budget -= 1;
             ensure!(
-                self.writes.is_empty() || matches!(step, Step::Set { .. } | Step::Call { .. }),
+                self.writes.is_empty()
+                    || matches!(
+                        step,
+                        Step::Set { .. } | Step::Adjust { .. } | Step::Call { .. }
+                    ),
                 "settings must form one terminal batch"
             );
             match step {
-                Step::Set { set } => {
+                Step::Set { set } | Step::Adjust { adjust: set } => {
+                    let write = match step {
+                        Step::Set { .. } => Write::Set(*set),
+                        _ => Write::Adjust(*set),
+                    };
                     ensure!(
-                        set.valid()
-                            && !self.writes.iter().any(|s| s.property().0 == set.property().0),
+                        write.valid() && !self.writes.iter().any(|s| s.field() == write.field()),
                         "invalid or repeated clip setting"
                     );
-                    self.writes.push(*set);
+                    self.writes.push(write);
                 }
                 Step::Call { command } => {
                     let target = package
@@ -185,38 +155,6 @@ impl Plan {
             }
         }
         Ok(())
-    }
-}
-
-// Never resolve a queued setting against a different clip or a new playhead.
-// Read addresses from the current clip, never from the untrusted manifest.
-#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq, Debug)]
-#[serde(deny_unknown_fields)]
-pub(super) struct EditTarget {
-    clip: mondrian_core::types::ClipId,
-    time: mondrian_core::TimelineTime,
-}
-
-impl EditTarget {
-    fn capture(state: &AppState) -> Option<Self> {
-        let [selection] = state.selection.selected_clips.as_slice() else {
-            return None;
-        };
-        if !selection.is_video_track
-            || state.selection.selected_video_transition.is_some()
-            || !state.selection.selected_track_ids.is_empty()
-        {
-            return None;
-        }
-        let seq = state.active_sequence()?;
-        let track = seq.video_tracks.iter().find(|track| track.id == selection.track_id)?;
-        if track.is_locked || !track.clips.iter().any(|clip| clip.id == selection.clip_id) {
-            return None;
-        }
-        Some(Self {
-            clip: selection.clip_id,
-            time: state.current_timeline_time().ok()?.unwrap_or(seq.playhead),
-        })
     }
 }
 
@@ -247,37 +185,26 @@ impl Plan {
             app_state_action_enabled(&action, state).then_some(action)
         })
     }
-    pub(super) fn resolve(&self, state: &AppState) -> Option<Vec<Action>> {
-        if !self.applicable(state) {
-            return None;
-        }
-        let mut actions = self.actions(state).collect::<Option<Vec<_>>>()?;
+    pub(super) fn resolve(
+        &self,
+        state: &AppState,
+        call: &super::Invocation,
+        dialog: Option<uuid::Uuid>,
+    ) -> Result<Vec<Action>> {
+        ensure!(self.applicable(state), "command no longer available");
+        let mut actions = self
+            .actions(state)
+            .collect::<Option<Vec<_>>>()
+            .context("command no longer available")?;
         if !self.writes.is_empty() {
-            let clip_id = EditTarget::capture(state)?.clip;
-            let bag = state.active_sequence()?.find_clip(clip_id)?.intrinsic_parameter_bag();
-            let writes = self
-                .writes
-                .iter()
-                .map(|setting| {
-                    let (path, value) = setting.property();
-                    Some(ParameterValueWrite::Value {
-                        parameter: bag.address_for_path(path)?,
-                        value,
-                    })
-                })
-                .collect::<Option<Vec<_>>>()?;
-            let action = clip_write_parameter_values_action(ClipWriteParameterValuesPayload {
-                clip_id,
-                writes,
-            });
-            if !app_state_action_enabled(&action, state) {
-                return None;
-            }
-            actions.push(action);
+            let request = super::broker::Request::begin(call, state, dialog)?;
+            let proposal = request.evaluate()?;
+            actions.push(request.finish(state, dialog, proposal)?);
         }
-        Some(actions)
+        Ok(actions)
     }
 }
+
 pub(super) fn available(snapshot: &Snapshot, key: &str, state: &AppState) -> bool {
     snapshot
         .plans

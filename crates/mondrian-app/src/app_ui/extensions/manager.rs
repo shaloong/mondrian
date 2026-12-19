@@ -108,6 +108,7 @@ impl Manager {
         let package = storage::package(path)?;
         self.review(Change::Install(Box::new(Installed {
             allow_edit: plan::requires_edit(&package),
+            allow_selection: package.requires_selection(),
             allow_language: package.requires_language(),
             package,
             enabled: true,
@@ -198,10 +199,13 @@ impl Manager {
             {
                 items.push(label(self.details(item)));
                 items.push(label(text("extension-trust")));
-                if item.enabled && item.allow_edit {
+                if item.allow_selection {
+                    items.push(label(text("extension-grant-selection")));
+                }
+                if item.allow_edit {
                     items.push(label(text("extension-grant-edit")));
                 }
-                if item.enabled && item.allow_language {
+                if item.allow_language {
                     items.push(label(text("extension-grant-language")));
                 }
                 for title in item
@@ -273,6 +277,9 @@ impl Manager {
                 "extension-off"
             }),
         ];
+        if item.allow_selection {
+            fields.push(self.labels.text("extension-selection"));
+        }
         if item.allow_edit {
             fields.push(self.labels.text("extension-edit"));
         }

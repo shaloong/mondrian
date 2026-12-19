@@ -34,7 +34,8 @@ struct Dependency {
 #[serde(untagged, deny_unknown_fields)]
 pub(super) enum Step {
     Builtin(String),
-    Set { set: super::plan::Setting },
+    Set { set: super::broker::Setting },
+    Adjust { adjust: super::broker::Setting },
     Call { command: String },
     Seek { offset_frames: i32 },
 }
@@ -56,7 +57,10 @@ pub(super) struct Command {
 pub(super) struct Window {
     pub id: String,
     pub title: String,
+    #[serde(default)]
     pub buttons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<super::layout::Layout>,
     #[serde(default)]
     pub dock: bool,
     pub menus: Vec<Slot>,
@@ -101,6 +105,8 @@ pub(super) struct Installed {
     pub package: Package,
     pub enabled: bool,
     pub allow_edit: bool,
+    #[serde(default)]
+    pub allow_selection: bool,
     pub allow_language: bool,
 }
 
@@ -126,6 +132,17 @@ pub(super) fn valid_text(s: &str, max: usize) -> bool {
 }
 
 impl Package {
+    pub fn requires_selection(&self) -> bool {
+        self.commands
+            .iter()
+            .flat_map(|c| &c.steps)
+            .any(|s| matches!(s, Step::Adjust { .. }))
+            || self
+                .windows
+                .iter()
+                .any(|w| w.layout.as_ref().is_some_and(super::layout::Layout::reads_selection))
+    }
+
     pub fn requires_language(&self) -> bool {
         !self.languages.is_empty() || self.translations.iter().any(|t| t.target != self.id)
     }
@@ -160,6 +177,10 @@ impl Package {
             owner.allow_language || !self.requires_language(),
             "UI languages and third-party translations require explicit --allow-language"
         );
+        ensure!(
+            owner.allow_selection || !self.requires_selection(),
+            "selection values require explicit --allow-selection"
+        );
         let mut keys = BTreeSet::new();
         for (id, title, menus) in self
             .commands
@@ -177,11 +198,20 @@ impl Package {
             );
         }
         for w in &self.windows {
-            ensure!(
-                !w.menus.is_empty() && (1..=8).contains(&w.buttons.len()),
-                "invalid window {}",
-                w.id
-            );
+            ensure!(!w.menus.is_empty(), "missing menu for {}", w.id);
+            if let Some(layout) = &w.layout {
+                ensure!(
+                    w.dock && w.buttons.is_empty(),
+                    "layout requires a dock without buttons"
+                );
+                layout.validate(self)?;
+            } else {
+                ensure!(
+                    (1..=8).contains(&w.buttons.len()),
+                    "invalid window {}",
+                    w.id
+                );
+            }
             ensure!(
                 w.buttons.iter().all(|id| self.commands.iter().any(|c| &c.id == id)),
                 "unknown button command"

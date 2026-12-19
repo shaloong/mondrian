@@ -10,7 +10,29 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
-def run():
+def propose(engine, wasm, instantiate):
+    # This fixed guest gets three scalars. No host handle or general IPC import.
+    payload = sys.stdin.buffer.read(4097)
+    require(len(payload) <= 4096, "selection exceeds budget")
+    selection = json.loads(payload)
+    require(set(selection) == {"api", "values"} and selection["api"] == 1, "bad snapshot")
+    scale, opacity = selection["values"]
+    require(set(scale) == {"scale"} and set(opacity) == {"opacity"}, "wrong read scope")
+    x, y = scale["scale"]
+    module = wasm.Module(engine, """
+        (module
+          (func (export "inset") (param f32 f32 f32) (result f32 f32 f32)
+            local.get 0 f32.const 0.5 f32.mul
+            local.get 1 f32.const 0.5 f32.mul
+            local.get 2 f32.const 0.8 f32.mul))
+    """)
+    store, exports = instantiate(module)
+    x, y, alpha = exports["inset"](store, x, y, opacity["opacity"])
+    print(json.dumps({"api": 1, "writes": [{"scale": [x, y]}, {"opacity": alpha}]},
+                     allow_nan=False))
+
+
+def run(author):
     import wasmtime as wasm
     from importlib.metadata import version
 
@@ -25,6 +47,9 @@ def run():
         store.set_limits(memory_size=65536, memories=1, instances=1, tables=0)
         store.set_fuel(10000)
         return store, wasm.Instance(store, module, []).exports(store)
+
+    if author:
+        return propose(engine, wasm, instantiate)
 
     start = perf_counter()
     module = wasm.Module(engine, """
@@ -64,7 +89,9 @@ def run():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--fixture"]:
-        run()
+    if sys.argv[1:] in (["--fixture"], ["--fixture", "--author"]):
+        run("--author" in sys.argv)
     else:
-        subprocess.run([sys.executable, "-B", __file__, "--fixture"], timeout=15, check=True)
+        require(sys.argv[1:] in ([], ["--author"]), "unexpected arguments")
+        subprocess.run([sys.executable, "-B", __file__, "--fixture", *sys.argv[1:]],
+                       timeout=15, check=True)

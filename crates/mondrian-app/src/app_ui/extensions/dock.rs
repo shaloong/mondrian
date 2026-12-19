@@ -17,7 +17,7 @@ pub(super) fn panel_id(package: &str, window: &str) -> Uuid {
     Uuid::from_bytes(bytes)
 }
 
-type Row = (String, Action, bool);
+pub(super) type Row = (String, Action, bool);
 
 pub(super) fn buttons(
     snapshot: &Snapshot,
@@ -29,24 +29,33 @@ pub(super) fn buttons(
 ) -> Vec<Row> {
     w.buttons
         .iter()
-        .filter_map(|id| {
-            let command = p.commands.iter().find(|c| &c.id == id)?;
-            let full = format!("{}#{id}", p.id);
-            let enabled = available(snapshot, &full, state);
-            Some((
-                snapshot.label(locale, &full, &command.title),
-                snapshot.action(state, full, ticket),
-                enabled,
-            ))
-        })
+        .map(|id| button(snapshot, p, id, state, locale, ticket))
         .collect()
+}
+
+pub(super) fn button(
+    snapshot: &Snapshot,
+    p: &Package,
+    id: &str,
+    state: &AppState,
+    locale: AppUiLocale,
+    ticket: Option<Uuid>,
+) -> Row {
+    let command = p.commands.iter().find(|c| c.id == id).expect("validated command");
+    let full = format!("{}#{id}", p.id);
+    let enabled = available(snapshot, &full, state);
+    (
+        snapshot.label(locale, &full, &command.title),
+        snapshot.action(state, full, ticket),
+        enabled,
+    )
 }
 
 #[derive(Debug)]
 struct View {
     title: String,
     owner: String,
-    buttons: Vec<Row>,
+    content: super::layout::Content,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -68,7 +77,7 @@ impl DockViews {
                         View {
                             title: snapshot.label(locale, &key, &w.title),
                             owner: p.id.clone(),
-                            buttons: buttons(&snapshot, p, w, state, locale, None),
+                            content: super::layout::project(&snapshot, p, w, state, localizer),
                         },
                     );
                 }
@@ -93,11 +102,7 @@ impl DockViews {
             rows.push(FlexChild::fixed(Box::new(
                 Label::new(view.owner.clone()).muted(),
             )));
-            for (label, action, enabled) in &view.buttons {
-                rows.push(FlexChild::fixed(Box::new(
-                    Button::new(label.clone()).enabled(*enabled).on_click(action.clone()),
-                )));
-            }
+            rows.push(FlexChild::fixed(view.content.widget()));
         } else {
             rows.push(FlexChild::fixed(Box::new(Label::new(self.missing.clone()))));
         }
