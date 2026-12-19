@@ -1759,11 +1759,8 @@ pub(crate) fn prepare_bmx_prerequisite(
         }
         let approved = |binding: &EnduranceMachineFileBinding| -> Result<mondrian_media::ApprovedProviderFile, String> {
             if cancellation.is_canceled() || std::time::Instant::now() >= preparation_deadline { return Err("original BMX startup admission deadline/cancellation reached".to_owned()); }
-            let mut digest = [0_u8; 32];
-            if binding.sha256.len() != 64 { return Err("invalid BMX approved SHA-256 length".to_owned()); }
-            for (index, byte) in digest.iter_mut().enumerate() {
-                *byte = u8::from_str_radix(&binding.sha256[index * 2..index * 2 + 2], 16).map_err(|error| error.to_string())?;
-            }
+            let digest = mondrian_core::parse_sha256_hex(&binding.sha256)
+                .ok_or_else(|| "invalid BMX approved SHA-256".to_owned())?;
             let file = super::project_runtime::open_direct_read_file(&binding.path, "approved BMX input")
                 .map_err(|error| error.to_string())?;
             Ok(mondrian_media::ApprovedProviderFile::from_retained(binding.path.clone(), digest, file))

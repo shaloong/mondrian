@@ -306,16 +306,8 @@ fn preservation_blocker(blocker: SmartRenderBlocker) -> String {
 }
 
 fn decode_sha256(encoded: &str) -> Result<[u8; 32], String> {
-    if encoded.len() != 64 {
-        return Err("SHA-256 evidence has an invalid encoded length".to_owned());
-    }
-    let mut digest = [0_u8; 32];
-    for (index, slot) in digest.iter_mut().enumerate() {
-        let offset = index * 2;
-        *slot = u8::from_str_radix(&encoded[offset..offset + 2], 16)
-            .map_err(|_| "SHA-256 evidence is not hexadecimal".to_owned())?;
-    }
-    Ok(digest)
+    mondrian_core::parse_sha256_hex(encoded)
+        .ok_or_else(|| "SHA-256 evidence must contain exactly 64 hexadecimal digits".to_owned())
 }
 
 #[cfg(test)]
