@@ -10003,6 +10003,20 @@ fn render_prepared_visual_node_into(
         ));
     }
 
+    // A processor can fetch history after we prepare its current input.
+    // Count the composite's use of that input last, or admitting the next
+    // picture can evict exactly what its processor will ask for.
+    let sources = &mut context.visual_session.temporal_working_sources;
+    if sources.retained.len() > 1 {
+        for element in &composite_elements {
+            if let TimelineCompositeElement::Media(media) = element
+                && media.processor_input_plan.is_some()
+            {
+                sources.touch_current(media.frame);
+            }
+        }
+    }
+
     let frame = if context.alpha_mode == ExportAlphaMode::FlattenBlack
         && !matches!(&target, SequenceRenderTarget::Working(_))
     {
@@ -11466,10 +11480,25 @@ impl ExportTemporalWorkingSources {
 
     fn get(&mut self, key: &ExportTemporalWorkingSourceKey) -> Option<CpuColorFrame> {
         let index = self.retained.iter().position(|(stored, _)| stored == key)?;
-        let entry = self.retained.remove(index)?;
-        let frame = entry.1.clone();
-        self.retained.push_back(entry);
+        let frame = self.retained.get(index)?.1.clone();
+        self.promote(index);
         Some(frame)
+    }
+
+    fn promote(&mut self, index: usize) {
+        if let Some(entry) = self.retained.remove(index) {
+            self.retained.push_back(entry);
+        }
+    }
+
+    fn touch_current(&mut self, current: &CpuColorFrame) {
+        // Shared storage only establishes recency. Reuse still requires the
+        // complete key from a new, exact Media selection.
+        if let Some(index) =
+            self.retained.iter().position(|(_, frame)| frame.shares_storage_with(current))
+        {
+            self.promote(index);
+        }
     }
 
     fn insert(&mut self, key: ExportTemporalWorkingSourceKey, frame: &CpuColorFrame) {
@@ -15352,6 +15381,29 @@ mod tests {
             decode(1, &mut retention).stage_diagnostics.cpu_input_stages,
             1
         );
+
+        // One owner has room for two pictures. Each output prepares its
+        // current input before the processor requests the previous one.
+        retention.retained.clear();
+        let current = decode(1, &mut retention);
+        let previous = decode(0, &mut retention);
+        retention.touch_current(current.cpu_frame().unwrap());
+        // Equal content in a different working allocation has no effect.
+        let stale = first.cpu_frame().unwrap();
+        let prior = previous.cpu_frame().unwrap();
+        assert_eq!(stale.rgba_f32().data, prior.rgba_f32().data);
+        assert!(!stale.shares_storage_with(prior));
+        retention.touch_current(stale);
+        let next = decode(2, &mut retention);
+        let history = decode(1, &mut retention);
+        assert_eq!(history.stage_diagnostics.cpu_input_stages, 0);
+        assert!(history.cpu_frame().unwrap().shares_storage_with(current.cpu_frame().unwrap()));
+        retention.touch_current(next.cpu_frame().unwrap());
+        decode(0, &mut retention);
+        let latest = decode(2, &mut retention);
+        assert_eq!(latest.stage_diagnostics.cpu_input_stages, 0);
+        assert!(latest.cpu_frame().unwrap().shares_storage_with(next.cpu_frame().unwrap()));
+        assert_eq!(retention.retained.len(), 2);
     }
 
     #[test]
