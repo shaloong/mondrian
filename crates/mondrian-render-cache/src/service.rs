@@ -579,12 +579,6 @@ fn execute_publication(
     match store.publish(frame) {
         Ok(publication) => {
             diagnostics.publications.fetch_add(1, Ordering::Relaxed);
-            diagnostics
-                .evicted_entries
-                .fetch_add(publication.evicted_entries, Ordering::Relaxed);
-            diagnostics
-                .evicted_bytes
-                .fetch_add(publication.evicted_bytes, Ordering::Relaxed);
             update_residency(diagnostics, store);
             TimelineRenderCacheResult::Published {
                 identity,
@@ -609,6 +603,8 @@ fn store_error_detail(
 }
 
 fn update_residency(diagnostics: &SharedDiagnostics, store: &TimelineRenderCacheStore) {
+    diagnostics.evicted_entries.store(store.evicted_entries, Ordering::Relaxed);
+    diagnostics.evicted_bytes.store(store.evicted_bytes, Ordering::Relaxed);
     diagnostics.resident_entries.store(store.resident_entries(), Ordering::Relaxed);
     diagnostics.resident_bytes.store(store.resident_bytes(), Ordering::Relaxed);
 }
