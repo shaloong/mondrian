@@ -2420,9 +2420,12 @@ pub struct PreparedHeterogeneousCpuCompletion {
 /// One boundary value in its actual storage. A native surface carries its
 /// producer association until the receiving renderer admits the transfer.
 #[derive(Debug)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "The device payload is already boxed. Keep its transfer metadata inline to avoid a second allocation per surface."
+#[cfg_attr(
+    not(target_os = "macos"),
+    expect(
+        clippy::large_enum_variant,
+        reason = "The device payload is already boxed. Keep its transfer metadata inline to avoid a second allocation per surface."
+    )
 )]
 pub enum HeterogeneousFrontierFrame {
     Cpu(crate::EffectFloatFrame),

@@ -345,6 +345,8 @@ fn native_parameter_query_media_old_source_completion_cannot_clear_new_pending_o
         matches!(e, AudioPlaybackEvent::NativeParameterQueryCompleted { ticket, completion: AudioNativeParameterQueryCompletion::Completed(Out::Observed(_)), .. } if ticket.get() == 22)));
 }
 
+const OPEN_SURFACE_QUERY_TICKET: NonZeroU64 = NonZeroU64::new(31).unwrap();
+
 fn pending_query_with_open_surface() -> (AudioPlayback, Arc<QueryRenderer>, Query) {
     let (mut playback, _) = playback_with_buffered_frames(0);
     let renderer = QueryRenderer::new();
@@ -360,7 +362,7 @@ fn pending_query_with_open_surface() -> (AudioPlayback, Arc<QueryRenderer>, Quer
     renderer.gated.store(true, Ordering::Release);
     renderer.wait_after_cancel.store(true, Ordering::Release);
     playback
-        .request_native_parameter_query(NonZeroU64::new(31).unwrap(), query.clone())
+        .request_native_parameter_query(OPEN_SURFACE_QUERY_TICKET, query.clone())
         .unwrap()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -371,6 +373,39 @@ fn pending_query_with_open_surface() -> (AudioPlayback, Arc<QueryRenderer>, Quer
     (playback, renderer, query)
 }
 
+fn assert_query_cancelled_on_next_poll(playback: &mut AudioPlayback, expected: &Query) {
+    let pending = playback.native_parameter_query_pending.as_ref().unwrap();
+    assert_eq!(pending.ticket, OPEN_SURFACE_QUERY_TICKET);
+    let generation = pending.generation;
+    let renderer_id = pending.renderer_id;
+    // The getter is still gated. The owner must retire its ticket on this
+    // poll, independently of a worker reply or the fixture watchdog.
+    let events = playback.poll(AudioPlaybackMode::Idle, sample_position(0)).unwrap().events;
+    let mut replies = events.iter().filter_map(|event| match event {
+        AudioPlaybackEvent::NativeParameterQueryCompleted {
+            ticket,
+            generation,
+            renderer_id,
+            query,
+            completion,
+        } if *ticket == OPEN_SURFACE_QUERY_TICKET => {
+            Some((*generation, *renderer_id, query, completion))
+        }
+        _ => None,
+    });
+    let (observed_generation, observed_renderer, query, completion) =
+        replies.next().expect("cancel stale query before releasing the getter");
+    assert_eq!(observed_generation, generation);
+    assert_eq!(observed_renderer, renderer_id);
+    assert_eq!(query, expected);
+    assert!(matches!(
+        completion,
+        AudioNativeParameterQueryCompletion::Cancelled
+    ));
+    assert!(replies.next().is_none());
+    assert!(playback.native_parameter_query_pending.is_none());
+}
+
 #[test]
 fn native_parameter_query_media_same_generation_detach_completes_cancelled() {
     let (mut playback, renderer, query) = pending_query_with_open_surface();
@@ -378,14 +413,8 @@ fn native_parameter_query_media_same_generation_detach_completes_cancelled() {
     // Model the already-admitted Close observation while native query work is
     // still outstanding. This does not qualify a native Close implementation.
     playback.native_editor_attachment = None;
-    let events = wait_event(&mut playback, |e| {
-        matches!(e,
-        AudioPlaybackEvent::NativeParameterQueryCompleted { ticket, completion: AudioNativeParameterQueryCompletion::Cancelled, .. } if ticket.get() == 31)
-    });
+    assert_query_cancelled_on_next_poll(&mut playback, &query);
     assert_eq!(playback.generation, generation);
-    assert!(events.iter().any(|e| matches!(e,
-        AudioPlaybackEvent::NativeParameterQueryCompleted { query: actual, .. } if actual == &query)));
-    assert!(playback.native_parameter_query_pending.is_none());
     assert!(playback.matches_source(&(renderer.clone() as Arc<dyn AudioPcmRenderer>)));
     renderer.release.store(true, Ordering::Release);
 }
@@ -429,10 +458,7 @@ fn suspend_opened_query(
 fn native_parameter_query_media_old_reply_cannot_release_new_pending() {
     let (mut playback, renderer, query) = pending_query_with_open_surface();
     let (verifier, claim) = suspend_opened_query(&mut playback, &renderer, &query);
-    wait_event(&mut playback, |e| {
-        matches!(e,
-        AudioPlaybackEvent::NativeParameterQueryCompleted { ticket, completion: AudioNativeParameterQueryCompletion::Cancelled, .. } if ticket.get() == 31)
-    });
+    assert_query_cancelled_on_next_poll(&mut playback, &query);
     playback
         .request_native_parameter_query(NonZeroU64::new(32).unwrap(), query.clone())
         .unwrap()
@@ -447,7 +473,7 @@ fn native_parameter_query_media_old_reply_cannot_release_new_pending() {
         AudioPlaybackEvent::NativeParameterQueryCompleted { ticket, completion: AudioNativeParameterQueryCompletion::Completed(Out::Observed(_)), .. } if ticket.get() == 32)
     });
     assert!(!events.iter().any(|e| matches!(e,
-        AudioPlaybackEvent::NativeParameterQueryCompleted { ticket, .. } if ticket.get() == 31)));
+        AudioPlaybackEvent::NativeParameterQueryCompleted { ticket, .. } if *ticket == OPEN_SURFACE_QUERY_TICKET)));
     assert_eq!(renderer.calls.load(Ordering::Acquire), 2);
     assert!(playback.native_parameter_query_pending.is_none());
 
@@ -480,10 +506,7 @@ fn native_parameter_query_media_old_reply_cannot_release_new_pending() {
 fn native_parameter_query_media_queued_shutdown_cancels_without_executing_query() {
     let (mut playback, renderer, query) = pending_query_with_open_surface();
     let _ = suspend_opened_query(&mut playback, &renderer, &query);
-    wait_event(&mut playback, |e| {
-        matches!(e,
-        AudioPlaybackEvent::NativeParameterQueryCompleted { ticket, completion: AudioNativeParameterQueryCompletion::Cancelled, .. } if ticket.get() == 31)
-    });
+    assert_query_cancelled_on_next_poll(&mut playback, &query);
     playback
         .request_native_parameter_query(NonZeroU64::new(33).unwrap(), query)
         .unwrap()

@@ -32,6 +32,12 @@ unsafe impl Sync for SurfaceRetain {}
 /// Owns one settled IOSurface retain during the Effects-to-renderer handoff.
 pub struct MetalSharedFrameSource(SurfaceRetain);
 
+struct MetalFrontierPayload {
+    surface: CFRetained<IOSurfaceRef>,
+    registry_id: NonZeroU64,
+    alpha: (ColorFrameAlpha, EffectAlphaMaterializationAdmission),
+}
+
 impl MetalSharedFrameSource {
     /// # Safety
     /// The pointer transfers one owning IOSurface retain. The authenticated
@@ -123,7 +129,8 @@ impl MetalSharedFrameAdmission {
         deadline: Instant,
         canceled: impl FnMut() -> bool,
     ) -> Result<GpuColorFrameResource<GpuColorFrameWgpuResource>, MetalSharedFrameError> {
-        let (surface, registry_id, alpha) = Self::frontier_payload(frame, &handle)?;
+        let MetalFrontierPayload { surface, registry_id, alpha } =
+            Self::frontier_payload(frame, &handle)?;
         self.admit_owned(
             surface,
             registry_id,
@@ -149,7 +156,8 @@ impl MetalSharedFrameAdmission {
         ),
         MetalSharedFrameError,
     > {
-        let (surface, registry_id, alpha) = Self::frontier_payload(frame, &handle)?;
+        let MetalFrontierPayload { surface, registry_id, alpha } =
+            Self::frontier_payload(frame, &handle)?;
         let (source, mode, _) =
             self.prepare_import(surface, registry_id, &handle, alpha, u64::MAX)?;
         Ok(self.record_validation(source, handle, mode, encoder))
@@ -158,14 +166,7 @@ impl MetalSharedFrameAdmission {
     fn frontier_payload(
         frame: mondrian_effects::EffectGpuFrontierFrame,
         handle: &GpuColorFrameHandle,
-    ) -> Result<
-        (
-            CFRetained<IOSurfaceRef>,
-            NonZeroU64,
-            (ColorFrameAlpha, EffectAlphaMaterializationAdmission),
-        ),
-        MetalSharedFrameError,
-    > {
+    ) -> Result<MetalFrontierPayload, MetalSharedFrameError> {
         use mondrian_effects::EffectGpuFrameDevice;
         let request = frame.request();
         let alpha = crate::shared_frame_validation::frontier_alpha(&frame, handle)?;
@@ -176,7 +177,7 @@ impl MetalSharedFrameAdmission {
         if surface._surface.alloc_size() != bytes {
             return Err(MetalSharedFrameError::LayoutMismatch);
         }
-        Ok((surface._surface, registry_id, alpha))
+        Ok(MetalFrontierPayload { surface: surface._surface, registry_id, alpha })
     }
 
     #[allow(clippy::too_many_arguments)]
