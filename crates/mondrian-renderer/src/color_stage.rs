@@ -3407,34 +3407,9 @@ impl RenderGpuOutputStageResourcePlan {
         output: GpuColorFrameResource<R>,
     ) -> Result<RenderGpuOutputStageMaterializedResources, RenderGpuOutputStageMaterializeError>
     {
-        if input.handle() != &self.input {
-            return Err(
-                RenderGpuOutputStageMaterializeError::InputResourceMismatch {
-                    expected: Box::new(self.input.clone()),
-                    actual: Box::new(input.handle().clone()),
-                },
-            );
-        }
-        if output.handle() != &self.output {
-            return Err(
-                RenderGpuOutputStageMaterializeError::OutputResourceMismatch {
-                    expected: Box::new(self.output.clone()),
-                    actual: Box::new(output.handle().clone()),
-                },
-            );
-        }
-        validate_materialization_table_slot(table, &self.input)?;
-        validate_materialization_table_slot(table, &self.output)?;
-        table
-            .insert(input)
-            .map_err(RenderGpuOutputStageMaterializeError::ResourceTable)?;
-        table
-            .insert(output)
-            .map_err(RenderGpuOutputStageMaterializeError::ResourceTable)?;
-        Ok(RenderGpuOutputStageMaterializedResources {
-            input: self.input.clone(),
-            output: self.output.clone(),
-        })
+        let stage = ColorStageBindings { input: &self.input, output: &self.output };
+        stage.validate(table, Some(input.handle()), output.handle())?;
+        stage.publish(table, Some(input), output)
     }
 
     /// Upload/allocate this stage's wgpu resources and insert them into a resource table.
@@ -3456,30 +3431,14 @@ impl RenderGpuOutputStageResourcePlan {
         resource_pool: Option<&GpuColorFrameWgpuResourcePool>,
     ) -> Result<RenderGpuOutputStageMaterializedResources, RenderGpuOutputStageMaterializeError>
     {
-        validate_materialization_table_slot(table, &self.input)?;
-        validate_materialization_table_slot(table, &self.output)?;
-        let output = resource_pool.map_or_else(
-            || GpuColorFrameUploader::allocate(device, &self.output_allocation),
-            |pool| pool.acquire(device, &self.output_allocation),
-        );
-        if let Some(input_upload) = &self.input_upload {
-            let input = resource_pool.map_or_else(
-                || GpuColorFrameUploader::upload(device, queue, input_upload),
-                |pool| GpuColorFrameUploader::upload_with_pool(device, queue, input_upload, pool),
-            );
-            self.insert_resources(table, input, output)
-        } else {
-            table
-                .get(&self.input)
-                .map_err(RenderGpuOutputStageMaterializeError::ResourceTable)?;
-            table
-                .insert(output)
-                .map_err(RenderGpuOutputStageMaterializeError::ResourceTable)?;
-            Ok(RenderGpuOutputStageMaterializedResources {
-                input: self.input.clone(),
-                output: self.output.clone(),
-            })
-        }
+        ColorStageBindings { input: &self.input, output: &self.output }.materialize(
+            device,
+            queue,
+            table,
+            resource_pool,
+            self.input_upload.as_ref(),
+            &self.output_allocation,
+        )
     }
 
     /// Build a schedulable color pass for these materialized frame handles.
@@ -3807,30 +3766,14 @@ impl RenderGpuInputStageResourcePlan {
         resource_pool: Option<&GpuColorFrameWgpuResourcePool>,
     ) -> Result<RenderGpuOutputStageMaterializedResources, RenderGpuOutputStageMaterializeError>
     {
-        validate_materialization_table_slot(table, &self.input)?;
-        validate_materialization_table_slot(table, &self.output)?;
-        let output = resource_pool.map_or_else(
-            || GpuColorFrameUploader::allocate(device, &self.output_allocation),
-            |pool| pool.acquire(device, &self.output_allocation),
-        );
-        if let Some(input_upload) = &self.input_upload {
-            let input = resource_pool.map_or_else(
-                || GpuColorFrameUploader::upload(device, queue, input_upload),
-                |pool| GpuColorFrameUploader::upload_with_pool(device, queue, input_upload, pool),
-            );
-            self.insert_resources(table, input, output)
-        } else {
-            table
-                .get(&self.input)
-                .map_err(RenderGpuOutputStageMaterializeError::ResourceTable)?;
-            table
-                .insert(output)
-                .map_err(RenderGpuOutputStageMaterializeError::ResourceTable)?;
-            Ok(RenderGpuOutputStageMaterializedResources {
-                input: self.input.clone(),
-                output: self.output.clone(),
-            })
-        }
+        ColorStageBindings { input: &self.input, output: &self.output }.materialize(
+            device,
+            queue,
+            table,
+            resource_pool,
+            self.input_upload.as_ref(),
+            &self.output_allocation,
+        )
     }
 
     /// Insert already-materialized resources into a GPU color frame resource table.
@@ -3841,34 +3784,9 @@ impl RenderGpuInputStageResourcePlan {
         output: GpuColorFrameResource<R>,
     ) -> Result<RenderGpuOutputStageMaterializedResources, RenderGpuOutputStageMaterializeError>
     {
-        if input.handle() != &self.input {
-            return Err(
-                RenderGpuOutputStageMaterializeError::InputResourceMismatch {
-                    expected: Box::new(self.input.clone()),
-                    actual: Box::new(input.handle().clone()),
-                },
-            );
-        }
-        if output.handle() != &self.output {
-            return Err(
-                RenderGpuOutputStageMaterializeError::OutputResourceMismatch {
-                    expected: Box::new(self.output.clone()),
-                    actual: Box::new(output.handle().clone()),
-                },
-            );
-        }
-        validate_materialization_table_slot(table, &self.input)?;
-        validate_materialization_table_slot(table, &self.output)?;
-        table
-            .insert(input)
-            .map_err(RenderGpuOutputStageMaterializeError::ResourceTable)?;
-        table
-            .insert(output)
-            .map_err(RenderGpuOutputStageMaterializeError::ResourceTable)?;
-        Ok(RenderGpuOutputStageMaterializedResources {
-            input: self.input.clone(),
-            output: self.output.clone(),
-        })
+        let stage = ColorStageBindings { input: &self.input, output: &self.output };
+        stage.validate(table, Some(input.handle()), output.handle())?;
+        stage.publish(table, Some(input), output)
     }
 
     /// Build a schedulable color pass for these materialized frame handles.
@@ -4017,6 +3935,11 @@ pub enum RenderGpuInputStageResourcePlanError {
 /// Error returned when planned GPU output stage resources cannot be materialized.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RenderGpuOutputStageMaterializeError {
+    /// An executable transform cannot overwrite its sampled input.
+    AliasedFrames {
+        /// Frame identity shared by both roles.
+        id: GpuColorFrameId,
+    },
     /// The provided input resource does not match the planned input handle.
     InputResourceMismatch {
         /// Expected planned handle.
@@ -5727,6 +5650,91 @@ fn planned_gpu_transform_readback(
         }),
         transform,
     })
+}
+
+// Executable input and output transforms have the same publication rules.
+// Passthrough bypasses materialization and may reuse the original frame.
+struct ColorStageBindings<'a> {
+    input: &'a GpuColorFrameHandle,
+    output: &'a GpuColorFrameHandle,
+}
+
+impl ColorStageBindings<'_> {
+    fn validate<R>(
+        &self,
+        table: &GpuColorFrameResourceTable<R>,
+        upload: Option<&GpuColorFrameHandle>,
+        output: &GpuColorFrameHandle,
+    ) -> Result<(), RenderGpuOutputStageMaterializeError> {
+        use RenderGpuOutputStageMaterializeError as Error;
+        if self.input.id() == self.output.id() {
+            return Err(Error::AliasedFrames { id: self.input.id() });
+        }
+        if let Some(input) = upload {
+            if input != self.input {
+                return Err(Error::InputResourceMismatch {
+                    expected: Box::new(self.input.clone()),
+                    actual: Box::new(input.clone()),
+                });
+            }
+            validate_materialization_table_slot(table, self.input)?;
+        } else {
+            // No upload means an upstream stage must already own this input.
+            table.get(self.input).map_err(Error::ResourceTable)?;
+        }
+        if output != self.output {
+            return Err(Error::OutputResourceMismatch {
+                expected: Box::new(self.output.clone()),
+                actual: Box::new(output.clone()),
+            });
+        }
+        validate_materialization_table_slot(table, self.output)
+    }
+
+    fn materialize(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        table: &mut GpuColorFrameResourceTable<GpuColorFrameWgpuResource>,
+        pool: Option<&GpuColorFrameWgpuResourcePool>,
+        upload: Option<&GpuColorFrameUploadPlan>,
+        allocation: &GpuColorFrameAllocationPlan,
+    ) -> Result<RenderGpuOutputStageMaterializedResources, RenderGpuOutputStageMaterializeError>
+    {
+        self.validate(table, upload.map(|plan| &plan.handle), &allocation.handle)?;
+        let output = pool.map_or_else(
+            || GpuColorFrameUploader::allocate(device, allocation),
+            |pool| pool.acquire(device, allocation),
+        );
+        let input = upload.map(|plan| match pool {
+            Some(pool) => GpuColorFrameUploader::upload_with_pool(device, queue, plan, pool),
+            None => GpuColorFrameUploader::upload(device, queue, plan),
+        });
+        self.publish(table, input, output)
+    }
+
+    // Validation established distinct IDs and compatible slots. The caller
+    // holds exclusive access to the table from that check through both inserts.
+    fn publish<R>(
+        &self,
+        table: &mut GpuColorFrameResourceTable<R>,
+        input: Option<GpuColorFrameResource<R>>,
+        output: GpuColorFrameResource<R>,
+    ) -> Result<RenderGpuOutputStageMaterializedResources, RenderGpuOutputStageMaterializeError>
+    {
+        if let Some(input) = input {
+            table
+                .insert(input)
+                .map_err(RenderGpuOutputStageMaterializeError::ResourceTable)?;
+        }
+        table
+            .insert(output)
+            .map_err(RenderGpuOutputStageMaterializeError::ResourceTable)?;
+        Ok(RenderGpuOutputStageMaterializedResources {
+            input: self.input.clone(),
+            output: self.output.clone(),
+        })
+    }
 }
 
 fn validate_materialization_table_slot<R>(
@@ -8959,6 +8967,66 @@ mod tests {
             err,
             RenderGpuColorPassScheduleError::PassResourceKeyMismatch { .. }
         ));
+    }
+
+    #[test]
+    fn executable_color_stages_reject_aliases_before_either_write() {
+        let mut table = GpuColorFrameResourceTable::new();
+        let mut source = executable_gpu_input_stage_resources(1);
+        source.output = source.input.clone();
+        let err = source
+            .insert_resources(
+                &mut table,
+                GpuColorFrameResource::new(source.input.clone(), "source"),
+                GpuColorFrameResource::new(source.output.clone(), "output"),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            RenderGpuOutputStageMaterializeError::AliasedFrames { id: source.input.id() }
+        );
+        assert!(table.is_empty());
+
+        let mut display = executable_gpu_output_stage_resources(1);
+        display.output = GpuColorFrameHandle::new(
+            display.input.id(),
+            display.output.descriptor(),
+            display.output.texture_format(),
+            "conflicting output",
+        )
+        .unwrap();
+        assert_eq!(display.input.id(), display.output.id());
+        let err = display
+            .insert_resources(
+                &mut table,
+                GpuColorFrameResource::new(display.input.clone(), "working"),
+                GpuColorFrameResource::new(display.output.clone(), "display"),
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            RenderGpuOutputStageMaterializeError::AliasedFrames { id: display.input.id() }
+        );
+        assert!(table.is_empty());
+    }
+
+    #[test]
+    fn resident_color_input_must_exist_before_allocating_output() {
+        let plan = executable_gpu_input_stage_resources(1);
+        let stage = ColorStageBindings { input: &plan.input, output: &plan.output };
+        let mut table = GpuColorFrameResourceTable::new();
+        assert!(matches!(stage.validate(&table, None, &plan.output),
+            Err(RenderGpuOutputStageMaterializeError::ResourceTable(
+                GpuColorFrameResourceTableError::MissingFrame { id }
+            )) if id == plan.input.id()));
+        table
+            .insert(GpuColorFrameResource::new(plan.input.clone(), "resident"))
+            .unwrap();
+        assert!(matches!(
+            stage.validate(&table, None, &plan.input),
+            Err(RenderGpuOutputStageMaterializeError::OutputResourceMismatch { .. })
+        ));
+        stage.validate(&table, None, &plan.output).unwrap();
     }
 
     #[test]
