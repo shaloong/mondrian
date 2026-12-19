@@ -6,6 +6,9 @@
 //! direct-child directory creation used by Project, Recovery, Export, and
 //! regenerable media caches.
 
+mod space;
+pub use space::available_disk_bytes;
+
 use anyhow::Context;
 use std::ffi::OsStr;
 use std::fmt;

@@ -21,3 +21,4 @@ pub use service::{
     TimelineRenderCacheResult, TimelineRenderCacheService, TimelineRenderCacheShutdownEvidence,
     TimelineRenderCacheSubmission,
 };
+pub use store::TimelineRenderCacheUsage;

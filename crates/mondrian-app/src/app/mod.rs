@@ -248,6 +248,8 @@ pub(crate) mod preview_processor_feedback;
 mod preview_processor_sources;
 pub(crate) mod preview_quality;
 pub(crate) mod preview_raster_frame;
+mod preview_cache_policy;
+pub use preview_cache_policy::manage_preview_cache;
 pub(crate) mod preview_render_cache;
 mod preview_render_cache_identity;
 pub mod preview_runtime;
