@@ -319,22 +319,28 @@ fn production_queue_stereo_aux_round_trip(preset_name: Option<&str>, expected_ga
 #[test]
 #[ignore = "requires the published ADB Room Mics Surround CLAP 4.16, normal Product, and FFmpeg PCM24"]
 fn production_queue_published_adb_room_mics_preserves_dry_surround_speakers() {
-    published_adb_room_mics_dry_surround(false, false);
+    published_adb_room_mics_dry_surround(false, None);
 }
 
 #[test]
 #[ignore = "requires the preset-capable published ADB Room Mics Surround CLAP 4.16, normal Product, and FFmpeg PCM24"]
 fn production_queue_published_adb_room_mics_explicit_presets_preserve_dry_surround_speakers() {
-    published_adb_room_mics_dry_surround(true, false);
+    published_adb_room_mics_dry_surround(true, None);
 }
 
 #[test]
 #[ignore = "requires the preset-capable published ADB Room Mics Surround CLAP 4.16, native worker, and FFmpeg PCM24"]
 fn production_queue_published_adb_room_mics_stereo_in_51_out_preserves_front_pair() {
-    published_adb_room_mics_dry_surround(true, true);
+    published_adb_room_mics_dry_surround(true, Some(AudioChannelLayout::Surround51Side));
 }
 
-fn published_adb_room_mics_dry_surround(explicit: bool, stereo_input: bool) {
+#[test]
+#[ignore = "requires the preset-capable published ADB Room Mics Surround CLAP 4.16, native worker, and FFmpeg PCM24"]
+fn production_queue_published_adb_room_mics_stereo_in_71_out_downmixes_each_speaker() {
+    published_adb_room_mics_dry_surround(true, Some(AudioChannelLayout::Surround71));
+}
+
+fn published_adb_room_mics_dry_surround(explicit: bool, stereo_input: Option<AudioChannelLayout>) {
     use mondrian_audio::{probe_clap_plugin_registration, InstalledClapAudioProcessorSpecResolver};
     use mondrian_core::ExactAutomationCurve;
     use mondrian_timeline::audio::AudioProcessorDefinitionRef;
@@ -357,21 +363,26 @@ fn published_adb_room_mics_dry_surround(explicit: bool, stereo_input: bool) {
         assert!(stereo.len() >= 2);
         assert_ne!(stereo[0].selection, stereo[1].selection);
     }
-    let cases: &[_] = if stereo_input {
-        &[(
+    let cases: &[_] = match stereo_input {
+        Some(AudioChannelLayout::Surround51Side) => &[(
             AudioChannelLayout::Surround51Side,
             "5.1(side)",
             "Stereo in, 5.1 Surround out",
-        )]
-    } else {
-        &[
+        )],
+        Some(AudioChannelLayout::Surround71) => &[(
+            AudioChannelLayout::Surround71,
+            "7.1",
+            "Stereo in, 7.1 Surround out",
+        )],
+        Some(layout) => panic!("no ADB test preset for {layout}"),
+        None => &[
             (
                 AudioChannelLayout::Surround51Side,
                 "5.1(side)",
                 "5.1 Surround",
             ),
             (AudioChannelLayout::Surround71, "7.1", "7.1 Surround"),
-        ]
+        ],
     };
     for &(layout, speakers, preset_name) in cases {
         let directory = tempfile::tempdir().unwrap();
@@ -386,7 +397,8 @@ fn published_adb_room_mics_dry_surround(explicit: bool, stereo_input: bool) {
         // The published plug-in ramps its dry gain at activation.
         let impulse_start = frames / 4;
         let impulse = |frame, channel| {
-            if (!stereo_input || channel < AudioChannelLayout::Stereo.channel_count())
+            if (stereo_input != Some(AudioChannelLayout::Surround51Side)
+                || channel < AudioChannelLayout::Stereo.channel_count())
                 && frame == impulse_start + 1024 * (channel + 1)
             {
                 0.125
@@ -410,7 +422,7 @@ fn published_adb_room_mics_dry_surround(explicit: bool, stereo_input: bool) {
                 .into_iter()
                 .find(|preset| preset.name.as_deref() == Some(preset_name))
                 .expect("the published plugin offers the named preset");
-            if stereo_input {
+            if stereo_input.is_some() {
                 assert_eq!(
                     preset.main_input,
                     mondrian_audio::ClapMainAudioInput::Converted(AudioChannelLayout::Stereo)
@@ -447,10 +459,39 @@ fn published_adb_room_mics_dry_surround(explicit: bool, stereo_input: bool) {
         );
         for (index, sample) in dry.chunks_exact(size_of::<f32>()).enumerate() {
             let (frame, channel) = (index / channels, index % channels);
-            assert_eq!(
-                f32::from_le_bytes(sample.try_into().unwrap()),
-                impulse(frame, channel),
-                "{speakers} dry {frame}:{channel}"
+            let actual = f32::from_le_bytes(sample.try_into().unwrap());
+            let expected = if stereo_input == Some(AudioChannelLayout::Surround71) {
+                use mondrian_core::AudioChannelPosition::*;
+                let fold = |speaker| {
+                    let source_channel = (0..channels)
+                        .find(|&lane| layout.channel_position(lane) == Some(speaker))
+                        .unwrap();
+                    impulse(frame, source_channel)
+                };
+                let surround = match layout.channel_position(channel) {
+                    Some(FrontLeft) => fold(FrontCenter) + fold(BackLeft) + fold(SideLeft),
+                    Some(FrontRight) => fold(FrontCenter) + fold(BackRight) + fold(SideRight),
+                    _ => 0.0,
+                };
+                if channel < AudioChannelLayout::Stereo.channel_count() {
+                    impulse(frame, channel) + surround * std::f32::consts::FRAC_1_SQRT_2
+                } else {
+                    0.0
+                }
+            } else {
+                impulse(frame, channel)
+            };
+            let error = (actual - expected).abs();
+            // Quantize the fractional Lo/Ro coefficients to signed PCM24.
+            // All zero and unity-gain impulses remain exact.
+            let tolerance = if expected == 0.0 || expected == 0.125 {
+                0.0
+            } else {
+                2.0_f32.powi(-23)
+            };
+            assert!(
+                error <= tolerance,
+                "{speakers} dry {frame}:{channel}: {actual} != {expected}"
             );
         }
     }

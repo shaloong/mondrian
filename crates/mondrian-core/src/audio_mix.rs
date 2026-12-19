@@ -205,7 +205,9 @@ impl AudioChannelMixMatrix {
     /// Equal layouts always preserve ordinal channels. Additional admitted
     /// conversions cover mono, stereo, 3.0, 3.1, 5.1(side), and the
     /// explicit one/two-channel Discrete compatibility cases. LFE transfers
-    /// at unity when present on both admitted layouts.
+    /// at unity when present on both admitted layouts. Only semantic stereo
+    /// maps to and from 7.1. Upmix preserves the front pair. Lo/Ro folds
+    /// center and same-side surrounds at half power and omits LFE.
     pub fn standard(
         source_layout: AudioChannelLayout,
         destination_layout: AudioChannelLayout,
@@ -244,7 +246,7 @@ impl AudioChannelMixMatrix {
         source_layout: AudioChannelLayout,
         destination_layout: AudioChannelLayout,
     ) -> Option<&'static [(u8, u8, f64)]> {
-        use StandardLayoutKind::{FrontLcr, One, Surround51Side, Two};
+        use StandardLayoutKind::{FrontLcr, One, Surround51Side, Surround71, Two};
         let source_kind = StandardLayoutKind::from_layout(source_layout);
         let destination_kind = StandardLayoutKind::from_layout(destination_layout);
         Some(match (source_kind, destination_kind) {
@@ -285,6 +287,19 @@ impl AudioChannelMixMatrix {
                 (2, 1, FRAC_1_SQRT_2),
                 (5, 1, FRAC_1_SQRT_2),
             ],
+            (Some(Two), Some(Surround71)) if source_layout == AudioChannelLayout::Stereo => {
+                &[(0, 0, 1.0), (1, 1, 1.0)]
+            }
+            (Some(Surround71), Some(Two)) if destination_layout == AudioChannelLayout::Stereo => &[
+                (0, 0, 1.0),
+                (2, 0, FRAC_1_SQRT_2),
+                (4, 0, FRAC_1_SQRT_2),
+                (6, 0, FRAC_1_SQRT_2),
+                (1, 1, 1.0),
+                (2, 1, FRAC_1_SQRT_2),
+                (5, 1, FRAC_1_SQRT_2),
+                (7, 1, FRAC_1_SQRT_2),
+            ],
             _ => return None,
         })
     }
@@ -322,6 +337,7 @@ enum StandardLayoutKind {
     Two,
     FrontLcr,
     Surround51Side,
+    Surround71,
 }
 
 impl StandardLayoutKind {
@@ -341,6 +357,8 @@ impl StandardLayoutKind {
             Some(Self::FrontLcr)
         } else if layout == AudioChannelLayout::Surround51Side {
             Some(Self::Surround51Side)
+        } else if layout == AudioChannelLayout::Surround71 {
+            Some(Self::Surround71)
         } else {
             None
         }
@@ -441,6 +459,67 @@ mod tests {
             AudioChannelLayout::Stereo,
         )
         .is_ok());
+    }
+
+    #[test]
+    fn standard_stereo_to_surround_71_preserves_only_the_front_pair() {
+        let stereo = AudioChannelLayout::Stereo;
+        let surround = AudioChannelLayout::Surround71;
+        let matrix = AudioChannelMixMatrix::standard(stereo, surround).unwrap();
+        assert_eq!(matrix.entries(), &[entry(0, 0, 1.0), entry(1, 1, 1.0)]);
+        for index in 0..stereo.channel_count() {
+            assert_eq!(
+                surround.channel_position(index),
+                stereo.channel_position(index)
+            );
+        }
+
+        let discrete = AudioChannelLayout::discrete(2).unwrap();
+        for (source, destination) in [(discrete, surround), (surround, discrete)] {
+            assert_eq!(
+                AudioChannelMixMatrix::standard(source, destination),
+                Err(AudioChannelMixMatrixError::NoStandardMapping {
+                    source_layout: source,
+                    destination_layout: destination,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn standard_surround_71_downmix_routes_each_semantic_speaker() {
+        use crate::AudioChannelPosition::{
+            BackLeft, BackRight, FrontCenter, FrontLeft, FrontRight, SideLeft, SideRight,
+        };
+        use std::f64::consts::FRAC_1_SQRT_2 as HALF_POWER_GAIN;
+
+        let source = AudioChannelLayout::Surround71;
+        let stereo = AudioChannelLayout::Stereo;
+        let matrix = AudioChannelMixMatrix::standard(source, stereo).unwrap();
+        let routes = matrix
+            .entries()
+            .iter()
+            .map(|entry| {
+                (
+                    source.channel_position(usize::from(entry.source_channel())).unwrap(),
+                    stereo.channel_position(usize::from(entry.destination_channel())).unwrap(),
+                    entry.gain().get(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            routes,
+            [
+                (FrontLeft, FrontLeft, 1.0),
+                (FrontCenter, FrontLeft, HALF_POWER_GAIN),
+                (BackLeft, FrontLeft, HALF_POWER_GAIN),
+                (SideLeft, FrontLeft, HALF_POWER_GAIN),
+                (FrontRight, FrontRight, 1.0),
+                (FrontCenter, FrontRight, HALF_POWER_GAIN),
+                (BackRight, FrontRight, HALF_POWER_GAIN),
+                (SideRight, FrontRight, HALF_POWER_GAIN),
+            ]
+        );
     }
 
     #[test]
