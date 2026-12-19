@@ -350,40 +350,30 @@ impl CanonicalWindowClosedEvidence {
     }
 
     fn decode(&self) -> Result<AppUiWindowOuterShutdownEvidence, AppUiWindowClosedReceiptError> {
+        use AppUiWindowOuterShutdownEvidence as Shutdown;
         Ok(match self {
             Self::RuntimeStartupFailed { runtime } => {
-                AppUiWindowOuterShutdownEvidence::RuntimeStartupFailed {
-                    runtime: runtime.decode()?,
-                }
+                Shutdown::runtime_startup_failed(runtime.decode()?)
             }
             Self::HostStartupFailed { runtime, host } => {
-                AppUiWindowOuterShutdownEvidence::HostStartupFailed {
-                    runtime: runtime.decode()?,
-                    host: host.decode()?,
-                }
+                Shutdown::host_startup_failed(runtime.decode()?, host.decode()?)
             }
             Self::PreActiveFailed { runtime, host, native } => {
-                AppUiWindowOuterShutdownEvidence::PreActiveFailed {
-                    runtime: runtime.decode()?,
-                    host: host.decode()?,
-                    native: native.decode()?,
-                }
+                Shutdown::pre_active_failed(runtime.decode()?, host.decode()?, native.decode()?)
             }
-            Self::ActiveExited { runtime, host, gpu, native } => {
-                AppUiWindowOuterShutdownEvidence::ActiveExited {
-                    runtime: runtime.decode()?,
-                    host: host.decode()?,
-                    gpu: gpu.decode()?,
-                    native: native.decode()?,
-                }
-            }
+            Self::ActiveExited { runtime, host, gpu, native } => Shutdown::active_exited(
+                runtime.decode()?,
+                host.decode()?,
+                gpu.decode()?,
+                native.decode()?,
+            ),
             Self::ActivePublicationFailed { runtime, host, gpu, native } => {
-                AppUiWindowOuterShutdownEvidence::ActivePublicationFailed {
-                    runtime: runtime.decode()?,
-                    host: host.decode()?,
-                    gpu: gpu.decode()?,
-                    native: native.decode()?,
-                }
+                Shutdown::active_publication_failed(
+                    runtime.decode()?,
+                    host.decode()?,
+                    gpu.decode()?,
+                    native.decode()?,
+                )
             }
         })
     }
@@ -1098,6 +1088,30 @@ mod tests {
 
         for (projection, expected) in cases {
             assert_eq!(verify_closed_projection(&projection), Ok(expected));
+            let shutdown = projection.shutdown.decode().expect("typed owner evidence");
+            assert_eq!(
+                shutdown.final_gpu().is_some(),
+                matches!(
+                    expected,
+                    AppUiWindowClosedOutcome::ActiveExited
+                        | AppUiWindowClosedOutcome::ActivePublicationFailed
+                )
+            );
+            let closed = AppUiWindowClosedEvidence::new(shutdown, projection.generation_history);
+            let receipt = closed.seal_receipt().expect("seal window outcome");
+            assert_eq!(receipt.outcome(), expected);
+            assert_eq!(
+                receipt.all_owned_authority_released(),
+                closed.all_owned_authority_released()
+            );
+            assert!(!receipt.qualifies_physical_native_termination());
+            assert_eq!(
+                AppUiWindowClosedReceipt::verify_owned_authority_released(
+                    receipt.canonical_json(),
+                    receipt.sha256()
+                ),
+                Ok(closed.all_owned_authority_released())
+            );
         }
     }
 
@@ -1146,6 +1160,43 @@ mod tests {
             verify_closed_projection(&projection),
             Err(AppUiWindowClosedReceiptError::Serialization(_))
         ));
+    }
+
+    #[test]
+    fn active_seal_binds_recovery_identity_and_distinguishes_native_termination() {
+        let fixture = fixture_projection();
+        let recovery = EnduranceRecoveryOperationReceipt::parse_and_validate(
+            &fixture.recovery_receipt_json,
+            &fixture.recovery_receipt_sha256,
+        )
+        .expect("recovery");
+        let identity = (recovery.cycle_index(), recovery.operation_id().to_owned());
+        let shutdown = AppUiWindowOuterShutdownEvidence::active_exited(
+            serde_json::from_str(&fixture.runtime_shutdown_json).expect("runtime"),
+            serde_json::from_str(&fixture.host_shutdown_json).expect("host"),
+            serde_json::from_str(&fixture.gpu_shutdown_json).expect("gpu"),
+            AppUiWindowNativeReturnEvidence::after_window_function_return(),
+        );
+        let receipt =
+            AppUiWindowRunReceipt::seal_active(recovery, shutdown, fixture.generation_history)
+                .expect("active closure");
+        assert!(receipt.all_owned_authority_released());
+        assert!(!receipt.qualifies_physical_native_termination());
+        assert_eq!(
+            AppUiWindowRunReceipt::verify_surface_identity(
+                receipt.canonical_json(),
+                receipt.sha256()
+            ),
+            Ok(identity)
+        );
+        assert_eq!(
+            receipt.recovery_receipt().sha256(),
+            fixture.recovery_receipt_sha256
+        );
+        assert_eq!(
+            receipt.into_recovery_receipt().canonical_json(),
+            fixture.recovery_receipt_json
+        );
     }
 
     #[test]
