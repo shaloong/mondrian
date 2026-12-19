@@ -660,6 +660,16 @@ establish new presentation authority.
 
 ## Frame request scheduling
 
+For slow CPU effects during forward 1× Window playback, nearby working-frame
+costs can move a speculative request up to six frames ahead. A missed first
+frame can seed the estimate. Neither a measurement nor a completed speculative
+frame grants presentation authority. Seek, raster and quality changes must
+revalidate the target. During independent CPU raster growth, retirement may
+overlap replacement only if the idle processor opts in and both owners fit
+the existing budgets. Software decode can retain a distinct predecessor in
+place of a proven duplicate. Only actual drain confirms the last frame's
+finite end.
+
 `mondrian-core::execution_work` defines the small cross-domain Interface used
 to compare execution reports: `ExecutionPriority`, an opaque
 `ExecutionDeadline<D>` lowered with one admission-time remaining budget, and

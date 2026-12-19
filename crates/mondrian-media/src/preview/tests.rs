@@ -2382,6 +2382,34 @@ fn playback_session_ring_uses_exact_temporal_extents_and_lru_capacity() {
 }
 
 #[test]
+fn playback_ring_protects_only_the_confirmed_replacement_for_a_decoded_picture() {
+    let frame = RgbaFrame::new(
+        1,
+        1,
+        vec![1, 2, 3, 4],
+        test_rgba_contract(),
+        PreviewDecodePath::InProcessFfmpegCpuRgba,
+    );
+    let declared = DecodedTemporalExtent::from_duration(10, 5);
+    let confirmed = declared.with_successor(15);
+    for (replacement, kept) in [
+        (declared, false),
+        (declared.with_successor(16), false),
+        (confirmed, true),
+    ] {
+        let mut ring = PreviewPlaybackRing::new(2, 8);
+        assert!(ring.put(confirmed, frame.clone()));
+        assert!(ring.put(DecodedTemporalExtent::point(20), frame.clone()));
+        assert_eq!(ring.promote_confirmed(replacement), kept);
+        assert!(ring.put(DecodedTemporalExtent::point(30), frame.clone()));
+        assert_eq!(ring.reserved_bytes(), 8);
+        assert_eq!(ring.get(14).is_some(), kept);
+        assert!(ring.get(15).is_none());
+        assert_eq!(ring.get(20).is_none(), kept);
+    }
+}
+
+#[test]
 fn playback_ring_applies_observed_boundaries_without_promoting_pixels() {
     let mut ring = PreviewPlaybackRing::new(2, 8);
     let frame = RgbaFrame::new(
@@ -6122,6 +6150,133 @@ fn native_ffv1_playback_hands_drained_software_pictures_to_a_fresh_still() {
         assert!(actual.diagnostics.decoded_frame_count > 0);
         assert_eq!(actual.rgba(), last.rgba());
     }
+}
+
+#[test]
+#[ignore = "requires 72 frames of 720p24 FFV1 Matroska at 1 ms and MONDRIAN_PREVIEW_DECODE_THREADS=10"]
+fn native_threaded_drain_preserves_the_predecessor_of_a_prefetched_picture() {
+    let path = PathBuf::from(
+        std::env::var_os("MONDRIAN_PREVIEW_DECODE_FIXTURE").expect("explicit FFV1 fixture"),
+    );
+    let fingerprint = MediaFileFingerprint::capture(&path);
+    // The second order revisits earlier outputs. It makes the exact
+    // picture selected at 2458 ms the least recently used one at drain.
+    for revisit in [false, true] {
+        let mut context = ffv1_fixture_context();
+        let mut read = |ms| {
+            let request = covering_decode_request(
+                &path,
+                TimelineTime::new(ms, 1000).unwrap(),
+                PreviewDecodeAccessMode::PlaybackCursor,
+                test_source_color(),
+            )
+            .with_fingerprint(fingerprint)
+            .with_field_processing(super::PreviewSourceFieldProcessing::Progressive);
+            let PreviewDecodeOutcome::FloatFrame(frame) =
+                context.decode_cancellable(request, || false).unwrap()
+            else {
+                panic!("expected CPU working pixels");
+            };
+            frame
+        };
+        // A whole-frame request can fall one millisecond before the next
+        // Matroska timestamp. Its output does not cover the later subframe.
+        for ms in [2208, 2250, 2291, 2333, 2375, 2416, 2458] {
+            read(ms);
+        }
+        if revisit {
+            read(2312);
+        }
+        read(2500);
+        if revisit {
+            read(2343);
+        }
+        let prior = read(2541);
+        assert_eq!(
+            prior.diagnostics.temporal_selection().unwrap().selected_pts,
+            2500
+        );
+        read(2583);
+        if revisit {
+            read(2437);
+        }
+        let drain = read(2625);
+        assert_eq!(drain.diagnostics.threading_count, 10);
+        assert_eq!(drain.diagnostics.decoded_frame_count, 9);
+        let subframe = if revisit { (2468, 2458) } else { (2552, 2542) };
+        for (ms, pts) in [subframe, (2708, 2708), (2927, 2917)] {
+            let frame = read(ms);
+            let expected = decode_ffv1_still(
+                &path,
+                &fingerprint,
+                &mut PreviewDecodeSessionContext::new(),
+                TimelineTime::new(ms, 1000).unwrap(),
+            );
+            assert_eq!(
+                frame.diagnostics.temporal_selection().unwrap().selected_pts,
+                pts
+            );
+            assert_eq!(frame.rgba(), expected.rgba());
+            assert!(!frame.diagnostics.seek_performed);
+            assert_eq!(frame.diagnostics.decoded_frame_count, 0);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the 72-frame, 24 fps FFV1 Matroska fixture with millisecond timestamps"]
+fn native_ffv1_retained_exact_start_keeps_the_drained_tail_after_rescaling() {
+    let path = PathBuf::from(
+        std::env::var_os("MONDRIAN_PREVIEW_DECODE_FIXTURE").expect("explicit FFV1 fixture"),
+    );
+    let fingerprint = MediaFileFingerprint::capture(&path);
+    let mut context = ffv1_fixture_context();
+    let mut decode = |quarter, limit| {
+        let request = covering_decode_request(
+            &path,
+            TimelineTime::new(quarter, 96).unwrap(),
+            PreviewDecodeAccessMode::PlaybackCursor,
+            test_source_color(),
+        )
+        .with_max_size(limit, limit)
+        .with_fingerprint(fingerprint)
+        .with_field_processing(super::PreviewSourceFieldProcessing::Progressive);
+        let PreviewDecodeOutcome::FloatFrame(frame) =
+            context.decode_cancellable(request, || false).unwrap()
+        else {
+            panic!("expected CPU working pixels");
+        };
+        frame
+    };
+    let end = 71 * 4;
+    // First drain inside the final presentation interval. A larger output
+    // must reselect the retained decoded picture, not reuse the small raster.
+    let small = decode(end + 1, Some(640));
+    let terminal = small.diagnostics.temporal_selection().unwrap();
+    assert_eq!(
+        terminal.extent_source,
+        super::PreviewTemporalExtentSource::TerminalDuration
+    );
+    let exact = decode(end, None);
+    assert!(exact.width > small.width);
+    assert_eq!(exact.diagnostics.decoded_frame_count, 0);
+    let selected = exact.diagnostics.temporal_selection().unwrap();
+    let instant = TimelineTime::new(end + 1, 96).unwrap();
+    let cold = decode_ffv1_still(
+        &path,
+        &fingerprint,
+        &mut PreviewDecodeSessionContext::new(),
+        instant,
+    );
+    assert_eq!(exact.rgba(), cold.rgba());
+    assert_eq!(selected.extent_source, terminal.extent_source);
+    assert_eq!(
+        selected.covering_target(SourceSampleTarget::covering(instant)),
+        Some(terminal)
+    );
+    let outside =
+        TimelineTime::new(selected.selected_pts + selected.selected_duration_pts, 1000).unwrap();
+    assert!(selected.covering_target(SourceSampleTarget::covering(outside)).is_none());
 }
 
 #[test]

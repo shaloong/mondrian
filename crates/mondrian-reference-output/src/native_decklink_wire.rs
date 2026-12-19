@@ -501,67 +501,24 @@ impl WireSession {
         self.journal_bytes = next;
         Ok(())
     }
-    pub(super) fn consume_into(&mut self, output: &mut NativeShutdown) {
+    pub(super) fn consume_into(&mut self, output: &mut ReferenceOutputSessionShutdownReceipt) {
         if let Some(raw) = self.raw.take() {
-            let mut capture = empty_shutdown();
-            let result =
-                unsafe { (self.runtime.capture_shutdown)(raw as *mut c_void, &mut capture) };
-            output.stopped &= capture.stopped;
-            output.requested &= capture.requested;
-            output.released &= capture.released;
-            output.worker_joined &= capture.worker_joined;
-            output.outstanding_resources = output
-                .outstanding_resources
-                .saturating_add(capture.outstanding_resources)
-                .saturating_add(u64::from(result != 0));
-            if result != 0 || capture.outstanding_resources != 0 {
-                output.error = capture.error;
-            }
+            // SAFETY: the matching capture owner is taken once before the journal closes.
+            NativeShutdown::consume(
+                &self.runtime,
+                output,
+                "native-decklink-capture-shutdown",
+                can_unload,
+                |facts| unsafe { (self.runtime.capture_shutdown)(raw as *mut c_void, facts) },
+            );
         }
-        let published = self.journal.sync_all().and_then(|()| {
-            if output.requested != 1
-                || output.stopped != 1
-                || output.worker_joined != 1
-                || output.released != 1
-                || output.outstanding_frames != 0
-                || output.outstanding_resources != 0
-                || output.error[0] != 0
-            {
-                return Ok(());
-            }
-            if let Some(binding) = &self.configuration.program_journal {
-                let sha256 = self.journal_digest.finish(self.journal.metadata()?.len(), true)?;
-                binding
-                    .inventory
-                    .publish(
-                        binding.phase_id.clone(),
-                        crate::NativeAncillaryJournalReceipt {
-                            path: self.journal_path.clone(),
-                            sha256,
-                        },
-                    )
-                    .map_err(std::io::Error::other)?;
-            }
-            Ok(())
-        });
-        if let Err(error) = published {
-            output.outstanding_resources = output.outstanding_resources.saturating_add(1);
-            let bytes = error.to_string();
-            let length = bytes.len().min(output.error.len() - 1);
-            output.error[..length].copy_from_slice(&bytes.as_bytes()[..length]);
-            output.error[length] = 0;
-        }
-    }
-}
-fn empty_shutdown() -> NativeShutdown {
-    NativeShutdown {
-        requested: 1,
-        stopped: 1,
-        worker_joined: 1,
-        released: 1,
-        outstanding_frames: 0,
-        outstanding_resources: 0,
-        error: [0; 512],
+        crate::native_shutdown::finish_journal(
+            output,
+            &self.journal,
+            &self.journal_digest,
+            &self.journal_path,
+            self.configuration.program_journal.as_ref(),
+        );
     }
 }
 fn wire_words(frame: &AncillaryFrame) -> Vec<CapturedAncillaryPacket> {
@@ -579,25 +536,15 @@ impl Drop for WireSession {
         let Some(raw) = self.raw.take() else {
             return;
         };
-        // A consuming parent handles normal closure. Abandonment is reaped away
-        // from the product caller while retaining the executable mapping.
-        let owner = Box::into_raw(Box::new((Arc::clone(&self.runtime), raw))) as usize;
-        let spawn = std::thread::Builder::new()
-            .name("decklink-abandoned-capture".to_owned())
-            .spawn(move || {
-                let owner = unsafe { Box::from_raw(owner as *mut (Arc<NativeRuntime>, usize)) };
-                let mut facts = empty_shutdown();
-                unsafe {
-                    (owner.0.capture_shutdown)(owner.1 as *mut c_void, &mut facts);
-                }
-                if facts.worker_joined != 1
-                    || facts.released != 1
-                    || facts.outstanding_resources != 0
-                {
-                    std::mem::forget(Arc::clone(&owner.0));
-                }
-            });
-        drop(spawn);
+        // SAFETY: only an unconsumed capture handle reaches the reaper.
+        drop(NativeShutdown::reap(
+            "decklink-abandoned-capture",
+            &self.runtime,
+            can_unload,
+            move |runtime, facts| unsafe {
+                (runtime.capture_shutdown)(raw as *mut c_void, facts);
+            },
+        ));
     }
 }
 

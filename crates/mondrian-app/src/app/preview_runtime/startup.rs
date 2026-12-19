@@ -263,6 +263,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
                 mondrian_core::ProgramScopesTap::default(),
                 mondrian_core::SignalMonitoringSettings::default(),
             )),
+            cpu_playback_cost: Cell::new(None),
             cpu_fallback_in_flight: RefCell::new(None),
             cpu_fallback_failure: RefCell::new(None),
             timeline_render_cache: RefCell::new(timeline_render_cache),

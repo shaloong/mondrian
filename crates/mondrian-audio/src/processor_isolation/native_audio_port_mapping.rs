@@ -1212,6 +1212,12 @@ mod tests {
         ));
 
         req.channel_layout = AudioChannelLayout::Surround71;
+        assert!(geometry(req).is_ok());
+        assert!(!matches_installed_transport(
+            req, render, 0, installed, None
+        ));
+
+        req.channel_layout = AudioChannelLayout::Surround51Back;
         assert!(geometry(req).is_err());
     }
 

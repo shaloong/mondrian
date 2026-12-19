@@ -87,7 +87,7 @@ pub use slider::Slider;
 pub use text_input::{
     MultilineTextInput, TabBehavior, TextInput, TextInputChangeAction, TextInputCommitAction,
 };
-pub use text_metrics::measure_viewer_overlay_text;
+pub use text_metrics::{elide_text_to_width, measure_viewer_overlay_text};
 pub use timeline_view::{
     TimelineAssetDrop, TimelineAssetDropAction, TimelineClip, TimelineClipAction, TimelineClipKind,
     TimelineClipMove, TimelineClipMoveAction, TimelineClipRef, TimelineClipSelectionMode,

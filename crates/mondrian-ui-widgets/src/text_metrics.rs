@@ -1,10 +1,45 @@
 //! Shared text measurement for widgets.
 
+use mondrian_ui_core::types::{estimate_char_width, estimate_text_width};
 use mondrian_ui_text::{
     single_line_request_admitted, SingleLineTextCaret, SingleLineTextNavigation, TextRenderer,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
+use unicode_segmentation::UnicodeSegmentation;
+
+/// Fit a label using the additive UI width estimate, preserving grapheme boundaries.
+/// Widgets that rely on font shaping must measure complete candidates instead.
+pub fn elide_text_to_width(text: &str, font_size: f32, max_width: f32) -> String {
+    if text.is_empty() || max_width <= 0.0 {
+        return String::new();
+    }
+    if estimate_text_width(text, font_size) <= max_width {
+        return text.to_owned();
+    }
+    let suffix = "...";
+    let dot = estimate_text_width(".", font_size);
+    // Add in display order so an exact fit rounds like the complete label.
+    let fits = |width: f32| width + dot + dot + dot <= max_width;
+    if !fits(0.0) {
+        return String::new();
+    }
+    let mut width = 0.0;
+    let mut end = 0;
+    for cluster in text.graphemes(true) {
+        for ch in cluster.chars() {
+            width += estimate_char_width(ch, font_size);
+        }
+        if !fits(width) {
+            break;
+        }
+        end += cluster.len();
+    }
+    let mut result = String::with_capacity(end + suffix.len());
+    result.push_str(&text[..end]);
+    result.push_str(suffix);
+    result
+}
 
 const MAX_MEASUREMENTS: usize = 512;
 const MAX_MEASUREMENT_TEXT_BYTES: usize = 64 * 1024;
@@ -190,6 +225,24 @@ pub(crate) fn centered_text_x(rect_x: f32, rect_width: f32, text: &str, font_siz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn elision_respects_estimated_width_and_grapheme_boundaries() {
+        let size = 13.7;
+        let width = |s: &str| estimate_text_width(s, size);
+        for cluster in ["e\u{301}", "山", "👩‍💻"] {
+            let text = format!("a{cluster}long tail");
+            let prefix = format!("a{cluster}...");
+            assert_eq!(elide_text_to_width(&text, size, width(&text)), text);
+            assert_eq!(elide_text_to_width(&text, size, width(&prefix)), prefix);
+            assert_eq!(
+                elide_text_to_width(&text, size, width(&prefix).next_down()),
+                "a..."
+            );
+            assert_eq!(elide_text_to_width(&text, size, width("...")), "...");
+            assert_eq!(elide_text_to_width(&text, size, width("..")), "");
+        }
+    }
     use crate::{Label, NumberInput};
     use mondrian_ui_core::{types::LayoutConstraint, Widget};
 

@@ -1219,12 +1219,14 @@ pub struct FrozenRepeatedExportPhase {
     state: FrozenRepeatedExportState<ProductionFrozenExportBackend>,
 }
 
+#[cfg(feature = "validation")]
 /// Frozen product Export inputs before any job or verifier has been admitted.
 pub(crate) struct PreparedFrozenRepeatedExportPhase {
     plan: FrozenExportPlan,
     backend: ProductionFrozenExportBackend,
 }
 
+#[cfg(feature = "validation")]
 impl PreparedFrozenRepeatedExportPhase {
     /// Capture the ordinary Export configuration without starting phase work.
     pub(crate) fn prepare(

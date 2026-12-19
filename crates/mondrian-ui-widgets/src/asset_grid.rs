@@ -28,6 +28,7 @@ use crate::ContextMenu;
 use crate::MenuItem;
 use crate::RasterImage;
 use crate::TextInput;
+use unicode_segmentation::UnicodeSegmentation;
 
 use self::model as grid_model;
 
@@ -1955,16 +1956,21 @@ fn elide_text_to_width(text: &str, font_size: f32, max_width: f32) -> String {
         return String::new();
     }
 
-    let mut out = String::new();
-    for ch in text.chars() {
-        out.push(ch);
-        let candidate = format!("{out}{suffix}");
-        if measure_single_line(&candidate, font_size).0 > max_width {
-            out.pop();
+    // Shaping can change at the suffix boundary. Keep measuring full candidates
+    // but reuse their storage and only truncate at a grapheme boundary.
+    let mut out = suffix.to_owned();
+    for cluster in text.graphemes(true) {
+        let prefix = out.len() - suffix.len();
+        out.truncate(prefix);
+        out.push_str(cluster);
+        out.push_str(suffix);
+        if measure_single_line(&out, font_size).0 > max_width {
+            out.truncate(prefix);
+            out.push_str(suffix);
             break;
         }
     }
-    format!("{out}{suffix}")
+    out
 }
 
 fn paint_thumbnail_loading(ctx: &mut PaintContext, preview: Rect, color: Color) {

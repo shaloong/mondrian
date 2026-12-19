@@ -18,9 +18,9 @@ use mondrian_ui_theme::ThemePreset;
 use mondrian_ui_widgets::dock_panel::DockPanel;
 use mondrian_ui_widgets::dock_splitter::DockSplitter;
 use mondrian_ui_widgets::{
-    AssetGrid, AssetGridState, PanelList, PanelListState, ScrollView, ScrollViewState,
-    TimelineView, TimelineViewState, VideoScopesSurface, ViewerPresentationGeometry, ViewerSurface,
-    WaveformDisplay,
+    elide_text_to_width, AssetGrid, AssetGridState, PanelList, PanelListState, ScrollView,
+    ScrollViewState, TimelineView, TimelineViewState, VideoScopesSurface,
+    ViewerPresentationGeometry, ViewerSurface, WaveformDisplay,
 };
 use std::path::Path;
 
@@ -554,42 +554,14 @@ impl Widget for StatusBar {
     }
 }
 
-pub(super) fn elide_text_to_width(text: &str, font_size: f32, max_width: f32) -> String {
-    if text.is_empty() || max_width <= 0.0 {
-        return String::new();
-    }
-    if estimate_text_width(text, font_size) <= max_width {
-        return text.to_owned();
-    }
-
-    let suffix = "...";
-    if estimate_text_width(suffix, font_size) > max_width {
-        return String::new();
-    }
-
-    let mut out = String::new();
-    for ch in text.chars() {
-        out.push(ch);
-        let candidate = format!("{out}{suffix}");
-        if estimate_text_width(&candidate, font_size) > max_width {
-            out.pop();
-            break;
-        }
-    }
-    format!("{out}{suffix}")
-}
-
 fn status_bar_model(state: &AppState, localizer: &Localizer) -> StatusBarModel {
-    let jobs = state.export_jobs_snapshot();
-    let active_jobs = jobs.iter().filter(|job| !job.status.is_terminal()).collect::<Vec<_>>();
-
     let (message, is_error, is_busy) = if let Some((message, true)) = state.status_hint() {
         (localizer.message(message), true, false)
-    } else if let Some(job) = active_jobs.first() {
+    } else if let Some(progress) = state.unfinished_export_progress() {
         let message = active_export_status_text(
-            &job.status,
-            &job.progress.detail,
-            active_jobs.len(),
+            &progress.status,
+            &progress.detail,
+            progress.count,
             localizer,
         );
         (message, false, true)

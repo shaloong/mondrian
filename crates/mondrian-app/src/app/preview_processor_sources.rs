@@ -1101,6 +1101,7 @@ impl Drop for SourceWaitOwner {
 pub(crate) struct PreviewProcessorSourceClient<'a> {
     scope: PreviewProcessorFeedbackScope,
     work: &'a PreviewProcessorSourceWork,
+    resolved: &'a [super::preview_viewer_plan::ResolvedPreviewElement],
     publish: &'a mut dyn FnMut(
         PreviewProcessorSourceRequest,
     )
@@ -1113,6 +1114,7 @@ impl<'a> PreviewProcessorSourceClient<'a> {
         work: &'loan PreviewProcessorSourceWork,
     ) -> PreviewProcessorSourceClient<'loan> {
         PreviewProcessorSourceClient::new(self.scope, work, self.publish)
+            .with_resolved_inputs(self.resolved)
     }
 
     pub(crate) fn policy(&self) -> PreviewMediaWorkPolicy {
@@ -1134,7 +1136,16 @@ impl<'a> PreviewProcessorSourceClient<'a> {
         )
             -> Result<(), mpsc::TrySendError<PreviewProcessorSourceRequest>>,
     ) -> Self {
-        Self { scope, work, publish }
+        Self { scope, work, publish, resolved: &[] }
+    }
+
+    /// Borrow only this CPU attempt's original media for confirmed color reuse.
+    pub(crate) fn with_resolved_inputs(
+        mut self,
+        resolved: &'a [super::preview_viewer_plan::ResolvedPreviewElement],
+    ) -> Self {
+        self.resolved = resolved;
+        self
     }
 
     #[cfg(test)]
@@ -1316,7 +1327,12 @@ impl PreviewTimelineProcessorSources<'_, '_> {
                     keys.iter().position(|candidate| *candidate == key).ok_or_else(|| {
                         unavailable("source reply does not cover the original demand".into())
                     })?;
-                let frame = frames[index]
+                let decoded = &frames[index];
+                let source =
+                    super::preview_viewer_plan::resolved_preview_media_frames(self.client.resolved)
+                        .find(|input| decoded.confirms_resolved_input(input))
+                        .unwrap_or(decoded);
+                let frame = source
                     .working_frame_with_session(&mut color)
                     .map_err(|error| unavailable(error.to_string()))?;
                 control.check().map_err(|_| EffectTemporalExecutionError::Canceled)?;

@@ -628,7 +628,11 @@ fn queued_and_running_cancellation_preserve_execution_boundary_evidence() {
         .enqueue(RenderJob::new(dummy_config("cancel-queued.mp4")))
         .expect("admit queued export");
 
+    let progress = queue.unfinished_progress().expect("running and pending");
+    assert_eq!(progress.count, 2);
+    assert!(matches!(progress.status, JobStatus::Running { .. }));
     assert_eq!(queue.cancel(queued), ExportCancelOutcome::Requested);
+    assert_eq!(queue.unfinished_progress().expect("running").count, 1);
     assert_eq!(queue.cancel(queued), ExportCancelOutcome::AlreadyTerminal);
     assert_eq!(queue.cancel(running), ExportCancelOutcome::Requested);
     assert_eq!(queue.cancel(running), ExportCancelOutcome::AlreadyRequested);
@@ -636,6 +640,7 @@ fn queued_and_running_cancellation_preserve_execution_boundary_evidence() {
     let diagnostics = wait_diagnostics(&queue, |diagnostics| diagnostics.cancellations == 2);
     let queued = diagnostics.jobs.iter().find(|job| job.id == queued).expect("queued evidence");
     let running = diagnostics.jobs.iter().find(|job| job.id == running).expect("running evidence");
+    assert_eq!(queue.unfinished_progress(), None);
     assert!(!queued.executed);
     assert!(running.executed);
     assert_eq!(

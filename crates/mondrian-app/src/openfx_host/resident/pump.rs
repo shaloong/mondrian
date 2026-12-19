@@ -205,6 +205,8 @@ pub(super) struct Shared {
     question_work: AtomicBool,
     #[cfg(test)]
     outbound_blocked: AtomicBool,
+    #[cfg(test)]
+    idle_writable_wakes: std::sync::atomic::AtomicUsize,
 }
 
 impl Shared {
@@ -259,6 +261,8 @@ impl Shared {
             question_work: AtomicBool::new(false),
             #[cfg(test)]
             outbound_blocked: AtomicBool::new(false),
+            #[cfg(test)]
+            idle_writable_wakes: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -1457,11 +1461,7 @@ impl WorkerPump {
         let mut poll = Poll::new().map_err(control_error)?;
         let mut stream = PollingStream::from_std(stream);
         poll.registry()
-            .register(
-                &mut stream,
-                CONTROL_SOCKET,
-                Interest::READABLE | Interest::WRITABLE,
-            )
+            .register(&mut stream, CONTROL_SOCKET, Interest::READABLE)
             .map_err(control_error)?;
         let waker = Waker::new(poll.registry(), LOCAL_WORK).map_err(control_error)?;
         // Acquire both controlled packet owners before the thread/native
@@ -1593,6 +1593,7 @@ fn pump_loop(
     let mut available_writer = Some(writer);
     let mut pending: Option<PendingWrite> = None;
     let mut pending_is_closed = false;
+    let mut waiting_for_write = false;
     while !shared.stopping.load(Ordering::Acquire) {
         // Reading is always attempted before any blocked progress write. Each
         // direction has a bounded quantum; a full socket never masks Cancel.
@@ -1793,6 +1794,20 @@ fn pump_loop(
         // have drained to WouldBlock (or have no work), so edge-triggered
         // readiness cannot strand a partially consumed packet.
         if !did_io {
+            // A WouldBlock read on Windows rearms all registered interests.
+            // A normally writable socket would wake the idle pump on every
+            // read. Local work already wakes us, so only a blocked packet
+            // needs write readiness. Keep reading Cancel in either state.
+            if waiting_for_write != pending.is_some() {
+                let mut interest = Interest::READABLE;
+                if pending.is_some() {
+                    interest |= Interest::WRITABLE;
+                }
+                poll.registry()
+                    .reregister(stream, CONTROL_SOCKET, interest)
+                    .map_err(control_error)?;
+                waiting_for_write = pending.is_some();
+            }
             let read_deadline = reader.started.map(|started| started + DEADLINE);
             let write_deadline = pending.as_ref().map(|packet| packet.deadline);
             let wait = read_deadline
@@ -1822,6 +1837,14 @@ fn pump_loop(
                     unsafe { libc::_exit(libc::EXIT_FAILURE) }
                 }
                 return Ok(());
+            }
+            #[cfg(test)]
+            if pending.is_none()
+                && events
+                    .iter()
+                    .any(|event| event.token() == CONTROL_SOCKET && event.is_writable())
+            {
+                shared.idle_writable_wakes.fetch_add(1, Ordering::Relaxed);
             }
             if events.iter().any(|event| event.token() == LOCAL_WORK)
                 && let Some(control) = &shared.control_wake
@@ -3011,6 +3034,26 @@ mod tests {
         pump.stop_and_join();
         assert!(pump.worker.is_none(), "reader joined, not detached");
         assert!(pump.shared.stopping.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn idle_pump_does_not_poll_a_writable_socket_after_ready() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut parent = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        parent.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (worker, _) = listener.accept().unwrap();
+        let mut pump = WorkerPump::start(
+            worker,
+            mondrian_core::EffectProcessorOwnerId::new(),
+            Response::Ready { version: VERSION, nonce: "idle".to_owned() },
+        )
+        .unwrap();
+        let ready: Response = super::read_packet(&mut parent, &mut || Ok(())).unwrap();
+        assert!(matches!(ready, Response::Ready { .. }));
+        thread::sleep(Duration::from_millis(50));
+        let wakes = pump.shared.idle_writable_wakes.load(Ordering::Relaxed);
+        pump.stop_and_join();
+        assert_eq!(wakes, 0);
     }
 
     #[test]

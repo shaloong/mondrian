@@ -2,8 +2,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::time::Instant;
 
-use unicode_segmentation::UnicodeSegmentation;
-
 use mondrian_editor_state::Action;
 use mondrian_ui_core::types::*;
 use mondrian_ui_core::widget::{
@@ -14,6 +12,7 @@ use mondrian_ui_core::{EventResult, UiEvent, Widget};
 use mondrian_ui_theme::current_theme;
 
 use super::composition::TextCompositionState;
+use super::edit::{next_word_boundary_in_line, prev_word_boundary_in_line, word_range_in_line};
 use super::history::TextHistoryState;
 use super::ime::{classify_ime_key, request_disabled_ime, request_enabled_ime, ImeKeyDisposition};
 use super::keymap::PlatformKeymap;
@@ -35,85 +34,6 @@ type TextUndoStack = super::history::TextUndoStack<MultilineTextEditState>;
 
 fn clear_multiline_selection(edit: &mut MultilineTextEditState) {
     edit.clear_selection();
-}
-
-fn grapheme_is_whitespace(grapheme: &str) -> bool {
-    grapheme.chars().all(char::is_whitespace)
-}
-
-fn prev_word_boundary_in_line(line: &str, from: usize) -> usize {
-    let total = line.graphemes(true).count();
-    if from == 0 {
-        return 0;
-    }
-    let mut i = from.min(total);
-    while i > 0 {
-        let b0 = line.grapheme_indices(true).nth(i - 1).map(|(b, _)| b).unwrap_or(line.len());
-        let b1 = line
-            .grapheme_indices(true)
-            .nth(i.min(total))
-            .map(|(b, _)| b)
-            .unwrap_or(line.len());
-        let b1 = if i >= total { line.len() } else { b1 };
-        let g = &line[b0..b1.min(line.len())];
-        if grapheme_is_whitespace(g) {
-            i -= 1;
-        } else {
-            break;
-        }
-    }
-    while i > 0 {
-        let b0 = line.grapheme_indices(true).nth(i - 1).map(|(b, _)| b).unwrap_or(line.len());
-        let b1 = line
-            .grapheme_indices(true)
-            .nth(i.min(total))
-            .map(|(b, _)| b)
-            .unwrap_or(line.len());
-        let b1 = if i >= total { line.len() } else { b1 };
-        let g = &line[b0..b1.min(line.len())];
-        if !grapheme_is_whitespace(g) {
-            i -= 1;
-        } else {
-            break;
-        }
-    }
-    i
-}
-
-fn next_word_boundary_in_line(line: &str, from: usize) -> usize {
-    let total = line.graphemes(true).count();
-    let mut i = from.min(total);
-    while i < total {
-        let b0 = line.grapheme_indices(true).nth(i).map(|(b, _)| b).unwrap_or(line.len());
-        let b1 = line
-            .grapheme_indices(true)
-            .nth((i + 1).min(total))
-            .map(|(b, _)| b)
-            .unwrap_or(line.len());
-        let b1 = if i + 1 >= total { line.len() } else { b1 };
-        let g = &line[b0..b1.min(line.len())];
-        if !grapheme_is_whitespace(g) {
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    while i < total {
-        let b0 = line.grapheme_indices(true).nth(i).map(|(b, _)| b).unwrap_or(line.len());
-        let b1 = line
-            .grapheme_indices(true)
-            .nth((i + 1).min(total))
-            .map(|(b, _)| b)
-            .unwrap_or(line.len());
-        let b1 = if i + 1 >= total { line.len() } else { b1 };
-        let g = &line[b0..b1.min(line.len())];
-        if grapheme_is_whitespace(g) {
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    i
 }
 
 // ── Widget ──────────────────────────────────────────────────────────────────────
@@ -432,63 +352,11 @@ impl MultilineTextInput {
 
     fn word_range_at(&self, position: TextPosition) -> (TextPosition, TextPosition) {
         let line = position.line.min(self.edit.line_count().saturating_sub(1));
-        let line_text = self.edit.line_text(line);
-        let total = self.edit.line_len_graphemes(line);
-        let col = position.column.min(total);
-        if col >= total {
-            return (
-                TextPosition::new(line, total),
-                TextPosition::new(line, total),
-            );
-        }
-
-        let start = prev_word_boundary_in_line(line_text, col);
-        // Find end: if we're in whitespace, just select it; otherwise expand across word
-        let mut end = col;
-        if end < total {
-            let b0 = line_text
-                .grapheme_indices(true)
-                .nth(end)
-                .map(|(b, _)| b)
-                .unwrap_or(line_text.len());
-            let b1 = line_text
-                .grapheme_indices(true)
-                .nth((end + 1).min(total))
-                .map(|(b, _)| b)
-                .unwrap_or(line_text.len());
-            let b1 = if end + 1 >= total {
-                line_text.len()
-            } else {
-                b1
-            };
-            if grapheme_is_whitespace(&line_text[b0..b1.min(line_text.len())]) {
-                // Select adjacent whitespace
-                while end < total {
-                    let b0 = line_text
-                        .grapheme_indices(true)
-                        .nth(end)
-                        .map(|(b, _)| b)
-                        .unwrap_or(line_text.len());
-                    let b1 = line_text
-                        .grapheme_indices(true)
-                        .nth((end + 1).min(total))
-                        .map(|(b, _)| b)
-                        .unwrap_or(line_text.len());
-                    let b1 = if end + 1 >= total {
-                        line_text.len()
-                    } else {
-                        b1
-                    };
-                    if !grapheme_is_whitespace(&line_text[b0..b1.min(line_text.len())]) {
-                        break;
-                    }
-                    end += 1;
-                }
-            } else {
-                end = next_word_boundary_in_line(line_text, col);
-            }
-        }
-        (TextPosition::new(line, start), TextPosition::new(line, end))
+        let range = word_range_in_line(self.edit.line_text(line), position.column);
+        (
+            TextPosition::new(line, range.start),
+            TextPosition::new(line, range.end),
+        )
     }
 
     fn point_to_position(&self, point: Point) -> TextPosition {
@@ -1996,7 +1864,7 @@ mod tests {
 
     #[test]
     fn word_boundary_cjk_characters() {
-        // CJK has no word boundaries; each char is its own "word"
+        // Navigation treats contiguous non-whitespace clusters as one word.
         let result = prev_word_boundary_in_line("你好世界", 4);
         assert_eq!(result, 0);
         let result = next_word_boundary_in_line("你好世界", 0);
@@ -2016,10 +1884,16 @@ mod tests {
         let widget = MultilineTextInput::new("").with_text("hello world");
         // Cursor on the space between "hello" and "world"
         let (start, end) = widget.word_range_at(TextPosition::new(0, 5));
-        // prev_word_boundary returns 0 (goes to start of "hello"); start=0 is correct
-        // whitespace detection selects from position 5 forward: " " → (0,5..0,6)
-        assert!(start.column <= 5);
-        assert!(end.column > 5);
+        assert_eq!(start, TextPosition::new(0, 5));
+        assert_eq!(end, TextPosition::new(0, 6));
+    }
+
+    #[test]
+    fn word_range_at_first_grapheme_does_not_include_previous_word() {
+        let widget = MultilineTextInput::new("").with_text("hello world");
+        let (start, end) = widget.word_range_at(TextPosition::new(0, 6));
+        assert_eq!(start, TextPosition::new(0, 6));
+        assert_eq!(end, TextPosition::new(0, 11));
     }
 
     #[test]

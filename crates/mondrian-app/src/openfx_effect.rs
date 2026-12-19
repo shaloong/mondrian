@@ -1245,6 +1245,10 @@ impl EffectFloatProcessorInstance for OpenFxProcessorInstance {
         true
     }
 
+    fn allows_resize_retirement(&self) -> bool {
+        self.gui_presence.is_none() && matches!(self.idle_reuse_sequence(), Some(1..))
+    }
+
     fn stopped_retirement_backing(&self, reason: EffectProcessorStopReason) -> Option<usize> {
         let OpenFxStartup::Ready(session) = self.startup.as_ref()? else {
             return None;
@@ -3052,6 +3056,7 @@ mod tests {
         let mut processor = processor(OpenFxStartup::Ready(session));
         assert!(processor.try_resume_retained());
         assert_eq!(processor.idle_reuse_sequence(), Some(0));
+        assert!(!processor.allows_resize_retirement());
         assert!(processor.has_pending_preparation());
 
         let pixels = [[0.25, 0.5, 0.75, 1.0], [0.75, 0.5, 0.25, 1.0]];
@@ -3091,6 +3096,7 @@ mod tests {
             pixels.map(|[r, g, b, a]| [1.0 - r, 1.0 - g, 1.0 - b, a])
         );
         assert!(processor.idle_reuse_sequence().is_some_and(|serial| serial > 0));
+        assert!(processor.allows_resize_retirement());
         assert!(!processor.has_pending_preparation());
         OpenFxProcessorInstance::ready_session(&mut processor.startup)
             .shutdown()

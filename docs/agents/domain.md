@@ -2,17 +2,19 @@
 
 This is a single-context repository.
 
-## Before exploring
+## Finding context
 
-- Read `CONTEXT.md` at the repository root.
-- Read the ADRs under `docs/adr/` that touch the area being changed.
-- If a referenced document is absent, proceed without creating it pre-emptively.
+- Use [CONTEXT.md](../../CONTEXT.md) to locate the relevant vocabulary under
+  `docs/domain/`, architecture docs, and ADRs under `docs/adr/`.
+- Search for terms or symbols and read the relevant sections. There is no
+  requirement to read every domain reference before exploring code.
 
 ## Vocabulary
 
-Use domain terms as defined in `CONTEXT.md` in issue titles, hypotheses, tests, and implementation notes. Avoid introducing synonyms for concepts that already have canonical names.
+Use existing domain terms in issues, tests, and implementation notes.
 
-If a needed concept is missing, first determine whether existing vocabulary already covers it. Record a genuine terminology gap for later documentation work.
+Update vocabulary when a change introduces or alters a domain concept. Keep
+implementation details in the owning architecture/API documentation.
 
 ## ADR conflicts
 

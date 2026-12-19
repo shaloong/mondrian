@@ -2782,6 +2782,7 @@ dependencies = [
 name = "mondrian-render-cache"
 version = "0.2.0"
 dependencies = [
+ "lru",
  "mondrian-core",
  "mondrian-storage",
  "serde",

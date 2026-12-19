@@ -555,6 +555,7 @@ impl EnduranceExecutionOwners {
         })
     }
 
+    #[cfg(feature = "validation")]
     pub(super) fn complete_current_picture(
         &mut self,
         app: &mut AppState,
@@ -1828,6 +1829,7 @@ impl EnduranceRunOwnerShutdownFailure {
             ffmpeg_closure: None,
         }
     }
+    #[cfg(feature = "validation")]
     pub(crate) fn attach_ffmpeg_closure(
         &mut self,
         closure: mondrian_media::QualifiedFfmpegShutdownReceipt,

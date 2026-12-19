@@ -69,6 +69,48 @@ impl<T> DecodedSurfaceWindow<T> {
         (Some(previous.pts) == previous_pts && previous.pts < pts).then_some(&mut previous.value)
     }
 
+    // Prefer a confirmed duplicate to the oldest picture. The newest
+    // entries are still needed for adjacency and the Playback/Still handoff.
+    pub(super) fn release_duplicate(
+        &mut self,
+        pts: i64,
+        reserved_bytes: usize,
+        keep_latest: usize,
+        mut duplicate: impl FnMut(&T) -> bool,
+    ) -> bool {
+        if self.entries.len() != self.capacity || self.entries.iter().any(|entry| entry.pts == pts)
+        {
+            return false;
+        }
+        let Some(index) = self
+            .entries
+            .iter()
+            .take(self.entries.len().saturating_sub(keep_latest))
+            .position(|entry| reserved_bytes <= entry.reserved_bytes && duplicate(&entry.value))
+        else {
+            return false;
+        };
+        let Some(entry) = self.entries.remove(index) else {
+            return false;
+        };
+        self.reserved_bytes -= entry.reserved_bytes;
+        true
+    }
+
+    pub(super) fn restore_older(
+        &mut self,
+        pts: i64,
+        reserved_bytes: usize,
+        value: T,
+        duplicate: impl FnMut(&T) -> bool,
+    ) {
+        if self.release_duplicate(pts, reserved_bytes, 2, duplicate) {
+            self.entries
+                .push_front(DecodedSurfaceWindowEntry { pts, reserved_bytes, value });
+            self.reserved_bytes += reserved_bytes;
+        }
+    }
+
     pub(super) fn values(&self) -> impl Iterator<Item = &T> {
         self.entries.iter().map(|entry| &entry.value)
     }
@@ -131,6 +173,54 @@ mod tests {
             window.values().copied().collect::<Vec<_>>(),
             vec!["evicts predecessor"]
         );
+    }
+
+    #[test]
+    fn drain_can_trade_a_duplicate_for_a_missing_predecessor() {
+        let mut window = DecodedSurfaceWindow::new(4, 16);
+        for pts in [10, 20, 30, 40] {
+            assert!(window.insert(pts, 4, pts));
+        }
+        // The cursor also owns 20. Keep 10 for the later subframe.
+        assert!(window.release_duplicate(50, 4, 1, |pts| *pts == 20));
+        assert_eq!(
+            window.insert_forward(Some(40), 50, 4, 50).as_deref(),
+            Some(&40)
+        );
+        assert_eq!(
+            window.values().copied().collect::<Vec<_>>(),
+            [10, 30, 40, 50]
+        );
+        assert_eq!(window.reserved_bytes(), 16);
+
+        // The cursor moves to 30. Move its former neighbor back into the
+        // window while preserving the two latest outputs for Still.
+        window.restore_older(20, 3, 20, |pts| *pts == 30);
+        assert_eq!(
+            window.values().copied().collect::<Vec<_>>(),
+            [20, 10, 40, 50]
+        );
+        assert_eq!(window.reserved_bytes(), 15);
+        assert_eq!(window.pop_latest(), Some(50));
+        assert_eq!(window.pop_latest(), Some(40));
+        assert_eq!(window.reserved_bytes(), 7);
+    }
+
+    #[test]
+    fn exchanging_candidates_never_displaces_protected_or_smaller_entries() {
+        let mut window = DecodedSurfaceWindow::new(3, 12);
+        assert!(window.insert(10, 4, 10));
+        assert!(!window.release_duplicate(20, 4, 1, |_| true));
+        assert!(window.insert(20, 4, 20));
+        assert!(window.insert(30, 4, 30));
+        assert!(!window.release_duplicate(10, 4, 1, |_| true));
+        assert!(!window.release_duplicate(40, 4, 1, |v| *v == 30));
+        assert!(!window.release_duplicate(40, 5, 1, |_| true));
+        window.restore_older(5, 4, 5, |v| *v != 10);
+        window.restore_older(5, 5, 5, |_| true);
+        window.restore_older(20, 4, 20, |_| true);
+        assert_eq!(window.values().copied().collect::<Vec<_>>(), [10, 20, 30]);
+        assert_eq!(window.reserved_bytes(), 12);
     }
 
     #[test]

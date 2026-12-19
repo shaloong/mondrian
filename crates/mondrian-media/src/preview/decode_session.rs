@@ -1419,6 +1419,7 @@ struct RetainedDecodedCandidateWindow {
     after: Option<RetainedDecodedCandidate>,
     duplicate_pts: Option<i64>,
     retain_still_predecessors: bool,
+    draining_software: bool,
 }
 
 fn advance_decoded_pts_high_water(high_water: &mut Option<i64>, observed_pts: i64) {
@@ -1433,6 +1434,19 @@ impl RetainedDecodedCandidateWindow {
             after: None,
             duplicate_pts: None,
             retain_still_predecessors: false,
+            draining_software: false,
+        }
+    }
+
+    fn confirm_terminal_duration(&mut self, reached_eof: bool, last_pts: Option<i64>) {
+        // A packet budget can also end a decode. Only the highest PTS after
+        // actual drain can prove the finite duration of the last picture.
+        if reached_eof
+            && let Some(last) = self.after.as_mut().or(self.before.as_mut())
+            && Some(last.extent.start_pts) == last_pts
+            && last.extent.source == PreviewTemporalExtentSource::FrameDuration
+        {
+            last.extent.source = PreviewTemporalExtentSource::TerminalDuration;
         }
     }
 
@@ -2793,6 +2807,32 @@ impl PreviewDecodeSession {
             let retained =
                 RetainedDecodedCandidate::retain(processed_pts, frame, self.path.as_path())?;
             let reserved_bytes = retained.reserved_bytes();
+            // Drain can evict a missing predecessor just before its
+            // subframe is requested. Keep proven pictures whose pixels
+            // have no second owner. Admission and time selection stay exact.
+            if candidates.draining_software
+                && candidates.duplicate_pts().is_none()
+                && let (Some(before), Some(after)) = (candidates.before(), candidates.after())
+                && previous_pts.is_some_and(|p| p >= after.extent.start_pts && p < processed_pts)
+                && self.playback_decode_window.values().all(|entry| {
+                    Some(entry.extent.start_pts) == previous_pts
+                        || entry.extent.source == PreviewTemporalExtentSource::SuccessorBoundary
+                })
+            {
+                let ring = &mut self.playback_ring;
+                self.playback_decode_window.release_duplicate(
+                    processed_pts,
+                    reserved_bytes,
+                    1,
+                    |entry| {
+                        let pts = entry.extent.start_pts;
+                        entry.extent.source == PreviewTemporalExtentSource::SuccessorBoundary
+                            && (pts == before.extent.start_pts
+                                || pts == after.extent.start_pts
+                                || ring.promote_confirmed(entry.extent))
+                    },
+                );
+            }
             if let Some(previous) = self.playback_decode_window.insert_forward(
                 previous_pts,
                 processed_pts,
@@ -3181,6 +3221,30 @@ impl PreviewDecodeSession {
         .into_iter()
         .flatten()
         {
+            // When the cursor moves, its proven successor can lose its
+            // last reference. Exchange it for a duplicate of the new
+            // selection. Leave the two handoff pictures untouched.
+            if self.reached_eof
+                && policy.access_mode == PreviewDecodeAccessMode::PlaybackCursor
+                && playback_direction == PreviewPlaybackDirection::Forward
+                && self.hardware_decode_request == PreviewHardwareDecodeRequest::Auto
+                && self.hardware_device_context.is_none()
+                && !self.field_processor.requires_temporal_preroll()
+                && !candidates.would_retain(retained.extent.start_pts)
+                && retained.extent.source == PreviewTemporalExtentSource::SuccessorBoundary
+                && self.playback_ring.confirmed_pixels(retained.extent).is_none()
+                && let Some(current) = candidates.before()
+                && current.extent.source == PreviewTemporalExtentSource::SuccessorBoundary
+                && current.extent.covers(target_pts)
+            {
+                self.playback_decode_window.restore_older(
+                    retained.extent.start_pts,
+                    retained.reserved_bytes(),
+                    retained,
+                    |entry| entry.extent == current.extent,
+                );
+                continue;
+            }
             candidates.seed(retained);
         }
         Ok(candidates)
@@ -3339,9 +3403,14 @@ impl PreviewDecodeSession {
         if retained_selection_is_exact {
             self.duplicate_decoded_pts = candidates.duplicate_pts();
             candidates.validate_exact_ordering(self.path.as_path(), policy.access_mode)?;
-            let Some((selected_extent, frame, retained_selected_frame)) =
-                choose_and_convert(self, &candidates)?
-            else {
+            // A retained surface can predate drain. Preserve the proven end
+            // at an exact start without changing which requests take this path.
+            candidates.confirm_terminal_duration(self.reached_eof, self.last_pts);
+            let selection = choose_and_convert(self, &candidates)?;
+            if should_cancel() {
+                return Ok(PreviewDecodeForwardResult::canceled(frames_decoded));
+            }
+            let Some((selected_extent, frame, retained_selected_frame)) = selection else {
                 return Err(MondrianError::DecodeFailed {
                     asset_id: self.path.display().to_string(),
                     reason:
@@ -3349,9 +3418,6 @@ impl PreviewDecodeSession {
                             .to_owned(),
                 });
             };
-            if should_cancel() {
-                return Ok(PreviewDecodeForwardResult::canceled(frames_decoded));
-            }
             return Ok(PreviewDecodeForwardResult::frame(
                 frame,
                 selected_extent,
@@ -3560,6 +3626,11 @@ impl PreviewDecodeSession {
                 reason: e.to_string(),
             })?;
 
+            candidates.draining_software = self.hardware_decode_request
+                == PreviewHardwareDecodeRequest::Auto
+                && self.hardware_device_context.is_none()
+                && !self.field_processor.requires_temporal_preroll()
+                && policy.use_playback_ring;
             loop {
                 let decoded = match receive_decoded_video_frame(
                     &mut self.decoder,
@@ -3604,16 +3675,7 @@ impl PreviewDecodeSession {
 
         self.duplicate_decoded_pts = candidates.duplicate_pts();
         candidates.validate_exact_ordering(self.path.as_path(), policy.access_mode)?;
-        // Budget exhaustion also exits the packet loop. Only the highest
-        // presentation timestamp after actual drain can use packet duration
-        // as proof for later samples. Never extend that duration to infinity.
-        if self.reached_eof
-            && let Some(last) = candidates.after.as_mut().or(candidates.before.as_mut())
-            && Some(last.extent.start_pts) == self.last_pts
-            && last.extent.source == PreviewTemporalExtentSource::FrameDuration
-        {
-            last.extent.source = PreviewTemporalExtentSource::TerminalDuration;
-        }
+        candidates.confirm_terminal_duration(self.reached_eof, self.last_pts);
         if let Some((selected_extent, frame, retained_selected_frame)) =
             choose_and_convert(self, &candidates)?
         {
@@ -4308,6 +4370,57 @@ fn packet_source_execution_family_matches(
 #[cfg(test)]
 mod session_topology_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires the 72-frame, 24 fps FFV1 Matroska fixture with millisecond timestamps"]
+    fn native_ffv1_cancel_while_selecting_the_retained_tail() {
+        let path = PathBuf::from(
+            std::env::var_os("MONDRIAN_PREVIEW_DECODE_FIXTURE").expect("explicit FFV1 fixture"),
+        );
+        let mode = PreviewDecodeAccessMode::PlaybackCursor;
+        for target in [2968, 2958] {
+            let mut context = PreviewDecodeSessionContext::new();
+            let first = PreviewDecodeRequest::new(
+                &path,
+                SourceSampleTarget::covering(mondrian_core::TimelineTime::new(285, 96).unwrap()),
+                mode,
+                PreviewSourceColorContract::automatic(
+                    ColorSpace::Rec709,
+                    DecodedVideoRange::Limited,
+                ),
+            )
+            .with_max_size(Some(640), Some(640))
+            .with_fingerprint(MediaFileFingerprint::capture(&path))
+            .with_field_processing(PreviewSourceFieldProcessing::Progressive);
+            context.decode_cancellable(first, || false).unwrap();
+            let session = context.sessions.playback.iter_mut().flatten().next().unwrap();
+            assert!(session.reached_eof);
+            session.rebind_output_contract(session.representation, None, None);
+            let direction = PreviewPlaybackDirection::Forward;
+            let policy = PreviewDecodeAccessPolicy::for_access_mode(mode);
+            let candidates = session.take_forward_candidates(target, policy, direction).unwrap();
+            let interval = candidates.before().unwrap().extent;
+            assert_eq!(interval.start_pts, 2958);
+            assert!(interval.covers(target));
+            let lease = PreviewDecodeSessionOutputLease::acquire(
+                &session.family_native_outputs,
+                &session.session_native_outputs,
+            )
+            .unwrap();
+            let result = session
+                .decode_forward_until(
+                    candidates,
+                    target,
+                    policy,
+                    direction,
+                    &lease,
+                    &mut PreviewSeekResolution::default(),
+                    &|| true,
+                )
+                .unwrap();
+            assert!(result.canceled);
+        }
+    }
 
     #[test]
     #[ignore = "requires the 24 fps FFV1 Matroska fixture with millisecond timestamps"]
@@ -5029,6 +5142,26 @@ mod session_topology_tests {
         assert!(selected_after
             .take_successor(DecodedTemporalExtent::from_duration(120, 20))
             .is_none());
+    }
+
+    #[test]
+    fn only_the_drained_final_candidate_can_confirm_its_finite_duration() {
+        let mut candidates = RetainedDecodedCandidateWindow::new(120);
+        candidates.seed(retained_candidate(120, 40));
+        let initial = candidates.before().unwrap().extent;
+        candidates.confirm_terminal_duration(false, Some(120));
+        assert_eq!(candidates.before().unwrap().extent, initial);
+        candidates.confirm_terminal_duration(true, Some(160));
+        assert_eq!(candidates.before().unwrap().extent, initial);
+        candidates.confirm_terminal_duration(true, Some(120));
+        let terminal = candidates.before().unwrap().extent;
+        assert_eq!(
+            terminal.source,
+            PreviewTemporalExtentSource::TerminalDuration
+        );
+        assert_eq!(terminal.end_pts(), Some(160));
+        assert!(terminal.covers(159));
+        assert!(!terminal.covers(160));
     }
 
     #[test]

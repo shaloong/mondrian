@@ -3967,6 +3967,52 @@ fn standard_component_mapping_converts_native_media_before_sequence_processing()
 }
 
 #[test]
+fn standard_stereo_component_mapping_preserves_surround_front_pair() {
+    for channel_layout in [
+        AudioChannelLayout::Surround51Side,
+        AudioChannelLayout::Surround71,
+    ] {
+        let mut sequence = sequence_with_audio_clip();
+        sequence.settings.audio_channel_layout = channel_layout;
+        let contract = AudioRenderContract {
+            sample_rate: 2,
+            channel_layout,
+            max_block_frames: 8,
+            processing_mode: AudioProcessingMode::Offline,
+            processor_session_scratch_budget_bytes:
+                AudioRenderContract::DEFAULT_PROCESSOR_SESSION_SCRATCH_BUDGET_BYTES,
+            public_output_lookahead_budget_frames:
+                AudioRenderContract::DEFAULT_PUBLIC_OUTPUT_LOOKAHEAD_BUDGET_FRAMES,
+            compensation_delay_scratch_budget_bytes:
+                AudioRenderContract::DEFAULT_COMPENSATION_DELAY_SCRATCH_BUDGET_BYTES,
+        };
+        let mut runtime =
+            AudioProgramRuntime::build(&sequence, &[], &StereoRampResolver, contract, None)
+                .expect("stereo source mapped to surround Sequence");
+        let channels = channel_layout.channel_count();
+        let mut pcm = vec![f32::NAN; 3 * channels];
+        runtime
+            .render_into(
+                AudioRenderRequest {
+                    transport_activity: None,
+                    start_sample: 0,
+                    frames: 3,
+                },
+                &mut pcm,
+            )
+            .expect("mapped media render");
+        for (frame, samples) in pcm.chunks_exact(channels).enumerate() {
+            let value = (frame + 1) as f32;
+            assert_eq!(&samples[..2], &[value, -value], "{channel_layout}");
+            assert!(
+                samples[2..].iter().all(|sample| *sample == 0.0),
+                "{channel_layout}"
+            );
+        }
+    }
+}
+
+#[test]
 fn explicit_component_matrix_executes_in_the_shared_prepared_schedule() {
     let mut sequence = Sequence::new("explicit matrix");
     let track_id = sequence.audio_tracks[0].id;

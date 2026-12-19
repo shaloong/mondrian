@@ -159,7 +159,10 @@ impl AudioPcmRenderer for QueryRenderer {
         }
         // Deliberately return a real success after cancellation. Media must
         // reject a superseded completion independently of adapter cooperation.
-        Ok(Some(mondrian_core::NativeAudioPortNamesObservation { target, update: None }))
+        Ok(Some(mondrian_core::NativeAudioPortNamesObservation {
+            target,
+            update: None,
+        }))
     }
 
     fn render(
@@ -531,9 +534,13 @@ fn native_parameter_query_media_control_hold_pre_refuses_without_getter() {
 fn native_port_names_media_discards_a_success_from_replaced_source() {
     let (mut playback, _) = playback_with_buffered_frames(0);
     let old = QueryRenderer::new();
-    playback.prepare(
-        sample_position(0), old.clone(), AudioPcmContinuityModel::GenerationState,
-    ).unwrap();
+    playback
+        .prepare(
+            sample_position(0),
+            old.clone(),
+            AudioPcmContinuityModel::GenerationState,
+        )
+        .unwrap();
     settle_native_installation(&mut playback);
     let old_source = playback.native_port_names_source().unwrap();
     let target = old.query().target;
@@ -556,9 +563,13 @@ fn native_port_names_media_discards_a_success_from_replaced_source() {
     assert!(old.entered.load(Ordering::Acquire));
     let stale_before = playback.stale_completion_count;
     let new = QueryRenderer::new();
-    playback.prepare(
-        sample_position(0), new.clone(), AudioPcmContinuityModel::GenerationState,
-    ).unwrap();
+    playback
+        .prepare(
+            sample_position(0),
+            new.clone(),
+            AudioPcmContinuityModel::GenerationState,
+        )
+        .unwrap();
     old.release.store(true, Ordering::Release);
     let mut events = settle_native_installation(&mut playback);
     let current = playback.native_port_names_source().unwrap();
@@ -566,7 +577,8 @@ fn native_port_names_media_discards_a_success_from_replaced_source() {
     let old_locator = query.locator;
     let query = mondrian_core::NativeAudioPortNamesQuery {
         locator: mondrian_core::NativeAudioEditorLocator {
-            instance: mondrian_core::AudioProcessorInstanceId::new(), ..old_locator
+            instance: mondrian_core::AudioProcessorInstanceId::new(),
+            ..old_locator
         },
         ..query
     };

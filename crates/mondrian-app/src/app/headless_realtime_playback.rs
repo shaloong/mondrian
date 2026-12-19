@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use serde::Serialize;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "validation"))]
 use super::audio_playback_acceptance::ProfessionalVideoCoordinatorObservation;
 use super::endurance_shutdown::{AppBackgroundDomainSnapshot, AppBackgroundEnduranceSnapshot};
 use super::headless_preview_presentation::{
@@ -593,7 +593,7 @@ impl HeadlessRealtimeCoordinatorTiming {
         self.wait.merge(interval.wait);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "validation"))]
     pub(crate) fn professional_observation(self) -> ProfessionalVideoCoordinatorObservation {
         ProfessionalVideoCoordinatorObservation {
             intervals: self.intervals,

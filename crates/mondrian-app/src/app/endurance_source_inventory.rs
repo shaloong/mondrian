@@ -1671,6 +1671,7 @@ mod tests {
     }
 }
 
+#[cfg(feature = "validation")]
 /// Native PSE installation and QC-file leases retained from phase admission through run close.
 #[derive(Debug)]
 pub(crate) struct PreparedEndurancePsePrerequisite {
@@ -1686,6 +1687,13 @@ pub(crate) enum EnduranceBmxAdmission {
         expect(
             dead_code,
             reason = "Native BMX admission returns NotRun on this platform."
+        )
+    )]
+    #[cfg_attr(
+        all(windows, test, not(feature = "validation")),
+        expect(
+            dead_code,
+            reason = "Only the validation runtime consumes the admitted BMX owner; rejection tests never acquire it."
         )
     )]
     Available(mondrian_media::PreparedBmxRuntime),
@@ -1759,11 +1767,8 @@ pub(crate) fn prepare_bmx_prerequisite(
         }
         let approved = |binding: &EnduranceMachineFileBinding| -> Result<mondrian_media::ApprovedProviderFile, String> {
             if cancellation.is_canceled() || std::time::Instant::now() >= preparation_deadline { return Err("original BMX startup admission deadline/cancellation reached".to_owned()); }
-            let mut digest = [0_u8; 32];
-            if binding.sha256.len() != 64 { return Err("invalid BMX approved SHA-256 length".to_owned()); }
-            for (index, byte) in digest.iter_mut().enumerate() {
-                *byte = u8::from_str_radix(&binding.sha256[index * 2..index * 2 + 2], 16).map_err(|error| error.to_string())?;
-            }
+            let digest = mondrian_core::parse_sha256_hex(&binding.sha256)
+                .ok_or_else(|| "invalid BMX approved SHA-256".to_owned())?;
             let file = super::project_runtime::open_direct_read_file(&binding.path, "approved BMX input")
                 .map_err(|error| error.to_string())?;
             Ok(mondrian_media::ApprovedProviderFile::from_retained(binding.path.clone(), digest, file))
@@ -1819,6 +1824,7 @@ pub(crate) fn prepare_bmx_prerequisite(
     }
 }
 
+#[cfg(feature = "validation")]
 pub(crate) fn prepare_regulatory_pse_prerequisite(
     machine_plan: &PreparedCommercialEnduranceMachinePlan,
     phase_id: &str,

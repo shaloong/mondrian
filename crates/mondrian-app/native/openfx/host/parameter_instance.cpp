@@ -201,7 +201,6 @@ namespace MondrianOpenFx {
   //
 
   IntegerParameter::IntegerParameter(FilterEffectInstance* effect,
-                                       const std::string& name,
                                        OFX::Host::Param::Descriptor& descriptor)
     : ParameterQueryInstance<OFX::Host::Param::IntegerInstance>(descriptor, effect), _descriptor(descriptor), _value(descriptor.getProperties().getIntProperty(kOfxParamPropDefault))
   {
@@ -256,7 +255,6 @@ namespace MondrianOpenFx {
   //
 
   DoubleParameter::DoubleParameter(FilterEffectInstance* effect,
-                                     const std::string& name,
                                      OFX::Host::Param::Descriptor& descriptor)
     : ParameterQueryInstance<OFX::Host::Param::DoubleInstance>(descriptor, effect),
       _descriptor(descriptor),
@@ -370,7 +368,6 @@ namespace MondrianOpenFx {
   //
 
   BooleanParameter::BooleanParameter(FilterEffectInstance* effect,
-                                       const std::string& name,
                                        OFX::Host::Param::Descriptor& descriptor)
     : ParameterQueryInstance<OFX::Host::Param::BooleanInstance>(descriptor, effect), _descriptor(descriptor), _value(descriptor.getProperties().getIntProperty(kOfxParamPropDefault) != 0)
   {
@@ -422,7 +419,6 @@ namespace MondrianOpenFx {
   //
 
   ChoiceParameter::ChoiceParameter(FilterEffectInstance* effect,
-                                     const std::string& name,
                                      OFX::Host::Param::Descriptor& descriptor)
     : ParameterQueryInstance<OFX::Host::Param::ChoiceInstance>(descriptor, effect),
       _optionCount(descriptor.getProperties().getDimension(kOfxParamPropChoiceOption)),
@@ -790,6 +786,17 @@ namespace MondrianOpenFx {
     return replaceFrom(*this, 0.0, nullptr, true);
   }
 
+  namespace {
+    bool validCopyWindow(OfxTime offset, const OfxRangeD* range) noexcept {
+      return std::isfinite(offset) && (!range || (std::isfinite(range->min) &&
+          std::isfinite(range->max) && range->min <= range->max));
+    }
+
+    bool restrictCopyKeys(const OfxRangeD* range) noexcept {
+      return range && (range->min != 0 || range->max != 0);
+    }
+  }
+
   OfxStatus BytesParameter::copyFrom(const OFX::Host::Param::Instance& source,
                                      OfxTime offset, const OfxRangeD* range) {
     auto* edits = _effect->frameState().writableBytesEdits();
@@ -805,12 +812,9 @@ namespace MondrianOpenFx {
     auto& frame = _effect->frameState();
     auto* edits = frame.writableBytesEdits();
     if (!edits->captureBytes || !getIsPersistant()) return edits->syncError = kOfxStatErrUnsupported;
-    if (!std::isfinite(offset) || (range && (!std::isfinite(range->min) ||
-        !std::isfinite(range->max) || range->min > range->max)))
-      return edits->syncError = kOfxStatErrValue;
+    if (!validCopyWindow(offset, range)) return edits->syncError = kOfxStatErrValue;
 
-    if (&source == this && !clear && offset == 0 &&
-        (!range || (range->min == 0 && range->max == 0))) return kOfxStatOK;
+    if (&source == this && !clear && offset == 0 && !restrictCopyKeys(range)) return kOfxStatOK;
     try {
       OfxBytes sampled{};
       auto status = source.getAt(frame.info.frame, sampled);
@@ -835,7 +839,7 @@ namespace MondrianOpenFx {
             if (status != kOfxStatOK) return edits->syncError = status;
           }
         } else if (status != kOfxStatOK) return edits->syncError = status;
-        const bool restrictRange = range && (range->min != 0 || range->max != 0);
+        const bool restrictRange = restrictCopyKeys(range);
         const auto begin = restrictRange ? std::lower_bound(times.begin(), times.end(), range->min) : times.begin();
         const auto end = restrictRange ? std::upper_bound(begin, times.end(), range->max) : times.end();
         const auto count = static_cast<size_t>(end - begin);
@@ -960,14 +964,18 @@ namespace MondrianOpenFx {
     return BytesInstance::value();
   }
 
+  OfxStatus BytesParameter::stageStaticReplacement(OverlayParameterEdits& edits, const OfxBytes& source) {
+    OverlayParameterEdits::Binary base;
+    const auto status = stageHostValue(source, base, edits.replacementLimit(getName()), true);
+    if (status != kOfxStatOK) return edits.syncError = status;
+    return edits.stageReplacement(getName(), std::move(base), {}, source.length);
+  }
+
   OfxStatus BytesParameter::set(const OfxBytes& source) {
     auto* edits = _effect->frameState().writableBytesEdits();
     if (!edits) return BytesInstance::set(source);
     if (auto* replaced = edits->replacementFor(getName()); replaced && replaced->replacement.empty()) {
-      OverlayParameterEdits::Binary base;
-      const auto status = stageHostValue(source, base, edits->replacementLimit(getName()), true);
-      if (status != kOfxStatOK) return edits->syncError = status;
-      return edits->stageReplacement(getName(), std::move(base), {}, source.length);
+      return stageStaticReplacement(*edits, source);
     }
     if (!edits->captureBytes || !getIsPersistant() || edits->hasKeys(getName()) ||
         !_effect->frameState().constantParameter(getName())) {
@@ -1031,6 +1039,53 @@ namespace MondrianOpenFx {
         interpolation(reinterpret_cast<OfxCustomParamInterpFuncV1*>(
             descriptor.getProperties().getPointerProperty(kOfxParamPropCustomInterpCallbackV1))) {
     if (!interpolation) throw OFX::Host::Property::Exception(kOfxStatErrValue);
+  }
+
+  OfxStatus AnimatedCustomParameter::copyFrom(const OFX::Host::Param::Instance& source,
+                                              OfxTime offset, const OfxRangeD* range) {
+    const auto* text = dynamic_cast<const StringParameter*>(&source);
+    if (!text) return BytesParameter::copyFrom(source, offset, range);
+
+    auto* edits = _effect->frameState().writableBytesEdits();
+    if (!edits) return kOfxStatErrUnsupported;
+    if (text->getType() != kOfxParamTypeCustom || _effect->getParam(text->getName()) != text)
+      return edits->syncError = kOfxStatErrBadHandle;
+    if (!validCopyWindow(offset, range)) return edits->syncError = kOfxStatErrValue;
+    if (!edits->captureBytes || !edits->captureKeyframes || !getIsPersistant())
+      return edits->syncError = kOfxStatErrUnsupported;
+
+    const auto& value = text->currentText();
+    if (value.size() > MONDRIAN_OPENFX_MAX_STRING_BYTES || value.find('\0') != std::string::npos)
+      return edits->syncError = kOfxStatErrValue;
+    // The OFX type is still Custom. An unanimated source replaces the whole
+    // destination curve with its value, even if the destination had keys.
+    return stageStaticReplacement(*edits,
+        {reinterpret_cast<const unsigned char*>(value.data()), value.size()});
+  }
+
+  OfxStatus AnimatedCustomParameter::copyStaticValue(const OfxRangeD* range, std::string& value) const {
+    if (restrictCopyKeys(range)) {
+      int index = -1;
+      auto status = getKeyIndex(range->min, 0, index);
+      if (status == kOfxStatFailed) status = getKeyIndex(range->min, 1, index);
+      if (status == kOfxStatOK) {
+        OfxTime selected = 0;
+        status = getKeyTime(index, selected);
+        if (status != kOfxStatOK) return status;
+        if (selected <= range->max) return kOfxStatErrUnsupported;
+      } else if (status != kOfxStatFailed) {
+        return status;
+      }
+    } else {
+      unsigned count = 0;
+      const auto status = getNumKeys(count);
+      if (status != kOfxStatOK) return status;
+      if (count) return kOfxStatErrUnsupported;
+    }
+    OfxBytes bytes{};
+    const auto status = getAt(_effect->frameState().info.frame, bytes);
+    if (status != kOfxStatOK) return status;
+    return customString(bytes, value) ? kOfxStatOK : kOfxStatErrValue;
   }
 
   OfxStatus AnimatedCustomParameter::getAt(OfxTime time, OfxBytes& output) const {
@@ -1174,15 +1229,50 @@ namespace MondrianOpenFx {
     : ParameterQueryInstance<OFX::Host::Param::StringInstance>(descriptor, effect),
       _value(descriptor.getProperties().getStringProperty(kOfxParamPropDefault)) {}
 
-  OfxStatus StringParameter::get(std::string& value) {
+  const std::string& StringParameter::currentText() const noexcept {
     if (const auto* edits = _effect->frameState().currentOverlayEdits()) {
-      if (const auto* entry = edits->find(getName()); entry && entry->hasText()) {
-        value = entry->text;
-        return kOfxStatOK;
-      }
+      if (const auto* entry = edits->find(getName()); entry && entry->hasText()) return entry->text;
     }
-    if (_value.size() > MONDRIAN_OPENFX_MAX_STRING_BYTES) { return kOfxStatErrValue; }
-    value = _value;
+    return _value;
+  }
+
+  OfxStatus StringParameter::copyFrom(const OFX::Host::Param::Instance& source,
+                                      OfxTime offset, const OfxRangeD* range) {
+    if (getType() != kOfxParamTypeCustom) return ParameterQueryInstance::copyFrom(source, offset, range);
+    const auto& frame = _effect->frameState();
+    auto* edits = frame.privateSyncEdits();
+    if (!edits) edits = frame.writableOverlayEdits();
+    if (!edits) return kOfxStatErrUnsupported;
+    if (source.getType() != kOfxParamTypeCustom || _effect->getParam(source.getName()) != &source)
+      return edits->syncError = kOfxStatErrBadHandle;
+    if (!validCopyWindow(offset, range)) return edits->syncError = kOfxStatErrValue;
+    if (!getIsPersistant() || !frame.constantParameter(getName()) ||
+        (!frame.privateSyncEdits() && !admitsOverlayEdit(*_effect, getName(), getProperties())))
+      return edits->syncError = kOfxStatErrUnsupported;
+    if (&source == this) return kOfxStatOK;
+
+    try {
+      if (const auto* text = dynamic_cast<const StringParameter*>(&source)) {
+        return edits->stageText(getName(), MONDRIAN_OPENFX_PARAMETER_CUSTOM, text->currentText(), _value);
+      }
+      if (const auto* animated = dynamic_cast<const AnimatedCustomParameter*>(&source)) {
+        std::string value;
+        const auto status = animated->copyStaticValue(range, value);
+        if (status != kOfxStatOK) return edits->syncError = status;
+        return edits->stageText(getName(), MONDRIAN_OPENFX_PARAMETER_CUSTOM, value, _value);
+      }
+      return edits->syncError = kOfxStatErrBadHandle;
+    } catch (const std::bad_alloc&) {
+      return edits->syncError = kOfxStatErrMemory;
+    } catch (...) {
+      return edits->syncError = kOfxStatFailed;
+    }
+  }
+
+  OfxStatus StringParameter::get(std::string& value) {
+    const auto& text = currentText();
+    if (text.size() > MONDRIAN_OPENFX_MAX_STRING_BYTES) return kOfxStatErrValue;
+    value = text;
     return kOfxStatOK;
   }
   OfxStatus StringParameter::get(OfxTime time, std::string& value) {
@@ -1387,7 +1477,6 @@ namespace MondrianOpenFx {
   //
 
   PushbuttonParameter::PushbuttonParameter(FilterEffectInstance* effect,
-                                             const std::string& name,
                                              OFX::Host::Param::Descriptor& descriptor)
     : OFX::Host::Param::PushbuttonInstance(descriptor, effect), _effect(effect), _descriptor(descriptor)
   {

@@ -824,9 +824,10 @@ namespace MondrianOpenFx {
   // class member function implementation
 
   // get a new clip instance
-  OFX::Host::ImageEffect::ClipInstance* FilterEffectInstance::newClipInstance(OFX::Host::ImageEffect::Instance* plugin,
-                                                                          OFX::Host::ImageEffect::ClipDescriptor* descriptor,
-                                                                          int index)
+  OFX::Host::ImageEffect::ClipInstance* FilterEffectInstance::newClipInstance(
+      OFX::Host::ImageEffect::Instance*,
+      OFX::Host::ImageEffect::ClipDescriptor* descriptor,
+      int)
   {
     return new FilterClipInstance(this,descriptor);
   }
@@ -914,20 +915,20 @@ namespace MondrianOpenFx {
   }
 
   // make a parameter instance
-  OFX::Host::Param::Instance* FilterEffectInstance::newParam(const std::string& name, OFX::Host::Param::Descriptor& descriptor)
+  OFX::Host::Param::Instance* FilterEffectInstance::newParam(const std::string&, OFX::Host::Param::Descriptor& descriptor)
   {
 #ifdef OFX_SUPPORTS_PARAMETRIC
     if(auto* parametric = dynamic_cast<ParametricDescriptor*>(&descriptor))
       return new ParametricParameter(*parametric, this, _frameState);
 #endif
     if(descriptor.getType()==kOfxParamTypeInteger)
-      return new IntegerParameter(this,name,descriptor);
+      return new IntegerParameter(this, descriptor);
     else if(descriptor.getType()==kOfxParamTypeDouble)
-      return new DoubleParameter(this,name,descriptor);
+      return new DoubleParameter(this, descriptor);
     else if(descriptor.getType()==kOfxParamTypeBoolean)
-      return new BooleanParameter(this,name,descriptor);
+      return new BooleanParameter(this, descriptor);
     else if(descriptor.getType()==kOfxParamTypeChoice)
-      return new ChoiceParameter(this,name,descriptor);
+      return new ChoiceParameter(this, descriptor);
     else if(descriptor.getType()==kOfxParamTypeStrChoice)
       return new StrChoiceParameter(this,descriptor);
     else if(descriptor.getType()==kOfxParamTypeCustom && descriptor.getCanAnimate())
@@ -949,7 +950,7 @@ namespace MondrianOpenFx {
     else if(descriptor.getType()==kOfxParamTypeInteger3D)
       return new NumericTupleParameter<OFX::Host::Param::Integer3DInstance, int, 3>(this,descriptor);
     else if(descriptor.getType()==kOfxParamTypePushButton)
-      return new PushbuttonParameter(this,name,descriptor);
+      return new PushbuttonParameter(this, descriptor);
     else if(descriptor.getType()==kOfxParamTypeGroup)
       return new GroupParameter(*this, descriptor);
     else if(descriptor.getType()==kOfxParamTypePage)

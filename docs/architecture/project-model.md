@@ -711,8 +711,10 @@ library/index.db
 
 Archive `format_version`, document `schema_version`, and embedded library
 `PRAGMA user_version` are independent contracts. `manifest.json` records the
-expected library schema version in addition to archive layout. The current
-archive-v1 manifest explicitly writes `library_schema_version: 6`.
+expected library schema version in addition to archive layout. The [Project constants](../../crates/mondrian-project/src/lib.rs)
+define the accepted versions. This revision writes archive 1, document 36
+and library 6. The alpha reader rejects earlier document schemas without
+implicit migration.
 
 Archive and document JSON pass through separate version registries before typed
 deserialization. The ordinary current-schema path streams each JSON ZIP entry
@@ -774,14 +776,11 @@ preparation, budget admission or validation leaves author state and both history
 ledgers unchanged. Disabled or insufficient Undo retention does not disable
 cancellation: pending origin admission has its own explicit byte budget.
 
-### Schema 30 and portable package version 2
+### External resources and portable packages
 
-Schema 30 persists external processor resources as platform-tagged native units,
-complete ordered channel-contract lists and precise double/integer compound
-author values. Earlier
-alpha schemas, including scalar-contract schema 28, are rejected without migration.
-The Alpha document registry has no earlier-schema migration steps or plain-string
-resource aliases. Non-Unicode native filenames survive save/reopen exactly.
+The document persists external processor resources as platform-tagged native
+units, complete ordered channel-contract lists and precise double/integer
+compound author values. Non-Unicode native filenames survive save/reopen exactly.
 Portable package version 2 uses the same representation for original source
 bindings; only the copied destination is a local safe relative package path.
 Resource rebinding matches original metadata without opening the original path.
@@ -800,8 +799,7 @@ retaining every exact source coordinate for foreign-platform rebinding.
 
 Precise compound values retain their type, full component precision, defaults,
 parameter identities and authored keys through validated `.mdp` publication and
-fresh archive reads. Schema 30 rejects earlier alpha schemas without migration;
-portable package version 2 still uses the canonical project payload. The durable
+fresh archive reads. Portable packages use the canonical project payload. The durable
 channel-contract integration test covers all six compound types, signed i32
 extremes and doubles that cannot be represented by Float32.
 
@@ -851,13 +849,12 @@ control rounding and Hold/Linear suppression are unchanged. Neither path
 normalizes or mutates the author snapshot.
 
 
-### Schema 31: exact integer channel authorship
+### Exact integer channel authorship
 
 Canonical channel keys now carry a discriminated Number(f64) or Integer(i64)
 author value. Integer Hold keys retain every bit through edits, archive snapshots,
-readback and prepared execution queries. The writer emits document schema 31;
-existing alpha rejection of earlier schemas remains, with no implicit migration
-or old scalar-value parser. The `.mdp` ZIP format and SQLite schema are unchanged.
+readback and prepared execution queries. The document reader never infers
+integer author values from a floating-point representation.
 
 ### Native audio author gesture boundary
 

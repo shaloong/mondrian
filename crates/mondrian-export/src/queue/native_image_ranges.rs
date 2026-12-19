@@ -213,9 +213,9 @@ fn split_grant(
     }
     compositor.max_retained_scratch_bytes /= 2;
     p.image_encode_ahead_bytes = p.image_encode_ahead_bytes.checked_sub(packed)? / 2;
-    p.cpu_visual_execution = cpu
-        .with_worker_limit(cpu.worker_threads() / 2)
-        .with_processor_thread_limit(std::num::NonZeroUsize::MIN);
+    // Each independent owner can use its share for processor callbacks.
+    // with_worker_limit also preserves a tighter per-processor cap.
+    p.cpu_visual_execution = cpu.with_worker_limit(cpu.worker_threads() / 2);
     p.visual_decoder_threads_per_session = (p.visual_decoder_threads_per_session / 2).max(1);
     p.opportunistic_gpu_acceleration = false;
     p.effect_cache_entries /= 2;
@@ -494,6 +494,18 @@ mod tests {
         assert!(
             2 * lane.cpu_visual_execution.worker_threads()
                 <= policy.cpu_visual_execution.worker_threads()
+        );
+        assert_eq!(
+            lane.cpu_visual_execution,
+            policy.cpu_visual_execution.with_worker_limit(3)
+        );
+        policy.cpu_visual_execution = policy
+            .cpu_visual_execution
+            .with_processor_thread_limit(std::num::NonZeroUsize::MIN);
+        let restricted = split_grant(policy, 50, 21).unwrap();
+        assert_eq!(
+            restricted.cpu_visual_execution,
+            policy.cpu_visual_execution.with_worker_limit(3)
         );
         assert!(split_grant(policy, 51, 21).is_none());
         assert!(split_grant(policy, 50, 64).is_none());

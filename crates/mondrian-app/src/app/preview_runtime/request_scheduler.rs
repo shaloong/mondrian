@@ -8,6 +8,403 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// The Window may start one preparation or return to the existing CPU owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CpuLookahead {
+    Prefer(usize),
+    Retain(usize),
+    /// A fresh slow job would be revoked on the natural stop.
+    WaitForEnd,
+}
+
+impl CpuLookahead {
+    pub(crate) fn offset(self) -> usize {
+        match self {
+            Self::Prefer(offset) | Self::Retain(offset) => offset,
+            Self::WaitForEnd => 0,
+        }
+    }
+}
+
+/// Identity of one working frame, without retaining its resources.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CpuPlaybackTarget {
+    generation: u64,
+    intent: PreviewPlaybackIntent,
+    sequence: SequenceId,
+    size: (u32, u32),
+}
+
+impl CpuPlaybackTarget {
+    fn from_attempt(
+        attempt: &crate::app::preview_cpu_fallback_task::PreviewCpuFallbackAttempt,
+    ) -> Self {
+        let key = &attempt.semantic_key;
+        Self {
+            generation: attempt.generation,
+            intent: attempt.intent,
+            sequence: key.sequence_id,
+            size: (key.width, key.height),
+        }
+    }
+
+    fn same_playback(self, other: Self) -> bool {
+        self.sequence == other.sequence && self.intent.epoch == other.intent.epoch
+    }
+
+    fn same_run(self, other: Self) -> bool {
+        self.same_playback(other)
+            && self.generation == other.generation
+            && self.intent.quality_revision == other.intent.quality_revision
+            && self.size == other.size
+    }
+
+    fn nearby(self, other: Self) -> bool {
+        self.intent.frame.abs_diff(other.intent.frame) <= CpuPlaybackCost::MAX_SAMPLE_GAP
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CpuDemandExpiry {
+    // No working frame has completed in this playback yet.
+    First,
+    // A more recent demand can confirm the working path during recovery.
+    Recovery(CpuPlaybackTarget),
+}
+
+/// Cost of two recent, distinct working frames in a single playback run.
+/// An initial deadline can contribute only a lower bound.
+/// This hint cannot confer readiness or extend a demand's lifetime.
+#[derive(Clone, Copy)]
+pub(super) struct CpuPlaybackCost {
+    measured: CpuPlaybackTarget,
+    expiry: Option<CpuDemandExpiry>,
+    previous_us: u64,
+    last_us: u64,
+}
+
+impl CpuPlaybackCost {
+    const MAX_LEAD: usize = 6;
+    // A single slow decode or worker restart can span multiple target
+    // advances. Age only the estimate, never a ticket or a running job.
+    const MAX_SAMPLE_GAP: u64 = 3 * Self::MAX_LEAD as u64;
+
+    // Even the faster sample needs time for admission and presentation.
+    fn faster_with_margin(self, period_us: u64) -> u64 {
+        self.previous_us.min(self.last_us).saturating_add(period_us / 2)
+    }
+
+    fn missed_first(self) -> bool {
+        matches!(self.expiry, Some(CpuDemandExpiry::First))
+    }
+
+    fn offset(self, frame: i64, period_us: u64) -> Option<usize> {
+        let delta = frame.saturating_sub(self.measured.intent.frame);
+        // Without a first picture the advancing clock can keep displacing
+        // cold work before any job completes. The elapsed lower bound can
+        // exceed the usual lead. The media horizon still caps the target.
+        if self.missed_first() {
+            if period_us == 0
+                || !(0..=Self::MAX_SAMPLE_GAP as i64).contains(&delta)
+                || self.last_us <= period_us.saturating_mul(2)
+            {
+                return None;
+            }
+            let lead = self.last_us.div_ceil(period_us);
+            return Some(lead.clamp(WINDOW_CPU_LOOKAHEAD as u64, Self::MAX_LEAD as u64) as usize);
+        }
+        // A ticketless result may finish while its target is still ahead.
+        if !(-(Self::MAX_LEAD as i64)..=Self::MAX_SAMPLE_GAP as i64).contains(&delta)
+            || period_us == 0
+            || self.previous_us.min(self.last_us) <= period_us
+        {
+            return None;
+        }
+        // Leave half a period for admission, GPU continuation and presentation.
+        let cost = self.previous_us.max(self.last_us).saturating_add(period_us / 2);
+        let normal = cost.div_ceil(period_us).clamp(2, WINDOW_CPU_LOOKAHEAD as u64);
+        // Go farther only if both recent completions require it.
+        let faster = self.faster_with_margin(period_us);
+        let confirmed = faster.div_ceil(period_us).min(Self::MAX_LEAD as u64);
+        Some(normal.max(confirmed) as usize)
+    }
+}
+
+impl<O: Clone> PreviewProductionRuntime<O> {
+    pub(super) fn awaiting_first_cpu_successor(
+        &self,
+        attempt: &crate::app::preview_cpu_fallback_task::PreviewCpuFallbackAttempt,
+    ) -> bool {
+        self.cpu_playback_cost.get().is_some_and(|cost| {
+            cost.previous_us == 0
+                && !cost.missed_first()
+                && cost.measured.same_run(CpuPlaybackTarget::from_attempt(attempt))
+                && cost.measured.intent.frame.checked_add(1) == Some(attempt.intent.frame)
+        })
+    }
+
+    pub(super) fn observe_cpu_playback_cost(
+        &self,
+        attempt: &crate::app::preview_cpu_fallback_task::PreviewCpuFallbackAttempt,
+        last_us: u64,
+    ) {
+        if attempt.target != PreviewCpuOutputTarget::WorkingGpu {
+            return;
+        }
+        let measured = CpuPlaybackTarget::from_attempt(attempt);
+        let previous_us = self
+            .cpu_playback_cost
+            .get()
+            .filter(|old| {
+                old.measured.same_run(measured)
+                    && old.measured.nearby(measured)
+                    && measured.intent.frame > old.measured.intent.frame
+            })
+            .map_or(0, |old| old.last_us);
+        self.cpu_playback_cost.set(Some(CpuPlaybackCost {
+            measured,
+            expiry: None,
+            previous_us,
+            last_us,
+        }));
+    }
+
+    pub(super) fn observe_cpu_demand_expiry(
+        &self,
+        attempt: &crate::app::preview_cpu_fallback_task::PreviewCpuFallbackAttempt,
+        elapsed_us: u64,
+    ) {
+        if attempt.speculative || attempt.target != PreviewCpuOutputTarget::WorkingGpu {
+            return;
+        }
+        let expired = CpuPlaybackTarget::from_attempt(attempt);
+        let Some(mut cost) =
+            self.cpu_playback_cost.get().filter(|old| old.measured.same_playback(expired))
+        else {
+            self.cpu_playback_cost.set(Some(CpuPlaybackCost {
+                measured: expired,
+                previous_us: 0,
+                last_us: elapsed_us,
+                expiry: Some(CpuDemandExpiry::First),
+            }));
+            return;
+        };
+        if cost.missed_first() {
+            return;
+        }
+        if expired.same_run(cost.measured)
+            || expired.intent.quality_revision > cost.measured.intent.quality_revision
+        {
+            cost.expiry = Some(CpuDemandExpiry::Recovery(expired));
+            self.cpu_playback_cost.set(Some(cost));
+        }
+    }
+
+    /// Choose at most one coordinate in the Window's existing staging horizon.
+    /// Zero and one leave the existing current and successor paths in charge.
+    pub(crate) fn window_cpu_lookahead(
+        &self,
+        snapshot: &PreviewExecutionSnapshot<'_>,
+    ) -> Option<CpuLookahead> {
+        self.cpu_lookahead_for_output(snapshot, None)
+    }
+
+    fn cpu_lookahead_for_output(
+        &self,
+        snapshot: &PreviewExecutionSnapshot<'_>,
+        output: Option<&PreviewOutputKey>,
+    ) -> Option<CpuLookahead> {
+        let cost = self.cpu_playback_cost.get()?;
+        let transport = snapshot.transport();
+        let current = transport.current_frame();
+        let priming = output.is_none() && transport.priming_forward();
+        let steady = if priming || transport.recovering_forward() {
+            None
+        } else {
+            let period = app_duration_us(transport.steady_frame_period()?);
+            Some((period, cost.offset(current, period)?))
+        };
+        let authoring = snapshot.authoring()?;
+        let sequence = authoring.active_sequence()?;
+        let target = CpuPlaybackTarget {
+            generation: self.execution.borrow().generation(),
+            intent: transport.playback_intent(),
+            sequence: sequence.id,
+            size: preview_dimensions_for_snapshot(
+                snapshot,
+                sequence,
+                self.raster_requirement.get(),
+            ),
+        };
+        if output.is_some_and(|key| {
+            key.sequence_id != target.sequence || (key.width, key.height) != target.size
+        }) {
+            return None;
+        }
+        let span = usize::try_from(authoring.last_content_frame()?.checked_sub(current)?).ok()?;
+        if priming {
+            // The optional second successor has three frame periods before
+            // the advancing clock passes it. If neither recent job would fit,
+            // collect the completed successor and let steady playback choose
+            // the next coordinate. Do not defer a current or successor start.
+            let period = app_duration_us(transport.frame_period()?);
+            if period == 0
+                || span <= WINDOW_CPU_LOOKAHEAD
+                || cost.faster_with_margin(period) <= period.saturating_mul(3)
+            {
+                return None;
+            }
+            let (offset, owner, completed) = self.pending_cpu_target(target, 1)?;
+            return (offset == 1 && completed && owner == cost.measured)
+                .then_some(CpuLookahead::Prefer(1));
+        }
+        let Some((period_us, distance)) = steady else {
+            return self.recovering_cpu_lookahead(target, cost, span);
+        };
+        if !target.same_run(cost.measured) {
+            return None;
+        }
+        // Expand only within the existing media prefetch horizon. The
+        // Window substitutes its farthest candidate without adding a slot.
+        let horizon = media_preview_forward_prefetch_window_frames(sequence.settings.frame_rate)
+            .unwrap_or(WINDOW_CPU_LOOKAHEAD)
+            .clamp(WINDOW_CPU_LOOKAHEAD, CpuPlaybackCost::MAX_LEAD);
+        let distance = distance.min(horizon);
+        if let Some((offset, _, completed)) = self.pending_cpu_target(target, span.min(horizon))
+            // A terminal delivery may leave a completed speculative attempt
+            // in the slot until the next tick. It no longer needs this turn.
+            && (offset != 0 || transport.demand().is_some() || !completed)
+        {
+            return Some(CpuLookahead::Retain(offset));
+        }
+        if cost.missed_first() && span <= distance {
+            return None;
+        }
+        // The natural stop retires playback work. Avoid starting a new
+        // attempt that neither of the last two jobs could have completed
+        // before that boundary. Existing work and the final still keep
+        // their normal admission and cancellation rules.
+        let faster = cost.previous_us.min(cost.last_us);
+        if faster > period_us.saturating_mul(2) {
+            let remaining_us = (span as u64).saturating_mul(period_us);
+            if remaining_us < cost.faster_with_margin(period_us) {
+                return Some(CpuLookahead::WaitForEnd);
+            }
+            // Leave the final still to its own demand after the clock stops.
+            if distance >= span {
+                return Some(CpuLookahead::Prefer(span.saturating_sub(1)));
+            }
+        }
+        (span >= 2).then_some(CpuLookahead::Prefer(distance.min(span)))
+    }
+
+    /// The Window may move the exact, completed successor into ordinary
+    /// ticketless staging while the current demand is still loading.
+    pub(crate) fn can_stage_completed_successor(
+        &self,
+        snapshot: &PreviewExecutionSnapshot<'_>,
+    ) -> bool {
+        self.window_cpu_lookahead(snapshot) == Some(CpuLookahead::Retain(1))
+            && self
+                .cpu_fallback_in_flight
+                .borrow()
+                .as_ref()
+                .is_some_and(|owner| owner.completion.is_some())
+    }
+
+    fn pending_cpu_target(
+        &self,
+        current: CpuPlaybackTarget,
+        limit: usize,
+    ) -> Option<(usize, CpuPlaybackTarget, bool)> {
+        let pending = self.cpu_fallback_in_flight.borrow();
+        let owner = pending.as_ref()?;
+        if owner.deferred_stop.is_some()
+            || !owner.attempt.speculative
+            || owner.attempt.target != PreviewCpuOutputTarget::WorkingGpu
+        {
+            return None;
+        }
+        let target = CpuPlaybackTarget::from_attempt(&owner.attempt);
+        let offset =
+            usize::try_from(target.intent.frame.checked_sub(current.intent.frame)?).ok()?;
+        (target.same_run(current) && offset <= limit).then_some((
+            offset,
+            target,
+            owner.completion.is_some(),
+        ))
+    }
+
+    /// A quality change replaces the generation. The prior working frame
+    /// can age out before the first new picture, and a later deadline can
+    /// interrupt recovery again. Only a recent expiry in this exact run
+    /// confirms the path independently of the previous timing sample.
+    fn recovering_cpu_lookahead(
+        &self,
+        current: CpuPlaybackTarget,
+        cost: CpuPlaybackCost,
+        span: usize,
+    ) -> Option<CpuLookahead> {
+        let measured = cost.measured;
+        let recent_expiry = match cost.expiry {
+            Some(CpuDemandExpiry::First) => return None,
+            Some(CpuDemandExpiry::Recovery(expired)) => {
+                current.same_run(expired) && current.nearby(expired)
+            }
+            None => false,
+        };
+        if !current.same_playback(measured) || (!current.nearby(measured) && !recent_expiry) {
+            return None;
+        }
+        let lead = WINDOW_CPU_LOOKAHEAD;
+        let pending = self.pending_cpu_target(current, lead.min(span));
+        if recent_expiry || current.intent.quality_revision > measured.intent.quality_revision {
+            if let Some((offset, _, _)) = pending {
+                return Some(CpuLookahead::Retain(offset));
+            }
+            // A preference alone cannot block a current demand. Leave the
+            // terminal still to its own demand after the clock stops.
+            return (span > lead).then_some(CpuLookahead::Prefer(lead));
+        }
+        // The first success updates the measurement before the Window
+        // collects the frame. Protect only that exact completed owner.
+        let (offset, owner, completed) = pending?;
+        (offset > 0 && completed && owner == measured).then_some(CpuLookahead::Retain(offset))
+    }
+
+    /// Admission applies only after exact hits and matching owners have been served.
+    pub(super) fn defer_window_cpu_start(
+        &self,
+        snapshot: &PreviewExecutionSnapshot<'_>,
+        key: &PreviewOutputKey,
+    ) -> bool {
+        if !snapshot.protects_cpu_lookahead() {
+            return false;
+        }
+        let Some(hint) = self.cpu_lookahead_for_output(snapshot, Some(key)) else {
+            return false;
+        };
+        if matches!(hint, CpuLookahead::Retain(1..) | CpuLookahead::WaitForEnd) {
+            return true;
+        }
+        // Do not let a fresh current job displace near-future work
+        // after both recent jobs took more than two frame periods.
+        let transport = snapshot.transport();
+        let (Some(period), Some(cost)) = (
+            transport.steady_frame_period(),
+            self.cpu_playback_cost.get(),
+        ) else {
+            return false;
+        };
+        // A newly started, slower-than-two-frames successor cannot
+        // arrive in the gap before a frame we have already computed.
+        let backfill = transport.is_successor_preparation()
+            && transport.current_frame() < cost.measured.intent.frame;
+        (!transport.is_speculative_preparation() || backfill)
+            && cost.previous_us.min(cost.last_us) > app_duration_us(period).saturating_mul(2)
+    }
+}
+
 const MEDIA_PREVIEW_COLD_ACTIVATION_LOOKAHEAD_US: u64 = 2_000_000;
 const MEDIA_PREVIEW_COLD_ACTIVATION_MAX_FRAMES: i64 = 120;
 // Retain the complete 250 ms prefix at the canonical 24 fps qualification

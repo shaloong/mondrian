@@ -82,35 +82,35 @@ namespace MondrianOpenFx {
     ///   \arg plugin - the plugin being created
     ///   \arg desc - the descriptor for that plugin
     ///   \arg context - the context to be created in
-    virtual OFX::Host::ImageEffect::Instance* newInstance(void* clientData,
-                                                          OFX::Host::ImageEffect::ImageEffectPlugin* plugin,
-                                                          OFX::Host::ImageEffect::Descriptor& desc,
-                                                          const std::string& context);
+    OFX::Host::ImageEffect::Instance* newInstance(void* clientData,
+                                                  OFX::Host::ImageEffect::ImageEffectPlugin* plugin,
+                                                  OFX::Host::ImageEffect::Descriptor& desc,
+                                                  const std::string& context) override;
 
     /// Override this to create a descriptor, this makes the 'root' descriptor
-    virtual OFX::Host::ImageEffect::Descriptor *makeDescriptor(OFX::Host::ImageEffect::ImageEffectPlugin* plugin);
+    OFX::Host::ImageEffect::Descriptor *makeDescriptor(OFX::Host::ImageEffect::ImageEffectPlugin* plugin) override;
 
     /// used to construct a context description, rootContext is the main context
-    virtual OFX::Host::ImageEffect::Descriptor *makeDescriptor(const OFX::Host::ImageEffect::Descriptor &rootContext,
-                                                               OFX::Host::ImageEffect::ImageEffectPlugin *plug);
+    OFX::Host::ImageEffect::Descriptor *makeDescriptor(const OFX::Host::ImageEffect::Descriptor &rootContext,
+                                                       OFX::Host::ImageEffect::ImageEffectPlugin *plug) override;
 
     /// used to construct populate the cache
-    virtual OFX::Host::ImageEffect::Descriptor *makeDescriptor(const std::string &bundlePath,
-                                                               OFX::Host::ImageEffect::ImageEffectPlugin *plug);
+    OFX::Host::ImageEffect::Descriptor *makeDescriptor(const std::string &bundlePath,
+                                                       OFX::Host::ImageEffect::ImageEffectPlugin *plug) override;
 
     /// vmessage
-    virtual OfxStatus vmessage(const char* type,
-                               const char* id,
-                               const char* format,
-                               va_list args);
+    OfxStatus vmessage(const char* type,
+                       const char* id,
+                       const char* format,
+                       va_list args) override;
 
     /// vmessage
-    virtual OfxStatus setPersistentMessage(const char* type,
-                                           const char* id,
-                                           const char* format,
-                                           va_list args);
+    OfxStatus setPersistentMessage(const char* type,
+                                   const char* id,
+                                   const char* format,
+                                   va_list args) override;
     /// vmessage
-    virtual OfxStatus clearPersistentMessage();
+    OfxStatus clearPersistentMessage() override;
 
 #ifdef OFX_SUPPORTS_OPENGLRENDER
     /// @see OfxImageEffectOpenGLRenderSuiteV1.flushResources()
