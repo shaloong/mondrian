@@ -5,6 +5,15 @@ fn main() {
     println!("cargo:rerun-if-env-changed=FFMPEG_DIR");
     println!("cargo:rerun-if-env-changed=PROFILE");
     println!("cargo:rerun-if-env-changed=OPT_LEVEL");
+    // Unoptimized window and editor startup frames exceed the MSVC executable
+    // default even with an empty inventory. Reserve address space only for the
+    // editor. Keep the linker commit size and worker binaries unchanged.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+        && std::env::var("OPT_LEVEL").as_deref() == Ok("0")
+    {
+        println!("cargo:rustc-link-arg-bin=mondrian=/STACK:8388608");
+    }
     emit_cargo_build_attestation();
     build_openfx_host();
 
