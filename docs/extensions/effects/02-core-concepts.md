@@ -10,7 +10,7 @@ Web/Rust 运行容器、权限和分发规划见 [Extension 架构](../../archit
 `EffectExtensionContract`。实现可由源码 crate 集成；这不是通用 Extension 的包定义。
 [声明式工作台包](../README.md) 可组合语言资源、命令和工具对话框。
 
-自定义停靠面板、资产源、受限代码运行和统一分发尚未开放。
+自定义 Web 面板、资产源、受限代码运行和统一分发尚未开放。
 原生 OpenFX、CLAP/VST3 由各自受监督的 Adapter 加载，不构成源码效果 crate 的动态加载 ABI；
 当前范围见[原生格式插件宿主](../../architecture/native-plugin-hosts.md)。
 
@@ -33,7 +33,7 @@ Web/Rust 运行容器、权限和分发规划见 [Extension 架构](../../archit
 
 工作台扩展与效果 SDK 独立演进。
 
-- **面板** —— 独立停靠面板仍在规划中
+- **面板** —— 支持原生命令面板，Web 面板仍在规划中
 - **菜单项** —— 声明式包可向指定主菜单和素材面板空白处的右键菜单添加入口
 - **工具栏按钮** —— 仍在规划中
 

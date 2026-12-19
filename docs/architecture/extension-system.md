@@ -4,11 +4,18 @@
 
 [ADR 0011](../adr/0011-use-managed-extension-platform.md) describes the target.
 The [Alpha API 1 guide](../extensions/README.md) covers the shipped subset of
-that design. Local data packages contribute named commands, menus, modal tools,
+that design. Local data packages contribute named commands, menus, modal tools, docked tools,
 language packs and scoped translations. The workbench validates the complete
 inventory before replacing the UI-thread snapshot. Calls reuse host actions.
-No executable entry point, docked surface, publisher verification or general
-permission broker is available to packages yet.
+The CLI and native manager prepare the same validated inventory. Publication
+compares the reviewed base under the write lock. A changed source file cannot
+alter a pending installation. A changed inventory requires another review.
+
+Dock layouts persist only a contribution ID derived from package and local key.
+Removing the provider leaves an inert tab. Selection-bound transform writes
+resolve parameter addresses inside the host and use one clip authoring transaction.
+Executable entries, arbitrary panel content, publisher verification and a general
+permission broker remain outside this API.
 
 See [Extensions and Permissions](../domain/extensions.md) for terms and
 [Native-format Plugin Hosts](native-plugin-hosts.md) for processing boundaries.

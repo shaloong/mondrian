@@ -48,7 +48,7 @@ Web/Rust Extension 通过公共 SDK 和宿主代理访问受保护能力。已�
 
 ## 5. 当前实际入口
 
-现在没有通用 Extension 面板安装或执行能力。现有效果 SDK 的
+声明式扩展可以安装原生停靠工具面板。现有效果 SDK 的
 PropertyDescriptor 可由 Inspector 投影为参数控件，注册且准入的定义可出现在
 Effect Browser。这是宿主生成的现有界面，不是独立扩展的 Web 面板。
 

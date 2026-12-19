@@ -1,6 +1,16 @@
 # Mondrian Extension
 
-Alpha API 1 支持本机声明式扩展。一个 UTF-8 JSON 文件可以注册工作台命令、菜单、模态工具窗口、扩展翻译或宿主语言。安装只读取数据，不执行脚本，也不改变项目文件。
+Alpha API 1 支持本机声明式扩展。一个 UTF-8 JSON 文件可以注册工作台命令、菜单、模态窗口、停靠工具面板、扩展翻译或宿主语言。安装只读取数据，不执行脚本，也不改变项目文件。
+
+## 图形化管理
+
+工作台中打开「帮助 → 管理扩展」。输入包 ID 或默认命令名，回车过滤。选择「从文件安装」，
+检查包 ID、版本、命令和所需权限后确认。安装和升级使用同一个入口。只在用户明确确认后
+提交已审阅的内容。若同时有其他进程改动安装清单，请先刷新再重试。
+
+启用、禁用或移除都需要复核。禁用保留已授予的权限，移除会同时删除授权。
+编辑和翻译授权取决于包内实际声明，拒绝时取消整次安装。管理器显示本机已保存的状态，
+提示重启时工作台仍在使用旧版本。
 
 ## 试用审片工具
 
@@ -27,13 +37,13 @@ mondrian --extension remove studio.review-tools
 mondrian --extension remove studio.language-fr
 ```
 
-**生效时间**　安装、升级、启停或移除后，在「帮助 → 重新加载扩展」刷新命令、工具窗口及扩展翻译。宿主语言资源有变化时需要重启，整次刷新保留旧版本，以免现有控件混用两份语言资源。旧菜单和对话框发出的过期操作会被拒绝。修改源文件后需要提高版本并重新安装。
+**生效时间**　图形管理器确认后自动尝试刷新。通过命令行安装、升级、启停或移除后，在「帮助 → 重新加载扩展」刷新命令、工具窗口及扩展翻译。宿主语言资源有变化时需要重启，整次刷新保留旧版本，以免现有控件混用两份语言资源。旧菜单和对话框发出的过期操作会被拒绝。修改源文件后需要提高版本并重新安装。
 
 ## 编写命令
 
 ```json
 {
-  "api": 1, "id": "studio.shots", "revision": 1,
+  "api": 1, "id": "studio.copy", "revision": 1,
   "commands": [
     {
       "id": "focus", "title": "聚焦时间线",
@@ -48,29 +58,47 @@ mondrian --extension remove studio.language-fr
 }
 ```
 
-此例安装时需要 `--allow-edit`。调用走宿主现有动作队列、选择与撤销机制。工作区和焦点属于界面状态，不随项目撤销。执行时使用当前播放头和选择，素材菜单不隐式把右键位置转成时间线选择。
+此例需要确认编辑权限，使用 CLI 安装时传入 `--allow-edit`。调用走宿主现有动作队列、选择与撤销机制。工作区和焦点属于界面状态，不随项目撤销。执行时使用当前播放头和选择，素材菜单不隐式把右键位置转成时间线选择。
 
 | 字段 | 规则 |
 | --- | --- |
 | `id` | 包名至少两段，以点分隔，最长 128 字节，保留 `mondrian.` 前缀。每段及本地 ID 用小写 ASCII 字母开头，可含数字和连字符，末尾不能是连字符，最长 48 字节。命令与窗口共用 `包名#本地ID` 空间 |
 | `when` | 默认 `workspace`，也可要求活动序列 `sequence` 或时间线选择 `selection`。调用者继承所引用命令的条件，宿主仍会复核动作可用性 |
 | `menus` | `edit`、`view`、`window` 或 `assets`。菜单按包 ID 分组。仅内部复用或用于按钮的命令可省略 |
-| `windows` | 每个窗口声明 `id`、`title`、非空 `menus` 和 `buttons`。按钮引用 1 至 8 个本包命令。宿主负责模态、取消和关闭 |
-| `steps` | 字符串调用内置命令，`{"command":"focus"}` 调用本包命令，`{"offset_frames":-12}` 按当前序列帧率相对定位，最早到第零帧。引用和展开内容合计最多 8 步，禁止循环 |
+| `windows` | 每个窗口声明 `id`、`title`、非空 `menus` 和 `buttons`。按钮引用 1 至 8 个本包命令。默认打开模态窗口，设置 `{"dock": true}` 可打开停靠面板 |
+| `steps` | 字符串调用内置命令，`{"command":"focus"}` 调用本包命令，`{"offset_frames":-12}` 按当前序列帧率相对定位，最早到第零帧。`set` 写入片段属性。引用和展开内容合计最多 8 步，禁止循环 |
 
-可以先执行以下任意工作区或面板动作，末尾最多接一个其他动作。
+可以先执行以下任意工作区或面板动作，末尾可接一个其他动作或一组片段属性写入。
 
 - 工作区 `workspace.` 后接 `editing`、`color`、`audio`、`compositing`、`export`。
 - 聚焦 `panel.` 后接 `assets`、`viewer`、`timeline`、`inspector`、`effects`、`node_graph`、`export`。
 - 导航 `transport.` 后接 `shuttle_stop`、`shuttle_reverse`、`shuttle_forward`、`go_to_start`、`go_to_end`、`step_back`、`step_forward`。也可使用非零帧偏移或 `edit.select_all`、`edit.deselect_all`。
 - 授权编辑后可使用 `timeline.split_at_playhead`、`timeline.mark_in`、`timeline.mark_out`、`edit.duplicate`、`edit.delete_selection`、`edit.ripple_delete_selection`。
 
+## 停靠面板与批量写入
+
+安装[镜头工具](examples/shot-panel.json)，授予编辑权限。在「窗口 → studio.shots」打开面板。
+选择一个未锁定视频轨道上的片段，点击缩放按钮，再撤销一次。缩放和不透明度应一起恢复。
+面板可与内置标签重排、拆分和保存。禁用扩展会保留布局位置并显示不可用，重新启用同一
+包和本地 ID 即可复用原位置。
+
+命令末尾可连续写入多项属性。例如下列两步会提交同一个编辑事务。
+
+~~~json
+[{"set":{"scale":[0.5,0.5]}},{"set":{"opacity":0.8}}]
+~~~
+
+支持 `position` 和 `anchor`（像素坐标对）、`scale`（比例对）、`rotation_degrees`（度）和 `opacity`（0 到 1）。
+同一属性不能重复写入。宿主在调用时按选中片段的参数身份寻址，沿用现有动画写入规则。
+选择目标、项目版本或写入时间失效会拒绝请求。一次批写只针对一个视频片段，
+不能混入跳帧、删除或复制。任意多片段事务及脚本回调尚未开放。
+
 ## 语言与安装边界
 
 `translations` 的 `target` 必须是自身或直接依赖，`labels` 按目标本地 ID 匹配，缺失时显示原始标题。宿主 `languages` 使用规范化语言标记和 Fluent 消息 ID，仅接受单行文本及简单命名参数（如 `{ $name }`）。内置 `zh-CN`、`en-US` 不可覆盖。缺失的宿主消息回退到中文。已保存的语言包缺失时保留偏好并临时使用中文。
 
-只给可信来源授权。注册宿主语言或翻译其他包都需要 `--allow-language`，因为它们能改变用户看到的操作名称。包名解决寻址和冲突，不能证明发布者身份。同 ID 更新需要更高的正整数 `revision`，保留启停状态，权限随每次安装重新指定。先禁用依赖方再禁用被依赖包，卸载时要先移除所有依赖方。
+只给可信来源授权。注册宿主语言或翻译其他包都需要语言授权（CLI 使用 `--allow-language`），因为它们能改变用户看到的操作名称。包名解决寻址和冲突，不能证明发布者身份。同 ID 更新需要更高的正整数 `revision`，保留启停状态，权限随每次安装重新指定。先禁用依赖方再禁用被依赖包，卸载时要先移除所有依赖方。
 
 每包上限 1 MiB，本机应用数据目录的 `workbench-extensions.json` 上限 8 MiB、128 包、512 个启用的命令和窗口。写入互斥，完整校验后原子替换。缺失或循环依赖、重复 ID、冲突的启用语言或翻译都会阻止变更。
 
-自定义停靠面板、脚本、原生代码、签名分发和跨包命令调用仍待验证。参见[架构](../architecture/extension-system.md)、[实施计划](implementation-plan.md)、[术语](../domain/extensions.md)和 [ADR 0011](../adr/0011-use-managed-extension-platform.md)。[源码级效果 SDK](effects/README.md) 与 [OpenFX/VST3/CLAP](../architecture/native-plugin-hosts.md) 有独立的执行与资源契约。
+自由布局控件、Web 面板、脚本、原生代码、签名分发和跨包命令调用仍待验证。参见[架构](../architecture/extension-system.md)、[实施计划](implementation-plan.md)、[术语](../domain/extensions.md)和 [ADR 0011](../adr/0011-use-managed-extension-platform.md)。[源码级效果 SDK](effects/README.md) 与 [OpenFX/VST3/CLAP](../architecture/native-plugin-hosts.md) 有独立的执行与资源契约。
