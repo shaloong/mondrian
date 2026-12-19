@@ -1247,16 +1247,13 @@ the requested access mode where execution policy needs it, exact source path,
 complete file fingerprint, absolute physical video-stream index, source and
 sampled dimensions, and one canonical nonnegative source-local `TimelineTime`.
 `mondrian-media` exposes those physical facts through the validated
-`PreviewDecodeSource` → `PreviewDecodeGeometry` → `PreviewDecodeKey` contract.
-The source cannot be constructed from a relative physical path or an incomplete
-filesystem revision; reusable identity never depends on the process working
-directory.
-`FitWithin` requires a non-empty CPU-addressable extent, while `NativeSource`
-requires proven opaque sampling and a codec/profile-qualified native surface
-hint. Both retain the same non-empty, aspect-preserving materialization target.
-A native decoder returns its full physical surface; that source-sized decode
-identity is reusable across Viewer scale changes, while the separate renderer
-materialization extent remains part of the presentation execution contract.
+[Preview decode contract](../../crates/mondrian-media/src/preview/decode_contract.rs).
+`PreviewDecodeKey` binds a validated `PreviewDecodeSource`, exact source sample,
+`PreviewDecodeRepresentation`, source color, field processing and optional camera
+RAW intent. Relative paths and incomplete filesystem revisions are rejected.
+The representation determines the decode extent. A native surface retains
+source dimensions across Viewer resizes. The renderer owns the separate
+presentation extent.
 `PreviewDecodeRequest::from_key` projects this
 contract into the existing access-mode execution Interface without rebuilding
 path, revision, stream, time, geometry, or source color independently. App
@@ -1272,7 +1269,7 @@ timeline frame number is not a media identity: the same frame index can
 represent different source times under different Sequence grids, and
 relink/proxy/source path changes must not reuse stale decoded frames. Production
 resolution takes the physical stream from the authoritative probe and carries
-it unchanged through direct demux, isolated-demux protocol v4, and the external
+it unchanged through direct demux, the [isolated demux protocol](../../crates/mondrian-media/src/preview/demux_protocol.rs), and the external
 FFmpeg `-map` seam; FFmpeg's best-stream heuristic is not production identity.
 Generated proxies are a distinct physical source. The generator maps its sole
 picture output to absolute stream zero; `PreviewDecodeSource` derives NV12 from
@@ -2100,9 +2097,8 @@ this state into its diagnostics and job fields; it owns no admission rule.
 Pre-discovery state is `Auto`, and a missing/unmapped physical surface hint can
 at most retain hardware decode with CPU transfer; neither can authorize
 `PreferGpuResident`. Payload requirement and that coherent admission snapshot
-are canonicalized once into `PreviewDecodeGeometry`. A CPU-addressable key
-remains `FitWithin` even if a later observation gains native support, so
-scheduler promotion cannot mutate one cache identity into a native payload.
+select a `PreviewDecodeRepresentation` before the key is built. A later
+capability observation cannot promote a CPU key to `NativeSurface` in place.
 CPU Preview decode also distinguishes the media representation from the Viewer
 output extent. Authored Preview scale, Window size, and nested composition
 resolution are spatial targets and never enter `PreviewDecodeKey`. Playback's
@@ -4485,61 +4481,12 @@ retirement path. Diagnostic refusal does not substitute silence, invalidate a
 render generation, reset DSP, grant an editor lease or resume transport.
 Adapter panic keeps the existing supervised fail-closed worker policy.
 
-## Native audio editor control lifecycle (Windows VST3 source slice)
+### Native editor control on the Media worker
 
-The same actual isolated VST3 component/controller owns its native parent and
-IPlugView. Main remains its recorded OLE/COM and window/message owner. DSP borrows
-disjoint processing storage on a real scoped thread; reader owns exactly one
-decoded command until the correlated main response is acknowledged. Enter,
-configuration, seed, binding, editor mutation and termination wait for DSP join.
-Inline CLAP retains its existing one-thread execution; no empty GUI reader lane
-or claimed CLAP GUI/multithread qualification is introduced by this slice.
-
-Current protocol V6 has one decoder and one observation response: Poll9 uses
-Preserve or Drain, Bind10, Open11, Close12. Preserve observes the same live object
-without joining/restarting DSP or capturing opaque state. Drain/control uses the
-joined full owner. Cleanup stage comes only from the canonical attachment model.
-No V5 compatibility reader, separate EditorPoll, controller or owner registry is
-retained. HostLog records remain in the same Poll9 response and consumption path.
-
-Public Core editor targets are read-only addresses. The sole Runtime rechecks its
-opaque installed lease, actual current Media claim, exact root/local Plan/Session,
-occurrence, continuity epoch, binding and child load serial before native calls.
-Media enqueues typed editor work through its existing serial RenderWork; metadata
-and queued readiness do not install an object or authorize author edits. Completion
-again checks actual renderer identity, Media generation and current Source claim.
-
-Removal failure retires the isolated child without another removed call. A
-successful removal followed by failed frame clear retains the same object in
-control-only cleanup. Explicit ClosePending immediately holds Media even while
-paused; root preflight also detects native window-origin cleanup before any DSP.
-Normal parent PCM does not send illegal Process or map cleanup to configuration,
-silence, success or a device fault. The held renderer claim and original complete
-PCM journal remain valid for exact Close retry. Open/seek cannot supersede pending
-cleanup. Close plus exact output quiescence/final anchor reaches completed-paused;
-only explicit fresh continuity releases it. PlaybackEngine uses the single
-NativeAudioControlHold for configuration and editor cleanup, without old aliases.
-
-Known resource requests use actual concrete reader/processing slots and adapter/
-SDK Box Layouts, plus separately declared 2 MiB reader/8 MiB DSP stack reservations.
-Parent/child preparation compares the same profile before foreign load. Actual
-decoded Vec/Box capacities/alignments, staged seed and configuration reply overlap
-are checked against canonical dynamic ceilings. This known subset is not a whole
-candidate grant or measured RSS: thread runtime/TLS, allocator/kernel bookkeeping,
-error Strings, native HWND/platform storage and private plugin allocations remain
-explicit frontiers. RT DSP admission invokes the canonical native scheduling
-adapter before Ready and explicitly restores on the same DSP thread before join;
-no parent-visible native scheduling evidence or deadline/performance acceptance
-is claimed from source inspection alone.
-
-The production and portable contract source is uncompiled/unexecuted until its
-recorded qualification commands run. Owned IPlugView/vendor tests and current
-product-helper native tests separately exercise real platform messages, same
-object DSP, native user Close and failure retirement. They do not establish
-physical GUI, full plugin interoperability, RT timing, native editor author Undo,
-automation or save/reopen. Ordered author/state Poll9 ingress, coherent opaque
-state and the canonical AuthoringSession execution fence/install handoff remain
-required next stages. Opening a real view alone is not complete native authoring.
+Media serializes editor requests through RenderWork and verifies the renderer,
+generation and installation claim again on completion. Pending cleanup holds
+output even while paused. See the [Audio lifecycle](audio-pipeline.md#native-audio-editor-control-lifecycle)
+for worker admission, Close retry and resource ownership.
 
 ### Owned realtime output platform boundary
 

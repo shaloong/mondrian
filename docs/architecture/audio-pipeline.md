@@ -481,7 +481,7 @@ replaying the queued interval through a stateful processor.
 
 The Sequence `AudioProgram` owns:
 
-- one `AudioTrackChannel` per audio Track, keyed by the Track ID;
+- one `AudioTrackMixerChannel` per audio Track, keyed by the Track ID;
 - zero or more `AudioMixBus` values;
 - one or more stable `AudioProgramOutput` values;
 - explicit `AudioRoute` values;
@@ -2627,7 +2627,7 @@ with a fresh VST3 component.
 
 The parent accepts only the exact staged receipt, including actual child capacity,
 and clears its cached old pending notice only after matching commit success.
-These named operations use protocol V6 and the current cached non-RT timeout
+These operations use the shared worker protocol and cached non-RT timeout
 policy. They add no per-DSP event allocation or alternate evaluator. Root
 PollPending remains a real extra realtime IPC round trip requiring full-root and
 nested release deadline acceptance; direct callback timings do not cover it.
@@ -2706,13 +2706,12 @@ installed Core claim, preparation token, root/local Plan/Session, occurrence
 and current continuity epoch for the entire closure before bounded record moves.
 Failure/cancellation publishes no partial leases and creates no author history.
 
-The sole authenticated worker codec is V6, rejecting V5 and unknown kinds before
-foreign dispatch. Original named commands 1–8 retain their exact bodies; command
-9 is PollNativeObservations, and 10 is BindNativeObject. The parent verifies
-active retained Child handle/PID and reply correlation; PID/class/author ID
-alone cannot identify a native load. VST observations come from the actual
-Plugin attachment/load serial. Enter clears its old binding before reload.
-CLAP object/editor capability currently remains explicitly unsupported.
+The authenticated worker checks `AUDIO_PROCESSOR_PROTOCOL_VERSION` before
+dispatch. [The codec](../../crates/mondrian-audio/src/processor_isolation/protocol.rs)
+owns the version and command tags. The parent verifies the active Child handle,
+PID and reply correlation. Neither a PID, class ID nor author ID alone identifies
+a native load. Editor capability and binding belong to the actual installed
+VST3 or CLAP object.
 
 Root state entry uses the sole Session epoch admission and revokes all old
 root/nested leases before lifecycle work, including child components that will
@@ -2743,9 +2742,9 @@ Queue incarnation is a private non-wrapping storage fact, not Runtime/author
 permission; its counter is touched only before native owner construction.
 Full/contention/sequence exhaustion remain lifetime-sticky loss facts.
 
-The sole V6 PollNativeObservations9 request carries a bounded consumption
+The `PollNativeObservations` request carries a bounded consumption
 policy (Preserve/Drain). Object-capability binding preparation preserves logs;
-serial diagnostic consumption drains at most32 fixed records. The same response
+serial diagnostic consumption drains at most 32 fixed records. The same response
 contains actual child PID, optional actual editor object, raw message bytes,
 all seven official severities and loss flags. The retained Child handle/PID is
 checked before parent exposure. Rust padding is never serialized. Invalid
@@ -2785,10 +2784,10 @@ severity/UTF-8 interpretation. Diagnostic source records are not editor leases,
 restart tickets, state seeds, DSP checkpoints or installation authority. A
 fatal severity is a report and does not itself kill or reset valid DSP.
 
-Current V6 contains object facts and logs. A later ordered author extension must
-consume its author/state fields from the **same** Drain result at the exact
-Hosted-record/author-lease boundary and extend the same completion. It must not
-discard author fields during log projection or add another editor poll.
+The [observation reply](../../crates/mondrian-audio/src/processor_isolation/native_audio_object_wire.rs)
+carries object facts, cleanup, pending configuration, author events, parameter
+observations and logs. Projecting diagnostics must preserve author events from
+that same Drain. A second poll could observe a different callback prefix.
 
 Qualification separates the owned SDK callback/zero-allocation oracle, actual
 isolated worker main/background/audio logs, whole canonical Runtime/PDC source
@@ -2804,15 +2803,14 @@ Temporary discovery/probe logs still need their separate operation-result
 projection. Their temporary native owners must not be presented as an installed
 root or silently substituted for an actual product diagnostic source.
 
-## Native audio editor control lifecycle (Windows VST3 source slice)
+## Native audio editor control lifecycle
 
-The same actual isolated VST3 component/controller owns its native parent and
-IPlugView. Main remains its recorded OLE/COM and window/message owner. DSP borrows
-disjoint processing storage on a real scoped thread; reader owns exactly one
-decoded command until the correlated main response is acknowledged. Enter,
-configuration, seed, binding, editor mutation and termination wait for DSP join.
-Inline CLAP retains its existing one-thread execution; no empty GUI reader lane
-or claimed CLAP GUI/multithread qualification is introduced by this slice.
+The isolated Windows VST3 component/controller owns its native parent and
+IPlugView. Its main thread owns OLE/COM and window messages. DSP borrows
+disjoint processing storage on a scoped thread. The reader owns one decoded
+command until acknowledgement. Configuration and editor changes requiring
+exclusive access wait for DSP to join. CLAP has its own
+[main and DSP roles](#clap-windows-gui-and-the-actual-maindsp-lanes).
 
 The serviced reader uses a 100 ms socket timeout only to check closure of its
 existing command slot. The borrowed Read adapter retries WouldBlock/TimedOut
@@ -2826,12 +2824,9 @@ or a hard end-to-end teardown guarantee. Real TCP controls cover partial-header
 cancellation and both
 header/body completion across multiple polls.
 
-Current protocol V6 has one decoder and one observation response: Poll9 uses
-Preserve or Drain, Bind10, Open11, Close12. Preserve observes the same live object
-without joining/restarting DSP or capturing opaque state. Drain/control uses the
-joined full owner. Cleanup stage comes only from the canonical attachment model.
-No V5 compatibility reader, separate EditorPoll, controller or owner registry is
-retained. HostLog records remain in the same Poll9 response and consumption path.
+A Preserve poll observes the same live object without joining or restarting
+DSP or capturing opaque state. Drain uses the joined owner. Cleanup comes from
+the canonical attachment model. Host logs use the same response.
 
 Public Core editor targets are read-only addresses. The sole Runtime rechecks its
 opaque installed lease, actual current Media claim, exact root/local Plan/Session,
@@ -2867,16 +2862,6 @@ adapter before Ready and explicitly restores on the same DSP thread before join;
 no parent-visible native scheduling evidence or deadline/performance acceptance
 is claimed from source inspection alone.
 
-The production and portable contract source is uncompiled/unexecuted until its
-recorded qualification commands run. Owned IPlugView/vendor tests and current
-product-helper native tests separately exercise real platform messages, same
-object DSP, native user Close and failure retirement. They do not establish
-physical GUI, full plugin interoperability, RT timing, native editor author Undo,
-automation or save/reopen. Ordered author/state Poll9 ingress, coherent opaque
-state and the canonical AuthoringSession execution fence/install handoff remain
-required next stages. Opening a real view alone is not complete native authoring.
-
-
 ### One actual native snapshot at installed root preflight
 
 For an installed native Hosted record, root preflight now uses one Poll9 Preserve
@@ -2895,10 +2880,9 @@ configured process timeout and its existing timeout-cache/error policy. No
 additional transport, cached request authority or per-child block query is added.
 Non-installed adapters retain their existing pending-only preflight path.
 
-The current V6 alpha observation schema includes a fixed eight-byte pending field
-after cleanup (tag + exact VST flags). There is one encoder/decoder, no historical
-V6 payload reader. Unknown VST bits are preserved; zero VST flags and unknown
-tags are refused. The fixed owner/diagnostic storage and this field must be part
+The [pending field](../../crates/mondrian-audio/src/processor_isolation/native_configuration_wire.rs)
+distinguishes no request, a request alone and a correlated cohort. Its decoder
+rejects unknown forms and invalid reserved words. The fixed owner/diagnostic storage and this field must be part
 of the actual worker lane/resource accounting; this change is not a whole-owner
 grant. A shorter command path is a causal optimization, not a timing pass: the
 original 166.7 microsecond eight-frame gate and all 21 r30 misses remain evidence.
@@ -2921,7 +2905,7 @@ command and cannot invoke a phantom native stage. Capability refusals keep the
 same native owner and correlate one existing reply. A future Windows main/DSP
 consumer must reuse this decoder/dispatcher after DSP join, account for its
 reader/stack/slot owners, and independently qualify actual thread entry/exit.
-Portable localhost contracts exercise the first eight literal current V6 tag values, exact control
+Portable localhost contracts exercise the first eight command tags, exact control
 payloads, refusal framing, incomplete-body failure, same-instance PCM output
 and matching replies. They do not qualify a native GUI, vendor callbacks,
 physical device behavior, installed-editor authority or realtime deadlines.
@@ -2952,15 +2936,9 @@ shipped provenance hashes and preserve their original source lineage.
 
 ### Native pending-contract prerequisite
 
-The typed Core request and exact Audio plan/Session/occurrence ticket are the
-canonical pending lifecycle contract. Session and whole-root preflight precede
-source reads, DSP, meter publication and caller output mutation. This narrow
-prerequisite exposes a default-empty processor query and prepares the Session
-gate for independent behavioral regression. Actual native IPC producers, child
-lifecycle service, candidate/PDC/resource installation, Media/Clock Master hold,
-diagnostics/editor services and device deadlines require their later consumers
-and qualification; this prerequisite alone does not implement those features.
-
+The typed Core request and exact Audio plan/Session/occurrence ticket identify
+the pending change. Session and whole-root preflight precede source reads,
+DSP, meter publication and caller output mutation.
 
 The pending ticket is sticky on the exact old Session: an empty later callback,
 native seed service, cancellation or fresh Enter cannot clear it. A separately
@@ -3395,7 +3373,7 @@ subset boundary, including the explicit absence of extra Clack role Boxes.
 
 ### Nonterminal native author prefix, same-session Plan and Ack
 
-The V7 VST main role owns a bounded ordered callback prefix and source status. Preserve does not consume it; Drain retains exactly one delivery until its exact old-source revision/binding and new installed binding are acknowledged. Official timestamp groups may finish while individual parameter edits remain open. A selected retained prefix may install while a newer callback/feedback suffix remains owned; the suffix is subsequently delivered in order. Unselected peer feedback, schema/restart changes, source incompleteness and missing producers are explicit refusals, not empty-source evidence.
+The VST main role owns a bounded ordered callback prefix and source status. Preserve does not consume it; Drain retains exactly one delivery until its exact old-source revision/binding and new installed binding are acknowledged. Official timestamp groups may finish while individual parameter edits remain open. A selected retained prefix may install while a newer callback/feedback suffix remains owned; the suffix is subsequently delivered in order. Unselected peer feedback, schema/restart changes, source incompleteness and missing producers are explicit refusals, not empty-source evidence.
 
 An outstanding delivery holds PCM before old compiled constants can overwrite native edits. Accepted nonterminal Value batches promptly replace only canonical parameter bindings using the actual prepared whole tree, preserve Session/DSP continuity and release samples after Ack. No process position, PCM extent, Stop/setProcessing reset, Enter, state reload or fabricated continuity is introduced by that parameter-only handoff. A failed Ack leaves the new Plan installed and its exact prefix outstanding; retry preserves any newer suffix and cannot republish author history or install again. Source closedness for coherent state, save or configuration seeding additionally requires actual completed parameter/group boundaries and no unacknowledged delivery.
 
@@ -3516,7 +3494,6 @@ get_info/get_value/value_to_text queries, and retains the exact prefix until the
 canonical Session, same-live parameter Plan and old/new-binding Ack accept it.
 New callbacks remain a separate suffix, including while an Ack is retried.
 ClosedEmpty also excludes flush requests and source publication in progress.
-V8 is the sole wire schema; old versions refuse before native actions.
 
 RESCAN_VALUES refreshes existing unkeyed references from actual queries without
 recording points; keyed curves and explicitly absent references remain intact.

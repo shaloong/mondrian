@@ -3672,7 +3672,7 @@ candidates cannot accumulate or overwrite origin metadata when returning to the
 origin or cancelling. No-op gestures preserve existing Redo history.
 
 This changes the alpha action payload value shape without a compatibility
-parser. Project storage remains schema 31. Native parameter evaluation,
+parser. See the [Project format](project-model.md#format-evolution) for storage. Native parameter evaluation,
 renderer and plugin execution continue using their existing typed seams.
 
 ### Rejected curve preview admission
