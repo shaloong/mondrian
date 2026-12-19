@@ -390,7 +390,10 @@ Zero edges are omitted and absent edges are silence. No matrix adds implicit
 normalization, clipping, limiting, or LFE policy. `Standard` resolves only after
 the exact source layout is bound. Equal layouts use ordinal identity; approved
 mono/stereo/5.1(side) conversions retain the documented averaging/-3 dB laws
-and omit LFE from fold-down. Explicit one/two-channel Discrete compatibility is
+and omit LFE from fold-down. Stereo to 7.1 preserves the front pair at unity.
+The inverse keeps those gains and folds center to both outputs and each side
+and back speaker to its own side at half power, omitting LFE. These two routes
+require named speakers. Explicit one/two-channel Discrete compatibility is
 versioned; ambiguous or unsupported pairs fail closed.
 
 `app_ui::audio_component_mapping` is a shallow product Adapter over that deep
