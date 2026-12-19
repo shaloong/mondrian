@@ -5,7 +5,7 @@ use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Package {
     pub id: String,
@@ -23,14 +23,14 @@ pub(super) struct Package {
     translations: Vec<Translation>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Dependency {
     id: String,
     minimum: u32,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub(super) enum Step {
     Builtin(String),
@@ -39,7 +39,7 @@ pub(super) enum Step {
     Seek { offset_frames: i32 },
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Command {
     pub id: String,
@@ -51,7 +51,7 @@ pub(super) struct Command {
     pub when: When,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Window {
     pub id: String,
@@ -80,7 +80,7 @@ pub(super) enum When {
     Selection,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Translation {
     target: String,
@@ -88,14 +88,14 @@ struct Translation {
     labels: Vec<Label>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Label {
     pub key: String,
     pub text: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Installed {
     pub package: Package,
@@ -104,7 +104,7 @@ pub(super) struct Installed {
     pub allow_language: bool,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Inventory {
     pub packages: Vec<Installed>,
@@ -126,6 +126,10 @@ pub(super) fn valid_text(s: &str, max: usize) -> bool {
 }
 
 impl Package {
+    pub fn requires_language(&self) -> bool {
+        !self.languages.is_empty() || self.translations.iter().any(|t| t.target != self.id)
+    }
+
     fn has_key(&self, name: &str) -> bool {
         self.commands.iter().any(|c| c.id == name) || self.windows.iter().any(|w| w.id == name)
     }
@@ -153,9 +157,7 @@ impl Package {
             "empty package"
         );
         ensure!(
-            owner.allow_language
-                || (self.languages.is_empty()
-                    && self.translations.iter().all(|t| t.target == self.id)),
+            owner.allow_language || !self.requires_language(),
             "UI languages and third-party translations require explicit --allow-language"
         );
         let mut keys = BTreeSet::new();

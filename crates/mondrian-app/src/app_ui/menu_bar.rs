@@ -234,6 +234,7 @@ pub fn default_menu_items_for_app_state_with_shortcut_overrides(
             "menu-view" => Slot::View,
             "menu-window" => Slot::Window,
             "menu-help" => {
+                rows.push(extensions::manager_item());
                 rows.extend(extensions::reload_item());
                 continue;
             }

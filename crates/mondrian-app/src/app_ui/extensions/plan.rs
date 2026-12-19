@@ -18,6 +18,23 @@ use mondrian_editor_state::Action;
 use mondrian_timeline::clip::Transform2D;
 use std::collections::BTreeMap;
 
+fn edits_project(id: &str) -> bool {
+    matches!(
+        id,
+        "timeline.split_at_playhead"
+            | "timeline.mark_in"
+            | "timeline.mark_out"
+            | "edit.duplicate"
+            | "edit.delete_selection"
+            | "edit.ripple_delete_selection"
+    )
+}
+pub(super) fn requires_edit(package: &Package) -> bool {
+    package.commands.iter().flat_map(|c| &c.steps).any(|s| {
+        matches!(s, Step::Set { .. }) || matches!(s,Step::Builtin(id) if edits_project(id))
+    })
+}
+
 pub(super) type Plans = BTreeMap<String, Plan>;
 
 #[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
@@ -107,12 +124,7 @@ impl Plan {
                 | "transport.step_forward"
                 | "edit.select_all"
                 | "edit.deselect_all" => {}
-                "timeline.split_at_playhead"
-                | "timeline.mark_in"
-                | "timeline.mark_out"
-                | "edit.duplicate"
-                | "edit.delete_selection"
-                | "edit.ripple_delete_selection" => {
+                id if edits_project(id) => {
                     ensure!(allow_edit, "{id} requires explicit --allow-edit")
                 }
                 _ => anyhow::bail!("unavailable extension command {id}"),

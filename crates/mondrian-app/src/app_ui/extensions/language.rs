@@ -35,7 +35,7 @@ impl From<Tag> for String {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Language {
     pub locale: Tag,

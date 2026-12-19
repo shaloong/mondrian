@@ -1784,8 +1784,21 @@ impl AppUiAppRoot {
         &mut self,
         action: &Action,
         state: &AppState,
+        platform: &dyn PlatformService,
     ) -> anyhow::Result<Option<Vec<Action>>> {
         use super::extensions::{self, Request};
+        if state.project_lifecycle_blocks_actions() {
+            anyhow::bail!("project transition in progress");
+        }
+        if let Some(ShellModal::ExtensionManager(manager)) = self.modal.as_mut() {
+            manager.handle(action, platform)?;
+            return Ok(Some(Vec::new()));
+        }
+        if self.modal.is_none() && extensions::Manager::is_open_request(action) {
+            let manager = extensions::Manager::open(self.preferences_model.locale)?;
+            self.show_modal(ShellModal::ExtensionManager(Box::new(manager)));
+            return Ok(Some(Vec::new()));
+        }
         let ticket = match self.modal.as_ref() {
             Some(ShellModal::ExtensionTool(tool)) => Some(tool.ticket),
             Some(_) => return Ok(None),
@@ -2354,8 +2367,16 @@ impl AppUiAppRoot {
         }
         if matches!(panel, PanelKind::Extension(_)) {
             if let Some(layout) = self.workspace_layout() {
-                let target = PanelKind::ALL.into_iter().find(|kind| layout.contains_panel(*kind));
-                if let Some(target) = target {
+                // Keep the viewer visible. A custom tree can contain only dynamic tabs.
+                let mut leaf = &layout;
+                while let AppUiWorkspaceLayout::Split { first, .. } = leaf {
+                    leaf = first;
+                }
+                if let AppUiWorkspaceLayout::Panel { kind, .. } = leaf {
+                    let target = [PanelKind::Inspector, PanelKind::Assets]
+                        .into_iter()
+                        .find(|side| layout.contains_panel(*side))
+                        .unwrap_or(*kind);
                     self.relocate_panel(panel, target, DockDropArea::Center);
                     self.activate_panel(panel);
                     self.sync_custom_workspace_layout_from_dock();

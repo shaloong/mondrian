@@ -57,6 +57,90 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
             .collect::<Vec<_>>()
             .join("\n"));
     }
+    let arg = args.get(1).context(usage)?;
+    let change = if op == "install" {
+        let flags = &args[2..];
+        ensure!(
+            flags.iter().all(|f| f == "--allow-edit" || f == "--allow-language"),
+            "{usage}"
+        );
+        Change::Install(Box::new(Installed {
+            package: package(Path::new(arg))?,
+            enabled: true,
+            allow_edit: flags.iter().any(|f| f == "--allow-edit"),
+            allow_language: flags.iter().any(|f| f == "--allow-language"),
+        }))
+    } else {
+        ensure!(args.len() == 2, "{usage}");
+        let id = arg.to_str().context("expected package id")?.to_owned();
+        match op {
+            "enable" | "disable" => Change::Enable(id, op == "enable"),
+            "remove" => Change::Remove(id),
+            _ => anyhow::bail!("{usage}"),
+        }
+    };
+    let id = change.id().to_owned();
+    let current = load(path)?;
+    let next = prepare(&current, change)?;
+    publish(path, &current, &next)?;
+    Ok(format!("{op} {id}"))
+}
+
+pub(super) fn package(path: &Path) -> Result<Package> {
+    Ok(serde_json::from_slice(&read(path, PACKAGE_MAX)?)?)
+}
+
+pub(super) enum Change {
+    Install(Box<Installed>),
+    Enable(String, bool),
+    Remove(String),
+}
+
+impl Change {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Install(i) => &i.package.id,
+            Self::Enable(id, _) | Self::Remove(id) => id,
+        }
+    }
+}
+
+// Both the CLI and the graphical review work on exactly the bytes that were
+// inspected. No path or package is reopened between consent and publication.
+pub(super) fn prepare(current: &Inventory, change: Change) -> Result<Snapshot> {
+    let mut inventory = current.clone();
+    let index = inventory.packages.iter().position(|i| i.package.id == change.id());
+    match change {
+        Change::Install(mut item) => {
+            if let Some(idx) = index {
+                let old = &inventory.packages[idx];
+                ensure!(
+                    item.package.revision > old.package.revision,
+                    "update must increase revision"
+                );
+                item.enabled = old.enabled;
+                inventory.packages[idx] = *item;
+            } else {
+                inventory.packages.push(*item);
+            }
+        }
+        Change::Enable(_, enabled) => {
+            inventory.packages[index.context("package not installed")?].enabled = enabled
+        }
+        Change::Remove(_) => {
+            inventory.packages.remove(index.context("package not installed")?);
+        }
+    }
+    inventory.packages.sort_by(|a, b| a.package.id.cmp(&b.package.id));
+    Snapshot::compile(inventory)
+}
+
+pub(super) fn publish(path: &Path, current: &Inventory, next: &Snapshot) -> Result<()> {
+    let bytes = serde_json::to_vec(&next.inventory)?;
+    ensure!(
+        bytes.len() as u64 <= INVENTORY_MAX,
+        "extension storage budget exceeded"
+    );
     let parent = path.parent().context("no extension directory")?;
     fs::create_dir_all(parent)?;
     let lock = fs::OpenOptions::new()
@@ -66,57 +150,10 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
         .write(true)
         .open(path.with_extension("lock"))?;
     lock.try_lock().context("another extension update is in progress")?;
-    let mut inventory = load(path)?;
-    let arg = args.get(1).context(usage)?;
-    let id = if op == "install" {
-        let flags = &args[2..];
-        ensure!(
-            flags.iter().all(|f| f == "--allow-edit" || f == "--allow-language"),
-            "{usage}"
-        );
-        let package: Package = serde_json::from_slice(&read(Path::new(arg), PACKAGE_MAX)?)?;
-        let id = package.id.clone();
-        let mut installed = Installed {
-            package,
-            enabled: true,
-            allow_edit: flags.iter().any(|f| f == "--allow-edit"),
-            allow_language: flags.iter().any(|f| f == "--allow-language"),
-        };
-        if let Some(old) = inventory.packages.iter_mut().find(|i| i.package.id == id) {
-            ensure!(
-                installed.package.revision > old.package.revision,
-                "update must increase revision"
-            );
-            installed.enabled = old.enabled;
-            *old = installed;
-        } else {
-            inventory.packages.push(installed);
-        }
-        id
-    } else {
-        ensure!(args.len() == 2, "{usage}");
-        let id = arg.to_str().context("expected package id")?;
-        let index = inventory
-            .packages
-            .iter()
-            .position(|i| i.package.id == id)
-            .context("package not installed")?;
-        match op {
-            "enable" | "disable" => inventory.packages[index].enabled = op == "enable",
-            "remove" => {
-                inventory.packages.remove(index);
-            }
-            _ => anyhow::bail!("{usage}"),
-        }
-        id.to_owned()
-    };
-    inventory.packages.sort_by(|a, b| a.package.id.cmp(&b.package.id));
-    let snapshot = Snapshot::compile(inventory)?;
-    let bytes = serde_json::to_vec(&snapshot.inventory)?;
     ensure!(
-        bytes.len() as u64 <= INVENTORY_MAX,
-        "extension storage budget exceeded"
+        serde_json::to_vec(&load(path)?)? == serde_json::to_vec(current)?,
+        "inventory changed; reopen the extension manager"
     );
     mondrian_storage::write_durable_file_atomically(path, &bytes)?;
-    Ok(format!("{op} {id}"))
+    Ok(())
 }

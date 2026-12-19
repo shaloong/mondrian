@@ -3,6 +3,8 @@ mod dialog;
 mod dock;
 pub(super) use dock::DockViews;
 mod language;
+mod manager;
+pub(super) use manager::Manager;
 mod manifest;
 mod plan;
 mod storage;
@@ -91,6 +93,9 @@ fn current() -> Option<Rc<Snapshot>> {
 }
 
 fn activate(next: Snapshot) -> Result<()> {
+    activate_shared(Rc::new(next))
+}
+fn activate_shared(next: Rc<Snapshot>) -> Result<()> {
     if let Some(old) = current() {
         // Existing widgets retain Fluent bundles. Never mix language generations.
         ensure!(
@@ -102,7 +107,7 @@ fn activate(next: Snapshot) -> Result<()> {
             "UI language resources changed. Restart Mondrian to apply the new inventory"
         );
     }
-    ACTIVE.with(|slot| slot.replace(Some(Rc::new(next))));
+    ACTIVE.with(|slot| slot.replace(Some(next)));
     Ok(())
 }
 
@@ -199,6 +204,18 @@ pub(super) fn append(items: &mut Vec<MenuItem>, slot: Slot, state: &AppState, lo
             items.push(MenuItem::submenu(p.id.clone(), rows));
         }
     }
+}
+
+pub(super) fn manager_item() -> MenuItem {
+    MenuItem::new(
+        "Manage Extensions",
+        Action::Custom {
+            namespace: NAMESPACE.into(),
+            name: "manager".into(),
+            payload: serde_json::Value::Null,
+        },
+    )
+    .with_message_id("extension-manager")
 }
 
 pub(super) fn reload_item() -> Option<MenuItem> {
