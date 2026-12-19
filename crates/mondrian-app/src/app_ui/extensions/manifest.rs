@@ -1,5 +1,6 @@
 //! Data-only workbench packages. No script, DLL, resource path or raw Action payload.
 use super::language::{Language, Tag};
+use super::plan::{Plan, Plans};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,6 +34,7 @@ struct Dependency {
 #[serde(untagged, deny_unknown_fields)]
 pub(super) enum Step {
     Builtin(String),
+    Call { command: String },
     Seek { offset_frames: i32 },
 }
 
@@ -120,64 +122,12 @@ pub(super) fn valid_text(s: &str, max: usize) -> bool {
         })
 }
 
-// This is a public allowlist, never a lookup of arbitrary internal command names.
-// Only view operations may precede a terminal command. An invocation cannot
-// leave half a series of authoring edits behind.
-fn validate_steps(command: &Command, allow_edit: bool, builtins: &super::Builtins) -> Result<()> {
-    ensure!((1..=8).contains(&command.steps.len()), "expected 1–8 steps");
-    for (i, step) in command.steps.iter().enumerate() {
-        let id = match step {
-            Step::Builtin(id) => id,
-            Step::Seek { offset_frames } => {
-                ensure!(
-                    i + 1 == command.steps.len() && *offset_frames != 0,
-                    "frame offset must be nonzero and final"
-                );
-                continue;
-            }
-        };
-        let descriptor = builtins.get(id.as_str()).context("unknown command")?;
-        use mondrian_editor_state::Action;
-        if matches!(
-            descriptor.action(),
-            Action::FocusPanel(_) | Action::SwitchWorkspace(_)
-        ) {
-            continue;
-        }
-        ensure!(
-            i + 1 == command.steps.len(),
-            "only workspace and focus commands can precede the last step"
-        );
-        match id.as_str() {
-            "transport.shuttle_stop"
-            | "transport.shuttle_reverse"
-            | "transport.shuttle_forward"
-            | "transport.go_to_start"
-            | "transport.go_to_end"
-            | "transport.step_back"
-            | "transport.step_forward"
-            | "edit.select_all"
-            | "edit.deselect_all" => {}
-            "timeline.split_at_playhead"
-            | "timeline.mark_in"
-            | "timeline.mark_out"
-            | "edit.duplicate"
-            | "edit.delete_selection"
-            | "edit.ripple_delete_selection" => {
-                ensure!(allow_edit, "{id} requires explicit --allow-edit")
-            }
-            _ => anyhow::bail!("unavailable extension command {id}"),
-        }
-    }
-    Ok(())
-}
-
 impl Package {
     fn has_key(&self, name: &str) -> bool {
         self.commands.iter().any(|c| c.id == name) || self.windows.iter().any(|w| w.id == name)
     }
 
-    fn validate(&self, owner: &Installed, builtins: &super::Builtins) -> Result<()> {
+    fn validate(&self, owner: &Installed) -> Result<()> {
         ensure!(
             self.api == 1 && self.revision > 0,
             "unsupported api or revision"
@@ -200,8 +150,10 @@ impl Package {
             "empty package"
         );
         ensure!(
-            owner.allow_language || self.languages.is_empty(),
-            "UI language requires explicit --allow-language"
+            owner.allow_language
+                || (self.languages.is_empty()
+                    && self.translations.iter().all(|t| t.target == self.id)),
+            "UI languages and third-party translations require explicit --allow-language"
         );
         let mut keys = BTreeSet::new();
         for (id, title, menus) in self
@@ -218,10 +170,6 @@ impl Package {
                 menus.iter().collect::<BTreeSet<_>>().len() == menus.len(),
                 "duplicate menu on {id}"
             );
-        }
-        for c in &self.commands {
-            validate_steps(c, owner.allow_edit, builtins)
-                .with_context(|| format!("invalid command {}", c.id))?;
         }
         for w in &self.windows {
             ensure!(
@@ -243,12 +191,21 @@ pub(super) type Labels = BTreeMap<String, BTreeMap<String, String>>;
 impl Inventory {
     // Validate even disabled packages, but only active dependencies must be enabled.
     // Removal and upgrades cannot silently strand an installed translation provider.
-    pub fn validate(&self, builtins: &super::Builtins) -> Result<Labels> {
+    pub fn validate(&self, builtins: &super::Builtins) -> Result<(Labels, Plans)> {
+        let mut plans = Plans::new();
         ensure!(self.packages.len() <= 128, "too many installed packages");
         let mut all = BTreeMap::new();
         for item in &self.packages {
             let p = &item.package;
-            p.validate(item, builtins).with_context(|| format!("package {}", p.id))?;
+            p.validate(item).with_context(|| format!("package {}", p.id))?;
+            for command in &p.commands {
+                let key = format!("{}#{}", p.id, command.id);
+                let plan = Plan::compile(p, command, item.allow_edit, builtins)
+                    .with_context(|| format!("invalid command {key}"))?;
+                if item.enabled {
+                    plans.insert(key, plan);
+                }
+            }
             ensure!(
                 all.insert(&p.id, item).is_none(),
                 "duplicate package {}",
@@ -323,6 +280,6 @@ impl Inventory {
             }
             ensure!(ready.len() > before, "cyclic extension dependencies");
         }
-        Ok(labels)
+        Ok((labels, plans))
     }
 }

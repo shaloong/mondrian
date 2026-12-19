@@ -2,12 +2,12 @@
 mod dialog;
 mod language;
 mod manifest;
+mod plan;
 mod storage;
 #[cfg(test)]
 mod tests;
 
 use super::{
-    action_availability::{app_state_action_enabled, has_timeline_selection},
     commands::{default_commands, AppUiCommandDescriptor},
     localization::{AppUiLocale, Localizer},
 };
@@ -23,7 +23,8 @@ use uuid::Uuid;
 pub(super) use dialog::ToolDialog;
 pub use language::Tag;
 pub(super) use manifest::Slot;
-use manifest::{Command, Inventory, Labels, When};
+use manifest::{Inventory, Labels};
+use plan::{available, steps, Plans};
 
 const NAMESPACE: &str = "mondrian.extension.v1";
 const LABEL_PREFIX: &str = "extension:";
@@ -34,14 +35,14 @@ struct Snapshot {
     token: Uuid,
     inventory: Inventory,
     labels: Labels,
-    builtins: Builtins,
+    plans: Plans,
     catalogs: language::Catalogs,
 }
 
 impl Snapshot {
     fn compile(inventory: Inventory) -> Result<Self> {
         let builtins = default_commands().into_iter().map(|c| (c.id, c)).collect();
-        let labels = inventory.validate(&builtins)?;
+        let (labels, plans) = inventory.validate(&builtins)?;
         let mut catalogs = language::Catalogs::new();
         for item in &inventory.packages {
             for language in &item.package.languages {
@@ -59,7 +60,7 @@ impl Snapshot {
             inventory,
             labels,
             catalogs,
-            builtins,
+            plans,
         })
     }
 
@@ -162,37 +163,14 @@ impl Snapshot {
     }
 }
 
-fn steps(snapshot: &Snapshot, command: &Command, state: &AppState) -> Option<Vec<Action>> {
-    match command.when {
-        When::Sequence if state.active_sequence_id().is_none() => return None,
-        When::Selection if !has_timeline_selection(state) => return None,
-        _ => {}
-    }
-    command
-        .steps
-        .iter()
-        .map(|step| {
-            let action = match step {
-                manifest::Step::Builtin(id) => snapshot.builtins.get(id.as_str())?.action(),
-                manifest::Step::Seek { offset_frames } => {
-                    let seq = state.active_sequence()?;
-                    let target =
-                        state.current_frame().checked_add(i64::from(*offset_frames))?.max(0);
-                    Action::Seek(mondrian_core::FramePosition::new(target, seq.time_base()))
-                }
-            };
-            app_state_action_enabled(&action, state).then_some(action)
-        })
-        .collect()
-}
-
 pub(super) fn append(items: &mut Vec<MenuItem>, slot: Slot, state: &AppState, locale: AppUiLocale) {
     let Some(snapshot) = current() else { return };
     for owner in snapshot.inventory.packages.iter().filter(|i| i.enabled) {
         let p = &owner.package;
         let mut rows = Vec::new();
-        let mut add = |id: &str, title: &str, enabled: bool| {
+        let mut add = |id: &str, title: &str, window: bool| {
             let key = format!("{}#{id}", p.id);
+            let enabled = window || available(&snapshot, &key, state);
             let item = MenuItem::new(
                 snapshot.label(locale, &key, title),
                 snapshot.action(state, key.clone(), None),
@@ -201,7 +179,7 @@ pub(super) fn append(items: &mut Vec<MenuItem>, slot: Slot, state: &AppState, lo
             rows.push(if enabled { item } else { item.disabled() });
         };
         for c in p.commands.iter().filter(|c| c.menus.contains(&slot)) {
-            add(&c.id, &c.title, steps(&snapshot, c, state).is_some());
+            add(&c.id, &c.title, false);
         }
         for w in p.windows.iter().filter(|w| w.menus.contains(&slot)) {
             add(&w.id, &w.title, true);
@@ -271,9 +249,11 @@ pub(super) fn resolve(
         .find(|i| i.enabled && i.package.id == owner)
         .context("inactive package")?
         .package;
-    if let Some(c) = p.commands.iter().find(|c| c.id == id) {
+    if snapshot.plans.contains_key(&call.key) {
         return Ok(Some(Request::Run(
-            steps(&snapshot, c, state).context("command no longer available")?,
+            steps(&snapshot, &call.key, state)
+                .and_then(|actions| actions.collect())
+                .context("command no longer available")?,
         )));
     }
     ensure!(dialog.is_none(), "nested extension dialog");
@@ -287,10 +267,11 @@ pub(super) fn resolve(
             let command =
                 p.commands.iter().find(|c| &c.id == key).expect("validated local reference");
             let full = format!("{owner}#{key}");
+            let enabled = available(&snapshot, &full, state);
             (
                 snapshot.label(locale, &full, &command.title),
                 snapshot.action(state, full, Some(ticket)),
-                steps(&snapshot, command, state).is_some(),
+                enabled,
             )
         })
         .collect();

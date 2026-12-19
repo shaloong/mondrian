@@ -1,3 +1,4 @@
+use super::plan::Operation;
 use super::*;
 use crate::app_ui::{
     action_queue::PendingUiActions, host::AppUiHost, localization::AppUiLocalePreference,
@@ -31,10 +32,10 @@ fn snapshot(path: &Path) -> Snapshot {
 fn inventory_is_atomic_and_stable_across_updates_and_disable() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store");
-    assert!(install(&path, TRANSLATOR, &[]).is_err());
+    assert!(install(&path, TRANSLATOR, &["--allow-language"]).is_err());
     assert!(!path.exists());
     install(&path, TOOLS, &[]).unwrap();
-    install(&path, TRANSLATOR, &[]).unwrap();
+    install(&path, TRANSLATOR, &["--allow-language"]).unwrap();
     let before = std::fs::read(&path).unwrap();
     let run = |op: &str, id: &str| storage::manage(&path, &[op.into(), id.into()]);
     assert!(run("disable", "studio.review-tools").is_err());
@@ -102,7 +103,8 @@ fn language_packs_use_stable_preferences_and_scoped_translations() {
     assert!(install(&path, &invalid, &["--allow-language"]).is_err());
     install(&path, FRENCH, &["--allow-language"]).unwrap();
     install(&path, TOOLS, &[]).unwrap();
-    install(&path, TRANSLATOR, &[]).unwrap();
+    assert!(install(&path, TRANSLATOR, &[]).is_err());
+    install(&path, TRANSLATOR, &["--allow-language"]).unwrap();
     activate(snapshot(&path)).unwrap();
     let tag = Tag::try_from("fr-FR".to_owned()).unwrap();
     let preference = AppUiLocalePreference::Pack(tag);
@@ -120,7 +122,7 @@ fn language_packs_use_stable_preferences_and_scoped_translations() {
     assert_eq!(menu_label(AppUiLocale::ZhCn, id).unwrap(), "审片工具");
     assert_eq!(menu_label(AppUiLocale::EnUs, id).unwrap(), "Review tools");
     let conflict = TRANSLATOR.replace("studio.review-fr", "studio.other");
-    assert!(install(&path, &conflict, &[]).is_err());
+    assert!(install(&path, &conflict, &["--allow-language"]).is_err());
     storage::manage(&path, &["disable".into(), "studio.review-fr".into()]).unwrap();
     activate(snapshot(&path)).unwrap();
     assert_eq!(menu_label(locale, id).unwrap(), "Review tools");
@@ -283,4 +285,53 @@ fn approved_edit_uses_the_existing_authoring_session_and_one_undo() {
     assert_eq!(clips.len(), 1);
     assert_eq!(clips[0].id, selected.clip_id);
     ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+fn local_recipes_inherit_conditions_and_cannot_hide_edits_or_cycles() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let mut package = json!({
+        "id":"studio.recipes","api":1,"revision":1,
+        "commands":[
+            {"id":"review","title":"Review","steps":[{"command":"setup"},{"offset_frames":1}],"menus":["view"]},
+            {"id":"setup","title":"Setup","steps":["workspace.color","panel.viewer"],"when":"selection"}
+        ]
+    });
+    install(&path, &package.to_string(), &[]).unwrap();
+    let snapshot = snapshot(&path);
+    let plan = &snapshot.plans["studio.recipes#review"];
+    assert!(plan.selection);
+    assert!(
+        matches!(plan.operations.as_slice(),[Operation::Builtin(a),Operation::Builtin(b),Operation::Seek(1)] if a.id == "workspace.color" && b.id == "panel.viewer")
+    );
+    assert!(!available(
+        &snapshot,
+        "studio.recipes#review",
+        &AppState::new()
+    ));
+    package["revision"] = json!(2);
+    let previous = std::fs::read(&path).unwrap();
+    for invalid in [
+        json!([{"command":"review"}]),
+        json!([{"command":"other.missing#cmd"}]),
+        json!(["edit.delete_selection"]),
+        json!([
+            "panel.viewer",
+            "panel.viewer",
+            "panel.viewer",
+            "panel.viewer",
+            "panel.viewer",
+            "panel.viewer",
+            "panel.viewer"
+        ]),
+    ] {
+        package["commands"][1]["steps"] = invalid;
+        assert!(install(&path, &package.to_string(), &["--allow-edit"]).is_err());
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), previous);
+    package["commands"][0]["steps"] = json!([{"command":"setup"}]);
+    package["commands"][1]["steps"] = json!(["edit.delete_selection"]);
+    assert!(install(&path, &package.to_string(), &["--allow-language"]).is_err());
+    install(&path, &package.to_string(), &["--allow-edit"]).unwrap();
 }

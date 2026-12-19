@@ -32,11 +32,12 @@ fn extension_inventory_survives_restart_and_fails_closed_on_missing_dependencies
         include_bytes!("../../../docs/extensions/examples/review-fr.json"),
     )
     .unwrap();
-    run(&["install", "labels.json"], false);
+    run(&["install", "labels.json", "--allow-language"], false);
     run(&["install", "fr.json"], false);
     run(&["install", "fr.json", "--allow-language"], true);
     run(&["install", "review.json"], true);
-    run(&["install", "labels.json"], true);
+    run(&["install", "labels.json"], false);
+    run(&["install", "labels.json", "--allow-language"], true);
     let listed = run(&["list"], true);
     assert_eq!(listed.lines().count(), 3);
     std::fs::remove_file(root.join("review.json")).unwrap();
