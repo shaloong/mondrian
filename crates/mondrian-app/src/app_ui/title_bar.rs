@@ -9,7 +9,7 @@ use mondrian_editor_state::state::WorkspacePreset;
 use mondrian_ui_core::types::*;
 use mondrian_ui_core::widget::{EventContext, PaintContext};
 use mondrian_ui_core::{EventResult, UiEvent, Widget};
-use mondrian_ui_widgets::RasterImage;
+use mondrian_ui_widgets::{elide_text_to_width, RasterImage};
 
 use crate::app::ui_actions::app_shell_window_drag_action;
 use crate::app_ui::menu_bar::{MenuBar, MENU_BAR_HEIGHT};
@@ -274,29 +274,6 @@ impl Widget for TitleBar {
     fn child_mut(&mut self, index: usize) -> Option<&mut dyn Widget> {
         (index == 0).then_some(&mut self.menu_bar as &mut dyn Widget)
     }
-}
-
-fn elide_text_to_width(text: &str, font_size: f32, max_width: f32) -> String {
-    if text.is_empty() || max_width <= 0.0 {
-        return String::new();
-    }
-    if estimate_text_width(text, font_size) <= max_width {
-        return text.to_owned();
-    }
-    let suffix = "...";
-    if estimate_text_width(suffix, font_size) > max_width {
-        return String::new();
-    }
-    let mut out = String::new();
-    for ch in text.chars() {
-        out.push(ch);
-        let candidate = format!("{out}{suffix}");
-        if estimate_text_width(&candidate, font_size) > max_width {
-            out.pop();
-            break;
-        }
-    }
-    format!("{out}{suffix}")
 }
 
 impl TitleBar {

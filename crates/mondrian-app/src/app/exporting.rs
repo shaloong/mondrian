@@ -308,6 +308,13 @@ impl AppState {
         self.render_queue.list_jobs()
     }
 
+    /// Sample status-bar progress independently of retained export history.
+    pub(crate) fn unfinished_export_progress(
+        &self,
+    ) -> Option<mondrian_export::queue::UnfinishedExportProgress> {
+        self.render_queue.unfinished_progress()
+    }
+
     /// Request cancellation without exposing queue internals to UI actions.
     pub fn cancel_export_job(&self, job_id: JobId) -> ExportCancelOutcome {
         let outcome = self.render_queue.cancel(job_id);

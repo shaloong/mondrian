@@ -99,21 +99,18 @@ pub struct Rect {
     pub height: f32,
 }
 
-/// Estimate rendered text width for a single-line string at a given font size.
-///
-/// CJK / wide characters (> U+2E80) are ~1.0 × font_size wide;
-/// Latin, digits, and punctuation are ~0.55 × font_size wide.
-/// This is an approximation — use `TextRenderer::measure_text` for exact values.
+/// Additive layout estimate for a single scalar, independent of shaping.
+pub fn estimate_char_width(ch: char, font_size: f32) -> f32 {
+    if ch >= '\u{2E80}' {
+        font_size
+    } else {
+        font_size * 0.55
+    }
+}
+
+/// Estimate single-line width. Use the text renderer when exact shaping matters.
 pub fn estimate_text_width(text: &str, font_size: f32) -> f32 {
-    text.chars()
-        .map(|ch| {
-            if ch >= '\u{2E80}' {
-                font_size
-            } else {
-                font_size * 0.55
-            }
-        })
-        .sum()
+    text.chars().map(|ch| estimate_char_width(ch, font_size)).sum()
 }
 
 /// Center `text` horizontally within `rect` at `font_size`, returning the x coordinate

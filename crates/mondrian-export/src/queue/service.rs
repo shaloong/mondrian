@@ -433,6 +433,17 @@ impl std::fmt::Display for ExportFailure {
     }
 }
 
+/// First nonterminal job in queue order and the total number still unfinished.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnfinishedExportProgress {
+    /// Status of the first unfinished job.
+    pub status: JobStatus,
+    /// Progress detail sampled with the status under the same queue lock.
+    pub detail: ExportProgressDetail,
+    /// Includes pending and cancelling jobs.
+    pub count: usize,
+}
+
 /// Observable lifecycle state for one admitted export job.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -1593,6 +1604,22 @@ impl RenderQueue {
         self.inner.mark_diagnostics_changed_locked(&state);
         drop(state);
         Err(error)
+    }
+
+    /// Read current progress without cloning paths, presets or terminal evidence.
+    pub fn unfinished_progress(&self) -> Option<UnfinishedExportProgress> {
+        let state = self.inner.state.lock();
+        let mut jobs = state
+            .jobs
+            .iter()
+            .map(|entry| &entry.snapshot)
+            .filter(|job| !job.status.is_terminal());
+        let first = jobs.next()?;
+        Some(UnfinishedExportProgress {
+            status: first.status.clone(),
+            detail: first.progress.detail,
+            count: 1 + jobs.count(),
+        })
     }
 
     /// Return lightweight snapshots without cloning any timeline or media payload.
