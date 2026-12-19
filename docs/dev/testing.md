@@ -41,6 +41,13 @@ cargo test -p mondrian-app app_ui
 
 Ignored performance smoke tests write JSONL output when their env vars are set.
 
+Run `python3 scripts/arch_metrics.py --json` from a Git checkout to inspect
+direct normal workspace dependencies across targets. A forbidden dependency
+returns a nonzero status. Renderer preparation may read an immutable Timeline
+revision. Review the boundary with frame evaluation separately. File sizes,
+literal shader includes and Rust text matches include tests and only guide
+inspection. They cannot measure test coverage or prove a shader is unused.
+
 ## Frozen plugin host lab
 
 `scripts/validation/invoke-plugin-host-lab.ps1` executes explicit frozen libtest
