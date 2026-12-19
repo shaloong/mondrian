@@ -474,6 +474,11 @@ unchanged because they cross the duplicated aggregate boundary.
 
 ### Mixer and routing
 
+[ADR 0018](../adr/0018-preserve-live-audio-state-at-the-processing-frontier.md)
+defines when an admitted live fader change takes effect. Already generated PCM
+retains the old mix. The next processing block uses the new plan without
+replaying the queued interval through a stateful processor.
+
 The Sequence `AudioProgram` owns:
 
 - one `AudioTrackChannel` per audio Track, keyed by the Track ID;
