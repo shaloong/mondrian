@@ -60,7 +60,10 @@ widget. A frame carries pixels and bounded viewport rectangles in DOM order.
 The mounted surface maps each index back to a host command and exposes native
 buttons for keyboard focus and accessibility. Only the focus indicator is drawn
 over the texture. Pointer activation still uses browser hit testing and returns
-a local key. Both paths revalidate through the dock. A window owns up to
+a local key. Both paths bind to the live button and revalidate through the dock.
+An observed browser exit takes priority over a queued response. An expired
+request is rejected before consuming its result. Recovery is explicit, with
+fresh controls in the same dock and no command replay. A window owns up to
 two supervised browsers, including retiring ones. Each has one outstanding request.
 New bitmaps replace dynamic sRGB textures outside the static atlas. Unmount drops
 the session asynchronously. Window teardown gives supervisors one bounded grace
