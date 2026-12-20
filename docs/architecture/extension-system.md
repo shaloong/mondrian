@@ -59,7 +59,13 @@ The [Web dock](../../crates/mondrian-app/src/app_ui/extensions/web) currently su
 a static HTML/CSS subset. Package validation excludes stylesheet imports, quoted
 resources, escapes and unlisted functions before rendering. The host builds the DOM from approved elements, projects
 selection fields and localized commands, and resolves clicks against the mounted
-widget. A frame carries pixels and bounded viewport rectangles in DOM order.
+widget. One browser owns one document for the lifetime of a panel activation.
+MWP3 carries markup only on the first render. Later requests replace the values,
+language and theme on the same elements. Changing command identity requires a
+new activation. The transport owns first-send state even when a resize makes
+the first bitmap stale before presentation. GTK reads a WebKit page snapshot
+after layout, since the offscreen window can still display a previous frame.
+A frame carries pixels and bounded viewport rectangles in DOM order.
 The mounted surface maps each index back to a host command and exposes native
 buttons for keyboard focus and accessibility. Only the focus indicator is drawn
 over the texture. Pointer activation still uses browser hit testing and returns

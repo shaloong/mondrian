@@ -113,14 +113,15 @@ mondrian --extension install docs/extensions/examples/web-shots.json --allow-sel
 面板运行时由宿主部署，扩展不能指定路径。缺少运行时只影响对应面板。
 
 - macOS 使用系统 WebKit。[应用打包脚本](../../scripts/package-macos-app.sh)会编译并签名独立的 `mondrian-web-worker`。
-  本地开发请从仓库根目录执行以下命令，将输出放在编辑器旁（示例使用 debug 构建）。
+  本地开发时更新协议后需从仓库根目录重新构建辅助程序，将输出放在编辑器旁（示例使用 debug 构建）。
 
   ```sh
   xcrun swiftc -O crates/mondrian-app/src/app_ui/extensions/web/panel.swift -o "${CARGO_TARGET_DIR:-target}/debug/mondrian-web-worker"
   ```
 
 - Windows 在编辑器旁的 `mondrian-web/` 放置含 `electron.exe` 的可信完整 Electron 发行版（验证版本 45.8.2）。
-- Ubuntu 使用系统 `/usr/bin/python3`、PyGObject、GTK 3 和 WebKit2 4.1，需要图形会话和可用的 WebKit 沙箱。
+- Ubuntu 使用系统 `/usr/bin/python3`、PyGObject、GTK 3、WebKit2 4.1 和 Cairo 桥接组件。
+  安装 `python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-webkit2-4.1`，需要图形会话和可用的 WebKit 沙箱。
 
 **面板声明**
 
