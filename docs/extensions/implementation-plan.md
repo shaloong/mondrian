@@ -54,7 +54,7 @@ Windows 另实测空项目、管理器与停靠入口。其他平台的桌面操
 [计算命令](examples/wasm-scale.json)须独立授予计算、读取与编辑权限。窗口持有后台任务，关闭时取消，
 回到 UI 线程后复核请求身份并强制显示差异。只从编辑器同目录启动 Worker。
 
-Windows、Ubuntu、macOS 各通过 507 项定向回归（6 项默认忽略）。
+Windows、Ubuntu、macOS 各通过 511 项定向回归（6 项默认忽略）。
 另通过其中三个默认忽略的用例，覆盖工作台调度、取消、重载、单次确认、Rust Worker 双片段事务和
 [Wasmtime 对照](../../scripts/probe_extension_wasm.py) 单片段往返。后者需要 `wasmtime==51.0.0`，
 可用 `MONDRIAN_TEST_PYTHON` 指定解释器。Mac 对照使用 Pulley。用以下命令构建后，
@@ -63,8 +63,16 @@ Windows、Ubuntu、macOS 各通过 507 项定向回归（6 项默认忽略）。
 ```sh
 cargo build --locked -p mondrian-extension-runtime --bin mondrian-extension-worker
 cargo test --locked -p mondrian-extension-runtime --test worker
+cargo test --locked -p mondrian-app --test plugin_worker_contract
 cargo test --locked -p mondrian-app --lib app_ui::extensions::tests::authoring:: -- --ignored
 ```
+
+三端本机 validation 构建通过 Worker 缺失、错位、协议识别与 `--verify-runtime` 校验。
+Windows、Ubuntu 使用临时部署目录，macOS 用项目 FFmpeg 8.1.2 打包并检查本机签名。
+未验证发布归档、安装器或公证。用 `python scripts/probe_extension_wasm.py --worker <绝对路径>`
+测量固定示例的新进程往返，每档 21 次并逐次校验输出。2 / 32 行中位数分别为
+Windows 17.88 / 17.50、Ubuntu 0.88 / 0.86、macOS 1.60 / 1.60 ms。
+包含进程启动和管道，不含工作台调度。该模式用于交互批处理，不能据此推断实时处理性能。
 
 在承诺 SDK 兼容面之前，对真实 Web 环境和 Rust 候选容器做最小验证。使用同一组文件、
 网络、子进程/伴随应用和跨扩展访问场景，分别证明已有授权可执行、拒绝/越界无法绕过。

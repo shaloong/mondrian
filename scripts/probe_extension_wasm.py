@@ -1,4 +1,4 @@
-"""Development-only Wasmtime probe. Requires wasmtime==51.0.0. No user packages."""
+"""Fixed Wasm checks. Only the reference engine mode requires wasmtime==51.0.0."""
 import json
 import subprocess
 import sys
@@ -88,8 +88,38 @@ def run(author):
                           compile_and_instantiate_ms=round(cold * 1000, 2))))
 
 
+def measure_worker(binary):
+    """Time fresh processes including pipes and verify every reply before reporting."""
+    from pathlib import Path
+    from statistics import median
+    from struct import pack
+
+    worker = Path(binary).resolve(strict=True)
+    example = Path(__file__).resolve().parents[1] / "docs/extensions/examples/wasm-scale.json"
+    transform = json.loads(example.read_text(encoding="utf-8"))["commands"][0]["steps"][0]["wasm"]
+    require(transform["fields"] == ["scale"], "unexpected example shape")
+    for rows in (2, 32):
+        values = range(1, 2 * rows + 1)
+        fmt = f"<{len(values)}f"
+        frame = (b"MXW1" + bytes([2, len(values)]) + pack(fmt, *values)
+                 + bytes(transform["module"]))
+        expected = pack(fmt, *(n / 2 for n in values))
+        timings = []
+        for _ in range(21):
+            start = perf_counter()
+            reply = subprocess.run([worker], input=frame, capture_output=True, timeout=10,
+                                   env={}, check=True)
+            timings.append((perf_counter() - start) * 1000)
+            require(reply.stdout == expected, "unexpected transform result")
+        print(json.dumps(dict(rows=rows, processes=len(timings),
+                              median_ms=round(median(timings), 2),
+                              p95_ms=round(sorted(timings)[-2], 2))))
+
+
 if __name__ == "__main__":
-    if sys.argv[1:] in (["--fixture"], ["--fixture", "--author"]):
+    if len(sys.argv) == 3 and sys.argv[1] == "--worker":
+        measure_worker(sys.argv[2])
+    elif sys.argv[1:] in (["--fixture"], ["--fixture", "--author"]):
         run("--author" in sys.argv)
     else:
         require(sys.argv[1:] in ([], ["--author"]), "unexpected arguments")
