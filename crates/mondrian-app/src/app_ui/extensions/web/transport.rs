@@ -99,14 +99,19 @@ fn launch(profile: &std::path::Path) -> Result<Child> {
         c.args(["-I", "-B", "-c", include_str!("webkit.py")]);
         c
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let worker = crate::app::extension_worker_path()?.with_file_name("mondrian-web-worker");
+        ensure!(
+            worker.is_file(),
+            "missing mondrian-web-worker beside the editor"
+        );
+        Command::new(worker)
+    };
+    #[cfg(windows)]
     let mut cmd = {
         let base = crate::app::extension_worker_path()?.with_file_name("mondrian-web");
-        let engine = if cfg!(windows) {
-            base.join("electron.exe")
-        } else {
-            base.join("Electron.app/Contents/MacOS/Electron")
-        };
+        let engine = base.join("electron.exe");
         ensure!(engine.is_file(), "missing optional mondrian-web browser");
         let script = profile.join("worker.cjs");
         std::fs::write(&script, include_str!("electron.cjs"))?;
@@ -325,5 +330,41 @@ mod tests {
         }
         let mut reply = &b"MWP2\0\0\0\0\0\0\0\0"[..];
         assert!(click.exchange(&mut Vec::new(), &mut reply, false).unwrap().data.is_empty());
+    }
+}
+
+#[test]
+#[ignore = "requires a deployed Web panel engine and desktop session"]
+fn browser_to_dock_keeps_the_last_device_pixel_at_odd_extents() {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let mut supervisors = Supervisors::default();
+    let worker = supervisors.start().unwrap().unwrap();
+    let data = serde_json::json!({
+        "locale":"en-US", "commands":[], "selection":"",
+        "html":"<div class='edge'></div>",
+        "css":"body{margin:0;min-height:100vh;background:red}.edge{position:fixed;bottom:0;right:0;width:1px;height:1px;background:lime}"
+    });
+    let size = [601, 271];
+    worker
+        .submit(Request::Render {
+            size,
+            document: super::source::document(&data.to_string(), 1.0),
+        })
+        .unwrap();
+    let reply = worker.replies.recv_timeout(Duration::from_secs(12));
+    drop(worker);
+    assert!(supervisors.drain());
+    let pixels = reply.unwrap().unwrap().data;
+    let row = size[0] as usize * 4;
+    let end = pixels.len();
+    assert_eq!(end, row * size[1] as usize);
+    assert_eq!(pixels[end - 4..], [0, 255, 0, 255]);
+    for offset in [end - 8, end - row - 4] {
+        let pixel = &pixels[offset..offset + 4];
+        // Browser transport is RGBA on GTK and BGRA on the other desktops.
+        #[cfg(target_os = "linux")]
+        assert_eq!(pixel, [255, 0, 0, 255]);
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(pixel, [0, 0, 255, 255]);
     }
 }

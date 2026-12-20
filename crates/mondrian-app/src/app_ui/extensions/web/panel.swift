@@ -1,0 +1,128 @@
+// One ephemeral offscreen page per supervised panel. Only the editor writes
+// requests. The document and executable script are assembled by the host.
+import AppKit
+import WebKit
+
+private struct Request: Decodable {
+    let size: [Int]?
+    let document: String?
+    let click: [[Double]]?
+}
+
+private final class Panel: NSObject, WKNavigationDelegate {
+    private let view: WKWebView
+
+    init(configuration: WKWebViewConfiguration) {
+        view = WKWebView(frame: .zero, configuration: configuration)
+        super.init()
+        view.navigationDelegate = self
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        exit(1)
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        let allowed = action.targetFrame?.isMainFrame == true
+            && action.request.url?.absoluteString == "about:blank"
+        decisionHandler(allowed ? .allow : .cancel)
+    }
+
+    // The parent allows one request at a time. Keep the main run loop free
+    // while idle so a WebContent exit is observable even with stdin open.
+    func receive() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let line = readLine() else { exit(0) }
+            guard let request = try? JSONDecoder().decode(Request.self, from: Data(line.utf8))
+            else { exit(1) }
+            DispatchQueue.main.async { self.perform(request) }
+        }
+    }
+
+    private func perform(_ request: Request) {
+        switch (request.size, request.document, request.click) {
+        case let (.some(size), .some(html), nil):
+            guard size.count == 2, size.allSatisfy({ (1...4096).contains($0) }),
+                  size[0] * size[1] <= 4_194_304 else { exit(1) }
+            view.setFrameSize(NSSize(width: size[0], height: size[1]))
+            view.loadHTMLString(html, baseURL: nil)
+        case let (nil, nil, .some(points)):
+            guard points.count == 2, points.allSatisfy({ $0.count == 2 }),
+                  let data = try? JSONEncoder().encode(points) else { exit(1) }
+            let argument = String(decoding: data, as: UTF8.self)
+            view.evaluateJavaScript("window.activate(\(argument))") { result, error in
+                guard let command = result as? String, error == nil else { exit(1) }
+                self.reply(Data(command.utf8))
+            }
+        default:
+            exit(1)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        // Hidden WebKit pages can suspend animation frames. The static DOM
+        // is built synchronously; querying button rectangles forces layout.
+        view.evaluateJavaScript("JSON.stringify(window.panelButtons())") { result, error in
+            guard let layout = result as? String, error == nil else { exit(1) }
+            self.capture(Data(layout.utf8))
+        }
+    }
+
+    private func capture(_ layout: Data) {
+        let width = Int(view.bounds.width)
+        let height = Int(view.bounds.height)
+        // WKSnapshotConfiguration takes points and rounds down. Round the
+        // capture rect outwards, leaving the CSS viewport untouched. Crop
+        // right and bottom padding instead of stretching odd-sized images.
+        let scale = NSScreen.main?.backingScaleFactor ?? 1
+        let paddedWidth = ceil(CGFloat(width) / scale) * scale
+        let paddedHeight = ceil(CGFloat(height) / scale) * scale
+        let options = WKSnapshotConfiguration()
+        options.rect = CGRect(x: 0, y: 0, width: paddedWidth, height: paddedHeight)
+        options.snapshotWidth = NSNumber(value: paddedWidth / scale)
+        view.takeSnapshot(with: options) { image, error in
+            guard error == nil,
+                  let cg = image?.cgImage(forProposedRect: nil, context: nil, hints: nil),
+                  cg.width == Int(paddedWidth), cg.height == Int(paddedHeight),
+                  let space = CGColorSpace(name: CGColorSpace.sRGB) else { exit(1) }
+            let format = CGBitmapInfo.byteOrder32Little.rawValue
+                | CGImageAlphaInfo.premultipliedFirst.rawValue
+            var pixels = Data(count: width * height * 4)
+            pixels.withUnsafeMutableBytes { bytes in
+                guard let context = CGContext(data: bytes.baseAddress, width: width, height: height,
+                    bitsPerComponent: 8, bytesPerRow: width * 4, space: space, bitmapInfo: format)
+                else { exit(1) }
+                context.draw(cg, in: CGRect(x: 0, y: CGFloat(height) - paddedHeight,
+                                            width: paddedWidth, height: paddedHeight))
+            }
+            self.reply(pixels, layout: layout)
+        }
+    }
+
+    private func reply(_ data: Data, layout: Data = Data()) {
+        let sizes = [UInt32(data.count).littleEndian, UInt32(layout.count).littleEndian]
+        let output = FileHandle.standardOutput
+        output.write(Data("MWP2".utf8))
+        sizes.withUnsafeBytes { output.write(Data($0)) }
+        output.write(layout)
+        output.write(data)
+        receive()
+    }
+}
+
+let app = NSApplication.shared
+app.setActivationPolicy(.prohibited)
+let configuration = WKWebViewConfiguration()
+configuration.websiteDataStore = .nonPersistent()
+let rules = #"[{"trigger":{"url-filter":".*"},"action":{"type":"block"}}]"#
+let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+guard let store = WKContentRuleListStore(url: directory) else { exit(1) }
+private var panel: Panel?
+store.compileContentRuleList(forIdentifier: "BlockResources", encodedContentRuleList: rules) { list, error in
+    guard let list, error == nil else { exit(1) }
+    configuration.userContentController.add(list)
+    panel = Panel(configuration: configuration)
+    panel?.receive()
+}
+app.run()

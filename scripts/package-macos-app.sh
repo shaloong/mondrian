@@ -40,6 +40,18 @@ for worker in "${workers[@]}"; do
   images+=("$executable_dir/$worker")
   cp "$(dirname "$binary")/$worker" "$executable_dir/$worker"
 done
+# Build the system WebKit helper for the editor's architecture. It goes
+# through the same dependency, signing and verification steps as the workers.
+web_worker="$executable_dir/mondrian-web-worker"
+web_source="$(dirname "$0")/../crates/mondrian-app/src/app_ui/extensions/web/panel.swift"
+web_slices=()
+for arch in $(lipo -archs "$binary"); do
+  xcrun swiftc -O -target "$arch-apple-macosx13.0" "$web_source" -o "$web_worker.$arch"
+  web_slices+=("$web_worker.$arch")
+done
+lipo -create "${web_slices[@]}" -output "$web_worker"
+rm -- "${web_slices[@]}"
+images+=("$web_worker")
 cp -L "$(command -v ffmpeg)" "$executable_dir/ffmpeg"
 cp -L "$(command -v ffprobe)" "$executable_dir/ffprobe"
 cat > "$app_dir/Contents/Info.plist" <<PLIST
