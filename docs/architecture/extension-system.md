@@ -18,7 +18,14 @@ grants. The [authoring broker](../../crates/mondrian-app/src/app_ui/extensions/b
 keeps invocation identity and parameter addresses on the host. Only the requested
 inputs leave the binding. A single-use reply must match the declared fields in
 order and preserve constant writes. Rechecking the active inventory, authoring
-session, revision, clip and playhead precedes one existing parameter transaction.
+session, revision, ordered clip IDs and playhead precedes one parameter transaction.
+The clip authoring layer prepares every target against the same sequence before
+opening a history candidate. It resolves local time separately for each clip.
+
+The [Rust worker](../../crates/mondrian-extension-runtime) runs one binary Wasm
+module per process. Its scalar protocol conveys no project IDs. The app uses
+this transport in integration tests only. The [Web fixture](../../scripts/extension_web)
+checks browser behavior outside the workbench. Neither path registers package code.
 Executable entries, arbitrary panel content, publisher verification and a general
 permission broker remain outside this API.
 

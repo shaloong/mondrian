@@ -45,21 +45,25 @@ Windows 另实测空项目、管理器与停靠入口。其他平台的桌面操
 
 ### E2：执行容器与权限技术验证
 
-[独立探针](../../scripts/probe_extension_wasm.py) 仅需测试环境安装 `wasmtime==51.0.0`，
-运行 `python scripts/probe_extension_wasm.py`。Windows 和 Ubuntu 默认路径、Apple Silicon Mac
-的 Pulley 解释执行路径通过了固定 Wasm 模块的选择条件、未链接导入、线性内存增长限制、
-燃料耗尽与实例内存隔离检查。Mac 系统 Python 默认路径曾被 SIGKILL，原因未确认。
-本轮 Windows、Ubuntu、macOS 各通过 281 项定向回归（4 项默认忽略），并用实际编辑器 CLI 验证了
-缺少授权时拒绝安装、完整授权后安装、禁用与移除。三端均额外运行并通过了默认忽略的固定模块跨进程创作测试。用装有上述依赖的 Python 运行，必要时把
-`MONDRIAN_TEST_PYTHON` 指向解释器路径。该测试平时忽略，需单独执行。
+[独立 Worker](../../crates/mondrian-extension-runtime) 每次启动处理一份二进制 Wasm。
+`MXW1` 帧包含行宽、标量数（各一字节）、小端 f32 数组和模块字节。
+`transform(i32, f32) -> f32` 只接收行内分量下标和值，结果按原顺序返回。不同片段
+共用一次调用中的模块状态。宿主进程保留目标和权限，模块无导入、启动函数、表或 WASI。
+模块上限 16 KiB、64 个有限标量、1 页线性内存、100000 燃料，宿主监督取消与 3 秒等待期限。
+这不限制编译器的全部资源消耗，也不提供 OS 沙箱。客户端是阻塞接口，只可在后台运行。
+产品清单仍拒绝可执行入口。
+
+Windows、Ubuntu、macOS 各通过 502 项定向回归（5 项默认忽略）。
+另通过其中两个默认忽略的用例，分别覆盖 Rust Worker 双片段事务和
+[Wasmtime 对照](../../scripts/probe_extension_wasm.py) 单片段往返。后者需要 `wasmtime==51.0.0`，
+可用 `MONDRIAN_TEST_PYTHON` 指定解释器。Mac 对照使用 Pulley。用以下命令构建后，
+将 `MONDRIAN_EXTENSION_WORKER` 设为所生成 Worker 的绝对路径。
 
 ```sh
-cargo test --locked -p mondrian-app --lib wasm_selection_to_authoring_roundtrip -- --ignored
+cargo build --locked -p mondrian-extension-runtime --bin mondrian-extension-worker
+cargo test --locked -p mondrian-extension-runtime --test worker
+cargo test --locked -p mondrian-app --lib app_ui::extensions::tests::authoring:: -- --ignored
 ```
-
-Rust 发出版本化选择值，子进程仅向固定客体传递缩放和不透明度三个标量，返回建议值后
-宿主校验并走编辑、撤销和重做。测试用 Python 驱动器受信任，不随产品分发。
-任意模块编译限制、OS 隔离、通用权限代理和 GUI 安全性仍未验证。
 
 在承诺 SDK 兼容面之前，对真实 Web 环境和 Rust 候选容器做最小验证。使用同一组文件、
 网络、子进程/伴随应用和跨扩展访问场景，分别证明已有授权可执行、拒绝/越界无法绕过。
@@ -70,10 +74,10 @@ Rust 原生 Worker 与 WASM 的适配范围分别记录；不把任意 Rust crat
 
 ### E3：公共创作接口、命令与 SDK
 
-声明式命令支持单片段绝对和相对批写。选择授权与编辑授权分开验证，
+声明式命令支持单片段或显式多选的绝对和相对批写。选择授权与编辑授权分开验证，
 [回归](../../crates/mondrian-app/src/app_ui/extensions/authoring_tests.rs) 覆盖部分授权、过期结果、
 越界字段、面板命令与撤销。快照和建议的跨进程格式仅用于实验。
-后续公开跨片段查询与编辑操作，宿主负责认证调用者、协议转换、授权、
+后续补齐跨片段预览与通用查询，宿主负责认证调用者、协议转换、授权、
 取消与终态。命令菜单、快捷键、扩展和 AI 继续复用领域操作。异步操作捕获并检查
 Authoring Session 与作者版本；批量编辑形成一个事务，不让外部请求直接提交内部状态。
 
@@ -83,7 +87,14 @@ Authoring Session 与作者版本；批量编辑形成一个事务，不让外�
 
 ### E4：真实 Web 面板与工作台贡献
 
-接入 HTML/CSS/DOM 面板，宿主提供停靠、焦点、主题令牌、语言上下文、资源及事件桥接。
+[独立验证页](../../scripts/extension_web/panel.html) 使用真实 HTML、CSS 和 DOM。
+运行 `python scripts/extension_web/verify.py`，Windows 以 `MONDRIAN_TEST_CHROMIUM`
+指定独立 Chromium Headless Shell，Ubuntu 使用 Firefox，macOS 使用 Xcode 命令行工具与
+非持久 WKWebView。三端通过宽窄布局、父文档与存储隔离、CSP 拒绝 data URL fetch、
+未知命令拒绝、一次有效点击和重复消息拒绝。固定样例通过本机回环服务返回断言，
+不加载外部包，不调用编辑器。尚未验证任意页面导航、外网隔离或真实键鼠输入。
+
+接入工作台后，宿主提供停靠、焦点、主题令牌、语言上下文、资源及事件桥接。
 面板和命令分别拥有明确身份与生命周期；菜单/工具栏只呈现命令。Rust 若提供 UI 或
 Overlay，需使用另行定义的表面协议，不把 Rust Widget trait 对象作为跨二进制 ABI。
 
