@@ -117,8 +117,10 @@ fn browser_to_dock_texture_to_review_and_undo() {
     install(&path, &p.to_string(), FLAGS).unwrap();
     activate(snapshot(&path));
     let (state, targets) = two_clips();
-    let mut prefs = AppUiPreferences::default();
-    prefs.locale_preference = AppUiLocalePreference::ZhCn;
+    let prefs = AppUiPreferences {
+        locale_preference: AppUiLocalePreference::ZhCn,
+        ..Default::default()
+    };
     let mut host = AppUiHost::new_with_preferences_path(state, prefs, dir.path().join("prefs"));
     let bounds = Rect::new(0., 0., 1280., 720.);
     let panel = PanelKind::Extension(super::super::dock::panel_id("studio.web-shots", "shots"));
@@ -341,8 +343,10 @@ fn browser_to_dock_recovery_retires_queued_actions_and_revoked_requests() {
     install(&path, SOURCE_WEB, FLAGS).unwrap();
     activate(snapshot(&path));
     let (state, _) = two_clips();
-    let mut prefs = AppUiPreferences::default();
-    prefs.locale_preference = AppUiLocalePreference::EnUs;
+    let prefs = AppUiPreferences {
+        locale_preference: AppUiLocalePreference::EnUs,
+        ..Default::default()
+    };
     let mut host = AppUiHost::new_with_preferences_path(state, prefs, dir.path().join("prefs"));
     let id = super::super::dock::panel_id("studio.web-shots", "shots");
     let panel = PanelKind::Extension(id);
