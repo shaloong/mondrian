@@ -20,7 +20,12 @@ grants. Optional access starts off for each revision. Withholding a grant also
 suppresses the corresponding panel reads or language contributions. Revoking
 required access suspends the active reverse dependency closure. A new snapshot
 invalidates outstanding requests even when the package remains enabled.
-External CLI changes take effect in running editors on reload.
+The [inventory reader](../../crates/mondrian-app/src/app_ui/extensions/monitor.rs) compares the
+published bytes, validates changes off-thread and queues one replacement. The UI
+activates it only against its original token. Local activation invalidates the
+queue. External revocation takes effect on UI delivery, with no synchronous
+barrier across processes. Unreadable or invalid inventory retires external
+commands. Automatic recovery retains session faults for the same enabled revision.
 Before review, the [admission path](../../crates/mondrian-app/src/app_ui/extensions/admission.rs)
 checks each distinct pair of ABI and Wasm bytes in the candidate package, including
 disabled updates. The CLI uses the same check for preflight, installation, rollback

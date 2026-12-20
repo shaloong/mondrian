@@ -11,7 +11,9 @@ Alpha API 1 支持本机声明式扩展和显式授权的 Wasm 标量与批量�
 启用、禁用、撤销权限或移除都需要复核。禁用保留授权，移除删除授权。
 在「权限」中可授予或撤回可选权限，也可撤回单项或全部授权。撤回必需权限会停用该包和
 正在使用它的各级依赖方，确认前可查看受影响列表。重新启用需补授权，其他包保留原授权且仍停用。
-管理器确认或显式重载会替换命令、面板与授权。其他进程通过 CLI 修改清单后，已打开的编辑器需要重载。
+管理器确认后立即生效。另一编辑器或 CLI 改动清单后，工作台会自动刷新。后台每半秒查看文件状态，
+每五秒核对内容，文件系统或界面忙时可能更久。撤权在工作台接受更新时生效，已送出的文件写入不撤回。
+刷新会关闭旧的扩展复核和工具窗口，取消在途计算，停用旧面板会话。需要立即读取时可手动重载。
 宿主语言资源变更需要重启。外部语言包不能改写授权和变换复核界面，这些界面回退到内置英文。
 
 清单无法解析或校验失败时，管理器停用扩展，复核后可选择「备份并重置」。
@@ -208,7 +210,7 @@ mondrian --extension grant studio.web-shots metadata
 展开后须只写片段属性，不能切工作区、移动播放头或调用删除等动作。
 
 安装[镜头工具](examples/shot-panel.json)和[数据导入](examples/shot-data.json)后，可在管理器中
-选择其中一个，或恢复内置实现。命令行设置后需在工作台重载。
+选择其中一个，或恢复内置实现。命令行设置后等待工作台自动刷新。
 
 ```sh
 mondrian --extension clip-actions studio.shots
@@ -268,7 +270,7 @@ cargo build --locked -p mondrian-app --bin mondrian
 mondrian --extension install docs/extensions/examples/wasm-scale.json --allow-selection --allow-edit --allow-compute
 ```
 
-重载扩展，选中视频片段，在编辑菜单运行「预览缩小一半」。取消不写项目，确认后一次撤销整批。
+扩展出现后选中视频片段，在编辑菜单运行「预览缩小一半」。取消不写项目，确认后一次撤销整批。
 [示例](examples/wasm-scale.json)默认采用标量接口，`wasm.fields` 给出有序读写字段，`wasm.module` 为二进制字节数组。
 默认从选中片段取值。改用 `"input":"metadata"` 时，按上述文件规则提供 `fields` 中的值，
 用 `--allow-metadata` 取代此步骤的 `--allow-selection`。其他读取选择的命令或布局仍需单独授权。
@@ -297,12 +299,12 @@ target/debug/mondrian --extension install inset.json --allow-selection --allow-e
 按字段顺序展开标量，示例的第 0、1 项是横纵缩放，第 2 项是不透明度。当前只支持单文件入口和
 `no_std` 环境。工具编译后调用编辑器的 `--extension check` 预检整个候选包并输出 JSON 报告。
 仅在校验成功后创建新的单文件包，输出目录需支持硬链接。重复构建请选择新输出名，升级时提高修订号。
-重载后在编辑菜单预览缩小与淡化。模块检查不会调用变换，陷阱、超时和非法结果仍由运行时处理。
+安装后在编辑菜单预览缩小与淡化。模块检查不会调用变换，陷阱、超时和非法结果仍由运行时处理。
 
 ### 比较多个片段
 
 [匹配缩放](examples/rust-match/match.rs)读取首个选中片段的缩放，用它对齐其余片段。
-按上节准备编译目标，运行以下命令并重载。选择两个缩放不同的视频片段，在编辑菜单预览匹配。
+按上节准备编译目标，运行以下命令。选择两个缩放不同的视频片段，在编辑菜单预览匹配。
 确认前项目不变，确认后撤销一次应恢复两段，其他属性保持不变。
 
 ```sh
@@ -320,7 +322,7 @@ target/debug/mondrian --extension install match.json --allow-selection --allow-e
 ### 按时间线位置整理镜头
 
 [最早镜头](examples/rust-earliest/earliest.rs)用 `"reads":["timeline_start","scale"]` 选择时间线上最早的片段。
-起点相同则按选择顺序取第一个。编译安装后重载，先选较晚片段再选较早片段，比较两个匹配命令的预览。
+起点相同则按选择顺序取第一个。编译安装后，先选较晚片段再选较早片段，比较两个匹配命令的预览。
 
 ```sh
 python sdk/extensions/build.py docs/extensions/examples/rust-earliest/template.json earliest.json --editor target/debug/mondrian
