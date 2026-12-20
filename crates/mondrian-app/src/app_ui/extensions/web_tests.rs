@@ -353,13 +353,16 @@ fn activate_first(host: &mut AppUiHost, panel: PanelKind) -> Vec<Action> {
 // Terminate the actual owned child through the same supervisor interrupt used
 // on a deadline. Never kill a process selected by executable name or stale PID.
 #[test]
-#[ignore = "requires the Web panel runtime and a graphical session"]
+#[ignore = "requires the editor, Web panel runtime and a graphical session"]
 fn browser_to_dock_recovery_retires_queued_actions_and_revoked_requests() {
     let _guard = theme_test_guard();
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("inventory");
+    let path = dir.path().join("mondrian/workbench-extensions.json");
+    std::fs::create_dir(path.parent().unwrap()).unwrap();
     install(&path, SOURCE_WEB, FLAGS).unwrap();
-    activate(snapshot(&path));
+    activate(read_inventory(&path).unwrap().0);
+    let (wake, receiver) = std::sync::mpsc::channel();
+    let monitor = Monitor::open(path.clone(), move || wake.send(()).is_ok()).unwrap();
     let (state, _) = two_clips();
     let prefs = AppUiPreferences {
         locale_preference: AppUiLocalePreference::EnUs,
@@ -459,12 +462,27 @@ fn browser_to_dock_recovery_retires_queued_actions_and_revoked_requests() {
     }
     let poll = host.root_mut().poll_web_panels(&mut panels, 1.);
     assert!(poll.pending && poll.actions.is_empty());
-    cli::manage(
-        &path,
-        &["revoke".into(), "studio.web-shots".into(), "edit".into()],
-    )
-    .unwrap();
-    activate(snapshot(&path));
+    let editor = crate::app::extension_worker_path()
+        .unwrap()
+        .with_file_name(format!("mondrian{}", std::env::consts::EXE_SUFFIX));
+    let result = std::process::Command::new(editor)
+        .env("APPDATA", dir.path())
+        .env("HOME", dir.path())
+        .args(["--extension", "revoke", "studio.web-shots", "edit"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let published = Instant::now();
+    receiver.recv_timeout(Duration::from_secs(12)).unwrap();
+    let notified = Instant::now();
+    assert!(host.refresh_extensions(&monitor, &mut panels, Rect::new(0., 0., 1280., 720.)));
+    let retired = Instant::now();
+    println!(
+        "Post-CLI inventory wait {:?}, host refresh {:?}",
+        notified - published,
+        retired - notified
+    );
+    assert!(panels.is_empty());
     assert!(wait(&mut host, &mut panels, 1.).is_empty());
     assert!(panels.is_empty());
     assert!(resolve(&mut views, &host, &fresh).is_err());

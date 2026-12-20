@@ -1382,6 +1382,22 @@ impl AppUiHost {
         self.preferences.video_scopes
     }
 
+    pub(super) fn refresh_extensions(
+        &mut self,
+        monitor: &super::extensions::Monitor,
+        panels: &mut super::extensions::web::Panels,
+        bounds: Rect,
+    ) -> bool {
+        if !monitor.apply() {
+            return false;
+        }
+        self.root.retire_extension_requests();
+        panels.clear();
+        self.mark_dirty();
+        self.refresh_if_dirty(bounds);
+        true
+    }
+
     /// Mark the root as needing a model refresh from `AppState`.
     pub fn mark_dirty(&self) {
         self.ui_dirty.set(true);

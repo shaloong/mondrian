@@ -118,3 +118,35 @@ fn trapped_guest_restores_inspector_and_blocks_dependents_until_reload() {
     assert!(current().unwrap().faults.is_empty());
     ACTIVE.with(|slot| slot.take());
 }
+
+#[test]
+fn automatic_recovery_keeps_failed_revision_suspended_until_explicit_retry() {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    install(&path, SOURCE, GRANTS).unwrap();
+    activate(read_inventory(&path).unwrap().0);
+    let (state, _) = two_clips();
+    let invocation = call(&state, "review");
+    fault::suspend(&invocation, Uuid::new_v4(), fault::Code::WorkerExited).unwrap();
+    let (wake, receiver) = std::sync::mpsc::channel();
+    let monitor = Monitor::open(path.clone(), move || wake.send(()).is_ok()).unwrap();
+    let apply = || {
+        receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(monitor.apply());
+        let snapshot = current().unwrap();
+        assert!(snapshot.faults.contains_key("studio.transform"));
+        assert!(snapshot.active_package("studio.transform").is_none());
+        snapshot
+    };
+    install(&path, TOOLS, &[]).unwrap();
+    assert!(apply().active_package("studio.review-tools").is_some());
+    let published = std::fs::read(&path).unwrap();
+    mondrian_storage::write_durable_file_atomically(&path, b"broken").unwrap();
+    assert!(apply().inventory.packages.is_empty());
+    mondrian_storage::write_durable_file_atomically(&path, &published).unwrap();
+    assert!(apply().active_package("studio.review-tools").is_some());
+    activate(read_inventory(&path).unwrap().0);
+    assert!(current().unwrap().active_package("studio.transform").is_some());
+    ACTIVE.with(|slot| slot.take());
+}

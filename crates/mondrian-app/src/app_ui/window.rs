@@ -757,6 +757,7 @@ enum AppUiWindowRole {
 enum AppUiUserEvent {
     #[cfg(target_os = "macos")]
     NativeAction,
+    ExtensionInventory,
     PreviewWork,
     ViewerGpuCompletion,
     ViewerBackendPreparation,
@@ -3439,6 +3440,7 @@ fn run_app_ui_with_initial_state_on_event_loop(
     // Native Window/Surface creation must run while winit owns its callback.
     // macOS can emit focus/resize events as soon as a Window is constructed.
     let preview_work_event_proxy = event_loop.create_proxy();
+    let mut extension_monitor = None;
     let mut initial_candidate: Option<AppUiInitialWindowCandidate> = None;
     let mut startup_failure: Option<AppUiPreActiveWindowStartupFailure> = None;
     let mut publication_failure: Option<String> = None;
@@ -3491,6 +3493,13 @@ fn run_app_ui_with_initial_state_on_event_loop(
             };
             // Install the activated native owner before any fallible Host publication.
             initial_candidate = Some(candidate);
+            let inventory_proxy = preview_work_event_proxy.clone();
+            extension_monitor = super::extensions::Monitor::start(move || {
+                inventory_proxy.send_event(AppUiUserEvent::ExtensionInventory).is_ok()
+            }).unwrap_or_else(|error| {
+                tracing::warn!(%error, "automatic extension reload unavailable; reload manually");
+                None
+            });
             #[cfg(feature = "validation")]
             if question_validation.is_some() {
                 host.root_mut().focus_panel(PanelKind::Inspector);
@@ -3578,6 +3587,13 @@ fn run_app_ui_with_initial_state_on_event_loop(
                     &mut host, &pending_actions, &platform, elwt,
                     instance, adapter, device, session,
                 ) {
+                    session.window.request_redraw();
+                }
+            }
+            Event::UserEvent(AppUiUserEvent::ExtensionInventory) => {
+                if let Some(monitor) = &extension_monitor
+                    && host.refresh_extensions(monitor, &mut session.web_panels, session.current_bounds.get())
+                {
                     session.window.request_redraw();
                 }
             }
@@ -4286,6 +4302,7 @@ fn run_app_ui_with_initial_state_on_event_loop(
             }
         })
     });
+    drop(extension_monitor);
     let Some(mut initial_candidate) = initial_candidate else {
         let mut failure = startup_failure.unwrap_or_else(|| {
             close_pre_active_native_construction(

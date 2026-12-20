@@ -1828,6 +1828,23 @@ impl AppUiAppRoot {
             || matches!(&self.modal, Some(ShellModal::ExtensionManager(m)) if m.busy())
     }
 
+    pub(super) fn retire_extension_requests(&mut self) {
+        self.cancel_extension_job();
+        // Keep an already dispatched user-approved file save and unrelated
+        // host dialogs. Every extension review belongs to the old snapshot.
+        if matches!(
+            self.modal.as_ref(),
+            Some(
+                ShellModal::ExtensionManager(_)
+                    | ShellModal::ExtensionTool(_)
+                    | ShellModal::ExtensionPreview(_)
+                    | ShellModal::ExtensionComputing(_)
+            )
+        ) {
+            self.modal = None;
+        }
+    }
+
     pub(super) fn cancel_extension_job(&self) {
         if let Some(job) = &self.extension_job {
             job.cancel();

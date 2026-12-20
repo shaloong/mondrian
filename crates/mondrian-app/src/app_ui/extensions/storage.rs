@@ -59,7 +59,22 @@ pub(super) fn read(path: &Path, max: u64) -> Result<Vec<u8>> {
     ensure!(bytes.len() as u64 <= max, "file exceeds size budget");
     Ok(bytes)
 }
-fn inventory_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+// The exact bytes reviewed or published, independent of the session-only
+// suspension of a failed package. Never use timestamps as grant identity.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Source {
+    Missing,
+    Unreadable,
+    File(blake3::Hash),
+}
+
+impl Source {
+    pub fn of(bytes: Option<&[u8]>) -> Self {
+        bytes.map_or(Self::Missing, |b| Self::File(blake3::hash(b)))
+    }
+}
+
+pub(super) fn inventory_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
@@ -83,13 +98,25 @@ pub(super) struct Recovery {
 }
 
 pub(super) fn inspect(path: &Path) -> Result<(Snapshot, Option<Recovery>)> {
+    let bytes = inventory_bytes(path)?;
+    decode(path, Source::of(bytes.as_deref()), bytes)
+}
+
+pub(super) fn decode(
+    path: &Path,
+    source: Source,
+    bytes: Option<Vec<u8>>,
+) -> Result<(Snapshot, Option<Recovery>)> {
     let mut damaged = None;
-    if let Some(bytes) = inventory_bytes(path)? {
+    if let Some(bytes) = bytes {
         match serde_json::from_slice(&bytes)
             .map_err(anyhow::Error::from)
             .and_then(Snapshot::compile)
         {
-            Ok(snapshot) => return Ok((snapshot, None)),
+            Ok(mut snapshot) => {
+                snapshot.source = source;
+                return Ok((snapshot, None));
+            }
             Err(reason) => {
                 damaged = Some(Recovery {
                     bytes,
@@ -99,7 +126,9 @@ pub(super) fn inspect(path: &Path) -> Result<(Snapshot, Option<Recovery>)> {
             }
         }
     }
-    Ok((Snapshot::compile(Inventory::default())?, damaged))
+    let mut empty = Snapshot::compile(Inventory::default())?;
+    empty.source = source;
+    Ok((empty, damaged))
 }
 
 impl Recovery {
@@ -107,7 +136,10 @@ impl Recovery {
         &self.backup
     }
 
-    pub fn reset(&self, path: &Path) -> Result<()> {
+    pub fn reset(&self, path: &Path) -> Result<Snapshot> {
+        let mut empty = Snapshot::compile(Inventory::default())?;
+        let bytes = encoded(&empty.inventory)?;
+        empty.source = Source::of(Some(&bytes));
         let _lock = lock_inventory(path)?;
         ensure!(
             read(path, INVENTORY_MAX)? == self.bytes,
@@ -118,11 +150,8 @@ impl Recovery {
             &self.bytes,
             mondrian_storage::FilePublicationMode::CreateNew,
         )?;
-        mondrian_storage::write_durable_file_atomically(
-            path,
-            &serde_json::to_vec(&Inventory::default())?,
-        )?;
-        Ok(())
+        mondrian_storage::write_durable_file_atomically(path, &bytes)?;
+        Ok(empty)
     }
 }
 
@@ -270,7 +299,7 @@ pub(super) fn prepare_with_grants(
         snapshot.inventory.clip_actions = None;
     }
     // Include the retained package in both the CLI preflight and GUI review.
-    encoded(&snapshot.inventory)?;
+    snapshot.source = Source::of(Some(&encoded(&snapshot.inventory)?));
     Ok(snapshot)
 }
 

@@ -64,6 +64,7 @@ pub(super) fn suspend(call: &super::Invocation, request: Uuid, code: Code) -> Re
     let mut inventory = active.inventory.clone();
     inventory.suspend(owner)?;
     let mut next = Snapshot::compile(inventory)?;
+    next.source = active.source;
     next.faults = active.faults.clone();
     next.faults.insert(owner.to_owned(), report.clone());
     activate(next);
@@ -74,7 +75,18 @@ pub(super) fn suspend(call: &super::Invocation, request: Uuid, code: Code) -> Re
 // failed revision. Only explicit reload, disable/re-enable or replacement
 // clears that session fault. The manager always reviews the stored inventory.
 pub(super) fn apply_configured(configured: Rc<Snapshot>) -> Result<LanguageUpdate> {
-    let mut faults = current().map(|s| s.faults.clone()).unwrap_or_default();
+    let faults = current().map(|s| s.faults.clone()).unwrap_or_default();
+    Ok(activate(
+        project(&configured, faults)?.map(Rc::new).unwrap_or(configured),
+    ))
+}
+
+// Keep the configured snapshot intact for consent and durable publication.
+// The monitor can project session faults before handing ownership to the UI.
+pub(super) fn project(
+    configured: &Snapshot,
+    mut faults: std::collections::BTreeMap<String, Report>,
+) -> Result<Option<Snapshot>> {
     faults.retain(|id, report| {
         configured
             .inventory
@@ -82,13 +94,14 @@ pub(super) fn apply_configured(configured: Rc<Snapshot>) -> Result<LanguageUpdat
             .is_some_and(|i| i.enabled && i.package.revision == report.revision)
     });
     if faults.is_empty() {
-        return Ok(activate(configured));
+        return Ok(None);
     }
     let mut inventory = configured.inventory.clone();
     for id in faults.keys() {
         inventory.suspend(id)?;
     }
     let mut next = Snapshot::compile(inventory)?;
+    next.source = configured.source;
     next.faults = faults;
-    Ok(activate(next))
+    Ok(Some(next))
 }

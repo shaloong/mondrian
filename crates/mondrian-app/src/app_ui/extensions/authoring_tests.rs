@@ -934,3 +934,40 @@ fn timing_projection_separates_sequence_origin_duration_and_edit_eligibility() {
     state.selection.selected_clips[0].is_video_track = false;
     assert!(query::rows(&state, 1).is_none());
 }
+
+#[test]
+fn external_inventory_update_retires_an_open_preview_and_queued_confirmation() {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    install(&path, SOURCE, GRANTS).unwrap();
+    activate(read_inventory(&path).unwrap().0);
+    let (state, _) = two_clips();
+    let revision = state.project_author_generation();
+    let pending = PendingUiActions::default();
+    pending.push(current().unwrap().action(&state, "studio.transform#review".into(), None));
+    let mut host = AppUiHost::new_with_preferences_path(
+        state,
+        AppUiPreferences::default(),
+        dir.path().join("prefs"),
+    );
+    let bounds = Rect::new(0., 0., 1100., 720.);
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    pending.push(host.root().extension_preview_action().unwrap());
+    // Change the file between editor startup and the reader's first scan.
+    cli::manage(
+        &path,
+        &["revoke".into(), "studio.transform".into(), "edit".into()],
+    )
+    .unwrap();
+    let (wake, receiver) = std::sync::mpsc::channel();
+    let monitor = Monitor::open(path, move || wake.send(()).is_ok()).unwrap();
+    receiver.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+    let mut panels = web::Panels::new(4096);
+    assert!(host.refresh_extensions(&monitor, &mut panels, bounds));
+    assert!(host.root().extension_preview_action().is_none());
+    assert!(!host.refresh_extensions(&monitor, &mut panels, bounds));
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    assert_eq!(host.app_state().project_author_generation(), revision);
+    ACTIVE.with(|slot| slot.take());
+}

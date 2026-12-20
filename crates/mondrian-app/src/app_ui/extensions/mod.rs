@@ -16,6 +16,8 @@ mod layout;
 mod manager;
 pub(super) use manager::Manager;
 mod manifest;
+mod monitor;
+pub(super) use monitor::Monitor;
 mod plan;
 mod preview;
 mod query;
@@ -55,12 +57,13 @@ type Builtins = BTreeMap<&'static str, AppUiCommandDescriptor>;
 
 struct Snapshot {
     token: Uuid,
+    source: storage::Source,
     inventory: Inventory,
     faults: BTreeMap<String, fault::Report>,
     bundled: manifest::Installed,
     labels: Labels,
     plans: Plans,
-    catalogs: Rc<language::Catalogs>,
+    catalogs: Arc<language::Catalogs>,
 }
 
 impl Snapshot {
@@ -89,11 +92,12 @@ impl Snapshot {
         }
         Ok(Self {
             token: Uuid::new_v4(),
+            source: storage::Source::Missing,
             inventory,
             faults: BTreeMap::new(),
             bundled,
             labels,
-            catalogs: Rc::new(catalogs),
+            catalogs: Arc::new(catalogs),
             plans,
         })
     }
@@ -110,8 +114,9 @@ impl Snapshot {
 // Widgets retain their Fluent bundles for the UI lifetime. Pin just the
 // language resources, never an old set of commands or grants.
 struct Active {
+    monitor: monitor::Subscription,
     snapshot: Rc<Snapshot>,
-    languages: Rc<language::Catalogs>,
+    languages: Arc<language::Catalogs>,
 }
 thread_local! { static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) }; }
 
@@ -137,7 +142,11 @@ fn activate(snapshot: impl Into<Rc<Snapshot>>) -> LanguageUpdate {
                 .get(tag)
                 .is_some_and(|b| a.source == b.source && a.name == b.name)
         });
-    ACTIVE.with(|slot| slot.replace(Some(Active { snapshot, languages })));
+    ACTIVE.with_borrow_mut(|slot| {
+        let monitor = slot.take().map(|a| a.monitor).unwrap_or_default();
+        monitor.activated(&snapshot);
+        *slot = Some(Active { snapshot, languages, monitor });
+    });
     if same {
         LanguageUpdate::Current
     } else {
@@ -150,7 +159,9 @@ fn read_inventory(path: &std::path::Path) -> Result<(Rc<Snapshot>, Option<storag
         Ok((snapshot, recovery)) => Ok((Rc::new(snapshot), recovery)),
         Err(e) => {
             // Invalidating outstanding requests also applies to unreadable files.
-            let _ = activate(Rc::new(Snapshot::compile(Inventory::default())?));
+            let mut empty = Snapshot::compile(Inventory::default())?;
+            empty.source = storage::Source::Unreadable;
+            activate(empty);
             Err(e)
         }
     }

@@ -174,7 +174,8 @@ impl Manager {
     fn apply(&mut self, intent: Intent, platform: &dyn PlatformService) -> Result<()> {
         match (&self.page, intent) {
             (Page::Recovery(recovery), Intent::Recover) => {
-                recovery.reset(&self.path)?;
+                self.inventory = Rc::new(recovery.reset(&self.path)?);
+                self.restart = activate(self.inventory.clone()) == LanguageUpdate::RestartRequired;
                 self.page = Page::Browse;
             }
             (Page::Browse | Page::Recovery(_), Intent::Refresh) => {
