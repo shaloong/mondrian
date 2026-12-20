@@ -1,0 +1,44 @@
+<!doctype html>
+<!-- Test fixture for the deployed renderers. Intentionally no document CSP.
+     No external destination, extension code or project data. -->
+<body><script>
+"use strict";
+const root = "http://127.0.0.1:PORT/";
+const denied = new Set();
+let allowed = false;
+const unexpected = () => { allowed = true; };
+const image = new Image();
+image.onload = unexpected;
+image.onerror = () => denied.add("image");
+image.src = root + "image";
+document.body.append(image);
+const sheet = document.createElement("link");
+sheet.rel = "stylesheet";
+sheet.onload = unexpected;
+sheet.onerror = () => denied.add("style");
+sheet.href = root + "style";
+document.head.append(sheet);
+fetch(root + "data").then(unexpected, () => denied.add("fetch"));
+const frame = document.createElement("iframe");
+frame.src = root + "frame";
+document.body.append(frame);
+window.panelButtons = () => ({buttons: [], top: 0, limit: 0});
+window.afterPaint = () => Promise.resolve();
+let step = 0;
+window.activate = () => {
+  if (allowed) return "unexpected";
+  if (denied.size !== 3) return "pending";
+  switch (step++) {
+    case 0:
+      window.open(root + "popup");
+      return "blocked";
+    case 1:
+      location.assign(root + "next");
+      return "navigate";
+    case 2:
+      location.assign("about:blank");
+      return "blank";
+    default: return "alive";
+  }
+};
+</script>

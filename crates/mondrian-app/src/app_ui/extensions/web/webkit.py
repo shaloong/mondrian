@@ -1,5 +1,6 @@
 """System WebKitGTK offscreen worker. Run by the editor with Python isolated mode."""
 import json
+import os
 import struct
 import sys
 import gi
@@ -18,6 +19,7 @@ window = Gtk.OffscreenWindow()
 view = WebKit2.WebView.new_with_context(context)
 view.get_settings().set_hardware_acceleration_policy(WebKit2.HardwareAccelerationPolicy.NEVER)
 window.add(view)
+phase = "waiting"
 
 
 def deny(_view, request):
@@ -26,12 +28,16 @@ def deny(_view, request):
 
 
 def navigation(_view, decision, kind):
-    if kind in (WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION,
-                WebKit2.PolicyDecisionType.NAVIGATION_ACTION):
-        if decision.get_navigation_action().get_request().get_uri() != "about:blank":
-            decision.ignore()
-            return True
-    return False
+    global phase
+    if kind == WebKit2.PolicyDecisionType.RESPONSE:
+        return False
+    if (kind == WebKit2.PolicyDecisionType.NAVIGATION_ACTION and phase == "loading"
+            and decision.get_navigation_action().get_request().get_uri() == "about:blank"):
+        phase = "active"
+        decision.use()
+    else:
+        decision.ignore()
+    return True
 
 
 # A dead page cannot service a click or repaint. Let the host retire the
@@ -75,12 +81,15 @@ def clicked(page, result, _):
 
 
 def read_request(_fd, _condition):
-    global extent
+    global extent, phase
     line = sys.stdin.buffer.readline()
     if not line:
         Gtk.main_quit()
         return False
     command = json.loads(line)
+    if ("document" in command) != (phase == "waiting"):
+        Gtk.main_quit()
+        return False
     if "size" in command:
         extent = command["size"]
         view.set_size_request(*extent)
@@ -89,6 +98,7 @@ def read_request(_fd, _condition):
         window.show_all()
         window.check_resize()
         if "document" in command:
+            phase = "loading"
             view.load_html(command["document"], None)
         else:
             present(view, "window.refresh(" + json.dumps(command["update"]) + ");")
@@ -104,11 +114,27 @@ def present(page, update):
 
 
 def loaded(page, event):
+    global phase
     if event == WebKit2.LoadEvent.FINISHED:
+        phase = "active"
         present(page, "")
 
 
+def install_filter(store, result, _):
+    # No document is read until WebKit has compiled and attached the policy.
+    try:
+        rules = store.save_finish(result)
+        view.get_user_content_manager().add_filter(rules)
+    except Exception:
+        Gtk.main_quit()
+        return
+    GLib.io_add_watch(sys.stdin, GLib.IO_IN | GLib.IO_HUP, read_request)
+
+
 view.connect("load-changed", loaded)
-GLib.io_add_watch(sys.stdin, GLib.IO_IN | GLib.IO_HUP, read_request)
+# The supervisor owns this fresh profile until the process has exited.
+filters = WebKit2.UserContentFilterStore.new(os.getcwd())
+block = b'[{"trigger":{"url-filter":".*"},"action":{"type":"block"}}]'
+filters.save("BlockResources", GLib.Bytes.new(block), None, install_filter, None)
 Gtk.main()
 window.destroy()

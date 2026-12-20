@@ -12,6 +12,8 @@ private struct Request: Decodable {
 
 private final class Panel: NSObject, WKNavigationDelegate {
     private let view: WKWebView
+    private enum Phase { case waiting, loading, active }
+    private var phase = Phase.waiting
 
     init(configuration: WKWebViewConfiguration) {
         view = WKWebView(frame: .zero, configuration: configuration)
@@ -25,8 +27,9 @@ private final class Panel: NSObject, WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        let allowed = action.targetFrame?.isMainFrame == true
+        let allowed = phase == .loading && action.targetFrame?.isMainFrame == true
             && action.request.url?.absoluteString == "about:blank"
+        if allowed { phase = .active }
         decisionHandler(allowed ? .allow : .cancel)
     }
 
@@ -42,12 +45,14 @@ private final class Panel: NSObject, WKNavigationDelegate {
     }
 
     private func perform(_ request: Request) {
+        guard (request.document != nil) == (phase == .waiting) else { exit(1) }
         switch (request.size, request.click) {
         case let (.some(size), nil):
             guard size.count == 2, size.allSatisfy({ (1...4096).contains($0) }),
                   size[0] * size[1] <= 4_194_304 else { exit(1) }
             view.setFrameSize(NSSize(width: size[0], height: size[1]))
             if let html = request.document, request.update == nil {
+                phase = .loading
                 view.loadHTMLString(html, baseURL: nil)
             } else if let update = request.update, request.document == nil,
                       let data = try? JSONEncoder().encode(update) {
@@ -67,6 +72,7 @@ private final class Panel: NSObject, WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        phase = .active
         layout("")
     }
 

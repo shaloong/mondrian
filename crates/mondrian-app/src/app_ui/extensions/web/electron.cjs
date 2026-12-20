@@ -19,12 +19,14 @@ async function main() {
   });
   const page = win.webContents;
   page.setWindowOpenHandler(() => ({action: "deny"}));
-  page.on("will-navigate", event => event.preventDefault());
+  page.on("will-frame-navigate", event => event.preventDefault());
   page.session.setPermissionCheckHandler(() => false);
   page.session.setPermissionRequestHandler((_wc, _permission, cb) => cb(false));
   page.session.on("will-download", event => event.preventDefault());
+  let documentStarted = false;
+  let bootstrapURL;
   page.session.webRequest.onBeforeRequest((info, cb) => {
-    cb({cancel: info.resourceType !== "mainFrame" || !info.url.startsWith("data:text/html,")});
+    cb({cancel: info.resourceType !== "mainFrame" || info.url !== bootstrapURL});
   });
   page.on("render-process-gone", () => app.exit(1));
   // Bound the two-frame paint barrier on demand. The static document has
@@ -37,13 +39,17 @@ async function main() {
   const reader = readline.createInterface({input, terminal: false});
   for await (const line of reader) {
     const request = JSON.parse(line);
+    if (Object.hasOwn(request, "document") === documentStarted) throw Error("unexpected panel document");
     let bytes;
     let layout = Buffer.alloc(0);
     if (request.size) {
       const [w, h] = request.size;
       win.setContentSize(w, h);
       if (request.document) {
-        await page.loadURL("data:text/html," + encodeURIComponent(request.document));
+        documentStarted = true;
+        bootstrapURL = "data:text/html," + encodeURIComponent(request.document);
+        await page.loadURL(bootstrapURL);
+        bootstrapURL = undefined;
       } else {
         await page.executeJavaScript("window.refresh(" + JSON.stringify(request.update) + ")");
       }

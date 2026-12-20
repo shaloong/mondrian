@@ -39,6 +39,8 @@ pub(super) enum Request {
         top: f64,
     },
     Click([[f32; 2]; 2]),
+    #[cfg(test)]
+    OfflineCheck(u16),
 }
 
 impl Request {
@@ -63,6 +65,16 @@ impl Request {
                     &serde_json::json!({"size":size,"update":update}),
                 )?;
                 Some(size[0] as usize * size[1] as usize * 4)
+            }
+            #[cfg(test)]
+            Self::OfflineCheck(port) => {
+                ensure!(first, "offline fixture must be the first document");
+                let document = include_str!("offline.html").replace("PORT", &port.to_string());
+                serde_json::to_writer(
+                    &mut *input,
+                    &serde_json::json!({"size":[160,120],"document":document}),
+                )?;
+                Some(160 * 120 * 4)
             }
             Self::Click(click) => {
                 serde_json::to_writer(&mut *input, &serde_json::json!({"click":click}))?;
@@ -509,4 +521,55 @@ fn browser_to_dock_refreshes_visual_state_and_clicks_without_navigation() {
     }
     drop(worker);
     assert!(supervisors.drain());
+}
+
+// Leave the listener open without serving a response. Even an unsuccessful
+// HTTP request would have to establish a connection. Check independently of
+// DOM error events, which can also mean an ordinary load failure.
+#[test]
+#[ignore = "requires a deployed Web panel engine and desktop session"]
+fn browser_to_dock_blocks_resources_and_navigation_without_document_csp() {
+    use std::net::{Ipv4Addr, TcpListener};
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut supervisors = Supervisors::default();
+    let worker = supervisors.start().unwrap().unwrap();
+    let exchange = |request| {
+        worker.submit(request).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            if let Some(reply) = worker.poll().unwrap() {
+                return reply;
+            }
+            assert!(Instant::now() < deadline, "browser did not respond");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    exchange(Request::OfflineCheck(port));
+    let click = || String::from_utf8(exchange(Request::Click([[0.5, 0.5]; 2])).data).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut stage = click();
+    while stage == "pending" && Instant::now() < deadline {
+        stage = click();
+    }
+    assert_eq!(stage, "blocked");
+    assert_eq!(click(), "navigate");
+    // Subsequent commands must still run on the original page, including
+    // after a navigation to the same URL used for WebKit's initial load.
+    assert_eq!(click(), "blank");
+    for _ in 0..3 {
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(click(), "alive");
+    }
+    drop(worker);
+    assert!(supervisors.drain());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
