@@ -1909,6 +1909,15 @@ impl AppUiAppRoot {
                 self.show_modal(ShellModal::ExtensionTool(dialog));
                 Ok(Some(Vec::new()))
             }
+            Some(Request::CopySettings(text)) => {
+                platform
+                    .clipboard_copy(&text)
+                    .map_err(|e| anyhow::anyhow!("clipboard: {e:?}"))?;
+                if ticket.is_some() {
+                    self.modal = None;
+                }
+                Ok(Some(Vec::new()))
+            }
             Some(Request::Run(actions)) => {
                 if ticket.is_some() {
                     self.modal = None;

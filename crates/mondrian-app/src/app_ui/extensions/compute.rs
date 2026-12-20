@@ -70,16 +70,9 @@ impl Stage {
     }
 }
 
-fn read_metadata(path: &std::path::Path) -> Result<Rows> {
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Document {
-        api: u32,
-        rows: Rows,
-    }
-    const MAX_BYTES: u64 = 16 * 1024;
-    let bytes = super::storage::read(path, MAX_BYTES)?;
-    let document: Document = serde_json::from_slice(&bytes)?;
+pub(super) fn read_metadata(path: &std::path::Path) -> Result<Rows> {
+    let bytes = super::storage::read(path, broker::SHOT_DATA_MAX)?;
+    let document: broker::ShotData = serde_json::from_slice(&bytes)?;
     ensure!(document.api == 1, "unsupported metadata API");
     Ok(document.rows)
 }

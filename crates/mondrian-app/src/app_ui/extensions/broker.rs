@@ -53,16 +53,22 @@ pub(super) fn map_selected<'a, T>(
 // Read addresses from the current clip, never from the untrusted manifest.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
 #[serde(deny_unknown_fields)]
-pub(super) struct EditTarget {
+pub(super) struct ClipTarget {
     clips: Vec<mondrian_core::types::ClipId>,
     time: mondrian_core::TimelineTime,
 }
 
-impl EditTarget {
-    pub(super) fn capture_up_to(state: &AppState, max: usize) -> Option<Self> {
+#[derive(Clone, Copy)]
+pub(super) enum Access {
+    Read,
+    Edit,
+}
+
+impl ClipTarget {
+    pub(super) fn capture_up_to(state: &AppState, max: usize, access: Access) -> Option<Self> {
         let seq = state.active_sequence()?;
         let clips = map_selected(state, max, |clip, video, locked| {
-            (video && !locked).then_some(clip.id)
+            (video && (!locked || matches!(access, Access::Read))).then_some(clip.id)
         })?;
         Some(Self {
             clips,
@@ -534,4 +540,51 @@ impl Request {
         ensure!(values.next().is_none(), "extra worker response");
         Ok(replies)
     }
+}
+
+// Both file input and clipboard output use the same bounded interchange
+// format. The clipboard accepts no guest-provided bytes, IDs or paths.
+pub(super) const SHOT_DATA_MAX: u64 = 16 * 1024;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ShotData {
+    pub api: u32,
+    pub rows: Vec<Vec<Setting>>,
+}
+
+pub(super) fn copy_settings(
+    call: &Invocation,
+    state: &AppState,
+    dialog: Option<uuid::Uuid>,
+) -> Result<String> {
+    let snapshot = call.check(state, dialog)?;
+    let (owner, _) = call.key.split_once('#').context("invalid contribution")?;
+    let item = snapshot.active_package(owner).context("inactive extension")?;
+    ensure!(
+        item.allow_selection && item.allow_copy,
+        "copy settings denied"
+    );
+    let fields = &snapshot.plans.get(&call.key).context("unknown command")?.copy;
+    ensure!(!fields.is_empty(), "missing copy fields");
+    let target = call.target.as_ref().context("missing selection")?;
+    let sequence = state.active_sequence().context("missing sequence")?;
+    let mut rows = Vec::with_capacity(target.clips.len());
+    for &id in &target.clips {
+        let clip = sequence.find_clip(id).context("missing selection clip")?;
+        let visual = Visual::at(clip, target.time).context("invalid clip time")?;
+        rows.push(
+            fields
+                .iter()
+                .map(|&f| visual.sample(f))
+                .collect::<Option<Vec<_>>>()
+                .context("invalid setting")?,
+        );
+    }
+    let text = serde_json::to_string(&ShotData { api: 1, rows })?;
+    ensure!(
+        text.len() as u64 <= SHOT_DATA_MAX,
+        "shot data exceeds size budget"
+    );
+    Ok(text)
 }

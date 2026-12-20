@@ -36,12 +36,27 @@ struct Dependency {
 #[serde(untagged, deny_unknown_fields)]
 pub(super) enum Step {
     Builtin(String),
-    Set { set: super::broker::Setting },
-    Adjust { adjust: super::broker::Setting },
-    Wasm { wasm: Transform },
-    Import { import: Vec<super::broker::Field> },
-    Call { command: String },
-    Seek { offset_frames: i32 },
+    Set {
+        set: super::broker::Setting,
+    },
+    Adjust {
+        adjust: super::broker::Setting,
+    },
+    Wasm {
+        wasm: Transform,
+    },
+    Import {
+        import: Vec<super::broker::Field>,
+    },
+    Copy {
+        copy_settings: Vec<super::broker::Field>,
+    },
+    Call {
+        command: String,
+    },
+    Seek {
+        offset_frames: i32,
+    },
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -153,6 +168,8 @@ pub(super) struct Installed {
     pub allow_compute: bool,
     #[serde(default)]
     pub allow_metadata: bool,
+    #[serde(default)]
+    pub allow_copy: bool,
     pub allow_language: bool,
 }
 
@@ -164,15 +181,17 @@ pub(super) enum Permission {
     Selection,
     Compute,
     Metadata,
+    Copy,
 }
 
 impl Permission {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Edit,
         Self::Language,
         Self::Selection,
         Self::Compute,
         Self::Metadata,
+        Self::Copy,
     ];
 
     pub fn name(self) -> &'static str {
@@ -182,6 +201,7 @@ impl Permission {
             Self::Selection => "selection",
             Self::Compute => "compute",
             Self::Metadata => "metadata",
+            Self::Copy => "copy",
         }
     }
 }
@@ -194,6 +214,7 @@ impl Installed {
             Permission::Selection => self.allow_selection,
             Permission::Compute => self.allow_compute,
             Permission::Metadata => self.allow_metadata,
+            Permission::Copy => self.allow_copy,
         }
     }
 
@@ -204,6 +225,7 @@ impl Installed {
             Permission::Selection => self.allow_selection = granted,
             Permission::Compute => self.allow_compute = granted,
             Permission::Metadata => self.allow_metadata = granted,
+            Permission::Copy => self.allow_copy = granted,
         }
     }
 
@@ -219,6 +241,7 @@ impl Installed {
             allow_edit: false,
             allow_compute: false,
             allow_metadata: false,
+            allow_copy: false,
         };
         item.grant_required();
         item
@@ -268,6 +291,11 @@ impl Package {
                 .iter()
                 .flat_map(|c| &c.steps)
                 .any(|s| matches!(s, Step::Wasm { .. })),
+            Permission::Copy => self
+                .commands
+                .iter()
+                .flat_map(|c| &c.steps)
+                .any(|s| matches!(s, Step::Copy { .. })),
             Permission::Metadata => self.commands.iter().flat_map(|c| &c.steps).any(|s| {
                 matches!(
                     s,
@@ -280,6 +308,7 @@ impl Package {
                     matches!(
                         s,
                         Step::Adjust { .. }
+                            | Step::Copy { .. }
                             | Step::Wasm { wasm: Transform { input: Input::Selection, .. } }
                     )
                 }) || self.windows.iter().any(|w| {

@@ -203,7 +203,7 @@ struct Invocation {
     session: Option<AuthoringSessionId>,
     sequence: Option<mondrian_core::SequenceId>,
     revision: u64,
-    target: Option<broker::EditTarget>,
+    target: Option<broker::ClipTarget>,
     key: String,
     dialog: Option<Uuid>,
 }
@@ -282,6 +282,7 @@ pub(super) fn reload_item() -> Option<MenuItem> {
 
 pub(super) enum Request {
     Reload,
+    CopySettings(String),
     Open(Box<ToolDialog>),
     Preview(Box<Preview>),
     Compute(Box<compute::Task>),

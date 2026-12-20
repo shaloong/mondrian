@@ -857,7 +857,7 @@ fn timing_projection_separates_sequence_origin_duration_and_edit_eligibility() {
     }
     state.selection.selected_clips.remove(0);
     assert!(query::rows(&state, 1).is_some());
-    assert!(broker::EditTarget::capture_up_to(&state, 1).is_none());
+    assert!(broker::ClipTarget::capture_up_to(&state, 1, broker::Access::Edit).is_none());
     state.selection.selected_clips.push(state.selection.selected_clips[0]);
     assert!(query::rows(&state, 2).is_none());
     state.selection.selected_clips.pop();

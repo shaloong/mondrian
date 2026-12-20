@@ -202,3 +202,37 @@ fn extension_inventory_restores_only_the_last_package_with_fresh_consent() {
     run(&["remove", id], true);
     assert!(run(&["list"], true).trim().is_empty());
 }
+
+#[test]
+fn extension_inventory_grants_clipboard_export_separately_from_selection_and_file_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let run = |args: &[&str], success| run_at(root, args, success);
+    std::fs::write(
+        root.join("copy.json"),
+        include_bytes!("../../../docs/extensions/examples/copy-shots.json"),
+    )
+    .unwrap();
+    for flag in ["--allow-selection", "--allow-copy", "--allow-metadata"] {
+        run(&["install", "copy.json", flag], false);
+    }
+    run(
+        &["install", "copy.json", "--allow-selection", "--allow-copy"],
+        true,
+    );
+    let list = run(&["list"], true);
+    for fact in [
+        "selection=true",
+        "copy=true",
+        "edit=false",
+        "metadata=false",
+    ] {
+        assert!(list.contains(fact), "{list}");
+    }
+    let id = "studio.copy-shots";
+    run(&["revoke", id, "copy"], true);
+    let list = run(&["list"], true);
+    assert!(list.contains("enabled=false") && list.contains("copy=false"));
+    run(&["enable", id], false);
+    run(&["enable", id, "--allow-copy"], true);
+}

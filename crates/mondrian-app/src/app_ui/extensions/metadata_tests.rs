@@ -17,17 +17,21 @@ const KEY: &str = "studio.shot-data#apply";
 
 // Substitute only the OS file selection. Disk, validation, dispatch, review
 // and authoring (including the optional guest) use the product code.
-pub(super) struct Picker(pub(super) &'static str, pub(super) Option<Vec<PathBuf>>);
+pub(super) enum Desktop {
+    Picker(&'static str, Option<Vec<PathBuf>>),
+    Clipboard(std::sync::Mutex<Vec<String>>),
+}
+pub(super) use Desktop::Picker;
 
-impl PlatformService for Picker {
+impl PlatformService for Desktop {
     fn open_file_dialog(
         &self,
         title: &str,
         _: &[FileFilter],
     ) -> std::result::Result<FileDialogOutcome<Vec<PathBuf>>, FileDialogError> {
-        assert!(title.contains(self.0));
-        Ok(self
-            .1
+        let Picker(key, paths) = self else { panic!() };
+        assert!(title.contains(*key));
+        Ok(paths
             .clone()
             .map(FileDialogOutcome::Selected)
             .unwrap_or(FileDialogOutcome::Cancelled))
@@ -43,8 +47,12 @@ impl PlatformService for Picker {
     fn reveal_in_file_manager(&self, _: &Path) -> std::result::Result<(), FileRevealError> {
         panic!()
     }
-    fn clipboard_copy(&self, _: &str) -> std::result::Result<(), ClipboardError> {
-        panic!()
+    fn clipboard_copy(&self, text: &str) -> std::result::Result<(), ClipboardError> {
+        let Desktop::Clipboard(writes) = self else {
+            panic!()
+        };
+        writes.lock().unwrap().push(text.to_owned());
+        Ok(())
     }
     fn clipboard_paste(&self) -> std::result::Result<Option<String>, ClipboardError> {
         panic!()
@@ -156,7 +164,7 @@ fn exercise(wasm: bool) {
         pending.push(action);
         host.drain_pending_actions(&pending, bounds, platform);
     };
-    let start = |host: &mut AppUiHost, picker: &Picker| {
+    let start = |host: &mut AppUiHost, picker: &Desktop| {
         let action = current().unwrap().action(&host.app_state(), KEY.into(), None);
         run(host, action, picker);
     };
@@ -251,5 +259,81 @@ fn exercise(wasm: bool) {
     run(&mut host, confirm, &NoopPlatformService);
     run(&mut host, Action::Undo, &NoopPlatformService);
     assert_eq!(read(&host), before);
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+fn clipboard_export_is_scoped_to_declared_fields_and_a_live_selection() {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let tool = include_str!("../../../../../docs/extensions/examples/copy-shots.json");
+    let grants = &["--allow-selection", "--allow-copy"];
+    let copy = json!({"copy_settings":["scale"]});
+    for steps in [
+        json!([{"copy_settings":[]}]),
+        json!([{"copy_settings":["scale","scale"]}]),
+        json!([{"copy_settings":["timeline_start"]}]),
+        json!([copy, copy]),
+        json!([copy, "panel.timeline"]),
+        json!(["panel.timeline", copy]),
+        json!([copy, {"set":{"opacity":0.5}}]),
+    ] {
+        let mut bad: Value = serde_json::from_str(tool).unwrap();
+        bad["commands"][0]["steps"] = steps;
+        let flags: &[&str] = if bad["commands"][0]["steps"][1].get("set").is_some() {
+            &["--allow-edit", "--allow-selection", "--allow-copy"]
+        } else {
+            grants
+        };
+        assert!(install(&path, &bad.to_string(), flags).is_err());
+    }
+    install(&path, tool, grants).unwrap();
+    activate(snapshot(&path));
+    let (mut state, targets) = two_clips();
+    let key = "studio.copy-shots#copy";
+    let stale = current().unwrap().action(&state, key.into(), None);
+    state.selection.selected_clips.reverse();
+    assert!(resolve(&stale, &state, AppUiLocale::EnUs, None).is_err());
+    let mut host = AppUiHost::new_with_preferences_path(
+        state,
+        AppUiPreferences::default(),
+        dir.path().join("prefs"),
+    );
+    let desktop = Desktop::Clipboard(Default::default());
+    let action = current().unwrap().action(&host.app_state(), key.into(), None);
+    let revision = host.app_state().project_author_generation();
+    let pending = PendingUiActions::default();
+    pending.push(action.clone());
+    host.drain_pending_actions(&pending, Rect::new(0., 0., 1280., 720.), &desktop);
+    let Desktop::Clipboard(writes) = desktop else {
+        unreachable!()
+    };
+    let writes = writes.into_inner().unwrap();
+    assert_eq!(writes.len(), 1);
+    let state = host.app_state();
+    assert_eq!(state.project_author_generation(), revision);
+    let dest = dir.path().join("copied.json");
+    fs::write(&dest, &writes[0]).unwrap();
+    let rows = crate::app_ui::extensions::compute::read_metadata(&dest).unwrap();
+    assert_eq!(rows.len(), targets.len());
+    for (target, actual) in targets.iter().rev().zip(rows) {
+        let clip = state.active_sequence().unwrap().find_clip(target.clip_id).unwrap();
+        let time = mondrian_core::TimelineTime::ZERO;
+        assert_eq!(
+            actual,
+            [
+                broker::Setting::Scale(clip.transform.get_scale(time).into()),
+                broker::Setting::Opacity(clip.transform.evaluate_opacity(time)),
+            ]
+        );
+    }
+    cli::manage(
+        &path,
+        &["revoke".into(), "studio.copy-shots".into(), "copy".into()],
+    )
+    .unwrap();
+    activate(snapshot(&path));
+    assert!(resolve(&action, &state, AppUiLocale::EnUs, None).is_err());
     ACTIVE.with(|slot| slot.take());
 }
