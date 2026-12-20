@@ -77,7 +77,10 @@ language and theme on the same elements. Changing command identity requires a
 new activation. The transport owns first-send state even when a resize makes
 the first bitmap stale before presentation. GTK reads a WebKit page snapshot
 after layout, since the offscreen window can still display a previous frame.
-A frame carries pixels and bounded viewport rectangles in DOM order.
+A frame carries pixels, the document scroll range and bounded viewport rectangles
+in DOM order. The dock coalesces wheel deltas into one absolute position. It keeps
+fractional motion locally and sends whole pixels to avoid engine-specific rounding.
+Until the viewport settles, the old bitmap is display-only and pending clicks expire.
 The mounted surface maps each index back to a host command and exposes native
 buttons for keyboard focus and accessibility. Only the focus indicator is drawn
 over the texture. Pointer activation still uses browser hit testing and returns
