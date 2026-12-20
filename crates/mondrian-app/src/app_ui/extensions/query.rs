@@ -23,7 +23,27 @@ pub(super) enum Timing {
     Duration,
 }
 
+pub(super) const MAX_ROWS: usize = mondrian_extension_runtime::batch::MAX_ROWS;
+
+// Track metadata is available to read-only projections, never to the numeric
+// Wasm ABI. Both surfaces use the same transform and exact time queries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum Readout {
+    Value(Query),
+    Track(TrackField),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum TrackField {
+    TrackKind,
+    TrackLocked,
+}
+
 pub(super) struct Row<'a> {
+    video: bool,
+    locked: bool,
     clip: &'a Clip,
     visual: Option<Visual<'a>>,
     display: Option<TimelineDisplayContract>,
@@ -41,9 +61,9 @@ pub(super) fn rows(state: &AppState, max: usize) -> Option<Vec<Row<'_>>> {
     }
     .resolve(seq.settings.frame_rate)
     .ok();
-    map_selected(state, max, |clip, video, _| {
+    map_selected(state, max, |clip, video, locked| {
         let visual = time.filter(|_| video).and_then(|t| Visual::at(clip, t));
-        Some(Row { clip, visual, display, duration })
+        Some(Row { video, locked, clip, visual, display, duration })
     })
 }
 
@@ -106,4 +126,63 @@ pub(super) fn field_label(l: &Localizer, field: Field) -> String {
         Field::Anchor => "extension-anchor",
         Field::Opacity => "extension-opacity",
     })
+}
+
+impl Readout {
+    pub(super) fn display(self, l: &Localizer, row: Option<&Row<'_>>) -> String {
+        let label = match self {
+            Self::Value(query) => return query.display(l, row),
+            Self::Track(TrackField::TrackKind) => row.map(|r| {
+                if r.video {
+                    "status-video-track"
+                } else {
+                    "status-audio-track"
+                }
+            }),
+            Self::Track(TrackField::TrackLocked) => row.map(|r| {
+                if r.locked {
+                    "extension-track-locked"
+                } else {
+                    "extension-track-unlocked"
+                }
+            }),
+        };
+        label.map(|key| l.text(key)).unwrap_or_else(|| "—".to_owned())
+    }
+
+    pub(super) fn cell(self, row: &Row<'_>) -> Option<Cell> {
+        Some(match self {
+            Self::Value(Query::Timing(timing)) => {
+                let time = timing.value(row.clip)?;
+                // Keep both i64 components exact in JSON readers that use doubles.
+                Cell::Seconds {
+                    numerator: time.numerator().to_string(),
+                    denominator: time.denominator().to_string(),
+                }
+            }
+            Self::Value(Query::Transform(_)) if !row.video => Cell::NotApplicable,
+            Self::Value(Query::Transform(field)) => match row.visual.as_ref()?.sample(field)? {
+                Setting::Opacity(v) | Setting::RotationDegrees(v) => Cell::Scalar(v),
+                Setting::Position(v) | Setting::Anchor(v) | Setting::Scale(v) => Cell::Pair(v),
+            },
+            Self::Track(TrackField::TrackKind) => {
+                Cell::Kind(if row.video { "video" } else { "audio" })
+            }
+            Self::Track(TrackField::TrackLocked) => Cell::Locked(row.locked),
+        })
+    }
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(super) enum Cell {
+    Seconds {
+        numerator: String,
+        denominator: String,
+    },
+    Kind(&'static str),
+    Locked(bool),
+    Scalar(f32),
+    Pair([f32; 2]),
+    NotApplicable,
 }

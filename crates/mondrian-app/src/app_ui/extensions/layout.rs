@@ -3,7 +3,7 @@
 use super::{
     dock::{self, Row},
     manifest::{Package, Window},
-    query::{self, Query},
+    query::{self, Readout},
     AppState, Localizer, Snapshot,
 };
 use anyhow::{ensure, Result};
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Layout<B = String, V = Query> {
+pub(super) enum Layout<B = String, V = Readout> {
     Row(Vec<Self>),
     Column(Vec<Self>),
     Button(B),
@@ -67,7 +67,7 @@ impl Layout {
     fn resolve(
         &self,
         button: &impl Fn(&str) -> Control,
-        value: &impl Fn(Query) -> String,
+        value: &impl Fn(Readout) -> String,
     ) -> Content {
         let child = |node: &Self| node.resolve(button, value);
         match self {

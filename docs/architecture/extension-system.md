@@ -299,7 +299,12 @@ run as part of an edit or accept guest strings. Clipboard ownership remains
 with the desktop adapter. On Linux the writing thread retains the selection
 owner until replacement or thread exit.
 
-The independent `save` grant uses the same selection-bound serializer as `copy`.
+The independent `save` grant also requires `selection`. A settings file shares
+the clipboard schema. A [shot list](../extensions/README.md#导出镜头清单)
+instead projects the same ordered rows and declared fields as a panel, with
+exact rational times. It can include audio and locked tracks. Its schema
+is rejected by the settings importer. A Web control may request either
+standalone save because the host always asks for a destination before writing.
 Each native save dialog chooses one new JSON file. The [host](../../crates/mondrian-app/src/app_ui/extensions/save.rs)
 rechecks the binding after selection. Issuing the write commits the external request.
 Only immutable bytes, the picked path and the file permit reach the background thread.

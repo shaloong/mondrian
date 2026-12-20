@@ -1,6 +1,12 @@
-//! Host-owned interchange. Only the declared settings cross the boundary.
+//! Host-owned interchange. Only the declared fields cross the boundary.
 //! A file import may feed a module, a clipboard paste can only open a review.
-use super::super::{manifest::Permission, plan::Output, save::SaveRequest, Request as HostRequest};
+use super::super::{
+    manifest::Permission,
+    plan::Output,
+    query,
+    save::{Document, SaveRequest},
+    Request as HostRequest,
+};
 use super::{AppState, Invocation, Setting, Visual};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -14,7 +20,7 @@ struct ShotData {
     rows: Vec<Vec<Setting>>,
 }
 
-pub(in crate::app_ui::extensions) fn export_settings(
+pub(in crate::app_ui::extensions) fn export_selection(
     call: &Invocation,
     state: &AppState,
     dialog: Option<uuid::Uuid>,
@@ -31,12 +37,19 @@ pub(in crate::app_ui::extensions) fn export_settings(
         item.has(Permission::Selection)
             && match output {
                 Output::Clipboard(_) => item.has(Permission::Copy),
-                Output::File(_) => item.has(Permission::Save),
+                Output::File(_) | Output::ShotList(_) => item.has(Permission::Save),
             },
         "shot output denied"
     );
-    let fields = output.fields();
     let target = call.target.as_ref().context("missing selection")?;
+    let save = |doc| HostRequest::SaveJson(Box::new(SaveRequest::new(call.clone(), doc)));
+    let fields = match output {
+        Output::Clipboard(fields) | Output::File(fields) => fields,
+        Output::ShotList(columns) => {
+            let list = shot_list(state, columns)?;
+            return Ok(save(Document::ShotList(list)));
+        }
+    };
     let sequence = state.active_sequence().context("missing sequence")?;
     let mut rows = Vec::with_capacity(target.clips.len());
     for &id in &target.clips {
@@ -50,17 +63,46 @@ pub(in crate::app_ui::extensions) fn export_settings(
                 .context("invalid setting")?,
         );
     }
-    let text = serde_json::to_string(&ShotData { api: 1, rows })?;
+    let text = encode(&ShotData { api: 1, rows })?;
+    Ok(if matches!(output, Output::Clipboard(_)) {
+        HostRequest::CopySettings(text)
+    } else {
+        save(Document::Settings(text))
+    })
+}
+
+// A read-only report has its own schema. The settings importer must never
+// interpret time values, track state or inapplicable audio fields as edits.
+fn shot_list(state: &AppState, columns: &[query::Readout]) -> Result<String> {
+    #[derive(Serialize)]
+    struct ShotList<'a> {
+        api: u32,
+        kind: &'static str,
+        columns: &'a [query::Readout],
+        rows: Vec<Vec<query::Cell>>,
+    }
+
+    let selection = query::rows(state, query::MAX_ROWS).context("invalid shot selection")?;
+    let mut rows = Vec::with_capacity(selection.len());
+    for row in &selection {
+        rows.push(
+            columns
+                .iter()
+                .map(|column| column.cell(row))
+                .collect::<Option<_>>()
+                .context("invalid shot value")?,
+        );
+    }
+    encode(&ShotList { api: 1, kind: "shot_list", columns, rows })
+}
+
+fn encode(data: &impl Serialize) -> Result<String> {
+    let text = serde_json::to_string(data)?;
     ensure!(
         text.len() as u64 <= SHOT_DATA_MAX,
         "shot data exceeds size budget"
     );
-    Ok(match output {
-        Output::Clipboard(_) => HostRequest::CopySettings(text),
-        Output::File(_) => {
-            HostRequest::SaveSettings(Box::new(SaveRequest::new(call.clone(), text)))
-        }
-    })
+    Ok(text)
 }
 
 pub(in crate::app_ui::extensions) fn decode_shot_data(bytes: &[u8]) -> Result<Vec<Vec<Setting>>> {

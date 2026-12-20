@@ -392,7 +392,7 @@ pub(super) fn reload_item() -> Option<MenuItem> {
 pub(super) enum Request {
     Reload,
     CopySettings(String),
-    SaveSettings(Box<save::SaveRequest>),
+    SaveJson(Box<save::SaveRequest>),
     Open(Box<ToolDialog>),
     Preview(Box<Preview>),
     Compute(Box<compute::Task>),

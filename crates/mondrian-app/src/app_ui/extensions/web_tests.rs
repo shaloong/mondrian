@@ -1260,3 +1260,85 @@ fn browser_to_dock_optional_access_gates_reads_and_actions_independently() {
 
 #[path = "web_playback_tests.rs"]
 mod playback;
+
+#[test]
+#[ignore = "requires the Web panel runtime and a graphical session"]
+fn browser_to_dock_exports_a_mixed_shot_list_through_the_native_save_route() {
+    use super::metadata::{Desktop, LIST_KEY, LIST_TOOL, SAVE_GRANTS};
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    install(&path, LIST_TOOL, SAVE_GRANTS).unwrap();
+    activate(snapshot(&path));
+    let state = mixed_selection();
+    let revision = state.project_author_generation();
+    let mut host = AppUiHost::new_with_preferences_path(
+        state,
+        AppUiPreferences::default(),
+        dir.path().join("prefs"),
+    );
+    let panel = PanelKind::Extension(super::super::dock::panel_id("studio.shot-list", "shots"));
+    let pending = PendingUiActions::default();
+    let bounds = Rect::new(0., 0., 1280., 720.);
+    pending.push(Action::FocusPanel(panel));
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    let mut panels = Panels::new(4096);
+    assert!(wait(&mut host, &mut panels, 1.).is_empty());
+    assert!(panels.frames().next().is_some());
+    let actions = activate_first(&mut host, panel);
+    assert_eq!(actions.len(), 1);
+    let output = dir.path().join("selected.json");
+    let picker = Desktop::Save {
+        key: LIST_KEY,
+        path: Some(output.clone()),
+        reload: None,
+    };
+    for action in actions {
+        pending.push(action);
+    }
+    host.drain_pending_actions(&pending, bounds, &picker);
+    assert!(host.root().has_extension_save());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while host.root().has_extension_save() {
+        assert!(Instant::now() < deadline);
+        let _ = host.poll_background_tasks(bounds);
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    let data: Value = serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+    let seconds = |n: &str, d: &str| json!({"numerator":n,"denominator":d});
+    assert_eq!(
+        data["columns"],
+        json!([
+            "track_kind",
+            "track_locked",
+            "timeline_start",
+            "timeline_end",
+            "duration",
+            "scale"
+        ])
+    );
+    assert_eq!(
+        data["rows"],
+        json!([
+            [
+                "audio",
+                false,
+                seconds("0", "1"),
+                seconds("3", "2"),
+                seconds("3", "2"),
+                null
+            ],
+            [
+                "video",
+                true,
+                seconds("1", "2"),
+                seconds("2", "1"),
+                seconds("3", "2"),
+                [1.5, 1.5]
+            ]
+        ])
+    );
+    assert_eq!(host.app_state().project_author_generation(), revision);
+    assert!(panels.shutdown());
+    ACTIVE.with(|slot| slot.take());
+}

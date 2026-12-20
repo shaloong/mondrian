@@ -1960,7 +1960,7 @@ impl AppUiAppRoot {
                 self.show_modal(ShellModal::ExtensionTool(dialog));
                 Ok(Some(Vec::new()))
             }
-            Some(Request::SaveSettings(request)) => {
+            Some(Request::SaveJson(request)) => {
                 anyhow::ensure!(!self.has_extension_save(), "shot save already pending");
                 if let Some(save) =
                     request.start(state, ticket, self.preferences_model.locale, platform)?

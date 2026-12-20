@@ -13,14 +13,19 @@ use std::{
 
 pub(in crate::app_ui) struct SaveRequest {
     call: Invocation,
-    json: String,
+    document: Document,
+}
+
+pub(super) enum Document {
+    Settings(String),
+    ShotList(String),
 }
 
 pub(in crate::app_ui) struct Publication(JoinHandle<Result<(), FilePublicationFailure>>);
 
 impl SaveRequest {
-    pub(super) fn new(call: Invocation, json: String) -> Self {
-        Self { call, json }
+    pub(super) fn new(call: Invocation, document: Document) -> Self {
+        Self { call, document }
     }
 
     pub(in crate::app_ui) fn start(
@@ -33,14 +38,14 @@ impl SaveRequest {
         self.call.check(state, dialog)?;
         let permit = FILES.acquire()?;
         let labels = review::labels(locale)?;
-        let title = format!(
-            "{} · {}",
-            labels.text("extension-save-settings"),
-            self.call.key
-        );
+        let (label, filename, json) = match self.document {
+            Document::Settings(json) => ("extension-save-settings", "shot-settings.json", json),
+            Document::ShotList(json) => ("extension-save-shot-list", "shot-list.json", json),
+        };
+        let title = format!("{} · {}", labels.text(label), self.call.key);
         let FileDialogOutcome::Selected(path) = platform.save_file_dialog(
             &title,
-            "shot-settings.json",
+            filename,
             &[FileFilter::new("JSON", vec!["json"])],
         )?
         else {
@@ -50,7 +55,6 @@ impl SaveRequest {
         // The picker can run a nested event loop. Revalidate the exact
         // activation, session, author generation and ordered selection.
         self.call.check(state, dialog)?;
-        let json = self.json;
         // After dispatch only a user-approved external save remains. It has
         // no callback into the project, and reload/Undo cannot retract it.
         let handle = thread::Builder::new().name("extension-save".into()).spawn(move || {

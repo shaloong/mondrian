@@ -206,7 +206,7 @@ mondrian --extension grant studio.web-shots metadata
 
 **面板声明**
 
-- 仅限 `dock: true`。列入 `buttons` 的命令必须有 `preview: true`。不与 `layout` 共用。
+- 仅限 `dock: true`。列入 `buttons` 的命令必须有 `preview: true`，唯一例外是直接调用系统另存对话框的单步 `save_settings` 或 `save_shot_list`。不与 `layout` 共用。
 - `web.html` 为 XML 片段，最多 16 KiB、256 个节点（含空白文本），顶层深度为 0，最大深度为 16。
   标签小写且闭合，属性值加引号。文本中的 `&` 和 `<` 写作 `&amp;` 和 `&lt;`。禁用命名空间、DTD、注释和处理指令。
   支持文本和 `main section div span p h1 h2 h3 strong small em ul ol li button input output br hr`，
@@ -304,6 +304,26 @@ mondrian --extension clip-actions default
 
 安装顺序不改变选择。停用、移除、升级或回退当前提供者时恢复内置实现。若撤权后没有可用操作，也会恢复内置实现，重新授权后需重新选择。
 重新启用不会自动接管入口。切换不改动项目、面板布局或原有参数控件。
+
+## 导出镜头清单
+
+```sh
+mondrian --extension install docs/extensions/examples/shot-list.json --allow-selection --allow-save
+```
+
+按需要的顺序选中音视频片段，从「编辑」导出，或打开[镜头清单面板](examples/shot-list.json)核对后导出。
+即使轨道锁定也能读取。每次保存都由用户选择新文件，沿用下方的保存限制，不需要编辑权限。
+
+`{"save_shot_list":["track_kind","duration","scale"]}` 必须是展开后的唯一操作。
+列名与面板读数相同，不能为空或重复。默认单选，`multiple: true` 最多 32 段，文件上限 16 KiB。
+每一行与 `columns` 逐项对应，以下示例表示一段时长 3/2 秒的音频。
+
+```json
+{"api":1,"kind":"shot_list","columns":["track_kind","duration","scale"],"rows":[["audio",{"numerator":"3","denominator":"2"},null]]}
+```
+
+`track_kind` 为 `audio` 或 `video`，`track_locked` 为布尔值。时间用分子、分母十进制字符串精确表示秒数，
+不含显示时间码偏移。变换沿用设置的数值单位，音频行的变换为 `null`。文件不含对象 ID 和路径，不能作为镜头设置导入。
 
 ## 镜头设置交换
 
@@ -436,8 +456,8 @@ mondrian --extension install docs/extensions/examples/transform-panel.json --all
 - `value` 和 `adjust` 需要读取授权 `--allow-selection`。写入还需要编辑授权 `--allow-edit`。
   原生 `value` 读取单段，Web 的 `reads` 按选择顺序读取。选择超限、重复或错轨时整组无效，
   原生显示破折号，Web 清空读数。锁定轨道仍可读，变换批写仍要求全部是未锁定视频片段。
-- 两种面板均可读 `timeline_start`、`timeline_end`（不含该点）和 `duration`。
-  按序列帧率就近取整并显示帧数或时间码，时长不加序列起始偏移。这三个字段只供显示，
+- 两种面板均可读 `track_kind`、`track_locked`、`timeline_start`、`timeline_end`（不含该点）和 `duration`。
+  按序列帧率就近取整并显示帧数或时间码，时长不加序列起始偏移。这些字段只读，
   不接受 `set`、`adjust` 或 Wasm 写入。音频片段也能读时间，变换显示破折号。
   视频变换按播放头对应的片段本地创作时间读取，超出片段时限制到边界。
 - `adjust` 字段与 `set` 相同。位置、锚点和角度用加法，缩放按轴相乘，不透明度乘非负系数。

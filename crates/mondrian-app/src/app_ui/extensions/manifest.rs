@@ -103,6 +103,9 @@ pub(super) enum Step {
     Save {
         save_settings: Vec<super::broker::Field>,
     },
+    ShotList {
+        save_shot_list: Vec<super::query::Readout>,
+    },
     Call {
         command: String,
     },
@@ -171,6 +174,16 @@ pub(super) enum TitleEdit {
 }
 
 impl Command {
+    // A Web document can request an operation, but the host must own
+    // confirmation. Only a standalone save goes through the native picker.
+    fn requires_confirmation(&self) -> bool {
+        self.preview
+            || matches!(
+                self.steps.as_slice(),
+                [Step::Save { .. } | Step::ShotList { .. }]
+            )
+    }
+
     pub fn panel_field(&self) -> Option<&'static str> {
         match self.steps.as_slice() {
             [Step::Title { .. }] => Some("text"),
@@ -565,9 +578,10 @@ impl Package {
                 );
                 web.validate(&w.buttons, &self.commands)?;
                 ensure!(
-                    w.buttons
+                    w.buttons.iter().all(|id| self
+                        .commands
                         .iter()
-                        .all(|id| self.commands.iter().any(|c| &c.id == id && c.preview)),
+                        .any(|c| &c.id == id && c.requires_confirmation())),
                     "Web commands require host review"
                 );
             }

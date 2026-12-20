@@ -64,6 +64,7 @@ pub(super) struct ClipTarget {
 
 #[derive(Clone, Copy)]
 pub(super) enum Access {
+    ShotList,
     Read,
     Edit,
     Title,
@@ -73,10 +74,13 @@ impl ClipTarget {
     pub(super) fn capture_up_to(state: &AppState, max: usize, access: Access) -> Option<Self> {
         let seq = state.active_sequence()?;
         let clips = map_selected(state, max, |clip, video, locked| {
-            (video
-                && (!locked || matches!(access, Access::Read))
-                && (!matches!(access, Access::Title) || clip.is_basic_title()))
-            .then_some(clip.id)
+            let allowed = match access {
+                Access::ShotList => true,
+                Access::Read => video,
+                Access::Edit => video && !locked,
+                Access::Title => video && !locked && clip.is_basic_title(),
+            };
+            allowed.then_some(clip.id)
         })?;
         Some(Self {
             clips,
@@ -643,7 +647,7 @@ impl Request {
 
 #[path = "shot_data.rs"]
 mod shot_data;
-pub(super) use shot_data::{decode_shot_data, export_settings, SHOT_DATA_MAX};
+pub(super) use shot_data::{decode_shot_data, export_selection, SHOT_DATA_MAX};
 
 fn locate(
     sequence: &mondrian_timeline::Sequence,

@@ -2,7 +2,7 @@
 //! project identity remain in the native dock projection.
 use super::super::{
     layout::Content,
-    query::{self, Query},
+    query::{self, Readout},
     AppState, Localizer,
 };
 use super::markup::{Markup, Node};
@@ -16,7 +16,7 @@ pub(in crate::app_ui::extensions) struct Web {
     #[serde(default)]
     css: String,
     #[serde(default)]
-    reads: Vec<Query>,
+    reads: Vec<Readout>,
     #[serde(default)]
     command_search: bool,
 }
@@ -131,7 +131,7 @@ impl Web {
         let mut rows = Vec::new();
         if owner.may_read_selection(state)
             && self.reads_selection()
-            && let Some(selection) = query::rows(state, mondrian_extension_runtime::batch::MAX_ROWS)
+            && let Some(selection) = query::rows(state, query::MAX_ROWS)
         {
             for (i, row) in selection.iter().enumerate() {
                 let values =

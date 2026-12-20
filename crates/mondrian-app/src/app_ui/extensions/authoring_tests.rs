@@ -862,10 +862,8 @@ fn dock_actions_require_the_live_mount_and_an_enabled_local_command() {
 #[path = "web_tests.rs"]
 mod web_tests;
 
-#[test]
-fn timing_projection_separates_sequence_origin_duration_and_edit_eligibility() {
+fn mixed_selection() -> AppState {
     use crate::app::SelectedClipRef;
-    use crate::app_ui::extensions::query;
     use mondrian_core::{
         types::AssetId, Rational, SmpteCountingMode, TimelineDisplaySettings, TimelineTime,
     };
@@ -900,6 +898,13 @@ fn timing_projection_separates_sequence_origin_duration_and_edit_eligibility() {
     }
     state.test_set_sequence(Some(sequence));
     state.selection.selected_clips = selected;
+    state
+}
+
+#[test]
+fn timing_projection_separates_sequence_origin_duration_and_edit_eligibility() {
+    use crate::app_ui::extensions::query;
+    let mut state = mixed_selection();
     let l = Localizer::new(AppUiLocale::EnUs).unwrap();
     let queries: [query::Query; 4] = serde_json::from_value(json!([
         "timeline_start",

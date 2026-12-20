@@ -32,7 +32,7 @@ impl Step {
             Self::Set { .. } | Self::Range { .. } | Self::Title { .. } => &[P::Edit],
             Self::Adjust { .. } => &[P::Selection, P::Edit],
             Self::Copy { .. } => &[P::Selection, P::Copy],
-            Self::Save { .. } => &[P::Selection, P::Save],
+            Self::Save { .. } | Self::ShotList { .. } => &[P::Selection, P::Save],
             Self::Import { .. } => &[P::Metadata, P::Edit],
             Self::Paste { .. } => &[P::Paste, P::Edit],
             Self::Wasm { wasm } => match wasm.input {
@@ -53,14 +53,15 @@ pub(super) enum Operation {
 pub(super) enum Output {
     Clipboard(Vec<Field>),
     File(Vec<Field>),
+    ShotList(Vec<super::query::Readout>),
 }
 
-impl Output {
-    pub fn fields(&self) -> &[Field] {
-        match self {
-            Self::Clipboard(fields) | Self::File(fields) => fields,
-        }
-    }
+fn output_fields<T: PartialEq + Clone>(fields: &[T]) -> Result<Vec<T>> {
+    ensure!(
+        !fields.is_empty() && fields.iter().enumerate().all(|(i, f)| !fields[..i].contains(f)),
+        "expected distinct shot output fields"
+    );
+    Ok(fields.to_vec())
 }
 
 #[derive(Default)]
@@ -187,6 +188,7 @@ impl Plan {
                 "cyclic command or more than eight steps including calls"
             );
             *budget -= 1;
+            ensure!(self.output.is_none(), "shot output must be terminal");
             self.permissions.extend(step.permissions());
             ensure!(
                 self.writes.is_empty()
@@ -197,17 +199,14 @@ impl Plan {
                 "settings must form one terminal batch"
             );
             match step {
-                Step::Copy { copy_settings: fields } | Step::Save { save_settings: fields } => {
-                    ensure!(
-                        self.output.is_none()
-                            && !fields.is_empty()
-                            && fields.iter().enumerate().all(|(i, f)| !fields[..i].contains(f)),
-                        "expected one shot output with distinct fields"
-                    );
-                    self.output = Some(match step {
-                        Step::Copy { .. } => Output::Clipboard(fields.clone()),
-                        _ => Output::File(fields.clone()),
-                    });
+                Step::Copy { copy_settings } => {
+                    self.output = Some(Output::Clipboard(output_fields(copy_settings)?));
+                }
+                Step::Save { save_settings } => {
+                    self.output = Some(Output::File(output_fields(save_settings)?));
+                }
+                Step::ShotList { save_shot_list } => {
+                    self.output = Some(Output::ShotList(output_fields(save_shot_list)?));
                 }
                 Step::Import { import } => self.external(import, Write::Import)?,
                 Step::Paste { paste_settings } => self.external(paste_settings, Write::Paste)?,
@@ -291,22 +290,19 @@ pub(super) fn target(snapshot: &Snapshot, key: &str, state: &AppState) -> Option
 
 impl Plan {
     fn target(&self, state: &AppState) -> Option<ClipTarget> {
-        let (width, access) = if let Some(output) = &self.output {
-            (output.fields().len(), Access::Read)
-        } else if self.title {
-            (1, Access::Title)
-        } else if !self.writes.is_empty() {
-            (self.writes.len(), Access::Edit)
-        } else {
-            return None;
+        use crate::app::product_action::MAX_ATOMIC_PARAMETER_WRITES as WRITES;
+        let (limit, access) = match &self.output {
+            // Lists are read-only, with the same selection bound as the Web panel.
+            Some(Output::ShotList(_)) => (super::query::MAX_ROWS, Access::ShotList),
+            // Settings must fit a single import transaction of the same shape.
+            Some(Output::File(fields) | Output::Clipboard(fields)) => {
+                (WRITES / fields.len(), Access::Read)
+            }
+            None if self.title => (WRITES, Access::Title),
+            None if !self.writes.is_empty() => (WRITES / self.writes.len(), Access::Edit),
+            None => return None,
         };
-        // An exported document must fit a single import transaction of the same shape.
-        let max = if self.multiple {
-            crate::app::product_action::MAX_ATOMIC_PARAMETER_WRITES / width
-        } else {
-            1
-        };
-        ClipTarget::capture_up_to(state, max, access)
+        ClipTarget::capture_up_to(state, if self.multiple { limit } else { 1 }, access)
     }
 
     fn applicable(&self, state: &AppState) -> bool {
@@ -353,7 +349,7 @@ impl Plan {
             None => None,
         };
         if self.output.is_some() {
-            return super::broker::export_settings(call, state, dialog);
+            return super::broker::export_selection(call, state, dialog);
         }
         let mut actions = self
             .actions(state)

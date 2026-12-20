@@ -22,6 +22,7 @@ pub(super) enum Desktop {
     Clipboard(std::sync::Arc<std::sync::Mutex<Vec<String>>>),
     Deferred(std::sync::Mutex<Option<ClipboardRead>>),
     Save {
+        key: &'static str,
         path: Option<PathBuf>,
         reload: Option<PathBuf>,
     },
@@ -47,11 +48,18 @@ impl PlatformService for Desktop {
         default_name: &str,
         filters: &[FileFilter],
     ) -> std::result::Result<FileDialogOutcome<PathBuf>, FileDialogError> {
-        let Self::Save { path, reload } = self else {
+        let Self::Save { key, path, reload } = self else {
             panic!("unexpected save dialog")
         };
-        assert!(title.contains(SAVE_KEY));
-        assert!(default_name.ends_with(".json"));
+        assert!(title.contains(key));
+        assert_eq!(
+            default_name,
+            if *key == LIST_KEY {
+                "shot-list.json"
+            } else {
+                "shot-settings.json"
+            }
+        );
         assert_eq!(filters.len(), 1);
         if let Some(inventory) = reload {
             activate(snapshot(inventory));
@@ -515,7 +523,10 @@ fn clipboard_roundtrip(platform: &dyn PlatformService) {
 
 const SAVE_TOOL: &str = include_str!("../../../../../docs/extensions/examples/save-shots.json");
 const SAVE_KEY: &str = "studio.save-shots#save";
-const SAVE_GRANTS: &[&str] = &["--allow-selection", "--allow-save"];
+pub(super) const LIST_TOOL: &str =
+    include_str!("../../../../../docs/extensions/examples/shot-list.json");
+pub(super) const LIST_KEY: &str = "studio.shot-list#export";
+pub(super) const SAVE_GRANTS: &[&str] = &["--allow-selection", "--allow-save"];
 
 #[test]
 fn save_owns_one_output_and_revalidates_even_after_a_native_dialog() {
@@ -551,7 +562,7 @@ fn save_owns_one_output_and_revalidates_even_after_a_native_dialog() {
     let (state, _) = two_clips();
     let prepare = || {
         let action = current().unwrap().action(&state, SAVE_KEY.into(), None);
-        let Some(Request::SaveSettings(task)) =
+        let Some(Request::SaveJson(task)) =
             resolve(&action, &state, AppUiLocale::EnUs, None).unwrap()
         else {
             panic!()
@@ -559,15 +570,20 @@ fn save_owns_one_output_and_revalidates_even_after_a_native_dialog() {
         task
     };
     let start = |picker: Desktop| prepare().start(&state, None, AppUiLocale::EnUs, &picker);
-    assert!(start(Desktop::Save { path: None, reload: None }).unwrap().is_none());
+    assert!(
+        start(Desktop::Save { key: SAVE_KEY, path: None, reload: None })
+            .unwrap()
+            .is_none()
+    );
     for invalid in [
         PathBuf::from("relative.json"),
         dir.path().join("file.txt"),
         dir.path().join("sub/../out.json"),
     ] {
-        assert!(start(Desktop::Save { path: Some(invalid), reload: None }).is_err());
+        assert!(start(Desktop::Save { key: SAVE_KEY, path: Some(invalid), reload: None }).is_err());
     }
     assert!(start(Desktop::Save {
+        key: SAVE_KEY,
         path: Some(output.clone()),
         reload: Some(path.clone())
     })
@@ -609,7 +625,11 @@ fn native_save_publishes_importable_settings_once_without_overwriting() {
     );
     let bounds = Rect::new(0., 0., 1280., 720.);
     let output = dir.path().join("镜头设置.JSON");
-    let picker = Desktop::Save { path: Some(output.clone()), reload: None };
+    let picker = Desktop::Save {
+        key: SAVE_KEY,
+        path: Some(output.clone()),
+        reload: None,
+    };
     let pending = PendingUiActions::default();
     pending.push(action.clone());
     pending.push(crate::app::ui_actions::app_shell_quit_action());
@@ -728,5 +748,77 @@ fn slow_clipboard_read_is_bounded_and_late_results_cannot_open_a_preview() {
         assert!(host.root().extension_preview_action().is_none());
         assert_eq!(host.app_state().project_author_generation(), revision);
     }
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+fn shot_list_is_a_scoped_ordered_report_not_an_edit_or_a_settings_file() {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    for grants in [&SAVE_GRANTS[..1], &SAVE_GRANTS[1..]] {
+        assert!(install(&path, LIST_TOOL, grants).is_err());
+    }
+    for steps in [
+        json!([{"save_shot_list":[]}]),
+        json!([{"save_shot_list":["track_locked","track_locked"]}]),
+        json!([{"save_shot_list":["project_path"]}]),
+        json!([{"save_shot_list":["duration"],"path":"x.json"}]),
+        json!([{"save_shot_list":["scale"]},{"save_settings":["scale"]}]),
+        json!([{"save_shot_list":["track_kind"]},"panel.timeline"]),
+        json!([{"copy_settings":["scale"]}]),
+    ] {
+        let mut package: Value = serde_json::from_str(LIST_TOOL).unwrap();
+        let copy = steps[0].get("copy_settings").is_some();
+        package["commands"][0]["steps"] = steps;
+        let grants = if copy {
+            &["--allow-selection", "--allow-copy"][..]
+        } else {
+            SAVE_GRANTS
+        };
+        assert!(install(&path, &package.to_string(), grants).is_err());
+        assert!(!path.exists());
+    }
+    let mut pkg: Value = serde_json::from_str(LIST_TOOL).unwrap();
+    pkg["commands"][0]["steps"][0]["save_shot_list"] = json!(["duration", "track_locked"]);
+    install(&path, &pkg.to_string(), SAVE_GRANTS).unwrap();
+    activate(snapshot(&path));
+    let mut state = mixed_selection();
+    let action = current().unwrap().action(&state, LIST_KEY.into(), None);
+    let prepare = |s: &AppState| {
+        let Some(Request::SaveJson(task)) = resolve(&action, s, AppUiLocale::EnUs, None).unwrap()
+        else {
+            panic!()
+        };
+        task
+    };
+    let output = dir.path().join("list.json");
+    let picker = Desktop::Save {
+        key: LIST_KEY,
+        path: Some(output.clone()),
+        reload: None,
+    };
+    let pending = prepare(&state);
+    state.selection.selected_clips.reverse();
+    assert!(pending.start(&state, None, AppUiLocale::EnUs, &picker).is_err());
+    assert!(!output.exists());
+    state.selection.selected_clips.reverse();
+    let revision = state.project_author_generation();
+    let publication = prepare(&state)
+        .start(&state, None, AppUiLocale::EnUs, &picker)
+        .unwrap()
+        .unwrap();
+    publication.finish().unwrap();
+    let data = fs::read(output).unwrap();
+    let span = json!({"numerator":"3","denominator":"2"});
+    assert_eq!(
+        serde_json::from_slice::<Value>(&data).unwrap(),
+        json!({
+            "api":1,"kind":"shot_list","columns":["duration","track_locked"],
+            "rows":[[span,false],[span,true]]
+        })
+    );
+    assert!(broker::decode_shot_data(&data).is_err());
+    assert_eq!(revision, state.project_author_generation());
     ACTIVE.with(|slot| slot.take());
 }
