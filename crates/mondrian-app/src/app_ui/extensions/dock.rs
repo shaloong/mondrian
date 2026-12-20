@@ -82,10 +82,9 @@ impl DockViews {
                 for w in p.windows.iter().filter(|w| w.dock) {
                     let key = format!("{}#{}", p.id, w.id);
                     let content = super::layout::project(&snapshot, p, w, state, localizer);
-                    let web = w
-                        .web
-                        .as_ref()
-                        .map(|source| source.project(state, localizer, &content, snapshot.token));
+                    let web = w.web.as_ref().map(|source| {
+                        source.project(state, localizer, &content, &p.commands, snapshot.token)
+                    });
                     entries.insert(
                         panel_id(&p.id, &w.id),
                         View {
@@ -168,16 +167,16 @@ pub(super) fn invoke(surface: Uuid, command: &str) -> Action {
 
 // Each tab switch or reconstruction installs a fresh root under PanelSlot.
 // Stop at slots so a sender can never be mistaken for another panel's child.
-fn mounted_panel(widget: &dyn Widget, surface: Uuid, command: &str) -> Option<Uuid> {
+fn mounted_panel(widget: &dyn Widget, surface: Uuid, command: &str) -> Option<(Uuid, Option<u16>)> {
     if let Some(kind) = widget.panel_kind() {
         let PanelKind::Extension(id) = kind else {
             return None;
         };
         let root = widget.child(0)?;
         if let Some(web) = root.as_any().and_then(|a| a.downcast_ref::<super::web::Surface>()) {
-            return web.accepts(surface, command).then_some(id);
+            return web.input_for(surface, command).map(|tick| (id, tick));
         }
-        return (root.id().0 == surface).then_some(id);
+        return (root.id().0 == surface).then_some((id, None));
     }
     (0..widget.child_count())
         .find_map(|index| mounted_panel(widget.child(index)?, surface, command))
@@ -201,7 +200,7 @@ impl DockViews {
         ensure!(dialog.is_none(), "panel is not interactive");
         let Envelope { surface, message } = serde_json::from_value(payload.clone())?;
         ensure!(message.api == 1, "unsupported panel message");
-        let id = roots
+        let (id, tick) = roots
             .into_iter()
             .find_map(|root| mounted_panel(root, surface, &message.command))
             .context("panel no longer mounted")?;
@@ -211,7 +210,7 @@ impl DockViews {
             .get(&id)
             .and_then(|view| view.content.enabled_action(&message.command))
             .context("unavailable panel command")?;
-        let request = super::resolve(action, state, locale, None)?;
+        let request = super::resolve_with_input(action, state, locale, None, tick)?;
         if request.is_some() {
             self.submitted.insert(id);
         }

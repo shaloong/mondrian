@@ -1,0 +1,21 @@
+{
+  "api": 1,
+  "id": "studio.web-opacity",
+  "revision": 1,
+  "commands": [
+    {"id":"fade","title":"Review opacity","multiple":true,"preview":true,
+     "steps":[{"range":{"field":"opacity","min":0,"max":1,"steps":100,"initial":75}}]}
+  ],
+  "windows": [{
+    "id":"mix","dock":true,"title":"Batch opacity","menus":["window"],
+    "buttons":["fade"],
+    "web":{
+      "html":"<main><input type='range' data-command='fade'/><button data-command='fade'/></main>",
+      "css":"body{margin:0;padding:10px}main{display:grid;gap:8px}input,button{margin:0;width:100%;min-width:0;height:32px}button{border:0;border-radius:5px}"
+    }
+  }],
+  "translations":[{"target":"studio.web-opacity","locale":"zh-CN","labels":[
+    {"key":"mix","text":"批量不透明度"},
+    {"key":"fade","text":"预览不透明度"}
+  ]}]
+}

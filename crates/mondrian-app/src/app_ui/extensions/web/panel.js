@@ -8,10 +8,18 @@
     if (typeof node === "string") return document.createTextNode(node);
     const el = document.createElement(node.tag);
     if (node.class !== null) el.className = node.class;
-    if (node.tag === "button") {
+    if (node.tag === "button" || node.tag === "input") {
       const command = commands.get(node.command);
       if (!command) throw Error("missing host command");
-      el.type = "button";
+      if (node.tag === "input") {
+        el.type = "range";
+        el.min = "0";
+        el.max = String(command.range.steps);
+        el.step = "1";
+        for (const [key, value] of Object.entries({
+          direction: "ltr", "writing-mode": "horizontal-tb", appearance: "auto"
+        })) el.style.setProperty(key, value, "important");
+      } else el.type = "button";
       buttons.set(el, command);
     } else if (node.tag === "output") {
       outputs.push(el);
@@ -23,7 +31,7 @@
   style.textContent = input.css;
   document.head.append(style);
   for (const child of input.nodes) document.body.append(build(child));
-  const target = ([x, y]) => document.elementFromPoint(x * innerWidth, y * innerHeight)?.closest("button");
+  const target = ([x, y]) => document.elementFromPoint(x * innerWidth, y * innerHeight)?.closest("button,input");
   // Match the bitmap in viewport coordinates. The editor owns names, focus,
   // enabled state and actions. No DOM-supplied action or label crosses back.
   window.panelButtons = () => {
@@ -36,7 +44,13 @@
       const r = Math.min(1, box.right / innerWidth);
       const b = Math.min(1, box.bottom / innerHeight);
       if (l < r && t < b && target([(l+r)/2, (t+b)/2]) === el) {
-        layout.push([input.state.commands.indexOf(command), [l,t,r,b]]);
+        const index = input.state.commands.indexOf(command);
+        if (el.type === "range") {
+          // The host maps the full horizontal track, never a clipped fraction.
+          if (box.left < 0 || box.top < 0 || box.right > innerWidth || box.bottom > innerHeight ||
+              target([l+(r-l)*0.05,(t+b)/2]) !== el || target([r-(r-l)*0.05,(t+b)/2]) !== el) continue;
+          layout.push([index, [l,t,r,b], true]);
+        } else layout.push([index, [l,t,r,b]]);
       }
     }
     const top = Math.max(0, window.scrollY);
@@ -45,7 +59,7 @@
   };
   window.activate = ([down, up]) => {
     const el = target(down);
-    if (!el || el !== target(up) || !buttons.get(el)?.visible || !buttons.get(el).enabled) return "";
+    if (!el || el.type !== "button" || el !== target(up) || !buttons.get(el)?.visible || !buttons.get(el).enabled) return "";
     let command = "";
     el.addEventListener("click", () => command = buttons.get(el).id, {once:true});
     el.click();
@@ -59,7 +73,8 @@
     state.commands.forEach(({id, title, enabled}, i) => {
       const command = input.state.commands[i];
       if (command.id !== id) throw Error("command identity changed");
-      command.title = title;
+      command.title = command.range ? title + " · " + state.values[i] : title;
+      if (command.range) command.tick = state.ticks[i];
       command.enabled = enabled;
       const visible = state.visible == null || state.visible[i] === true;
       visibilityChanged ||= command.visible !== visible;
@@ -69,7 +84,10 @@
     const host = document.getElementById("host");
     if (host.textContent !== state.style) host.textContent = state.style;
     for (const [el, command] of buttons) {
-      if (el.textContent !== command.title) el.textContent = command.title;
+      if (el.type === "range") {
+        el.value = String(command.tick);
+        el.setAttribute("aria-label", command.title);
+      } else if (el.textContent !== command.title) el.textContent = command.title;
       el.disabled = !command.enabled || !command.visible;
       if (command.visible) el.style.removeProperty("display");
       else el.style.setProperty("display", "none", "important");

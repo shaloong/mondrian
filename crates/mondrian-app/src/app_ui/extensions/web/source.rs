@@ -35,6 +35,8 @@ pub(super) struct Command {
     pub id: String,
     pub title: String,
     pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range: Option<super::super::range::Range>,
 }
 
 // Resource-free subset for panel packages. Screen the source before it
@@ -81,9 +83,13 @@ fn check_style(css: &str) -> Result<()> {
 }
 
 impl Web {
-    pub fn validate(&self, buttons: &[String]) -> Result<()> {
+    pub fn validate(
+        &self,
+        buttons: &[String],
+        commands: &[super::super::manifest::Command],
+    ) -> Result<()> {
         ensure!(self.css.len() <= 8192, "invalid web document size");
-        self.html.check_commands(buttons)?;
+        self.html.check_commands(buttons, commands)?;
         check_style(&self.css)?;
         ensure!(
             self.reads.iter().enumerate().all(|(i, f)| !self.reads[..i].contains(f)),
@@ -101,6 +107,7 @@ impl Web {
         state: &AppState,
         l: &Localizer,
         content: &Content,
+        definitions: &[super::super::manifest::Command],
         activation: uuid::Uuid,
     ) -> super::Projection {
         let mut commands = Vec::new();
@@ -112,6 +119,10 @@ impl Web {
                         id: control.id.clone(),
                         title: title.clone(),
                         enabled: *enabled,
+                        range: definitions
+                            .iter()
+                            .find(|c| c.id == control.id)
+                            .and_then(|c| c.range()),
                     });
                 }
             }
@@ -148,11 +159,20 @@ impl Input {
         size: [u32; 2],
         style: &str,
         visible: Option<&[bool]>,
+        ticks: super::Ticks,
         first: bool,
     ) -> serde_json::Value {
+        let values = ticks.map(|t| {
+            self.commands
+                .iter()
+                .enumerate()
+                .map(|(i, c)| c.range.and_then(|r| r.value(t[i])).map(|v| v.to_string()))
+                .collect::<Vec<_>>()
+        });
         let state = serde_json::json!({
+            "values":values,
             "commands": self.commands, "selection": self.selection,
-            "locale": self.locale, "style": style, "visible": visible,
+            "locale": self.locale, "style": style, "visible": visible, "ticks": ticks,
         });
         if first {
             let data = serde_json::json!({"nodes":&*self.nodes,"css":self.css,"state":state})

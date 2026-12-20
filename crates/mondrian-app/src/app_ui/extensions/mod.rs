@@ -19,6 +19,7 @@ mod manifest;
 mod plan;
 mod preview;
 mod query;
+mod range;
 mod review;
 mod save;
 pub(super) use preview::Preview;
@@ -323,6 +324,16 @@ pub(super) fn resolve(
     locale: AppUiLocale,
     dialog: Option<Uuid>,
 ) -> Result<Option<Request>> {
+    resolve_with_input(action, state, locale, dialog, None)
+}
+
+fn resolve_with_input(
+    action: &Action,
+    state: &AppState,
+    locale: AppUiLocale,
+    dialog: Option<Uuid>,
+    tick: Option<u16>,
+) -> Result<Option<Request>> {
     let Action::Custom { namespace, name, payload } = action else {
         return Ok(None);
     };
@@ -354,7 +365,7 @@ pub(super) fn resolve(
         ])));
     }
     if let Some(plan) = snapshot.plans.get(&call.key) {
-        return Ok(Some(plan.resolve(state, &call, dialog, locale)?));
+        return Ok(Some(plan.resolve(state, &call, dialog, locale, tick)?));
     }
     ensure!(dialog.is_none(), "nested extension dialog");
     let w = p.windows.iter().find(|w| w.id == id).context("unknown contribution")?;

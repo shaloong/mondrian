@@ -76,6 +76,7 @@ fn children(parent: roxmltree::Node<'_, '_>, depth: usize) -> Result<Vec<Node>> 
                         | "ol"
                         | "li"
                         | "button"
+                        | "input"
                         | "output"
                         | "br"
                         | "hr"
@@ -85,12 +86,13 @@ fn children(parent: roxmltree::Node<'_, '_>, depth: usize) -> Result<Vec<Node>> 
         for attr in node.attributes() {
             ensure!(attr.namespace().is_none(), "namespaced panel attribute");
             match (tag, attr.name()) {
-                (_, "class") | ("button", "data-command") => {}
+                (_, "class") | ("button" | "input", "data-command") => {}
+                ("input", "type") if attr.value() == "range" => {}
                 ("output", "data-selection") if attr.value().is_empty() => {}
                 _ => bail!("unsupported panel attribute"),
             }
         }
-        if matches!(tag, "button" | "output" | "br" | "hr") {
+        if matches!(tag, "button" | "input" | "output" | "br" | "hr") {
             ensure!(!node.has_children(), "panel control must be empty");
         }
         if tag == "output" {
@@ -100,6 +102,10 @@ fn children(parent: roxmltree::Node<'_, '_>, depth: usize) -> Result<Vec<Node>> 
             );
         }
         let command = node.attribute("data-command");
+        ensure!(
+            tag != "input" || (node.has_attribute("type") && command.is_some()),
+            "missing range binding"
+        );
         ensure!(
             tag != "button" || command.is_some(),
             "missing button command"
@@ -115,18 +121,41 @@ fn children(parent: roxmltree::Node<'_, '_>, depth: usize) -> Result<Vec<Node>> 
 }
 
 impl Markup {
-    pub fn check_commands(&self, buttons: &[String]) -> Result<()> {
-        fn check(nodes: &[Node], buttons: &[String]) -> Result<()> {
+    pub fn check_commands(
+        &self,
+        buttons: &[String],
+        commands: &[super::super::manifest::Command],
+    ) -> Result<()> {
+        // A numeric command has exactly one value owner in each document,
+        // and a separate explicit submission button.
+        fn check(nodes: &[Node], buttons: &[String], counts: &mut [(usize, usize)]) -> Result<()> {
             for node in nodes {
-                if let Node::Element { command, children, .. } = node {
+                if let Node::Element { tag, command, children, .. } = node {
                     if let Some(id) = command {
-                        ensure!(buttons.contains(id), "unknown panel command");
+                        let i = buttons
+                            .iter()
+                            .position(|x| x == id)
+                            .ok_or_else(|| anyhow::anyhow!("unknown panel command"))?;
+                        if tag == "input" {
+                            counts[i].0 += 1;
+                        } else {
+                            counts[i].1 += 1;
+                        }
                     }
-                    check(children, buttons)?;
+                    check(children, buttons, counts)?;
                 }
             }
             Ok(())
         }
-        check(&self.nodes, buttons)
+        let mut counts = vec![(0, 0); buttons.len()];
+        check(&self.nodes, buttons, &mut counts)?;
+        for (id, (inputs, submits)) in buttons.iter().zip(counts) {
+            let range = commands.iter().any(|c| &c.id == id && c.range().is_some());
+            ensure!(
+                inputs == usize::from(range) && (!range || submits > 0),
+                "invalid range binding"
+            );
+        }
+        Ok(())
     }
 }

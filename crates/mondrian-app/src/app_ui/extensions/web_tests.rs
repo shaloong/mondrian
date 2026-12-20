@@ -1144,3 +1144,6 @@ fn browser_to_dock_floating_remount_rejects_old_controls_and_routes_new_input() 
     assert!(panels.shutdown());
     ACTIVE.with(|slot| slot.take());
 }
+
+#[path = "range_tests.rs"]
+mod range_tests;

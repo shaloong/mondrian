@@ -36,6 +36,9 @@ struct Dependency {
 #[serde(untagged, deny_unknown_fields)]
 pub(super) enum Step {
     Builtin(String),
+    Range {
+        range: super::range::Range,
+    },
     Set {
         set: super::broker::Setting,
     },
@@ -114,6 +117,17 @@ pub(super) struct Command {
     pub menus: Vec<Slot>,
     #[serde(default)]
     pub when: When,
+}
+
+pub(super) const MAX_BUTTONS: usize = 8;
+
+impl Command {
+    pub fn range(&self) -> Option<super::range::Range> {
+        match self.steps.as_slice() {
+            [Step::Range { range }] => Some(*range),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -421,6 +435,14 @@ impl Package {
             self.clip_actions.iter().all(|id| self.commands.iter().any(|c| c.id == *id)),
             "unknown clip action"
         );
+        for c in self.commands.iter().filter(|c| c.range().is_some()) {
+            ensure!(
+                c.menus.is_empty()
+                    && !self.clip_actions.contains(&c.id)
+                    && self.windows.iter().any(|w| w.web.is_some() && w.buttons.contains(&c.id)),
+                "range requires a Web panel"
+            );
+        }
         for w in &self.windows {
             ensure!(!w.menus.is_empty(), "missing menu for {}", w.id);
             if let Some(web) = &w.web {
@@ -428,7 +450,7 @@ impl Package {
                     w.dock && w.layout.is_none(),
                     "Web requires a dedicated dock"
                 );
-                web.validate(&w.buttons)?;
+                web.validate(&w.buttons, &self.commands)?;
                 ensure!(
                     w.buttons
                         .iter()
@@ -444,13 +466,16 @@ impl Package {
                 layout.validate(self)?;
             } else {
                 ensure!(
-                    (1..=8).contains(&w.buttons.len()),
+                    (1..=MAX_BUTTONS).contains(&w.buttons.len()),
                     "invalid window {}",
                     w.id
                 );
             }
             ensure!(
-                w.buttons.iter().all(|id| self.commands.iter().any(|c| &c.id == id)),
+                w.buttons.iter().all(|id| self
+                    .commands
+                    .iter()
+                    .any(|c| &c.id == id && (w.web.is_some() || c.range().is_none()))),
                 "unknown button command"
             );
         }

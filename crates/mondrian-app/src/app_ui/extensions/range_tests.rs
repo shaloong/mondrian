@@ -1,0 +1,236 @@
+use super::*;
+use crate::app_ui::extensions::{
+    broker::{Field, Setting},
+    dock,
+    range::Range,
+};
+
+const PACKAGE: &str = include_str!("../../../../../docs/extensions/examples/web-opacity.json");
+const EDIT: &[&str] = &["--allow-edit"];
+
+#[test]
+fn range_interpolates_discrete_values_without_float_overflow() {
+    let r = Range {
+        field: Field::RotationDegrees,
+        min: -f32::MAX,
+        max: f32::MAX,
+        steps: 10,
+        initial: 5,
+    };
+    assert!(r.valid());
+    for (tick, value) in [(0, r.min), (5, 0.), (10, r.max)] {
+        assert_eq!(r.setting(tick), Some(Setting::RotationDegrees(value)));
+    }
+    assert_eq!(r.setting(11), None);
+    let scale = Range { field: Field::Scale, min: 0.5, max: 1.5, ..r };
+    assert_eq!(scale.setting(5), Some(Setting::Scale([1., 1.])));
+}
+
+#[test]
+fn range_requires_edit_review_and_unambiguous_bindings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store");
+    let original: Value = serde_json::from_str(PACKAGE).unwrap();
+    assert!(install(&path, PACKAGE, &[]).is_err());
+    for (key, value) in [
+        ("field", json!("anchor")),
+        ("steps", json!(0)),
+        ("steps", json!(65536)),
+        ("initial", json!(101)),
+        ("initial", json!(1.2)),
+        ("min", json!(1)),
+        ("max", json!(1.1)),
+    ] {
+        let mut p = original.clone();
+        p["commands"][0]["steps"][0]["range"][key] = value;
+        assert!(install(&path, &p.to_string(), EDIT).is_err(), "{key}");
+    }
+    for html in [
+    "<input type='range' data-command='fade'/>",
+    "<button data-command='fade'/>",
+    "<input type='range' data-command='fade'/><input type='range' data-command='fade'/><button data-command='fade'/>",
+    "<input type='file' data-command='fade'/><button data-command='fade'/>",
+    "<input type='range' data-command='fade' value='0'/><button data-command='fade'/>",
+ ] {
+    let mut p=original.clone();
+    p["windows"][0]["web"]["html"]=json!(html);
+    assert!(install(&path,&p.to_string(),EDIT).is_err(),"{html}");
+ }
+    let mut p = original.clone();
+    p["commands"][0]["preview"] = json!(false);
+    assert!(install(&path, &p.to_string(), EDIT).is_err());
+    let mut p = original.clone();
+    p["commands"][0]["menus"] = json!(["window"]);
+    assert!(install(&path, &p.to_string(), EDIT).is_err());
+    let mut p = original;
+    p["commands"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"nested","title":"Nested","preview":true,"steps":[{"command":"fade"}]}));
+    assert!(install(&path, &p.to_string(), EDIT).is_err());
+    assert!(!path.exists());
+    install(&path, PACKAGE, EDIT).unwrap();
+}
+
+#[test]
+fn range_rejects_unbound_or_modified_proposals() {
+    let _guard = theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store");
+    install(&path, PACKAGE, EDIT).unwrap();
+    activate(snapshot(&path));
+    let (state, _) = two_clips();
+    let action = current().unwrap().action(&state, "studio.web-opacity#fade".into(), None);
+    assert!(resolve(&action, &state, AppUiLocale::EnUs, None).is_err());
+    let Action::Custom { payload, .. } = action else {
+        panic!()
+    };
+    let call = serde_json::from_value(payload).unwrap();
+    let mut req = broker::Request::begin(&call, &state, None).unwrap();
+    assert!(req.evaluate().is_err());
+    assert!(req.bind_range(Some(u16::MAX)).is_err());
+    req.bind_range(Some(50)).unwrap();
+    let mut writes = req.evaluate().unwrap();
+    writes[1] = serde_json::from_value(json!({"api":1,"writes":[{"opacity":0.45}]})).unwrap();
+    assert!(req.finish(&state, None, writes).is_err());
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+#[ignore = "requires a deployed Web panel engine and desktop session"]
+fn browser_to_dock_range_drag_keyboard_preview_and_undo() {
+    let _guard = theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store");
+    install(&path, PACKAGE, EDIT).unwrap();
+    activate(snapshot(&path));
+    let (state, targets) = two_clips();
+    let mut host = AppUiHost::new_with_preferences_path(
+        state,
+        AppUiPreferences::default(),
+        dir.path().join("prefs"),
+    );
+    let panel = PanelKind::Extension(dock::panel_id("studio.web-opacity", "mix"));
+    let pending = PendingUiActions::default();
+    let run = |host: &mut AppUiHost, action| {
+        pending.push(action);
+        host.drain_pending_actions(
+            &pending,
+            Rect::new(0., 0., 1280., 720.),
+            &NoopPlatformService,
+        );
+    };
+    let read = |host: &AppUiHost| {
+        targets.map(|t| {
+            host.app_state()
+                .active_sequence()
+                .unwrap()
+                .find_clip(t.clip_id)
+                .unwrap()
+                .transform
+                .evaluate_opacity(mondrian_core::TimelineTime::ZERO)
+        })
+    };
+    let before = read(&host);
+    run(&mut host, Action::FocusPanel(panel));
+    let mut panels = Panels::new(4096);
+    let density = 1.5;
+    assert!(wait(&mut host, &mut panels, density).is_empty());
+    let frame = panels.frames().next().expect("missing range bitmap");
+    let pixels = frame.pixels.clone();
+    let view = mounted(host.root(), panel).unwrap();
+    let nodes = collect_accessibility_nodes(view);
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(nodes[0].role, AccessibilityRole::Slider);
+    let slider = nodes[0].widget_id;
+    let bounds = view.child(0).unwrap().accessibility_bounds().unwrap();
+    let stale = dock::invoke(nodes[1].widget_id.0, "fade");
+    let loc = Localizer::new(AppUiLocale::EnUs).unwrap();
+    let views = DockViews::project(&host.app_state(), &loc);
+    let check = |host: &AppUiHost| {
+        views.clone().resolve(
+            [host.root() as &dyn Widget],
+            &stale,
+            &host.app_state(),
+            AppUiLocale::EnUs,
+            None,
+        )
+    };
+    assert!(matches!(check(&host), Ok(Some(Request::Preview(_)))));
+    let mut router = EventRouter::new(host.active_root().id());
+    let modifiers = Modifiers::none();
+    let button = MouseButton::Left;
+    let start = bounds.center();
+    let end = Point::new(bounds.x + 1., start.y);
+    let route = |router: &mut EventRouter, host: &mut AppUiHost, event| {
+        assert_eq!(
+            router.route(
+                event,
+                &mut WidgetTreeView::new(host.active_root_mut()),
+                &|_| panic!("unexpected editor command")
+            ),
+            EventResult::Handled
+        );
+    };
+    route(
+        &mut router,
+        &mut host,
+        UiEvent::MouseDown { position: start, button, modifiers },
+    );
+    assert!(host.has_transient_interaction());
+    assert!(check(&host).is_err());
+    assert!(host.root_mut().poll_web_panels(&mut panels, density).pending);
+    route(
+        &mut router,
+        &mut host,
+        UiEvent::MouseMove { position: end, modifiers },
+    );
+    route(
+        &mut router,
+        &mut host,
+        UiEvent::MouseUp { position: end, button, modifiers },
+    );
+    assert!(wait(&mut host, &mut panels, density).is_empty());
+    assert!(check(&host).is_err());
+    assert!(pixels != panels.frames().next().unwrap().pixels);
+    assert_eq!(
+        mounted(host.root(), panel).unwrap().child(0).unwrap().id(),
+        slider
+    );
+    assert!(router.focus_widget(
+        &mut WidgetTreeView::new(host.active_root_mut()),
+        slider,
+        &|_| panic!()
+    ));
+    for key in [KeyCode::Home, KeyCode::Right] {
+        route(&mut router, &mut host, UiEvent::KeyDown { key, modifiers });
+    }
+    assert!(wait(&mut host, &mut panels, density).is_empty());
+    let submit = mounted(host.root(), panel).unwrap().child(1).unwrap().id();
+    assert!(router.focus_widget(
+        &mut WidgetTreeView::new(host.active_root_mut()),
+        submit,
+        &|_| panic!()
+    ));
+    assert_eq!(
+        router.route(
+            UiEvent::KeyDown { key: KeyCode::Enter, modifiers },
+            &mut WidgetTreeView::new(host.active_root_mut()),
+            &|a| pending.push(a)
+        ),
+        EventResult::Handled
+    );
+    host.drain_pending_actions(
+        &pending,
+        Rect::new(0., 0., 1280., 720.),
+        &NoopPlatformService,
+    );
+    let confirm = host.root().extension_preview_action().expect("range preview");
+    assert_eq!(read(&host), before);
+    run(&mut host, confirm);
+    assert_eq!(read(&host), [0.01; 2]);
+    run(&mut host, Action::Undo);
+    assert_eq!(read(&host), before);
+    assert!(panels.shutdown());
+    ACTIVE.with(|slot| slot.take());
+}

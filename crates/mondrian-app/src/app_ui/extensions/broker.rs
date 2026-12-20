@@ -135,6 +135,7 @@ impl Setting {
 #[derive(Clone, Copy)]
 pub(super) enum Write {
     Set(Setting),
+    Range(super::range::Range),
     Adjust(Setting),
     Compute(Field),
     Import(Field),
@@ -147,6 +148,7 @@ impl Write {
     pub(super) fn field(self) -> Field {
         match self {
             Self::Compute(field) | Self::Import(field) | Self::Paste(field) => field,
+            Self::Range(r) => r.field,
             Self::Set(s) | Self::Adjust(s) => s.field(),
         }
     }
@@ -154,6 +156,7 @@ impl Write {
         match self {
             Self::Compute(_) | Self::Import(_) | Self::Paste(_) => true,
             Self::Adjust(Setting::Opacity(factor)) => factor.is_finite() && factor >= 0.0,
+            Self::Range(r) => r.valid(),
             Self::Set(s) | Self::Adjust(s) => s.valid(),
         }
     }
@@ -161,6 +164,7 @@ impl Write {
     fn evaluate(self, selection: &[Setting]) -> Result<Setting> {
         use Setting::*;
         let delta = match self {
+            Self::Range(_) => anyhow::bail!("unbound range"),
             Self::Set(s) => return Ok(s),
             Self::Adjust(s) => s,
             Self::Import(field) | Self::Paste(field) => {
@@ -322,6 +326,18 @@ impl Request {
         })
     }
 
+    // Bind once on the private request. The shared plan stays immutable.
+    pub(super) fn bind_range(&mut self, tick: Option<u16>) -> Result<()> {
+        if let [Write::Range(range)] = self.writes.as_slice() {
+            let value =
+                tick.and_then(|t| range.setting(t)).context("missing or invalid panel input")?;
+            self.writes[0] = Write::Set(value);
+        } else {
+            ensure!(tick.is_none(), "unexpected panel input");
+        }
+        Ok(())
+    }
+
     pub(super) fn evaluate(&self) -> Result<Vec<Proposal>> {
         self.selections
             .iter()
@@ -370,6 +386,12 @@ impl Request {
                     setting.valid() && rule.field() == setting.field(),
                     "invalid or out-of-scope write"
                 );
+                if let Write::Range(_) = rule {
+                    ensure!(
+                        matches!(self.writes.as_slice(), [Write::Set(fixed)] if *fixed == setting),
+                        "changed panel value"
+                    );
+                }
                 if let Write::Set(fixed) = rule {
                     ensure!(*fixed == setting, "changed constant write");
                 }

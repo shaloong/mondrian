@@ -12,7 +12,7 @@ use std::{
 
 /// Command index into the host projection and normalized viewport edges.
 #[derive(serde::Deserialize)]
-pub(super) struct Placement(pub usize, pub [f32; 4]);
+pub(super) struct Placement(pub usize, pub [f32; 4], #[serde(default)] pub bool);
 
 #[derive(Default, serde::Deserialize)]
 pub(super) struct Layout {
@@ -32,6 +32,7 @@ pub(super) enum Request {
         input: std::sync::Arc<source::Input>,
         style: String,
         visible: Option<std::sync::Arc<[bool]>>,
+        ticks: super::Ticks,
     },
     Scroll {
         size: [u32; 2],
@@ -48,10 +49,10 @@ impl Request {
         first: bool,
     ) -> Result<Reply> {
         let expected = match self {
-            Self::Render { size, input: model, style, visible } => {
+            Self::Render { size, input: model, style, visible, ticks } => {
                 serde_json::to_writer(
                     &mut *input,
-                    &model.render(*size, style, visible.as_deref(), first),
+                    &model.render(*size, style, visible.as_deref(), *ticks, first),
                 )?;
                 Some(size[0] as usize * size[1] as usize * 4)
             }
@@ -103,7 +104,7 @@ impl Request {
             );
             let items = &layout.buttons;
             ensure!(items.len() <= 256, "too many Web controls");
-            for Placement(_, bounds) in items {
+            for Placement(_, bounds, _) in items {
                 ensure!(
                     bounds.iter().all(|v| (0.0..=1.0).contains(v))
                         && bounds[0] < bounds[2]
@@ -344,6 +345,7 @@ mod tests {
         let render = Request::Render {
             size: [1, 1],
             input: fixture().into(),
+            ticks: None,
             visible: None,
             style: String::new(),
         };
@@ -415,6 +417,7 @@ fn browser_to_dock_keeps_the_last_device_pixel_at_odd_extents() {
         .submit(Request::Render {
             size,
             input: fixture().into(),
+            ticks: None,
             visible: None,
             style: source::style(&mondrian_ui_theme::current_theme(), 1.0),
         })
@@ -452,12 +455,12 @@ fn fixture() -> source::Input {
 fn updates_do_not_transmit_markup_or_interpret_selection_text() {
     let mut input = fixture();
     input.selection = "</script><style> & \u{2028} \"\\测试".into();
-    let first = input.render([100, 100], "", None, true);
+    let first = input.render([100, 100], "", None, None, true);
     assert_eq!(
         first["document"].as_str().unwrap().matches("</script>").count(),
         1
     );
-    let next = input.render([101, 100], "", None, false);
+    let next = input.render([101, 100], "", None, None, false);
     assert!(next.get("document").is_none());
     let state: serde_json::Value = serde_json::from_str(next["update"].as_str().unwrap()).unwrap();
     assert_eq!(state["selection"], input.selection);
@@ -483,11 +486,12 @@ fn browser_to_dock_refreshes_visual_state_and_clicks_without_navigation() {
             css: "body{margin:0}button,output{display:block;width:100%;height:80px;border:0;padding:0;opacity:1;background:black}button:enabled,output:empty{background:lime}".into(),
             locale: "en-US".into(),
             selection: if active { String::new() } else { "<b>测试</b>".into() },
-            commands: vec![source::Command { id:"apply".into(), title:"Apply".into(), enabled:active }],
+            commands: vec![source::Command { id:"apply".into(), title:"Apply".into(), enabled:active,range:None }],
         };
         let reply = exchange(Request::Render {
             size,
             input: input.into(),
+            ticks: None,
             visible: None,
             style: source::style(&mondrian_ui_theme::current_theme(), 1.0),
         });

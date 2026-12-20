@@ -60,11 +60,13 @@ fn search_is_localized_and_does_not_match_an_internal_id() {
         Command {
             id: "apply".into(),
             title: "导入镜头".into(),
+            range: None,
             enabled: true,
         },
         Command {
             id: "import".into(),
             title: "Apply".into(),
+            range: None,
             enabled: false,
         },
     ];

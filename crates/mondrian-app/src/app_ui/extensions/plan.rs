@@ -28,6 +28,7 @@ pub(super) fn requires_edit(package: &Package) -> bool {
         matches!(
             s,
             Step::Set { .. }
+                | Step::Range { .. }
                 | Step::Adjust { .. }
                 | Step::Wasm { .. }
                 | Step::Import { .. }
@@ -81,6 +82,12 @@ impl Plan {
         let mut plan = Self { multiple: command.multiple, ..Default::default() };
         let mut budget = 8;
         plan.expand(package, command, &mut budget, builtins)?;
+        if plan.writes.iter().any(|w| matches!(w, Write::Range(_))) {
+            ensure!(
+                command.preview && command.range().is_some_and(|r| r.valid()),
+                "range must be a valid, standalone reviewed command"
+            );
+        }
         ensure!(
             plan.output.is_none() || (plan.operations.is_empty() && plan.writes.is_empty()),
             "shot output must be the sole operation"
@@ -222,6 +229,7 @@ impl Plan {
                     self.abi = wasm.abi.clone();
                     self.module = Some(wasm.module.as_slice().into());
                 }
+                Step::Range { range } => self.writes.push(Write::Range(*range)),
                 Step::Set { set } | Step::Adjust { adjust: set } => {
                     ensure!(
                         !self.writes.iter().any(|w| w.external()),
@@ -306,6 +314,7 @@ impl Plan {
         call: &super::Invocation,
         dialog: Option<uuid::Uuid>,
         locale: super::AppUiLocale,
+        tick: Option<u16>,
     ) -> Result<super::Request> {
         ensure!(self.applicable(state), "command no longer available");
         if self.output.is_some() {
@@ -316,7 +325,8 @@ impl Plan {
             .collect::<Option<Vec<_>>>()
             .context("command no longer available")?;
         if !self.writes.is_empty() {
-            let request = super::broker::Request::begin(call, state, dialog)?;
+            let mut request = super::broker::Request::begin(call, state, dialog)?;
+            request.bind_range(tick)?;
             if self.pastes() {
                 return Ok(super::Request::PasteSettings(Box::new(request)));
             }

@@ -47,7 +47,7 @@ impl Layout {
                 }
             }
             Self::Button(id) => ensure!(
-                package.commands.iter().any(|c| c.id == *id),
+                package.commands.iter().any(|c| c.id == *id && c.range().is_none()),
                 "unknown button command"
             ),
             Self::Value(_) => (),

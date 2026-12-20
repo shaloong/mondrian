@@ -12,7 +12,7 @@ use mondrian_ui_core::{
     EventContext, EventResult, LayoutConstraint, MouseButton, PaintContext, Point, Rect, Size,
     UiEvent, Widget, WidgetId,
 };
-use mondrian_ui_widgets::{Button, Label};
+use mondrian_ui_widgets::{Button, Label, Slider};
 use scroll::Scroll;
 use search::Search;
 pub(super) use source::Web;
@@ -38,12 +38,17 @@ struct Document {
     density: f32,
     data: Arc<source::Input>,
     visible: Option<Arc<[bool]>>,
+    ticks: Ticks,
     theme: Arc<mondrian_ui_theme::Theme>,
 }
 
 impl Document {
-    // Only local filtering is allowed to reuse an older bitmap during an
+    // Only local input is allowed to reuse an older bitmap during an
     // update. Never retain a previous projection across a selection change.
+    fn same_viewport(&self, other: &Self) -> bool {
+        self.visible == other.visible && self.same_content(other)
+    }
+
     fn same_content(&self, other: &Self) -> bool {
         self.size == other.size
             && self.density == other.density
@@ -58,8 +63,28 @@ enum Status {
     Ready,
     Scrolling,
     Filtering,
+    Adjusting,
     Unavailable,
     Failed,
+}
+
+// Command slots are bounded at install. The slider keeps its identity during
+// raster updates. Each submission button belongs to exactly one bitmap.
+use super::manifest::MAX_BUTTONS;
+type Ticks = Option<[u16; MAX_BUTTONS]>;
+
+impl source::Command {
+    fn slider(&self, value: f32, steps: u16) -> Slider {
+        let mut slider =
+            Slider::new(value, 0., f32::from(steps)).with_step(1.).enabled(self.enabled);
+        slider.set_accessible_name(Some(self.title.clone()));
+        slider
+    }
+}
+
+enum Control {
+    Submit(usize, Box<Button>),
+    Range(usize),
 }
 
 pub(super) struct Surface {
@@ -74,7 +99,9 @@ pub(super) struct Surface {
     click: Option<[[f32; 2]; 2]>,
     status: Status,
     presented: Option<Uuid>,
-    buttons: Vec<(usize, Button)>,
+    controls: Vec<Control>,
+    sliders: HashMap<usize, Slider>,
+    displayed: Ticks,
     retry: Button,
     retry_requested: Rc<Cell<bool>>,
     loading: Label,
@@ -84,6 +111,13 @@ impl Surface {
     pub fn new(panel: Uuid, projection: Projection, l: &Localizer) -> Self {
         let retry_requested = Rc::new(Cell::new(false));
         let request = retry_requested.clone();
+        let sliders = projection
+            .input
+            .commands
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| Some((i, c.slider(f32::from(c.range?.initial), c.range?.steps))))
+            .collect();
         Self {
             retry_requested,
             retry: Button::new(l.text("extension-web-retry"))
@@ -99,7 +133,9 @@ impl Surface {
             click: None,
             status: Status::Loading,
             presented: None,
-            buttons: Vec::new(),
+            controls: Vec::new(),
+            sliders,
+            displayed: None,
             loading: Label::new(l.text("extension-web-loading")),
             failed: Label::new(l.text("extension-web-unavailable")),
         }
@@ -111,8 +147,8 @@ impl Surface {
             return Ok(());
         }
         let bounds = self.bounds;
-        let mut buttons = Vec::with_capacity(frame.layout.buttons.len());
-        for transport::Placement(index, [l, t, r, b]) in &frame.layout.buttons {
+        let mut controls = Vec::with_capacity(frame.layout.buttons.len());
+        for transport::Placement(index, [l, t, r, b], range) in &frame.layout.buttons {
             let command = self
                 .projection
                 .input
@@ -123,42 +159,84 @@ impl Surface {
                 self.search.as_ref().is_none_or(|search| search.includes(*index)),
                 "browser returned a filtered Web command"
             );
-            let mut control = Button::new(&command.title).enabled(command.enabled);
-            control.on_click = Some(dock::invoke(control.id().0, &command.id));
-            control.layout(Rect::new(
+            let rect = Rect::new(
                 bounds.x + l * bounds.width,
                 bounds.y + t * bounds.height,
                 (r - l) * bounds.width,
                 (b - t) * bounds.height,
-            ));
-            buttons.push((*index, control));
+            );
+            if *range {
+                let slider =
+                    self.sliders.get_mut(index).ok_or_else(|| anyhow::anyhow!("unknown range"))?;
+                anyhow::ensure!(
+                    !controls.iter().any(|c| matches!(c,Control::Range(i) if i==index)),
+                    "duplicate range"
+                );
+                slider.layout(rect);
+                controls.push(Control::Range(*index));
+            } else {
+                let mut control = Button::new(&command.title).enabled(command.enabled);
+                control.on_click = Some(dock::invoke(control.id().0, &command.id));
+                control.layout(rect);
+                controls.push(Control::Submit(*index, Box::new(control)));
+            }
         }
         self.scroll.settle(
             frame.layout.top,
             frame.layout.limit,
             f64::from(frame.size[1]) / f64::from(bounds.height),
         );
-        self.buttons = buttons;
+        self.controls = controls;
+        self.displayed = self.ticks();
         self.presented = Some(frame.serial);
         Ok(())
     }
     // A root can outlive multiple renderers. Only buttons on the current
     // bitmap own dispatch identities. Retry never reuses these identities.
-    fn ready(&self) -> bool {
-        self.status == Status::Ready && !self.search.as_ref().is_some_and(|s| s.pending())
+    fn ticks(&self) -> Ticks {
+        if self.sliders.is_empty() {
+            return None;
+        }
+        let mut ticks = [0; MAX_BUTTONS];
+        for (&i, s) in &self.sliders {
+            ticks[i] = s.value().round() as u16;
+        }
+        Some(ticks)
     }
 
-    fn enabled_buttons<'a>(&'a self, command: &'a str) -> impl Iterator<Item = &'a Button> {
-        self.buttons.iter().filter_map(move |(index, button)| {
-            (self.ready()
-                && button.is_enabled()
-                && self.projection.input.commands[*index].id == command)
-                .then_some(button)
+    fn ready(&self) -> bool {
+        matches!(self.status, Status::Ready | Status::Adjusting)
+            && !self.search.as_ref().is_some_and(|s| s.pending())
+    }
+
+    fn can_submit(&self) -> bool {
+        self.ready()
+            && self.status == Status::Ready
+            && self.displayed == self.ticks()
+            && !self.has_transient_interaction()
+    }
+
+    fn enabled_buttons<'a>(
+        &'a self,
+        command: &'a str,
+    ) -> impl Iterator<Item = (usize, &'a Button)> {
+        let active = self.can_submit();
+        self.controls.iter().filter_map(move |control| {
+            let Control::Submit(index, button) = control else {
+                return None;
+            };
+            (active && button.is_enabled() && self.projection.input.commands[*index].id == command)
+                .then_some((*index, button.as_ref()))
         })
     }
 
-    pub(super) fn accepts(&self, sender: Uuid, command: &str) -> bool {
-        self.enabled_buttons(command).any(|b| b.id().0 == sender)
+    pub(super) fn input_for(&self, sender: Uuid, command: &str) -> Option<Option<u16>> {
+        let (index, _) = self.enabled_buttons(command).find(|(_, b)| b.id().0 == sender)?;
+        Some(if self.projection.input.commands[index].range.is_some() {
+            Some(self.displayed?[index])
+        } else {
+            None
+        })
     }
 
     fn position(&self, p: Point) -> [f32; 2] {
@@ -196,6 +274,7 @@ impl Surface {
             s.visibility(&self.projection.input.commands)
         });
         Some(Document {
+            ticks: self.ticks(),
             visible,
             size,
             density,
@@ -245,6 +324,7 @@ impl Widget for Surface {
     fn event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
         if let UiEvent::MouseWheel { position, delta, modifiers } = event
             && matches!(self.status, Status::Ready | Status::Scrolling)
+            && !self.has_transient_interaction()
             && !modifiers.shift
             && self.bounds.contains(*position)
             && self.scroll.advance(*delta)
@@ -260,7 +340,7 @@ impl Widget for Surface {
             ctx.request_repaint();
             return EventResult::Handled;
         }
-        if !self.ready() {
+        if !self.can_submit() {
             return EventResult::Ignored;
         }
         match event {
@@ -292,7 +372,7 @@ impl Widget for Surface {
     fn child_count(&self) -> usize {
         usize::from(self.search.is_some())
             + match self.status {
-                Status::Ready if self.ready() => self.buttons.len(),
+                _ if self.ready() => self.controls.len(),
                 Status::Failed => 1,
                 _ => 0,
             }
@@ -304,7 +384,10 @@ impl Widget for Surface {
             (None, i) => i,
         };
         match self.status {
-            Status::Ready if self.ready() => Some(&self.buttons.get(index)?.1),
+            _ if self.ready() => match self.controls.get(index)? {
+                Control::Submit(_, b) => Some(b.as_ref()),
+                Control::Range(i) => Some(self.sliders.get(i)?),
+            },
             Status::Failed if index == 0 => Some(&self.retry),
             _ => None,
         }
@@ -317,7 +400,10 @@ impl Widget for Surface {
             (None, i) => i,
         };
         match self.status {
-            Status::Ready if ready => Some(&mut self.buttons.get_mut(index)?.1),
+            _ if ready => match self.controls.get_mut(index)? {
+                Control::Submit(_, b) => Some(b.as_mut()),
+                Control::Range(i) => Some(self.sliders.get_mut(i)?),
+            },
             Status::Failed if index == 0 => Some(&mut self.retry),
             _ => None,
         }
@@ -327,9 +413,20 @@ impl Widget for Surface {
     // overlap and transforms cannot be represented by native rectangles).
     fn before_child_event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
         match event {
+            UiEvent::MouseDown { position, .. }
+                if self.ready()
+                    && self.controls.iter().any(
+                        |c| matches!(c,Control::Range(i) if self.sliders[i].hit_test(*position)),
+                    ) =>
+            {
+                EventResult::Ignored
+            }
             UiEvent::MouseDown { .. } | UiEvent::MouseUp { .. } => self.event(event, ctx),
             _ => EventResult::Ignored,
         }
+    }
+    fn has_transient_interaction(&self) -> bool {
+        self.sliders.values().any(Widget::has_active_pointer_interaction)
     }
     fn hit_test(&self, point: Point) -> bool {
         self.bounds.contains(point) || self.search.as_ref().is_some_and(|s| s.field.hit_test(point))
@@ -346,7 +443,7 @@ impl Widget for Surface {
         }
         ctx.push_clip(self.bounds);
         match self.status {
-            Status::Ready | Status::Scrolling | Status::Filtering => {
+            Status::Ready | Status::Scrolling | Status::Filtering | Status::Adjusting => {
                 ctx.encoder.draw_external_texture(
                     &self.key,
                     self.bounds,
@@ -354,8 +451,11 @@ impl Widget for Surface {
                     mondrian_core::Color::WHITE,
                 );
                 if self.ready() {
-                    for (_, button) in &self.buttons {
-                        button.paint_focus_indicator(ctx);
+                    for control in &self.controls {
+                        match control {
+                            Control::Submit(_, button) => button.paint_focus_indicator(ctx),
+                            Control::Range(i) => self.sliders[i].paint_focus_indicator(ctx),
+                        }
                     }
                 }
             }
@@ -439,7 +539,7 @@ impl Session {
         }
         if let Some((Pending::Click(sender), _)) = &mut self.pending
             && (!interactive
-                || view.status != Status::Ready
+                || !view.can_submit()
                 || view.presented.is_none()
                 || self.shown.as_ref() != Some(&doc))
         {
@@ -468,7 +568,7 @@ impl Session {
                     let command = std::str::from_utf8(&bytes)?;
                     let action = view
                         .enabled_buttons(command)
-                        .find_map(|b| b.on_click.clone())
+                        .find_map(|(_, b)| b.on_click.clone())
                         .ok_or_else(|| anyhow::anyhow!("unavailable Web control"))?;
                     poll.actions.push(action);
                 }
@@ -484,6 +584,7 @@ impl Session {
                 size: doc.size,
                 input: doc.data.clone(),
                 visible: doc.visible.clone(),
+                ticks: doc.ticks,
                 style: source::style(&doc.theme, doc.density),
             };
             self.submit(request, Pending::Render(doc.clone()))?;
@@ -499,6 +600,18 @@ impl Session {
             self.submit(Request::Click(points), Pending::Click(Some(view.id)))?;
         }
         poll.pending |= self.pending.is_some();
+        // Keep routing the same slider while the worker catches up. A
+        // superseded render may still be in flight after a drag is cancelled.
+        if view.presented.is_some()
+            && !view.scroll.pending()
+            && let Some((Pending::Render(r), _)) = &self.pending
+            && let Some(shown) = &self.shown
+            && r.ticks != shown.ticks
+            && r.same_viewport(&doc)
+            && shown.same_viewport(&doc)
+        {
+            return Ok(Status::Adjusting);
+        }
         Ok(if self.shown.as_ref() == Some(&doc) {
             // A scroll keeps the last bitmap until its replacement arrives.
             // Never expose stale button identities while the viewport moves.
@@ -609,12 +722,24 @@ impl Panels {
             } else {
                 Status::Unavailable
             };
-            if !matches!(status, Status::Ready | Status::Scrolling) {
+            if !matches!(
+                status,
+                Status::Ready | Status::Scrolling | Status::Adjusting
+            ) {
                 view.scroll = Scroll::default();
             }
-            if status != Status::Ready {
+            if !matches!(status, Status::Ready | Status::Adjusting) {
                 view.presented = None;
-                view.buttons.clear();
+                // Preserve drafts but retire focus and capture with removed controls.
+                for control in view.controls.drain(..) {
+                    if let Control::Range(i) = control
+                        && let Some(slider) = view.sliders.get_mut(&i)
+                        && let Some(range) = view.projection.input.commands[i].range
+                    {
+                        *slider =
+                            view.projection.input.commands[i].slider(slider.value(), range.steps);
+                    }
+                }
             }
             if !interactive || status != Status::Ready {
                 view.press = None;
