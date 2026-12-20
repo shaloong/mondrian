@@ -144,9 +144,16 @@ mondrian --extension grant studio.web-shots metadata
   xcrun swiftc -O crates/mondrian-app/src/app_ui/extensions/web/panel.swift -o "${CARGO_TARGET_DIR:-target}/debug/mondrian-web-worker"
   ```
 
-- Windows 在编辑器旁的 `mondrian-web/` 放置含 `electron.exe` 的可信完整 Electron 发行版（验证版本 45.8.2）。
+- Windows x64 便携包构建时附[安装脚本](../../scripts/install-windows-web.ps1)。关闭编辑器后在可写的程序目录运行
+  `.\install-windows-web.ps1`。仅显式安装时下载官方 Electron 45.8.2，校验 SHA-256 后整体放入
+  `mondrian-web/`。离线可传 `-ArchivePath <路径>`，使用相同的[官方 ZIP](https://github.com/electron/electron/releases/download/v45.8.2/electron-v45.8.2-win32-x64.zip)。
+  源码开发传 `-EditorDirectory <含 mondrian.exe 的目录>`。已有目录不会被覆盖，升级前先将它移出程序目录。
+  请保留其中的 `LICENSE` 和 `LICENSES.chromium.html`。
 - Ubuntu 使用系统 `/usr/bin/python3`、PyGObject、GTK 3、WebKit2 4.1 和 Cairo 桥接组件。
   安装 `python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-webkit2-4.1`，需要图形会话和可用的 WebKit 沙箱。
+
+在图形会话里执行 `mondrian --extension verify-web`（Windows 用 `.\mondrian.exe --extension verify-web`），
+检查引擎启动、像素、按钮位置、启停和点击返回。它不加载用户扩展清单，不修改项目。
 
 **面板声明**
 

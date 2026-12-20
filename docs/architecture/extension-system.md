@@ -253,13 +253,18 @@ unchanged, pad the capture rectangle to integral backing-scale multiples and cro
 the result at device resolution. Reject mismatched captures. Revisit readiness
 before allowing asynchronous content.
 
-Windows distribution remains unresolved. Compare system Webviews with
-a bundled engine using installed/download size, missing/offline prerequisites,
-security updates, cross-platform consistency, and actual winit/wgpu embedding.
-Measure cold start, zero/one/multiple active surfaces, total process memory/GPU,
-idle work, resize/dock/float behavior, compositing, input, and playback impact.
-Prefer lazy creation/suspension where correct; promise no footprint or throughput
-figures before measurement. Native-format vendor editors remain a separate host
+The Windows x64 portable package carries a [separate installer](../../scripts/install-windows-web.ps1).
+It validates a pinned upstream archive and publishes a fresh sibling directory.
+Neither opening projects nor installing extensions downloads an engine. Runtime
+updates are explicit. Requalify the archive, notices, deployment and
+[panel behavior](../extensions/implementation-plan.md) when changing the pin.
+The editor's `--extension verify-web` exercises render and input with no project
+or installed package. It does not attest to GPU presentation or network isolation.
+On a failed or wrong-sized capture, wait for paint and request one more copy
+under the original deadline. Never replay edits, clicks or navigation.
+Measure cold start, memory and GPU cost across idle and active panel counts,
+including resize, docking, input, compositing and playback.
+Native-format vendor editors remain a separate host
 integration and qualification problem.
 
 ## Permission contract
