@@ -193,6 +193,12 @@ Contributions describe offered features; permission declarations describe
 requested authority. Neither declaration is user authorization. Permission Grants
 are distinct from the existing execution resource grants and domain validators.
 
+The `copy` grant authorizes only host-serialized shot settings. It also requires
+selection access and a current ordered clip binding. Clipboard export cannot
+run as part of an edit or accept guest strings. Clipboard ownership remains
+with the desktop adapter. On Linux the writing thread retains the selection
+owner until replacement or thread exit.
+
 The host brokers external filesystem reads/writes, network access, credentials,
 device/clipboard/screen access, launching or connecting to local programs, and
 other sensitive services. Scope can identify a selected file/directory, service

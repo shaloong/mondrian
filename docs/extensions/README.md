@@ -11,7 +11,7 @@ Alpha API 1 支持本机声明式扩展和显式授权的 Wasm 标量与批量�
 启用、禁用、撤销权限或移除都需要复核。禁用保留授权，移除删除授权。
 在「权限」中可撤回单项或全部授权。当前每项权限都是必需的，撤回会同时停用该包和
 正在使用它的各级依赖方，确认前可查看受影响列表。重新启用需补授权，其他包保留原授权且仍停用。
-读取选择、镜头数据、编辑、计算和翻译授权取决于包内实际声明，拒绝时取消整次安装。管理器更新或显式重载会立即替换命令、面板与授权，
+读取选择、导入镜头数据、复制设置、编辑、计算和翻译授权取决于包内实际声明，拒绝时取消整次安装。管理器更新或显式重载会立即替换命令、面板与授权，
 只有宿主语言资源需要重启。外部语言包不能改写安装和变换复核界面，这些界面回退到内置英文。
 
 清单无法解析或校验失败时，管理器停用扩展，复核后可选择「备份并重置」。
@@ -29,7 +29,7 @@ mondrian --extension revoke studio.scale compute
 mondrian --extension enable studio.scale --allow-compute
 ```
 
-撤销时可选 `edit`、`selection`、`metadata`、`compute` 或 `language`，省略时撤销全部。命令输出受影响的包。
+撤销时可选 `edit`、`selection`、`metadata`、`copy`、`compute` 或 `language`，省略时撤销全部。命令输出受影响的包。
 启用只需补齐缺少的权限，切换版本须重新授权全部所需权限。未请求的授权参数会被拒绝。
 
 管理器可回退到上一版。命令行用 `mondrian --extension list` 查看 `previous`，再运行
@@ -92,7 +92,7 @@ mondrian --extension remove studio.language-fr
 | `windows` | 每个窗口声明 `id`、`title` 和非空 `menus`。`buttons` 引用 1 至 8 个本包命令。默认模态，`"dock": true` 时可用 `layout` 替代 `buttons`，或给 `buttons` 配置 `web` |
 | `steps` | 字符串调用内置命令，`{"command":"focus"}` 调用本包命令，`{"offset_frames":-12}` 按当前序列帧率相对定位，最早到第零帧。`set` 写入绝对值，`adjust` 按当前值调整。引用和展开内容合计最多 8 步，禁止循环 |
 
-可以先执行以下任意工作区或面板动作，末尾可接一个其他动作或一组片段属性写入。
+除独占执行的 `copy_settings` 外，可以先执行以下工作区或面板动作，末尾可接一个其他动作或一组片段属性写入。
 
 - 工作区 `workspace.` 后接 `editing`、`color`、`audio`、`compositing`、`export`。
 - 聚焦 `panel.` 后接 `assets`、`viewer`、`timeline`、`inspector`、`effects`、`node_graph`、`export`。
@@ -188,7 +188,16 @@ mondrian --extension clip-actions default
 安装顺序不改变选择。停用、撤权导致停用、移除、升级或回退当前提供者时恢复内置实现。
 重新启用不会自动接管入口。切换不改动项目、面板布局或原有参数控件。
 
-## 导入镜头数据
+## 复制与导入镜头数据
+
+```sh
+mondrian --extension install docs/extensions/examples/copy-shots.json --allow-selection --allow-copy
+```
+
+在编辑菜单运行[复制示例](examples/copy-shots.json)，将选中视频片段的缩放和不透明度复制为 JSON。
+把文本保存为 UTF-8 JSON 文件，即可按下面的流程导入。复制覆盖系统剪贴板，不修改项目，也不能通过项目撤销恢复剪贴板。
+`{"copy_settings":["scale","opacity"]}` 展开后必须是唯一操作。按声明顺序采样，字段不能重复；
+多选需声明 `multiple: true`，最多共 32 个属性值。可以读取锁定轨道。此权限不允许读取剪贴板或写入任意文本。
 
 ```sh
 mondrian --extension install docs/extensions/examples/shot-data.json --allow-edit --allow-metadata
