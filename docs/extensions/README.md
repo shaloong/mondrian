@@ -45,6 +45,11 @@ mondrian --extension enable studio.scale --allow-compute
 未获授权的命令及调用它的组合命令不可执行。没有选择权限时，原生读数显示破折号，Web 读数为空。
 跨包翻译与宿主语言需要语言权限，包内命令翻译无需该权限。
 
+在管理器的权限页按命令 ID 查看缺少的权限，包含组合命令间接调用的步骤，计入当前临时授权。
+`mondrian --extension access <包 ID>` 只读已保存的决定，返回 JSON。`granted` 是持久授权，
+`blocked_commands` 把缺少权限的命令 ID 映射到所缺权限。先检查 `enabled`，停用包的映射为空。
+它不读取运行中的项目，不能据此判断当前选区、工作台挂起状态或命令能否立即执行。
+
 管理器可回退到上一版。命令行用 `mondrian --extension list` 查看 `previous`，再运行
 `mondrian --extension rollback <包 ID> [授权参数]`。只保留上一版包内容，计入清单容量，
 回退后或移除时清除。回退保留当前启停状态，按当前依赖和翻译重新校验。失败时两版都不变。

@@ -19,7 +19,11 @@ Rollback requires current dependency checks and fresh consent.
 Command leaves declare their permissions once. The package review takes the union
 with panel reads and language contributions. The compiler checks every command,
 including denied calls, then publishes only plans whose expanded steps have all
-grants. Optional access starts off for each revision. Withholding a grant also
+grants. A [denied command](../../crates/mondrian-app/src/app_ui/extensions/access.rs)
+retains only its missing permissions. The manager reports the effective activation.
+The CLI reports saved decisions. Neither report confers authority. A stale
+invocation fails before lookup against a different activation.
+Optional access starts off for each revision. Withholding a grant also
 suppresses the corresponding panel reads or language contributions. Revoking
 required access suspends the active reverse dependency closure. A new snapshot
 invalidates outstanding requests even when the package remains enabled.
