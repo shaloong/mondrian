@@ -9,7 +9,7 @@ Alpha API 1 支持本机声明式扩展。一个 UTF-8 JSON 文件可以注册�
 提交已审阅的内容。若同时有其他进程改动安装清单，请先刷新再重试。
 
 启用、禁用或移除都需要复核。禁用保留已授予的权限，移除会同时删除授权。
-编辑和翻译授权取决于包内实际声明，拒绝时取消整次安装。管理器显示本机已保存的状态，
+读取选择、编辑和翻译授权取决于包内实际声明，拒绝时取消整次安装。管理器显示本机已保存的状态，
 提示重启时工作台仍在使用旧版本。
 
 ## 试用审片工具
@@ -65,8 +65,8 @@ mondrian --extension remove studio.language-fr
 | `id` | 包名至少两段，以点分隔，最长 128 字节，保留 `mondrian.` 前缀。每段及本地 ID 用小写 ASCII 字母开头，可含数字和连字符，末尾不能是连字符，最长 48 字节。命令与窗口共用 `包名#本地ID` 空间 |
 | `when` | 默认 `workspace`，也可要求活动序列 `sequence` 或时间线选择 `selection`。调用者继承所引用命令的条件，宿主仍会复核动作可用性 |
 | `menus` | `edit`、`view`、`window` 或 `assets`。菜单按包 ID 分组。仅内部复用或用于按钮的命令可省略 |
-| `windows` | 每个窗口声明 `id`、`title`、非空 `menus` 和 `buttons`。按钮引用 1 至 8 个本包命令。默认打开模态窗口，设置 `{"dock": true}` 可打开停靠面板 |
-| `steps` | 字符串调用内置命令，`{"command":"focus"}` 调用本包命令，`{"offset_frames":-12}` 按当前序列帧率相对定位，最早到第零帧。`set` 写入片段属性。引用和展开内容合计最多 8 步，禁止循环 |
+| `windows` | 每个窗口声明 `id`、`title` 和非空 `menus`。`buttons` 引用 1 至 8 个本包命令。默认模态，`"dock": true` 时可用 `layout` 替代 `buttons` |
+| `steps` | 字符串调用内置命令，`{"command":"focus"}` 调用本包命令，`{"offset_frames":-12}` 按当前序列帧率相对定位，最早到第零帧。`set` 写入绝对值，`adjust` 按当前值调整。引用和展开内容合计最多 8 步，禁止循环 |
 
 可以先执行以下任意工作区或面板动作，末尾可接一个其他动作或一组片段属性写入。
 
@@ -93,6 +93,25 @@ mondrian --extension remove studio.language-fr
 选择目标、项目版本或写入时间失效会拒绝请求。一次批写只针对一个视频片段，
 不能混入跳帧、删除或复制。任意多片段事务及脚本回调尚未开放。
 
+## 组合布局与相对调整
+
+用「帮助 → 管理扩展」安装[变换工具](examples/transform-panel.json)，或运行
+
+```sh
+mondrian --extension install docs/extensions/examples/transform-panel.json --allow-selection --allow-edit
+```
+
+在「窗口 → studio.transform」打开面板，选择一个未锁定的视频片段。先放大一倍，再执行
+「缩小并淡化」。一次撤销应回到放大后的状态，并恢复先前的不透明度。
+
+- `layout` 的容器是 `row` 和 `column`，叶子为 `{"button":"命令ID"}` 或 `{"value":"字段名"}`。
+  根节点计入深度，每组 1 至 8 项，最多 5 层、32 个节点。按钮沿用本包命令的标题和翻译。
+- `value` 和 `adjust` 需要读取授权 `--allow-selection`。写入还需要编辑授权 `--allow-edit`。
+  无有效目标时只读项显示破折号，相关写入不可用。读取使用播放头对应的片段本地创作时间，
+  超出片段时按同一创作规则限制到边界。
+- `adjust` 字段与 `set` 相同。位置、锚点和角度用加法，缩放按轴相乘，不透明度乘非负系数。
+  所有输入读取同一份修改前状态。结果非有限或不透明度越界会拒绝整批，禁止重复写同一属性。
+
 ## 语言与安装边界
 
 `translations` 的 `target` 必须是自身或直接依赖，`labels` 按目标本地 ID 匹配，缺失时显示原始标题。宿主 `languages` 使用规范化语言标记和 Fluent 消息 ID，仅接受单行文本及简单命名参数（如 `{ $name }`）。内置 `zh-CN`、`en-US` 不可覆盖。缺失的宿主消息回退到中文。已保存的语言包缺失时保留偏好并临时使用中文。
@@ -101,4 +120,4 @@ mondrian --extension remove studio.language-fr
 
 每包上限 1 MiB，本机应用数据目录的 `workbench-extensions.json` 上限 8 MiB、128 包、512 个启用的命令和窗口。写入互斥，完整校验后原子替换。缺失或循环依赖、重复 ID、冲突的启用语言或翻译都会阻止变更。
 
-自由布局控件、Web 面板、脚本、原生代码、签名分发和跨包命令调用仍待验证。参见[架构](../architecture/extension-system.md)、[实施计划](implementation-plan.md)、[术语](../domain/extensions.md)和 [ADR 0011](../adr/0011-use-managed-extension-platform.md)。[源码级效果 SDK](effects/README.md) 与 [OpenFX/VST3/CLAP](../architecture/native-plugin-hosts.md) 有独立的执行与资源契约。
+自定义控件、Web 面板、脚本、原生代码、签名分发和跨包命令调用仍待验证。参见[架构](../architecture/extension-system.md)、[实施计划](implementation-plan.md)、[术语](../domain/extensions.md)和 [ADR 0011](../adr/0011-use-managed-extension-platform.md)。[源码级效果 SDK](effects/README.md) 与 [OpenFX/VST3/CLAP](../architecture/native-plugin-hosts.md) 有独立的执行与资源契约。

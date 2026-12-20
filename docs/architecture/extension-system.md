@@ -12,8 +12,13 @@ compares the reviewed base under the write lock. A changed source file cannot
 alter a pending installation. A changed inventory requires another review.
 
 Dock layouts persist only a contribution ID derived from package and local key.
-Removing the provider leaves an inert tab. Selection-bound transform writes
-resolve parameter addresses inside the host and use one clip authoring transaction.
+Removing the provider leaves an inert tab. Bounded native layout trees project
+labels, values and actions. Reading selected clip values and editing are separate
+grants. The [authoring broker](../../crates/mondrian-app/src/app_ui/extensions/broker.rs)
+keeps invocation identity and parameter addresses on the host. Only the requested
+inputs leave the binding. A single-use reply must match the declared fields in
+order and preserve constant writes. Rechecking the active inventory, authoring
+session, revision, clip and playhead precedes one existing parameter transaction.
 Executable entries, arbitrary panel content, publisher verification and a general
 permission broker remain outside this API.
 

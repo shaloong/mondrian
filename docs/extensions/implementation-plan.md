@@ -14,7 +14,7 @@ develop 更新后的源码核对；开始实施时需重新确认，不能把当
 | [Authoring Session](../../crates/mondrian-editor-state/src/session.rs) | 项目快照、作者代、事务、Undo/Redo | 有界公开查询、异步结果的会话/版本校验、跨进程编辑请求；不外泄可变对象或内部 Rust 闭包 |
 | [Product Action](../../crates/mondrian-app/src/app/product_action.rs) | 类型化产品操作与外部消息解码 | 对外版本、参数校验、调用者授权和请求终态；未知消息不能自动获得任意操作权限 |
 | [命令描述符](../../crates/mondrian-app/src/app_ui/commands.rs) | 内置命令的稳定 ID、标题、绑定和 Action 工厂 | 扩展可组合白名单动作并按上下文启停，公开的可执行命令协议待验证 |
-| [面板身份](../../crates/mondrian-editor-state/src/state.rs)与[工作台组装](../../crates/mondrian-app/src/app_ui/panels.rs) | 稳定贡献 ID、原生工具面板、布局恢复 | 自定义内容、隔离表面生命周期、输入法与无障碍验收 |
+| [面板身份](../../crates/mondrian-editor-state/src/state.rs)与[工作台组装](../../crates/mondrian-app/src/app_ui/panels.rs) | 稳定贡献 ID、原生行列布局、选择值与按钮、布局恢复 | Web 内容、隔离表面生命周期、输入法与无障碍验收 |
 | [Fluent 本地化](../../crates/mondrian-app/src/app_ui/localization.rs) | 内置与外置语言、不可变 formatter、回退 | 宿主语言包变更需要重启，扩展标题支持重载 |
 | [用户偏好](../../crates/mondrian-app/src/app_ui/preferences_store.rs) | 本机语言、工作区与原生插件选择等状态 | 安装与授权使用独立本机清单，扩展私有数据仍待设计 |
 | [PlatformService](../../crates/mondrian-platform-core/src/desktop.rs) | 平台对话框、剪贴板等内部接口 | 受授权的窄服务适配；不把整个内部服务或 OS handle 暴露给扩展 |
@@ -49,7 +49,17 @@ Windows 另实测空项目、管理器与停靠入口。其他平台的桌面操
 运行 `python scripts/probe_extension_wasm.py`。Windows 和 Ubuntu 默认路径、Apple Silicon Mac
 的 Pulley 解释执行路径通过了固定 Wasm 模块的选择条件、未链接导入、线性内存增长限制、
 燃料耗尽与实例内存隔离检查。Mac 系统 Python 默认路径曾被 SIGKILL，原因未确认。
-探针不接入产品。它没有验证任意二进制的编译资源上限、OS 隔离、权限代理或 GUI 安全性。
+本轮 Windows、Ubuntu、macOS 各通过 281 项定向回归（4 项默认忽略），并用实际编辑器 CLI 验证了
+缺少授权时拒绝安装、完整授权后安装、禁用与移除。三端均额外运行并通过了默认忽略的固定模块跨进程创作测试。用装有上述依赖的 Python 运行，必要时把
+`MONDRIAN_TEST_PYTHON` 指向解释器路径。该测试平时忽略，需单独执行。
+
+```sh
+cargo test --locked -p mondrian-app --lib wasm_selection_to_authoring_roundtrip -- --ignored
+```
+
+Rust 发出版本化选择值，子进程仅向固定客体传递缩放和不透明度三个标量，返回建议值后
+宿主校验并走编辑、撤销和重做。测试用 Python 驱动器受信任，不随产品分发。
+任意模块编译限制、OS 隔离、通用权限代理和 GUI 安全性仍未验证。
 
 在承诺 SDK 兼容面之前，对真实 Web 环境和 Rust 候选容器做最小验证。使用同一组文件、
 网络、子进程/伴随应用和跨扩展访问场景，分别证明已有授权可执行、拒绝/越界无法绕过。
@@ -60,7 +70,9 @@ Rust 原生 Worker 与 WASM 的适配范围分别记录；不把任意 Rust crat
 
 ### E3：公共创作接口、命令与 SDK
 
-声明式命令可在一个选中视频片段上批写变换属性，沿用现有参数事务与撤销。
+声明式命令支持单片段绝对和相对批写。选择授权与编辑授权分开验证，
+[回归](../../crates/mondrian-app/src/app_ui/extensions/authoring_tests.rs) 覆盖部分授权、过期结果、
+越界字段、面板命令与撤销。快照和建议的跨进程格式仅用于实验。
 后续公开跨片段查询与编辑操作，宿主负责认证调用者、协议转换、授权、
 取消与终态。命令菜单、快捷键、扩展和 AI 继续复用领域操作。异步操作捕获并检查
 Authoring Session 与作者版本；批量编辑形成一个事务，不让外部请求直接提交内部状态。
