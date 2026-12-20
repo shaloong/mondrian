@@ -177,3 +177,43 @@ fn worker_admission_uses_the_requested_interface_and_never_runs_exports() {
     }
     check_module(worker, &trap, Interface::Scalar, &stop).unwrap();
 }
+
+#[test]
+fn unused_ambient_imports_are_rejected_before_admission_and_execution() {
+    use mondrian_extension_runtime::{check_module, Interface};
+    let stop = AtomicBool::new(false);
+    let worker = Path::new(WORKER);
+    let check = |code: &[u8]| check_module(worker, code, Interface::Scalar, &stop);
+    let run = |code: &[u8]| evaluate(worker, code, 1, &[3.], &stop);
+
+    let identity = program(&[], &[0x20, 1]);
+    check(&identity).unwrap();
+    assert_eq!(run(&identity).unwrap(), [3.]);
+    for (namespace, name) in [
+        ("wasi_snapshot_preview1", "path_open"),
+        ("wasi_snapshot_preview1", "sock_accept"),
+        ("host", "launch"),
+        ("other_extension", "read"),
+    ] {
+        // Add an unused function of type 0 and shift the exported function
+        // index. Validate independently so malformed fixtures cannot pass.
+        let mut import = vec![1, namespace.len() as u8];
+        import.extend(namespace.as_bytes());
+        import.push(name.len() as u8);
+        import.extend(name.as_bytes());
+        import.extend([0, 0]);
+        let mut code = identity.clone();
+        let export = code.windows(9).position(|s| s == b"transform").unwrap();
+        code[export + 10] = 1;
+        let after_type = 10 + usize::from(code[9]);
+        code.splice(
+            after_type..after_type,
+            [2, import.len() as u8].into_iter().chain(import),
+        );
+        let engine = wasmi::Engine::default();
+        let module = wasmi::Module::new(&engine, &code[..]).unwrap();
+        assert_eq!(module.imports().len(), 1);
+        assert!(matches!(check(&code), Err(Failure::Rejected)));
+        assert!(matches!(run(&code), Err(Failure::Rejected)));
+    }
+}

@@ -59,6 +59,11 @@ Windows 另实测空项目、管理器与停靠入口。其他平台的桌面操
 [计算命令](examples/wasm-scale.json)须独立授予计算、输入来源与编辑权限。窗口持有后台任务，关闭时取消，
 回到 UI 线程后复核请求身份并强制显示差异。只从编辑器同目录启动 Worker。
 
+[进程限制](../../crates/mondrian-extension-runtime/src/confinement.rs)在读取模块之前生效，安装检查、执行和打包自检共用入口。设置失败按运行时异常退出。
+Ubuntu x86-64 实测 seccomp 白名单（只允许标准输入读、标准输出写及解释器必需的系统调用）。macOS arm64 将新描述符、文件增长、进程数和 core 上限置零。
+两端实测打开文件和建立套接字被拒。Windows x64 回读验证禁止动态代码、子进程、Win32k 和旧版扩展点。
+三端均拒绝声明外部函数的有效模块，即使函数未调用。授权对象仍为无导入的 Wasm。Windows 未限制文件与网络，Mac 未隔离路径元数据和 Mach 服务，均不能据此开放原生代码。
+
 Windows、Ubuntu、macOS 通过当前 Worker、扩展和工作台定向回归。
 另跑 4 项 SDK 测试和 7 项编辑器用例，覆盖[镜头文件](examples/shot-data-input.json)输入、Rust 源码构建、工作台调度、取消、重载、单次确认、Rust Worker 双片段事务、跨片段缩放匹配和
 [Wasmtime 对照](../../scripts/probe_extension_wasm.py) 单片段往返。后者需要 `wasmtime==51.0.0`，
@@ -76,9 +81,9 @@ cargo test --locked -p mondrian-app --lib app_ui::extensions::tests::authoring::
 Windows、Ubuntu 的临时部署检查早于 MXW2。
 macOS 26.5.1 arm64 用项目 FFmpeg 8.1.2 通过 MXW3 应用打包、签名与运行时检查。Homebrew 版缺少必需的 libaom-av1 编码器。
 未验证发布归档、安装器或公证。用 `python scripts/probe_extension_wasm.py --worker <绝对路径>`
-测量固定示例的新进程往返。交替启动基线与限额版，各预热 1 次后每档 21 次，逐次校验输出。
-限额版 2 / 32 行中位数（ms）为 Windows 18.04 / 17.82、Ubuntu 0.81 / 0.82、macOS 1.88 / 1.53。
-对应 32 行基线为 17.62、0.80、1.54。三端各通过运行时 8 项和 SDK 4 项，含堆压力拒绝与独立新进程恢复。
+测量固定示例的新进程往返并逐次核对输出。32 行中位数（ms，限制前 → 后）为 Windows 17.80 → 18.19
+（新旧交替各 40 次，P95 19.35 → 22.73）、Ubuntu 0.79 → 0.89、macOS 1.52 → 1.53（分别前后各 21 次）。
+三端各通过运行时 10 项和 SDK 4 项，含堆压力拒绝与独立新进程恢复。
 临时记录分配请求峰值并核对原版输出，32 行 [Rust 缩放匹配](examples/rust-match/match.rs) 三端均低于 108 KiB，仅代表此样例。
 Windows 使用未优化 validation 构建，不作平台间速度比较。
 包含进程启动和管道，不含工作台调度。该模式用于交互批处理，不能据此推断实时处理性能。

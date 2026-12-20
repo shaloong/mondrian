@@ -1,5 +1,6 @@
 //! Binary-only transforms. The interpreter exists only in this
 //! disposable process. No imports or start functions.
+mod confinement;
 mod heap;
 
 use mondrian_extension_runtime::{Layout, MAGIC, MAX_MODULE};
@@ -153,6 +154,11 @@ fn interpret(job: Job, code: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() -> std::process::ExitCode {
+    // No module bytes, including admission probes, before process hardening.
+    // Failure here is a broken runtime, never a guest rejection.
+    if confinement::enter().is_err() {
+        return std::process::ExitCode::FAILURE;
+    }
     if run().is_ok() {
         std::process::ExitCode::SUCCESS
     } else {

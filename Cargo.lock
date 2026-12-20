@@ -2657,6 +2657,7 @@ version = "0.2.0"
 dependencies = [
  "libc",
  "wasmi",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
