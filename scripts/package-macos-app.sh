@@ -11,13 +11,18 @@ binary=$1
 app_dir=$2
 version=$3
 shift 3
-audio_worker="$(dirname "$binary")/mondrian-audio-worker"
-openfx_worker="$(dirname "$binary")/mondrian-openfx-worker"
-if [[ ! -f "$binary" || ! -f "$audio_worker" || ! -f "$openfx_worker" || -e "$app_dir" || -L "$app_dir" ||
+workers=(mondrian-audio-worker mondrian-openfx-worker mondrian-extension-worker)
+if [[ ! -f "$binary" || -e "$app_dir" || -L "$app_dir" ||
       ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "The editor, audio and OpenFX workers, a new app directory and a numeric bundle version are required" >&2
+  echo "An editor, a new app directory and a numeric bundle version are required" >&2
   exit 2
 fi
+for worker in "${workers[@]}"; do
+  if [[ ! -f "$(dirname "$binary")/$worker" ]]; then
+    echo "Missing worker: $worker" >&2
+    exit 2
+  fi
+done
 search_args=()
 for directory in "$@"; do
   if [[ ! -d "$directory" ]]; then
@@ -30,8 +35,11 @@ executable_dir="$app_dir/Contents/MacOS"
 frameworks_dir="$app_dir/Contents/Frameworks"
 mkdir -p "$executable_dir" "$frameworks_dir"
 cp "$binary" "$executable_dir/mondrian"
-cp "$audio_worker" "$executable_dir/mondrian-audio-worker"
-cp "$openfx_worker" "$executable_dir/mondrian-openfx-worker"
+images=("$executable_dir/mondrian" "$executable_dir/ffmpeg" "$executable_dir/ffprobe")
+for worker in "${workers[@]}"; do
+  images+=("$executable_dir/$worker")
+  cp "$(dirname "$binary")/$worker" "$executable_dir/$worker"
+done
 cp -L "$(command -v ffmpeg)" "$executable_dir/ffmpeg"
 cp -L "$(command -v ffprobe)" "$executable_dir/ffprobe"
 cat > "$app_dir/Contents/Info.plist" <<PLIST
@@ -52,11 +60,11 @@ plutil -lint "$app_dir/Contents/Info.plist"
 
 # -od recreates the destination, so bundle every executable in one invocation.
 # An unresolved dependency must abort, never wait for interactive input in CI.
-printf 'quit\n' | dylibbundler -od -b \
-  -x "$executable_dir/mondrian" -x "$executable_dir/mondrian-audio-worker" \
-  -x "$executable_dir/mondrian-openfx-worker" \
-  -x "$executable_dir/ffmpeg" \
-  -x "$executable_dir/ffprobe" -d "$frameworks_dir" \
+image_args=()
+for image in "${images[@]}"; do
+  image_args+=(-x "$image")
+done
+printf 'quit\n' | dylibbundler -od -b "${image_args[@]}" -d "$frameworks_dir" \
   -p '@executable_path/../Frameworks/' ${search_args[@]+"${search_args[@]}"}
 
 # Check every rewritten edge. Build-host resolution cannot prove private closure.
@@ -102,9 +110,7 @@ while IFS= read -r image; do
       --sign - "$image"
   fi
   codesign --verify --strict "$image"
-done < <(printf '%s\n' "$executable_dir/mondrian" "$executable_dir/mondrian-audio-worker" \
-  "$executable_dir/mondrian-openfx-worker" \
-  "$executable_dir/ffmpeg" "$executable_dir/ffprobe"; \
+done < <(printf '%s\n' "${images[@]}"; \
   find "$frameworks_dir" -type f -print)
 codesign --force --preserve-metadata=entitlements,requirements,flags,runtime \
   --sign - "$app_dir"

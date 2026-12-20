@@ -41,15 +41,7 @@ impl Task {
     ) -> Result<(Job, Box<ReviewSurface>)> {
         let l = super::review::labels(locale)?;
         let (width, values) = self.request.components()?;
-        let mut worker = std::env::current_exe()?;
-        worker.set_file_name(format!(
-            "mondrian-extension-worker{}",
-            std::env::consts::EXE_SUFFIX
-        ));
-        #[cfg(test)]
-        if worker.parent().and_then(|p| p.file_name()).is_some_and(|p| p == "deps") {
-            worker = worker.parent().unwrap().parent().unwrap().join(worker.file_name().unwrap());
-        }
+        let worker = crate::app::extension_worker_path()?;
         ensure!(
             worker.is_file(),
             "missing mondrian-extension-worker beside the editor"

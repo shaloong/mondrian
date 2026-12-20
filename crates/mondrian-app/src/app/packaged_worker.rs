@@ -59,8 +59,23 @@ fn select_plugin_worker(product: PathBuf, name: &str) -> PathBuf {
     }
 }
 
-/// Packaging requires both companions even though standalone builds can
-/// dispatch their private commands through the editor.
+/// Extension code always needs a separate executable. Never use the editor
+/// fallback or an environment override for this path.
+pub(crate) fn extension_worker_path() -> io::Result<PathBuf> {
+    let product = std::env::current_exe()?;
+    #[cfg(test)]
+    let product = if product.parent().and_then(Path::file_name).is_some_and(|p| p == "deps") {
+        product.parent().unwrap().to_owned()
+    } else {
+        product
+    };
+    Ok(worker_sibling(
+        &product,
+        mondrian_extension_runtime::WORKER_NAME,
+    ))
+}
+
+/// Packaging requires every companion, including the separate interpreter.
 pub fn verify_plugin_workers() -> io::Result<()> {
     let product = std::env::current_exe()?;
     // A successful exit alone also accepts swapped or obsolete companions.
@@ -73,6 +88,10 @@ pub fn verify_plugin_workers() -> io::Result<()> {
         (
             OPENFX_WORKER,
             u32::from(crate::openfx_host::OPENFX_RESIDENT_PROTOCOL_VERSION),
+        ),
+        (
+            mondrian_extension_runtime::WORKER_NAME,
+            mondrian_extension_runtime::PROTOCOL_VERSION,
         ),
     ] {
         let path = worker_sibling(&product, name);

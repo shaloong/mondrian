@@ -205,6 +205,7 @@ pub mod native_audio_plugin;
 pub(crate) mod native_video_import;
 pub mod notifications;
 mod packaged_worker;
+pub(crate) use packaged_worker::extension_worker_path;
 pub use packaged_worker::verify_plugin_workers;
 #[cfg(any(test, feature = "validation"))]
 pub(crate) mod perf_process_memory;

@@ -48,3 +48,24 @@ fn worker_is_bounded_and_reusable_after_bad_guests() {
         Err(Failure::Cancelled)
     ));
 }
+
+#[test]
+fn worker_reports_transform_protocol_only_for_the_packaging_command() {
+    let run = |args: &[&str]| std::process::Command::new(WORKER).args(args).output().unwrap();
+    let output = run(&["--verify-runtime", "--worker"]);
+    assert!(output.status.success());
+    assert_eq!(
+        output.stdout,
+        format!(
+            "mondrian-extension-worker/{}",
+            mondrian_extension_runtime::PROTOCOL_VERSION
+        )
+        .as_bytes()
+    );
+    for args in [
+        &["--verify-runtime"][..],
+        &["--verify-runtime", "--worker", "extra"],
+    ] {
+        assert!(!run(args).status.success());
+    }
+}

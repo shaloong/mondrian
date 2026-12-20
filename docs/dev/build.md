@@ -80,6 +80,7 @@ sibling FFmpeg tools, bundle metadata and their union dylib closure. It requires
 directories when nested libraries cannot resolve their own `@rpath` entries:
 
 ```bash
+cargo build --locked -p mondrian-app -p mondrian-extension-runtime
 bash scripts/package-macos-app.sh target/debug/mondrian \
   /tmp/mondrian-package/Mondrian.app 0.2.0 \
   "$(brew --prefix)/lib" "$(brew --prefix openssl@3)/lib" "$(brew --prefix zlib)/lib"

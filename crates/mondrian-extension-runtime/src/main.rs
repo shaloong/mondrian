@@ -5,6 +5,18 @@ use std::io::{Read, Write};
 use wasmi::{Config, Engine, Linker, Module, Store, StoreLimitsBuilder};
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args_os().skip(1);
+    if let Some(mode) = args.next() {
+        if mode != "--verify-runtime"
+            || args.next().as_deref() != Some(std::ffi::OsStr::new("--worker"))
+            || args.next().is_some()
+        {
+            return Err("expected --verify-runtime --worker".into());
+        }
+        use mondrian_extension_runtime::{PROTOCOL_VERSION, WORKER_NAME};
+        write!(std::io::stdout().lock(), "{WORKER_NAME}/{PROTOCOL_VERSION}")?;
+        return Ok(());
+    }
     let mut input = std::io::stdin().lock();
     let mut header = [0u8; 6];
     input.read_exact(&mut header)?;

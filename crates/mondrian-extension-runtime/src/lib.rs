@@ -11,7 +11,9 @@ use std::{
 
 pub const MAX_VALUES: usize = 64;
 pub const MAX_MODULE: usize = 16 * 1024;
+pub const WORKER_NAME: &str = "mondrian-extension-worker";
 pub const MAGIC: &[u8; 4] = b"MXW1";
+pub const PROTOCOL_VERSION: u32 = (MAGIC[3] - b'0') as u32;
 
 #[derive(Debug)]
 pub enum Failure {
