@@ -47,6 +47,8 @@ pub(super) struct Command {
     pub title: String,
     pub steps: Vec<Step>,
     #[serde(default)]
+    pub multiple: bool,
+    #[serde(default)]
     pub menus: Vec<Slot>,
     #[serde(default)]
     pub when: When,

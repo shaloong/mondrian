@@ -17,28 +17,41 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug)]
 #[serde(deny_unknown_fields)]
 pub(super) struct EditTarget {
-    clip: mondrian_core::types::ClipId,
+    clips: Vec<mondrian_core::types::ClipId>,
     time: mondrian_core::TimelineTime,
 }
 
 impl EditTarget {
     pub(super) fn capture(state: &AppState) -> Option<Self> {
-        let [selection] = state.selection.selected_clips.as_slice() else {
-            return None;
-        };
-        if !selection.is_video_track
+        Self::capture_up_to(state, 1)
+    }
+
+    pub(super) fn capture_up_to(state: &AppState, max: usize) -> Option<Self> {
+        let selected = &state.selection.selected_clips;
+        if selected.is_empty()
+            || selected.len() > max
             || state.selection.selected_video_transition.is_some()
             || !state.selection.selected_track_ids.is_empty()
         {
             return None;
         }
         let seq = state.active_sequence()?;
-        let track = seq.video_tracks.iter().find(|track| track.id == selection.track_id)?;
-        if track.is_locked || !track.clips.iter().any(|clip| clip.id == selection.clip_id) {
-            return None;
+        let mut clips = Vec::with_capacity(selected.len());
+        for selection in selected {
+            if !selection.is_video_track || clips.contains(&selection.clip_id) {
+                return None;
+            }
+            let location = seq.clip_track_location(selection.clip_id)?;
+            if location.is_locked
+                || !location.is_video_track
+                || location.track_id != selection.track_id
+            {
+                return None;
+            }
+            clips.push(selection.clip_id);
         }
         Some(Self {
-            clip: selection.clip_id,
+            clips,
             time: state.current_timeline_time().ok()?.unwrap_or(seq.playhead),
         })
     }
@@ -138,7 +151,19 @@ impl Write {
 
 impl EditTarget {
     pub(super) fn sample(&self, state: &AppState, field: Field) -> Option<Setting> {
-        let clip = state.active_sequence()?.find_clip(self.clip)?;
+        let [clip] = self.clips.as_slice() else {
+            return None;
+        };
+        self.sample_clip(state, *clip, field)
+    }
+
+    fn sample_clip(
+        &self,
+        state: &AppState,
+        id: mondrian_core::ClipId,
+        field: Field,
+    ) -> Option<Setting> {
+        let clip = state.active_sequence()?.find_clip(id)?;
         let time = clip.clamped_visual_author_time(self.time).ok()?;
         let t = &clip.transform;
         let value = match field {
@@ -166,7 +191,7 @@ pub(super) struct Proposal {
 
 pub(super) struct Request {
     call: Invocation,
-    pub(super) selection: Selection,
+    pub(super) selections: Vec<Selection>,
     writes: Vec<Write>,
 }
 
@@ -199,28 +224,41 @@ impl Request {
         let snapshot = call.check(state, dialog)?;
         let writes = authorized(&snapshot, call)?;
         let target = call.target.as_ref().context("no selection")?;
-        let mut values = Vec::new();
-        for write in writes {
-            if let Write::Adjust(_) = write {
-                values.push(target.sample(state, write.field()).context("invalid input value")?);
+        let mut selections = Vec::with_capacity(target.clips.len());
+        for &id in &target.clips {
+            let mut values = Vec::new();
+            for write in writes {
+                if let Write::Adjust(_) = write {
+                    values.push(
+                        target
+                            .sample_clip(state, id, write.field())
+                            .context("invalid input value")?,
+                    );
+                }
             }
+            selections.push(Selection { api: 1, values });
         }
         Ok(Self {
             call: call.clone(),
-            selection: Selection { api: 1, values },
+            selections,
             writes: writes.to_vec(),
         })
     }
 
-    pub(super) fn evaluate(&self) -> Result<Proposal> {
-        Ok(Proposal {
-            api: 1,
-            writes: self
-                .writes
-                .iter()
-                .map(|w| w.evaluate(&self.selection.values))
-                .collect::<Result<_>>()?,
-        })
+    pub(super) fn evaluate(&self) -> Result<Vec<Proposal>> {
+        self.selections
+            .iter()
+            .map(|s| {
+                Ok(Proposal {
+                    api: 1,
+                    writes: self
+                        .writes
+                        .iter()
+                        .map(|w| w.evaluate(&s.values))
+                        .collect::<Result<_>>()?,
+                })
+            })
+            .collect()
     }
 
     // Consume the request. A late, malformed or out-of-scope reply cannot partially
@@ -229,37 +267,50 @@ impl Request {
         self,
         state: &AppState,
         dialog: Option<uuid::Uuid>,
-        proposal: Proposal,
+        proposals: Vec<Proposal>,
     ) -> Result<Action> {
         let snapshot = self.call.check(state, dialog)?;
         let allowed = authorized(&snapshot, &self.call)?;
+        let target = self.call.target.context("no selection")?;
         ensure!(
-            proposal.api == 1 && proposal.writes.len() == allowed.len(),
-            "invalid edit proposal"
+            proposals.len() == target.clips.len(),
+            "missing or extra clip reply"
         );
-        let clip_id = self.call.target.context("no selection")?.clip;
-        let bag = state
-            .active_sequence()
-            .and_then(|seq| seq.find_clip(clip_id))
-            .context("missing clip")?
-            .intrinsic_parameter_bag();
-        let mut writes = Vec::with_capacity(allowed.len());
-        for (rule, setting) in allowed.iter().zip(proposal.writes) {
+        let mut batch = Vec::with_capacity(proposals.len());
+        for (clip_id, proposal) in target.clips.into_iter().zip(proposals) {
             ensure!(
-                setting.valid() && rule.field() == setting.field(),
-                "invalid or out-of-scope write"
+                proposal.api == 1 && proposal.writes.len() == allowed.len(),
+                "invalid edit proposal"
             );
-            if let Write::Set(fixed) = rule {
-                ensure!(*fixed == setting, "changed constant write");
+            let bag = state
+                .active_sequence()
+                .and_then(|seq| seq.find_clip(clip_id))
+                .context("missing clip")?
+                .intrinsic_parameter_bag();
+            let mut writes = Vec::with_capacity(allowed.len());
+            for (rule, setting) in allowed.iter().zip(proposal.writes) {
+                ensure!(
+                    setting.valid() && rule.field() == setting.field(),
+                    "invalid or out-of-scope write"
+                );
+                if let Write::Set(fixed) = rule {
+                    ensure!(*fixed == setting, "changed constant write");
+                }
+                let (path, value) = setting.property();
+                writes.push(ParameterValueWrite::Value {
+                    parameter: bag.address_for_path(path).context("missing parameter")?,
+                    value,
+                });
             }
-            let (path, value) = setting.property();
-            writes.push(ParameterValueWrite::Value {
-                parameter: bag.address_for_path(path).context("missing parameter")?,
-                value,
-            });
+            batch.push(ClipWriteParameterValuesPayload { clip_id, writes });
         }
-        let action =
-            clip_write_parameter_values_action(ClipWriteParameterValuesPayload { clip_id, writes });
+        use crate::app::product_action::{ClipProductAction, ProductAction};
+        let action = if batch.len() == 1 {
+            clip_write_parameter_values_action(batch.pop().unwrap())
+        } else {
+            ProductAction::Clip(ClipProductAction::WriteParameterBatch(batch))
+                .into_external_action()
+        };
         ensure!(
             app_state_action_enabled(&action, state),
             "edit no longer available"

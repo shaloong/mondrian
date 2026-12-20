@@ -58,7 +58,7 @@ fn broker_rejects_stale_and_out_of_scope_replies_before_mutation() {
     let revision = state.project_author_generation();
     let invocation = call(&state, "inset");
     let begin = |state: &AppState| broker::Request::begin(&invocation, state, None).unwrap();
-    let selection = serde_json::to_value(begin(&state).selection).unwrap();
+    let selection = serde_json::to_value(&begin(&state).selections[0]).unwrap();
     assert_eq!(selection.as_object().unwrap().len(), 2);
     assert_eq!(selection["values"].as_array().unwrap().len(), 2);
     assert!(selection["values"][0]["scale"].is_array());
@@ -75,7 +75,7 @@ fn broker_rejects_stale_and_out_of_scope_replies_before_mutation() {
         json!({"api":1,"writes":[{"scale":[1,1]},{"scale":[2,3]}]}),
     ] {
         assert!(begin(&state)
-            .finish(&state, None, serde_json::from_value(bad).unwrap())
+            .finish(&state, None, vec![serde_json::from_value(bad).unwrap()])
             .is_err());
     }
     let reply = begin(&state).evaluate().unwrap();
@@ -126,7 +126,7 @@ fn check_inset(wasm: bool) {
         let request =
             broker::Request::begin(&call(&host.app_state(), "inset"), &host.app_state(), None)
                 .unwrap();
-        let reply = run_wasm(&request.selection);
+        let reply = vec![run_wasm(&request.selections[0])];
         request.finish(&host.app_state(), None, reply).unwrap()
     } else {
         let p = &snapshot.inventory.packages[0].package;
@@ -193,4 +193,140 @@ fn run_wasm(selection: &broker::Selection) -> broker::Proposal {
     let reply = child.wait_with_output().unwrap();
     assert!(reply.status.success() && reply.stdout.len() <= 4096);
     serde_json::from_slice(&reply.stdout).unwrap()
+}
+
+// Use distinct source values and consecutive placements. A result applied to
+// the wrong clip or an implementation that reuses the first value must fail.
+fn two_clips() -> (AppState, [crate::app::SelectedClipRef; 2]) {
+    use mondrian_core::{
+        types::{AssetId, Color},
+        FramePosition, TimelineTime,
+    };
+    use mondrian_timeline::{Clip, Sequence};
+    let mut state = AppState::new();
+    let mut sequence = Sequence::new("multi");
+    let duration =
+        TimelineTime::from_frame_position(FramePosition::new(20, sequence.time_base())).unwrap();
+    let targets = [(TimelineTime::ZERO, 2.), (duration, 4.)].map(|(start, scale)| {
+        let mut clip = Clip::new_solid_color(
+            AssetId::new(),
+            Color::from_rgba8(40, 50, 60, 255),
+            start,
+            duration,
+        )
+        .unwrap();
+        clip.transform.set_scale([scale, scale].into());
+        let selected = crate::app::SelectedClipRef {
+            track_id: sequence.video_tracks[0].id,
+            clip_id: clip.id,
+            is_video_track: true,
+        };
+        sequence.video_tracks[0].add_clip(clip).unwrap();
+        selected
+    });
+    state.test_set_sequence(Some(sequence));
+    state.selection.selected_clips = targets.to_vec();
+    (state, targets)
+}
+
+fn multi_roundtrip(worker: Option<&Path>) {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    install(&path, SOURCE, GRANTS).unwrap();
+    activate(snapshot(&path)).unwrap();
+    let (mut state, targets) = two_clips();
+    let snap = current().unwrap();
+    let action = snap.action(&state, "studio.transform#smaller".into(), None);
+    let single = snap.action(&state, "studio.transform#inset".into(), None);
+    assert!(resolve(&single, &state, AppUiLocale::EnUs, None).is_err());
+    let invocation = call(&state, "smaller");
+    let begin = |state: &AppState| broker::Request::begin(&invocation, state, None).unwrap();
+    let revision = state.project_author_generation();
+    let mut partial = begin(&state).evaluate().unwrap();
+    partial.pop();
+    assert!(begin(&state).finish(&state, None, partial).is_err());
+    let mut invalid = begin(&state).evaluate().unwrap();
+    invalid[1] = serde_json::from_value(json!({"api":1,"writes":[{"opacity":0.2}]})).unwrap();
+    assert!(begin(&state).finish(&state, None, invalid).is_err());
+    let request = begin(&state);
+    let reply = request.evaluate().unwrap();
+    state.selection.selected_clips.reverse();
+    assert!(request.finish(&state, None, reply).is_err());
+    state.selection.selected_clips = vec![targets[0], targets[0]];
+    assert!(resolve(&action, &state, AppUiLocale::EnUs, None).is_err());
+    state.selection.selected_clips = targets.to_vec();
+    assert_eq!(state.project_author_generation(), revision);
+
+    let action = if let Some(worker) = worker {
+        let request = begin(&state);
+        let inputs = request
+            .selections
+            .iter()
+            .flat_map(|s| {
+                let v = serde_json::to_value(s).unwrap();
+                serde_json::from_value::<[f32; 2]>(v["values"][0]["scale"].clone()).unwrap()
+            })
+            .collect::<Vec<_>>();
+        // (func (export "transform") (param i32 f32) (result f32)
+        //   local.get 1 f32.const 0.5 f32.mul)
+        let module=b"\0asm\x01\0\0\0\x01\x07\x01\x60\x02\x7f\x7d\x01\x7d\x03\x02\x01\0\x07\x0d\x01\x09transform\0\0\x0a\x0c\x01\x0a\0\x20\x01\x43\0\0\0\x3f\x94\x0b";
+        let result = mondrian_extension_runtime::evaluate(
+            worker,
+            module,
+            2,
+            &inputs,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        let proposals = result
+            .chunks_exact(2)
+            .map(|scale| {
+                serde_json::from_value(json!({"api":1,"writes":[{"scale":scale}]})).unwrap()
+            })
+            .collect();
+        request.finish(&state, None, proposals).unwrap()
+    } else {
+        action
+    };
+    let mut host = AppUiHost::new_with_preferences_path(
+        state,
+        AppUiPreferences::default(),
+        dir.path().join("prefs"),
+    );
+    let pending = PendingUiActions::default();
+    let run = |host: &mut AppUiHost, action| {
+        pending.push(action);
+        host.drain_pending_actions(
+            &pending,
+            Rect::new(0., 0., 1280., 720.),
+            &NoopPlatformService,
+        );
+        targets.map(|t| {
+            host.app_state()
+                .active_sequence()
+                .unwrap()
+                .find_clip(t.clip_id)
+                .unwrap()
+                .transform
+                .get_scale(mondrian_core::TimelineTime::ZERO)
+                .x
+        })
+    };
+    assert_eq!(run(&mut host, action), [1., 2.]);
+    assert_eq!(run(&mut host, Action::Undo), [2., 4.]);
+    assert_eq!(run(&mut host, Action::Redo), [1., 2.]);
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+fn multiple_clips_commit_once_and_reject_partial_or_reordered_replies() {
+    multi_roundtrip(None);
+}
+
+#[test]
+#[ignore = "requires a built mondrian-extension-worker"]
+fn controlled_worker_to_multiple_clips() {
+    let binary = std::env::var_os("MONDRIAN_EXTENSION_WORKER").unwrap();
+    multi_roundtrip(Some(Path::new(&binary)));
 }

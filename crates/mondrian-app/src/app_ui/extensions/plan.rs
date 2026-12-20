@@ -42,6 +42,7 @@ pub(super) enum Operation {
 pub(super) struct Plan {
     pub operations: Vec<Operation>,
     pub(super) writes: Vec<Write>,
+    multiple: bool,
     pub sequence: bool,
     pub selection: bool,
 }
@@ -55,9 +56,13 @@ impl Plan {
         allow_edit: bool,
         builtins: &super::Builtins,
     ) -> Result<Self> {
-        let mut plan = Self::default();
+        let mut plan = Self { multiple: command.multiple, ..Default::default() };
         let mut budget = 8;
         plan.expand(package, command, &mut budget, builtins)?;
+        ensure!(
+            !plan.multiple || !plan.writes.is_empty(),
+            "multiple requires a clip write"
+        );
         // Check the flattened order. A call cannot smuggle an authoring operation
         // into a prefix, bypass consent or weaken its own availability condition.
         for (i, operation) in plan.operations.iter().enumerate() {
@@ -159,17 +164,26 @@ impl Plan {
 }
 
 pub(super) fn target(snapshot: &Snapshot, key: &str, state: &AppState) -> Option<EditTarget> {
-    if snapshot.plans.get(key)?.writes.is_empty() {
-        return None;
-    }
-    EditTarget::capture(state)
+    snapshot.plans.get(key)?.target(state)
 }
 
 impl Plan {
+    fn target(&self, state: &AppState) -> Option<EditTarget> {
+        if self.writes.is_empty() {
+            return None;
+        }
+        let max = if self.multiple {
+            crate::app::product_action::MAX_ATOMIC_PARAMETER_WRITES / self.writes.len()
+        } else {
+            1
+        };
+        EditTarget::capture_up_to(state, max)
+    }
+
     fn applicable(&self, state: &AppState) -> bool {
         (!self.sequence || state.active_sequence_id().is_some())
             && (!self.selection || has_timeline_selection(state))
-            && (self.writes.is_empty() || EditTarget::capture(state).is_some())
+            && (self.writes.is_empty() || self.target(state).is_some())
     }
     fn actions<'a>(&'a self, state: &'a AppState) -> impl Iterator<Item = Option<Action>> + 'a {
         self.operations.iter().map(move |step| {

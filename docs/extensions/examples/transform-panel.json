@@ -3,8 +3,8 @@
   "id": "studio.transform",
   "revision": 1,
   "commands": [
-    {"id": "smaller", "title": "Half", "steps": [{"adjust": {"scale": [0.5, 0.5]}}]},
-    {"id": "larger", "title": "Double", "steps": [{"adjust": {"scale": [2, 2]}}]},
+    {"id": "smaller", "multiple": true, "title": "Half", "steps": [{"adjust": {"scale": [0.5, 0.5]}}]},
+    {"id": "larger", "multiple": true, "title": "Double", "steps": [{"adjust": {"scale": [2, 2]}}]},
     {"id": "inset", "title": "Inset and fade", "steps": [{"command": "smaller"}, {"adjust": {"opacity": 0.8}}]},
     {"id": "turn", "title": "Rotate 90°", "steps": [{"adjust": {"rotation_degrees": 90}}]}
   ],

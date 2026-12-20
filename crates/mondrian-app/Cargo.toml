@@ -243,6 +243,7 @@ cc = "1"
 winres = "0.1"
 
 [dev-dependencies]
+mondrian-extension-runtime = { path = "../mondrian-extension-runtime" }
 accesskit = "0.25"
 exr = "1.74.2"
 fontdb = { workspace = true }

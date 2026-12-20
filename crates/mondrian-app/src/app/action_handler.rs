@@ -1775,13 +1775,19 @@ impl AppState {
                 "Clip already holds the requested source picture",
             ),
             ClipProductAction::WriteParameterValues(payload) => {
-                let changed = self.write_clip_parameter_values(*payload)?;
+                let changed =
+                    self.write_clip_parameter_values(std::slice::from_ref(payload.as_ref()))?;
                 if self.parameter_gesture_command.is_some() {
                     Ok(())
                 } else {
                     require_action_executed(changed, "clip_write_parameter_values", "Clip parameters already have the requested values at the current author time")
                 }
             }
+            ClipProductAction::WriteParameterBatch(batch) => require_action_executed(
+                self.write_clip_parameter_values(&batch)?,
+                "clip_write_parameter_batch",
+                "No selected clip parameters changed",
+            ),
             ClipProductAction::CurveClipboard(payload) => self.dispatch_curve_clipboard(*payload),
             ClipProductAction::EditNumericCurve(payload) => {
                 let clip_id = payload.clip_id;
