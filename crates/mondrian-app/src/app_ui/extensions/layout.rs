@@ -11,7 +11,7 @@ use mondrian_ui_core::Widget;
 use mondrian_ui_widgets::{Button, FlexChild, FlexContainer, Label};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Layout<B = String, V = Readout> {
     Row(Vec<Self>),
@@ -20,7 +20,7 @@ pub(super) enum Layout<B = String, V = Readout> {
     Value(V),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Control {
     pub id: String,
     pub row: Row,

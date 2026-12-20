@@ -8,7 +8,7 @@ use super::{
 use anyhow::{ensure, Context, Result};
 use mondrian_editor_state::state::PanelKind;
 use mondrian_ui_core::Widget;
-use mondrian_ui_widgets::{Button, FlexChild, FlexContainer, Label, ScrollView};
+use mondrian_ui_widgets::{Button, DockPanel, FlexChild, FlexContainer, Label, ScrollView};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -60,13 +60,43 @@ pub(super) fn button(
 struct View {
     title: String,
     owner: String,
+    window: String,
+    frame: i64,
     content: super::layout::Content,
     web: Option<super::web::Projection>,
 }
 
+impl View {
+    fn project(
+        snapshot: &Snapshot,
+        owner: &super::manifest::Installed,
+        w: &Window,
+        state: &AppState,
+        l: &Localizer,
+    ) -> Self {
+        let p = &owner.package;
+        let key = format!("{}#{}", p.id, w.id);
+        let content = super::layout::project(snapshot, p, w, state, l);
+        let web = w
+            .web
+            .as_ref()
+            .map(|source| source.project(state, l, &content, owner, snapshot.token));
+        Self {
+            title: snapshot.label(l.locale(), &key, &w.title),
+            owner: p.id.clone(),
+            window: w.id.clone(),
+            frame: state.current_frame(),
+            content,
+            web,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(in crate::app_ui) struct DockViews {
-    entries: Arc<HashMap<Uuid, View>>,
+    entries: Arc<HashMap<Uuid, Arc<View>>>,
+    activation: Option<Uuid>,
+    frame: i64,
     missing: String,
     // Local to the live model, never shared with its tab factories. A successful
     // extension dispatch requests a fresh model before the next UI turn.
@@ -74,30 +104,21 @@ pub(in crate::app_ui) struct DockViews {
 }
 impl DockViews {
     pub(in crate::app_ui) fn project(state: &AppState, localizer: &Localizer) -> Self {
-        let locale = localizer.locale();
+        let snapshot = super::current();
         let mut entries = HashMap::new();
-        if let Some(snapshot) = super::current() {
+        if let Some(snapshot) = &snapshot {
             for owner in snapshot.inventory.packages.iter().filter(|i| i.enabled) {
-                let p = &owner.package;
-                for w in p.windows.iter().filter(|w| w.dock) {
-                    let key = format!("{}#{}", p.id, w.id);
-                    let content = super::layout::project(&snapshot, p, w, state, localizer);
-                    let web = w.web.as_ref().map(|source| {
-                        source.project(state, localizer, &content, owner, snapshot.token)
-                    });
+                for w in owner.package.windows.iter().filter(|w| w.dock) {
                     entries.insert(
-                        panel_id(&p.id, &w.id),
-                        View {
-                            title: snapshot.label(locale, &key, &w.title),
-                            owner: p.id.clone(),
-                            content,
-                            web,
-                        },
+                        panel_id(&owner.package.id, &w.id),
+                        Arc::new(View::project(snapshot, owner, w, state, localizer)),
                     );
                 }
             }
         }
         Self {
+            activation: snapshot.map(|s| s.token),
+            frame: state.current_frame(),
             entries: Arc::new(entries),
             missing: localizer.text("extension-missing"),
             submitted: HashSet::new(),
@@ -113,28 +134,138 @@ impl DockViews {
     }
 
     pub(in crate::app_ui) fn widget(&self, id: Uuid, locale: AppUiLocale) -> Box<dyn Widget> {
+        Self::build(
+            id,
+            self.entries.get(&id).map(Arc::as_ref),
+            locale,
+            &self.missing,
+        )
+    }
+
+    fn build(
+        id: Uuid,
+        view: Option<&View>,
+        locale: AppUiLocale,
+        fallback: &str,
+    ) -> Box<dyn Widget> {
         let Ok(l) = Localizer::new(locale) else {
-            return Box::new(Label::new(self.missing.clone()));
+            return Box::new(Label::new(fallback.to_owned()));
         };
-        if let Some(web) = self.entries.get(&id).and_then(|v| v.web.as_ref()) {
+        if let Some(web) = view.and_then(|v| v.web.as_ref()) {
             return Box::new(super::web::Surface::new(id, web.clone(), &l));
         }
+        Box::new(Self::native(id, view, &l))
+    }
+
+    fn native(id: Uuid, view: Option<&View>, l: &Localizer) -> ScrollView {
         let mut scroll = ScrollView::new(None);
         let mut rows = Vec::new();
-        if let Some(view) = self.entries.get(&id) {
+        if let Some(view) = view {
             rows.push(FlexChild::fixed(Box::new(
                 Label::new(view.owner.clone()).muted(),
             )));
             rows.push(FlexChild::fixed(view.content.widget(scroll.id().0)));
         } else {
-            rows.push(FlexChild::fixed(Box::new(Label::new(self.missing.clone()))));
+            rows.push(FlexChild::fixed(Box::new(Label::new(
+                l.text("extension-missing"),
+            ))));
         }
         rows.push(FlexChild::fixed(Box::new(
             Button::new(l.text("extension-close-panel"))
                 .on_click(Action::TogglePanel(PanelKind::Extension(id))),
         )));
         scroll.replace_child(Box::new(FlexContainer::column(rows).with_gap(6.0)));
-        Box::new(scroll)
+        scroll
+    }
+
+    // Refresh open tabs at a settled cursor. Playback and renderer wakes
+    // must not reproject every installed package, nor rebuild the workbench.
+    pub(in crate::app_ui) fn refresh_cursor<'a>(
+        &mut self,
+        roots: impl IntoIterator<Item = &'a mut dyn Widget>,
+        state: &AppState,
+        localizer: &Localizer,
+        layout_changed: bool,
+    ) {
+        if self.entries.is_empty() || state.is_playing() {
+            return;
+        }
+        let frame = state.current_frame();
+        if !layout_changed && self.frame == frame {
+            return;
+        }
+        let Some(snapshot) = super::current().filter(|s| Some(s.token) == self.activation) else {
+            return;
+        };
+        self.frame = frame;
+        for root in roots {
+            self.refresh_tabs(root, state, localizer, &snapshot);
+        }
+    }
+
+    fn refresh_tabs(
+        &mut self,
+        widget: &mut dyn Widget,
+        state: &AppState,
+        l: &Localizer,
+        snapshot: &Snapshot,
+    ) {
+        let Some(panel) = widget.as_any_mut().and_then(|a| a.downcast_mut::<DockPanel>()) else {
+            for index in 0..widget.child_count() {
+                if let Some(child) = widget.child_mut(index) {
+                    self.refresh_tabs(child, state, l, snapshot);
+                }
+            }
+            return;
+        };
+        for kind in panel.tab_kinds() {
+            let PanelKind::Extension(id) = kind else {
+                continue;
+            };
+            let Some(view) = self.entries.get(&id) else {
+                continue;
+            };
+            if view.frame == self.frame {
+                continue;
+            }
+            let Some(owner) = snapshot.active_package(&view.owner) else {
+                continue;
+            };
+            let Some(window) = owner.package.windows.iter().find(|w| w.id == view.window) else {
+                continue;
+            };
+            let next = View::project(snapshot, owner, window, state, l);
+            let changed = next.content != view.content || next.web != view.web;
+            let next = Arc::new(next);
+            Arc::make_mut(&mut self.entries).insert(id, next.clone());
+            if !changed {
+                continue;
+            }
+            let locale = l.locale();
+            panel.set_tab_content_factory(kind, move || {
+                Self::build(id, Some(&next), locale, &next.title)
+            });
+            if panel.active_panel_kind() != kind {
+                continue;
+            }
+            let Some(root) = panel
+                .child_mut(1)
+                .and_then(|slot| slot.child_mut(0))
+                .and_then(|child| child.as_any_mut())
+            else {
+                continue;
+            };
+            let view = &self.entries[&id];
+            if let Some(web) = &view.web {
+                if let Some(surface) = root.downcast_mut::<super::web::Surface>() {
+                    surface.refresh_cursor(web.clone());
+                }
+            } else if let Some(scroll) = root.downcast_mut::<ScrollView>() {
+                let saved = scroll.state();
+                *scroll = Self::native(id, Some(view), l);
+                scroll.restore_state(&saved);
+            }
+        }
     }
 }
 

@@ -2250,6 +2250,9 @@ impl AppUiHost {
                 }
                 Ok(None) => {
                     self.persist_root_workspace_change(workspace_before);
+                    // Shell actions can mount a previously closed extension
+                    // without rebuilding the authoring models.
+                    self.root.refresh_extension_cursor(&self.app_state.borrow(), true);
                     needs_layout = true;
                     continue;
                 }

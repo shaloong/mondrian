@@ -22,7 +22,7 @@ pub(super) use source::Web;
 use std::{cell::Cell, collections::HashMap, rc::Rc, sync::Arc, time::Instant};
 use transport::{Request, Worker};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Projection {
     pub activation: Uuid,
     command_search: bool,
@@ -133,6 +133,17 @@ impl Surface {
     }
     // A frame and its focus order are one snapshot. A remounted widget may
     // reuse the bitmap but must bind new actions to its own surface identity.
+    // A new time can change the invocation without changing any pixels.
+    // Retire both queued pointer replies and keyboard identities before
+    // allowing the same bitmap to bind fresh controls on the next poll.
+    pub(super) fn refresh_cursor(&mut self, projection: Projection) {
+        self.projection = projection;
+        self.presented = None;
+        self.press = None;
+        self.click = None;
+        self.status = Status::Loading;
+    }
+
     fn present(&mut self, frame: &Frame) -> Result<()> {
         // Rebind pending submissions locally after editing. The DOM and bitmap
         // contain no text and need no refresh.

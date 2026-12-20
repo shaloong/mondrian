@@ -2231,12 +2231,21 @@ impl AppUiAppRoot {
         self.refresh_from_app_state_with_preferences(state, &preferences);
     }
 
+    pub(super) fn refresh_extension_cursor(&mut self, state: &AppState, layout_changed: bool) {
+        let roots = std::iter::once(&mut self.dock as &mut dyn Widget)
+            .chain(self.floating.as_deref_mut().map(|group| group as &mut dyn Widget));
+        self.models
+            .extensions
+            .refresh_cursor(roots, state, &self.localizer, layout_changed);
+    }
+
     /// Refresh only playback-frame dependent UI state.
     pub fn refresh_playback_frame_from_app_state(
         &mut self,
         state: &AppState,
         preview: Option<&dyn ViewerPreviewSource>,
     ) -> bool {
+        self.refresh_extension_cursor(state, false);
         let frame = state.current_frame().max(0);
         self.status_bar.set_model(status_bar_model(state, &self.localizer));
         self.status_bar.sync_history(state.status_log());

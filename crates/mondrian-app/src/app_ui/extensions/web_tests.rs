@@ -1342,3 +1342,120 @@ fn browser_to_dock_exports_a_mixed_shot_list_through_the_native_save_route() {
     assert!(panels.shutdown());
     ACTIVE.with(|slot| slot.take());
 }
+
+#[test]
+#[ignore = "requires the Web panel runtime and a graphical session"]
+fn browser_to_dock_step_retires_old_click_without_reloading_static_pixels() {
+    let _guard = theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    install(&path, SOURCE_WEB, FLAGS).unwrap();
+    activate(snapshot(&path));
+    let (mut state, _) = two_clips();
+    state.seek(0).unwrap();
+    let mut host = AppUiHost::new_with_preferences_path(
+        state,
+        AppUiPreferences::default(),
+        dir.path().join("prefs"),
+    );
+    let mut panels = Panels::new(4096);
+    let panel = PanelKind::Extension(super::super::dock::panel_id("studio.web-shots", "shots"));
+    let run = |host: &mut AppUiHost, action| {
+        let pending = PendingUiActions::default();
+        pending.push(action);
+        host.drain_pending_actions(
+            &pending,
+            Rect::new(0., 0., 1280., 720.),
+            &NoopPlatformService,
+        );
+    };
+    run(&mut host, Action::FocusPanel(panel));
+    assert!(wait(&mut host, &mut panels, 1.).is_empty());
+    let original = panels.frames().next().unwrap().serial;
+    let surface = mounted(host.root(), panel).unwrap().id();
+    let before = host.app_state().current_frame();
+    let mut queued = activate_first(&mut host, panel);
+    assert_eq!(queued.len(), 1);
+    run(&mut host, Action::StepForward);
+    assert_eq!(host.app_state().current_frame(), before + 1);
+    assert!(wait(&mut host, &mut panels, 1.).is_empty());
+    assert_eq!(mounted(host.root(), panel).unwrap().id(), surface);
+    assert_eq!(panels.frames().next().unwrap().serial, original);
+    let mut fresh = activate_first(&mut host, panel);
+    assert_eq!(fresh.len(), 1);
+    let stale = queued.pop().unwrap();
+    let action = fresh.pop().unwrap();
+    assert_ne!(stale, action, "the old button still owns the new cursor");
+    let loc = Localizer::new(AppUiLocale::EnUs).unwrap();
+    let mut views = DockViews::project(&host.app_state(), &loc);
+    assert!(views
+        .resolve(
+            [host.root() as &dyn Widget],
+            &stale,
+            &host.app_state(),
+            AppUiLocale::EnUs,
+            None
+        )
+        .is_err());
+    run(&mut host, action);
+    assert!(host.root().extension_preview_action().is_some());
+    assert!(panels.shutdown());
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+fn floating_native_actions_follow_steps_and_new_docks_use_the_settled_cursor() {
+    let _guard = theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    install(&path, SOURCE, GRANTS).unwrap();
+    activate(snapshot(&path));
+    let (mut state, _) = two_clips();
+    state.seek(0).unwrap();
+    let mut host = AppUiHost::new_with_preferences_path(
+        state,
+        AppUiPreferences::default(),
+        dir.path().join("prefs"),
+    );
+    let panel = PanelKind::Extension(super::super::dock::panel_id("studio.transform", "tools"));
+    let run = |host: &mut AppUiHost, action| {
+        let pending = PendingUiActions::default();
+        pending.push(action);
+        host.drain_pending_actions(
+            &pending,
+            Rect::new(0., 0., 1280., 720.),
+            &NoopPlatformService,
+        );
+    };
+    // First change the time while the tool is closed.
+    let start = host.app_state().current_frame();
+    run(&mut host, Action::StepForward);
+    assert_eq!(host.app_state().current_frame(), start + 1);
+    let open = float_menu_action(&host, "studio.transform#tools");
+    run(&mut host, open);
+    let invoke = |host: &AppUiHost| {
+        super::super::dock::invoke(mounted(host.root(), panel).unwrap().id().0, "review")
+    };
+    let stale = invoke(&host);
+    let loc = Localizer::new(AppUiLocale::EnUs).unwrap();
+    let check = |host: &AppUiHost, action: &Action| {
+        DockViews::project(&host.app_state(), &loc).resolve(
+            [host.root() as &dyn Widget],
+            action,
+            &host.app_state(),
+            AppUiLocale::EnUs,
+            None,
+        )
+    };
+    assert!(matches!(
+        check(&host, &stale),
+        Ok(Some(Request::Preview(_)))
+    ));
+    run(&mut host, Action::StepBack);
+    assert_eq!(host.app_state().current_frame(), start);
+    assert!(check(&host, &stale).is_err());
+    let fresh = invoke(&host);
+    run(&mut host, fresh);
+    assert!(host.root().extension_preview_action().is_some());
+    ACTIVE.with(|slot| slot.take());
+}
