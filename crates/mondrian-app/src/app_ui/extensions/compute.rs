@@ -48,9 +48,7 @@ impl Stage {
 
 pub(super) fn read_metadata(path: &std::path::Path) -> Result<Rows> {
     let bytes = super::storage::read(path, broker::SHOT_DATA_MAX)?;
-    let document: broker::ShotData = serde_json::from_slice(&bytes)?;
-    ensure!(document.api == 1, "unsupported metadata API");
-    Ok(document.rows)
+    broker::decode_shot_data(&bytes)
 }
 
 impl Task {

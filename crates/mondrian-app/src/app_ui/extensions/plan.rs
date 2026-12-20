@@ -27,7 +27,11 @@ pub(super) fn requires_edit(package: &Package) -> bool {
     package.commands.iter().flat_map(|c| &c.steps).any(|s| {
         matches!(
             s,
-            Step::Set { .. } | Step::Adjust { .. } | Step::Wasm { .. } | Step::Import { .. }
+            Step::Set { .. }
+                | Step::Adjust { .. }
+                | Step::Wasm { .. }
+                | Step::Import { .. }
+                | Step::Paste { .. }
         ) || matches!(s,Step::Builtin(id) if edits_project(id))
     })
 }
@@ -76,6 +80,10 @@ impl Plan {
             !plan.preview || !plan.writes.is_empty(),
             "preview requires a clip write"
         );
+        ensure!(
+            !plan.pastes() || plan.operations.is_empty(),
+            "paste_settings must be the sole operation"
+        );
         // Check the flattened order. A call cannot smuggle an authoring operation
         // into a prefix, bypass consent or weaken its own availability condition.
         for (i, operation) in plan.operations.iter().enumerate() {
@@ -112,7 +120,11 @@ impl Plan {
         Ok(plan)
     }
 
-    fn external(&mut self, fields: &[super::broker::Field], input: Input) -> Result<()> {
+    fn pastes(&self) -> bool {
+        matches!(self.writes.first(), Some(Write::Paste(_)))
+    }
+
+    fn external(&mut self, fields: &[Field], write: fn(Field) -> Write) -> Result<()> {
         ensure!(
             self.writes.is_empty() && !fields.is_empty(),
             "external input must own the entire write batch"
@@ -122,10 +134,7 @@ impl Plan {
                 !self.writes.iter().any(|w| w.field() == field),
                 "duplicate input field"
             );
-            self.writes.push(match input {
-                Input::Selection => Write::Compute(field),
-                Input::Metadata => Write::Import(field),
-            });
+            self.writes.push(write(field));
         }
         Ok(())
     }
@@ -168,14 +177,21 @@ impl Plan {
                     );
                     self.copy.clone_from(copy_settings);
                 }
-                Step::Import { import } => self.external(import, Input::Metadata)?,
+                Step::Import { import } => self.external(import, Write::Import)?,
+                Step::Paste { paste_settings } => self.external(paste_settings, Write::Paste)?,
                 Step::Wasm { wasm } => {
                     ensure!(
                         wasm.module.len() <= mondrian_extension_runtime::MAX_MODULE
                             && wasm.module.starts_with(b"\0asm\x01\0\0\0"),
                         "expected a bounded binary Wasm module"
                     );
-                    self.external(&wasm.fields, wasm.input)?;
+                    self.external(
+                        &wasm.fields,
+                        match wasm.input {
+                            Input::Selection => Write::Compute,
+                            Input::Metadata => Write::Import,
+                        },
+                    )?;
                     if let super::manifest::Abi::BatchV1 { reads } = &wasm.abi {
                         ensure!(
                             !reads.is_empty()
@@ -286,6 +302,9 @@ impl Plan {
             .context("command no longer available")?;
         if !self.writes.is_empty() {
             let request = super::broker::Request::begin(call, state, dialog)?;
+            if self.pastes() {
+                return Ok(super::Request::PasteSettings(Box::new(request)));
+            }
             if self.writes.iter().any(|w| w.external()) {
                 return Ok(super::Request::Compute(Box::new(
                     super::compute::Task::new(request, self.module.clone(), actions, dialog),

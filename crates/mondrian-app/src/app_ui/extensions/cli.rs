@@ -8,7 +8,7 @@ use super::{
 use anyhow::{ensure, Context, Result};
 use std::{ffi::OsString, path::Path};
 
-const USAGE: &str = "expected --extension list | check <package.json> | install <package.json> [grants] | enable <id> [grants] | clip-actions <id|default> | rollback <id> [grants] | disable <id> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata --allow-copy";
+const USAGE: &str = "expected --extension list | check <package.json> | install <package.json> [grants] | enable <id> [grants] | clip-actions <id|default> | rollback <id> [grants] | disable <id> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata --allow-copy --allow-paste";
 
 fn confirm(item: &Installed, previous: Option<&Installed>, flags: &[OsString]) -> Result<()> {
     for flag in flags {
@@ -44,7 +44,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
             .iter()
             .map(|i| {
                 format!(
-                    "{} revision={} enabled={} edit={} language={} selection={} compute={} metadata={} copy={} previous={} clip_actions={}",
+                    "{} revision={} enabled={} edit={} language={} selection={} compute={} metadata={} copy={} paste={} previous={} clip_actions={}",
                     i.package.id,
                     i.package.revision,
                     i.enabled,
@@ -54,6 +54,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
                     i.allow_compute,
                     i.allow_metadata,
                     i.allow_copy,
+                    i.allow_paste,
                     i.previous.as_ref().map_or_else(|| "-".to_string(), |p| p.revision.to_string()),
                     if snapshot.inventory.clip_actions.as_ref() == Some(&i.package.id) { "selected" } else if !i.package.clip_actions.is_empty() { "available" } else { "-" }
                 )

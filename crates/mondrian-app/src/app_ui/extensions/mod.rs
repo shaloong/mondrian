@@ -284,6 +284,7 @@ pub(super) fn reload_item() -> Option<MenuItem> {
 pub(super) enum Request {
     Reload,
     CopySettings(String),
+    PasteSettings(Box<broker::Request>),
     Open(Box<ToolDialog>),
     Preview(Box<Preview>),
     Compute(Box<compute::Task>),

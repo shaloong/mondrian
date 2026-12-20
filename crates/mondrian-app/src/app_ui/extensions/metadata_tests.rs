@@ -55,7 +55,10 @@ impl PlatformService for Desktop {
         Ok(())
     }
     fn clipboard_paste(&self) -> std::result::Result<Option<String>, ClipboardError> {
-        panic!()
+        let Desktop::Clipboard(writes) = self else {
+            panic!("unexpected clipboard read")
+        };
+        Ok(writes.lock().unwrap().last().cloned())
     }
 }
 
@@ -335,5 +338,143 @@ fn clipboard_export_is_scoped_to_declared_fields_and_a_live_selection() {
     .unwrap();
     activate(snapshot(&path));
     assert!(resolve(&action, &state, AppUiLocale::EnUs, None).is_err());
+    ACTIVE.with(|slot| slot.take());
+}
+
+const PASTE: &str = include_str!("../../../../../docs/extensions/examples/paste-shots.json");
+const PASTE_KEY: &str = "studio.paste-shots#paste";
+const PASTE_GRANTS: &[&str] = &["--allow-edit", "--allow-paste"];
+
+#[test]
+fn paste_rejects_undeclared_sources_and_stale_requests_before_clipboard_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let step = json!({"paste_settings":["scale","opacity"]});
+    for steps in [
+        json!([{"paste_settings":[]}]),
+        json!([{"paste_settings":["scale","scale"]}]),
+        json!([step,{"set":{"position":[0,0]}}]),
+        json!([step, step]),
+        json!(["panel.timeline", step]),
+    ] {
+        let mut bad: Value = serde_json::from_str(PASTE).unwrap();
+        bad["commands"][0]["steps"] = steps;
+        assert!(install(&path, &bad.to_string(), PASTE_GRANTS).is_err());
+    }
+    let mut wasm: Value = serde_json::from_str(MODULE).unwrap();
+    wasm["commands"][0]["steps"][0]["wasm"]["input"] = json!("clipboard");
+    assert!(serde_json::from_value::<manifest::Package>(wasm).is_err());
+    install(&path, PASTE, PASTE_GRANTS).unwrap();
+    activate(snapshot(&path));
+    let (state, _) = two_clips();
+    let bind = || {
+        let action = current().unwrap().action(&state, PASTE_KEY.into(), None);
+        let Some(Request::PasteSettings(request)) =
+            resolve(&action, &state, AppUiLocale::EnUs, None).unwrap()
+        else {
+            panic!()
+        };
+        request
+    };
+    let clipboard = Desktop::Clipboard(Default::default());
+    for text in [
+        r#"{"api":1,"rows":[],"private-content":1}"#.to_owned(),
+        json!({"api":1,"rows":[[{"scale":[1,1]},{"opacity":0.75}]]}).to_string(),
+        format!("{DATA}{}", " ".repeat(broker::SHOT_DATA_MAX as usize)),
+        DATA.replace("opacity", "rotation_degrees"),
+    ] {
+        clipboard.clipboard_copy(&text).unwrap();
+        let result = bind().paste(&state, None, AppUiLocale::EnUs, &clipboard);
+        let error = result.err().expect("invalid input accepted");
+        assert!(!format!("{error:#}").contains("private-content"));
+    }
+    let stale = bind();
+    cli::manage(
+        &path,
+        &["revoke".into(), "studio.paste-shots".into(), "paste".into()],
+    )
+    .unwrap();
+    activate(snapshot(&path));
+    assert!(stale
+        .paste(&state, None, AppUiLocale::EnUs, &Picker("forbidden", None))
+        .is_err());
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+fn clipboard_paste_owns_its_preview_and_one_undo_even_without_preview_flag() {
+    clipboard_roundtrip(&Desktop::Clipboard(Default::default()));
+}
+
+#[test]
+#[ignore = "run only on an isolated desktop, replaces clipboard contents"]
+fn isolated_system_clipboard_transfers_shot_settings_between_projects() {
+    assert_eq!(
+        std::env::var("MONDRIAN_TEST_ISOLATED_CLIPBOARD").as_deref(),
+        Ok("1")
+    );
+    clipboard_roundtrip(&mondrian_platform::SystemPlatformService);
+}
+
+fn clipboard_roundtrip(platform: &dyn PlatformService) {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let copy = include_str!("../../../../../docs/extensions/examples/copy-shots.json");
+    install(&path, copy, &["--allow-selection", "--allow-copy"]).unwrap();
+    let mut paste: Value = serde_json::from_str(PASTE).unwrap();
+    paste["commands"][0]["preview"] = json!(false);
+    install(&path, &paste.to_string(), PASTE_GRANTS).unwrap();
+    activate(snapshot(&path));
+    let run = |host: &mut AppUiHost, action, platform: &dyn PlatformService| {
+        let pending = PendingUiActions::default();
+        pending.push(action);
+        host.drain_pending_actions(&pending, Rect::new(0., 0., 1280., 720.), platform);
+    };
+    let invoke = |host: &mut AppUiHost, key: &str| {
+        let action = current().unwrap().action(&host.app_state(), key.into(), None);
+        run(host, action, platform);
+    };
+    let host = |state, name: &str| {
+        AppUiHost::new_with_preferences_path(
+            state,
+            AppUiPreferences::default(),
+            dir.path().join(name),
+        )
+    };
+    let (mut source, _) = two_clips();
+    source.selection.selected_clips.reverse();
+    let mut source = host(source, "source");
+    let (destination, targets) = two_clips();
+    let mut dest = host(destination, "destination");
+    let read = |host: &AppUiHost| {
+        targets.map(|target| {
+            let state = host.app_state();
+            let t = &state.active_sequence().unwrap().find_clip(target.clip_id).unwrap().transform;
+            let scale = t.get_scale(mondrian_core::TimelineTime::ZERO);
+            (scale.x, scale.y)
+        })
+    };
+    let before = read(&dest);
+    let expected = [before[1], before[0]];
+    assert_ne!(before, expected);
+    invoke(&mut source, "studio.copy-shots#copy");
+    invoke(&mut dest, PASTE_KEY);
+    let cancelled = dest.root().extension_preview_action().unwrap();
+    run(
+        &mut dest,
+        crate::app::ui_actions::app_shell_close_modal_action(),
+        platform,
+    );
+    invoke(&mut dest, PASTE_KEY);
+    let confirm = dest.root().extension_preview_action().unwrap();
+    assert_eq!(read(&dest), before);
+    platform.clipboard_copy("unrelated clipboard text").unwrap();
+    run(&mut dest, confirm.clone(), &NoopPlatformService);
+    assert_eq!(read(&dest), expected);
+    run(&mut dest, confirm, &NoopPlatformService);
+    run(&mut dest, Action::Undo, &NoopPlatformService);
+    run(&mut dest, cancelled, &NoopPlatformService);
+    assert_eq!(read(&dest), before);
     ACTIVE.with(|slot| slot.take());
 }

@@ -48,6 +48,9 @@ pub(super) enum Step {
     Import {
         import: Vec<super::broker::Field>,
     },
+    Paste {
+        paste_settings: Vec<super::broker::Field>,
+    },
     Copy {
         copy_settings: Vec<super::broker::Field>,
     },
@@ -170,6 +173,8 @@ pub(super) struct Installed {
     pub allow_metadata: bool,
     #[serde(default)]
     pub allow_copy: bool,
+    #[serde(default)]
+    pub allow_paste: bool,
     pub allow_language: bool,
 }
 
@@ -182,16 +187,18 @@ pub(super) enum Permission {
     Compute,
     Metadata,
     Copy,
+    Paste,
 }
 
 impl Permission {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Edit,
         Self::Language,
         Self::Selection,
         Self::Compute,
         Self::Metadata,
         Self::Copy,
+        Self::Paste,
     ];
 
     pub fn name(self) -> &'static str {
@@ -202,6 +209,7 @@ impl Permission {
             Self::Compute => "compute",
             Self::Metadata => "metadata",
             Self::Copy => "copy",
+            Self::Paste => "paste",
         }
     }
 }
@@ -215,6 +223,7 @@ impl Installed {
             Permission::Compute => self.allow_compute,
             Permission::Metadata => self.allow_metadata,
             Permission::Copy => self.allow_copy,
+            Permission::Paste => self.allow_paste,
         }
     }
 
@@ -226,6 +235,7 @@ impl Installed {
             Permission::Compute => self.allow_compute = granted,
             Permission::Metadata => self.allow_metadata = granted,
             Permission::Copy => self.allow_copy = granted,
+            Permission::Paste => self.allow_paste = granted,
         }
     }
 
@@ -242,6 +252,7 @@ impl Installed {
             allow_compute: false,
             allow_metadata: false,
             allow_copy: false,
+            allow_paste: false,
         };
         item.grant_required();
         item
@@ -291,6 +302,11 @@ impl Package {
                 .iter()
                 .flat_map(|c| &c.steps)
                 .any(|s| matches!(s, Step::Wasm { .. })),
+            Permission::Paste => self
+                .commands
+                .iter()
+                .flat_map(|c| &c.steps)
+                .any(|s| matches!(s, Step::Paste { .. })),
             Permission::Copy => self
                 .commands
                 .iter()

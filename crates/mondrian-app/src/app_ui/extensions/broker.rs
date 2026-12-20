@@ -138,20 +138,21 @@ pub(super) enum Write {
     Adjust(Setting),
     Compute(Field),
     Import(Field),
+    Paste(Field),
 }
 impl Write {
     pub(super) fn external(self) -> bool {
-        matches!(self, Self::Compute(_) | Self::Import(_))
+        matches!(self, Self::Compute(_) | Self::Import(_) | Self::Paste(_))
     }
     pub(super) fn field(self) -> Field {
         match self {
-            Self::Compute(field) | Self::Import(field) => field,
+            Self::Compute(field) | Self::Import(field) | Self::Paste(field) => field,
             Self::Set(s) | Self::Adjust(s) => s.field(),
         }
     }
     pub(super) fn valid(self) -> bool {
         match self {
-            Self::Compute(_) | Self::Import(_) => true,
+            Self::Compute(_) | Self::Import(_) | Self::Paste(_) => true,
             Self::Adjust(Setting::Opacity(factor)) => factor.is_finite() && factor >= 0.0,
             Self::Set(s) | Self::Adjust(s) => s.valid(),
         }
@@ -162,7 +163,7 @@ impl Write {
         let delta = match self {
             Self::Set(s) => return Ok(s),
             Self::Adjust(s) => s,
-            Self::Import(field) => {
+            Self::Import(field) | Self::Paste(field) => {
                 return selection
                     .iter()
                     .copied()
@@ -224,7 +225,7 @@ pub(super) struct Proposal {
     writes: Vec<Setting>,
 }
 
-pub(super) struct Request {
+pub(in crate::app_ui) struct Request {
     call: Invocation,
     pub(super) selections: Vec<Selection>,
     writes: Vec<Write>,
@@ -248,6 +249,10 @@ fn authorized<'a>(snapshot: &'a Snapshot, call: &Invocation) -> Result<&'a [Writ
     ensure!(
         item.allow_metadata || !writes.iter().any(|w| matches!(w, Write::Import(_))),
         "metadata access denied"
+    );
+    ensure!(
+        item.allow_paste || !writes.iter().any(|w| matches!(w, Write::Paste(_))),
+        "pasting shot settings denied"
     );
     ensure!(
         item.allow_compute || plan.module.is_none(),
@@ -457,6 +462,10 @@ impl Request {
 
     pub(super) fn supply_metadata(&mut self, rows: Vec<Vec<Setting>>) -> Result<()> {
         ensure!(self.metadata_command().is_some(), "unexpected metadata");
+        self.supply_rows(rows)
+    }
+
+    fn supply_rows(&mut self, rows: Vec<Vec<Setting>>) -> Result<()> {
         ensure!(
             rows.len() == self.selections.len(),
             "expected one row per selected clip"
@@ -542,49 +551,6 @@ impl Request {
     }
 }
 
-// Both file input and clipboard output use the same bounded interchange
-// format. The clipboard accepts no guest-provided bytes, IDs or paths.
-pub(super) const SHOT_DATA_MAX: u64 = 16 * 1024;
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ShotData {
-    pub api: u32,
-    pub rows: Vec<Vec<Setting>>,
-}
-
-pub(super) fn copy_settings(
-    call: &Invocation,
-    state: &AppState,
-    dialog: Option<uuid::Uuid>,
-) -> Result<String> {
-    let snapshot = call.check(state, dialog)?;
-    let (owner, _) = call.key.split_once('#').context("invalid contribution")?;
-    let item = snapshot.active_package(owner).context("inactive extension")?;
-    ensure!(
-        item.allow_selection && item.allow_copy,
-        "copy settings denied"
-    );
-    let fields = &snapshot.plans.get(&call.key).context("unknown command")?.copy;
-    ensure!(!fields.is_empty(), "missing copy fields");
-    let target = call.target.as_ref().context("missing selection")?;
-    let sequence = state.active_sequence().context("missing sequence")?;
-    let mut rows = Vec::with_capacity(target.clips.len());
-    for &id in &target.clips {
-        let clip = sequence.find_clip(id).context("missing selection clip")?;
-        let visual = Visual::at(clip, target.time).context("invalid clip time")?;
-        rows.push(
-            fields
-                .iter()
-                .map(|&f| visual.sample(f))
-                .collect::<Option<Vec<_>>>()
-                .context("invalid setting")?,
-        );
-    }
-    let text = serde_json::to_string(&ShotData { api: 1, rows })?;
-    ensure!(
-        text.len() as u64 <= SHOT_DATA_MAX,
-        "shot data exceeds size budget"
-    );
-    Ok(text)
-}
+#[path = "shot_data.rs"]
+mod shot_data;
+pub(super) use shot_data::{copy_settings, decode_shot_data, SHOT_DATA_MAX};

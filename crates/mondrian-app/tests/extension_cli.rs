@@ -271,3 +271,42 @@ fn extension_inventory_rejects_bad_code_before_replacing_an_active_revision() {
     run_at(root, &install, false);
     assert_eq!(before, run_at(root, &["list"], true));
 }
+
+#[test]
+fn extension_inventory_keeps_paste_independent_of_copy_and_file_input() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let run = |args: &[&str], success| run_at(root, args, success);
+    let name = "paste.json";
+    std::fs::write(
+        root.join(name),
+        include_bytes!("../../../docs/extensions/examples/paste-shots.json"),
+    )
+    .unwrap();
+    let report: serde_json::Value = serde_json::from_str(&run(&["check", name], true)).unwrap();
+    assert_eq!(report["permissions"], serde_json::json!(["edit", "paste"]));
+    run(&["install", name, "--allow-edit"], false);
+    for flag in ["--allow-copy", "--allow-metadata", "--allow-selection"] {
+        run(&["install", name, "--allow-edit", flag], false);
+    }
+    run(&["install", name, "--allow-paste"], false);
+    assert!(run(&["list"], true).trim().is_empty());
+    run(&["install", name, "--allow-edit", "--allow-paste"], true);
+    let list = run(&["list"], true);
+    for fact in [
+        "paste=true",
+        "edit=true",
+        "selection=false",
+        "copy=false",
+        "metadata=false",
+        "compute=false",
+    ] {
+        assert!(list.contains(fact), "{list}");
+    }
+    let id = report["id"].as_str().unwrap();
+    run(&["revoke", id, "paste"], true);
+    let list = run(&["list"], true);
+    assert!(list.contains("enabled=false") && list.contains("paste=false"));
+    run(&["enable", id], false);
+    run(&["enable", id, "--allow-paste"], true);
+}
