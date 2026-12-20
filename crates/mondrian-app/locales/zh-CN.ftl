@@ -1671,6 +1671,7 @@ extension-on = 已启用
 extension-off = 已禁用
 extension-enable = 启用
 extension-disable = 禁用
+extension-rollback = 回退到上一版
 extension-remove = 移除
 extension-remove-confirm = 移除此扩展及其权限？
 extension-apply = 确认更改

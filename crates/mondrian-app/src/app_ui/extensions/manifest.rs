@@ -126,6 +126,9 @@ pub(super) struct Label {
 #[serde(deny_unknown_fields)]
 pub(super) struct Installed {
     pub package: Package,
+    // One inert revision only. No old grants, dependency edges or active plans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<Box<Package>>,
     pub enabled: bool,
     pub allow_edit: bool,
     #[serde(default)]
@@ -193,6 +196,7 @@ impl Installed {
     pub fn proposed(package: Package, enabled: bool) -> Self {
         let mut item = Self {
             package,
+            previous: None,
             enabled,
             allow_selection: false,
             allow_language: false,
@@ -410,6 +414,13 @@ impl Inventory {
         let mut all = BTreeMap::new();
         for item in &self.packages {
             let p = &item.package;
+            if let Some(previous) = &item.previous {
+                ensure!(
+                    previous.id == p.id && previous.revision > 0 && previous.revision < p.revision,
+                    "invalid rollback identity for {}",
+                    p.id
+                );
+            }
             p.validate(item).with_context(|| format!("package {}", p.id))?;
             for command in &p.commands {
                 let key = format!("{}#{}", p.id, command.id);

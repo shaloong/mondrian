@@ -25,6 +25,7 @@ enum Intent {
     Revoke(Option<Permission>),
     Enable(String, bool),
     Remove(String),
+    Rollback(String),
     Confirm,
     Cancel,
     Refresh,
@@ -153,6 +154,7 @@ impl Manager {
             (Page::Browse, Intent::Enable(id, enabled)) => {
                 self.review(Change::Enable(id, enabled))?
             }
+            (Page::Browse, Intent::Rollback(id)) => self.review(Change::Rollback(id))?,
             (Page::Browse, Intent::Remove(id)) => self.review(Change::Remove(id))?,
             _ => anyhow::bail!("request not available on this page"),
         }
@@ -256,6 +258,16 @@ impl Manager {
                     )));
                 }
             } else if let Some(item) = review.next.inventory.find(id) {
+                if let Some(before) = self.inventory.inventory.find(id)
+                    && before.package.revision > item.package.revision
+                {
+                    items.push(label(format!(
+                        "{}  v{} → v{}",
+                        text("extension-rollback"),
+                        before.package.revision,
+                        item.package.revision
+                    )));
+                }
                 items.push(label(self.details(item)));
                 items.push(label(text("extension-trust")));
                 for permission in Permission::ALL {
@@ -323,6 +335,12 @@ impl Manager {
                 }
                 actions.push(button("extension-remove", Intent::Remove(p.id.clone())));
                 items.push(row(actions));
+                if let Some(prior) = &item.previous {
+                    items.push(row(vec![
+                        button("extension-rollback", Intent::Rollback(p.id.clone())),
+                        label(format!("v{}", prior.revision)),
+                    ]));
+                }
             }
             if items.is_empty() {
                 items.push(label(text("extension-empty")));

@@ -1739,6 +1739,7 @@ extension-on = Enabled
 extension-off = Disabled
 extension-enable = Enable
 extension-disable = Disable
+extension-rollback = Restore previous version
 extension-remove = Remove
 extension-remove-confirm = Remove this extension and its permissions?
 extension-apply = Confirm change

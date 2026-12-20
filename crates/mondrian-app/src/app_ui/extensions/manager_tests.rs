@@ -217,3 +217,48 @@ fn permission_review_is_scoped_cancelable_and_retires_old_requests() {
     assert_ne!(original.token, super::super::current().unwrap().token);
     super::super::ACTIVE.with(|slot| slot.take());
 }
+
+#[test]
+fn rollback_requires_a_live_review_and_retires_both_prior_instances() {
+    use super::super::{current, ACTIVE};
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let file = dir.path().join("tool.json");
+    let mut first: serde_json::Value = serde_json::from_slice(SHOT).unwrap();
+    let id = first["id"].as_str().unwrap().to_owned();
+    let mut m = Manager::from_path(path.clone(), AppUiLocale::ZhCn).unwrap();
+    let apply = |m: &mut Manager, intent| {
+        m.handle(&request(m.token, intent), &NoopPlatformService).unwrap();
+        assert!(m.diagnostic.is_empty(), "{}", m.diagnostic);
+    };
+    std::fs::write(&file, first.to_string()).unwrap();
+    m.pick(&file).unwrap();
+    apply(&mut m, Intent::Confirm);
+    let token = current().unwrap().token;
+    first["revision"] = 2.into();
+    std::fs::write(&file, first.to_string()).unwrap();
+    m.pick(&file).unwrap();
+    apply(&mut m, Intent::Confirm);
+    let upgraded = current().unwrap().token;
+    assert_ne!(token, upgraded);
+    std::fs::remove_file(file).unwrap();
+    apply(&mut m, Intent::Rollback(id.clone()));
+    let stale = request(m.token, Intent::Confirm);
+    apply(&mut m, Intent::Cancel);
+    assert_eq!(current().unwrap().token, upgraded);
+    apply(&mut m, Intent::Rollback(id.clone()));
+    assert!(m.handle(&stale, &NoopPlatformService).is_err());
+    assert_eq!(
+        storage::load(&path).unwrap().find(&id).unwrap().package.revision,
+        2
+    );
+    apply(&mut m, Intent::Confirm);
+    let restored = current().unwrap();
+    assert_ne!(restored.token, token);
+    assert_ne!(restored.token, upgraded);
+    let item = restored.inventory.find(&id).unwrap();
+    assert!(item.previous.is_none() && item.enabled && item.allow_edit);
+    assert_eq!(item.package.revision, 1);
+    ACTIVE.with(|slot| slot.take());
+}

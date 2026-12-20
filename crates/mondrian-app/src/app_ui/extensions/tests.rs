@@ -459,3 +459,33 @@ fn docked_tool_follows_layout_reorder_reload_and_removal() {
 
 #[path = "authoring_tests.rs"]
 mod authoring;
+
+#[test]
+fn rollback_never_changes_package_identity_or_publishes_a_broken_candidate() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    install(&path, TOOLS, &[]).unwrap();
+    let mut next: Value = serde_json::from_str(TOOLS).unwrap();
+    next["revision"] = 2.into();
+    install(&path, &next.to_string(), &[]).unwrap();
+    let mut current = storage::load(&path).unwrap();
+    let id = current.packages[0].package.id.clone();
+    let rollback = || storage::Change::Rollback(id.clone());
+    current.packages[0].previous.as_mut().unwrap().id = "studio.other".into();
+    assert!(storage::prepare(&current, rollback()).is_err());
+    assert!(Snapshot::compile(current).is_err());
+    let mut current = storage::load(&path).unwrap();
+    current.packages[0].previous.as_mut().unwrap().commands[0].steps.clear();
+    // A retained package never registers its contributions. It has to pass
+    // validation against current rules before it can run again.
+    assert!(Snapshot::compile(current.clone()).is_ok());
+    assert!(storage::prepare(&current, rollback()).is_err());
+    let fresh = storage::load(&path).unwrap();
+    assert_eq!(fresh.packages[0].package.revision, 2);
+    assert_eq!(
+        storage::prepare(&fresh, rollback()).unwrap().inventory.packages[0]
+            .package
+            .revision,
+        1
+    );
+}

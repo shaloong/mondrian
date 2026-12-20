@@ -132,6 +132,7 @@ pub(super) fn package(path: &Path) -> Result<Package> {
 
 pub(super) enum Change {
     Install(Box<Package>),
+    Rollback(String),
     Revoke(String, Option<Permission>),
     Enable(String, bool),
     Remove(String),
@@ -141,7 +142,7 @@ impl Change {
     pub fn id(&self) -> &str {
         match self {
             Self::Install(i) => &i.id,
-            Self::Enable(id, _) | Self::Revoke(id, _) | Self::Remove(id) => id,
+            Self::Rollback(id) | Self::Enable(id, _) | Self::Revoke(id, _) | Self::Remove(id) => id,
         }
     }
 }
@@ -159,10 +160,23 @@ pub(super) fn prepare(current: &Inventory, change: Change) -> Result<Snapshot> {
                     package.revision > old.package.revision,
                     "update must increase revision"
                 );
-                inventory.packages[idx] = Installed::proposed(*package, old.enabled);
+                let next = Installed::proposed(*package, old.enabled);
+                let replaced = std::mem::replace(&mut inventory.packages[idx], next);
+                inventory.packages[idx].previous = Some(Box::new(replaced.package));
             } else {
                 inventory.packages.push(Installed::proposed(*package, true));
             }
+        }
+        Change::Rollback(_) => {
+            let item = &mut inventory.packages[index.context("package not installed")?];
+            let prior = item.previous.take().context("no previous revision")?;
+            ensure!(
+                prior.id == item.package.id && prior.revision < item.package.revision,
+                "invalid rollback identity"
+            );
+            // Recompile the entire graph with today's dependencies. Never
+            // restore a grant or reactivate a disabled package from history.
+            *item = Installed::proposed(*prior, item.enabled);
         }
         Change::Revoke(id, permission) => inventory.revoke(&id, permission)?,
         Change::Enable(_, enabled) => {
@@ -177,15 +191,23 @@ pub(super) fn prepare(current: &Inventory, change: Change) -> Result<Snapshot> {
         }
     }
     inventory.packages.sort_by(|a, b| a.package.id.cmp(&b.package.id));
-    Snapshot::compile(inventory)
+    let snapshot = Snapshot::compile(inventory)?;
+    // Include the retained package in both the CLI preflight and GUI review.
+    encoded(&snapshot.inventory)?;
+    Ok(snapshot)
 }
 
-pub(super) fn publish(path: &Path, current: &Inventory, next: &Snapshot) -> Result<()> {
-    let bytes = serde_json::to_vec(&next.inventory)?;
+fn encoded(inventory: &Inventory) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(inventory)?;
     ensure!(
         bytes.len() as u64 <= INVENTORY_MAX,
         "extension storage budget exceeded"
     );
+    Ok(bytes)
+}
+
+pub(super) fn publish(path: &Path, current: &Inventory, next: &Snapshot) -> Result<()> {
+    let bytes = encoded(&next.inventory)?;
     let _lock = lock_inventory(path)?;
     ensure!(
         serde_json::to_vec(&load(path)?)? == serde_json::to_vec(current)?,

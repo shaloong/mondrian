@@ -140,3 +140,65 @@ fn extension_inventory_requires_explicit_regrant_and_preserves_unrelated_package
         .lines()
         .any(|l| l.contains("studio.scale revision=2 enabled=false")));
 }
+
+#[test]
+fn extension_inventory_restores_only_the_last_package_with_fresh_consent() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let run = |args: &[&str], ok| run_at(root, args, ok);
+    let path = root.join("input.json");
+    let id = "studio.shot-data";
+    let mut data: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../docs/extensions/examples/shot-data.json"
+    ))
+    .unwrap();
+    let install = ["install", "input.json", "--allow-metadata", "--allow-edit"];
+    for revision in [1, 2] {
+        data["revision"] = revision.into();
+        std::fs::write(&path, data.to_string()).unwrap();
+        run(&install, true);
+    }
+    let replacement = json!({"id":id,"revision":3,"api":1,"commands":[
+        {"id":"next","title":"Next","steps":["transport.step_forward"]}
+    ]});
+    std::fs::write(&path, replacement.to_string()).unwrap();
+    run(&["install", "input.json"], true);
+    let dependent = json!({"id":"studio.dependent","revision":1,"api":1,
+        "requires":[{"id":id,"minimum":3}],
+        "commands":[{"id":"next","title":"Next","steps":["transport.step_forward"]}]
+    });
+    std::fs::write(&path, dependent.to_string()).unwrap();
+    run(&["install", "input.json"], true);
+    std::fs::remove_file(path).unwrap();
+    let rollback = ["rollback", id, "--allow-edit", "--allow-metadata"];
+    let before = run(&["list"], true);
+    assert!(before.contains("previous=2"));
+    run(&rollback, false);
+    assert_eq!(run(&["list"], true), before);
+    run(&["remove", "studio.dependent"], true);
+    run(&["disable", id], true);
+    let disabled = run(&["list"], true);
+    for flags in [
+        &rollback[..2],
+        &rollback[..3],
+        &[
+            "rollback",
+            id,
+            "--allow-metadata",
+            "--allow-edit",
+            "--allow-selection",
+        ][..],
+    ] {
+        run(flags, false);
+        assert_eq!(run(&["list"], true), disabled);
+    }
+    assert!(run(&rollback, true).contains("revision=2"));
+    let restored = run(&["list"], true);
+    assert!(restored.contains("revision=2 enabled=false") && restored.contains("metadata=true"));
+    run(&rollback, false);
+    assert_eq!(run(&["list"], true), restored);
+    run(&["enable", id], true);
+    run(&["remove", id], true);
+    assert!(run(&["list"], true).trim().is_empty());
+}

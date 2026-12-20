@@ -8,7 +8,7 @@ use super::{
 use anyhow::{ensure, Context, Result};
 use std::{ffi::OsString, path::Path};
 
-const USAGE: &str = "expected --extension list | check <package.json> | install <package.json> [grants] | enable <id> [grants] | disable <id> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata";
+const USAGE: &str = "expected --extension list | check <package.json> | install <package.json> [grants] | enable <id> [grants] | rollback <id> [grants] | disable <id> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata";
 
 fn confirm(item: &Installed, previous: Option<&Installed>, flags: &[OsString]) -> Result<()> {
     for flag in flags {
@@ -44,7 +44,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
             .iter()
             .map(|i| {
                 format!(
-                    "{} revision={} enabled={} edit={} language={} selection={} compute={} metadata={}",
+                    "{} revision={} enabled={} edit={} language={} selection={} compute={} metadata={} previous={}",
                     i.package.id,
                     i.package.revision,
                     i.enabled,
@@ -52,7 +52,8 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
                     i.allow_language,
                     i.allow_selection,
                     i.allow_compute,
-                    i.allow_metadata
+                    i.allow_metadata,
+                    i.previous.as_ref().map_or_else(|| "-".to_string(), |p| p.revision.to_string())
                 )
             })
             .collect::<Vec<_>>()
@@ -63,6 +64,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
     let id = || arg.to_str().map(str::to_owned).context("expected package id");
     let change = match op {
         "install" | "check" => Change::Install(Box::new(storage::package(Path::new(arg))?)),
+        "rollback" => Change::Rollback(id()?),
         "enable" => Change::Enable(id()?, true),
         "disable" if flags.is_empty() => Change::Enable(id()?, false),
         "remove" if flags.is_empty() => Change::Remove(id()?),
@@ -95,18 +97,18 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
             })
             .to_string());
         }
-        "install" | "enable" => {
-            // A new revision always needs fresh authorization, even when disabled.
+        "install" | "rollback" | "enable" => {
+            let candidate = next.inventory.find(&id).context("missing candidate")?;
+            if op == "rollback" {
+                report.push_str(&format!(" revision={}", candidate.package.revision));
+            }
+            // Switching revisions always needs fresh authorization, even when disabled.
             let previous = if op == "enable" {
                 current.find(&id)
             } else {
                 None
             };
-            confirm(
-                next.inventory.find(&id).context("missing candidate")?,
-                previous,
-                flags,
-            )?;
+            confirm(candidate, previous, flags)?;
         }
         "revoke" => {
             for item in next.inventory.disabled_since(&current) {
