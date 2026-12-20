@@ -4,9 +4,11 @@ import struct
 import sys
 import gi
 
+gi.require_foreign("cairo")
+gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
 gi.require_version("WebKit2", "4.1")
-from gi.repository import GLib, Gtk, WebKit2
+from gi.repository import Gdk, GLib, Gtk, WebKit2
 
 context = WebKit2.WebContext.new_ephemeral()
 context.set_sandbox_enabled(True)
@@ -47,20 +49,25 @@ def reply(data, layout=b""):
     GLib.io_add_watch(sys.stdin, GLib.IO_IN | GLib.IO_HUP, read_request)
 
 
-def snapshot(page, result, _):
-    layout = page.evaluate_javascript_finish(result).to_string().encode("utf-8")
-    pixbuf = window.get_pixbuf()
+def captured(page, result, layout):
+    surface = page.get_snapshot_finish(result)
     w, h = extent
+    if (surface.get_width(), surface.get_height()) != (w, h):
+        raise RuntimeError("unexpected page snapshot dimensions")
+    pixbuf = Gdk.pixbuf_get_from_surface(surface, 0, 0, w, h)
     if not pixbuf.get_has_alpha():
         pixbuf = pixbuf.add_alpha(False, 0, 0, 0)
-    if [pixbuf.get_width(), pixbuf.get_height()] != extent or pixbuf.get_rowstride() != w * 4:
-        raise RuntimeError(f"unexpected bitmap extent: {pixbuf.get_width()} {pixbuf.get_height()} {pixbuf.get_rowstride()}")
+    if pixbuf.get_rowstride() != w * 4:
+        raise RuntimeError("unexpected page snapshot stride")
     reply(pixbuf.get_pixels(), layout)
 
 
-def title(page, _property):
-    if (page.get_title() or "").startswith("ready-"):
-        page.evaluate_javascript("JSON.stringify(window.panelButtons())", -1, None, None, None, snapshot, None)
+def snapshot(page, result, _):
+    # Read the page after layout, not the last GTK window composite. A
+    # compositor frame can lag behind a command's new enabled state.
+    layout = page.evaluate_javascript_finish(result).to_string().encode("utf-8")
+    page.get_snapshot(WebKit2.SnapshotRegion.VISIBLE, WebKit2.SnapshotOptions.NONE,
+                      None, captured, layout)
 
 
 def clicked(page, result, _):
@@ -80,6 +87,7 @@ def read_request(_fd, _condition):
         window.set_default_size(*extent)
         window.resize(*extent)
         window.show_all()
+        window.check_resize()
         if "document" in command:
             view.load_html(command["document"], None)
         else:
@@ -91,12 +99,8 @@ def read_request(_fd, _condition):
 
 
 def present(page, update):
-    # A changing title notifies GTK once for each new composited frame.
-    script = update + """window.afterPaint().then(() => {
-        window.serial = (window.serial || 0) + 1;
-        document.title = "ready-" + window.serial;
-    }); void 0"""
-    page.evaluate_javascript(script, -1, None, None, None, None, None)
+    script = update + "JSON.stringify(window.panelButtons())"
+    page.evaluate_javascript(script, -1, None, None, None, snapshot, None)
 
 
 def loaded(page, event):
@@ -105,7 +109,6 @@ def loaded(page, event):
 
 
 view.connect("load-changed", loaded)
-view.connect("notify::title", title)
 GLib.io_add_watch(sys.stdin, GLib.IO_IN | GLib.IO_HUP, read_request)
 Gtk.main()
 window.destroy()
