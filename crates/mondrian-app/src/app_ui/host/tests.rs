@@ -13552,36 +13552,34 @@ fn cpu_fallback_preroll_requires_the_exact_immediate_raster() {
     sequence.settings = sequence.settings.clone().with_resolution(160, 90);
     sequence.video_tracks[0].clips[0].is_disabled = false;
     state.seek(0).unwrap();
-    let bounds = Rect::new(0., 0., 1280., 720.);
-    let mut host = AppUiHost::new_with_preferences_path(
+    let host = AppUiHost::new_with_preferences_path(
         state,
         AppUiPreferences::default(),
         temp_preferences_path("raster-preroll"),
     );
     host.request_viewer_cpu_fallback("exercise display raster preparation");
-    host.refresh_if_dirty(bounds);
-    let actions = PendingUiActions::default();
-    actions.push(Action::TogglePlay);
-    host.drain_pending_actions(&actions, bounds, &NoopPlatformService);
+
+    // Pin the contract between current delivery and successor admission.
+    // Advancing the whole window clock while waiting for a worker can also
+    // finish priming, in which case the raster belongs to running playback.
+    let transport = {
+        let mut state = host.app_state.borrow_mut();
+        state.play().unwrap();
+        assert!(!state.observe_viewer_frame_delivery(mondrian_playback::FrameDeliveryKind::Ready));
+        assert!(state.pending_playback_frame_demand_identity().is_none());
+        state.preview_transport_intent()
+    };
+    host.preview_service.synchronize_transport_intent(transport);
     let deadline = Instant::now() + Duration::from_secs(10);
     let intent = loop {
+        use crate::app::playback_preview::PlaybackPreviewAdapter;
         assert!(Instant::now() < deadline, "no prepared successor");
-        host.advance_playback_clock(Instant::now(), bounds);
-        host.poll_background_tasks(bounds);
-        match host.viewer_gpu_preparation(Instant::now()) {
-            Some(ViewerGpuPreparation::Current) => {
-                let _ = host.gpu_preview_frame_for_current_state();
-            }
-            Some(ViewerGpuPreparation::Successor) => {
-                if let PreviewGpuFrameState::PreparedRaster(intent) =
-                    host.gpu_preview_successor_for_current_state()
-                {
-                    break intent;
-                }
-            }
-            None => {}
+        let _ = host.preview_service.poll_playback_work(None, transport);
+        match host.gpu_preview_successor_for_current_state() {
+            PreviewGpuFrameState::PreparedRaster(intent) => break intent,
+            PreviewGpuFrameState::Loading => std::thread::sleep(Duration::from_millis(2)),
+            _ => panic!("expected a display raster for the immediate successor"),
         }
-        std::thread::sleep(Duration::from_millis(2));
     };
     assert!(host.app_state().is_playback_priming());
     assert_eq!(host.viewer_gpu_successor_intent(), Some(intent));
