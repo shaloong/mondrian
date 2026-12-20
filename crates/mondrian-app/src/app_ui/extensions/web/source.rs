@@ -35,6 +35,8 @@ pub(super) struct Command {
     pub id: String,
     pub title: String,
     pub enabled: bool,
+    #[serde(skip)]
+    pub text: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub range: Option<super::super::range::Range>,
 }
@@ -115,16 +117,13 @@ impl Web {
             for item in items {
                 if let Content::Button(control) = item {
                     let (title, _, enabled) = &control.row;
+                    let spec = owner.package.commands.iter().find(|c| c.id == control.id);
                     commands.push(Command {
                         id: control.id.clone(),
                         title: title.clone(),
                         enabled: *enabled,
-                        range: owner
-                            .package
-                            .commands
-                            .iter()
-                            .find(|c| c.id == control.id)
-                            .and_then(|c| c.range()),
+                        text: spec.is_some_and(|c| c.panel_field() == Some("text")),
+                        range: spec.and_then(|c| c.range()),
                     });
                 }
             }

@@ -44,13 +44,10 @@ impl Preview {
         dialog: Option<Uuid>,
         locale: AppUiLocale,
     ) -> Result<Self> {
-        let (mut call, rows) = request.inspect(state, &proposals)?;
+        let (call, rows) = request.inspect(state, &proposals)?;
         steps.push(request.finish(state, dialog, proposals)?);
-        let ticket = Uuid::new_v4();
-        call.dialog = Some(ticket);
         let l = super::review::labels(locale)?;
         let label = |s| FlexChild::fixed(Box::new(Label::new(s)));
-        let header = vec![label(l.text("extension-preview")), label(call.key.clone())];
         let mut items = Vec::new();
         for row in rows {
             items.push(FlexChild::fixed(Box::new(Label::new(row.location).muted())));
@@ -63,6 +60,40 @@ impl Preview {
                 )));
             }
         }
+        Ok(Self::review(call, steps, items, &l))
+    }
+
+    pub(super) fn title(
+        call: &Invocation,
+        state: &AppState,
+        locale: AppUiLocale,
+        text: String,
+    ) -> Result<Self> {
+        let (action, rows) = broker::title_replacement(call, state, &text)?;
+        let l = super::review::labels(locale)?;
+        let line = |s| FlexChild::fixed(Box::new(Label::new(s).wrapped()));
+        let mut items = vec![
+            line(l.text("extension-title-replacement")),
+            line(format!("{text:?}")),
+            line(l.text("extension-title-originals")),
+        ];
+        for (location, original) in rows {
+            items.push(line(location));
+            items.push(line(format!("{original:?}")));
+        }
+        Ok(Self::review(call.clone(), vec![action], items, &l))
+    }
+
+    fn review(
+        mut call: Invocation,
+        steps: Vec<Action>,
+        items: Vec<FlexChild>,
+        l: &super::Localizer,
+    ) -> Self {
+        let ticket = Uuid::new_v4();
+        call.dialog = Some(ticket);
+        let label = |s| FlexChild::fixed(Box::new(Label::new(s)));
+        let header = vec![label(l.text("extension-preview")), label(call.key.clone())];
         let footer = FlexChild::fixed(Box::new(
             FlexContainer::row(vec![
                 FlexChild::fixed(Box::new(
@@ -77,7 +108,7 @@ impl Preview {
         ));
         let mut view = ReviewSurface::new();
         view.set(header, items, footer);
-        Ok(Self { view, ticket, call, steps: Some(steps) })
+        Self { view, ticket, call, steps: Some(steps) }
     }
 
     pub(in crate::app_ui) fn confirm(

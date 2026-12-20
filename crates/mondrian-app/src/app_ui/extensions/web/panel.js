@@ -12,10 +12,17 @@
       const command = commands.get(node.command);
       if (!command) throw Error("missing host command");
       if (node.tag === "input") {
-        el.type = "range";
-        el.min = "0";
-        el.max = String(command.range.steps);
-        el.step = "1";
+        if (node.kind === "text") {
+          // Geometry only. Editing, paste and composition stay in the native field.
+          el.type = "text";
+          el.readOnly = true;
+          el.autocomplete = "off";
+        } else {
+          el.type = "range";
+          el.min = "0";
+          el.max = String(command.range.steps);
+          el.step = "1";
+        }
         for (const [key, value] of Object.entries({
           direction: "ltr", "writing-mode": "horizontal-tb", appearance: "auto"
         })) el.style.setProperty(key, value, "important");
@@ -45,8 +52,8 @@
       const b = Math.min(1, box.bottom / innerHeight);
       if (l < r && t < b && target([(l+r)/2, (t+b)/2]) === el) {
         const index = input.state.commands.indexOf(command);
-        if (el.type === "range") {
-          // The host maps the full horizontal track, never a clipped fraction.
+        if (el.tagName === "INPUT") {
+          // Only expose a complete native control.
           if (box.left < 0 || box.top < 0 || box.right > innerWidth || box.bottom > innerHeight ||
               target([l+(r-l)*0.05,(t+b)/2]) !== el || target([r-(r-l)*0.05,(t+b)/2]) !== el) continue;
           layout.push([index, [l,t,r,b], true]);
@@ -87,7 +94,7 @@
       if (el.type === "range") {
         el.value = String(command.tick);
         el.setAttribute("aria-label", command.title);
-      } else if (el.textContent !== command.title) el.textContent = command.title;
+      } else if (el.type === "button" && el.textContent !== command.title) el.textContent = command.title;
       el.disabled = !command.enabled || !command.visible;
       if (command.visible) el.style.removeProperty("display");
       else el.style.setProperty("display", "none", "important");

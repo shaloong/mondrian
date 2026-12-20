@@ -1,5 +1,6 @@
 //! A window owns browser sessions. Dock widgets own only their latest
 //! presentation and input. Rebuilding the widget does not restart the engine.
+mod field;
 mod markup;
 mod scroll;
 mod search;
@@ -8,11 +9,12 @@ mod transport;
 
 use super::{dock, Action, Localizer, Uuid};
 use anyhow::Result;
+use field::Field;
 use mondrian_ui_core::{
     EventContext, EventResult, LayoutConstraint, MouseButton, PaintContext, Point, Rect, Size,
     UiEvent, Widget, WidgetId,
 };
-use mondrian_ui_widgets::{Button, Label, Slider};
+use mondrian_ui_widgets::{Button, Label};
 use scroll::Scroll;
 use search::Search;
 pub(super) use source::Web;
@@ -68,23 +70,14 @@ enum Status {
     Failed,
 }
 
-// Command slots are bounded at install. The slider keeps its identity during
+// Command slots are bounded at install. Each field keeps its identity during
 // raster updates. Each submission button belongs to exactly one bitmap.
 use super::manifest::MAX_BUTTONS;
 type Ticks = Option<[u16; MAX_BUTTONS]>;
 
-impl source::Command {
-    fn slider(&self, value: f32, steps: u16) -> Slider {
-        let mut slider =
-            Slider::new(value, 0., f32::from(steps)).with_step(1.).enabled(self.enabled);
-        slider.set_accessible_name(Some(self.title.clone()));
-        slider
-    }
-}
-
 enum Control {
     Submit(usize, Box<Button>),
-    Range(usize),
+    Field(usize),
 }
 
 pub(super) struct Surface {
@@ -100,7 +93,8 @@ pub(super) struct Surface {
     status: Status,
     presented: Option<Uuid>,
     controls: Vec<Control>,
-    sliders: HashMap<usize, Slider>,
+    fields: HashMap<usize, Field>,
+    text_changed: Rc<Cell<bool>>,
     displayed: Ticks,
     retry: Button,
     retry_requested: Rc<Cell<bool>>,
@@ -111,12 +105,13 @@ impl Surface {
     pub fn new(panel: Uuid, projection: Projection, l: &Localizer) -> Self {
         let retry_requested = Rc::new(Cell::new(false));
         let request = retry_requested.clone();
-        let sliders = projection
+        let text_changed = Rc::new(Cell::new(false));
+        let fields = projection
             .input
             .commands
             .iter()
             .enumerate()
-            .filter_map(|(i, c)| Some((i, c.slider(f32::from(c.range?.initial), c.range?.steps))))
+            .filter_map(|(i, c)| Field::new(c, &text_changed).map(|f| (i, f)))
             .collect();
         Self {
             retry_requested,
@@ -134,7 +129,8 @@ impl Surface {
             status: Status::Loading,
             presented: None,
             controls: Vec::new(),
-            sliders,
+            fields,
+            text_changed,
             displayed: None,
             loading: Label::new(l.text("extension-web-loading")),
             failed: Label::new(l.text("extension-web-unavailable")),
@@ -143,12 +139,14 @@ impl Surface {
     // A frame and its focus order are one snapshot. A remounted widget may
     // reuse the bitmap but must bind new actions to its own surface identity.
     fn present(&mut self, frame: &Frame) -> Result<()> {
-        if self.presented == Some(frame.serial) {
+        // Rebind pending submissions locally after editing. The DOM and bitmap
+        // contain no text and need no refresh.
+        if !self.text_changed.replace(false) && self.presented == Some(frame.serial) {
             return Ok(());
         }
         let bounds = self.bounds;
         let mut controls = Vec::with_capacity(frame.layout.buttons.len());
-        for transport::Placement(index, [l, t, r, b], range) in &frame.layout.buttons {
+        for transport::Placement(index, [l, t, r, b], input) in &frame.layout.buttons {
             let command = self
                 .projection
                 .input
@@ -165,17 +163,25 @@ impl Surface {
                 (r - l) * bounds.width,
                 (b - t) * bounds.height,
             );
-            if *range {
-                let slider =
-                    self.sliders.get_mut(index).ok_or_else(|| anyhow::anyhow!("unknown range"))?;
+            if *input {
+                let field =
+                    self.fields.get_mut(index).ok_or_else(|| anyhow::anyhow!("unknown field"))?;
                 anyhow::ensure!(
-                    !controls.iter().any(|c| matches!(c,Control::Range(i) if i==index)),
-                    "duplicate range"
+                    !controls.iter().any(|c| matches!(c,Control::Field(i) if i==index)),
+                    "duplicate field"
                 );
-                slider.layout(rect);
-                controls.push(Control::Range(*index));
+                field.widget_mut().layout(rect);
+                controls.push(Control::Field(*index));
             } else {
-                let mut control = Button::new(&command.title).enabled(command.enabled);
+                let available = command.enabled
+                    && (!command.text
+                        || (frame
+                            .layout
+                            .buttons
+                            .iter()
+                            .any(|transport::Placement(i, _, input)| i == index && *input)
+                            && matches!(self.fields.get(index),Some(Field::Text(t)) if super::broker::valid_title_input(t.text()))));
+                let mut control = Button::new(&command.title).enabled(available);
                 control.on_click = Some(dock::invoke(control.id().0, &command.id));
                 control.layout(rect);
                 controls.push(Control::Submit(*index, Box::new(control)));
@@ -194,14 +200,13 @@ impl Surface {
     // A root can outlive multiple renderers. Only buttons on the current
     // bitmap own dispatch identities. Retry never reuses these identities.
     fn ticks(&self) -> Ticks {
-        if self.sliders.is_empty() {
-            return None;
+        let mut ticks = None;
+        for (&i, field) in &self.fields {
+            if let Field::Range(s) = field {
+                ticks.get_or_insert([0; MAX_BUTTONS])[i] = s.value().round() as u16;
+            }
         }
-        let mut ticks = [0; MAX_BUTTONS];
-        for (&i, s) in &self.sliders {
-            ticks[i] = s.value().round() as u16;
-        }
-        Some(ticks)
+        ticks
     }
 
     fn ready(&self) -> bool {
@@ -212,6 +217,7 @@ impl Surface {
     fn can_submit(&self) -> bool {
         self.ready()
             && self.status == Status::Ready
+            && !self.text_changed.get()
             && self.displayed == self.ticks()
             && !self.has_transient_interaction()
     }
@@ -230,12 +236,16 @@ impl Surface {
         })
     }
 
-    pub(super) fn input_for(&self, sender: Uuid, command: &str) -> Option<Option<u16>> {
+    pub(super) fn input_for(
+        &self,
+        sender: Uuid,
+        command: &str,
+    ) -> Option<Option<super::PanelInput>> {
         let (index, _) = self.enabled_buttons(command).find(|(_, b)| b.id().0 == sender)?;
-        Some(if self.projection.input.commands[index].range.is_some() {
-            Some(self.displayed?[index])
-        } else {
-            None
+        Some(match self.fields.get(&index) {
+            Some(Field::Range(_)) => Some(super::PanelInput::Tick(self.displayed?[index])),
+            Some(Field::Text(field)) => Some(super::PanelInput::Text(field.text().to_owned())),
+            None => None,
         })
     }
 
@@ -386,7 +396,7 @@ impl Widget for Surface {
         match self.status {
             _ if self.ready() => match self.controls.get(index)? {
                 Control::Submit(_, b) => Some(b.as_ref()),
-                Control::Range(i) => Some(self.sliders.get(i)?),
+                Control::Field(i) => Some(self.fields.get(i)?.widget()),
             },
             Status::Failed if index == 0 => Some(&self.retry),
             _ => None,
@@ -402,7 +412,7 @@ impl Widget for Surface {
         match self.status {
             _ if ready => match self.controls.get_mut(index)? {
                 Control::Submit(_, b) => Some(b.as_mut()),
-                Control::Range(i) => Some(self.sliders.get_mut(i)?),
+                Control::Field(i) => Some(self.fields.get_mut(i)?.widget_mut()),
             },
             Status::Failed if index == 0 => Some(&mut self.retry),
             _ => None,
@@ -416,7 +426,7 @@ impl Widget for Surface {
             UiEvent::MouseDown { position, .. }
                 if self.ready()
                     && self.controls.iter().any(
-                        |c| matches!(c,Control::Range(i) if self.sliders[i].hit_test(*position)),
+                        |c| matches!(c,Control::Field(i) if self.fields[i].widget().hit_test(*position)),
                     ) =>
             {
                 EventResult::Ignored
@@ -426,7 +436,10 @@ impl Widget for Surface {
         }
     }
     fn has_transient_interaction(&self) -> bool {
-        self.sliders.values().any(Widget::has_active_pointer_interaction)
+        self.fields.values().any(|f| {
+            f.widget().has_active_pointer_interaction()
+                || matches!(f,Field::Text(t) if t.is_composing())
+        })
     }
     fn hit_test(&self, point: Point) -> bool {
         self.bounds.contains(point) || self.search.as_ref().is_some_and(|s| s.field.hit_test(point))
@@ -453,8 +466,14 @@ impl Widget for Surface {
                 if self.ready() {
                     for control in &self.controls {
                         match control {
+                            // Only the host knows whether the draft is valid.
+                            Control::Submit(i, button)
+                                if self.projection.input.commands[*i].text =>
+                            {
+                                button.paint(ctx)
+                            }
                             Control::Submit(_, button) => button.paint_focus_indicator(ctx),
-                            Control::Range(i) => self.sliders[i].paint_focus_indicator(ctx),
+                            Control::Field(i) => self.fields[i].paint(ctx),
                         }
                     }
                 }
@@ -506,6 +525,10 @@ impl Session {
         interactive: bool,
         supervisors: &mut transport::Supervisors,
     ) -> Result<Status> {
+        if view.text_changed.get() {
+            view.press = None;
+            view.click = None;
+        }
         let click = view.click.take();
         if !interactive && view.scroll.pending() {
             view.scroll = Scroll::default();
@@ -566,11 +589,21 @@ impl Session {
                     if sender == view.id && !bytes.is_empty() && interactive =>
                 {
                     let command = std::str::from_utf8(&bytes)?;
-                    let action = view
-                        .enabled_buttons(command)
-                        .find_map(|(_, b)| b.on_click.clone())
-                        .ok_or_else(|| anyhow::anyhow!("unavailable Web control"))?;
-                    poll.actions.push(action);
+                    if let Some(action) =
+                        view.enabled_buttons(command).find_map(|(_, b)| b.on_click.clone())
+                    {
+                        poll.actions.push(action);
+                    } else {
+                        // The DOM knows the command grant, but cannot see an
+                        // empty, invalid or hidden native draft.
+                        anyhow::ensure!(
+                            view.controls.iter().any(|c| matches!(c,
+                            Control::Submit(i,b) if !b.is_enabled()
+                                && view.projection.input.commands[*i].text
+                                && view.projection.input.commands[*i].id==command)),
+                            "unavailable Web control"
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -732,12 +765,10 @@ impl Panels {
                 view.presented = None;
                 // Preserve drafts but retire focus and capture with removed controls.
                 for control in view.controls.drain(..) {
-                    if let Control::Range(i) = control
-                        && let Some(slider) = view.sliders.get_mut(&i)
-                        && let Some(range) = view.projection.input.commands[i].range
+                    if let Control::Field(i) = control
+                        && let Some(field) = view.fields.get_mut(&i)
                     {
-                        *slider =
-                            view.projection.input.commands[i].slider(slider.value(), range.steps);
+                        field.retire(&view.projection.input.commands[i], &view.text_changed);
                     }
                 }
             }

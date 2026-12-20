@@ -24,6 +24,8 @@ pub(super) enum Node {
     Text(String),
     Element {
         tag: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
         class: Option<String>,
         command: Option<String>,
         children: Vec<Node>,
@@ -87,7 +89,7 @@ fn children(parent: roxmltree::Node<'_, '_>, depth: usize) -> Result<Vec<Node>> 
             ensure!(attr.namespace().is_none(), "namespaced panel attribute");
             match (tag, attr.name()) {
                 (_, "class") | ("button" | "input", "data-command") => {}
-                ("input", "type") if attr.value() == "range" => {}
+                ("input", "type") if matches!(attr.value(), "range" | "text") => {}
                 ("output", "data-selection") if attr.value().is_empty() => {}
                 _ => bail!("unsupported panel attribute"),
             }
@@ -104,7 +106,7 @@ fn children(parent: roxmltree::Node<'_, '_>, depth: usize) -> Result<Vec<Node>> 
         let command = node.attribute("data-command");
         ensure!(
             tag != "input" || (node.has_attribute("type") && command.is_some()),
-            "missing range binding"
+            "missing input binding"
         );
         ensure!(
             tag != "button" || command.is_some(),
@@ -112,6 +114,7 @@ fn children(parent: roxmltree::Node<'_, '_>, depth: usize) -> Result<Vec<Node>> 
         );
         result.push(Node::Element {
             tag: tag.into(),
+            kind: node.attribute("type").map(String::from),
             class: node.attribute("class").map(String::from),
             command: command.map(String::from),
             children: children(node, depth + 1)?,
@@ -126,18 +129,23 @@ impl Markup {
         buttons: &[String],
         commands: &[super::super::manifest::Command],
     ) -> Result<()> {
-        // A numeric command has exactly one value owner in each document,
+        // A field command has exactly one value owner in each document,
         // and a separate explicit submission button.
-        fn check(nodes: &[Node], buttons: &[String], counts: &mut [(usize, usize)]) -> Result<()> {
+        fn check<'a>(
+            nodes: &'a [Node],
+            buttons: &[String],
+            counts: &mut [(Option<&'a str>, usize)],
+        ) -> Result<()> {
             for node in nodes {
-                if let Node::Element { tag, command, children, .. } = node {
+                if let Node::Element { tag, kind, command, children, .. } = node {
                     if let Some(id) = command {
                         let i = buttons
                             .iter()
                             .position(|x| x == id)
                             .ok_or_else(|| anyhow::anyhow!("unknown panel command"))?;
                         if tag == "input" {
-                            counts[i].0 += 1;
+                            ensure!(counts[i].0.is_none(), "duplicate input");
+                            counts[i].0 = kind.as_deref();
                         } else {
                             counts[i].1 += 1;
                         }
@@ -147,13 +155,13 @@ impl Markup {
             }
             Ok(())
         }
-        let mut counts = vec![(0, 0); buttons.len()];
+        let mut counts = vec![(None, 0); buttons.len()];
         check(&self.nodes, buttons, &mut counts)?;
-        for (id, (inputs, submits)) in buttons.iter().zip(counts) {
-            let range = commands.iter().any(|c| &c.id == id && c.range().is_some());
+        for (id, (input, submits)) in buttons.iter().zip(counts) {
+            let expected = commands.iter().find(|c| &c.id == id).and_then(|c| c.panel_field());
             ensure!(
-                inputs == usize::from(range) && (!range || submits > 0),
-                "invalid range binding"
+                input == expected && (expected.is_none() || submits > 0),
+                "invalid input binding"
             );
         }
         Ok(())

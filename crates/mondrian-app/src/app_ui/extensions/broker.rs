@@ -62,13 +62,17 @@ pub(super) struct ClipTarget {
 pub(super) enum Access {
     Read,
     Edit,
+    Title,
 }
 
 impl ClipTarget {
     pub(super) fn capture_up_to(state: &AppState, max: usize, access: Access) -> Option<Self> {
         let seq = state.active_sequence()?;
         let clips = map_selected(state, max, |clip, video, locked| {
-            (video && (!locked || matches!(access, Access::Read))).then_some(clip.id)
+            (video
+                && (!locked || matches!(access, Access::Read))
+                && (!matches!(access, Access::Title) || clip.is_basic_title()))
+            .then_some(clip.id)
         })?;
         Some(Self {
             clips,
@@ -403,19 +407,74 @@ impl Request {
             }
             batch.push(ClipWriteParameterValuesPayload { clip_id, writes });
         }
-        use crate::app::product_action::{ClipProductAction, ProductAction};
-        let action = if batch.len() == 1 {
-            clip_write_parameter_values_action(batch.pop().unwrap())
-        } else {
-            ProductAction::Clip(ClipProductAction::WriteParameterBatch(batch))
-                .into_external_action()
-        };
-        ensure!(
-            app_state_action_enabled(&action, state),
-            "edit no longer available"
-        );
-        Ok(action)
+        batch_action(state, batch)
     }
+}
+
+fn batch_action(
+    state: &AppState,
+    mut batch: Vec<ClipWriteParameterValuesPayload>,
+) -> Result<Action> {
+    use crate::app::product_action::{ClipProductAction, ProductAction};
+    ensure!(!batch.is_empty(), "empty clip batch");
+    let action = if batch.len() == 1 {
+        clip_write_parameter_values_action(batch.pop().context("missing clip")?)
+    } else {
+        ProductAction::Clip(ClipProductAction::WriteParameterBatch(batch)).into_external_action()
+    };
+    ensure!(
+        app_state_action_enabled(&action, state),
+        "edit no longer available"
+    );
+    Ok(action)
+}
+
+// Title content is never a numeric guest field. Only the trusted review
+// surface can see the original. Keep the complete diff bounded, even for
+// project files containing large or multiline titles.
+pub(super) fn title_replacement(
+    call: &Invocation,
+    state: &AppState,
+    text: &str,
+) -> Result<(Action, Vec<(String, String)>)> {
+    use mondrian_core::BasicTitle;
+    let snapshot = call.check(state, None)?;
+    let (owner, _) = call.key.split_once('#').context("invalid extension")?;
+    ensure!(
+        snapshot.active_package(owner).is_some_and(|p| p.allow_edit),
+        "extension edit denied"
+    );
+    ensure!(valid_title_input(text), "invalid title text");
+    let target = call.target.as_ref().context("missing title selection")?;
+    let sequence = state.active_sequence().context("missing sequence")?;
+    let mut rows = Vec::with_capacity(target.clips.len());
+    let mut batch = Vec::with_capacity(target.clips.len());
+    for &clip_id in &target.clips {
+        let (location, clip) = locate(sequence, clip_id)?;
+        ensure!(clip.is_basic_title(), "expected basic title");
+        let bag = clip.intrinsic_parameter_bag();
+        let path = BasicTitle::TEXT_PATH;
+        let Some(PropertyValue::Text(original)) = bag.property(path).map(|p| p.static_value())
+        else {
+            anyhow::bail!("missing title text")
+        };
+        if original == text {
+            continue;
+        }
+        rows.push((location, original.clone()));
+        batch.push(ClipWriteParameterValuesPayload {
+            clip_id,
+            writes: vec![ParameterValueWrite::Value {
+                parameter: bag.address_for_path(path).context("missing title parameter")?,
+                value: PropertyValue::Text(text.to_owned()),
+            }],
+        });
+    }
+    Ok((batch_action(state, batch)?, rows))
+}
+
+pub(super) fn valid_title_input(text: &str) -> bool {
+    text.len() <= 1024 && !text.trim().is_empty() && !text.chars().any(char::is_control)
 }
 
 // Only the host formats the diff. Previewing a constant write does not
@@ -439,21 +498,7 @@ impl Request {
         );
         let mut rows = Vec::with_capacity(proposals.len());
         for (&id, proposal) in target.clips.iter().zip(proposals) {
-            let (track_index, clip_index, clip) = sequence
-                .video_tracks
-                .iter()
-                .enumerate()
-                .find_map(|(ti, track)| {
-                    track
-                        .clips
-                        .iter()
-                        .enumerate()
-                        .find(|(_, clip)| clip.id == id)
-                        .map(|(ci, c)| (ti, ci, c))
-                })
-                .context("clip no longer available")?;
-            let label = clip.label.as_deref().unwrap_or_default();
-            let location = format!("V{} · #{}  {}", track_index + 1, clip_index + 1, label);
+            let (location, clip) = locate(sequence, id)?;
             let visual = Visual::at(clip, target.time).context("invalid preview time")?;
             let changes = proposal
                 .writes
@@ -590,3 +635,25 @@ impl Request {
 #[path = "shot_data.rs"]
 mod shot_data;
 pub(super) use shot_data::{decode_shot_data, export_settings, SHOT_DATA_MAX};
+
+fn locate(
+    sequence: &mondrian_timeline::Sequence,
+    id: mondrian_core::types::ClipId,
+) -> Result<(String, &Clip)> {
+    let (track_index, clip_index, clip) = sequence
+        .video_tracks
+        .iter()
+        .enumerate()
+        .find_map(|(ti, track)| {
+            track
+                .clips
+                .iter()
+                .enumerate()
+                .find(|(_, clip)| clip.id == id)
+                .map(|(ci, c)| (ti, ci, c))
+        })
+        .context("clip no longer available")?;
+    let label = clip.label.as_deref().unwrap_or_default();
+    let location = format!("V{} · #{}  {}", track_index + 1, clip_index + 1, label);
+    Ok((location, clip))
+}

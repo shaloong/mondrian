@@ -342,12 +342,17 @@ pub(super) fn resolve(
     resolve_with_input(action, state, locale, dialog, None)
 }
 
+enum PanelInput {
+    Tick(u16),
+    Text(String),
+}
+
 fn resolve_with_input(
     action: &Action,
     state: &AppState,
     locale: AppUiLocale,
     dialog: Option<Uuid>,
-    tick: Option<u16>,
+    input: Option<PanelInput>,
 ) -> Result<Option<Request>> {
     let Action::Custom { namespace, name, payload } = action else {
         return Ok(None);
@@ -380,7 +385,7 @@ fn resolve_with_input(
         ])));
     }
     if let Some(plan) = snapshot.plans.get(&call.key) {
-        return Ok(Some(plan.resolve(state, &call, dialog, locale, tick)?));
+        return Ok(Some(plan.resolve(state, &call, dialog, locale, input)?));
     }
     ensure!(dialog.is_none(), "nested extension dialog");
     let w = p.windows.iter().find(|w| w.id == id).context("unknown contribution")?;

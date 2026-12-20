@@ -1165,6 +1165,8 @@ fn browser_to_dock_floating_remount_rejects_old_controls_and_routes_new_input() 
 
 #[path = "range_tests.rs"]
 mod range_tests;
+#[path = "title_tests.rs"]
+mod title_tests;
 
 #[test]
 #[ignore = "requires the Web panel runtime and a graphical session"]

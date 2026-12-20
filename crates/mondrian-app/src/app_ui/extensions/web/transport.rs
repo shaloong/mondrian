@@ -486,7 +486,7 @@ fn browser_to_dock_refreshes_visual_state_and_clicks_without_navigation() {
             css: "body{margin:0}button,output{display:block;width:100%;height:80px;border:0;padding:0;opacity:1;background:black}button:enabled,output:empty{background:lime}".into(),
             locale: "en-US".into(),
             selection: if active { String::new() } else { "<b>测试</b>".into() },
-            commands: vec![source::Command { id:"apply".into(), title:"Apply".into(), enabled:active,range:None }],
+            commands: vec![source::Command { id:"apply".into(), title:"Apply".into(), enabled:active,text:false,range:None }],
         };
         let reply = exchange(Request::Render {
             size,

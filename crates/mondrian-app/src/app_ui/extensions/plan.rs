@@ -30,7 +30,7 @@ impl Step {
         use super::manifest::Permission as P;
         match self {
             Self::Builtin(id) if edits_project(id) => &[P::Edit],
-            Self::Set { .. } | Self::Range { .. } => &[P::Edit],
+            Self::Set { .. } | Self::Range { .. } | Self::Title { .. } => &[P::Edit],
             Self::Adjust { .. } => &[P::Selection, P::Edit],
             Self::Copy { .. } => &[P::Selection, P::Copy],
             Self::Save { .. } => &[P::Selection, P::Save],
@@ -74,6 +74,7 @@ pub(super) struct Plan {
     pub(super) output: Option<Output>,
     pub(super) module: Option<std::sync::Arc<[u8]>>,
     pub(super) abi: super::manifest::Abi,
+    title: bool,
     multiple: bool,
     preview: bool,
     pub sequence: bool,
@@ -91,6 +92,10 @@ impl Plan {
         let mut plan = Self { multiple: command.multiple, ..Default::default() };
         let mut budget = 8;
         plan.expand(package, command, &mut budget, builtins)?;
+        ensure!(
+            !plan.title || (command.preview && command.panel_field() == Some("text")),
+            "title input requires a standalone reviewed command"
+        );
         if plan.writes.iter().any(|w| matches!(w, Write::Range(_))) {
             ensure!(
                 command.preview && command.range().is_some_and(|r| r.valid()),
@@ -102,11 +107,11 @@ impl Plan {
             "shot output must be the sole operation"
         );
         ensure!(
-            !plan.multiple || !plan.writes.is_empty() || plan.output.is_some(),
+            !plan.multiple || plan.title || !plan.writes.is_empty() || plan.output.is_some(),
             "multiple requires a clip operation"
         );
         ensure!(
-            !plan.preview || !plan.writes.is_empty(),
+            !plan.preview || plan.title || !plan.writes.is_empty(),
             "preview requires a clip write"
         );
         ensure!(
@@ -239,6 +244,9 @@ impl Plan {
                     self.abi = wasm.abi.clone();
                     self.module = Some(wasm.module.as_slice().into());
                 }
+                Step::Title { title_text: super::manifest::TitleEdit::Replace } => {
+                    self.title = true
+                }
                 Step::Range { range } => self.writes.push(Write::Range(*range)),
                 Step::Set { set } | Step::Adjust { adjust: set } => {
                     ensure!(
@@ -285,6 +293,8 @@ impl Plan {
     fn target(&self, state: &AppState) -> Option<ClipTarget> {
         let (width, access) = if let Some(output) = &self.output {
             (output.fields().len(), Access::Read)
+        } else if self.title {
+            (1, Access::Title)
         } else if !self.writes.is_empty() {
             (self.writes.len(), Access::Edit)
         } else {
@@ -302,7 +312,8 @@ impl Plan {
     fn applicable(&self, state: &AppState) -> bool {
         (!self.sequence || state.active_sequence_id().is_some())
             && (!self.selection || has_timeline_selection(state))
-            && ((self.writes.is_empty() && self.output.is_none()) || self.target(state).is_some())
+            && ((!self.title && self.writes.is_empty() && self.output.is_none())
+                || self.target(state).is_some())
     }
     fn actions<'a>(&'a self, state: &'a AppState) -> impl Iterator<Item = Option<Action>> + 'a {
         self.operations.iter().map(move |step| {
@@ -324,9 +335,23 @@ impl Plan {
         call: &super::Invocation,
         dialog: Option<uuid::Uuid>,
         locale: super::AppUiLocale,
-        tick: Option<u16>,
+        input: Option<super::PanelInput>,
     ) -> Result<super::Request> {
         ensure!(self.applicable(state), "command no longer available");
+        if self.title {
+            let Some(super::PanelInput::Text(text)) = input else {
+                anyhow::bail!("missing title input")
+            };
+            ensure!(dialog.is_none(), "nested title preview");
+            return Ok(super::Request::Preview(Box::new(super::Preview::title(
+                call, state, locale, text,
+            )?)));
+        }
+        let tick = match input {
+            Some(super::PanelInput::Tick(tick)) => Some(tick),
+            Some(super::PanelInput::Text(_)) => anyhow::bail!("unexpected title input"),
+            None => None,
+        };
         if self.output.is_some() {
             return super::broker::export_settings(call, state, dialog);
         }

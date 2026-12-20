@@ -167,14 +167,18 @@ pub(super) fn invoke(surface: Uuid, command: &str) -> Action {
 
 // Each tab switch or reconstruction installs a fresh root under PanelSlot.
 // Stop at slots so a sender can never be mistaken for another panel's child.
-fn mounted_panel(widget: &dyn Widget, surface: Uuid, command: &str) -> Option<(Uuid, Option<u16>)> {
+fn mounted_panel(
+    widget: &dyn Widget,
+    surface: Uuid,
+    command: &str,
+) -> Option<(Uuid, Option<super::PanelInput>)> {
     if let Some(kind) = widget.panel_kind() {
         let PanelKind::Extension(id) = kind else {
             return None;
         };
         let root = widget.child(0)?;
         if let Some(web) = root.as_any().and_then(|a| a.downcast_ref::<super::web::Surface>()) {
-            return web.input_for(surface, command).map(|tick| (id, tick));
+            return web.input_for(surface, command).map(|input| (id, input));
         }
         return (root.id().0 == surface).then_some((id, None));
     }
@@ -200,7 +204,7 @@ impl DockViews {
         ensure!(dialog.is_none(), "panel is not interactive");
         let Envelope { surface, message } = serde_json::from_value(payload.clone())?;
         ensure!(message.api == 1, "unsupported panel message");
-        let (id, tick) = roots
+        let (id, input) = roots
             .into_iter()
             .find_map(|root| mounted_panel(root, surface, &message.command))
             .context("panel no longer mounted")?;
@@ -210,7 +214,7 @@ impl DockViews {
             .get(&id)
             .and_then(|view| view.content.enabled_action(&message.command))
             .context("unavailable panel command")?;
-        let request = super::resolve_with_input(action, state, locale, None, tick)?;
+        let request = super::resolve_with_input(action, state, locale, None, input)?;
         if request.is_some() {
             self.submitted.insert(id);
         }

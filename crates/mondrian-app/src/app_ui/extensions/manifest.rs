@@ -38,6 +38,9 @@ struct Dependency {
 #[serde(untagged, deny_unknown_fields)]
 pub(super) enum Step {
     Builtin(String),
+    Title {
+        title_text: TitleEdit,
+    },
     Range {
         range: super::range::Range,
     },
@@ -123,7 +126,21 @@ pub(super) struct Command {
 
 pub(super) const MAX_BUTTONS: usize = 8;
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum TitleEdit {
+    Replace,
+}
+
 impl Command {
+    pub fn panel_field(&self) -> Option<&'static str> {
+        match self.steps.as_slice() {
+            [Step::Title { .. }] => Some("text"),
+            [Step::Range { .. }] => Some("range"),
+            _ => None,
+        }
+    }
+
     pub fn range(&self) -> Option<super::range::Range> {
         match self.steps.as_slice() {
             [Step::Range { range }] => Some(*range),
@@ -427,12 +444,12 @@ impl Package {
             self.clip_actions.iter().all(|id| self.commands.iter().any(|c| c.id == *id)),
             "unknown clip action"
         );
-        for c in self.commands.iter().filter(|c| c.range().is_some()) {
+        for c in self.commands.iter().filter(|c| c.panel_field().is_some()) {
             ensure!(
                 c.menus.is_empty()
                     && !self.clip_actions.contains(&c.id)
                     && self.windows.iter().any(|w| w.web.is_some() && w.buttons.contains(&c.id)),
-                "range requires a Web panel"
+                "input requires a Web panel"
             );
         }
         for w in &self.windows {
@@ -467,7 +484,7 @@ impl Package {
                 w.buttons.iter().all(|id| self
                     .commands
                     .iter()
-                    .any(|c| &c.id == id && (w.web.is_some() || c.range().is_none()))),
+                    .any(|c| &c.id == id && (w.web.is_some() || c.panel_field().is_none()))),
                 "unknown button command"
             );
         }
