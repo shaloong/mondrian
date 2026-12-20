@@ -416,3 +416,56 @@ fn inspection_rejects_invalid_upgrades_and_cancellation_discards_pending_checks(
     assert_eq!(token, super::super::current().unwrap().token);
     super::super::ACTIVE.with(|slot| slot.take());
 }
+
+#[test]
+fn optional_grant_is_single_use_and_bound_to_the_reviewed_inventory() {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let input = dir.path().join("web.json");
+    std::fs::write(
+        &input,
+        include_bytes!("../../../../../docs/extensions/examples/web-shots.json"),
+    )
+    .unwrap();
+    let mut m = Manager::from_path(path.clone(), AppUiLocale::EnUs).unwrap();
+    pick(&mut m, &input);
+    let send = |m: &mut Manager, intent| {
+        m.handle(&request(m.token, intent), &NoopPlatformService).unwrap();
+        assert!(m.diagnostic.is_empty(), "{}", m.diagnostic);
+    };
+    send(&mut m, Intent::Confirm);
+    let id = "studio.web-shots";
+    let has_import =
+        || super::super::current().unwrap().plans.contains_key("studio.web-shots#apply");
+    for confirm in [false, true] {
+        send(&mut m, Intent::Permissions(id.into()));
+        send(&mut m, Intent::Grant(Permission::Metadata));
+        assert!(!has_import());
+        let ticket = request(m.token, Intent::Confirm);
+        send(
+            &mut m,
+            if confirm {
+                Intent::Confirm
+            } else {
+                Intent::Cancel
+            },
+        );
+        assert_eq!(has_import(), confirm);
+        assert!(m.handle(&ticket, &NoopPlatformService).is_err());
+    }
+    send(&mut m, Intent::Permissions(id.into()));
+    send(&mut m, Intent::Revoke(Some(Permission::Metadata)));
+    send(&mut m, Intent::Confirm);
+    assert!(!has_import());
+    assert!(super::super::current().unwrap().plans.contains_key("studio.web-shots#halve"));
+    send(&mut m, Intent::Permissions(id.into()));
+    send(&mut m, Intent::Grant(Permission::Metadata));
+    super::super::cli::manage(&path, &["disable".into(), id.into()]).unwrap();
+    m.handle(&request(m.token, Intent::Confirm), &NoopPlatformService).unwrap();
+    assert!(m.diagnostic.contains("inventory changed"));
+    let inventory = storage::load(&path).unwrap();
+    let item = inventory.find(id).unwrap();
+    assert!(!item.enabled && !item.allow_metadata);
+    super::super::ACTIVE.with(|slot| slot.take());
+}

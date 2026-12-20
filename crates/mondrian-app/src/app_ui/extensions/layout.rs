@@ -93,7 +93,10 @@ pub(super) fn project(
     let Some(layout) = &w.layout else {
         return Content::Column(w.buttons.iter().map(|id| Content::Button(button(id))).collect());
     };
-    let rows = layout.reads_selection().then(|| query::rows(state, 1)).flatten();
+    let rows = (snapshot.active_package(&p.id).is_some_and(|i| i.allow_selection)
+        && layout.reads_selection())
+    .then(|| query::rows(state, 1))
+    .flatten();
     let row = rows.as_ref().and_then(|r| r.first());
     layout.resolve(&button, &|field| field.display(l, row))
 }

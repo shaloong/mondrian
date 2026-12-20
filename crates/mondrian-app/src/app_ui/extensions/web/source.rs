@@ -107,7 +107,7 @@ impl Web {
         state: &AppState,
         l: &Localizer,
         content: &Content,
-        definitions: &[super::super::manifest::Command],
+        owner: &super::super::manifest::Installed,
         activation: uuid::Uuid,
     ) -> super::Projection {
         let mut commands = Vec::new();
@@ -119,7 +119,9 @@ impl Web {
                         id: control.id.clone(),
                         title: title.clone(),
                         enabled: *enabled,
-                        range: definitions
+                        range: owner
+                            .package
+                            .commands
                             .iter()
                             .find(|c| c.id == control.id)
                             .and_then(|c| c.range()),
@@ -128,7 +130,8 @@ impl Web {
             }
         }
         let mut rows = Vec::new();
-        if self.reads_selection()
+        if owner.allow_selection
+            && self.reads_selection()
             && let Some(selection) = query::rows(state, mondrian_extension_runtime::batch::MAX_ROWS)
         {
             for (i, row) in selection.iter().enumerate() {

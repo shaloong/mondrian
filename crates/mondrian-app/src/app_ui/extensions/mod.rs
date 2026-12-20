@@ -79,7 +79,7 @@ impl Snapshot {
             }
             for language in &item.package.languages {
                 let catalog = language.compile()?;
-                if item.enabled {
+                if item.enabled && item.allow_language {
                     ensure!(
                         catalogs.insert(language.locale, catalog).is_none(),
                         "conflicting language pack"

@@ -83,7 +83,7 @@ impl DockViews {
                     let key = format!("{}#{}", p.id, w.id);
                     let content = super::layout::project(&snapshot, p, w, state, localizer);
                     let web = w.web.as_ref().map(|source| {
-                        source.project(state, localizer, &content, &p.commands, snapshot.token)
+                        source.project(state, localizer, &content, owner, snapshot.token)
                     });
                     entries.insert(
                         panel_id(&p.id, &w.id),

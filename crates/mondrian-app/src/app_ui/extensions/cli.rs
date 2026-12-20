@@ -8,25 +8,26 @@ use super::{
 use anyhow::{ensure, Context, Result};
 use std::{ffi::OsString, path::Path};
 
-const USAGE: &str = "expected --extension list | check <package.json> | install <package.json> [grants] | enable <id> [grants] | clip-actions <id|default> | rollback <id> [grants] | disable <id> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata --allow-copy --allow-paste --allow-save";
+const USAGE: &str = "expected --extension list | check <package.json> | install <package.json> [grants] | enable <id> [grants] | clip-actions <id|default> | rollback <id> [grants] | disable <id> | grant <id> <permission> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata --allow-copy --allow-paste --allow-save";
 
-fn confirm(item: &Installed, previous: Option<&Installed>, flags: &[OsString]) -> Result<()> {
-    for flag in flags {
-        ensure!(
-            item.package
-                .permissions()
-                .any(|p| flag.to_str().and_then(|f| f.strip_prefix("--allow-")) == Some(p.name())),
-            "unknown or unrequested permission"
-        );
-    }
+fn parse_permission(name: Option<&str>) -> Result<Permission> {
+    Permission::ALL
+        .into_iter()
+        .find(|p| Some(p.name()) == name)
+        .context("unknown permission")
+}
+
+fn confirm(item: &Installed, previous: Option<&Installed>, flags: &[Permission]) -> Result<()> {
     for permission in item.package.permissions() {
-        if previous.is_some_and(|p| p.has(permission)) {
+        if item.package.optional_permissions.contains(&permission)
+            || previous.is_some_and(|p| p.has(permission))
+        {
             continue;
         }
-        let flag = format!("--allow-{}", permission.name());
         ensure!(
-            flags.iter().any(|f| f.to_str() == Some(flag.as_str())),
-            "requires explicit {flag}"
+            flags.contains(&permission),
+            "requires explicit --allow-{}",
+            permission.name()
         );
     }
     Ok(())
@@ -57,7 +58,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
                     i.allow_paste,
                     i.allow_save,
                     i.previous.as_ref().map_or_else(|| "-".to_string(), |p| p.revision.to_string()),
-                    if snapshot.inventory.clip_actions.as_ref() == Some(&i.package.id) { "selected" } else if !i.package.clip_actions.is_empty() { "available" } else { "-" }
+                    if snapshot.inventory.clip_actions.as_ref() == Some(&i.package.id) { "selected" } else if snapshot.offers_clip_actions(&i.package) { "available" } else { "-" }
                 )
             })
             .collect::<Vec<_>>()
@@ -77,23 +78,24 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
         "enable" => Change::Enable(id()?, true),
         "disable" if flags.is_empty() => Change::Enable(id()?, false),
         "remove" if flags.is_empty() => Change::Remove(id()?),
+        "grant" if flags.len() == 1 => Change::Grant(id()?, parse_permission(flags[0].to_str())?),
         "revoke" if flags.len() <= 1 => {
-            let permission = flags
-                .first()
-                .map(|key| {
-                    Permission::ALL
-                        .into_iter()
-                        .find(|p| key == p.name())
-                        .context("unknown permission")
-                })
-                .transpose()?;
+            let permission = flags.first().map(|key| parse_permission(key.to_str())).transpose()?;
             Change::Revoke(id()?, permission)
         }
         _ => anyhow::bail!("{USAGE}"),
     };
     let id = change.id().to_owned();
     let inspect = change.needs_admission();
-    let next = storage::prepare(&current, change)?;
+    let grants = if matches!(op, "install" | "enable" | "rollback") {
+        flags
+            .iter()
+            .map(|f| parse_permission(f.to_str().and_then(|v| v.strip_prefix("--allow-"))))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    let next = storage::prepare_with_grants(&current, change, &grants)?;
     let check_modules = || -> Result<()> {
         if inspect {
             let item = next.inventory.find(&id).context("missing candidate")?;
@@ -112,6 +114,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
             return Ok(serde_json::json!({
                 "api":p.api,"id":p.id,"revision":p.revision,
                 "permissions":p.permissions().collect::<Vec<_>>(),
+                "optional_permissions":p.optional_permissions,
                 "clip_actions":p.clip_actions,
                 "commands":p.commands.iter().map(|c|&c.id).collect::<Vec<_>>(),
                 "windows":p.windows.iter().map(|w|&w.id).collect::<Vec<_>>(),
@@ -129,7 +132,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
             } else {
                 None
             };
-            confirm(candidate, previous, flags)?;
+            confirm(candidate, previous, &grants)?;
         }
         "revoke" => {
             for item in next.inventory.disabled_since(&current) {

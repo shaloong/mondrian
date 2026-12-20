@@ -24,6 +24,13 @@ pub(super) fn bundled() -> Result<Installed> {
 }
 
 impl Snapshot {
+    pub(super) fn offers_clip_actions(&self, package: &Package) -> bool {
+        package
+            .clip_actions
+            .iter()
+            .any(|id| self.plans.contains_key(&format!("{}#{id}", package.id)))
+    }
+
     pub(super) fn active_package(&self, id: &str) -> Option<&Installed> {
         if id == DEFAULT {
             return Some(&self.bundled);
@@ -41,7 +48,16 @@ pub(in crate::app_ui) struct ClipActions {
 impl ClipActions {
     pub(in crate::app_ui) fn project(state: &AppState, locale: AppUiLocale) -> Option<Self> {
         let snapshot = super::current()?;
-        let id = snapshot.inventory.clip_actions.as_deref().unwrap_or(DEFAULT);
+        let id = snapshot
+            .inventory
+            .clip_actions
+            .as_deref()
+            .filter(|id| {
+                snapshot
+                    .active_package(id)
+                    .is_some_and(|i| snapshot.offers_clip_actions(&i.package))
+            })
+            .unwrap_or(DEFAULT);
         let p = &snapshot.active_package(id)?.package;
         let buttons = p
             .clip_actions

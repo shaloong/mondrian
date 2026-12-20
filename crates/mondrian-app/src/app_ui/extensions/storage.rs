@@ -134,6 +134,7 @@ pub(super) enum Change {
     Install(Box<Package>),
     Rollback(String),
     ClipActions(String),
+    Grant(String, Permission),
     Revoke(String, Option<Permission>),
     Enable(String, bool),
     Remove(String),
@@ -144,7 +145,7 @@ impl Change {
     pub fn needs_admission(&self) -> bool {
         matches!(
             self,
-            Self::Install(_) | Self::Rollback(_) | Self::Enable(_, true)
+            Self::Install(_) | Self::Rollback(_) | Self::Enable(_, true) | Self::Grant(..)
         )
     }
 
@@ -154,6 +155,7 @@ impl Change {
             Self::ClipActions(id)
             | Self::Rollback(id)
             | Self::Enable(id, _)
+            | Self::Grant(id, _)
             | Self::Revoke(id, _)
             | Self::Remove(id) => id,
         }
@@ -163,7 +165,28 @@ impl Change {
 // Both the CLI and the graphical review work on exactly the bytes that were
 // inspected. No path or package is reopened between consent and publication.
 pub(super) fn prepare(current: &Inventory, change: Change) -> Result<Snapshot> {
+    prepare_with_grants(current, change, &[])
+}
+
+pub(super) fn prepare_with_grants(
+    current: &Inventory,
+    change: Change,
+    flags: &[Permission],
+) -> Result<Snapshot> {
     let mut inventory = current.clone();
+    let selecting = matches!(change, Change::ClipActions(_));
+    let explicit = if flags.is_empty() {
+        None
+    } else {
+        ensure!(
+            matches!(
+                change,
+                Change::Install(_) | Change::Rollback(_) | Change::Enable(_, true)
+            ),
+            "unexpected grants"
+        );
+        Some(change.id().to_owned())
+    };
     let index = inventory.packages.iter().position(|i| i.package.id == change.id());
     let replacing = matches!(
         change,
@@ -198,6 +221,10 @@ pub(super) fn prepare(current: &Inventory, change: Change) -> Result<Snapshot> {
             // restore a grant or reactivate a disabled package from history.
             *item = Installed::proposed(*prior, item.enabled);
         }
+        Change::Grant(_, permission) => {
+            inventory.packages[index.context("package not installed")?]
+                .grant_optional(permission)?;
+        }
         Change::Revoke(id, permission) => inventory.revoke(&id, permission)?,
         Change::Enable(_, enabled) => {
             let item = &mut inventory.packages[index.context("package not installed")?];
@@ -210,12 +237,38 @@ pub(super) fn prepare(current: &Inventory, change: Change) -> Result<Snapshot> {
             inventory.packages.remove(index.context("package not installed")?);
         }
     }
+    if let Some(id) = explicit {
+        let item = inventory
+            .packages
+            .iter_mut()
+            .find(|i| i.package.id == id)
+            .context("package not installed")?;
+        for &p in flags {
+            ensure!(
+                item.package.permissions().any(|v| v == p),
+                "unrequested permission"
+            );
+            if !item.has(p) {
+                item.grant_optional(p)?;
+            }
+        }
+    }
     // Do not let a newly installed revision take over the user's Inspector.
     if replacing {
         inventory.clip_actions = None;
     }
     inventory.packages.sort_by(|a, b| a.package.id.cmp(&b.package.id));
-    let snapshot = Snapshot::compile(inventory)?;
+    let mut snapshot = Snapshot::compile(inventory)?;
+    // Revoking the last usable action returns the slot to the built-in
+    // provider. A later grant must not take the slot back automatically.
+    if let Some(id) = &snapshot.inventory.clip_actions
+        && !snapshot
+            .active_package(id)
+            .is_some_and(|i| snapshot.offers_clip_actions(&i.package))
+    {
+        ensure!(!selecting, "no authorized clip actions");
+        snapshot.inventory.clip_actions = None;
+    }
     // Include the retained package in both the CLI preflight and GUI review.
     encoded(&snapshot.inventory)?;
     Ok(snapshot)

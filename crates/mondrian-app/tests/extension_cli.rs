@@ -360,3 +360,43 @@ fn extension_inventory_requires_a_separate_file_save_grant() {
     run(&["enable", id], false);
     run(&["enable", id, "--allow-save"], true);
 }
+
+#[test]
+fn extension_inventory_optional_compute_requires_explicit_consent() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let run = |args: &[&str], ok| run_at(root, args, ok);
+    let mut pkg: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../docs/extensions/examples/wasm-scale.json"
+    ))
+    .unwrap();
+    pkg["optional_permissions"] = serde_json::json!(["compute"]);
+    let file = root.join("optional.json");
+    std::fs::write(&file, pkg.to_string()).unwrap();
+    let report: serde_json::Value =
+        serde_json::from_str(&run(&["check", "optional.json"], true)).unwrap();
+    assert_eq!(
+        report["optional_permissions"],
+        serde_json::json!(["compute"])
+    );
+    run(
+        &[
+            "install",
+            "optional.json",
+            "--allow-edit",
+            "--allow-selection",
+        ],
+        true,
+    );
+    let original = run(&["list"], true);
+    assert!(original.contains("enabled=true") && original.contains("compute=false"));
+    run(&["grant", "studio.scale", "language"], false);
+    run(&["grant", "studio.scale", "compute"], true);
+    assert!(run(&["list"], true).contains("compute=true"));
+    run(&["revoke", "studio.scale", "compute"], true);
+    assert_eq!(run(&["list"], true), original);
+    run(&["revoke", "studio.scale", "selection"], true);
+    assert!(run(&["list"], true).contains("enabled=false"));
+    run(&["enable", "studio.scale", "--allow-selection"], true);
+    assert_eq!(run(&["list"], true), original);
+}

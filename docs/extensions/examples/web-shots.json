@@ -1,7 +1,8 @@
 {
   "api": 1,
   "id": "studio.web-shots",
-  "revision": 1,
+  "revision": 2,
+  "optional_permissions": ["metadata"],
   "commands": [
     {"id": "halve", "title": "Review half scale", "multiple": true, "preview": true,
      "steps": [{"adjust": {"scale": [0.5, 0.5]}}]},

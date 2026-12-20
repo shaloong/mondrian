@@ -514,3 +514,6 @@ fn rollback_never_changes_package_identity_or_publishes_a_broken_candidate() {
 
 #[path = "clip_actions_tests.rs"]
 mod clip_actions_tests;
+
+#[path = "permission_tests.rs"]
+mod permissions;

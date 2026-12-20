@@ -24,6 +24,7 @@ enum Intent {
     CopyFault(String),
     Pick,
     Permissions(String),
+    Grant(Permission),
     Revoke(Option<Permission>),
     Enable(String, bool),
     Remove(String),
@@ -51,6 +52,7 @@ struct Review {
 
 enum ReviewKind {
     Package,
+    Grant(Permission),
     Revoke,
     ClipActions,
 }
@@ -113,6 +115,7 @@ impl Manager {
     fn review(&mut self, change: Change) -> Result<()> {
         let id = change.id().to_owned();
         let kind = match change {
+            Change::Grant(_, permission) => ReviewKind::Grant(permission),
             Change::Revoke(..) => ReviewKind::Revoke,
             Change::ClipActions(_) => ReviewKind::ClipActions,
             _ => ReviewKind::Package,
@@ -192,6 +195,9 @@ impl Manager {
                 self.inventory = next;
                 self.restart = super::fault::apply_configured(self.inventory.clone())?
                     == LanguageUpdate::RestartRequired;
+            }
+            (Page::Permissions(id), Intent::Grant(permission)) => {
+                self.review(Change::Grant(id.clone(), permission))?
             }
             (Page::Permissions(id), Intent::Revoke(permission)) => {
                 self.review(Change::Revoke(id.clone(), permission))?
@@ -300,9 +306,15 @@ impl Manager {
                         "extension-grant-{}",
                         permission.name()
                     ))));
+                    let optional = item.package.optional_permissions.contains(&permission);
+                    if optional {
+                        items.push(label(text("extension-optional")));
+                    }
                     if item.has(permission) {
                         any_granted = true;
                         items.push(button("extension-revoke", Intent::Revoke(Some(permission))));
+                    } else if optional {
+                        items.push(button("extension-grant", Intent::Grant(permission)));
                     } else {
                         items.push(label(text("extension-revoked")));
                     }
@@ -336,6 +348,15 @@ impl Manager {
                     for key in &owner.package.clip_actions {
                         items.push(label(format!("{id}#{key}")));
                     }
+                }
+            } else if let ReviewKind::Grant(permission) = review.kind {
+                items.push(label(text("extension-grant-confirm")));
+                items.push(label(text(&format!(
+                    "extension-grant-{}",
+                    permission.name()
+                ))));
+                if let Some(item) = review.next.inventory.find(id) {
+                    items.push(label(self.details(item)));
                 }
             } else if matches!(review.kind, ReviewKind::Revoke) {
                 items.push(label(text("extension-revoke-confirm")));
@@ -377,6 +398,15 @@ impl Manager {
                         ))));
                     }
                 }
+                for &p in &item.package.optional_permissions {
+                    if !item.has(p) {
+                        items.push(label(format!(
+                            "{} · {}",
+                            text("extension-optional-off"),
+                            text(&format!("extension-{}", p.name()))
+                        )));
+                    }
+                }
                 for title in item
                     .package
                     .commands
@@ -388,6 +418,24 @@ impl Manager {
                 }
             } else {
                 items.push(label(text("extension-remove-confirm")));
+            }
+            if matches!(review.kind, ReviewKind::Grant(_) | ReviewKind::Revoke)
+                && let Some(item) = review.next.inventory.find(id)
+            {
+                for c in &item.package.commands {
+                    let key = format!("{id}#{}", c.id);
+                    let available = review.next.plans.contains_key(&key);
+                    if available != self.inventory.plans.contains_key(&key) {
+                        items.push(label(format!(
+                            "{} · {key}",
+                            text(if available {
+                                "extension-on"
+                            } else {
+                                "extension-off"
+                            })
+                        )));
+                    }
+                }
             }
             footer = row(vec![
                 button("pending-close-cancel", Intent::Cancel),
@@ -449,7 +497,7 @@ impl Manager {
                 }
                 actions.push(button("extension-remove", Intent::Remove(p.id.clone())));
                 items.push(row(actions));
-                if item.enabled && !p.clip_actions.is_empty() {
+                if item.enabled && self.inventory.offers_clip_actions(p) {
                     if self.inventory.inventory.clip_actions.as_ref() == Some(&p.id) {
                         items.push(button(
                             "extension-default-clip-actions",

@@ -13,6 +13,8 @@ pub(super) struct Package {
     pub revision: u32,
     #[serde(default)]
     requires: Vec<Dependency>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optional_permissions: Vec<Permission>,
     #[serde(default)]
     pub commands: Vec<Command>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -203,7 +205,7 @@ pub(super) struct Installed {
     pub allow_language: bool,
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Permission {
     Edit,
@@ -269,8 +271,8 @@ impl Installed {
         }
     }
 
-    // Only a proposed snapshot has the full requested permission set. Publication
-    // requires CLI flags or a single-use confirmation of that exact snapshot.
+    // Each revision starts with optional access off. The candidate retains
+    // required grants only after explicit authorization of this revision.
     pub fn proposed(package: Package, enabled: bool) -> Self {
         let mut item = Self {
             package,
@@ -289,10 +291,21 @@ impl Installed {
         item
     }
 
+    pub fn grant_optional(&mut self, permission: Permission) -> Result<()> {
+        ensure!(
+            self.package.optional_permissions.contains(&permission),
+            "not an optional permission"
+        );
+        ensure!(!self.has(permission), "permission already granted");
+        self.set(permission, true);
+        Ok(())
+    }
+
     pub fn grant_required(&mut self) {
         for p in Permission::ALL {
-            let required = self.package.requires_permission(p);
-            self.set(p, required);
+            if !self.package.optional_permissions.contains(&p) {
+                self.set(p, self.package.requests(p));
+            }
         }
     }
 }
@@ -322,56 +335,27 @@ pub(super) fn valid_text(s: &str, max: usize) -> bool {
 
 impl Package {
     pub fn permissions(&self) -> impl Iterator<Item = Permission> + '_ {
-        Permission::ALL.into_iter().filter(move |p| self.requires_permission(*p))
+        Permission::ALL.into_iter().filter(move |p| self.requests(*p))
     }
 
-    fn requires_permission(&self, permission: Permission) -> bool {
+    fn requests(&self, permission: Permission) -> bool {
         match permission {
-            Permission::Edit => super::plan::requires_edit(self),
-            Permission::Compute => self
-                .commands
-                .iter()
-                .flat_map(|c| &c.steps)
-                .any(|s| matches!(s, Step::Wasm { .. })),
-            Permission::Paste => self
-                .commands
-                .iter()
-                .flat_map(|c| &c.steps)
-                .any(|s| matches!(s, Step::Paste { .. })),
-            Permission::Save => self
-                .commands
-                .iter()
-                .flat_map(|c| &c.steps)
-                .any(|s| matches!(s, Step::Save { .. })),
-            Permission::Copy => self
-                .commands
-                .iter()
-                .flat_map(|c| &c.steps)
-                .any(|s| matches!(s, Step::Copy { .. })),
-            Permission::Metadata => self.commands.iter().flat_map(|c| &c.steps).any(|s| {
-                matches!(
-                    s,
-                    Step::Import { .. }
-                        | Step::Wasm { wasm: Transform { input: Input::Metadata, .. } }
-                )
-            }),
-            Permission::Selection => {
-                self.commands.iter().flat_map(|c| &c.steps).any(|s| {
-                    matches!(
-                        s,
-                        Step::Adjust { .. }
-                            | Step::Copy { .. }
-                            | Step::Save { .. }
-                            | Step::Wasm { wasm: Transform { input: Input::Selection, .. } }
-                    )
-                }) || self.windows.iter().any(|w| {
-                    w.layout.as_ref().is_some_and(super::layout::Layout::reads_selection)
-                        || w.web.as_ref().is_some_and(super::web::Web::reads_selection)
-                })
-            }
             Permission::Language => {
                 !self.languages.is_empty() || self.translations.iter().any(|t| t.target != self.id)
             }
+            Permission::Selection
+                if self.windows.iter().any(|w| {
+                    w.layout.as_ref().is_some_and(super::layout::Layout::reads_selection)
+                        || w.web.as_ref().is_some_and(super::web::Web::reads_selection)
+                }) =>
+            {
+                true
+            }
+            _ => self
+                .commands
+                .iter()
+                .flat_map(|c| &c.steps)
+                .any(|s| s.permissions().contains(&permission)),
         }
     }
 
@@ -398,15 +382,23 @@ impl Package {
                 || !self.translations.is_empty(),
             "empty package"
         );
-        // A disabled installation can retain only some grants. Still validate
-        // its entire manifest and every command before storing it.
-        if owner.enabled {
-            for permission in self.permissions() {
-                ensure!(
-                    owner.has(permission),
-                    "requires explicit --allow-{}",
-                    permission.name()
-                );
+        // Validate every contribution even if a grant is missing. A stored
+        // grant must correspond to an operation in this revision.
+        ensure!(
+            self.optional_permissions.len() <= Permission::ALL.len(),
+            "too many optional permissions"
+        );
+        for (i, p) in self.optional_permissions.iter().enumerate() {
+            ensure!(
+                !self.optional_permissions[..i].contains(p) && self.requests(*p),
+                "unknown or duplicate optional permission"
+            );
+        }
+        for p in Permission::ALL {
+            if owner.has(p) {
+                ensure!(self.requests(p), "unrequested permission");
+            } else if owner.enabled && !self.optional_permissions.contains(&p) {
+                ensure!(!self.requests(p), "requires explicit --allow-{}", p.name());
             }
         }
         let mut keys = BTreeSet::new();
@@ -510,6 +502,9 @@ impl Inventory {
         if let Some(p) = permission {
             ensure!(owner.has(p), "permission is not granted");
             owner.set(p, false);
+            if owner.package.optional_permissions.contains(&p) {
+                return Ok(());
+            }
         } else {
             ensure!(
                 Permission::ALL.into_iter().any(|p| owner.has(p)),
@@ -517,6 +512,13 @@ impl Inventory {
             );
             for p in Permission::ALL {
                 owner.set(p, false);
+            }
+            if owner
+                .package
+                .permissions()
+                .all(|p| owner.package.optional_permissions.contains(&p))
+            {
+                return Ok(());
             }
         }
         self.suspend(id)
@@ -592,7 +594,7 @@ impl Inventory {
                         "clip actions require a clip edit without a command prefix"
                     );
                 }
-                if item.enabled {
+                if item.enabled && plan.permissions.iter().all(|p| item.has(*p)) {
                     plans.insert(key, plan);
                 }
             }
@@ -652,7 +654,7 @@ impl Inventory {
                             "invalid translation {}",
                             label.key
                         );
-                        if item.enabled {
+                        if item.enabled && (t.target == p.id || item.allow_language) {
                             let key = format!("{}#{}", t.target, label.key);
                             ensure!(
                                 labels

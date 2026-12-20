@@ -23,18 +23,26 @@ fn edits_project(id: &str) -> bool {
             | "edit.ripple_delete_selection"
     )
 }
-pub(super) fn requires_edit(package: &Package) -> bool {
-    package.commands.iter().flat_map(|c| &c.steps).any(|s| {
-        matches!(
-            s,
-            Step::Set { .. }
-                | Step::Range { .. }
-                | Step::Adjust { .. }
-                | Step::Wasm { .. }
-                | Step::Import { .. }
-                | Step::Paste { .. }
-        ) || matches!(s,Step::Builtin(id) if edits_project(id))
-    })
+impl Step {
+    // Shared by manifest review and command expansion. Calls inherit the
+    // permissions of every leaf, including operations without broker writes.
+    pub(super) fn permissions(&self) -> &'static [super::manifest::Permission] {
+        use super::manifest::Permission as P;
+        match self {
+            Self::Builtin(id) if edits_project(id) => &[P::Edit],
+            Self::Set { .. } | Self::Range { .. } => &[P::Edit],
+            Self::Adjust { .. } => &[P::Selection, P::Edit],
+            Self::Copy { .. } => &[P::Selection, P::Copy],
+            Self::Save { .. } => &[P::Selection, P::Save],
+            Self::Import { .. } => &[P::Metadata, P::Edit],
+            Self::Paste { .. } => &[P::Paste, P::Edit],
+            Self::Wasm { wasm } => match wasm.input {
+                Input::Selection => &[P::Compute, P::Selection, P::Edit],
+                Input::Metadata => &[P::Compute, P::Metadata, P::Edit],
+            },
+            Self::Builtin(_) | Self::Seek { .. } | Self::Call { .. } => &[],
+        }
+    }
 }
 
 pub(super) type Plans = BTreeMap<String, Plan>;
@@ -60,6 +68,7 @@ impl Output {
 
 #[derive(Default)]
 pub(super) struct Plan {
+    pub permissions: std::collections::BTreeSet<super::manifest::Permission>,
     pub operations: Vec<Operation>,
     pub(super) writes: Vec<Write>,
     pub(super) output: Option<Output>,
@@ -176,6 +185,7 @@ impl Plan {
                 "cyclic command or more than eight steps including calls"
             );
             *budget -= 1;
+            self.permissions.extend(step.permissions());
             ensure!(
                 self.writes.is_empty()
                     || matches!(

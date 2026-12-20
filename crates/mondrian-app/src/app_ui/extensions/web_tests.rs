@@ -1147,3 +1147,73 @@ fn browser_to_dock_floating_remount_rejects_old_controls_and_routes_new_input() 
 
 #[path = "range_tests.rs"]
 mod range_tests;
+
+#[test]
+#[ignore = "requires the Web panel runtime and a graphical session"]
+fn browser_to_dock_optional_access_gates_reads_and_actions_independently() {
+    let _guard = theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let mut p: Value = serde_json::from_str(SOURCE_WEB).unwrap();
+    p["optional_permissions"] = json!(["selection", "metadata"]);
+    let web = &mut p["windows"][0]["web"];
+    web["html"] = json!(
+        "<output data-selection=''/><button data-command='halve'/><button data-command='apply'/>"
+    );
+    // The marker is rendered from actual DOM content, not the button state.
+    web["css"]=json!("body{margin:0}output,button{display:block;width:100%;height:32px;overflow:hidden}output{font-size:0;background:black}output:empty{background:lime}");
+    install(&path, &p.to_string(), &["--allow-edit"]).unwrap();
+    let panel = PanelKind::Extension(super::super::dock::panel_id("studio.web-shots", "shots"));
+    for (i, (change, read, import)) in [
+        (None, false, false),
+        (Some(("grant", "metadata")), false, true),
+        (Some(("grant", "selection")), true, true),
+        (Some(("revoke", "selection")), false, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if let Some((op, permission)) = change {
+            cli::manage(
+                &path,
+                &[op.into(), "studio.web-shots".into(), permission.into()],
+            )
+            .unwrap();
+        }
+        activate(snapshot(&path));
+        let (state, _) = two_clips();
+        let mut host = AppUiHost::new_with_preferences_path(
+            state,
+            AppUiPreferences::default(),
+            dir.path().join(format!("prefs{i}")),
+        );
+        let pending = PendingUiActions::default();
+        pending.push(Action::FocusPanel(panel));
+        host.drain_pending_actions(
+            &pending,
+            Rect::new(0., 0., 1280., 720.),
+            &NoopPlatformService,
+        );
+        let mut panels = Panels::new(4096);
+        assert!(wait(&mut host, &mut panels, 1.).is_empty());
+        let frame = panels.frames().next().unwrap();
+        let offset = 4 * (frame.size[0] as usize * 10 + 10);
+        let expected = if read {
+            [0, 0, 0, 255]
+        } else {
+            [0, 255, 0, 255]
+        };
+        assert_eq!(frame.pixels[offset..offset + 4], expected, "phase {i}");
+        let view = mounted(host.root(), panel).unwrap();
+        assert_eq!(view.child_count(), 2);
+        for (index, enabled) in [read, import].into_iter().enumerate() {
+            assert_eq!(
+                view.child(index).unwrap().can_focus(),
+                enabled,
+                "phase {i}, control {index}"
+            );
+        }
+        assert!(panels.shutdown());
+    }
+    ACTIVE.with(|slot| slot.take());
+}
