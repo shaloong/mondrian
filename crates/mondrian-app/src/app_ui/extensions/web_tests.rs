@@ -332,6 +332,24 @@ fn browser_to_dock_texture_to_review_and_undo() {
     ACTIVE.with(|slot| slot.take());
 }
 
+fn activate_first(host: &mut AppUiHost, panel: PanelKind) -> Vec<Action> {
+    let first = mounted(host.root().dock(), panel).unwrap().child(0).unwrap().id();
+    let mut router = EventRouter::new(host.active_root().id());
+    let actions = std::cell::RefCell::new(Vec::new());
+    let dispatch = |action| actions.borrow_mut().push(action);
+    let mut tree = WidgetTreeView::new(host.active_root_mut());
+    assert!(router.focus_widget(&mut tree, first, &dispatch));
+    assert_eq!(
+        router.route(
+            UiEvent::KeyDown { key: KeyCode::Enter, modifiers: Modifiers::none() },
+            &mut tree,
+            &dispatch
+        ),
+        EventResult::Handled
+    );
+    actions.into_inner()
+}
+
 // Terminate the actual owned child through the same supervisor interrupt used
 // on a deadline. Never kill a process selected by executable name or stale PID.
 #[test]
@@ -371,26 +389,9 @@ fn browser_to_dock_recovery_retires_queued_actions_and_revoked_requests() {
         )
     };
 
-    let activate_first = |host: &mut AppUiHost| {
-        let first = mounted(host.root().dock(), panel).unwrap().child(0).unwrap().id();
-        let mut router = EventRouter::new(host.active_root().id());
-        let actions = std::cell::RefCell::new(Vec::new());
-        let dispatch = |action| actions.borrow_mut().push(action);
-        let mut tree = WidgetTreeView::new(host.active_root_mut());
-        assert!(router.focus_widget(&mut tree, first, &dispatch));
-        assert_eq!(
-            router.route(
-                UiEvent::KeyDown { key: KeyCode::Enter, modifiers: Modifiers::none() },
-                &mut tree,
-                &dispatch
-            ),
-            EventResult::Handled
-        );
-        actions.into_inner()
-    };
     let original = panels.frames().next().unwrap().serial;
     let root_id = mounted(host.root().dock(), panel).unwrap().id();
-    let mut queued = activate_first(&mut host);
+    let mut queued = activate_first(&mut host, panel);
     assert_eq!(queued.len(), 1);
     let old = queued.pop().unwrap();
     let review = resolve(&mut views.clone(), &host, &old).expect("live Web command");
@@ -418,12 +419,12 @@ fn browser_to_dock_recovery_retires_queued_actions_and_revoked_requests() {
         assert!(!poll.pending && poll.actions.is_empty());
     }
     // Retry is a host-local activation. It cannot replay the queued command.
-    assert!(activate_first(&mut host).is_empty());
+    assert!(activate_first(&mut host, panel).is_empty());
     assert!(wait(&mut host, &mut panels, 1.).is_empty());
     assert_ne!(panels.frames().next().unwrap().serial, original);
     assert_eq!(mounted(host.root().dock(), panel).unwrap().id(), root_id);
     assert!(resolve(&mut views, &host, &old).is_err());
-    let fresh = activate_first(&mut host).pop().unwrap();
+    let fresh = activate_first(&mut host, panel).pop().unwrap();
     let first = mounted(host.root().dock(), panel).unwrap().child(0).unwrap();
     let wrong = super::super::dock::invoke(first.id().0, "apply");
     assert!(resolve(&mut views, &host, &wrong).is_err());
@@ -574,9 +575,10 @@ fn browser_to_dock_scroll_keeps_frame_focus_and_hit_testing_together() {
         click(&mut host, bottom.center());
         let actions = wait(&mut host, &mut panels, density);
         assert_eq!(actions.len(), 1);
+        assert_eq!(activate_first(&mut host, panel), actions);
         let loc = Localizer::new(AppUiLocale::EnUs).unwrap();
         let mut views = DockViews::project(&host.app_state(), &loc);
-        let resolved = views.resolve(
+        let resolved = views.clone().resolve(
             host.root().dock(),
             &actions[0],
             &host.app_state(),
@@ -585,6 +587,15 @@ fn browser_to_dock_scroll_keeps_frame_focus_and_hit_testing_together() {
         );
         assert!(matches!(resolved, Ok(Some(Request::Preview(_)))));
         wheel(&mut host, -3000.);
+        assert!(views
+            .resolve(
+                host.root().dock(),
+                &actions[0],
+                &host.app_state(),
+                AppUiLocale::EnUs,
+                None
+            )
+            .is_err());
         assert!(wait(&mut host, &mut panels, density).is_empty());
         let view = mounted(host.root().dock(), panel).unwrap();
         assert_eq!(view.child_count(), 1);

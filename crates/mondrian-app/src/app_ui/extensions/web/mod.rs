@@ -1,5 +1,6 @@
 //! A window owns browser sessions. Dock widgets own only their latest
 //! presentation and input. Rebuilding the widget does not restart the engine.
+mod scroll;
 mod source;
 mod transport;
 
@@ -10,6 +11,7 @@ use mondrian_ui_core::{
     UiEvent, Widget, WidgetId,
 };
 use mondrian_ui_widgets::{Button, Label};
+use scroll::Scroll;
 pub(super) use source::Web;
 use std::{
     cell::Cell,
@@ -41,31 +43,6 @@ enum Status {
     Scrolling,
     Unavailable,
     Failed,
-}
-
-// One absolute target per surface, even when the browser is still painting
-// a previous position. Only a settled frame supplies the next scroll range.
-#[derive(Default)]
-struct Scroll {
-    target: f64,
-    limit: f64,
-    pixels_per_point: f64,
-    dirty: bool,
-}
-
-impl Scroll {
-    fn advance(&mut self, delta: f32) -> bool {
-        if !delta.is_finite() {
-            return false;
-        }
-        let top = (self.target + f64::from(delta) * self.pixels_per_point).clamp(0., self.limit);
-        if top == self.target {
-            return false;
-        }
-        self.target = top;
-        self.dirty = true;
-        true
-    }
 }
 
 pub(super) struct Surface {
@@ -133,12 +110,11 @@ impl Surface {
             ));
             buttons.push((*index, control));
         }
-        self.scroll = Scroll {
-            target: frame.layout.top,
-            limit: frame.layout.limit,
-            pixels_per_point: f64::from(frame.size[1]) / f64::from(bounds.height),
-            dirty: false,
-        };
+        self.scroll.settle(
+            frame.layout.top,
+            frame.layout.limit,
+            f64::from(frame.size[1]) / f64::from(bounds.height),
+        );
         self.buttons = buttons;
         self.presented = Some(frame.serial);
         Ok(())
@@ -230,6 +206,9 @@ impl Widget for Surface {
             && self.bounds.contains(*position)
             && self.scroll.advance(*delta)
         {
+            if !self.scroll.pending() {
+                return EventResult::Handled;
+            }
             if self.press.take().is_some() {
                 ctx.release_pointer_capture(self.id);
             }
@@ -370,8 +349,9 @@ impl Session {
         supervisors: &mut transport::Supervisors,
     ) -> Result<Status> {
         let click = view.click.take();
-        if !interactive {
-            view.scroll.dirty = false;
+        if !interactive && view.scroll.pending() {
+            view.scroll = Scroll::default();
+            view.presented = None;
         }
         let retry = view.retry_requested.replace(false);
         if self.failed {
@@ -446,10 +426,12 @@ impl Session {
                 style: source::style(&doc.theme, doc.density),
             };
             self.submit(request, Pending::Render(doc.clone()))?;
-        } else if self.pending.is_none() && interactive && view.scroll.dirty {
-            view.scroll.dirty = false;
+        } else if self.pending.is_none()
+            && interactive
+            && let Some(top) = view.scroll.take()
+        {
             self.submit(
-                Request::Scroll { size: doc.size, top: view.scroll.target },
+                Request::Scroll { size: doc.size, top },
                 Pending::Render(doc.clone()),
             )?;
         } else if let Some(points) = click.filter(|_| interactive && self.pending.is_none()) {
@@ -459,7 +441,7 @@ impl Session {
         Ok(if self.shown.as_ref() == Some(&doc) {
             // A scroll keeps the last bitmap until its replacement arrives.
             // Never expose stale button identities while the viewport moves.
-            if view.scroll.dirty || matches!(self.pending, Some((Pending::Render(_), _))) {
+            if view.scroll.pending() || matches!(self.pending, Some((Pending::Render(_), _))) {
                 return Ok(Status::Scrolling);
             }
             view.present(self.frame.as_ref().expect("shown document has a frame"))?;
@@ -559,8 +541,8 @@ impl Panels {
             } else {
                 Status::Unavailable
             };
-            if status != Status::Scrolling {
-                view.scroll.dirty = false;
+            if !matches!(status, Status::Ready | Status::Scrolling) {
+                view.scroll = Scroll::default();
             }
             if status != Status::Ready {
                 view.presented = None;
