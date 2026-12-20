@@ -45,6 +45,9 @@ fn sequence() -> AppState {
     }
     let mut state = AppState::new();
     state.test_set_sequence(Some(seq));
+    // Installing a fixture changes the document only. Have Playback issue
+    // the initial still demand before the Window asks Preview for pixels.
+    state.seek(0).unwrap();
     state
 }
 
@@ -122,10 +125,22 @@ fn play(path: &Path, count: usize, gpu: &mut TestUiFramebuffer) -> Rect {
             gpu.render(commands);
             break rect;
         }
-        assert!(
-            Instant::now() < deadline,
-            "initial video raster missing for {count} panels"
-        );
+        if Instant::now() >= deadline {
+            let rasters = commands
+                .iter()
+                .filter_map(|c| match c {
+                    DrawCommand::RasterImage { width, height, rgba, .. } => {
+                        let i = ((*height / 2) * *width + *width / 2) as usize * 4;
+                        Some((width, height, &rgba[i..i + 4]))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            panic!(
+                "initial raster missing for {count} panels, feedback={:?}, rasters={rasters:?}",
+                host.root().viewer_playback_feedback()
+            );
+        }
         std::thread::sleep(Duration::from_millis(3));
     };
     dispatch(&mut host, Action::TogglePlay);
