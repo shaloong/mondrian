@@ -162,14 +162,16 @@ fn browser_to_dock_range_drag_keyboard_preview_and_undo() {
     let button = MouseButton::Left;
     let start = bounds.center();
     let end = Point::new(bounds.x + 1., start.y);
-    let route = |router: &mut EventRouter, host: &mut AppUiHost, event| {
+    let route = |router: &mut EventRouter, host: &mut AppUiHost, event: UiEvent| {
+        let label = format!("{event:?}");
         assert_eq!(
             router.route(
                 event,
                 &mut WidgetTreeView::new(host.active_root_mut()),
                 &|_| panic!("unexpected editor command")
             ),
-            EventResult::Handled
+            EventResult::Handled,
+            "{label}"
         );
     };
     route(
@@ -202,7 +204,13 @@ fn browser_to_dock_range_drag_keyboard_preview_and_undo() {
         slider,
         &|_| panic!()
     ));
-    for key in [KeyCode::Home, KeyCode::Right] {
+    // The drag has already reached minimum. An unchanged Home is a
+    // no-op, so exercise both keyboard endpoints from the opposite bound.
+    let node = mounted(host.root(), panel).unwrap().child(0).unwrap().accessibility().unwrap();
+    assert!(
+        matches!(node.value,Some(mondrian_ui_core::AccessibilityValue::Number{value,min,..}) if value==min)
+    );
+    for key in [KeyCode::End, KeyCode::Home, KeyCode::Right] {
         route(&mut router, &mut host, UiEvent::KeyDown { key, modifiers });
     }
     assert!(wait(&mut host, &mut panels, density).is_empty());
