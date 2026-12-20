@@ -1619,6 +1619,13 @@ impl AppUiHost {
         }
         let (project_close_changed, quit_requested) = self.poll_quiescing_project_close();
         let clap_port_presets_changed = self.poll_clap_port_preset_query();
+        let save = self.root.poll_extension_save();
+        if let Some(result) = save {
+            let message = result.err().unwrap_or("status-extension-saved");
+            self.app_state
+                .borrow_mut()
+                .set_status_hint(AppMessage::new(message), result.is_err());
+        }
         let outcome = self.root.poll_extension_job(&self.app_state.borrow());
         let extension_changed = outcome.unwrap_or_else(|error| {
             // A runtime fault can replace the provider and invalidate menu
@@ -1674,6 +1681,7 @@ impl AppUiHost {
         }
         let full_model_changed = resource_inspection_changed
             || extension_changed
+            || save.is_some()
             || clap_port_presets_changed
             || audio_input_observations_changed
             || native_audio_catalog_changed
@@ -2775,6 +2783,15 @@ impl AppUiHost {
         let Some(pending) = close_request_from_action(action) else {
             return false;
         };
+        // An issued native save outlives project edits, but normal app exit
+        // must not abandon an in-flight publication or its terminal status.
+        if pending == PendingCloseAction::QuitApp && self.root.has_extension_save() {
+            self.app_state
+                .borrow_mut()
+                .set_status_hint(AppMessage::new("status-extension-saving"), false);
+            self.mark_dirty();
+            return true;
+        }
         if self.quiescing_close_action.is_some() {
             return true;
         }

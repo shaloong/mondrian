@@ -1,5 +1,6 @@
 //! Host-owned interchange. Only the declared settings cross the boundary.
 //! A file import may feed a module, a clipboard paste can only open a review.
+use super::super::{plan::Output, save::SaveRequest, Request as HostRequest};
 use super::{AppState, Invocation, Request, Setting, Visual};
 use crate::app_ui::{extensions::Preview, localization::AppUiLocale};
 use anyhow::{ensure, Context, Result};
@@ -15,20 +16,28 @@ struct ShotData {
     rows: Vec<Vec<Setting>>,
 }
 
-pub(in crate::app_ui::extensions) fn copy_settings(
+pub(in crate::app_ui::extensions) fn export_settings(
     call: &Invocation,
     state: &AppState,
     dialog: Option<uuid::Uuid>,
-) -> Result<String> {
+) -> Result<HostRequest> {
     let snapshot = call.check(state, dialog)?;
     let (owner, _) = call.key.split_once('#').context("invalid contribution")?;
     let item = snapshot.active_package(owner).context("inactive extension")?;
+    let output = snapshot
+        .plans
+        .get(&call.key)
+        .and_then(|plan| plan.output.as_ref())
+        .context("missing shot output")?;
     ensure!(
-        item.allow_selection && item.allow_copy,
-        "copy settings denied"
+        item.allow_selection
+            && match output {
+                Output::Clipboard(_) => item.allow_copy,
+                Output::File(_) => item.allow_save,
+            },
+        "shot output denied"
     );
-    let fields = &snapshot.plans.get(&call.key).context("unknown command")?.copy;
-    ensure!(!fields.is_empty(), "missing copy fields");
+    let fields = output.fields();
     let target = call.target.as_ref().context("missing selection")?;
     let sequence = state.active_sequence().context("missing sequence")?;
     let mut rows = Vec::with_capacity(target.clips.len());
@@ -48,7 +57,12 @@ pub(in crate::app_ui::extensions) fn copy_settings(
         text.len() as u64 <= SHOT_DATA_MAX,
         "shot data exceeds size budget"
     );
-    Ok(text)
+    Ok(match output {
+        Output::Clipboard(_) => HostRequest::CopySettings(text),
+        Output::File(_) => {
+            HostRequest::SaveSettings(Box::new(SaveRequest::new(call.clone(), text)))
+        }
+    })
 }
 
 pub(in crate::app_ui::extensions) fn decode_shot_data(bytes: &[u8]) -> Result<Vec<Vec<Setting>>> {

@@ -20,7 +20,9 @@ mod plan;
 mod preview;
 mod query;
 mod review;
+mod save;
 pub(super) use preview::Preview;
+pub(super) use save::Publication;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -284,6 +286,7 @@ pub(super) fn reload_item() -> Option<MenuItem> {
 pub(super) enum Request {
     Reload,
     CopySettings(String),
+    SaveSettings(Box<save::SaveRequest>),
     PasteSettings(Box<broker::Request>),
     Open(Box<ToolDialog>),
     Preview(Box<Preview>),

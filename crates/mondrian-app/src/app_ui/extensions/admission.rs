@@ -18,7 +18,7 @@ use std::{
 
 // Separate pools: temporarily inaccessible volumes cannot starve transforms.
 // Only one child per check task, including packages with several entry points.
-pub(super) static READERS: Pool = Pool::new(4, "too many outstanding extension reads");
+pub(super) static FILES: Pool = Pool::new(4, "too many outstanding extension file operations");
 pub(super) static WORKERS: Pool = Pool::new(4, "extension workers busy");
 
 pub(super) struct Pool {
@@ -123,7 +123,7 @@ impl<T: Send + 'static> Pending<T> {
 
 impl Pending<Box<Package>> {
     pub fn read(path: PathBuf) -> Result<Self> {
-        Self::start(&READERS, move |_| storage::package(&path).map(Box::new))
+        Self::start(&FILES, move |_| storage::package(&path).map(Box::new))
     }
 }
 

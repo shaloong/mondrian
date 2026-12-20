@@ -20,6 +20,10 @@ const KEY: &str = "studio.shot-data#apply";
 pub(super) enum Desktop {
     Picker(&'static str, Option<Vec<PathBuf>>),
     Clipboard(std::sync::Mutex<Vec<String>>),
+    Save {
+        path: Option<PathBuf>,
+        reload: Option<PathBuf>,
+    },
 }
 pub(super) use Desktop::Picker;
 
@@ -38,11 +42,23 @@ impl PlatformService for Desktop {
     }
     fn save_file_dialog(
         &self,
-        _: &str,
-        _: &str,
-        _: &[FileFilter],
+        title: &str,
+        default_name: &str,
+        filters: &[FileFilter],
     ) -> std::result::Result<FileDialogOutcome<PathBuf>, FileDialogError> {
-        panic!()
+        let Self::Save { path, reload } = self else {
+            panic!("unexpected save dialog")
+        };
+        assert!(title.contains(SAVE_KEY));
+        assert!(default_name.ends_with(".json"));
+        assert_eq!(filters.len(), 1);
+        if let Some(inventory) = reload {
+            activate(snapshot(inventory));
+        }
+        Ok(path
+            .clone()
+            .map(FileDialogOutcome::Selected)
+            .unwrap_or(FileDialogOutcome::Cancelled))
     }
     fn reveal_in_file_manager(&self, _: &Path) -> std::result::Result<(), FileRevealError> {
         panic!()
@@ -476,5 +492,152 @@ fn clipboard_roundtrip(platform: &dyn PlatformService) {
     run(&mut dest, Action::Undo, &NoopPlatformService);
     run(&mut dest, cancelled, &NoopPlatformService);
     assert_eq!(read(&dest), before);
+    ACTIVE.with(|slot| slot.take());
+}
+
+const SAVE_TOOL: &str = include_str!("../../../../../docs/extensions/examples/save-shots.json");
+const SAVE_KEY: &str = "studio.save-shots#save";
+const SAVE_GRANTS: &[&str] = &["--allow-selection", "--allow-save"];
+
+#[test]
+fn save_owns_one_output_and_revalidates_even_after_a_native_dialog() {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let output = dir.path().join("output.json");
+    let save = json!({"save_settings":["scale"]});
+    for steps in [
+        json!([{"save_settings":[]}]),
+        json!([{"save_settings":["opacity","opacity"]}]),
+        json!([{"save_settings":["scale"],"path":"untrusted.json"}]),
+        json!([save, save]),
+        json!([save, "panel.timeline"]),
+        json!(["panel.timeline", save]),
+        json!([save,{"copy_settings":["opacity"]}]),
+        json!([save,{"set":{"opacity":0.5}}]),
+    ] {
+        let mut pkg: Value = serde_json::from_str(SAVE_TOOL).unwrap();
+        let mut grants = SAVE_GRANTS.to_vec();
+        if steps[1].get("copy_settings").is_some() {
+            grants.push("--allow-copy");
+        }
+        if steps[1].get("set").is_some() {
+            grants.push("--allow-edit");
+        }
+        pkg["commands"][0]["steps"] = steps;
+        assert!(install(&path, &pkg.to_string(), &grants).is_err());
+        assert!(!path.exists());
+    }
+    install(&path, SAVE_TOOL, SAVE_GRANTS).unwrap();
+    activate(snapshot(&path));
+    let (state, _) = two_clips();
+    let prepare = || {
+        let action = current().unwrap().action(&state, SAVE_KEY.into(), None);
+        let Some(Request::SaveSettings(task)) =
+            resolve(&action, &state, AppUiLocale::EnUs, None).unwrap()
+        else {
+            panic!()
+        };
+        task
+    };
+    let start = |picker: Desktop| prepare().start(&state, None, AppUiLocale::EnUs, &picker);
+    assert!(start(Desktop::Save { path: None, reload: None }).unwrap().is_none());
+    for invalid in [
+        PathBuf::from("relative.json"),
+        dir.path().join("file.txt"),
+        dir.path().join("sub/../out.json"),
+    ] {
+        assert!(start(Desktop::Save { path: Some(invalid), reload: None }).is_err());
+    }
+    assert!(start(Desktop::Save {
+        path: Some(output.clone()),
+        reload: Some(path.clone())
+    })
+    .is_err());
+    let stale = prepare();
+    cli::manage(
+        &path,
+        &["revoke".into(), "studio.save-shots".into(), "save".into()],
+    )
+    .unwrap();
+    activate(snapshot(&path));
+    assert!(stale
+        .start(
+            &state,
+            None,
+            AppUiLocale::EnUs,
+            &Desktop::Clipboard(Default::default())
+        )
+        .is_err());
+    assert!(!output.exists());
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+fn native_save_publishes_importable_settings_once_without_overwriting() {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    install(&path, SAVE_TOOL, SAVE_GRANTS).unwrap();
+    activate(snapshot(&path));
+    let (mut state, targets) = two_clips();
+    state.selection.selected_clips.reverse();
+    let revision = state.project_author_generation();
+    let action = current().unwrap().action(&state, SAVE_KEY.into(), None);
+    let mut host = AppUiHost::new_with_preferences_path(
+        state,
+        AppUiPreferences::default(),
+        dir.path().join("prefs"),
+    );
+    let bounds = Rect::new(0., 0., 1280., 720.);
+    let output = dir.path().join("镜头设置.JSON");
+    let picker = Desktop::Save { path: Some(output.clone()), reload: None };
+    let pending = PendingUiActions::default();
+    pending.push(action.clone());
+    pending.push(crate::app::ui_actions::app_shell_quit_action());
+    assert!(!host.drain_pending_actions(&pending, bounds, &picker).quit);
+    assert!(host.root().has_extension_save());
+    // A second dispatch cannot present another chooser before the host
+    // observes completion, even if the OS finished writing immediately.
+    pending.push(action.clone());
+    host.drain_pending_actions(&pending, bounds, &Desktop::Clipboard(Default::default()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while host.root().has_extension_save() {
+        assert!(Instant::now() < deadline);
+        let _ = host.poll_background_tasks(bounds);
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    {
+        let state = host.app_state();
+        assert_eq!(state.project_author_generation(), revision);
+        let rows = crate::app_ui::extensions::compute::read_metadata(&output).unwrap();
+        assert_eq!(rows.len(), targets.len());
+        for (target, row) in targets.iter().rev().zip(rows) {
+            let clip = state.active_sequence().unwrap().find_clip(target.clip_id).unwrap();
+            let time = mondrian_core::TimelineTime::ZERO;
+            assert_eq!(
+                row,
+                [
+                    broker::Setting::Scale(clip.transform.get_scale(time).into()),
+                    broker::Setting::Opacity(clip.transform.evaluate_opacity(time)),
+                ]
+            );
+        }
+    }
+    let sentinel = b"keep existing data";
+    fs::write(&output, sentinel).unwrap();
+    pending.push(action);
+    host.drain_pending_actions(&pending, bounds, &picker);
+    assert!(host.root().has_extension_save());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(outcome) = host.root_mut().poll_extension_save() {
+            assert_eq!(outcome, Err("status-extension-save-failed"));
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    assert_eq!(fs::read(&output).unwrap(), sentinel);
     ACTIVE.with(|slot| slot.take());
 }

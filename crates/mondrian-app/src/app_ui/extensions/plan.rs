@@ -44,11 +44,24 @@ pub(super) enum Operation {
     Seek(i32),
 }
 
+pub(super) enum Output {
+    Clipboard(Vec<Field>),
+    File(Vec<Field>),
+}
+
+impl Output {
+    pub fn fields(&self) -> &[Field] {
+        match self {
+            Self::Clipboard(fields) | Self::File(fields) => fields,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Plan {
     pub operations: Vec<Operation>,
     pub(super) writes: Vec<Write>,
-    pub(super) copy: Vec<Field>,
+    pub(super) output: Option<Output>,
     pub(super) module: Option<std::sync::Arc<[u8]>>,
     pub(super) abi: super::manifest::Abi,
     multiple: bool,
@@ -69,11 +82,11 @@ impl Plan {
         let mut budget = 8;
         plan.expand(package, command, &mut budget, builtins)?;
         ensure!(
-            plan.copy.is_empty() || (plan.operations.is_empty() && plan.writes.is_empty()),
-            "copy_settings must be the sole operation"
+            plan.output.is_none() || (plan.operations.is_empty() && plan.writes.is_empty()),
+            "shot output must be the sole operation"
         );
         ensure!(
-            !plan.multiple || !plan.writes.is_empty() || !plan.copy.is_empty(),
+            !plan.multiple || !plan.writes.is_empty() || plan.output.is_some(),
             "multiple requires a clip operation"
         );
         ensure!(
@@ -165,17 +178,17 @@ impl Plan {
                 "settings must form one terminal batch"
             );
             match step {
-                Step::Copy { copy_settings } => {
+                Step::Copy { copy_settings: fields } | Step::Save { save_settings: fields } => {
                     ensure!(
-                        self.copy.is_empty()
-                            && !copy_settings.is_empty()
-                            && copy_settings
-                                .iter()
-                                .enumerate()
-                                .all(|(i, f)| !copy_settings[..i].contains(f)),
-                        "expected one copy_settings with distinct fields"
+                        self.output.is_none()
+                            && !fields.is_empty()
+                            && fields.iter().enumerate().all(|(i, f)| !fields[..i].contains(f)),
+                        "expected one shot output with distinct fields"
                     );
-                    self.copy.clone_from(copy_settings);
+                    self.output = Some(match step {
+                        Step::Copy { .. } => Output::Clipboard(fields.clone()),
+                        _ => Output::File(fields.clone()),
+                    });
                 }
                 Step::Import { import } => self.external(import, Write::Import)?,
                 Step::Paste { paste_settings } => self.external(paste_settings, Write::Paste)?,
@@ -248,14 +261,14 @@ pub(super) fn target(snapshot: &Snapshot, key: &str, state: &AppState) -> Option
 
 impl Plan {
     fn target(&self, state: &AppState) -> Option<ClipTarget> {
-        let (width, access) = if !self.copy.is_empty() {
-            (self.copy.len(), Access::Read)
+        let (width, access) = if let Some(output) = &self.output {
+            (output.fields().len(), Access::Read)
         } else if !self.writes.is_empty() {
             (self.writes.len(), Access::Edit)
         } else {
             return None;
         };
-        // A copied document must fit a single import transaction of the same shape.
+        // An exported document must fit a single import transaction of the same shape.
         let max = if self.multiple {
             crate::app::product_action::MAX_ATOMIC_PARAMETER_WRITES / width
         } else {
@@ -267,7 +280,7 @@ impl Plan {
     fn applicable(&self, state: &AppState) -> bool {
         (!self.sequence || state.active_sequence_id().is_some())
             && (!self.selection || has_timeline_selection(state))
-            && ((self.writes.is_empty() && self.copy.is_empty()) || self.target(state).is_some())
+            && ((self.writes.is_empty() && self.output.is_none()) || self.target(state).is_some())
     }
     fn actions<'a>(&'a self, state: &'a AppState) -> impl Iterator<Item = Option<Action>> + 'a {
         self.operations.iter().map(move |step| {
@@ -291,10 +304,8 @@ impl Plan {
         locale: super::AppUiLocale,
     ) -> Result<super::Request> {
         ensure!(self.applicable(state), "command no longer available");
-        if !self.copy.is_empty() {
-            return Ok(super::Request::CopySettings(super::broker::copy_settings(
-                call, state, dialog,
-            )?));
+        if self.output.is_some() {
+            return super::broker::export_settings(call, state, dialog);
         }
         let mut actions = self
             .actions(state)

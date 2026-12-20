@@ -1127,6 +1127,7 @@ pub struct AppUiAppRoot {
     project_sequence_color_contracts: Vec<(WorkingColorSpace, ColorSpace)>,
     modal: Option<ShellModal>,
     extension_job: Option<super::extensions::Job>,
+    extension_save: Option<super::extensions::Publication>,
     bounds: Rect,
 }
 
@@ -1652,6 +1653,7 @@ impl AppUiAppRoot {
             )],
             modal: None,
             extension_job: None,
+            extension_save: None,
             bounds: Rect::ZERO,
         };
         root.refresh_shell_menu_checked_state();
@@ -1802,8 +1804,20 @@ impl AppUiAppRoot {
         web.poll(&mut self.dock, density, self.modal.is_none())
     }
 
+    pub(super) fn has_extension_save(&self) -> bool {
+        self.extension_save.is_some()
+    }
+
+    pub(super) fn poll_extension_save(&mut self) -> Option<Result<(), &'static str>> {
+        if !self.extension_save.as_ref()?.finished() {
+            return None;
+        }
+        Some(self.extension_save.take()?.finish())
+    }
+
     pub(super) fn has_extension_job(&self) -> bool {
-        self.extension_job.is_some()
+        self.has_extension_save()
+            || self.extension_job.is_some()
             || matches!(&self.modal, Some(ShellModal::ExtensionManager(m)) if m.busy())
     }
 
@@ -1919,6 +1933,18 @@ impl AppUiAppRoot {
                 let preview =
                     request.paste(state, ticket, self.preferences_model.locale, platform)?;
                 self.show_modal(ShellModal::ExtensionPreview(Box::new(preview)));
+                Ok(Some(Vec::new()))
+            }
+            Some(Request::SaveSettings(request)) => {
+                anyhow::ensure!(!self.has_extension_save(), "shot save already pending");
+                if let Some(save) =
+                    request.start(state, ticket, self.preferences_model.locale, platform)?
+                {
+                    self.extension_save = Some(save);
+                    if ticket.is_some() {
+                        self.modal = None;
+                    }
+                }
                 Ok(Some(Vec::new()))
             }
             Some(Request::CopySettings(text)) => {

@@ -553,4 +553,4 @@ impl Request {
 
 #[path = "shot_data.rs"]
 mod shot_data;
-pub(super) use shot_data::{copy_settings, decode_shot_data, SHOT_DATA_MAX};
+pub(super) use shot_data::{decode_shot_data, export_settings, SHOT_DATA_MAX};

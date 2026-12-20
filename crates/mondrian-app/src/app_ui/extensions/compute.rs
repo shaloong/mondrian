@@ -1,6 +1,6 @@
 //! A modal owns admission. The window owns the job across file and worker
 //! stages. Only the host reader sees the path, only scalars reach the guest.
-use super::admission::{READERS, WORKERS};
+use super::admission::{FILES, WORKERS};
 use super::fault::Code;
 use super::{broker, Action, AppState, AppUiLocale, Preview, ReviewSurface, Uuid};
 use crate::app::ui_actions::app_shell_close_modal_action;
@@ -90,7 +90,7 @@ impl Task {
         let l = super::review::labels(locale)?;
         let cancel = Arc::new(AtomicBool::new(false));
         let handle = if let Some(key) = self.request.metadata_command() {
-            let permit = READERS.acquire()?;
+            let permit = FILES.acquire()?;
             let title = format!("{} · {key}", l.text("extension-pick-metadata"));
             let FileDialogOutcome::Selected(paths) =
                 platform.open_file_dialog(&title, &[FileFilter::new("JSON", vec!["json"])])?
