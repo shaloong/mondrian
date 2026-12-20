@@ -471,3 +471,128 @@ fn browser_to_dock_recovery_retires_queued_actions_and_revoked_requests() {
     assert!(panels.shutdown());
     ACTIVE.with(|slot| slot.take());
 }
+
+#[test]
+#[ignore = "requires the Web panel runtime and a graphical session"]
+fn browser_to_dock_scroll_keeps_frame_focus_and_hit_testing_together() {
+    let _guard = theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let mut package: Value = serde_json::from_str(SOURCE_WEB).unwrap();
+    package["windows"][0]["web"]["html"] = json!("<button data-command='apply'></button><div></div><button class='last' data-command='halve'></button>");
+    package["windows"][0]["web"]["css"] = json!("body{margin:0;background:black}button{display:block;width:100%;height:64px;border:0;background:white}div{height:1600px}.last{background:lime}");
+    install(&path, &package.to_string(), FLAGS).unwrap();
+    activate(snapshot(&path));
+    let (state, _) = two_clips();
+    let mut host = AppUiHost::new_with_preferences_path(
+        state,
+        AppUiPreferences {
+            locale_preference: AppUiLocalePreference::EnUs,
+            ..Default::default()
+        },
+        dir.path().join("prefs"),
+    );
+    let panel = PanelKind::Extension(super::super::dock::panel_id("studio.web-shots", "shots"));
+    let pending = PendingUiActions::default();
+    let bounds = Rect::new(0., 0., 1280., 720.);
+    pending.push(Action::FocusPanel(panel));
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    let mut panels = Panels::new(4096);
+    let route = |host: &mut AppUiHost, event| {
+        let mut router = EventRouter::new(host.active_root().id());
+        router.route(
+            event,
+            &mut WidgetTreeView::new(host.active_root_mut()),
+            &|_| panic!("pointer bypassed DOM"),
+        )
+    };
+    let click = |host: &mut AppUiHost, position| {
+        let button = MouseButton::Left;
+        let modifiers = Modifiers::none();
+        for event in [
+            UiEvent::MouseDown { position, button, modifiers },
+            UiEvent::MouseUp { position, button, modifiers },
+        ] {
+            assert_eq!(route(host, event), EventResult::Handled);
+        }
+    };
+    for density in [1., 1.5] {
+        assert!(wait(&mut host, &mut panels, density).is_empty());
+        let view = mounted(host.root().dock(), panel).unwrap();
+        assert_eq!(view.child_count(), 1);
+        let old = view.child(0).unwrap().id();
+        let position = view.child(0).unwrap().accessibility_bounds().unwrap().center();
+        let wheel = |host: &mut AppUiHost, delta| {
+            assert_eq!(
+                route(
+                    host,
+                    UiEvent::MouseWheel { position, delta, modifiers: Modifiers::none() }
+                ),
+                EventResult::Handled
+            );
+        };
+        // Invalidate an in-flight hit before the next UI poll.
+        click(&mut host, position);
+        assert!(host.root_mut().poll_web_panels(&mut panels, density).pending);
+        wheel(&mut host, 16.);
+        assert_eq!(mounted(host.root().dock(), panel).unwrap().child_count(), 0);
+        assert!(wait(&mut host, &mut panels, density).is_empty());
+        let view = mounted(host.root().dock(), panel).unwrap();
+        let moved = view.child(0).unwrap().accessibility_bounds().unwrap();
+        assert!((moved.height - 48.).abs() < 1., "{moved:?} at {density}");
+        assert_ne!(view.child(0).unwrap().id(), old);
+        let serial = panels.frames().next().unwrap().serial;
+        wheel(&mut host, 100.);
+        assert!(host.root_mut().poll_web_panels(&mut panels, density).pending);
+        assert_eq!(panels.frames().next().unwrap().serial, serial);
+        wheel(&mut host, 500.);
+        wheel(&mut host, 3000.);
+        assert!(wait(&mut host, &mut panels, density).is_empty());
+        let view = mounted(host.root().dock(), panel).unwrap();
+        let nodes = collect_accessibility_nodes(view);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            nodes[0].name.as_deref(),
+            package["commands"][0]["title"].as_str()
+        );
+        let bottom = view.child(0).unwrap().accessibility_bounds().unwrap();
+        assert!((bottom.height - 64.).abs() < 1., "{bottom:?}");
+        let frame = panels.frames().next().unwrap();
+        let pixel = frame.pixels.len() - (frame.size[0] as usize * 4 * 5) + 16;
+        assert_eq!(frame.pixels[pixel..pixel + 4], [0, 255, 0, 255]);
+        let serial = frame.serial;
+        let _ = route(
+            &mut host,
+            UiEvent::MouseWheel {
+                position,
+                delta: 100.,
+                modifiers: Modifiers::none(),
+            },
+        );
+        assert!(wait(&mut host, &mut panels, density).is_empty());
+        assert_eq!(panels.frames().next().unwrap().serial, serial);
+        click(&mut host, bottom.center());
+        let actions = wait(&mut host, &mut panels, density);
+        assert_eq!(actions.len(), 1);
+        let loc = Localizer::new(AppUiLocale::EnUs).unwrap();
+        let mut views = DockViews::project(&host.app_state(), &loc);
+        let resolved = views.resolve(
+            host.root().dock(),
+            &actions[0],
+            &host.app_state(),
+            AppUiLocale::EnUs,
+            None,
+        );
+        assert!(matches!(resolved, Ok(Some(Request::Preview(_)))));
+        wheel(&mut host, -3000.);
+        assert!(wait(&mut host, &mut panels, density).is_empty());
+        let view = mounted(host.root().dock(), panel).unwrap();
+        assert_eq!(view.child_count(), 1);
+        assert_eq!(
+            collect_accessibility_nodes(view)[0].name.as_deref(),
+            package["commands"][1]["title"].as_str()
+        );
+    }
+    assert!(panels.shutdown());
+    ACTIVE.with(|slot| slot.take());
+}

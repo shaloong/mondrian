@@ -14,9 +14,16 @@ use std::{
 #[derive(serde::Deserialize)]
 pub(super) struct Placement(pub usize, pub [f32; 4]);
 
+#[derive(Default, serde::Deserialize)]
+pub(super) struct Layout {
+    pub buttons: Vec<Placement>,
+    pub top: f64,
+    pub limit: f64,
+}
+
 pub(super) struct Reply {
     pub data: Vec<u8>,
-    pub buttons: Vec<Placement>,
+    pub layout: Layout,
 }
 
 pub(super) enum Request {
@@ -24,6 +31,10 @@ pub(super) enum Request {
         size: [u32; 2],
         input: std::sync::Arc<source::Input>,
         style: String,
+    },
+    Scroll {
+        size: [u32; 2],
+        top: f64,
     },
     Click([[f32; 2]; 2]),
 }
@@ -38,6 +49,14 @@ impl Request {
         let expected = match self {
             Self::Render { size, input: model, style } => {
                 serde_json::to_writer(&mut *input, &model.render(*size, style, first))?;
+                Some(size[0] as usize * size[1] as usize * 4)
+            }
+            Self::Scroll { size, top } => {
+                let update = serde_json::json!({"top":top}).to_string();
+                serde_json::to_writer(
+                    &mut *input,
+                    &serde_json::json!({"size":size,"update":update}),
+                )?;
                 Some(size[0] as usize * size[1] as usize * 4)
             }
             Self::Click(click) => {
@@ -66,16 +85,21 @@ impl Request {
         let mut layout_len = [0; 4];
         output.read_exact(&mut layout_len)?;
         let layout_len = u32::from_le_bytes(layout_len) as usize;
-        let buttons = if expected.is_some() {
+        let layout = if expected.is_some() {
             ensure!(
                 (2..=32768).contains(&layout_len),
                 "invalid Web layout length"
             );
             let mut bytes = vec![0; layout_len];
             output.read_exact(&mut bytes)?;
-            let items: Vec<Placement> = serde_json::from_slice(&bytes)?;
+            let layout: Layout = serde_json::from_slice(&bytes)?;
+            ensure!(
+                layout.limit.is_finite() && (0.0..=layout.limit).contains(&layout.top),
+                "invalid Web scroll range"
+            );
+            let items = &layout.buttons;
             ensure!(items.len() <= 256, "too many Web controls");
-            for Placement(_, bounds) in &items {
+            for Placement(_, bounds) in items {
                 ensure!(
                     bounds.iter().all(|v| (0.0..=1.0).contains(v))
                         && bounds[0] < bounds[2]
@@ -83,14 +107,14 @@ impl Request {
                     "invalid Web button bounds"
                 );
             }
-            items
+            layout
         } else {
             ensure!(layout_len == 0, "unexpected Web click geometry");
-            vec![]
+            Layout::default()
         };
         let mut data = vec![0; len];
         output.read_exact(&mut data)?;
-        Ok(Reply { data, buttons })
+        Ok(Reply { data, layout })
     }
 }
 
@@ -301,7 +325,11 @@ mod tests {
         let (tx, replies) = mpsc::sync_channel(REPLY_CAPACITY);
         let (interrupt, _closed) = mpsc::sync_channel(1);
         let worker = Worker { requests, replies, interrupt };
-        tx.try_send(Ok(Reply { data: b"apply".to_vec(), buttons: vec![] })).unwrap();
+        tx.try_send(Ok(Reply {
+            data: b"apply".to_vec(),
+            layout: Layout::default(),
+        }))
+        .unwrap();
         tx.try_send(Err(anyhow::anyhow!("exit"))).unwrap();
         assert!(worker.poll().is_err());
     }
@@ -320,9 +348,41 @@ mod tests {
             (&click, b"MWP3", 129, "", &[0u8; 129][..]),
             (&click, b"MWP3", 0, "[]", &[][..]),
             (&render, b"MWP3", 3, "[]", &[0u8; 3][..]),
-            (&render, b"MWP3", 4, "[]", &[0u8; 3][..]),
-            (&render, b"MWP3", 4, "[[0,[0,0,2,1]]]", &[0u8; 4][..]),
-            (&render, b"MWP3", 4, "[[0,[1,0,0,1]]]", &[0u8; 4][..]),
+            (
+                &render,
+                b"MWP3",
+                4,
+                r#"{"buttons":[],"top":0,"limit":0}"#,
+                &[0u8; 3][..],
+            ),
+            (
+                &render,
+                b"MWP3",
+                4,
+                r#"{"buttons":[[0,[0,0,2,1]]],"top":0,"limit":0}"#,
+                &[0u8; 4][..],
+            ),
+            (
+                &render,
+                b"MWP3",
+                4,
+                r#"{"buttons":[[0,[1,0,0,1]]],"top":0,"limit":0}"#,
+                &[0u8; 4][..],
+            ),
+            (
+                &render,
+                b"MWP3",
+                4,
+                r#"{"buttons":[],"top":-1,"limit":0}"#,
+                &[0u8; 4][..],
+            ),
+            (
+                &render,
+                b"MWP3",
+                4,
+                r#"{"buttons":[],"top":2,"limit":1}"#,
+                &[0u8; 4][..],
+            ),
         ] {
             let reply = [
                 &tag[..],

@@ -38,8 +38,34 @@ struct Document {
 enum Status {
     Loading,
     Ready,
+    Scrolling,
     Unavailable,
     Failed,
+}
+
+// One absolute target per surface, even when the browser is still painting
+// a previous position. Only a settled frame supplies the next scroll range.
+#[derive(Default)]
+struct Scroll {
+    target: f64,
+    limit: f64,
+    pixels_per_point: f64,
+    dirty: bool,
+}
+
+impl Scroll {
+    fn advance(&mut self, delta: f32) -> bool {
+        if !delta.is_finite() {
+            return false;
+        }
+        let top = (self.target + f64::from(delta) * self.pixels_per_point).clamp(0., self.limit);
+        if top == self.target {
+            return false;
+        }
+        self.target = top;
+        self.dirty = true;
+        true
+    }
 }
 
 pub(super) struct Surface {
@@ -48,6 +74,7 @@ pub(super) struct Surface {
     projection: Projection,
     key: String,
     bounds: Rect,
+    scroll: Scroll,
     press: Option<[f32; 2]>,
     click: Option<[[f32; 2]; 2]>,
     status: Status,
@@ -71,6 +98,7 @@ impl Surface {
             projection,
             key: format!("extension.web.{panel}"),
             bounds: Rect::ZERO,
+            scroll: Scroll::default(),
             press: None,
             click: None,
             status: Status::Loading,
@@ -87,8 +115,8 @@ impl Surface {
             return Ok(());
         }
         let bounds = self.bounds;
-        let mut buttons = Vec::with_capacity(frame.buttons.len());
-        for transport::Placement(index, [l, t, r, b]) in &frame.buttons {
+        let mut buttons = Vec::with_capacity(frame.layout.buttons.len());
+        for transport::Placement(index, [l, t, r, b]) in &frame.layout.buttons {
             let command = self
                 .projection
                 .input
@@ -105,6 +133,12 @@ impl Surface {
             ));
             buttons.push((*index, control));
         }
+        self.scroll = Scroll {
+            target: frame.layout.top,
+            limit: frame.layout.limit,
+            pixels_per_point: f64::from(frame.size[1]) / f64::from(bounds.height),
+            dirty: false,
+        };
         self.buttons = buttons;
         self.presented = Some(frame.serial);
         Ok(())
@@ -190,6 +224,20 @@ impl Widget for Surface {
         ));
     }
     fn event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
+        if let UiEvent::MouseWheel { position, delta, modifiers } = event
+            && matches!(self.status, Status::Ready | Status::Scrolling)
+            && !modifiers.shift
+            && self.bounds.contains(*position)
+            && self.scroll.advance(*delta)
+        {
+            if self.press.take().is_some() {
+                ctx.release_pointer_capture(self.id);
+            }
+            self.click = None;
+            self.status = Status::Scrolling;
+            ctx.request_repaint();
+            return EventResult::Handled;
+        }
         if self.status != Status::Ready {
             return EventResult::Ignored;
         }
@@ -261,15 +309,17 @@ impl Widget for Surface {
     fn paint(&self, ctx: &mut PaintContext) {
         ctx.push_clip(self.bounds);
         match self.status {
-            Status::Ready => {
+            Status::Ready | Status::Scrolling => {
                 ctx.encoder.draw_external_texture(
                     &self.key,
                     self.bounds,
                     Rect::new(0., 0., 1., 1.),
                     mondrian_core::Color::WHITE,
                 );
-                for (_, button) in &self.buttons {
-                    button.paint_focus_indicator(ctx);
+                if self.status == Status::Ready {
+                    for (_, button) in &self.buttons {
+                        button.paint_focus_indicator(ctx);
+                    }
                 }
             }
             Status::Loading => self.loading.paint(ctx),
@@ -288,7 +338,7 @@ pub(in crate::app_ui) struct Frame {
     pub serial: Uuid,
     pub size: [u32; 2],
     pub pixels: Vec<u8>,
-    buttons: Vec<transport::Placement>,
+    layout: transport::Layout,
 }
 
 enum Pending {
@@ -320,6 +370,9 @@ impl Session {
         supervisors: &mut transport::Supervisors,
     ) -> Result<Status> {
         let click = view.click.take();
+        if !interactive {
+            view.scroll.dirty = false;
+        }
         let retry = view.retry_requested.replace(false);
         if self.failed {
             if !interactive || !retry {
@@ -347,12 +400,15 @@ impl Session {
             anyhow::bail!("Web panel deadline");
         }
         if let Some((Pending::Click(sender), _)) = &mut self.pending
-            && (!interactive || view.presented.is_none() || self.shown.as_ref() != Some(&doc))
+            && (!interactive
+                || view.status != Status::Ready
+                || view.presented.is_none()
+                || self.shown.as_ref() != Some(&doc))
         {
             *sender = None;
         }
         if let Some(worker) = &self.worker
-            && let Some(transport::Reply { data: bytes, buttons }) = worker.poll()?
+            && let Some(transport::Reply { data: bytes, layout }) = worker.poll()?
         {
             let (pending, _) =
                 self.pending.take().ok_or_else(|| anyhow::anyhow!("unsolicited Web reply"))?;
@@ -363,7 +419,7 @@ impl Session {
                         serial: Uuid::new_v4(),
                         size: doc.size,
                         pixels: bytes,
-                        buttons,
+                        layout,
                     });
                     self.shown = Some(rendered);
                     poll.repaint = true;
@@ -390,11 +446,22 @@ impl Session {
                 style: source::style(&doc.theme, doc.density),
             };
             self.submit(request, Pending::Render(doc.clone()))?;
+        } else if self.pending.is_none() && interactive && view.scroll.dirty {
+            view.scroll.dirty = false;
+            self.submit(
+                Request::Scroll { size: doc.size, top: view.scroll.target },
+                Pending::Render(doc.clone()),
+            )?;
         } else if let Some(points) = click.filter(|_| interactive && self.pending.is_none()) {
             self.submit(Request::Click(points), Pending::Click(Some(view.id)))?;
         }
         poll.pending |= self.pending.is_some();
         Ok(if self.shown.as_ref() == Some(&doc) {
+            // A scroll keeps the last bitmap until its replacement arrives.
+            // Never expose stale button identities while the viewport moves.
+            if view.scroll.dirty || matches!(self.pending, Some((Pending::Render(_), _))) {
+                return Ok(Status::Scrolling);
+            }
             view.present(self.frame.as_ref().expect("shown document has a frame"))?;
             Status::Ready
         } else {
@@ -492,6 +559,9 @@ impl Panels {
             } else {
                 Status::Unavailable
             };
+            if status != Status::Scrolling {
+                view.scroll.dirty = false;
+            }
             if status != Status::Ready {
                 view.presented = None;
                 view.buttons.clear();

@@ -54,7 +54,9 @@
         layout.push([input.state.commands.indexOf(command), [l,t,r,b]]);
       }
     }
-    return layout;
+    const top = Math.max(0, window.scrollY);
+    const root = document.scrollingElement;
+    return {buttons: layout, top, limit: Math.max(top, root.scrollHeight - root.clientHeight)};
   };
   window.activate = ([down, up]) => {
     const el = target(down);
@@ -87,8 +89,18 @@
     // Keep hit testing in sync with the bitmap, including after a style change.
     for (const animation of document.getAnimations()) animation.pause();
   };
+  // The host scrolls the viewport in device pixels. An extension cannot
+  // defer the move until after the browser has reported its hit rectangles.
+  for (const [key, value] of Object.entries({
+    overflow: "hidden", "scroll-behavior": "auto", "scroll-snap-type": "none"
+  })) document.documentElement.style.setProperty(key, value, "important");
   apply(input.state);
-  window.refresh = data => apply(JSON.parse(data));
+  window.refresh = data => {
+    const update = JSON.parse(data);
+    if (Object.hasOwn(update, "top")) {
+      window.scrollTo({top: update.top, behavior: "instant"});
+    } else apply(update);
+  };
   // The GTK and Chromium bridges read a composited surface. Offscreen
   // WKWebView snapshots instead force layout without animation callbacks.
   window.afterPaint = () => new Promise(resolve =>
