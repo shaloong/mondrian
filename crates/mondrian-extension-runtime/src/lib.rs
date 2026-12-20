@@ -11,6 +11,7 @@ use std::{
 
 pub mod batch;
 
+const WORKER_TIMEOUT: Duration = Duration::from_secs(3);
 pub const MAX_VALUES: usize = 64;
 pub const MAX_MODULE: usize = 16 * 1024;
 pub const WORKER_NAME: &str = "mondrian-extension-worker";
@@ -134,8 +135,8 @@ pub fn run(
     if cancel.load(Ordering::Acquire) {
         return Err(Failure::Cancelled);
     }
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let child = launch(worker)?;
+    let deadline = Instant::now() + WORKER_TIMEOUT;
+    let child = launch(worker, None)?;
     let reply = exchange(child, frame, values.len() * 4, cancel, deadline)?;
     let values = reply
         .chunks_exact(4)
@@ -144,8 +145,40 @@ pub fn run(
     layout.valid(&values, true).then_some(values).ok_or(Failure::BadReply)
 }
 
-fn launch(worker: &Path) -> io::Result<Child> {
+/// The exported functions and memory required by one command.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Interface {
+    Scalar,
+    BatchV1,
+}
+
+/// Check a module in the same disposable interpreter used for execution.
+/// This blocks the caller. No project data is sent and no guest export runs.
+pub fn check_module(
+    worker: &Path,
+    module: &[u8],
+    interface: Interface,
+    cancel: &AtomicBool,
+) -> Result<(), Failure> {
+    if !worker.is_absolute() || !module.starts_with(b"\0asm") || module.len() > MAX_MODULE {
+        return Err(Failure::InvalidInput);
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Err(Failure::Cancelled);
+    }
+    let deadline = Instant::now() + WORKER_TIMEOUT;
+    let child = launch(worker, Some(interface))?;
+    exchange(child, module.to_vec(), 0, cancel, deadline).map(|_| ())
+}
+
+fn launch(worker: &Path, check: Option<Interface>) -> io::Result<Child> {
     let mut command = Command::new(worker);
+    if let Some(interface) = check {
+        command.arg(match interface {
+            Interface::Scalar => "--check-module",
+            Interface::BatchV1 => "--check-batch-v1",
+        });
+    }
     command
         .env_clear()
         .stdin(Stdio::piped())
@@ -223,7 +256,7 @@ fn worker_termination_is_distinct_from_guest_rejection() {
     let path = std::path::PathBuf::from(std::env::var_os("MONDRIAN_EXTENSION_WORKER").unwrap());
     assert!(path.is_absolute());
     let stop = AtomicBool::new(false);
-    let mut child = launch(&path).unwrap();
+    let mut child = launch(&path, None).unwrap();
     // Keep stdin open mid-header so even the fastest worker cannot finish.
     child.stdin.as_mut().unwrap().write_all(MAGIC).unwrap();
     child.kill().unwrap();

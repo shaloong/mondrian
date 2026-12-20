@@ -1,5 +1,6 @@
 //! A modal owns admission. The window owns the job across file and worker
 //! stages. Only the host reader sees the path, only scalars reach the guest.
+use super::admission::{READERS, WORKERS};
 use super::fault::Code;
 use super::{broker, Action, AppState, AppUiLocale, Preview, ReviewSurface, Uuid};
 use crate::app::ui_actions::app_shell_close_modal_action;
@@ -9,7 +10,7 @@ use mondrian_platform::{FileDialogOutcome, FileFilter, PlatformService};
 use mondrian_ui_widgets::{Button, FlexChild, Label};
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc,
     },
     thread::{self, JoinHandle},
@@ -33,31 +34,6 @@ type Rows = Vec<Vec<broker::Setting>>;
 enum Stage {
     Reading(JoinHandle<Result<Rows>>),
     Computing(JoinHandle<Result<Vec<f32>, Failure>>),
-}
-
-// An open/read on a disconnected volume can outlive the UI request.
-// Bound these threads across windows, including ones already dismissed.
-// The reader owns its permit until the syscall returns, not until UI cancel.
-const MAX_READERS: usize = 4;
-static READERS: AtomicUsize = AtomicUsize::new(0);
-
-struct ReadPermit<'a>(&'a AtomicUsize);
-
-impl<'a> ReadPermit<'a> {
-    fn acquire(counter: &'a AtomicUsize) -> Result<Self> {
-        counter
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                (n < MAX_READERS).then_some(n + 1)
-            })
-            .map_err(|_| anyhow::anyhow!("too many outstanding metadata reads"))?;
-        Ok(Self(counter))
-    }
-}
-
-impl Drop for ReadPermit<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
-    }
 }
 
 impl Stage {
@@ -96,14 +72,13 @@ impl Task {
     fn compute(&self, stop: Arc<AtomicBool>) -> Result<Stage> {
         let module = self.module.clone().context("missing transform")?;
         let (layout, values) = self.request.components()?;
-        let worker = crate::app::extension_worker_path()?;
-        ensure!(
-            worker.is_file(),
-            "missing mondrian-extension-worker beside the editor"
-        );
-        let handle = thread::Builder::new()
-            .name("extension-transform".into())
-            .spawn(move || run(&worker, &module, layout, &values, &stop))?;
+        let permit = WORKERS.acquire()?;
+        let handle =
+            thread::Builder::new().name("extension-transform".into()).spawn(move || {
+                let _permit = permit;
+                let worker = crate::app::extension_worker_path()?;
+                run(&worker, &module, layout, &values, &stop)
+            })?;
         Ok(Stage::Computing(handle))
     }
 
@@ -117,7 +92,7 @@ impl Task {
         let l = super::review::labels(locale)?;
         let cancel = Arc::new(AtomicBool::new(false));
         let handle = if let Some(key) = self.request.metadata_command() {
-            let permit = ReadPermit::acquire(&READERS)?;
+            let permit = READERS.acquire()?;
             let title = format!("{} · {key}", l.text("extension-pick-metadata"));
             let FileDialogOutcome::Selected(paths) =
                 platform.open_file_dialog(&title, &[FileFilter::new("JSON", vec!["json"])])?
@@ -240,12 +215,13 @@ impl Drop for Job {
 #[test]
 fn cancelled_read_releases_the_window_but_not_the_reader_budget() {
     use std::sync::mpsc;
-    let count = Arc::new(AtomicUsize::new(0));
+    const LIMIT: usize = 3;
+    let count = Arc::new(super::admission::Pool::new(LIMIT, "full"));
     let (notify, started) = mpsc::channel();
     let (resume, blocked) = mpsc::channel();
     let counter = count.clone();
     let stage = Stage::Reading(thread::spawn(move || {
-        let _permit = ReadPermit::acquire(&counter)?;
+        let _permit = counter.acquire()?;
         notify.send(())?;
         blocked.recv()?;
         Ok(Vec::new())
@@ -253,16 +229,17 @@ fn cancelled_read_releases_the_window_but_not_the_reader_budget() {
     started.recv().unwrap();
     assert!(!stage.can_retire(false));
     assert!(stage.can_retire(true));
-    let permits = (1..MAX_READERS)
-        .map(|_| ReadPermit::acquire(&count).unwrap())
-        .collect::<Vec<_>>();
-    assert!(ReadPermit::acquire(&count).is_err());
+    let permits = (1..LIMIT).map(|_| count.acquire().unwrap()).collect::<Vec<_>>();
+    assert!(count.acquire().is_err());
     resume.send(()).unwrap();
     let Stage::Reading(reader) = stage else {
         unreachable!()
     };
     reader.join().unwrap().unwrap();
-    let last = ReadPermit::acquire(&count).unwrap();
+    let last = count.acquire().unwrap();
     drop((last, permits));
-    assert_eq!(count.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        (0..LIMIT).map(|_| count.acquire().unwrap()).collect::<Vec<_>>().len(),
+        LIMIT
+    );
 }

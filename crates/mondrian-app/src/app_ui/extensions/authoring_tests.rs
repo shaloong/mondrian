@@ -674,6 +674,14 @@ fn batch_read_scope_is_independent_of_write_scope() {
         package["commands"][0]["steps"][0]["wasm"]["abi"] = json!({"batch_v1":{"reads":reads}});
         assert!(install(&path, &package.to_string(), COMPUTE_GRANTS).is_err());
     }
+    // The broker test supplies its own proposal but the installed module must
+    // still export the real batch ABI. Both functions return zero.
+    let mut module =
+        b"\0asm\x01\0\0\0\x01\x0c\x02\x60\0\x01\x7f\x60\x03\x7f\x7f\x7f\x01\x7f".to_vec();
+    module.extend(b"\x03\x03\x02\0\x01\x05\x04\x01\x01\x01\x01");
+    module.extend(b"\x07\x23\x03\x06memory\x02\0\x09buffer_v1\0\0\x0apropose_v1\0\x01");
+    module.extend(b"\x0a\x0b\x02\x04\0\x41\0\x0b\x04\0\x41\0\x0b");
+    package["commands"][0]["steps"][0]["wasm"]["module"] = json!(module);
     package["commands"][0]["steps"][0]["wasm"]["abi"] = json!({"batch_v1":{"reads":["opacity"]}});
     install(&path, &package.to_string(), COMPUTE_GRANTS).unwrap();
     assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);

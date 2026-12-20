@@ -1,4 +1,5 @@
 //! UI-thread snapshot of validated declarative extensions. No execution on load.
+mod admission;
 mod broker;
 mod cli;
 mod clip_actions;

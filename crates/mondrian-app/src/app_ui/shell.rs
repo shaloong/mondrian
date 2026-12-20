@@ -1804,6 +1804,7 @@ impl AppUiAppRoot {
 
     pub(super) fn has_extension_job(&self) -> bool {
         self.extension_job.is_some()
+            || matches!(&self.modal, Some(ShellModal::ExtensionManager(m)) if m.busy())
     }
 
     pub(super) fn cancel_extension_job(&self) {
@@ -1813,6 +1814,11 @@ impl AppUiAppRoot {
     }
 
     pub(super) fn poll_extension_job(&mut self, state: &AppState) -> anyhow::Result<bool> {
+        if let Some(ShellModal::ExtensionManager(manager)) = &mut self.modal {
+            if manager.poll() {
+                return Ok(true);
+            }
+        }
         let Some(job) = &self.extension_job else {
             return Ok(false);
         };

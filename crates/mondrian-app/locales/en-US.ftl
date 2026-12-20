@@ -1782,6 +1782,7 @@ extension-pick-metadata = Select shot data JSON
 extension-suspended = Suspended after a failure. Reload extensions to retry manually.
 extension-suspended-dependency = Suspended because a dependency failed.
 extension-copy-report = Copy failure report
+extension-checking-package = Checking the package and runtime interfaces…
 extension-working = Calculating clip changes…
 extension-permissions = Permissions
 extension-revoke = Revoke

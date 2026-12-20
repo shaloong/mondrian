@@ -33,7 +33,6 @@ def build(editor, template, output):
     editor = editor.resolve(strict=True)
     template = template.resolve(strict=True)
     package = json.loads(template.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
-    worker = editor.with_name("mondrian-extension-worker" + (".exe" if os.name == "nt" else ""))
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
         work = Path(directory)
         modules = {}
@@ -56,14 +55,11 @@ def build(editor, template, output):
                     if key not in modules:
                         modules[key] = compile_transform(source, work / f"{len(modules)}.wasm", batch)
                     wasm["module"] = list(modules[key])
-                # The shipped interpreter owns validation. No start function or
-                # transform invocation is needed to verify the scalar ABI.
                 if not isinstance(wasm.get("module"), list):
                     raise ValueError("wasm.module must be a byte array")
-                check = "--check-batch-v1" if batch else "--check-module"
-                subprocess.run([worker, check], input=bytes(wasm["module"]),
-                               env={}, timeout=5, check=True)
 
+        # The editor checks both package semantics and each distinct guest
+        # interface in its own worker, using the exact bytes published below.
         candidate = work / "package.json"
         candidate.write_bytes(json.dumps(package, ensure_ascii=False, allow_nan=False,
                                         separators=(",", ":")).encode("utf-8"))

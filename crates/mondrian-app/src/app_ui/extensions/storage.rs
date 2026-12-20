@@ -140,6 +140,14 @@ pub(super) enum Change {
 }
 
 impl Change {
+    // These are the only mutations that introduce or re-enable code.
+    pub fn needs_admission(&self) -> bool {
+        matches!(
+            self,
+            Self::Install(_) | Self::Rollback(_) | Self::Enable(_, true)
+        )
+    }
+
     pub fn id(&self) -> &str {
         match self {
             Self::Install(i) => &i.id,

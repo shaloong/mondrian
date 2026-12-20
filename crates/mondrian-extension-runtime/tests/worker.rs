@@ -130,3 +130,50 @@ fn worker_is_bounded_by_batch_layout_and_declared_fields() {
     row[0] = 1.;
     assert!(matches!(invoke(&row), Err(Failure::InvalidInput)));
 }
+
+#[test]
+fn worker_admission_uses_the_requested_interface_and_never_runs_exports() {
+    use mondrian_extension_runtime::{check_module, Interface};
+    let worker = Path::new(WORKER);
+    let stop = AtomicBool::new(false);
+    let trap = program(&[], &[0]);
+    check_module(worker, &trap, Interface::Scalar, &stop).unwrap();
+    assert!(matches!(
+        check_module(worker, &trap, Interface::BatchV1, &stop),
+        Err(Failure::Rejected)
+    ));
+    assert!(matches!(
+        check_module(worker, &trap, Interface::Scalar, &AtomicBool::new(true)),
+        Err(Failure::Cancelled)
+    ));
+    for import in [
+        "fd_read",
+        "path_open",
+        "sock_open",
+        "proc_spawn",
+        "clipboard_copy",
+    ] {
+        // (import "host" "<name>" (func (type 0))) before the transform.
+        let mut module = program(&[], &[0x20, 1]);
+        let mut section = vec![2, 9 + import.len() as u8, 1, 4];
+        section.extend_from_slice(b"host");
+        section.push(import.len() as u8);
+        section.extend_from_slice(import.as_bytes());
+        section.extend([0, 0]);
+        let export = module.windows(9).position(|s| s == b"transform").unwrap();
+        module[export + 10] = 1;
+        module.splice(17..17, section);
+        assert!(
+            matches!(
+                check_module(worker, &module, Interface::Scalar, &stop),
+                Err(Failure::Rejected)
+            ),
+            "{import}"
+        );
+        assert!(matches!(
+            evaluate(worker, &module, 1, &[1.], &stop),
+            Err(Failure::Rejected)
+        ));
+    }
+    check_module(worker, &trap, Interface::Scalar, &stop).unwrap();
+}

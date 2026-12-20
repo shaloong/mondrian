@@ -4,6 +4,24 @@ use mondrian_ui_core::{
     types::{Point, Rect},
     Widget,
 };
+fn settle(manager: &mut Manager) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while manager.busy() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "package inspection stalled"
+        );
+        if !manager.poll() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+}
+fn pick(manager: &mut Manager, path: &Path) {
+    manager.pick(path).unwrap();
+    settle(manager);
+    assert!(manager.diagnostic.is_empty(), "{}", manager.diagnostic);
+}
+
 fn assert_only_bundled(snapshot: &Snapshot) {
     let packaged = &snapshot.bundled.package;
     let expected = packaged
@@ -68,7 +86,7 @@ fn recovery_requires_the_reviewed_invalid_bytes_and_never_overwrites_a_backup() 
 
     let input = dir.path().join("shot.json");
     fs::write(&input, SHOT).unwrap();
-    m.pick(&input).unwrap();
+    pick(&mut m, &input);
     m.apply(Intent::Confirm, &NoopPlatformService).unwrap();
     assert_eq!(storage::load(&path).unwrap().packages.len(), 1);
     super::super::ACTIVE.with(|slot| slot.take());
@@ -83,7 +101,7 @@ fn invalid_grants_retire_commands_but_io_errors_do_not_offer_reset() {
     let input = dir.path().join("shot.json");
     fs::write(&input, SHOT).unwrap();
     let mut m = Manager::from_path(path.clone(), AppUiLocale::EnUs).unwrap();
-    m.pick(&input).unwrap();
+    pick(&mut m, &input);
     m.apply(Intent::Confirm, &NoopPlatformService).unwrap();
     let old = super::super::current().unwrap();
     assert!(old.plans.contains_key("studio.shots#inset"));
@@ -109,7 +127,7 @@ fn manager_commits_reviewed_bytes_and_refuses_stale_confirmation() {
     std::fs::write(&input, SHOT).unwrap();
     let mut m = Manager::from_path(path.clone(), AppUiLocale::ZhCn).unwrap();
     m.view.layout(Rect::new(0., 0., 1080., 720.));
-    m.pick(&input).unwrap();
+    pick(&mut m, &input);
     assert!(!path.exists());
     let Page::Review(review) = &m.page else {
         panic!("expected review")
@@ -162,7 +180,7 @@ fn list_never_pushes_footer_outside_dialog_including_review() {
     let mut manager = Manager::from_path(dir.path().join("inventory"), AppUiLocale::EnUs).unwrap();
     for review in [false, true] {
         if review {
-            manager.pick(&input).unwrap();
+            pick(&mut manager, &input);
             manager.rebuild();
         }
         for bounds in [
@@ -195,7 +213,7 @@ fn permission_review_is_scoped_cancelable_and_retires_old_requests() {
         m.handle(&request(m.token, intent), &NoopPlatformService).unwrap();
         assert!(m.diagnostic.is_empty(), "{}", m.diagnostic);
     };
-    manager.pick(&input).unwrap();
+    pick(&mut manager, &input);
     send(&mut manager, Intent::Confirm);
     let original = super::super::current().unwrap();
     let name = "studio.scale".to_owned();
@@ -229,6 +247,7 @@ fn permission_review_is_scoped_cancelable_and_retires_old_requests() {
     send(&mut manager, Intent::Cancel);
     assert!(!storage::load(&path).unwrap().find(&name).unwrap().enabled);
     send(&mut manager, Intent::Enable(name, true));
+    settle(&mut manager);
     send(&mut manager, Intent::Confirm);
     assert_eq!(std::fs::read(&path).unwrap(), before);
     assert_ne!(original.token, super::super::current().unwrap().token);
@@ -250,12 +269,12 @@ fn rollback_requires_a_live_review_and_retires_both_prior_instances() {
         assert!(m.diagnostic.is_empty(), "{}", m.diagnostic);
     };
     std::fs::write(&file, first.to_string()).unwrap();
-    m.pick(&file).unwrap();
+    pick(&mut m, &file);
     apply(&mut m, Intent::Confirm);
     let token = current().unwrap().token;
     first["revision"] = 2.into();
     std::fs::write(&file, first.to_string()).unwrap();
-    m.pick(&file).unwrap();
+    pick(&mut m, &file);
     apply(&mut m, Intent::Confirm);
     let upgraded = current().unwrap().token;
     assert_ne!(token, upgraded);
@@ -288,7 +307,7 @@ fn choosing_an_inspector_provider_requires_confirmation_and_can_restore_default(
     let file = dir.path().join("shot.json");
     std::fs::write(&file, SHOT).unwrap();
     let mut m = Manager::from_path(path.clone(), AppUiLocale::EnUs).unwrap();
-    m.pick(&file).unwrap();
+    pick(&mut m, &file);
     let mut apply = |intent| {
         m.handle(&request(m.token, intent), &NoopPlatformService).unwrap();
         assert!(m.diagnostic.is_empty(), "{}", m.diagnostic);
@@ -324,7 +343,7 @@ fn browsing_and_unrelated_install_preserve_faults_without_persisting_them() {
     .unwrap();
     let open = || Manager::from_path(path.clone(), AppUiLocale::EnUs).unwrap();
     let mut manager = open();
-    manager.pick(&input).unwrap();
+    pick(&mut manager, &input);
     manager.apply(Intent::Confirm, &NoopPlatformService).unwrap();
     let state = crate::app::AppState::new();
     let Action::Custom { payload, .. } =
@@ -337,7 +356,7 @@ fn browsing_and_unrelated_install_preserve_faults_without_persisting_them() {
     let mut manager = open();
     assert!(current().unwrap().active_package("studio.scale").is_none());
     std::fs::write(&input, SHOT).unwrap();
-    manager.pick(&input).unwrap();
+    pick(&mut manager, &input);
     manager.apply(Intent::Confirm, &NoopPlatformService).unwrap();
     assert!(current().unwrap().active_package("studio.scale").is_none());
     assert!(current().unwrap().active_package("studio.shots").is_some());
@@ -346,4 +365,54 @@ fn browsing_and_unrelated_install_preserve_faults_without_persisting_them() {
     assert!(current().unwrap().active_package("studio.scale").is_some());
     assert!(current().unwrap().faults.is_empty());
     ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+fn inspection_rejects_invalid_upgrades_and_cancellation_discards_pending_checks() {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let input = dir.path().join("scale.json");
+    let source = include_str!("../../../../../docs/extensions/examples/wasm-scale.json");
+    std::fs::write(&input, source).unwrap();
+    let mut m = Manager::from_path(path.clone(), AppUiLocale::EnUs).unwrap();
+    m.pick(&input).unwrap();
+    assert!(m.busy());
+    assert!(m.apply(Intent::Confirm, &NoopPlatformService).is_err());
+    m.apply(Intent::Cancel, &NoopPlatformService).unwrap();
+    assert!(!m.poll() && !path.exists());
+
+    pick(&mut m, &input);
+    m.apply(Intent::Confirm, &NoopPlatformService).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let token = super::super::current().unwrap().token;
+    let mut update: serde_json::Value = serde_json::from_str(source).unwrap();
+    update["revision"] = 2.into();
+    std::fs::write(&input, update.to_string()).unwrap();
+    m.pick(&input).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while matches!(m.page, Page::Reading(_)) {
+        assert!(std::time::Instant::now() < deadline);
+        m.poll();
+        std::thread::yield_now();
+    }
+    assert!(matches!(m.page, Page::Checking(..)));
+    let stale = request(m.token, Intent::Confirm);
+    m.handle(&request(m.token, Intent::Cancel), &NoopPlatformService).unwrap();
+    assert!(!m.busy() && !m.poll());
+    assert!(m.handle(&stale, &NoopPlatformService).is_err());
+    update["commands"][0]["steps"][0]["wasm"]["abi"] =
+        serde_json::json!({"batch_v1":{"reads":["scale"]}});
+    std::fs::write(&input, update.to_string()).unwrap();
+    m.pick(&input).unwrap();
+    settle(&mut m);
+    assert!(matches!(m.page, Page::Browse));
+    assert!(
+        m.diagnostic.contains("studio.scale#reduce") && m.diagnostic.contains("Rejected"),
+        "{}",
+        m.diagnostic
+    );
+    assert_eq!(before, std::fs::read(&path).unwrap());
+    assert_eq!(token, super::super::current().unwrap().token);
+    super::super::ACTIVE.with(|slot| slot.take());
 }

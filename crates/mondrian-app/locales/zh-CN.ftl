@@ -1714,6 +1714,7 @@ extension-pick-metadata = 选择镜头数据 JSON
 extension-suspended = 运行失败，已暂停。重新加载扩展后可手动重试。
 extension-suspended-dependency = 依赖项运行失败，已暂停。
 extension-copy-report = 复制故障报告
+extension-checking-package = 正在检查扩展包和运行接口…
 extension-working = 正在计算片段更改…
 extension-permissions = 权限
 extension-revoke = 撤销授权

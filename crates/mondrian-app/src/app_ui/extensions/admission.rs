@@ -1,0 +1,192 @@
+//! Process-wide admission for package inspection, shot files and Wasm jobs.
+//! A background task owns its permit until its last blocking operation ends.
+use super::{
+    manifest::{Abi, Package, Step},
+    storage,
+};
+use anyhow::{ensure, Context, Result};
+use mondrian_extension_runtime::{check_module, Interface};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
+    thread::{self, JoinHandle},
+};
+
+// Separate pools: temporarily inaccessible volumes cannot starve transforms.
+// Only one child per check task, including packages with several entry points.
+pub(super) static READERS: Pool = Pool::new(4, "too many outstanding extension reads");
+pub(super) static WORKERS: Pool = Pool::new(4, "extension workers busy");
+
+pub(super) struct Pool {
+    count: AtomicUsize,
+    limit: usize,
+    busy: &'static str,
+}
+
+impl Pool {
+    pub(super) const fn new(limit: usize, busy: &'static str) -> Self {
+        Self { count: AtomicUsize::new(0), limit, busy }
+    }
+
+    pub(super) fn acquire(&self) -> Result<Permit<'_>> {
+        self.count
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < self.limit).then_some(n + 1)
+            })
+            .map_err(|_| anyhow::anyhow!(self.busy))?;
+        Ok(Permit(self))
+    }
+}
+
+#[must_use]
+pub(super) struct Permit<'a>(&'a Pool);
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        self.0.count.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+// The package is already structurally valid. Inspect each actual definition
+// once per ABI, even if multiple local commands call it or share its bytes.
+pub(super) struct Modules(BTreeMap<(Interface, Vec<u8>), String>);
+
+impl Modules {
+    pub fn collect(package: &Package) -> Option<Self> {
+        let mut modules = BTreeMap::new();
+        for command in &package.commands {
+            for step in &command.steps {
+                let Step::Wasm { wasm } = step else { continue };
+                let interface = match &wasm.abi {
+                    Abi::Scalar => Interface::Scalar,
+                    Abi::BatchV1 { .. } => Interface::BatchV1,
+                };
+                modules
+                    .entry((interface, wasm.module.clone()))
+                    .or_insert_with(|| format!("{}#{}", package.id, command.id));
+            }
+        }
+        (!modules.is_empty()).then_some(Self(modules))
+    }
+
+    // The CLI runs this synchronously. Desktop callers use Pending::check.
+    pub fn check(&self, stop: &AtomicBool) -> Result<()> {
+        let worker = crate::app::extension_worker_path()?;
+        for ((interface, bytes), key) in &self.0 {
+            check_module(&worker, bytes, *interface, stop)
+                .map_err(|e| anyhow::anyhow!("{key}: {interface:?} module check failed: {e:?}"))?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Pending<T> {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<Result<T>>>,
+}
+
+impl<T: Send + 'static> Pending<T> {
+    fn start(
+        pool: &'static Pool,
+        work: impl FnOnce(&AtomicBool) -> Result<T> + Send + 'static,
+    ) -> Result<Self> {
+        let permit = pool.acquire()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread =
+            thread::Builder::new().name("extension-admission".into()).spawn(move || {
+                let _permit = permit;
+                ensure!(!flag.load(Ordering::Acquire), "inspection cancelled");
+                work(&flag)
+            })?;
+        Ok(Self { stop, thread: Some(thread) })
+    }
+
+    pub fn poll(&mut self) -> Option<Result<T>> {
+        if !self.thread.as_ref()?.is_finished() {
+            return None;
+        }
+        Some(
+            self.thread
+                .take()?
+                .join()
+                .ok()
+                .context("inspection thread stopped")
+                .and_then(|r| r),
+        )
+    }
+}
+
+impl Pending<Box<Package>> {
+    pub fn read(path: PathBuf) -> Result<Self> {
+        Self::start(&READERS, move |_| storage::package(&path).map(Box::new))
+    }
+}
+
+impl Pending<()> {
+    pub fn check(modules: Modules) -> Result<Self> {
+        Self::start(&WORKERS, move |stop| modules.check(stop))
+    }
+}
+
+impl<T> Drop for Pending<T> {
+    fn drop(&mut self) {
+        // No editor handles or publication path escape to this thread. A
+        // cancelled supervisor still owns and reaps its child before release.
+        self.stop.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, time::Duration};
+
+    #[test]
+    fn cancelling_a_check_keeps_its_slot_until_the_background_task_returns() {
+        static POOL: Pool = Pool::new(1, "test slots full");
+        let (started, ready) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let job = Pending::start(&POOL, move |flag| {
+            started.send(())?;
+            resume.recv()?;
+            ensure!(
+                flag.load(Ordering::Acquire),
+                "cancellation was not observed"
+            );
+            Ok(())
+        })
+        .unwrap();
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(Pending::start(&POOL, |_| Ok(())).is_err());
+        let mut job = job;
+        let thread = job.thread.take().unwrap();
+        drop(job);
+        assert!(POOL.acquire().is_err());
+        release.send(()).unwrap();
+        thread.join().unwrap().unwrap();
+        let _slot = POOL.acquire().unwrap();
+    }
+
+    #[test]
+    fn distinct_abis_for_one_binary_require_distinct_checks() {
+        let mut package: Package = serde_json::from_str(include_str!(
+            "../../../../../docs/extensions/examples/wasm-scale.json"
+        ))
+        .unwrap();
+        let command = package.commands[0].clone();
+        package.commands.push(command.clone());
+        assert_eq!(Modules::collect(&package).unwrap().0.len(), 1);
+        let mut batch = command;
+        let Step::Wasm { wasm } = &mut batch.steps[0] else {
+            panic!()
+        };
+        wasm.abi = Abi::BatchV1 { reads: wasm.fields.clone() };
+        package.commands.push(batch);
+        assert_eq!(Modules::collect(&package).unwrap().0.len(), 2);
+    }
+}

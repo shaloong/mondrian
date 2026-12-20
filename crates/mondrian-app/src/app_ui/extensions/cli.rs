@@ -90,11 +90,22 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
         _ => anyhow::bail!("{USAGE}"),
     };
     let id = change.id().to_owned();
+    let inspect = change.needs_admission();
     let next = storage::prepare(&current, change)?;
+    let check_modules = || -> Result<()> {
+        if inspect {
+            let item = next.inventory.find(&id).context("missing candidate")?;
+            if let Some(modules) = super::admission::Modules::collect(&item.package) {
+                modules.check(&std::sync::atomic::AtomicBool::new(false))?;
+            }
+        }
+        Ok(())
+    };
     let mut report = format!("{op} {id}");
     match op {
         "check" => {
             ensure!(flags.is_empty(), "{USAGE}");
+            check_modules()?;
             let p = &next.inventory.find(&id).context("missing candidate")?.package;
             return Ok(serde_json::json!({
                 "api":p.api,"id":p.id,"revision":p.revision,
@@ -125,6 +136,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
         }
         _ => {}
     }
+    check_modules()?;
     storage::publish(path, &current, &next)?;
     Ok(report)
 }

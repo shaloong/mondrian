@@ -2,7 +2,8 @@
 //! The filesystem and the native picker are touched only on explicit requests.
 use super::{
     activate,
-    manifest::{Installed, Permission},
+    admission::{Modules, Pending},
+    manifest::{Installed, Package, Permission},
     read_inventory,
     storage::{self, Change},
     Action, AppUiLocale, LanguageUpdate, Localizer, Snapshot, Uuid, NAMESPACE,
@@ -59,6 +60,8 @@ enum Page {
     #[default]
     Browse,
     Permissions(String),
+    Reading(Pending<Box<Package>>),
+    Checking(Review, Pending<()>),
     Review(Review),
     Recovery(storage::Recovery),
 }
@@ -114,12 +117,56 @@ impl Manager {
             Change::ClipActions(_) => ReviewKind::ClipActions,
             _ => ReviewKind::Package,
         };
+        let inspect = change.needs_admission();
         let next = storage::prepare(&self.inventory.inventory, change)?;
-        self.page = Page::Review(Review { id, next: Rc::new(next), kind });
+        let modules = if inspect {
+            let item =
+                next.inventory.find(&id).ok_or_else(|| anyhow::anyhow!("missing candidate"))?;
+            Modules::collect(&item.package)
+        } else {
+            None
+        };
+        let review = Review { id, next: Rc::new(next), kind };
+        self.page = match modules {
+            Some(modules) => Page::Checking(review, Pending::check(modules)?),
+            None => Page::Review(review),
+        };
         Ok(())
     }
     fn pick(&mut self, path: &Path) -> Result<()> {
-        self.review(Change::Install(Box::new(storage::package(path)?)))
+        self.page = Page::Reading(Pending::read(path.to_owned())?);
+        Ok(())
+    }
+
+    pub(in crate::app_ui) fn busy(&self) -> bool {
+        matches!(self.page, Page::Reading(_) | Page::Checking(..))
+    }
+
+    // Neither background stage owns a snapshot, UI handle or publication
+    // authority. Only a live page can advance that exact candidate to review.
+    pub(in crate::app_ui) fn poll(&mut self) -> bool {
+        let result = match &mut self.page {
+            Page::Reading(read) => {
+                let Some(result) = read.poll() else {
+                    return false;
+                };
+                self.page = Page::Browse;
+                result.and_then(|package| self.review(Change::Install(package)))
+            }
+            Page::Checking(_, check) => {
+                let Some(result) = check.poll() else {
+                    return false;
+                };
+                let Page::Checking(review, _) = std::mem::take(&mut self.page) else {
+                    unreachable!()
+                };
+                result.map(|()| self.page = Page::Review(review))
+            }
+            _ => return false,
+        };
+        self.diagnostic = result.err().map(|e| format!("{e:#}")).unwrap_or_default();
+        self.rebuild();
+        true
     }
     fn apply(&mut self, intent: Intent, platform: &dyn PlatformService) -> Result<()> {
         match (&self.page, intent) {
@@ -133,7 +180,10 @@ impl Manager {
                 self.page = Page::initial(recovery);
                 self.restart = activate(self.inventory.clone()) == LanguageUpdate::RestartRequired;
             }
-            (Page::Review(_) | Page::Permissions(_), Intent::Cancel) => self.page = Page::Browse,
+            (
+                Page::Review(_) | Page::Permissions(_) | Page::Reading(_) | Page::Checking(..),
+                Intent::Cancel,
+            ) => self.page = Page::Browse,
             (Page::Review(review), Intent::Confirm) => {
                 // Consume consent even if publication loses a race with another editor.
                 let next = review.next.clone();
@@ -224,7 +274,10 @@ impl Manager {
         }
         let mut items = Vec::new();
         let footer;
-        if let Page::Recovery(recovery) = &self.page {
+        if self.busy() {
+            items.push(label(text("extension-checking-package")));
+            footer = button("pending-close-cancel", Intent::Cancel);
+        } else if let Page::Recovery(recovery) = &self.page {
             items.push(label(text("extension-recovery")));
             items.push(label(text("extension-backup")));
             items.push(label(

@@ -236,3 +236,38 @@ fn extension_inventory_grants_clipboard_export_separately_from_selection_and_fil
     run(&["enable", id], false);
     run(&["enable", id, "--allow-copy"], true);
 }
+
+#[test]
+fn extension_inventory_rejects_bad_code_before_replacing_an_active_revision() {
+    use serde_json::{json, Value};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let file = root.join("tool.json");
+    let source = include_str!("../../../docs/extensions/examples/wasm-scale.json");
+    std::fs::write(&file, source).unwrap();
+    let install = [
+        "install",
+        "tool.json",
+        "--allow-edit",
+        "--allow-selection",
+        "--allow-compute",
+    ];
+    run_at(root, &install, true);
+    let before = run_at(root, &["list"], true);
+    let mut package: Value = serde_json::from_str(source).unwrap();
+    package["revision"] = 2.into();
+    let mut extra = package["commands"][0].clone();
+    extra["id"] = "second".into();
+    extra["steps"][0]["wasm"]["abi"] = json!({"batch_v1":{"reads":["scale"]}});
+    package["commands"].as_array_mut().unwrap().push(extra);
+    std::fs::write(&file, package.to_string()).unwrap();
+    run_at(root, &["check", "tool.json"], false);
+    run_at(root, &install, false);
+    assert_eq!(before, run_at(root, &["list"], true));
+    package["commands"].as_array_mut().unwrap().pop();
+    package["commands"][0]["steps"][0]["wasm"]["module"] = json!(b"\0asm\x01\0\0\0".to_vec());
+    std::fs::write(&file, package.to_string()).unwrap();
+    run_at(root, &["check", "tool.json"], false);
+    run_at(root, &install, false);
+    assert_eq!(before, run_at(root, &["list"], true));
+}
