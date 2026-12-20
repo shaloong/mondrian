@@ -346,39 +346,39 @@ impl Session {
             }
             anyhow::bail!("Web panel deadline");
         }
-        if let Some((Pending::Click(sender), _)) = &mut self.pending {
-            if !interactive || view.presented.is_none() || self.shown.as_ref() != Some(&doc) {
-                *sender = None;
-            }
+        if let Some((Pending::Click(sender), _)) = &mut self.pending
+            && (!interactive || view.presented.is_none() || self.shown.as_ref() != Some(&doc))
+        {
+            *sender = None;
         }
-        if let Some(worker) = &self.worker {
-            if let Some(transport::Reply { data: bytes, buttons }) = worker.poll()? {
-                let (pending, _) =
-                    self.pending.take().ok_or_else(|| anyhow::anyhow!("unsolicited Web reply"))?;
-                match pending {
-                    Pending::Render(rendered) if rendered == doc => {
-                        self.frame = Some(Frame {
-                            key: view.key.clone(),
-                            serial: Uuid::new_v4(),
-                            size: doc.size,
-                            pixels: bytes,
-                            buttons,
-                        });
-                        self.shown = Some(rendered);
-                        poll.repaint = true;
-                    }
-                    Pending::Click(Some(sender))
-                        if sender == view.id && !bytes.is_empty() && interactive =>
-                    {
-                        let command = std::str::from_utf8(&bytes)?;
-                        let action = view
-                            .enabled_buttons(command)
-                            .find_map(|b| b.on_click.clone())
-                            .ok_or_else(|| anyhow::anyhow!("unavailable Web control"))?;
-                        poll.actions.push(action);
-                    }
-                    _ => {}
+        if let Some(worker) = &self.worker
+            && let Some(transport::Reply { data: bytes, buttons }) = worker.poll()?
+        {
+            let (pending, _) =
+                self.pending.take().ok_or_else(|| anyhow::anyhow!("unsolicited Web reply"))?;
+            match pending {
+                Pending::Render(rendered) if rendered == doc => {
+                    self.frame = Some(Frame {
+                        key: view.key.clone(),
+                        serial: Uuid::new_v4(),
+                        size: doc.size,
+                        pixels: bytes,
+                        buttons,
+                    });
+                    self.shown = Some(rendered);
+                    poll.repaint = true;
                 }
+                Pending::Click(Some(sender))
+                    if sender == view.id && !bytes.is_empty() && interactive =>
+                {
+                    let command = std::str::from_utf8(&bytes)?;
+                    let action = view
+                        .enabled_buttons(command)
+                        .find_map(|b| b.on_click.clone())
+                        .ok_or_else(|| anyhow::anyhow!("unavailable Web control"))?;
+                    poll.actions.push(action);
+                }
+                _ => {}
             }
         }
         if self.pending.is_none() && self.shown.as_ref() != Some(&doc) {

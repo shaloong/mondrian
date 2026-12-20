@@ -116,17 +116,13 @@ impl Web {
             }
         }
         let mut rows = Vec::new();
-        if self.reads_selection() {
-            if let Some(selection) = query::rows(state, mondrian_extension_runtime::batch::MAX_ROWS)
-            {
-                for (i, row) in selection.iter().enumerate() {
-                    let values = self
-                        .reads
-                        .iter()
-                        .map(|field| field.display(l, Some(row)))
-                        .collect::<Vec<_>>();
-                    rows.push(format!("{}. {}", i + 1, values.join(" · ")));
-                }
+        if self.reads_selection()
+            && let Some(selection) = query::rows(state, mondrian_extension_runtime::batch::MAX_ROWS)
+        {
+            for (i, row) in selection.iter().enumerate() {
+                let values =
+                    self.reads.iter().map(|field| field.display(l, Some(row))).collect::<Vec<_>>();
+                rows.push(format!("{}. {}", i + 1, values.join(" · ")));
             }
         }
         super::Projection {

@@ -186,12 +186,11 @@ impl Supervisors {
         let (interrupt, closed) = mpsc::sync_channel(1);
         let task = thread::Builder::new().name("panel-supervisor".into()).spawn(move || {
             let result = supervise(jobs, &responses, closed);
-            if let Err(error) = result {
-                if let Err(mpsc::TrySendError::Disconnected(Err(error))) =
+            if let Err(error) = result
+                && let Err(mpsc::TrySendError::Disconnected(Err(error))) =
                     responses.try_send(Err(error))
-                {
-                    tracing::warn!(%error, "Web panel shutdown failed");
-                }
+            {
+                tracing::warn!(%error, "Web panel shutdown failed");
             }
         })?;
         self.0.push(task);
