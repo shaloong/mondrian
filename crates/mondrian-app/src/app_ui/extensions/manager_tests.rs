@@ -4,6 +4,21 @@ use mondrian_ui_core::{
     types::{Point, Rect},
     Widget,
 };
+fn assert_only_bundled(snapshot: &Snapshot) {
+    let packaged = &snapshot.bundled.package;
+    let expected = packaged
+        .commands
+        .iter()
+        .map(|command| format!("{}#{}", packaged.id, command.id))
+        .collect::<std::collections::BTreeSet<_>>();
+    assert!(!expected.is_empty());
+    assert_eq!(
+        snapshot.plans.keys().cloned().collect::<std::collections::BTreeSet<_>>(),
+        expected
+    );
+    assert!(snapshot.inventory.packages.iter().all(|i| !i.enabled));
+}
+
 fn backup_path(manager: &Manager) -> PathBuf {
     let Page::Recovery(recovery) = &manager.page else {
         panic!("expected recovery")
@@ -71,7 +86,8 @@ fn invalid_grants_retire_commands_but_io_errors_do_not_offer_reset() {
     m.pick(&input).unwrap();
     m.apply(Intent::Confirm, &NoopPlatformService).unwrap();
     let old = super::super::current().unwrap();
-    assert!(!old.plans.is_empty());
+    assert!(old.plans.contains_key("studio.shots#inset"));
+    assert!(old.plans.contains_key("studio.shots#restore"));
     let mut bad = storage::load(&path).unwrap();
     bad.packages[0].allow_edit = false;
     fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
@@ -79,7 +95,7 @@ fn invalid_grants_retire_commands_but_io_errors_do_not_offer_reset() {
     assert!(matches!(m.page, Page::Recovery(_)));
     let next = super::super::current().unwrap();
     assert_ne!(old.token, next.token);
-    assert!(next.plans.is_empty());
+    assert_only_bundled(&next);
     assert!(Manager::from_path(dir.path().to_owned(), AppUiLocale::EnUs).is_err());
     super::super::ACTIVE.with(|slot| slot.take());
 }
@@ -207,7 +223,8 @@ fn permission_review_is_scoped_cancelable_and_retires_old_requests() {
     }
     let inactive = super::super::current().unwrap();
     assert_ne!(original.token, inactive.token);
-    assert!(inactive.plans.is_empty());
+    assert!(original.plans.contains_key("studio.scale#reduce"));
+    assert_only_bundled(&inactive);
     send(&mut manager, Intent::Enable(name.clone(), true));
     send(&mut manager, Intent::Cancel);
     assert!(!storage::load(&path).unwrap().find(&name).unwrap().enabled);
