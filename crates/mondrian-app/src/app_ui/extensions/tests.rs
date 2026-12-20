@@ -311,7 +311,7 @@ fn local_recipes_inherit_conditions_and_cannot_hide_edits_or_cycles() {
     });
     install(&path, &package.to_string(), &[]).unwrap();
     let snapshot = snapshot(&path);
-    let plan = &snapshot.plans["studio.recipes#review"];
+    let plan = snapshot.plans.get("studio.recipes#review").unwrap();
     assert!(plan.selection);
     assert!(
         matches!(plan.operations.as_slice(),[Operation::Builtin(a),Operation::Builtin(b),Operation::Seek(1)] if a.id == "workspace.color" && b.id == "panel.viewer")

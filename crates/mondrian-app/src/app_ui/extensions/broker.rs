@@ -258,10 +258,10 @@ pub(in crate::app_ui) struct Request {
     abi: Abi,
 }
 
-fn authorized<'a>(snapshot: &'a Snapshot, call: &Invocation) -> Result<&'a [Write]> {
+fn authorized<'a>(snapshot: &'a Snapshot, call: &Invocation) -> Result<&'a super::plan::Plan> {
     let (owner, _) = call.key.split_once('#').context("unknown extension")?;
     let item = snapshot.active_package(owner).context("inactive extension")?;
-    let plan = snapshot.plans.get(&call.key).context("unknown command")?;
+    let plan = snapshot.plans.resolve(&call.key)?.context("unknown command")?;
     let writes = &plan.writes;
     ensure!(
         item.has(Permission::Edit) && !writes.is_empty(),
@@ -284,7 +284,7 @@ fn authorized<'a>(snapshot: &'a Snapshot, call: &Invocation) -> Result<&'a [Writ
         item.has(Permission::Compute) || plan.module.is_none(),
         "module execution denied"
     );
-    Ok(writes)
+    Ok(plan)
 }
 
 impl Request {
@@ -294,8 +294,9 @@ impl Request {
         dialog: Option<uuid::Uuid>,
     ) -> Result<Self> {
         let snapshot = call.check(state, dialog)?;
-        let writes = authorized(&snapshot, call)?;
-        let abi = &snapshot.plans.get(&call.key).context("unknown command")?.abi;
+        let plan = authorized(&snapshot, call)?;
+        let writes = plan.writes.as_slice();
+        let abi = &plan.abi;
         let target = call.target.as_ref().context("no selection")?;
         let mut selections = Vec::with_capacity(target.clips.len());
         let sequence = state.active_sequence().context("missing sequence")?;
@@ -376,7 +377,7 @@ impl Request {
         proposals: Vec<Proposal>,
     ) -> Result<Action> {
         let snapshot = self.call.check(state, dialog)?;
-        let allowed = authorized(&snapshot, &self.call)?;
+        let allowed = &authorized(&snapshot, &self.call)?.writes;
         let target = self.call.target.context("no selection")?;
         ensure!(
             proposals.len() == target.clips.len(),

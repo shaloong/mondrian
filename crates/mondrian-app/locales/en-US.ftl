@@ -1804,6 +1804,7 @@ extension-working = Calculating clip changes…
 extension-permissions = Permissions
 extension-revoke = Revoke
 extension-revoke-all = Revoke all
+extension-command-missing = Missing permissions by command
 extension-revoked = Not granted
 extension-grant-save = Writes selected shot settings to a new JSON file you choose. This cannot be undone.
 extension-optional = Optional

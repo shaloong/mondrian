@@ -8,7 +8,7 @@ use super::{
 use anyhow::{ensure, Context, Result};
 use std::{ffi::OsString, path::Path};
 
-const USAGE: &str = "expected --extension verify-web | list | check <package.json> | install <package.json> [grants] | enable <id> [grants] | clip-actions <id|default> | rollback <id> [grants] | disable <id> | grant <id> <permission> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata --allow-copy --allow-paste --allow-save";
+const USAGE: &str = "expected --extension verify-web | list | access <id> | check <package.json> | install <package.json> [grants] | enable <id> [grants] | clip-actions <id|default> | rollback <id> [grants] | disable <id> | grant <id> <permission> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata --allow-copy --allow-paste --allow-save";
 
 fn parse_permission(name: Option<&str>) -> Result<Permission> {
     Permission::ALL
@@ -67,6 +67,22 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
     let arg = args.get(1).context(USAGE)?;
     let flags = &args[2..];
     let id = || arg.to_str().map(str::to_owned).context("expected package id");
+    if op == "access" {
+        ensure!(flags.is_empty(), "{USAGE}");
+        let snapshot = Snapshot::compile(current)?;
+        let item = snapshot.inventory.find(&id()?).context("unknown extension")?;
+        let p = &item.package;
+        let blocked: std::collections::BTreeMap<_, _> = snapshot.plans.blocked(p).collect();
+        return Ok(serde_json::json!({
+            "id": p.id,
+            "revision": p.revision,
+            "enabled": item.enabled,
+            "permissions": p.permissions().collect::<Vec<_>>(),
+            "optional_permissions": p.optional_permissions,
+            "granted": p.permissions().filter(|&permission| item.has(permission)).collect::<Vec<_>>(),
+            "blocked_commands": blocked,
+        }).to_string());
+    }
     let change = match op {
         "install" | "check" => Change::Install(Box::new(storage::package(Path::new(arg))?)),
         "clip-actions" if flags.is_empty() => Change::ClipActions(if arg == "default" {

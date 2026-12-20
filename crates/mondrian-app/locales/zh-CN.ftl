@@ -1736,6 +1736,7 @@ extension-working = 正在计算片段更改…
 extension-permissions = 权限
 extension-revoke = 撤销授权
 extension-revoke-all = 撤销全部授权
+extension-command-missing = 各命令缺少的权限
 extension-revoked = 未授权
 extension-grant-save = 会将选中镜头的设置写入你选择的新 JSON 文件。写入无法撤销。
 extension-optional = 可选权限

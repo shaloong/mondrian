@@ -24,7 +24,7 @@ pub(in crate::app_ui::extensions) fn export_settings(
     let item = snapshot.active_package(owner).context("inactive extension")?;
     let output = snapshot
         .plans
-        .get(&call.key)
+        .resolve(&call.key)?
         .and_then(|plan| plan.output.as_ref())
         .context("missing shot output")?;
     ensure!(

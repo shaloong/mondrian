@@ -9,6 +9,10 @@ fn manage(path: &Path, args: &[&str]) -> Result<String> {
 fn permissions_have_trusted_review_and_short_labels() {
     for locale in [AppUiLocale::ZhCn, AppUiLocale::EnUs] {
         let l = review::labels(locale).unwrap();
+        assert_ne!(
+            l.text("extension-command-missing"),
+            "extension-command-missing"
+        );
         for p in Permission::ALL {
             for prefix in ["extension-", "extension-grant-"] {
                 let key = format!("{prefix}{}", p.name());
@@ -74,7 +78,14 @@ fn optional_access_filters_expanded_calls_and_retains_unrelated_dependants() {
     check(false, false);
     let action = |id| current().unwrap().action(&state, format!("studio.optional#{id}"), None);
     let run = |action: &Action| resolve(action, &state, AppUiLocale::EnUs, None);
-    assert!(run(&action("nested")).is_err());
+    let denied = |id: &str, expected: &[Permission]| {
+        let error = run(&action(id)).err().expect("blocked command must fail");
+        assert!(matches!(error.downcast_ref::<AccessError>(),
+            Some(AccessError::Denied { command, missing })
+                if command == &format!("studio.optional#{id}") && missing == expected));
+    };
+    denied("nested", &[Permission::Edit]);
+    denied("adjust", &[Permission::Edit, Permission::Selection]);
     let grant = |permission: &str| manage(&path, &["grant", "studio.optional", permission]);
     let select = || manage(&path, &["clip-actions", "studio.optional"]);
     assert!(select().is_err());
@@ -89,7 +100,12 @@ fn optional_access_filters_expanded_calls_and_retains_unrelated_dependants() {
     assert!(matches!(run(&stale), Ok(Some(Request::Run(_)))));
     manage(&path, &["revoke", "studio.optional", "selection"]).unwrap();
     check(true, false);
-    assert!(run(&stale).is_err() && run(&action("adjust")).is_err());
+    let expired = run(&stale).err().expect("revocation retires old invocation");
+    assert!(matches!(
+        expired.downcast_ref::<AccessError>(),
+        Some(AccessError::Stale)
+    ));
+    denied("adjust", &[Permission::Selection]);
     assert!(storage::load(&path).unwrap().clip_actions.is_none());
     grant("selection").unwrap();
     assert!(storage::load(&path).unwrap().clip_actions.is_none());

@@ -102,6 +102,20 @@ impl Manager {
         if any_saved {
             items.push(button("extension-revoke-all", Intent::Revoke(None)));
         }
+
+        // Use trusted labels and local IDs. External translations cannot
+        // rename a command or a permission on the consent surface.
+        let effective = active.unwrap_or(&self.inventory);
+        let mut blocked = effective.plans.blocked(&item.package).peekable();
+        if blocked.peek().is_some() {
+            items.push(label("extension-command-missing"));
+            for (command, permissions) in blocked {
+                items.push(FlexChild::fixed(Box::new(Label::new(command.to_owned()))));
+                for permission in permissions {
+                    items.push(label(&format!("extension-{}", permission.name())));
+                }
+            }
+        }
     }
 
     pub(super) fn permission_review(

@@ -390,14 +390,37 @@ fn extension_inventory_optional_compute_requires_explicit_consent() {
     );
     let original = run(&["list"], true);
     assert!(original.contains("enabled=true") && original.contains("compute=false"));
+    let access = || -> serde_json::Value {
+        serde_json::from_str(&run(&["access", "studio.scale"], true)).unwrap()
+    };
+    let denied = access();
+    assert_eq!(denied["id"], pkg["id"]);
+    assert_eq!(denied["revision"], pkg["revision"]);
+    let granted = denied["granted"].as_array().unwrap();
+    assert_eq!(granted.len(), 2);
+    for name in ["selection", "edit"] {
+        assert!(granted.contains(&serde_json::json!(name)));
+    }
+    assert_eq!(
+        denied["blocked_commands"],
+        serde_json::json!({"reduce":["compute"]})
+    );
+    run(&["access", "studio.missing"], false);
+    run(&["access", "studio.scale", "--allow-compute"], false);
+    assert_eq!(run(&["list"], true), original);
     run(&["grant", "studio.scale", "language"], false);
     run(&["grant", "studio.scale", "compute"], true);
     assert!(run(&["list"], true).contains("compute=true"));
+    assert_eq!(access()["blocked_commands"], serde_json::json!({}));
     run(&["revoke", "studio.scale", "compute"], true);
+    assert_eq!(access(), denied);
     assert_eq!(run(&["list"], true), original);
     run(&["revoke", "studio.scale", "selection"], true);
     assert!(run(&["list"], true).contains("enabled=false"));
+    assert_eq!(access()["enabled"], false);
+    assert_eq!(access()["blocked_commands"], serde_json::json!({}));
     run(&["enable", "studio.scale", "--allow-selection"], true);
+    assert_eq!(access(), denied);
     assert_eq!(run(&["list"], true), original);
 }
 

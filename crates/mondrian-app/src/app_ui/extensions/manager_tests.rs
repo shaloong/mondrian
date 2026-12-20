@@ -670,6 +670,17 @@ fn open_project_access_expires_before_a_new_session_can_use_it() {
     };
     assert!(snapshot.plans.contains_key(key));
     assert!(snapshot.plans.contains_key(import));
+    let blocked = |s: &Snapshot| {
+        let item = s.active_package(WEB_ID).unwrap();
+        s.plans
+            .blocked(&item.package)
+            .map(|(id, permissions)| (id.to_owned(), permissions.to_vec()))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    assert!(blocked(&snapshot).is_empty());
+    let saved = blocked(&m.inventory);
+    assert_eq!(saved["halve"], [Permission::Selection]);
+    assert_eq!(saved["apply"], [Permission::Metadata]);
     let owner = snapshot.active_package(WEB_ID).unwrap();
     assert!(owner.may_read_selection(&state));
     assert!(!owner.may_read_selection(&reopened));
@@ -684,6 +695,9 @@ fn open_project_access_expires_before_a_new_session_can_use_it() {
     let active = current().unwrap();
     assert!(!active.plans.contains_key(key));
     assert!(active.plans.contains_key(import));
+    let missing = blocked(&active);
+    assert_eq!(missing["halve"], [Permission::Selection]);
+    assert!(!missing.contains_key("apply"));
     let item = active.active_package(WEB_ID).unwrap();
     assert!(!item.has(Permission::Selection));
     assert!(item.temporary(Permission::Metadata));

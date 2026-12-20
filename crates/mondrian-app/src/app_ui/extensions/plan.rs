@@ -10,7 +10,6 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use mondrian_editor_state::Action;
-use std::collections::BTreeMap;
 
 fn edits_project(id: &str) -> bool {
     matches!(
@@ -44,8 +43,6 @@ impl Step {
         }
     }
 }
-
-pub(super) type Plans = BTreeMap<String, Plan>;
 
 use super::broker::{Access, ClipTarget, Field, Write};
 pub(super) enum Operation {

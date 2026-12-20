@@ -1,4 +1,5 @@
 //! UI-thread snapshot of validated declarative extensions. No execution on load.
+mod access;
 mod admission;
 pub(super) use admission::reading_clipboard;
 mod broker;
@@ -46,11 +47,12 @@ use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, collections::BTreeMap, ffi::OsString, rc::Rc, sync::Arc};
 use uuid::Uuid;
 
+use access::{AccessError, Plans};
 pub(super) use dialog::ToolDialog;
 pub use language::Tag;
 pub(super) use manifest::Slot;
 use manifest::{Inventory, Labels};
-use plan::{available, Plans};
+use plan::available;
 
 const NAMESPACE: &str = "mondrian.extension.v1";
 const LABEL_PREFIX: &str = "extension:";
@@ -443,7 +445,7 @@ fn resolve_with_input(
     let call: Invocation = serde_json::from_value(payload.clone())?;
     let snapshot = call.check(state, dialog)?;
     let (owner, id) = call.key.split_once('#').context("invalid contribution")?;
-    let p = &snapshot.active_package(owner).context("inactive package")?.package;
+    let p = &snapshot.active_package(owner).ok_or(AccessError::Inactive)?.package;
     if name == "float" {
         ensure!(
             dialog.is_none() && p.windows.iter().any(|w| w.dock && w.id == id),
@@ -453,7 +455,7 @@ fn resolve_with_input(
             super::floating_tools::float_action(dock::panel_id(owner, id)),
         ])));
     }
-    if let Some(plan) = snapshot.plans.get(&call.key) {
+    if let Some(plan) = snapshot.plans.resolve(&call.key)? {
         return Ok(Some(plan.resolve(state, &call, dialog, locale, input)?));
     }
     ensure!(dialog.is_none(), "nested extension dialog");
@@ -492,7 +494,7 @@ impl Invocation {
     }
 
     fn check(&self, state: &AppState, dialog: Option<Uuid>) -> Result<Rc<Snapshot>> {
-        let snapshot = current().context("inactive workbench")?;
+        let snapshot = current().ok_or(AccessError::Inactive)?;
         ensure!(
             self.same_context(state, &snapshot)
                 && self.dialog == dialog
@@ -501,7 +503,7 @@ impl Invocation {
                     .as_deref()
                     .is_none_or(|expected| selection_stamp(state) == expected)
                 && self.target == plan::target(&snapshot, &self.key, state),
-            "stale extension request"
+            AccessError::Stale
         );
         Ok(snapshot)
     }

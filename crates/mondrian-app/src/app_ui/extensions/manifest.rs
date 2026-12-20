@@ -1,6 +1,6 @@
 //! Bounded workbench declarations, including optional inline Wasm. No paths or raw Actions.
 use super::language::{Language, Tag};
-use super::plan::{Plan, Plans};
+use super::{access::Plans, plan::Plan};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -664,7 +664,7 @@ impl Inventory {
         builtins: &super::Builtins,
         bundled: &Installed,
     ) -> Result<(Labels, Plans)> {
-        let mut plans = Plans::new();
+        let mut plans = Plans::default();
         ensure!(self.packages.len() <= 128, "too many installed packages");
         ensure!(
             self.packages.iter().all(|i| !i.package.id.starts_with("mondrian.")
@@ -698,9 +698,7 @@ impl Inventory {
                         "clip actions require a clip edit without a command prefix"
                     );
                 }
-                if item.enabled && plan.permissions.iter().all(|p| item.has(*p)) {
-                    plans.insert(key, plan);
-                }
+                plans.admit(key, item, plan);
             }
             ensure!(
                 all.insert(&p.id, item).is_none(),
