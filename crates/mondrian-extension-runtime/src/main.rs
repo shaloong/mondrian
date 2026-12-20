@@ -1,6 +1,6 @@
-//! Binary-only scalar transform ABI. The interpreter exists only in this
+//! Binary-only transforms. The interpreter exists only in this
 //! disposable process. No imports or start functions.
-use mondrian_extension_runtime::{MAGIC, MAX_MODULE, MAX_VALUES};
+use mondrian_extension_runtime::{Layout, MAGIC, MAX_MODULE};
 use std::io::{Read, Write};
 use wasmi::{errors::LimiterError, Config, Engine, Linker, Module, ResourceLimiter, Store};
 
@@ -35,29 +35,49 @@ impl ResourceLimiter for GuestLimits {
     }
 }
 
-fn read_frame(input: &mut impl Read) -> Result<(usize, Vec<u8>), Box<dyn std::error::Error>> {
-    let mut header = [0u8; 6];
+enum Job {
+    Scalar(Option<(u8, Vec<u8>)>),
+    BatchV1(Option<Batch>),
+}
+
+struct Batch {
+    rows: u8,
+    reads: u8,
+    writes: u8,
+    values: Vec<u8>,
+}
+
+fn read_frame(input: &mut impl Read) -> Result<Job, Box<dyn std::error::Error>> {
+    let mut header = [0u8; 8];
     input.read_exact(&mut header)?;
-    let (width, count) = (header[4] as usize, header[5] as usize);
-    if &header[..4] != MAGIC
-        || !(1..=MAX_VALUES).contains(&count)
-        || width == 0
-        || !count.is_multiple_of(width)
-    {
-        return Err("invalid frame".into());
+    if &header[..4] != MAGIC {
+        return Err("wrong protocol".into());
     }
-    let mut values = vec![0u8; count * 4];
+    let (layout, rows) = Layout::parse(header[4..].try_into()?).ok_or("invalid shape")?;
+    let mut values = vec![0u8; layout.count(rows).ok_or("invalid frame")? * 4];
     input.read_exact(&mut values)?;
-    Ok((width, values))
+    if !values
+        .chunks_exact(4)
+        .all(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()).is_finite())
+    {
+        return Err("invalid input".into());
+    }
+    Ok(match layout {
+        Layout::Scalar { width } => Job::Scalar(Some((width, values))),
+        Layout::BatchV1 { reads, writes } => {
+            Job::BatchV1(Some(Batch { rows, reads, writes, values }))
+        }
+    })
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use mondrian_extension_runtime::{PROTOCOL_VERSION, WORKER_NAME};
     let mut args = std::env::args_os().skip(1);
     let mut input = std::io::stdin().lock();
-    let frame = match args.next() {
-        None => Some(read_frame(&mut input)?),
-        Some(mode) if mode == "--check-module" && args.next().is_none() => None,
+    let job = match args.next() {
+        None => read_frame(&mut input)?,
+        Some(mode) if mode == "--check-module" && args.next().is_none() => Job::Scalar(None),
+        Some(mode) if mode == "--check-batch-v1" && args.next().is_none() => Job::BatchV1(None),
         Some(mode)
             if mode == "--verify-runtime"
                 && args.next().as_deref() == Some(std::ffi::OsStr::new("--worker"))
@@ -88,23 +108,41 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     store.limiter(|limits| limits);
     store.set_fuel(100_000)?;
     let instance = Linker::new(&engine).instantiate_and_start(&mut store, &module)?;
-    let transform = instance.get_typed_func::<(i32, f32), f32>(&store, "transform")?;
-    // SDK validation follows exactly the same admission path but never calls the guest.
-    let Some((width, mut values)) = frame else {
-        return Ok(());
-    };
-    for (i, bytes) in values.chunks_exact_mut(4).enumerate() {
-        let n = f32::from_le_bytes((&*bytes).try_into()?);
-        if !n.is_finite() {
-            return Err("invalid input".into());
+    // Admission checks type the exports but never invoke guest code.
+    match job {
+        Job::Scalar(frame) => {
+            let transform = instance.get_typed_func::<(i32, f32), f32>(&store, "transform")?;
+            let Some((width, mut values)) = frame else {
+                return Ok(());
+            };
+            for (i, bytes) in values.chunks_exact_mut(4).enumerate() {
+                let n = f32::from_le_bytes((&*bytes).try_into()?);
+                let out = transform.call(&mut store, ((i % width as usize) as i32, n))?;
+                if !out.is_finite() {
+                    return Err("invalid output".into());
+                }
+                bytes.copy_from_slice(&out.to_le_bytes());
+            }
+            std::io::stdout().lock().write_all(&values)?;
         }
-        let out = transform.call(&mut store, ((i % width) as i32, n))?;
-        if !out.is_finite() {
-            return Err("invalid output".into());
+        Job::BatchV1(frame) => {
+            let memory = instance.get_memory(&store, "memory").ok_or("missing guest memory")?;
+            let buffer = instance.get_typed_func::<(), i32>(&store, "buffer_v1")?;
+            let propose = instance.get_typed_func::<(i32, i32, i32), i32>(&store, "propose_v1")?;
+            let Some(Batch { rows, reads, writes, mut values }) = frame else {
+                return Ok(());
+            };
+            // Guest offsets are untrusted. Wasmi checks both transfers against
+            // the current memory. Never retain a borrowed slice across guest code.
+            let offset = usize::try_from(buffer.call(&mut store, ())?)?;
+            memory.write(&mut store, offset, &values)?;
+            if propose.call(&mut store, (rows.into(), reads.into(), writes.into()))? != 0 {
+                return Err("batch rejected".into());
+            }
+            memory.read(&store, offset, &mut values)?;
+            std::io::stdout().lock().write_all(&values)?;
         }
-        bytes.copy_from_slice(&out.to_le_bytes());
     }
-    std::io::stdout().lock().write_all(&values)?;
     Ok(())
 }
 

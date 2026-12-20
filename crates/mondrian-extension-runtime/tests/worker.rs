@@ -98,3 +98,35 @@ fn worker_checks_admission_without_executing_the_guest() {
     assert!(!check(b"\0asm\x01\0\0\0")); // no transform export
     assert!(!check(b"\0asm\x01\0\0\0\x02\x08\x01\x01x\x01y\x03\x7f\0"));
 }
+
+#[test]
+fn worker_is_bounded_by_batch_layout_and_declared_fields() {
+    use mondrian_extension_runtime::{batch, run, Layout};
+    let layout = Layout::BatchV1 { reads: batch::SCALE, writes: batch::OPACITY };
+    for bad in [
+        [0, 1, 1, 1],
+        [1, 0, 1, 1],
+        [1, 1, 0, 1],
+        [1, 1, 1, 0],
+        [1, 1, 1, 128],
+        [2, 1, 1, 1],
+    ] {
+        assert!(Layout::parse(bad).is_none());
+    }
+    assert!(layout.count(batch::MAX_ROWS as u8 + 1).is_none());
+    let scalar = program(&[], &[0x20, 1]);
+    let invoke = |values: &[f32]| {
+        run(
+            Path::new(WORKER),
+            &scalar,
+            layout,
+            values,
+            &AtomicBool::new(false),
+        )
+    };
+    let mut row = batch::Clip { scale: Some([0.5, 1.]), ..Default::default() }.pack();
+    assert!(matches!(invoke(&row), Err(Failure::Rejected)));
+    assert!(matches!(invoke(&row[1..]), Err(Failure::InvalidInput)));
+    row[0] = 1.;
+    assert!(matches!(invoke(&row), Err(Failure::InvalidInput)));
+}

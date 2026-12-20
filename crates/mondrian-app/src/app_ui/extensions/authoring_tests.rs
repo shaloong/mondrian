@@ -474,9 +474,24 @@ fn package_computes_off_thread_then_requires_host_review() {
 #[test]
 #[ignore = "requires Rust wasm32v1-none, Python, the editor and the extension worker"]
 fn rust_sdk_builds_a_reviewable_multi_field_tool() {
+    let package = build_guest("rust-inset", "studio.inset");
+    verify_guest_review(&package, "studio.inset#inset", 0.8);
+}
+
+#[test]
+#[ignore = "requires Rust wasm32v1-none, Python, the editor and the extension worker"]
+fn rust_batch_v1_matches_the_first_clip_in_one_review() {
+    let package = build_guest("rust-match", "studio.match");
+    verify_guest_batch(&package, "studio.match#match", |before| {
+        assert_ne!(before[0].0, before[1].0);
+        before.map(|(_, _, opacity)| (before[0].0, before[0].1, opacity))
+    });
+}
+
+fn build_guest(example: &str, id: &str) -> String {
     let dir = tempfile::tempdir().unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let output = dir.path().join("rust inset.json");
+    let output = dir.path().join("rust package.json");
     let editor = crate::app::extension_worker_path()
         .unwrap()
         .with_file_name(format!("mondrian{}", std::env::consts::EXE_SUFFIX));
@@ -487,7 +502,7 @@ fn rust_sdk_builds_a_reviewable_multi_field_tool() {
     .env("APPDATA", dir.path())
     .arg("-B")
     .arg("sdk/extensions/build.py")
-    .arg("docs/extensions/examples/rust-inset/template.json")
+    .arg(format!("docs/extensions/examples/{example}/template.json"))
     .arg(&output)
     .arg("--editor")
     .arg(editor)
@@ -499,13 +514,20 @@ fn rust_sdk_builds_a_reviewable_multi_field_tool() {
         String::from_utf8_lossy(&build.stderr)
     );
     let report: Value = serde_json::from_slice(&build.stdout).unwrap();
-    assert_eq!(report["id"], "studio.inset");
+    assert_eq!(report["id"], id);
     assert!(!dir.path().join("mondrian/workbench-extensions.json").exists());
-    let package = std::fs::read_to_string(&output).unwrap();
-    verify_guest_review(&package, "studio.inset#inset", 0.8);
+    std::fs::read_to_string(output).unwrap()
 }
 
 fn verify_guest_review(package: &str, key: &str, opacity_factor: f32) {
+    verify_guest_batch(package, key, |before| {
+        before.map(|(x, y, opacity)| (x * 0.5, y * 0.5, opacity * opacity_factor))
+    });
+}
+
+type ClipValues = [(f32, f32, f32); 2];
+
+fn verify_guest_batch(package: &str, key: &str, expected: impl FnOnce(ClipValues) -> ClipValues) {
     use crate::app::ui_actions::app_shell_close_modal_action;
     use std::time::{Duration, Instant};
     let _guard = crate::app_ui::test_utils::theme_test_guard();
@@ -564,10 +586,7 @@ fn verify_guest_review(package: &str, key: &str, opacity_factor: f32) {
     assert_eq!(read(&host), before);
     let approval = host.root().extension_preview_action().expect("expected host review");
     run(&mut host, approval.clone());
-    assert_eq!(
-        read(&host),
-        before.map(|(x, y, opacity)| (x * 0.5, y * 0.5, opacity * opacity_factor))
-    );
+    assert_eq!(read(&host), expected(before));
     run(&mut host, approval);
     run(&mut host, Action::Undo);
     assert_eq!(read(&host), before);
@@ -617,3 +636,48 @@ mod metadata;
 
 #[path = "fault_tests.rs"]
 mod faults;
+
+#[test]
+fn batch_read_scope_is_independent_of_write_scope() {
+    use mondrian_extension_runtime::{batch, Layout};
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let mut package: Value = serde_json::from_str(MODULE).unwrap();
+    for reads in [json!([]), json!(["scale", "scale"]), json!(["path"])] {
+        package["commands"][0]["steps"][0]["wasm"]["abi"] = json!({"batch_v1":{"reads":reads}});
+        assert!(install(&path, &package.to_string(), COMPUTE_GRANTS).is_err());
+    }
+    package["commands"][0]["steps"][0]["wasm"]["abi"] = json!({"batch_v1":{"reads":["opacity"]}});
+    install(&path, &package.to_string(), COMPUTE_GRANTS).unwrap();
+    assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
+    let (state, targets) = two_clips();
+    let Action::Custom { payload, .. } =
+        current().unwrap().action(&state, "studio.scale#reduce".into(), None)
+    else {
+        panic!()
+    };
+    let call: Invocation = serde_json::from_value(payload).unwrap();
+    let request = broker::Request::begin(&call, &state, None).unwrap();
+    let (layout, values) = request.components().unwrap();
+    assert_eq!(
+        layout,
+        Layout::BatchV1 { reads: batch::OPACITY, writes: batch::SCALE }
+    );
+    assert_eq!(values.len(), targets.len() * batch::WIDTH);
+    for (row, target) in values.chunks_exact(batch::WIDTH).zip(targets) {
+        let clip = state.active_sequence().unwrap().find_clip(target.clip_id).unwrap();
+        let opacity = clip.transform.evaluate_opacity(mondrian_core::TimelineTime::ZERO);
+        assert_eq!(
+            row,
+            batch::Clip { opacity: Some(opacity), ..Default::default() }.pack()
+        );
+    }
+    let mut reply = batch::Clip { scale: Some([1., 1.]), ..Default::default() }
+        .pack()
+        .repeat(targets.len());
+    assert!(request.decode_components(reply.clone()).is_ok());
+    *reply.last_mut().unwrap() = 0.5;
+    assert!(request.decode_components(reply).is_err());
+    ACTIVE.with(|slot| slot.take());
+}

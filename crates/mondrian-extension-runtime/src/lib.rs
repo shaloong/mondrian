@@ -9,10 +9,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod batch;
+
 pub const MAX_VALUES: usize = 64;
 pub const MAX_MODULE: usize = 16 * 1024;
 pub const WORKER_NAME: &str = "mondrian-extension-worker";
-pub const MAGIC: &[u8; 4] = b"MXW1";
+pub const MAGIC: &[u8; 4] = b"MXW2";
 pub const PROTOCOL_VERSION: u32 = (MAGIC[3] - b'0') as u32;
 
 #[derive(Debug)]
@@ -32,8 +34,63 @@ impl From<io::Error> for Failure {
     }
 }
 
-/// The guest sees a component index within a row and a scalar. No IDs, paths,
-/// host imports or IPC handles are made available to the guest.
+/// The header carries shape only. A guest cannot name a project, object or grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    Scalar { width: u8 },
+    BatchV1 { reads: u8, writes: u8 },
+}
+
+impl Layout {
+    fn width(self) -> usize {
+        match self {
+            Self::Scalar { width } => width as usize,
+            Self::BatchV1 { .. } => batch::WIDTH,
+        }
+    }
+
+    pub fn count(self, rows: u8) -> Option<usize> {
+        let count = self.width() * usize::from(rows);
+        match self {
+            Self::Scalar { .. } => (1..=MAX_VALUES).contains(&count).then_some(count),
+            Self::BatchV1 { reads, writes } => ((1..=batch::MAX_ROWS).contains(&usize::from(rows))
+                && reads != 0
+                && writes != 0
+                && (reads | writes) & !batch::ALL == 0)
+                .then_some(count),
+        }
+    }
+
+    fn header(self, rows: u8) -> [u8; 4] {
+        match self {
+            Self::Scalar { width } => [0, rows, width, 0],
+            Self::BatchV1 { reads, writes } => [1, rows, reads, writes],
+        }
+    }
+
+    pub fn parse([mode, rows, a, b]: [u8; 4]) -> Option<(Self, u8)> {
+        let layout = match (mode, b) {
+            (0, 0) => Self::Scalar { width: a },
+            (1, _) => Self::BatchV1 { reads: a, writes: b },
+            _ => return None,
+        };
+        layout.count(rows)?;
+        Some((layout, rows))
+    }
+
+    fn valid(self, values: &[f32], output: bool) -> bool {
+        let Self::BatchV1 { reads, writes } = self else {
+            return values.iter().all(|n| n.is_finite());
+        };
+        let mask = if output { writes } else { reads };
+        values
+            .as_chunks::<{ batch::WIDTH }>()
+            .0
+            .iter()
+            .all(|row| batch::Clip::checked(*row, mask).is_some())
+    }
+}
+
 pub fn evaluate(
     worker: &Path,
     module: &[u8],
@@ -41,17 +98,36 @@ pub fn evaluate(
     values: &[f32],
     cancel: &AtomicBool,
 ) -> Result<Vec<f32>, Failure> {
+    run(worker, module, Layout::Scalar { width }, values, cancel)
+}
+
+pub fn run(
+    worker: &Path,
+    module: &[u8],
+    layout: Layout,
+    values: &[f32],
+    cancel: &AtomicBool,
+) -> Result<Vec<f32>, Failure> {
+    let rows = values
+        .len()
+        .checked_div(layout.width())
+        .and_then(|n| u8::try_from(n).ok())
+        .ok_or(Failure::InvalidInput)?;
     if !worker.is_absolute()
         || !module.starts_with(b"\0asm")
         || module.len() > MAX_MODULE
-        || width == 0
-        || values.is_empty()
-        || values.len() > MAX_VALUES
-        || !values.len().is_multiple_of(width as usize)
-        || !values.iter().all(|n| n.is_finite())
+        || layout.count(rows) != Some(values.len())
+        || !layout.valid(values, false)
     {
         return Err(Failure::InvalidInput);
     }
+    let mut frame = Vec::with_capacity(8 + values.len() * 4 + module.len());
+    frame.extend_from_slice(MAGIC);
+    frame.extend(layout.header(rows));
+    for n in values {
+        frame.extend(n.to_le_bytes());
+    }
+    frame.extend_from_slice(module);
     if cancel.load(Ordering::Acquire) {
         return Err(Failure::Cancelled);
     }
@@ -72,17 +148,9 @@ pub fn evaluate(
     // A worker stuck before reading stdin must still be killable. The response
     // fits in a pipe. Only this trusted worker can write it, never guest code.
     thread::scope(|scope| {
-        let send = thread::Builder::new().name("extension-input".into()).spawn_scoped(
-            scope,
-            move || -> io::Result<()> {
-                input.write_all(MAGIC)?;
-                input.write_all(&[width, values.len() as u8])?;
-                for n in values {
-                    input.write_all(&n.to_le_bytes())?;
-                }
-                input.write_all(module)
-            },
-        );
+        let send = thread::Builder::new()
+            .name("extension-input".into())
+            .spawn_scoped(scope, move || -> io::Result<()> { input.write_all(&frame) });
         let wait = || -> Result<(), Failure> {
             loop {
                 if cancel.load(Ordering::Acquire) {
@@ -125,11 +193,9 @@ pub fn evaluate(
     if reply.len() != values.len() * 4 {
         return Err(Failure::BadReply);
     }
-    reply
+    let values = reply
         .chunks_exact(4)
-        .map(|chunk| {
-            let value = f32::from_le_bytes(chunk.try_into().unwrap());
-            value.is_finite().then_some(value).ok_or(Failure::BadReply)
-        })
-        .collect()
+        .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+        .collect::<Vec<_>>();
+    layout.valid(&values, true).then_some(values).ok_or(Failure::BadReply)
 }

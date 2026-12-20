@@ -48,9 +48,21 @@ pub(super) enum Step {
 #[serde(deny_unknown_fields)]
 pub(super) struct Transform {
     #[serde(default)]
+    pub abi: Abi,
+    #[serde(default)]
     pub input: Input,
     pub fields: Vec<super::broker::Field>,
     pub module: Vec<u8>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Abi {
+    #[default]
+    Scalar,
+    BatchV1 {
+        reads: Vec<super::broker::Field>,
+    },
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

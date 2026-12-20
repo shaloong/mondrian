@@ -1,6 +1,9 @@
 //! Guest data ends at Selection and Proposal. Only the host owns object IDs,
 //! parameter addresses, grants and the single-use request binding.
-use super::{AppState, Invocation, Snapshot};
+use super::{manifest::Abi, AppState, Invocation, Snapshot};
+use mondrian_extension_runtime::Layout;
+#[path = "batch.rs"]
+mod batch;
 use crate::app::{
     product_action::{ClipWriteParameterValuesPayload, ParameterValueWrite},
     ui_actions::clip_write_parameter_values_action,
@@ -208,6 +211,7 @@ pub(super) struct Request {
     call: Invocation,
     pub(super) selections: Vec<Selection>,
     writes: Vec<Write>,
+    abi: Abi,
 }
 
 fn authorized<'a>(snapshot: &'a Snapshot, call: &Invocation) -> Result<&'a [Write]> {
@@ -243,17 +247,29 @@ impl Request {
     ) -> Result<Self> {
         let snapshot = call.check(state, dialog)?;
         let writes = authorized(&snapshot, call)?;
+        let abi = &snapshot.plans.get(&call.key).context("unknown command")?.abi;
         let target = call.target.as_ref().context("no selection")?;
         let mut selections = Vec::with_capacity(target.clips.len());
         for &id in &target.clips {
             let mut values = Vec::new();
-            for write in writes {
-                if let Write::Adjust(_) | Write::Compute(_) = write {
-                    values.push(
-                        target
-                            .sample_clip(state, id, write.field())
-                            .context("invalid input value")?,
-                    );
+            let mut sample = |field| -> Result<()> {
+                values.push(target.sample_clip(state, id, field).context("invalid input value")?);
+                Ok(())
+            };
+            match abi {
+                Abi::Scalar => {
+                    for write in writes {
+                        if let Write::Adjust(_) | Write::Compute(_) = write {
+                            sample(write.field())?;
+                        }
+                    }
+                }
+                Abi::BatchV1 { reads } => {
+                    if writes.iter().all(|w| matches!(w, Write::Compute(_))) {
+                        for field in reads {
+                            sample(*field)?;
+                        }
+                    }
                 }
             }
             selections.push(Selection { api: 1, values });
@@ -262,6 +278,7 @@ impl Request {
             call: call.clone(),
             selections,
             writes: writes.to_vec(),
+            abi: abi.clone(),
         })
     }
 
@@ -420,12 +437,13 @@ impl Request {
             "expected one row per selected clip"
         );
         for row in &rows {
+            let fields = row.iter().map(|v| v.field());
+            let matches = match &self.abi {
+                Abi::BatchV1 { reads } => fields.eq(reads.iter().copied()),
+                Abi::Scalar => fields.eq(self.writes.iter().map(|w| w.field())),
+            };
             ensure!(
-                row.len() == self.writes.len()
-                    && row
-                        .iter()
-                        .zip(&self.writes)
-                        .all(|(value, rule)| value.valid() && value.field() == rule.field()),
+                matches && row.iter().all(|v| v.valid()),
                 "invalid metadata or unexpected field order"
             );
         }
@@ -437,7 +455,10 @@ impl Request {
 
     // Flatten just the declared components. Neither parameter addresses nor
     // the shape of the remainder of the project are visible to the child.
-    pub(super) fn components(&self) -> Result<(u8, Vec<f32>)> {
+    pub(super) fn components(&self) -> Result<(Layout, Vec<f32>)> {
+        if let Abi::BatchV1 { reads } = &self.abi {
+            return batch::encode(self, reads);
+        }
         ensure!(
             self.writes.iter().all(|w| w.external()),
             "not a compute plan"
@@ -459,10 +480,18 @@ impl Request {
                 && values.len() <= mondrian_extension_runtime::MAX_VALUES,
             "invalid component count"
         );
-        Ok((u8::try_from(values.len() / self.selections.len())?, values))
+        Ok((
+            Layout::Scalar {
+                width: u8::try_from(values.len() / self.selections.len())?,
+            },
+            values,
+        ))
     }
 
     pub(super) fn decode_components(&self, values: Vec<f32>) -> Result<Vec<Proposal>> {
+        if let Abi::BatchV1 { .. } = &self.abi {
+            return batch::decode(self, &values);
+        }
         let mut values = values.into_iter();
         let mut replies = Vec::with_capacity(self.selections.len());
         for selection in &self.selections {

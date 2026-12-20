@@ -45,6 +45,7 @@ pub(super) struct Plan {
     pub operations: Vec<Operation>,
     pub(super) writes: Vec<Write>,
     pub(super) module: Option<std::sync::Arc<[u8]>>,
+    pub(super) abi: super::manifest::Abi,
     multiple: bool,
     preview: bool,
     pub sequence: bool,
@@ -158,6 +159,17 @@ impl Plan {
                         "expected a bounded binary Wasm module"
                     );
                     self.external(&wasm.fields, wasm.input)?;
+                    if let super::manifest::Abi::BatchV1 { reads } = &wasm.abi {
+                        ensure!(
+                            !reads.is_empty()
+                                && reads
+                                    .iter()
+                                    .enumerate()
+                                    .all(|(i, field)| !reads[..i].contains(field)),
+                            "batch input fields must be nonempty and unique"
+                        );
+                    }
+                    self.abi = wasm.abi.clone();
                     self.module = Some(wasm.module.as_slice().into());
                 }
                 Step::Set { set } | Step::Adjust { adjust: set } => {

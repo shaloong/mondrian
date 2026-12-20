@@ -101,7 +101,7 @@ def measure_worker(binary):
     for rows in (2, 32):
         values = range(1, 2 * rows + 1)
         fmt = f"<{len(values)}f"
-        frame = (b"MXW1" + bytes([2, len(values)]) + pack(fmt, *values)
+        frame = (b"MXW2" + bytes([0, rows, 2, 0]) + pack(fmt, *values)
                  + bytes(transform["module"]))
         expected = pack(fmt, *(n / 2 for n in values))
         timings = []

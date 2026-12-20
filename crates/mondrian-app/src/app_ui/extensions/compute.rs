@@ -4,7 +4,7 @@ use super::fault::Code;
 use super::{broker, Action, AppState, AppUiLocale, Preview, ReviewSurface, Uuid};
 use crate::app::ui_actions::app_shell_close_modal_action;
 use anyhow::{ensure, Context, Result};
-use mondrian_extension_runtime::{evaluate, Failure};
+use mondrian_extension_runtime::{run, Failure};
 use mondrian_platform::{FileDialogOutcome, FileFilter, PlatformService};
 use mondrian_ui_widgets::{Button, FlexChild, Label};
 use std::{
@@ -67,7 +67,7 @@ impl Task {
 
     fn compute(&self, stop: Arc<AtomicBool>) -> Result<Stage> {
         let module = self.module.clone().context("missing transform")?;
-        let (width, values) = self.request.components()?;
+        let (layout, values) = self.request.components()?;
         let worker = crate::app::extension_worker_path()?;
         ensure!(
             worker.is_file(),
@@ -75,7 +75,7 @@ impl Task {
         );
         let handle = thread::Builder::new()
             .name("extension-transform".into())
-            .spawn(move || evaluate(&worker, &module, width, &values, &stop))?;
+            .spawn(move || run(&worker, &module, layout, &values, &stop))?;
         Ok(Stage::Computing(handle))
     }
 

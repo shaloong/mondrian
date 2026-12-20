@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -72,11 +73,36 @@ class PackageBuild(unittest.TestCase):
             {"fields": ["scale"], "source": "../outside.rs"},
             {"fields": ["scale"], "module": valid, "source": "guest.rs"},
             {"fields": ["unknown"], "module": valid},
+            {"fields": ["scale"], "module": valid, "abi": {"batch_v1": {"reads": ["scale"]}}},
         ):
             step["wasm"] = invalid
             self.input.write_text(json.dumps(self.package), encoding="utf-8")
             self.build(False)
             self.assertFalse(self.output.exists())
+
+
+    def test_batch_distinct_fields_and_maximum_rows(self):
+        step = self.package["commands"][0]["steps"][0]
+        step["wasm"] = {"fields": ["opacity"], "source": "batch.rs",
+                        "abi": {"batch_v1": {"reads": ["scale"]}}}
+        self.input.with_name("batch.rs").write_text(
+            "use super::Clip; pub fn propose(input: &[Clip], out: &mut [Clip]) {"
+            "for (row, source) in out.iter_mut().zip(input.iter().rev()) {"
+            "row.opacity = Some(source.scale.unwrap()[0]); }}", encoding="utf-8")
+        self.input.write_text(json.dumps(self.package), encoding="utf-8")
+        self.build(True)
+        package = json.loads(self.output.read_text(encoding="utf-8"))
+        module = bytes(package["commands"][0]["steps"][0]["wasm"]["module"])
+        rows = 32
+        scales = [(i + 1) / rows for i in range(rows)]
+        header = b"MXW2" + bytes([1, rows, 2, 16])
+        values = b"".join(struct.pack("<8f", 0, 0, scale, 1, 0, 0, 0, 0) for scale in scales)
+        worker = self.editor.with_name("mondrian-extension-worker" + self.editor.suffix)
+        result = subprocess.run([worker], input=header + values + module, capture_output=True,
+                                timeout=10, check=True, env=self.environment)
+        expected = b"".join(struct.pack("<8f", 0, 0, 0, 0, 0, 0, 0, scale)
+                            for scale in reversed(scales))
+        self.assertEqual(result.stdout, expected)
 
 
 if __name__ == "__main__":
