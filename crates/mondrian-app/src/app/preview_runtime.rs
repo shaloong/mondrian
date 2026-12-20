@@ -705,7 +705,13 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             }
         };
         if ready {
-            return if preserve_current_output {
+            // Working pixels still need GPU execution. Only the exact next
+            // display raster can discharge preroll without an Adapter lease.
+            return if target == PreviewCpuOutputTarget::Raster
+                && snapshot.transport().is_successor_preparation()
+            {
+                PreviewGpuFrameState::PreparedRaster(intent)
+            } else if preserve_current_output {
                 PreviewGpuFrameState::Prepared
             } else {
                 PreviewGpuFrameState::Loading

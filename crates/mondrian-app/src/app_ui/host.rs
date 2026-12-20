@@ -1275,6 +1275,24 @@ impl AppUiHost {
         if !self.preview_service.prepared_successor_is_presentable(intent, matches_artifact) {
             return false;
         }
+        self.observe_ready_viewer_preroll()
+    }
+
+    // Consume only on the same owner turn as the Frame Store hit. The
+    // current picture still goes through normal ticketed presentation.
+    pub(crate) fn observe_prepared_raster_preroll(
+        &self,
+        intent: crate::app::preview_execution::PreviewPlaybackIntent,
+    ) -> bool {
+        if !self.app_state.borrow().is_playback_priming()
+            || self.viewer_gpu_successor_intent() != Some(intent)
+        {
+            return false;
+        }
+        self.observe_ready_viewer_preroll()
+    }
+
+    fn observe_ready_viewer_preroll(&self) -> bool {
         observe_playback_video_preroll_with_successor(
             &mut self.app_state.borrow_mut(),
             self.preview_service.as_ref(),

@@ -566,7 +566,9 @@ fn present_headless_preview_candidate_inner(
                 completed_presentation,
             })
         }
-        PreviewGpuFrameState::Prepared => Ok(HeadlessPreviewCandidate::Loading),
+        PreviewGpuFrameState::Prepared | PreviewGpuFrameState::PreparedRaster(_) => {
+            Ok(HeadlessPreviewCandidate::Loading)
+        }
         PreviewGpuFrameState::Transparent(candidate) => {
             let presentation = state.finalize_frame_presentation(
                 candidate.presentation_ticket(),
@@ -671,7 +673,10 @@ pub(crate) fn prepare_headless_preview_successor(
         .unwrap_or_else(|| preview.gpu_preview_frame(request));
     let candidate_elapsed = successor_started.elapsed();
     match candidate {
-        PreviewGpuFrameState::Prepared => {
+        PreviewGpuFrameState::PreparedRaster(intent) if intent != playback_intent => {
+            anyhow::bail!("mismatched raster successor")
+        }
+        PreviewGpuFrameState::Prepared | PreviewGpuFrameState::PreparedRaster(_) => {
             if publish_preroll_readiness {
                 observe_playback_video_preroll_with_successor(
                     state,
@@ -829,6 +834,7 @@ fn maintain_headless_preview_lookahead(
                     cold_activation_prepared = true;
                 }
                 PreviewGpuFrameState::Prepared
+                | PreviewGpuFrameState::PreparedRaster(_)
                 | PreviewGpuFrameState::Current(_)
                 | PreviewGpuFrameState::Transparent(_) => {
                     cold_activation_prepared = true;
@@ -873,6 +879,7 @@ fn maintain_headless_preview_lookahead(
             }
             PreviewGpuFrameState::Loading | PreviewGpuFrameState::Unavailable(_) => {}
             PreviewGpuFrameState::Prepared
+            | PreviewGpuFrameState::PreparedRaster(_)
             | PreviewGpuFrameState::Current(_)
             | PreviewGpuFrameState::Transparent(_) => {
                 unreachable!("semantically prepared Headless lookahead was handled before staging")
@@ -891,6 +898,7 @@ fn headless_lookahead_candidate_is_semantically_prepared(candidate: &PreviewGpuF
     matches!(
         candidate,
         PreviewGpuFrameState::Prepared
+            | PreviewGpuFrameState::PreparedRaster(_)
             | PreviewGpuFrameState::Current(_)
             | PreviewGpuFrameState::Transparent(_)
     )

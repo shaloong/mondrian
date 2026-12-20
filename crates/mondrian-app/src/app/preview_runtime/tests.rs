@@ -1790,9 +1790,10 @@ fn cached_cpu_fallback_successor_reports_semantic_preparation() {
     let request = state
         .preview_successor_execution_request(Instant::now())
         .expect("playing fixture retains its immediate successor");
+    let expected = request.snapshot().transport().playback_intent();
     assert!(matches!(
         runtime.gpu_preview_frame(request),
-        PreviewGpuFrameState::Prepared
+        PreviewGpuFrameState::PreparedRaster(intent) if intent==expected
     ));
 }
 
@@ -3907,7 +3908,9 @@ fn paused_gpu_candidate_carries_untimed_presentation_authority() {
     let frame = match execute_gpu_preview_for_test_app(&service, &state) {
         PreviewGpuFrameState::Ready(frame) => frame,
         PreviewGpuFrameState::Current(_) => panic!("expected new GPU preview candidate"),
-        PreviewGpuFrameState::Prepared => panic!("expected current GPU preview candidate"),
+        PreviewGpuFrameState::Prepared | PreviewGpuFrameState::PreparedRaster(_) => {
+            panic!("expected current GPU preview candidate")
+        }
         PreviewGpuFrameState::Transparent(_) => {
             panic!("expected rendered GPU preview candidate")
         }
@@ -21518,6 +21521,9 @@ fn cpu_working_sequential_frames_resume_after_exact_submission_owner_retirement(
             }
             PreviewGpuFrameState::Current(_) => {
                 panic!("new exact frame was mistaken for current output")
+            }
+            PreviewGpuFrameState::PreparedRaster(_) => {
+                panic!("working pixels cannot establish raster preroll")
             }
             PreviewGpuFrameState::Transparent(_) => {
                 panic!("live pixel admission produced substitute transparency")

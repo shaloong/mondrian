@@ -57,6 +57,28 @@ fn dispatch(host: &mut AppUiHost, action: Action) {
     host.drain_pending_actions(&pending, BOUNDS, &NoopPlatformService);
 }
 
+// As in the Window, reading the Viewer model is not a request for work.
+// Even a CPU fallback raster is scheduled via the current/successor path.
+fn prepare_viewer(host: &AppUiHost) {
+    use crate::{app::preview_execution::PreviewGpuFrameState, app_ui::host::ViewerGpuPreparation};
+    let Some(preparation) = host.viewer_gpu_preparation(Instant::now()) else {
+        return;
+    };
+    let candidate = match preparation {
+        ViewerGpuPreparation::Current => host.gpu_preview_frame_for_current_state(),
+        ViewerGpuPreparation::Successor => host.gpu_preview_successor_for_current_state(),
+    };
+    match candidate {
+        PreviewGpuFrameState::Loading => {}
+        PreviewGpuFrameState::PreparedRaster(intent) => {
+            assert_eq!(preparation, ViewerGpuPreparation::Successor);
+            host.observe_prepared_raster_preroll(intent);
+        }
+        PreviewGpuFrameState::Unavailable(reason) => panic!("Viewer unavailable: {reason:?}"),
+        _ => panic!("unexpected presentation carrier for CPU playback"),
+    }
+}
+
 fn draw(host: &AppUiHost, panels: &Panels) -> Vec<DrawCommand> {
     let mut encoder = DrawEncoder::new();
     let theme = mondrian_ui_theme::current_theme();
@@ -117,6 +139,7 @@ fn play(path: &Path, count: usize, gpu: &mut TestUiFramebuffer) -> Rect {
     assert_eq!(gpu.web_upload_bytes(&panels), expected);
     let deadline = Instant::now() + Duration::from_secs(15);
     let canvas = loop {
+        prepare_viewer(&host);
         host.poll_background_tasks(BOUNDS);
         host.refresh_if_dirty(BOUNDS);
         assert!(wait(&mut host, &mut panels, 1.).is_empty());
@@ -129,7 +152,7 @@ fn play(path: &Path, count: usize, gpu: &mut TestUiFramebuffer) -> Rect {
             let rasters = commands
                 .iter()
                 .filter_map(|c| match c {
-                    DrawCommand::RasterImage { width, height, rgba, .. } => {
+                    DrawCommand::RasterImage { width, height, rgba, .. } if *width >= 80 => {
                         let i = ((*height / 2) * *width + *width / 2) as usize * 4;
                         Some((width, height, &rgba[i..i + 4]))
                     }
@@ -154,12 +177,13 @@ fn play(path: &Path, count: usize, gpu: &mut TestUiFramebuffer) -> Rect {
     while host.app_state().current_frame() < FPS * 2 {
         assert!(
             host.is_playback_active() && started.elapsed() < Duration::from_secs(15),
-            "transport stalled at {} with {count} panels",
-            host.app_state().current_frame()
+            "transport stalled with {count} panels: {:?}, feedback={:?}, deliveries={:?}, demand={:?}, draws={}",
+            host.app_state().playback_diagnostic_snapshot(),host.root().viewer_playback_feedback(),host.app_state().playback_evidence_report().deliveries,host.app_state().pending_playback_frame_demand_identity(),draws.len()
         );
         let tick = Instant::now();
         let changed = host.advance_playback_clock(tick, BOUNDS);
         let background = host.poll_background_tasks(BOUNDS);
+        prepare_viewer(&host);
         let before = Instant::now();
         let result = host.root_mut().poll_web_panels(&mut panels, 1.);
         poll_time += before.elapsed();

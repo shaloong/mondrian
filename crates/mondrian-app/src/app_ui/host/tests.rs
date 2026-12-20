@@ -13543,3 +13543,57 @@ fn numeric_keyboard_queued_scalar_refuses_locked_author_then_projects_disabled_b
         );
     }
 }
+
+#[test]
+fn cpu_fallback_preroll_requires_the_exact_immediate_raster() {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let mut state = workspace_app_state_with_timed_solid();
+    let sequence = state.active_sequence_mut_uncommitted().unwrap();
+    sequence.settings = sequence.settings.clone().with_resolution(160, 90);
+    sequence.video_tracks[0].clips[0].is_disabled = false;
+    state.seek(0).unwrap();
+    let bounds = Rect::new(0., 0., 1280., 720.);
+    let mut host = AppUiHost::new_with_preferences_path(
+        state,
+        AppUiPreferences::default(),
+        temp_preferences_path("raster-preroll"),
+    );
+    host.request_viewer_cpu_fallback("exercise display raster preparation");
+    host.refresh_if_dirty(bounds);
+    let actions = PendingUiActions::default();
+    actions.push(Action::TogglePlay);
+    host.drain_pending_actions(&actions, bounds, &NoopPlatformService);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let intent = loop {
+        assert!(Instant::now() < deadline, "no prepared successor");
+        host.advance_playback_clock(Instant::now(), bounds);
+        host.poll_background_tasks(bounds);
+        match host.viewer_gpu_preparation(Instant::now()) {
+            Some(ViewerGpuPreparation::Current) => {
+                let _ = host.gpu_preview_frame_for_current_state();
+            }
+            Some(ViewerGpuPreparation::Successor) => {
+                if let PreviewGpuFrameState::PreparedRaster(intent) =
+                    host.gpu_preview_successor_for_current_state()
+                {
+                    break intent;
+                }
+            }
+            None => {}
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert!(host.app_state().is_playback_priming());
+    assert_eq!(host.viewer_gpu_successor_intent(), Some(intent));
+    let mut wrong = intent;
+    wrong.frame += 1;
+    assert!(!host.observe_prepared_raster_preroll(wrong));
+    wrong = intent;
+    wrong.quality_revision += 1;
+    assert!(!host.observe_prepared_raster_preroll(wrong));
+    assert!(host.app_state().is_playback_priming());
+    assert!(host.observe_prepared_raster_preroll(intent));
+    assert!(!host.app_state().is_playback_priming());
+    assert!(!host.observe_prepared_raster_preroll(intent));
+    host.app_state.borrow_mut().pause().unwrap();
+}

@@ -589,6 +589,11 @@ pub(super) fn prepare_viewer_gpu_preview(
                     stage_lookahead(session);
                     finish_prepare!()
                 }
+                PreviewGpuFrameState::PreparedRaster(intent) => {
+                    host.observe_prepared_raster_preroll(intent);
+                    stage_lookahead(session);
+                    finish_prepare!()
+                }
                 PreviewGpuFrameState::Prepared => {
                     observe_window_viewer_gpu_preroll(session, host);
                     stage_lookahead(session);
@@ -601,6 +606,11 @@ pub(super) fn prepare_viewer_gpu_preview(
                     finish_prepare!()
                 }
             }
+        }
+        PreviewGpuFrameState::PreparedRaster(intent) => {
+            host.observe_prepared_raster_preroll(intent);
+            session.viewer_gpu_output_telemetry.record_current_skip();
+            finish_prepare!();
         }
         PreviewGpuFrameState::Prepared => {
             if preparation == ViewerGpuPreparation::Successor {
