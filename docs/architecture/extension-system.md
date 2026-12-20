@@ -56,7 +56,8 @@ the active snapshot. This preserves disk grants, invalidates outstanding request
 and restores the built-in action. Reload or replacement never replays work.
 
 The [Web dock](../../crates/mondrian-app/src/app_ui/extensions/web) currently supports
-a static HTML/CSS subset. The host builds the DOM from approved elements, projects
+a static HTML/CSS subset. Package validation excludes stylesheet imports, quoted
+resources, escapes and unlisted functions before rendering. The host builds the DOM from approved elements, projects
 selection fields and localized commands, and resolves clicks against the mounted
 widget. A frame carries pixels and bounded viewport rectangles in DOM order.
 The mounted surface maps each index back to a host command and exposes native

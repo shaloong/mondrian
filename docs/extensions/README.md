@@ -119,7 +119,10 @@ mondrian --extension install docs/extensions/examples/web-shots.json --allow-sel
 - `web.html` 最多 16 KiB。支持文本和 `main section div span p h1 h2 h3 strong small em ul ol li button output br hr`，
   可带 `class`。用 `<button data-command="本地命令名"></button>` 获取本地化标题和可用状态。
   `<output data-selection></output>` 显示 `web.reads` 声明的字段，最多 32 段。面板不接收项目句柄或路径。
-- `web.css` 最多 8 KiB，可用 `--background`、`--foreground`、`--control`。按静态布局设计，
+- `web.css` 最多 8 KiB，可用 `--background`、`--foreground`、`--control`。样式在安装和重载时校验。
+  仅支持静态规则，省略注释、引号、反斜线、@ 规则及 NUL。可用主题变量、色彩、渐变、布局计算和
+  [限定选择器函数](../../crates/mondrian-app/src/app_ui/extensions/web/source.rs)，如 `color:var(--foreground)`。
+  函数名紧跟左括号，不支持单独的分组括号。
   不支持外部资源、扩展脚本、滚动或文本输入。每窗口最多两个活跃浏览器，
   每个面板的宽高受设备上限和 4096 像素限制，面积最多 4,194,304 像素。
 
