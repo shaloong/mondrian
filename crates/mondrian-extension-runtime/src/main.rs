@@ -1,5 +1,7 @@
 //! Binary-only transforms. The interpreter exists only in this
 //! disposable process. No imports or start functions.
+mod heap;
+
 use mondrian_extension_runtime::{Layout, MAGIC, MAX_MODULE};
 use std::io::{Read, Write};
 use wasmi::{errors::LimiterError, Config, Engine, Linker, Module, ResourceLimiter, Store};
@@ -93,6 +95,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if code.len() > MAX_MODULE {
         return Err("oversize".into());
     }
+    interpret(job, &code)
+}
+
+fn interpret(job: Job, code: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
     let mut config = Config::default();
     config
         .enforced_limits(wasmi::EnforcedLimits::strict())
@@ -100,7 +106,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .allow_start_fn(false)
         .set_max_recursion_depth(64);
     let engine = Engine::new(&config);
-    let module = Module::new(&engine, &code[..])?;
+    let module = Module::new(&engine, code)?;
     if module.imports().next().is_some() {
         return Err("imports are forbidden".into());
     }
