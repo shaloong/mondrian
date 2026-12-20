@@ -13,7 +13,7 @@ Wasm 仅开放受限变换，浏览器引擎和分发方式仍待验证。
 | [Authoring Session](../../crates/mondrian-editor-state/src/session.rs) | 项目快照、作者代、事务、Undo/Redo | 选择变换已按会话和作者代复核。后续扩展查询对象，保持可变对象和内部闭包在宿主内 |
 | [Product Action](../../crates/mondrian-app/src/app/product_action.rs) | 类型化产品操作与外部消息解码 | 对外版本、参数校验、调用者授权和请求终态；未知消息不能自动获得任意操作权限 |
 | [命令描述符](../../crates/mondrian-app/src/app_ui/commands.rs) | 内置命令的稳定 ID、标题、绑定和 Action 工厂 | 扩展可组合白名单动作并按上下文启停，公开的可执行命令协议待验证 |
-| [面板身份](../../crates/mondrian-editor-state/src/state.rs)与[工作台组装](../../crates/mondrian-app/src/app_ui/panels.rs) | 稳定贡献 ID、原生行列布局、选择值与按钮、布局恢复 | Web 内容、隔离表面生命周期、输入法与无障碍验收 |
+| [面板身份](../../crates/mondrian-editor-state/src/state.rs)与[工作台组装](../../crates/mondrian-app/src/app_ui/panels.rs) | 稳定贡献 ID、原生布局、受限 Web 停靠、选择值与按钮、布局恢复 | 键盘、输入法、无障碍与运行时分发 |
 | [Fluent 本地化](../../crates/mondrian-app/src/app_ui/localization.rs) | 内置与外置语言、不可变 formatter、回退 | 宿主语言包变更需要重启，扩展标题支持重载 |
 | [用户偏好](../../crates/mondrian-app/src/app_ui/preferences_store.rs) | 本机语言、工作区与原生插件选择等状态 | 安装与授权使用独立本机清单，扩展私有数据仍待设计 |
 | [PlatformService](../../crates/mondrian-platform-core/src/desktop.rs) | 平台对话框、剪贴板等内部接口 | 受授权的窄服务适配；不把整个内部服务或 OS handle 暴露给扩展 |
@@ -56,8 +56,9 @@ Windows 另实测空项目、管理器与停靠入口。其他平台的桌面操
 [计算命令](examples/wasm-scale.json)须独立授予计算、输入来源与编辑权限。窗口持有后台任务，关闭时取消，
 回到 UI 线程后复核请求身份并强制显示差异。只从编辑器同目录启动 Worker。
 
-Windows、Ubuntu、macOS 各通过 778 项定向回归（含面板，11 项默认忽略）。
-另通过其中七个默认忽略的用例，覆盖[镜头文件](examples/shot-data-input.json)输入、Rust 源码构建、工作台调度、取消、重载、单次确认、Rust Worker 双片段事务、跨片段缩放匹配和
+Windows、Ubuntu、macOS 各通过 779 项定向回归（另有 12 项默认忽略），
+收尾修复后各通过 162 项扩展、窗口与布局复验。
+E2 另通过其中七项，覆盖[镜头文件](examples/shot-data-input.json)输入、Rust 源码构建、工作台调度、取消、重载、单次确认、Rust Worker 双片段事务、跨片段缩放匹配和
 [Wasmtime 对照](../../scripts/probe_extension_wasm.py) 单片段往返。后者需要 `wasmtime==51.0.0`，
 可用 `MONDRIAN_TEST_PYTHON` 指定解释器。Mac 对照使用 Pulley。用以下命令构建后，
 将 `MONDRIAN_EXTENSION_WORKER` 设为所生成 Worker 的绝对路径。Rust 用例还需 Python 3.9+ 及 `wasm32v1-none`。
@@ -66,7 +67,7 @@ Windows、Ubuntu、macOS 各通过 778 项定向回归（含面板，11 项默�
 cargo build --locked -p mondrian-app -p mondrian-extension-runtime
 cargo test --locked -p mondrian-extension-runtime --test worker
 cargo test --locked -p mondrian-app --test plugin_worker_contract
-cargo test --locked -p mondrian-app --lib app_ui::extensions::tests::authoring:: -- --ignored
+cargo test --locked -p mondrian-app --lib app_ui::extensions::tests::authoring:: -- --ignored --skip browser_to_dock
 ```
 
 三端本机 validation 构建通过 Worker 缺失、错位、协议识别与 `--verify-runtime` 校验。
@@ -110,14 +111,13 @@ Authoring Session 与作者版本；批量编辑形成一个事务，不让外�
 
 [原生停靠面板](../../crates/mondrian-app/src/app_ui/extensions/dock.rs)只提交版本和局部命令名，
 宿主绑定本次挂载，按展示的控件查找实际动作，再走已有授权与事务。三端回归覆盖关闭重开、
-未展示及禁用命令、非法消息、重复提交和重载失效。浏览器仍未接入此入口。
+未展示及禁用命令、非法消息、重复提交和重载失效。[Web 镜头面板](README.md#web-镜头面板)共用此入口。
 
-[独立验证页](../../scripts/extension_web/panel.html) 使用真实 HTML、CSS 和 DOM。
-运行 `python scripts/extension_web/verify.py`，Windows 以 `MONDRIAN_TEST_CHROMIUM`
-指定独立 Chromium Headless Shell，Ubuntu 使用 Firefox，macOS 使用 Xcode 命令行工具与
-非持久 WKWebView。三端通过宽窄布局、父文档与存储隔离、CSP 拒绝 data URL fetch、
-未知命令拒绝、一次有效点击和重复消息拒绝。固定样例通过本机回环服务返回断言，
-不加载外部包，不调用编辑器。尚未验证任意页面导航、外网隔离或真实键鼠输入。
+三端各连续两次通过 `browser_to_dock`。备好引擎和图形环境后可用
+`cargo test --locked -p mondrian-app --lib browser_to_dock -- --ignored` 复验。
+覆盖真实浏览器、1× / 1.5× GPU 颜色回读、静止复用、左键事件、双片段缩放与文件导入、
+确认与一次撤销、关闭释放和在途退出，均无新增面板临时目录。测试在编辑器内注入鼠标事件并代替系统选文件，
+不覆盖系统桌面输入。另有[独立验证页](../../scripts/extension_web)检查 CSP 和存储隔离。
 
 独立离屏对照使用 Electron 45.8.2、沙箱、软件绘制和两个 400×180 固定页面。
 Windows / macOS 均验证点击后 BGRA 像素变化，静止 500 ms 内无新增绘制。分发包展开约
@@ -127,9 +127,8 @@ Windows / macOS 均验证点击后 BGRA 像素变化，静止 500 ms 内无新�
 两次点击和像素变化。按 16 ms 间隔采样，两面板首次获得目标像素约 974 / 176 ms。
 这些结果不代表工作台开销。先比较另外两端系统引擎，运行时按需加载。动态图像避免逐帧占用静态图集。
 
-接入工作台后，宿主提供停靠、焦点、主题令牌、语言上下文、资源及事件桥接。
-面板和命令分别拥有明确身份与生命周期；菜单/工具栏只呈现命令。Rust 若提供 UI 或
-Overlay，需使用另行定义的表面协议，不把 Rust Widget trait 对象作为跨二进制 ABI。
+当前仅支持静态 HTML/CSS 子集。宿主脚本构造 DOM，浏览器无项目接口。待验证完整网络隔离、
+异常恢复、键盘与输入法、无障碍、浮动、分发及真实播放负载。扩展 JS/TS 仍未开放。
 
 **退出条件：** 面板可停靠/浮动、缩放、键盘访问和使用输入法；隐藏、关闭、扩展禁用、
 崩溃和重启后的布局恢复行为明确。浏览器网络资源与导航也受策略控制，不只检查 SDK fetch。

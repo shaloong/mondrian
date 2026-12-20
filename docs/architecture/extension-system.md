@@ -51,8 +51,17 @@ a one-shot change review before admitting the transaction. The interpreter's
 limits do not provide OS containment. A current request's worker rejection,
 invalid reply, timeout or abnormal exit retires the package and dependants in
 the active snapshot. This preserves disk grants, invalidates outstanding requests
-and restores the built-in action. Reload or replacement never replays work. The [Web fixture](../../scripts/extension_web)
-checks browser behavior outside the workbench. Arbitrary panel content, publisher
+and restores the built-in action. Reload or replacement never replays work.
+
+The [Web dock](../../crates/mondrian-app/src/app_ui/extensions/web) currently supports
+a static HTML/CSS subset. The host builds the DOM from approved elements, projects
+selection fields and localized commands, and resolves clicks against the mounted
+widget. Browser replies carry pixels or a local command key. A window owns up to
+two supervised browsers, including retiring ones. Each has one outstanding request.
+New bitmaps replace dynamic sRGB textures outside the static atlas. Unmount drops
+the session asynchronously. Window teardown gives supervisors one bounded grace
+period. The optional desktop runtimes and limitations are listed in the
+[author guide](../extensions/README.md#web-镜头面板). Extension JS, publisher
 verification and a general permission broker remain outside this API.
 
 See [Extensions and Permissions](../domain/extensions.md) for terms and
@@ -129,8 +138,8 @@ SDK wrapper or supervised Worker alone cannot establish this guarantee.
 
 ## Web UI
 
-Web entries run actual browser HTML, CSS, DOM, JS, and build-time-transpiled TS.
-They can use browser-compatible bundled frontend frameworks and libraries.
+The target Web API includes browser HTML, CSS, DOM, JS, and build-time-transpiled TS.
+It should allow browser-compatible bundled frontend frameworks and libraries.
 Full Node.js, arbitrary npm/native modules, unrestricted browser APIs, and an
 embedded development server are not implied by Web compatibility.
 

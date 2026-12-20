@@ -89,7 +89,7 @@ mondrian --extension remove studio.language-fr
 | `id` | 包名至少两段，以点分隔，最长 128 字节，保留 `mondrian.` 前缀。每段及本地 ID 用小写 ASCII 字母开头，可含数字和连字符，末尾不能是连字符，最长 48 字节。命令与窗口共用 `包名#本地ID` 空间 |
 | `when` | 默认 `workspace`，也可要求活动序列 `sequence` 或时间线选择 `selection`。调用者继承所引用命令的条件，宿主仍会复核动作可用性 |
 | `menus` | `edit`、`view`、`window` 或 `assets`。菜单按包 ID 分组。仅内部复用或用于按钮的命令可省略 |
-| `windows` | 每个窗口声明 `id`、`title` 和非空 `menus`。`buttons` 引用 1 至 8 个本包命令。默认模态，`"dock": true` 时可用 `layout` 替代 `buttons` |
+| `windows` | 每个窗口声明 `id`、`title` 和非空 `menus`。`buttons` 引用 1 至 8 个本包命令。默认模态，`"dock": true` 时可用 `layout` 替代 `buttons`，或给 `buttons` 配置 `web` |
 | `steps` | 字符串调用内置命令，`{"command":"focus"}` 调用本包命令，`{"offset_frames":-12}` 按当前序列帧率相对定位，最早到第零帧。`set` 写入绝对值，`adjust` 按当前值调整。引用和展开内容合计最多 8 步，禁止循环 |
 
 可以先执行以下任意工作区或面板动作，末尾可接一个其他动作或一组片段属性写入。
@@ -98,6 +98,30 @@ mondrian --extension remove studio.language-fr
 - 聚焦 `panel.` 后接 `assets`、`viewer`、`timeline`、`inspector`、`effects`、`node_graph`、`export`。
 - 导航 `transport.` 后接 `shuttle_stop`、`shuttle_reverse`、`shuttle_forward`、`go_to_start`、`go_to_end`、`step_back`、`step_forward`。也可使用非零帧偏移或 `edit.select_all`、`edit.deselect_all`。
 - 授权编辑后可使用 `timeline.split_at_playhead`、`timeline.mark_in`、`timeline.mark_out`、`edit.duplicate`、`edit.delete_selection`、`edit.ripple_delete_selection`。
+
+## Web 镜头面板
+
+安装[示例](examples/web-shots.json)，授予读取选择、编辑和镜头数据权限。命令行等价操作为
+
+```sh
+mondrian --extension install docs/extensions/examples/web-shots.json --allow-selection --allow-edit --allow-metadata
+```
+
+在「窗口 → studio.web-shots」打开面板，选中两个可编辑的视频片段。可预览缩小一半，或导入
+[两行数据](examples/shot-data-input.json)。宿主负责选文件、校验和显示差异，确认后一次撤销可恢复两段。
+
+此功能需另备浏览器，缺失时面板显示不可用。Windows 与 macOS 在编辑器可执行文件旁的
+`mondrian-web/` 放置可信的完整 Electron 发行版（验证版本 45.8.2，含 `electron.exe` 或
+`Electron.app`）。Ubuntu 用系统 `/usr/bin/python3`、PyGObject、GTK 3 和 WebKit2 4.1，
+要求图形会话和可用的 WebKit 沙箱。运行时由宿主部署，扩展不能指定路径。
+
+- 仅限 `dock: true`。列入 `buttons` 的命令必须有 `preview: true`。不与 `layout` 共用。
+- `web.html` 最多 16 KiB。支持文本和 `main section div span p h1 h2 h3 strong small em ul ol li button output br hr`，
+  可带 `class`。用 `<button data-command="本地命令名"></button>` 获取本地化标题和可用状态。
+  `<output data-selection></output>` 显示 `web.reads` 声明的字段，最多 32 段。面板不接收项目句柄或路径。
+- `web.css` 最多 8 KiB，可用 `--background`、`--foreground`、`--control`。按静态布局设计，
+  暂只接收左键点击，不支持外部资源、扩展脚本、滚动或文本输入。每窗口最多两个活跃浏览器，
+  每个面板的宽高受设备上限和 4096 像素限制，面积最多 4,194,304 像素。失败可关闭重开。
 
 ## 停靠面板与批量写入
 
@@ -245,4 +269,4 @@ mondrian --extension install docs/extensions/examples/transform-panel.json --all
 
 每包上限 1 MiB，本机应用数据目录的 `workbench-extensions.json` 上限 8 MiB、128 包、512 个启用的命令和窗口。写入互斥，完整校验后原子替换。缺失或循环依赖、重复 ID、冲突的启用语言或翻译都会阻止变更。
 
-自定义控件、Web 面板、脚本、原生代码、签名分发和跨包命令调用仍待验证。参见[架构](../architecture/extension-system.md)、[实施计划](implementation-plan.md)、[术语](../domain/extensions.md)和 [ADR 0011](../adr/0011-use-managed-extension-platform.md)。[源码级效果 SDK](effects/README.md) 与 [OpenFX/VST3/CLAP](../architecture/native-plugin-hosts.md) 有独立的执行与资源契约。
+自定义控件、扩展自带脚本、原生代码、签名分发和跨包命令调用仍待验证。参见[架构](../architecture/extension-system.md)、[实施计划](implementation-plan.md)、[术语](../domain/extensions.md)和 [ADR 0011](../adr/0011-use-managed-extension-platform.md)。[源码级效果 SDK](effects/README.md) 与 [OpenFX/VST3/CLAP](../architecture/native-plugin-hosts.md) 有独立的执行与资源契约。
