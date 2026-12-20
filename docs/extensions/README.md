@@ -9,10 +9,10 @@ Alpha API 1 支持本机声明式扩展和显式授权的 Wasm 标量与批量�
 提交已审阅的内容。若同时有其他进程改动安装清单，请先刷新再重试。
 
 启用、禁用、撤销权限或移除都需要复核。禁用保留授权，移除删除授权。
-在「权限」中可撤回单项或全部授权。当前每项权限都是必需的，撤回会同时停用该包和
+在「权限」中可授予或撤回可选权限，也可撤回单项或全部授权。撤回必需权限会停用该包和
 正在使用它的各级依赖方，确认前可查看受影响列表。重新启用需补授权，其他包保留原授权且仍停用。
-读取选择、导入和保存镜头数据、复制、粘贴、编辑、计算和翻译授权取决于包内实际声明，拒绝时取消整次安装。管理器更新或显式重载会立即替换命令、面板与授权，
-只有宿主语言资源需要重启。外部语言包不能改写安装和变换复核界面，这些界面回退到内置英文。
+管理器确认或显式重载会替换命令、面板与授权。其他进程通过 CLI 修改清单后，已打开的编辑器需要重载。
+宿主语言资源变更需要重启。外部语言包不能改写授权和变换复核界面，这些界面回退到内置英文。
 
 清单无法解析或校验失败时，管理器停用扩展，复核后可选择「备份并重置」。
 同目录的唯一 `.bak` 文件保存原始字节。文件已变化、不可读、超限或备份失败时不会清空清单。
@@ -21,7 +21,7 @@ Alpha API 1 支持本机声明式扩展和显式授权的 Wasm 标量与批量�
 ## 检查与撤销
 
 `mondrian --extension check <包.json>` 按本机清单预检一次安装或升级，成功时输出 API 版本、
-包 ID、修订号、所需权限、命令、检查器快捷操作与窗口 ID 的 JSON。不会安装、授权或执行变换。
+包 ID、修订号、全部请求权限（`permissions`）、可选子集（`optional_permissions`）、命令、检查器快捷操作与窗口 ID。不会安装、授权或执行变换。
 已安装同 ID 时仍要求更高版本。预检、安装、升级、回退与重新启用都检查候选包的 Wasm。
 与编辑器同目录的 Worker 会检查模块、资源声明、导入与导出签名。纯声明式包无需启动 Worker。
 管理器可在读取或检查期间取消。检查失败保留原版本和授权。通过检查仍可能在运行时触发陷阱或超时。
@@ -32,7 +32,11 @@ mondrian --extension enable studio.scale --allow-compute
 ```
 
 撤销时可选 `edit`、`selection`、`metadata`、`copy`、`paste`、`save`、`compute` 或 `language`，省略时撤销全部。命令输出受影响的包。
-启用只需补齐缺少的权限，切换版本须重新授权全部所需权限。未请求的授权参数会被拒绝。
+启用只需补齐缺少的必需权限。升级或回退都重新复核，可选权限不会从其他版本继承。
+权限由实际操作推导。包可以把其中一部分列在 `optional_permissions`，禁止重复或声明未使用的权限。
+可选项默认关闭。管理器可单独复核授权，CLI 可用 `grant`，也可在安装、启用或回退时显式传入对应的 `--allow-*`。
+未获授权的命令及调用它的组合命令不可执行。没有选择权限时，原生读数显示破折号，Web 读数为空。
+跨包翻译与宿主语言需要语言权限，包内命令翻译无需该权限。
 
 管理器可回退到上一版。命令行用 `mondrian --extension list` 查看 `previous`，再运行
 `mondrian --extension rollback <包 ID> [授权参数]`。只保留上一版包内容，计入清单容量，
@@ -103,10 +107,11 @@ mondrian --extension remove studio.language-fr
 
 ## Web 镜头面板
 
-安装[示例](examples/web-shots.json)，授予读取选择、编辑和镜头数据权限。命令行等价操作为
+安装[示例](examples/web-shots.json)，授予读取选择和编辑权限即可预览缩放。导入需要另行授予镜头数据权限。
 
 ```sh
-mondrian --extension install docs/extensions/examples/web-shots.json --allow-selection --allow-edit --allow-metadata
+mondrian --extension install docs/extensions/examples/web-shots.json --allow-selection --allow-edit
+mondrian --extension grant studio.web-shots metadata
 ```
 
 在「窗口 → studio.web-shots」打开面板，选中两个可编辑的视频片段。可预览缩小一半，或导入
@@ -211,7 +216,7 @@ mondrian --extension clip-actions studio.shot-data
 mondrian --extension clip-actions default
 ```
 
-安装顺序不改变选择。停用、撤权导致停用、移除、升级或回退当前提供者时恢复内置实现。
+安装顺序不改变选择。停用、移除、升级或回退当前提供者时恢复内置实现。若撤权后没有可用操作，也会恢复内置实现，重新授权后需重新选择。
 重新启用不会自动接管入口。切换不改动项目、面板布局或原有参数控件。
 
 ## 镜头设置交换

@@ -12,10 +12,19 @@ compares the reviewed base under the write lock. A changed source file cannot
 alter a pending installation. A changed inventory requires another review.
 Updates retain one previous package without grants in the same bounded inventory.
 Rollback requires current dependency checks and fresh consent.
+
+Command leaves declare their permissions once. The package review takes the union
+with panel reads and language contributions. The compiler checks every command,
+including denied calls, then publishes only plans whose expanded steps have all
+grants. Optional access starts off for each revision. Withholding a grant also
+suppresses the corresponding panel reads or language contributions. Revoking
+required access suspends the active reverse dependency closure. A new snapshot
+invalidates outstanding requests even when the package remains enabled.
+External CLI changes take effect in running editors on reload.
 Before review, the [admission path](../../crates/mondrian-app/src/app_ui/extensions/admission.rs)
 checks each distinct pair of ABI and Wasm bytes in the candidate package, including
 disabled updates. The CLI uses the same check for preflight, installation, rollback
-and re-enabling. This invokes no guest functions. The desktop runs checks off-thread
+and re-enabling or granting optional access. This invokes no guest functions. The desktop runs checks off-thread
 and shares four worker slots with transforms. Cancelling discards the pending result.
 Only the UI thread can advance it to review. Execution still validates the module.
 The UI retains its initial language resources until restart. Command authority
