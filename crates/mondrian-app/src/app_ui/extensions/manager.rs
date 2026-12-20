@@ -8,7 +8,7 @@ use super::{
     Action, AppUiLocale, LanguageUpdate, Localizer, Snapshot, Uuid, NAMESPACE,
 };
 use crate::app::ui_actions::app_shell_close_modal_action;
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use mondrian_platform::{FileDialogOutcome, FileFilter, PlatformService};
 use mondrian_ui_widgets::{Button, FlexChild, FlexContainer, Label, TextInput};
 use serde::{Deserialize, Serialize};

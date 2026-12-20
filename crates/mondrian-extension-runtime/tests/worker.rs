@@ -32,12 +32,16 @@ fn worker_is_bounded_and_reusable_after_bad_guests() {
         program(&[], &[3, 64, 12, 0, 11, 0]), // infinite loop, then unreachable
         program(&[], &[0x43, 0, 0, 0xc0, 0x7f]), // NaN
         program(&[5, 3, 1, 0, 2], &id),       // two memory pages
-        program(&[4, 4, 1, 0x70, 0, 1], &id), // table
+        program(&[4, 4, 1, 0x70, 0, 1], &id), // unbounded table
+        program(&[4, 6, 1, 0x70, 1, 1, 0x81, 2], &id), // maximum 257
+        program(&[4, 9, 2, 0x70, 1, 1, 1, 0x70, 1, 1, 1], &id), // two tables
         b"\0asm\x01\0\0\0\x02\x08\x01\x01x\x01y\x03\x7f\0".to_vec(), // imported global
         b"\0asm".to_vec(),
     ] {
         assert!(matches!(run(&code), Err(Failure::Rejected)));
     }
+    let bounded = program(&[4, 5, 1, 0x70, 1, 1, 1], &id);
+    assert_eq!(run(&bounded).unwrap(), [1., 2., 3., 4.]);
     let mut too_big = program(&[], &id);
     too_big.resize(MAX_MODULE + 1, 0);
     assert!(matches!(run(&too_big), Err(Failure::InvalidInput)));
@@ -68,4 +72,29 @@ fn worker_reports_transform_protocol_only_for_the_packaging_command() {
     ] {
         assert!(!run(args).status.success());
     }
+}
+
+#[test]
+fn worker_checks_admission_without_executing_the_guest() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let check = |code: &[u8]| {
+        let mut child = Command::new(WORKER)
+            .arg("--check-module")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(code).unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(result.stdout.is_empty());
+        result.status.success()
+    };
+    // An unreachable body is valid but would trap if called.
+    assert!(check(&program(&[], &[0])));
+    assert!(!check(&program(&[4, 4, 1, 0x70, 0, 1], &[0])));
+    assert!(!check(b"\0asm\x01\0\0\0")); // no transform export
+    assert!(!check(b"\0asm\x01\0\0\0\x02\x08\x01\x01x\x01y\x03\x7f\0"));
 }

@@ -468,12 +468,50 @@ fn compute_is_separately_granted_and_cannot_mix_with_other_writes() {
 #[test]
 #[ignore = "requires a built sibling mondrian-extension-worker"]
 fn package_computes_off_thread_then_requires_host_review() {
+    verify_guest_review(MODULE, "studio.scale#reduce", 1.0);
+}
+
+#[test]
+#[ignore = "requires Rust wasm32v1-none, Python, the editor and the extension worker"]
+fn rust_sdk_builds_a_reviewable_multi_field_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let output = dir.path().join("rust inset.json");
+    let editor = crate::app::extension_worker_path()
+        .unwrap()
+        .with_file_name(format!("mondrian{}", std::env::consts::EXE_SUFFIX));
+    let build = std::process::Command::new(
+        std::env::var_os("MONDRIAN_TEST_PYTHON").unwrap_or_else(|| "python3".into()),
+    )
+    .current_dir(&root)
+    .env("APPDATA", dir.path())
+    .arg("-B")
+    .arg("sdk/extensions/build.py")
+    .arg("docs/extensions/examples/rust-inset/template.json")
+    .arg(&output)
+    .arg("--editor")
+    .arg(editor)
+    .output()
+    .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let report: Value = serde_json::from_slice(&build.stdout).unwrap();
+    assert_eq!(report["id"], "studio.inset");
+    assert!(!dir.path().join("mondrian/workbench-extensions.json").exists());
+    let package = std::fs::read_to_string(&output).unwrap();
+    verify_guest_review(&package, "studio.inset#inset", 0.8);
+}
+
+fn verify_guest_review(package: &str, key: &str, opacity_factor: f32) {
     use crate::app::ui_actions::app_shell_close_modal_action;
     use std::time::{Duration, Instant};
     let _guard = crate::app_ui::test_utils::theme_test_guard();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("inventory");
-    install(&path, MODULE, COMPUTE_GRANTS).unwrap();
+    install(&path, package, COMPUTE_GRANTS).unwrap();
     assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
     let (state, targets) = two_clips();
     let mut host = AppUiHost::new_with_preferences_path(
@@ -497,20 +535,17 @@ fn package_computes_off_thread_then_requires_host_review() {
     };
     let read = |host: &AppUiHost| {
         targets.map(|t| {
-            host.app_state()
-                .active_sequence()
-                .unwrap()
-                .find_clip(t.clip_id)
-                .unwrap()
-                .transform
-                .get_scale(mondrian_core::TimelineTime::ZERO)
-                .x
+            let state = host.app_state();
+            let transform =
+                &state.active_sequence().unwrap().find_clip(t.clip_id).unwrap().transform;
+            let zero = mondrian_core::TimelineTime::ZERO;
+            let scale = transform.get_scale(zero);
+            (scale.x, scale.y, transform.evaluate_opacity(zero))
         })
     };
     let before = read(&host);
     let start = |host: &mut AppUiHost| {
-        let action =
-            current().unwrap().action(&host.app_state(), "studio.scale#reduce".into(), None);
+        let action = current().unwrap().action(&host.app_state(), key.into(), None);
         run(host, action);
         assert!(host.root().has_extension_job());
     };
@@ -529,7 +564,10 @@ fn package_computes_off_thread_then_requires_host_review() {
     assert_eq!(read(&host), before);
     let approval = host.root().extension_preview_action().expect("expected host review");
     run(&mut host, approval.clone());
-    assert_eq!(read(&host), before.map(|v| v * 0.5));
+    assert_eq!(
+        read(&host),
+        before.map(|(x, y, opacity)| (x * 0.5, y * 0.5, opacity * opacity_factor))
+    );
     run(&mut host, approval);
     run(&mut host, Action::Undo);
     assert_eq!(read(&host), before);

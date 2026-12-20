@@ -1,23 +1,41 @@
 //! Binary-only scalar transform ABI. The interpreter exists only in this
-//! disposable process. Reject imports, start functions and tables.
+//! disposable process. No imports or start functions.
 use mondrian_extension_runtime::{MAGIC, MAX_MODULE, MAX_VALUES};
 use std::io::{Read, Write};
-use wasmi::{Config, Engine, Linker, Module, Store, StoreLimitsBuilder};
+use wasmi::{errors::LimiterError, Config, Engine, Linker, Module, ResourceLimiter, Store};
 
-fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args_os().skip(1);
-    if let Some(mode) = args.next() {
-        if mode != "--verify-runtime"
-            || args.next().as_deref() != Some(std::ffi::OsStr::new("--worker"))
-            || args.next().is_some()
-        {
-            return Err("expected --verify-runtime --worker".into());
-        }
-        use mondrian_extension_runtime::{PROTOCOL_VERSION, WORKER_NAME};
-        write!(std::io::stdout().lock(), "{WORKER_NAME}/{PROTOCOL_VERSION}")?;
-        return Ok(());
+// Rust linkers can emit a function table even for a scalar export. Restrict
+// both its declared capacity and actual growth. No reference can be imported.
+struct GuestLimits;
+impl ResourceLimiter for GuestLimits {
+    fn memory_growing(
+        &mut self,
+        _: usize,
+        desired: usize,
+        _: Option<usize>,
+    ) -> Result<bool, LimiterError> {
+        Ok(desired <= 65536)
     }
-    let mut input = std::io::stdin().lock();
+    fn table_growing(
+        &mut self,
+        _: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> Result<bool, LimiterError> {
+        Ok(maximum.is_some_and(|max| desired <= max && max <= 256))
+    }
+    fn instances(&self) -> usize {
+        1
+    }
+    fn memories(&self) -> usize {
+        1
+    }
+    fn tables(&self) -> usize {
+        1
+    }
+}
+
+fn read_frame(input: &mut impl Read) -> Result<(usize, Vec<u8>), Box<dyn std::error::Error>> {
     let mut header = [0u8; 6];
     input.read_exact(&mut header)?;
     let (width, count) = (header[4] as usize, header[5] as usize);
@@ -30,6 +48,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut values = vec![0u8; count * 4];
     input.read_exact(&mut values)?;
+    Ok((width, values))
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    use mondrian_extension_runtime::{PROTOCOL_VERSION, WORKER_NAME};
+    let mut args = std::env::args_os().skip(1);
+    let mut input = std::io::stdin().lock();
+    let frame = match args.next() {
+        None => Some(read_frame(&mut input)?),
+        Some(mode) if mode == "--check-module" && args.next().is_none() => None,
+        Some(mode)
+            if mode == "--verify-runtime"
+                && args.next().as_deref() == Some(std::ffi::OsStr::new("--worker"))
+                && args.next().is_none() =>
+        {
+            write!(std::io::stdout().lock(), "{WORKER_NAME}/{PROTOCOL_VERSION}")?;
+            return Ok(());
+        }
+        _ => return Err("invalid worker arguments".into()),
+    };
     let mut code = Vec::new();
     input.take(MAX_MODULE as u64 + 1).read_to_end(&mut code)?;
     if code.len() > MAX_MODULE {
@@ -46,17 +84,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if module.imports().next().is_some() {
         return Err("imports are forbidden".into());
     }
-    let limits = StoreLimitsBuilder::new()
-        .instances(1)
-        .memories(1)
-        .memory_size(65536)
-        .tables(0)
-        .build();
-    let mut store = Store::new(&engine, limits);
+    let mut store = Store::new(&engine, GuestLimits);
     store.limiter(|limits| limits);
     store.set_fuel(100_000)?;
     let instance = Linker::new(&engine).instantiate_and_start(&mut store, &module)?;
     let transform = instance.get_typed_func::<(i32, f32), f32>(&store, "transform")?;
+    // SDK validation follows exactly the same admission path but never calls the guest.
+    let Some((width, mut values)) = frame else {
+        return Ok(());
+    };
     for (i, bytes) in values.chunks_exact_mut(4).enumerate() {
         let n = f32::from_le_bytes((&*bytes).try_into()?);
         if !n.is_finite() {
