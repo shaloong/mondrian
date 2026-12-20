@@ -175,6 +175,16 @@ impl EditTarget {
         self.sample_clip(state, *clip, field)
     }
 
+    pub(super) fn rows<'a>(
+        &'a self,
+        state: &'a AppState,
+        fields: &'a [Field],
+    ) -> impl Iterator<Item = Vec<Option<Setting>>> + 'a {
+        self.clips
+            .iter()
+            .map(move |id| fields.iter().map(|f| self.sample_clip(state, *id, *f)).collect())
+    }
+
     fn sample_clip(
         &self,
         state: &AppState,

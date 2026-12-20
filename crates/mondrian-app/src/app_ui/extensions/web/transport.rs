@@ -1,0 +1,196 @@
+//! Bounded, single-flight browser IPC. Only the supervisor owns the child;
+//! neither UI dispatch nor window teardown waits on a browser pipe.
+use anyhow::{ensure, Result};
+use std::{
+    io::{Read, Write},
+    process::{Child, Command, Stdio},
+    sync::mpsc::{self, Receiver, SyncSender},
+    thread,
+    time::{Duration, Instant},
+};
+
+pub(super) enum Request {
+    Render { size: [u32; 2], document: String },
+    Click([[f32; 2]; 2]),
+}
+
+impl Request {
+    fn exchange(
+        &self,
+        input: &mut impl Write,
+        output: &mut impl Read,
+        first: bool,
+    ) -> Result<Vec<u8>> {
+        let expected = match self {
+            Self::Render { size, document } => {
+                serde_json::to_writer(
+                    &mut *input,
+                    &serde_json::json!({"size":size,"document":document}),
+                )?;
+                Some(size[0] as usize * size[1] as usize * 4)
+            }
+            Self::Click(click) => {
+                serde_json::to_writer(&mut *input, &serde_json::json!({"click":click}))?;
+                None
+            }
+        };
+        input.write_all(b"\n")?;
+        input.flush()?;
+        let mut tag = [0; 4];
+        output.read_exact(&mut tag)?;
+        // A GUI executable attaching standard handles on Windows may emit
+        // a single initial CRLF. Never search past arbitrary unframed bytes.
+        if cfg!(windows) && first && tag.starts_with(b"\r\n") {
+            tag.copy_within(2.., 0);
+            output.read_exact(&mut tag[2..])?;
+        }
+        ensure!(&tag == b"MWP1", "invalid Web panel frame");
+        let mut len = [0; 4];
+        output.read_exact(&mut len)?;
+        let len = u32::from_le_bytes(len) as usize;
+        ensure!(
+            expected.map_or(len <= 128, |n| len == n),
+            "unexpected Web panel reply length"
+        );
+        let mut data = vec![0; len];
+        output.read_exact(&mut data)?;
+        Ok(data)
+    }
+}
+
+fn launch(profile: &std::path::Path) -> Result<Child> {
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let mut c = Command::new("/usr/bin/python3");
+        c.args(["-I", "-B", "-c", include_str!("webkit.py")]);
+        c
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut cmd = {
+        let base = crate::app::extension_worker_path()?.with_file_name("mondrian-web");
+        let engine = if cfg!(windows) {
+            base.join("electron.exe")
+        } else {
+            base.join("Electron.app/Contents/MacOS/Electron")
+        };
+        ensure!(engine.is_file(), "missing optional mondrian-web browser");
+        let script = profile.join("worker.cjs");
+        std::fs::write(&script, include_str!("electron.cjs"))?;
+        let mut c = Command::new(engine);
+        let mut arg = std::ffi::OsString::from("--user-data-dir=");
+        arg.push(profile.join("profile"));
+        c.arg(arg).arg(script);
+        c
+    };
+    cmd.current_dir(profile).env_clear();
+    for name in [
+        "SystemRoot",
+        "PATH",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "HOME",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "XDG_RUNTIME_DIR",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "LOGNAME",
+        "USER",
+        "TMPDIR",
+        "XAUTHORITY",
+        "XDG_SESSION_TYPE",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    cmd.env("GDK_SCALE", "1").env("GDK_DPI_SCALE", "1");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    Ok(cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?)
+}
+
+pub(super) struct Worker {
+    requests: SyncSender<Request>,
+    replies: Receiver<Result<Vec<u8>>>,
+    // Disconnect on Drop, even if the reader is blocked on a partial frame.
+    _keep_alive: mpsc::Sender<()>,
+}
+
+impl Worker {
+    pub fn start() -> Result<Self> {
+        let (requests, jobs) = mpsc::sync_channel::<Request>(1);
+        let (responses, replies) = mpsc::sync_channel(1);
+        let (keep_alive, closed) = mpsc::channel();
+        thread::Builder::new().name("panel-supervisor".into()).spawn(move || {
+            let result = supervise(jobs, &responses, closed);
+            if let Err(error) = result {
+                let _ = responses.try_send(Err(error));
+            }
+        })?;
+        Ok(Self { requests, replies, _keep_alive: keep_alive })
+    }
+
+    pub fn submit(&self, request: Request) -> Result<()> {
+        self.requests
+            .try_send(request)
+            .map_err(|_| anyhow::anyhow!("browser unavailable"))
+    }
+
+    pub fn poll(&self) -> Result<Option<Vec<u8>>> {
+        match self.replies.try_recv() {
+            Ok(reply) => reply.map(Some),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!("browser exited"),
+        }
+    }
+}
+
+fn supervise(
+    jobs: Receiver<Request>,
+    responses: &SyncSender<Result<Vec<u8>>>,
+    closed: Receiver<()>,
+) -> Result<()> {
+    let dir = tempfile::Builder::new().prefix("mondrian-panel-").tempdir()?;
+    let mut child = launch(dir.path())?;
+    let mut input = child.stdin.take().expect("piped input");
+    let mut output = child.stdout.take().expect("piped output");
+    let tx = responses.clone();
+    let io = thread::Builder::new().name("panel-pipe".into()).spawn(move || {
+        for (index, request) in jobs.iter().enumerate() {
+            let response = request.exchange(&mut input, &mut output, index == 0);
+            let failed = response.is_err();
+            if tx.try_send(response).is_err() || failed {
+                break;
+            }
+        }
+    });
+    if io.is_ok() {
+        while closed.recv_timeout(Duration::from_millis(250))
+            == Err(mpsc::RecvTimeoutError::Timeout)
+        {
+            match child.try_wait() {
+                Ok(None) => continue,
+                _ => {
+                    let _ = responses.try_send(Err(anyhow::anyhow!("browser exited")));
+                    break;
+                }
+            }
+        }
+    }
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    io?.join().map_err(|_| anyhow::anyhow!("browser pipe stopped"))?;
+    Ok(())
+}

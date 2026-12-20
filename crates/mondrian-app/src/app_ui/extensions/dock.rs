@@ -61,6 +61,7 @@ struct View {
     title: String,
     owner: String,
     content: super::layout::Content,
+    web: Option<super::web::Projection>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -80,12 +81,18 @@ impl DockViews {
                 let p = &owner.package;
                 for w in p.windows.iter().filter(|w| w.dock) {
                     let key = format!("{}#{}", p.id, w.id);
+                    let content = super::layout::project(&snapshot, p, w, state, localizer);
+                    let web = w.web.as_ref().map(|source| super::web::Projection {
+                        activation: snapshot.token,
+                        input: source.project(state, localizer, &content).into(),
+                    });
                     entries.insert(
                         panel_id(&p.id, &w.id),
                         View {
                             title: snapshot.label(locale, &key, &w.title),
                             owner: p.id.clone(),
-                            content: super::layout::project(&snapshot, p, w, state, localizer),
+                            content,
+                            web,
                         },
                     );
                 }
@@ -102,10 +109,17 @@ impl DockViews {
         self.entries.get(&id).map_or(&self.missing, |v| &v.title)
     }
 
+    pub(in crate::app_ui) fn has_web(&self) -> bool {
+        self.entries.values().any(|v| v.web.is_some())
+    }
+
     pub(in crate::app_ui) fn widget(&self, id: Uuid, locale: AppUiLocale) -> Box<dyn Widget> {
         let Ok(l) = Localizer::new(locale) else {
             return Box::new(Label::new(self.missing.clone()));
         };
+        if let Some(web) = self.entries.get(&id).and_then(|v| v.web.as_ref()) {
+            return Box::new(super::web::Surface::new(id, web.clone(), &l));
+        }
         let mut scroll = ScrollView::new(None);
         let mut rows = Vec::new();
         if let Some(view) = self.entries.get(&id) {

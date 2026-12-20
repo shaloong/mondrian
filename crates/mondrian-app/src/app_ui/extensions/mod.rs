@@ -22,6 +22,7 @@ pub(super) use preview::Preview;
 mod storage;
 #[cfg(test)]
 mod tests;
+pub(super) mod web;
 
 use super::{
     commands::{default_commands, AppUiCommandDescriptor},

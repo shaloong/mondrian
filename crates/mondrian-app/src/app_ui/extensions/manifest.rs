@@ -98,6 +98,8 @@ pub(super) struct Window {
     pub buttons: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<super::layout::Layout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web: Option<super::web::Web>,
     #[serde(default)]
     pub dock: bool,
     pub menus: Vec<Slot>,
@@ -280,10 +282,10 @@ impl Package {
                         Step::Adjust { .. }
                             | Step::Wasm { wasm: Transform { input: Input::Selection, .. } }
                     )
-                }) || self
-                    .windows
-                    .iter()
-                    .any(|w| w.layout.as_ref().is_some_and(super::layout::Layout::reads_selection))
+                }) || self.windows.iter().any(|w| {
+                    w.layout.as_ref().is_some_and(super::layout::Layout::reads_selection)
+                        || w.web.as_ref().is_some_and(super::web::Web::reads_selection)
+                })
             }
             Permission::Language => {
                 !self.languages.is_empty() || self.translations.iter().any(|t| t.target != self.id)
@@ -353,6 +355,19 @@ impl Package {
         );
         for w in &self.windows {
             ensure!(!w.menus.is_empty(), "missing menu for {}", w.id);
+            if let Some(web) = &w.web {
+                ensure!(
+                    w.dock && w.layout.is_none(),
+                    "Web requires a dedicated dock"
+                );
+                web.validate()?;
+                ensure!(
+                    w.buttons
+                        .iter()
+                        .all(|id| self.commands.iter().any(|c| &c.id == id && c.preview)),
+                    "Web commands require host review"
+                );
+            }
             if let Some(layout) = &w.layout {
                 ensure!(
                     w.dock && w.buttons.is_empty(),

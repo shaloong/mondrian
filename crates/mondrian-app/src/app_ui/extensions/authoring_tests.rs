@@ -770,3 +770,6 @@ fn dock_actions_require_the_live_mount_and_an_enabled_local_command() {
     assert!(dispatch(&mut views, &host, &current).is_err());
     ACTIVE.with(|slot| slot.take());
 }
+
+#[path = "web_tests.rs"]
+mod web_tests;

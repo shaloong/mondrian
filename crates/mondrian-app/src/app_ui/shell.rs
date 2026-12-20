@@ -1790,6 +1790,18 @@ impl AppUiAppRoot {
         }
     }
 
+    pub(super) fn poll_web_panels(
+        &mut self,
+        web: &mut super::extensions::web::Panels,
+        density: f32,
+    ) -> super::extensions::web::Poll {
+        if !self.models.extensions.has_web() {
+            web.clear();
+            return Default::default();
+        }
+        web.poll(&mut self.dock, density, self.modal.is_none())
+    }
+
     pub(super) fn has_extension_job(&self) -> bool {
         self.extension_job.is_some()
     }

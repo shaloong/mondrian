@@ -95,18 +95,26 @@ pub(super) fn project(
     };
     let target = EditTarget::capture(state);
     layout.resolve(&button, &|field| {
-        let label = field_label(l, field);
-        let value = match target.as_ref().and_then(|t| t.sample(state, field)) {
-            Some(Setting::Position([x, y]) | Setting::Anchor([x, y])) => {
-                format!("{x:.1}, {y:.1} px")
-            }
-            Some(Setting::Scale([x, y])) => format!("{:.1}%, {:.1}%", x * 100., y * 100.),
-            Some(Setting::RotationDegrees(v)) => format!("{v:.1}°"),
-            Some(Setting::Opacity(v)) => format!("{:.1}%", v * 100.),
-            None => "—".to_owned(),
-        };
-        format!("{label}  {value}")
+        display_value(
+            l,
+            field,
+            target.as_ref().and_then(|t| t.sample(state, field)),
+        )
     })
+}
+
+pub(super) fn display_value(l: &Localizer, field: Field, setting: Option<Setting>) -> String {
+    let label = field_label(l, field);
+    let value = match setting {
+        Some(Setting::Position([x, y]) | Setting::Anchor([x, y])) => {
+            format!("{x:.1}, {y:.1} px")
+        }
+        Some(Setting::Scale([x, y])) => format!("{:.1}%, {:.1}%", x * 100., y * 100.),
+        Some(Setting::RotationDegrees(v)) => format!("{v:.1}°"),
+        Some(Setting::Opacity(v)) => format!("{:.1}%", v * 100.),
+        None => "—".to_owned(),
+    };
+    format!("{label}  {value}")
 }
 
 impl Content {

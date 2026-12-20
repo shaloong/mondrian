@@ -1895,6 +1895,7 @@ struct AppUiWindowSession {
     color_engine: mondrian_core::ColorEngine,
     display_management_policy: mondrian_core::color_models::DisplayManagementPolicy,
     frame_renderer: AppUiFrameRenderer,
+    web_panels: super::extensions::web::Panels,
     renderer_device: wgpu::Device,
     renderer_queue: wgpu::Queue,
     viewer_gpu_execution: ViewerGpuDeviceGenerationMember<ViewerGpuExecutionRuntime>,
@@ -4085,6 +4086,14 @@ fn run_app_ui_with_initial_state_on_event_loop(
                 }
                 let focus = window_openfx_viewer_focus(&mut host, session);
                 let density = UiWindowCoordinates::from_window(&session.window).pixels_per_point();
+                let web=if host.mode()==AppUiMode::Workspace {
+                    host.root_mut().poll_web_panels(&mut session.web_panels,density)
+                } else {
+                    session.web_panels.clear();
+                    Default::default()
+                };
+                let web_actions=!web.actions.is_empty();
+                for action in web.actions {pending_actions.push(action);}
                 let pointer_preempted = session.openfx_input.has_pointer_scope()
                     && window_openfx_input_is_preempted(&mut host, session, session.last_cursor);
                 let interaction = session.openfx_input.poll(&mut host, focus, density, pointer_preempted);
@@ -4102,10 +4111,10 @@ fn run_app_ui_with_initial_state_on_event_loop(
                         }
                     }
                 }
-                if interaction.repaint {
+                if interaction.repaint || web.repaint {
                     session.window.request_redraw();
                 }
-                if replayed {
+                if replayed || web_actions {
                     drain_actions_and_sync_window_session(
                         &mut host, &pending_actions, &platform, elwt,
                         instance, adapter, device, session,
@@ -4189,6 +4198,10 @@ fn run_app_ui_with_initial_state_on_event_loop(
                 }
                 if let Some(delay) = host.native_audio_control_next_wake_delay() {
                     elwt.set_control_flow(control_flow_wake_no_later_than(elwt.control_flow(), Instant::now() + delay));
+                }
+                if !session.web_panels.is_empty() {
+                    let delay=if web.pending {16} else {500};
+                    elwt.set_control_flow(control_flow_wake_no_later_than(elwt.control_flow(),Instant::now()+Duration::from_millis(delay)));
                 }
                 if host.root().has_extension_job() {
                     elwt.set_control_flow(control_flow_wake_no_later_than(elwt.control_flow(), Instant::now() + Duration::from_millis(16)));
@@ -5148,6 +5161,7 @@ impl AppUiPreparedWindowSession {
             color_engine,
             display_management_policy,
             frame_renderer,
+            web_panels: Default::default(),
             renderer_device: device.clone(),
             renderer_queue: queue.clone(),
             viewer_gpu_execution: ViewerGpuDeviceGenerationMember::empty(),

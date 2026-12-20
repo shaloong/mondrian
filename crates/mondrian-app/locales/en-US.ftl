@@ -1730,6 +1730,8 @@ openfx-retimer-identity = Use Current Frame
 openfx-retimer-custom = Custom Source Frame
 menu-reload-extensions = Reload Extensions
 
+extension-web-loading = Loading Web panel…
+extension-web-unavailable = Web panel unavailable. Check the runtime or reopen the panel.
 extension-missing = Extension unavailable
 extension-close-panel = Close panel
 extension-manager = Manage Extensions

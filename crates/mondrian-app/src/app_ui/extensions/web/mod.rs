@@ -1,0 +1,332 @@
+//! A window owns browser sessions. Dock widgets own only their latest
+//! presentation and input. Rebuilding the widget does not restart the engine.
+mod source;
+mod transport;
+
+use super::{dock, Action, Localizer, Uuid};
+use anyhow::{ensure, Result};
+use mondrian_ui_core::{
+    EventContext, EventResult, LayoutConstraint, MouseButton, PaintContext, Point, Rect, Size,
+    UiEvent, Widget, WidgetId,
+};
+use mondrian_ui_widgets::Label;
+pub(super) use source::Web;
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use transport::{Request, Worker};
+
+#[derive(Clone, Debug)]
+pub(super) struct Projection {
+    pub activation: Uuid,
+    pub input: Arc<str>,
+}
+
+#[derive(PartialEq, Clone)]
+struct Document {
+    size: [u32; 2],
+    density: f32,
+    data: Arc<str>,
+    theme: Arc<mondrian_ui_theme::Theme>,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Status {
+    Loading,
+    Ready,
+    Failed,
+}
+
+pub(super) struct Surface {
+    id: WidgetId,
+    panel: Uuid,
+    projection: Projection,
+    key: String,
+    bounds: Rect,
+    press: Option<[f32; 2]>,
+    click: Option<[[f32; 2]; 2]>,
+    status: Status,
+    loading: Label,
+    failed: Label,
+}
+impl Surface {
+    pub fn new(panel: Uuid, projection: Projection, l: &Localizer) -> Self {
+        Self {
+            id: WidgetId::new(),
+            panel,
+            projection,
+            key: format!("extension.web.{panel}"),
+            bounds: Rect::ZERO,
+            press: None,
+            click: None,
+            status: Status::Loading,
+            loading: Label::new(l.text("extension-web-loading")),
+            failed: Label::new(l.text("extension-web-unavailable")),
+        }
+    }
+    fn position(&self, p: Point) -> [f32; 2] {
+        [
+            (p.x - self.bounds.x) / self.bounds.width,
+            (p.y - self.bounds.y) / self.bounds.height,
+        ]
+    }
+    fn document(&self, density: f32) -> Option<Document> {
+        let w = self.bounds.width;
+        let h = self.bounds.height;
+        if !w.is_finite()
+            || !h.is_finite()
+            || w < 1.
+            || h < 1.
+            || !density.is_finite()
+            || density <= 0.
+        {
+            return None;
+        }
+        let size = [(w * density).round() as u32, (h * density).round() as u32];
+        if size.contains(&0) || size.iter().any(|n| *n > 4096) || size[0] * size[1] > 4_194_304 {
+            return None;
+        }
+        Some(Document {
+            size,
+            density,
+            data: self.projection.input.clone(),
+            theme: mondrian_ui_theme::current_theme(),
+        })
+    }
+}
+
+impl Widget for Surface {
+    fn id(&self) -> WidgetId {
+        self.id
+    }
+    fn measure(&self, c: LayoutConstraint) -> Size {
+        c.constrain(Size::new(360., 260.))
+    }
+    fn layout(&mut self, bounds: Rect) {
+        if self.bounds != bounds {
+            self.status = Status::Loading;
+            self.click = None;
+            self.press = None;
+        }
+        self.bounds = bounds;
+        self.loading.layout(bounds);
+        self.failed.layout(bounds);
+    }
+    fn event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
+        if self.status != Status::Ready {
+            return EventResult::Ignored;
+        }
+        match event {
+            UiEvent::MouseDown { position, button: MouseButton::Left, .. }
+                if self.bounds.contains(*position) =>
+            {
+                self.press = Some(self.position(*position));
+                ctx.request_pointer_capture(self.id);
+                EventResult::Handled
+            }
+            UiEvent::MouseUp { position, button: MouseButton::Left, .. }
+                if self.press.is_some() =>
+            {
+                ctx.release_pointer_capture(self.id);
+                let down = self.press.take().unwrap();
+                if self.bounds.contains(*position) {
+                    self.click = Some([down, self.position(*position)]);
+                }
+                EventResult::Handled
+            }
+            UiEvent::FocusLost => {
+                self.press = None;
+                self.click = None;
+                EventResult::Ignored
+            }
+            _ => EventResult::Ignored,
+        }
+    }
+    fn hit_test(&self, point: Point) -> bool {
+        self.bounds.contains(point)
+    }
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+    fn paint(&self, ctx: &mut PaintContext) {
+        ctx.push_clip(self.bounds);
+        match self.status {
+            Status::Ready => ctx.encoder.draw_external_texture(
+                &self.key,
+                self.bounds,
+                Rect::new(0., 0., 1., 1.),
+                mondrian_core::Color::WHITE,
+            ),
+            Status::Loading => self.loading.paint(ctx),
+            Status::Failed => self.failed.paint(ctx),
+        }
+        ctx.pop_clip();
+    }
+}
+
+pub(in crate::app_ui) struct Frame {
+    pub key: String,
+    pub serial: Uuid,
+    pub size: [u32; 2],
+    pub pixels: Vec<u8>,
+}
+
+enum Pending {
+    Render(Document),
+    Click(WidgetId),
+}
+
+#[derive(Default)]
+struct Session {
+    worker: Option<Worker>,
+    pending: Option<(Pending, Instant)>,
+    shown: Option<Document>,
+    frame: Option<Frame>,
+    failed: bool,
+}
+impl Session {
+    fn submit(&mut self, request: Request, pending: Pending) -> Result<()> {
+        if self.worker.is_none() {
+            self.worker = Some(Worker::start()?);
+        }
+        self.worker.as_ref().unwrap().submit(request)?;
+        self.pending = Some((pending, Instant::now()));
+        Ok(())
+    }
+
+    fn update(
+        &mut self,
+        view: &mut Surface,
+        doc: Document,
+        poll: &mut Poll,
+        interactive: bool,
+    ) -> Result<Status> {
+        let click = view.click.take();
+        if self.failed {
+            return Ok(Status::Failed);
+        }
+        if let Some((Pending::Click(sender), _)) = &mut self.pending {
+            if !interactive || self.shown.as_ref() != Some(&doc) {
+                *sender = WidgetId(Uuid::nil());
+            }
+        }
+        if let Some(worker) = &self.worker {
+            if let Some(bytes) = worker.poll()? {
+                let (pending, _) =
+                    self.pending.take().ok_or_else(|| anyhow::anyhow!("unsolicited Web reply"))?;
+                match pending {
+                    Pending::Render(rendered) if rendered == doc => {
+                        self.frame = Some(Frame {
+                            key: view.key.clone(),
+                            serial: Uuid::new_v4(),
+                            size: doc.size,
+                            pixels: bytes,
+                        });
+                        self.shown = Some(rendered);
+                        poll.repaint = true;
+                    }
+                    Pending::Click(sender)
+                        if sender == view.id && !bytes.is_empty() && interactive =>
+                    {
+                        let command = std::str::from_utf8(&bytes)?;
+                        poll.actions.push(dock::invoke(sender.0, command));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some((_, start)) = &self.pending {
+            ensure!(
+                start.elapsed() < Duration::from_secs(10),
+                "Web panel deadline"
+            );
+        } else if self.shown.as_ref() != Some(&doc) {
+            self.shown = None;
+            self.frame = None;
+            let request = Request::Render {
+                size: doc.size,
+                document: source::document(&doc.data, doc.density),
+            };
+            self.submit(request, Pending::Render(doc.clone()))?;
+        } else if let Some(points) = click.filter(|_| interactive) {
+            self.submit(Request::Click(points), Pending::Click(view.id))?;
+        }
+        poll.pending |= self.pending.is_some();
+        Ok(if self.shown.as_ref() == Some(&doc) {
+            Status::Ready
+        } else {
+            Status::Loading
+        })
+    }
+}
+
+#[derive(Default)]
+pub(in crate::app_ui) struct Panels {
+    live: HashMap<(Uuid, Uuid), Session>,
+}
+
+#[derive(Default)]
+pub(in crate::app_ui) struct Poll {
+    pub actions: Vec<Action>,
+    pub repaint: bool,
+    pub pending: bool,
+}
+
+fn visit(widget: &mut dyn Widget, each: &mut impl FnMut(&mut Surface)) {
+    if let Some(panel) = widget.as_any_mut().and_then(|a| a.downcast_mut::<Surface>()) {
+        each(panel);
+        return;
+    }
+    if widget
+        .panel_kind()
+        .is_some_and(|kind| !matches!(kind, mondrian_editor_state::state::PanelKind::Extension(_)))
+    {
+        return;
+    }
+    for i in 0..widget.child_count() {
+        if let Some(child) = widget.child_mut(i) {
+            visit(child, each);
+        }
+    }
+}
+
+impl Panels {
+    pub fn frames(&self) -> impl Iterator<Item = &Frame> {
+        self.live.values().filter_map(|s| s.frame.as_ref())
+    }
+    pub fn is_empty(&self) -> bool {
+        self.live.is_empty()
+    }
+    pub fn clear(&mut self) {
+        self.live.clear();
+    }
+    pub fn poll(&mut self, dock: &mut dyn Widget, density: f32, interactive: bool) -> Poll {
+        let mut result = Poll::default();
+        let mut mounted = Vec::new();
+        let token = super::current().map(|s| s.token);
+        visit(dock, &mut |view| {
+            let key = (view.panel, view.projection.activation);
+            let status = if token != Some(key.1) || mounted.len() >= 2 {
+                Status::Failed
+            } else if let Some(doc) = view.document(density) {
+                mounted.push(key);
+                let session = self.live.entry(key).or_default();
+                session.update(view, doc, &mut result, interactive).unwrap_or_else(|error| {
+                    tracing::warn!(%error,"Web panel unavailable");
+                    *session = Session { failed: true, ..Session::default() };
+                    Status::Failed
+                })
+            } else {
+                Status::Failed
+            };
+            if status != view.status {
+                view.status = status;
+                result.repaint = true;
+            }
+        });
+        self.live.retain(|key, _| mounted.contains(key));
+        result
+    }
+}
