@@ -179,6 +179,17 @@ mondrian --extension grant studio.web-shots metadata
   `steps` 是等分数（1 到 65535），`initial` 为从 0 到 `steps` 的整数刻度，含两端。例中初值为 0.75。
   此命令只从 Web 面板提交，不可放进菜单、原生按钮或其他命令。
 
+### 批量标题
+
+安装[批量标题](examples/web-titles.json)，只授予编辑权限。选中未锁定的基础标题，在「窗口 → studio.web-titles」
+输入新文字并预览。确认前核对新文字和每个将被替换的原文。相同内容跳过，混选其他素材整批拒绝。
+文本框内撤销只修改草稿，应用后项目撤销一次恢复整批。关闭或重新挂载面板会丢弃草稿。
+
+- 用一个 `<input type="text" data-command="replace"/>` 和独立的 `<button data-command="replace"/>`
+  绑定同一命令。输入框必须完整可见。宿主绘制编辑框和提交按钮，网页只提供位置，不能预填或读取文字。
+- 声明 `preview: true`，唯一一步为 `{"title_text":"replace"}`。仅允许从此类 Web 控件触发。
+  `multiple: true` 支持一次最多 32 个标题。提交单行、非纯空白、无控制字符的文字，最多 1024 个 UTF-8 字节，保留首尾空格。
+
 ## 停靠面板与批量写入
 
 安装[镜头工具](examples/shot-panel.json)，授予编辑权限。在「窗口 → studio.shots」打开面板。

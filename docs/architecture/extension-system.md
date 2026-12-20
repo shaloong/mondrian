@@ -115,11 +115,15 @@ in DOM order. The dock coalesces wheel deltas into one absolute position. It kee
 fractional motion locally and sends whole pixels to avoid engine-specific rounding.
 Until the viewport settles, the old bitmap is display-only and pending clicks expire.
 The mounted surface maps each index back to a host command and exposes native
-buttons and sliders for keyboard focus and accessibility. The workbench paints
+buttons, sliders and text inputs for keyboard focus and accessibility. The workbench paints
 focus over the texture. Range controls retain host-owned ticks and pointer capture
 across raster updates. Submission requires a current button and matching draft.
 The host maps the tick to the declared field and freezes that value for review.
-Panel messages carry neither numbers to write nor project addresses.
+A text slot supplies geometry only. The native editor owns composition and local
+undo. Committed edits expire button identities without requesting a new bitmap.
+The host resolves a visible text slot to a reviewed static title write using the
+same parameter batch as numeric edits. Panel messages carry no draft, original
+title, numeric write value or project address.
 
 Optional command search uses a
 native field outside the texture. IME, composition, local undo and clipboard
