@@ -705,23 +705,27 @@ fn open_project_access_expires_before_a_new_session_can_use_it() {
     ACTIVE.with(|slot| slot.take());
 }
 
-#[test]
-fn reviewed_signer_and_manifest_survive_picker_replacement_but_not_inventory_races() {
+fn signed_manifest(text: &str) -> serde_json::Value {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use ed25519_dalek::{Signer, SigningKey};
+    let key = SigningKey::from_bytes(&[42; 32]);
+    let signature = key.sign(&[b"mondrian.extension.v1\0".as_slice(), text.as_bytes()].concat());
+    serde_json::json!({
+        "publisher": STANDARD.encode(key.verifying_key().to_bytes()),
+        "ed25519": STANDARD.encode(signature.to_bytes()),
+        "manifest": text
+    })
+}
+
+#[test]
+fn reviewed_signer_and_manifest_survive_picker_replacement_but_not_inventory_races() {
     use std::fs;
     let _guard = crate::app_ui::test_utils::theme_test_guard();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("inventory");
     let file = dir.path().join("tool.json");
-    let key = SigningKey::from_bytes(&[42; 32]);
-    let publisher = STANDARD.encode(key.verifying_key().to_bytes());
-    let signature = key.sign(&[b"mondrian.extension.v1\0".as_slice(), SHOT].concat());
-    let signed = serde_json::json!({
-        "publisher":publisher,
-        "ed25519": STANDARD.encode(signature.to_bytes()),
-        "manifest":std::str::from_utf8(SHOT).unwrap()
-    });
+    let signed = signed_manifest(std::str::from_utf8(SHOT).unwrap());
+    let publisher = signed["publisher"].as_str().unwrap().to_owned();
     fs::write(&file, signed.to_string()).unwrap();
     let mut m = Manager::from_path(path.clone(), AppUiLocale::EnUs).unwrap();
     pick(&mut m, &file);
@@ -749,7 +753,15 @@ fn reviewed_signer_and_manifest_survive_picker_replacement_but_not_inventory_rac
         storage::load(&path).unwrap().find(&id).unwrap().package.publisher(),
         Some(publisher.as_str())
     );
-    send_access(&mut m, Intent::Enable(id, false));
+    let (same, recovery) = read_inventory(&path).unwrap();
+    assert!(recovery.is_none());
+    assert_ne!(same.token, m.inventory.token);
+    let original = &*m.inventory.inventory.find(&id).unwrap().package;
+    assert!(std::ptr::eq(
+        original,
+        &*same.inventory.find(&id).unwrap().package
+    ));
+    send_access(&mut m, Intent::Enable(id.clone(), false));
     let mut replaced = fs::read(&path).unwrap();
     replaced.push(b'\n');
     fs::write(&path, &replaced).unwrap();
@@ -760,5 +772,79 @@ fn reviewed_signer_and_manifest_survive_picker_replacement_but_not_inventory_rac
         m.diagnostic
     );
     assert_eq!(fs::read(&path).unwrap(), replaced);
+    let (fresh, recovery) = read_inventory(&path).unwrap();
+    assert!(recovery.is_none());
+    assert!(!std::ptr::eq(
+        &*same.inventory.find(&id).unwrap().package,
+        &*fresh.inventory.find(&id).unwrap().package
+    ));
+    let mut corrupt: serde_json::Value = serde_json::from_slice(&replaced).unwrap();
+    corrupt["packages"][0]["package"]["manifest"] = serde_json::json!("{}");
+    fs::write(&path, corrupt.to_string()).unwrap();
+    let (empty, recovery) = read_inventory(&path).unwrap();
+    assert!(recovery.is_some());
+    assert_only_bundled(&empty);
+    super::super::activate(empty);
+    // A recovery projection also carries the latest disk hash.
+    assert!(read_inventory(&path).unwrap().1.is_some());
     super::super::ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+#[ignore = "paired inventory read timings with 32 signed extensions and rollback versions"]
+fn signed_inventory_reopen_cost() {
+    use std::{fs, time::Instant};
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let mut inventory = super::super::Inventory::default();
+    let mut tool: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../docs/extensions/examples/review-tools.json"
+    ))
+    .unwrap();
+    tool["translations"] = serde_json::json!([]);
+    for i in 0..32 {
+        tool["id"] = format!("studio.tool-{i}").into();
+        let mut revision = |number: u32| {
+            tool["revision"] = number.into();
+            serde_json::from_value(signed_manifest(&tool.to_string())).unwrap()
+        };
+        let mut item = Installed::proposed(revision(2), true);
+        item.previous = Some(revision(1));
+        inventory.packages.push(item);
+    }
+    fs::write(&path, serde_json::to_vec(&inventory).unwrap()).unwrap();
+    let (base, recovery) = storage::inspect(&path, None).unwrap();
+    assert!(recovery.is_none());
+    let mut elapsed = [Vec::new(), Vec::new()];
+    for round in 0..6 {
+        for i in [round % 2, 1 - round % 2] {
+            let start = Instant::now();
+            let (snapshot, recovery) = storage::inspect(&path, (i == 1).then_some(&base)).unwrap();
+            let duration = start.elapsed();
+            assert!(recovery.is_none());
+            assert_ne!(snapshot.token, base.token);
+            assert_eq!(
+                snapshot.plans.keys().collect::<Vec<_>>(),
+                base.plans.keys().collect::<Vec<_>>()
+            );
+            for (old, new) in base.inventory.packages.iter().zip(&snapshot.inventory.packages) {
+                assert_eq!(std::ptr::eq(&*old.package, &*new.package), i == 1);
+                assert_eq!(
+                    std::ptr::eq(
+                        old.previous.as_deref().unwrap(),
+                        new.previous.as_deref().unwrap()
+                    ),
+                    i == 1
+                );
+            }
+            if round != 0 {
+                elapsed[i].push(duration);
+            }
+        }
+    }
+    for (op, mut samples) in ["full", "reopen"].into_iter().zip(elapsed) {
+        samples.sort_unstable();
+        println!("{op} median {:?}", samples[samples.len() / 2]);
+    }
 }

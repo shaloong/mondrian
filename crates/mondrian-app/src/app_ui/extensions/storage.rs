@@ -101,9 +101,25 @@ pub(super) struct Recovery {
     backup: PathBuf,
 }
 
-pub(super) fn inspect(path: &Path) -> Result<(Snapshot, Option<Recovery>)> {
+pub(super) fn inspect(
+    path: &Path,
+    active: Option<&Snapshot>,
+) -> Result<(Snapshot, Option<Recovery>)> {
     let bytes = inventory_bytes(path)?;
-    decode(path, Source::of(bytes.as_deref()), bytes)
+    let source = Source::of(bytes.as_deref());
+    // A projection can have the source hash of a damaged or suspended
+    // inventory. Reuse immutable artifacts only if the entire saved state
+    // still matches, and never carry session-only decisions into review.
+    if let (Some(active), Some(raw)) = (active, bytes.as_deref())
+        && active.source == source
+        && active.faults.is_empty()
+        && !active.inventory.has_temporary()
+        && encoded(&active.inventory).is_ok_and(|data| data == raw)
+    {
+        // Always mint a fresh token and revalidate host contributions.
+        return Ok((active.reproject(active.inventory.clone())?, None));
+    }
+    decode(path, source, bytes)
 }
 
 pub(super) fn decode(

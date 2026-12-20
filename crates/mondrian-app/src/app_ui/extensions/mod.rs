@@ -199,7 +199,7 @@ fn activate(snapshot: impl Into<Rc<Snapshot>>) -> LanguageUpdate {
 }
 
 fn read_inventory(path: &std::path::Path) -> Result<(Rc<Snapshot>, Option<storage::Recovery>)> {
-    match storage::inspect(path) {
+    match storage::inspect(path, current().as_deref()) {
         Ok((snapshot, recovery)) => Ok((Rc::new(snapshot), recovery)),
         Err(e) => {
             // Invalidating outstanding requests also applies to unreadable files.
