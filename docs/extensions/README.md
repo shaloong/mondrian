@@ -81,6 +81,23 @@ mondrian --extension enable studio.scale --allow-compute
 `mondrian --extension rollback <包 ID> [授权参数]`。只保留上一版包内容，计入清单容量，
 回退后或移除时清除。回退保留当前启停状态，按当前依赖和翻译重新校验。失败时两版都不变。
 
+### 自动化错误报告
+
+在子命令前加 `--json-errors`，例如 `mondrian --extension --json-errors check tools.json`。
+成功输出保持不变。操作失败时退出码非零，标准输出为空，标准错误给出一条 JSON 记录。
+`api` 为诊断格式版本，`request` 为本次失败的 UUID。记录不含本机路径、清单正文或密钥。
+
+```json
+{"api":1,"request":"5c14ca9b-af01-42d7-8d78-b16dbc09f8c5","error":{"code":"permission_required","permission":"language"}}
+```
+
+- `usage`、`not_installed` 表示参数错误或查询目标不存在。
+- `inventory`、`package`、`publisher_pin` 分别表示本机清单读取或校验失败、候选文件读取或验签失败、安装公钥参数不匹配。
+- `candidate_rejected` 表示拟议变更未通过检查，包括依赖冲突、版本或签名身份不连续。
+- `permission_required` 给出首个未经明确批准的必需权限。应向用户展示完整权限清单，不能自动加授权参数重试。
+- `module_check`、`publication`、`web_runtime` 对应模块检查、清单发布和浏览器自检失败。
+  `internal` 或未知代码均按失败处理。人工排查可去掉该选项查看原因。
+
 ## 试用审片工具
 
 在仓库根目录运行以下命令，把 `mondrian` 换成实际可执行文件的路径。
