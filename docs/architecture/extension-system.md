@@ -16,6 +16,11 @@ The UI retains its initial language resources until restart. Command authority
 always follows the newly activated snapshot. Invalid inventories retire commands
 and can be backed up and reset after review. Unreadable inputs cannot be reset.
 
+The Inspector exposes one user-selected clip action group. Built-in actions use
+the same declarative compiler and broker. Only the bundled package can occupy
+the reserved namespace. Switching versions or losing the provider restores
+the built-in group without replacing property controls or project state.
+
 Dock layouts persist only a contribution ID derived from package and local key.
 Removing the provider leaves an inert tab. Bounded native layout trees project
 labels, values and actions. Reading selected clip values and editing are separate

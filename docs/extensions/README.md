@@ -21,7 +21,7 @@ Alpha API 1 支持本机声明式扩展和显式授权的 Wasm 标量变换。�
 ## 检查与撤销
 
 `mondrian --extension check <包.json>` 按本机清单预检一次安装或升级，成功时输出 API 版本、
-包 ID、修订号、所需权限、命令与窗口 ID 的 JSON。不会安装、授权或执行变换。
+包 ID、修订号、所需权限、命令、检查器快捷操作与窗口 ID 的 JSON。不会安装、授权或执行变换。
 已安装同 ID 时仍要求更高版本。该检查覆盖清单和依赖，不能证明 Wasm 代码能运行。
 
 ```sh
@@ -124,6 +124,25 @@ mondrian --extension remove studio.language-fr
 命令设置 `"preview": true` 后，宿主逐片段显示属性原值与建议值。引用带预览的命令也必须确认。
 取消不执行任何步骤。确认仅可使用一次，目标或扩展版本失效后需重新运行。
 [变换工具](examples/transform-panel.json) 中的「预览缩小并淡化」可用于验证多选和一次撤销。
+
+## 检查器快捷操作
+
+选中一个可编辑且具有缩放参数的视频片段，检查器在变换下方提供快捷操作。
+[内置工具](../../crates/mondrian-app/src/app_ui/extensions/clip_actions.json)提供旋转和重置预览。
+包可用 `"clip_actions": ["inset","restore"]` 提供另一组操作。最多 8 个不重复的本包命令，
+展开后须只写片段属性，不能切工作区、移动播放头或调用删除等动作。
+
+安装[镜头工具](examples/shot-panel.json)和[数据导入](examples/shot-data.json)后，可在管理器中
+选择其中一个，或恢复内置实现。命令行设置后需在工作台重载。
+
+```sh
+mondrian --extension clip-actions studio.shots
+mondrian --extension clip-actions studio.shot-data
+mondrian --extension clip-actions default
+```
+
+安装顺序不改变选择。停用、撤权导致停用、移除、升级或回退当前提供者时恢复内置实现。
+重新启用不会自动接管入口。切换不改动项目、面板布局或原有参数控件。
 
 ## 导入镜头数据
 
