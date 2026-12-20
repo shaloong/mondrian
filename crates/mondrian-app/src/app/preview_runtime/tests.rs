@@ -1054,6 +1054,24 @@ mod window_cpu_pacing {
             Self { state, runtime, period, current }
         }
 
+        fn use_rasters(&mut self) {
+            self.runtime.request_viewer_cpu_fallback("exercise the display raster path");
+            let snapshot = self.state.preview_execution_snapshot(self.now());
+            let (width, height) = preview_dimensions_for_snapshot(
+                &snapshot,
+                self.state.active_sequence().unwrap(),
+                self.runtime.raster_requirement.get(),
+            );
+            self.current.intent = snapshot.transport().playback_intent();
+            self.current.generation = self.runtime.execution.borrow().generation();
+            self.current.target = PreviewCpuOutputTarget::Raster;
+            self.current.candidate_id = None;
+            self.current.reusable = true;
+            self.current.semantic_key.width = width;
+            self.current.semantic_key.height = height;
+            self.current.output_key = self.current.semantic_key.clone();
+        }
+
         fn enter_recovery(&mut self) {
             for _ in 0..12 {
                 self.state.advance_playback_clock(std::time::Duration::from_millis(40));
@@ -1542,16 +1560,12 @@ mod window_cpu_pacing {
     #[test]
     fn raster_fallback_protects_reusable_work_only_while_the_window_clock_advances() {
         let mut play = Playback::new();
-        let runtime = &play.runtime;
         play.observe(-2, 3);
         play.observe(-1, 3);
         assert!(play.hint().is_some());
-        runtime.request_viewer_cpu_fallback("exercise the display raster path");
+        play.use_rasters();
+        let runtime = &play.runtime;
         assert!(runtime.cpu_playback_cost.get().is_none());
-        play.current.generation = runtime.execution.borrow().generation();
-        play.current.target = PreviewCpuOutputTarget::Raster;
-        play.current.candidate_id = None;
-        play.current.reusable = true;
         let mut single_use = play.attempt(-2);
         single_use.reusable = false;
         single_use.candidate_id = Some(7);
@@ -1582,19 +1596,14 @@ mod window_cpu_pacing {
         play.state.advance_playback_clock(std::time::Duration::from_micros(
             play.period * (WINDOW_CPU_LOOKAHEAD as u64 + 1),
         ));
+        play.use_rasters();
         let runtime = &play.runtime;
-        runtime.request_viewer_cpu_fallback("slow window");
         let request = play
             .state
             .preview_frame_execution_request(play.now())
             .with_advancing_window_clock();
         let snapshot = request.snapshot();
         assert!(snapshot.transport().demand().is_some());
-        play.current.intent = snapshot.transport().playback_intent();
-        play.current.generation = runtime.execution.borrow().generation();
-        play.current.target = PreviewCpuOutputTarget::Raster;
-        play.current.candidate_id = None;
-        play.current.reusable = true;
         let lead = WINDOW_CPU_LOOKAHEAD;
         play.observe(-(lead as i64), 1);
         assert_eq!(play.hint(), Some(CpuLookahead::Prefer(lead)));
@@ -1605,6 +1614,33 @@ mod window_cpu_pacing {
         runtime.retire_cpu_fallback_pending();
         play.observe(0, 1);
         assert_eq!(play.hint(), None);
+    }
+
+    #[test]
+    fn recovering_window_prepares_rasters_even_when_the_worker_is_faster_than_the_clock() {
+        let mut play = Playback::new();
+        play.enter_recovery();
+        play.use_rasters();
+        let runtime = &play.runtime;
+        let request = play
+            .state
+            .preview_frame_execution_request(play.now())
+            .with_advancing_window_clock();
+        let snapshot = request.snapshot();
+        assert!(snapshot.transport().recovering_forward());
+        assert_eq!(play.hint(), None);
+        let key = &play.current.semantic_key;
+        for offset in [-2, -1] {
+            runtime.observe_cpu_playback_cost(&play.attempt(offset), play.period / 4);
+        }
+        let Some(CpuLookahead::Prefer(lead)) = play.hint() else {
+            panic!("recovery needs an early raster even after two fast completions")
+        };
+        assert!(lead > 1);
+        assert!(!runtime.defer_window_cpu_start(snapshot, key));
+        play.hold(lead as i64);
+        assert_eq!(play.hint(), Some(CpuLookahead::Retain(lead)));
+        assert!(runtime.defer_window_cpu_start(snapshot, key));
     }
 
     #[test]

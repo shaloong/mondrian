@@ -236,15 +236,16 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             let period = app_duration_us(transport.steady_frame_period()?);
             cost.offset(current, period).map(|distance| (period, distance))
         };
-        // On a slow display loop the clock can replace every current demand
-        // before the next poll. Worker time then stops sampling altogether.
-        // A gap can justify a ticketless probe, never a delivery or the
-        // deferral of current work on the strength of an old measurement.
-        let raster_gap = self.viewer_cpu_fallback_active.get()
-            && !priming
-            && (recovering || transport.demand().is_some())
-            && current.saturating_sub(cost.measured.intent.frame) >= WINDOW_CPU_LOOKAHEAD as i64;
-        if !priming && !recovering && !raster_gap && steady.is_none() {
+        // A display raster is collected on the next window turn. Even a fast
+        // worker can miss every demand when drawing takes longer than a frame.
+        // Use the engine's recovery state, or a gap in current work, to warm
+        // one reusable frame. Never infer delivery from worker timing.
+        let raster_recovery = self.viewer_cpu_fallback_active.get()
+            && (recovering
+                || (transport.demand().is_some()
+                    && current.saturating_sub(cost.measured.intent.frame)
+                        >= WINDOW_CPU_LOOKAHEAD as i64));
+        if !priming && !recovering && !raster_recovery && steady.is_none() {
             return None;
         }
         let authoring = snapshot.authoring()?;
@@ -281,7 +282,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             return (offset == 1 && completed && owner == cost.measured)
                 .then_some(CpuLookahead::Prefer(1));
         }
-        if raster_gap
+        if raster_recovery
             && target.same_playback(cost.measured)
             && (steady.is_none() || !target.same_run(cost.measured))
         {
