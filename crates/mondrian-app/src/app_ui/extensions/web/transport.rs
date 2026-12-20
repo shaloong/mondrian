@@ -1,5 +1,6 @@
 //! Bounded, single-flight browser IPC. Only the supervisor owns the child;
 //! UI dispatch never waits on a browser pipe.
+use super::source;
 use anyhow::{ensure, Result};
 use std::{
     io::{Read, Write},
@@ -19,7 +20,11 @@ pub(super) struct Reply {
 }
 
 pub(super) enum Request {
-    Render { size: [u32; 2], document: String },
+    Render {
+        size: [u32; 2],
+        input: std::sync::Arc<source::Input>,
+        style: String,
+    },
     Click([[f32; 2]; 2]),
 }
 
@@ -31,11 +36,8 @@ impl Request {
         first: bool,
     ) -> Result<Reply> {
         let expected = match self {
-            Self::Render { size, document } => {
-                serde_json::to_writer(
-                    &mut *input,
-                    &serde_json::json!({"size":size,"document":document}),
-                )?;
+            Self::Render { size, input: model, style } => {
+                serde_json::to_writer(&mut *input, &model.render(*size, style, first))?;
                 Some(size[0] as usize * size[1] as usize * 4)
             }
             Self::Click(click) => {
@@ -53,7 +55,7 @@ impl Request {
             tag.copy_within(2.., 0);
             output.read_exact(&mut tag[2..])?;
         }
-        ensure!(&tag == b"MWP2", "invalid Web panel frame");
+        ensure!(&tag == b"MWP3", "invalid Web panel frame");
         let mut len = [0; 4];
         output.read_exact(&mut len)?;
         let len = u32::from_le_bytes(len) as usize;
@@ -308,15 +310,20 @@ mod tests {
     #[test]
     fn reject_unframed_short_and_oversized_replies_before_use() {
         let click = Request::Click([[0.; 2]; 2]);
-        let render = Request::Render { size: [1, 1], document: String::new() };
+        let render = Request::Render {
+            size: [1, 1],
+            input: fixture().into(),
+            style: String::new(),
+        };
         for (request, tag, len, layout, data) in [
+            (&click, b"MWP2", 0u32, "", &[][..]),
             (&click, b"MWP1", 0u32, "", &[][..]),
-            (&click, b"MWP2", 129, "", &[0u8; 129][..]),
-            (&click, b"MWP2", 0, "[]", &[][..]),
-            (&render, b"MWP2", 3, "[]", &[0u8; 3][..]),
-            (&render, b"MWP2", 4, "[]", &[0u8; 3][..]),
-            (&render, b"MWP2", 4, "[[0,[0,0,2,1]]]", &[0u8; 4][..]),
-            (&render, b"MWP2", 4, "[[0,[1,0,0,1]]]", &[0u8; 4][..]),
+            (&click, b"MWP3", 129, "", &[0u8; 129][..]),
+            (&click, b"MWP3", 0, "[]", &[][..]),
+            (&render, b"MWP3", 3, "[]", &[0u8; 3][..]),
+            (&render, b"MWP3", 4, "[]", &[0u8; 3][..]),
+            (&render, b"MWP3", 4, "[[0,[0,0,2,1]]]", &[0u8; 4][..]),
+            (&render, b"MWP3", 4, "[[0,[1,0,0,1]]]", &[0u8; 4][..]),
         ] {
             let reply = [
                 &tag[..],
@@ -328,7 +335,7 @@ mod tests {
             .concat();
             assert!(request.exchange(&mut Vec::new(), &mut reply.as_slice(), false).is_err());
         }
-        let mut reply = &b"MWP2\0\0\0\0\0\0\0\0"[..];
+        let mut reply = &b"MWP3\0\0\0\0\0\0\0\0"[..];
         assert!(click.exchange(&mut Vec::new(), &mut reply, false).unwrap().data.is_empty());
     }
 }
@@ -339,16 +346,12 @@ fn browser_to_dock_keeps_the_last_device_pixel_at_odd_extents() {
     let _guard = crate::app_ui::test_utils::theme_test_guard();
     let mut supervisors = Supervisors::default();
     let worker = supervisors.start().unwrap().unwrap();
-    let data = serde_json::json!({
-        "locale":"en-US", "commands":[], "selection":"",
-        "html":"<div class='edge'></div>",
-        "css":"body{margin:0;min-height:100vh;background:red}.edge{position:fixed;bottom:0;right:0;width:1px;height:1px;background:lime}"
-    });
     let size = [601, 271];
     worker
         .submit(Request::Render {
             size,
-            document: super::source::document(&data.to_string(), 1.0),
+            input: fixture().into(),
+            style: source::style(&mondrian_ui_theme::current_theme(), 1.0),
         })
         .unwrap();
     let reply = worker.replies.recv_timeout(Duration::from_secs(12));
@@ -367,4 +370,71 @@ fn browser_to_dock_keeps_the_last_device_pixel_at_odd_extents() {
         #[cfg(not(target_os = "linux"))]
         assert_eq!(pixel, [0, 0, 255, 255]);
     }
+}
+
+#[cfg(test)]
+fn fixture() -> source::Input {
+    source::Input {
+        locale: "en-US".into(),
+        commands: vec![],
+        selection: String::new(),
+        html: "<div class='edge'></div>".into(),
+        css: "body{margin:0;min-height:100vh;background:red}.edge{position:fixed;bottom:0;right:0;width:1px;height:1px;background:lime}".into(),
+    }
+}
+
+#[test]
+fn updates_do_not_transmit_markup_or_interpret_selection_text() {
+    let mut input = fixture();
+    input.selection = "</script><style> & \u{2028} \"\\测试".into();
+    let first = input.render([100, 100], "", true);
+    assert_eq!(
+        first["document"].as_str().unwrap().matches("</script>").count(),
+        1
+    );
+    let next = input.render([101, 100], "", false);
+    assert!(next.get("document").is_none());
+    let state: serde_json::Value = serde_json::from_str(next["update"].as_str().unwrap()).unwrap();
+    assert_eq!(state["selection"], input.selection);
+    assert!(state.get("html").is_none() && state.get("css").is_none());
+}
+
+#[test]
+#[ignore = "requires a deployed Web panel engine and desktop session"]
+fn browser_to_dock_refreshes_visual_state_and_clicks_without_navigation() {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let mut supervisors = Supervisors::default();
+    let worker = supervisors.start().unwrap().unwrap();
+    let exchange = |request| {
+        worker.submit(request).unwrap();
+        worker.replies.recv_timeout(Duration::from_secs(12)).unwrap().unwrap()
+    };
+    let size = [320, 160];
+    for active in [true, false, true] {
+        let input = source::Input {
+            html: "<button data-command='apply'></button><output data-selection></output>".into(),
+            css: "body{margin:0}button,output{display:block;width:100%;height:80px;border:0;padding:0;opacity:1;background:black}button:enabled,output:empty{background:lime}".into(),
+            locale: "en-US".into(),
+            selection: if active { String::new() } else { "<b>测试</b>".into() },
+            commands: vec![source::Command { id:"apply".into(), title:"Apply".into(), enabled:active }],
+        };
+        let reply = exchange(Request::Render {
+            size,
+            input: input.into(),
+            style: source::style(&mondrian_ui_theme::current_theme(), 1.0),
+        });
+        let color = if active {
+            [0, 255, 0, 255]
+        } else {
+            [0, 0, 0, 255]
+        };
+        for y in [10, 140] {
+            let pos = (y * size[0] as usize + 10) * 4;
+            assert_eq!(reply.data[pos..pos + 4], color);
+        }
+        let result = exchange(Request::Click([[0.5, 0.25]; 2]));
+        assert_eq!(result.data, if active { "apply" } else { "" }.as_bytes());
+    }
+    drop(worker);
+    assert!(supervisors.drain());
 }

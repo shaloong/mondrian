@@ -5,7 +5,8 @@
   const source = document.createElement("template");
   source.innerHTML = input.html;
   const tags = new Set("main section div span p h1 h2 h3 strong small em ul ol li button output br hr".split(" "));
-  const commands = new Map(input.commands.map(c => [c.id, c]));
+  const commands = new Map(input.state.commands.map(c => [c.id, c]));
+  const outputs = [];
   const buttons = new Map();
   let budget = 256;
   function copy(node, depth) {
@@ -22,11 +23,9 @@
         const command = commands.get(value);
         if (!command) throw Error("unknown command");
         el.type = "button";
-        el.textContent = command.title;
-        el.disabled = !command.enabled;
         buttons.set(el, command);
       } else if (name === "data-selection" && tag === "output") {
-        el.textContent = input.selection;
+        outputs.push(el);
       } else throw Error("unsupported panel attribute");
     }
     if (tag === "button" && !buttons.has(el)) throw Error("missing command");
@@ -35,7 +34,6 @@
     }
     return el;
   }
-  document.documentElement.lang = input.locale;
   const style = document.createElement("style");
   style.textContent = input.css;
   document.head.append(style);
@@ -53,7 +51,7 @@
       const r = Math.min(1, box.right / innerWidth);
       const b = Math.min(1, box.bottom / innerHeight);
       if (l < r && t < b && target([(l+r)/2, (t+b)/2]) === el) {
-        layout.push([input.commands.indexOf(command), [l,t,r,b]]);
+        layout.push([input.state.commands.indexOf(command), [l,t,r,b]]);
       }
     }
     return layout;
@@ -66,8 +64,33 @@
     el.click();
     return command;
   };
-  // The surface presents snapshots. A moving hit target would no longer
-  // correspond to the image when the next pointer event arrives.
-  for (const animation of document.getAnimations()) animation.pause();
-  requestAnimationFrame(() => requestAnimationFrame(() => { document.title = "ready"; }));
+  // The host owns the command list for this activation. Only mutable view
+  // values can change. Keep the original elements and hit-test identities.
+  const apply = state => {
+    if (state.commands.length !== input.state.commands.length) throw Error("command count changed");
+    state.commands.forEach(({id, title, enabled}, i) => {
+      const command = input.state.commands[i];
+      if (command.id !== id) throw Error("command identity changed");
+      command.title = title;
+      command.enabled = enabled;
+    });
+    document.documentElement.lang = state.locale;
+    const host = document.getElementById("host");
+    if (host.textContent !== state.style) host.textContent = state.style;
+    for (const [el, command] of buttons) {
+      if (el.textContent !== command.title) el.textContent = command.title;
+      el.disabled = !command.enabled;
+    }
+    for (const el of outputs) {
+      if (el.textContent !== state.selection) el.textContent = state.selection;
+    }
+    // Keep hit testing in sync with the bitmap, including after a style change.
+    for (const animation of document.getAnimations()) animation.pause();
+  };
+  apply(input.state);
+  window.refresh = data => apply(JSON.parse(data));
+  // The GTK and Chromium bridges read a composited surface. Offscreen
+  // WKWebView snapshots instead force layout without animation callbacks.
+  window.afterPaint = () => new Promise(resolve =>
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))));
 })

@@ -37,11 +37,15 @@ async function main() {
     const request = JSON.parse(line);
     let bytes;
     let layout = Buffer.alloc(0);
-    if (request.document) {
+    if (request.size) {
       const [w, h] = request.size;
       win.setContentSize(w, h);
-      await page.loadURL("data:text/html," + encodeURIComponent(request.document));
-      await page.executeJavaScript("new Promise(ok=>{function check(){if(document.title==='ready')ok(true);else requestAnimationFrame(check)}check()})");
+      if (request.document) {
+        await page.loadURL("data:text/html," + encodeURIComponent(request.document));
+      } else {
+        await page.executeJavaScript("window.refresh(" + JSON.stringify(request.update) + ")");
+      }
+      await page.executeJavaScript("window.afterPaint()");
       layout = Buffer.from(await page.executeJavaScript("JSON.stringify(window.panelButtons())"));
       const image = await page.capturePage(undefined, {stayHidden: true, stayAwake: true});
       const {width, height} = image.getSize();
@@ -51,7 +55,7 @@ async function main() {
       const command = await page.executeJavaScript("window.activate(" + JSON.stringify(request.click) + ")");
       bytes = Buffer.from(command);
     }
-    const header = Buffer.from("MWP2........");
+    const header = Buffer.from("MWP3........");
     header.writeUInt32LE(bytes.length, 4);
     header.writeUInt32LE(layout.length, 8);
     for (const part of [header, layout, bytes]) {

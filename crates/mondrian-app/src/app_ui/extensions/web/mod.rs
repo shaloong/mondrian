@@ -23,15 +23,14 @@ use transport::{Request, Worker};
 #[derive(Clone, Debug)]
 pub(super) struct Projection {
     pub activation: Uuid,
-    input: Arc<str>,
-    commands: Arc<[source::Command]>,
+    input: Arc<source::Input>,
 }
 
 #[derive(PartialEq, Clone)]
 struct Document {
     size: [u32; 2],
     density: f32,
-    data: Arc<str>,
+    data: Arc<source::Input>,
     theme: Arc<mondrian_ui_theme::Theme>,
 }
 
@@ -92,6 +91,7 @@ impl Surface {
         for transport::Placement(index, [l, t, r, b]) in &frame.buttons {
             let command = self
                 .projection
+                .input
                 .commands
                 .get(*index)
                 .ok_or_else(|| anyhow::anyhow!("invalid Web command index"))?;
@@ -115,7 +115,7 @@ impl Surface {
         self.buttons.iter().filter_map(move |(index, button)| {
             (self.status == Status::Ready
                 && button.is_enabled()
-                && self.projection.commands[*index].id == command)
+                && self.projection.input.commands[*index].id == command)
                 .then_some(button)
         })
     }
@@ -386,7 +386,8 @@ impl Session {
             self.frame = None;
             let request = Request::Render {
                 size: doc.size,
-                document: source::document(&doc.data, doc.density),
+                input: doc.data.clone(),
+                style: source::style(&doc.theme, doc.density),
             };
             self.submit(request, Pending::Render(doc.clone()))?;
         } else if let Some(points) = click.filter(|_| interactive && self.pending.is_none()) {

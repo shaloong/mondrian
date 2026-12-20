@@ -18,7 +18,16 @@ pub(in crate::app_ui::extensions) struct Web {
     reads: Vec<Field>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq)]
+pub(super) struct Input {
+    pub html: String,
+    pub css: String,
+    pub commands: Vec<Command>,
+    pub selection: String,
+    pub locale: String,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
 pub(super) struct Command {
     pub id: String,
     pub title: String,
@@ -122,22 +131,41 @@ impl Web {
                 }
             }
         }
-        // JSON is embedded inside a trusted script element. Escape the HTML
-        // token delimiter even for labels originating in a translation pack.
-        let input = serde_json::json!({"html":self.html,"css":self.css,"commands":commands,
-            "selection":rows.join("\n"),"locale":l.locale().language_tag()})
-        .to_string()
-        .replace('<', "\\u003c");
         super::Projection {
             activation,
-            input: input.into(),
-            commands: commands.into(),
+            input: std::sync::Arc::new(Input {
+                html: self.html.clone(),
+                css: self.css.clone(),
+                commands,
+                selection: rows.join("\n"),
+                locale: l.locale().language_tag().to_owned(),
+            }),
         }
     }
 }
 
-pub(super) fn document(data: &str, density: f32) -> String {
-    let theme = mondrian_ui_theme::current_theme();
+// One document per (panel, activation). Never send markup on an update,
+// even if the first render was superseded before the UI consumed its bitmap.
+impl Input {
+    pub(super) fn render(&self, size: [u32; 2], style: &str, first: bool) -> serde_json::Value {
+        let state = serde_json::json!({
+            "commands": self.commands, "selection": self.selection,
+            "locale": self.locale, "style": style,
+        });
+        if first {
+            let data = serde_json::json!({"html":self.html,"css":self.css,"state":state})
+                .to_string()
+                .replace('<', "\\u003c");
+            serde_json::json!({"size":size,"document":document(&data)})
+        } else {
+            // A string on the wire lets every bridge pass the same inert JSON
+            // argument without interpolating localized text into script source.
+            serde_json::json!({"size":size,"update":state.to_string()})
+        }
+    }
+}
+
+pub(super) fn style(theme: &mondrian_ui_theme::Theme, density: f32) -> String {
     let rgb = |color: mondrian_core::Color| {
         format!(
             "rgb({:.2}%,{:.2}%,{:.2}%)",
@@ -149,11 +177,15 @@ pub(super) fn document(data: &str, density: f32) -> String {
     let fg = rgb(theme.colors.foreground);
     let bg = rgb(theme.colors.background);
     let control = rgb(theme.colors.surface);
+    format!(":root{{--background:{bg};--foreground:{fg};--control:{control};background:{bg};color:{fg};font:14px system-ui;overflow:hidden;zoom:{density}}} button{{font:inherit;color:inherit;background:var(--control)}} output{{white-space:pre-wrap}}")
+}
+
+fn document(data: &str) -> String {
     let nonce = uuid::Uuid::new_v4().simple();
     let script = include_str!("panel.js");
     format!(
         r#"<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-<style>:root{{--background:{bg};--foreground:{fg};--control:{control};background:{bg};color:{fg};font:14px system-ui;overflow:hidden;zoom:{density}}} button{{font:inherit;color:inherit;background:var(--control)}} output{{white-space:pre-wrap}}</style>
+<style id="host"></style>
 <body><script nonce="{nonce}">{script}({data})</script>"#
     )
 }

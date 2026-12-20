@@ -40,7 +40,7 @@ view.connect("decide-policy", navigation)
 
 
 def reply(data, layout=b""):
-    sys.stdout.buffer.write(b"MWP2" + struct.pack("<II", len(data), len(layout)))
+    sys.stdout.buffer.write(b"MWP3" + struct.pack("<II", len(data), len(layout)))
     sys.stdout.buffer.write(layout)
     sys.stdout.buffer.write(data)
     sys.stdout.buffer.flush()
@@ -59,7 +59,7 @@ def snapshot(page, result, _):
 
 
 def title(page, _property):
-    if page.get_title() == "ready":
+    if (page.get_title() or "").startswith("ready-"):
         page.evaluate_javascript("JSON.stringify(window.panelButtons())", -1, None, None, None, snapshot, None)
 
 
@@ -74,19 +74,37 @@ def read_request(_fd, _condition):
         Gtk.main_quit()
         return False
     command = json.loads(line)
-    if "document" in command:
+    if "size" in command:
         extent = command["size"]
         view.set_size_request(*extent)
         window.set_default_size(*extent)
         window.resize(*extent)
         window.show_all()
-        view.load_html(command["document"], None)
+        if "document" in command:
+            view.load_html(command["document"], None)
+        else:
+            present(view, "window.refresh(" + json.dumps(command["update"]) + ");")
     else:
         script = "window.activate(" + json.dumps(command["click"]) + ")"
         view.evaluate_javascript(script, -1, None, None, None, clicked, None)
     return False
 
 
+def present(page, update):
+    # A changing title notifies GTK once for each new composited frame.
+    script = update + """window.afterPaint().then(() => {
+        window.serial = (window.serial || 0) + 1;
+        document.title = "ready-" + window.serial;
+    }); void 0"""
+    page.evaluate_javascript(script, -1, None, None, None, None, None)
+
+
+def loaded(page, event):
+    if event == WebKit2.LoadEvent.FINISHED:
+        present(page, "")
+
+
+view.connect("load-changed", loaded)
 view.connect("notify::title", title)
 GLib.io_add_watch(sys.stdin, GLib.IO_IN | GLib.IO_HUP, read_request)
 Gtk.main()

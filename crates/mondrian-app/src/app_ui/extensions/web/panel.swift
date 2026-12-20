@@ -6,6 +6,7 @@ import WebKit
 private struct Request: Decodable {
     let size: [Int]?
     let document: String?
+    let update: String?
     let click: [[Double]]?
 }
 
@@ -41,13 +42,18 @@ private final class Panel: NSObject, WKNavigationDelegate {
     }
 
     private func perform(_ request: Request) {
-        switch (request.size, request.document, request.click) {
-        case let (.some(size), .some(html), nil):
+        switch (request.size, request.click) {
+        case let (.some(size), nil):
             guard size.count == 2, size.allSatisfy({ (1...4096).contains($0) }),
                   size[0] * size[1] <= 4_194_304 else { exit(1) }
             view.setFrameSize(NSSize(width: size[0], height: size[1]))
-            view.loadHTMLString(html, baseURL: nil)
-        case let (nil, nil, .some(points)):
+            if let html = request.document, request.update == nil {
+                view.loadHTMLString(html, baseURL: nil)
+            } else if let update = request.update, request.document == nil,
+                      let data = try? JSONEncoder().encode(update) {
+                layout("window.refresh(\(String(decoding: data, as: UTF8.self)));")
+            } else { exit(1) }
+        case let (nil, .some(points)):
             guard points.count == 2, points.allSatisfy({ $0.count == 2 }),
                   let data = try? JSONEncoder().encode(points) else { exit(1) }
             let argument = String(decoding: data, as: UTF8.self)
@@ -61,9 +67,13 @@ private final class Panel: NSObject, WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        layout("")
+    }
+
+    private func layout(_ update: String) {
         // Hidden WebKit pages can suspend animation frames. The static DOM
         // is built synchronously; querying button rectangles forces layout.
-        view.evaluateJavaScript("JSON.stringify(window.panelButtons())") { result, error in
+        view.evaluateJavaScript(update + "JSON.stringify(window.panelButtons())") { result, error in
             guard let layout = result as? String, error == nil else { exit(1) }
             self.capture(Data(layout.utf8))
         }
@@ -103,7 +113,7 @@ private final class Panel: NSObject, WKNavigationDelegate {
     private func reply(_ data: Data, layout: Data = Data()) {
         let sizes = [UInt32(data.count).littleEndian, UInt32(layout.count).littleEndian]
         let output = FileHandle.standardOutput
-        output.write(Data("MWP2".utf8))
+        output.write(Data("MWP3".utf8))
         sizes.withUnsafeBytes { output.write(Data($0)) }
         output.write(layout)
         output.write(data)
