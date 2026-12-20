@@ -62,7 +62,19 @@ pub use playback_scheduling::{
 impl PlatformService for SystemPlatformService {
     fn clipboard_copy(&self, text: &str) -> Result<(), ClipboardError> {
         let mut clipboard = arboard::Clipboard::new().map_err(|_| ClipboardError::Unavailable)?;
-        clipboard.set_text(text).map_err(|_| ClipboardError::WriteFailed)
+        clipboard.set_text(text).map_err(|_| ClipboardError::WriteFailed)?;
+        // On Linux the selection owner serves paste requests after this call
+        // returns. Keep the successful handle on the desktop thread until
+        // replacement or thread exit, even without a clipboard manager.
+        #[cfg(target_os = "linux")]
+        {
+            thread_local! {
+                static OWNER: std::cell::Cell<Option<arboard::Clipboard>> =
+                    const { std::cell::Cell::new(None) };
+            }
+            OWNER.set(Some(clipboard));
+        }
+        Ok(())
     }
 
     fn clipboard_paste(&self) -> Result<Option<String>, ClipboardError> {
@@ -267,6 +279,47 @@ fn configured_file_dialog(title: &str, filters: &[FileFilter]) -> rfd::FileDialo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires xvfb-run, xauth and xclip"]
+    fn clipboard_outlives_copy_call_without_a_manager() {
+        const CHILD: &str = "MONDRIAN_TEST_ISOLATED_XVFB";
+        if std::env::var_os(CHILD).is_none() {
+            // Only the subprocess has a clipboard, on its own temporary display.
+            let child = Command::new("xvfb-run")
+                .arg("-a")
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                ])
+                .env_remove("DISPLAY")
+                .env_remove("XAUTHORITY")
+                .env_remove("WAYLAND_DISPLAY")
+                .env_remove("WAYLAND_SOCKET")
+                .env_remove("XDG_RUNTIME_DIR")
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("1 passed;"),
+                "{child:?}"
+            );
+            return;
+        }
+        assert!(std::env::var("DISPLAY").unwrap().starts_with(':'));
+        assert!(std::env::var_os("XDG_RUNTIME_DIR").is_none());
+        for text in ["first shot", "第二段", "replacement"] {
+            SystemPlatformService.clipboard_copy(text).unwrap();
+            let pasted =
+                Command::new("xclip").args(["-selection", "clipboard", "-o"]).output().unwrap();
+            assert!(pasted.status.success(), "{pasted:?}");
+            assert_eq!(pasted.stdout, text.as_bytes());
+        }
+    }
 
     // ═══════════════════════════════════════════════════════════════════════════
     // FileFilter
