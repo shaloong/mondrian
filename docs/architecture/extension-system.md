@@ -23,7 +23,11 @@ the built-in group without replacing property controls or project state.
 
 Dock layouts persist only a contribution ID derived from package and local key.
 Removing the provider leaves an inert tab. Bounded native layout trees project
-labels, values and actions. Reading selected clip values and editing are separate
+labels, values and local command names. The shell binds an invocation only
+if the sender is still mounted under the active panel slot, the command is
+enabled in that panel's projection, and that projection has not submitted yet.
+A rebuilt widget gets a new mount even when the persisted panel ID is unchanged.
+Reading selected clip values and editing are separate
 grants. The [authoring broker](../../crates/mondrian-app/src/app_ui/extensions/broker.rs)
 keeps invocation identity and parameter addresses on the host. Only the requested
 inputs leave the binding. A single-use reply must match the declared fields in

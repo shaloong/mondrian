@@ -56,7 +56,7 @@ Windows 另实测空项目、管理器与停靠入口。其他平台的桌面操
 [计算命令](examples/wasm-scale.json)须独立授予计算、输入来源与编辑权限。窗口持有后台任务，关闭时取消，
 回到 UI 线程后复核请求身份并强制显示差异。只从编辑器同目录启动 Worker。
 
-Windows、Ubuntu、macOS 各通过 777 项定向回归（含面板，11 项默认忽略）。
+Windows、Ubuntu、macOS 各通过 778 项定向回归（含面板，11 项默认忽略）。
 另通过其中七个默认忽略的用例，覆盖[镜头文件](examples/shot-data-input.json)输入、Rust 源码构建、工作台调度、取消、重载、单次确认、Rust Worker 双片段事务、跨片段缩放匹配和
 [Wasmtime 对照](../../scripts/probe_extension_wasm.py) 单片段往返。后者需要 `wasmtime==51.0.0`，
 可用 `MONDRIAN_TEST_PYTHON` 指定解释器。Mac 对照使用 Pulley。用以下命令构建后，
@@ -108,12 +108,24 @@ Authoring Session 与作者版本；批量编辑形成一个事务，不让外�
 
 ### E4：真实 Web 面板与工作台贡献
 
+[原生停靠面板](../../crates/mondrian-app/src/app_ui/extensions/dock.rs)只提交版本和局部命令名，
+宿主绑定本次挂载，按展示的控件查找实际动作，再走已有授权与事务。三端回归覆盖关闭重开、
+未展示及禁用命令、非法消息、重复提交和重载失效。浏览器仍未接入此入口。
+
 [独立验证页](../../scripts/extension_web/panel.html) 使用真实 HTML、CSS 和 DOM。
 运行 `python scripts/extension_web/verify.py`，Windows 以 `MONDRIAN_TEST_CHROMIUM`
 指定独立 Chromium Headless Shell，Ubuntu 使用 Firefox，macOS 使用 Xcode 命令行工具与
 非持久 WKWebView。三端通过宽窄布局、父文档与存储隔离、CSP 拒绝 data URL fetch、
 未知命令拒绝、一次有效点击和重复消息拒绝。固定样例通过本机回环服务返回断言，
 不加载外部包，不调用编辑器。尚未验证任意页面导航、外网隔离或真实键鼠输入。
+
+独立离屏对照使用 Electron 45.8.2、沙箱、软件绘制和两个 400×180 固定页面。
+Windows / macOS 均验证点击后 BGRA 像素变化，静止 500 ms 内无新增绘制。分发包展开约
+375 / 271 MB。首面板从创建到目标像素单次约 616 / 133 ms，进程组工作集求和约
+261 / 343 MiB（含共享页重复计数）。Ubuntu Wayland 上归档自带沙箱助手未满足权限要求，保持沙箱，未启动。
+同机系统 WebKitGTK 2.52.6 开启沙箱及临时会话，用 GTK 3 离屏窗口成功验证相同尺寸、
+两次点击和像素变化。按 16 ms 间隔采样，两面板首次获得目标像素约 974 / 176 ms。
+这些结果不代表工作台开销。先比较另外两端系统引擎，运行时按需加载。动态图像避免逐帧占用静态图集。
 
 接入工作台后，宿主提供停靠、焦点、主题令牌、语言上下文、资源及事件桥接。
 面板和命令分别拥有明确身份与生命周期；菜单/工具栏只呈现命令。Rust 若提供 UI 或
