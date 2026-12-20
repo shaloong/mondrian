@@ -330,3 +330,102 @@ fn controlled_worker_to_multiple_clips() {
     let binary = std::env::var_os("MONDRIAN_EXTENSION_WORKER").unwrap();
     multi_roundtrip(Some(Path::new(&binary)));
 }
+
+#[test]
+fn preview_is_host_owned_cancelable_and_confirms_one_atomic_edit() {
+    use crate::app_ui::action_queue::PendingUiActions;
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    install(&path, SOURCE, GRANTS).unwrap();
+    activate(snapshot(&path)).unwrap();
+    let (mut state, targets) = two_clips();
+    let revision = state.project_author_generation();
+    let snap = current().unwrap();
+    let action = snap.action(&state, "studio.transform#review".into(), None);
+    let open = |state: &AppState| {
+        let Some(Request::Preview(dialog)) =
+            resolve(&action, state, AppUiLocale::ZhCn, None).unwrap()
+        else {
+            panic!()
+        };
+        dialog
+    };
+    let cancelled = open(&state);
+    let stale = cancelled.approval();
+    drop(cancelled);
+    let mut dialog = open(&state);
+    dialog.view.layout(Rect::new(0., 0., 530., 320.));
+    let apply = dialog.approval();
+    assert!(dialog.confirm(&stale, &state).is_err());
+    assert_eq!(state.project_author_generation(), revision);
+    state.selection.selected_clips.reverse();
+    assert!(dialog.confirm(&apply, &state).is_err());
+    state.selection.selected_clips = targets.to_vec();
+    activate(snapshot(&path)).unwrap();
+    assert!(dialog.confirm(&apply, &state).is_err());
+    assert_eq!(state.project_author_generation(), revision);
+    let action = current().unwrap().action(&state, "studio.transform#review".into(), None);
+    let Some(Request::Preview(mut dialog)) =
+        resolve(&action, &state, AppUiLocale::EnUs, None).unwrap()
+    else {
+        panic!()
+    };
+    let apply = dialog.approval();
+    let steps = dialog.confirm(&apply, &state).unwrap();
+    assert!(dialog.confirm(&apply, &state).is_err());
+    assert_eq!(steps.len(), 1);
+    assert_eq!(state.project_author_generation(), revision);
+    let mut host = AppUiHost::new_with_preferences_path(
+        state,
+        AppUiPreferences::default(),
+        dir.path().join("prefs"),
+    );
+    let pending = PendingUiActions::default();
+    let read = |host: &AppUiHost| {
+        targets.map(|t| {
+            let state = host.app_state();
+            let tr = &state.active_sequence().unwrap().find_clip(t.clip_id).unwrap().transform;
+            let time = mondrian_core::TimelineTime::ZERO;
+            (tr.get_scale(time).x, tr.evaluate_opacity(time))
+        })
+    };
+    let before = read(&host);
+    let bounds = Rect::new(0., 0., 1100., 720.);
+    for step in steps {
+        pending.push(step);
+    }
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    assert_eq!(
+        read(&host),
+        before.map(|(scale, opacity)| (scale * 0.5, opacity * 0.8))
+    );
+    pending.push(Action::Undo);
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    assert_eq!(read(&host), before);
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+fn preview_is_inherited_by_callers_and_requires_an_edit() {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let mut p: Value = serde_json::from_str(SOURCE).unwrap();
+    p["commands"].as_array_mut().unwrap().push(json!({
+        "id":"check","title":"Check","steps":["panel.timeline"],"preview":true
+    }));
+    assert!(install(&path, &p.to_string(), GRANTS).is_err());
+    *p["commands"].as_array_mut().unwrap().last_mut().unwrap() = json!({
+        "id":"check","title":"Check","steps":["panel.timeline",{"command":"review"}]
+    });
+    install(&path, &p.to_string(), GRANTS).unwrap();
+    activate(snapshot(&path)).unwrap();
+    let (state, _) = selected_clip_state();
+    let action = current().unwrap().action(&state, "studio.transform#check".into(), None);
+    assert!(matches!(
+        resolve(&action, &state, AppUiLocale::EnUs, None).unwrap(),
+        Some(Request::Preview(_))
+    ));
+    ACTIVE.with(|slot| slot.take());
+}

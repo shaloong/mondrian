@@ -88,13 +88,7 @@ pub(super) fn project(
     layout.resolve(
         &|id| dock::button(snapshot, p, id, state, l.locale(), None),
         &|field| {
-            let label = l.text(match field {
-                Field::Position => "extension-position",
-                Field::Scale => "extension-scale",
-                Field::RotationDegrees => "extension-rotation",
-                Field::Anchor => "extension-anchor",
-                Field::Opacity => "extension-opacity",
-            });
+            let label = field_label(l, field);
             let value = match target.as_ref().and_then(|t| t.sample(state, field)) {
                 Some(Setting::Position([x, y]) | Setting::Anchor([x, y])) => {
                     format!("{x:.1}, {y:.1} px")
@@ -126,4 +120,14 @@ impl Content {
             ),
         }
     }
+}
+
+pub(super) fn field_label(l: &Localizer, field: Field) -> String {
+    l.text(match field {
+        Field::Position => "extension-position",
+        Field::Scale => "extension-scale",
+        Field::RotationDegrees => "extension-rotation",
+        Field::Anchor => "extension-anchor",
+        Field::Opacity => "extension-opacity",
+    })
 }

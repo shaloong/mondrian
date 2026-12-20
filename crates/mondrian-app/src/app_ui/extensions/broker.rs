@@ -318,3 +318,55 @@ impl Request {
         Ok(action)
     }
 }
+
+// Only the host formats the diff. Previewing a constant write does not
+// disclose the original property to a package without selection permission.
+pub(super) struct ClipDiff {
+    pub location: String,
+    pub changes: Vec<(Setting, Setting)>,
+}
+
+impl Request {
+    pub(super) fn inspect(
+        &self,
+        state: &AppState,
+        proposals: &[Proposal],
+    ) -> Result<(Invocation, Vec<ClipDiff>)> {
+        let target = self.call.target.as_ref().context("missing selection")?;
+        let sequence = state.active_sequence().context("missing sequence")?;
+        ensure!(
+            proposals.len() == target.clips.len(),
+            "missing or extra clip reply"
+        );
+        let mut rows = Vec::with_capacity(proposals.len());
+        for (&id, proposal) in target.clips.iter().zip(proposals) {
+            let (track_index, clip_index, clip) = sequence
+                .video_tracks
+                .iter()
+                .enumerate()
+                .find_map(|(ti, track)| {
+                    track
+                        .clips
+                        .iter()
+                        .enumerate()
+                        .find(|(_, clip)| clip.id == id)
+                        .map(|(ci, c)| (ti, ci, c))
+                })
+                .context("clip no longer available")?;
+            let label = clip.label.as_deref().unwrap_or_default();
+            let location = format!("V{} · #{}  {}", track_index + 1, clip_index + 1, label);
+            let changes = proposal
+                .writes
+                .iter()
+                .map(|&after| {
+                    let before = target
+                        .sample_clip(state, id, after.field())
+                        .context("invalid preview value")?;
+                    Ok((before, after))
+                })
+                .collect::<Result<_>>()?;
+            rows.push(ClipDiff { location, changes });
+        }
+        Ok((self.call.clone(), rows))
+    }
+}

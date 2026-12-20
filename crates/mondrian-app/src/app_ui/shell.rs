@@ -1790,6 +1790,11 @@ impl AppUiAppRoot {
         if state.project_lifecycle_blocks_actions() {
             anyhow::bail!("project transition in progress");
         }
+        if let Some(ShellModal::ExtensionPreview(preview)) = self.modal.as_mut() {
+            let steps = preview.confirm(action, state)?;
+            self.modal = None;
+            return Ok(Some(steps));
+        }
         if let Some(ShellModal::ExtensionManager(manager)) = self.modal.as_mut() {
             manager.handle(action, platform)?;
             return Ok(Some(Vec::new()));
@@ -1806,6 +1811,10 @@ impl AppUiAppRoot {
         };
         match extensions::resolve(action, state, self.preferences_model.locale, ticket)? {
             None => Ok(None),
+            Some(Request::Preview(preview)) => {
+                self.show_modal(ShellModal::ExtensionPreview(preview));
+                Ok(Some(Vec::new()))
+            }
             Some(Request::Open(dialog)) => {
                 self.show_modal(ShellModal::ExtensionTool(dialog));
                 Ok(Some(Vec::new()))

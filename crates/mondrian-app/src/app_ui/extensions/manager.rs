@@ -10,14 +10,7 @@ use super::{
 use crate::app::ui_actions::app_shell_close_modal_action;
 use anyhow::{ensure, Context, Result};
 use mondrian_platform::{FileDialogOutcome, FileFilter, PlatformService};
-use mondrian_ui_core::{
-    types::*,
-    widget::{EventContext, PaintContext},
-    EventResult, Widget,
-};
-use mondrian_ui_widgets::{
-    Button, DialogSurface, FlexChild, FlexContainer, Label, ScrollView, TextInput,
-};
+use mondrian_ui_widgets::{Button, FlexChild, FlexContainer, Label, TextInput};
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
@@ -51,12 +44,7 @@ struct Review {
 
 /// One native extension manager dialog, including its pending consent.
 pub struct Manager {
-    id: WidgetId,
-    surface: DialogSurface,
-    bounds: Rect,
-    header: FlexContainer,
-    list: ScrollView,
-    footer: FlexContainer,
+    pub(in crate::app_ui) view: super::review::ReviewSurface,
     labels: Localizer,
     token: Uuid,
     path: PathBuf,
@@ -78,13 +66,7 @@ impl Manager {
         let inventory = Rc::new(Snapshot::compile(storage::load(&path)?)?);
         let restart = activate_shared(inventory.clone()).is_err();
         let mut manager = Self {
-            id: WidgetId::new(),
-            surface: DialogSurface::new(Size::new(340.0, 280.0), Size::new(720.0, 520.0))
-                .with_content_padding(18.0),
-            bounds: Rect::ZERO,
-            header: FlexContainer::column(vec![]),
-            list: ScrollView::new(None),
-            footer: FlexContainer::column(vec![]),
+            view: super::review::ReviewSurface::new(),
             labels: Localizer::new(locale)?,
             token: Uuid::new_v4(),
             path,
@@ -166,7 +148,6 @@ impl Manager {
         self.diagnostic =
             self.apply(intent, platform).err().map(|e| format!("{e:#}")).unwrap_or_default();
         self.rebuild();
-        self.layout(self.bounds);
         Ok(())
     }
     fn rebuild(&mut self) {
@@ -264,9 +245,7 @@ impl Manager {
                 Button::new(text("extension-done")).on_click(app_shell_close_modal_action()),
             ));
         }
-        self.header = FlexContainer::column(header).with_gap(10.0);
-        self.list = ScrollView::new(Some(Box::new(FlexContainer::column(items).with_gap(8.0))));
-        self.footer = FlexContainer::column(vec![footer]);
+        self.view.set(header, items, footer);
     }
     fn details(&self, item: &Installed) -> String {
         let mut fields = vec![
@@ -290,83 +269,14 @@ impl Manager {
     }
 }
 
-impl Widget for Manager {
-    fn id(&self) -> WidgetId {
-        self.id
-    }
-    fn measure(&self, _: LayoutConstraint) -> Size {
-        self.surface.preferred_size()
-    }
-    fn layout(&mut self, bounds: Rect) {
-        self.bounds = bounds;
-        // ScrollView can request the entire available height. Reserve the
-        // controls first so review and cancellation stay inside the card.
-        let r = self.surface.content_rect(self.surface.card_rect(bounds));
-        let constraint = LayoutConstraint {
-            min: Size::new(0.0, 0.0),
-            max: Size::new(r.width, r.height),
-        };
-        let footer = self.footer.measure(constraint).height.min(r.height);
-        let head = self.header.measure(constraint).height.min((r.height - footer).max(0.0));
-        let middle = (r.height - head - footer).max(0.0);
-        let gap = 10.0f32.min(middle * 0.5);
-        self.header.layout(Rect::new(r.x, r.y, r.width, head));
-        self.list.layout(Rect::new(
-            r.x,
-            r.y + head + gap,
-            r.width,
-            middle - gap * 2.0,
-        ));
-        self.footer.layout(Rect::new(r.x, r.y + r.height - footer, r.width, footer));
-    }
-    fn event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
-        if matches!(event, UiEvent::KeyDown { key: KeyCode::Escape, .. }) {
-            (ctx.dispatch)(app_shell_close_modal_action());
-            return EventResult::Handled;
-        }
-        for i in (0..self.child_count()).rev() {
-            if let Some(child) = self.child_mut(i)
-                && child.event(event, ctx) == EventResult::Handled
-            {
-                return EventResult::Handled;
-            }
-        }
-        EventResult::Ignored
-    }
-    fn paint(&self, ctx: &mut PaintContext) {
-        self.surface.paint(self.bounds, self.surface.card_rect(self.bounds), ctx);
-        self.header.paint(ctx);
-        self.list.paint(ctx);
-        self.footer.paint(ctx);
-    }
-    fn hit_test(&self, p: Point) -> bool {
-        self.bounds.contains(p)
-    }
-    fn child_count(&self) -> usize {
-        3
-    }
-    fn child(&self, i: usize) -> Option<&dyn Widget> {
-        match i {
-            0 => Some(&self.header),
-            1 => Some(&self.list),
-            2 => Some(&self.footer),
-            _ => None,
-        }
-    }
-    fn child_mut(&mut self, i: usize) -> Option<&mut dyn Widget> {
-        match i {
-            0 => Some(&mut self.header),
-            1 => Some(&mut self.list),
-            2 => Some(&mut self.footer),
-            _ => None,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use mondrian_platform::NoopPlatformService;
+    use mondrian_ui_core::{
+        types::{Point, Rect},
+        Widget,
+    };
     #[test]
     fn manager_commits_reviewed_bytes_and_refuses_stale_confirmation() {
         let _guard = crate::app_ui::test_utils::theme_test_guard();
@@ -379,7 +289,7 @@ mod tests {
         )
         .unwrap();
         let mut m = Manager::from_path(path.clone(), AppUiLocale::ZhCn).unwrap();
-        m.layout(Rect::new(0., 0., 1080., 720.));
+        m.view.layout(Rect::new(0., 0., 1080., 720.));
         m.pick(&input).unwrap();
         assert!(!path.exists());
         assert!(m.pending.as_ref().unwrap().next.inventory.packages[0].allow_edit);
@@ -442,11 +352,12 @@ mod tests {
                 Rect::new(0., 0., 1600., 900.),
                 Rect::new(0., 0., 550., 340.),
             ] {
-                manager.layout(bounds);
-                let content = manager.surface.content_rect(manager.surface.card_rect(bounds));
+                manager.view.layout(bounds);
+                let content =
+                    manager.view.surface.content_rect(manager.view.surface.card_rect(bounds));
                 let bottom = Point::new(content.x + 5., content.y + content.height - 4.);
-                assert!(manager.footer.hit_test(bottom));
-                assert!(!manager.list.hit_test(bottom));
+                assert!(manager.view.footer.hit_test(bottom));
+                assert!(!manager.view.list.hit_test(bottom));
             }
         }
         super::super::ACTIVE.with(|slot| slot.take());

@@ -43,6 +43,7 @@ pub(super) struct Plan {
     pub operations: Vec<Operation>,
     pub(super) writes: Vec<Write>,
     multiple: bool,
+    preview: bool,
     pub sequence: bool,
     pub selection: bool,
 }
@@ -62,6 +63,10 @@ impl Plan {
         ensure!(
             !plan.multiple || !plan.writes.is_empty(),
             "multiple requires a clip write"
+        );
+        ensure!(
+            !plan.preview || !plan.writes.is_empty(),
+            "preview requires a clip write"
         );
         // Check the flattened order. A call cannot smuggle an authoring operation
         // into a prefix, bypass consent or weaken its own availability condition.
@@ -113,6 +118,7 @@ impl Plan {
         builtins: &super::Builtins,
     ) -> Result<()> {
         ensure!(!command.steps.is_empty(), "empty command");
+        self.preview |= command.preview;
         self.sequence |= matches!(command.when, When::Sequence);
         self.selection |= matches!(command.when, When::Selection);
         for step in &command.steps {
@@ -204,7 +210,8 @@ impl Plan {
         state: &AppState,
         call: &super::Invocation,
         dialog: Option<uuid::Uuid>,
-    ) -> Result<Vec<Action>> {
+        locale: super::AppUiLocale,
+    ) -> Result<super::Request> {
         ensure!(self.applicable(state), "command no longer available");
         let mut actions = self
             .actions(state)
@@ -213,9 +220,14 @@ impl Plan {
         if !self.writes.is_empty() {
             let request = super::broker::Request::begin(call, state, dialog)?;
             let proposal = request.evaluate()?;
+            if self.preview {
+                return Ok(super::Request::Preview(Box::new(super::Preview::prepare(
+                    request, proposal, actions, state, dialog, locale,
+                )?)));
+            }
             actions.push(request.finish(state, dialog, proposal)?);
         }
-        Ok(actions)
+        Ok(super::Request::Run(actions))
     }
 }
 

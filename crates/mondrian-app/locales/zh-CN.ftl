@@ -1689,3 +1689,5 @@ extension-scale = 缩放
 extension-rotation = 旋转
 extension-anchor = 锚点
 extension-opacity = 不透明度
+extension-preview = 预览片段更改
+extension-preview-apply = 应用更改

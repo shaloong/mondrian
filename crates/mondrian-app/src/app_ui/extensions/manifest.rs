@@ -49,6 +49,8 @@ pub(super) struct Command {
     #[serde(default)]
     pub multiple: bool,
     #[serde(default)]
+    pub preview: bool,
+    #[serde(default)]
     pub menus: Vec<Slot>,
     #[serde(default)]
     pub when: When,

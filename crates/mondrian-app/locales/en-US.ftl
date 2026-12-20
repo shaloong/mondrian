@@ -1757,3 +1757,5 @@ extension-scale = Scale
 extension-rotation = Rotation
 extension-anchor = Anchor
 extension-opacity = Opacity
+extension-preview = Review clip changes
+extension-preview-apply = Apply changes

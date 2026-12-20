@@ -9,6 +9,9 @@ mod manager;
 pub(super) use manager::Manager;
 mod manifest;
 mod plan;
+mod preview;
+mod review;
+pub(super) use preview::Preview;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -238,6 +241,7 @@ pub(super) fn reload_item() -> Option<MenuItem> {
 pub(super) enum Request {
     Reload,
     Open(Box<ToolDialog>),
+    Preview(Box<Preview>),
     Run(Vec<Action>),
 }
 
@@ -272,7 +276,7 @@ pub(super) fn resolve(
         .context("inactive package")?
         .package;
     if let Some(plan) = snapshot.plans.get(&call.key) {
-        return Ok(Some(Request::Run(plan.resolve(state, &call, dialog)?)));
+        return Ok(Some(plan.resolve(state, &call, dialog, locale)?));
     }
     ensure!(dialog.is_none(), "nested extension dialog");
     let w = p.windows.iter().find(|w| w.id == id).context("unknown contribution")?;
