@@ -9,7 +9,7 @@ use mondrian_ui_core::{
     EventContext, EventResult, LayoutConstraint, MouseButton, PaintContext, Point, Rect, Size,
     UiEvent, Widget, WidgetId,
 };
-use mondrian_ui_widgets::Label;
+use mondrian_ui_widgets::{Button, Label};
 pub(super) use source::Web;
 use std::{
     collections::HashMap,
@@ -21,7 +21,8 @@ use transport::{Request, Worker};
 #[derive(Clone, Debug)]
 pub(super) struct Projection {
     pub activation: Uuid,
-    pub input: Arc<str>,
+    input: Arc<str>,
+    commands: Arc<[source::Command]>,
 }
 
 #[derive(PartialEq, Clone)]
@@ -48,6 +49,8 @@ pub(super) struct Surface {
     press: Option<[f32; 2]>,
     click: Option<[[f32; 2]; 2]>,
     status: Status,
+    presented: Option<Uuid>,
+    buttons: Vec<Button>,
     loading: Label,
     failed: Label,
 }
@@ -62,9 +65,40 @@ impl Surface {
             press: None,
             click: None,
             status: Status::Loading,
+            presented: None,
+            buttons: Vec::new(),
             loading: Label::new(l.text("extension-web-loading")),
             failed: Label::new(l.text("extension-web-unavailable")),
         }
+    }
+    // A frame and its focus order are one snapshot. A remounted widget may
+    // reuse the bitmap but must bind new actions to its own surface identity.
+    fn present(&mut self, frame: &Frame) -> Result<()> {
+        if self.presented == Some(frame.serial) {
+            return Ok(());
+        }
+        let bounds = self.bounds;
+        let mut buttons = Vec::with_capacity(frame.buttons.len());
+        for transport::Placement(index, [l, t, r, b]) in &frame.buttons {
+            let command = self
+                .projection
+                .commands
+                .get(*index)
+                .ok_or_else(|| anyhow::anyhow!("invalid Web command index"))?;
+            let mut control = Button::new(&command.title)
+                .enabled(command.enabled)
+                .on_click(dock::invoke(self.id.0, &command.id));
+            control.layout(Rect::new(
+                bounds.x + l * bounds.width,
+                bounds.y + t * bounds.height,
+                (r - l) * bounds.width,
+                (b - t) * bounds.height,
+            ));
+            buttons.push(control);
+        }
+        self.buttons = buttons;
+        self.presented = Some(frame.serial);
+        Ok(())
     }
     fn position(&self, p: Point) -> [f32; 2] {
         [
@@ -110,6 +144,7 @@ impl Widget for Surface {
     fn layout(&mut self, bounds: Rect) {
         if self.bounds != bounds {
             self.status = Status::Loading;
+            self.presented = None;
             self.click = None;
             self.press = None;
         }
@@ -147,6 +182,31 @@ impl Widget for Surface {
             _ => EventResult::Ignored,
         }
     }
+    fn child_count(&self) -> usize {
+        if self.status == Status::Ready {
+            self.buttons.len()
+        } else {
+            0
+        }
+    }
+    fn child(&self, index: usize) -> Option<&dyn Widget> {
+        (index < self.child_count()).then(|| &self.buttons[index] as &dyn Widget)
+    }
+    fn child_mut(&mut self, index: usize) -> Option<&mut dyn Widget> {
+        if index >= self.child_count() {
+            return None;
+        }
+        Some(&mut self.buttons[index])
+    }
+    // Tab, keyboard activation and accessibility use the same Button as
+    // native tools. Pointer presses still need DOM hit testing (CSS clipping,
+    // overlap and transforms cannot be represented by native rectangles).
+    fn before_child_event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
+        match event {
+            UiEvent::MouseDown { .. } | UiEvent::MouseUp { .. } => self.event(event, ctx),
+            _ => EventResult::Ignored,
+        }
+    }
     fn hit_test(&self, point: Point) -> bool {
         self.bounds.contains(point)
     }
@@ -156,12 +216,17 @@ impl Widget for Surface {
     fn paint(&self, ctx: &mut PaintContext) {
         ctx.push_clip(self.bounds);
         match self.status {
-            Status::Ready => ctx.encoder.draw_external_texture(
-                &self.key,
-                self.bounds,
-                Rect::new(0., 0., 1., 1.),
-                mondrian_core::Color::WHITE,
-            ),
+            Status::Ready => {
+                ctx.encoder.draw_external_texture(
+                    &self.key,
+                    self.bounds,
+                    Rect::new(0., 0., 1., 1.),
+                    mondrian_core::Color::WHITE,
+                );
+                for button in &self.buttons {
+                    button.paint_focus_indicator(ctx);
+                }
+            }
             Status::Loading => self.loading.paint(ctx),
             Status::Failed => self.failed.paint(ctx),
         }
@@ -174,6 +239,7 @@ pub(in crate::app_ui) struct Frame {
     pub serial: Uuid,
     pub size: [u32; 2],
     pub pixels: Vec<u8>,
+    buttons: Vec<transport::Placement>,
 }
 
 enum Pending {
@@ -221,7 +287,7 @@ impl Session {
             }
         }
         if let Some(worker) = &self.worker {
-            if let Some(bytes) = worker.poll()? {
+            if let Some(transport::Reply { data: bytes, buttons }) = worker.poll()? {
                 let (pending, _) =
                     self.pending.take().ok_or_else(|| anyhow::anyhow!("unsolicited Web reply"))?;
                 match pending {
@@ -231,6 +297,7 @@ impl Session {
                             serial: Uuid::new_v4(),
                             size: doc.size,
                             pixels: bytes,
+                            buttons,
                         });
                         self.shown = Some(rendered);
                         poll.repaint = true;
@@ -263,6 +330,7 @@ impl Session {
         }
         poll.pending |= self.pending.is_some();
         Ok(if self.shown.as_ref() == Some(&doc) {
+            view.present(self.frame.as_ref().expect("shown document has a frame"))?;
             Status::Ready
         } else {
             Status::Loading

@@ -36,11 +36,13 @@ async function main() {
   for await (const line of reader) {
     const request = JSON.parse(line);
     let bytes;
+    let layout = Buffer.alloc(0);
     if (request.document) {
       const [w, h] = request.size;
       win.setContentSize(w, h);
       await page.loadURL("data:text/html," + encodeURIComponent(request.document));
       await page.executeJavaScript("new Promise(ok=>{function check(){if(document.title==='ready')ok(true);else requestAnimationFrame(check)}check()})");
+      layout = Buffer.from(await page.executeJavaScript("JSON.stringify(window.panelButtons())"));
       const image = await page.capturePage(undefined, {stayHidden: true, stayAwake: true});
       const {width, height} = image.getSize();
       if (width !== w || height !== h) throw Error("unexpected bitmap extent");
@@ -49,9 +51,10 @@ async function main() {
       const command = await page.executeJavaScript("window.activate(" + JSON.stringify(request.click) + ")");
       bytes = Buffer.from(command);
     }
-    const header = Buffer.from("MWP1....");
+    const header = Buffer.from("MWP2........");
     header.writeUInt32LE(bytes.length, 4);
-    for (const part of [header, bytes]) {
+    header.writeUInt32LE(layout.length, 8);
+    for (const part of [header, layout, bytes]) {
       if (process.platform === "win32") {
         let offset = 0;
         while (offset < part.length) offset += fs.writeSync(1, part, offset, part.length - offset);

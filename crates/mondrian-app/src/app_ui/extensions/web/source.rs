@@ -18,6 +18,13 @@ pub(in crate::app_ui::extensions) struct Web {
     reads: Vec<Field>,
 }
 
+#[derive(Debug, Serialize)]
+pub(super) struct Command {
+    pub id: String,
+    pub title: String,
+    pub enabled: bool,
+}
+
 impl Web {
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -35,14 +42,23 @@ impl Web {
         !self.reads.is_empty()
     }
 
-    pub fn project(&self, state: &AppState, l: &Localizer, content: &Content) -> String {
+    pub fn project(
+        &self,
+        state: &AppState,
+        l: &Localizer,
+        content: &Content,
+        activation: uuid::Uuid,
+    ) -> super::Projection {
         let mut commands = Vec::new();
         if let Content::Column(items) = content {
             for item in items {
                 if let Content::Button(control) = item {
                     let (title, _, enabled) = &control.row;
-                    commands
-                        .push(serde_json::json!({"id":control.id,"title":title,"enabled":enabled}));
+                    commands.push(Command {
+                        id: control.id.clone(),
+                        title: title.clone(),
+                        enabled: *enabled,
+                    });
                 }
             }
         }
@@ -64,10 +80,15 @@ impl Web {
         }
         // JSON is embedded inside a trusted script element. Escape the HTML
         // token delimiter even for labels originating in a translation pack.
-        serde_json::json!({"html":self.html,"css":self.css,"commands":commands,
+        let input = serde_json::json!({"html":self.html,"css":self.css,"commands":commands,
             "selection":rows.join("\n"),"locale":l.locale().language_tag()})
         .to_string()
-        .replace('<', "\\u003c")
+        .replace('<', "\\u003c");
+        super::Projection {
+            activation,
+            input: input.into(),
+            commands: commands.into(),
+        }
     }
 }
 

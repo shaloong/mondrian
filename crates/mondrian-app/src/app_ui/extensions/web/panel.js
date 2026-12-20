@@ -41,6 +41,23 @@
   document.head.append(style);
   for (const child of source.content.childNodes) document.body.append(copy(child, 0));
   const target = ([x, y]) => document.elementFromPoint(x * innerWidth, y * innerHeight)?.closest("button");
+  // Match the bitmap in viewport coordinates. The editor owns names, focus,
+  // enabled state and actions. No DOM-supplied action or label crosses back.
+  window.panelButtons = () => {
+    const layout = [];
+    for (const [el, command] of buttons) {
+      if (!el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true})) continue;
+      const box = el.getBoundingClientRect();
+      const l = Math.max(0, box.left / innerWidth);
+      const t = Math.max(0, box.top / innerHeight);
+      const r = Math.min(1, box.right / innerWidth);
+      const b = Math.min(1, box.bottom / innerHeight);
+      if (l < r && t < b && target([(l+r)/2, (t+b)/2]) === el) {
+        layout.push([input.commands.indexOf(command), [l,t,r,b]]);
+      }
+    }
+    return layout;
+  };
   window.activate = ([down, up]) => {
     const el = target(down);
     if (!el || el !== target(up) || !buttons.get(el)?.enabled) return "";
@@ -49,5 +66,8 @@
     el.click();
     return command;
   };
+  // The surface presents snapshots. A moving hit target would no longer
+  // correspond to the image when the next pointer event arrives.
+  for (const animation of document.getAnimations()) animation.pause();
   requestAnimationFrame(() => requestAnimationFrame(() => { document.title = "ready"; }));
 })

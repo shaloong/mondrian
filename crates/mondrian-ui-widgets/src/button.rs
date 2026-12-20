@@ -109,6 +109,14 @@ impl Button {
         }
     }
 
+    /// Draw just the keyboard focus treatment when the button's body
+    /// is already composited into an external surface.
+    pub fn paint_focus_indicator(&self, ctx: &mut PaintContext) {
+        if self.focus_visible {
+            paint_focus_ring(ctx, self.bounds, ctx.theme.spacing.radius_md);
+        }
+    }
+
     /// Paint a vector icon before the label.
     pub fn with_leading_icon(mut self, icon: VectorIcon) -> Self {
         self.leading_icon = Some(icon);
@@ -332,9 +340,7 @@ impl Widget for Button {
         };
 
         ctx.encoder.draw_rect(self.bounds, bg, visual.radius);
-        if self.focus_visible {
-            paint_focus_ring(ctx, self.bounds, visual.radius);
-        }
+        self.paint_focus_indicator(ctx);
 
         let content = self.bounds.inset(visual.padding_x, 0.0);
         let icon_size = visual.icon_size.min(content.height).max(1.0);

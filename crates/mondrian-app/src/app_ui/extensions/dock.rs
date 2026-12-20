@@ -82,10 +82,10 @@ impl DockViews {
                 for w in p.windows.iter().filter(|w| w.dock) {
                     let key = format!("{}#{}", p.id, w.id);
                     let content = super::layout::project(&snapshot, p, w, state, localizer);
-                    let web = w.web.as_ref().map(|source| super::web::Projection {
-                        activation: snapshot.token,
-                        input: source.project(state, localizer, &content).into(),
-                    });
+                    let web = w
+                        .web
+                        .as_ref()
+                        .map(|source| source.project(state, localizer, &content, snapshot.token));
                     entries.insert(
                         panel_id(&p.id, &w.id),
                         View {

@@ -2,8 +2,11 @@ use super::*;
 use crate::app_ui::{extensions::web::Panels, rendering::TestUiFramebuffer, test_utils::*};
 use mondrian_editor_state::state::PanelKind;
 use mondrian_ui_core::{
-    EventRequests, EventResult, Modifiers, MouseButton, PaintContext, Point, UiEvent,
+    tree::WidgetTreeView,
+    widget::{collect_accessibility_nodes, AccessibilityRole},
+    EventResult, KeyCode, Modifiers, MouseButton, PaintContext, Point, UiEvent,
 };
+use mondrian_ui_events::EventRouter;
 use mondrian_ui_renderer::{command::DrawEncoder, DrawCommand};
 use std::time::{Duration, Instant};
 
@@ -64,19 +67,23 @@ fn browser_to_dock_texture_to_review_and_undo() {
     let path = dir.path().join("inventory");
     // Sentinel primary colors catch BGRA/RGBA swaps after actual texture sampling.
     let mut p: Value = serde_json::from_str(SOURCE_WEB).unwrap();
+    // Hidden controls must not introduce invisible Tab stops.
+    let html = &mut p["windows"][0]["web"]["html"];
+    *html = json!(format!(
+        "<button class='hidden' data-command='apply'></button>{}",
+        html.as_str().unwrap()
+    ));
     let css = &mut p["windows"][0]["web"]["css"];
     *css = json!(format!(
-        "{}body{{background:red;min-height:100vh}}",
+        "{}body{{background:red;min-height:100vh}}.hidden{{display:none}}",
         css.as_str().unwrap()
     ));
     install(&path, &p.to_string(), FLAGS).unwrap();
     activate(snapshot(&path));
     let (state, targets) = two_clips();
-    let mut host = AppUiHost::new_with_preferences_path(
-        state,
-        AppUiPreferences::default(),
-        dir.path().join("prefs"),
-    );
+    let mut prefs = AppUiPreferences::default();
+    prefs.locale_preference = AppUiLocalePreference::ZhCn;
+    let mut host = AppUiHost::new_with_preferences_path(state, prefs, dir.path().join("prefs"));
     let bounds = Rect::new(0., 0., 1280., 720.);
     let panel = PanelKind::Extension(super::super::dock::panel_id("studio.web-shots", "shots"));
     let pending = PendingUiActions::default();
@@ -125,7 +132,25 @@ fn browser_to_dock_texture_to_review_and_undo() {
                 _ => None,
             })
             .unwrap();
-        button = Some(Point::new(rect.center().x, rect.y + 28.));
+        let view = mounted(host.root().dock(), panel).unwrap();
+        let nodes = collect_accessibility_nodes(view);
+        assert_eq!(nodes.len(), 2);
+        for (i, node) in nodes.iter().enumerate() {
+            assert_eq!(node.role, AccessibilityRole::Button);
+            assert!(node.state.focusable && !node.state.disabled);
+            assert_eq!(
+                node.name.as_deref(),
+                p["translations"][0]["labels"][i + 1]["text"].as_str()
+            );
+            let area = view.child(i).unwrap().accessibility_bounds().unwrap();
+            assert!(rect.contains(area.center()));
+            // The example uses a 10px inset, two 36px buttons and an 8px gap.
+            assert!(
+                (area.center().y - rect.y - (28. + 44. * i as f32)).abs() < 2.,
+                "{area:?} {rect:?}"
+            );
+        }
+        button = Some(view.child(0).unwrap().accessibility_bounds().unwrap().center());
         let pixels = gpu.render(commands);
         let offset = ((rect.y as usize + 4) * 1280 + rect.x as usize + 4) * 4;
         assert_eq!(&pixels[offset..offset + 4], &[255, 0, 0, 255]);
@@ -133,17 +158,7 @@ fn browser_to_dock_texture_to_review_and_undo() {
         assert_eq!(panels.frames().next().unwrap().serial, serial);
     }
     let click = |host: &mut AppUiHost, panels: &mut Panels, position: Point| {
-        let mut focus = DummyFocus;
-        let mut shortcuts = DummyShortcut;
-        let mut tooltip = DummyTooltip;
-        let mut requests = EventRequests::default();
-        let mut ctx = event_ctx(
-            &mut focus,
-            &mut shortcuts,
-            &mut tooltip,
-            &mut requests,
-            &|_| {},
-        );
+        let mut router = EventRouter::new(host.active_root().id());
         for event in [
             UiEvent::MouseDown {
                 position,
@@ -157,7 +172,11 @@ fn browser_to_dock_texture_to_review_and_undo() {
             },
         ] {
             assert_eq!(
-                host.root_mut().dock_mut().event(&event, &mut ctx),
+                router.route(
+                    event,
+                    &mut WidgetTreeView::new(host.active_root_mut()),
+                    &|_| panic!("pointer bypassed browser hit test")
+                ),
                 EventResult::Handled
             );
         }
@@ -174,6 +193,66 @@ fn browser_to_dock_texture_to_review_and_undo() {
     assert_eq!(read(&host), before.map(|v| v * 0.5));
     run(&mut host, Action::Undo);
     assert_eq!(read(&host), before);
+    // Keyboard focus and activation use the workbench router. Check
+    // both traversal directions and both ordinary activation keys after remount.
+    for key in [KeyCode::Enter, KeyCode::Space] {
+        assert!(wait(&mut host, &mut panels, 1.5).is_empty());
+        let view = mounted(host.root().dock(), panel).unwrap();
+        let first = view.child(0).unwrap().id();
+        let second = view.child(1).unwrap().id();
+        let mut router = EventRouter::new(host.active_root().id());
+        let dispatch = |action| pending.push(action);
+        assert!(router.focus_widget(
+            &mut WidgetTreeView::new(host.active_root_mut()),
+            first,
+            &dispatch
+        ));
+        for (modifiers, expected) in [(Modifiers::none(), second), (Modifiers::shift(), first)] {
+            assert_eq!(
+                router.route(
+                    UiEvent::KeyDown { key: KeyCode::Tab, modifiers },
+                    &mut WidgetTreeView::new(host.active_root_mut()),
+                    &dispatch
+                ),
+                EventResult::Handled
+            );
+            assert_eq!(router.focused(), Some(expected));
+            let view = mounted(host.root().dock(), panel).unwrap();
+            let nodes = collect_accessibility_nodes(view);
+            assert_eq!(
+                nodes
+                    .iter()
+                    .filter(|n| n.state.focused)
+                    .map(|n| n.widget_id)
+                    .collect::<Vec<_>>(),
+                [expected]
+            );
+            let mut encoder = DrawEncoder::new();
+            let theme = mondrian_ui_theme::current_theme();
+            view.paint(&mut PaintContext {
+                encoder: &mut encoder,
+                theme: &theme,
+                clip_rect: bounds,
+                pixels_per_point: 1.5,
+            });
+            assert!(encoder.finish().iter().any(|c| matches!(c, DrawCommand::Rect { .. })));
+        }
+        assert_eq!(
+            router.route(
+                UiEvent::KeyDown { key, modifiers: Modifiers::none() },
+                &mut WidgetTreeView::new(host.active_root_mut()),
+                &dispatch
+            ),
+            EventResult::Handled
+        );
+        host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+        let confirm = host.root().extension_preview_action().expect("keyboard review");
+        assert_eq!(read(&host), before);
+        run(&mut host, confirm);
+        assert_eq!(read(&host), before.map(|v| v * 0.5));
+        run(&mut host, Action::Undo);
+        assert_eq!(read(&host), before);
+    }
     // Only the OS chooser is substituted. No file path crosses the Web boundary.
     assert!(wait(&mut host, &mut panels, 1.5).is_empty());
     let import = click(

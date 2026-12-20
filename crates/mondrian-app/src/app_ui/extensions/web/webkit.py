@@ -36,27 +36,28 @@ view.connect("permission-request", deny)
 view.connect("decide-policy", navigation)
 
 
-def reply(data):
-    sys.stdout.buffer.write(b"MWP1" + struct.pack("<I", len(data)))
+def reply(data, layout=b""):
+    sys.stdout.buffer.write(b"MWP2" + struct.pack("<II", len(data), len(layout)))
+    sys.stdout.buffer.write(layout)
     sys.stdout.buffer.write(data)
     sys.stdout.buffer.flush()
     GLib.io_add_watch(sys.stdin, GLib.IO_IN | GLib.IO_HUP, read_request)
 
 
-def snapshot():
+def snapshot(page, result, _):
+    layout = page.evaluate_javascript_finish(result).to_string().encode("utf-8")
     pixbuf = window.get_pixbuf()
     w, h = extent
     if not pixbuf.get_has_alpha():
         pixbuf = pixbuf.add_alpha(False, 0, 0, 0)
     if [pixbuf.get_width(), pixbuf.get_height()] != extent or pixbuf.get_rowstride() != w * 4:
         raise RuntimeError(f"unexpected bitmap extent: {pixbuf.get_width()} {pixbuf.get_height()} {pixbuf.get_rowstride()}")
-    reply(pixbuf.get_pixels())
-    return False
+    reply(pixbuf.get_pixels(), layout)
 
 
 def title(page, _property):
     if page.get_title() == "ready":
-        GLib.idle_add(snapshot)
+        page.evaluate_javascript("JSON.stringify(window.panelButtons())", -1, None, None, None, snapshot, None)
 
 
 def clicked(page, result, _):

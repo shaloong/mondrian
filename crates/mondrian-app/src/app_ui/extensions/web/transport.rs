@@ -9,6 +9,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Command index into the host projection and normalized viewport edges.
+#[derive(serde::Deserialize)]
+pub(super) struct Placement(pub usize, pub [f32; 4]);
+
+pub(super) struct Reply {
+    pub data: Vec<u8>,
+    pub buttons: Vec<Placement>,
+}
+
 pub(super) enum Request {
     Render { size: [u32; 2], document: String },
     Click([[f32; 2]; 2]),
@@ -20,7 +29,7 @@ impl Request {
         input: &mut impl Write,
         output: &mut impl Read,
         first: bool,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Reply> {
         let expected = match self {
             Self::Render { size, document } => {
                 serde_json::to_writer(
@@ -44,7 +53,7 @@ impl Request {
             tag.copy_within(2.., 0);
             output.read_exact(&mut tag[2..])?;
         }
-        ensure!(&tag == b"MWP1", "invalid Web panel frame");
+        ensure!(&tag == b"MWP2", "invalid Web panel frame");
         let mut len = [0; 4];
         output.read_exact(&mut len)?;
         let len = u32::from_le_bytes(len) as usize;
@@ -52,9 +61,34 @@ impl Request {
             expected.map_or(len <= 128, |n| len == n),
             "unexpected Web panel reply length"
         );
+        let mut layout_len = [0; 4];
+        output.read_exact(&mut layout_len)?;
+        let layout_len = u32::from_le_bytes(layout_len) as usize;
+        let buttons = if expected.is_some() {
+            ensure!(
+                (2..=32768).contains(&layout_len),
+                "invalid Web layout length"
+            );
+            let mut bytes = vec![0; layout_len];
+            output.read_exact(&mut bytes)?;
+            let items: Vec<Placement> = serde_json::from_slice(&bytes)?;
+            ensure!(items.len() <= 256, "too many Web controls");
+            for Placement(_, bounds) in &items {
+                ensure!(
+                    bounds.iter().all(|v| (0.0..=1.0).contains(v))
+                        && bounds[0] < bounds[2]
+                        && bounds[1] < bounds[3],
+                    "invalid Web button bounds"
+                );
+            }
+            items
+        } else {
+            ensure!(layout_len == 0, "unexpected Web click geometry");
+            vec![]
+        };
         let mut data = vec![0; len];
         output.read_exact(&mut data)?;
-        Ok(data)
+        Ok(Reply { data, buttons })
     }
 }
 
@@ -119,7 +153,7 @@ fn launch(profile: &std::path::Path) -> Result<Child> {
 
 pub(super) struct Worker {
     requests: SyncSender<Request>,
-    replies: Receiver<Result<Vec<u8>>>,
+    replies: Receiver<Result<Reply>>,
     // Disconnect on Drop, even if the reader is blocked on a partial frame.
     _keep_alive: mpsc::Sender<()>,
 }
@@ -176,7 +210,7 @@ impl Worker {
             .map_err(|_| anyhow::anyhow!("browser unavailable"))
     }
 
-    pub fn poll(&self) -> Result<Option<Vec<u8>>> {
+    pub fn poll(&self) -> Result<Option<Reply>> {
         match self.replies.try_recv() {
             Ok(reply) => reply.map(Some),
             Err(mpsc::TryRecvError::Empty) => Ok(None),
@@ -187,7 +221,7 @@ impl Worker {
 
 fn supervise(
     jobs: Receiver<Request>,
-    responses: &SyncSender<Result<Vec<u8>>>,
+    responses: &SyncSender<Result<Reply>>,
     closed: Receiver<()>,
 ) -> Result<()> {
     let dir = tempfile::Builder::new().prefix("mondrian-panel-").tempdir()?;
@@ -238,16 +272,26 @@ mod tests {
     fn reject_unframed_short_and_oversized_replies_before_use() {
         let click = Request::Click([[0.; 2]; 2]);
         let render = Request::Render { size: [1, 1], document: String::new() };
-        for (request, tag, len, data) in [
-            (&click, b"MWP2", 0u32, &[][..]),
-            (&click, b"MWP1", 129, &[0u8; 129][..]),
-            (&render, b"MWP1", 3, &[0u8; 3][..]),
-            (&render, b"MWP1", 4, &[0u8; 3][..]),
+        for (request, tag, len, layout, data) in [
+            (&click, b"MWP1", 0u32, "", &[][..]),
+            (&click, b"MWP2", 129, "", &[0u8; 129][..]),
+            (&click, b"MWP2", 0, "[]", &[][..]),
+            (&render, b"MWP2", 3, "[]", &[0u8; 3][..]),
+            (&render, b"MWP2", 4, "[]", &[0u8; 3][..]),
+            (&render, b"MWP2", 4, "[[0,[0,0,2,1]]]", &[0u8; 4][..]),
+            (&render, b"MWP2", 4, "[[0,[1,0,0,1]]]", &[0u8; 4][..]),
         ] {
-            let reply = [&tag[..], &len.to_le_bytes(), data].concat();
+            let reply = [
+                &tag[..],
+                &len.to_le_bytes(),
+                &(layout.len() as u32).to_le_bytes(),
+                layout.as_bytes(),
+                data,
+            ]
+            .concat();
             assert!(request.exchange(&mut Vec::new(), &mut reply.as_slice(), false).is_err());
         }
-        let mut reply = &b"MWP1\0\0\0\0"[..];
-        assert!(click.exchange(&mut Vec::new(), &mut reply, false).unwrap().is_empty());
+        let mut reply = &b"MWP2\0\0\0\0\0\0\0\0"[..];
+        assert!(click.exchange(&mut Vec::new(), &mut reply, false).unwrap().data.is_empty());
     }
 }
