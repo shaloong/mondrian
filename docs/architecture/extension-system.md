@@ -108,9 +108,13 @@ It charges live allocation sizes including compilation and overlapping resize bu
 Exhaustion exits with the rejection status. The parent discards any output.
 The heap budget excludes stack, allocator overhead and OS allocations.
 The worker must also install its [platform limits](../../crates/mondrian-extension-runtime/src/confinement.rs)
-before reading the module. Failure to do so is a host launch error and leaves
-the package active. A current request's worker rejection,
-invalid reply, timeout or abnormal exit retires the package and dependants in
+before signalling readiness with `MXW4` for both admission and execution.
+The host withholds all input until it receives that marker. The six-second
+startup budget includes process creation, though the OS spawn call itself
+cannot be interrupted. Startup timeout and policy failure leave the package
+active. Readiness starts a separate three-second budget for transfer and
+execution. A current request's worker rejection, invalid reply, execution
+timeout or abnormal exit retires the package and dependants in
 the active snapshot. This preserves disk grants, invalidates outstanding requests
 and restores the built-in action. Reload or replacement never replays work.
 
