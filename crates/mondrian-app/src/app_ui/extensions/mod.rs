@@ -1,6 +1,8 @@
 //! UI-thread snapshot of validated declarative extensions. No execution on load.
 mod broker;
 mod cli;
+mod clip_actions;
+pub(super) use clip_actions::ClipActions;
 mod compute;
 pub(super) use compute::Job;
 pub(super) use review::ReviewSurface;
@@ -47,6 +49,7 @@ type Builtins = BTreeMap<&'static str, AppUiCommandDescriptor>;
 struct Snapshot {
     token: Uuid,
     inventory: Inventory,
+    bundled: manifest::Installed,
     labels: Labels,
     plans: Plans,
     catalogs: Rc<language::Catalogs>,
@@ -55,7 +58,8 @@ struct Snapshot {
 impl Snapshot {
     fn compile(inventory: Inventory) -> Result<Self> {
         let builtins = default_commands().into_iter().map(|c| (c.id, c)).collect();
-        let (labels, plans) = inventory.validate(&builtins)?;
+        let bundled = clip_actions::bundled()?;
+        let (labels, plans) = inventory.validate(&builtins, &bundled)?;
         let mut catalogs = language::Catalogs::new();
         let mut panels = std::collections::BTreeSet::from([Uuid::nil()]);
         for item in &inventory.packages {
@@ -78,6 +82,7 @@ impl Snapshot {
         Ok(Self {
             token: Uuid::new_v4(),
             inventory,
+            bundled,
             labels,
             catalogs: Rc::new(catalogs),
             plans,
@@ -176,12 +181,7 @@ pub(super) fn menu_label(locale: AppUiLocale, id: &str) -> Option<String> {
     let key = id.strip_prefix(LABEL_PREFIX)?;
     let (owner, local) = key.split_once('#')?;
     let snapshot = current()?;
-    let p = &snapshot
-        .inventory
-        .packages
-        .iter()
-        .find(|i| i.enabled && i.package.id == owner)?
-        .package;
+    let p = &snapshot.active_package(owner)?.package;
     let title = p
         .commands
         .iter()
@@ -306,13 +306,7 @@ pub(super) fn resolve(
     let call: Invocation = serde_json::from_value(payload.clone())?;
     let snapshot = call.check(state, dialog)?;
     let (owner, id) = call.key.split_once('#').context("invalid contribution")?;
-    let p = &snapshot
-        .inventory
-        .packages
-        .iter()
-        .find(|i| i.enabled && i.package.id == owner)
-        .context("inactive package")?
-        .package;
+    let p = &snapshot.active_package(owner).context("inactive package")?.package;
     if let Some(plan) = snapshot.plans.get(&call.key) {
         return Ok(Some(plan.resolve(state, &call, dialog, locale)?));
     }

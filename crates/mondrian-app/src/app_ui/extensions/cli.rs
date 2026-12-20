@@ -8,7 +8,7 @@ use super::{
 use anyhow::{ensure, Context, Result};
 use std::{ffi::OsString, path::Path};
 
-const USAGE: &str = "expected --extension list | check <package.json> | install <package.json> [grants] | enable <id> [grants] | rollback <id> [grants] | disable <id> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata";
+const USAGE: &str = "expected --extension list | check <package.json> | install <package.json> [grants] | enable <id> [grants] | clip-actions <id|default> | rollback <id> [grants] | disable <id> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata";
 
 fn confirm(item: &Installed, previous: Option<&Installed>, flags: &[OsString]) -> Result<()> {
     for flag in flags {
@@ -44,7 +44,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
             .iter()
             .map(|i| {
                 format!(
-                    "{} revision={} enabled={} edit={} language={} selection={} compute={} metadata={} previous={}",
+                    "{} revision={} enabled={} edit={} language={} selection={} compute={} metadata={} previous={} clip_actions={}",
                     i.package.id,
                     i.package.revision,
                     i.enabled,
@@ -53,7 +53,8 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
                     i.allow_selection,
                     i.allow_compute,
                     i.allow_metadata,
-                    i.previous.as_ref().map_or_else(|| "-".to_string(), |p| p.revision.to_string())
+                    i.previous.as_ref().map_or_else(|| "-".to_string(), |p| p.revision.to_string()),
+                    if snapshot.inventory.clip_actions.as_ref() == Some(&i.package.id) { "selected" } else if !i.package.clip_actions.is_empty() { "available" } else { "-" }
                 )
             })
             .collect::<Vec<_>>()
@@ -64,6 +65,11 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
     let id = || arg.to_str().map(str::to_owned).context("expected package id");
     let change = match op {
         "install" | "check" => Change::Install(Box::new(storage::package(Path::new(arg))?)),
+        "clip-actions" if flags.is_empty() => Change::ClipActions(if arg == "default" {
+            super::clip_actions::DEFAULT.to_owned()
+        } else {
+            id()?
+        }),
         "rollback" => Change::Rollback(id()?),
         "enable" => Change::Enable(id()?, true),
         "disable" if flags.is_empty() => Change::Enable(id()?, false),
@@ -92,6 +98,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
             return Ok(serde_json::json!({
                 "api":p.api,"id":p.id,"revision":p.revision,
                 "permissions":p.permissions().collect::<Vec<_>>(),
+                "clip_actions":p.clip_actions,
                 "commands":p.commands.iter().map(|c|&c.id).collect::<Vec<_>>(),
                 "windows":p.windows.iter().map(|w|&w.id).collect::<Vec<_>>(),
             })

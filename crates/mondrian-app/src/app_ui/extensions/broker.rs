@@ -212,12 +212,7 @@ pub(super) struct Request {
 
 fn authorized<'a>(snapshot: &'a Snapshot, call: &Invocation) -> Result<&'a [Write]> {
     let (owner, _) = call.key.split_once('#').context("unknown extension")?;
-    let item = snapshot
-        .inventory
-        .packages
-        .iter()
-        .find(|i| i.package.id == owner && i.enabled)
-        .context("inactive extension")?;
+    let item = snapshot.active_package(owner).context("inactive extension")?;
     let plan = snapshot.plans.get(&call.key).context("unknown command")?;
     let writes = &plan.writes;
     ensure!(

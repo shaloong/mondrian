@@ -2,6 +2,7 @@
   "api": 1,
   "id": "studio.shot-data",
   "revision": 1,
+  "clip_actions": ["apply"],
   "commands": [{
     "id": "apply", "multiple": true, "title": "Import shot settings…", "menus": ["edit"],
     "steps": [{"import": ["scale", "opacity"]}]

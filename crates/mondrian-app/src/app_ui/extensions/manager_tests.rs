@@ -262,3 +262,33 @@ fn rollback_requires_a_live_review_and_retires_both_prior_instances() {
     assert_eq!(item.package.revision, 1);
     ACTIVE.with(|slot| slot.take());
 }
+
+#[test]
+fn choosing_an_inspector_provider_requires_confirmation_and_can_restore_default() {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let file = dir.path().join("shot.json");
+    std::fs::write(&file, SHOT).unwrap();
+    let mut m = Manager::from_path(path.clone(), AppUiLocale::EnUs).unwrap();
+    m.pick(&file).unwrap();
+    let mut apply = |intent| {
+        m.handle(&request(m.token, intent), &NoopPlatformService).unwrap();
+        assert!(m.diagnostic.is_empty(), "{}", m.diagnostic);
+    };
+    apply(Intent::Confirm);
+    let select = || Intent::ClipActions("studio.shots".to_owned());
+    let selected = || storage::load(&path).unwrap().clip_actions;
+    apply(select());
+    apply(Intent::Cancel);
+    assert_eq!(selected(), None);
+    apply(select());
+    apply(Intent::Confirm);
+    assert_eq!(selected().as_deref(), Some("studio.shots"));
+    apply(Intent::ClipActions(
+        super::super::clip_actions::DEFAULT.into(),
+    ));
+    apply(Intent::Confirm);
+    assert_eq!(selected(), None);
+    super::super::ACTIVE.with(|slot| slot.take());
+}

@@ -26,6 +26,7 @@ enum Intent {
     Enable(String, bool),
     Remove(String),
     Rollback(String),
+    ClipActions(String),
     Confirm,
     Cancel,
     Refresh,
@@ -43,7 +44,13 @@ fn request(token: Uuid, intent: Intent) -> Action {
 struct Review {
     id: String,
     next: Rc<Snapshot>,
-    revoking: bool,
+    kind: ReviewKind,
+}
+
+enum ReviewKind {
+    Package,
+    Revoke,
+    ClipActions,
 }
 
 #[derive(Default)]
@@ -100,9 +107,13 @@ impl Manager {
     }
     fn review(&mut self, change: Change) -> Result<()> {
         let id = change.id().to_owned();
-        let revoking = matches!(change, Change::Revoke(..));
+        let kind = match change {
+            Change::Revoke(..) => ReviewKind::Revoke,
+            Change::ClipActions(_) => ReviewKind::ClipActions,
+            _ => ReviewKind::Package,
+        };
         let next = storage::prepare(&self.inventory.inventory, change)?;
-        self.page = Page::Review(Review { id, next: Rc::new(next), revoking });
+        self.page = Page::Review(Review { id, next: Rc::new(next), kind });
         Ok(())
     }
     fn pick(&mut self, path: &Path) -> Result<()> {
@@ -154,6 +165,7 @@ impl Manager {
             (Page::Browse, Intent::Enable(id, enabled)) => {
                 self.review(Change::Enable(id, enabled))?
             }
+            (Page::Browse, Intent::ClipActions(id)) => self.review(Change::ClipActions(id))?,
             (Page::Browse, Intent::Rollback(id)) => self.review(Change::Rollback(id))?,
             (Page::Browse, Intent::Remove(id)) => self.review(Change::Remove(id))?,
             _ => anyhow::bail!("request not available on this page"),
@@ -238,7 +250,29 @@ impl Manager {
         } else if let Page::Review(review) = &self.page {
             let id = &review.id;
             items.push(label(id.clone()));
-            if review.revoking {
+            let before = self
+                .inventory
+                .inventory
+                .clip_actions
+                .as_deref()
+                .unwrap_or(super::clip_actions::DEFAULT);
+            let after = review
+                .next
+                .inventory
+                .clip_actions
+                .as_deref()
+                .unwrap_or(super::clip_actions::DEFAULT);
+            if before != after {
+                items.push(label(text("extension-clip-actions")));
+                items.push(label(format!("{before} → {after}")));
+            }
+            if matches!(review.kind, ReviewKind::ClipActions) {
+                if let Some(owner) = review.next.active_package(id) {
+                    for key in &owner.package.clip_actions {
+                        items.push(label(format!("{id}#{key}")));
+                    }
+                }
+            } else if matches!(review.kind, ReviewKind::Revoke) {
                 items.push(label(text("extension-revoke-confirm")));
                 if let (Some(before), Some(after)) = (
                     self.inventory.inventory.find(id),
@@ -335,6 +369,19 @@ impl Manager {
                 }
                 actions.push(button("extension-remove", Intent::Remove(p.id.clone())));
                 items.push(row(actions));
+                if item.enabled && !p.clip_actions.is_empty() {
+                    if self.inventory.inventory.clip_actions.as_ref() == Some(&p.id) {
+                        items.push(button(
+                            "extension-default-clip-actions",
+                            Intent::ClipActions(super::clip_actions::DEFAULT.into()),
+                        ));
+                    } else {
+                        items.push(button(
+                            "extension-use-clip-actions",
+                            Intent::ClipActions(p.id.clone()),
+                        ));
+                    }
+                }
                 if let Some(prior) = &item.previous {
                     items.push(row(vec![
                         button("extension-rollback", Intent::Rollback(p.id.clone())),

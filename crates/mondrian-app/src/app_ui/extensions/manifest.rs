@@ -15,6 +15,8 @@ pub(super) struct Package {
     requires: Vec<Dependency>,
     #[serde(default)]
     pub commands: Vec<Command>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clip_actions: Vec<String>,
     #[serde(default)]
     pub windows: Vec<Window>,
     #[serde(default)]
@@ -220,6 +222,8 @@ impl Installed {
 #[serde(deny_unknown_fields)]
 pub(super) struct Inventory {
     pub packages: Vec<Installed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_actions: Option<String>,
 }
 
 fn segment(s: &str) -> bool {
@@ -285,10 +289,7 @@ impl Package {
             "unsupported api or revision"
         );
         ensure!(
-            self.id.len() <= 128
-                && self.id.contains('.')
-                && self.id.split('.').all(segment)
-                && !self.id.starts_with("mondrian."),
+            self.id.len() <= 128 && self.id.contains('.') && self.id.split('.').all(segment),
             "invalid or reserved package id"
         );
         ensure!(
@@ -328,6 +329,16 @@ impl Package {
                 "duplicate menu on {id}"
             );
         }
+        ensure!(
+            self.clip_actions.len() <= 8
+                && self.clip_actions.iter().collect::<BTreeSet<_>>().len()
+                    == self.clip_actions.len(),
+            "too many or duplicate clip actions"
+        );
+        ensure!(
+            self.clip_actions.iter().all(|id| self.commands.iter().any(|c| c.id == *id)),
+            "unknown clip action"
+        );
         for w in &self.windows {
             ensure!(!w.menus.is_empty(), "missing menu for {}", w.id);
             if let Some(layout) = &w.layout {
@@ -408,11 +419,26 @@ impl Inventory {
 
     // Validate even disabled packages, but only active dependencies must be enabled.
     // Removal and upgrades cannot silently strand an installed translation provider.
-    pub fn validate(&self, builtins: &super::Builtins) -> Result<(Labels, Plans)> {
+    pub fn validate(
+        &self,
+        builtins: &super::Builtins,
+        bundled: &Installed,
+    ) -> Result<(Labels, Plans)> {
         let mut plans = Plans::new();
         ensure!(self.packages.len() <= 128, "too many installed packages");
+        ensure!(
+            self.packages.iter().all(|i| !i.package.id.starts_with("mondrian.")
+                && i.package.requires.iter().all(|d| !d.id.starts_with("mondrian."))),
+            "reserved package id"
+        );
+        if let Some(id) = &self.clip_actions {
+            ensure!(
+                self.find(id).is_some_and(|i| i.enabled && !i.package.clip_actions.is_empty()),
+                "unavailable clip action provider"
+            );
+        }
         let mut all = BTreeMap::new();
-        for item in &self.packages {
+        for item in self.packages.iter().chain([bundled]) {
             let p = &item.package;
             if let Some(previous) = &item.previous {
                 ensure!(
@@ -426,6 +452,12 @@ impl Inventory {
                 let key = format!("{}#{}", p.id, command.id);
                 let plan = Plan::compile(p, command, builtins)
                     .with_context(|| format!("invalid command {key}"))?;
+                if p.clip_actions.contains(&command.id) {
+                    ensure!(
+                        !plan.writes.is_empty() && plan.operations.is_empty(),
+                        "clip actions require a clip edit without a command prefix"
+                    );
+                }
                 if item.enabled {
                     plans.insert(key, plan);
                 }

@@ -2,6 +2,7 @@
   "api": 1,
   "id": "studio.shots",
   "revision": 1,
+  "clip_actions": ["inset", "restore"],
   "commands": [
     {
       "id": "inset",

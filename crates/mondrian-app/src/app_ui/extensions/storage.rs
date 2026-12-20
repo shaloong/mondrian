@@ -133,6 +133,7 @@ pub(super) fn package(path: &Path) -> Result<Package> {
 pub(super) enum Change {
     Install(Box<Package>),
     Rollback(String),
+    ClipActions(String),
     Revoke(String, Option<Permission>),
     Enable(String, bool),
     Remove(String),
@@ -142,7 +143,11 @@ impl Change {
     pub fn id(&self) -> &str {
         match self {
             Self::Install(i) => &i.id,
-            Self::Rollback(id) | Self::Enable(id, _) | Self::Revoke(id, _) | Self::Remove(id) => id,
+            Self::ClipActions(id)
+            | Self::Rollback(id)
+            | Self::Enable(id, _)
+            | Self::Revoke(id, _)
+            | Self::Remove(id) => id,
         }
     }
 }
@@ -152,7 +157,15 @@ impl Change {
 pub(super) fn prepare(current: &Inventory, change: Change) -> Result<Snapshot> {
     let mut inventory = current.clone();
     let index = inventory.packages.iter().position(|i| i.package.id == change.id());
+    let retiring = matches!(change, Change::Enable(_, false) | Change::Revoke(..));
+    let replacing = matches!(
+        change,
+        Change::Install(_) | Change::Rollback(_) | Change::Remove(_)
+    ) && inventory.clip_actions.as_deref() == Some(change.id());
     match change {
+        Change::ClipActions(id) => {
+            inventory.clip_actions = (id != super::clip_actions::DEFAULT).then_some(id);
+        }
         Change::Install(package) => {
             if let Some(idx) = index {
                 let old = &inventory.packages[idx];
@@ -189,6 +202,17 @@ pub(super) fn prepare(current: &Inventory, change: Change) -> Result<Snapshot> {
         Change::Remove(_) => {
             inventory.packages.remove(index.context("package not installed")?);
         }
+    }
+    // Do not let a newly installed revision take over the user's Inspector.
+    // Cascaded revocation also retires a dependent provider.
+    if replacing
+        || retiring
+            && inventory
+                .clip_actions
+                .as_ref()
+                .is_some_and(|id| inventory.find(id).is_some_and(|i| !i.enabled))
+    {
+        inventory.clip_actions = None;
     }
     inventory.packages.sort_by(|a, b| a.package.id.cmp(&b.package.id));
     let snapshot = Snapshot::compile(inventory)?;

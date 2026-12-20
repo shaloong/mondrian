@@ -2268,6 +2268,7 @@ pub struct InspectorVisualParameterTargets {
 /// Inspector fixture data independent from a concrete property widget tree.
 #[derive(Debug, Clone)]
 pub struct InspectorPanelModel {
+    pub(super) clip_actions: Option<super::extensions::ClipActions>,
     /// Selected clip targeted by value edits, if the model is backed by app state.
     pub selected_clip: Option<SelectedClipRef>,
     /// Sequence-owned Transition snapshot; never represented as a Clip Effect.
@@ -3131,6 +3132,15 @@ impl InspectorPanelModel {
             anchor_x: anchor.x,
             anchor_y: anchor.y,
             rotation_degrees: clip_rotation_degrees(clip, time),
+            clip_actions: if resolved_selection.is_video_track
+                && is_editable
+                && state.selection.selected_clips.len() == 1
+                && visual_parameters.scale.is_some()
+            {
+                super::extensions::ClipActions::project(state, localizer.locale())
+            } else {
+                None
+            },
             visual_parameters: Some(visual_parameters),
             in_frame: clip
                 .position
@@ -3352,6 +3362,7 @@ impl InspectorPanelModel {
             anchor_x: 0.0,
             anchor_y: 0.0,
             rotation_degrees: 0.0,
+            clip_actions: None,
             visual_parameters: None,
             in_frame: 0.0,
             out_frame: 1.0,
@@ -3391,6 +3402,7 @@ impl InspectorPanelModel {
             anchor_x: 0.0,
             anchor_y: 0.0,
             rotation_degrees: 0.0,
+            clip_actions: None,
             visual_parameters: None,
             in_frame: 0.0,
             out_frame: 96.0,
