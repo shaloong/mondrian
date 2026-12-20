@@ -213,11 +213,7 @@ impl Widget for Surface {
     }
     fn layout(&mut self, mut bounds: Rect) {
         if let Some(search) = &mut self.search {
-            let height = search
-                .field
-                .measure(LayoutConstraint::loose(bounds.width, bounds.height))
-                .height
-                .min(bounds.height);
+            let height = search.field.measure(LayoutConstraint::LOOSE).height.min(bounds.height);
             search.field.layout(Rect::new(bounds.x, bounds.y, bounds.width, height));
             bounds.y += height;
             bounds.height -= height;
@@ -230,7 +226,7 @@ impl Widget for Surface {
         }
         self.bounds = bounds;
         self.loading.layout(bounds);
-        let size = self.retry.measure(LayoutConstraint::loose(bounds.width, bounds.height));
+        let size = self.retry.measure(LayoutConstraint::LOOSE);
         let height = size.height.min(bounds.height);
         self.failed.layout(Rect::new(
             bounds.x,
@@ -626,4 +622,41 @@ impl Panels {
         self.live.retain(|key, _| mounted.contains(key));
         result
     }
+}
+
+#[test]
+fn native_controls_leave_space_for_the_document_and_failure_message() {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let loc = Localizer::new(super::AppUiLocale::EnUs).unwrap();
+    let projection = Projection {
+        activation: Uuid::new_v4(),
+        command_search: true,
+        input: Arc::new(source::Input {
+            locale: loc.locale().language_tag().to_owned(),
+            commands: vec![],
+            selection: String::new(),
+            html: "<main></main>".into(),
+            css: String::new(),
+        }),
+    };
+    let mut view = Surface::new(Uuid::new_v4(), projection, &loc);
+    let search = &view.search.as_ref().unwrap().field;
+    let search_height = search.measure(LayoutConstraint::LOOSE).height;
+    let retry_height = view.retry.measure(LayoutConstraint::LOOSE).height;
+    let bounds = Rect::new(10., 50., 320., (search_height + retry_height) * 3.);
+    view.layout(bounds);
+    let field = view.child(0).unwrap().accessibility_bounds().unwrap();
+    assert_eq!(field.height, search_height);
+    assert_eq!(field.y + field.height, view.bounds.y);
+    assert!(view.document(1., 4096).is_some());
+    view.status = Status::Failed;
+    let retry = view.child(1).unwrap().accessibility_bounds().unwrap();
+    assert_eq!(retry.height, retry_height);
+    assert!(retry.y > view.bounds.y);
+    assert!(((retry.y + retry.height) - (bounds.y + bounds.height)).abs() < 0.01);
+    // A compressed dock must recover on expansion without a remount.
+    view.layout(Rect::new(bounds.x, bounds.y, bounds.width, search_height));
+    assert!(view.document(1., 4096).is_none());
+    view.layout(bounds);
+    assert!(view.document(1., 4096).is_some());
 }
