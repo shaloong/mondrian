@@ -27,7 +27,10 @@ opening a history candidate. It resolves local time separately for each clip.
 
 The [Rust worker](../../crates/mondrian-extension-runtime) runs one binary Wasm
 module per process. Its scalar protocol conveys no project IDs. Commands require
-explicit compute, selection and edit grants. The window owns a cancellable job
+compute and edit grants plus access to the input source. Selected values and
+user-picked shot metadata are separate grants. File import can also run without
+a module. The host reads a bounded JSON file off-thread, rechecks the invocation
+and validates all rows before exposing any scalar to a guest. The window owns a cancellable job
 and reaps the process on teardown. The host revalidates the request and displays
 a one-shot change review before admitting the transaction. The interpreter's
 limits do not provide OS containment. The [Web fixture](../../scripts/extension_web)

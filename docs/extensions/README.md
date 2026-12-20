@@ -11,7 +11,7 @@ Alpha API 1 支持本机声明式扩展和显式授权的 Wasm 标量变换。�
 启用、禁用、撤销权限或移除都需要复核。禁用保留授权，移除删除授权。
 在「权限」中可撤回单项或全部授权。当前每项权限都是必需的，撤回会同时停用该包和
 正在使用它的各级依赖方，确认前可查看受影响列表。重新启用需补授权，其他包保留原授权且仍停用。
-读取选择、编辑、计算和翻译授权取决于包内实际声明，拒绝时取消整次安装。管理器更新或显式重载会立即替换命令、面板与授权，
+读取选择、镜头数据、编辑、计算和翻译授权取决于包内实际声明，拒绝时取消整次安装。管理器更新或显式重载会立即替换命令、面板与授权，
 只有宿主语言资源需要重启。外部语言包不能改写安装和变换复核界面，这些界面回退到内置英文。
 
 清单无法解析或校验失败时，管理器停用扩展，复核后可选择「备份并重置」。
@@ -29,7 +29,7 @@ mondrian --extension revoke studio.scale compute
 mondrian --extension enable studio.scale --allow-compute
 ```
 
-撤销时可选 `edit`、`selection`、`compute` 或 `language`，省略时撤销全部。命令输出受影响的包。
+撤销时可选 `edit`、`selection`、`metadata`、`compute` 或 `language`，省略时撤销全部。命令输出受影响的包。
 启用只需补齐缺少的权限，升级须重新授权全部所需权限。未请求的授权参数会被拒绝。
 
 ## 试用审片工具
@@ -121,6 +121,20 @@ mondrian --extension remove studio.language-fr
 取消不执行任何步骤。确认仅可使用一次，目标或扩展版本失效后需重新运行。
 [变换工具](examples/transform-panel.json) 中的「预览缩小并淡化」可用于验证多选和一次撤销。
 
+## 导入镜头数据
+
+```sh
+mondrian --extension install docs/extensions/examples/shot-data.json --allow-edit --allow-metadata
+```
+
+选中两个未锁定的视频片段，打开「窗口 → studio.shot-data → 镜头设置」，点击「导入镜头设置」，
+选择[示例数据](examples/shot-data-input.json)。复核片段位置、缩放和不透明度后确认。一次撤销恢复两段。
+
+[命令](examples/shot-data.json)以 `{"import":["scale","opacity"]}` 结尾。每次由用户选一个
+不超过 16 KiB 的 API 1 JSON 文件。按当前选择顺序一段一行，每行按声明顺序给出各属性，
+不能指定路径或目标。任何一行不匹配都会拒绝整批。宿主读完文件后不再需要原文件，
+不向扩展交出路径、文件句柄、原始字节或项目原值。复核必需，撤销只影响项目修改。
+
 ## 受限 Wasm 变换
 
 仅为可信包授权。开发时将编辑器和 Worker 构建到同一目录。
@@ -133,6 +147,8 @@ mondrian --extension install docs/extensions/examples/wasm-scale.json --allow-se
 
 重载扩展，选中视频片段，在编辑菜单运行「预览缩小一半」。取消不写项目，确认后一次撤销整批。
 [示例](examples/wasm-scale.json)的 `wasm.fields` 给出有序读写字段，`wasm.module` 为二进制字节数组。
+默认从选中片段取值。改用 `"input":"metadata"` 时，按上述文件规则提供 `fields` 中的值，
+用 `--allow-metadata` 取代此步骤的 `--allow-selection`。其他读取选择的命令或布局仍需单独授权。
 一次命令只能有一个变换，不能混合其他属性写入。按片段逐行调用导出的
 `transform(i32, f32) -> f32`，下标从每行第一个标量的 0 起算。模块不得导入服务。
 缺少 Worker、超时或结果无效时整批失败。[运行限制](implementation-plan.md#e2执行容器与权限技术验证)不构成操作系统沙箱。
