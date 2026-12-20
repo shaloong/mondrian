@@ -40,7 +40,10 @@ a module. The host reads a bounded JSON file off-thread, rechecks the invocation
 and validates all rows before exposing any scalar to a guest. The window owns a cancellable job
 and reaps the process on teardown. The host revalidates the request and displays
 a one-shot change review before admitting the transaction. The interpreter's
-limits do not provide OS containment. The [Web fixture](../../scripts/extension_web)
+limits do not provide OS containment. A current request's worker rejection,
+invalid reply, timeout or abnormal exit retires the package and dependants in
+the active snapshot. This preserves disk grants, invalidates outstanding requests
+and restores the built-in action. Reload or replacement never replays work. The [Web fixture](../../scripts/extension_web)
 checks browser behavior outside the workbench. Arbitrary panel content, publisher
 verification and a general permission broker remain outside this API.
 

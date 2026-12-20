@@ -176,6 +176,10 @@ mondrian --extension install docs/extensions/examples/wasm-scale.json --allow-se
 `transform(i32, f32) -> f32`，下标从每行第一个标量的 0 起算。模块不得导入服务。
 缺少 Worker、超时或结果无效时整批失败。[运行限制](implementation-plan.md#e2执行容器与权限技术验证)不构成操作系统沙箱。
 
+模块执行被拒绝、返回非法帧、超时或进程异常退出时，工作台会暂停当前包和依赖它的扩展，
+并回退到内置检查器操作。安装清单和授权不变。可在扩展管理器复制诊断，修复后重载扩展
+或安装替代版本，再手动重试。重载不会重放命令。取消和输入文件错误不会暂停包。
+
 ### 从 Rust 源码构建
 
 [构建工具](../../sdk/extensions/build.py)需要 Python 3.9+、Rust 和同一构建目录的编辑器与 Worker。
