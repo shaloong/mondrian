@@ -30,7 +30,11 @@ mondrian --extension enable studio.scale --allow-compute
 ```
 
 撤销时可选 `edit`、`selection`、`metadata`、`compute` 或 `language`，省略时撤销全部。命令输出受影响的包。
-启用只需补齐缺少的权限，升级须重新授权全部所需权限。未请求的授权参数会被拒绝。
+启用只需补齐缺少的权限，切换版本须重新授权全部所需权限。未请求的授权参数会被拒绝。
+
+管理器可回退到上一版。命令行用 `mondrian --extension list` 查看 `previous`，再运行
+`mondrian --extension rollback <包 ID> [授权参数]`。只保留上一版包内容，计入清单容量，
+回退后或移除时清除。回退保留当前启停状态，按当前依赖和翻译重新校验。失败时两版都不变。
 
 ## 试用审片工具
 

@@ -10,6 +10,8 @@ inventory before replacing the UI-thread snapshot. Calls reuse host actions.
 The CLI and native manager prepare the same validated inventory. Publication
 compares the reviewed base under the write lock. A changed source file cannot
 alter a pending installation. A changed inventory requires another review.
+Updates retain one previous package without grants in the same bounded inventory.
+Rollback requires current dependency checks and fresh consent.
 The UI retains its initial language resources until restart. Command authority
 always follows the newly activated snapshot. Invalid inventories retire commands
 and can be backed up and reset after review. Unreadable inputs cannot be reset.
