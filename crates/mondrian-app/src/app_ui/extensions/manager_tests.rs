@@ -660,7 +660,8 @@ fn open_project_access_expires_before_a_new_session_can_use_it() {
     assert!(m.applies_to(&state));
     assert!(!m.applies_to(&reopened));
     let snapshot = current().unwrap();
-    let key = "studio.web-shots#apply";
+    let key = "studio.web-shots#halve";
+    let import = "studio.web-shots#apply";
     let request = |app: &AppState| -> Invocation {
         let Action::Custom { payload, .. } = snapshot.action(app, key.into(), None) else {
             panic!()
@@ -668,6 +669,7 @@ fn open_project_access_expires_before_a_new_session_can_use_it() {
         serde_json::from_value(payload).unwrap()
     };
     assert!(snapshot.plans.contains_key(key));
+    assert!(snapshot.plans.contains_key(import));
     let owner = snapshot.active_package(WEB_ID).unwrap();
     assert!(owner.may_read_selection(&state));
     assert!(!owner.may_read_selection(&reopened));
@@ -681,6 +683,7 @@ fn open_project_access_expires_before_a_new_session_can_use_it() {
     assert!(pending.check(&state, None).is_err());
     let active = current().unwrap();
     assert!(!active.plans.contains_key(key));
+    assert!(active.plans.contains_key(import));
     let item = active.active_package(WEB_ID).unwrap();
     assert!(!item.has(Permission::Selection));
     assert!(item.temporary(Permission::Metadata));
