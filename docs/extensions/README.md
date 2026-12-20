@@ -130,15 +130,15 @@ mondrian --extension install docs/extensions/examples/web-shots.json --allow-sel
 - 仅限 `dock: true`。列入 `buttons` 的命令必须有 `preview: true`。不与 `layout` 共用。
 - `web.html` 为 XML 片段，最多 16 KiB、256 个节点（含空白文本），顶层深度为 0，最大深度为 16。
   标签小写且闭合，属性值加引号。文本中的 `&` 和 `<` 写作 `&amp;` 和 `&lt;`。禁用命名空间、DTD、注释和处理指令。
-  支持文本和 `main section div span p h1 h2 h3 strong small em ul ol li button output br hr`，
+  支持文本和 `main section div span p h1 h2 h3 strong small em ul ol li button input output br hr`，
   可带 `class`。按钮、输出、`br`、`hr` 留空。`<button data-command="本地命令名"/>` 绑定本窗口 `buttons` 中的命令，由宿主提供标题和可用状态。
   `<output data-selection=""/>` 显示 `web.reads` 声明的字段，最多 32 段。面板不接收项目句柄或路径。
 - `web.css` 最多 8 KiB，可用 `--background`、`--foreground`、`--control`。样式在安装和重载时校验。
   仅支持静态规则，省略注释、引号、反斜线、@ 规则及 NUL。可用主题变量、色彩、渐变、布局计算和
   [限定选择器函数](../../crates/mondrian-app/src/app_ui/extensions/web/source.rs)，如 `color:var(--foreground)`。
   函数名紧跟左括号，不支持单独的分组括号。
-  滚轮和触控板可纵向滚动整个文档。滚动期间旧画面仅供显示，停止后只有可见按钮参与键盘导航。
-  暂不支持嵌套滚动区、外部资源、扩展脚本或 HTML 表单。每窗口最多两个活跃浏览器，
+  滚轮和触控板可纵向滚动整个文档。滚动期间旧画面仅供显示，停止后只有可见控件参与键盘导航。
+  暂不支持嵌套滚动区、外部资源、扩展脚本或通用 HTML 表单。每窗口最多两个活跃浏览器，
   每个面板的宽高受设备上限和 4096 像素限制，面积最多 4,194,304 像素。
 
 - 可在示例的 `web` 对象中加入 `"command_search": true`，在文档上方显示工作台搜索框。
@@ -152,6 +152,18 @@ mondrian --extension install docs/extensions/examples/web-shots.json --allow-sel
 按钮可左键点击，也可用 Tab / Shift+Tab 按 DOM 顺序移动焦点，按 Enter 或空格执行。
 按钮的本地化名称和可用状态来自宿主。为保证键盘可达，请保持按钮可见、可点击且不重叠。
 隐藏、完全透明或裁剪后中心被遮挡的按钮不会进入键盘导航，禁用项自动跳过。
+
+### 数值滑杆
+
+安装[批量不透明度](examples/web-opacity.json)，仅需编辑权限。在「窗口 → studio.web-opacity」打开面板。
+拖动或用方向键调整，Home / End 跳到两端。按钮显示目标值，点击后先复核差异，确认才写入。重新挂载时回到初始值。
+
+- 在同一面板中用一个 `<input type="range" data-command="fade"/>` 和独立的 `<button data-command="fade"/>`
+  绑定同一命令。保持水平轨道完整可见、无变换和遮挡。控件不可嵌套，禁止自设 `value`。
+- 命令须声明 `preview: true`，唯一一步为 `{"range":{"field":"opacity","min":0,"max":1,"steps":100,"initial":75}}`。
+  可选字段为 `opacity`（0 到 1）、`rotation_degrees` 或 `scale`（两轴相同）。上下界有限且严格递增。
+  `steps` 是等分数（1 到 65535），`initial` 为从 0 到 `steps` 的整数刻度，含两端。例中初值为 0.75。
+  此命令只从 Web 面板提交，不可放进菜单、原生按钮或其他命令。
 
 ## 停靠面板与批量写入
 

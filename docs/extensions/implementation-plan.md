@@ -13,7 +13,7 @@ Wasm 仅开放受限变换，浏览器引擎和分发方式仍待验证。
 | [Authoring Session](../../crates/mondrian-editor-state/src/session.rs) | 项目快照、作者代、事务、Undo/Redo | 选择变换已按会话和作者代复核。后续扩展查询对象，保持可变对象和内部闭包在宿主内 |
 | [Product Action](../../crates/mondrian-app/src/app/product_action.rs) | 类型化产品操作与外部消息解码 | 对外版本、参数校验、调用者授权和请求终态；未知消息不能自动获得任意操作权限 |
 | [命令描述符](../../crates/mondrian-app/src/app_ui/commands.rs) | 内置命令的稳定 ID、标题、绑定和 Action 工厂 | 扩展可组合白名单动作并按上下文启停，公开的可执行命令协议待验证 |
-| [面板身份](../../crates/mondrian-editor-state/src/state.rs)与[工作台组装](../../crates/mondrian-app/src/app_ui/panels.rs) | 稳定贡献 ID、原生布局、受限 Web 停靠、选择值、键盘按钮与布局恢复 | 输入法、读屏实测与运行时分发 |
+| [面板身份](../../crates/mondrian-editor-state/src/state.rs)与[工作台组装](../../crates/mondrian-app/src/app_ui/panels.rs) | 稳定贡献 ID、原生布局、受限 Web 停靠、选择值、键盘按钮、数值滑杆与布局恢复 | 输入法、读屏实测与运行时分发 |
 | [Fluent 本地化](../../crates/mondrian-app/src/app_ui/localization.rs) | 内置与外置语言、不可变 formatter、回退 | 宿主语言包变更需要重启，扩展标题支持重载 |
 | [用户偏好](../../crates/mondrian-app/src/app_ui/preferences_store.rs) | 本机语言、工作区与原生插件选择等状态 | 安装与授权使用独立本机清单，扩展私有数据仍待设计 |
 | [PlatformService](../../crates/mondrian-platform-core/src/desktop.rs) | 平台对话框、剪贴板等内部接口 | 受授权的窄服务适配；不把整个内部服务或 OS handle 暴露给扩展 |
@@ -174,7 +174,11 @@ macOS arm64 已随包构建约 133 KiB 的系统 WebKit 辅助程序。Windows �
 重启后拒绝旧命令，新命令可进入预览，关闭后移除布局位置。未覆盖完整桌面应用的退出和重新启动。
 [窗口内浮动组](../../crates/mondrian-app/src/app_ui/floating_tools.rs)复用标签栏与浏览器会话。三端覆盖移出、拖动中刷新、缩放、
 混合标签、偏好重建与按标签索引放回。真实浏览器验证浮动点击、键盘停靠、旧按钮拒绝与复用原画面重新绑定。
-尚未实测桌面拖放和多屏。独立系统窗口、完整网络隔离、DOM 表单输入、系统输入法与读屏、分发及真实播放负载仍待验证。扩展 JS/TS 仍未开放。
+[数值输入](../../crates/mondrian-app/src/app_ui/extensions/range_tests.rs)三端验证拖动中刷新、键盘端点与步进、过期提交拒绝、两段预览和一次撤销。
+同一示例通过三端 CLI 安装、非法升级保留原包、重新授权、回退、撤权和移除。
+601×271、1×，在独立页面交替设置 0.1 / 0.9，逐帧检查滑轨区域变化。预热 10 次后测 60 次，
+从发送到整帧返回的中位数 / P95（ms）为 Windows 17.27 / 24.89、Ubuntu Xvfb 4.50 / 5.22、macOS 0.44 / 0.51，不含编辑器合成。
+尚未实测桌面拖放和多屏。独立系统窗口、完整网络隔离、文本表单、系统输入法与读屏、分发及真实播放负载仍待验证。扩展 JS/TS 仍未开放。
 
 **退出条件：** 面板可停靠/浮动、缩放、键盘访问和使用输入法；隐藏、关闭、扩展禁用、
 崩溃和重启后的布局恢复行为明确。浏览器网络资源与导航也受策略控制，不只检查 SDK fetch。
