@@ -73,6 +73,13 @@ invalid reply, timeout or abnormal exit retires the package and dependants in
 the active snapshot. This preserves disk grants, invalidates outstanding requests
 and restores the built-in action. Reload or replacement never replays work.
 
+Docked and [floating tools](../../crates/mondrian-app/src/app_ui/floating_tools.rs)
+share one window, browser budget and command validation path. The floating tab
+group persists logical bounds and window IDs independently of the active preset.
+Moving a tab retires its previous mount, including a slot in an inactive custom
+layout. Reconcile both roots before retiring browser sessions. A widget refresh
+must bind controls to the current frame before accepting input.
+
 The [Web dock](../../crates/mondrian-app/src/app_ui/extensions/web) currently supports
 a static HTML/CSS subset. The host parses an XML fragment on package load,
 checks its node budget, attributes and window-local commands, and retains its
