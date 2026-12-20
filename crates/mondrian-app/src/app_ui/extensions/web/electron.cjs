@@ -27,7 +27,9 @@ async function main() {
     cb({cancel: info.resourceType !== "mainFrame" || !info.url.startsWith("data:text/html,")});
   });
   page.on("render-process-gone", () => app.exit(1));
-  page.setFrameRate(30);
+  // Bound the two-frame paint barrier on demand. The static document has
+  // no animation loop, and idle panels do not request more snapshots.
+  page.setFrameRate(120);
   // The Windows GUI runtime exposes the inherited pipe as fd 0, but
   // process.stdin can be an empty synthetic stream.
   const input = process.platform === "win32"
