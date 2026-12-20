@@ -2058,7 +2058,24 @@ impl AppUiHost {
 
         let mut needs_layout = false;
         let mut actions = std::collections::VecDeque::from(actions);
+        let mut clip_menu = None;
         while let Some(action) = actions.pop_front() {
+            // Selection rebuilds the dock. Open only on the resulting model,
+            // and never let a later queued input inherit this right click.
+            let action = if let Some(request) = super::clip_menu::Request::decode(&action) {
+                let Ok(request) = request else { continue };
+                if self.mode != AppUiMode::Workspace
+                    || !actions.is_empty()
+                    || !self.root.clip_menu_current(&request, &self.app_state.borrow())
+                {
+                    continue;
+                }
+                let select = request.select();
+                clip_menu = Some(request);
+                select
+            } else {
+                action
+            };
             if self.mode == AppUiMode::Workspace && super::extensions::is_request(&action) {
                 let result =
                     self.root.extension_request(&action, &self.app_state.borrow(), platform);
@@ -2290,6 +2307,7 @@ impl AppUiHost {
             let lightweight_transport_refresh =
                 action_prefers_transport_refresh_without_preview(&action);
             if let Err(err) = self.dispatch_editor_action(action) {
+                clip_menu = None;
                 tracing::warn!("custom UI action failed: {err}");
                 if parameter_gesture {
                     self.force_model_refresh.set(true);
@@ -2323,6 +2341,11 @@ impl AppUiHost {
         self.refresh_if_dirty(bounds);
         if needs_layout && self.mode == window_mode {
             TreeWalker::layout(self.active_root_mut(), bounds);
+            if let Some(request) = clip_menu
+                && !self.ui_dirty.get()
+            {
+                self.root.show_clip_menu(request, &self.app_state.borrow());
+            }
         }
         commands
     }

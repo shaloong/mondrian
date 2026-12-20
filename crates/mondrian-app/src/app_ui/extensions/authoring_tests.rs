@@ -1080,3 +1080,135 @@ fn assigned_extension_shortcut_uses_current_selection_and_expires_on_reload() {
     );
     ACTIVE.with(|slot| slot.take());
 }
+
+#[test]
+fn timeline_clip_menu_uses_the_refreshed_selection_and_retains_keyboard_routing() {
+    use crate::app_ui::shell::find_timeline_view;
+    use mondrian_ui_core::{
+        tree::WidgetTreeView, types::*, widget::collect_accessibility_nodes, TreeWalker, UiEvent,
+    };
+    use mondrian_ui_events::EventRouter;
+    use mondrian_ui_widgets::TimelineClipRef;
+
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let mut package: Value = serde_json::from_str(SOURCE).unwrap();
+    let commands = package["commands"].as_array_mut().unwrap();
+    commands.iter_mut().find(|c| c["id"] == "review").unwrap()["menus"] = json!(["timeline-clip"]);
+    install(&path, &package.to_string(), GRANTS).unwrap();
+    activate(snapshot(&path));
+    let bounds = Rect::new(0., 0., 1600., 1000.);
+    for preserve in [false, true] {
+        let (mut state, targets) = two_clips();
+        if !preserve {
+            state.selection.selected_clips.truncate(1);
+        }
+        let original = targets.map(|s| {
+            state
+                .active_sequence()
+                .unwrap()
+                .find_clip(s.clip_id)
+                .unwrap()
+                .transform
+                .get_scale(mondrian_core::TimelineTime::ZERO)
+                .x
+        });
+        let mut host = AppUiHost::new_with_preferences_path(
+            state,
+            AppUiPreferences::default(),
+            dir.path().join("prefs"),
+        );
+        TreeWalker::layout(host.active_root_mut(), bounds);
+        let mut router = EventRouter::new(host.active_root().id());
+        let pending = PendingUiActions::default();
+        let mut send = |host: &mut AppUiHost, event| {
+            router.route(
+                event,
+                &mut WidgetTreeView::new(host.active_root_mut()),
+                &|a| pending.push(a),
+            );
+            host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+        };
+        let timeline = find_timeline_view(host.active_root()).unwrap();
+        let track_index = host.app_state().active_sequence().unwrap().video_tracks.len() - 1;
+        let position = timeline
+            .clip_bounds(TimelineClipRef { track_index, clip_index: 1 })
+            .unwrap()
+            .center();
+        send(
+            &mut host,
+            UiEvent::MouseDown {
+                button: MouseButton::Right,
+                position,
+                modifiers: Modifiers::none(),
+            },
+        );
+        send(
+            &mut host,
+            UiEvent::MouseUp {
+                button: MouseButton::Right,
+                position,
+                modifiers: Modifiers::none(),
+            },
+        );
+        let expected = if preserve {
+            &targets[..]
+        } else {
+            &targets[1..]
+        };
+        assert_eq!(host.app_state().selected_clips(), expected);
+        let nodes = collect_accessibility_nodes(find_timeline_view(host.active_root()).unwrap());
+        assert!(
+            nodes.iter().any(|node| node.name.as_deref() == Some("studio.transform")),
+            "{nodes:?}"
+        );
+        for key in [KeyCode::End, KeyCode::Right, KeyCode::Enter] {
+            send(
+                &mut host,
+                UiEvent::KeyDown { key, modifiers: Modifiers::none() },
+            );
+        }
+        pending.push(host.root().extension_preview_action().expect("clip context review"));
+        host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+        let state = host.app_state();
+        let seq = state.active_sequence().unwrap();
+        for (i, target) in targets.iter().enumerate() {
+            let clip = seq.find_clip(target.clip_id).unwrap();
+
+            let factor = if expected.contains(target) { 0.5 } else { 1. };
+            assert_eq!(
+                clip.transform.get_scale(mondrian_core::TimelineTime::ZERO).x,
+                original[i] * factor
+            );
+        }
+    }
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+fn queued_structural_context_edit_cannot_follow_a_selection_change() {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let package = json!({"api":1,"id":"studio.cut","revision":1,"commands":[
+        {"id":"remove","title":"Remove","menus":["timeline-clip"],"steps":["edit.delete_selection"]}
+    ]});
+    install(&path, &package.to_string(), &["--allow-edit"]).unwrap();
+    activate(snapshot(&path));
+    let (mut state, targets) = two_clips();
+    state.select_clip_by_id(targets[0].clip_id).unwrap();
+    let mut menu = Vec::new();
+    append(&mut menu, Slot::TimelineClip, &state, AppUiLocale::EnUs);
+    let MenuItemKind::Submenu { children } = &menu[0].kind else {
+        panic!()
+    };
+    let action = children[0].action().unwrap();
+    assert!(matches!(
+        resolve(action, &state, AppUiLocale::EnUs, None).unwrap(),
+        Some(Request::Run(_))
+    ));
+    state.select_clip_by_id(targets[1].clip_id).unwrap();
+    assert!(resolve(action, &state, AppUiLocale::EnUs, None).is_err());
+    ACTIVE.with(|slot| slot.take());
+}

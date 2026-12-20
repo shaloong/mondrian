@@ -2169,7 +2169,6 @@ impl AppUiAppRoot {
         let dock_panel_state = collect_dock_panel_state(&self.dock);
         let asset_grid_state = collect_asset_grid_state(&self.dock);
         let panel_list_state = collect_panel_list_state(&self.dock);
-        let timeline_state = collect_timeline_view_state(&self.dock);
         let panel_scroll_state = collect_panel_scroll_state(&self.dock);
         self.models = models;
         self.set_floating(self.floating_layout());
@@ -2181,6 +2180,13 @@ impl AppUiAppRoot {
         );
         if let Some(previous) = find_viewer_surface(&self.dock) {
             restore_viewer_keyboard_identity(&mut dock, previous);
+        }
+        let previous_timeline = find_timeline_view(&self.dock);
+        let timeline_state = previous_timeline.map(TimelineView::state);
+        if same_author_scope && let Some(previous) = previous_timeline {
+            with_timeline_view_mut(&mut dock, &mut |timeline| {
+                timeline.restore_keyboard_identity(previous)
+            });
         }
         self.dock = dock;
         self.dock.restore_layout(&layout);
@@ -2462,6 +2468,34 @@ impl AppUiAppRoot {
             dialog.set_model(preferences_model);
         }
         self.refresh_shell_menu_checked_state();
+    }
+
+    pub(super) fn clip_menu_current(
+        &self,
+        request: &super::clip_menu::Request,
+        state: &AppState,
+    ) -> bool {
+        self.modal.is_none()
+            && request.current(state)
+            && self.models.timeline.clip_id(request.hit()) == Some(request.clip)
+    }
+
+    pub(super) fn show_clip_menu(&mut self, request: super::clip_menu::Request, state: &AppState) {
+        if !self.clip_menu_current(&request, state)
+            || !state.selected_clips().iter().any(|s| s.clip_id == request.clip)
+        {
+            return;
+        }
+        with_timeline_view_mut(&mut self.dock, &mut |timeline| {
+            let mut extra = Vec::new();
+            super::extensions::append(
+                &mut extra,
+                super::extensions::Slot::TimelineClip,
+                state,
+                self.localizer.locale(),
+            );
+            timeline.show_clip_menu(request.hit(), request.position(), extra);
+        });
     }
 
     /// Remove expired transient messages without changing authoring state.
@@ -3783,18 +3817,28 @@ fn restore_panel_list_state_into(
     }
 }
 
-fn collect_timeline_view_state(widget: &dyn Widget) -> Option<TimelineViewState> {
-    if let Some(timeline) = widget.as_any().and_then(|any| any.downcast_ref::<TimelineView>()) {
-        return Some(timeline.state());
+fn with_timeline_view_mut(
+    widget: &mut dyn Widget,
+    update: &mut dyn FnMut(&mut TimelineView),
+) -> bool {
+    if let Some(timeline) = widget.as_any_mut().and_then(|any| any.downcast_mut::<TimelineView>()) {
+        update(timeline);
+        return true;
     }
     for index in 0..widget.child_count() {
-        if let Some(child) = widget.child(index)
-            && let Some(state) = collect_timeline_view_state(child)
+        if let Some(child) = widget.child_mut(index)
+            && with_timeline_view_mut(child, update)
         {
-            return Some(state);
+            return true;
         }
     }
-    None
+    false
+}
+
+pub(super) fn find_timeline_view(widget: &dyn Widget) -> Option<&TimelineView> {
+    widget.as_any().and_then(|any| any.downcast_ref::<TimelineView>()).or_else(|| {
+        (0..widget.child_count()).find_map(|index| find_timeline_view(widget.child(index)?))
+    })
 }
 
 fn restore_timeline_view_state(widget: &mut dyn Widget, state: &Option<TimelineViewState>) {
@@ -4364,37 +4408,7 @@ mod tests {
     }
 
     fn timeline_view_state(widget: &dyn Widget) -> Option<TimelineViewState> {
-        if let Some(timeline) = widget.as_any().and_then(|any| any.downcast_ref::<TimelineView>()) {
-            return Some(timeline.state());
-        }
-        for index in 0..widget.child_count() {
-            if let Some(child) = widget.child(index)
-                && let Some(state) = timeline_view_state(child)
-            {
-                return Some(state);
-            }
-        }
-        None
-    }
-
-    fn with_timeline_view_mut(
-        widget: &mut dyn Widget,
-        update: &mut dyn FnMut(&mut TimelineView),
-    ) -> bool {
-        if let Some(timeline) =
-            widget.as_any_mut().and_then(|any| any.downcast_mut::<TimelineView>())
-        {
-            update(timeline);
-            return true;
-        }
-        for index in 0..widget.child_count() {
-            if let Some(child) = widget.child_mut(index)
-                && with_timeline_view_mut(child, update)
-            {
-                return true;
-            }
-        }
-        false
+        find_timeline_view(widget).map(TimelineView::state)
     }
 
     fn with_asset_grid_mut_for_title(

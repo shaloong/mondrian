@@ -1682,6 +1682,7 @@ pub struct TimelinePanelModel {
     pub enabled: bool,
     /// Language-neutral empty or invalid status, formatted using the current UI locale.
     pub empty_message: Option<AppMessage>,
+    menu_scope: Option<super::clip_menu::Scope>,
     edit_availability: Option<TimelineEditAvailability>,
     track_refs: Vec<AppTimelineTrackRef>,
     clip_refs: Vec<Vec<ClipId>>,
@@ -1702,6 +1703,7 @@ impl Default for TimelinePanelModel {
             timeline_display: TimelineDisplayContract::default(),
             enabled: false,
             empty_message: None,
+            menu_scope: None,
             edit_availability: None,
             track_refs: Vec::new(),
             clip_refs: Vec::new(),
@@ -1966,6 +1968,7 @@ impl TimelinePanelModel {
             timeline_display: display.unwrap_or_default(),
             enabled: display_valid,
             empty_message,
+            menu_scope: None,
             edit_availability: None,
             track_refs,
             clip_refs,
@@ -1987,6 +1990,7 @@ impl TimelinePanelModel {
             timeline_display: TimelineDisplayContract::default(),
             enabled: false,
             empty_message: Some(AppMessage::new("timeline-empty-no-sequence")),
+            menu_scope: None,
             edit_availability: Some(TimelineEditAvailability::default()),
             track_refs: Vec::new(),
             clip_refs: Vec::new(),
@@ -2005,6 +2009,7 @@ impl TimelinePanelModel {
     }
 
     fn with_app_edit_availability(mut self, state: &AppState) -> Self {
+        self.menu_scope = super::clip_menu::Scope::capture(state);
         self.edit_availability = Some(TimelineEditAvailability::from_app_state(state));
         self
     }
@@ -2027,7 +2032,7 @@ impl TimelinePanelModel {
         Some(TimelineSelectClipPayload { clip_id, mode })
     }
 
-    fn clip_id(&self, clip_ref: TimelineClipRef) -> Option<ClipId> {
+    pub(super) fn clip_id(&self, clip_ref: TimelineClipRef) -> Option<ClipId> {
         self.clip_refs.get(clip_ref.track_index)?.get(clip_ref.clip_index).copied()
     }
 

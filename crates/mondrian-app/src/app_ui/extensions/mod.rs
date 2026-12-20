@@ -263,13 +263,15 @@ struct Invocation {
     sequence: Option<mondrian_core::SequenceId>,
     revision: u64,
     target: Option<broker::ClipTarget>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    menu_selection: Option<String>,
     key: String,
     dialog: Option<Uuid>,
 }
 
 impl Snapshot {
     fn action(&self, state: &AppState, key: String, dialog: Option<Uuid>) -> Action {
-        self.named_action("invoke", state, key, dialog)
+        self.named_action("invoke", state, key, dialog, None)
     }
 
     fn named_action(
@@ -278,6 +280,7 @@ impl Snapshot {
         state: &AppState,
         key: String,
         dialog: Option<Uuid>,
+        menu_selection: Option<&str>,
     ) -> Action {
         Action::Custom {
             namespace: NAMESPACE.into(),
@@ -288,6 +291,7 @@ impl Snapshot {
                 sequence: state.active_sequence_id(),
                 revision: state.project_author_generation(),
                 target: plan::target(self, &key, state),
+                menu_selection: menu_selection.map(str::to_owned),
                 key,
                 dialog
             }),
@@ -295,8 +299,20 @@ impl Snapshot {
     }
 }
 
+// Structural commands also accept audio and linked clips. A fixed-size
+// freshness check avoids copying an unbounded selection into every row.
+// It never grants access or replaces the broker's exact shot targets.
+fn selection_stamp(state: &AppState) -> String {
+    let mut hash = blake3::Hasher::new();
+    for clip in state.selected_clips() {
+        hash.update(clip.clip_id.0.as_bytes());
+    }
+    hash.finalize().to_string()
+}
+
 pub(super) fn append(items: &mut Vec<MenuItem>, slot: Slot, state: &AppState, locale: AppUiLocale) {
     let Some(snapshot) = current() else { return };
+    let menu_selection = (slot == Slot::TimelineClip).then(|| selection_stamp(state));
     let mut float_label = None;
     for owner in snapshot.inventory.packages.iter().filter(|i| i.enabled) {
         let p = &owner.package;
@@ -306,7 +322,13 @@ pub(super) fn append(items: &mut Vec<MenuItem>, slot: Slot, state: &AppState, lo
             let enabled = window || available(&snapshot, &key, state);
             let item = MenuItem::new(
                 snapshot.label(locale, &key, title),
-                snapshot.action(state, key.clone(), None),
+                snapshot.named_action(
+                    "invoke",
+                    state,
+                    key.clone(),
+                    None,
+                    menu_selection.as_deref(),
+                ),
             )
             .with_message_id(format!("{LABEL_PREFIX}{key}"));
             rows.push(if enabled { item } else { item.disabled() });
@@ -325,8 +347,11 @@ pub(super) fn append(items: &mut Vec<MenuItem>, slot: Slot, state: &AppState, lo
             });
             let title = format!("{} · {}", prefix, snapshot.label(locale, &key, &w.title));
             rows.push(
-                MenuItem::new(title, snapshot.named_action("float", state, key, None))
-                    .with_message_id(message),
+                MenuItem::new(
+                    title,
+                    snapshot.named_action("float", state, key, None, menu_selection.as_deref()),
+                )
+                .with_message_id(message),
             );
         }
         if !rows.is_empty() {
@@ -466,6 +491,10 @@ impl Invocation {
         ensure!(
             self.same_context(state, &snapshot)
                 && self.dialog == dialog
+                && self
+                    .menu_selection
+                    .as_deref()
+                    .is_none_or(|expected| selection_stamp(state) == expected)
                 && self.target == plan::target(&snapshot, &self.key, state),
             "stale extension request"
         );

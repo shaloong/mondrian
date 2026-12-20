@@ -4,7 +4,7 @@
   "revision": 1,
   "clip_actions": ["apply"],
   "commands": [{
-    "id": "apply", "multiple": true, "title": "Import shot settings…", "menus": ["edit"],
+    "id": "apply", "multiple": true, "title": "Import shot settings…", "menus": ["edit", "timeline-clip"],
     "steps": [{"import": ["scale", "opacity"]}]
   }],
   "windows": [{

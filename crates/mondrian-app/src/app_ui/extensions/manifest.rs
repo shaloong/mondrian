@@ -172,6 +172,7 @@ pub(in crate::app_ui) enum Slot {
     View,
     Window,
     Assets,
+    TimelineClip,
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
