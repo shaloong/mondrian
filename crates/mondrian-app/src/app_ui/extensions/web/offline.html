@@ -25,7 +25,11 @@ document.body.append(frame);
 window.panelButtons = () => ({buttons: [], top: 0, limit: 0});
 window.afterPaint = () => Promise.resolve();
 let step = 0;
-window.activate = () => {
+window.activate = points => {
+  if (points[0][0] === 0) {
+    location.assign("about:blank");
+    return "must-not-reach-host";
+  }
   if (allowed) return "unexpected";
   if (denied.size !== 3) return "pending";
   switch (step++) {
@@ -36,8 +40,8 @@ window.activate = () => {
       location.assign(root + "next");
       return "navigate";
     case 2:
-      location.assign("about:blank");
-      return "blank";
+      location.assign(location.href);
+      return "same";
     default: return "alive";
   }
 };

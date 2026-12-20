@@ -1,6 +1,7 @@
 // Optional desktop renderer. Only the editor supplies documents over stdin.
 // There is no preload, renderer IPC bridge, Node environment or project API.
 const { app, BrowserWindow } = require("electron");
+const { once } = require("node:events");
 const fs = require("node:fs");
 const readline = require("node:readline");
 app.enableSandbox();
@@ -23,7 +24,23 @@ async function main() {
   page.session.setPermissionCheckHandler(() => false);
   page.session.setPermissionRequestHandler((_wc, _permission, cb) => cb(false));
   page.session.on("will-download", event => event.preventDefault());
-  let documentStarted = false;
+  // Some internal navigations commit without a cancellable frame event.
+  // Never evaluate a new command or publish a reply from a replacement page.
+  let committed = false;
+  let replaced = false;
+  page.on("did-navigate", () => {
+    if (committed) {
+      replaced = true;
+      setImmediate(() => app.exit(1));
+    }
+    committed = true;
+  });
+  async function checkDocument() {
+    // A cancelled load can stop without a did-finish-load event. Do not
+    // start an evaluation while Chromium is resolving a navigation.
+    if (page.isLoadingMainFrame()) await once(page, "did-stop-loading");
+    if (!committed || replaced) throw Error("panel document changed");
+  }
   let bootstrapURL;
   page.session.webRequest.onBeforeRequest((info, cb) => {
     cb({cancel: info.resourceType !== "mainFrame" || info.url !== bootstrapURL});
@@ -39,14 +56,14 @@ async function main() {
   const reader = readline.createInterface({input, terminal: false});
   for await (const line of reader) {
     const request = JSON.parse(line);
-    if (Object.hasOwn(request, "document") === documentStarted) throw Error("unexpected panel document");
+    if (Object.hasOwn(request, "document") === committed) throw Error("unexpected panel document");
+    if (committed) await checkDocument();
     let bytes;
     let layout = Buffer.alloc(0);
     if (request.size) {
       const [w, h] = request.size;
       win.setContentSize(w, h);
       if (request.document) {
-        documentStarted = true;
         bootstrapURL = "data:text/html," + encodeURIComponent(request.document);
         await page.loadURL(bootstrapURL);
         bootstrapURL = undefined;
@@ -63,6 +80,7 @@ async function main() {
       const command = await page.executeJavaScript("window.activate(" + JSON.stringify(request.click) + ")");
       bytes = Buffer.from(command);
     }
+    await checkDocument();
     const header = Buffer.from("MWP3........");
     header.writeUInt32LE(bytes.length, 4);
     header.writeUInt32LE(layout.length, 8);

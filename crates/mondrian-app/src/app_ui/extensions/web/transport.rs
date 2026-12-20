@@ -559,12 +559,23 @@ fn browser_to_dock_blocks_resources_and_navigation_without_document_csp() {
     }
     assert_eq!(stage, "blocked");
     assert_eq!(click(), "navigate");
-    // Subsequent commands must still run on the original page, including
-    // after a navigation to the same URL used for WebKit's initial load.
-    assert_eq!(click(), "blank");
+    // An attempted reload of the initial URL must leave the original
+    // document alive (about:blank on WebKit, a data URL on Chromium).
+    assert_eq!(click(), "same");
     for _ in 0..3 {
         thread::sleep(Duration::from_millis(50));
         assert_eq!(click(), "alive");
+    }
+    // Chromium can commit an internal blank page without a cancellable
+    // navigation. The worker must retire without returning a command.
+    #[cfg(windows)]
+    {
+        worker.submit(Request::Click([[0., 0.]; 2])).unwrap();
+        assert!(worker
+            .replies
+            .recv_timeout(Duration::from_secs(4))
+            .expect("document replacement did not retire the worker")
+            .is_err());
     }
     drop(worker);
     assert!(supervisors.drain());
