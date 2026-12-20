@@ -544,7 +544,7 @@ fn temporary_scope_survives_reopening_but_never_serialization_or_publication() {
     assert!(item.temporary(Permission::Selection) && item.temporary(Permission::Metadata));
     assert!(active.plans.contains_key("studio.web-shots#apply"));
     assert!(!m.inventory.inventory.has_temporary());
-    assert!(storage::publish(&path, &m.inventory.inventory, &active).is_err());
+    assert!(storage::publish(&path, m.inventory.source, &active).is_err());
     assert!(storage::prepare(&active.inventory, Change::Remove(WEB_ID.into())).is_err());
     let mut encoded = serde_json::to_value(&active.inventory).unwrap();
     assert_eq!(
@@ -703,4 +703,50 @@ fn open_project_access_expires_before_a_new_session_can_use_it() {
     assert!(item.temporary(Permission::Metadata));
     assert_eq!(std::fs::read(&path).unwrap(), original);
     ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+fn reviewed_signer_and_manifest_survive_picker_replacement_but_not_inventory_races() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::fs;
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let file = dir.path().join("tool.json");
+    let key = SigningKey::from_bytes(&[42; 32]);
+    let publisher = STANDARD.encode(key.verifying_key().to_bytes());
+    let signature = key.sign(&[b"mondrian.extension.v1\0".as_slice(), SHOT].concat());
+    let signed = serde_json::json!({
+        "publisher":publisher,
+        "ed25519": STANDARD.encode(signature.to_bytes()),
+        "manifest":std::str::from_utf8(SHOT).unwrap()
+    });
+    fs::write(&file, signed.to_string()).unwrap();
+    let mut m = Manager::from_path(path.clone(), AppUiLocale::EnUs).unwrap();
+    pick(&mut m, &file);
+    let Page::Review(review) = &m.page else {
+        panic!("expected reviewed package")
+    };
+    let id = review.id.clone();
+    let item = review.next.inventory.find(&id).unwrap();
+    assert!(m.publisher_label(item).contains(&publisher));
+    fs::write(&file, SHOT).unwrap();
+    send_access(&mut m, Intent::Confirm);
+    assert_eq!(
+        storage::load(&path).unwrap().find(&id).unwrap().package.publisher(),
+        Some(publisher.as_str())
+    );
+    send_access(&mut m, Intent::Enable(id, false));
+    let mut replaced = fs::read(&path).unwrap();
+    replaced.push(b'\n');
+    fs::write(&path, &replaced).unwrap();
+    m.handle(&request(m.token, Intent::Confirm), &NoopPlatformService).unwrap();
+    assert!(
+        m.diagnostic.contains("inventory changed"),
+        "{}",
+        m.diagnostic
+    );
+    assert_eq!(fs::read(&path).unwrap(), replaced);
+    super::super::ACTIVE.with(|slot| slot.take());
 }

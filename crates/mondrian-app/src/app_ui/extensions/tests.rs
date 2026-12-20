@@ -490,14 +490,16 @@ fn rollback_never_changes_package_identity_or_publishes_a_broken_candidate() {
     let mut next: Value = serde_json::from_str(TOOLS).unwrap();
     next["revision"] = 2.into();
     install(&path, &next.to_string(), &[]).unwrap();
-    let mut current = storage::load(&path).unwrap();
-    let id = current.packages[0].package.id.clone();
+    let id = storage::load(&path).unwrap().packages[0].package.id.clone();
     let rollback = || storage::Change::Rollback(id.clone());
-    current.packages[0].previous.as_mut().unwrap().id = "studio.other".into();
+    let mut raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    raw["packages"][0]["previous"]["id"] = "studio.other".into();
+    let current: Inventory = serde_json::from_value(raw).unwrap();
     assert!(storage::prepare(&current, rollback()).is_err());
     assert!(Snapshot::compile(current).is_err());
-    let mut current = storage::load(&path).unwrap();
-    current.packages[0].previous.as_mut().unwrap().commands[0].steps.clear();
+    let mut raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    raw["packages"][0]["previous"]["commands"][0]["steps"] = json!([]);
+    let current: Inventory = serde_json::from_value(raw).unwrap();
     // A retained package never registers its contributions. It has to pass
     // validation against current rules before it can run again.
     assert!(Snapshot::compile(current.clone()).is_ok());

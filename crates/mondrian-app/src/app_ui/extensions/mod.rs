@@ -2,6 +2,7 @@
 mod access;
 mod admission;
 pub(super) use admission::reading_clipboard;
+mod artifact;
 mod broker;
 mod cli;
 mod clip_actions;

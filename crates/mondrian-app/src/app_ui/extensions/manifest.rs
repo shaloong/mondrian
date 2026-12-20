@@ -1,4 +1,5 @@
 //! Bounded workbench declarations, including optional inline Wasm. No paths or raw Actions.
+use super::artifact::Artifact;
 use super::language::{Language, Tag};
 use super::{access::Plans, plan::Plan};
 use anyhow::{ensure, Context, Result};
@@ -32,6 +33,8 @@ pub(super) struct Package {
 struct Dependency {
     id: String,
     minimum: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publisher: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -202,10 +205,10 @@ pub(super) struct Label {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Installed {
-    pub package: Package,
+    pub package: Artifact,
     // One inert revision only. No old grants, dependency edges or active plans.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub previous: Option<Box<Package>>,
+    pub previous: Option<Artifact>,
     pub enabled: bool,
     // The active projection alone can carry temporary access. Neither a
     // manifest nor a saved inventory can declare or restore these decisions.
@@ -318,7 +321,7 @@ impl Installed {
 
     // Each revision starts with optional access off. The candidate retains
     // required grants only after explicit authorization of this revision.
-    pub fn proposed(package: Package, enabled: bool) -> Self {
+    pub fn proposed(package: Artifact, enabled: bool) -> Self {
         let mut item = Self {
             package,
             previous: None,
@@ -682,7 +685,10 @@ impl Inventory {
             let p = &item.package;
             if let Some(previous) = &item.previous {
                 ensure!(
-                    previous.id == p.id && previous.revision > 0 && previous.revision < p.revision,
+                    previous.id == p.id
+                        && previous.publisher() == p.publisher()
+                        && previous.revision > 0
+                        && previous.revision < p.revision,
                     "invalid rollback identity for {}",
                     p.id
                 );
@@ -730,6 +736,13 @@ impl Inventory {
                     );
                     let dep =
                         all.get(&d.id).with_context(|| format!("missing dependency {}", d.id))?;
+                    if let Some(expected) = &d.publisher {
+                        ensure!(
+                            dep.package.publisher() == Some(expected.as_str()),
+                            "unexpected publisher for dependency {}",
+                            d.id
+                        );
+                    }
                     ensure!(
                         dep.package.revision >= d.minimum && (!item.enabled || dep.enabled),
                         "{id} requires enabled {} revision {}",

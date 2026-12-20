@@ -3,7 +3,8 @@
 use super::{
     activate,
     admission::{Modules, Pending},
-    manifest::{Installed, Package, Permission},
+    artifact::Artifact,
+    manifest::{Installed, Permission},
     read_inventory,
     storage::{self, Change},
     Action, AppUiLocale, LanguageUpdate, Localizer, Snapshot, Uuid, NAMESPACE,
@@ -68,7 +69,7 @@ enum Page {
     #[default]
     Browse,
     Permissions(String),
-    Reading(Pending<Box<Package>>),
+    Reading(Pending<Artifact>),
     Checking(Review, Pending<()>),
     Review(Review),
     Recovery(storage::Recovery),
@@ -232,7 +233,7 @@ impl Manager {
                     self.restart = activate(next) == LanguageUpdate::RestartRequired;
                     return Ok(());
                 }
-                storage::publish(&self.path, &self.inventory.inventory, &next)?;
+                storage::publish(&self.path, self.inventory.source, &next)?;
                 self.inventory = next;
                 self.restart = super::fault::apply_configured(self.inventory.clone())?
                     == LanguageUpdate::RestartRequired;
@@ -308,6 +309,15 @@ impl Manager {
         self.rebuild();
         Ok(())
     }
+    // Always use the manager's built-in review locale, never a package
+    // title or translation, for the source of an authorization request.
+    fn publisher_label(&self, item: &Installed) -> String {
+        match item.package.publisher() {
+            Some(key) => format!("{}  {key}", self.labels.text("extension-publisher-key")),
+            None => self.labels.text("extension-unsigned"),
+        }
+    }
+
     fn rebuild(&mut self) {
         self.token = Uuid::new_v4();
         let token = self.token;
@@ -349,11 +359,17 @@ impl Manager {
             ]);
         } else if let Page::Permissions(id) = &self.page {
             items.push(label(id.clone()));
+            if let Some(item) = self.inventory.inventory.find(id) {
+                items.push(label(self.publisher_label(item)));
+            }
             self.permission_controls(id, active.as_deref(), &mut items);
             footer = button("extension-done", Intent::Cancel);
         } else if let Page::Review(review) = &self.page {
             let id = &review.id;
             items.push(label(id.clone()));
+            if let Some(item) = review.next.inventory.find(id) {
+                items.push(label(self.publisher_label(item)));
+            }
             let before = self
                 .inventory
                 .inventory
@@ -451,6 +467,7 @@ impl Manager {
                     continue;
                 }
                 items.push(label(p.id.clone()));
+                items.push(label(self.publisher_label(item)));
                 if effective.active_package(&p.id).is_some_and(Installed::has_temporary) {
                     items.push(label(text("extension-temporary-active")));
                 }

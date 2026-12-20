@@ -1,6 +1,7 @@
 //! Process-wide admission for package inspection, host I/O and Wasm jobs.
 //! A background task owns its permit until its last blocking operation ends.
 use super::{
+    artifact::Artifact,
     manifest::{Abi, Package, Step},
     storage,
 };
@@ -130,9 +131,9 @@ impl<T: Send + 'static> Pending<T> {
     }
 }
 
-impl Pending<Box<Package>> {
+impl Pending<Artifact> {
     pub fn read(path: PathBuf) -> Result<Self> {
-        Self::start(&FILES, move |_| storage::package(&path).map(Box::new))
+        Self::start(&FILES, move |_| storage::package(&path))
     }
 }
 

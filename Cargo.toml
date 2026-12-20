@@ -97,6 +97,7 @@ sys-locale       = "0.3"
 toml             = "0.8"
 sha2             = "0.10"
 blake3           = "1.8.7"
+ed25519-dalek    = { version = "3.0", default-features = false, features = ["fast"] }
 
 # ---- 日志 / 追踪 ----
 tracing          = "0.1"

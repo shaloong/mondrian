@@ -20,7 +20,10 @@ pub(super) fn bundled() -> Result<Installed> {
             )),
         "invalid bundled clip actions"
     );
-    Ok(Installed::proposed(package, true))
+    Ok(Installed::proposed(
+        super::artifact::Artifact::local(package),
+        true,
+    ))
 }
 
 impl Snapshot {

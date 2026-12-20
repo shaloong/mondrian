@@ -443,3 +443,88 @@ fn verify_web_runs_the_shipped_engine_without_accessing_the_inventory() {
     assert!(result.contains("Web panel rendering"), "{result}");
     assert_eq!(std::fs::read_to_string(inventory).unwrap(), "invalid");
 }
+
+#[test]
+fn extension_inventory_binds_updates_rollback_and_dependencies_to_verified_publishers() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use ed25519_dalek::{Signer, SigningKey};
+    use serde_json::{json, Value};
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let run = |args: &[&str], ok| run_at(root, args, ok);
+    let input = root.join("package.json");
+    let inventory = root.join("mondrian/workbench-extensions.json");
+    let save = |data: &Value| fs::write(&input, data.to_string()).unwrap();
+    let sign = |p: &Value, seed| {
+        let key = SigningKey::from_bytes(&[seed; 32]);
+        let manifest = format!("{}\r\n", p);
+        let message = format!("mondrian.extension.v1\0{manifest}");
+        json!({"publisher": STANDARD.encode(key.verifying_key().to_bytes()),
+               "ed25519": STANDARD.encode(key.sign(message.as_bytes()).to_bytes()),
+               "manifest": manifest})
+    };
+    let mut tool: Value = serde_json::from_str(include_str!(
+        "../../../docs/extensions/examples/review-tools.json"
+    ))
+    .unwrap();
+    let id = tool["id"].as_str().unwrap().to_owned();
+    let first = sign(&tool, 1);
+    let publisher = first["publisher"].as_str().unwrap();
+    let pin = format!("--publisher={publisher}");
+    let install = ["install", "package.json", &pin];
+    save(&tool);
+    run(&install, false);
+    save(&first);
+    let report: Value = serde_json::from_str(&run(&["check", "package.json"], true)).unwrap();
+    assert_eq!(report["publisher"], publisher);
+    run(&install[..2], false);
+    run(&["install", "package.json", "--publisher=incorrect"], false);
+    assert!(!inventory.exists());
+    run(&install, true);
+    let original = fs::read(&inventory).unwrap();
+    tool["revision"] = json!(tool["revision"].as_u64().unwrap() + 1);
+    save(&tool);
+    run(&install[..2], false);
+    let other = sign(&tool, 2);
+    let other_pin = format!("--publisher={}", other["publisher"].as_str().unwrap());
+    save(&other);
+    run(&["install", "package.json", &other_pin], false);
+    let next = sign(&tool, 1);
+    let mut altered = next.clone();
+    altered["manifest"] = json!(tool.to_string());
+    save(&altered);
+    run(&install, false);
+    assert_eq!(fs::read(&inventory).unwrap(), original);
+    save(&next);
+    run(&install, true);
+    let upgraded: Value = serde_json::from_slice(&fs::read(&inventory).unwrap()).unwrap();
+    assert_eq!(upgraded["packages"][0]["previous"], first);
+    for field in ["previous", "package"] {
+        let mut invalid = upgraded.clone();
+        invalid["packages"][0][field]["manifest"] = json!(tool.to_string());
+        let bytes = invalid.to_string();
+        fs::write(&inventory, &bytes).unwrap();
+        run(&["list"], false);
+        run(&["rollback", &id], false);
+        assert_eq!(fs::read(&inventory).unwrap(), bytes.as_bytes());
+    }
+    fs::write(&inventory, upgraded.to_string()).unwrap();
+    run(&["rollback", &id], true);
+    assert_eq!(fs::read(&inventory).unwrap(), original);
+    let access: Value = serde_json::from_str(&run(&["access", &id], true)).unwrap();
+    assert_eq!(access["publisher"], publisher);
+    let mut child: Value = serde_json::from_str(include_str!(
+        "../../../docs/extensions/examples/language-fr.json"
+    ))
+    .unwrap();
+    child["requires"] =
+        json!([{"id":id, "minimum":access["revision"],"publisher":other["publisher"]}]);
+    save(&child);
+    let add_child = ["install", "package.json", "--allow-language"];
+    run(&add_child, false);
+    child["requires"][0]["publisher"] = json!(publisher);
+    save(&child);
+    run(&add_child, true);
+    run(&["remove", &id], false);
+}

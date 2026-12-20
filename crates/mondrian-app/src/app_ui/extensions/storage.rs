@@ -1,7 +1,8 @@
 //! One atomic machine inventory. A package is one bounded, self-contained JSON
 //! value. There is no archive extraction, executable search path or network fetch.
 use super::{
-    manifest::{Installed, Inventory, Package, Permission},
+    artifact::Artifact,
+    manifest::{Installed, Inventory, Permission},
     Snapshot,
 };
 use anyhow::{ensure, Context, Result};
@@ -81,12 +82,15 @@ pub(super) fn inventory_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
         Ok(_) => Ok(Some(read(path, INVENTORY_MAX)?)),
     }
 }
+pub(super) fn load_base(path: &Path) -> Result<(Inventory, Source)> {
+    let bytes = inventory_bytes(path)?;
+    let current = bytes.as_deref().map(serde_json::from_slice).transpose()?.unwrap_or_default();
+    Ok((current, Source::of(bytes.as_deref())))
+}
+
+#[cfg(test)]
 pub(super) fn load(path: &Path) -> Result<Inventory> {
-    Ok(inventory_bytes(path)?
-        .as_deref()
-        .map(serde_json::from_slice)
-        .transpose()?
-        .unwrap_or_default())
+    Ok(load_base(path)?.0)
 }
 
 // Only a bounded regular file that failed decoding or validation is eligible.
@@ -155,12 +159,12 @@ impl Recovery {
     }
 }
 
-pub(super) fn package(path: &Path) -> Result<Package> {
+pub(super) fn package(path: &Path) -> Result<Artifact> {
     Ok(serde_json::from_slice(&read(path, PACKAGE_MAX)?)?)
 }
 
 pub(super) enum Change {
-    Install(Box<Package>),
+    Install(Artifact),
     Rollback(String),
     ClipActions(String),
     Grant(String, Permission),
@@ -232,27 +236,32 @@ pub(super) fn prepare_with_grants(
         Change::Install(package) => {
             if let Some(idx) = index {
                 let old = &inventory.packages[idx];
+                ensure!(package.publisher() == old.package.publisher(),
+                    "extension publisher changed; remove the installed package before changing publisher");
                 ensure!(
                     package.revision > old.package.revision,
                     "update must increase revision"
                 );
-                let next = Installed::proposed(*package, old.enabled);
+                let next = Installed::proposed(package, old.enabled);
                 let replaced = std::mem::replace(&mut inventory.packages[idx], next);
-                inventory.packages[idx].previous = Some(Box::new(replaced.package));
+                inventory.packages[idx].previous = Some(replaced.package);
             } else {
-                inventory.packages.push(Installed::proposed(*package, true));
+                inventory.packages.push(Installed::proposed(package, true));
             }
         }
         Change::Rollback(_) => {
             let item = &mut inventory.packages[index.context("package not installed")?];
             let prior = item.previous.take().context("no previous revision")?;
             ensure!(
-                prior.id == item.package.id && prior.revision < item.package.revision,
+                prior.id == item.package.id
+                    && prior.publisher() == item.package.publisher()
+                    && prior.revision > 0
+                    && prior.revision < item.package.revision,
                 "invalid rollback identity"
             );
             // Recompile the entire graph with today's dependencies. Never
             // restore a grant or reactivate a disabled package from history.
-            *item = Installed::proposed(*prior, item.enabled);
+            *item = Installed::proposed(prior, item.enabled);
         }
         Change::Grant(_, permission) => {
             inventory.packages[index.context("package not installed")?]
@@ -316,15 +325,17 @@ fn encoded(inventory: &Inventory) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) fn publish(path: &Path, current: &Inventory, next: &Snapshot) -> Result<()> {
+pub(super) fn publish(path: &Path, expected: Source, next: &Snapshot) -> Result<()> {
     ensure!(
-        !current.has_temporary() && !next.inventory.has_temporary() && next.faults.is_empty(),
+        expected != Source::Unreadable && !next.inventory.has_temporary() && next.faults.is_empty(),
         "cannot publish a runtime projection"
     );
     let bytes = encoded(&next.inventory)?;
+    // The incoming base was verified before review. Compare its exact bytes
+    // under the writer lock without parsing or verifying the inventory again.
     let _lock = lock_inventory(path)?;
     ensure!(
-        serde_json::to_vec(&load(path)?)? == serde_json::to_vec(current)?,
+        Source::of(inventory_bytes(path)?.as_deref()) == expected,
         "inventory changed; reopen the extension manager"
     );
     mondrian_storage::write_durable_file_atomically(path, &bytes)?;

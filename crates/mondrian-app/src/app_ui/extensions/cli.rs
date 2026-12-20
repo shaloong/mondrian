@@ -8,7 +8,7 @@ use super::{
 use anyhow::{ensure, Context, Result};
 use std::{ffi::OsString, path::Path};
 
-const USAGE: &str = "expected --extension verify-web | list | access <id> | check <package.json> | install <package.json> [grants] | enable <id> [grants] | clip-actions <id|default> | rollback <id> [grants] | disable <id> | grant <id> <permission> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata --allow-copy --allow-paste --allow-save";
+const USAGE: &str = "expected --extension verify-web | list | access <id> | check <package.json> | install <package.json> [--publisher=<key>] [grants] | enable <id> [grants] | clip-actions <id|default> | rollback <id> [grants] | disable <id> | grant <id> <permission> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata --allow-copy --allow-paste --allow-save";
 
 fn parse_permission(name: Option<&str>) -> Result<Permission> {
     Permission::ALL
@@ -35,7 +35,7 @@ fn confirm(item: &Installed, previous: Option<&Installed>, flags: &[Permission])
 
 pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
     let op = args.first().and_then(|v| v.to_str()).context(USAGE)?;
-    let current = storage::load(path)?;
+    let (current, source) = storage::load_base(path)?;
     if op == "list" {
         ensure!(args.len() == 1, "{USAGE}");
         let snapshot = Snapshot::compile(current)?;
@@ -75,6 +75,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
         let blocked: std::collections::BTreeMap<_, _> = snapshot.plans.blocked(p).collect();
         return Ok(serde_json::json!({
             "id": p.id,
+            "publisher": p.publisher(),
             "revision": p.revision,
             "enabled": item.enabled,
             "permissions": p.permissions().collect::<Vec<_>>(),
@@ -84,7 +85,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
         }).to_string());
     }
     let change = match op {
-        "install" | "check" => Change::Install(Box::new(storage::package(Path::new(arg))?)),
+        "install" | "check" => Change::Install(storage::package(Path::new(arg))?),
         "clip-actions" if flags.is_empty() => Change::ClipActions(if arg == "default" {
             super::clip_actions::DEFAULT.to_owned()
         } else {
@@ -103,14 +104,27 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
     };
     let id = change.id().to_owned();
     let inspect = change.needs_admission();
-    let grants = if matches!(op, "install" | "enable" | "rollback") {
-        flags
-            .iter()
-            .map(|f| parse_permission(f.to_str().and_then(|v| v.strip_prefix("--allow-"))))
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        Vec::new()
-    };
+    let mut publisher = None;
+    let mut grants = Vec::new();
+    if matches!(op, "install" | "enable" | "rollback") {
+        for flag in flags {
+            let flag = flag.to_str().context(USAGE)?;
+            if let Some(key) = flag.strip_prefix("--publisher=") {
+                ensure!(op == "install" && publisher.is_none(), "{USAGE}");
+                publisher = Some(key);
+            } else {
+                grants.push(parse_permission(flag.strip_prefix("--allow-"))?);
+            }
+        }
+    }
+    if let Change::Install(package) = &change
+        && op == "install"
+    {
+        ensure!(
+            publisher == package.publisher(),
+            "signed installs require a matching --publisher=<key>; unsigned installs must omit it"
+        );
+    }
     let next = storage::prepare_with_grants(&current, change, &grants)?;
     let check_modules = || -> Result<()> {
         if inspect {
@@ -128,7 +142,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
             check_modules()?;
             let p = &next.inventory.find(&id).context("missing candidate")?.package;
             return Ok(serde_json::json!({
-                "api":p.api,"id":p.id,"revision":p.revision,
+                "api":p.api,"id":p.id,"revision":p.revision,"publisher":p.publisher(),
                 "permissions":p.permissions().collect::<Vec<_>>(),
                 "optional_permissions":p.optional_permissions,
                 "clip_actions":p.clip_actions,
@@ -158,6 +172,6 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
         _ => {}
     }
     check_modules()?;
-    storage::publish(path, &current, &next)?;
+    storage::publish(path, source, &next)?;
     Ok(report)
 }
