@@ -39,7 +39,7 @@ Wasm 仅开放受限变换，浏览器引擎和分发方式仍待验证。
 [产品 CLI 回归](../../crates/mondrian-app/tests/extension_cli.rs) 验证，菜单、撤销、冲突与失效请求见
 [工作台测试](../../crates/mondrian-app/src/app_ui/extensions/tests.rs)。管理器支持搜索、安装复核、启停、移除与冲突提示。损坏清单可在管理器复核、备份并重置。重载保留初始语言资源，同时撤销失效命令和旧请求。
 
-Windows、Ubuntu、macOS 定向回归分别通过 382、382、381 项，覆盖安装前模块校验、取消、失败保留旧版本与授权、依赖冲突和过期复核。
+Windows、Ubuntu、macOS 定向回归分别通过 412、412、411 项，覆盖安装前模块校验、取消、失败保留旧版本与授权、依赖冲突和过期复核。
 相同 ABI 和内容只检查一次。各端 validation 构建测得 CLI 列表 / 预检单命令 / 预检八命令共用模块
 中位数（ms）为 Windows 83.73 / 129.80 / 129.61、Ubuntu 10.97 / 13.69 / 13.94、macOS 18.40 / 21.70 / 21.92（各 9 次，含进程启动，不作跨平台比较）。
 Windows 另实测空项目、管理器与停靠入口。其他平台的桌面操作及图形化安装授权流程待实测。
@@ -69,7 +69,7 @@ Windows、Ubuntu、macOS 通过当前 Worker、扩展和工作台定向回归。
 cargo build --locked -p mondrian-app -p mondrian-extension-runtime
 cargo test --locked -p mondrian-extension-runtime -- --include-ignored
 cargo test --locked -p mondrian-app --test plugin_worker_contract
-cargo test --locked -p mondrian-app --lib app_ui::extensions::tests::authoring:: -- --ignored --skip browser_to_dock
+cargo test --locked -p mondrian-app --lib app_ui::extensions::tests::authoring:: -- --ignored --skip browser_to_dock --skip isolated_system_clipboard
 ```
 
 三端本机 validation 构建通过 Worker 缺失、错位、协议识别与 `--verify-runtime` 校验。
@@ -88,10 +88,11 @@ Windows 使用未优化 validation 构建，不作平台间速度比较。
 取消立即释放窗口调度，底层读操作返回前仍占用与包读取共享的 4 个名额之一。
 后台模块检查与变换另共享 4 个 Worker 名额，饱和时直接拒绝，子进程回收后归还。
 已验证旧授权无法打开选择器、取消后名额维持和归还。通用文件与在线服务授权仍待实现。
-[复制设置](examples/copy-shots.json)要求选择与复制两项权限，三端覆盖 CLI 撤权、工作台输出、过期选择和文件格式回读。
-工作台回归替代系统剪贴板。Ubuntu 独立 Xvfb 下三轮通过跨进程复制测试，
-覆盖方法返回后用 xclip 读取中文与连续替换。
-Windows、macOS 的系统剪贴板和原生 Wayland 未实测。
+[复制](examples/copy-shots.json)需要选择和复制授权，[粘贴](examples/paste-shots.json)需要编辑和粘贴授权。
+三端工作台用替代剪贴板验证跨项目顺序、取消、预览快照、单次撤销、过期授权和输入校验。CLI 验证独立撤权和复制、粘贴权限在升级与回退时不会互相继承。
+Ubuntu 私有 Xvfb 下真实系统剪贴板三轮通过跨项目复制与粘贴，另有 xclip 跨进程取值验证。
+仅在独立桌面设置 `MONDRIAN_TEST_ISOLATED_CLIPBOARD=1`，运行忽略用例 `isolated_system_clipboard_transfers_shot_settings_between_projects` 会覆盖剪贴板。
+Windows、macOS 系统剪贴板和原生 Wayland 未实测。平台取文本仍为同步调用，16 KiB 仅限制宿主解码。
 
 在承诺 SDK 兼容面之前，对真实 Web 环境和 Rust 候选容器做最小验证。使用同一组文件、
 网络、子进程/伴随应用和跨扩展访问场景，分别证明已有授权可执行、拒绝/越界无法绕过。
@@ -123,7 +124,7 @@ Authoring Session 与作者版本；批量编辑形成一个事务，不让外�
 宿主绑定本次挂载，按展示的控件查找实际动作，再走已有授权与事务。三端回归覆盖关闭重开、
 未展示及禁用命令、非法消息、重复提交和重载失效。[Web 镜头面板](README.md#web-镜头面板)共用此入口。
 
-三端各通过 259 项定向回归。Windows、macOS 各两轮通过 MWP3 真实面板四项测试，包含原位交替启停与点击。
+三端通过 MWP3 真实面板四项测试，包含原位交替启停与点击。
 备好引擎和图形环境后可用
 `cargo test --locked -p mondrian-app --lib browser_to_dock -- --ignored` 复验。
 覆盖真实浏览器、601×271 末行末列单像素、1× / 1.5× GPU 颜色回读、静止复用、左键、Tab 正反向导航、焦点提示、
@@ -138,8 +139,8 @@ MWP3 在同一次激活期间复用文档。对照前版重新导航，交替启
 
 Ubuntu 26.04.1 Wayland 的 GTK 窗口缓存曾返回旧按钮颜色，改用 WebKitGTK 页面快照。
 用临时官方 `python3-gi-cairo` 验证 192 次交替启停和缩放，另按上面口径实测更新中位数 6.25 ms，P95 24.92 ms。
-旧版边缘像素不一致，未作速度比较。退出时偶发 D-Bus 连接已关闭提示。同一临时包只调整 Python 模块搜索路径，保留 WebKit 沙箱，
-工作台四项测试连续两轮通过。机器未系统安装该组件，标准部署仍需复验。
+旧版边缘像素不一致，未作速度比较。后续用系统安装的 `python3-gi-cairo` 3.56.2-1、隔离模式 Python 与 WebKit 沙箱，
+在私有 Xvfb 下连续两轮通过四项面板测试。桌面门户报告 PID 命名空间查询和退出时的 D-Bus 连接告警。
 
 macOS arm64 已随包构建约 133 KiB 的系统 WebKit 辅助程序。Windows 目前仍需另备约 375 MB
 的 Electron。WebView2 软件绘制候选与 Electron 30 档同测，WebView2 首帧较慢（987 / 724 ms），

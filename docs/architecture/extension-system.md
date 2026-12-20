@@ -208,6 +208,13 @@ run as part of an edit or accept guest strings. Clipboard ownership remains
 with the desktop adapter. On Linux the writing thread retains the selection
 owner until replacement or thread exit.
 
+The independent `paste` grant requires `edit`. The [host](../../crates/mondrian-app/src/app_ui/extensions/shot_data.rs)
+rechecks the invocation around the platform read. Only a complete API 1 shot
+document matching the declared fields and current selection can reach preview.
+The clipboard is never a Wasm input. No clipboard text or decoder excerpts
+are included in diagnostics. The 16 KiB parser limit applies after the synchronous
+platform text transfer, which has no independent time or allocation budget.
+
 The host brokers external filesystem reads/writes, network access, credentials,
 device/clipboard/screen access, launching or connecting to local programs, and
 other sensitive services. Scope can identify a selected file/directory, service

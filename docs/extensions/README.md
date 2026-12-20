@@ -11,7 +11,7 @@ Alpha API 1 支持本机声明式扩展和显式授权的 Wasm 标量与批量�
 启用、禁用、撤销权限或移除都需要复核。禁用保留授权，移除删除授权。
 在「权限」中可撤回单项或全部授权。当前每项权限都是必需的，撤回会同时停用该包和
 正在使用它的各级依赖方，确认前可查看受影响列表。重新启用需补授权，其他包保留原授权且仍停用。
-读取选择、导入镜头数据、复制设置、编辑、计算和翻译授权取决于包内实际声明，拒绝时取消整次安装。管理器更新或显式重载会立即替换命令、面板与授权，
+读取选择、导入镜头数据、复制、粘贴、编辑、计算和翻译授权取决于包内实际声明，拒绝时取消整次安装。管理器更新或显式重载会立即替换命令、面板与授权，
 只有宿主语言资源需要重启。外部语言包不能改写安装和变换复核界面，这些界面回退到内置英文。
 
 清单无法解析或校验失败时，管理器停用扩展，复核后可选择「备份并重置」。
@@ -31,7 +31,7 @@ mondrian --extension revoke studio.scale compute
 mondrian --extension enable studio.scale --allow-compute
 ```
 
-撤销时可选 `edit`、`selection`、`metadata`、`copy`、`compute` 或 `language`，省略时撤销全部。命令输出受影响的包。
+撤销时可选 `edit`、`selection`、`metadata`、`copy`、`paste`、`compute` 或 `language`，省略时撤销全部。命令输出受影响的包。
 启用只需补齐缺少的权限，切换版本须重新授权全部所需权限。未请求的授权参数会被拒绝。
 
 管理器可回退到上一版。命令行用 `mondrian --extension list` 查看 `previous`，再运行
@@ -194,12 +194,19 @@ mondrian --extension clip-actions default
 
 ```sh
 mondrian --extension install docs/extensions/examples/copy-shots.json --allow-selection --allow-copy
+mondrian --extension install docs/extensions/examples/paste-shots.json --allow-edit --allow-paste
 ```
 
 在编辑菜单运行[复制示例](examples/copy-shots.json)，将选中视频片段的缩放和不透明度复制为 JSON。
-把文本保存为 UTF-8 JSON 文件，即可按下面的流程导入。复制覆盖系统剪贴板，不修改项目，也不能通过项目撤销恢复剪贴板。
+复制会覆盖系统剪贴板，项目撤销无法恢复原剪贴板内容。
 `{"copy_settings":["scale","opacity"]}` 展开后必须是唯一操作。按声明顺序采样，字段不能重复；
 多选需声明 `multiple: true`，最多共 32 个属性值。可以读取锁定轨道。此权限不允许读取剪贴板或写入任意文本。
+
+切到目标项目，按对应顺序选中同样数量的可编辑视频片段，运行「编辑 → studio.paste-shots → 预览粘贴的镜头设置…」。
+[粘贴示例](examples/paste-shots.json)使用 `{"paste_settings":["scale","opacity"]}`，展开后也必须是唯一操作。
+宿主只接受下述镜头数据格式，不把剪贴板文本交给扩展，也不支持用作 Wasm 输入。
+粘贴始终先预览，即使命令省略 `preview`。预览后更换剪贴板不会改变待确认的值。确认后可一次撤销。
+粘贴使用独立的 `paste` 和 `edit` 授权，文件导入使用 `metadata` 和 `edit`。
 
 ```sh
 mondrian --extension install docs/extensions/examples/shot-data.json --allow-edit --allow-metadata
