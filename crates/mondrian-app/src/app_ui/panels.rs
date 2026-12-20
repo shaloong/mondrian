@@ -339,7 +339,7 @@ pub struct AppUiPanelModels {
         Option<(mondrian_editor_state::AuthoringSessionId, SequenceId)>,
     locale: AppUiLocale,
     panel_titles: HashMap<PanelKind, String>,
-    extensions: super::extensions::DockViews,
+    pub(super) extensions: super::extensions::DockViews,
     pub assets: AssetGridModel,
     pub effects: PanelListModel,
     pub viewer: ViewerPanelModel,

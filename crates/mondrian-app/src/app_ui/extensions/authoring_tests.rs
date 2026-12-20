@@ -132,17 +132,25 @@ fn check_inset(wasm: bool) {
         let p = &snapshot.inventory.packages[0].package;
         let l = Localizer::new(AppUiLocale::ZhCn).unwrap();
         let content = layout::project(&snapshot, p, &p.windows[0], &host.app_state(), &l);
-        let _widget = content.widget();
+        let panel = super::dock::panel_id("studio.transform", "tools");
+        run(
+            &mut host,
+            Action::FocusPanel(mondrian_editor_state::state::PanelKind::Extension(panel)),
+        );
+        let mount = panel_surface(host.root().dock(), panel).expect("mounted transform panel");
+        let _widget = content.widget(mount);
         let layout::Content::Column(nodes) = content else {
             panic!()
         };
         assert!(matches!(&nodes[0],layout::Content::Value(v) if v.contains('%')));
         assert!(matches!(&nodes[1],layout::Content::Row(row) if row.len()==2));
-        let layout::Content::Button((title, invoke, true)) = &nodes[3] else {
+        let layout::Content::Button(layout::Control { id, row: (title, _, true) }) = &nodes[3]
+        else {
             panic!()
         };
         assert_eq!(title, "缩小并淡化");
-        invoke.clone()
+        assert_eq!(id, "inset");
+        super::dock::invoke(mount, id)
     };
     run(&mut host, action);
     let after = [
@@ -679,5 +687,86 @@ fn batch_read_scope_is_independent_of_write_scope() {
     assert!(request.decode_components(reply.clone()).is_ok());
     *reply.last_mut().unwrap() = 0.5;
     assert!(request.decode_components(reply).is_err());
+    ACTIVE.with(|slot| slot.take());
+}
+
+fn panel_surface(widget: &dyn Widget, id: uuid::Uuid) -> Option<uuid::Uuid> {
+    if widget.panel_kind() == Some(mondrian_editor_state::state::PanelKind::Extension(id)) {
+        return Some(widget.child(0)?.id().0);
+    }
+    (0..widget.child_count()).find_map(|index| panel_surface(widget.child(index)?, id))
+}
+
+#[test]
+fn dock_actions_require_the_live_mount_and_an_enabled_local_command() {
+    use mondrian_editor_state::state::PanelKind;
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let mut pkg: Value = serde_json::from_str(SOURCE).unwrap();
+    pkg["windows"][0]["layout"] = json!({"row":[{"button":"turn"},{"button":"smaller"}]});
+    install(&path, &pkg.to_string(), GRANTS).unwrap();
+    assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
+    let (state, _) = two_clips();
+    let localizer = Localizer::new(AppUiLocale::EnUs).unwrap();
+    let mut views = DockViews::project(&state, &localizer);
+    let mut host = AppUiHost::new_with_preferences_path(
+        state,
+        AppUiPreferences::default(),
+        dir.path().join("prefs"),
+    );
+    let id = super::dock::panel_id("studio.transform", "tools");
+    let panel = PanelKind::Extension(id);
+    let dispatch = |views: &mut DockViews, host: &AppUiHost, action: &Action| {
+        views.resolve(
+            host.root().dock(),
+            action,
+            &host.app_state(),
+            AppUiLocale::EnUs,
+            None,
+        )
+    };
+    host.root_mut().focus_panel(panel);
+    let first = panel_surface(host.root().dock(), id).unwrap();
+    let queued = super::dock::invoke(first, "smaller");
+    let Action::Custom { payload, .. } = &queued else {
+        panic!()
+    };
+    assert_eq!(
+        payload,
+        &json!({"surface":first,"message":{"api":1,"command":"smaller"}})
+    );
+    // A single-selection command is visible but disabled for this pair. A valid
+    // command elsewhere in the package is also not callable from this mount.
+    for denied in ["turn", "larger", "studio.transform#smaller", "reload", ""] {
+        assert!(dispatch(&mut views, &host, &super::dock::invoke(first, denied)).is_err());
+    }
+    for malformed in [
+        json!({"api":2,"command":"smaller"}),
+        json!({"api":1,"command":"smaller","target":[]}),
+        json!({"api":1,"command":"smaller","surface":first}),
+    ] {
+        let mut invalid = queued.clone();
+        let Action::Custom { payload, .. } = &mut invalid else {
+            panic!()
+        };
+        payload["message"] = malformed;
+        assert!(dispatch(&mut views, &host, &invalid).is_err());
+    }
+    host.root_mut().toggle_panel(panel);
+    assert!(dispatch(&mut views, &host, &queued).is_err());
+    host.root_mut().focus_panel(panel);
+    let second = panel_surface(host.root().dock(), id).unwrap();
+    assert_ne!(first, second);
+    assert!(dispatch(&mut views, &host, &queued).is_err());
+    let current = super::dock::invoke(second, "smaller");
+    assert!(matches!(
+        dispatch(&mut views, &host, &current),
+        Ok(Some(Request::Run(_)))
+    ));
+    assert!(dispatch(&mut views, &host, &current).is_err());
+    let mut views = DockViews::project(&host.app_state(), &localizer);
+    assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
+    assert!(dispatch(&mut views, &host, &current).is_err());
     ACTIVE.with(|slot| slot.take());
 }

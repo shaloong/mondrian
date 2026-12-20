@@ -1867,7 +1867,13 @@ impl AppUiAppRoot {
             Some(_) => return Ok(None),
             None => None,
         };
-        match extensions::resolve(action, state, self.preferences_model.locale, ticket)? {
+        match self.models.extensions.resolve(
+            &self.dock,
+            action,
+            state,
+            self.preferences_model.locale,
+            ticket,
+        )? {
             None => Ok(None),
             Some(Request::Compute(task)) => {
                 anyhow::ensure!(

@@ -5,10 +5,15 @@ use super::{
     manifest::{Package, Window},
     Action, AppState, AppUiLocale, Localizer, Snapshot, Uuid,
 };
+use anyhow::{ensure, Context, Result};
 use mondrian_editor_state::state::PanelKind;
 use mondrian_ui_core::Widget;
 use mondrian_ui_widgets::{Button, FlexChild, FlexContainer, Label, ScrollView};
-use std::{collections::HashMap, sync::Arc};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 pub(super) fn panel_id(package: &str, window: &str) -> Uuid {
     let digest = blake3::hash(format!("mondrian.workbench.panel.v1/{package}#{window}").as_bytes());
@@ -62,6 +67,9 @@ struct View {
 pub(in crate::app_ui) struct DockViews {
     entries: Arc<HashMap<Uuid, View>>,
     missing: String,
+    // Local to the live model, never shared with its tab factories. A successful
+    // extension dispatch requests a fresh model before the next UI turn.
+    submitted: HashSet<Uuid>,
 }
 impl DockViews {
     pub(in crate::app_ui) fn project(state: &AppState, localizer: &Localizer) -> Self {
@@ -86,6 +94,7 @@ impl DockViews {
         Self {
             entries: Arc::new(entries),
             missing: localizer.text("extension-missing"),
+            submitted: HashSet::new(),
         }
     }
 
@@ -97,12 +106,13 @@ impl DockViews {
         let Ok(l) = Localizer::new(locale) else {
             return Box::new(Label::new(self.missing.clone()));
         };
+        let mut scroll = ScrollView::new(None);
         let mut rows = Vec::new();
         if let Some(view) = self.entries.get(&id) {
             rows.push(FlexChild::fixed(Box::new(
                 Label::new(view.owner.clone()).muted(),
             )));
-            rows.push(FlexChild::fixed(view.content.widget()));
+            rows.push(FlexChild::fixed(view.content.widget(scroll.id().0)));
         } else {
             rows.push(FlexChild::fixed(Box::new(Label::new(self.missing.clone()))));
         }
@@ -110,8 +120,79 @@ impl DockViews {
             Button::new(l.text("extension-close-panel"))
                 .on_click(Action::TogglePanel(PanelKind::Extension(id))),
         )));
-        Box::new(ScrollView::new(Some(Box::new(
-            FlexContainer::column(rows).with_gap(6.0),
-        ))))
+        scroll.replace_child(Box::new(FlexContainer::column(rows).with_gap(6.0)));
+        Box::new(scroll)
+    }
+}
+
+// Only the message is supplied by panel content. The mount is stamped by
+// its host. It is distinct from the stable, persisted panel identity.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PanelMessage {
+    api: u32,
+    command: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+    surface: Uuid,
+    message: PanelMessage,
+}
+
+pub(super) fn invoke(surface: Uuid, command: &str) -> Action {
+    Action::Custom {
+        namespace: super::NAMESPACE.into(),
+        name: "panel".into(),
+        payload: serde_json::json!(Envelope {
+            surface,
+            message: PanelMessage { api: 1, command: command.to_owned() }
+        }),
+    }
+}
+
+// Each tab switch or reconstruction installs a fresh root under PanelSlot.
+// Stop at slots so a sender can never be mistaken for another panel's child.
+pub(super) fn mounted_panel(widget: &dyn Widget, surface: Uuid) -> Option<Uuid> {
+    if let Some(kind) = widget.panel_kind() {
+        let PanelKind::Extension(id) = kind else {
+            return None;
+        };
+        return (widget.child(0)?.id().0 == surface).then_some(id);
+    }
+    (0..widget.child_count()).find_map(|index| mounted_panel(widget.child(index)?, surface))
+}
+
+impl DockViews {
+    pub(in crate::app_ui) fn resolve(
+        &mut self,
+        dock: &dyn Widget,
+        action: &Action,
+        state: &AppState,
+        locale: AppUiLocale,
+        dialog: Option<Uuid>,
+    ) -> Result<Option<super::Request>> {
+        let Action::Custom { namespace, name, payload } = action else {
+            return Ok(None);
+        };
+        if namespace != super::NAMESPACE || name != "panel" {
+            return super::resolve(action, state, locale, dialog);
+        }
+        ensure!(dialog.is_none(), "panel is not interactive");
+        let Envelope { surface, message } = serde_json::from_value(payload.clone())?;
+        ensure!(message.api == 1, "unsupported panel message");
+        let id = mounted_panel(dock, surface).context("panel no longer mounted")?;
+        ensure!(!self.submitted.contains(&id), "panel already submitted");
+        let action = self
+            .entries
+            .get(&id)
+            .and_then(|view| view.content.enabled_action(&message.command))
+            .context("unavailable panel command")?;
+        let request = super::resolve(action, state, locale, None)?;
+        if request.is_some() {
+            self.submitted.insert(id);
+        }
+        Ok(request)
     }
 }
