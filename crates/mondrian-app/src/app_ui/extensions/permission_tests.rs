@@ -76,7 +76,8 @@ fn optional_access_filters_expanded_calls_and_retains_unrelated_dependants() {
         assert_eq!(shortcuts::entries().iter().any(|(id, _)| id == key), edit);
     };
     check(false, false);
-    let action = |id| current().unwrap().action(&state, format!("studio.optional#{id}"), None);
+    let action =
+        |id: &str| current().unwrap().action(&state, format!("studio.optional#{id}"), None);
     let run = |action: &Action| resolve(action, &state, AppUiLocale::EnUs, None);
     let denied = |id: &str, expected: &[Permission]| {
         let error = run(&action(id)).err().expect("blocked command must fail");
