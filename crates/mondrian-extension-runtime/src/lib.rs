@@ -19,6 +19,9 @@ pub const MAGIC: &[u8; 4] = b"MXW3";
 /// Reserved for an interpreter rejection. A generic exit (including a
 /// Windows TerminateProcess with status 1) is not a guest decision.
 pub const EXIT_REJECTED: u8 = 65;
+/// The worker could not install its process policy before receiving input.
+/// Treat this like a launch error so it cannot suspend the invoking package.
+pub const EXIT_UNAVAILABLE: u8 = 69;
 pub const PROTOCOL_VERSION: u32 = (MAGIC[3] - b'0') as u32;
 
 #[derive(Debug)]
@@ -221,6 +224,11 @@ fn exchange(
                         Ok(())
                     } else if status.code() == Some(i32::from(EXIT_REJECTED)) {
                         Err(Failure::Rejected)
+                    } else if status.code() == Some(i32::from(EXIT_UNAVAILABLE)) {
+                        Err(Failure::Io(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "could not enforce extension worker policy",
+                        )))
                     } else {
                         Err(Failure::Exited)
                     };
@@ -276,4 +284,29 @@ fn worker_termination_is_distinct_from_guest_rejection() {
     let identity = b"\0asm\x01\0\0\0\x01\x07\x01\x60\x02\x7f\x7d\x01\x7d\x03\x02\x01\0\
         \x07\x0d\x01\x09transform\0\0\x0a\x06\x01\x04\0\x20\x01\x0b";
     assert_eq!(run(identity).unwrap(), [2.]);
+}
+
+#[test]
+fn policy_failure_before_stdin_is_a_host_error() {
+    const CHILD: &str = "MONDRIAN_TEST_POLICY_UNAVAILABLE";
+    if std::env::var_os(CHILD).is_some() {
+        std::process::exit(EXIT_UNAVAILABLE.into());
+    }
+    let name = thread::current().name().unwrap().to_owned();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &name])
+        .env(CHILD, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Even if the pipe breaks mid-write, the launch failure takes priority.
+    let result = exchange(
+        child,
+        vec![0; MAX_MODULE],
+        4,
+        &AtomicBool::new(false),
+        Instant::now() + WORKER_TIMEOUT,
+    );
+    assert!(matches!(result, Err(Failure::Io(e)) if e.kind() == io::ErrorKind::Unsupported));
 }

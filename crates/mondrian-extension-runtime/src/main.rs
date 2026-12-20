@@ -157,7 +157,7 @@ fn main() -> std::process::ExitCode {
     // No module bytes, including admission probes, before process hardening.
     // Failure here is a broken runtime, never a guest rejection.
     if confinement::enter().is_err() {
-        return std::process::ExitCode::FAILURE;
+        return std::process::ExitCode::from(mondrian_extension_runtime::EXIT_UNAVAILABLE);
     }
     if run().is_ok() {
         std::process::ExitCode::SUCCESS
