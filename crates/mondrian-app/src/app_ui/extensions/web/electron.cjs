@@ -3,7 +3,35 @@
 const { app, BrowserWindow } = require("electron");
 const { once } = require("node:events");
 const fs = require("node:fs");
-const readline = require("node:readline");
+
+// The GUI runtime exposes fd 0 even when process.stdin is synthetic.
+// Read only until one complete request. A speculative read on the inherited
+// Windows pipe can block process exit until the editor closes its writer.
+async function* requests() {
+  const chunk = Buffer.alloc(64 * 1024);
+  const parts = [];
+  for (;;) {
+    const count = await new Promise((resolve, reject) => {
+      fs.read(0, chunk, 0, chunk.length, null, (error, n) => error ? reject(error) : resolve(n));
+    });
+    if (!count) {
+      if (parts.length) throw Error("incomplete panel request");
+      return;
+    }
+    const bytes = chunk.subarray(0, count);
+    const end = bytes.indexOf(10);
+    if (end < 0) {
+      parts.push(Buffer.from(bytes));
+      continue;
+    }
+    if (end !== count - 1) throw Error("overlapping panel requests");
+    parts.push(bytes.subarray(0, end));
+    const line = (parts.length === 1 ? parts[0] : Buffer.concat(parts)).toString("utf8");
+    parts.length = 0;
+    yield JSON.parse(line);
+  }
+}
+
 app.enableSandbox();
 app.disableHardwareAcceleration();
 app.commandLine.appendSwitch("force-device-scale-factor", "1");
@@ -49,13 +77,7 @@ async function main() {
   // Bound the two-frame paint barrier on demand. The static document has
   // no animation loop, and idle panels do not request more snapshots.
   page.setFrameRate(120);
-  // The Windows GUI runtime exposes the inherited pipe as fd 0, but
-  // process.stdin can be an empty synthetic stream.
-  const input = process.platform === "win32"
-    ? fs.createReadStream(null, {fd: 0, autoClose: false}) : process.stdin;
-  const reader = readline.createInterface({input, terminal: false});
-  for await (const line of reader) {
-    const request = JSON.parse(line);
+  for await (const request of requests()) {
     if (Object.hasOwn(request, "document") === committed) throw Error("unexpected panel document");
     if (committed) await checkDocument();
     let bytes;
