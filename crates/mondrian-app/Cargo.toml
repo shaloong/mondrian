@@ -144,6 +144,7 @@ test = false
 bench = false
 
 [dependencies]
+mondrian-extension-runtime = { path = "../mondrian-extension-runtime" }
 mio = { version = "1.2.1", features = ["net", "os-poll"] }
 tiff = { version = "0.11.3", optional = true }
 mondrian-validation-launcher = { workspace = true, optional = true }
@@ -243,7 +244,6 @@ cc = "1"
 winres = "0.1"
 
 [dev-dependencies]
-mondrian-extension-runtime = { path = "../mondrian-extension-runtime" }
 accesskit = "0.25"
 exr = "1.74.2"
 fontdb = { workspace = true }

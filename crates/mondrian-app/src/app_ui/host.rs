@@ -1619,6 +1619,14 @@ impl AppUiHost {
         }
         let (project_close_changed, quit_requested) = self.poll_quiescing_project_close();
         let clap_port_presets_changed = self.poll_clap_port_preset_query();
+        let outcome = self.root.poll_extension_job(&self.app_state.borrow());
+        let extension_changed = outcome.unwrap_or_else(|error| {
+            self.app_state.borrow_mut().set_status_hint(
+                AppMessage::new("status-shell-action-failed").with_text("err", error.to_string()),
+                true,
+            );
+            true
+        });
         // A quiescing Project remains readable for UI projection, but no
         // Project-scoped worker result may commit while its Session admission
         // is frozen. Final close invalidates their generations in one place.
@@ -1662,6 +1670,7 @@ impl AppUiHost {
             self.preview_dirty.set(true);
         }
         let full_model_changed = resource_inspection_changed
+            || extension_changed
             || clap_port_presets_changed
             || audio_input_observations_changed
             || native_audio_catalog_changed
@@ -2920,6 +2929,7 @@ impl AppUiHost {
     }
 
     fn begin_auxiliary_services_shutdown(&mut self) {
+        self.root.cancel_extension_job();
         self.waveform_service.begin_shutdown();
         self.asset_thumbnails.begin_shutdown();
         self.audio_device_catalog.begin_shutdown();

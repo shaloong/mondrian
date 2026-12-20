@@ -24,7 +24,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("oversize".into());
     }
     let mut config = Config::default();
-    config.consume_fuel(true).allow_start_fn(false).set_max_recursion_depth(64);
+    config
+        .enforced_limits(wasmi::EnforcedLimits::strict())
+        .consume_fuel(true)
+        .allow_start_fn(false)
+        .set_max_recursion_depth(64);
     let engine = Engine::new(&config);
     let module = Module::new(&engine, &code[..])?;
     if module.imports().next().is_some() {

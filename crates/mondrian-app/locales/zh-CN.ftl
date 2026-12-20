@@ -1691,3 +1691,6 @@ extension-anchor = 锚点
 extension-opacity = 不透明度
 extension-preview = 预览片段更改
 extension-preview-apply = 应用更改
+extension-compute = 计算
+extension-grant-compute = 运行受限 Wasm 代码，结果需确认。请核实来源后再授权。
+extension-working = 正在计算片段更改…

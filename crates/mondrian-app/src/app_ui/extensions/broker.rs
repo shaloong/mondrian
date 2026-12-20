@@ -116,15 +116,18 @@ impl Setting {
 pub(super) enum Write {
     Set(Setting),
     Adjust(Setting),
+    Compute(Field),
 }
 impl Write {
     pub(super) fn field(self) -> Field {
         match self {
+            Self::Compute(field) => field,
             Self::Set(s) | Self::Adjust(s) => s.field(),
         }
     }
     pub(super) fn valid(self) -> bool {
         match self {
+            Self::Compute(_) => true,
             Self::Adjust(Setting::Opacity(factor)) => factor.is_finite() && factor >= 0.0,
             Self::Set(s) | Self::Adjust(s) => s.valid(),
         }
@@ -135,6 +138,7 @@ impl Write {
         let delta = match self {
             Self::Set(s) => return Ok(s),
             Self::Adjust(s) => s,
+            Self::Compute(_) => anyhow::bail!("requires external computation"),
         };
         let value =
             selection.iter().find(|v| v.field() == delta.field()).context("missing input")?;
@@ -209,8 +213,13 @@ fn authorized<'a>(snapshot: &'a Snapshot, call: &Invocation) -> Result<&'a [Writ
         "extension edit denied"
     );
     ensure!(
-        item.allow_selection || !writes.iter().any(|w| matches!(w, Write::Adjust(_))),
+        item.allow_selection
+            || !writes.iter().any(|w| matches!(w, Write::Adjust(_) | Write::Compute(_))),
         "selection access denied"
+    );
+    ensure!(
+        item.allow_compute || !writes.iter().any(|w| matches!(w, Write::Compute(_))),
+        "module execution denied"
     );
     Ok(writes)
 }
@@ -228,7 +237,7 @@ impl Request {
         for &id in &target.clips {
             let mut values = Vec::new();
             for write in writes {
-                if let Write::Adjust(_) = write {
+                if let Write::Adjust(_) | Write::Compute(_) = write {
                     values.push(
                         target
                             .sample_clip(state, id, write.field())
@@ -368,5 +377,55 @@ impl Request {
             rows.push(ClipDiff { location, changes });
         }
         Ok((self.call.clone(), rows))
+    }
+}
+
+impl Request {
+    // Flatten just the declared components. Neither parameter addresses nor
+    // the shape of the remainder of the project are visible to the child.
+    pub(super) fn components(&self) -> Result<(u8, Vec<f32>)> {
+        ensure!(
+            self.writes.iter().all(|w| matches!(w, Write::Compute(_))),
+            "not a compute plan"
+        );
+        let mut values = Vec::new();
+        for selection in &self.selections {
+            for input in &selection.values {
+                match input {
+                    Setting::Scale(v) | Setting::Position(v) | Setting::Anchor(v) => {
+                        values.extend(v)
+                    }
+                    Setting::RotationDegrees(v) | Setting::Opacity(v) => values.push(*v),
+                }
+            }
+        }
+        ensure!(
+            !self.selections.is_empty()
+                && !values.is_empty()
+                && values.len() <= mondrian_extension_runtime::MAX_VALUES,
+            "invalid component count"
+        );
+        Ok((u8::try_from(values.len() / self.selections.len())?, values))
+    }
+
+    pub(super) fn decode_components(&self, values: Vec<f32>) -> Result<Vec<Proposal>> {
+        let mut values = values.into_iter();
+        let mut replies = Vec::with_capacity(self.selections.len());
+        for selection in &self.selections {
+            let mut writes = Vec::new();
+            for input in &selection.values {
+                let mut next = || values.next().context("short worker response");
+                writes.push(match input.field() {
+                    Field::Scale => Setting::Scale([next()?, next()?]),
+                    Field::Position => Setting::Position([next()?, next()?]),
+                    Field::Anchor => Setting::Anchor([next()?, next()?]),
+                    Field::Opacity => Setting::Opacity(next()?),
+                    Field::RotationDegrees => Setting::RotationDegrees(next()?),
+                });
+            }
+            replies.push(Proposal { api: 1, writes });
+        }
+        ensure!(values.next().is_none(), "extra worker response");
+        Ok(replies)
     }
 }

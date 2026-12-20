@@ -1759,3 +1759,6 @@ extension-anchor = Anchor
 extension-opacity = Opacity
 extension-preview = Review clip changes
 extension-preview-apply = Apply changes
+extension-compute = Compute
+extension-grant-compute = Runs limited Wasm code with mandatory review. Verify the source first.
+extension-working = Calculating clip changes…

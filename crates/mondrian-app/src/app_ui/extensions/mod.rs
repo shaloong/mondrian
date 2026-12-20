@@ -1,5 +1,8 @@
 //! UI-thread snapshot of validated declarative extensions. No execution on load.
 mod broker;
+mod compute;
+pub(super) use compute::Job;
+pub(super) use review::ReviewSurface;
 mod dialog;
 mod dock;
 pub(super) use dock::DockViews;
@@ -242,6 +245,7 @@ pub(super) enum Request {
     Reload,
     Open(Box<ToolDialog>),
     Preview(Box<Preview>),
+    Compute(Box<compute::Task>),
     Run(Vec<Action>),
 }
 

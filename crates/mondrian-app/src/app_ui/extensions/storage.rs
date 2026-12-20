@@ -39,7 +39,7 @@ pub(super) fn load(path: &Path) -> Result<Inventory> {
 }
 
 pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
-    let usage="expected --extension list | install <package.json> [--allow-edit] [--allow-selection] [--allow-language] | enable <id> | disable <id> | remove <id>";
+    let usage="expected --extension list | install <package.json> [--allow-edit] [--allow-selection] [--allow-compute] [--allow-language] | enable <id> | disable <id> | remove <id>";
     let op = args.first().and_then(|v| v.to_str()).context(usage)?;
     if op == "list" {
         ensure!(args.len() == 1, "{usage}");
@@ -50,13 +50,14 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
             .iter()
             .map(|i| {
                 format!(
-                    "{} revision={} enabled={} edit={} language={} selection={}",
+                    "{} revision={} enabled={} edit={} language={} selection={} compute={}",
                     i.package.id,
                     i.package.revision,
                     i.enabled,
                     i.allow_edit,
                     i.allow_language,
-                    i.allow_selection
+                    i.allow_selection,
+                    i.allow_compute
                 )
             })
             .collect::<Vec<_>>()
@@ -67,6 +68,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
         let flags = &args[2..];
         ensure!(
             flags.iter().all(|f| f == "--allow-selection"
+                || f == "--allow-compute"
                 || f == "--allow-edit"
                 || f == "--allow-language"),
             "{usage}"
@@ -75,6 +77,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
             package: package(Path::new(arg))?,
             enabled: true,
             allow_selection: flags.iter().any(|f| f == "--allow-selection"),
+            allow_compute: flags.iter().any(|f| f == "--allow-compute"),
             allow_edit: flags.iter().any(|f| f == "--allow-edit"),
             allow_language: flags.iter().any(|f| f == "--allow-language"),
         }))

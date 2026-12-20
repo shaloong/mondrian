@@ -429,3 +429,109 @@ fn preview_is_inherited_by_callers_and_requires_an_edit() {
     ));
     ACTIVE.with(|slot| slot.take());
 }
+
+const MODULE: &str = include_str!("../../../../../docs/extensions/examples/wasm-scale.json");
+const COMPUTE_GRANTS: &[&str] = &["--allow-selection", "--allow-edit", "--allow-compute"];
+
+#[test]
+fn compute_is_separately_granted_and_cannot_mix_with_other_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    for omit in 0..COMPUTE_GRANTS.len() {
+        let mut grants = COMPUTE_GRANTS.to_vec();
+        grants.remove(omit);
+        assert!(install(&path, MODULE, &grants).is_err());
+        assert!(!path.exists());
+    }
+    let original: Value = serde_json::from_str(MODULE).unwrap();
+    for bad in [
+        json!({"set":{"opacity":0.5}}),
+        json!({"adjust":{"rotation_degrees":90}}),
+        original["commands"][0]["steps"][0].clone(),
+    ] {
+        let mut p = original.clone();
+        p["commands"][0]["steps"].as_array_mut().unwrap().push(bad);
+        assert!(install(&path, &p.to_string(), COMPUTE_GRANTS).is_err());
+    }
+    for fields in [json!([]), json!(["scale", "scale"]), json!(["project"])] {
+        let mut p = original.clone();
+        p["commands"][0]["steps"][0]["wasm"]["fields"] = fields;
+        assert!(install(&path, &p.to_string(), COMPUTE_GRANTS).is_err());
+    }
+    install(&path, MODULE, COMPUTE_GRANTS).unwrap();
+    let mut update = original;
+    update["revision"] = 2.into();
+    assert!(install(&path, &update.to_string(), GRANTS).is_err());
+    assert_eq!(snapshot(&path).inventory.packages[0].package.revision, 1);
+}
+
+#[test]
+#[ignore = "requires a built sibling mondrian-extension-worker"]
+fn package_computes_off_thread_then_requires_host_review() {
+    use crate::app::ui_actions::app_shell_close_modal_action;
+    use std::time::{Duration, Instant};
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    install(&path, MODULE, COMPUTE_GRANTS).unwrap();
+    activate(snapshot(&path)).unwrap();
+    let (state, targets) = two_clips();
+    let mut host = AppUiHost::new_with_preferences_path(
+        state,
+        AppUiPreferences::default(),
+        dir.path().join("prefs"),
+    );
+    let pending = PendingUiActions::default();
+    let bounds = Rect::new(0., 0., 1280., 720.);
+    let run = |host: &mut AppUiHost, action| {
+        pending.push(action);
+        host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    };
+    let poll = |host: &mut AppUiHost| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while host.root().has_extension_job() {
+            assert!(Instant::now() < deadline);
+            let _ = host.poll_background_tasks(bounds);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let read = |host: &AppUiHost| {
+        targets.map(|t| {
+            host.app_state()
+                .active_sequence()
+                .unwrap()
+                .find_clip(t.clip_id)
+                .unwrap()
+                .transform
+                .get_scale(mondrian_core::TimelineTime::ZERO)
+                .x
+        })
+    };
+    let before = read(&host);
+    let start = |host: &mut AppUiHost| {
+        let action =
+            current().unwrap().action(&host.app_state(), "studio.scale#reduce".into(), None);
+        run(host, action);
+        assert!(host.root().has_extension_job());
+    };
+    start(&mut host);
+    run(&mut host, app_shell_close_modal_action());
+    poll(&mut host);
+    assert!(host.root().extension_preview_action().is_none());
+    assert_eq!(read(&host), before);
+    start(&mut host);
+    activate(snapshot(&path)).unwrap();
+    poll(&mut host);
+    assert!(host.root().extension_preview_action().is_none());
+    assert_eq!(read(&host), before);
+    start(&mut host);
+    poll(&mut host);
+    assert_eq!(read(&host), before);
+    let approval = host.root().extension_preview_action().expect("expected host review");
+    run(&mut host, approval.clone());
+    assert_eq!(read(&host), before.map(|v| v * 0.5));
+    run(&mut host, approval);
+    run(&mut host, Action::Undo);
+    assert_eq!(read(&host), before);
+    ACTIVE.with(|slot| slot.take());
+}

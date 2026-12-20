@@ -1126,6 +1126,7 @@ pub struct AppUiAppRoot {
     new_sequence_defaults: mondrian_timeline::SequenceSettings,
     project_sequence_color_contracts: Vec<(WorkingColorSpace, ColorSpace)>,
     modal: Option<ShellModal>,
+    extension_job: Option<super::extensions::Job>,
     bounds: Rect,
 }
 
@@ -1650,6 +1651,7 @@ impl AppUiAppRoot {
                 ColorSpace::Rec709,
             )],
             modal: None,
+            extension_job: None,
             bounds: Rect::ZERO,
         };
         root.refresh_shell_menu_checked_state();
@@ -1780,6 +1782,50 @@ impl AppUiAppRoot {
             .and_then(|dialog| dialog.painted_delivery())
     }
 
+    #[cfg(test)]
+    pub(super) fn extension_preview_action(&self) -> Option<Action> {
+        match self.modal.as_ref()? {
+            ShellModal::ExtensionPreview(preview) => Some(preview.approval()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn has_extension_job(&self) -> bool {
+        self.extension_job.is_some()
+    }
+
+    pub(super) fn cancel_extension_job(&self) {
+        if let Some(job) = &self.extension_job {
+            job.cancel();
+        }
+    }
+
+    pub(super) fn poll_extension_job(&mut self, state: &AppState) -> anyhow::Result<bool> {
+        let Some(job) = &self.extension_job else {
+            return Ok(false);
+        };
+        let visible = matches!(self.modal, Some(ShellModal::ExtensionComputing(_)));
+        let blocked = state.project_lifecycle_blocks_actions();
+        if !visible || blocked {
+            job.cancel();
+        }
+        if !job.ready() {
+            return Ok(false);
+        }
+        let job = self.extension_job.take().expect("checked pending job");
+        // Closing the progress modal revokes this delivery, including replies
+        // already queued by the worker. Do not replace a newer modal.
+        if !visible {
+            return Ok(false);
+        }
+        self.modal = None;
+        if !blocked {
+            let preview = job.finish(state, self.preferences_model.locale)?;
+            self.show_modal(ShellModal::ExtensionPreview(Box::new(preview)));
+        }
+        Ok(true)
+    }
+
     pub(super) fn extension_request(
         &mut self,
         action: &Action,
@@ -1811,6 +1857,16 @@ impl AppUiAppRoot {
         };
         match extensions::resolve(action, state, self.preferences_model.locale, ticket)? {
             None => Ok(None),
+            Some(Request::Compute(task)) => {
+                anyhow::ensure!(
+                    self.extension_job.is_none(),
+                    "previous extension job is retiring"
+                );
+                let (job, view) = task.start(&self.localizer)?;
+                self.extension_job = Some(job);
+                self.show_modal(ShellModal::ExtensionComputing(view));
+                Ok(Some(Vec::new()))
+            }
             Some(Request::Preview(preview)) => {
                 self.show_modal(ShellModal::ExtensionPreview(preview));
                 Ok(Some(Vec::new()))

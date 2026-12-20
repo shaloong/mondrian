@@ -36,8 +36,16 @@ pub(super) enum Step {
     Builtin(String),
     Set { set: super::broker::Setting },
     Adjust { adjust: super::broker::Setting },
+    Wasm { wasm: Transform },
     Call { command: String },
     Seek { offset_frames: i32 },
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Transform {
+    pub fields: Vec<super::broker::Field>,
+    pub module: Vec<u8>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -111,6 +119,8 @@ pub(super) struct Installed {
     pub allow_edit: bool,
     #[serde(default)]
     pub allow_selection: bool,
+    #[serde(default)]
+    pub allow_compute: bool,
     pub allow_language: bool,
 }
 
@@ -136,11 +146,18 @@ pub(super) fn valid_text(s: &str, max: usize) -> bool {
 }
 
 impl Package {
+    pub fn requires_compute(&self) -> bool {
+        self.commands
+            .iter()
+            .flat_map(|c| &c.steps)
+            .any(|s| matches!(s, Step::Wasm { .. }))
+    }
+
     pub fn requires_selection(&self) -> bool {
         self.commands
             .iter()
             .flat_map(|c| &c.steps)
-            .any(|s| matches!(s, Step::Adjust { .. }))
+            .any(|s| matches!(s, Step::Adjust { .. } | Step::Wasm { .. }))
             || self
                 .windows
                 .iter()
@@ -184,6 +201,10 @@ impl Package {
         ensure!(
             owner.allow_selection || !self.requires_selection(),
             "selection values require explicit --allow-selection"
+        );
+        ensure!(
+            owner.allow_compute || !self.requires_compute(),
+            "Wasm transforms require explicit --allow-compute"
         );
         let mut keys = BTreeSet::new();
         for (id, title, menus) in self

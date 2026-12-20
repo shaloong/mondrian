@@ -11,7 +11,7 @@ use crate::app_ui::action_availability::app_state_action_enabled;
 use anyhow::{ensure, Context, Result};
 use mondrian_ui_widgets::{Button, FlexChild, FlexContainer, Label};
 
-pub(in crate::app_ui) struct Preview {
+pub struct Preview {
     pub(in crate::app_ui) view: ReviewSurface,
     ticket: Uuid,
     call: Invocation,
@@ -99,7 +99,7 @@ impl Preview {
     }
 
     #[cfg(test)]
-    pub(super) fn approval(&self) -> Action {
+    pub(in crate::app_ui) fn approval(&self) -> Action {
         confirm_action(self.ticket)
     }
 }

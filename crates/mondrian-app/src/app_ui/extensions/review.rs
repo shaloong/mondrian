@@ -8,7 +8,7 @@ use mondrian_ui_core::{
 };
 use mondrian_ui_widgets::{DialogSurface, FlexChild, FlexContainer, ScrollView};
 
-pub(in crate::app_ui) struct ReviewSurface {
+pub struct ReviewSurface {
     id: WidgetId,
     pub(super) surface: DialogSurface,
     bounds: Rect,

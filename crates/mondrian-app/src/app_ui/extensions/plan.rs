@@ -25,8 +25,10 @@ fn edits_project(id: &str) -> bool {
 }
 pub(super) fn requires_edit(package: &Package) -> bool {
     package.commands.iter().flat_map(|c| &c.steps).any(|s| {
-        matches!(s, Step::Set { .. } | Step::Adjust { .. })
-            || matches!(s,Step::Builtin(id) if edits_project(id))
+        matches!(
+            s,
+            Step::Set { .. } | Step::Adjust { .. } | Step::Wasm { .. }
+        ) || matches!(s,Step::Builtin(id) if edits_project(id))
     })
 }
 
@@ -42,6 +44,7 @@ pub(super) enum Operation {
 pub(super) struct Plan {
     pub operations: Vec<Operation>,
     pub(super) writes: Vec<Write>,
+    module: Option<std::sync::Arc<[u8]>>,
     multiple: bool,
     preview: bool,
     pub sequence: bool,
@@ -136,7 +139,30 @@ impl Plan {
                 "settings must form one terminal batch"
             );
             match step {
+                Step::Wasm { wasm } => {
+                    ensure!(
+                        self.writes.is_empty() && !wasm.fields.is_empty(),
+                        "a Wasm transform must own the entire write batch"
+                    );
+                    ensure!(
+                        wasm.module.len() <= mondrian_extension_runtime::MAX_MODULE
+                            && wasm.module.starts_with(b"\0asm\x01\0\0\0"),
+                        "expected a bounded binary Wasm module"
+                    );
+                    for &field in &wasm.fields {
+                        ensure!(
+                            !self.writes.iter().any(|w| w.field() == field),
+                            "duplicate Wasm component"
+                        );
+                        self.writes.push(Write::Compute(field));
+                    }
+                    self.module = Some(wasm.module.as_slice().into());
+                }
                 Step::Set { set } | Step::Adjust { adjust: set } => {
+                    ensure!(
+                        self.module.is_none(),
+                        "a Wasm transform must own the entire write batch"
+                    );
                     let write = match step {
                         Step::Set { .. } => Write::Set(*set),
                         _ => Write::Adjust(*set),
@@ -219,6 +245,11 @@ impl Plan {
             .context("command no longer available")?;
         if !self.writes.is_empty() {
             let request = super::broker::Request::begin(call, state, dialog)?;
+            if let Some(code) = &self.module {
+                return Ok(super::Request::Compute(Box::new(
+                    super::compute::Task::new(request, code.clone(), actions, dialog),
+                )));
+            }
             let proposal = request.evaluate()?;
             if self.preview {
                 return Ok(super::Request::Preview(Box::new(super::Preview::prepare(

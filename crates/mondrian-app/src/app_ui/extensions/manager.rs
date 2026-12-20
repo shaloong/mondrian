@@ -91,6 +91,7 @@ impl Manager {
         self.review(Change::Install(Box::new(Installed {
             allow_edit: plan::requires_edit(&package),
             allow_selection: package.requires_selection(),
+            allow_compute: package.requires_compute(),
             allow_language: package.requires_language(),
             package,
             enabled: true,
@@ -180,6 +181,9 @@ impl Manager {
             {
                 items.push(label(self.details(item)));
                 items.push(label(text("extension-trust")));
+                if item.allow_compute {
+                    items.push(label(text("extension-grant-compute")));
+                }
                 if item.allow_selection {
                     items.push(label(text("extension-grant-selection")));
                 }
@@ -256,6 +260,9 @@ impl Manager {
                 "extension-off"
             }),
         ];
+        if item.allow_compute {
+            fields.push(self.labels.text("extension-compute"));
+        }
         if item.allow_selection {
             fields.push(self.labels.text("extension-selection"));
         }
