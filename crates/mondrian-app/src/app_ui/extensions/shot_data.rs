@@ -1,10 +1,8 @@
 //! Host-owned interchange. Only the declared settings cross the boundary.
 //! A file import may feed a module, a clipboard paste can only open a review.
 use super::super::{manifest::Permission, plan::Output, save::SaveRequest, Request as HostRequest};
-use super::{AppState, Invocation, Request, Setting, Visual};
-use crate::app_ui::{extensions::Preview, localization::AppUiLocale};
+use super::{AppState, Invocation, Setting, Visual};
 use anyhow::{ensure, Context, Result};
-use mondrian_platform::PlatformService;
 use serde::{Deserialize, Serialize};
 
 pub(in crate::app_ui::extensions) const SHOT_DATA_MAX: u64 = 16 * 1024;
@@ -75,29 +73,4 @@ pub(in crate::app_ui::extensions) fn decode_shot_data(bytes: &[u8]) -> Result<Ve
         serde_json::from_slice(bytes).map_err(|_| anyhow::anyhow!("invalid shot data"))?;
     ensure!(document.api == 1, "unsupported metadata API");
     Ok(document.rows)
-}
-
-impl Request {
-    pub(in crate::app_ui) fn paste(
-        mut self,
-        state: &AppState,
-        dialog: Option<uuid::Uuid>,
-        locale: AppUiLocale,
-        platform: &dyn PlatformService,
-    ) -> Result<Preview> {
-        self.revalidate(state, dialog)?;
-        ensure!(
-            !self.writes.is_empty()
-                && self.writes.iter().all(|w| matches!(w, super::Write::Paste(_))),
-            "unexpected clipboard request"
-        );
-        let text = platform
-            .clipboard_paste()
-            .map_err(|_| anyhow::anyhow!("clipboard read failed"))?
-            .context("clipboard has no text")?;
-        self.revalidate(state, dialog)?;
-        self.supply_rows(decode_shot_data(text.as_bytes())?)?;
-        let proposals = self.evaluate()?;
-        Preview::prepare(self, proposals, Vec::new(), state, dialog, locale)
-    }
 }

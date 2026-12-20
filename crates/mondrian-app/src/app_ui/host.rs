@@ -2829,12 +2829,21 @@ impl AppUiHost {
         };
         // An issued native save outlives project edits, but normal app exit
         // must not abandon an in-flight publication or its terminal status.
-        if pending == PendingCloseAction::QuitApp && self.root.has_extension_save() {
-            self.app_state
-                .borrow_mut()
-                .set_status_hint(AppMessage::new("status-extension-saving"), false);
-            self.mark_dirty();
-            return true;
+        if pending == PendingCloseAction::QuitApp {
+            // A cancelled paste no longer owns UI state, but its OS handle
+            // must close before the desktop event loop exits.
+            let pending_io = if self.root.has_extension_save() {
+                Some("status-extension-saving")
+            } else if super::extensions::reading_clipboard() {
+                Some("status-extension-reading-clipboard")
+            } else {
+                None
+            };
+            if let Some(message) = pending_io {
+                self.app_state.borrow_mut().set_status_hint(AppMessage::new(message), false);
+                self.mark_dirty();
+                return true;
+            }
         }
         if self.quiescing_close_action.is_some() {
             return true;

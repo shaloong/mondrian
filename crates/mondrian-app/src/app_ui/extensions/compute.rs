@@ -1,6 +1,7 @@
-//! A modal owns admission. The window owns the job across file and worker
+//! A modal owns admission. The window owns the job across input and worker
 //! stages. Only the host reader sees the path, only declared numeric inputs reach the guest.
-use super::admission::{FILES, WORKERS};
+use super::admission::{Permit, CLIPBOARD, FILES, WORKERS};
+use super::broker::ReadSource;
 use super::fault::Code;
 use super::{broker, Action, AppState, AppUiLocale, Preview, ReviewSurface, Uuid};
 use crate::app::ui_actions::app_shell_close_modal_action;
@@ -37,6 +38,20 @@ enum Stage {
 }
 
 impl Stage {
+    fn read(
+        permit: Permit<'static>,
+        cancel: Arc<AtomicBool>,
+        operation: impl FnOnce() -> Result<Rows> + Send + 'static,
+    ) -> Result<Self> {
+        Ok(Self::Reading(
+            thread::Builder::new().name("extension-input".into()).spawn(move || {
+                let _permit = permit;
+                ensure!(!cancel.load(Ordering::Acquire), "extension cancelled");
+                operation()
+            })?,
+        ))
+    }
+
     fn can_retire(&self, cancelled: bool) -> bool {
         match self {
             Self::Reading(h) => cancelled || h.is_finished(),
@@ -96,30 +111,41 @@ impl Task {
         self.request.revalidate(state, self.dialog)?;
         let l = super::review::labels(locale)?;
         let cancel = Arc::new(AtomicBool::new(false));
-        let handle = if let Some(key) = self.request.metadata_command() {
-            let permit = FILES.acquire()?;
-            let title = format!("{} · {key}", l.text("extension-pick-metadata"));
-            let FileDialogOutcome::Selected(paths) =
-                platform.open_file_dialog(&title, &[FileFilter::new("JSON", vec!["json"])])?
-            else {
-                return Ok(None);
-            };
-            let [path] = paths.as_slice() else {
-                anyhow::bail!("select one metadata file")
-            };
-            ensure!(path.is_absolute(), "expected a local file selection");
-            self.request.revalidate(state, self.dialog)?;
-            let path = path.clone();
-            let stop = cancel.clone();
-            Stage::Reading(
-                thread::Builder::new().name("extension-metadata".into()).spawn(move || {
-                    let _permit = permit;
-                    ensure!(!stop.load(Ordering::Acquire), "extension cancelled");
-                    read_metadata(&path)
-                })?,
-            )
-        } else {
-            self.compute(cancel.clone())?
+        let handle = match self.request.read_source() {
+            Some(ReadSource::Clipboard) => {
+                // Never expose clipboard data to a module or execute a prefix.
+                ensure!(
+                    self.module.is_none() && self.prefix.is_empty(),
+                    "unexpected clipboard request"
+                );
+                let permit = CLIPBOARD.acquire()?;
+                let read = platform
+                    .clipboard_reader()
+                    .map_err(|_| anyhow::anyhow!("clipboard unavailable"))?;
+                Stage::read(permit, cancel.clone(), move || {
+                    let text = read()
+                        .map_err(|_| anyhow::anyhow!("clipboard read failed"))?
+                        .context("clipboard has no text")?;
+                    broker::decode_shot_data(text.as_bytes())
+                })?
+            }
+            Some(ReadSource::Metadata(key)) => {
+                let permit = FILES.acquire()?;
+                let title = format!("{} · {key}", l.text("extension-pick-metadata"));
+                let FileDialogOutcome::Selected(paths) =
+                    platform.open_file_dialog(&title, &[FileFilter::new("JSON", vec!["json"])])?
+                else {
+                    return Ok(None);
+                };
+                let [path] = paths.as_slice() else {
+                    anyhow::bail!("select one metadata file")
+                };
+                ensure!(path.is_absolute(), "expected a local file selection");
+                self.request.revalidate(state, self.dialog)?;
+                let path = path.clone();
+                Stage::read(permit, cancel.clone(), move || read_metadata(&path))?
+            }
+            None => self.compute(cancel.clone())?,
         };
         let mut view = Box::new(ReviewSurface::new());
         view.set(
@@ -169,9 +195,8 @@ impl Job {
         task.request.revalidate(state, task.dialog)?;
         let proposals = match self.handle.take().context("missing extension stage")? {
             Stage::Reading(handle) => {
-                let rows =
-                    handle.join().map_err(|_| anyhow::anyhow!("metadata thread stopped"))??;
-                task.request.supply_metadata(rows)?;
+                let rows = handle.join().map_err(|_| anyhow::anyhow!("input thread stopped"))??;
+                task.request.supply_rows(rows)?;
                 if task.module.is_some() {
                     self.handle = Some(task.compute(self.cancel.clone())?);
                     self.task = Some(task);
@@ -209,7 +234,7 @@ impl Drop for Job {
         // During normal use the event loop joins only finished supervisors.
         // On window teardown cancel the process and retain ownership until reaped.
         // A pending OS read owns no runtime or callback and may finish
-        // independently. Never wait for a stalled filesystem on window close.
+        // independently. Never wait for a stalled read on window close.
         self.cancel();
         if let Some(Stage::Computing(handle)) = self.handle.take() {
             let _ = handle.join();

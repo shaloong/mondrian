@@ -1,5 +1,6 @@
 //! UI-thread snapshot of validated declarative extensions. No execution on load.
 mod admission;
+pub(super) use admission::reading_clipboard;
 mod broker;
 mod cli;
 mod clip_actions;
@@ -365,7 +366,6 @@ pub(super) enum Request {
     Reload,
     CopySettings(String),
     SaveSettings(Box<save::SaveRequest>),
-    PasteSettings(Box<broker::Request>),
     Open(Box<ToolDialog>),
     Preview(Box<Preview>),
     Compute(Box<compute::Task>),

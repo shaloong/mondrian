@@ -17,7 +17,7 @@ mod playback_scheduling;
 mod process_memory;
 mod user_state_directory;
 pub use mondrian_platform_core::{
-    ClipboardError, DisplayHdrProbe, DisplayHdrProbeDetails, DisplayHdrProbeResult,
+    ClipboardError, ClipboardRead, DisplayHdrProbe, DisplayHdrProbeDetails, DisplayHdrProbeResult,
     DisplayIccProfileProbeResult, DisplayProbeBackend, DisplayProfileProbe,
     DisplayProfileProbeTarget, EnduranceAncillaryExportArtifact, EnduranceAncillaryPhaseEvidence,
     EnduranceAncillaryWireJournal, EnduranceCounterRequirement, EnduranceCounters, EnduranceGauges,
@@ -75,6 +75,12 @@ impl PlatformService for SystemPlatformService {
             OWNER.set(Some(clipboard));
         }
         Ok(())
+    }
+
+    fn clipboard_reader(&self) -> Result<ClipboardRead, ClipboardError> {
+        // Open and release the OS handle on the invoking worker. Linux
+        // selection ownership remains with the thread that performed copy.
+        Ok(Box::new(|| SystemPlatformService.clipboard_paste()))
     }
 
     fn clipboard_paste(&self) -> Result<Option<String>, ClipboardError> {

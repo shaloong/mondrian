@@ -1,6 +1,6 @@
 use super::*;
 use mondrian_platform::{
-    ClipboardError, FileDialogError, FileDialogOutcome, FileFilter, FileRevealError,
+    ClipboardError, ClipboardRead, FileDialogError, FileDialogOutcome, FileFilter, FileRevealError,
     PlatformService,
 };
 use std::{
@@ -19,7 +19,8 @@ const KEY: &str = "studio.shot-data#apply";
 // and authoring (including the optional guest) use the product code.
 pub(super) enum Desktop {
     Picker(&'static str, Option<Vec<PathBuf>>),
-    Clipboard(std::sync::Mutex<Vec<String>>),
+    Clipboard(std::sync::Arc<std::sync::Mutex<Vec<String>>>),
+    Deferred(std::sync::Mutex<Option<ClipboardRead>>),
     Save {
         path: Option<PathBuf>,
         reload: Option<PathBuf>,
@@ -71,10 +72,28 @@ impl PlatformService for Desktop {
         Ok(())
     }
     fn clipboard_paste(&self) -> std::result::Result<Option<String>, ClipboardError> {
-        let Desktop::Clipboard(writes) = self else {
-            panic!("unexpected clipboard read")
-        };
-        Ok(writes.lock().unwrap().last().cloned())
+        panic!("extension paste must never read synchronously")
+    }
+    fn clipboard_reader(&self) -> std::result::Result<ClipboardRead, ClipboardError> {
+        match self {
+            Desktop::Clipboard(writes) => {
+                let writes = writes.clone();
+                Ok(Box::new(move || Ok(writes.lock().unwrap().last().cloned())))
+            }
+            Desktop::Deferred(read) => {
+                Ok(read.lock().unwrap().take().expect("reader already consumed"))
+            }
+            _ => panic!("unexpected clipboard read"),
+        }
+    }
+}
+
+fn poll_job(host: &mut AppUiHost, bounds: Rect) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while host.root().has_extension_job() {
+        assert!(Instant::now() < deadline);
+        let _ = host.poll_background_tasks(bounds);
+        std::thread::sleep(Duration::from_millis(3));
     }
 }
 
@@ -187,14 +206,7 @@ fn exercise(wasm: bool) {
         let action = current().unwrap().action(&host.app_state(), KEY.into(), None);
         run(host, action, picker);
     };
-    let poll = |host: &mut AppUiHost| {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while host.root().has_extension_job() {
-            assert!(Instant::now() < deadline);
-            let _ = host.poll_background_tasks(bounds);
-            std::thread::sleep(Duration::from_millis(3));
-        }
-    };
+    let poll = |host: &mut AppUiHost| poll_job(host, bounds);
     let read = |host: &AppUiHost| {
         targets.map(|target| {
             let state = host.app_state();
@@ -328,7 +340,7 @@ fn clipboard_export_is_scoped_to_declared_fields_and_a_live_selection() {
     let Desktop::Clipboard(writes) = desktop else {
         unreachable!()
     };
-    let writes = writes.into_inner().unwrap();
+    let writes = writes.lock().unwrap();
     assert_eq!(writes.len(), 1);
     let state = host.app_state();
     assert_eq!(state.project_author_generation(), revision);
@@ -363,6 +375,7 @@ const PASTE_GRANTS: &[&str] = &["--allow-edit", "--allow-paste"];
 
 #[test]
 fn paste_rejects_undeclared_sources_and_stale_requests_before_clipboard_access() {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("inventory");
     let step = json!({"paste_settings":["scale","opacity"]});
@@ -385,7 +398,7 @@ fn paste_rejects_undeclared_sources_and_stale_requests_before_clipboard_access()
     let (state, _) = two_clips();
     let bind = || {
         let action = current().unwrap().action(&state, PASTE_KEY.into(), None);
-        let Some(Request::PasteSettings(request)) =
+        let Some(Request::Compute(request)) =
             resolve(&action, &state, AppUiLocale::EnUs, None).unwrap()
         else {
             panic!()
@@ -400,8 +413,13 @@ fn paste_rejects_undeclared_sources_and_stale_requests_before_clipboard_access()
         DATA.replace("opacity", "rotation_degrees"),
     ] {
         clipboard.clipboard_copy(&text).unwrap();
-        let result = bind().paste(&state, None, AppUiLocale::EnUs, &clipboard);
-        let error = result.err().expect("invalid input accepted");
+        let (mut job, _) = bind().start(&state, &clipboard, AppUiLocale::EnUs).unwrap().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !job.poll(&state) {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let error = job.advance(&state, AppUiLocale::EnUs).err().expect("invalid input accepted");
         assert!(!format!("{error:#}").contains("private-content"));
     }
     let stale = bind();
@@ -411,9 +429,7 @@ fn paste_rejects_undeclared_sources_and_stale_requests_before_clipboard_access()
     )
     .unwrap();
     activate(snapshot(&path));
-    assert!(stale
-        .paste(&state, None, AppUiLocale::EnUs, &Picker("forbidden", None))
-        .is_err());
+    assert!(stale.start(&state, &Picker("forbidden", None), AppUiLocale::EnUs).is_err());
     ACTIVE.with(|slot| slot.take());
 }
 
@@ -476,6 +492,7 @@ fn clipboard_roundtrip(platform: &dyn PlatformService) {
     assert_ne!(before, expected);
     invoke(&mut source, "studio.copy-shots#copy");
     invoke(&mut dest, PASTE_KEY);
+    poll_job(&mut dest, Rect::new(0., 0., 1280., 720.));
     let cancelled = dest.root().extension_preview_action().unwrap();
     run(
         &mut dest,
@@ -483,6 +500,7 @@ fn clipboard_roundtrip(platform: &dyn PlatformService) {
         platform,
     );
     invoke(&mut dest, PASTE_KEY);
+    poll_job(&mut dest, Rect::new(0., 0., 1280., 720.));
     let confirm = dest.root().extension_preview_action().unwrap();
     assert_eq!(read(&dest), before);
     platform.clipboard_copy("unrelated clipboard text").unwrap();
@@ -639,5 +657,76 @@ fn native_save_publishes_importable_settings_once_without_overwriting() {
         std::thread::sleep(Duration::from_millis(3));
     }
     assert_eq!(fs::read(&output).unwrap(), sentinel);
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+fn slow_clipboard_read_is_bounded_and_late_results_cannot_open_a_preview() {
+    use std::sync::mpsc;
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    install(&path, PASTE, PASTE_GRANTS).unwrap();
+    activate(snapshot(&path));
+    let (state, _) = two_clips();
+    let revision = state.project_author_generation();
+    let mut host = AppUiHost::new_with_preferences_path(
+        state,
+        AppUiPreferences::default(),
+        dir.path().join("prefs"),
+    );
+    let bounds = Rect::new(0., 0., 1280., 720.);
+    let pending = PendingUiActions::default();
+    let timeout = Duration::from_secs(10);
+    for revoke in [false, true] {
+        let (started, start) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let reader: ClipboardRead = Box::new(move || {
+            started.send(std::thread::current().id()).unwrap();
+            blocked.recv_timeout(timeout).unwrap();
+            Ok(Some(DATA.to_owned()))
+        });
+        let desktop = Desktop::Deferred(std::sync::Mutex::new(Some(reader)));
+        let request = current().unwrap().action(&host.app_state(), PASTE_KEY.into(), None);
+        pending.push(request.clone());
+        host.drain_pending_actions(&pending, bounds, &desktop);
+        assert_ne!(
+            start.recv_timeout(timeout).unwrap(),
+            std::thread::current().id()
+        );
+        assert!(host.root().has_extension_job());
+        if revoke {
+            cli::manage(
+                &path,
+                &["revoke".into(), "studio.paste-shots".into(), "paste".into()],
+            )
+            .unwrap();
+            activate(snapshot(&path));
+        } else {
+            pending.push(crate::app::ui_actions::app_shell_close_modal_action());
+            host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+        }
+        poll_job(&mut host, bounds);
+        assert!(reading_clipboard());
+        assert!(host.root().extension_preview_action().is_none());
+        if !revoke {
+            // A cancelled operation still owns the OS slot. A second read
+            // would consume the same one-shot reader and panic.
+            pending.push(request);
+            host.drain_pending_actions(&pending, bounds, &desktop);
+            assert!(!host.root().has_extension_job());
+            pending.push(crate::app::ui_actions::app_shell_quit_action());
+            assert!(!host.drain_pending_actions(&pending, bounds, &desktop).quit);
+        }
+        release.send(()).unwrap();
+        let deadline = Instant::now() + timeout;
+        while reading_clipboard() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        host.poll_background_tasks(bounds);
+        assert!(host.root().extension_preview_action().is_none());
+        assert_eq!(host.app_state().project_author_generation(), revision);
+    }
     ACTIVE.with(|slot| slot.take());
 }

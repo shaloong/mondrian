@@ -1695,6 +1695,7 @@ extension-selection = 选择
 extension-grant-selection = 可读取选中片段的时间信息和视频变换（包括不透明度），也适用于锁定轨道。
 extension-save = 将选中镜头的设置另存为新 JSON 文件
 extension-save-settings = 选择新文件保存镜头设置（JSON）
+status-extension-reading-clipboard = 正在读取剪贴板。请在读取结束后再次退出。
 status-extension-saving = 正在保存镜头设置。请等待保存结束后再退出。
 status-extension-saved = 已保存镜头设置。
 status-extension-save-failed = 无法创建镜头设置文件。请选择有写入权限的文件夹，并使用新文件名。

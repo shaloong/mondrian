@@ -1763,6 +1763,7 @@ extension-selection = Selection
 extension-grant-selection = Can read timing and video transforms including opacity for selected clips, even on locked tracks.
 extension-save = Save selected shot settings to a new JSON file
 extension-save-settings = Choose a new shot settings JSON file
+status-extension-reading-clipboard = Clipboard read in progress. Quit again when it finishes.
 status-extension-saving = Saving shot settings. Quit again when the save finishes.
 status-extension-saved = Shot settings saved.
 status-extension-save-failed = Could not create shot settings. Choose a new file in a writable folder.

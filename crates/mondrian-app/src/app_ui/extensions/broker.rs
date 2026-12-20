@@ -246,6 +246,11 @@ pub(super) struct Proposal {
     writes: Vec<Setting>,
 }
 
+pub(super) enum ReadSource<'a> {
+    Metadata(&'a str),
+    Clipboard,
+}
+
 pub(in crate::app_ui) struct Request {
     call: Invocation,
     pub(super) selections: Vec<Selection>,
@@ -526,11 +531,14 @@ impl Request {
         }
     }
 
-    pub(super) fn metadata_command(&self) -> Option<&str> {
-        self.writes
-            .iter()
-            .any(|w| matches!(w, Write::Import(_)))
-            .then_some(&self.call.key)
+    pub(super) fn read_source(&self) -> Option<ReadSource<'_>> {
+        match self.writes.first()? {
+            Write::Import(_) => Some(ReadSource::Metadata(&self.call.key)),
+            Write::Paste(_) if self.writes.iter().all(|w| matches!(w, Write::Paste(_))) => {
+                Some(ReadSource::Clipboard)
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn is_current(&self, state: &AppState) -> bool {
@@ -544,12 +552,8 @@ impl Request {
         Ok(())
     }
 
-    pub(super) fn supply_metadata(&mut self, rows: Vec<Vec<Setting>>) -> Result<()> {
-        ensure!(self.metadata_command().is_some(), "unexpected metadata");
-        self.supply_rows(rows)
-    }
-
-    fn supply_rows(&mut self, rows: Vec<Vec<Setting>>) -> Result<()> {
+    pub(super) fn supply_rows(&mut self, rows: Vec<Vec<Setting>>) -> Result<()> {
+        ensure!(self.read_source().is_some(), "unexpected external rows");
         ensure!(
             rows.len() == self.selections.len(),
             "expected one row per selected clip"

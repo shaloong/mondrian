@@ -1960,12 +1960,6 @@ impl AppUiAppRoot {
                 self.show_modal(ShellModal::ExtensionTool(dialog));
                 Ok(Some(Vec::new()))
             }
-            Some(Request::PasteSettings(request)) => {
-                let preview =
-                    request.paste(state, ticket, self.preferences_model.locale, platform)?;
-                self.show_modal(ShellModal::ExtensionPreview(Box::new(preview)));
-                Ok(Some(Vec::new()))
-            }
             Some(Request::SaveSettings(request)) => {
                 anyhow::ensure!(!self.has_extension_save(), "shot save already pending");
                 if let Some(save) =

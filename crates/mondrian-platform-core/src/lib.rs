@@ -13,7 +13,7 @@ mod qualification_matrix;
 mod user_state_directory;
 
 pub use desktop::{
-    ClipboardError, FileDialogError, FileDialogOutcome, FileFilter, FileRevealError,
+    ClipboardError, ClipboardRead, FileDialogError, FileDialogOutcome, FileFilter, FileRevealError,
     PlatformService,
 };
 pub use display::{

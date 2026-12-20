@@ -365,9 +365,6 @@ impl Plan {
         if !self.writes.is_empty() {
             let mut request = super::broker::Request::begin(call, state, dialog)?;
             request.bind_range(tick)?;
-            if self.pastes() {
-                return Ok(super::Request::PasteSettings(Box::new(request)));
-            }
             if self.writes.iter().any(|w| w.external()) {
                 return Ok(super::Request::Compute(Box::new(
                     super::compute::Task::new(request, self.module.clone(), actions, dialog),

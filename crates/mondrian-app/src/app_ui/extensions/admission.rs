@@ -1,4 +1,4 @@
-//! Process-wide admission for package inspection, shot files and Wasm jobs.
+//! Process-wide admission for package inspection, host I/O and Wasm jobs.
 //! A background task owns its permit until its last blocking operation ends.
 use super::{
     manifest::{Abi, Package, Step},
@@ -18,6 +18,14 @@ use std::{
 
 // Separate pools: temporarily inaccessible volumes cannot starve transforms.
 // Only one child per check task, including packages with several entry points.
+// The OS clipboard may be exclusively held. A cancelled read keeps its
+// single slot until the OS returns, independently of file/transform slots.
+pub(super) static CLIPBOARD: Pool = Pool::new(1, "clipboard read already in progress");
+
+pub(in crate::app_ui) fn reading_clipboard() -> bool {
+    CLIPBOARD.count.load(Ordering::Acquire) != 0
+}
+
 pub(super) static FILES: Pool = Pool::new(4, "too many outstanding extension file operations");
 pub(super) static WORKERS: Pool = Pool::new(4, "extension workers busy");
 
@@ -47,7 +55,7 @@ pub(super) struct Permit<'a>(&'a Pool);
 
 impl Drop for Permit<'_> {
     fn drop(&mut self) {
-        self.0.count.fetch_sub(1, Ordering::Relaxed);
+        self.0.count.fetch_sub(1, Ordering::Release);
     }
 }
 
