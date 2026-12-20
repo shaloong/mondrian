@@ -82,8 +82,11 @@ in DOM order. The dock coalesces wheel deltas into one absolute position. It kee
 fractional motion locally and sends whole pixels to avoid engine-specific rounding.
 Until the viewport settles, the old bitmap is display-only and pending clicks expire.
 The mounted surface maps each index back to a host command and exposes native
-buttons for keyboard focus and accessibility. Only the focus indicator is drawn
-over the texture. Pointer activation still uses browser hit testing and returns
+buttons for keyboard focus and accessibility. The workbench paints focus over the texture. Optional command search uses a
+native field outside the texture. IME, composition, local undo and clipboard
+editing stay with the field. The browser sees a visibility mask, and the host
+checks returned controls against it. A committed edit immediately retires old
+actions even while the previous frame remains visible. Pointer activation still uses browser hit testing and returns
 a local key. Both paths bind to the live button and revalidate through the dock.
 An observed browser exit takes priority over a queued response. An expired
 request is rejected before consuming its result. Recovery is explicit, with
