@@ -169,7 +169,7 @@ mondrian --extension install docs/extensions/examples/wasm-scale.json --allow-se
 ```
 
 重载扩展，选中视频片段，在编辑菜单运行「预览缩小一半」。取消不写项目，确认后一次撤销整批。
-[示例](examples/wasm-scale.json)的 `wasm.fields` 给出有序读写字段，`wasm.module` 为二进制字节数组。
+[示例](examples/wasm-scale.json)默认采用标量接口，`wasm.fields` 给出有序读写字段，`wasm.module` 为二进制字节数组。
 默认从选中片段取值。改用 `"input":"metadata"` 时，按上述文件规则提供 `fields` 中的值，
 用 `--allow-metadata` 取代此步骤的 `--allow-selection`。其他读取选择的命令或布局仍需单独授权。
 一次命令只能有一个变换，不能混合其他属性写入。按片段逐行调用导出的
@@ -198,6 +198,24 @@ target/debug/mondrian --extension install inset.json --allow-selection --allow-e
 `no_std` 环境。工具编译后让 Worker 校验资源、导入和导出签名，再预检安装并输出 JSON 报告。
 仅在校验成功后创建新的单文件包，输出目录需支持硬链接。重复构建请选择新输出名，升级时提高修订号。
 重载后在编辑菜单预览缩小与淡化。模块检查不会调用变换，陷阱、超时和非法结果仍由运行时处理。
+
+### 比较多个片段
+
+[匹配缩放](examples/rust-match/match.rs)读取首个选中片段的缩放，用它对齐其余片段。
+按上节准备编译目标，运行以下命令并重载。选择两个缩放不同的视频片段，在编辑菜单预览匹配。
+确认前项目不变，确认后撤销一次应恢复两段，其他属性保持不变。
+
+```sh
+python sdk/extensions/build.py docs/extensions/examples/rust-match/template.json match.json --editor target/debug/mondrian
+target/debug/mondrian --extension install match.json --allow-selection --allow-edit --allow-compute
+```
+
+[模板](examples/rust-match/template.json)在 `wasm` 中声明 `"abi":{"batch_v1":{"reads":["scale"]}}`。
+`reads` 列出输入，`fields` 只列输出，两者可不同，均须非空且不重复。使用 `"input":"metadata"`
+时按 `reads` 顺序提供文件字段，模块不会收到选择原值。声明 `multiple: true` 才能多选。
+实现 `pub fn propose(input: &[Clip], output: &mut [Clip])`，通过 `use super::Clip;` 导入类型。
+一次调用覆盖整组，按选择顺序一段一行。未读取的属性为 `None`。输出初始为空，每行都要
+恰好填上声明的字段，包括值未变的片段。仍受每事务 32 个属性写入的总上限约束。
 
 ## 组合布局与相对调整
 

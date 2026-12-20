@@ -33,7 +33,11 @@ The clip authoring layer prepares every target against the same sequence before
 opening a history candidate. It resolves local time separately for each clip.
 
 The [Rust worker](../../crates/mondrian-extension-runtime) runs one binary Wasm
-module per process. Its scalar protocol conveys no project IDs. Commands require
+module per process. Its protocol conveys no project IDs. The scalar ABI maps
+one component at a time. The [batch ABI](../../crates/mondrian-extension-runtime/src/batch.rs)
+presents ordered clip rows once per invocation. Input and output fields have
+separate masks. The broker samples only declared inputs and checks output
+shape, unused lanes and field validity before preparing a review. Commands require
 compute and edit grants plus access to the input source. Selected values and
 user-picked shot metadata are separate grants. File import can also run without
 a module. The host reads a bounded JSON file off-thread, rechecks the invocation

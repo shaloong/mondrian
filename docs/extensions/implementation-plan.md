@@ -4,14 +4,13 @@
 Wasm 仅开放受限变换，浏览器引擎和分发方式仍待验证。
 
 范围与约束以 [Extension 架构](../architecture/extension-system.md) 和
-[ADR 0011](../adr/0011-use-managed-extension-platform.md) 为准。以下代码入口按本次
-develop 更新后的源码核对；开始实施时需重新确认，不能把当前内部签名直接冻结为外部协议。
+[ADR 0011](../adr/0011-use-managed-extension-platform.md) 为准。内部签名不构成对外协议。
 
 ## 1. 当前可以复用什么
 
 | 当前入口 | 已有能力 | 未来需要补充的边界 |
 | --- | --- | --- |
-| [Authoring Session](../../crates/mondrian-editor-state/src/session.rs) | 项目快照、作者代、事务、Undo/Redo | 有界公开查询、异步结果的会话/版本校验、跨进程编辑请求；不外泄可变对象或内部 Rust 闭包 |
+| [Authoring Session](../../crates/mondrian-editor-state/src/session.rs) | 项目快照、作者代、事务、Undo/Redo | 选择变换已按会话和作者代复核。后续扩展查询对象，保持可变对象和内部闭包在宿主内 |
 | [Product Action](../../crates/mondrian-app/src/app/product_action.rs) | 类型化产品操作与外部消息解码 | 对外版本、参数校验、调用者授权和请求终态；未知消息不能自动获得任意操作权限 |
 | [命令描述符](../../crates/mondrian-app/src/app_ui/commands.rs) | 内置命令的稳定 ID、标题、绑定和 Action 工厂 | 扩展可组合白名单动作并按上下文启停，公开的可执行命令协议待验证 |
 | [面板身份](../../crates/mondrian-editor-state/src/state.rs)与[工作台组装](../../crates/mondrian-app/src/app_ui/panels.rs) | 稳定贡献 ID、原生行列布局、选择值与按钮、布局恢复 | Web 内容、隔离表面生命周期、输入法与无障碍验收 |
@@ -46,17 +45,19 @@ Windows 另实测空项目、管理器与停靠入口。其他平台的桌面操
 ### E2：执行容器与权限技术验证
 
 [独立 Worker](../../crates/mondrian-extension-runtime) 每次启动处理一份二进制 Wasm。
-`MXW1` 帧包含行宽、标量数（各一字节）、小端 f32 数组和模块字节。
-`transform(i32, f32) -> f32` 只接收行内分量下标和值，结果按原顺序返回。不同片段
-共用一次调用中的模块状态。宿主进程保留目标和权限，模块无导入、启动函数或 WASI。
+内部 `MXW2` 帧在魔数后用四字节表示模式、行数和两个模式参数，随后是小端 f32 数组和模块。
+标量模式 0 传行宽和保留零，最多 64 个标量。批量模式 1 传读、写掩码，最多 32 行，
+每行按[共享布局](../../crates/mondrian-extension-runtime/src/batch.rs)传 8 个分量，未用位填正零。
+`buffer_v1()` 给出模块内存偏移，`propose_v1(行数, 读掩码, 写掩码)` 原地写回，参数及返回均为 i32，
+非零状态拒绝整批。宿主保留目标和权限，模块无导入、启动函数或 WASI。
 可有一张声明上限不超过 256 项的引用表，以接纳 Rust 链接器生成的函数表。
-模块上限 16 KiB、64 个有限标量、1 页线性内存、100000 燃料，宿主监督取消与 3 秒等待期限。
+模块上限 16 KiB、1 页线性内存、100000 燃料，宿主监督取消与 3 秒等待期限。
 这不限制编译器的全部资源消耗，也不提供 OS 沙箱。客户端是阻塞接口，只可在后台运行。
 [计算命令](examples/wasm-scale.json)须独立授予计算、输入来源与编辑权限。窗口持有后台任务，关闭时取消，
 回到 UI 线程后复核请求身份并强制显示差异。只从编辑器同目录启动 Worker。
 
-Windows、Ubuntu、macOS 各通过 775 项定向回归（含面板，10 项默认忽略）。
-另通过其中六个默认忽略的用例，覆盖[镜头文件](examples/shot-data-input.json)输入、Rust 源码构建、工作台调度、取消、重载、单次确认、Rust Worker 双片段事务和
+Windows、Ubuntu、macOS 各通过 777 项定向回归（含面板，11 项默认忽略）。
+另通过其中七个默认忽略的用例，覆盖[镜头文件](examples/shot-data-input.json)输入、Rust 源码构建、工作台调度、取消、重载、单次确认、Rust Worker 双片段事务、跨片段缩放匹配和
 [Wasmtime 对照](../../scripts/probe_extension_wasm.py) 单片段往返。后者需要 `wasmtime==51.0.0`，
 可用 `MONDRIAN_TEST_PYTHON` 指定解释器。Mac 对照使用 Pulley。用以下命令构建后，
 将 `MONDRIAN_EXTENSION_WORKER` 设为所生成 Worker 的绝对路径。Rust 用例还需 Python 3.9+ 及 `wasm32v1-none`。
@@ -69,10 +70,14 @@ cargo test --locked -p mondrian-app --lib app_ui::extensions::tests::authoring::
 ```
 
 三端本机 validation 构建通过 Worker 缺失、错位、协议识别与 `--verify-runtime` 校验。
+下述部署检查早于 MXW2。
 Windows、Ubuntu 使用临时部署目录，macOS 用项目 FFmpeg 8.1.2 打包并检查本机签名。
 未验证发布归档、安装器或公证。用 `python scripts/probe_extension_wasm.py --worker <绝对路径>`
 测量固定示例的新进程往返，每档 21 次并逐次校验输出。2 / 32 行中位数分别为
-Windows 17.88 / 17.50、Ubuntu 0.88 / 0.86、macOS 1.60 / 1.60 ms。
+Windows 18.27 / 18.48、Ubuntu 0.83 / 0.80、macOS 1.50 / 1.54 ms。
+同法用 [Rust 批量示例](examples/rust-match/match.rs)匹配第 1 行缩放（输入从 1 递增，每行两轴相同），
+中位数分别为 Windows 19.73 / 22.91、Ubuntu 0.92 / 0.96、macOS 1.63 / 1.59 ms。
+Windows 使用未优化 validation 构建，不作平台间速度比较。
 包含进程启动和管道，不含工作台调度。该模式用于交互批处理，不能据此推断实时处理性能。
 
 [镜头数据命令](examples/shot-data.json)和 Wasm 文件输入使用独立授权，宿主选择文件、后台读取并在交付前重验。
@@ -90,7 +95,9 @@ Rust 原生 Worker 与 WASM 的适配范围分别记录；不把任意 Rust crat
 
 [Rust 变换 SDK](README.md#从-rust-源码构建)可构建命令包。声明式命令支持单片段或显式多选的绝对和相对批写。选择授权与编辑授权分开验证，
 [回归](../../crates/mondrian-app/src/app_ui/extensions/authoring_tests.rs) 覆盖部分授权、过期结果、
-越界字段、面板命令、批量差异预览、单次确认与撤销。快照和建议的跨进程格式仅用于实验。
+越界字段、面板命令、批量差异预览、单次确认与撤销。[批量接口](README.md#比较多个片段)支持独立声明读取与写入字段。
+三端各通过 4 项 SDK 测试，真实构建模块验证 32 行逆序读取缩放、写入不透明度，工作台验证两段匹配及撤销。
+批量适配器使用 `opt-level=s`，满行回归覆盖极限体积优化导致的执行预算问题。
 后续补齐通用查询，宿主负责认证调用者、协议转换、授权、
 取消与终态。命令菜单、快捷键、扩展和 AI 继续复用领域操作。异步操作捕获并检查
 Authoring Session 与作者版本；批量编辑形成一个事务，不让外部请求直接提交内部状态。
@@ -126,7 +133,7 @@ E2、E3、E4 可以在实施阶段交替验证，但它们共同构成首个可�
 旧确认失效、停用状态和无效候选。后续补齐运行实例替换和注销，任务和领域处理结果按其所有者的
 生命周期退役。保留项目作者数据及必要 schema/状态，缺失依赖可诊断、可恢复。
 检查器快捷操作为单选入口。三端验证两个包切换、恢复内置、停用和撤权失效。
-三端通过真实 Wasm 陷阱后的隔离、内置回退、撤销和重新加载。进程异常退出已分类，尚未注入外部强杀。自定义 Web 面板恢复仍待验收。
+三端通过真实 Wasm 陷阱后的隔离、内置回退、撤销和重新加载。三端用受控子进程注入异常退出、空回复、超时与运行中取消，每次均能再调用真实 Worker。未实测外部强杀和 Web 面板恢复。
 
 **退出条件：** 两个扩展竞争同一入口时结果可预测；禁用后不残留可调用命令或失效面板。
 旧运行实例的迟到消息不能影响新实例；新请求的权限不自动继承无关旧授权。已有作品
