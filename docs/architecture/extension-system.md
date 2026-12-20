@@ -68,11 +68,14 @@ the active snapshot. This preserves disk grants, invalidates outstanding request
 and restores the built-in action. Reload or replacement never replays work.
 
 The [Web dock](../../crates/mondrian-app/src/app_ui/extensions/web) currently supports
-a static HTML/CSS subset. Package validation excludes stylesheet imports, quoted
-resources, escapes and unlisted functions before rendering. The host builds the DOM from approved elements, projects
+a static HTML/CSS subset. The host parses an XML fragment on package load,
+checks its node budget, attributes and window-local commands, and retains its
+source for serialization. The renderer builds DOM nodes from the checked tree
+without interpreting package strings as HTML. Style validation excludes imports,
+quoted resources, escapes and unlisted functions. The host projects
 selection fields and localized commands, and resolves clicks against the mounted
 widget. One browser owns one document for the lifetime of a panel activation.
-MWP3 carries markup only on the first render. Later requests replace the values,
+MWP3 carries the compiled tree only on the first render. Later requests replace the values,
 language and theme on the same elements. Changing command identity requires a
 new activation. The transport owns first-send state even when a resize makes
 the first bitmap stale before presentation. GTK reads a WebKit page snapshot

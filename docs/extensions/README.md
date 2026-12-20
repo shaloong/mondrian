@@ -128,9 +128,11 @@ mondrian --extension install docs/extensions/examples/web-shots.json --allow-sel
 **面板声明**
 
 - 仅限 `dock: true`。列入 `buttons` 的命令必须有 `preview: true`。不与 `layout` 共用。
-- `web.html` 最多 16 KiB。支持文本和 `main section div span p h1 h2 h3 strong small em ul ol li button output br hr`，
-  可带 `class`。用 `<button data-command="本地命令名"></button>` 获取本地化标题和可用状态。
-  `<output data-selection></output>` 显示 `web.reads` 声明的字段，最多 32 段。面板不接收项目句柄或路径。
+- `web.html` 为 XML 片段，最多 16 KiB、256 个节点（含空白文本），顶层深度为 0，最大深度为 16。
+  标签小写且闭合，属性值加引号。文本中的 `&` 和 `<` 写作 `&amp;` 和 `&lt;`。禁用命名空间、DTD、注释和处理指令。
+  支持文本和 `main section div span p h1 h2 h3 strong small em ul ol li button output br hr`，
+  可带 `class`。按钮、输出、`br`、`hr` 留空。`<button data-command="本地命令名"/>` 绑定本窗口 `buttons` 中的命令，由宿主提供标题和可用状态。
+  `<output data-selection=""/>` 显示 `web.reads` 声明的字段，最多 32 段。面板不接收项目句柄或路径。
 - `web.css` 最多 8 KiB，可用 `--background`、`--foreground`、`--control`。样式在安装和重载时校验。
   仅支持静态规则，省略注释、引号、反斜线、@ 规则及 NUL。可用主题变量、色彩、渐变、布局计算和
   [限定选择器函数](../../crates/mondrian-app/src/app_ui/extensions/web/source.rs)，如 `color:var(--foreground)`。
