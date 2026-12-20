@@ -45,7 +45,7 @@ Windows 另实测空项目、管理器与停靠入口。其他平台的桌面操
 ### E2：执行容器与权限技术验证
 
 [独立 Worker](../../crates/mondrian-extension-runtime) 每次启动处理一份二进制 Wasm。
-内部 `MXW2` 帧在魔数后用四字节表示模式、行数和两个模式参数，随后是小端 f32 数组和模块。
+内部 `MXW3` 帧在魔数后用四字节表示模式、行数和两个模式参数，随后是小端 f32 数组和模块。
 标量模式 0 传行宽和保留零，最多 64 个标量。批量模式 1 传读、写掩码，最多 32 行，
 每行按[共享布局](../../crates/mondrian-extension-runtime/src/batch.rs)传 8 个分量，未用位填正零。
 `buffer_v1()` 给出模块内存偏移，`propose_v1(行数, 读掩码, 写掩码)` 原地写回，参数及返回均为 i32，
@@ -56,9 +56,8 @@ Windows 另实测空项目、管理器与停靠入口。其他平台的桌面操
 [计算命令](examples/wasm-scale.json)须独立授予计算、输入来源与编辑权限。窗口持有后台任务，关闭时取消，
 回到 UI 线程后复核请求身份并强制显示差异。只从编辑器同目录启动 Worker。
 
-Windows、Ubuntu、macOS 各通过 779 项定向回归（另有 12 项默认忽略），
-面板恢复改动后三端各通过 255 项扩展、窗口、布局、按钮与事件路由复验。
-E2 另通过其中七项，覆盖[镜头文件](examples/shot-data-input.json)输入、Rust 源码构建、工作台调度、取消、重载、单次确认、Rust Worker 双片段事务、跨片段缩放匹配和
+Windows、Ubuntu、macOS 通过当前 Worker、扩展和工作台定向回归。
+另跑 4 项 SDK 测试和 7 项编辑器用例，覆盖[镜头文件](examples/shot-data-input.json)输入、Rust 源码构建、工作台调度、取消、重载、单次确认、Rust Worker 双片段事务、跨片段缩放匹配和
 [Wasmtime 对照](../../scripts/probe_extension_wasm.py) 单片段往返。后者需要 `wasmtime==51.0.0`，
 可用 `MONDRIAN_TEST_PYTHON` 指定解释器。Mac 对照使用 Pulley。用以下命令构建后，
 将 `MONDRIAN_EXTENSION_WORKER` 设为所生成 Worker 的绝对路径。Rust 用例还需 Python 3.9+ 及 `wasm32v1-none`。
@@ -66,6 +65,7 @@ E2 另通过其中七项，覆盖[镜头文件](examples/shot-data-input.json)�
 ```sh
 cargo build --locked -p mondrian-app -p mondrian-extension-runtime
 cargo test --locked -p mondrian-extension-runtime --test worker
+cargo test --locked -p mondrian-extension-runtime --lib worker_termination -- --ignored
 cargo test --locked -p mondrian-app --test plugin_worker_contract
 cargo test --locked -p mondrian-app --lib app_ui::extensions::tests::authoring:: -- --ignored --skip browser_to_dock
 ```
@@ -75,15 +75,16 @@ cargo test --locked -p mondrian-app --lib app_ui::extensions::tests::authoring::
 Windows、Ubuntu 使用临时部署目录，macOS 用项目 FFmpeg 8.1.2 打包并检查本机签名。
 未验证发布归档、安装器或公证。用 `python scripts/probe_extension_wasm.py --worker <绝对路径>`
 测量固定示例的新进程往返，每档 21 次并逐次校验输出。2 / 32 行中位数分别为
-Windows 18.27 / 18.48、Ubuntu 0.83 / 0.80、macOS 1.50 / 1.54 ms。
-同法用 [Rust 批量示例](examples/rust-match/match.rs)匹配第 1 行缩放（输入从 1 递增，每行两轴相同），
+Windows 16.54 / 16.81、Ubuntu 0.79 / 0.79、macOS 1.62 / 1.59 ms。
+前一版协议同法用 [Rust 批量示例](examples/rust-match/match.rs)匹配第 1 行缩放（输入从 1 递增，每行两轴相同），
 中位数分别为 Windows 19.73 / 22.91、Ubuntu 0.92 / 0.96、macOS 1.63 / 1.59 ms。
 Windows 使用未优化 validation 构建，不作平台间速度比较。
 包含进程启动和管道，不含工作台调度。该模式用于交互批处理，不能据此推断实时处理性能。
 
 [镜头数据命令](examples/shot-data.json)和 Wasm 文件输入使用独立授权，宿主选择文件、后台读取并在交付前重验。
 三端覆盖错误行、取消、重载、预览和撤销。测试替代系统选择器，未实测原生选文件操作。
-系统读操作可能延迟返回，取消只撤销结果交付。通用文件与在线服务授权仍待实现。
+取消立即释放窗口调度，底层读操作返回前仍占用进程内的 4 个读取名额之一。
+已验证旧授权无法打开选择器、取消后名额维持和归还。通用文件与在线服务授权仍待实现。
 
 在承诺 SDK 兼容面之前，对真实 Web 环境和 Rust 候选容器做最小验证。使用同一组文件、
 网络、子进程/伴随应用和跨扩展访问场景，分别证明已有授权可执行、拒绝/越界无法绕过。
@@ -145,7 +146,9 @@ E2、E3、E4 可以在实施阶段交替验证，但它们共同构成首个可�
 旧确认失效、停用状态和无效候选。后续补齐运行实例替换和注销，任务和领域处理结果按其所有者的
 生命周期退役。保留项目作者数据及必要 schema/状态，缺失依赖可诊断、可恢复。
 检查器快捷操作为单选入口。三端验证两个包切换、恢复内置、停用和撤权失效。
-三端通过真实 Wasm 陷阱后的隔离、内置回退、撤销和重新加载。三端用受控子进程注入异常退出、空回复、超时与运行中取消，每次均能再调用真实 Worker。外部强杀 Wasm Worker 待测。
+三端通过真实 Wasm 陷阱后的隔离、内置回退、撤销和重新加载。空回复、超时和运行中取消由受控子进程验证。
+三端各三次在帧头未写完时强制终止真实 Worker，随后依次收到模块拒绝和正确计算结果。
+MXW3 保留退出码 65 表示解释器拒绝，通用失败码 1 按异常退出处理。
 三端通过宿主终止真实浏览器子进程、原位手动重试、旧消息及错配按钮拒绝和在途撤权。Ubuntu 另验证
 WebKit 页面进程被终止后，GTK 包装进程会退出，即使输入管道仍然打开。
 

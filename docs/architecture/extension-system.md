@@ -46,7 +46,9 @@ compute and edit grants plus access to the input source. Selected values and
 user-picked shot metadata are separate grants. File import can also run without
 a module. The host reads a bounded JSON file off-thread, rechecks the invocation
 and validates all rows before exposing any scalar to a guest. The window owns a cancellable job
-and reaps the process on teardown. The host revalidates the request and displays
+and reaps the process on teardown. A cancelled file read can outlive its window,
+with no runtime handle or delivery path. Its thread retains one of four process-wide
+read permits until the OS operation returns. The host revalidates the request and displays
 a one-shot change review before admitting the transaction. The interpreter's
 limits do not provide OS containment. A current request's worker rejection,
 invalid reply, timeout or abnormal exit retires the package and dependants in
