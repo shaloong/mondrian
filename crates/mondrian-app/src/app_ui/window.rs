@@ -4086,14 +4086,16 @@ fn run_app_ui_with_initial_state_on_event_loop(
                 }
                 let focus = window_openfx_viewer_focus(&mut host, session);
                 let density = UiWindowCoordinates::from_window(&session.window).pixels_per_point();
-                let web=if host.mode()==AppUiMode::Workspace {
-                    host.root_mut().poll_web_panels(&mut session.web_panels,density)
+                let web = if host.mode() == AppUiMode::Workspace {
+                    host.root_mut().poll_web_panels(&mut session.web_panels, density)
                 } else {
                     session.web_panels.clear();
                     Default::default()
                 };
-                let web_actions=!web.actions.is_empty();
-                for action in web.actions {pending_actions.push(action);}
+                let web_actions = !web.actions.is_empty();
+                for action in web.actions {
+                    pending_actions.push(action);
+                }
                 let pointer_preempted = session.openfx_input.has_pointer_scope()
                     && window_openfx_input_is_preempted(&mut host, session, session.last_cursor);
                 let interaction = session.openfx_input.poll(&mut host, focus, density, pointer_preempted);
@@ -4200,8 +4202,8 @@ fn run_app_ui_with_initial_state_on_event_loop(
                     elwt.set_control_flow(control_flow_wake_no_later_than(elwt.control_flow(), Instant::now() + delay));
                 }
                 if !session.web_panels.is_empty() {
-                    let delay=if web.pending {16} else {500};
-                    elwt.set_control_flow(control_flow_wake_no_later_than(elwt.control_flow(),Instant::now()+Duration::from_millis(delay)));
+                    let delay = if web.pending { 16 } else { 500 };
+                    elwt.set_control_flow(control_flow_wake_no_later_than(elwt.control_flow(), Instant::now() + Duration::from_millis(delay)));
                 }
                 if host.root().has_extension_job() {
                     elwt.set_control_flow(control_flow_wake_no_later_than(elwt.control_flow(), Instant::now() + Duration::from_millis(16)));
@@ -5161,7 +5163,9 @@ impl AppUiPreparedWindowSession {
             color_engine,
             display_management_policy,
             frame_renderer,
-            web_panels: Default::default(),
+            web_panels: super::extensions::web::Panels::new(
+                device.limits().max_texture_dimension_2d,
+            ),
             renderer_device: device.clone(),
             renderer_queue: queue.clone(),
             viewer_gpu_execution: ViewerGpuDeviceGenerationMember::empty(),

@@ -97,7 +97,7 @@ fn browser_to_dock_texture_to_review_and_undo() {
     };
     let before = read(&host);
     run(&mut host, Action::FocusPanel(panel));
-    let mut panels = Panels::default();
+    let mut panels = Panels::new(4096);
     let mut gpu = TestUiFramebuffer::new((1280, 720));
     let mut button = None;
     for density in [1., 1.5] {
@@ -132,47 +132,85 @@ fn browser_to_dock_texture_to_review_and_undo() {
         assert!(wait(&mut host, &mut panels, density).is_empty());
         assert_eq!(panels.frames().next().unwrap().serial, serial);
     }
-    let position = button.unwrap();
-    let mut focus = DummyFocus;
-    let mut shortcuts = DummyShortcut;
-    let mut tooltip = DummyTooltip;
-    let mut requests = EventRequests::default();
-    let mut ctx = event_ctx(
-        &mut focus,
-        &mut shortcuts,
-        &mut tooltip,
-        &mut requests,
-        &|_| {},
-    );
-    for event in [
-        UiEvent::MouseDown {
-            position,
-            button: MouseButton::Left,
-            modifiers: Modifiers::none(),
-        },
-        UiEvent::MouseUp {
-            position,
-            button: MouseButton::Left,
-            modifiers: Modifiers::none(),
-        },
-    ] {
-        assert_eq!(
-            host.root_mut().dock_mut().event(&event, &mut ctx),
-            EventResult::Handled
+    let click = |host: &mut AppUiHost, panels: &mut Panels, position: Point| {
+        let mut focus = DummyFocus;
+        let mut shortcuts = DummyShortcut;
+        let mut tooltip = DummyTooltip;
+        let mut requests = EventRequests::default();
+        let mut ctx = event_ctx(
+            &mut focus,
+            &mut shortcuts,
+            &mut tooltip,
+            &mut requests,
+            &|_| {},
         );
-    }
-    let mut actions = wait(&mut host, &mut panels, 1.5);
-    assert_eq!(actions.len(), 1);
-    run(&mut host, actions.pop().unwrap());
+        for event in [
+            UiEvent::MouseDown {
+                position,
+                button: MouseButton::Left,
+                modifiers: Modifiers::none(),
+            },
+            UiEvent::MouseUp {
+                position,
+                button: MouseButton::Left,
+                modifiers: Modifiers::none(),
+            },
+        ] {
+            assert_eq!(
+                host.root_mut().dock_mut().event(&event, &mut ctx),
+                EventResult::Handled
+            );
+        }
+        let mut actions = wait(host, panels, 1.5);
+        assert_eq!(actions.len(), 1);
+        actions.pop().unwrap()
+    };
+    let position = button.unwrap();
+    let halve = click(&mut host, &mut panels, position);
+    run(&mut host, halve);
     assert_eq!(read(&host), before);
     let confirm = host.root().extension_preview_action().expect("host preview");
     run(&mut host, confirm);
     assert_eq!(read(&host), before.map(|v| v * 0.5));
     run(&mut host, Action::Undo);
     assert_eq!(read(&host), before);
+    // Only the OS chooser is substituted. No file path crosses the Web boundary.
+    assert!(wait(&mut host, &mut panels, 1.5).is_empty());
+    let import = click(
+        &mut host,
+        &mut panels,
+        Point::new(position.x, position.y + 44.),
+    );
+    let input = dir.path().join("shots.json");
+    std::fs::write(&input, metadata::DATA).unwrap();
+    let picker = metadata::Picker("studio.web-shots#apply", Some(vec![input]));
+    pending.push(import);
+    host.drain_pending_actions(&pending, bounds, &picker);
+    assert!(host.root().has_extension_job());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while host.root().has_extension_job() {
+        assert!(Instant::now() < deadline);
+        let _ = host.poll_background_tasks(bounds);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let confirm = host.root().extension_preview_action().expect("file preview");
+    assert_eq!(read(&host), before);
+    run(&mut host, confirm);
+    let data: Value = serde_json::from_str(metadata::DATA).unwrap();
+    for (i, scale) in read(&host).iter().enumerate() {
+        let expected = &data["rows"][i][0]["scale"];
+        assert_eq!(json!([scale.x, scale.y]), *expected);
+    }
+    run(&mut host, Action::Undo);
+    assert_eq!(read(&host), before);
     run(&mut host, Action::TogglePanel(panel));
     assert!(wait(&mut host, &mut panels, 1.).is_empty());
     assert!(panels.is_empty());
     assert_eq!(gpu.sync_web_panels(&panels), 0);
+    // Start another browser after unmount and shut the window down with
+    // a render in flight. Both supervisors must finish before process exit.
+    run(&mut host, Action::FocusPanel(panel));
+    assert!(host.root_mut().poll_web_panels(&mut panels, 1.).pending);
+    assert!(panels.shutdown());
     ACTIVE.with(|slot| slot.take());
 }

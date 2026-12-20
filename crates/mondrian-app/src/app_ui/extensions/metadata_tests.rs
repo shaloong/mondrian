@@ -10,13 +10,14 @@ use std::{
 };
 
 const TOOL: &str = include_str!("../../../../../docs/extensions/examples/shot-data.json");
-const DATA: &str = include_str!("../../../../../docs/extensions/examples/shot-data-input.json");
+pub(super) const DATA: &str =
+    include_str!("../../../../../docs/extensions/examples/shot-data-input.json");
 const PERMISSIONS: &[&str] = &["--allow-edit", "--allow-metadata"];
 const KEY: &str = "studio.shot-data#apply";
 
 // Substitute only the OS file selection. Disk, validation, dispatch, review
 // and authoring (including the optional guest) use the product code.
-struct Picker(Option<Vec<PathBuf>>);
+pub(super) struct Picker(pub(super) &'static str, pub(super) Option<Vec<PathBuf>>);
 
 impl PlatformService for Picker {
     fn open_file_dialog(
@@ -24,9 +25,9 @@ impl PlatformService for Picker {
         title: &str,
         _: &[FileFilter],
     ) -> std::result::Result<FileDialogOutcome<Vec<PathBuf>>, FileDialogError> {
-        assert!(title.contains(KEY));
+        assert!(title.contains(self.0));
         Ok(self
-            .0
+            .1
             .clone()
             .map(FileDialogOutcome::Selected)
             .unwrap_or(FileDialogOutcome::Cancelled))
@@ -170,15 +171,15 @@ fn exercise(wasm: bool) {
     let before = read(&host);
     fs::write(&file, DATA).unwrap();
     for picker in [
-        Picker(None),
-        Picker(Some(vec![file.clone(), file.clone()])),
-        Picker(Some(vec!["relative.json".into()])),
+        Picker(KEY, None),
+        Picker(KEY, Some(vec![file.clone(), file.clone()])),
+        Picker(KEY, Some(vec!["relative.json".into()])),
     ] {
         start(&mut host, &picker);
         assert!(!host.root().has_extension_job());
         assert!(host.root().extension_preview_action().is_none());
     }
-    let picker = Picker(Some(vec![file.clone()]));
+    let picker = Picker(KEY, Some(vec![file.clone()]));
     start(&mut host, &picker);
     assert!(host.root().has_extension_job());
     run(
@@ -220,7 +221,7 @@ fn exercise(wasm: bool) {
     {
         let link = file.with_extension("link");
         std::os::unix::fs::symlink(&file, &link).unwrap();
-        start(&mut host, &Picker(Some(vec![link])));
+        start(&mut host, &Picker(KEY, Some(vec![link])));
         poll(&mut host);
         assert!(host.root().extension_preview_action().is_none());
     }

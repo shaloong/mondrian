@@ -1,5 +1,5 @@
 //! Bounded, single-flight browser IPC. Only the supervisor owns the child;
-//! neither UI dispatch nor window teardown waits on a browser pipe.
+//! UI dispatch never waits on a browser pipe.
 use anyhow::{ensure, Result};
 use std::{
     io::{Read, Write},
@@ -124,20 +124,52 @@ pub(super) struct Worker {
     _keep_alive: mpsc::Sender<()>,
 }
 
-impl Worker {
-    pub fn start() -> Result<Self> {
+pub(super) const MAX_BROWSERS: usize = 2;
+
+/// Count retiring processes as well as visible ones. Rapid tab/reload cycles
+/// must not create an unbounded queue of browser processes and profiles.
+#[derive(Default)]
+pub(super) struct Supervisors(Vec<thread::JoinHandle<()>>);
+
+impl Supervisors {
+    pub fn start(&mut self) -> Result<Option<Worker>> {
+        self.0.retain(|task| !task.is_finished());
+        if self.0.len() >= MAX_BROWSERS {
+            return Ok(None);
+        }
         let (requests, jobs) = mpsc::sync_channel::<Request>(1);
         let (responses, replies) = mpsc::sync_channel(1);
         let (keep_alive, closed) = mpsc::channel();
-        thread::Builder::new().name("panel-supervisor".into()).spawn(move || {
+        let task = thread::Builder::new().name("panel-supervisor".into()).spawn(move || {
             let result = supervise(jobs, &responses, closed);
             if let Err(error) = result {
-                let _ = responses.try_send(Err(error));
+                if let Err(mpsc::TrySendError::Disconnected(Err(error))) =
+                    responses.try_send(Err(error))
+                {
+                    tracing::warn!(%error, "Web panel shutdown failed");
+                }
             }
         })?;
-        Ok(Self { requests, replies, _keep_alive: keep_alive })
+        self.0.push(task);
+        Ok(Some(Worker { requests, replies, _keep_alive: keep_alive }))
     }
 
+    // Window teardown only. The supervisor gives the browser 500 ms to
+    // finish. Share one deadline across both, below the exit watchdog.
+    pub fn drain(&mut self) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(900);
+        while self.0.iter().any(|t| !t.is_finished()) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        self.0.clear();
+        true
+    }
+}
+
+impl Worker {
     pub fn submit(&self, request: Request) -> Result<()> {
         self.requests
             .try_send(request)
@@ -159,6 +191,9 @@ fn supervise(
     closed: Receiver<()>,
 ) -> Result<()> {
     let dir = tempfile::Builder::new().prefix("mondrian-panel-").tempdir()?;
+    if matches!(closed.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
+        return Ok(());
+    }
     let mut child = launch(dir.path())?;
     let mut input = child.stdin.take().expect("piped input");
     let mut output = child.stdout.take().expect("piped output");
@@ -192,5 +227,27 @@ fn supervise(
     let _ = child.kill();
     let _ = child.wait();
     io?.join().map_err(|_| anyhow::anyhow!("browser pipe stopped"))?;
+    dir.close()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reject_unframed_short_and_oversized_replies_before_use() {
+        let click = Request::Click([[0.; 2]; 2]);
+        let render = Request::Render { size: [1, 1], document: String::new() };
+        for (request, tag, len, data) in [
+            (&click, b"MWP2", 0u32, &[][..]),
+            (&click, b"MWP1", 129, &[0u8; 129][..]),
+            (&render, b"MWP1", 3, &[0u8; 3][..]),
+            (&render, b"MWP1", 4, &[0u8; 3][..]),
+        ] {
+            let reply = [&tag[..], &len.to_le_bytes(), data].concat();
+            assert!(request.exchange(&mut Vec::new(), &mut reply.as_slice(), false).is_err());
+        }
+        let mut reply = &b"MWP1\0\0\0\0"[..];
+        assert!(click.exchange(&mut Vec::new(), &mut reply, false).unwrap().is_empty());
+    }
 }

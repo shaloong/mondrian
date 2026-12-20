@@ -72,7 +72,7 @@ impl Surface {
             (p.y - self.bounds.y) / self.bounds.height,
         ]
     }
-    fn document(&self, density: f32) -> Option<Document> {
+    fn document(&self, density: f32, max_dimension: u32) -> Option<Document> {
         let w = self.bounds.width;
         let h = self.bounds.height;
         if !w.is_finite()
@@ -85,7 +85,10 @@ impl Surface {
             return None;
         }
         let size = [(w * density).round() as u32, (h * density).round() as u32];
-        if size.contains(&0) || size.iter().any(|n| *n > 4096) || size[0] * size[1] > 4_194_304 {
+        if size.contains(&0)
+            || size.iter().any(|n| *n > max_dimension)
+            || size[0] * size[1] > 4_194_304
+        {
             return None;
         }
         Some(Document {
@@ -175,7 +178,7 @@ pub(in crate::app_ui) struct Frame {
 
 enum Pending {
     Render(Document),
-    Click(WidgetId),
+    Click(Option<WidgetId>),
 }
 
 #[derive(Default)]
@@ -188,10 +191,7 @@ struct Session {
 }
 impl Session {
     fn submit(&mut self, request: Request, pending: Pending) -> Result<()> {
-        if self.worker.is_none() {
-            self.worker = Some(Worker::start()?);
-        }
-        self.worker.as_ref().unwrap().submit(request)?;
+        self.worker.as_ref().expect("active session").submit(request)?;
         self.pending = Some((pending, Instant::now()));
         Ok(())
     }
@@ -202,14 +202,22 @@ impl Session {
         doc: Document,
         poll: &mut Poll,
         interactive: bool,
+        supervisors: &mut transport::Supervisors,
     ) -> Result<Status> {
         let click = view.click.take();
         if self.failed {
             return Ok(Status::Failed);
         }
+        if self.worker.is_none() {
+            self.worker = supervisors.start()?;
+            if self.worker.is_none() {
+                poll.pending = true;
+                return Ok(Status::Loading);
+            }
+        }
         if let Some((Pending::Click(sender), _)) = &mut self.pending {
             if !interactive || self.shown.as_ref() != Some(&doc) {
-                *sender = WidgetId(Uuid::nil());
+                *sender = None;
             }
         }
         if let Some(worker) = &self.worker {
@@ -227,7 +235,7 @@ impl Session {
                         self.shown = Some(rendered);
                         poll.repaint = true;
                     }
-                    Pending::Click(sender)
+                    Pending::Click(Some(sender))
                         if sender == view.id && !bytes.is_empty() && interactive =>
                     {
                         let command = std::str::from_utf8(&bytes)?;
@@ -251,7 +259,7 @@ impl Session {
             };
             self.submit(request, Pending::Render(doc.clone()))?;
         } else if let Some(points) = click.filter(|_| interactive) {
-            self.submit(Request::Click(points), Pending::Click(view.id))?;
+            self.submit(Request::Click(points), Pending::Click(Some(view.id)))?;
         }
         poll.pending |= self.pending.is_some();
         Ok(if self.shown.as_ref() == Some(&doc) {
@@ -262,9 +270,10 @@ impl Session {
     }
 }
 
-#[derive(Default)]
 pub(in crate::app_ui) struct Panels {
+    max_dimension: u32,
     live: HashMap<(Uuid, Uuid), Session>,
+    supervisors: transport::Supervisors,
 }
 
 #[derive(Default)]
@@ -292,7 +301,28 @@ fn visit(widget: &mut dyn Widget, each: &mut impl FnMut(&mut Surface)) {
     }
 }
 
+impl Drop for Panels {
+    fn drop(&mut self) {
+        if !self.shutdown() {
+            tracing::warn!("Web panel teardown exceeded grace period");
+        }
+    }
+}
+
 impl Panels {
+    pub fn new(max_texture_dimension_2d: u32) -> Self {
+        Self {
+            max_dimension: max_texture_dimension_2d.min(4096),
+            live: HashMap::new(),
+            supervisors: Default::default(),
+        }
+    }
+
+    pub(super) fn shutdown(&mut self) -> bool {
+        self.clear();
+        self.supervisors.drain()
+    }
+
     pub fn frames(&self) -> impl Iterator<Item = &Frame> {
         self.live.values().filter_map(|s| s.frame.as_ref())
     }
@@ -308,19 +338,25 @@ impl Panels {
         let token = super::current().map(|s| s.token);
         visit(dock, &mut |view| {
             let key = (view.panel, view.projection.activation);
-            let status = if token != Some(key.1) || mounted.len() >= 2 {
+            let status = if token != Some(key.1) || mounted.len() >= transport::MAX_BROWSERS {
                 Status::Failed
-            } else if let Some(doc) = view.document(density) {
+            } else if let Some(doc) = view.document(density, self.max_dimension) {
                 mounted.push(key);
                 let session = self.live.entry(key).or_default();
-                session.update(view, doc, &mut result, interactive).unwrap_or_else(|error| {
-                    tracing::warn!(%error,"Web panel unavailable");
-                    *session = Session { failed: true, ..Session::default() };
-                    Status::Failed
-                })
+                session
+                    .update(view, doc, &mut result, interactive, &mut self.supervisors)
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(%error,"Web panel unavailable");
+                        *session = Session { failed: true, ..Session::default() };
+                        Status::Failed
+                    })
             } else {
                 Status::Failed
             };
+            if !interactive || status != Status::Ready {
+                view.press = None;
+                view.click = None;
+            }
             if status != view.status {
                 view.status = status;
                 result.repaint = true;
