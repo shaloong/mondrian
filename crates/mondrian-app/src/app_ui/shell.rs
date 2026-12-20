@@ -1130,6 +1130,7 @@ pub struct AppUiAppRoot {
     modal: Option<ShellModal>,
     extension_job: Option<super::extensions::Job>,
     extension_save: Option<super::extensions::Publication>,
+    extension_copy: Option<super::extensions::CopyPublication>,
     bounds: Rect,
 }
 
@@ -1659,6 +1660,7 @@ impl AppUiAppRoot {
             modal: None,
             extension_job: None,
             extension_save: None,
+            extension_copy: None,
             bounds: Rect::ZERO,
         };
         root.refresh_shell_menu_checked_state();
@@ -1816,6 +1818,14 @@ impl AppUiAppRoot {
         self.extension_save.is_some()
     }
 
+    pub(super) fn has_extension_copy(&self) -> bool {
+        self.extension_copy.is_some()
+    }
+
+    pub(super) fn poll_extension_copy(&mut self) -> Option<Result<(), &'static str>> {
+        super::extensions::CopyPublication::poll(&mut self.extension_copy)
+    }
+
     pub(super) fn poll_extension_save(&mut self) -> Option<Result<(), &'static str>> {
         if !self.extension_save.as_ref()?.finished() {
             return None;
@@ -1825,13 +1835,14 @@ impl AppUiAppRoot {
 
     pub(super) fn has_extension_job(&self) -> bool {
         self.has_extension_save()
+            || self.has_extension_copy()
             || self.extension_job.is_some()
             || matches!(&self.modal, Some(ShellModal::ExtensionManager(m)) if m.busy())
     }
 
     pub(super) fn retire_extension_requests(&mut self) {
         self.cancel_extension_job();
-        // Keep an already dispatched user-approved file save and unrelated
+        // Keep an already dispatched external publication and unrelated
         // host dialogs. Every extension review belongs to the old snapshot.
         if matches!(
             self.modal.as_ref(),
@@ -1973,9 +1984,8 @@ impl AppUiAppRoot {
                 Ok(Some(Vec::new()))
             }
             Some(Request::CopySettings(text)) => {
-                platform
-                    .clipboard_copy(&text)
-                    .map_err(|e| anyhow::anyhow!("clipboard: {e:?}"))?;
+                anyhow::ensure!(!self.has_extension_copy(), "shot copy already pending");
+                self.extension_copy = Some(extensions::CopyPublication::start(text, platform)?);
                 if ticket.is_some() {
                     self.modal = None;
                 }

@@ -1,7 +1,7 @@
 //! UI-thread snapshot of validated declarative extensions. No execution on load.
 mod access;
 mod admission;
-pub(super) use admission::reading_clipboard;
+pub(super) use admission::clipboard_busy;
 mod artifact;
 mod broker;
 mod cli;
@@ -31,7 +31,7 @@ mod review;
 mod save;
 pub(super) mod shortcuts;
 pub(super) use preview::Preview;
-pub(super) use save::Publication;
+pub(super) use save::{CopyPublication, Publication};
 mod storage;
 #[cfg(test)]
 mod tests;

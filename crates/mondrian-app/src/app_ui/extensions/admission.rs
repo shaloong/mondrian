@@ -21,9 +21,9 @@ use std::{
 // Only one child per check task, including packages with several entry points.
 // The OS clipboard may be exclusively held. A cancelled read keeps its
 // single slot until the OS returns, independently of file/transform slots.
-pub(super) static CLIPBOARD: Pool = Pool::new(1, "clipboard read already in progress");
+pub(super) static CLIPBOARD: Pool = Pool::new(1, "clipboard operation already in progress");
 
-pub(in crate::app_ui) fn reading_clipboard() -> bool {
+pub(in crate::app_ui) fn clipboard_busy() -> bool {
     CLIPBOARD.count.load(Ordering::Acquire) != 0
 }
 

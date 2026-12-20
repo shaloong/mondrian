@@ -107,6 +107,10 @@ pub enum ClipboardError {
 /// other desktop services cross the thread boundary.
 pub type ClipboardRead = Box<dyn FnOnce() -> Result<Option<String>, ClipboardError> + Send>;
 
+/// One text publication. Prepare on the desktop thread to retain selection
+/// ownership there, then invoke with the worker's immutable snapshot.
+pub type ClipboardWrite = Box<dyn FnOnce(&str) -> Result<(), ClipboardError> + Send>;
+
 /// Unified interface for OS-backed desktop shell services.
 ///
 /// UI and business logic depend on this trait instead of directly calling
@@ -121,6 +125,12 @@ pub trait PlatformService: Send + Sync {
     /// `Ok(None)` means the clipboard is accessible but currently has no text.
     /// `Err` means platform access itself failed.
     fn clipboard_paste(&self) -> Result<Option<String>, ClipboardError>;
+
+    /// Prepare a write without touching the clipboard. Dropping a prepared
+    /// writer without invoking it must leave clipboard contents unchanged.
+    fn clipboard_writer(&self) -> Result<ClipboardWrite, ClipboardError> {
+        Err(ClipboardError::Unavailable)
+    }
 
     /// Prepare a read without touching the clipboard. The caller may run it
     /// on another thread or discard it without reading. UI-only adapters
@@ -211,6 +221,10 @@ mod tests {
     fn noop_desktop_service_is_explicit_and_object_safe() {
         let service: &dyn PlatformService = &NoopPlatformService;
         assert_eq!(service.clipboard_paste(), Err(ClipboardError::Unavailable));
+        assert!(matches!(
+            service.clipboard_writer(),
+            Err(ClipboardError::Unavailable)
+        ));
         assert!(matches!(
             service.clipboard_reader(),
             Err(ClipboardError::Unavailable)

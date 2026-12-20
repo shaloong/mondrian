@@ -1653,12 +1653,22 @@ impl AppUiHost {
         }
         let (project_close_changed, quit_requested) = self.poll_quiescing_project_close();
         let clap_port_presets_changed = self.poll_clap_port_preset_query();
-        let save = self.root.poll_extension_save();
-        if let Some(result) = save {
-            let message = result.err().unwrap_or("status-extension-saved");
-            self.app_state
-                .borrow_mut()
-                .set_status_hint(AppMessage::new(message), result.is_err());
+        // Report at most one completed publication per poll. Leave the other
+        // slot occupied until its status can be delivered.
+        let publication = self
+            .root
+            .poll_extension_save()
+            .map(|result| ("status-extension-saved", result))
+            .or_else(|| {
+                self.root
+                    .poll_extension_copy()
+                    .map(|result| ("status-extension-copied", result))
+            });
+        if let Some((success, result)) = publication {
+            self.app_state.borrow_mut().set_status_hint(
+                AppMessage::new(result.err().unwrap_or(success)),
+                result.is_err(),
+            );
         }
         let outcome = self.root.poll_extension_job(&self.app_state.borrow());
         let extension_changed = outcome.unwrap_or_else(|error| {
@@ -1715,7 +1725,7 @@ impl AppUiHost {
         }
         let full_model_changed = resource_inspection_changed
             || extension_changed
-            || save.is_some()
+            || publication.is_some()
             || clap_port_presets_changed
             || audio_input_observations_changed
             || native_audio_catalog_changed
@@ -2853,15 +2863,15 @@ impl AppUiHost {
         let Some(pending) = close_request_from_action(action) else {
             return false;
         };
-        // An issued native save outlives project edits, but normal app exit
+        // An issued publication outlives project edits, but normal app exit
         // must not abandon an in-flight publication or its terminal status.
         if pending == PendingCloseAction::QuitApp {
             // A cancelled paste no longer owns UI state, but its OS handle
             // must close before the desktop event loop exits.
             let pending_io = if self.root.has_extension_save() {
                 Some("status-extension-saving")
-            } else if super::extensions::reading_clipboard() {
-                Some("status-extension-reading-clipboard")
+            } else if self.root.has_extension_copy() || super::extensions::clipboard_busy() {
+                Some("status-extension-clipboard-busy")
             } else {
                 None
             };

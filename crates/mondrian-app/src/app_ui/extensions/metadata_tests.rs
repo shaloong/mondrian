@@ -1,7 +1,7 @@
 use super::*;
 use mondrian_platform::{
-    ClipboardError, ClipboardRead, FileDialogError, FileDialogOutcome, FileFilter, FileRevealError,
-    PlatformService,
+    ClipboardError, ClipboardRead, ClipboardWrite, FileDialogError, FileDialogOutcome, FileFilter,
+    FileRevealError, PlatformService,
 };
 use std::{
     fs,
@@ -21,6 +21,7 @@ pub(super) enum Desktop {
     Picker(&'static str, Option<Vec<PathBuf>>),
     Clipboard(std::sync::Arc<std::sync::Mutex<Vec<String>>>),
     Deferred(std::sync::Mutex<Option<ClipboardRead>>),
+    DeferredWrite(std::sync::Mutex<Option<ClipboardWrite>>),
     Save {
         key: &'static str,
         path: Option<PathBuf>,
@@ -81,6 +82,21 @@ impl PlatformService for Desktop {
     }
     fn clipboard_paste(&self) -> std::result::Result<Option<String>, ClipboardError> {
         panic!("extension paste must never read synchronously")
+    }
+    fn clipboard_writer(&self) -> std::result::Result<ClipboardWrite, ClipboardError> {
+        match self {
+            Self::Clipboard(writes) => {
+                let writes = writes.clone();
+                Ok(Box::new(move |text| {
+                    writes.lock().unwrap().push(text.to_owned());
+                    Ok(())
+                }))
+            }
+            Self::DeferredWrite(writer) => {
+                Ok(writer.lock().unwrap().take().expect("second clipboard write"))
+            }
+            _ => panic!("unexpected clipboard write"),
+        }
     }
     fn clipboard_reader(&self) -> std::result::Result<ClipboardRead, ClipboardError> {
         match self {
@@ -345,6 +361,8 @@ fn clipboard_export_is_scoped_to_declared_fields_and_a_live_selection() {
     let pending = PendingUiActions::default();
     pending.push(action.clone());
     host.drain_pending_actions(&pending, Rect::new(0., 0., 1280., 720.), &desktop);
+    assert!(host.root().has_extension_copy());
+    poll_job(&mut host, Rect::new(0., 0., 1280., 720.));
     let Desktop::Clipboard(writes) = desktop else {
         unreachable!()
     };
@@ -499,6 +517,7 @@ fn clipboard_roundtrip(platform: &dyn PlatformService) {
     let expected = [before[1], before[0]];
     assert_ne!(before, expected);
     invoke(&mut source, "studio.copy-shots#copy");
+    poll_job(&mut source, Rect::new(0., 0., 1280., 720.));
     invoke(&mut dest, PASTE_KEY);
     poll_job(&mut dest, Rect::new(0., 0., 1280., 720.));
     let cancelled = dest.root().extension_preview_action().unwrap();
@@ -727,7 +746,7 @@ fn slow_clipboard_read_is_bounded_and_late_results_cannot_open_a_preview() {
             host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
         }
         poll_job(&mut host, bounds);
-        assert!(reading_clipboard());
+        assert!(clipboard_busy());
         assert!(host.root().extension_preview_action().is_none());
         if !revoke {
             // A cancelled operation still owns the OS slot. A second read
@@ -740,7 +759,7 @@ fn slow_clipboard_read_is_bounded_and_late_results_cannot_open_a_preview() {
         }
         release.send(()).unwrap();
         let deadline = Instant::now() + timeout;
-        while reading_clipboard() {
+        while clipboard_busy() {
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
         }
@@ -820,5 +839,81 @@ fn shot_list_is_a_scoped_ordered_report_not_an_edit_or_a_settings_file() {
     );
     assert!(broker::decode_shot_data(&data).is_err());
     assert_eq!(revision, state.project_author_generation());
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+fn issued_copy_leaves_ui_responsive_and_reports_failure_even_after_reload() {
+    use std::sync::mpsc;
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    install(
+        &path,
+        include_str!("../../../../../docs/extensions/examples/copy-shots.json"),
+        &["--allow-selection", "--allow-copy"],
+    )
+    .unwrap();
+    install(&path, PASTE, PASTE_GRANTS).unwrap();
+    activate(snapshot(&path));
+    let (state, _) = two_clips();
+    let revision = state.project_author_generation();
+    let mut host = AppUiHost::new_with_preferences_path(
+        state,
+        AppUiPreferences::default(),
+        dir.path().join("prefs"),
+    );
+    let bounds = Rect::new(0., 0., 1280., 720.);
+    let pending = PendingUiActions::default();
+    let timeout = Duration::from_secs(10);
+    let (started, start) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let writer: ClipboardWrite = Box::new(move |text| {
+        let data: Value = serde_json::from_str(text).unwrap();
+        started.send((std::thread::current().id(), data)).unwrap();
+        blocked.recv_timeout(timeout).unwrap();
+        Err(ClipboardError::WriteFailed)
+    });
+    let desktop = Desktop::DeferredWrite(std::sync::Mutex::new(Some(writer)));
+    let copy = current()
+        .unwrap()
+        .action(&host.app_state(), "studio.copy-shots#copy".into(), None);
+    pending.push(copy.clone());
+    host.drain_pending_actions(&pending, bounds, &desktop);
+    let (thread, data) = start.recv_timeout(timeout).unwrap();
+    assert_ne!(thread, std::thread::current().id());
+    assert_eq!(
+        data["rows"].as_array().unwrap().len(),
+        host.app_state().selection.selected_clips.len()
+    );
+    assert!(clipboard_busy());
+    assert!(host.root().has_extension_job());
+    pending.push(copy);
+    pending.push(current().unwrap().action(&host.app_state(), PASTE_KEY.into(), None));
+    host.drain_pending_actions(&pending, bounds, &desktop);
+    assert!(host.root().has_extension_copy());
+    assert!(host.root_mut().poll_extension_copy().is_none());
+    activate(snapshot(&path));
+    host.root_mut().retire_extension_requests();
+    pending.push(crate::app::ui_actions::app_shell_quit_action());
+    assert!(!host.drain_pending_actions(&pending, bounds, &desktop).quit);
+    release.send(()).unwrap();
+    let deadline = Instant::now() + timeout;
+    while clipboard_busy() {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    // A finished OS call still has an undelivered outcome.
+    assert!(host.root().has_extension_copy());
+    loop {
+        if let Some(status) = host.root_mut().poll_extension_copy() {
+            assert_eq!(status, Err("status-extension-copy-failed"));
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    assert!(!host.root().has_extension_job());
+    assert_eq!(host.app_state().project_author_generation(), revision);
     ACTIVE.with(|slot| slot.take());
 }

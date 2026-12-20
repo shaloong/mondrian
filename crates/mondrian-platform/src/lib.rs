@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod clipboard;
 mod display;
 mod eyedropper;
 mod global_pointer;
@@ -17,8 +18,8 @@ mod playback_scheduling;
 mod process_memory;
 mod user_state_directory;
 pub use mondrian_platform_core::{
-    ClipboardError, ClipboardRead, DisplayHdrProbe, DisplayHdrProbeDetails, DisplayHdrProbeResult,
-    DisplayIccProfileProbeResult, DisplayProbeBackend, DisplayProfileProbe,
+    ClipboardError, ClipboardRead, ClipboardWrite, DisplayHdrProbe, DisplayHdrProbeDetails,
+    DisplayHdrProbeResult, DisplayIccProfileProbeResult, DisplayProbeBackend, DisplayProfileProbe,
     DisplayProfileProbeTarget, EnduranceAncillaryExportArtifact, EnduranceAncillaryPhaseEvidence,
     EnduranceAncillaryWireJournal, EnduranceCounterRequirement, EnduranceCounters, EnduranceGauges,
     EnduranceMemoryRequirement, EndurancePhaseChunkReceipt, EndurancePhaseKind,
@@ -61,34 +62,19 @@ pub use playback_scheduling::{
 
 impl PlatformService for SystemPlatformService {
     fn clipboard_copy(&self, text: &str) -> Result<(), ClipboardError> {
-        let mut clipboard = arboard::Clipboard::new().map_err(|_| ClipboardError::Unavailable)?;
-        clipboard.set_text(text).map_err(|_| ClipboardError::WriteFailed)?;
-        // On Linux the selection owner serves paste requests after this call
-        // returns. Keep the successful handle on the desktop thread until
-        // replacement or thread exit, even without a clipboard manager.
-        #[cfg(target_os = "linux")]
-        {
-            thread_local! {
-                static OWNER: std::cell::Cell<Option<arboard::Clipboard>> =
-                    const { std::cell::Cell::new(None) };
-            }
-            OWNER.set(Some(clipboard));
-        }
-        Ok(())
+        self.clipboard_writer()?(text)
+    }
+
+    fn clipboard_writer(&self) -> Result<ClipboardWrite, ClipboardError> {
+        clipboard::writer()
     }
 
     fn clipboard_reader(&self) -> Result<ClipboardRead, ClipboardError> {
-        // Open and release the OS handle on the invoking worker. Linux
-        // selection ownership remains with the thread that performed copy.
-        Ok(Box::new(|| SystemPlatformService.clipboard_paste()))
+        clipboard::reader()
     }
 
     fn clipboard_paste(&self) -> Result<Option<String>, ClipboardError> {
-        let mut clipboard = arboard::Clipboard::new().map_err(|_| ClipboardError::Unavailable)?;
-        match clipboard.get_text() {
-            Ok(text) => Ok(Some(text)),
-            Err(_) => Err(ClipboardError::ReadFailed),
-        }
+        self.clipboard_reader()?()
     }
 
     fn open_file_dialog(
@@ -318,12 +304,21 @@ mod tests {
         }
         assert!(std::env::var("DISPLAY").unwrap().starts_with(':'));
         assert!(std::env::var_os("XDG_RUNTIME_DIR").is_none());
-        for text in ["first shot", "第二段", "replacement"] {
-            SystemPlatformService.clipboard_copy(text).unwrap();
+        let check = |text: &str| {
             let pasted =
                 Command::new("xclip").args(["-selection", "clipboard", "-o"]).output().unwrap();
             assert!(pasted.status.success(), "{pasted:?}");
             assert_eq!(pasted.stdout, text.as_bytes());
+        };
+        for text in ["first shot", "第二段", "replacement"] {
+            // Start with the worker so a prior synchronous owner cannot
+            // accidentally keep the first selection alive.
+            let worker_text = format!("worker: {text}");
+            let writer = SystemPlatformService.clipboard_writer().unwrap();
+            std::thread::spawn(move || writer(&worker_text)).join().unwrap().unwrap();
+            check(&format!("worker: {text}"));
+            SystemPlatformService.clipboard_copy(text).unwrap();
+            check(text);
         }
     }
 

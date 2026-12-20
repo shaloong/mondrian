@@ -1,5 +1,5 @@
-//! Saving an immutable snapshot is an external effect. The native picker
-//! grants a single destination. No path or filesystem handle goes to a guest.
+//! Publish a host-owned snapshot outside the project. A dispatched publication
+//! survives reload and Undo. Neither OS handles nor paths go to a guest.
 use super::{admission::FILES, review, AppState, AppUiLocale, Invocation, Uuid};
 use anyhow::{ensure, Result};
 use mondrian_platform::{FileDialogOutcome, FileFilter, PlatformService};
@@ -106,5 +106,35 @@ impl Publication {
                 Err("status-extension-save-unknown")
             }
         }
+    }
+}
+
+// The clipboard and filesystem can stall independently. A pending copy
+// must not occupy a file slot, and a disconnected volume must not block copy.
+pub(in crate::app_ui) struct CopyPublication(
+    JoinHandle<Result<(), mondrian_platform::ClipboardError>>,
+);
+
+impl CopyPublication {
+    pub(in crate::app_ui) fn start(text: String, platform: &dyn PlatformService) -> Result<Self> {
+        let permit = super::admission::CLIPBOARD.acquire()?;
+        let write = platform
+            .clipboard_writer()
+            .map_err(|_| anyhow::anyhow!("clipboard unavailable"))?;
+        let worker = thread::Builder::new().name("extension-copy".into()).spawn(move || {
+            let _permit = permit;
+            write(&text)
+        })?;
+        Ok(Self(worker))
+    }
+
+    pub(in crate::app_ui) fn poll(slot: &mut Option<Self>) -> Option<Result<(), &'static str>> {
+        if !slot.as_ref()?.0.is_finished() {
+            return None;
+        }
+        Some(match slot.take()?.0.join() {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) | Err(_) => Err("status-extension-copy-failed"),
+        })
     }
 }
