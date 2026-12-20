@@ -161,7 +161,14 @@ part of integration. A custom JS/TS-to-native-widget renderer is not a planned
 prerequisite. Existing Rust widgets are not a stable cross-binary trait-object API;
 native UI/overlay surfaces need their own explicit contracts.
 
-Browser engine and distribution remain unresolved. Compare system Webviews with
+macOS uses a packaged Swift helper with system WebKit, a nonpersistent store and
+a content blocker. Offscreen pages can suspend animation frames. Read layout at
+navigation completion while the DOM is synchronous and static. Keep the viewport
+unchanged, pad the capture rectangle to integral backing-scale multiples and crop
+the result at device resolution. Reject mismatched captures. Revisit readiness
+before allowing asynchronous content.
+
+Windows distribution remains unresolved. Compare system Webviews with
 a bundled engine using installed/download size, missing/offline prerequisites,
 security updates, cross-platform consistency, and actual winit/wgpu embedding.
 Measure cold start, zero/one/multiple active surfaces, total process memory/GPU,

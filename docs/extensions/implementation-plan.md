@@ -71,8 +71,8 @@ cargo test --locked -p mondrian-app --lib app_ui::extensions::tests::authoring::
 ```
 
 三端本机 validation 构建通过 Worker 缺失、错位、协议识别与 `--verify-runtime` 校验。
-下述部署检查早于 MXW2。
-Windows、Ubuntu 使用临时部署目录，macOS 用项目 FFmpeg 8.1.2 打包并检查本机签名。
+Windows、Ubuntu 的临时部署检查早于 MXW2。
+macOS 26.5.1 arm64 用项目 FFmpeg 8.1.2 通过 MXW3 应用打包、签名与运行时检查。Homebrew 版缺少必需的 libaom-av1 编码器。
 未验证发布归档、安装器或公证。用 `python scripts/probe_extension_wasm.py --worker <绝对路径>`
 测量固定示例的新进程往返，每档 21 次并逐次校验输出。2 / 32 行中位数分别为
 Windows 16.54 / 16.81、Ubuntu 0.79 / 0.79、macOS 1.62 / 1.59 ms。
@@ -116,18 +116,24 @@ Authoring Session 与作者版本；批量编辑形成一个事务，不让外�
 
 三端各连续两次通过 `browser_to_dock` 的编辑与故障恢复用例。备好引擎和图形环境后可用
 `cargo test --locked -p mondrian-app --lib browser_to_dock -- --ignored` 复验。
-覆盖真实浏览器、1× / 1.5× GPU 颜色回读、静止复用、左键、Tab 正反向导航、焦点提示、
+覆盖真实浏览器、601×271 末行末列单像素、1× / 1.5× GPU 颜色回读、静止复用、左键、Tab 正反向导航、焦点提示、
 中文无障碍名称、隐藏按钮过滤、Enter 与空格激活、双片段缩放与文件导入、
 确认与一次撤销、关闭释放和在途退出，均无新增面板临时目录。测试在编辑器内注入键鼠事件并代替系统选文件，
 不覆盖系统桌面输入。另有[独立验证页](../../scripts/extension_web)检查 CSP 和存储隔离。
 
-独立离屏对照使用 Electron 45.8.2、沙箱、软件绘制和两个 400×180 固定页面。
+早期独立离屏对照使用 Electron 45.8.2、沙箱、软件绘制和两个 400×180 固定页面。
 Windows / macOS 均验证点击后 BGRA 像素变化，静止 500 ms 内无新增绘制。分发包展开约
 375 / 271 MB。首面板从创建到目标像素单次约 616 / 133 ms，进程组工作集求和约
 261 / 343 MiB（含共享页重复计数）。Ubuntu Wayland 上归档自带沙箱助手未满足权限要求，保持沙箱，未启动。
 同机系统 WebKitGTK 2.52.6 开启沙箱及临时会话，用 GTK 3 离屏窗口成功验证相同尺寸、
 两次点击和像素变化。按 16 ms 间隔采样，两面板首次获得目标像素约 974 / 176 ms。
-这些结果不代表工作台开销。先比较另外两端系统引擎，运行时按需加载。动态图像避免逐帧占用静态图集。
+这些结果不代表工作台开销。Windows 系统引擎仍待比较。
+
+macOS 26.5.1 arm64 改用系统 WebKit，随包部署 [Swift Worker](../../crates/mondrian-app/src/app_ui/extensions/web/panel.swift)。
+与 Electron 45.8.2 交替启动各 8 次，使用相同面板、私有目录、MWP2 管道与像素/点击断言。
+400×180 启动至首帧中位数 为 154 / 262 ms，切到 600×270 为 2.91 / 72.88 ms（系统 WebKit / Electron 45.8.2）。
+打包的 arm64 Worker 约 133 KiB，使用系统框架。首次执行受系统缓存和签名检查影响，未测冷启动上界。
+未计编辑器、GPU 上传和播放成本，未核算系统 WebKit 的独立服务内存。
 
 当前仅支持静态 HTML/CSS 子集。三端在启动浏览器前拒绝外部样式资源与未知函数，非法升级保留原清单。
 宿主脚本构造 DOM，浏览器无项目接口。待验证完整网络隔离、

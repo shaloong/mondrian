@@ -110,10 +110,19 @@ mondrian --extension install docs/extensions/examples/web-shots.json --allow-sel
 在「窗口 → studio.web-shots」打开面板，选中两个可编辑的视频片段。可预览缩小一半，或导入
 [两行数据](examples/shot-data-input.json)。宿主负责选文件、校验和显示差异，确认后一次撤销可恢复两段。
 
-此功能需另备浏览器，缺失时面板显示不可用。Windows 与 macOS 在编辑器可执行文件旁的
-`mondrian-web/` 放置可信的完整 Electron 发行版（验证版本 45.8.2，含 `electron.exe` 或
-`Electron.app`）。Ubuntu 用系统 `/usr/bin/python3`、PyGObject、GTK 3 和 WebKit2 4.1，
-要求图形会话和可用的 WebKit 沙箱。运行时由宿主部署，扩展不能指定路径。
+面板运行时由宿主部署，扩展不能指定路径。缺少运行时只影响对应面板。
+
+- macOS 使用系统 WebKit。[应用打包脚本](../../scripts/package-macos-app.sh)会编译并签名独立的 `mondrian-web-worker`。
+  本地开发请从仓库根目录执行以下命令，将输出放在编辑器旁（示例使用 debug 构建）。
+
+  ```sh
+  xcrun swiftc -O crates/mondrian-app/src/app_ui/extensions/web/panel.swift -o "${CARGO_TARGET_DIR:-target}/debug/mondrian-web-worker"
+  ```
+
+- Windows 在编辑器旁的 `mondrian-web/` 放置含 `electron.exe` 的可信完整 Electron 发行版（验证版本 45.8.2）。
+- Ubuntu 使用系统 `/usr/bin/python3`、PyGObject、GTK 3 和 WebKit2 4.1，需要图形会话和可用的 WebKit 沙箱。
+
+**面板声明**
 
 - 仅限 `dock: true`。列入 `buttons` 的命令必须有 `preview: true`。不与 `layout` 共用。
 - `web.html` 最多 16 KiB。支持文本和 `main section div span p h1 h2 h3 strong small em ul ol li button output br hr`，
