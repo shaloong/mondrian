@@ -1,5 +1,5 @@
 //! Paired playback measurements on the real editor clock, CPU Preview path
-//! and GPU UI compositor. No native swapchain, decoder or device audio claim.
+//! and GPU UI compositor. No native swapchain or device audio claim.
 use super::*;
 use mondrian_core::{
     types::{AssetId, Color},
@@ -18,7 +18,7 @@ const BOUNDS: Rect = Rect {
 const FPS: i64 = 24;
 const NATIVE: &str = include_str!("../../../../../docs/extensions/examples/shot-panel.json");
 
-fn sequence() -> AppState {
+fn cuts() -> AppState {
     let settings = SequenceSettings {
         frame_rate: Rational::new(FPS, 1),
         ..SequenceSettings::default().with_resolution(320, 180)
@@ -49,6 +49,50 @@ fn sequence() -> AppState {
     // the initial still demand before the Window asks Preview for pixels.
     state.seek(0).unwrap();
     state
+}
+
+// Keep the input outside the project and the library inside the test. Import
+// a fresh binding per run so playback never borrows another run's warm frames.
+fn footage(source: &Path, library_root: &Path) -> (AppState, i64) {
+    use crate::app::product_action::TimelineDropAssetPayload;
+    use mondrian_assets::{AssetLibrary, AssetMediaProbeCandidate};
+    use mondrian_core::FrameRounding;
+    use mondrian_media::{probe_media_info, MediaFileFingerprint};
+
+    let library = AssetLibrary::open(library_root.to_owned()).unwrap();
+    let fingerprint = MediaFileFingerprint::capture(source);
+    let info = probe_media_info(source).unwrap();
+    let video = info.primary_video().expect("expected a video stream");
+    assert!(video.frame_rate_proven);
+    let settings = SequenceSettings {
+        frame_rate: video.frame_rate,
+        ..SequenceSettings::default().with_resolution(video.width, video.height)
+    };
+    let duration = TimelineTime::new(30, 1).unwrap();
+    assert!(
+        video.exact_duration.is_some_and(|end| end > duration),
+        "need more than 30 seconds of moving footage"
+    );
+    let end = duration
+        .to_frame_position(video.frame_rate, FrameRounding::Nearest)
+        .unwrap()
+        .frame;
+    assert!(end > 0);
+    let probe = AssetMediaProbeCandidate::new(source.to_owned(), fingerprint, info).unwrap();
+    let asset_id = library.commit_media_probe(probe, None).unwrap();
+    let seq = Sequence::with_settings("Web panel footage", settings).unwrap();
+    let placement = TimelineDropAssetPayload {
+        asset_id,
+        target_track_id: seq.video_tracks[0].id,
+        position: FramePosition::new(0, seq.time_base()),
+    };
+    let mut state = AppState::new();
+    state.test_set_asset_library(Some(library));
+    state.test_set_sequence(Some(seq));
+    state.place_asset_on_timeline(placement).unwrap();
+    state.clear_selection();
+    state.seek(0).unwrap();
+    (state, end)
 }
 
 fn dispatch(host: &mut AppUiHost, action: Action) {
@@ -92,26 +136,49 @@ fn draw(host: &AppUiHost, panels: &Panels) -> Vec<DrawCommand> {
     commands
 }
 
-fn viewer(commands: &[DrawCommand]) -> Option<(Rect, bool)> {
+#[derive(PartialEq, Eq)]
+enum Sample {
+    Cut(bool),
+    Motion([[u8; 3]; 25]),
+}
+
+fn viewer(host: &AppUiHost, commands: &[DrawCommand], media: bool) -> Option<(Rect, Sample)> {
+    // Media clips add Timeline thumbnails. Only compare the Viewer raster.
+    let canvas = host.viewer_presentation_geometry(1.)?.canvas_rect;
     commands.iter().find_map(|c| {
         let DrawCommand::RasterImage { width, height, rgba, bounds, .. } = c else {
             return None;
         };
-        if *width < 80 || *width * 9 != *height * 16 {
+        if *bounds != canvas || *width == 0 || *height == 0 {
             return None;
         }
-        let offset = ((*height / 2) * *width + *width / 2) as usize * 4;
-        let (r, b) = (rgba[offset], rgba[offset + 2]);
-        (r.abs_diff(b) > 64).then_some((*bounds, r > b))
+        let (width, height) = (*width, *height);
+        let pixel = |x: u32, y: u32| {
+            let offset = (y * width + x) as usize * 4;
+            [rgba[offset], rgba[offset + 1], rgba[offset + 2]]
+        };
+        if media {
+            // Sample the interior without a synchronous GPU readback or a full frame copy.
+            let grid = std::array::from_fn(|i| {
+                pixel(
+                    (i as u32 % 5 + 1) * width / 6,
+                    (i as u32 / 5 + 1) * height / 6,
+                )
+            });
+            return Some((canvas, Sample::Motion(grid)));
+        }
+        let [r, _, b] = pixel(width / 2, height / 2);
+        (r.abs_diff(b) > 64).then_some((canvas, Sample::Cut(r > b)))
     })
 }
 
-fn play(path: &Path, count: usize, gpu: &mut TestUiFramebuffer) -> Rect {
-    let mut host = AppUiHost::new_with_preferences_path(
-        sequence(),
-        AppUiPreferences::default(),
-        path.to_owned(),
-    );
+fn play(path: &Path, count: usize, gpu: &mut TestUiFramebuffer, source: Option<&Path>) -> Rect {
+    let (state, end) = match source {
+        Some(media) => footage(media, &path.with_extension("library")),
+        None => (cuts(), FPS * 2),
+    };
+    let mut host =
+        AppUiHost::new_with_preferences_path(state, AppUiPreferences::default(), path.to_owned());
     let mut panels = Panels::new(4096);
     TreeWalker::layout(host.active_root_mut(), BOUNDS);
     host.request_viewer_cpu_fallback("measure panel cost with a fixed CPU Preview and GPU UI");
@@ -138,15 +205,17 @@ fn play(path: &Path, count: usize, gpu: &mut TestUiFramebuffer) -> Rect {
     let expected: usize = panels.frames().map(|f| f.pixels.len()).sum();
     assert_eq!(gpu.web_upload_bytes(&panels), expected);
     let deadline = Instant::now() + Duration::from_secs(15);
-    let canvas = loop {
+    let (canvas, mut previous) = loop {
         prepare_viewer(&host);
         host.poll_background_tasks(BOUNDS);
         host.refresh_if_dirty(BOUNDS);
         assert!(wait(&mut host, &mut panels, 1.).is_empty());
         let commands = draw(&host, &panels);
-        if let Some((rect, true)) = viewer(&commands) {
+        if let Some((rect, sample)) = viewer(&host, &commands, source.is_some())
+            && sample != Sample::Cut(false)
+        {
             gpu.render(commands);
-            break rect;
+            break (rect, sample);
         }
         if Instant::now() >= deadline {
             let rasters = commands
@@ -172,11 +241,16 @@ fn play(path: &Path, count: usize, gpu: &mut TestUiFramebuffer) -> Rect {
     let mut turns = 0u32;
     let mut draws = Vec::new();
     let mut changes = 0;
-    let mut previous = true;
+    let mut intervals = [0usize; 3];
+    let timeout = if source.is_some() {
+        Duration::from_secs(90)
+    } else {
+        Duration::from_secs(15)
+    };
     let mut uploaded = 0;
-    while host.app_state().current_frame() < FPS * 2 {
+    while host.app_state().current_frame() < end {
         assert!(
-            host.is_playback_active() && started.elapsed() < Duration::from_secs(15),
+            host.is_playback_active() && started.elapsed() < timeout,
             "transport stalled with {count} panels: {:?}, feedback={:?}, deliveries={:?}, demand={:?}, draws={}",
             host.app_state().playback_diagnostic_snapshot(),host.root().viewer_playback_feedback(),host.app_state().playback_evidence_report().deliveries,host.app_state().pending_playback_frame_demand_identity(),draws.len()
         );
@@ -195,10 +269,14 @@ fn play(path: &Path, count: usize, gpu: &mut TestUiFramebuffer) -> Rect {
             host.refresh_if_dirty(BOUNDS);
             uploaded += gpu.web_upload_bytes(&panels);
             let commands = draw(&host, &panels);
-            if let Some((rect, red)) = viewer(&commands) {
+            if let Some((rect, frame)) = viewer(&host, &commands, source.is_some()) {
                 assert_eq!(rect, canvas);
-                changes += usize::from(red != previous);
-                previous = red;
+                if frame != previous {
+                    changes += 1;
+                    let interval = (3 * host.app_state().current_frame() / end).clamp(0, 2);
+                    intervals[interval as usize] += 1;
+                    previous = frame;
+                }
             }
             gpu.submit(commands);
             draws.push(tick.elapsed());
@@ -209,15 +287,25 @@ fn play(path: &Path, count: usize, gpu: &mut TestUiFramebuffer) -> Rect {
     }
     let elapsed = started.elapsed();
     let deliveries = host.app_state().playback_evidence_report().deliveries;
+    if source.is_some() {
+        assert_eq!(
+            deliveries.failed, 0,
+            "failed delivery during media playback"
+        );
+        assert!(
+            intervals.iter().all(|&n| n >= 2),
+            "frozen Viewer with {count} panels: {intervals:?}"
+        );
+    }
     assert!(
         changes >= 2,
-        "no repeated cuts with {count} panels, ready={} late={}",
+        "no repeated picture changes with {count} panels, ready={} late={}",
         deliveries.ready,
         deliveries.late
     );
     assert_eq!(uploaded, 0, "static browser frames were uploaded again");
     draws.sort_unstable();
-    eprintln!("panel-playback count={count} elapsed={elapsed:?} draws={} cuts={changes} ready={} late={} failed={} poll={:?} submit50={:?} submit95={:?} initial={expected} reupload={uploaded}",draws.len(),deliveries.ready,deliveries.late,deliveries.failed,poll_time/turns,draws[draws.len()/2],draws[(draws.len()*95).div_ceil(100)-1]);
+    eprintln!("panel-playback count={count} elapsed={elapsed:?} draws={} changes={changes} thirds={intervals:?} frames={end} ready={} late={} failed={} poll={:?} submit50={:?} submit95={:?} initial={expected} reupload={uploaded}",draws.len(),deliveries.ready,deliveries.late,deliveries.failed,poll_time/turns,draws[draws.len()/2],draws[(draws.len()*95).div_ceil(100)-1]);
     dispatch(&mut host, Action::TogglePlay);
     assert!(!host.is_playback_active());
     assert!(panels.shutdown());
@@ -228,6 +316,18 @@ fn play(path: &Path, count: usize, gpu: &mut TestUiFramebuffer) -> Rect {
 #[test]
 #[ignore = "requires real browser workers and GPU UI rendering"]
 fn web_panel_playback_keeps_the_viewer_live_without_static_reuploads() {
+    compare(None);
+}
+
+#[test]
+#[ignore = "set MONDRIAN_PANEL_FOOTAGE to moving video over 30 s, requires browser workers and GPU UI"]
+fn web_panel_playback_decodes_media_without_static_reuploads() {
+    let source = std::env::var_os("MONDRIAN_PANEL_FOOTAGE").expect("set MONDRIAN_PANEL_FOOTAGE");
+    let source = Path::new(&source).canonicalize().unwrap();
+    compare(Some(&source));
+}
+
+fn compare(source: Option<&Path>) {
     let _guard = theme_test_guard();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("inventory");
@@ -241,7 +341,12 @@ fn web_panel_playback_keeps_the_viewer_live_without_static_reuploads() {
     let mut gpu = TestUiFramebuffer::new(SIZE);
     let mut reference = None;
     for (run, count) in [0, 1, 2, 2, 1, 0].into_iter().enumerate() {
-        let canvas = play(&dir.path().join(format!("prefs-{run}")), count, &mut gpu);
+        let canvas = play(
+            &dir.path().join(format!("prefs-{run}")),
+            count,
+            &mut gpu,
+            source,
+        );
         assert_eq!(*reference.get_or_insert(canvas), canvas);
     }
     ACTIVE.with(|slot| slot.take());
