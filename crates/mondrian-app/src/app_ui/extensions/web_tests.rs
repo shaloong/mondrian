@@ -40,6 +40,37 @@ fn web_requires_an_exclusive_dock_and_reviewed_commands() {
     install(&path, &pkg.to_string(), FLAGS).unwrap();
 }
 
+#[test]
+fn web_styles_cannot_request_resources_even_before_browser_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let mut pkg: Value = serde_json::from_str(SOURCE_WEB).unwrap();
+    for style in [
+        "@import 'theme.css';",
+        "body{background:uRL(cover.png)}",
+        r"body{background:u\72l(cover.png)}",
+        "div{cursor:url(file:///pointer),auto}",
+        "button{background:image-set('icon.png' 1x)}",
+        "body{--image:src(local);background:var(--image)}",
+        "body{color:rgb(1 2 3);background:var(--x,url(bg))}",
+        "body{background:/*x*/url(bg)}",
+        "body{background:future-resource(bg)}",
+    ] {
+        pkg["windows"][0]["web"]["css"] = json!(style);
+        assert!(install(&path, &pkg.to_string(), FLAGS).is_err(), "{style}");
+        assert!(!path.exists());
+    }
+    pkg["windows"][0]["web"]["css"] = json!(
+        "main:not(.hidden){display:grid;grid-template-columns:repeat(2,minmax(0,1fr));color:var(--foreground);background:linear-gradient(red,RGB(0 0 255 / 50%))}"
+    );
+    install(&path, &pkg.to_string(), FLAGS).unwrap();
+    let approved = std::fs::read(&path).unwrap();
+    pkg["revision"] = json!(pkg["revision"].as_u64().unwrap() + 1);
+    pkg["windows"][0]["web"]["css"] = json!("body{background:url(cover.png)}");
+    assert!(install(&path, &pkg.to_string(), FLAGS).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), approved);
+}
+
 fn wait(host: &mut AppUiHost, panels: &mut Panels, density: f32) -> Vec<Action> {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
@@ -75,7 +106,7 @@ fn browser_to_dock_texture_to_review_and_undo() {
     ));
     let css = &mut p["windows"][0]["web"]["css"];
     *css = json!(format!(
-        "{}body{{background:red;min-height:100vh}}.hidden{{display:none}}",
+        "{}body{{background:rgb(255,0,0);color:var(--foreground);min-height:100vh}}.hidden{{display:none}}",
         css.as_str().unwrap()
     ));
     install(&path, &p.to_string(), FLAGS).unwrap();

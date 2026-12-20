@@ -25,12 +25,56 @@ pub(super) struct Command {
     pub enabled: bool,
 }
 
+// Resource-free subset for panel packages. Screen the source before it
+// reaches any renderer. Don't try to recognise individual URL schemes:
+// strings can also mean images, escapes change token names and at-rules
+// can fetch a second stylesheet. Leave layout syntax to the CSS engine.
+fn check_style(css: &str) -> Result<()> {
+    ensure!(
+        !css.contains(['@', '\\', '\'', '"', '\0']) && !css.contains("/*"),
+        "panel styles cannot contain at-rules, escapes, strings, NUL or comments"
+    );
+    for (start, _) in css.match_indices('(') {
+        let function = css[..start]
+            .rsplit(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+            .next()
+            .unwrap_or_default();
+        ensure!(
+            matches!(
+                function.to_ascii_lowercase().as_str(),
+                "not"
+                    | "is"
+                    | "where"
+                    | "nth-child"
+                    | "nth-of-type"
+                    | "var"
+                    | "rgb"
+                    | "rgba"
+                    | "hsl"
+                    | "hsla"
+                    | "min"
+                    | "max"
+                    | "clamp"
+                    | "calc"
+                    | "repeat"
+                    | "minmax"
+                    | "fit-content"
+                    | "linear-gradient"
+                    | "radial-gradient"
+            ),
+            "unsupported panel style function"
+        );
+    }
+    Ok(())
+}
+
 impl Web {
     pub fn validate(&self) -> Result<()> {
         ensure!(
             !self.html.trim().is_empty() && self.html.len() <= 16384 && self.css.len() <= 8192,
             "invalid web document size"
         );
+        check_style(&self.css)?;
         ensure!(
             self.reads.iter().enumerate().all(|(i, f)| !self.reads[..i].contains(f)),
             "duplicate web read"
