@@ -48,20 +48,21 @@ Windows 另实测空项目、管理器与停靠入口。其他平台的桌面操
 [独立 Worker](../../crates/mondrian-extension-runtime) 每次启动处理一份二进制 Wasm。
 `MXW1` 帧包含行宽、标量数（各一字节）、小端 f32 数组和模块字节。
 `transform(i32, f32) -> f32` 只接收行内分量下标和值，结果按原顺序返回。不同片段
-共用一次调用中的模块状态。宿主进程保留目标和权限，模块无导入、启动函数、表或 WASI。
+共用一次调用中的模块状态。宿主进程保留目标和权限，模块无导入、启动函数或 WASI。
+可有一张声明上限不超过 256 项的引用表，以接纳 Rust 链接器生成的函数表。
 模块上限 16 KiB、64 个有限标量、1 页线性内存、100000 燃料，宿主监督取消与 3 秒等待期限。
 这不限制编译器的全部资源消耗，也不提供 OS 沙箱。客户端是阻塞接口，只可在后台运行。
 [计算命令](examples/wasm-scale.json)须独立授予计算、读取与编辑权限。窗口持有后台任务，关闭时取消，
 回到 UI 线程后复核请求身份并强制显示差异。只从编辑器同目录启动 Worker。
 
-Windows、Ubuntu、macOS 各通过 514 项定向回归（6 项默认忽略）。
-另通过其中三个默认忽略的用例，覆盖工作台调度、取消、重载、单次确认、Rust Worker 双片段事务和
+Windows、Ubuntu、macOS 各通过 515 项定向回归（7 项默认忽略）。
+另通过其中四个默认忽略的用例，覆盖 Rust 源码构建、工作台调度、取消、重载、单次确认、Rust Worker 双片段事务和
 [Wasmtime 对照](../../scripts/probe_extension_wasm.py) 单片段往返。后者需要 `wasmtime==51.0.0`，
 可用 `MONDRIAN_TEST_PYTHON` 指定解释器。Mac 对照使用 Pulley。用以下命令构建后，
-将 `MONDRIAN_EXTENSION_WORKER` 设为所生成 Worker 的绝对路径。
+将 `MONDRIAN_EXTENSION_WORKER` 设为所生成 Worker 的绝对路径。Rust 用例还需 Python 3.9+ 及 `wasm32v1-none`。
 
 ```sh
-cargo build --locked -p mondrian-extension-runtime --bin mondrian-extension-worker
+cargo build --locked -p mondrian-app -p mondrian-extension-runtime
 cargo test --locked -p mondrian-extension-runtime --test worker
 cargo test --locked -p mondrian-app --test plugin_worker_contract
 cargo test --locked -p mondrian-app --lib app_ui::extensions::tests::authoring:: -- --ignored
@@ -83,7 +84,7 @@ Rust 原生 Worker 与 WASM 的适配范围分别记录；不把任意 Rust crat
 
 ### E3：公共创作接口、命令与 SDK
 
-声明式命令支持单片段或显式多选的绝对和相对批写。选择授权与编辑授权分开验证，
+[Rust 变换 SDK](README.md#从-rust-源码构建)可构建命令包。声明式命令支持单片段或显式多选的绝对和相对批写。选择授权与编辑授权分开验证，
 [回归](../../crates/mondrian-app/src/app_ui/extensions/authoring_tests.rs) 覆盖部分授权、过期结果、
 越界字段、面板命令、批量差异预览、单次确认与撤销。快照和建议的跨进程格式仅用于实验。
 后续补齐通用查询，宿主负责认证调用者、协议转换、授权、

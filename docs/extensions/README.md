@@ -137,6 +137,25 @@ mondrian --extension install docs/extensions/examples/wasm-scale.json --allow-se
 `transform(i32, f32) -> f32`，下标从每行第一个标量的 0 起算。模块不得导入服务。
 缺少 Worker、超时或结果无效时整批失败。[运行限制](implementation-plan.md#e2执行容器与权限技术验证)不构成操作系统沙箱。
 
+### 从 Rust 源码构建
+
+[构建工具](../../sdk/extensions/build.py)需要 Python 3.9+、Rust 和同一构建目录的编辑器与 Worker。
+仅编译可信的开发源码。编译器使用开发者本机权限，安装包不会触发编译。
+以下命令在仓库根目录运行，Windows 将编辑器路径换成 `target/debug/mondrian.exe`。
+
+```sh
+rustup target add wasm32v1-none
+python sdk/extensions/build.py docs/extensions/examples/rust-inset/template.json inset.json --editor target/debug/mondrian
+target/debug/mondrian --extension install inset.json --allow-selection --allow-edit --allow-compute
+```
+
+[模板](examples/rust-inset/template.json)用 `wasm.source` 引用同一目录树中的
+[Rust 文件](examples/rust-inset/inset.rs)。实现 `pub fn transform(component: u32, value: f32) -> f32`。
+按字段顺序展开标量，示例的第 0、1 项是横纵缩放，第 2 项是不透明度。当前只支持单文件入口和
+`no_std` 环境。工具编译后让 Worker 校验资源、导入和导出签名，再预检安装并输出 JSON 报告。
+仅在校验成功后创建新的单文件包，输出目录需支持硬链接。重复构建请选择新输出名，升级时提高修订号。
+重载后在编辑菜单预览缩小与淡化。模块检查不会调用变换，陷阱、超时和非法结果仍由运行时处理。
+
 ## 组合布局与相对调整
 
 用「帮助 → 管理扩展」安装[变换工具](examples/transform-panel.json)，或运行

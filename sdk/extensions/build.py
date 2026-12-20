@@ -59,9 +59,11 @@ def build(editor, template, output):
         candidate = work / "package.json"
         candidate.write_bytes(json.dumps(package, ensure_ascii=False, allow_nan=False,
                                         separators=(",", ":")).encode("utf-8"))
-        subprocess.run([editor, "--extension", "check", candidate], check=True, timeout=30)
+        report = subprocess.run([editor, "--extension", "check", candidate],
+                                stdout=subprocess.PIPE, check=True, timeout=30)
         # Publish the exact checked file, never replace an existing destination.
         os.link(candidate, output)
+        return report.stdout
 
 
 def main():
@@ -71,7 +73,7 @@ def main():
     parser.add_argument("--editor", type=Path, required=True)
     args = parser.parse_args()
     try:
-        build(args.editor, args.template, args.output)
+        sys.stdout.buffer.write(build(args.editor, args.template, args.output))
     except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError) as exc:
         sys.exit(f"Extension build failed: {exc}")
 
