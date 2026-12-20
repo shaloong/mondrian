@@ -241,7 +241,9 @@ WebKit 页面进程被终止后，GTK 包装进程会退出，即使输入管道
 ### E6：逐步扩大公开能力
 
 [内置旋转和重置](../../crates/mondrian-app/src/app_ui/extensions/clip_actions.json)使用与安装包相同的
-命令编译、选择和提交路径。内置动作的权限随程序确定。后续扩展 Inspector、Viewer 工具、Timeline 工具、
+命令编译、选择和提交路径。内置动作的权限随程序确定。[片段右键菜单](examples/shot-data.json)在编辑器完成选择后构建。
+[三端回归](../../crates/mondrian-app/src/app_ui/extensions/authoring_tests.rs)覆盖鼠标切换、保留多选、键盘打开预览、确认与过期删除请求。
+后续扩展 Inspector、Viewer 工具、Timeline 工具、
 素材与交付提供者。完整工作台/编辑器替换、第三方新创作类型和扩展间贡献协议后续分别
 设计。新增 Clip Content 前必须明确修改 ADR 0007 及其领域契约，不能先塞入任意对象包。
 
