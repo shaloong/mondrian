@@ -155,7 +155,10 @@ fn launch(profile: &std::path::Path) -> Result<Child> {
     let mut cmd = {
         let base = crate::app::extension_worker_path()?.with_file_name("mondrian-web");
         let engine = base.join("electron.exe");
-        ensure!(engine.is_file(), "missing optional mondrian-web browser");
+        ensure!(
+            engine.is_file(),
+            "missing mondrian-web browser, run install-windows-web.ps1 beside the editor"
+        );
         let script = profile.join("worker.cjs");
         std::fs::write(&script, include_str!("electron.cjs"))?;
         let mut c = Command::new(engine);
@@ -207,6 +210,7 @@ pub(super) struct Worker {
 }
 
 pub(super) const MAX_BROWSERS: usize = 2;
+pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const REPLY_CAPACITY: usize = 2;
 
 /// Count retiring processes as well as visible ones. Rapid tab/reload cycles
@@ -330,6 +334,69 @@ fn supervise(
     let _ = child.wait();
     io?.join().map_err(|_| anyhow::anyhow!("browser pipe stopped"))?;
     dir.close()?;
+    Ok(())
+}
+
+// Explicit CLI check only. Exercise the shipped protocol without loading
+// installed extensions, editing a project or sending user-supplied markup.
+pub(in crate::app_ui::extensions) fn verify_runtime() -> Result<()> {
+    let mut supervisors = Supervisors::default();
+    let worker = supervisors.start()?.expect("fresh supervisor has a free slot");
+    let result = verify_panel(&worker);
+    if result.is_err() {
+        worker.interrupt();
+    }
+    drop(worker);
+    let drained = supervisors.drain();
+    result?;
+    ensure!(drained, "Web panel shutdown timed out");
+    Ok(())
+}
+
+fn verify_panel(worker: &Worker) -> Result<()> {
+    let exchange = |request| -> Result<Reply> {
+        worker.submit(request)?;
+        worker.replies.recv_timeout(REQUEST_TIMEOUT)?
+    };
+    let size = [320, 160];
+    for active in [true, false, true] {
+        let input = source::Input {
+            nodes: super::markup::Markup::try_from("<button data-command='apply'/><output data-selection=''/>".to_owned())?.nodes,
+            css: "body{margin:0}button,output{display:block;width:100%;height:80px;border:0;padding:0;opacity:1;background:black}button:enabled,output:empty{background:lime}".into(),
+            locale: "en-US".into(),
+            selection: if active { String::new() } else { "<b>测试</b>".into() },
+            commands: vec![source::Command { id:"apply".into(), title:"Apply".into(), enabled:active,text:false,range:None }],
+        };
+        let reply = exchange(Request::Render {
+            size,
+            input: input.into(),
+            ticks: None,
+            visible: None,
+            style: source::style(&mondrian_ui_theme::current_theme(), 1.0),
+        })?;
+        ensure!(
+            matches!(reply.layout.buttons.as_slice(), [Placement(0, [l, t, r, b], false)]
+                if *l < 0.5 && *r > 0.5 && *t < 0.25 && *b > 0.25),
+            "Web panel button geometry mismatch"
+        );
+        let color = if active {
+            [0, 255, 0, 255]
+        } else {
+            [0, 0, 0, 255]
+        };
+        for y in [10, 140] {
+            let pos = (y * size[0] as usize + 10) * 4;
+            ensure!(
+                reply.data[pos..pos + 4] == color,
+                "Web panel pixel mismatch"
+            );
+        }
+        let result = exchange(Request::Click([[0.5, 0.25]; 2]))?;
+        ensure!(
+            result.data == if active { "apply" } else { "" }.as_bytes(),
+            "Web panel command mismatch"
+        );
+    }
     Ok(())
 }
 
@@ -485,42 +552,7 @@ fn updates_do_not_transmit_markup_or_interpret_selection_text() {
 #[ignore = "requires a deployed Web panel engine and desktop session"]
 fn browser_to_dock_refreshes_visual_state_and_clicks_without_navigation() {
     let _guard = crate::app_ui::test_utils::theme_test_guard();
-    let mut supervisors = Supervisors::default();
-    let worker = supervisors.start().unwrap().unwrap();
-    let exchange = |request| {
-        worker.submit(request).unwrap();
-        worker.replies.recv_timeout(Duration::from_secs(12)).unwrap().unwrap()
-    };
-    let size = [320, 160];
-    for active in [true, false, true] {
-        let input = source::Input {
-            nodes: super::markup::Markup::try_from("<button data-command='apply'/><output data-selection=''/>".to_owned()).unwrap().nodes,
-            css: "body{margin:0}button,output{display:block;width:100%;height:80px;border:0;padding:0;opacity:1;background:black}button:enabled,output:empty{background:lime}".into(),
-            locale: "en-US".into(),
-            selection: if active { String::new() } else { "<b>测试</b>".into() },
-            commands: vec![source::Command { id:"apply".into(), title:"Apply".into(), enabled:active,text:false,range:None }],
-        };
-        let reply = exchange(Request::Render {
-            size,
-            input: input.into(),
-            ticks: None,
-            visible: None,
-            style: source::style(&mondrian_ui_theme::current_theme(), 1.0),
-        });
-        let color = if active {
-            [0, 255, 0, 255]
-        } else {
-            [0, 0, 0, 255]
-        };
-        for y in [10, 140] {
-            let pos = (y * size[0] as usize + 10) * 4;
-            assert_eq!(reply.data[pos..pos + 4], color);
-        }
-        let result = exchange(Request::Click([[0.5, 0.25]; 2]));
-        assert_eq!(result.data, if active { "apply" } else { "" }.as_bytes());
-    }
-    drop(worker);
-    assert!(supervisors.drain());
+    verify_runtime().unwrap();
 }
 
 // Leave the listener open without serving a response. Even an unsuccessful

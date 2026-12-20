@@ -400,3 +400,23 @@ fn extension_inventory_optional_compute_requires_explicit_consent() {
     run(&["enable", "studio.scale", "--allow-selection"], true);
     assert_eq!(run(&["list"], true), original);
 }
+
+#[test]
+fn web_check_rejects_arguments_before_starting_a_browser() {
+    let home = tempfile::tempdir().unwrap();
+    run_at(home.path(), &["verify-web", "ignored"], false);
+    assert!(home.path().read_dir().unwrap().next().is_none());
+}
+
+#[test]
+#[ignore = "requires a deployed Web panel engine and desktop session"]
+fn verify_web_runs_the_shipped_engine_without_accessing_the_inventory() {
+    let home = tempfile::tempdir().unwrap();
+    let inventory = home.path().join("mondrian/workbench-extensions.json");
+    std::fs::create_dir(inventory.parent().unwrap()).unwrap();
+    std::fs::write(&inventory, "invalid").unwrap();
+    run_at(home.path(), &["list"], false);
+    let result = run_at(home.path(), &["verify-web"], true);
+    assert!(result.contains("Web panel rendering"), "{result}");
+    assert_eq!(std::fs::read_to_string(inventory).unwrap(), "invalid");
+}

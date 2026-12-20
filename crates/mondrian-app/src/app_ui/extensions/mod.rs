@@ -221,8 +221,13 @@ pub(super) fn reload() -> Result<()> {
     Ok(())
 }
 
-/// Manage one local workbench inventory without starting a window or plugin worker.
+/// Diagnose the browser independently of user state, or manage the local inventory.
 pub fn manage(args: &[OsString]) -> Result<String> {
+    if args.first().is_some_and(|op| op == "verify-web") {
+        ensure!(args.len() == 1, "expected --extension verify-web");
+        web::verify_runtime()?;
+        return Ok("Web panel rendering, state updates and input are ready".into());
+    }
     cli::manage(&storage::path()?, args)
 }
 

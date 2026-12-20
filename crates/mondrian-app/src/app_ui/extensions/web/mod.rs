@@ -6,6 +6,7 @@ mod scroll;
 mod search;
 mod source;
 mod transport;
+pub(super) use transport::verify_runtime;
 
 use super::{dock, Action, Localizer, Uuid};
 use anyhow::Result;
@@ -18,13 +19,7 @@ use mondrian_ui_widgets::{Button, Label};
 use scroll::Scroll;
 use search::Search;
 pub(super) use source::Web;
-use std::{
-    cell::Cell,
-    collections::HashMap,
-    rc::Rc,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{cell::Cell, collections::HashMap, rc::Rc, sync::Arc, time::Instant};
 use transport::{Request, Worker};
 
 #[derive(Clone, Debug)]
@@ -553,7 +548,7 @@ impl Session {
         if self
             .pending
             .as_ref()
-            .is_some_and(|(_, start)| start.elapsed() >= Duration::from_secs(10))
+            .is_some_and(|(_, start)| start.elapsed() >= transport::REQUEST_TIMEOUT)
         {
             if let Some(worker) = &self.worker {
                 worker.interrupt();
