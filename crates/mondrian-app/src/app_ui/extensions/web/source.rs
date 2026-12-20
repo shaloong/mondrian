@@ -26,6 +26,7 @@ pub(super) struct Input {
     pub nodes: std::sync::Arc<[Node]>,
     pub css: String,
     pub commands: Vec<Command>,
+    pub fields: Vec<Binding>,
     pub selection: String,
     pub locale: String,
 }
@@ -35,9 +36,14 @@ pub(super) struct Command {
     pub id: String,
     pub title: String,
     pub enabled: bool,
-    #[serde(skip)]
-    pub text: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+}
+
+// One stable slot per native input, in manifest order. A form may own
+// several slots, but every slot belongs to just one command.
+#[derive(Debug, PartialEq, Serialize)]
+pub(super) struct Binding {
+    pub command: usize,
+    pub label: String,
     pub range: Option<super::super::range::Range>,
 }
 
@@ -113,17 +119,26 @@ impl Web {
         activation: uuid::Uuid,
     ) -> super::Projection {
         let mut commands = Vec::new();
+        let mut fields = Vec::new();
         if let Content::Column(items) = content {
             for item in items {
                 if let Content::Button(control) = item {
                     let (title, _, enabled) = &control.row;
                     let spec = owner.package.commands.iter().find(|c| c.id == control.id);
+                    if let Some(spec) = spec {
+                        let command = commands.len();
+                        if spec.panel_field() == Some("text") {
+                            fields.push(Binding { command, label: title.clone(), range: None });
+                        }
+                        for range in spec.ranges() {
+                            let label = query::field_label(l, range.field);
+                            fields.push(Binding { command, label, range: Some(range) });
+                        }
+                    }
                     commands.push(Command {
                         id: control.id.clone(),
                         title: title.clone(),
                         enabled: *enabled,
-                        text: spec.is_some_and(|c| c.panel_field() == Some("text")),
-                        range: spec.and_then(|c| c.range()),
                     });
                 }
             }
@@ -146,6 +161,7 @@ impl Web {
                 nodes: self.html.nodes.clone(),
                 css: self.css.clone(),
                 commands,
+                fields,
                 selection: rows.join("\n"),
                 locale: l.locale().language_tag().to_owned(),
             }),
@@ -156,6 +172,10 @@ impl Web {
 // One document per (panel, activation). Never send markup on an update,
 // even if the first render was superseded before the UI consumed its bitmap.
 impl Input {
+    pub(super) fn text_field(&self, command: usize) -> Option<usize> {
+        self.fields.iter().position(|b| b.command == command && b.range.is_none())
+    }
+
     pub(super) fn render(
         &self,
         size: [u32; 2],
@@ -165,14 +185,14 @@ impl Input {
         first: bool,
     ) -> serde_json::Value {
         let values = ticks.map(|t| {
-            self.commands
+            self.fields
                 .iter()
                 .enumerate()
                 .map(|(i, c)| c.range.and_then(|r| r.value(t[i])).map(|v| v.to_string()))
                 .collect::<Vec<_>>()
         });
         let state = serde_json::json!({
-            "values":values,
+            "values":values, "fields":self.fields,
             "commands": self.commands, "selection": self.selection,
             "locale": self.locale, "style": style, "visible": visible, "ticks": ticks,
         });

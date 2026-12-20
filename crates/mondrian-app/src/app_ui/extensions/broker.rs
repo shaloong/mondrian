@@ -344,15 +344,33 @@ impl Request {
         })
     }
 
-    // Bind once on the private request. The shared plan stays immutable.
-    pub(super) fn bind_range(&mut self, tick: Option<u16>) -> Result<()> {
-        if let [Write::Range(range)] = self.writes.as_slice() {
-            let value =
-                tick.and_then(|t| range.setting(t)).context("missing or invalid panel input")?;
-            self.writes[0] = Write::Set(value);
-        } else {
-            ensure!(tick.is_none(), "unexpected panel input");
-        }
+    // Values follow the manifest, never DOM order. Replace the private
+    // request only after the entire form has passed validation.
+    pub(super) fn bind_ranges(&mut self, ticks: Option<&[u16]>) -> Result<()> {
+        let Some(ticks) = ticks else {
+            ensure!(
+                !self.writes.iter().any(|w| matches!(w, Write::Range(_))),
+                "missing panel input"
+            );
+            return Ok(());
+        };
+        ensure!(
+            !ticks.is_empty() && ticks.len() == self.writes.len(),
+            "invalid panel input count"
+        );
+        self.writes = self
+            .writes
+            .iter()
+            .zip(ticks)
+            .map(|(write, &tick)| {
+                let Write::Range(range) = write else {
+                    anyhow::bail!("unexpected panel input")
+                };
+                Ok(Write::Set(
+                    range.setting(tick).context("invalid panel input")?,
+                ))
+            })
+            .collect::<Result<_>>()?;
         Ok(())
     }
 
@@ -399,14 +417,14 @@ impl Request {
                 .context("missing clip")?
                 .intrinsic_parameter_bag();
             let mut writes = Vec::with_capacity(allowed.len());
-            for (rule, setting) in allowed.iter().zip(proposal.writes) {
+            for (slot, (rule, setting)) in allowed.iter().zip(proposal.writes).enumerate() {
                 ensure!(
                     setting.valid() && rule.field() == setting.field(),
                     "invalid or out-of-scope write"
                 );
                 if let Write::Range(_) = rule {
                     ensure!(
-                        matches!(self.writes.as_slice(), [Write::Set(fixed)] if *fixed == setting),
+                        matches!(self.writes.get(slot), Some(Write::Set(fixed)) if *fixed == setting),
                         "changed panel value"
                     );
                 }

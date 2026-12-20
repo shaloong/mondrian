@@ -88,8 +88,8 @@ fn range_rejects_unbound_or_modified_proposals() {
     let call = serde_json::from_value(payload).unwrap();
     let mut req = broker::Request::begin(&call, &state, None).unwrap();
     assert!(req.evaluate().is_err());
-    assert!(req.bind_range(Some(u16::MAX)).is_err());
-    req.bind_range(Some(50)).unwrap();
+    assert!(req.bind_ranges(Some(&[u16::MAX])).is_err());
+    req.bind_ranges(Some(&[50])).unwrap();
     let mut writes = req.evaluate().unwrap();
     writes[1] = serde_json::from_value(json!({"api":1,"writes":[{"opacity":0.45}]})).unwrap();
     assert!(req.finish(&state, None, writes).is_err());
@@ -237,6 +237,159 @@ fn browser_to_dock_range_drag_keyboard_preview_and_undo() {
     assert_eq!(read(&host), before);
     run(&mut host, confirm);
     assert_eq!(read(&host), [0.01; 2]);
+    run(&mut host, Action::Undo);
+    assert_eq!(read(&host), before);
+    assert!(panels.shutdown());
+    ACTIVE.with(|slot| slot.take());
+}
+
+const FORM: &str = include_str!("../../../../../docs/extensions/examples/web-transform.json");
+
+#[test]
+fn form_requires_one_input_per_field_and_binds_the_whole_submission_once() {
+    let _guard = theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store");
+    let original: Value = serde_json::from_str(FORM).unwrap();
+    let html = original["windows"][0]["web"]["html"].as_str().unwrap();
+    for invalid in [
+        html.replace(" data-field='opacity'", ""),
+        html.replace("data-field='opacity'", "data-field='scale'"),
+        html.replacen("data-field='opacity'", "data-field='rotation_degrees'", 1),
+        html.replace("type='range'", "type='text'"),
+        html.replace(
+            "<input type='range' data-command='apply' data-field='scale'/>",
+            "",
+        ),
+        html.replace("<button data-command='apply'/>", ""),
+    ] {
+        let mut p = original.clone();
+        p["windows"][0]["web"]["html"] = json!(invalid);
+        assert!(install(&path, &p.to_string(), EDIT).is_err());
+    }
+    for (pointer, value) in [
+        ("/commands/0/preview", json!(false)),
+        ("/commands/0/steps/1/range/field", json!("scale")),
+        ("/commands/0/steps/1", json!({"set":{"opacity":0.5}})),
+        ("/windows/0/buttons", json!(["apply", "apply"])),
+    ] {
+        let mut p = original.clone();
+        *p.pointer_mut(pointer).unwrap() = value;
+        assert!(install(&path, &p.to_string(), EDIT).is_err());
+    }
+    assert!(!path.exists());
+    install(&path, FORM, EDIT).unwrap();
+    activate(snapshot(&path));
+    let (state, _) = two_clips();
+    let Action::Custom { payload, .. } =
+        current().unwrap().action(&state, "studio.web-transform#apply".into(), None)
+    else {
+        panic!()
+    };
+    let call = serde_json::from_value(payload).unwrap();
+    let mut req = broker::Request::begin(&call, &state, None).unwrap();
+    for input in [
+        None,
+        Some(&[][..]),
+        Some(&[1]),
+        Some(&[1, 2, 3]),
+        Some(&[1, u16::MAX]),
+    ] {
+        assert!(req.bind_ranges(input).is_err());
+        assert!(req.evaluate().is_err());
+    }
+    req.bind_ranges(Some(&[0, 0])).unwrap();
+    assert!(req.bind_ranges(Some(&[1, 1])).is_err());
+    let mut writes = req.evaluate().unwrap();
+    // Keep the first field correct and alter just the last value on the second clip.
+    writes[1] =
+        serde_json::from_value(json!({"api":1,"writes":[{"scale":[0.5,0.5]},{"opacity":0.25}]}))
+            .unwrap();
+    assert!(req.finish(&state, None, writes).is_err());
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+#[ignore = "requires a deployed Web panel engine and desktop session"]
+fn browser_to_dock_form_uses_named_fields_in_dom_order_and_undoes_both_clips_once() {
+    let _guard = theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store");
+    install(&path, FORM, EDIT).unwrap();
+    activate(snapshot(&path));
+    let (state, targets) = two_clips();
+    let mut host = AppUiHost::new_with_preferences_path(
+        state,
+        AppUiPreferences::default(),
+        dir.path().join("prefs"),
+    );
+    let panel = PanelKind::Extension(dock::panel_id("studio.web-transform", "transform"));
+    let pending = PendingUiActions::default();
+    let run = |host: &mut AppUiHost, action| {
+        pending.push(action);
+        host.drain_pending_actions(
+            &pending,
+            Rect::new(0., 0., 1280., 720.),
+            &NoopPlatformService,
+        );
+    };
+    let read = |host: &AppUiHost| {
+        targets.map(|target| {
+            let state = host.app_state();
+            let transform =
+                &state.active_sequence().unwrap().find_clip(target.clip_id).unwrap().transform;
+            let time = mondrian_core::TimelineTime::ZERO;
+            (
+                transform.get_scale(time).to_array(),
+                transform.evaluate_opacity(time),
+            )
+        })
+    };
+    let before = read(&host);
+    run(&mut host, Action::FocusPanel(panel));
+    let mut panels = Panels::new(4096);
+    let density = 1.;
+    assert!(wait(&mut host, &mut panels, density).is_empty());
+    let pixels = panels.frames().next().unwrap().pixels.clone();
+    let view = mounted(host.root(), panel).unwrap();
+    let nodes = collect_accessibility_nodes(view);
+    assert_eq!(nodes.len(), 3);
+    assert!(nodes[0].name.is_some() && nodes[1].name.is_some());
+    assert_ne!(nodes[0].name, nodes[1].name);
+    let stale = dock::invoke(nodes[2].widget_id.0, "apply");
+    let mut router = EventRouter::new(host.active_root().id());
+    // The package declares scale first. The author places opacity first.
+    for (node, keys) in [
+        (&nodes[0], &[KeyCode::Home, KeyCode::Right][..]),
+        (&nodes[1], &[KeyCode::Home][..]),
+    ] {
+        assert_eq!(node.role, AccessibilityRole::Slider);
+        assert!(router.focus_widget(
+            &mut WidgetTreeView::new(host.active_root_mut()),
+            node.widget_id,
+            &|_| panic!()
+        ));
+        for &key in keys {
+            assert_eq!(
+                router.route(
+                    UiEvent::KeyDown { key, modifiers: Modifiers::none() },
+                    &mut WidgetTreeView::new(host.active_root_mut()),
+                    &|_| panic!()
+                ),
+                EventResult::Handled
+            );
+        }
+    }
+    assert!(wait(&mut host, &mut panels, density).is_empty());
+    assert!(pixels != panels.frames().next().unwrap().pixels);
+    run(&mut host, stale);
+    assert!(host.root().extension_preview_action().is_none());
+    let button = mounted(host.root(), panel).unwrap().child(2).unwrap().id();
+    run(&mut host, dock::invoke(button.0, "apply"));
+    let confirm = host.root().extension_preview_action().expect("review both values");
+    assert_eq!(read(&host), before);
+    run(&mut host, confirm);
+    assert_eq!(read(&host), [([0.5, 0.5], 0.01); 2]);
     run(&mut host, Action::Undo);
     assert_eq!(read(&host), before);
     assert!(panels.shutdown());

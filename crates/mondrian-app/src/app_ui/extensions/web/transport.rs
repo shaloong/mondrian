@@ -365,7 +365,8 @@ fn verify_panel(worker: &Worker) -> Result<()> {
             css: "body{margin:0}button,output{display:block;width:100%;height:80px;border:0;padding:0;opacity:1;background:black}button:enabled,output:empty{background:lime}".into(),
             locale: "en-US".into(),
             selection: if active { String::new() } else { "<b>测试</b>".into() },
-            commands: vec![source::Command { id:"apply".into(), title:"Apply".into(), enabled:active,text:false,range:None }],
+            fields: vec![],
+            commands: vec![source::Command { id:"apply".into(), title:"Apply".into(), enabled:active }],
         };
         let reply = exchange(Request::Render {
             size,
@@ -530,6 +531,7 @@ fn check_device_edge(worker: &Worker, size: [u32; 2]) {
 fn fixture() -> source::Input {
     source::Input {
         locale: "en-US".into(),
+        fields: vec![],
         commands: vec![],
         selection: String::new(),
         nodes: super::markup::Markup::try_from("<div class='edge'></div>".to_owned()).unwrap().nodes,

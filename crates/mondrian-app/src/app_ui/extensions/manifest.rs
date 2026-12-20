@@ -187,16 +187,18 @@ impl Command {
     pub fn panel_field(&self) -> Option<&'static str> {
         match self.steps.as_slice() {
             [Step::Title { .. }] => Some("text"),
-            [Step::Range { .. }] => Some("range"),
+            steps if !steps.is_empty() && steps.iter().all(|s| matches!(s, Step::Range { .. })) => {
+                Some("range")
+            }
             _ => None,
         }
     }
 
-    pub fn range(&self) -> Option<super::range::Range> {
-        match self.steps.as_slice() {
-            [Step::Range { range }] => Some(*range),
+    pub fn ranges(&self) -> impl Iterator<Item = super::range::Range> + '_ {
+        self.steps.iter().filter_map(|step| match step {
+            Step::Range { range } => Some(*range),
             _ => None,
-        }
+        })
     }
 }
 

@@ -67,8 +67,10 @@ enum Status {
 
 // Command slots are bounded at install. Each field keeps its identity during
 // raster updates. Each submission button belongs to exactly one bitmap.
-use super::manifest::MAX_BUTTONS;
-type Ticks = Option<[u16; MAX_BUTTONS]>;
+// Each command may edit scale, rotation and opacity once. Validate the
+// total at install, and keep per-frame sampling allocation-free.
+const MAX_FIELDS: usize = super::manifest::MAX_BUTTONS * 3;
+type Ticks = Option<[u16; MAX_FIELDS]>;
 
 enum Control {
     Submit(usize, Box<Button>),
@@ -88,7 +90,7 @@ pub(super) struct Surface {
     status: Status,
     presented: Option<Uuid>,
     controls: Vec<Control>,
-    fields: HashMap<usize, Field>,
+    fields: Vec<Field>,
     text_changed: Rc<Cell<bool>>,
     displayed: Ticks,
     retry: Button,
@@ -101,12 +103,8 @@ impl Surface {
         let retry_requested = Rc::new(Cell::new(false));
         let request = retry_requested.clone();
         let text_changed = Rc::new(Cell::new(false));
-        let fields = projection
-            .input
-            .commands
-            .iter()
-            .enumerate()
-            .filter_map(|(i, c)| Field::new(c, &text_changed).map(|f| (i, f)))
+        let fields = (0..projection.input.fields.len())
+            .map(|slot| Field::new(&projection.input, slot, &text_changed))
             .collect();
         Self {
             retry_requested,
@@ -153,14 +151,22 @@ impl Surface {
         let bounds = self.bounds;
         let mut controls = Vec::with_capacity(frame.layout.buttons.len());
         for transport::Placement(index, [l, t, r, b], input) in &frame.layout.buttons {
-            let command = self
-                .projection
-                .input
+            let model = &self.projection.input;
+            let owner = if *input {
+                model
+                    .fields
+                    .get(*index)
+                    .ok_or_else(|| anyhow::anyhow!("unknown field"))?
+                    .command
+            } else {
+                *index
+            };
+            let command = model
                 .commands
-                .get(*index)
+                .get(owner)
                 .ok_or_else(|| anyhow::anyhow!("invalid Web command index"))?;
             anyhow::ensure!(
-                self.search.as_ref().is_none_or(|search| search.includes(*index)),
+                self.search.as_ref().is_none_or(|search| search.includes(owner)),
                 "browser returned a filtered Web command"
             );
             let rect = Rect::new(
@@ -170,8 +176,7 @@ impl Surface {
                 (b - t) * bounds.height,
             );
             if *input {
-                let field =
-                    self.fields.get_mut(index).ok_or_else(|| anyhow::anyhow!("unknown field"))?;
+                let field = &mut self.fields[*index];
                 anyhow::ensure!(
                     !controls.iter().any(|c| matches!(c,Control::Field(i) if i==index)),
                     "duplicate field"
@@ -180,13 +185,16 @@ impl Surface {
                 controls.push(Control::Field(*index));
             } else {
                 let available = command.enabled
-                    && (!command.text
-                        || (frame
+                    && model.text_field(owner).is_none_or(|slot| {
+                        let visible = frame
                             .layout
                             .buttons
                             .iter()
-                            .any(|transport::Placement(i, _, input)| i == index && *input)
-                            && matches!(self.fields.get(index),Some(Field::Text(t)) if super::broker::valid_title_input(t.text()))));
+                            .any(|transport::Placement(i, _, input)| *i == slot && *input);
+                        visible
+                            && matches!(&self.fields[slot],
+                        Field::Text(t) if super::broker::valid_title_input(t.text()))
+                    });
                 let mut control = Button::new(&command.title).enabled(available);
                 control.on_click = Some(dock::invoke(control.id().0, &command.id));
                 control.layout(rect);
@@ -203,13 +211,12 @@ impl Surface {
         self.presented = Some(frame.serial);
         Ok(())
     }
-    // A root can outlive multiple renderers. Only buttons on the current
-    // bitmap own dispatch identities. Retry never reuses these identities.
+
     fn ticks(&self) -> Ticks {
         let mut ticks = None;
-        for (&i, field) in &self.fields {
+        for (i, field) in self.fields.iter().enumerate() {
             if let Field::Range(s) = field {
-                ticks.get_or_insert([0; MAX_BUTTONS])[i] = s.value().round() as u16;
+                ticks.get_or_insert([0; MAX_FIELDS])[i] = s.value().round() as u16;
             }
         }
         ticks
@@ -248,11 +255,20 @@ impl Surface {
         command: &str,
     ) -> Option<Option<super::PanelInput>> {
         let (index, _) = self.enabled_buttons(command).find(|(_, b)| b.id().0 == sender)?;
-        Some(match self.fields.get(&index) {
-            Some(Field::Range(_)) => Some(super::PanelInput::Tick(self.displayed?[index])),
-            Some(Field::Text(field)) => Some(super::PanelInput::Text(field.text().to_owned())),
-            None => None,
-        })
+        let model = &self.projection.input;
+        if let Some(slot) = model.text_field(index) {
+            let Field::Text(field) = &self.fields[slot] else {
+                return None;
+            };
+            return Some(Some(super::PanelInput::Text(field.text().to_owned())));
+        }
+        let mut ticks = Vec::new();
+        for (slot, binding) in model.fields.iter().enumerate() {
+            if binding.command == index {
+                ticks.push(self.displayed?[slot]);
+            }
+        }
+        Some((!ticks.is_empty()).then_some(super::PanelInput::Ticks(ticks)))
     }
 
     fn position(&self, p: Point) -> [f32; 2] {
@@ -402,7 +418,7 @@ impl Widget for Surface {
         match self.status {
             _ if self.ready() => match self.controls.get(index)? {
                 Control::Submit(_, b) => Some(b.as_ref()),
-                Control::Field(i) => Some(self.fields.get(i)?.widget()),
+                Control::Field(i) => Some(self.fields.get(*i)?.widget()),
             },
             Status::Failed if index == 0 => Some(&self.retry),
             _ => None,
@@ -418,7 +434,7 @@ impl Widget for Surface {
         match self.status {
             _ if ready => match self.controls.get_mut(index)? {
                 Control::Submit(_, b) => Some(b.as_mut()),
-                Control::Field(i) => Some(self.fields.get_mut(i)?.widget_mut()),
+                Control::Field(i) => Some(self.fields.get_mut(*i)?.widget_mut()),
             },
             Status::Failed if index == 0 => Some(&mut self.retry),
             _ => None,
@@ -432,7 +448,7 @@ impl Widget for Surface {
             UiEvent::MouseDown { position, .. }
                 if self.ready()
                     && self.controls.iter().any(
-                        |c| matches!(c,Control::Field(i) if self.fields[i].widget().hit_test(*position)),
+                        |c| matches!(c,Control::Field(i) if self.fields[*i].widget().hit_test(*position)),
                     ) =>
             {
                 EventResult::Ignored
@@ -442,7 +458,7 @@ impl Widget for Surface {
         }
     }
     fn has_transient_interaction(&self) -> bool {
-        self.fields.values().any(|f| {
+        self.fields.iter().any(|f| {
             f.widget().has_active_pointer_interaction()
                 || matches!(f,Field::Text(t) if t.is_composing())
         })
@@ -474,12 +490,12 @@ impl Widget for Surface {
                         match control {
                             // Only the host knows whether the draft is valid.
                             Control::Submit(i, button)
-                                if self.projection.input.commands[*i].text =>
+                                if self.projection.input.text_field(*i).is_some() =>
                             {
                                 button.paint(ctx)
                             }
                             Control::Submit(_, button) => button.paint_focus_indicator(ctx),
-                            Control::Field(i) => self.fields[i].paint(ctx),
+                            Control::Field(i) => self.fields[*i].paint(ctx),
                         }
                     }
                 }
@@ -605,7 +621,7 @@ impl Session {
                         anyhow::ensure!(
                             view.controls.iter().any(|c| matches!(c,
                             Control::Submit(i,b) if !b.is_enabled()
-                                && view.projection.input.commands[*i].text
+                                && view.projection.input.text_field(*i).is_some()
                                 && view.projection.input.commands[*i].id==command)),
                             "unavailable Web control"
                         );
@@ -772,9 +788,9 @@ impl Panels {
                 // Preserve drafts but retire focus and capture with removed controls.
                 for control in view.controls.drain(..) {
                     if let Control::Field(i) = control
-                        && let Some(field) = view.fields.get_mut(&i)
+                        && let Some(field) = view.fields.get_mut(i)
                     {
-                        field.retire(&view.projection.input.commands[i], &view.text_changed);
+                        field.retire(&view.projection.input, i, &view.text_changed);
                     }
                 }
             }
@@ -807,6 +823,7 @@ fn native_controls_leave_space_for_the_document_and_failure_message() {
         input: Arc::new(source::Input {
             locale: loc.locale().language_tag().to_owned(),
             commands: vec![],
+            fields: vec![],
             selection: String::new(),
             nodes: markup::Markup::try_from("<main></main>".to_owned()).unwrap().nodes,
             css: String::new(),

@@ -1,5 +1,9 @@
 //! Compile the package's bounded fragment once. Only the original spelling
 //! goes to disk. Only checked nodes cross the browser boundary.
+use super::super::{
+    broker::Field,
+    manifest::{Command, Step},
+};
 use anyhow::{bail, ensure, Result};
 use roxmltree::{Document, ParsingOptions};
 use serde::{Deserialize, Serialize, Serializer};
@@ -28,6 +32,8 @@ pub(super) enum Node {
         kind: Option<String>,
         class: Option<String>,
         command: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        field: Option<Field>,
         children: Vec<Node>,
     },
 }
@@ -88,7 +94,9 @@ fn children(parent: roxmltree::Node<'_, '_>, depth: usize) -> Result<Vec<Node>> 
         for attr in node.attributes() {
             ensure!(attr.namespace().is_none(), "namespaced panel attribute");
             match (tag, attr.name()) {
-                (_, "class") | ("button" | "input", "data-command") => {}
+                (_, "class")
+                | ("button" | "input" | "output", "data-command")
+                | ("input" | "output", "data-field") => {}
                 ("input", "type") if matches!(attr.value(), "range" | "text") => {}
                 ("output", "data-selection") if attr.value().is_empty() => {}
                 _ => bail!("unsupported panel attribute"),
@@ -97,13 +105,19 @@ fn children(parent: roxmltree::Node<'_, '_>, depth: usize) -> Result<Vec<Node>> 
         if matches!(tag, "button" | "input" | "output" | "br" | "hr") {
             ensure!(!node.has_children(), "panel control must be empty");
         }
+        let command = node.attribute("data-command");
+        let field = node
+            .attribute("data-field")
+            .map(|name| serde_json::from_value::<Field>(serde_json::Value::String(name.into())))
+            .transpose()?;
         if tag == "output" {
+            let selection = node.has_attribute("data-selection");
             ensure!(
-                node.has_attribute("data-selection"),
-                "missing output binding"
+                (selection && command.is_none() && field.is_none())
+                    || (!selection && command.is_some() && field.is_some()),
+                "invalid output binding"
             );
         }
-        let command = node.attribute("data-command");
         ensure!(
             tag != "input" || (node.has_attribute("type") && command.is_some()),
             "missing input binding"
@@ -117,53 +131,93 @@ fn children(parent: roxmltree::Node<'_, '_>, depth: usize) -> Result<Vec<Node>> 
             kind: node.attribute("type").map(String::from),
             class: node.attribute("class").map(String::from),
             command: command.map(String::from),
+            field,
             children: children(node, depth + 1)?,
         });
     }
     Ok(result)
 }
 
-impl Markup {
-    pub fn check_commands(
-        &self,
-        buttons: &[String],
-        commands: &[super::super::manifest::Command],
-    ) -> Result<()> {
-        // A field command has exactly one value owner in each document,
-        // and a separate explicit submission button.
-        fn check<'a>(
-            nodes: &'a [Node],
-            buttons: &[String],
-            counts: &mut [(Option<&'a str>, usize)],
-        ) -> Result<()> {
-            for node in nodes {
-                if let Node::Element { tag, kind, command, children, .. } = node {
-                    if let Some(id) = command {
-                        let i = buttons
-                            .iter()
-                            .position(|x| x == id)
-                            .ok_or_else(|| anyhow::anyhow!("unknown panel command"))?;
-                        if tag == "input" {
-                            ensure!(counts[i].0.is_none(), "duplicate input");
-                            counts[i].0 = kind.as_deref();
-                        } else {
-                            counts[i].1 += 1;
-                        }
-                    }
-                    check(children, buttons, counts)?;
-                }
+// The DOM can order controls freely. It cannot declare, omit or duplicate
+// an input. Outputs refer to the same fields without owning values.
+struct Binding<'a> {
+    spec: &'a Command,
+    inputs: Vec<Option<Field>>,
+    submits: usize,
+}
+
+impl Binding<'_> {
+    fn register(&mut self, tag: &str, kind: Option<&str>, field: Option<Field>) -> Result<()> {
+        if tag == "button" {
+            self.submits += 1;
+            return Ok(());
+        }
+        let expected = self.spec.panel_field();
+        let key = match expected {
+            Some("range") => {
+                let key = match (field, self.spec.steps.as_slice()) {
+                    (Some(key), _) => key,
+                    (None, [Step::Range { range }]) => range.field,
+                    _ => bail!("missing panel field name"),
+                };
+                ensure!(
+                    self.spec.ranges().any(|r| r.field == key),
+                    "unknown panel field"
+                );
+                Some(key)
             }
-            Ok(())
+            Some("text") if field.is_none() => None,
+            _ => bail!("unexpected field binding"),
+        };
+        if tag == "input" {
+            ensure!(kind == expected, "wrong input type");
+            ensure!(!self.inputs.contains(&key), "duplicate input");
+            self.inputs.push(key);
         }
-        let mut counts = vec![(None, 0); buttons.len()];
-        check(&self.nodes, buttons, &mut counts)?;
-        for (id, (input, submits)) in buttons.iter().zip(counts) {
-            let expected = commands.iter().find(|c| &c.id == id).and_then(|c| c.panel_field());
-            ensure!(
-                input == expected && (expected.is_none() || submits > 0),
-                "invalid input binding"
-            );
+        Ok(())
+    }
+}
+
+fn check(nodes: &[Node], bindings: &mut [Binding<'_>]) -> Result<()> {
+    for node in nodes {
+        let Node::Element { tag, kind, command, field, children, .. } = node else {
+            continue;
+        };
+        if let Some(id) = command {
+            bindings
+                .iter_mut()
+                .find(|b| &b.spec.id == id)
+                .ok_or_else(|| anyhow::anyhow!("unknown panel command"))?
+                .register(tag, kind.as_deref(), *field)?;
         }
+        check(children, bindings)?;
+    }
+    Ok(())
+}
+
+impl Markup {
+    pub fn check_commands(&self, buttons: &[String], commands: &[Command]) -> Result<()> {
+        let mut bindings = Vec::new();
+        for (i, id) in buttons.iter().enumerate() {
+            ensure!(!buttons[..i].contains(id), "duplicate Web command slot");
+            let spec = commands
+                .iter()
+                .find(|c| &c.id == id)
+                .ok_or_else(|| anyhow::anyhow!("unknown Web command"))?;
+            bindings.push(Binding { spec, inputs: Vec::new(), submits: 0 });
+        }
+        check(&self.nodes, &mut bindings)?;
+        let mut fields = 0;
+        for binding in bindings {
+            if binding.spec.panel_field().is_some() {
+                ensure!(
+                    binding.inputs.len() == binding.spec.steps.len() && binding.submits > 0,
+                    "incomplete panel form"
+                );
+                fields += binding.inputs.len();
+            }
+        }
+        ensure!(fields <= super::MAX_FIELDS, "too many panel inputs");
         Ok(())
     }
 }

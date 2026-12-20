@@ -2,7 +2,19 @@
 (input => {
   'use strict';
   const commands = new Map(input.state.commands.map(c => [c.id, c]));
+  const fields = input.state.fields;
+  const slots = new Map();
+  const ranges = input.state.commands.map(() => []);
+  fields.forEach((field, i) => {
+    if (field.range) ranges[field.command].push(i);
+  });
   const outputs = [];
+  function binding(node, command) {
+    const slot = fields.findIndex(f => input.state.commands[f.command] === command &&
+      (node.field == null || f.range?.field === node.field));
+    if (slot < 0) throw Error("missing host field");
+    return slot;
+  }
   const buttons = new Map();
   function build(node) {
     if (typeof node === "string") return document.createTextNode(node);
@@ -12,6 +24,8 @@
       const command = commands.get(node.command);
       if (!command) throw Error("missing host command");
       if (node.tag === "input") {
+        const slot = binding(node, command);
+        slots.set(el, slot);
         if (node.kind === "text") {
           // Geometry only. Editing, paste and composition stay in the native field.
           el.type = "text";
@@ -20,7 +34,7 @@
         } else {
           el.type = "range";
           el.min = "0";
-          el.max = String(command.range.steps);
+          el.max = String(fields[slot].range.steps);
           el.step = "1";
         }
         for (const [key, value] of Object.entries({
@@ -29,7 +43,8 @@
       } else el.type = "button";
       buttons.set(el, command);
     } else if (node.tag === "output") {
-      outputs.push(el);
+      if (node.command === null) outputs.push(el);
+      else slots.set(el, binding(node, commands.get(node.command)));
     }
     for (const child of node.children) el.append(build(child));
     return el;
@@ -56,7 +71,7 @@
           // Only expose a complete native control.
           if (box.left < 0 || box.top < 0 || box.right > innerWidth || box.bottom > innerHeight ||
               target([l+(r-l)*0.05,(t+b)/2]) !== el || target([r-(r-l)*0.05,(t+b)/2]) !== el) continue;
-          layout.push([index, [l,t,r,b], true]);
+          layout.push([slots.get(el), [l,t,r,b], true]);
         } else layout.push([index, [l,t,r,b]]);
       }
     }
@@ -80,8 +95,8 @@
     state.commands.forEach(({id, title, enabled}, i) => {
       const command = input.state.commands[i];
       if (command.id !== id) throw Error("command identity changed");
-      command.title = command.range ? title + " · " + state.values[i] : title;
-      if (command.range) command.tick = state.ticks[i];
+      const group = ranges[i];
+      command.title = group.length === 1 ? title + " · " + state.values[group[0]] : title;
       command.enabled = enabled;
       const visible = state.visible == null || state.visible[i] === true;
       visibilityChanged ||= command.visible !== visible;
@@ -91,15 +106,25 @@
     const host = document.getElementById("host");
     if (host.textContent !== state.style) host.textContent = state.style;
     for (const [el, command] of buttons) {
-      if (el.type === "range") {
-        el.value = String(command.tick);
-        el.setAttribute("aria-label", command.title);
-      } else if (el.type === "button" && el.textContent !== command.title) el.textContent = command.title;
+      if (el.type === "button" && el.textContent !== command.title) el.textContent = command.title;
       el.disabled = !command.enabled || !command.visible;
       if (command.visible) el.style.removeProperty("display");
       else el.style.setProperty("display", "none", "important");
     }
     if (visibilityChanged) window.scrollTo({top: 0, behavior: "instant"});
+    for (const [el, slot] of slots) {
+      const field = state.fields[slot];
+      if (!field.range) continue;
+      const label = field.label + " · " + state.values[slot];
+      if (el.type === "range") {
+        el.value = String(state.ticks[slot]);
+        el.setAttribute("aria-label", label);
+      } else {
+        if (el.textContent !== label) el.textContent = label;
+        if (input.state.commands[field.command].visible) el.style.removeProperty("display");
+        else el.style.setProperty("display", "none", "important");
+      }
+    }
     for (const el of outputs) {
       if (el.textContent !== state.selection) el.textContent = state.selection;
     }

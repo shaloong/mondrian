@@ -96,8 +96,8 @@ impl Plan {
         );
         if plan.writes.iter().any(|w| matches!(w, Write::Range(_))) {
             ensure!(
-                command.preview && command.range().is_some_and(|r| r.valid()),
-                "range must be a valid, standalone reviewed command"
+                command.preview && command.panel_field() == Some("range"),
+                "panel ranges require a standalone reviewed form"
             );
         }
         ensure!(
@@ -194,7 +194,10 @@ impl Plan {
                 self.writes.is_empty()
                     || matches!(
                         step,
-                        Step::Set { .. } | Step::Adjust { .. } | Step::Call { .. }
+                        Step::Set { .. }
+                            | Step::Adjust { .. }
+                            | Step::Call { .. }
+                            | Step::Range { .. }
                     ),
                 "settings must form one terminal batch"
             );
@@ -243,7 +246,13 @@ impl Plan {
                 Step::Title { title_text: super::manifest::TitleEdit::Replace } => {
                     self.title = true
                 }
-                Step::Range { range } => self.writes.push(Write::Range(*range)),
+                Step::Range { range } => {
+                    ensure!(
+                        range.valid() && !self.writes.iter().any(|w| w.field() == range.field),
+                        "invalid or repeated panel field"
+                    );
+                    self.writes.push(Write::Range(*range));
+                }
                 Step::Set { set } | Step::Adjust { adjust: set } => {
                     ensure!(
                         !self.writes.iter().any(|w| w.external()),
@@ -343,8 +352,8 @@ impl Plan {
                 call, state, locale, text,
             )?)));
         }
-        let tick = match input {
-            Some(super::PanelInput::Tick(tick)) => Some(tick),
+        let ticks = match input {
+            Some(super::PanelInput::Ticks(ticks)) => Some(ticks),
             Some(super::PanelInput::Text(_)) => anyhow::bail!("unexpected title input"),
             None => None,
         };
@@ -357,7 +366,7 @@ impl Plan {
             .context("command no longer available")?;
         if !self.writes.is_empty() {
             let mut request = super::broker::Request::begin(call, state, dialog)?;
-            request.bind_range(tick)?;
+            request.bind_ranges(ticks.as_deref())?;
             if self.writes.iter().any(|w| w.external()) {
                 return Ok(super::Request::Compute(Box::new(
                     super::compute::Task::new(request, self.module.clone(), actions, dialog),

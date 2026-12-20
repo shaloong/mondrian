@@ -409,7 +409,7 @@ pub(super) fn resolve(
 }
 
 enum PanelInput {
-    Tick(u16),
+    Ticks(Vec<u16>),
     Text(String),
 }
 

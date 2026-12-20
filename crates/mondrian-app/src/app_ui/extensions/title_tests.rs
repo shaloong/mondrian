@@ -77,7 +77,7 @@ fn only_an_explicit_reviewed_text_binding_can_edit_titles() {
         resolve_with_input(&action, state, AppUiLocale::EnUs, None, input)
     };
     assert!(submit(&state, None).is_err());
-    assert!(submit(&state, Some(PanelInput::Tick(1))).is_err());
+    assert!(submit(&state, Some(PanelInput::Ticks(vec![1]))).is_err());
     for text in ["", "   ", "abc\0", "x\ny", &"汉".repeat(342)] {
         assert!(submit(&state, Some(PanelInput::Text(text.into()))).is_err());
     }

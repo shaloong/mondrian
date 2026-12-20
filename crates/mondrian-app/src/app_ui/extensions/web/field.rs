@@ -2,35 +2,28 @@
 use super::{source, Cell, PaintContext, Rc, Widget};
 use mondrian_ui_widgets::{Slider, TextInput};
 
-impl source::Command {
-    fn slider(&self, value: f32, steps: u16) -> Slider {
-        let mut slider =
-            Slider::new(value, 0., f32::from(steps)).with_step(1.).enabled(self.enabled);
-        slider.set_accessible_name(Some(self.title.clone()));
-        slider
-    }
-}
-
 pub(super) enum Field {
     Range(Box<Slider>),
     Text(Box<TextInput>),
 }
 
 impl Field {
-    pub fn new(command: &source::Command, changed: &Rc<Cell<bool>>) -> Option<Self> {
-        if command.text {
-            let signal = changed.clone();
-            let input =
-                TextInput::new(&command.title).enabled(command.enabled).on_change(move |_| {
-                    signal.set(true);
-                    None
-                });
-            Some(Self::Text(Box::new(input)))
+    pub fn new(model: &source::Input, slot: usize, changed: &Rc<Cell<bool>>) -> Self {
+        let spec = &model.fields[slot];
+        let command = &model.commands[spec.command];
+        if let Some(range) = spec.range {
+            let mut slider = Slider::new(f32::from(range.initial), 0., f32::from(range.steps))
+                .with_step(1.)
+                .enabled(command.enabled);
+            slider.set_accessible_name(Some(format!("{} · {}", command.title, spec.label)));
+            Self::Range(Box::new(slider))
         } else {
-            let range = command.range?;
-            Some(Self::Range(Box::new(
-                command.slider(f32::from(range.initial), range.steps),
-            )))
+            let signal = changed.clone();
+            let input = TextInput::new(&spec.label).enabled(command.enabled).on_change(move |_| {
+                signal.set(true);
+                None
+            });
+            Self::Text(Box::new(input))
         }
     }
 
@@ -57,16 +50,15 @@ impl Field {
 
     // Remount on visibility changes. Drop focus, undo and IME preedit,
     // retain only committed content.
-    pub fn retire(&mut self, command: &source::Command, changed: &Rc<Cell<bool>>) {
-        if let Some(mut next) = Self::new(command, changed) {
-            match (&*self, &mut next) {
-                (Self::Text(old), Self::Text(new)) => new.set_text(old.text().to_owned()),
-                (Self::Range(old), Self::Range(new)) => {
-                    new.set_value(old.value());
-                }
-                _ => return,
+    pub fn retire(&mut self, model: &source::Input, slot: usize, changed: &Rc<Cell<bool>>) {
+        let mut next = Self::new(model, slot, changed);
+        match (&*self, &mut next) {
+            (Self::Text(old), Self::Text(new)) => new.set_text(old.text().to_owned()),
+            (Self::Range(old), Self::Range(new)) => {
+                new.set_value(old.value());
             }
-            *self = next;
+            _ => return,
         }
+        *self = next;
     }
 }
