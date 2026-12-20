@@ -23,11 +23,13 @@ The clip authoring layer prepares every target against the same sequence before
 opening a history candidate. It resolves local time separately for each clip.
 
 The [Rust worker](../../crates/mondrian-extension-runtime) runs one binary Wasm
-module per process. Its scalar protocol conveys no project IDs. The app uses
-this transport in integration tests only. The [Web fixture](../../scripts/extension_web)
-checks browser behavior outside the workbench. Neither path registers package code.
-Executable entries, arbitrary panel content, publisher verification and a general
-permission broker remain outside this API.
+module per process. Its scalar protocol conveys no project IDs. Commands require
+explicit compute, selection and edit grants. The window owns a cancellable job
+and reaps the process on teardown. The host revalidates the request and displays
+a one-shot change review before admitting the transaction. The interpreter's
+limits do not provide OS containment. The [Web fixture](../../scripts/extension_web)
+checks browser behavior outside the workbench. Arbitrary panel content, publisher
+verification and a general permission broker remain outside this API.
 
 See [Extensions and Permissions](../domain/extensions.md) for terms and
 [Native-format Plugin Hosts](native-plugin-hosts.md) for processing boundaries.

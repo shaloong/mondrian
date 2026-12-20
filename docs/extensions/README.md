@@ -1,6 +1,6 @@
 # Mondrian Extension
 
-Alpha API 1 支持本机声明式扩展。一个 UTF-8 JSON 文件可以注册工作台命令、菜单、模态窗口、停靠工具面板、扩展翻译或宿主语言。安装只读取数据，不执行脚本，也不改变项目文件。
+Alpha API 1 支持本机声明式扩展和显式授权的 Wasm 标量变换。一个 UTF-8 JSON 文件可以注册工作台命令、菜单、模态窗口、停靠工具面板、扩展翻译或宿主语言。安装只读取数据，不执行脚本，也不改变项目文件。
 
 ## 图形化管理
 
@@ -9,7 +9,7 @@ Alpha API 1 支持本机声明式扩展。一个 UTF-8 JSON 文件可以注册�
 提交已审阅的内容。若同时有其他进程改动安装清单，请先刷新再重试。
 
 启用、禁用或移除都需要复核。禁用保留已授予的权限，移除会同时删除授权。
-读取选择、编辑和翻译授权取决于包内实际声明，拒绝时取消整次安装。管理器显示本机已保存的状态，
+读取选择、编辑、计算和翻译授权取决于包内实际声明，拒绝时取消整次安装。管理器显示本机已保存的状态，
 提示重启时工作台仍在使用旧版本。
 
 ## 试用审片工具
@@ -100,6 +100,22 @@ mondrian --extension remove studio.language-fr
 命令设置 `"preview": true` 后，宿主逐片段显示属性原值与建议值。引用带预览的命令也必须确认。
 取消不执行任何步骤。确认仅可使用一次，目标或扩展版本失效后需重新运行。
 [变换工具](examples/transform-panel.json) 中的「预览缩小并淡化」可用于验证多选和一次撤销。
+
+## 受限 Wasm 变换
+
+仅为可信包授权。开发时将编辑器和 Worker 构建到同一目录。
+
+```sh
+cargo build --locked -p mondrian-extension-runtime --bin mondrian-extension-worker
+cargo build --locked -p mondrian-app --bin mondrian
+mondrian --extension install docs/extensions/examples/wasm-scale.json --allow-selection --allow-edit --allow-compute
+```
+
+重载扩展，选中视频片段，在编辑菜单运行「预览缩小一半」。取消不写项目，确认后一次撤销整批。
+[示例](examples/wasm-scale.json)的 `wasm.fields` 给出有序读写字段，`wasm.module` 为二进制字节数组。
+一次命令只能有一个变换，不能混合其他属性写入。按片段逐行调用导出的
+`transform(i32, f32) -> f32`，下标从每行第一个标量的 0 起算。模块不得导入服务。
+缺少 Worker、超时或结果无效时整批失败。[运行限制](implementation-plan.md#e2执行容器与权限技术验证)不构成操作系统沙箱。
 
 ## 组合布局与相对调整
 
