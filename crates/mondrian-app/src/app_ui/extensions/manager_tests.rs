@@ -469,3 +469,151 @@ fn optional_grant_is_single_use_and_bound_to_the_reviewed_inventory() {
     assert!(!item.enabled && !item.allow_metadata);
     super::super::ACTIVE.with(|slot| slot.take());
 }
+
+const WEB_ID: &str = "studio.web-shots";
+
+fn send_access(m: &mut Manager, intent: Intent) {
+    m.handle(&request(m.token, intent), &NoopPlatformService).unwrap();
+    settle(m);
+    assert!(m.diagnostic.is_empty(), "{}", m.diagnostic);
+}
+
+fn stage_access(m: &mut Manager, change: Temporary) {
+    send_access(m, Intent::Permissions(WEB_ID.into()));
+    send_access(m, Intent::Temporary(change));
+    assert!(matches!(m.page, Page::Review(_)));
+}
+
+pub(in crate::app_ui::extensions) fn temporary_selection(path: &Path, allow: bool) {
+    let mut manager = Manager::from_path(path.to_owned(), AppUiLocale::ZhCn).unwrap();
+    stage_access(
+        &mut manager,
+        if allow {
+            Temporary::Grant(Permission::Selection)
+        } else {
+            Temporary::Revoke(Some(Permission::Selection))
+        },
+    );
+    send_access(&mut manager, Intent::Confirm);
+}
+
+fn web_manager(path: &Path) -> Manager {
+    let mut p: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../docs/extensions/examples/web-shots.json"
+    ))
+    .unwrap();
+    p["optional_permissions"] = serde_json::json!(["selection", "metadata"]);
+    let package = path.with_extension("package");
+    std::fs::write(&package, serde_json::to_vec(&p).unwrap()).unwrap();
+    let mut m = Manager::from_path(path.to_owned(), AppUiLocale::EnUs).unwrap();
+    pick(&mut m, &package);
+    send_access(&mut m, Intent::Confirm);
+    m
+}
+
+#[test]
+fn temporary_scope_survives_reopening_but_never_serialization_or_publication() {
+    use super::super::{current, Invocation, ACTIVE};
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let mut m = web_manager(&path);
+    let original = std::fs::read(&path).unwrap();
+    let grant = Temporary::Grant(Permission::Metadata);
+    stage_access(&mut m, grant);
+    let ticket = request(m.token, Intent::Confirm);
+    send_access(&mut m, Intent::Cancel);
+    assert!(m.handle(&ticket, &NoopPlatformService).is_err());
+    assert!(!current().unwrap().inventory.has_temporary());
+    stage_access(&mut m, grant);
+    send_access(&mut m, Intent::Confirm);
+    temporary_selection(&path, true);
+    let mut m = Manager::from_path(path.clone(), AppUiLocale::EnUs).unwrap();
+    let active = current().unwrap();
+    let item = active.active_package(WEB_ID).unwrap();
+    assert!(item.temporary(Permission::Selection) && item.temporary(Permission::Metadata));
+    assert!(active.plans.contains_key("studio.web-shots#apply"));
+    assert!(!m.inventory.inventory.has_temporary());
+    assert!(storage::publish(&path, &m.inventory.inventory, &active).is_err());
+    assert!(storage::prepare(&active.inventory, Change::Remove(WEB_ID.into())).is_err());
+    let mut encoded = serde_json::to_value(&active.inventory).unwrap();
+    assert_eq!(
+        encoded,
+        serde_json::from_slice::<serde_json::Value>(&original).unwrap()
+    );
+    encoded["packages"][0]["temporary"] = serde_json::json!(["selection"]);
+    assert!(serde_json::from_value::<super::super::Inventory>(encoded).is_err());
+
+    let state = crate::app::AppState::new();
+    let Action::Custom { payload, .. } =
+        active.action(&state, "studio.web-shots#apply".into(), None)
+    else {
+        panic!()
+    };
+    let call: Invocation = serde_json::from_value(payload).unwrap();
+    assert!(call.check(&state, None).is_ok());
+    stage_access(&mut m, Temporary::Revoke(Some(Permission::Metadata)));
+    send_access(&mut m, Intent::Confirm);
+    assert!(call.check(&state, None).is_err());
+    assert!(!current().unwrap().plans.contains_key("studio.web-shots#apply"));
+    assert!(current().unwrap().active_package(WEB_ID).unwrap().has(Permission::Selection));
+    stage_access(&mut m, Temporary::Revoke(None));
+    send_access(&mut m, Intent::Confirm);
+    assert!(!current().unwrap().inventory.has_temporary());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    stage_access(&mut m, grant);
+    send_access(&mut m, Intent::Confirm);
+    send_access(&mut m, Intent::Refresh);
+    assert!(!current().unwrap().inventory.has_temporary());
+    stage_access(&mut m, grant);
+    send_access(&mut m, Intent::Confirm);
+    send_access(&mut m, Intent::Permissions(WEB_ID.into()));
+    send_access(&mut m, Intent::Grant(Permission::Selection));
+    send_access(&mut m, Intent::Confirm);
+    assert!(!current().unwrap().inventory.has_temporary());
+    assert!(!current().unwrap().plans.contains_key("studio.web-shots#apply"));
+    let stored = storage::load(&path).unwrap();
+    let item = stored.find(WEB_ID).unwrap();
+    assert!(item.has(Permission::Selection) && !item.has(Permission::Metadata));
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+fn temporary_review_cannot_outlive_a_fault_or_race_a_saved_change() {
+    use super::super::{cli, current, fault, ACTIVE};
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let mut m = web_manager(&path);
+    for p in [Permission::Edit, Permission::Language, Permission::Compute] {
+        send_access(&mut m, Intent::Permissions(WEB_ID.into()));
+        assert!(m.apply(Intent::Temporary(Temporary::Grant(p)), &NoopPlatformService).is_err());
+        send_access(&mut m, Intent::Cancel);
+    }
+    let grant = Temporary::Grant(Permission::Metadata);
+    stage_access(&mut m, grant);
+    send_access(&mut m, Intent::Confirm);
+    stage_access(&mut m, Temporary::Grant(Permission::Selection));
+    let state = crate::app::AppState::new();
+    let Action::Custom { payload, .. } =
+        current().unwrap().action(&state, "studio.web-shots#apply".into(), None)
+    else {
+        panic!()
+    };
+    let call = serde_json::from_value(payload).unwrap();
+    fault::suspend(&call, Uuid::new_v4(), fault::Code::WorkerExited).unwrap();
+    m.handle(&request(m.token, Intent::Confirm), &NoopPlatformService).unwrap();
+    assert!(m.diagnostic.contains("expired"));
+    assert!(!current().unwrap().inventory.has_temporary());
+    assert!(current().unwrap().active_package(WEB_ID).is_none());
+
+    send_access(&mut m, Intent::Refresh);
+    stage_access(&mut m, grant);
+    cli::manage(&path, &["disable".into(), WEB_ID.into()]).unwrap();
+    m.handle(&request(m.token, Intent::Confirm), &NoopPlatformService).unwrap();
+    assert!(m.diagnostic.contains("inventory changed"));
+    assert!(!current().unwrap().inventory.has_temporary());
+    assert!(!storage::load(&path).unwrap().find(WEB_ID).unwrap().enabled);
+    ACTIVE.with(|slot| slot.take());
+}

@@ -1,0 +1,155 @@
+//! Permission controls and consent. A temporary decision is scoped to
+//! one activation lineage. Only saved decisions can change installation state.
+use super::*;
+
+#[derive(Serialize, Deserialize, Clone, Copy)]
+pub(super) enum Temporary {
+    Grant(Permission),
+    Revoke(Option<Permission>),
+}
+
+impl Manager {
+    pub(super) fn review_temporary(&mut self, id: String, change: Temporary) -> Result<()> {
+        let active = super::super::current()
+            .filter(|a| a.source == self.inventory.source)
+            .context("inventory changed; reopen the extension manager")?;
+        let mut inventory = active.inventory.clone();
+        let item = inventory
+            .packages
+            .iter_mut()
+            .find(|i| i.package.id == id && i.enabled)
+            .context("inactive extension")?;
+        match change {
+            Temporary::Grant(p) => item.grant_temporary(p)?,
+            Temporary::Revoke(p) => item.revoke_temporary(p)?,
+        }
+        self.stage(
+            id,
+            active.reproject(inventory)?,
+            ReviewKind::Temporary(change, active.token),
+            matches!(change, Temporary::Grant(_)),
+        )
+    }
+
+    pub(super) fn permission_controls(
+        &self,
+        id: &str,
+        active: Option<&Snapshot>,
+        items: &mut Vec<FlexChild>,
+    ) {
+        let Some(item) = self.inventory.inventory.find(id) else {
+            return;
+        };
+        let live = active.and_then(|s| s.active_package(id));
+        let label = |key: &str| FlexChild::fixed(Box::new(Label::new(self.labels.text(key))));
+        let button = |key: &str, intent| {
+            FlexChild::fixed(Box::new(
+                Button::new(self.labels.text(key)).on_click(request(self.token, intent)),
+            ))
+        };
+        let mut any_saved = false;
+        for p in item.package.permissions() {
+            items.push(label(&format!("extension-grant-{}", p.name())));
+            let optional = item.package.optional_permissions.contains(&p);
+            if optional {
+                items.push(label("extension-optional"));
+            }
+            if item.has(p) {
+                any_saved = true;
+                items.push(button("extension-revoke", Intent::Revoke(Some(p))));
+            } else if optional {
+                if let Some(owner) = live
+                    && p != Permission::Language
+                {
+                    if owner.temporary(p) {
+                        items.push(label("extension-temporary-active"));
+                        items.push(button(
+                            "extension-revoke",
+                            Intent::Temporary(Temporary::Revoke(Some(p))),
+                        ));
+                    } else {
+                        items.push(button(
+                            "extension-temporary",
+                            Intent::Temporary(Temporary::Grant(p)),
+                        ));
+                    }
+                }
+                items.push(button("extension-grant", Intent::Grant(p)));
+            } else {
+                items.push(label("extension-revoked"));
+            }
+        }
+        if live.is_some_and(Installed::has_temporary) {
+            items.push(button(
+                "extension-temporary-revoke",
+                Intent::Temporary(Temporary::Revoke(None)),
+            ));
+        }
+        if any_saved {
+            items.push(button("extension-revoke-all", Intent::Revoke(None)));
+        }
+    }
+
+    pub(super) fn permission_review(
+        &self,
+        review: &Review,
+        effective: &Snapshot,
+        items: &mut Vec<FlexChild>,
+    ) {
+        let id = &review.id;
+        let text = |key: &str| self.labels.text(key);
+        let label = |title: String| FlexChild::fixed(Box::new(Label::new(title)));
+        let temporary = matches!(review.kind, ReviewKind::Temporary(..));
+        let Some(item) = review.next.inventory.find(id) else {
+            return;
+        };
+        match review.kind {
+            ReviewKind::Grant(p) | ReviewKind::Temporary(Temporary::Grant(p), _) => {
+                items.push(label(text(if temporary {
+                    "extension-temporary-confirm"
+                } else {
+                    "extension-grant-confirm"
+                })));
+                items.push(label(text(&format!("extension-grant-{}", p.name()))));
+                items.push(label(self.details(item)));
+            }
+            ReviewKind::Revoke | ReviewKind::Temporary(Temporary::Revoke(_), _) => {
+                items.push(label(text("extension-revoke-confirm")));
+                let prior = if temporary {
+                    effective
+                } else {
+                    &self.inventory
+                };
+                if let Some(before) = prior.inventory.find(id) {
+                    for permission in Permission::ALL {
+                        if before.has(permission) && !item.has(permission) {
+                            items.push(label(text(&format!("extension-{}", permission.name()))));
+                        }
+                    }
+                }
+                for disabled in review.next.inventory.disabled_since(&prior.inventory) {
+                    items.push(label(format!(
+                        "{} · {}",
+                        disabled.package.id,
+                        text("extension-off")
+                    )));
+                }
+            }
+            ReviewKind::ClipActions | ReviewKind::Package => return,
+        }
+        for c in &item.package.commands {
+            let key = format!("{id}#{}", c.id);
+            let available = review.next.plans.contains_key(&key);
+            if available != effective.plans.contains_key(&key) {
+                items.push(label(format!(
+                    "{} · {key}",
+                    text(if available {
+                        "extension-on"
+                    } else {
+                        "extension-off"
+                    })
+                )));
+            }
+        }
+    }
+}

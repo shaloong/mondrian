@@ -206,6 +206,10 @@ pub(super) struct Installed {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous: Option<Box<Package>>,
     pub enabled: bool,
+    // The active projection alone can carry temporary access. Neither a
+    // manifest nor a saved inventory can declare or restore these decisions.
+    #[serde(skip)]
+    temporary: BTreeSet<Permission>,
     pub allow_edit: bool,
     #[serde(default)]
     pub allow_selection: bool,
@@ -263,6 +267,18 @@ impl Permission {
 
 impl Installed {
     pub fn has(&self, permission: Permission) -> bool {
+        self.temporary.contains(&permission) || self.saved(permission)
+    }
+
+    pub fn has_temporary(&self) -> bool {
+        !self.temporary.is_empty()
+    }
+
+    pub fn temporary(&self, permission: Permission) -> bool {
+        self.temporary.contains(&permission)
+    }
+
+    fn saved(&self, permission: Permission) -> bool {
         match permission {
             Permission::Edit => self.allow_edit,
             Permission::Language => self.allow_language,
@@ -294,6 +310,7 @@ impl Installed {
         let mut item = Self {
             package,
             previous: None,
+            temporary: BTreeSet::new(),
             enabled,
             allow_selection: false,
             allow_language: false,
@@ -309,12 +326,41 @@ impl Installed {
     }
 
     pub fn grant_optional(&mut self, permission: Permission) -> Result<()> {
+        self.check_optional(permission)?;
+        self.set(permission, true);
+        Ok(())
+    }
+
+    pub fn grant_temporary(&mut self, permission: Permission) -> Result<()> {
+        // Active UI language bundles remain pinned across activations.
+        ensure!(
+            self.enabled && permission != Permission::Language,
+            "temporary access unavailable"
+        );
+        self.check_optional(permission)?;
+        self.temporary.insert(permission);
+        Ok(())
+    }
+
+    pub fn revoke_temporary(&mut self, permission: Option<Permission>) -> Result<()> {
+        if let Some(p) = permission {
+            ensure!(
+                self.temporary.remove(&p),
+                "temporary permission not granted"
+            );
+        } else {
+            ensure!(self.has_temporary(), "no temporary permissions");
+            self.temporary.clear();
+        }
+        Ok(())
+    }
+
+    fn check_optional(&self, permission: Permission) -> Result<()> {
         ensure!(
             self.package.optional_permissions.contains(&permission),
             "not an optional permission"
         );
         ensure!(!self.has(permission), "permission already granted");
-        self.set(permission, true);
         Ok(())
     }
 
@@ -508,6 +554,10 @@ impl Inventory {
         self.packages.iter().find(|i| i.package.id == id)
     }
 
+    pub fn has_temporary(&self) -> bool {
+        self.packages.iter().any(Installed::has_temporary)
+    }
+
     // Disable the active reverse dependency closure in the same publication.
     // Reauthorizing the root never implicitly enables any other package.
     pub fn revoke(&mut self, id: &str, permission: Option<Permission>) -> Result<()> {
@@ -550,6 +600,7 @@ impl Inventory {
             .find(|i| i.package.id == id)
             .context("package not installed")?;
         owner.enabled = false;
+        owner.temporary.clear();
         let mut disabled = BTreeSet::from([id.to_owned()]);
         loop {
             let count = disabled.len();
@@ -558,6 +609,7 @@ impl Inventory {
                     && item.package.requires.iter().any(|dep| disabled.contains(&dep.id))
                 {
                     item.enabled = false;
+                    item.temporary.clear();
                     disabled.insert(item.package.id.clone());
                 }
             }

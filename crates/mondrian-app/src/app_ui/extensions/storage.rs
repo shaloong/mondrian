@@ -202,6 +202,10 @@ pub(super) fn prepare_with_grants(
     change: Change,
     flags: &[Permission],
 ) -> Result<Snapshot> {
+    ensure!(
+        !current.has_temporary(),
+        "cannot prepare saved changes from runtime grants"
+    );
     let mut inventory = current.clone();
     let selecting = matches!(change, Change::ClipActions(_));
     let explicit = if flags.is_empty() {
@@ -313,6 +317,10 @@ fn encoded(inventory: &Inventory) -> Result<Vec<u8>> {
 }
 
 pub(super) fn publish(path: &Path, current: &Inventory, next: &Snapshot) -> Result<()> {
+    ensure!(
+        !current.has_temporary() && !next.inventory.has_temporary() && next.faults.is_empty(),
+        "cannot publish a runtime projection"
+    );
     let bytes = encoded(&next.inventory)?;
     let _lock = lock_inventory(path)?;
     ensure!(
@@ -321,6 +329,18 @@ pub(super) fn publish(path: &Path, current: &Inventory, next: &Snapshot) -> Resu
     );
     mondrian_storage::write_durable_file_atomically(path, &bytes)?;
     Ok(())
+}
+
+// Retain the same lock used by publishers through the UI-thread activation.
+// A delayed monitor wake cannot authorize a decision on replaced bytes.
+pub(super) fn guard_source(path: &Path, expected: Source) -> Result<fs::File> {
+    let lock = lock_inventory(path)?;
+    ensure!(
+        matches!(expected, Source::File(_))
+            && Source::of(inventory_bytes(path)?.as_deref()) == expected,
+        "inventory changed; reopen the extension manager"
+    );
+    Ok(lock)
 }
 
 fn lock_inventory(path: &Path) -> Result<fs::File> {

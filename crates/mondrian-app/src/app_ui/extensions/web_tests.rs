@@ -1184,23 +1184,7 @@ fn browser_to_dock_optional_access_gates_reads_and_actions_independently() {
     web["css"]=json!("body{margin:0}output,button{display:block;width:100%;height:32px;overflow:hidden}output{font-size:0;background:black}output:empty{background:lime}");
     install(&path, &p.to_string(), &["--allow-edit"]).unwrap();
     let panel = PanelKind::Extension(super::super::dock::panel_id("studio.web-shots", "shots"));
-    for (i, (change, read, import)) in [
-        (None, false, false),
-        (Some(("grant", "metadata")), false, true),
-        (Some(("grant", "selection")), true, true),
-        (Some(("revoke", "selection")), false, true),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        if let Some((op, permission)) = change {
-            cli::manage(
-                &path,
-                &[op.into(), "studio.web-shots".into(), permission.into()],
-            )
-            .unwrap();
-        }
-        activate(snapshot(&path));
+    let verify = |i: usize, read: bool, import: bool| {
         let (state, _) = two_clips();
         let mut host = AppUiHost::new_with_preferences_path(
             state,
@@ -1234,6 +1218,33 @@ fn browser_to_dock_optional_access_gates_reads_and_actions_independently() {
             );
         }
         assert!(panels.shutdown());
+    };
+    for (i, (change, read, import)) in [
+        (None, false, false),
+        (Some(("grant", "metadata")), false, true),
+        (Some(("grant", "selection")), true, true),
+        (Some(("revoke", "selection")), false, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if let Some((op, permission)) = change {
+            cli::manage(
+                &path,
+                &[op.into(), "studio.web-shots".into(), permission.into()],
+            )
+            .unwrap();
+        }
+        activate(snapshot(&path));
+        verify(i, read, import);
+    }
+    // Exercise temporary selection over the saved metadata grant. The DOM
+    // and the native accessibility controls must retire together.
+    let saved = std::fs::read(&path).unwrap();
+    for (index, allow) in [true, false].into_iter().enumerate() {
+        crate::app_ui::extensions::manager::tests::temporary_selection(&path, allow);
+        verify(index + 4, allow, true);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
     }
     ACTIVE.with(|slot| slot.take());
 }

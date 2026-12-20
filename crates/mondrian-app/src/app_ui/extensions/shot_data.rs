@@ -1,6 +1,6 @@
 //! Host-owned interchange. Only the declared settings cross the boundary.
 //! A file import may feed a module, a clipboard paste can only open a review.
-use super::super::{plan::Output, save::SaveRequest, Request as HostRequest};
+use super::super::{manifest::Permission, plan::Output, save::SaveRequest, Request as HostRequest};
 use super::{AppState, Invocation, Request, Setting, Visual};
 use crate::app_ui::{extensions::Preview, localization::AppUiLocale};
 use anyhow::{ensure, Context, Result};
@@ -30,10 +30,10 @@ pub(in crate::app_ui::extensions) fn export_settings(
         .and_then(|plan| plan.output.as_ref())
         .context("missing shot output")?;
     ensure!(
-        item.allow_selection
+        item.has(Permission::Selection)
             && match output {
-                Output::Clipboard(_) => item.allow_copy,
-                Output::File(_) => item.allow_save,
+                Output::Clipboard(_) => item.has(Permission::Copy),
+                Output::File(_) => item.has(Permission::Save),
             },
         "shot output denied"
     );

@@ -103,6 +103,15 @@ impl Snapshot {
         })
     }
 
+    // Rebuild all projections from one effective permission set. Preserve
+    // disk identity, never the invocation token of a previous activation.
+    fn reproject(&self, inventory: Inventory) -> Result<Self> {
+        let mut next = Self::compile(inventory)?;
+        next.source = self.source;
+        next.faults = self.faults.clone();
+        Ok(next)
+    }
+
     fn label(&self, locale: AppUiLocale, key: &str, default: &str) -> String {
         self.labels
             .get(locale.language_tag())

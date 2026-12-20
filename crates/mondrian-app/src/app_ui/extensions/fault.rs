@@ -63,9 +63,7 @@ pub(super) fn suspend(call: &super::Invocation, request: Uuid, code: Code) -> Re
     };
     let mut inventory = active.inventory.clone();
     inventory.suspend(owner)?;
-    let mut next = Snapshot::compile(inventory)?;
-    next.source = active.source;
-    next.faults = active.faults.clone();
+    let mut next = active.reproject(inventory)?;
     next.faults.insert(owner.to_owned(), report.clone());
     activate(next);
     Ok(report)

@@ -1,6 +1,10 @@
 //! Guest data ends at Selection and Proposal. Only the host owns object IDs,
 //! parameter addresses, grants and the single-use request binding.
-use super::{manifest::Abi, query::Query, AppState, Invocation, Snapshot};
+use super::{
+    manifest::{Abi, Permission},
+    query::Query,
+    AppState, Invocation, Snapshot,
+};
 use mondrian_extension_runtime::Layout;
 #[path = "batch.rs"]
 mod batch;
@@ -255,24 +259,24 @@ fn authorized<'a>(snapshot: &'a Snapshot, call: &Invocation) -> Result<&'a [Writ
     let plan = snapshot.plans.get(&call.key).context("unknown command")?;
     let writes = &plan.writes;
     ensure!(
-        item.allow_edit && !writes.is_empty(),
+        item.has(Permission::Edit) && !writes.is_empty(),
         "extension edit denied"
     );
     ensure!(
-        item.allow_selection
+        item.has(Permission::Selection)
             || !writes.iter().any(|w| matches!(w, Write::Adjust(_) | Write::Compute(_))),
         "selection access denied"
     );
     ensure!(
-        item.allow_metadata || !writes.iter().any(|w| matches!(w, Write::Import(_))),
+        item.has(Permission::Metadata) || !writes.iter().any(|w| matches!(w, Write::Import(_))),
         "metadata access denied"
     );
     ensure!(
-        item.allow_paste || !writes.iter().any(|w| matches!(w, Write::Paste(_))),
+        item.has(Permission::Paste) || !writes.iter().any(|w| matches!(w, Write::Paste(_))),
         "pasting shot settings denied"
     );
     ensure!(
-        item.allow_compute || plan.module.is_none(),
+        item.has(Permission::Compute) || plan.module.is_none(),
         "module execution denied"
     );
     Ok(writes)
@@ -441,7 +445,7 @@ pub(super) fn title_replacement(
     let snapshot = call.check(state, None)?;
     let (owner, _) = call.key.split_once('#').context("invalid extension")?;
     ensure!(
-        snapshot.active_package(owner).is_some_and(|p| p.allow_edit),
+        snapshot.active_package(owner).is_some_and(|p| p.has(Permission::Edit)),
         "extension edit denied"
     );
     ensure!(valid_title_input(text), "invalid title text");

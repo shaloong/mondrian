@@ -9,7 +9,11 @@ use super::{
     Action, AppUiLocale, LanguageUpdate, Localizer, Snapshot, Uuid, NAMESPACE,
 };
 use crate::app::ui_actions::app_shell_close_modal_action;
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
+
+#[path = "manager_access.rs"]
+mod access;
+use access::Temporary;
 use mondrian_platform::{FileDialogOutcome, FileFilter, PlatformService};
 use mondrian_ui_widgets::{Button, FlexChild, FlexContainer, Label, TextInput};
 use serde::{Deserialize, Serialize};
@@ -24,6 +28,7 @@ enum Intent {
     CopyFault(String),
     Pick,
     Permissions(String),
+    Temporary(Temporary),
     Grant(Permission),
     Revoke(Option<Permission>),
     Enable(String, bool),
@@ -52,6 +57,7 @@ struct Review {
 
 enum ReviewKind {
     Package,
+    Temporary(Temporary, Uuid),
     Grant(Permission),
     Revoke,
     ClipActions,
@@ -96,8 +102,16 @@ impl Manager {
     }
     fn from_path(path: PathBuf, locale: AppUiLocale) -> Result<Self> {
         let (inventory, recovery) = read_inventory(&path)?;
-        let restart =
-            super::fault::apply_configured(inventory.clone())? == LanguageUpdate::RestartRequired;
+        // Reopening an unchanged manager is not a reload. Keep the runtime
+        // grants and faults, but never use them as the base for a saved change.
+        let activation = if let Some(active) =
+            super::current().filter(|s| s.source == inventory.source && s.inventory.has_temporary())
+        {
+            activate(active.reproject(active.inventory.clone())?)
+        } else {
+            super::fault::apply_configured(inventory.clone())?
+        };
+        let restart = activation == LanguageUpdate::RestartRequired;
         let mut manager = Self {
             view: super::review::ReviewSurface::new(),
             labels: super::review::labels(locale)?,
@@ -122,6 +136,9 @@ impl Manager {
         };
         let inspect = change.needs_admission();
         let next = storage::prepare(&self.inventory.inventory, change)?;
+        self.stage(id, next, kind, inspect)
+    }
+    fn stage(&mut self, id: String, next: Snapshot, kind: ReviewKind, inspect: bool) -> Result<()> {
         let modules = if inspect {
             let item =
                 next.inventory.find(&id).ok_or_else(|| anyhow::anyhow!("missing candidate"))?;
@@ -191,11 +208,27 @@ impl Manager {
             (Page::Review(review), Intent::Confirm) => {
                 // Consume consent even if publication loses a race with another editor.
                 let next = review.next.clone();
+                let temporary = match review.kind {
+                    ReviewKind::Temporary(_, token) => Some(token),
+                    _ => None,
+                };
                 self.page = Page::Browse;
+                if let Some(token) = temporary {
+                    ensure!(
+                        super::current().is_some_and(|active| active.token == token),
+                        "expired permission review"
+                    );
+                    let _guard = storage::guard_source(&self.path, next.source)?;
+                    self.restart = activate(next) == LanguageUpdate::RestartRequired;
+                    return Ok(());
+                }
                 storage::publish(&self.path, &self.inventory.inventory, &next)?;
                 self.inventory = next;
                 self.restart = super::fault::apply_configured(self.inventory.clone())?
                     == LanguageUpdate::RestartRequired;
+            }
+            (Page::Permissions(id), Intent::Temporary(change)) => {
+                self.review_temporary(id.clone(), change)?
             }
             (Page::Permissions(id), Intent::Grant(permission)) => {
                 self.review(Change::Grant(id.clone(), permission))?
@@ -279,6 +312,8 @@ impl Manager {
         if !self.diagnostic.is_empty() {
             header.push(label(self.diagnostic.clone()));
         }
+        let active = super::current().filter(|a| a.source == self.inventory.source);
+        let effective = active.as_ref().unwrap_or(&self.inventory);
         let mut items = Vec::new();
         let footer;
         if self.busy() {
@@ -300,30 +335,7 @@ impl Manager {
             ]);
         } else if let Page::Permissions(id) = &self.page {
             items.push(label(id.clone()));
-            if let Some(item) = self.inventory.inventory.find(id) {
-                let mut any_granted = false;
-                for permission in item.package.permissions() {
-                    items.push(label(text(&format!(
-                        "extension-grant-{}",
-                        permission.name()
-                    ))));
-                    let optional = item.package.optional_permissions.contains(&permission);
-                    if optional {
-                        items.push(label(text("extension-optional")));
-                    }
-                    if item.has(permission) {
-                        any_granted = true;
-                        items.push(button("extension-revoke", Intent::Revoke(Some(permission))));
-                    } else if optional {
-                        items.push(button("extension-grant", Intent::Grant(permission)));
-                    } else {
-                        items.push(label(text("extension-revoked")));
-                    }
-                }
-                if any_granted {
-                    items.push(button("extension-revoke-all", Intent::Revoke(None)));
-                }
-            }
+            self.permission_controls(id, active.as_deref(), &mut items);
             footer = button("extension-done", Intent::Cancel);
         } else if let Page::Review(review) = &self.page {
             let id = &review.id;
@@ -344,40 +356,19 @@ impl Manager {
                 items.push(label(text("extension-clip-actions")));
                 items.push(label(format!("{before} → {after}")));
             }
+            if effective.inventory.has_temporary()
+                && !matches!(review.kind, ReviewKind::Temporary(..))
+            {
+                items.push(label(text("extension-temporary-end")));
+            }
             if matches!(review.kind, ReviewKind::ClipActions) {
                 if let Some(owner) = review.next.active_package(id) {
                     for key in &owner.package.clip_actions {
                         items.push(label(format!("{id}#{key}")));
                     }
                 }
-            } else if let ReviewKind::Grant(permission) = review.kind {
-                items.push(label(text("extension-grant-confirm")));
-                items.push(label(text(&format!(
-                    "extension-grant-{}",
-                    permission.name()
-                ))));
-                if let Some(item) = review.next.inventory.find(id) {
-                    items.push(label(self.details(item)));
-                }
-            } else if matches!(review.kind, ReviewKind::Revoke) {
-                items.push(label(text("extension-revoke-confirm")));
-                if let (Some(before), Some(after)) = (
-                    self.inventory.inventory.find(id),
-                    review.next.inventory.find(id),
-                ) {
-                    for permission in Permission::ALL {
-                        if before.has(permission) && !after.has(permission) {
-                            items.push(label(text(&format!("extension-{}", permission.name()))));
-                        }
-                    }
-                }
-                for item in review.next.inventory.disabled_since(&self.inventory.inventory) {
-                    items.push(label(format!(
-                        "{} · {}",
-                        item.package.id,
-                        text("extension-off")
-                    )));
-                }
+            } else if !matches!(review.kind, ReviewKind::Package) {
+                self.permission_review(review, effective, &mut items);
             } else if let Some(item) = review.next.inventory.find(id) {
                 if let Some(before) = self.inventory.inventory.find(id)
                     && before.package.revision > item.package.revision
@@ -420,24 +411,6 @@ impl Manager {
             } else {
                 items.push(label(text("extension-remove-confirm")));
             }
-            if matches!(review.kind, ReviewKind::Grant(_) | ReviewKind::Revoke)
-                && let Some(item) = review.next.inventory.find(id)
-            {
-                for c in &item.package.commands {
-                    let key = format!("{id}#{}", c.id);
-                    let available = review.next.plans.contains_key(&key);
-                    if available != self.inventory.plans.contains_key(&key) {
-                        items.push(label(format!(
-                            "{} · {key}",
-                            text(if available {
-                                "extension-on"
-                            } else {
-                                "extension-off"
-                            })
-                        )));
-                    }
-                }
-            }
             footer = row(vec![
                 button("pending-close-cancel", Intent::Cancel),
                 button("extension-apply", Intent::Confirm),
@@ -451,7 +424,6 @@ impl Manager {
                 button("extension-pick", Intent::Pick),
                 button("menu-reload-extensions", Intent::Refresh),
             ]));
-            let active = super::current();
             for item in &self.inventory.inventory.packages {
                 let p = &item.package;
                 if !p.id.contains(&self.query)
@@ -465,6 +437,9 @@ impl Manager {
                     continue;
                 }
                 items.push(label(p.id.clone()));
+                if effective.active_package(&p.id).is_some_and(Installed::has_temporary) {
+                    items.push(label(text("extension-temporary-active")));
+                }
                 items.push(FlexChild::fixed(Box::new(
                     Label::new(self.details(item)).muted(),
                 )));
@@ -547,4 +522,4 @@ impl Manager {
 
 #[cfg(test)]
 #[path = "manager_tests.rs"]
-mod tests;
+pub(super) mod tests;
