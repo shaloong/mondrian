@@ -58,8 +58,11 @@ and validates all rows before exposing any scalar to a guest. The window owns a 
 and reaps the process on teardown. A cancelled file read can outlive its window,
 with no runtime handle or delivery path. Its thread retains one of four process-wide
 read permits shared with package reads until the OS operation returns. The host revalidates the request and displays
-a one-shot change review before admitting the transaction. The interpreter's
-limits do not provide OS containment. A current request's worker rejection,
+a one-shot change review before admitting the transaction. Only the disposable worker installs
+a [bounded Rust heap](../../crates/mondrian-extension-runtime/src/heap.rs).
+It charges live allocation sizes including compilation and overlapping resize buffers.
+Exhaustion exits with the rejection status. The parent discards any output.
+This does not bound stack, allocator overhead or OS allocations and provides no OS containment. A current request's worker rejection,
 invalid reply, timeout or abnormal exit retires the package and dependants in
 the active snapshot. This preserves disk grants, invalidates outstanding requests
 and restores the built-in action. Reload or replacement never replays work.

@@ -231,7 +231,7 @@ mondrian --extension install docs/extensions/examples/wasm-scale.json --allow-se
 用 `--allow-metadata` 取代此步骤的 `--allow-selection`。其他读取选择的命令或布局仍需单独授权。
 一次命令只能有一个变换，不能混合其他属性写入。按片段逐行调用导出的
 `transform(i32, f32) -> f32`，下标从每行第一个标量的 0 起算。模块不得导入服务。
-缺少 Worker、超时或结果无效时整批失败。[运行限制](implementation-plan.md#e2执行容器与权限技术验证)不构成操作系统沙箱。
+缺少 Worker、超时、内存超限或结果无效时整批失败。[运行限制](implementation-plan.md#e2执行容器与权限技术验证)不构成操作系统沙箱。
 
 模块执行被拒绝、返回非法帧、超时或进程异常退出时，工作台会暂停当前包和依赖它的扩展，
 并回退到内置检查器操作。安装清单和授权不变。可在扩展管理器复制诊断，修复后重载扩展

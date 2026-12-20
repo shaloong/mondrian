@@ -54,7 +54,8 @@ Windows 另实测空项目、管理器与停靠入口。其他平台的桌面操
 非零状态拒绝整批。宿主保留目标和权限，模块无导入、启动函数或 WASI。
 可有一张声明上限不超过 256 项的引用表，以接纳 Rust 链接器生成的函数表。
 模块上限 16 KiB、1 页线性内存、100000 燃料，宿主监督取消与 3 秒等待期限。
-这不限制编译器的全部资源消耗，也不提供 OS 沙箱。客户端是阻塞接口，只可在后台运行。
+[Worker 的 Rust 堆](../../crates/mondrian-extension-runtime/src/heap.rs)从启动到退出限 8 MiB，覆盖模块校验、编译和执行。
+超限按模块拒绝处理。栈、分配器开销和直接系统分配不计入，不能作为 RSS 限制或 OS 沙箱。客户端是阻塞接口，只可在后台运行。
 [计算命令](examples/wasm-scale.json)须独立授予计算、输入来源与编辑权限。窗口持有后台任务，关闭时取消，
 回到 UI 线程后复核请求身份并强制显示差异。只从编辑器同目录启动 Worker。
 
@@ -66,8 +67,7 @@ Windows、Ubuntu、macOS 通过当前 Worker、扩展和工作台定向回归。
 
 ```sh
 cargo build --locked -p mondrian-app -p mondrian-extension-runtime
-cargo test --locked -p mondrian-extension-runtime --test worker
-cargo test --locked -p mondrian-extension-runtime --lib worker_termination -- --ignored
+cargo test --locked -p mondrian-extension-runtime -- --include-ignored
 cargo test --locked -p mondrian-app --test plugin_worker_contract
 cargo test --locked -p mondrian-app --lib app_ui::extensions::tests::authoring:: -- --ignored --skip browser_to_dock
 ```
@@ -76,10 +76,10 @@ cargo test --locked -p mondrian-app --lib app_ui::extensions::tests::authoring::
 Windows、Ubuntu 的临时部署检查早于 MXW2。
 macOS 26.5.1 arm64 用项目 FFmpeg 8.1.2 通过 MXW3 应用打包、签名与运行时检查。Homebrew 版缺少必需的 libaom-av1 编码器。
 未验证发布归档、安装器或公证。用 `python scripts/probe_extension_wasm.py --worker <绝对路径>`
-测量固定示例的新进程往返，每档 21 次并逐次校验输出。2 / 32 行中位数分别为
-Windows 16.54 / 16.81、Ubuntu 0.79 / 0.79、macOS 1.62 / 1.59 ms。
-前一版协议同法用 [Rust 批量示例](examples/rust-match/match.rs)匹配第 1 行缩放（输入从 1 递增，每行两轴相同），
-中位数分别为 Windows 19.73 / 22.91、Ubuntu 0.92 / 0.96、macOS 1.63 / 1.59 ms。
+测量固定示例的新进程往返。交替启动基线与限额版，各预热 1 次后每档 21 次，逐次校验输出。
+限额版 2 / 32 行中位数（ms）为 Windows 18.04 / 17.82、Ubuntu 0.81 / 0.82、macOS 1.88 / 1.53。
+对应 32 行基线为 17.62、0.80、1.54。三端各通过运行时 8 项和 SDK 4 项，含堆压力拒绝与独立新进程恢复。
+临时记录分配请求峰值并核对原版输出，32 行 [Rust 缩放匹配](examples/rust-match/match.rs) 三端均低于 108 KiB，仅代表此样例。
 Windows 使用未优化 validation 构建，不作平台间速度比较。
 包含进程启动和管道，不含工作台调度。该模式用于交互批处理，不能据此推断实时处理性能。
 
