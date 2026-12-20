@@ -99,10 +99,11 @@ Windows 使用未优化 validation 构建，不作平台间速度比较。
 三端 CLI 验证独立授权和撤销，工作台替代选择器后连跑三轮实写读回，覆盖多选顺序、取消、对话框期间重载、
 过期请求、重名保护和退出拦截。另跑存储层并发创建和目录同步失败回归。确认后写盘不随项目撤销，若卷无响应可能推迟正常退出。未实测原生对话框和失联存储，通用文件及在线服务授权仍待实现。
 [复制](examples/copy-shots.json)需要选择和复制授权，[粘贴](examples/paste-shots.json)需要编辑和粘贴授权。
-三端工作台用替代剪贴板验证跨项目顺序、取消、预览快照、单次撤销、过期授权和输入校验。CLI 验证独立撤权和复制、粘贴权限在升级与回退时不会互相继承。
+三端工作台用替代剪贴板验证跨项目顺序、预览快照、单次撤销和输入校验。
+[阻塞读取回归](../../crates/mondrian-app/src/app_ui/extensions/metadata_tests.rs)验证后台线程、取消、撤权、重入和退出保护。CLI 验证独立撤权和复制、粘贴权限在升级与回退时不会互相继承。
 Ubuntu 私有 Xvfb 下真实系统剪贴板三轮通过跨项目复制与粘贴，另有 xclip 跨进程取值验证。
 仅在独立桌面设置 `MONDRIAN_TEST_ISOLATED_CLIPBOARD=1`，运行忽略用例 `isolated_system_clipboard_transfers_shot_settings_between_projects` 会覆盖剪贴板。
-Windows、macOS 系统剪贴板和原生 Wayland 未实测。平台取文本仍为同步调用，16 KiB 仅限制宿主解码。
+Windows、macOS 系统剪贴板和原生 Wayland 未实测。扩展粘贴异步读取，16 KiB 仅限制宿主解码。复制仍同步。
 
 在承诺 SDK 兼容面之前，对真实 Web 环境和 Rust 候选容器做最小验证。使用同一组文件、
 网络、子进程/伴随应用和跨扩展访问场景，分别证明已有授权可执行、拒绝/越界无法绕过。

@@ -283,12 +283,13 @@ The window observes completion before normal quit. Storage uses create-new publi
 and distinguishes failure before publication from unconfirmed durability or outcome.
 Project Undo and later revocation do not roll back a file. The picker is trusted. This is not a general directory grant or a guarantee against a competing process replacing ancestors.
 
-The independent `paste` grant requires `edit`. The [host](../../crates/mondrian-app/src/app_ui/extensions/shot_data.rs)
-rechecks the invocation around the platform read. Only a complete API 1 shot
-document matching the declared fields and current selection can reach preview.
-The clipboard is never a Wasm input. No clipboard text or decoder excerpts
-are included in diagnostics. The 16 KiB parser limit applies after the synchronous
-platform text transfer, which has no independent time or allocation budget.
+The independent `paste` grant requires `edit`. The [input job](../../crates/mondrian-app/src/app_ui/extensions/compute.rs)
+revalidates before dispatch and before preview. One process-wide permit covers
+the background OS read and parsing. Cancellation retires delivery immediately.
+The permit stays with a blocked reader, preventing another extension paste and
+normal app exit until it returns. OS transfer has no independent time or allocation
+budget. The 16 KiB parser accepts only API 1 data matching the declared fields
+and selection. Clipboard data cannot feed Wasm or appear in diagnostics.
 
 The host brokers external filesystem reads/writes, network access, credentials,
 device/clipboard/screen access, launching or connecting to local programs, and
