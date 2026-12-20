@@ -334,7 +334,8 @@ mondrian --extension install docs/extensions/examples/save-shots.json --allow-se
 ```
 
 在编辑菜单运行[复制示例](examples/copy-shots.json)，将选中视频片段的缩放和不透明度复制为 JSON。
-复制会覆盖系统剪贴板，项目撤销无法恢复原剪贴板内容。
+后台写入完成后再粘贴。复制会覆盖系统剪贴板，已发出的写入无法通过撤权或项目撤销收回。
+读写冲突时会立即报错。正常退出须等待操作结束。
 `{"copy_settings":["scale","opacity"]}` 展开后必须是唯一操作。按声明顺序采样，字段不能重复；
 多选需声明 `multiple: true`，最多共 32 个属性值。可以读取锁定轨道。此权限不允许读取剪贴板或写入任意文本。
 
@@ -347,7 +348,7 @@ mondrian --extension install docs/extensions/examples/save-shots.json --allow-se
 切到目标项目，按对应顺序选中同样数量的可编辑视频片段，运行「编辑 → studio.paste-shots → 预览粘贴的镜头设置…」。
 [粘贴示例](examples/paste-shots.json)使用 `{"paste_settings":["scale","opacity"]}`，展开后也必须是唯一操作。
 宿主只接受下述镜头数据格式，不把剪贴板文本交给扩展，也不支持用作 Wasm 输入。
-粘贴在后台读取。取消后结果作废，系统读取返回前，不能再次发起扩展粘贴或正常退出。
+粘贴在后台读取。取消后结果作废，系统读取返回前，不能再次发起扩展复制、粘贴或正常退出。
 粘贴始终先预览，即使命令省略 `preview`。预览后更换剪贴板不会改变待确认的值。确认后可一次撤销。
 粘贴使用独立的 `paste` 和 `edit` 授权，文件导入使用 `metadata` 和 `edit`。
 

@@ -295,9 +295,11 @@ are distinct from the existing execution resource grants and domain validators.
 
 The `copy` grant authorizes only host-serialized shot settings. It also requires
 selection access and a current ordered clip binding. Clipboard export cannot
-run as part of an edit or accept guest strings. Clipboard ownership remains
-with the desktop adapter. On Linux the writing thread retains the selection
-owner until replacement or thread exit.
+run as part of an edit or accept guest strings. The desktop [adapter](../../crates/mondrian-platform/src/clipboard.rs)
+reserves access before worker dispatch. Concurrent desktop operations fail fast.
+On Linux the desktop thread retains a selection handle after the writer exits.
+An issued copy publishes an immutable snapshot even after reload or Undo.
+Normal quit waits for the result. A stalled OS call can delay quit.
 
 The independent `save` grant also requires `selection`. A settings file shares
 the clipboard schema. A [shot list](../extensions/README.md#导出镜头清单)
@@ -315,7 +317,7 @@ Project Undo and later revocation do not roll back a file. The picker is trusted
 The independent `paste` grant requires `edit`. The [input job](../../crates/mondrian-app/src/app_ui/extensions/compute.rs)
 revalidates before dispatch and before preview. One process-wide permit covers
 the background OS read and parsing. Cancellation retires delivery immediately.
-The permit stays with a blocked reader, preventing another extension paste and
+The permit stays with a blocked reader, preventing another extension copy or paste and
 normal app exit until it returns. OS transfer has no independent time or allocation
 budget. The 16 KiB parser accepts only API 1 data matching the declared fields
 and selection. Clipboard data cannot feed Wasm or appear in diagnostics.
