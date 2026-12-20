@@ -18,7 +18,9 @@ Rollback requires current dependency checks and fresh consent.
 
 An immutable [artifact](../../crates/mondrian-app/src/app_ui/extensions/artifact.rs)
 pairs a parsed package with its optional signed envelope. Both installed revisions
-are verified on read. Projections share the pair. The CLI requires a matching
+are verified on initial read and after a change. Reopening an identical inventory can
+reuse the immutable pairs only when the saved bytes match and no temporary grants
+or suspensions apply. It still recompiles the snapshot and invalidates old requests. The CLI requires a matching
 publisher pin for signed installs. The manager shows the full key before consent.
 Upgrades and rollback preserve that identity. Dependencies can pin it too.
 The user-owned inventory remains the local trust boundary for grants and key
