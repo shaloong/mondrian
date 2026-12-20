@@ -491,7 +491,17 @@ fn browser_to_dock_keeps_the_last_device_pixel_at_odd_extents() {
     let _guard = crate::app_ui::test_utils::theme_test_guard();
     let mut supervisors = Supervisors::default();
     let worker = supervisors.start().unwrap().unwrap();
-    let size = [601, 271];
+    // Keep one document alive through repeated surface replacement. The
+    // final pixel moves on every resize, so an old or padded frame fails.
+    for size in [[601, 271], [903, 407]].into_iter().cycle().take(64) {
+        check_device_edge(&worker, size);
+    }
+    drop(worker);
+    assert!(supervisors.drain());
+}
+
+#[cfg(test)]
+fn check_device_edge(worker: &Worker, size: [u32; 2]) {
     worker
         .submit(Request::Render {
             size,
@@ -501,10 +511,7 @@ fn browser_to_dock_keeps_the_last_device_pixel_at_odd_extents() {
             style: source::style(&mondrian_ui_theme::current_theme(), 1.0),
         })
         .unwrap();
-    let reply = worker.replies.recv_timeout(Duration::from_secs(12));
-    drop(worker);
-    assert!(supervisors.drain());
-    let pixels = reply.unwrap().unwrap().data;
+    let pixels = worker.replies.recv_timeout(REQUEST_TIMEOUT).unwrap().unwrap().data;
     let row = size[0] as usize * 4;
     let end = pixels.len();
     assert_eq!(end, row * size[1] as usize);

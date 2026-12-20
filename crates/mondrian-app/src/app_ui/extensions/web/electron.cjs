@@ -69,6 +69,22 @@ async function main() {
     if (page.isLoadingMainFrame()) await once(page, "did-stop-loading");
     if (!committed || replaced) throw Error("panel document changed");
   }
+  async function snapshot(w, h) {
+    // During resize, copying the compositor surface can fail even after RAF.
+    // Wait for a fresh frame and recapture once, without replaying any input.
+    for (let attempt = 0; ; attempt++) {
+      await page.executeJavaScript("window.afterPaint()");
+      await checkDocument();
+      try {
+        const image = await page.capturePage(undefined, {stayHidden: true, stayAwake: true});
+        const {width, height} = image.getSize();
+        if (width === w && height === h) return image;
+        throw Error("unexpected bitmap extent");
+      } catch (error) {
+        if (attempt === 1) throw error;
+      }
+    }
+  }
   let bootstrapURL;
   page.session.webRequest.onBeforeRequest((info, cb) => {
     cb({cancel: info.resourceType !== "mainFrame" || info.url !== bootstrapURL});
@@ -92,11 +108,8 @@ async function main() {
       } else {
         await page.executeJavaScript("window.refresh(" + JSON.stringify(request.update) + ")");
       }
-      await page.executeJavaScript("window.afterPaint()");
+      const image = await snapshot(w, h);
       layout = Buffer.from(await page.executeJavaScript("JSON.stringify(window.panelButtons())"));
-      const image = await page.capturePage(undefined, {stayHidden: true, stayAwake: true});
-      const {width, height} = image.getSize();
-      if (width !== w || height !== h) throw Error("unexpected bitmap extent");
       bytes = image.toBitmap();
     } else {
       const command = await page.executeJavaScript("window.activate(" + JSON.stringify(request.click) + ")");
