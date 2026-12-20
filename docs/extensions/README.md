@@ -120,8 +120,12 @@ mondrian --extension install docs/extensions/examples/web-shots.json --allow-sel
   可带 `class`。用 `<button data-command="本地命令名"></button>` 获取本地化标题和可用状态。
   `<output data-selection></output>` 显示 `web.reads` 声明的字段，最多 32 段。面板不接收项目句柄或路径。
 - `web.css` 最多 8 KiB，可用 `--background`、`--foreground`、`--control`。按静态布局设计，
-  暂只接收左键点击，不支持外部资源、扩展脚本、滚动或文本输入。每窗口最多两个活跃浏览器，
+  不支持外部资源、扩展脚本、滚动或文本输入。每窗口最多两个活跃浏览器，
   每个面板的宽高受设备上限和 4096 像素限制，面积最多 4,194,304 像素。失败可关闭重开。
+
+按钮可左键点击，也可用 Tab / Shift+Tab 按 DOM 顺序移动焦点，按 Enter 或空格执行。
+按钮的本地化名称和可用状态来自宿主。为保证键盘可达，请保持按钮可见、可点击且不重叠。
+隐藏、完全透明或裁剪后中心被遮挡的按钮不会进入键盘导航，禁用项自动跳过。
 
 ## 停靠面板与批量写入
 
