@@ -743,3 +743,41 @@ fn browser_to_dock_command_search_keeps_ime_local_and_retires_hidden_buttons() {
     assert!(panels.shutdown());
     ACTIVE.with(|slot| slot.take());
 }
+
+#[test]
+fn invalid_web_fragments_cannot_replace_an_approved_panel() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let mut pkg: Value = serde_json::from_str(SOURCE_WEB).unwrap();
+    install(&path, &pkg.to_string(), FLAGS).unwrap();
+    let approved = std::fs::read(&path).unwrap();
+    pkg["revision"] = json!(pkg["revision"].as_u64().unwrap() + 1);
+    for html in [
+        "<img src='cover.png'/>",
+        "<button data-command='undeclared'/>",
+        "<button onclick='doSomething()' data-command='apply'/>",
+        "<button data-command='apply'><strong>label</strong></button>",
+        "<button/>",
+        "<output/>",
+        "<span xml:lang='en'/>",
+        "<main xmlns='urn:foreign'/>",
+        "<section><p></section>",
+        "<!DOCTYPE main><main/>",
+        "<div class='one' class='two'/>",
+        "<div>&unknown;</div>",
+        &"<br/>".repeat(257),
+        &format!("{}{}", "<div>".repeat(18), "</div>".repeat(18)),
+    ] {
+        pkg["windows"][0]["web"]["html"] = json!(html);
+        assert!(install(&path, &pkg.to_string(), FLAGS).is_err(), "{html}");
+        assert_eq!(std::fs::read(&path).unwrap(), approved);
+    }
+    // A literal piece of markup stays text. Keep both author limits inclusive.
+    let nested = format!("{}{}", "<div>".repeat(17), "</div>".repeat(17));
+    pkg["windows"][0]["web"]["html"] = json!(format!(
+        "{nested}{}&lt;img/&gt; &amp; 镜头<button data-command='apply'/>",
+        "<br/>".repeat(237)
+    ));
+    install(&path, &pkg.to_string(), FLAGS).unwrap();
+    assert_ne!(std::fs::read(&path).unwrap(), approved);
+}

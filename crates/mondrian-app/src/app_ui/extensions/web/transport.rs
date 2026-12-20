@@ -443,7 +443,7 @@ fn fixture() -> source::Input {
         locale: "en-US".into(),
         commands: vec![],
         selection: String::new(),
-        html: "<div class='edge'></div>".into(),
+        nodes: super::markup::Markup::try_from("<div class='edge'></div>".to_owned()).unwrap().nodes,
         css: "body{margin:0;min-height:100vh;background:red}.edge{position:fixed;bottom:0;right:0;width:1px;height:1px;background:lime}".into(),
     }
 }
@@ -461,7 +461,9 @@ fn updates_do_not_transmit_markup_or_interpret_selection_text() {
     assert!(next.get("document").is_none());
     let state: serde_json::Value = serde_json::from_str(next["update"].as_str().unwrap()).unwrap();
     assert_eq!(state["selection"], input.selection);
-    assert!(state.get("html").is_none() && state.get("css").is_none());
+    assert!(
+        state.get("html").is_none() && state.get("nodes").is_none() && state.get("css").is_none()
+    );
 }
 
 #[test]
@@ -477,7 +479,7 @@ fn browser_to_dock_refreshes_visual_state_and_clicks_without_navigation() {
     let size = [320, 160];
     for active in [true, false, true] {
         let input = source::Input {
-            html: "<button data-command='apply'></button><output data-selection></output>".into(),
+            nodes: super::markup::Markup::try_from("<button data-command='apply'/><output data-selection=''/>".to_owned()).unwrap().nodes,
             css: "body{margin:0}button,output{display:block;width:100%;height:80px;border:0;padding:0;opacity:1;background:black}button:enabled,output:empty{background:lime}".into(),
             locale: "en-US".into(),
             selection: if active { String::new() } else { "<b>测试</b>".into() },

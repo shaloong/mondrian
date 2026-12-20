@@ -5,13 +5,14 @@ use super::super::{
     query::{self, Query},
     AppState, Localizer,
 };
+use super::markup::{Markup, Node};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::app_ui::extensions) struct Web {
-    html: String,
+    html: Markup,
     #[serde(default)]
     css: String,
     #[serde(default)]
@@ -22,7 +23,7 @@ pub(in crate::app_ui::extensions) struct Web {
 
 #[derive(Debug, PartialEq)]
 pub(super) struct Input {
-    pub html: String,
+    pub nodes: std::sync::Arc<[Node]>,
     pub css: String,
     pub commands: Vec<Command>,
     pub selection: String,
@@ -80,11 +81,9 @@ fn check_style(css: &str) -> Result<()> {
 }
 
 impl Web {
-    pub fn validate(&self) -> Result<()> {
-        ensure!(
-            !self.html.trim().is_empty() && self.html.len() <= 16384 && self.css.len() <= 8192,
-            "invalid web document size"
-        );
+    pub fn validate(&self, buttons: &[String]) -> Result<()> {
+        ensure!(self.css.len() <= 8192, "invalid web document size");
+        self.html.check_commands(buttons)?;
         check_style(&self.css)?;
         ensure!(
             self.reads.iter().enumerate().all(|(i, f)| !self.reads[..i].contains(f)),
@@ -131,7 +130,7 @@ impl Web {
             activation,
             command_search: self.command_search,
             input: std::sync::Arc::new(Input {
-                html: self.html.clone(),
+                nodes: self.html.nodes.clone(),
                 css: self.css.clone(),
                 commands,
                 selection: rows.join("\n"),
@@ -156,7 +155,7 @@ impl Input {
             "locale": self.locale, "style": style, "visible": visible,
         });
         if first {
-            let data = serde_json::json!({"html":self.html,"css":self.css,"state":state})
+            let data = serde_json::json!({"nodes":&*self.nodes,"css":self.css,"state":state})
                 .to_string()
                 .replace('<', "\\u003c");
             serde_json::json!({"size":size,"document":document(&data)})

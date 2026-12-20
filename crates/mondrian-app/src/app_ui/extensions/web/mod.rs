@@ -1,5 +1,6 @@
 //! A window owns browser sessions. Dock widgets own only their latest
 //! presentation and input. Rebuilding the widget does not restart the engine.
+mod markup;
 mod scroll;
 mod search;
 mod source;
@@ -635,7 +636,7 @@ fn native_controls_leave_space_for_the_document_and_failure_message() {
             locale: loc.locale().language_tag().to_owned(),
             commands: vec![],
             selection: String::new(),
-            html: "<main></main>".into(),
+            nodes: markup::Markup::try_from("<main></main>".to_owned()).unwrap().nodes,
             css: String::new(),
         }),
     };

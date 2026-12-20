@@ -422,7 +422,7 @@ impl Package {
                     w.dock && w.layout.is_none(),
                     "Web requires a dedicated dock"
                 );
-                web.validate()?;
+                web.validate(&w.buttons)?;
                 ensure!(
                     w.buttons
                         .iter()
