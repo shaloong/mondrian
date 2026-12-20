@@ -730,7 +730,19 @@ fn reviewed_signer_and_manifest_survive_picker_replacement_but_not_inventory_rac
     };
     let id = review.id.clone();
     let item = review.next.inventory.find(&id).unwrap();
-    assert!(m.publisher_label(item).contains(&publisher));
+    assert!(m.publisher_label(item.package.publisher()).contains(&publisher));
+    let mut rows = Vec::new();
+    m.identity(&review.next, &id, &mut rows);
+    let identity = FlexContainer::column(rows);
+    let measure = |width| {
+        use mondrian_ui_core::types::{LayoutConstraint, Size};
+        identity.measure(LayoutConstraint {
+            min: Size::new(0., 0.),
+            max: Size::new(width, 1024.),
+        })
+    };
+    let wide = measure(2048.);
+    assert!(measure(wide.width * 0.5).height > wide.height);
     fs::write(&file, SHOT).unwrap();
     send_access(&mut m, Intent::Confirm);
     assert_eq!(

@@ -525,6 +525,24 @@ fn extension_inventory_binds_updates_rollback_and_dependencies_to_verified_publi
     run(&add_child, false);
     child["requires"][0]["publisher"] = json!(publisher);
     save(&child);
+    let inspect =
+        || -> Value { serde_json::from_str(&run(&["check", "package.json"], true)).unwrap() };
+    let pinned = inspect()["dependencies"].clone();
+    assert_eq!(
+        pinned,
+        json!([{"id": id, "minimum":access["revision"],
+        "revision":access["revision"], "pinned":true, "publisher":publisher,"enabled":true}])
+    );
+    child["requires"][0].as_object_mut().unwrap().remove("publisher");
+    save(&child);
+    let unpinned = inspect();
+    assert_eq!(unpinned["dependencies"][0]["pinned"], false);
+    assert_eq!(unpinned["dependencies"][0]["publisher"], publisher);
+    child["requires"][0]["publisher"] = json!(publisher);
+    save(&child);
     run(&add_child, true);
+    let installed: Value =
+        serde_json::from_str(&run(&["access", child["id"].as_str().unwrap()], true)).unwrap();
+    assert_eq!(installed["dependencies"], pinned);
     run(&["remove", &id], false);
 }

@@ -311,10 +311,40 @@ impl Manager {
     }
     // Always use the manager's built-in review locale, never a package
     // title or translation, for the source of an authorization request.
-    fn publisher_label(&self, item: &Installed) -> String {
-        match item.package.publisher() {
+    fn publisher_label(&self, publisher: Option<&str>) -> String {
+        match publisher {
             Some(key) => format!("{}  {key}", self.labels.text("extension-publisher-key")),
             None => self.labels.text("extension-unsigned"),
+        }
+    }
+
+    fn identity(&self, snapshot: &Snapshot, id: &str, items: &mut Vec<FlexChild>) {
+        let Some(item) = snapshot.inventory.find(id) else {
+            return;
+        };
+        items.push(review_line(self.publisher_label(item.package.publisher())));
+        for dep in snapshot.dependencies(id) {
+            let status = self.labels.text(if dep.enabled {
+                "extension-on"
+            } else {
+                "extension-off"
+            });
+            items.push(review_line(format!(
+                "{}  {} ≥ v{} · v{} · {status}",
+                self.labels.text("extension-dependency"),
+                dep.id,
+                dep.minimum,
+                dep.revision
+            )));
+            let binding = self.labels.text(if dep.pinned {
+                "extension-key-pinned"
+            } else {
+                "extension-key-unpinned"
+            });
+            items.push(review_line(format!(
+                "{binding} · {}",
+                self.publisher_label(dep.publisher)
+            )));
         }
     }
 
@@ -359,17 +389,13 @@ impl Manager {
             ]);
         } else if let Page::Permissions(id) = &self.page {
             items.push(label(id.clone()));
-            if let Some(item) = self.inventory.inventory.find(id) {
-                items.push(label(self.publisher_label(item)));
-            }
+            self.identity(&self.inventory, id, &mut items);
             self.permission_controls(id, active.as_deref(), &mut items);
             footer = button("extension-done", Intent::Cancel);
         } else if let Page::Review(review) = &self.page {
             let id = &review.id;
             items.push(label(id.clone()));
-            if let Some(item) = review.next.inventory.find(id) {
-                items.push(label(self.publisher_label(item)));
-            }
+            self.identity(&review.next, id, &mut items);
             let before = self
                 .inventory
                 .inventory
@@ -411,7 +437,7 @@ impl Manager {
                     )));
                 }
                 items.push(label(self.details(item)));
-                items.push(label(text("extension-trust")));
+                items.push(review_line(text("extension-trust")));
                 for permission in Permission::ALL {
                     if item.has(permission) {
                         items.push(label(text(&format!(
@@ -467,7 +493,7 @@ impl Manager {
                     continue;
                 }
                 items.push(label(p.id.clone()));
-                items.push(label(self.publisher_label(item)));
+                items.push(review_line(self.publisher_label(item.package.publisher())));
                 if effective.active_package(&p.id).is_some_and(Installed::has_temporary) {
                     items.push(label(text("extension-temporary-active")));
                 }
@@ -549,6 +575,11 @@ impl Manager {
         }
         fields.join(" · ")
     }
+}
+
+// Single-line labels clip the end of a key at narrow dialog widths.
+fn review_line(text: String) -> FlexChild {
+    FlexChild::fixed(Box::new(Label::new(text).wrapped()))
 }
 
 #[cfg(test)]

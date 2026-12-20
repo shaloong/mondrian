@@ -76,6 +76,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
         return Ok(serde_json::json!({
             "id": p.id,
             "publisher": p.publisher(),
+            "dependencies": snapshot.dependencies(&p.id),
             "revision": p.revision,
             "enabled": item.enabled,
             "permissions": p.permissions().collect::<Vec<_>>(),
@@ -143,6 +144,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
             let p = &next.inventory.find(&id).context("missing candidate")?.package;
             return Ok(serde_json::json!({
                 "api":p.api,"id":p.id,"revision":p.revision,"publisher":p.publisher(),
+                "dependencies": next.dependencies(&p.id),
                 "permissions":p.permissions().collect::<Vec<_>>(),
                 "optional_permissions":p.optional_permissions,
                 "clip_actions":p.clip_actions,

@@ -37,6 +37,41 @@ struct Dependency {
     publisher: Option<String>,
 }
 
+#[derive(Serialize)]
+pub(super) struct ResolvedDependency<'a> {
+    pub id: &'a str,
+    pub minimum: u32,
+    pub pinned: bool,
+    pub revision: u32,
+    pub publisher: Option<&'a str>,
+    pub enabled: bool,
+}
+
+impl super::Snapshot {
+    // Resolve only from the snapshot under review. The active projection
+    // may still have a different version or a suspended dependency.
+    pub(super) fn dependencies(&self, id: &str) -> Vec<ResolvedDependency<'_>> {
+        let Some(item) = self.inventory.find(id) else {
+            return Vec::new();
+        };
+        item.package
+            .requires
+            .iter()
+            .map(|d| {
+                let target = self.inventory.find(&d.id).expect("validated dependency");
+                ResolvedDependency {
+                    id: &d.id,
+                    minimum: d.minimum,
+                    pinned: d.publisher.is_some(),
+                    revision: target.package.revision,
+                    publisher: target.package.publisher(),
+                    enabled: target.enabled,
+                }
+            })
+            .collect()
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub(super) enum Step {
