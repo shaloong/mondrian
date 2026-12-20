@@ -2499,8 +2499,15 @@ impl AppUiAppRoot {
     /// Activate a dock panel or grouped tab in the default app UI layout.
     pub fn activate_panel(&mut self, panel: PanelKind) -> bool {
         let activated = activate_panel_in_widget(&mut self.dock, panel);
-        if activated && self.bounds.width > 0.0 && self.bounds.height > 0.0 {
-            self.layout(self.bounds);
+        if activated {
+            if self.bounds.width > 0.0 && self.bounds.height > 0.0 {
+                self.layout(self.bounds);
+            }
+            // Command and shortcut activation have no pointer-up event to capture
+            // the selected tab before the host persists workspace preferences.
+            if self.workspace_preset == WorkspacePreset::Custom {
+                self.sync_custom_workspace_layout_from_dock();
+            }
         }
         activated
     }
@@ -2525,7 +2532,6 @@ impl AppUiAppRoot {
                         .unwrap_or(*kind);
                     self.relocate_panel(panel, target, DockDropArea::Center);
                     self.activate_panel(panel);
-                    self.sync_custom_workspace_layout_from_dock();
                 }
             }
             return;

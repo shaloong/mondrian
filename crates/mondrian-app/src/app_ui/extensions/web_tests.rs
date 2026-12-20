@@ -781,3 +781,105 @@ fn invalid_web_fragments_cannot_replace_an_approved_panel() {
     install(&path, &pkg.to_string(), FLAGS).unwrap();
     assert_ne!(std::fs::read(&path).unwrap(), approved);
 }
+
+#[test]
+#[ignore = "requires the Web panel runtime and a graphical session"]
+fn browser_to_dock_restores_only_window_identity_across_processes() {
+    use crate::app_ui::preferences_store::load_app_ui_preferences_from;
+    const FIXTURE: &str = "MONDRIAN_TEST_DOCK_RESTART_DIR";
+    let panel = PanelKind::Extension(super::super::dock::panel_id("studio.web-shots", "shots"));
+    let Some(dir) = std::env::var_os(FIXTURE) else {
+        let dir = tempfile::tempdir().unwrap();
+        let inventory = dir.path().join("inventory");
+        install(&inventory, SOURCE_WEB, FLAGS).unwrap();
+        for stage in ["open", "disable", "enable"] {
+            if stage != "open" {
+                cli::manage(&inventory, &[stage.into(), "studio.web-shots".into()]).unwrap();
+            }
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "browser_to_dock_restores_only_window_identity_across_processes",
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env(FIXTURE, dir.path())
+                .env("MONDRIAN_TEST_DOCK_STAGE", stage)
+                .status()
+                .unwrap();
+            assert!(status.success(), "restart stage {stage}");
+            let prefs = load_app_ui_preferences_from(&dir.path().join("prefs"));
+            assert_eq!(
+                prefs.custom_workspace_layout.unwrap().contains_panel(panel),
+                stage != "enable"
+            );
+        }
+        return;
+    };
+
+    let _guard = theme_test_guard();
+    let dir = Path::new(&dir);
+    let stage = std::env::var("MONDRIAN_TEST_DOCK_STAGE").unwrap();
+    let prefs = dir.join("prefs");
+    let saved = load_app_ui_preferences_from(&prefs);
+    activate(snapshot(&dir.join("inventory")));
+    let (state, _) = two_clips();
+    let mut host = AppUiHost::new_with_preferences_path(state, saved, prefs);
+    let bounds = Rect::new(0., 0., 1280., 720.);
+    host.root_mut().layout(bounds);
+    let run = |host: &mut AppUiHost, action| {
+        let pending = PendingUiActions::default();
+        pending.push(action);
+        host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    };
+    if stage == "open" {
+        let open =
+            current()
+                .unwrap()
+                .action(&host.app_state(), "studio.web-shots#shots".into(), None);
+        run(&mut host, open);
+    }
+    assert!(host.root().is_panel_active(panel));
+    let mut panels = Panels::new(4096);
+    assert!(wait(&mut host, &mut panels, 1.).is_empty());
+    let previous = dir.join("previous-command");
+    if stage == "disable" {
+        assert!(panels.is_empty());
+    } else {
+        assert_eq!(panels.frames().count(), 1);
+        let fresh = activate_first(&mut host, panel).pop().unwrap();
+        let Action::Custom { payload, .. } = &fresh else {
+            panic!("missing panel envelope")
+        };
+        if stage == "open" {
+            std::fs::write(previous, serde_json::to_vec(payload).unwrap()).unwrap();
+        } else {
+            let mut stale = fresh.clone();
+            let Action::Custom { payload, .. } = &mut stale else {
+                unreachable!()
+            };
+            *payload = serde_json::from_slice(&std::fs::read(previous).unwrap()).unwrap();
+            let loc = Localizer::new(AppUiLocale::EnUs).unwrap();
+            let mut views = DockViews::project(&host.app_state(), &loc);
+            let mut resolve = |action| {
+                views.resolve(
+                    host.root().dock(),
+                    action,
+                    &host.app_state(),
+                    AppUiLocale::EnUs,
+                    None,
+                )
+            };
+            assert!(resolve(&stale).is_err());
+            assert!(matches!(
+                resolve(&fresh).unwrap(),
+                Some(Request::Preview(_))
+            ));
+            run(&mut host, Action::TogglePanel(panel));
+            assert!(wait(&mut host, &mut panels, 1.).is_empty());
+            assert!(panels.is_empty());
+        }
+    }
+    assert!(panels.shutdown());
+    ACTIVE.with(|slot| slot.take());
+}

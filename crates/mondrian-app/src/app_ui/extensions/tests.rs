@@ -430,6 +430,28 @@ fn docked_tool_follows_layout_reorder_reload_and_removal() {
     host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
     let layout = host.root().workspace_layout().unwrap();
     assert!(layout.is_panel_active(panel));
+    // No mouse release between these actions. Each change must survive a
+    // preferences reload even when the requested tab was already mounted.
+    let saved = || {
+        let prefs = crate::app_ui::preferences_store::load_app_ui_preferences_from(
+            &dir.path().join("prefs"),
+        );
+        assert_eq!(prefs.workspace_preset, WorkspacePreset::Custom);
+        prefs.custom_workspace_layout.unwrap()
+    };
+    assert!(saved().is_panel_active(panel));
+    let neighbor = if layout.contains_panel(PanelKind::Inspector) {
+        PanelKind::Inspector
+    } else {
+        PanelKind::Assets
+    };
+    pending.push(Action::FocusPanel(neighbor));
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    assert!(saved().is_panel_active(neighbor));
+    assert!(!saved().is_panel_active(panel));
+    pending.push(action.clone());
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    assert!(saved().is_panel_active(panel));
     let moved = layout.relocate_panel(panel, PanelKind::Timeline, DockDropArea::Right).unwrap();
     let serialized = serde_json::to_vec(&moved).unwrap();
     let restored = serde_json::from_slice::<AppUiWorkspaceLayout>(&serialized)
