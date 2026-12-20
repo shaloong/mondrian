@@ -11,7 +11,7 @@ Alpha API 1 支持本机声明式扩展和显式授权的 Wasm 标量与批量�
 启用、禁用、撤销权限或移除都需要复核。禁用保留授权，移除删除授权。
 在「权限」中可撤回单项或全部授权。当前每项权限都是必需的，撤回会同时停用该包和
 正在使用它的各级依赖方，确认前可查看受影响列表。重新启用需补授权，其他包保留原授权且仍停用。
-读取选择、导入镜头数据、复制、粘贴、编辑、计算和翻译授权取决于包内实际声明，拒绝时取消整次安装。管理器更新或显式重载会立即替换命令、面板与授权，
+读取选择、导入和保存镜头数据、复制、粘贴、编辑、计算和翻译授权取决于包内实际声明，拒绝时取消整次安装。管理器更新或显式重载会立即替换命令、面板与授权，
 只有宿主语言资源需要重启。外部语言包不能改写安装和变换复核界面，这些界面回退到内置英文。
 
 清单无法解析或校验失败时，管理器停用扩展，复核后可选择「备份并重置」。
@@ -31,7 +31,7 @@ mondrian --extension revoke studio.scale compute
 mondrian --extension enable studio.scale --allow-compute
 ```
 
-撤销时可选 `edit`、`selection`、`metadata`、`copy`、`paste`、`compute` 或 `language`，省略时撤销全部。命令输出受影响的包。
+撤销时可选 `edit`、`selection`、`metadata`、`copy`、`paste`、`save`、`compute` 或 `language`，省略时撤销全部。命令输出受影响的包。
 启用只需补齐缺少的权限，切换版本须重新授权全部所需权限。未请求的授权参数会被拒绝。
 
 管理器可回退到上一版。命令行用 `mondrian --extension list` 查看 `previous`，再运行
@@ -196,17 +196,24 @@ mondrian --extension clip-actions default
 安装顺序不改变选择。停用、撤权导致停用、移除、升级或回退当前提供者时恢复内置实现。
 重新启用不会自动接管入口。切换不改动项目、面板布局或原有参数控件。
 
-## 复制与导入镜头数据
+## 镜头设置交换
 
 ```sh
 mondrian --extension install docs/extensions/examples/copy-shots.json --allow-selection --allow-copy
 mondrian --extension install docs/extensions/examples/paste-shots.json --allow-edit --allow-paste
+mondrian --extension install docs/extensions/examples/save-shots.json --allow-selection --allow-save
 ```
 
 在编辑菜单运行[复制示例](examples/copy-shots.json)，将选中视频片段的缩放和不透明度复制为 JSON。
 复制会覆盖系统剪贴板，项目撤销无法恢复原剪贴板内容。
 `{"copy_settings":["scale","opacity"]}` 展开后必须是唯一操作。按声明顺序采样，字段不能重复；
 多选需声明 `multiple: true`，最多共 32 个属性值。可以读取锁定轨道。此权限不允许读取剪贴板或写入任意文本。
+
+在「编辑 → studio.save-shots」运行[保存示例](examples/save-shots.json)，选择一个新的 JSON 文件。
+`{"save_settings":["scale","opacity"]}` 与复制共用字段、数量和顺序约束，展开后必须是唯一操作。
+`save` 只允许调起系统保存对话框，每次由用户指定目标，不授予目录、覆盖、导入或剪贴板权限。
+重名时保留原文件。用户确认后宿主在后台写入当前快照，撤销和停用扩展都不会删除文件。
+正常退出前请等状态栏报告结果。可在另一项目用下方的导入命令预览和应用。
 
 切到目标项目，按对应顺序选中同样数量的可编辑视频片段，运行「编辑 → studio.paste-shots → 预览粘贴的镜头设置…」。
 [粘贴示例](examples/paste-shots.json)使用 `{"paste_settings":["scale","opacity"]}`，展开后也必须是唯一操作。
@@ -225,8 +232,8 @@ mondrian --extension install docs/extensions/examples/shot-data.json --allow-edi
 不超过 16 KiB 的 API 1 JSON 文件。按当前选择顺序一段一行，每行按声明顺序给出各属性，
 不能指定路径或目标。任何一行不匹配都会拒绝整批。宿主读完文件后不再需要原文件，
 不向扩展交出路径、文件句柄、原始字节或项目原值。复核必需，撤销只影响项目修改。
-取消会丢弃结果并让出窗口。断开的存储设备可能延迟返回，进程内有 4 个未返回的读取时，
-新的读取会在选文件前被拒绝，待任一读取返回后可重试。
+取消会丢弃结果并让出窗口。断开的存储设备可能延迟返回，包读取、镜头导入和保存共享 4 个文件操作名额，
+用尽时请等已有操作返回后重试。
 
 ## 受限 Wasm 变换
 

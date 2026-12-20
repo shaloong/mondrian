@@ -57,7 +57,7 @@ a module. The host reads a bounded JSON file off-thread, rechecks the invocation
 and validates all rows before exposing any scalar to a guest. The window owns a cancellable job
 and reaps the process on teardown. A cancelled file read can outlive its window,
 with no runtime handle or delivery path. Its thread retains one of four process-wide
-read permits shared with package reads until the OS operation returns. The host revalidates the request and displays
+file permits shared with package reads and shot saves until the OS operation returns. The host revalidates the request and displays
 a one-shot change review before admitting the transaction. Only the disposable worker installs
 a [bounded Rust heap](../../crates/mondrian-extension-runtime/src/heap.rs).
 It charges live allocation sizes including compilation and overlapping resize buffers.
@@ -213,6 +213,14 @@ selection access and a current ordered clip binding. Clipboard export cannot
 run as part of an edit or accept guest strings. Clipboard ownership remains
 with the desktop adapter. On Linux the writing thread retains the selection
 owner until replacement or thread exit.
+
+The independent `save` grant uses the same selection-bound serializer as `copy`.
+Each native save dialog chooses one new JSON file. The [host](../../crates/mondrian-app/src/app_ui/extensions/save.rs)
+rechecks the binding after selection. Issuing the write commits the external request.
+Only immutable bytes, the picked path and the file permit reach the background thread.
+The window observes completion before normal quit. Storage uses create-new publication
+and distinguishes failure before publication from unconfirmed durability or outcome.
+Project Undo and later revocation do not roll back a file. The picker is trusted. This is not a general directory grant or a guarantee against a competing process replacing ancestors.
 
 The independent `paste` grant requires `edit`. The [host](../../crates/mondrian-app/src/app_ui/extensions/shot_data.rs)
 rechecks the invocation around the platform read. Only a complete API 1 shot
