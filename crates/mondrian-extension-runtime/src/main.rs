@@ -150,6 +150,6 @@ fn main() -> std::process::ExitCode {
     if run().is_ok() {
         std::process::ExitCode::SUCCESS
     } else {
-        std::process::ExitCode::FAILURE
+        std::process::ExitCode::from(mondrian_extension_runtime::EXIT_REJECTED)
     }
 }

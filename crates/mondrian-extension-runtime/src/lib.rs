@@ -3,7 +3,7 @@
 use std::{
     io::{self, Read, Write},
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
@@ -14,7 +14,10 @@ pub mod batch;
 pub const MAX_VALUES: usize = 64;
 pub const MAX_MODULE: usize = 16 * 1024;
 pub const WORKER_NAME: &str = "mondrian-extension-worker";
-pub const MAGIC: &[u8; 4] = b"MXW2";
+pub const MAGIC: &[u8; 4] = b"MXW3";
+/// Reserved for an interpreter rejection. A generic exit (including a
+/// Windows TerminateProcess with status 1) is not a guest decision.
+pub const EXIT_REJECTED: u8 = 65;
 pub const PROTOCOL_VERSION: u32 = (MAGIC[3] - b'0') as u32;
 
 #[derive(Debug)]
@@ -132,6 +135,16 @@ pub fn run(
         return Err(Failure::Cancelled);
     }
     let deadline = Instant::now() + Duration::from_secs(3);
+    let child = launch(worker)?;
+    let reply = exchange(child, frame, values.len() * 4, cancel, deadline)?;
+    let values = reply
+        .chunks_exact(4)
+        .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+        .collect::<Vec<_>>();
+    layout.valid(&values, true).then_some(values).ok_or(Failure::BadReply)
+}
+
+fn launch(worker: &Path) -> io::Result<Child> {
     let mut command = Command::new(worker);
     command
         .env_clear()
@@ -143,7 +156,18 @@ pub fn run(
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
-    let mut child = command.spawn()?;
+    command.spawn()
+}
+
+// Take ownership before starting the writer. Even a child that dies before
+// reading the frame must be reaped and classified by its exit status.
+fn exchange(
+    mut child: Child,
+    frame: Vec<u8>,
+    expected: usize,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Result<Vec<u8>, Failure> {
     let mut input = child.stdin.take().expect("piped stdin");
     // A worker stuck before reading stdin must still be killable. The response
     // fits in a pipe. Only this trusted worker can write it, never guest code.
@@ -162,7 +186,7 @@ pub fn run(
                 if let Some(status) = child.try_wait()? {
                     return if status.success() {
                         Ok(())
-                    } else if status.code() == Some(1) {
+                    } else if status.code() == Some(i32::from(EXIT_REJECTED)) {
                         Err(Failure::Rejected)
                     } else {
                         Err(Failure::Exited)
@@ -188,14 +212,35 @@ pub fn run(
         .stdout
         .take()
         .expect("piped stdout")
-        .take((values.len() * 4 + 1) as u64)
+        .take((expected + 1) as u64)
         .read_to_end(&mut reply)?;
-    if reply.len() != values.len() * 4 {
-        return Err(Failure::BadReply);
-    }
-    let values = reply
-        .chunks_exact(4)
-        .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
-        .collect::<Vec<_>>();
-    layout.valid(&values, true).then_some(values).ok_or(Failure::BadReply)
+    (reply.len() == expected).then_some(reply).ok_or(Failure::BadReply)
+}
+
+#[test]
+#[ignore = "set MONDRIAN_EXTENSION_WORKER to the matching absolute worker path"]
+fn worker_termination_is_distinct_from_guest_rejection() {
+    let path = std::path::PathBuf::from(std::env::var_os("MONDRIAN_EXTENSION_WORKER").unwrap());
+    assert!(path.is_absolute());
+    let stop = AtomicBool::new(false);
+    let mut child = launch(&path).unwrap();
+    // Keep stdin open mid-header so even the fastest worker cannot finish.
+    child.stdin.as_mut().unwrap().write_all(MAGIC).unwrap();
+    child.kill().unwrap();
+    assert!(matches!(
+        exchange(
+            child,
+            vec![0; MAX_MODULE],
+            4,
+            &stop,
+            Instant::now() + Duration::from_secs(3)
+        ),
+        Err(Failure::Exited)
+    ));
+    let run = |module: &[u8]| evaluate(&path, module, 1, &[2.], &stop);
+    assert!(matches!(run(b"\0asm"), Err(Failure::Rejected)));
+    // (func (export "transform") (param i32 f32) (result f32) local.get 1)
+    let identity = b"\0asm\x01\0\0\0\x01\x07\x01\x60\x02\x7f\x7d\x01\x7d\x03\x02\x01\0\
+        \x07\x0d\x01\x09transform\0\0\x0a\x06\x01\x04\0\x20\x01\x0b";
+    assert_eq!(run(identity).unwrap(), [2.]);
 }

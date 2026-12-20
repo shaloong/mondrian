@@ -95,7 +95,7 @@ class PackageBuild(unittest.TestCase):
         module = bytes(package["commands"][0]["steps"][0]["wasm"]["module"])
         rows = 32
         scales = [(i + 1) / rows for i in range(rows)]
-        header = b"MXW2" + bytes([1, rows, 2, 16])
+        header = b"MXW3" + bytes([1, rows, 2, 16])
         values = b"".join(struct.pack("<8f", 0, 0, scale, 1, 0, 0, 0, 0) for scale in scales)
         worker = self.editor.with_name("mondrian-extension-worker" + self.editor.suffix)
         result = subprocess.run([worker], input=header + values + module, capture_output=True,
