@@ -583,11 +583,16 @@ impl Panels {
     pub fn clear(&mut self) {
         self.live.clear();
     }
-    pub fn poll(&mut self, dock: &mut dyn Widget, density: f32, interactive: bool) -> Poll {
+    pub fn poll<'a>(
+        &mut self,
+        roots: impl IntoIterator<Item = &'a mut dyn Widget>,
+        density: f32,
+        interactive: bool,
+    ) -> Poll {
         let mut result = Poll::default();
         let mut mounted = Vec::new();
         let token = super::current().map(|s| s.token);
-        visit(dock, &mut |view| {
+        let mut update = |view: &mut Surface| {
             let key = (view.panel, view.projection.activation);
             let status = if token != Some(key.1) || mounted.len() >= transport::MAX_BROWSERS {
                 Status::Unavailable
@@ -619,7 +624,12 @@ impl Panels {
                 view.status = status;
                 result.repaint = true;
             }
-        });
+        };
+        // Reconcile once across both mounts. Moving a tab must not tear down
+        // its process or create an extra per-window browser allowance.
+        for root in roots {
+            visit(root, &mut update);
+        }
         self.live.retain(|key, _| mounted.contains(key));
         result
     }

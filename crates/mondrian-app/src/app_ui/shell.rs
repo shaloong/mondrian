@@ -1806,8 +1806,9 @@ impl AppUiAppRoot {
             web.clear();
             return Default::default();
         }
-        let interactive = self.modal.is_none();
-        web.poll(self, density, interactive)
+        let mounts = std::iter::once(&mut self.dock as &mut dyn Widget)
+            .chain(self.floating.as_deref_mut().map(|group| group as &mut dyn Widget));
+        web.poll(mounts, density, self.modal.is_none())
     }
 
     pub(super) fn has_extension_save(&self) -> bool {

@@ -137,6 +137,10 @@ impl Widget for FloatingTools {
     fn id(&self) -> WidgetId {
         self.id
     }
+    fn has_transient_interaction(&self) -> bool {
+        self.drag.is_some()
+    }
+
     fn measure(&self, constraint: LayoutConstraint) -> Size {
         constraint.constrain(Size::new(self.size[0], self.size[1]))
     }

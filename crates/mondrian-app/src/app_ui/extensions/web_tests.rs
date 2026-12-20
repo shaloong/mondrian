@@ -910,7 +910,7 @@ fn float_menu_action(host: &AppUiHost, key: &str) -> Action {
         .expect("floating menu command")
 }
 
-fn drag(host: &mut AppUiHost, start: Point, end: Point) {
+fn drag(host: &mut AppUiHost, bounds: Rect, start: Point, end: Point) {
     let mut router = EventRouter::new(host.active_root().id());
     let modifiers = Modifiers::none();
     let button = MouseButton::Left;
@@ -919,11 +919,20 @@ fn drag(host: &mut AppUiHost, start: Point, end: Point) {
         UiEvent::MouseMove { position: end, modifiers },
         UiEvent::MouseUp { position: end, button, modifiers },
     ] {
-        router.route(
-            event,
-            &mut WidgetTreeView::new(host.active_root_mut()),
-            &|_| panic!("drag leaked to a command"),
+        let pressing = matches!(event, UiEvent::MouseDown { .. });
+        assert_eq!(
+            router.route(
+                event,
+                &mut WidgetTreeView::new(host.active_root_mut()),
+                &|_| panic!("drag leaked to a command"),
+            ),
+            EventResult::Handled
         );
+        if pressing {
+            assert!(host.has_transient_interaction());
+            host.mark_dirty();
+            host.refresh_if_dirty(bounds);
+        }
     }
     host.sync_workspace_layout_from_root();
 }
@@ -969,7 +978,12 @@ fn floating_tools_use_one_workspace_mount_and_persist_only_geometry_and_ids() {
         layout.offset[0] + 12.,
         crate::app_ui::title_bar::TITLE_BAR_HEIGHT + layout.offset[1] + 10.,
     );
-    drag(&mut host, start, Point::new(start.x + 55., start.y + 22.));
+    drag(
+        &mut host,
+        bounds,
+        start,
+        Point::new(start.x + 55., start.y + 22.),
+    );
     let moved = host.root().floating_layout().unwrap();
     assert_eq!(
         moved.offset,
@@ -981,6 +995,7 @@ fn floating_tools_use_one_workspace_mount_and_persist_only_geometry_and_ids() {
     );
     drag(
         &mut host,
+        bounds,
         corner,
         Point::new(corner.x + 60., corner.y + 80.),
     );
@@ -1078,6 +1093,20 @@ fn browser_to_dock_floating_remount_rejects_old_controls_and_routes_new_input() 
     let mut actions = wait(&mut host, &mut panels, 1.5);
     assert_eq!(actions.len(), 1);
     let floating = actions.pop().unwrap();
+    let loc = Localizer::new(AppUiLocale::EnUs).unwrap();
+    let mut views = DockViews::project(&host.app_state(), &loc);
+    assert!(matches!(
+        views
+            .resolve(
+                [host.root() as &dyn Widget],
+                &floating,
+                &host.app_state(),
+                loc.locale(),
+                None
+            )
+            .unwrap(),
+        Some(Request::Preview(_))
+    ));
     let platform = NoopPlatformService;
     run(&mut host, old);
     assert!(host.root().extension_preview_action().is_none());
@@ -1101,8 +1130,14 @@ fn browser_to_dock_floating_remount_rejects_old_controls_and_routes_new_input() 
     assert!(host.root().workspace_layout().unwrap().is_panel_active(panel));
     assert!(wait(&mut host, &mut panels, 1.).is_empty());
     assert_eq!(panels.frames().count(), 1);
+    let serial = panels.frames().next().unwrap().serial;
     run(&mut host, floating);
     assert!(host.root().extension_preview_action().is_none());
+    // Reporting a rejected command refreshes the widget tree. The next
+    // window poll must bind fresh controls without another browser render.
+    let refresh = host.root_mut().poll_web_panels(&mut panels, 1.);
+    assert!(!refresh.pending && refresh.actions.is_empty());
+    assert_eq!(panels.frames().next().unwrap().serial, serial);
     let fresh = activate_first(&mut host, panel).pop().unwrap();
     run(&mut host, fresh);
     assert!(host.root().extension_preview_action().is_some());
