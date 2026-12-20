@@ -20,9 +20,9 @@ def compile_transform(source, output, batch):
     adapter = Path(__file__).with_name("batch.rs" if batch else "transform.rs").resolve()
     subprocess.run([
         "rustc", "--edition=2021", "--crate-type=cdylib", "--target=wasm32v1-none",
-        # Size-only inlining at z makes the batch adapter exhaust its fuel
-        # at full capacity. Optimize its fixed-width row copies as well.
-        "-C", "opt-level=s" if batch else "opt-level=z", "-C", "panic=abort", "-C", "strip=symbols",
+        # Full timed batches need inlining of the checked fixed-width copies.
+        # Optimizing only for size exhausts the interpreter's fuel budget.
+        "-C", "opt-level=2" if batch else "opt-level=z", "-C", "panic=abort", "-C", "strip=symbols",
         "-C", "link-arg=-zstack-size=16384", "-C", "link-arg=--initial-memory=65536",
         "-C", "link-arg=--max-memory=65536", str(adapter), "-o", str(output),
     ], env=dict(os.environ, MONDRIAN_TRANSFORM_SOURCE=str(source)), check=True)

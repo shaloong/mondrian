@@ -105,5 +105,54 @@ class PackageBuild(unittest.TestCase):
         self.assertEqual(result.stdout, expected)
 
 
+    def test_exact_times_are_read_only_and_fit_a_full_batch(self):
+        example = Path(__file__).resolve().parents[2] / "docs/extensions/examples/rust-earliest"
+        self.package = json.loads((example / "template.json").read_text(encoding="utf-8"))
+        wasm = self.package["commands"][0]["steps"][0]["wasm"]
+        self.input.with_name(wasm["source"]).write_bytes((example / wasm["source"]).read_bytes())
+        abi = wasm["abi"]["batch_v1"]
+        for wrong in (
+            {"input": "metadata"},
+            {"fields": ["duration"]},
+            {"abi": {"batch_v1": {"reads": ["duration", "duration"]}}},
+        ):
+            self.package["commands"][0]["steps"][0]["wasm"] = dict(wasm, **wrong)
+            self.input.write_text(json.dumps(self.package), encoding="utf-8")
+            self.build(False)
+            self.assertFalse(self.output.exists())
+        self.package["commands"][0]["steps"][0]["wasm"] = wasm
+        abi["reads"] += ["timeline_end", "duration"]
+        self.input.write_text(json.dumps(self.package), encoding="utf-8")
+        self.build(True)
+        package = json.loads(self.output.read_text(encoding="utf-8"))
+        code = bytes(package["commands"][0]["steps"][0]["wasm"]["module"])
+        worker = self.editor.with_name("mondrian-extension-worker" + self.editor.suffix)
+        rows = 32
+        scales = [(i + 1) / rows for i in range(rows)]
+        visual = b"".join(struct.pack("<8f", 0, 0, n, 1, 0, 0, 0, 0) for n in scales)
+        # These adjacent instants round to the same f64. Neither selection
+        # order nor a floating-point comparison can find the correct reference.
+        base = 1 << 53
+        ref = rows // 2
+        for mask in (32, 224):
+            times = bytearray()
+            for i in range(rows):
+                start = base if i == ref else base + 1
+                rest = (start + 1, 1, 1, 1) if mask == 224 else (0, 0, 0, 0)
+                times.extend(struct.pack("<6q", start, 1, *rest))
+            frame = b"MXW3" + bytes([1, rows, mask | 2, 2]) + visual
+            reply = subprocess.run([worker], input=frame + times + code, capture_output=True,
+                                   timeout=10, check=True, env=self.environment)
+            expected = struct.pack("<8f", 0, 0, scales[ref], 1, 0, 0, 0, 0)
+            self.assertEqual(reply.stdout, expected * rows)
+            # No zero denominator on a declared time, no hidden fields.
+            for offset in ([8, 16] if mask == 32 else [8]):
+                broken = times.copy()
+                struct.pack_into("<q", broken, offset, 0 if offset == 8 else 1)
+                rejected = subprocess.run([worker], input=frame + broken + code, capture_output=True,
+                                          timeout=10, env=self.environment)
+                self.assertEqual((rejected.returncode, rejected.stdout), (65, b""))
+
+
 if __name__ == "__main__":
     unittest.main()

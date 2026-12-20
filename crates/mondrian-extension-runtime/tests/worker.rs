@@ -121,6 +121,7 @@ fn worker_is_bounded_by_batch_layout_and_declared_fields() {
             &scalar,
             layout,
             values,
+            &[],
             &AtomicBool::new(false),
         )
     };
@@ -216,4 +217,38 @@ fn unused_ambient_imports_are_rejected_before_admission_and_execution() {
         assert!(matches!(check(&code), Err(Failure::Rejected)));
         assert!(matches!(run(&code), Err(Failure::Rejected)));
     }
+}
+
+#[test]
+fn worker_requires_explicit_time_fields_and_a_timed_buffer() {
+    use mondrian_extension_runtime::{
+        batch::{self, Time, Timing},
+        run, Layout,
+    };
+    let layout = Layout::BatchV1 { reads: batch::START, writes: batch::SCALE };
+    let stop = AtomicBool::new(false);
+    let module = program(&[], &[0x20, 1]);
+    let invoke = |times: &[Timing]| {
+        run(
+            Path::new(WORKER),
+            &module,
+            layout,
+            &[0.; batch::WIDTH],
+            times,
+            &stop,
+        )
+    };
+    let valid = Timing {
+        timeline_start: Time::new(-1, 48_000),
+        ..Default::default()
+    };
+    let extra = Timing { duration: Time::new(1, 1), ..valid };
+    assert_eq!(Timing::checked(valid.pack(), batch::START), Some(valid));
+    assert_eq!(Timing::checked(extra.pack(), batch::START), None);
+    assert_eq!(Timing::checked([0, 1, 0, 0, 0, -1], batch::START), None);
+    for bad in [&[][..], &[valid, valid], &[extra], &[Timing::default()]] {
+        assert!(matches!(invoke(bad), Err(Failure::InvalidInput)));
+    }
+    assert!(matches!(invoke(&[valid]), Err(Failure::Rejected)));
+    assert!(Layout::parse([1, 1, batch::SCALE, batch::START]).is_none());
 }

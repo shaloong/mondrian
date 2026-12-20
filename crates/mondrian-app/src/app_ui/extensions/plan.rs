@@ -207,6 +207,10 @@ impl Plan {
                     )?;
                     if let super::manifest::Abi::BatchV1 { reads } = &wasm.abi {
                         ensure!(
+                            wasm.input == Input::Selection || !wasm.abi.reads_time(),
+                            "timeline queries require selection input"
+                        );
+                        ensure!(
                             !reads.is_empty()
                                 && reads
                                     .iter()

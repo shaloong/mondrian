@@ -63,7 +63,7 @@ impl Layout {
             Self::BatchV1 { reads, writes } => ((1..=batch::MAX_ROWS).contains(&usize::from(rows))
                 && reads != 0
                 && writes != 0
-                && (reads | writes) & !batch::ALL == 0)
+                && writes & !batch::ALL == 0)
                 .then_some(count),
         }
     }
@@ -85,11 +85,19 @@ impl Layout {
         Some((layout, rows))
     }
 
+    /// Exact-time columns are a separate, input-only block after the visual rows.
+    pub fn time_mask(self) -> u8 {
+        match self {
+            Self::Scalar { .. } => 0,
+            Self::BatchV1 { reads, .. } => reads & batch::TIMES,
+        }
+    }
+
     fn valid(self, values: &[f32], output: bool) -> bool {
         let Self::BatchV1 { reads, writes } = self else {
             return values.iter().all(|n| n.is_finite());
         };
-        let mask = if output { writes } else { reads };
+        let mask = if output { writes } else { reads & batch::ALL };
         values
             .as_chunks::<{ batch::WIDTH }>()
             .0
@@ -105,14 +113,24 @@ pub fn evaluate(
     values: &[f32],
     cancel: &AtomicBool,
 ) -> Result<Vec<f32>, Failure> {
-    run(worker, module, Layout::Scalar { width }, values, cancel)
+    run(
+        worker,
+        module,
+        Layout::Scalar { width },
+        values,
+        &[],
+        cancel,
+    )
 }
 
+/// Run one bounded command. Supply one time row per visual row only when
+/// requested. The worker never returns timing or accepts timeline edits.
 pub fn run(
     worker: &Path,
     module: &[u8],
     layout: Layout,
     values: &[f32],
+    timing: &[batch::Timing],
     cancel: &AtomicBool,
 ) -> Result<Vec<f32>, Failure> {
     let rows = values
@@ -120,19 +138,30 @@ pub fn run(
         .checked_div(layout.width())
         .and_then(|n| u8::try_from(n).ok())
         .ok_or(Failure::InvalidInput)?;
+    let time_mask = layout.time_mask();
+    let time_rows = if time_mask == 0 { 0 } else { usize::from(rows) };
     if !worker.is_absolute()
         || !module.starts_with(b"\0asm")
         || module.len() > MAX_MODULE
         || layout.count(rows) != Some(values.len())
         || !layout.valid(values, false)
+        || timing.len() != time_rows
+        || timing.iter().any(|t| t.mask() != time_mask)
     {
         return Err(Failure::InvalidInput);
     }
-    let mut frame = Vec::with_capacity(8 + values.len() * 4 + module.len());
+    let mut frame = Vec::with_capacity(
+        8 + values.len() * 4 + timing.len() * batch::TIME_WORDS * 8 + module.len(),
+    );
     frame.extend_from_slice(MAGIC);
     frame.extend(layout.header(rows));
     for n in values {
         frame.extend(n.to_le_bytes());
+    }
+    for row in timing {
+        for word in row.pack() {
+            frame.extend(word.to_le_bytes());
+        }
     }
     frame.extend_from_slice(module);
     if cancel.load(Ordering::Acquire) {
@@ -153,6 +182,8 @@ pub fn run(
 pub enum Interface {
     Scalar,
     BatchV1,
+    /// A batch with an appended input-only time block.
+    TimedBatchV1,
 }
 
 /// Check a module in the same disposable interpreter used for execution.
@@ -180,6 +211,7 @@ fn launch(worker: &Path, check: Option<Interface>) -> io::Result<Child> {
         command.arg(match interface {
             Interface::Scalar => "--check-module",
             Interface::BatchV1 => "--check-batch-v1",
+            Interface::TimedBatchV1 => "--check-timed-batch-v1",
         });
     }
     command

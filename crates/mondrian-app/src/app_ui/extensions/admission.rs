@@ -63,6 +63,7 @@ impl Modules {
                 let Step::Wasm { wasm } = step else { continue };
                 let interface = match &wasm.abi {
                     Abi::Scalar => Interface::Scalar,
+                    Abi::BatchV1 { .. } if wasm.abi.reads_time() => Interface::TimedBatchV1,
                     Abi::BatchV1 { .. } => Interface::BatchV1,
                 };
                 modules
@@ -185,8 +186,17 @@ mod tests {
         let Step::Wasm { wasm } = &mut batch.steps[0] else {
             panic!()
         };
-        wasm.abi = Abi::BatchV1 { reads: wasm.fields.clone() };
-        package.commands.push(batch);
+        use crate::app_ui::extensions::query::{Query, Timing};
+        wasm.abi = Abi::BatchV1 {
+            reads: wasm.fields.iter().copied().map(Query::Transform).collect(),
+        };
+        package.commands.push(batch.clone());
         assert_eq!(Modules::collect(&package).unwrap().0.len(), 2);
+        let Step::Wasm { wasm } = &mut batch.steps[0] else {
+            panic!()
+        };
+        wasm.abi = Abi::BatchV1 { reads: vec![Query::Timing(Timing::Duration)] };
+        package.commands.push(batch);
+        assert_eq!(Modules::collect(&package).unwrap().0.len(), 3);
     }
 }

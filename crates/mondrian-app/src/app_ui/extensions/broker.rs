@@ -1,6 +1,6 @@
 //! Guest data ends at Selection and Proposal. Only the host owns object IDs,
 //! parameter addresses, grants and the single-use request binding.
-use super::{manifest::Abi, AppState, Invocation, Snapshot};
+use super::{manifest::Abi, query::Query, AppState, Invocation, Snapshot};
 use mondrian_extension_runtime::Layout;
 #[path = "batch.rs"]
 mod batch;
@@ -217,7 +217,16 @@ impl<'a> Visual<'a> {
 pub(super) struct Selection {
     api: u32,
     values: Vec<Setting>,
+    #[serde(skip)]
+    timing: mondrian_extension_runtime::batch::Timing,
 }
+
+pub(super) struct Components {
+    pub layout: Layout,
+    pub values: Vec<f32>,
+    pub timing: Vec<mondrian_extension_runtime::batch::Timing>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Proposal {
@@ -277,6 +286,7 @@ impl Request {
             let clip = sequence.find_clip(id).context("missing selection clip")?;
             let visual = Visual::at(clip, target.time);
             let mut values = Vec::new();
+            let mut timing = Default::default();
             let mut sample = |field| -> Result<()> {
                 values.push(
                     visual.as_ref().and_then(|v| v.sample(field)).context("invalid input value")?,
@@ -293,13 +303,16 @@ impl Request {
                 }
                 Abi::BatchV1 { reads } => {
                     if writes.iter().all(|w| matches!(w, Write::Compute(_))) {
-                        for field in reads {
-                            sample(*field)?;
+                        for query in reads {
+                            match *query {
+                                Query::Transform(field) => sample(field)?,
+                                Query::Timing(field) => batch::read_time(&mut timing, field, clip)?,
+                            }
                         }
                     }
                 }
             }
-            selections.push(Selection { api: 1, values });
+            selections.push(Selection { api: 1, values, timing });
         }
         Ok(Self {
             call: call.clone(),
@@ -473,7 +486,7 @@ impl Request {
         for row in &rows {
             let fields = row.iter().map(|v| v.field());
             let matches = match &self.abi {
-                Abi::BatchV1 { reads } => fields.eq(reads.iter().copied()),
+                Abi::BatchV1 { reads } => fields.map(Query::Transform).eq(reads.iter().copied()),
                 Abi::Scalar => fields.eq(self.writes.iter().map(|w| w.field())),
             };
             ensure!(
@@ -489,7 +502,7 @@ impl Request {
 
     // Flatten just the declared components. Neither parameter addresses nor
     // the shape of the remainder of the project are visible to the child.
-    pub(super) fn components(&self) -> Result<(Layout, Vec<f32>)> {
+    pub(super) fn components(&self) -> Result<Components> {
         if let Abi::BatchV1 { reads } = &self.abi {
             return batch::encode(self, reads);
         }
@@ -514,12 +527,13 @@ impl Request {
                 && values.len() <= mondrian_extension_runtime::MAX_VALUES,
             "invalid component count"
         );
-        Ok((
-            Layout::Scalar {
+        Ok(Components {
+            layout: Layout::Scalar {
                 width: u8::try_from(values.len() / self.selections.len())?,
             },
             values,
-        ))
+            timing: Vec::new(),
+        })
     }
 
     pub(super) fn decode_components(&self, values: Vec<f32>) -> Result<Vec<Proposal>> {

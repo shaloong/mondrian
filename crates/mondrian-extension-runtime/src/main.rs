@@ -3,7 +3,7 @@
 mod confinement;
 mod heap;
 
-use mondrian_extension_runtime::{Layout, MAGIC, MAX_MODULE};
+use mondrian_extension_runtime::{batch, Layout, MAGIC, MAX_MODULE};
 use std::io::{Read, Write};
 use wasmi::{errors::LimiterError, Config, Engine, Linker, Module, ResourceLimiter, Store};
 
@@ -40,7 +40,7 @@ impl ResourceLimiter for GuestLimits {
 
 enum Job {
     Scalar(Option<(u8, Vec<u8>)>),
-    BatchV1(Option<Batch>),
+    BatchV1 { timed: bool, frame: Option<Batch> },
 }
 
 struct Batch {
@@ -68,7 +68,22 @@ fn read_frame(input: &mut impl Read) -> Result<Job, Box<dyn std::error::Error>> 
     Ok(match layout {
         Layout::Scalar { width } => Job::Scalar(Some((width, values))),
         Layout::BatchV1 { reads, writes } => {
-            Job::BatchV1(Some(Batch { rows, reads, writes, values }))
+            let mask = layout.time_mask();
+            if mask != 0 {
+                let start = values.len();
+                const BYTES: usize = batch::TIME_WORDS * 8;
+                values.resize(start + usize::from(rows) * BYTES, 0);
+                input.read_exact(&mut values[start..])?;
+                for row in values[start..].as_chunks::<BYTES>().0 {
+                    let words = row.as_chunks::<8>().0;
+                    let words = core::array::from_fn(|i| i64::from_le_bytes(words[i]));
+                    batch::Timing::checked(words, mask).ok_or("invalid timing")?;
+                }
+            }
+            Job::BatchV1 {
+                timed: mask != 0,
+                frame: Some(Batch { rows, reads, writes, values }),
+            }
         }
     })
 }
@@ -80,7 +95,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let job = match args.next() {
         None => read_frame(&mut input)?,
         Some(mode) if mode == "--check-module" && args.next().is_none() => Job::Scalar(None),
-        Some(mode) if mode == "--check-batch-v1" && args.next().is_none() => Job::BatchV1(None),
+        Some(mode) if mode == "--check-batch-v1" && args.next().is_none() => {
+            Job::BatchV1 { timed: false, frame: None }
+        }
+        Some(mode) if mode == "--check-timed-batch-v1" && args.next().is_none() => {
+            Job::BatchV1 { timed: true, frame: None }
+        }
         Some(mode)
             if mode == "--verify-runtime"
                 && args.next().as_deref() == Some(std::ffi::OsStr::new("--worker"))
@@ -132,9 +152,14 @@ fn interpret(job: Job, code: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
             }
             std::io::stdout().lock().write_all(&values)?;
         }
-        Job::BatchV1(frame) => {
+        Job::BatchV1 { timed, frame } => {
             let memory = instance.get_memory(&store, "memory").ok_or("missing guest memory")?;
-            let buffer = instance.get_typed_func::<(), i32>(&store, "buffer_v1")?;
+            let name = if timed {
+                "timed_buffer_v1"
+            } else {
+                "buffer_v1"
+            };
+            let buffer = instance.get_typed_func::<(), i32>(&store, name)?;
             let propose = instance.get_typed_func::<(i32, i32, i32), i32>(&store, "propose_v1")?;
             let Some(Batch { rows, reads, writes, mut values }) = frame else {
                 return Ok(());
@@ -146,6 +171,8 @@ fn interpret(job: Job, code: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
             if propose.call(&mut store, (rows.into(), reads.into(), writes.into()))? != 0 {
                 return Err("batch rejected".into());
             }
+            // Time is not a proposal field. Read back only the transform prefix.
+            values.truncate(usize::from(rows) * batch::WIDTH * 4);
             memory.read(&store, offset, &mut values)?;
             std::io::stdout().lock().write_all(&values)?;
         }

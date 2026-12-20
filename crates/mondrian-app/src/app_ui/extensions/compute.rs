@@ -1,5 +1,5 @@
 //! A modal owns admission. The window owns the job across file and worker
-//! stages. Only the host reader sees the path, only scalars reach the guest.
+//! stages. Only the host reader sees the path, only declared numeric inputs reach the guest.
 use super::admission::{FILES, WORKERS};
 use super::fault::Code;
 use super::{broker, Action, AppState, AppUiLocale, Preview, ReviewSurface, Uuid};
@@ -69,13 +69,20 @@ impl Task {
 
     fn compute(&self, stop: Arc<AtomicBool>) -> Result<Stage> {
         let module = self.module.clone().context("missing transform")?;
-        let (layout, values) = self.request.components()?;
+        let input = self.request.components()?;
         let permit = WORKERS.acquire()?;
         let handle =
             thread::Builder::new().name("extension-transform".into()).spawn(move || {
                 let _permit = permit;
                 let worker = crate::app::extension_worker_path()?;
-                run(&worker, &module, layout, &values, &stop)
+                run(
+                    &worker,
+                    &module,
+                    input.layout,
+                    &input.values,
+                    &input.timing,
+                    &stop,
+                )
             })?;
         Ok(Stage::Computing(handle))
     }

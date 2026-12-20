@@ -514,6 +514,57 @@ fn rust_batch_v1_matches_the_first_clip_in_one_review() {
     });
 }
 
+#[test]
+#[ignore = "requires Rust wasm32v1-none, Python, the editor and the extension worker"]
+fn rust_batch_matches_the_earliest_clip_even_with_reversed_selection() {
+    let package = build_guest("rust-earliest", "studio.earliest");
+    verify_time_projection(&package);
+    let (mut state, targets) = two_clips();
+    state.selection.selected_clips.reverse();
+    verify_guest_selection(
+        &package,
+        "studio.earliest#match",
+        state,
+        targets,
+        |before| {
+            assert_ne!(before[0].0, before[1].0);
+            before.map(|(_, _, opacity)| (before[0].0, before[0].1, opacity))
+        },
+    );
+}
+
+fn verify_time_projection(package: &str) {
+    use mondrian_extension_runtime::batch::{self, Time};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let mut pkg: Value = serde_json::from_str(package).unwrap();
+    pkg["commands"][0]["steps"][0]["wasm"]["abi"]["batch_v1"]["reads"] =
+        json!(["timeline_end", "timeline_start", "duration"]);
+    let pkg = pkg.to_string();
+    assert!(install(&path, &pkg, &["--allow-edit", "--allow-compute"]).is_err());
+    install(&path, &pkg, COMPUTE_GRANTS).unwrap();
+    activate(snapshot(&path));
+    let (state, targets) = two_clips();
+    let Action::Custom { payload, .. } =
+        current().unwrap().action(&state, "studio.earliest#match".into(), None)
+    else {
+        panic!()
+    };
+    let call: Invocation = serde_json::from_value(payload).unwrap();
+    let input = broker::Request::begin(&call, &state, None).unwrap().components().unwrap();
+    assert_eq!(input.layout.time_mask(), batch::TIMES);
+    assert_eq!(input.timing.len(), targets.len());
+    assert_eq!(input.values, vec![0.; batch::WIDTH * targets.len()]);
+    let exact = |t: mondrian_core::TimelineTime| Time::new(t.numerator(), t.denominator());
+    for (row, target) in input.timing.iter().zip(targets) {
+        let clip = state.active_sequence().unwrap().find_clip(target.clip_id).unwrap();
+        assert_eq!(row.timeline_start, exact(clip.position));
+        assert_eq!(row.timeline_end, exact(clip.end_position().unwrap()));
+        assert_eq!(row.duration, exact(clip.duration));
+    }
+    ACTIVE.with(|slot| slot.take());
+}
+
 fn build_guest(example: &str, id: &str) -> String {
     let dir = tempfile::tempdir().unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -554,6 +605,17 @@ fn verify_guest_review(package: &str, key: &str, opacity_factor: f32) {
 type ClipValues = [(f32, f32, f32); 2];
 
 fn verify_guest_batch(package: &str, key: &str, expected: impl FnOnce(ClipValues) -> ClipValues) {
+    let (state, targets) = two_clips();
+    verify_guest_selection(package, key, state, targets, expected);
+}
+
+fn verify_guest_selection(
+    package: &str,
+    key: &str,
+    state: AppState,
+    targets: [crate::app::SelectedClipRef; 2],
+    expected: impl FnOnce(ClipValues) -> ClipValues,
+) {
     use crate::app::ui_actions::app_shell_close_modal_action;
     use std::time::{Duration, Instant};
     let _guard = crate::app_ui::test_utils::theme_test_guard();
@@ -561,7 +623,6 @@ fn verify_guest_batch(package: &str, key: &str, expected: impl FnOnce(ClipValues
     let path = dir.path().join("inventory");
     install(&path, package, COMPUTE_GRANTS).unwrap();
     assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
-    let (state, targets) = two_clips();
     let mut host = AppUiHost::new_with_preferences_path(
         state,
         AppUiPreferences::default(),
@@ -693,7 +754,8 @@ fn batch_read_scope_is_independent_of_write_scope() {
     };
     let call: Invocation = serde_json::from_value(payload).unwrap();
     let request = broker::Request::begin(&call, &state, None).unwrap();
-    let (layout, values) = request.components().unwrap();
+    let broker::Components { layout, values, timing } = request.components().unwrap();
+    assert!(timing.is_empty());
     assert_eq!(
         layout,
         Layout::BatchV1 { reads: batch::OPACITY, writes: batch::SCALE }

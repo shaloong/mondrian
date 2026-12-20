@@ -82,8 +82,14 @@ pub(super) enum Abi {
     #[default]
     Scalar,
     BatchV1 {
-        reads: Vec<super::broker::Field>,
+        reads: Vec<super::query::Query>,
     },
+}
+
+impl Abi {
+    pub(super) fn reads_time(&self) -> bool {
+        matches!(self, Self::BatchV1 { reads } if reads.iter().any(|q| matches!(q, super::query::Query::Timing(_))))
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

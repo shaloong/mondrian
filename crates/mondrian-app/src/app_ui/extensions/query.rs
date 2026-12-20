@@ -1,4 +1,4 @@
-//! Panel queries project borrowed selection data to localized strings. A
+//! Selection queries serve both localized panels and exact batch inputs. A
 //! read never acquires an edit target, even when a command shares the panel.
 use super::{
     broker::{map_selected, Field, Setting, Visual},
@@ -47,6 +47,16 @@ pub(super) fn rows(state: &AppState, max: usize) -> Option<Vec<Row<'_>>> {
     })
 }
 
+impl Timing {
+    pub(super) fn value(self, clip: &Clip) -> Option<mondrian_core::TimelineTime> {
+        match self {
+            Self::TimelineStart => Some(clip.position),
+            Self::TimelineEnd => clip.end_position().ok(),
+            Self::Duration => Some(clip.duration),
+        }
+    }
+}
+
 impl Query {
     pub(super) fn display(self, l: &Localizer, row: Option<&Row<'_>>) -> String {
         match self {
@@ -61,10 +71,10 @@ impl Query {
                     Timing::Duration => "extension-duration",
                 });
                 let value = row.and_then(|r| {
-                    let (display, time) = match timing {
-                        Timing::TimelineStart => (r.display?, r.clip.position),
-                        Timing::TimelineEnd => (r.display?, r.clip.end_position().ok()?),
-                        Timing::Duration => (r.duration?, r.clip.duration),
+                    let time = timing.value(r.clip)?;
+                    let display = match timing {
+                        Timing::TimelineStart | Timing::TimelineEnd => r.display?,
+                        Timing::Duration => r.duration?,
                     };
                     display.format_timeline_time(time, FrameRounding::Nearest).ok()
                 });
