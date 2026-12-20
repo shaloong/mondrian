@@ -1668,6 +1668,7 @@ extension-web-unavailable = Web 面板不可用，请检查运行时或重新打
 extension-missing = 扩展不可用
 extension-close-panel = 关闭面板
 extension-manager = 管理扩展
+extension-web-search = 搜索面板命令
 extension-search = 搜索扩展 ID 或命令，回车确认
 extension-pick = 从文件安装…
 extension-on = 已启用

@@ -16,6 +16,8 @@ pub(in crate::app_ui::extensions) struct Web {
     css: String,
     #[serde(default)]
     reads: Vec<Query>,
+    #[serde(default)]
+    command_search: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -127,6 +129,7 @@ impl Web {
         }
         super::Projection {
             activation,
+            command_search: self.command_search,
             input: std::sync::Arc::new(Input {
                 html: self.html.clone(),
                 css: self.css.clone(),
@@ -141,10 +144,16 @@ impl Web {
 // One document per (panel, activation). Never send markup on an update,
 // even if the first render was superseded before the UI consumed its bitmap.
 impl Input {
-    pub(super) fn render(&self, size: [u32; 2], style: &str, first: bool) -> serde_json::Value {
+    pub(super) fn render(
+        &self,
+        size: [u32; 2],
+        style: &str,
+        visible: Option<&[bool]>,
+        first: bool,
+    ) -> serde_json::Value {
         let state = serde_json::json!({
             "commands": self.commands, "selection": self.selection,
-            "locale": self.locale, "style": style,
+            "locale": self.locale, "style": style, "visible": visible,
         });
         if first {
             let data = serde_json::json!({"html":self.html,"css":self.css,"state":state})

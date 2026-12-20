@@ -1,6 +1,7 @@
 //! A window owns browser sessions. Dock widgets own only their latest
 //! presentation and input. Rebuilding the widget does not restart the engine.
 mod scroll;
+mod search;
 mod source;
 mod transport;
 
@@ -12,6 +13,7 @@ use mondrian_ui_core::{
 };
 use mondrian_ui_widgets::{Button, Label};
 use scroll::Scroll;
+use search::Search;
 pub(super) use source::Web;
 use std::{
     cell::Cell,
@@ -25,6 +27,7 @@ use transport::{Request, Worker};
 #[derive(Clone, Debug)]
 pub(super) struct Projection {
     pub activation: Uuid,
+    command_search: bool,
     input: Arc<source::Input>,
 }
 
@@ -33,7 +36,19 @@ struct Document {
     size: [u32; 2],
     density: f32,
     data: Arc<source::Input>,
+    visible: Option<Arc<[bool]>>,
     theme: Arc<mondrian_ui_theme::Theme>,
+}
+
+impl Document {
+    // Only local filtering is allowed to reuse an older bitmap during an
+    // update. Never retain a previous projection across a selection change.
+    fn same_content(&self, other: &Self) -> bool {
+        self.size == other.size
+            && self.density == other.density
+            && self.theme == other.theme
+            && self.data == other.data
+    }
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -41,6 +56,7 @@ enum Status {
     Loading,
     Ready,
     Scrolling,
+    Filtering,
     Unavailable,
     Failed,
 }
@@ -52,6 +68,7 @@ pub(super) struct Surface {
     key: String,
     bounds: Rect,
     scroll: Scroll,
+    search: Option<Box<Search>>,
     press: Option<[f32; 2]>,
     click: Option<[[f32; 2]; 2]>,
     status: Status,
@@ -72,6 +89,7 @@ impl Surface {
                 .on_local_activate(move || request.set(true)),
             id: WidgetId::new(),
             panel,
+            search: projection.command_search.then(|| Box::new(Search::new(l))),
             projection,
             key: format!("extension.web.{panel}"),
             bounds: Rect::ZERO,
@@ -100,6 +118,10 @@ impl Surface {
                 .commands
                 .get(*index)
                 .ok_or_else(|| anyhow::anyhow!("invalid Web command index"))?;
+            anyhow::ensure!(
+                self.search.as_ref().is_none_or(|search| search.includes(*index)),
+                "browser returned a filtered Web command"
+            );
             let mut control = Button::new(&command.title).enabled(command.enabled);
             control.on_click = Some(dock::invoke(control.id().0, &command.id));
             control.layout(Rect::new(
@@ -121,9 +143,13 @@ impl Surface {
     }
     // A root can outlive multiple renderers. Only buttons on the current
     // bitmap own dispatch identities. Retry never reuses these identities.
+    fn ready(&self) -> bool {
+        self.status == Status::Ready && !self.search.as_ref().is_some_and(|s| s.pending())
+    }
+
     fn enabled_buttons<'a>(&'a self, command: &'a str) -> impl Iterator<Item = &'a Button> {
         self.buttons.iter().filter_map(move |(index, button)| {
-            (self.status == Status::Ready
+            (self.ready()
                 && button.is_enabled()
                 && self.projection.input.commands[*index].id == command)
                 .then_some(button)
@@ -140,7 +166,7 @@ impl Surface {
             (p.y - self.bounds.y) / self.bounds.height,
         ]
     }
-    fn document(&self, density: f32, max_dimension: u32) -> Option<Document> {
+    fn document(&mut self, density: f32, max_dimension: u32) -> Option<Document> {
         let w = self.bounds.width;
         let h = self.bounds.height;
         if !w.is_finite()
@@ -159,7 +185,17 @@ impl Surface {
         {
             return None;
         }
+        let visible = self.search.as_mut().and_then(|s| {
+            if s.pending() {
+                self.click = None;
+                self.press = None;
+                self.presented = None;
+                self.scroll = Scroll::default();
+            }
+            s.visibility(&self.projection.input.commands)
+        });
         Some(Document {
+            visible,
             size,
             density,
             data: self.projection.input.clone(),
@@ -175,7 +211,17 @@ impl Widget for Surface {
     fn measure(&self, c: LayoutConstraint) -> Size {
         c.constrain(Size::new(360., 260.))
     }
-    fn layout(&mut self, bounds: Rect) {
+    fn layout(&mut self, mut bounds: Rect) {
+        if let Some(search) = &mut self.search {
+            let height = search
+                .field
+                .measure(LayoutConstraint::loose(bounds.width, bounds.height))
+                .height
+                .min(bounds.height);
+            search.field.layout(Rect::new(bounds.x, bounds.y, bounds.width, height));
+            bounds.y += height;
+            bounds.height -= height;
+        }
         if self.bounds != bounds {
             self.status = Status::Loading;
             self.presented = None;
@@ -217,7 +263,7 @@ impl Widget for Surface {
             ctx.request_repaint();
             return EventResult::Handled;
         }
-        if self.status != Status::Ready {
+        if !self.ready() {
             return EventResult::Ignored;
         }
         match event {
@@ -228,11 +274,11 @@ impl Widget for Surface {
                 ctx.request_pointer_capture(self.id);
                 EventResult::Handled
             }
-            UiEvent::MouseUp { position, button: MouseButton::Left, .. }
-                if self.press.is_some() =>
-            {
+            UiEvent::MouseUp { position, button: MouseButton::Left, .. } => {
+                let Some(down) = self.press.take() else {
+                    return EventResult::Ignored;
+                };
                 ctx.release_pointer_capture(self.id);
-                let down = self.press.take().unwrap();
                 if self.bounds.contains(*position) {
                     self.click = Some([down, self.position(*position)]);
                 }
@@ -247,22 +293,34 @@ impl Widget for Surface {
         }
     }
     fn child_count(&self) -> usize {
-        match self.status {
-            Status::Ready => self.buttons.len(),
-            Status::Failed => 1,
-            _ => 0,
-        }
+        usize::from(self.search.is_some())
+            + match self.status {
+                Status::Ready if self.ready() => self.buttons.len(),
+                Status::Failed => 1,
+                _ => 0,
+            }
     }
     fn child(&self, index: usize) -> Option<&dyn Widget> {
+        let index = match (&self.search, index) {
+            (Some(search), 0) => return Some(&search.field),
+            (Some(_), i) => i - 1,
+            (None, i) => i,
+        };
         match self.status {
-            Status::Ready => Some(&self.buttons.get(index)?.1),
+            Status::Ready if self.ready() => Some(&self.buttons.get(index)?.1),
             Status::Failed if index == 0 => Some(&self.retry),
             _ => None,
         }
     }
     fn child_mut(&mut self, index: usize) -> Option<&mut dyn Widget> {
+        let ready = self.ready();
+        let index = match (&mut self.search, index) {
+            (Some(search), 0) => return Some(&mut search.field),
+            (Some(_), i) => i - 1,
+            (None, i) => i,
+        };
         match self.status {
-            Status::Ready => Some(&mut self.buttons.get_mut(index)?.1),
+            Status::Ready if ready => Some(&mut self.buttons.get_mut(index)?.1),
             Status::Failed if index == 0 => Some(&mut self.retry),
             _ => None,
         }
@@ -277,7 +335,7 @@ impl Widget for Surface {
         }
     }
     fn hit_test(&self, point: Point) -> bool {
-        self.bounds.contains(point)
+        self.bounds.contains(point) || self.search.as_ref().is_some_and(|s| s.field.hit_test(point))
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
@@ -286,16 +344,19 @@ impl Widget for Surface {
         Some(self)
     }
     fn paint(&self, ctx: &mut PaintContext) {
+        if let Some(search) = &self.search {
+            search.field.paint(ctx);
+        }
         ctx.push_clip(self.bounds);
         match self.status {
-            Status::Ready | Status::Scrolling => {
+            Status::Ready | Status::Scrolling | Status::Filtering => {
                 ctx.encoder.draw_external_texture(
                     &self.key,
                     self.bounds,
                     Rect::new(0., 0., 1., 1.),
                     mondrian_core::Color::WHITE,
                 );
-                if self.status == Status::Ready {
+                if self.ready() {
                     for (_, button) in &self.buttons {
                         button.paint_focus_indicator(ctx);
                     }
@@ -393,7 +454,7 @@ impl Session {
             let (pending, _) =
                 self.pending.take().ok_or_else(|| anyhow::anyhow!("unsolicited Web reply"))?;
             match pending {
-                Pending::Render(rendered) if rendered == doc => {
+                Pending::Render(rendered) if rendered.same_content(&doc) => {
                     self.frame = Some(Frame {
                         key: view.key.clone(),
                         serial: Uuid::new_v4(),
@@ -418,11 +479,14 @@ impl Session {
             }
         }
         if self.pending.is_none() && self.shown.as_ref() != Some(&doc) {
-            self.shown = None;
-            self.frame = None;
+            if !self.shown.as_ref().is_some_and(|shown| shown.same_content(&doc)) {
+                self.shown = None;
+                self.frame = None;
+            }
             let request = Request::Render {
                 size: doc.size,
                 input: doc.data.clone(),
+                visible: doc.visible.clone(),
                 style: source::style(&doc.theme, doc.density),
             };
             self.submit(request, Pending::Render(doc.clone()))?;
@@ -446,6 +510,8 @@ impl Session {
             }
             view.present(self.frame.as_ref().expect("shown document has a frame"))?;
             Status::Ready
+        } else if self.shown.as_ref().is_some_and(|shown| shown.same_content(&doc)) {
+            Status::Filtering
         } else {
             Status::Loading
         })

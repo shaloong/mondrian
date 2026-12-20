@@ -44,7 +44,7 @@
   window.panelButtons = () => {
     const layout = [];
     for (const [el, command] of buttons) {
-      if (!el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true})) continue;
+      if (!command.visible || !el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true})) continue;
       const box = el.getBoundingClientRect();
       const l = Math.max(0, box.left / innerWidth);
       const t = Math.max(0, box.top / innerHeight);
@@ -60,7 +60,7 @@
   };
   window.activate = ([down, up]) => {
     const el = target(down);
-    if (!el || el !== target(up) || !buttons.get(el)?.enabled) return "";
+    if (!el || el !== target(up) || !buttons.get(el)?.visible || !buttons.get(el).enabled) return "";
     let command = "";
     el.addEventListener("click", () => command = buttons.get(el).id, {once:true});
     el.click();
@@ -70,19 +70,26 @@
   // values can change. Keep the original elements and hit-test identities.
   const apply = state => {
     if (state.commands.length !== input.state.commands.length) throw Error("command count changed");
+    let visibilityChanged = false;
     state.commands.forEach(({id, title, enabled}, i) => {
       const command = input.state.commands[i];
       if (command.id !== id) throw Error("command identity changed");
       command.title = title;
       command.enabled = enabled;
+      const visible = state.visible == null || state.visible[i] === true;
+      visibilityChanged ||= command.visible !== visible;
+      command.visible = visible;
     });
     document.documentElement.lang = state.locale;
     const host = document.getElementById("host");
     if (host.textContent !== state.style) host.textContent = state.style;
     for (const [el, command] of buttons) {
       if (el.textContent !== command.title) el.textContent = command.title;
-      el.disabled = !command.enabled;
+      el.disabled = !command.enabled || !command.visible;
+      if (command.visible) el.style.removeProperty("display");
+      else el.style.setProperty("display", "none", "important");
     }
+    if (visibilityChanged) window.scrollTo({top: 0, behavior: "instant"});
     for (const el of outputs) {
       if (el.textContent !== state.selection) el.textContent = state.selection;
     }

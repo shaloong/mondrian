@@ -31,6 +31,7 @@ pub(super) enum Request {
         size: [u32; 2],
         input: std::sync::Arc<source::Input>,
         style: String,
+        visible: Option<std::sync::Arc<[bool]>>,
     },
     Scroll {
         size: [u32; 2],
@@ -47,8 +48,11 @@ impl Request {
         first: bool,
     ) -> Result<Reply> {
         let expected = match self {
-            Self::Render { size, input: model, style } => {
-                serde_json::to_writer(&mut *input, &model.render(*size, style, first))?;
+            Self::Render { size, input: model, style, visible } => {
+                serde_json::to_writer(
+                    &mut *input,
+                    &model.render(*size, style, visible.as_deref(), first),
+                )?;
                 Some(size[0] as usize * size[1] as usize * 4)
             }
             Self::Scroll { size, top } => {
@@ -340,6 +344,7 @@ mod tests {
         let render = Request::Render {
             size: [1, 1],
             input: fixture().into(),
+            visible: None,
             style: String::new(),
         };
         for (request, tag, len, layout, data) in [
@@ -410,6 +415,7 @@ fn browser_to_dock_keeps_the_last_device_pixel_at_odd_extents() {
         .submit(Request::Render {
             size,
             input: fixture().into(),
+            visible: None,
             style: source::style(&mondrian_ui_theme::current_theme(), 1.0),
         })
         .unwrap();
@@ -446,12 +452,12 @@ fn fixture() -> source::Input {
 fn updates_do_not_transmit_markup_or_interpret_selection_text() {
     let mut input = fixture();
     input.selection = "</script><style> & \u{2028} \"\\测试".into();
-    let first = input.render([100, 100], "", true);
+    let first = input.render([100, 100], "", None, true);
     assert_eq!(
         first["document"].as_str().unwrap().matches("</script>").count(),
         1
     );
-    let next = input.render([101, 100], "", false);
+    let next = input.render([101, 100], "", None, false);
     assert!(next.get("document").is_none());
     let state: serde_json::Value = serde_json::from_str(next["update"].as_str().unwrap()).unwrap();
     assert_eq!(state["selection"], input.selection);
@@ -480,6 +486,7 @@ fn browser_to_dock_refreshes_visual_state_and_clicks_without_navigation() {
         let reply = exchange(Request::Render {
             size,
             input: input.into(),
+            visible: None,
             style: source::style(&mondrian_ui_theme::current_theme(), 1.0),
         });
         let color = if active {

@@ -1736,6 +1736,7 @@ extension-web-unavailable = Web panel unavailable. Check the runtime or reopen t
 extension-missing = Extension unavailable
 extension-close-panel = Close panel
 extension-manager = Manage Extensions
+extension-web-search = Search panel commands
 extension-search = Search ID or command · Enter
 extension-pick = Install from file…
 extension-on = Enabled

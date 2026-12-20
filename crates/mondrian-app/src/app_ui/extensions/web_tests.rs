@@ -607,3 +607,139 @@ fn browser_to_dock_scroll_keeps_frame_focus_and_hit_testing_together() {
     assert!(panels.shutdown());
     ACTIVE.with(|slot| slot.take());
 }
+
+#[test]
+#[ignore = "requires the Web panel runtime and a graphical session"]
+fn browser_to_dock_command_search_keeps_ime_local_and_retires_hidden_buttons() {
+    let _guard = theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let mut package: Value = serde_json::from_str(SOURCE_WEB).unwrap();
+    package["windows"][0]["web"]["command_search"] = json!(true);
+    // Even a package that forces its own display rule cannot opt out of filtering.
+    let css = &mut package["windows"][0]["web"]["css"];
+    *css = json!(format!(
+        "{}button{{display:block!important}}",
+        css.as_str().unwrap()
+    ));
+    install(&path, &package.to_string(), FLAGS).unwrap();
+    activate(snapshot(&path));
+    let (state, _) = two_clips();
+    let mut host = AppUiHost::new_with_preferences_path(
+        state,
+        AppUiPreferences {
+            locale_preference: AppUiLocalePreference::ZhCn,
+            ..Default::default()
+        },
+        dir.path().join("prefs"),
+    );
+    let panel = PanelKind::Extension(super::super::dock::panel_id("studio.web-shots", "shots"));
+    let pending = PendingUiActions::default();
+    let bounds = Rect::new(0., 0., 1280., 720.);
+    pending.push(Action::FocusPanel(panel));
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    let mut panels = Panels::new(4096);
+    let density = 1.5;
+    assert!(wait(&mut host, &mut panels, density).is_empty());
+    let frame = panels.frames().next().unwrap().serial;
+    let view = mounted(host.root().dock(), panel).unwrap();
+    let nodes = collect_accessibility_nodes(view);
+    assert_eq!(nodes.len(), 3);
+    assert_eq!(nodes[0].role, AccessibilityRole::TextInput);
+    let input = view.child(0).unwrap();
+    let field_id = input.id();
+    let field_bounds = input.accessibility_bounds().unwrap();
+    let action = super::super::dock::invoke(view.child(1).unwrap().id().0, "halve");
+    let loc = Localizer::new(AppUiLocale::ZhCn).unwrap();
+    let views = DockViews::project(&host.app_state(), &loc);
+    let resolve = |host: &AppUiHost| {
+        views.clone().resolve(
+            host.root().dock(),
+            &action,
+            &host.app_state(),
+            AppUiLocale::ZhCn,
+            None,
+        )
+    };
+    assert!(matches!(resolve(&host), Ok(Some(Request::Preview(_)))));
+    let mut router = EventRouter::new(host.active_root().id());
+    let route = |router: &mut EventRouter, host: &mut AppUiHost, event| {
+        assert_eq!(
+            router.route(
+                event,
+                &mut WidgetTreeView::new(host.active_root_mut()),
+                &|_| panic!("search emitted an editor action")
+            ),
+            EventResult::Handled
+        );
+    };
+    let button = MouseButton::Left;
+    let position = field_bounds.center();
+    let modifiers = Modifiers::none();
+    route(
+        &mut router,
+        &mut host,
+        UiEvent::MouseDown { position, button, modifiers },
+    );
+    route(
+        &mut router,
+        &mut host,
+        UiEvent::MouseUp { position, button, modifiers },
+    );
+    assert_eq!(router.focused(), Some(field_id));
+    route(&mut router, &mut host, UiEvent::ImePreedit("候选".into()));
+    let ime = router.take_ime_request().unwrap();
+    assert!(ime.enabled && ime.cursor_area.is_some());
+    assert!(wait(&mut host, &mut panels, density).is_empty());
+    assert_eq!(panels.frames().next().unwrap().serial, frame);
+    route(&mut router, &mut host, UiEvent::ImeCancel);
+    route(&mut router, &mut host, UiEvent::ImePreedit("dao".into()));
+    route(&mut router, &mut host, UiEvent::ImeCommit("导入".into()));
+    // The click must be invalid before polling, not just after browser layout.
+    assert!(resolve(&host).is_err());
+    assert!(host.root_mut().poll_web_panels(&mut panels, density).pending);
+    assert_eq!(panels.frames().next().unwrap().serial, frame);
+    assert!(wait(&mut host, &mut panels, density).is_empty());
+    let view = mounted(host.root().dock(), panel).unwrap();
+    let filtered = collect_accessibility_nodes(view);
+    assert_eq!(filtered.len(), 2);
+    assert!(filtered[0].state.focused);
+    assert_eq!(filtered[0].widget_id, field_id);
+    assert_eq!(filtered[1].name, nodes[2].name);
+    let import = super::super::dock::invoke(view.child(1).unwrap().id().0, "apply");
+    assert!(views
+        .clone()
+        .resolve(
+            host.root().dock(),
+            &import,
+            &host.app_state(),
+            AppUiLocale::ZhCn,
+            None
+        )
+        .unwrap()
+        .is_some());
+    assert!(resolve(&host).is_err());
+    route(&mut router, &mut host, UiEvent::TextInput("x".into()));
+    assert!(host.root_mut().poll_web_panels(&mut panels, density).pending);
+    // Undo the extra character while its browser render is still in flight.
+    let undo = || UiEvent::KeyDown { key: KeyCode::Z, modifiers: Modifiers::primary() };
+    route(&mut router, &mut host, undo());
+    assert!(wait(&mut host, &mut panels, density).is_empty());
+    let view = mounted(host.root().dock(), panel).unwrap();
+    let restored = collect_accessibility_nodes(view);
+    assert_eq!(restored.len(), 2);
+    assert_eq!(restored[1].name, nodes[2].name);
+    route(&mut router, &mut host, undo());
+    assert!(wait(&mut host, &mut panels, density).is_empty());
+    let view = mounted(host.root().dock(), panel).unwrap();
+    assert_eq!(view.child_count(), 3);
+    let first = view.child(1).unwrap().id();
+    route(
+        &mut router,
+        &mut host,
+        UiEvent::KeyDown { key: KeyCode::Tab, modifiers },
+    );
+    assert_eq!(router.focused(), Some(first));
+    assert!(panels.shutdown());
+    ACTIVE.with(|slot| slot.take());
+}
