@@ -353,10 +353,11 @@ fn browser_to_dock_recovery_retires_queued_actions_and_revoked_requests() {
     let mut queued = activate_first(&mut host);
     assert_eq!(queued.len(), 1);
     let old = queued.pop().unwrap();
-    assert!(matches!(
-        resolve(&mut views.clone(), &host, &old),
-        Ok(Some(Request::Run(_)))
-    ));
+    let review = resolve(&mut views.clone(), &host, &old).expect("live Web command");
+    assert!(
+        matches!(review, Some(Request::Preview(_))),
+        "Web edits must be reviewed before any write"
+    );
     panels.interrupt_browser(id);
     let deadline = Instant::now() + Duration::from_secs(6);
     while panels.frames().next().is_some() {
@@ -386,10 +387,11 @@ fn browser_to_dock_recovery_retires_queued_actions_and_revoked_requests() {
     let first = mounted(host.root().dock(), panel).unwrap().child(0).unwrap();
     let wrong = super::super::dock::invoke(first.id().0, "apply");
     assert!(resolve(&mut views, &host, &wrong).is_err());
-    assert!(matches!(
-        resolve(&mut views.clone(), &host, &fresh),
-        Ok(Some(Request::Run(_)))
-    ));
+    let review = resolve(&mut views.clone(), &host, &fresh).expect("live Web command");
+    assert!(
+        matches!(review, Some(Request::Preview(_))),
+        "Web edits must be reviewed before any write"
+    );
 
     let position = first.accessibility_bounds().unwrap().center();
     let mut router = EventRouter::new(host.active_root().id());
