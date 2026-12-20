@@ -2,8 +2,8 @@
 //! The filesystem and the native picker are touched only on explicit requests.
 use super::{
     activate,
-    manifest::Installed,
-    plan, read_inventory,
+    manifest::{Installed, Permission},
+    read_inventory,
     storage::{self, Change},
     Action, AppUiLocale, LanguageUpdate, Localizer, Snapshot, Uuid, NAMESPACE,
 };
@@ -21,6 +21,8 @@ use std::{
 enum Intent {
     Search(String),
     Pick,
+    Permissions(String),
+    Revoke(Option<Permission>),
     Enable(String, bool),
     Remove(String),
     Confirm,
@@ -39,8 +41,23 @@ fn request(token: Uuid, intent: Intent) -> Action {
 
 struct Review {
     id: String,
-    next: Snapshot,
-    removing: bool,
+    next: Rc<Snapshot>,
+    revoking: bool,
+}
+
+#[derive(Default)]
+enum Page {
+    #[default]
+    Browse,
+    Permissions(String),
+    Review(Review),
+    Recovery(storage::Recovery),
+}
+
+impl Page {
+    fn initial(recovery: Option<storage::Recovery>) -> Self {
+        recovery.map(Self::Recovery).unwrap_or_default()
+    }
 }
 
 /// One native extension manager dialog, including its pending consent.
@@ -50,8 +67,7 @@ pub struct Manager {
     token: Uuid,
     path: PathBuf,
     inventory: Rc<Snapshot>,
-    pending: Option<Review>,
-    recovery: Option<storage::Recovery>,
+    page: Page,
     query: String,
     diagnostic: String,
     restart: bool,
@@ -73,8 +89,7 @@ impl Manager {
             token: Uuid::new_v4(),
             path,
             inventory,
-            pending: None,
-            recovery,
+            page: Page::initial(recovery),
             query: String::new(),
             diagnostic: String::new(),
             restart,
@@ -84,34 +99,47 @@ impl Manager {
     }
     fn review(&mut self, change: Change) -> Result<()> {
         let id = change.id().to_owned();
-        let removing = matches!(change, Change::Remove(_));
+        let revoking = matches!(change, Change::Revoke(..));
         let next = storage::prepare(&self.inventory.inventory, change)?;
-        self.pending = Some(Review { id, next, removing });
+        self.page = Page::Review(Review { id, next: Rc::new(next), revoking });
         Ok(())
     }
     fn pick(&mut self, path: &Path) -> Result<()> {
-        let package = storage::package(path)?;
-        self.review(Change::Install(Box::new(Installed {
-            allow_edit: plan::requires_edit(&package),
-            allow_selection: package.requires_selection(),
-            allow_compute: package.requires_compute(),
-            allow_language: package.requires_language(),
-            package,
-            enabled: true,
-        })))
+        self.review(Change::Install(Box::new(storage::package(path)?)))
     }
     fn apply(&mut self, intent: Intent, platform: &dyn PlatformService) -> Result<()> {
-        ensure!(
-            self.pending.is_none() || matches!(intent, Intent::Confirm | Intent::Cancel),
-            "review in progress"
-        );
-        ensure!(
-            self.recovery.is_none() || matches!(intent, Intent::Recover | Intent::Refresh),
-            "inventory needs recovery"
-        );
-        match intent {
-            Intent::Search(query) => self.query = query.trim().to_lowercase(),
-            Intent::Pick => {
+        match (&self.page, intent) {
+            (Page::Recovery(recovery), Intent::Recover) => {
+                recovery.reset(&self.path)?;
+                self.page = Page::Browse;
+            }
+            (Page::Browse | Page::Recovery(_), Intent::Refresh) => {
+                let (inventory, recovery) = read_inventory(&self.path)?;
+                self.inventory = inventory;
+                self.page = Page::initial(recovery);
+                self.restart = activate(self.inventory.clone()) == LanguageUpdate::RestartRequired;
+            }
+            (Page::Review(_) | Page::Permissions(_), Intent::Cancel) => self.page = Page::Browse,
+            (Page::Review(review), Intent::Confirm) => {
+                // Consume consent even if publication loses a race with another editor.
+                let next = review.next.clone();
+                self.page = Page::Browse;
+                storage::publish(&self.path, &self.inventory.inventory, &next)?;
+                self.inventory = next;
+                self.restart = activate(self.inventory.clone()) == LanguageUpdate::RestartRequired;
+            }
+            (Page::Permissions(id), Intent::Revoke(permission)) => {
+                self.review(Change::Revoke(id.clone(), permission))?
+            }
+            (Page::Browse, Intent::Permissions(id)) => {
+                ensure!(
+                    self.inventory.inventory.find(&id).is_some(),
+                    "unknown package"
+                );
+                self.page = Page::Permissions(id);
+            }
+            (Page::Browse, Intent::Search(query)) => self.query = query.trim().to_lowercase(),
+            (Page::Browse, Intent::Pick) => {
                 let title = self.labels.text("extension-pick");
                 if let FileDialogOutcome::Selected(paths) =
                     platform.open_file_dialog(&title, &[FileFilter::new("JSON", vec!["json"])])?
@@ -122,24 +150,11 @@ impl Manager {
                     self.pick(path)?;
                 }
             }
-            Intent::Enable(id, enabled) => self.review(Change::Enable(id, enabled))?,
-            Intent::Remove(id) => self.review(Change::Remove(id))?,
-            Intent::Cancel => self.pending = None,
-            Intent::Refresh => {
-                (self.inventory, self.recovery) = read_inventory(&self.path)?;
-                self.restart = activate(self.inventory.clone()) == LanguageUpdate::RestartRequired;
+            (Page::Browse, Intent::Enable(id, enabled)) => {
+                self.review(Change::Enable(id, enabled))?
             }
-            Intent::Recover => {
-                self.recovery.as_ref().context("no damaged inventory")?.reset(&self.path)?;
-                // Inspection already activated the empty inventory.
-                self.recovery = None;
-            }
-            Intent::Confirm => {
-                let review = self.pending.take().context("no pending change")?;
-                storage::publish(&self.path, &self.inventory.inventory, &review.next)?;
-                self.inventory = Rc::new(review.next);
-                self.restart = activate(self.inventory.clone()) == LanguageUpdate::RestartRequired;
-            }
+            (Page::Browse, Intent::Remove(id)) => self.review(Change::Remove(id))?,
+            _ => anyhow::bail!("request not available on this page"),
         }
         Ok(())
     }
@@ -183,7 +198,7 @@ impl Manager {
         }
         let mut items = Vec::new();
         let footer;
-        if let Some(recovery) = &self.recovery {
+        if let Page::Recovery(recovery) = &self.page {
             items.push(label(text("extension-recovery")));
             items.push(label(text("extension-backup")));
             items.push(label(
@@ -197,27 +212,59 @@ impl Manager {
                 button("menu-reload-extensions", Intent::Refresh),
                 button("extension-reset", Intent::Recover),
             ]);
-        } else if let Some(review) = &self.pending {
+        } else if let Page::Permissions(id) = &self.page {
+            items.push(label(id.clone()));
+            if let Some(item) = self.inventory.inventory.find(id) {
+                let mut any_granted = false;
+                for permission in item.package.permissions() {
+                    items.push(label(text(&format!(
+                        "extension-grant-{}",
+                        permission.name()
+                    ))));
+                    if item.has(permission) {
+                        any_granted = true;
+                        items.push(button("extension-revoke", Intent::Revoke(Some(permission))));
+                    } else {
+                        items.push(label(text("extension-revoked")));
+                    }
+                }
+                if any_granted {
+                    items.push(button("extension-revoke-all", Intent::Revoke(None)));
+                }
+            }
+            footer = button("extension-done", Intent::Cancel);
+        } else if let Page::Review(review) = &self.page {
             let id = &review.id;
             items.push(label(id.clone()));
-            if review.removing {
-                items.push(label(text("extension-remove-confirm")));
-            } else if let Some(item) =
-                review.next.inventory.packages.iter().find(|i| i.package.id == *id)
-            {
+            if review.revoking {
+                items.push(label(text("extension-revoke-confirm")));
+                if let (Some(before), Some(after)) = (
+                    self.inventory.inventory.find(id),
+                    review.next.inventory.find(id),
+                ) {
+                    for permission in Permission::ALL {
+                        if before.has(permission) && !after.has(permission) {
+                            items.push(label(text(&format!("extension-{}", permission.name()))));
+                        }
+                    }
+                }
+                for item in review.next.inventory.disabled_since(&self.inventory.inventory) {
+                    items.push(label(format!(
+                        "{} · {}",
+                        item.package.id,
+                        text("extension-off")
+                    )));
+                }
+            } else if let Some(item) = review.next.inventory.find(id) {
                 items.push(label(self.details(item)));
                 items.push(label(text("extension-trust")));
-                if item.allow_compute {
-                    items.push(label(text("extension-grant-compute")));
-                }
-                if item.allow_selection {
-                    items.push(label(text("extension-grant-selection")));
-                }
-                if item.allow_edit {
-                    items.push(label(text("extension-grant-edit")));
-                }
-                if item.allow_language {
-                    items.push(label(text("extension-grant-language")));
+                for permission in Permission::ALL {
+                    if item.has(permission) {
+                        items.push(label(text(&format!(
+                            "extension-grant-{}",
+                            permission.name()
+                        ))));
+                    }
                 }
                 for title in item
                     .package
@@ -228,6 +275,8 @@ impl Manager {
                 {
                     items.push(label(title.clone()));
                 }
+            } else {
+                items.push(label(text("extension-remove-confirm")));
             }
             footer = row(vec![
                 button("pending-close-cancel", Intent::Cancel),
@@ -255,18 +304,25 @@ impl Manager {
                     continue;
                 }
                 items.push(label(p.id.clone()));
-                items.push(row(vec![
-                    FlexChild::flex(Box::new(Label::new(self.details(item)).muted()), 1.0),
-                    button(
-                        if item.enabled {
-                            "extension-disable"
-                        } else {
-                            "extension-enable"
-                        },
-                        Intent::Enable(p.id.clone(), !item.enabled),
-                    ),
-                    button("extension-remove", Intent::Remove(p.id.clone())),
-                ]));
+                items.push(FlexChild::fixed(Box::new(
+                    Label::new(self.details(item)).muted(),
+                )));
+                let mut actions = vec![button(
+                    if item.enabled {
+                        "extension-disable"
+                    } else {
+                        "extension-enable"
+                    },
+                    Intent::Enable(p.id.clone(), !item.enabled),
+                )];
+                if p.permissions().next().is_some() {
+                    actions.push(button(
+                        "extension-permissions",
+                        Intent::Permissions(p.id.clone()),
+                    ));
+                }
+                actions.push(button("extension-remove", Intent::Remove(p.id.clone())));
+                items.push(row(actions));
             }
             if items.is_empty() {
                 items.push(label(text("extension-empty")));
@@ -286,17 +342,10 @@ impl Manager {
                 "extension-off"
             }),
         ];
-        if item.allow_compute {
-            fields.push(self.labels.text("extension-compute"));
-        }
-        if item.allow_selection {
-            fields.push(self.labels.text("extension-selection"));
-        }
-        if item.allow_edit {
-            fields.push(self.labels.text("extension-edit"));
-        }
-        if item.allow_language {
-            fields.push(self.labels.text("extension-language"));
+        for permission in Permission::ALL {
+            if item.has(permission) {
+                fields.push(self.labels.text(&format!("extension-{}", permission.name())));
+            }
         }
         fields.join(" · ")
     }

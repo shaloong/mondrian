@@ -124,6 +124,70 @@ pub(super) struct Installed {
     pub allow_language: bool,
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Permission {
+    Edit,
+    Language,
+    Selection,
+    Compute,
+}
+
+impl Permission {
+    pub const ALL: [Self; 4] = [Self::Edit, Self::Language, Self::Selection, Self::Compute];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Edit => "edit",
+            Self::Language => "language",
+            Self::Selection => "selection",
+            Self::Compute => "compute",
+        }
+    }
+}
+
+impl Installed {
+    pub fn has(&self, permission: Permission) -> bool {
+        match permission {
+            Permission::Edit => self.allow_edit,
+            Permission::Language => self.allow_language,
+            Permission::Selection => self.allow_selection,
+            Permission::Compute => self.allow_compute,
+        }
+    }
+
+    fn set(&mut self, permission: Permission, granted: bool) {
+        match permission {
+            Permission::Edit => self.allow_edit = granted,
+            Permission::Language => self.allow_language = granted,
+            Permission::Selection => self.allow_selection = granted,
+            Permission::Compute => self.allow_compute = granted,
+        }
+    }
+
+    // Only a proposed snapshot has the full requested permission set. Publication
+    // requires CLI flags or a single-use confirmation of that exact snapshot.
+    pub fn proposed(package: Package, enabled: bool) -> Self {
+        let mut item = Self {
+            package,
+            enabled,
+            allow_selection: false,
+            allow_language: false,
+            allow_edit: false,
+            allow_compute: false,
+        };
+        item.grant_required();
+        item
+    }
+
+    pub fn grant_required(&mut self) {
+        for p in Permission::ALL {
+            let required = self.package.requires_permission(p);
+            self.set(p, required);
+        }
+    }
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Inventory {
@@ -146,26 +210,31 @@ pub(super) fn valid_text(s: &str, max: usize) -> bool {
 }
 
 impl Package {
-    pub fn requires_compute(&self) -> bool {
-        self.commands
-            .iter()
-            .flat_map(|c| &c.steps)
-            .any(|s| matches!(s, Step::Wasm { .. }))
+    pub fn permissions(&self) -> impl Iterator<Item = Permission> + '_ {
+        Permission::ALL.into_iter().filter(move |p| self.requires_permission(*p))
     }
 
-    pub fn requires_selection(&self) -> bool {
-        self.commands
-            .iter()
-            .flat_map(|c| &c.steps)
-            .any(|s| matches!(s, Step::Adjust { .. } | Step::Wasm { .. }))
-            || self
-                .windows
+    fn requires_permission(&self, permission: Permission) -> bool {
+        match permission {
+            Permission::Edit => super::plan::requires_edit(self),
+            Permission::Compute => self
+                .commands
                 .iter()
-                .any(|w| w.layout.as_ref().is_some_and(super::layout::Layout::reads_selection))
-    }
-
-    pub fn requires_language(&self) -> bool {
-        !self.languages.is_empty() || self.translations.iter().any(|t| t.target != self.id)
+                .flat_map(|c| &c.steps)
+                .any(|s| matches!(s, Step::Wasm { .. })),
+            Permission::Selection => {
+                self.commands
+                    .iter()
+                    .flat_map(|c| &c.steps)
+                    .any(|s| matches!(s, Step::Adjust { .. } | Step::Wasm { .. }))
+                    || self.windows.iter().any(|w| {
+                        w.layout.as_ref().is_some_and(super::layout::Layout::reads_selection)
+                    })
+            }
+            Permission::Language => {
+                !self.languages.is_empty() || self.translations.iter().any(|t| t.target != self.id)
+            }
+        }
     }
 
     fn has_key(&self, name: &str) -> bool {
@@ -194,18 +263,17 @@ impl Package {
                 || !self.translations.is_empty(),
             "empty package"
         );
-        ensure!(
-            owner.allow_language || !self.requires_language(),
-            "UI languages and third-party translations require explicit --allow-language"
-        );
-        ensure!(
-            owner.allow_selection || !self.requires_selection(),
-            "selection values require explicit --allow-selection"
-        );
-        ensure!(
-            owner.allow_compute || !self.requires_compute(),
-            "Wasm transforms require explicit --allow-compute"
-        );
+        // A disabled installation can retain only some grants. Still validate
+        // its entire manifest and every command before storing it.
+        if owner.enabled {
+            for permission in self.permissions() {
+                ensure!(
+                    owner.has(permission),
+                    "requires explicit --allow-{}",
+                    permission.name()
+                );
+            }
+        }
         let mut keys = BTreeSet::new();
         for (id, title, menus) in self
             .commands
@@ -249,6 +317,57 @@ impl Package {
 pub(super) type Labels = BTreeMap<String, BTreeMap<String, String>>;
 
 impl Inventory {
+    pub fn disabled_since<'a>(
+        &'a self,
+        previous: &'a Inventory,
+    ) -> impl Iterator<Item = &'a Installed> {
+        self.packages.iter().filter(move |i| {
+            !i.enabled && previous.find(&i.package.id).is_some_and(|old| old.enabled)
+        })
+    }
+
+    pub fn find(&self, id: &str) -> Option<&Installed> {
+        self.packages.iter().find(|i| i.package.id == id)
+    }
+
+    // Disable the active reverse dependency closure in the same publication.
+    // Reauthorizing the root never implicitly enables any other package.
+    pub fn revoke(&mut self, id: &str, permission: Option<Permission>) -> Result<()> {
+        let owner = self
+            .packages
+            .iter_mut()
+            .find(|i| i.package.id == id)
+            .context("package not installed")?;
+        if let Some(p) = permission {
+            ensure!(owner.has(p), "permission is not granted");
+            owner.set(p, false);
+        } else {
+            ensure!(
+                Permission::ALL.into_iter().any(|p| owner.has(p)),
+                "no grants to revoke"
+            );
+            for p in Permission::ALL {
+                owner.set(p, false);
+            }
+        }
+        owner.enabled = false;
+        let mut disabled = BTreeSet::from([id.to_owned()]);
+        loop {
+            let count = disabled.len();
+            for item in &mut self.packages {
+                if item.enabled
+                    && item.package.requires.iter().any(|dep| disabled.contains(&dep.id))
+                {
+                    item.enabled = false;
+                    disabled.insert(item.package.id.clone());
+                }
+            }
+            if disabled.len() == count {
+                return Ok(());
+            }
+        }
+    }
+
     // Validate even disabled packages, but only active dependencies must be enabled.
     // Removal and upgrades cannot silently strand an installed translation provider.
     pub fn validate(&self, builtins: &super::Builtins) -> Result<(Labels, Plans)> {
@@ -260,7 +379,7 @@ impl Inventory {
             p.validate(item).with_context(|| format!("package {}", p.id))?;
             for command in &p.commands {
                 let key = format!("{}#{}", p.id, command.id);
-                let plan = Plan::compile(p, command, item.allow_edit, builtins)
+                let plan = Plan::compile(p, command, builtins)
                     .with_context(|| format!("invalid command {key}"))?;
                 if item.enabled {
                     plans.insert(key, plan);

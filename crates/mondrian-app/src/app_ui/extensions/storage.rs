@@ -1,12 +1,11 @@
 //! One atomic machine inventory. A package is one bounded, self-contained JSON
 //! value. There is no archive extraction, executable search path or network fetch.
 use super::{
-    manifest::{Installed, Inventory, Package},
+    manifest::{Installed, Inventory, Package, Permission},
     Snapshot,
 };
 use anyhow::{ensure, Context, Result};
 use std::{
-    ffi::OsString,
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -97,71 +96,13 @@ impl Recovery {
     }
 }
 
-pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
-    let usage="expected --extension list | install <package.json> [--allow-edit] [--allow-selection] [--allow-compute] [--allow-language] | enable <id> | disable <id> | remove <id>";
-    let op = args.first().and_then(|v| v.to_str()).context(usage)?;
-    if op == "list" {
-        ensure!(args.len() == 1, "{usage}");
-        let snapshot = Snapshot::compile(load(path)?)?;
-        return Ok(snapshot
-            .inventory
-            .packages
-            .iter()
-            .map(|i| {
-                format!(
-                    "{} revision={} enabled={} edit={} language={} selection={} compute={}",
-                    i.package.id,
-                    i.package.revision,
-                    i.enabled,
-                    i.allow_edit,
-                    i.allow_language,
-                    i.allow_selection,
-                    i.allow_compute
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n"));
-    }
-    let arg = args.get(1).context(usage)?;
-    let change = if op == "install" {
-        let flags = &args[2..];
-        ensure!(
-            flags.iter().all(|f| f == "--allow-selection"
-                || f == "--allow-compute"
-                || f == "--allow-edit"
-                || f == "--allow-language"),
-            "{usage}"
-        );
-        Change::Install(Box::new(Installed {
-            package: package(Path::new(arg))?,
-            enabled: true,
-            allow_selection: flags.iter().any(|f| f == "--allow-selection"),
-            allow_compute: flags.iter().any(|f| f == "--allow-compute"),
-            allow_edit: flags.iter().any(|f| f == "--allow-edit"),
-            allow_language: flags.iter().any(|f| f == "--allow-language"),
-        }))
-    } else {
-        ensure!(args.len() == 2, "{usage}");
-        let id = arg.to_str().context("expected package id")?.to_owned();
-        match op {
-            "enable" | "disable" => Change::Enable(id, op == "enable"),
-            "remove" => Change::Remove(id),
-            _ => anyhow::bail!("{usage}"),
-        }
-    };
-    let id = change.id().to_owned();
-    let current = load(path)?;
-    let next = prepare(&current, change)?;
-    publish(path, &current, &next)?;
-    Ok(format!("{op} {id}"))
-}
-
 pub(super) fn package(path: &Path) -> Result<Package> {
     Ok(serde_json::from_slice(&read(path, PACKAGE_MAX)?)?)
 }
 
 pub(super) enum Change {
-    Install(Box<Installed>),
+    Install(Box<Package>),
+    Revoke(String, Option<Permission>),
     Enable(String, bool),
     Remove(String),
 }
@@ -169,8 +110,8 @@ pub(super) enum Change {
 impl Change {
     pub fn id(&self) -> &str {
         match self {
-            Self::Install(i) => &i.package.id,
-            Self::Enable(id, _) | Self::Remove(id) => id,
+            Self::Install(i) => &i.id,
+            Self::Enable(id, _) | Self::Revoke(id, _) | Self::Remove(id) => id,
         }
     }
 }
@@ -181,21 +122,25 @@ pub(super) fn prepare(current: &Inventory, change: Change) -> Result<Snapshot> {
     let mut inventory = current.clone();
     let index = inventory.packages.iter().position(|i| i.package.id == change.id());
     match change {
-        Change::Install(mut item) => {
+        Change::Install(package) => {
             if let Some(idx) = index {
                 let old = &inventory.packages[idx];
                 ensure!(
-                    item.package.revision > old.package.revision,
+                    package.revision > old.package.revision,
                     "update must increase revision"
                 );
-                item.enabled = old.enabled;
-                inventory.packages[idx] = *item;
+                inventory.packages[idx] = Installed::proposed(*package, old.enabled);
             } else {
-                inventory.packages.push(*item);
+                inventory.packages.push(Installed::proposed(*package, true));
             }
         }
+        Change::Revoke(id, permission) => inventory.revoke(&id, permission)?,
         Change::Enable(_, enabled) => {
-            inventory.packages[index.context("package not installed")?].enabled = enabled
+            let item = &mut inventory.packages[index.context("package not installed")?];
+            if enabled {
+                item.grant_required();
+            }
+            item.enabled = enabled;
         }
         Change::Remove(_) => {
             inventory.packages.remove(index.context("package not installed")?);

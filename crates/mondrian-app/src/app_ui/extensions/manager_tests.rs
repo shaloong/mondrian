@@ -4,6 +4,13 @@ use mondrian_ui_core::{
     types::{Point, Rect},
     Widget,
 };
+fn backup_path(manager: &Manager) -> PathBuf {
+    let Page::Recovery(recovery) = &manager.page else {
+        panic!("expected recovery")
+    };
+    recovery.backup().to_owned()
+}
+
 const SHOT: &[u8] = include_bytes!("../../../../../docs/extensions/examples/shot-panel.json");
 
 #[test]
@@ -15,7 +22,7 @@ fn recovery_requires_the_reviewed_invalid_bytes_and_never_overwrites_a_backup() 
     let original = b"broken inventory";
     fs::write(&path, original).unwrap();
     let mut m = Manager::from_path(path.clone(), AppUiLocale::EnUs).unwrap();
-    let first = m.recovery.as_ref().unwrap().backup().to_owned();
+    let first = backup_path(&m);
     assert!(!first.exists());
     assert!(m.apply(Intent::Pick, &NoopPlatformService).is_err());
     assert_eq!(fs::read(&path).unwrap(), original);
@@ -27,18 +34,18 @@ fn recovery_requires_the_reviewed_invalid_bytes_and_never_overwrites_a_backup() 
     assert!(!first.exists());
     assert_eq!(fs::read(&path).unwrap(), replacement);
     m.handle(&request(m.token, Intent::Refresh), &NoopPlatformService).unwrap();
-    let occupied = m.recovery.as_ref().unwrap().backup().to_owned();
+    let occupied = backup_path(&m);
     fs::write(&occupied, b"keep").unwrap();
     m.handle(&request(m.token, Intent::Recover), &NoopPlatformService).unwrap();
     assert!(!m.diagnostic.is_empty());
     assert_eq!(fs::read(&path).unwrap(), replacement);
     assert_eq!(fs::read(&occupied).unwrap(), b"keep");
     m.handle(&request(m.token, Intent::Refresh), &NoopPlatformService).unwrap();
-    let backup = m.recovery.as_ref().unwrap().backup().to_owned();
+    let backup = backup_path(&m);
     let reset = request(m.token, Intent::Recover);
     m.handle(&reset, &NoopPlatformService).unwrap();
     assert!(m.diagnostic.is_empty(), "{}", m.diagnostic);
-    assert!(m.recovery.is_none());
+    assert!(matches!(m.page, Page::Browse));
     assert_eq!(fs::read(&backup).unwrap(), replacement);
     assert!(storage::load(&path).unwrap().packages.is_empty());
     assert!(m.handle(&reset, &NoopPlatformService).is_err());
@@ -69,7 +76,7 @@ fn invalid_grants_retire_commands_but_io_errors_do_not_offer_reset() {
     bad.packages[0].allow_edit = false;
     fs::write(&path, serde_json::to_vec(&bad).unwrap()).unwrap();
     m.apply(Intent::Refresh, &NoopPlatformService).unwrap();
-    assert!(m.recovery.is_some());
+    assert!(matches!(m.page, Page::Recovery(_)));
     let next = super::super::current().unwrap();
     assert_ne!(old.token, next.token);
     assert!(next.plans.is_empty());
@@ -88,7 +95,10 @@ fn manager_commits_reviewed_bytes_and_refuses_stale_confirmation() {
     m.view.layout(Rect::new(0., 0., 1080., 720.));
     m.pick(&input).unwrap();
     assert!(!path.exists());
-    assert!(m.pending.as_ref().unwrap().next.inventory.packages[0].allow_edit);
+    let Page::Review(review) = &m.page else {
+        panic!("expected review")
+    };
+    assert!(review.next.inventory.packages[0].allow_edit);
     let confirm = request(m.token, Intent::Confirm);
     std::fs::write(&input, b"changed after review").unwrap();
     m.handle(&confirm, &NoopPlatformService).unwrap();
@@ -109,7 +119,7 @@ fn manager_commits_reviewed_bytes_and_refuses_stale_confirmation() {
         &NoopPlatformService,
     )
     .unwrap();
-    storage::manage(&path, &["disable".into(), "studio.shots".into()]).unwrap();
+    super::super::cli::manage(&path, &["disable".into(), "studio.shots".into()]).unwrap();
     m.handle(&request(m.token, Intent::Confirm), &NoopPlatformService).unwrap();
     assert!(m.diagnostic.contains("inventory changed"));
     assert!(!storage::load(&path).unwrap().packages[0].enabled);
@@ -150,5 +160,60 @@ fn list_never_pushes_footer_outside_dialog_including_review() {
             assert!(!manager.view.list.hit_test(bottom));
         }
     }
+    super::super::ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+fn permission_review_is_scoped_cancelable_and_retires_old_requests() {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let input = dir.path().join("scale.json");
+    std::fs::write(
+        &input,
+        include_bytes!("../../../../../docs/extensions/examples/wasm-scale.json"),
+    )
+    .unwrap();
+    let mut manager = Manager::from_path(path.clone(), AppUiLocale::ZhCn).unwrap();
+    let send = |m: &mut Manager, intent| {
+        m.handle(&request(m.token, intent), &NoopPlatformService).unwrap();
+        assert!(m.diagnostic.is_empty(), "{}", m.diagnostic);
+    };
+    manager.pick(&input).unwrap();
+    send(&mut manager, Intent::Confirm);
+    let original = super::super::current().unwrap();
+    let name = "studio.scale".to_owned();
+    let before = std::fs::read(&path).unwrap();
+    for approve in [false, true] {
+        send(&mut manager, Intent::Permissions(name.clone()));
+        send(&mut manager, Intent::Revoke(Some(Permission::Selection)));
+        let Page::Review(review) = &manager.page else {
+            panic!("missing consent")
+        };
+        let proposed = review.next.inventory.find(&name).unwrap();
+        assert!(!proposed.enabled && !proposed.allow_selection);
+        assert!(proposed.allow_compute && proposed.allow_edit);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let ticket = request(manager.token, Intent::Confirm);
+        send(
+            &mut manager,
+            if approve {
+                Intent::Confirm
+            } else {
+                Intent::Cancel
+            },
+        );
+        assert!(manager.handle(&ticket, &NoopPlatformService).is_err());
+    }
+    let inactive = super::super::current().unwrap();
+    assert_ne!(original.token, inactive.token);
+    assert!(inactive.plans.is_empty());
+    send(&mut manager, Intent::Enable(name.clone(), true));
+    send(&mut manager, Intent::Cancel);
+    assert!(!storage::load(&path).unwrap().find(&name).unwrap().enabled);
+    send(&mut manager, Intent::Enable(name, true));
+    send(&mut manager, Intent::Confirm);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_ne!(original.token, super::super::current().unwrap().token);
     super::super::ACTIVE.with(|slot| slot.take());
 }

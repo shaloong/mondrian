@@ -1,5 +1,6 @@
 //! UI-thread snapshot of validated declarative extensions. No execution on load.
 mod broker;
+mod cli;
 mod compute;
 pub(super) use compute::Job;
 pub(super) use review::ReviewSurface;
@@ -156,7 +157,7 @@ pub(super) fn reload() -> Result<()> {
 
 /// Manage one local workbench inventory without starting a window or plugin worker.
 pub fn manage(args: &[OsString]) -> Result<String> {
-    storage::manage(&storage::path()?, args)
+    cli::manage(&storage::path()?, args)
 }
 
 pub(super) fn languages() -> Vec<(Tag, String)> {

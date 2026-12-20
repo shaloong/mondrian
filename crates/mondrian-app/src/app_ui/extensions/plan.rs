@@ -57,7 +57,6 @@ impl Plan {
     pub(super) fn compile(
         package: &Package,
         command: &Command,
-        allow_edit: bool,
         builtins: &super::Builtins,
     ) -> Result<Self> {
         let mut plan = Self { multiple: command.multiple, ..Default::default() };
@@ -100,16 +99,10 @@ impl Plan {
                 | "transport.step_forward"
                 | "edit.select_all"
                 | "edit.deselect_all" => {}
-                id if edits_project(id) => {
-                    ensure!(allow_edit, "{id} requires explicit --allow-edit")
-                }
+                id if edits_project(id) => {}
                 _ => anyhow::bail!("unavailable extension command {id}"),
             }
         }
-        ensure!(
-            allow_edit || plan.writes.is_empty(),
-            "clip settings require --allow-edit"
-        );
         Ok(plan)
     }
 

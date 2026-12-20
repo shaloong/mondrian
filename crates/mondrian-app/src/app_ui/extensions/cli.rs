@@ -1,0 +1,119 @@
+//! The CLI reviews the same proposed snapshot as the native manager.
+//! Flags can approve requested permissions only for this operation.
+use super::{
+    manifest::{Installed, Permission},
+    storage::{self, Change},
+    Snapshot,
+};
+use anyhow::{ensure, Context, Result};
+use std::{ffi::OsString, path::Path};
+
+const USAGE: &str = "expected --extension list | check <package.json> | install <package.json> [grants] | enable <id> [grants] | disable <id> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language";
+
+fn confirm(item: &Installed, previous: Option<&Installed>, flags: &[OsString]) -> Result<()> {
+    for flag in flags {
+        ensure!(
+            item.package
+                .permissions()
+                .any(|p| flag.to_str().and_then(|f| f.strip_prefix("--allow-")) == Some(p.name())),
+            "unknown or unrequested permission"
+        );
+    }
+    for permission in item.package.permissions() {
+        if previous.is_some_and(|p| p.has(permission)) {
+            continue;
+        }
+        let flag = format!("--allow-{}", permission.name());
+        ensure!(
+            flags.iter().any(|f| f.to_str() == Some(flag.as_str())),
+            "requires explicit {flag}"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
+    let op = args.first().and_then(|v| v.to_str()).context(USAGE)?;
+    let current = storage::load(path)?;
+    if op == "list" {
+        ensure!(args.len() == 1, "{USAGE}");
+        let snapshot = Snapshot::compile(current)?;
+        return Ok(snapshot
+            .inventory
+            .packages
+            .iter()
+            .map(|i| {
+                format!(
+                    "{} revision={} enabled={} edit={} language={} selection={} compute={}",
+                    i.package.id,
+                    i.package.revision,
+                    i.enabled,
+                    i.allow_edit,
+                    i.allow_language,
+                    i.allow_selection,
+                    i.allow_compute
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"));
+    }
+    let arg = args.get(1).context(USAGE)?;
+    let flags = &args[2..];
+    let id = || arg.to_str().map(str::to_owned).context("expected package id");
+    let change = match op {
+        "install" | "check" => Change::Install(Box::new(storage::package(Path::new(arg))?)),
+        "enable" => Change::Enable(id()?, true),
+        "disable" if flags.is_empty() => Change::Enable(id()?, false),
+        "remove" if flags.is_empty() => Change::Remove(id()?),
+        "revoke" if flags.len() <= 1 => {
+            let permission = flags
+                .first()
+                .map(|key| {
+                    Permission::ALL
+                        .into_iter()
+                        .find(|p| key == p.name())
+                        .context("unknown permission")
+                })
+                .transpose()?;
+            Change::Revoke(id()?, permission)
+        }
+        _ => anyhow::bail!("{USAGE}"),
+    };
+    let id = change.id().to_owned();
+    let next = storage::prepare(&current, change)?;
+    let mut report = format!("{op} {id}");
+    match op {
+        "check" => {
+            ensure!(flags.is_empty(), "{USAGE}");
+            let p = &next.inventory.find(&id).context("missing candidate")?.package;
+            return Ok(serde_json::json!({
+                "api":p.api,"id":p.id,"revision":p.revision,
+                "permissions":p.permissions().collect::<Vec<_>>(),
+                "commands":p.commands.iter().map(|c|&c.id).collect::<Vec<_>>(),
+                "windows":p.windows.iter().map(|w|&w.id).collect::<Vec<_>>(),
+            })
+            .to_string());
+        }
+        "install" | "enable" => {
+            // A new revision always needs fresh authorization, even when disabled.
+            let previous = if op == "enable" {
+                current.find(&id)
+            } else {
+                None
+            };
+            confirm(
+                next.inventory.find(&id).context("missing candidate")?,
+                previous,
+                flags,
+            )?;
+        }
+        "revoke" => {
+            for item in next.inventory.disabled_since(&current) {
+                report.push_str(&format!("\ndisabled {}", item.package.id));
+            }
+        }
+        _ => {}
+    }
+    storage::publish(path, &current, &next)?;
+    Ok(report)
+}

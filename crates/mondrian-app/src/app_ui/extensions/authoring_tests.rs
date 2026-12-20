@@ -85,7 +85,7 @@ fn broker_rejects_stale_and_out_of_scope_replies_before_mutation() {
     state.selection.selected_clips.push(selected);
     let reply = begin(&state).evaluate().unwrap();
     let request = begin(&state);
-    storage::manage(&path, &["disable".into(), "studio.transform".into()]).unwrap();
+    cli::manage(&path, &["disable".into(), "studio.transform".into()]).unwrap();
     assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
     assert!(request.finish(&state, None, reply).is_err());
     assert_eq!(state.project_author_generation(), revision);
@@ -533,5 +533,43 @@ fn package_computes_off_thread_then_requires_host_review() {
     run(&mut host, approval);
     run(&mut host, Action::Undo);
     assert_eq!(read(&host), before);
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+fn regranting_the_same_revision_never_revives_an_outstanding_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    install(&path, SOURCE, GRANTS).unwrap();
+    assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
+    let (state, _) = selected_clip_state();
+    let invocation = call(&state, "inset");
+    let request = broker::Request::begin(&invocation, &state, None).unwrap();
+    let reply = request.evaluate().unwrap();
+    let revision = state.project_author_generation();
+    cli::manage(
+        &path,
+        &[
+            "revoke".into(),
+            "studio.transform".into(),
+            "selection".into(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
+    assert!(broker::Request::begin(&invocation, &state, None).is_err());
+    cli::manage(
+        &path,
+        &[
+            "enable".into(),
+            "studio.transform".into(),
+            "--allow-selection".into(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
+    assert!(request.finish(&state, None, reply).is_err());
+    assert!(broker::Request::begin(&call(&state, "inset"), &state, None).is_ok());
+    assert_eq!(state.project_author_generation(), revision);
     ACTIVE.with(|slot| slot.take());
 }

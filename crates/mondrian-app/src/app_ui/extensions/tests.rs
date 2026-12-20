@@ -20,7 +20,7 @@ fn install(path: &Path, package: &str, flags: &[&str]) -> Result<()> {
     std::fs::write(&file, package)?;
     let mut args = vec![OsString::from("install"), file.into_os_string()];
     args.extend(flags.iter().map(OsString::from));
-    storage::manage(path, &args)?;
+    cli::manage(path, &args)?;
     Ok(())
 }
 
@@ -37,7 +37,7 @@ fn inventory_is_atomic_and_stable_across_updates_and_disable() {
     install(&path, TOOLS, &[]).unwrap();
     install(&path, TRANSLATOR, &["--allow-language"]).unwrap();
     let before = std::fs::read(&path).unwrap();
-    let run = |op: &str, id: &str| storage::manage(&path, &[op.into(), id.into()]);
+    let run = |op: &str, id: &str| cli::manage(&path, &[op.into(), id.into()]);
     assert!(run("disable", "studio.review-tools").is_err());
     assert!(run("remove", "studio.review-tools").is_err());
     assert!(install(&path, TOOLS, &[]).is_err());
@@ -124,12 +124,12 @@ fn language_packs_use_stable_preferences_and_scoped_translations() {
     assert_eq!(menu_label(AppUiLocale::EnUs, id).unwrap(), "Review tools");
     let conflict = TRANSLATOR.replace("studio.review-fr", "studio.other");
     assert!(install(&path, &conflict, &["--allow-language"]).is_err());
-    storage::manage(&path, &["disable".into(), "studio.review-fr".into()]).unwrap();
+    cli::manage(&path, &["disable".into(), "studio.review-fr".into()]).unwrap();
     assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
     assert_eq!(menu_label(locale, id).unwrap(), "Review tools");
-    storage::manage(&path, &["disable".into(), "studio.language-fr".into()]).unwrap();
+    cli::manage(&path, &["disable".into(), "studio.language-fr".into()]).unwrap();
     // Pending language resources must not keep unrelated commands live.
-    storage::manage(&path, &["disable".into(), "studio.review-tools".into()]).unwrap();
+    cli::manage(&path, &["disable".into(), "studio.review-tools".into()]).unwrap();
     let old = current().unwrap();
     assert_eq!(activate(snapshot(&path)), LanguageUpdate::RestartRequired);
     assert_ne!(current().unwrap().token, old.token);
@@ -443,12 +443,12 @@ fn docked_tool_follows_layout_reorder_reload_and_removal() {
         DockViews::project(&host.app_state(), &localizer).title(id),
         "Shot tools"
     );
-    storage::manage(&path, &["disable".into(), "studio.shots".into()]).unwrap();
+    cli::manage(&path, &["disable".into(), "studio.shots".into()]).unwrap();
     assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
     assert!(resolve(&action, &host.app_state(), AppUiLocale::EnUs, None).is_err());
     let missing = DockViews::project(&host.app_state(), &localizer);
     assert_eq!(missing.title(id), localizer.text("extension-missing"));
-    storage::manage(&path, &["enable".into(), "studio.shots".into()]).unwrap();
+    cli::manage(&path, &["enable".into(), "studio.shots".into()]).unwrap();
     assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
     assert_eq!(
         DockViews::project(&host.app_state(), &localizer).title(id),
