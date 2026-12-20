@@ -607,6 +607,7 @@ preferences-category-window = 窗口
 preferences-category-workspace = 工作区
 preferences-category-timeline = 时间线
 preferences-category-playback = 播放
+preferences-category-extensions = 扩展
 preferences-category-help = 帮助
 preferences-system = 跟随系统
 preferences-dark = 深色

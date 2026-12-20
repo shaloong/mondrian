@@ -27,7 +27,7 @@ fn optional_access_filters_expanded_calls_and_retains_unrelated_dependants() {
         "commands":[
             {"id":"safe","title":"Focus","steps":["panel.timeline"]},
             {"id":"delete","title":"Delete","steps":["edit.delete_selection"]},
-            {"id":"nested","title":"Nested","steps":[{"command":"delete"}]},
+            {"id":"nested","title":"Nested","menus":["edit"],"steps":[{"command":"delete"}]},
             {"id":"adjust","title":"Scale","steps":[{"adjust":{"scale":[2,2]}}]}
         ],
         "windows":[{"id":"tools","title":"Tools","dock":true,"menus":["window"],"layout":{"value":"scale"}}],
@@ -66,6 +66,10 @@ fn optional_access_filters_expanded_calls_and_retains_unrelated_dependants() {
             assert_eq!(s.plans.contains_key(key), expected, "{key}");
         }
         activate(s);
+        let key = "studio.optional#nested";
+        assert!(shortcuts::installed(key));
+        assert_eq!(shortcuts::action(key).is_some(), edit);
+        assert_eq!(shortcuts::entries().iter().any(|(id, _)| id == key), edit);
     };
     check(false, false);
     let action = |id| current().unwrap().action(&state, format!("studio.optional#{id}"), None);

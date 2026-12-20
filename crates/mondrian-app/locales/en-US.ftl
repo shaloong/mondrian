@@ -646,6 +646,7 @@ preferences-category-window = Window
 preferences-category-workspace = Workspace
 preferences-category-timeline = Timeline
 preferences-category-playback = Playback
+preferences-category-extensions = Extensions
 preferences-category-help = Help
 preferences-system = Follow system
 preferences-dark = Dark

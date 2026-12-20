@@ -2028,7 +2028,11 @@ impl AppUiHost {
     ) -> AppUiShellCommands {
         let mut commands = AppUiShellCommands::default();
         let window_mode = self.mode;
-        let actions = pending_actions.take_all();
+        let mut actions = pending_actions.take_all();
+        if self.mode == AppUiMode::Workspace && !actions.is_empty() {
+            let state = self.app_state.borrow();
+            actions.retain_mut(|a| super::extensions::shortcuts::bind(a, &state));
+        }
         if actions.is_empty() {
             self.refresh_if_dirty(bounds);
             return commands;
@@ -3318,7 +3322,7 @@ fn apply_shortcut_rebind(
             continue;
         }
         if !overrides.iter().any(|entry| entry.id == shortcut.id) {
-            overrides.push(AppUiShortcutOverride { id: shortcut.id.to_owned(), binding: None });
+            overrides.push(AppUiShortcutOverride { id: shortcut.id.to_string(), binding: None });
         }
     }
 

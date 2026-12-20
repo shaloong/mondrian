@@ -9,13 +9,14 @@ use mondrian_ui_core::types::{KeyCode, Modifiers};
 use mondrian_ui_events::EventRouter;
 use serde::{Deserialize, Serialize};
 
-use crate::app_ui::commands::default_commands;
+use crate::app_ui::{commands::default_commands, extensions::shortcuts as contributions};
+use std::borrow::Cow;
 
 /// A app UI shell shortcut together with its menu-facing display label.
 #[derive(Debug, Clone)]
 pub struct AppUiShortcut {
     /// Stable preference id for this command binding.
-    pub id: &'static str,
+    pub id: Cow<'static, str>,
     /// Key/modifier binding registered with the shortcut router.
     pub binding: ShortcutBinding,
     /// Editor or shell action dispatched by the binding.
@@ -505,6 +506,28 @@ pub fn active_shortcuts(overrides: &[AppUiShortcutOverride]) -> Vec<AppUiShortcu
         }
     }
 
+    // Preferences are user-owned. An installed package cannot request or
+    // steal a key. A conflicting rebind must go through the host editor.
+    for entry in overrides.iter().filter(|e| e.id.contains('#')) {
+        let Some(binding) = entry.binding else {
+            continue;
+        };
+        let Some(action) = contributions::action(&entry.id) else {
+            continue;
+        };
+        let core = binding.to_core();
+        if !active.iter().any(|(s, _)| s.binding == core || s.id == entry.id) {
+            active.push((
+                AppUiShortcut {
+                    id: Cow::Owned(entry.id.clone()),
+                    binding: core,
+                    action,
+                    label: binding.label(),
+                },
+                true,
+            ));
+        }
+    }
     active.into_iter().map(|(shortcut, _)| shortcut).collect()
 }
 
@@ -518,25 +541,25 @@ pub fn shortcut_label_for_action_with_overrides(
     action: &Action,
     overrides: &[AppUiShortcutOverride],
 ) -> Option<String> {
-    let lookup_action = shortcut_hint_action(action);
-    active_shortcuts(overrides)
-        .into_iter()
-        .find(|shortcut| shortcut.action == lookup_action)
-        .map(|shortcut| shortcut.label)
+    label_for_action(action, &active_shortcuts(overrides))
 }
 
-fn shortcut_hint_action(action: &Action) -> Action {
-    match action {
-        Action::TogglePanel(panel) => Action::FocusPanel(*panel),
-        action => action.clone(),
+pub(super) fn label_for_action(action: &Action, shortcuts: &[AppUiShortcut]) -> Option<String> {
+    if let Some(key) = contributions::menu_key(action) {
+        return shortcuts.iter().find(|s| s.id == key).map(|s| s.label.clone());
     }
+    let lookup = match action {
+        Action::TogglePanel(panel) => &Action::FocusPanel(*panel),
+        _ => action,
+    };
+    shortcuts.iter().find(|s| &s.action == lookup).map(|s| s.label.clone())
 }
 
 fn shortcut(id: &'static str, binding: ShortcutBinding, action: Action) -> AppUiShortcut {
     let label = AppUiShortcutBinding::from_core(&binding)
         .map(AppUiShortcutBinding::label)
         .unwrap_or_default();
-    AppUiShortcut { id, binding, action, label }
+    AppUiShortcut { id: Cow::Borrowed(id), binding, action, label }
 }
 
 /// Register the default global shortcuts for an app UI editor window.
@@ -553,6 +576,9 @@ pub fn register_shortcuts(router: &mut EventRouter, overrides: &[AppUiShortcutOv
 
 /// Whether a shortcut preference id belongs to the current descriptor table.
 pub fn is_known_shortcut_id(id: &str) -> bool {
+    if id.contains('#') {
+        return contributions::installed(id);
+    }
     default_shortcuts().iter().any(|shortcut| shortcut.id == id)
 }
 

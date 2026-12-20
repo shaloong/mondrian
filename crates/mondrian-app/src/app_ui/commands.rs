@@ -60,6 +60,8 @@ pub enum AppUiCommandCategory {
     Timeline,
     /// Playback and playhead navigation commands.
     Transport,
+    /// User-assigned bindings to public extension menu entries.
+    Extensions,
     /// Product help and metadata commands.
     Help,
 }

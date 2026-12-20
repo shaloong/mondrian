@@ -971,3 +971,112 @@ fn external_inventory_update_retires_an_open_preview_and_queued_confirmation() {
     assert_eq!(host.app_state().project_author_generation(), revision);
     ACTIVE.with(|slot| slot.take());
 }
+
+#[test]
+fn assigned_extension_shortcut_uses_current_selection_and_expires_on_reload() {
+    use crate::app::ui_actions::{
+        app_shell_preferences_shortcut_rebound_action, PreferencesShortcutReboundPayload,
+    };
+    use crate::app_ui::{
+        menu_bar::default_menu_items_for_app_state_with_shortcut_overrides,
+        preferences_dialog::AppUiPreferencesModel,
+        preferences_store::load_app_ui_preferences_from,
+        shortcuts::{register_shortcuts, AppUiShortcutBinding, AppUiShortcutKey},
+    };
+    use mondrian_ui_core::{
+        shortcut::{ShortcutContext, ShortcutManager},
+        types::WidgetId,
+    };
+    use mondrian_ui_events::EventRouter;
+
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let prefs = dir.path().join("preferences");
+    let mut package: Value = serde_json::from_str(SOURCE).unwrap();
+    let commands = package["commands"].as_array_mut().unwrap();
+    for (name, slot) in [("review", "edit"), ("smaller", "assets")] {
+        let command = commands.iter_mut().find(|c| c["id"] == name).unwrap();
+        command["menus"] = json!([slot]);
+    }
+    install(&path, &package.to_string(), GRANTS).unwrap();
+    activate(read_inventory(&path).unwrap().0);
+    let id = "studio.transform#review";
+    let rows = AppUiPreferencesModel::default().shortcut_rows;
+    assert!(rows.iter().any(|r| r.id == id && r.disabled));
+    assert!(rows.iter().any(|r| r.id == "studio.transform#tools"));
+    assert!(shortcuts::action("studio.transform#smaller").is_none());
+    assert!(shortcuts::action("studio.transform#inset").is_none());
+
+    let (state, _) = two_clips();
+    let mut host =
+        AppUiHost::new_with_preferences_path(state, AppUiPreferences::default(), prefs.clone());
+    let binding = AppUiShortcutBinding {
+        key: AppUiShortcutKey::J,
+        ctrl: true,
+        shift: true,
+        alt: true,
+        meta: false,
+    };
+    let pending = PendingUiActions::default();
+    pending.push(app_shell_preferences_shortcut_rebound_action(
+        PreferencesShortcutReboundPayload {
+            id: id.to_owned(),
+            key: binding.key.preference_name().to_owned(),
+            ctrl: binding.ctrl,
+            shift: binding.shift,
+            alt: binding.alt,
+            meta: binding.meta,
+        },
+    ));
+    let bounds = Rect::new(0., 0., 1100., 720.);
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    let overrides = load_app_ui_preferences_from(&prefs).shortcut_overrides;
+    assert!(overrides.iter().any(|v| v.id == id && v.binding == Some(binding)));
+    let menu =
+        default_menu_items_for_app_state_with_shortcut_overrides(&host.app_state(), &overrides);
+    let hint = menu.iter().flat_map(|(_, rows)| rows).find_map(|r| {
+        let MenuItemKind::Submenu { children } = &r.kind else {
+            return None;
+        };
+        children
+            .iter()
+            .find(|item| item.action().and_then(shortcuts::menu_key) == Some(id))
+            .and_then(|item| item.shortcut.clone())
+    });
+    assert_eq!(hint, Some(binding.label()));
+    let dispatch = || {
+        let mut router = EventRouter::new(WidgetId::new());
+        register_shortcuts(&mut router, &overrides);
+        let core = binding.to_core();
+        router
+            .shortcut_manager()
+            .resolve(core.key, core.modifiers, ShortcutContext::default())
+    };
+    let mut stale = dispatch().unwrap();
+    activate(read_inventory(&path).unwrap().0);
+    assert!(!shortcuts::bind(&mut stale, &host.app_state()));
+    let live = dispatch().unwrap();
+    let mut bound = live.clone();
+    assert!(shortcuts::bind(&mut bound, &host.app_state()));
+    assert!(resolve(
+        &bound,
+        &host.app_state(),
+        AppUiLocale::EnUs,
+        Some(Uuid::new_v4())
+    )
+    .is_err());
+    let (other, _) = two_clips();
+    assert!(resolve(&bound, &other, AppUiLocale::EnUs, None).is_err());
+    pending.push(live);
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    assert!(host.root().extension_preview_action().is_some());
+    cli::manage(&path, &["disable".into(), "studio.transform".into()]).unwrap();
+    activate(read_inventory(&path).unwrap().0);
+    assert!(dispatch().is_none());
+    assert_eq!(
+        load_app_ui_preferences_from(&prefs).shortcut_overrides,
+        overrides
+    );
+    ACTIVE.with(|slot| slot.take());
+}

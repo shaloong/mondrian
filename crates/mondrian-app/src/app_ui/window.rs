@@ -3441,6 +3441,7 @@ fn run_app_ui_with_initial_state_on_event_loop(
     // macOS can emit focus/resize events as soon as a Window is constructed.
     let preview_work_event_proxy = event_loop.create_proxy();
     let mut extension_monitor = None;
+    let mut shortcut_snapshot = super::extensions::shortcuts::token();
     let mut initial_candidate: Option<AppUiInitialWindowCandidate> = None;
     let mut startup_failure: Option<AppUiPreActiveWindowStartupFailure> = None;
     let mut publication_failure: Option<String> = None;
@@ -3726,6 +3727,13 @@ fn run_app_ui_with_initial_state_on_event_loop(
                     }
 
                     WindowEvent::KeyboardInput { event: key_event, .. } => {
+                        // Background faults and external reloads can replace
+                        // the snapshot between two native keyboard events.
+                        let token = super::extensions::shortcuts::token();
+                        if token != shortcut_snapshot {
+                            rebuild_global_shortcuts(&mut session.router, &host.preferences().shortcut_overrides);
+                            shortcut_snapshot = token;
+                        }
                         let plan = super::runtime::KeyboardRoutePlan::from_event(
                             &key_event, &mut session.modifiers_state,
                         );

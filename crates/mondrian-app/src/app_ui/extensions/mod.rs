@@ -24,6 +24,7 @@ mod query;
 mod range;
 mod review;
 mod save;
+pub(super) mod shortcuts;
 pub(super) use preview::Preview;
 pub(super) use save::Publication;
 mod storage;
@@ -198,7 +199,10 @@ pub(super) fn resource(tag: Tag) -> Option<Arc<FluentResource>> {
 }
 
 pub(super) fn menu_label(locale: AppUiLocale, id: &str) -> Option<String> {
-    let key = id.strip_prefix(LABEL_PREFIX)?;
+    contribution_label(locale, id.strip_prefix(LABEL_PREFIX)?)
+}
+
+pub(super) fn contribution_label(locale: AppUiLocale, key: &str) -> Option<String> {
     let (owner, local) = key.split_once('#')?;
     let snapshot = current()?;
     let p = &snapshot.active_package(owner)?.package;
