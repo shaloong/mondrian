@@ -611,3 +611,6 @@ fn regranting_the_same_revision_never_revives_an_outstanding_request() {
     assert_eq!(state.project_author_generation(), revision);
     ACTIVE.with(|slot| slot.take());
 }
+
+#[path = "metadata_tests.rs"]
+mod metadata;

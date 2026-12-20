@@ -1,9 +1,10 @@
-//! A modal owns admission, the window owns the running job. Only scalar inputs
-//! and immutable module bytes are sent to the background thread.
+//! A modal owns admission. The window owns the job across file and worker
+//! stages. Only the host reader sees the path, only scalars reach the guest.
 use super::{broker, Action, AppState, AppUiLocale, Preview, ReviewSurface, Uuid};
 use crate::app::ui_actions::app_shell_close_modal_action;
 use anyhow::{ensure, Context, Result};
-use mondrian_extension_runtime::{evaluate, Failure};
+use mondrian_extension_runtime::evaluate;
+use mondrian_platform::{FileDialogOutcome, FileFilter, PlatformService};
 use mondrian_ui_widgets::{Button, FlexChild, Label};
 use std::{
     sync::{
@@ -15,37 +16,94 @@ use std::{
 
 pub(in crate::app_ui) struct Task {
     request: broker::Request,
-    module: Arc<[u8]>,
+    module: Option<Arc<[u8]>>,
     prefix: Vec<Action>,
     dialog: Option<Uuid>,
 }
 pub(in crate::app_ui) struct Job {
     cancel: Arc<AtomicBool>,
-    handle: Option<JoinHandle<Result<Vec<f32>, Failure>>>,
+    handle: Option<Stage>,
     task: Option<Box<Task>>,
+}
+
+type Rows = Vec<Vec<broker::Setting>>;
+
+enum Stage {
+    Reading(JoinHandle<Result<Rows>>),
+    Computing(JoinHandle<Result<Vec<f32>>>),
+}
+
+fn read_metadata(path: &std::path::Path) -> Result<Rows> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Document {
+        api: u32,
+        rows: Rows,
+    }
+    const MAX_BYTES: u64 = 16 * 1024;
+    let bytes = super::storage::read(path, MAX_BYTES)?;
+    let document: Document = serde_json::from_slice(&bytes)?;
+    ensure!(document.api == 1, "unsupported metadata API");
+    Ok(document.rows)
 }
 
 impl Task {
     pub(super) fn new(
         request: broker::Request,
-        module: Arc<[u8]>,
+        module: Option<Arc<[u8]>>,
         prefix: Vec<Action>,
         dialog: Option<Uuid>,
     ) -> Self {
         Self { request, module, prefix, dialog }
     }
 
-    pub(in crate::app_ui) fn start(
-        self: Box<Self>,
-        locale: AppUiLocale,
-    ) -> Result<(Job, Box<ReviewSurface>)> {
-        let l = super::review::labels(locale)?;
+    fn compute(&self, stop: Arc<AtomicBool>) -> Result<Stage> {
+        let module = self.module.clone().context("missing transform")?;
         let (width, values) = self.request.components()?;
         let worker = crate::app::extension_worker_path()?;
         ensure!(
             worker.is_file(),
             "missing mondrian-extension-worker beside the editor"
         );
+        let handle =
+            thread::Builder::new().name("extension-transform".into()).spawn(move || {
+                evaluate(&worker, &module, width, &values, &stop)
+                    .map_err(|e| anyhow::anyhow!("extension worker: {e:?}"))
+            })?;
+        Ok(Stage::Computing(handle))
+    }
+
+    pub(in crate::app_ui) fn start(
+        self: Box<Self>,
+        state: &AppState,
+        platform: &dyn PlatformService,
+        locale: AppUiLocale,
+    ) -> Result<Option<(Job, Box<ReviewSurface>)>> {
+        let l = super::review::labels(locale)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let handle = if let Some(key) = self.request.metadata_command() {
+            let title = format!("{} · {key}", l.text("extension-pick-metadata"));
+            let FileDialogOutcome::Selected(paths) =
+                platform.open_file_dialog(&title, &[FileFilter::new("JSON", vec!["json"])])?
+            else {
+                return Ok(None);
+            };
+            let [path] = paths.as_slice() else {
+                anyhow::bail!("select one metadata file")
+            };
+            ensure!(path.is_absolute(), "expected a local file selection");
+            self.request.revalidate(state, self.dialog)?;
+            let path = path.clone();
+            let stop = cancel.clone();
+            Stage::Reading(
+                thread::Builder::new().name("extension-metadata".into()).spawn(move || {
+                    ensure!(!stop.load(Ordering::Acquire), "extension cancelled");
+                    read_metadata(&path)
+                })?,
+            )
+        } else {
+            self.compute(cancel.clone())?
+        };
         let mut view = Box::new(ReviewSurface::new());
         view.set(
             vec![FlexChild::fixed(Box::new(Label::new(
@@ -57,13 +115,10 @@ impl Task {
                     .on_click(app_shell_close_modal_action()),
             )),
         );
-        let cancel = Arc::new(AtomicBool::new(false));
-        let stop = cancel.clone();
-        let module = self.module.clone();
-        let handle = thread::Builder::new()
-            .name("extension-transform".into())
-            .spawn(move || evaluate(&worker, &module, width, &values, &stop))?;
-        Ok((Job { cancel, handle: Some(handle), task: Some(self) }, view))
+        Ok(Some((
+            Job { cancel, handle: Some(handle), task: Some(self) },
+            view,
+        )))
     }
 }
 
@@ -72,24 +127,42 @@ impl Job {
         self.cancel.store(true, Ordering::Release);
     }
     pub(in crate::app_ui) fn ready(&self) -> bool {
-        self.handle.as_ref().is_some_and(JoinHandle::is_finished)
+        match self.handle.as_ref() {
+            Some(Stage::Reading(h)) => h.is_finished(),
+            Some(Stage::Computing(h)) => h.is_finished(),
+            None => false,
+        }
     }
-    pub(in crate::app_ui) fn finish(
-        mut self,
+
+    // A successful read can start a transform only after a fresh UI-thread
+    // check. A cancelled or stale request never crosses that boundary.
+    pub(in crate::app_ui) fn advance(
+        &mut self,
         state: &AppState,
         locale: AppUiLocale,
-    ) -> Result<Preview> {
-        ensure!(self.ready(), "worker is still running");
-        let values = self
-            .handle
-            .take()
-            .context("missing worker")?
-            .join()
-            .map_err(|_| anyhow::anyhow!("extension thread stopped"))?
-            .map_err(|e| anyhow::anyhow!("extension worker: {e:?}"))?;
+    ) -> Result<Option<Preview>> {
+        ensure!(self.ready(), "extension stage is still running");
         ensure!(!self.cancel.load(Ordering::Acquire), "extension cancelled");
-        let task = self.task.take().context("consumed extension request")?;
-        let proposals = task.request.decode_components(values)?;
+        let mut task = self.task.take().context("consumed extension request")?;
+        task.request.revalidate(state, task.dialog)?;
+        let proposals = match self.handle.take().context("missing extension stage")? {
+            Stage::Reading(handle) => {
+                let rows =
+                    handle.join().map_err(|_| anyhow::anyhow!("metadata thread stopped"))??;
+                task.request.supply_metadata(rows)?;
+                if task.module.is_some() {
+                    self.handle = Some(task.compute(self.cancel.clone())?);
+                    self.task = Some(task);
+                    return Ok(None);
+                }
+                task.request.evaluate()?
+            }
+            Stage::Computing(handle) => {
+                let values =
+                    handle.join().map_err(|_| anyhow::anyhow!("extension thread stopped"))??;
+                task.request.decode_components(values)?
+            }
+        };
         Preview::prepare(
             task.request,
             proposals,
@@ -98,6 +171,7 @@ impl Job {
             task.dialog,
             locale,
         )
+        .map(Some)
     }
 }
 
@@ -105,8 +179,10 @@ impl Drop for Job {
     fn drop(&mut self) {
         // During normal use the event loop reaps only finished threads.
         // On window teardown cancel the process and retain ownership until reaped.
-        if let Some(handle) = self.handle.take() {
-            self.cancel();
+        // A pending OS read owns no runtime or callback and may finish
+        // independently. Never wait for a stalled filesystem on window close.
+        self.cancel();
+        if let Some(Stage::Computing(handle)) = self.handle.take() {
             let _ = handle.join();
         }
     }

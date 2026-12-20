@@ -1,0 +1,245 @@
+use super::*;
+use mondrian_platform::{
+    ClipboardError, FileDialogError, FileDialogOutcome, FileFilter, FileRevealError,
+    PlatformService,
+};
+use std::{
+    fs,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+const TOOL: &str = include_str!("../../../../../docs/extensions/examples/shot-data.json");
+const DATA: &str = include_str!("../../../../../docs/extensions/examples/shot-data-input.json");
+const PERMISSIONS: &[&str] = &["--allow-edit", "--allow-metadata"];
+const KEY: &str = "studio.shot-data#apply";
+
+// Substitute only the OS file selection. Disk, validation, dispatch, review
+// and authoring (including the optional guest) use the product code.
+struct Picker(Option<Vec<PathBuf>>);
+
+impl PlatformService for Picker {
+    fn open_file_dialog(
+        &self,
+        title: &str,
+        _: &[FileFilter],
+    ) -> std::result::Result<FileDialogOutcome<Vec<PathBuf>>, FileDialogError> {
+        assert!(title.contains(KEY));
+        Ok(self
+            .0
+            .clone()
+            .map(FileDialogOutcome::Selected)
+            .unwrap_or(FileDialogOutcome::Cancelled))
+    }
+    fn save_file_dialog(
+        &self,
+        _: &str,
+        _: &str,
+        _: &[FileFilter],
+    ) -> std::result::Result<FileDialogOutcome<PathBuf>, FileDialogError> {
+        panic!()
+    }
+    fn reveal_in_file_manager(&self, _: &Path) -> std::result::Result<(), FileRevealError> {
+        panic!()
+    }
+    fn clipboard_copy(&self, _: &str) -> std::result::Result<(), ClipboardError> {
+        panic!()
+    }
+    fn clipboard_paste(&self) -> std::result::Result<Option<String>, ClipboardError> {
+        panic!()
+    }
+}
+
+#[test]
+fn grants_do_not_imply_file_or_selection_access_and_import_owns_the_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    for flags in [GRANTS, &["--allow-edit"][..], &["--allow-metadata"][..]] {
+        assert!(install(&path, TOOL, flags).is_err());
+    }
+    for step in [
+        json!([{"import":[]}]),
+        json!([{"import":["scale","scale"]}]),
+        json!([{"import":["opacity"],"path":"other.json"}]),
+        json!([{"import":["scale"]},{"set":{"opacity":1.0}}]),
+        json!([{"set":{"opacity":1.0}},{"import":["scale"]}]),
+    ] {
+        let mut p: Value = serde_json::from_str(TOOL).unwrap();
+        p["commands"][0]["steps"] = step;
+        assert!(install(&path, &p.to_string(), PERMISSIONS).is_err());
+    }
+    assert!(!path.exists());
+    install(&path, TOOL, PERMISSIONS).unwrap();
+    let snap = snapshot(&path);
+    let grants = &snap.inventory.packages[0];
+    assert!(
+        grants.allow_metadata
+            && grants.allow_edit
+            && !grants.allow_selection
+            && !grants.allow_compute
+    );
+    let (state, _) = two_clips();
+    activate(snap);
+    let Action::Custom { payload, .. } = current().unwrap().action(&state, KEY.into(), None) else {
+        panic!()
+    };
+    let invocation = serde_json::from_value(payload).unwrap();
+    let request = broker::Request::begin(&invocation, &state, None).unwrap();
+    assert!(request
+        .selections
+        .iter()
+        .all(|row| serde_json::to_value(row).unwrap()["values"] == json!([])));
+    assert!(request.evaluate().is_err());
+    cli::manage(
+        &path,
+        &[
+            "revoke".into(),
+            "studio.shot-data".into(),
+            "metadata".into(),
+        ],
+    )
+    .unwrap();
+    activate(snapshot(&path));
+    assert!(request.revalidate(&state, None).is_err());
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+fn file_review_cannot_commit_malformed_stale_or_reopened_data() {
+    exercise(false);
+}
+
+#[test]
+#[ignore = "requires a built sibling mondrian-extension-worker"]
+fn guest_receives_only_declared_file_values_after_the_read_stage() {
+    exercise(true);
+}
+
+fn exercise(wasm: bool) {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let file = dir.path().join("input.json");
+    let mut package: Value = serde_json::from_str(TOOL).unwrap();
+    let mut flags = PERMISSIONS.to_vec();
+    if wasm {
+        let module: Value = serde_json::from_str(MODULE).unwrap();
+        let step = &mut package["commands"][0]["steps"][0];
+        *step = module["commands"][0]["steps"][0].clone();
+        step["wasm"]["fields"] = json!(["scale", "opacity"]);
+        step["wasm"]["input"] = json!("metadata");
+        assert!(install(&path, &package.to_string(), &flags).is_err());
+        assert!(install(&path, &package.to_string(), COMPUTE_GRANTS).is_err());
+        flags.push("--allow-compute");
+    }
+    install(&path, &package.to_string(), &flags).unwrap();
+    activate(snapshot(&path));
+    let (state, targets) = two_clips();
+    let mut host = AppUiHost::new_with_preferences_path(
+        state,
+        AppUiPreferences::default(),
+        dir.path().join("prefs"),
+    );
+    let bounds = Rect::new(0., 0., 1280., 720.);
+    let run = |host: &mut AppUiHost, action, platform: &dyn PlatformService| {
+        let pending = PendingUiActions::default();
+        pending.push(action);
+        host.drain_pending_actions(&pending, bounds, platform);
+    };
+    let start = |host: &mut AppUiHost, picker: &Picker| {
+        let action = current().unwrap().action(&host.app_state(), KEY.into(), None);
+        run(host, action, picker);
+    };
+    let poll = |host: &mut AppUiHost| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while host.root().has_extension_job() {
+            assert!(Instant::now() < deadline);
+            let _ = host.poll_background_tasks(bounds);
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    };
+    let read = |host: &AppUiHost| {
+        targets.map(|target| {
+            let state = host.app_state();
+            let t = &state.active_sequence().unwrap().find_clip(target.clip_id).unwrap().transform;
+            let zero = mondrian_core::TimelineTime::ZERO;
+            let scale = t.get_scale(zero);
+            (scale.x, scale.y, t.evaluate_opacity(zero))
+        })
+    };
+    let before = read(&host);
+    fs::write(&file, DATA).unwrap();
+    for picker in [
+        Picker(None),
+        Picker(Some(vec![file.clone(), file.clone()])),
+        Picker(Some(vec!["relative.json".into()])),
+    ] {
+        start(&mut host, &picker);
+        assert!(!host.root().has_extension_job());
+        assert!(host.root().extension_preview_action().is_none());
+    }
+    let picker = Picker(Some(vec![file.clone()]));
+    start(&mut host, &picker);
+    assert!(host.root().has_extension_job());
+    run(
+        &mut host,
+        crate::app::ui_actions::app_shell_close_modal_action(),
+        &NoopPlatformService,
+    );
+    poll(&mut host);
+    assert!(host.root().extension_preview_action().is_none());
+    start(&mut host, &picker);
+    activate(snapshot(&path));
+    poll(&mut host);
+    assert!(host.root().extension_preview_action().is_none());
+    let data: Value = serde_json::from_str(DATA).unwrap();
+    let malformed = |at: &str, value: Value| {
+        let mut copy = data.clone();
+        *copy.pointer_mut(at).unwrap() = value;
+        copy.to_string()
+    };
+    for malformed in [
+        malformed("/api", json!(2)),
+        json!({"api":1,"rows":data["rows"],"path":"other.json"}).to_string(),
+        malformed("/rows/1/1", json!({"opacity":2.0})),
+        malformed("/rows/1/0", json!({"anchor":[0,1]})),
+        format!("{{\"api\":1,\"api\":1,\"rows\":{}}}", data["rows"]),
+        json!({"api":1,"rows":[[{"scale":[1,1]},{"opacity":0.5}]]}).to_string(),
+        format!("{DATA}{}", " ".repeat(16 * 1024)),
+    ] {
+        assert_ne!(malformed, DATA);
+        fs::write(&file, malformed).unwrap();
+        start(&mut host, &picker);
+        assert!(host.root().has_extension_job());
+        poll(&mut host);
+        assert!(host.root().extension_preview_action().is_none());
+        assert_eq!(read(&host), before);
+    }
+    fs::write(&file, DATA).unwrap();
+    #[cfg(unix)]
+    {
+        let link = file.with_extension("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        start(&mut host, &Picker(Some(vec![link])));
+        poll(&mut host);
+        assert!(host.root().extension_preview_action().is_none());
+    }
+    start(&mut host, &picker);
+    poll(&mut host);
+    let confirm = host.root().extension_preview_action().expect("expected a valid preview");
+    assert_eq!(read(&host), before);
+    fs::remove_file(file).unwrap();
+    run(&mut host, confirm.clone(), &NoopPlatformService);
+    let factor = if wasm { 0.5 } else { 1. };
+    assert_eq!(
+        read(&host),
+        [
+            (1.5 * factor, 1.5 * factor, 0.75 * factor),
+            (0.75 * factor, 0.75 * factor, 0.5 * factor)
+        ]
+    );
+    run(&mut host, confirm, &NoopPlatformService);
+    run(&mut host, Action::Undo, &NoopPlatformService);
+    assert_eq!(read(&host), before);
+    ACTIVE.with(|slot| slot.take());
+}

@@ -117,17 +117,21 @@ pub(super) enum Write {
     Set(Setting),
     Adjust(Setting),
     Compute(Field),
+    Import(Field),
 }
 impl Write {
+    pub(super) fn external(self) -> bool {
+        matches!(self, Self::Compute(_) | Self::Import(_))
+    }
     pub(super) fn field(self) -> Field {
         match self {
-            Self::Compute(field) => field,
+            Self::Compute(field) | Self::Import(field) => field,
             Self::Set(s) | Self::Adjust(s) => s.field(),
         }
     }
     pub(super) fn valid(self) -> bool {
         match self {
-            Self::Compute(_) => true,
+            Self::Compute(_) | Self::Import(_) => true,
             Self::Adjust(Setting::Opacity(factor)) => factor.is_finite() && factor >= 0.0,
             Self::Set(s) | Self::Adjust(s) => s.valid(),
         }
@@ -138,6 +142,13 @@ impl Write {
         let delta = match self {
             Self::Set(s) => return Ok(s),
             Self::Adjust(s) => s,
+            Self::Import(field) => {
+                return selection
+                    .iter()
+                    .copied()
+                    .find(|v| v.field() == field)
+                    .context("missing metadata")
+            }
             Self::Compute(_) => anyhow::bail!("requires external computation"),
         };
         let value =
@@ -207,7 +218,8 @@ fn authorized<'a>(snapshot: &'a Snapshot, call: &Invocation) -> Result<&'a [Writ
         .iter()
         .find(|i| i.package.id == owner && i.enabled)
         .context("inactive extension")?;
-    let writes = &snapshot.plans.get(&call.key).context("unknown command")?.writes;
+    let plan = snapshot.plans.get(&call.key).context("unknown command")?;
+    let writes = &plan.writes;
     ensure!(
         item.allow_edit && !writes.is_empty(),
         "extension edit denied"
@@ -218,7 +230,11 @@ fn authorized<'a>(snapshot: &'a Snapshot, call: &Invocation) -> Result<&'a [Writ
         "selection access denied"
     );
     ensure!(
-        item.allow_compute || !writes.iter().any(|w| matches!(w, Write::Compute(_))),
+        item.allow_metadata || !writes.iter().any(|w| matches!(w, Write::Import(_))),
+        "metadata access denied"
+    );
+    ensure!(
+        item.allow_compute || plan.module.is_none(),
         "module execution denied"
     );
     Ok(writes)
@@ -381,11 +397,47 @@ impl Request {
 }
 
 impl Request {
+    pub(super) fn metadata_command(&self) -> Option<&str> {
+        self.writes
+            .iter()
+            .any(|w| matches!(w, Write::Import(_)))
+            .then_some(&self.call.key)
+    }
+
+    // Recheck after the picker and after I/O, before handing any data to a guest.
+    pub(super) fn revalidate(&self, state: &AppState, dialog: Option<uuid::Uuid>) -> Result<()> {
+        let snapshot = self.call.check(state, dialog)?;
+        authorized(&snapshot, &self.call)?;
+        Ok(())
+    }
+
+    pub(super) fn supply_metadata(&mut self, rows: Vec<Vec<Setting>>) -> Result<()> {
+        ensure!(self.metadata_command().is_some(), "unexpected metadata");
+        ensure!(
+            rows.len() == self.selections.len(),
+            "expected one row per selected clip"
+        );
+        for row in &rows {
+            ensure!(
+                row.len() == self.writes.len()
+                    && row
+                        .iter()
+                        .zip(&self.writes)
+                        .all(|(value, rule)| value.valid() && value.field() == rule.field()),
+                "invalid metadata or unexpected field order"
+            );
+        }
+        for (selection, row) in self.selections.iter_mut().zip(rows) {
+            selection.values = row;
+        }
+        Ok(())
+    }
+
     // Flatten just the declared components. Neither parameter addresses nor
     // the shape of the remainder of the project are visible to the child.
     pub(super) fn components(&self) -> Result<(u8, Vec<f32>)> {
         ensure!(
-            self.writes.iter().all(|w| matches!(w, Write::Compute(_))),
+            self.writes.iter().all(|w| w.external()),
             "not a compute plan"
         );
         let mut values = Vec::new();

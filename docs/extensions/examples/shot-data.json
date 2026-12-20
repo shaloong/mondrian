@@ -1,0 +1,17 @@
+{
+  "api": 1,
+  "id": "studio.shot-data",
+  "revision": 1,
+  "commands": [{
+    "id": "apply", "multiple": true, "title": "Import shot settings…", "menus": ["edit"],
+    "steps": [{"import": ["scale", "opacity"]}]
+  }],
+  "windows": [{
+    "id": "shots", "dock": true, "title": "Shot settings", "menus": ["window"],
+    "buttons": ["apply"]
+  }],
+  "translations": [{"target": "studio.shot-data", "locale": "zh-CN", "labels": [
+    {"key": "apply", "text": "导入镜头设置…"},
+    {"key": "shots", "text": "镜头设置"}
+  ]}]
+}

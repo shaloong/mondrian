@@ -37,6 +37,7 @@ pub(super) enum Step {
     Set { set: super::broker::Setting },
     Adjust { adjust: super::broker::Setting },
     Wasm { wasm: Transform },
+    Import { import: Vec<super::broker::Field> },
     Call { command: String },
     Seek { offset_frames: i32 },
 }
@@ -44,8 +45,18 @@ pub(super) enum Step {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Transform {
+    #[serde(default)]
+    pub input: Input,
     pub fields: Vec<super::broker::Field>,
     pub module: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Input {
+    #[default]
+    Selection,
+    Metadata,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -121,6 +132,8 @@ pub(super) struct Installed {
     pub allow_selection: bool,
     #[serde(default)]
     pub allow_compute: bool,
+    #[serde(default)]
+    pub allow_metadata: bool,
     pub allow_language: bool,
 }
 
@@ -131,10 +144,17 @@ pub(super) enum Permission {
     Language,
     Selection,
     Compute,
+    Metadata,
 }
 
 impl Permission {
-    pub const ALL: [Self; 4] = [Self::Edit, Self::Language, Self::Selection, Self::Compute];
+    pub const ALL: [Self; 5] = [
+        Self::Edit,
+        Self::Language,
+        Self::Selection,
+        Self::Compute,
+        Self::Metadata,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -142,6 +162,7 @@ impl Permission {
             Self::Language => "language",
             Self::Selection => "selection",
             Self::Compute => "compute",
+            Self::Metadata => "metadata",
         }
     }
 }
@@ -153,6 +174,7 @@ impl Installed {
             Permission::Language => self.allow_language,
             Permission::Selection => self.allow_selection,
             Permission::Compute => self.allow_compute,
+            Permission::Metadata => self.allow_metadata,
         }
     }
 
@@ -162,6 +184,7 @@ impl Installed {
             Permission::Language => self.allow_language = granted,
             Permission::Selection => self.allow_selection = granted,
             Permission::Compute => self.allow_compute = granted,
+            Permission::Metadata => self.allow_metadata = granted,
         }
     }
 
@@ -175,6 +198,7 @@ impl Installed {
             allow_language: false,
             allow_edit: false,
             allow_compute: false,
+            allow_metadata: false,
         };
         item.grant_required();
         item
@@ -222,14 +246,24 @@ impl Package {
                 .iter()
                 .flat_map(|c| &c.steps)
                 .any(|s| matches!(s, Step::Wasm { .. })),
+            Permission::Metadata => self.commands.iter().flat_map(|c| &c.steps).any(|s| {
+                matches!(
+                    s,
+                    Step::Import { .. }
+                        | Step::Wasm { wasm: Transform { input: Input::Metadata, .. } }
+                )
+            }),
             Permission::Selection => {
-                self.commands
+                self.commands.iter().flat_map(|c| &c.steps).any(|s| {
+                    matches!(
+                        s,
+                        Step::Adjust { .. }
+                            | Step::Wasm { wasm: Transform { input: Input::Selection, .. } }
+                    )
+                }) || self
+                    .windows
                     .iter()
-                    .flat_map(|c| &c.steps)
-                    .any(|s| matches!(s, Step::Adjust { .. } | Step::Wasm { .. }))
-                    || self.windows.iter().any(|w| {
-                        w.layout.as_ref().is_some_and(super::layout::Layout::reads_selection)
-                    })
+                    .any(|w| w.layout.as_ref().is_some_and(super::layout::Layout::reads_selection))
             }
             Permission::Language => {
                 !self.languages.is_empty() || self.translations.iter().any(|t| t.target != self.id)

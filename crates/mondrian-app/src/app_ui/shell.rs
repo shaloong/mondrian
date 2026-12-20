@@ -1812,16 +1812,28 @@ impl AppUiAppRoot {
         if !job.ready() {
             return Ok(false);
         }
-        let job = self.extension_job.take().expect("checked pending job");
+        let mut job = self.extension_job.take().expect("checked pending job");
         // Closing the progress modal revokes this delivery, including replies
         // already queued by the worker. Do not replace a newer modal.
         if !visible {
             return Ok(false);
         }
-        self.modal = None;
-        if !blocked {
-            let preview = job.finish(state, self.preferences_model.locale)?;
-            self.show_modal(ShellModal::ExtensionPreview(Box::new(preview)));
+        if blocked {
+            self.modal = None;
+        } else {
+            match job.advance(state, self.preferences_model.locale) {
+                Ok(None) => {
+                    self.extension_job = Some(job);
+                    return Ok(false);
+                }
+                Ok(Some(preview)) => {
+                    self.show_modal(ShellModal::ExtensionPreview(Box::new(preview)))
+                }
+                Err(error) => {
+                    self.modal = None;
+                    return Err(error);
+                }
+            }
         }
         Ok(true)
     }
@@ -1862,7 +1874,11 @@ impl AppUiAppRoot {
                     self.extension_job.is_none(),
                     "previous extension job is retiring"
                 );
-                let (job, view) = task.start(self.preferences_model.locale)?;
+                let Some((job, view)) =
+                    task.start(state, platform, self.preferences_model.locale)?
+                else {
+                    return Ok(Some(Vec::new()));
+                };
                 self.extension_job = Some(job);
                 self.show_modal(ShellModal::ExtensionComputing(view));
                 Ok(Some(Vec::new()))

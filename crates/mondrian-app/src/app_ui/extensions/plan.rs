@@ -1,7 +1,7 @@
 //! Compile bounded local workflows once. Menu projection and invocation both
 //! consult current host availability, without executing actions on inspection.
 use super::{
-    manifest::{Command, Package, Step, When},
+    manifest::{Command, Input, Package, Step, When},
     Snapshot,
 };
 use crate::{
@@ -27,7 +27,7 @@ pub(super) fn requires_edit(package: &Package) -> bool {
     package.commands.iter().flat_map(|c| &c.steps).any(|s| {
         matches!(
             s,
-            Step::Set { .. } | Step::Adjust { .. } | Step::Wasm { .. }
+            Step::Set { .. } | Step::Adjust { .. } | Step::Wasm { .. } | Step::Import { .. }
         ) || matches!(s,Step::Builtin(id) if edits_project(id))
     })
 }
@@ -44,7 +44,7 @@ pub(super) enum Operation {
 pub(super) struct Plan {
     pub operations: Vec<Operation>,
     pub(super) writes: Vec<Write>,
-    module: Option<std::sync::Arc<[u8]>>,
+    pub(super) module: Option<std::sync::Arc<[u8]>>,
     multiple: bool,
     preview: bool,
     pub sequence: bool,
@@ -106,6 +106,24 @@ impl Plan {
         Ok(plan)
     }
 
+    fn external(&mut self, fields: &[super::broker::Field], input: Input) -> Result<()> {
+        ensure!(
+            self.writes.is_empty() && !fields.is_empty(),
+            "external input must own the entire write batch"
+        );
+        for &field in fields {
+            ensure!(
+                !self.writes.iter().any(|w| w.field() == field),
+                "duplicate input field"
+            );
+            self.writes.push(match input {
+                Input::Selection => Write::Compute(field),
+                Input::Metadata => Write::Import(field),
+            });
+        }
+        Ok(())
+    }
+
     fn expand(
         &mut self,
         package: &Package,
@@ -132,29 +150,20 @@ impl Plan {
                 "settings must form one terminal batch"
             );
             match step {
+                Step::Import { import } => self.external(import, Input::Metadata)?,
                 Step::Wasm { wasm } => {
-                    ensure!(
-                        self.writes.is_empty() && !wasm.fields.is_empty(),
-                        "a Wasm transform must own the entire write batch"
-                    );
                     ensure!(
                         wasm.module.len() <= mondrian_extension_runtime::MAX_MODULE
                             && wasm.module.starts_with(b"\0asm\x01\0\0\0"),
                         "expected a bounded binary Wasm module"
                     );
-                    for &field in &wasm.fields {
-                        ensure!(
-                            !self.writes.iter().any(|w| w.field() == field),
-                            "duplicate Wasm component"
-                        );
-                        self.writes.push(Write::Compute(field));
-                    }
+                    self.external(&wasm.fields, wasm.input)?;
                     self.module = Some(wasm.module.as_slice().into());
                 }
                 Step::Set { set } | Step::Adjust { adjust: set } => {
                     ensure!(
-                        self.module.is_none(),
-                        "a Wasm transform must own the entire write batch"
+                        !self.writes.iter().any(|w| w.external()),
+                        "external input must own the entire write batch"
                     );
                     let write = match step {
                         Step::Set { .. } => Write::Set(*set),
@@ -238,9 +247,9 @@ impl Plan {
             .context("command no longer available")?;
         if !self.writes.is_empty() {
             let request = super::broker::Request::begin(call, state, dialog)?;
-            if let Some(code) = &self.module {
+            if self.writes.iter().any(|w| w.external()) {
                 return Ok(super::Request::Compute(Box::new(
-                    super::compute::Task::new(request, code.clone(), actions, dialog),
+                    super::compute::Task::new(request, self.module.clone(), actions, dialog),
                 )));
             }
             let proposal = request.evaluate()?;

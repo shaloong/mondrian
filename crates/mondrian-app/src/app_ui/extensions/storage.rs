@@ -18,14 +18,44 @@ pub(super) fn path() -> Result<PathBuf> {
     ensure!(base.is_absolute(), "missing machine data directory");
     Ok(base.join("workbench-extensions.json"))
 }
-fn read(path: &Path, max: u64) -> Result<Vec<u8>> {
+pub(super) fn read(path: &Path, max: u64) -> Result<Vec<u8>> {
     let metadata = fs::symlink_metadata(path)?;
     ensure!(
         metadata.is_file() && metadata.len() <= max,
         "expected a bounded regular file"
     );
+    // The picker returns a path. Validate the opened object too, and never
+    // follow a replaced leaf or wait for a FIFO writer between stat and open.
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let opened = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        ensure!(
+            opened.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "unexpected reparse point"
+        );
+    }
+    ensure!(
+        opened.is_file() && opened.len() <= max,
+        "expected a bounded regular file"
+    );
     let mut bytes = Vec::new();
-    fs::File::open(path)?.take(max + 1).read_to_end(&mut bytes)?;
+    file.take(max + 1).read_to_end(&mut bytes)?;
     ensure!(bytes.len() as u64 <= max, "file exceeds size budget");
     Ok(bytes)
 }

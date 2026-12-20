@@ -8,7 +8,7 @@ use super::{
 use anyhow::{ensure, Context, Result};
 use std::{ffi::OsString, path::Path};
 
-const USAGE: &str = "expected --extension list | check <package.json> | install <package.json> [grants] | enable <id> [grants] | disable <id> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language";
+const USAGE: &str = "expected --extension list | check <package.json> | install <package.json> [grants] | enable <id> [grants] | disable <id> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata";
 
 fn confirm(item: &Installed, previous: Option<&Installed>, flags: &[OsString]) -> Result<()> {
     for flag in flags {
@@ -44,14 +44,15 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
             .iter()
             .map(|i| {
                 format!(
-                    "{} revision={} enabled={} edit={} language={} selection={} compute={}",
+                    "{} revision={} enabled={} edit={} language={} selection={} compute={} metadata={}",
                     i.package.id,
                     i.package.revision,
                     i.enabled,
                     i.allow_edit,
                     i.allow_language,
                     i.allow_selection,
-                    i.allow_compute
+                    i.allow_compute,
+                    i.allow_metadata
                 )
             })
             .collect::<Vec<_>>()
