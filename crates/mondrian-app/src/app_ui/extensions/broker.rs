@@ -433,6 +433,10 @@ impl Request {
             .then_some(&self.call.key)
     }
 
+    pub(super) fn is_current(&self, state: &AppState) -> bool {
+        super::current().is_some_and(|snapshot| self.call.same_context(state, &snapshot))
+    }
+
     // Recheck after the picker and after I/O, before handing any data to a guest.
     pub(super) fn revalidate(&self, state: &AppState, dialog: Option<uuid::Uuid>) -> Result<()> {
         let snapshot = self.call.check(state, dialog)?;

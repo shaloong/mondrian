@@ -1821,7 +1821,7 @@ impl AppUiAppRoot {
         if !visible || blocked {
             job.cancel();
         }
-        if !job.ready() {
+        if !job.poll(state) {
             return Ok(false);
         }
         let mut job = self.extension_job.take().expect("checked pending job");

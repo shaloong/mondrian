@@ -9,7 +9,7 @@ use mondrian_platform::{FileDialogOutcome, FileFilter, PlatformService};
 use mondrian_ui_widgets::{Button, FlexChild, Label};
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     thread::{self, JoinHandle},
@@ -33,6 +33,41 @@ type Rows = Vec<Vec<broker::Setting>>;
 enum Stage {
     Reading(JoinHandle<Result<Rows>>),
     Computing(JoinHandle<Result<Vec<f32>, Failure>>),
+}
+
+// An open/read on a disconnected volume can outlive the UI request.
+// Bound these threads across windows, including ones already dismissed.
+// The reader owns its permit until the syscall returns, not until UI cancel.
+const MAX_READERS: usize = 4;
+static READERS: AtomicUsize = AtomicUsize::new(0);
+
+struct ReadPermit<'a>(&'a AtomicUsize);
+
+impl<'a> ReadPermit<'a> {
+    fn acquire(counter: &'a AtomicUsize) -> Result<Self> {
+        counter
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < MAX_READERS).then_some(n + 1)
+            })
+            .map_err(|_| anyhow::anyhow!("too many outstanding metadata reads"))?;
+        Ok(Self(counter))
+    }
+}
+
+impl Drop for ReadPermit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Stage {
+    fn can_retire(&self, cancelled: bool) -> bool {
+        match self {
+            Self::Reading(h) => cancelled || h.is_finished(),
+            // Never join a running supervisor on the UI polling path.
+            Self::Computing(h) => h.is_finished(),
+        }
+    }
 }
 
 fn read_metadata(path: &std::path::Path) -> Result<Rows> {
@@ -85,9 +120,11 @@ impl Task {
         platform: &dyn PlatformService,
         locale: AppUiLocale,
     ) -> Result<Option<(Job, Box<ReviewSurface>)>> {
+        self.request.revalidate(state, self.dialog)?;
         let l = super::review::labels(locale)?;
         let cancel = Arc::new(AtomicBool::new(false));
         let handle = if let Some(key) = self.request.metadata_command() {
+            let permit = ReadPermit::acquire(&READERS)?;
             let title = format!("{} · {key}", l.text("extension-pick-metadata"));
             let FileDialogOutcome::Selected(paths) =
                 platform.open_file_dialog(&title, &[FileFilter::new("JSON", vec!["json"])])?
@@ -103,6 +140,7 @@ impl Task {
             let stop = cancel.clone();
             Stage::Reading(
                 thread::Builder::new().name("extension-metadata".into()).spawn(move || {
+                    let _permit = permit;
                     ensure!(!stop.load(Ordering::Acquire), "extension cancelled");
                     read_metadata(&path)
                 })?,
@@ -132,12 +170,17 @@ impl Job {
     pub(in crate::app_ui) fn cancel(&self) {
         self.cancel.store(true, Ordering::Release);
     }
-    pub(in crate::app_ui) fn ready(&self) -> bool {
-        match self.handle.as_ref() {
-            Some(Stage::Reading(h)) => h.is_finished(),
-            Some(Stage::Computing(h)) => h.is_finished(),
-            None => false,
+    pub(in crate::app_ui) fn poll(&self, state: &AppState) -> bool {
+        if self.task.as_ref().is_some_and(|task| !task.request.is_current(state)) {
+            self.cancel();
         }
+        self.ready()
+    }
+
+    fn ready(&self) -> bool {
+        self.handle
+            .as_ref()
+            .is_some_and(|stage| stage.can_retire(self.cancel.load(Ordering::Acquire)))
     }
 
     // A successful read can start a transform only after a fresh UI-thread
@@ -190,7 +233,7 @@ impl Job {
 
 impl Drop for Job {
     fn drop(&mut self) {
-        // During normal use the event loop reaps only finished threads.
+        // During normal use the event loop joins only finished supervisors.
         // On window teardown cancel the process and retain ownership until reaped.
         // A pending OS read owns no runtime or callback and may finish
         // independently. Never wait for a stalled filesystem on window close.
@@ -199,4 +242,34 @@ impl Drop for Job {
             let _ = handle.join();
         }
     }
+}
+
+#[test]
+fn cancelled_read_releases_the_window_but_not_the_reader_budget() {
+    use std::sync::mpsc;
+    let count = Arc::new(AtomicUsize::new(0));
+    let (notify, started) = mpsc::channel();
+    let (resume, blocked) = mpsc::channel();
+    let counter = count.clone();
+    let stage = Stage::Reading(thread::spawn(move || {
+        let _permit = ReadPermit::acquire(&counter)?;
+        notify.send(())?;
+        blocked.recv()?;
+        Ok(Vec::new())
+    }));
+    started.recv().unwrap();
+    assert!(!stage.can_retire(false));
+    assert!(stage.can_retire(true));
+    let permits = (1..MAX_READERS)
+        .map(|_| ReadPermit::acquire(&count).unwrap())
+        .collect::<Vec<_>>();
+    assert!(ReadPermit::acquire(&count).is_err());
+    resume.send(()).unwrap();
+    let Stage::Reading(reader) = stage else {
+        unreachable!()
+    };
+    reader.join().unwrap().unwrap();
+    let last = ReadPermit::acquire(&count).unwrap();
+    drop((last, permits));
+    assert_eq!(count.load(Ordering::Relaxed), 0);
 }

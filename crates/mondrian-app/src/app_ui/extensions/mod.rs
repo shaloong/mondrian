@@ -338,14 +338,20 @@ pub(super) fn is_request(action: &Action) -> bool {
 }
 
 impl Invocation {
+    // Cheap polling guard. Selection and individual grants still require
+    // full validation at every handoff, never a snapshot cached by the job.
+    fn same_context(&self, state: &AppState, snapshot: &Snapshot) -> bool {
+        !state.project_lifecycle_blocks_actions()
+            && self.token == snapshot.token
+            && self.session == state.authoring_session_id()
+            && self.sequence == state.active_sequence_id()
+            && self.revision == state.project_author_generation()
+    }
+
     fn check(&self, state: &AppState, dialog: Option<Uuid>) -> Result<Rc<Snapshot>> {
         let snapshot = current().context("inactive workbench")?;
         ensure!(
-            !state.project_lifecycle_blocks_actions()
-                && self.token == snapshot.token
-                && self.session == state.authoring_session_id()
-                && self.sequence == state.active_sequence_id()
-                && self.revision == state.project_author_generation()
+            self.same_context(state, &snapshot)
                 && self.dialog == dialog
                 && self.target == plan::target(&snapshot, &self.key, state),
             "stale extension request"

@@ -91,6 +91,11 @@ fn grants_do_not_imply_file_or_selection_access_and_import_owns_the_batch() {
         .iter()
         .all(|row| serde_json::to_value(row).unwrap()["values"] == json!([])));
     assert!(request.evaluate().is_err());
+    let action = current().unwrap().action(&state, KEY.into(), None);
+    let Some(Request::Compute(task)) = resolve(&action, &state, AppUiLocale::EnUs, None).unwrap()
+    else {
+        panic!("expected a metadata task")
+    };
     cli::manage(
         &path,
         &[
@@ -102,6 +107,10 @@ fn grants_do_not_imply_file_or_selection_access_and_import_owns_the_batch() {
     .unwrap();
     activate(snapshot(&path));
     assert!(request.revalidate(&state, None).is_err());
+    // A resolved command may lose its grant before admission. Even showing
+    // the picker is forbidden. Picker asserts its title if called.
+    let forbidden = Picker("picker must not open", None);
+    assert!(task.start(&state, &forbidden, AppUiLocale::EnUs).is_err());
     ACTIVE.with(|slot| slot.take());
 }
 
