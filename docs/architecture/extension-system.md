@@ -27,8 +27,11 @@ labels, values and local command names. The shell binds an invocation only
 if the sender is still mounted under the active panel slot, the command is
 enabled in that panel's projection, and that projection has not submitted yet.
 A rebuilt widget gets a new mount even when the persisted panel ID is unchanged.
-Reading selected clip values and editing are separate
-grants. The [authoring broker](../../crates/mondrian-app/src/app_ui/extensions/broker.rs)
+Reading selected clip values and editing require separate grants.
+[Panel queries](../../crates/mondrian-app/src/app_ui/extensions/query.rs) and edits
+validate the same ordered clip references. Audio and locked tracks can supply
+timing labels without becoming transform edit targets. A sequence display origin
+applies to the start and exclusive end, never to the duration. The [authoring broker](../../crates/mondrian-app/src/app_ui/extensions/broker.rs)
 keeps invocation identity and parameter addresses on the host. Only the requested
 inputs leave the binding. A single-use reply must match the declared fields in
 order and preserve constant writes. Rechecking the active inventory, authoring
