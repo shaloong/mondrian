@@ -561,6 +561,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
     pub(crate) fn request_viewer_cpu_fallback(&self, reason: impl Into<String>) {
         let reason = reason.into();
         if !self.viewer_cpu_fallback_active.replace(true) {
+            self.cpu_playback_cost.set(None);
             tracing::warn!(%reason, "Window Viewer enabled bounded CPU fallback execution");
         } else {
             tracing::debug!(%reason, "Window Viewer CPU fallback remains active");
@@ -575,6 +576,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
     /// Leave CPU fallback after the Window rebuilt a healthy GPU generation.
     pub(crate) fn clear_viewer_cpu_fallback(&self) {
         if self.viewer_cpu_fallback_active.replace(false) {
+            self.cpu_playback_cost.set(None);
             self.retire_cpu_fallback_pending();
             self.cpu_fallback_failure.borrow_mut().take();
             self.invalidate_preview_generation();
@@ -758,7 +760,7 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         }
         // A ready current picture, a matching owner and terminal demand
         // handling above always win. Only defer a new competing CPU job.
-        if target == PreviewCpuOutputTarget::WorkingGpu
+        if self.paces_cpu_output(target, resolved.cache_reusable)
             && !resolved.approximation.is_interactive()
             && self.defer_window_cpu_start(snapshot, semantic_key)
         {

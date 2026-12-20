@@ -1540,6 +1540,43 @@ mod window_cpu_pacing {
     }
 
     #[test]
+    fn raster_fallback_protects_reusable_work_only_while_the_window_clock_advances() {
+        let mut play = Playback::new();
+        let runtime = &play.runtime;
+        play.observe(-2, 3);
+        play.observe(-1, 3);
+        assert!(play.hint().is_some());
+        runtime.request_viewer_cpu_fallback("exercise the display raster path");
+        assert!(runtime.cpu_playback_cost.get().is_none());
+        play.current.generation = runtime.execution.borrow().generation();
+        play.current.target = PreviewCpuOutputTarget::Raster;
+        play.current.candidate_id = None;
+        play.current.reusable = true;
+        let mut single_use = play.attempt(-2);
+        single_use.reusable = false;
+        single_use.candidate_id = Some(7);
+        runtime.observe_cpu_playback_cost(&single_use, play.period * 3);
+        assert!(runtime.cpu_playback_cost.get().is_none());
+        play.observe(-2, 2);
+        play.observe(-1, 2);
+        let Some(CpuLookahead::Prefer(offset)) = play.hint() else {
+            panic!("slow raster work must be scheduled in advance")
+        };
+        assert!(offset > 1);
+        play.hold(offset as i64);
+        assert_eq!(play.hint(), Some(CpuLookahead::Retain(offset)));
+        let ordinary = play.state.preview_frame_execution_request(play.now());
+        let key = &play.current.semantic_key;
+        assert!(!runtime.defer_window_cpu_start(ordinary.snapshot(), key));
+        assert!(
+            runtime.defer_window_cpu_start(ordinary.with_advancing_window_clock().snapshot(), key)
+        );
+        runtime.clear_viewer_cpu_fallback();
+        assert!(runtime.cpu_playback_cost.get().is_none());
+        assert!(runtime.cpu_fallback_in_flight.borrow().is_none());
+    }
+
+    #[test]
     fn window_cpu_lookahead_defers_only_competing_work_within_a_bounded_horizon() {
         let play = Playback::new();
         let state = &play.state;
