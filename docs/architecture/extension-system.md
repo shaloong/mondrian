@@ -7,6 +7,9 @@ The [Alpha API 1 guide](../extensions/README.md) covers the shipped subset of
 that design. Local data packages contribute named commands, menus, modal tools, docked tools,
 language packs and scoped translations. The workbench validates the complete
 inventory before replacing the UI-thread snapshot. Calls reuse host actions.
+User-assigned shortcuts reference public menu keys. The host binds the input batch
+to the current editor state before dispatch. The router stores no selection
+or edit authority. Reload retires old bindings in flight.
 The CLI and native manager prepare the same validated inventory. Publication
 compares the reviewed base under the write lock. A changed source file cannot
 alter a pending installation. A changed inventory requires another review.
