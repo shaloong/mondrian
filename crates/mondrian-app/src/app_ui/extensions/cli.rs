@@ -8,13 +8,76 @@ use super::{
 use anyhow::{ensure, Context, Result};
 use std::{ffi::OsString, path::Path};
 
-const USAGE: &str = "expected --extension verify-web | list | access <id> | check <package.json> | install <package.json> [--publisher=<key>] [grants] | enable <id> [grants] | clip-actions <id|default> | rollback <id> [grants] | disable <id> | grant <id> <permission> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata --allow-copy --allow-paste --allow-save";
+const USAGE: &str = "expected --extension [--json-errors] verify-web | list | access <id> | check <package.json> | install <package.json> [--publisher=<key>] [grants] | enable <id> [grants] | clip-actions <id|default> | rollback <id> [grants] | disable <id> | grant <id> <permission> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata --allow-copy --allow-paste --allow-save";
+
+// The machine-readable channel contains no untrusted text, file names,
+// package payloads or assertion messages. Keep the cause chain for humans.
+#[derive(Debug, thiserror::Error, serde::Serialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+enum Refusal {
+    #[error("{}", USAGE)]
+    Usage,
+    #[error("unable to read the extension inventory")]
+    Inventory,
+    #[error("unknown extension")]
+    NotInstalled,
+    #[error("unable to read or verify the extension package")]
+    Package,
+    #[error(
+        "signed installs require a matching --publisher=<key>; unsigned installs must omit it"
+    )]
+    PublisherPin,
+    #[error("requires explicit --allow-{permission}")]
+    PermissionRequired { permission: &'static str },
+    #[error("extension change rejected")]
+    CandidateRejected,
+    #[error("extension module check failed")]
+    ModuleCheck,
+    #[error("unable to publish the extension change")]
+    Publication,
+    #[error("Web panel runtime check failed")]
+    WebRuntime,
+    #[error("extension operation failed")]
+    Internal,
+}
+
+/// Execute a single extension operation. Preserve the normal output and
+/// non-zero exit status when scripts opt into a versioned error record.
+pub fn run_cli(args: &[OsString]) -> Result<std::process::ExitCode> {
+    use std::process::ExitCode;
+    let structured = args.first().is_some_and(|arg| arg == "--json-errors");
+    let args = &args[usize::from(structured)..];
+    match execute(args) {
+        Ok(report) => {
+            println!("{report}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(error) if structured => {
+            let reason = error.downcast_ref::<Refusal>().unwrap_or(&Refusal::Internal);
+            let record = serde_json::json!({
+                "api": 1, "request": super::Uuid::new_v4(), "error": reason,
+            });
+            eprintln!("{record}");
+            Ok(ExitCode::FAILURE)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn execute(args: &[OsString]) -> Result<String> {
+    if args.first().is_some_and(|op| op == "verify-web") {
+        ensure!(args.len() == 1, Refusal::Usage);
+        super::web::verify_runtime().context(Refusal::WebRuntime)?;
+        return Ok("Web panel rendering, state updates and input are ready".into());
+    }
+    manage(&storage::path().context(Refusal::Inventory)?, args)
+}
 
 fn parse_permission(name: Option<&str>) -> Result<Permission> {
     Permission::ALL
         .into_iter()
         .find(|p| Some(p.name()) == name)
-        .context("unknown permission")
+        .context(Refusal::Usage)
 }
 
 fn confirm(item: &Installed, previous: Option<&Installed>, flags: &[Permission]) -> Result<()> {
@@ -26,19 +89,18 @@ fn confirm(item: &Installed, previous: Option<&Installed>, flags: &[Permission])
         }
         ensure!(
             flags.contains(&permission),
-            "requires explicit --allow-{}",
-            permission.name()
+            Refusal::PermissionRequired { permission: permission.name() }
         );
     }
     Ok(())
 }
 
 pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
-    let op = args.first().and_then(|v| v.to_str()).context(USAGE)?;
-    let (current, source) = storage::load_base(path)?;
+    let op = args.first().and_then(|v| v.to_str()).context(Refusal::Usage)?;
+    let (current, source) = storage::load_base(path).context(Refusal::Inventory)?;
     if op == "list" {
-        ensure!(args.len() == 1, "{USAGE}");
-        let snapshot = Snapshot::compile(current)?;
+        ensure!(args.len() == 1, Refusal::Usage);
+        let snapshot = Snapshot::compile(current).context(Refusal::Inventory)?;
         return Ok(snapshot
             .inventory
             .packages
@@ -64,16 +126,17 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
             .collect::<Vec<_>>()
             .join("\n"));
     }
-    let arg = args.get(1).context(USAGE)?;
+    let arg = args.get(1).context(Refusal::Usage)?;
     let flags = &args[2..];
-    let id = || arg.to_str().map(str::to_owned).context("expected package id");
+    let id = || arg.to_str().map(str::to_owned).context(Refusal::Usage);
     if op == "access" {
-        ensure!(flags.is_empty(), "{USAGE}");
-        let snapshot = Snapshot::compile(current)?;
-        let item = snapshot.inventory.find(&id()?).context("unknown extension")?;
+        ensure!(flags.is_empty(), Refusal::Usage);
+        let snapshot = Snapshot::compile(current).context(Refusal::Inventory)?;
+        let item = snapshot.inventory.find(&id()?).context(Refusal::NotInstalled)?;
         let p = &item.package;
         let blocked: std::collections::BTreeMap<_, _> = snapshot.plans.blocked(p).collect();
         return Ok(serde_json::json!({
+            "api": p.api,
             "id": p.id,
             "publisher": p.publisher(),
             "dependencies": snapshot.dependencies(&p.id),
@@ -86,7 +149,9 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
         }).to_string());
     }
     let change = match op {
-        "install" | "check" => Change::Install(storage::package(Path::new(arg))?),
+        "install" | "check" => {
+            Change::Install(storage::package(Path::new(arg)).context(Refusal::Package)?)
+        }
         "clip-actions" if flags.is_empty() => Change::ClipActions(if arg == "default" {
             super::clip_actions::DEFAULT.to_owned()
         } else {
@@ -101,7 +166,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
             let permission = flags.first().map(|key| parse_permission(key.to_str())).transpose()?;
             Change::Revoke(id()?, permission)
         }
-        _ => anyhow::bail!("{USAGE}"),
+        _ => anyhow::bail!(Refusal::Usage),
     };
     let id = change.id().to_owned();
     let inspect = change.needs_admission();
@@ -109,9 +174,9 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
     let mut grants = Vec::new();
     if matches!(op, "install" | "enable" | "rollback") {
         for flag in flags {
-            let flag = flag.to_str().context(USAGE)?;
+            let flag = flag.to_str().context(Refusal::Usage)?;
             if let Some(key) = flag.strip_prefix("--publisher=") {
-                ensure!(op == "install" && publisher.is_none(), "{USAGE}");
+                ensure!(op == "install" && publisher.is_none(), Refusal::Usage);
                 publisher = Some(key);
             } else {
                 grants.push(parse_permission(flag.strip_prefix("--allow-"))?);
@@ -121,12 +186,10 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
     if let Change::Install(package) = &change
         && op == "install"
     {
-        ensure!(
-            publisher == package.publisher(),
-            "signed installs require a matching --publisher=<key>; unsigned installs must omit it"
-        );
+        ensure!(publisher == package.publisher(), Refusal::PublisherPin);
     }
-    let next = storage::prepare_with_grants(&current, change, &grants)?;
+    let next = storage::prepare_with_grants(&current, change, &grants)
+        .context(Refusal::CandidateRejected)?;
     let check_modules = || -> Result<()> {
         if inspect {
             let item = next.inventory.find(&id).context("missing candidate")?;
@@ -139,8 +202,8 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
     let mut report = format!("{op} {id}");
     match op {
         "check" => {
-            ensure!(flags.is_empty(), "{USAGE}");
-            check_modules()?;
+            ensure!(flags.is_empty(), Refusal::Usage);
+            check_modules().context(Refusal::ModuleCheck)?;
             let p = &next.inventory.find(&id).context("missing candidate")?.package;
             return Ok(serde_json::json!({
                 "api":p.api,"id":p.id,"revision":p.revision,"publisher":p.publisher(),
@@ -173,7 +236,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
         }
         _ => {}
     }
-    check_modules()?;
-    storage::publish(path, source, &next)?;
+    check_modules().context(Refusal::ModuleCheck)?;
+    storage::publish(path, source, &next).context(Refusal::Publication)?;
     Ok(report)
 }

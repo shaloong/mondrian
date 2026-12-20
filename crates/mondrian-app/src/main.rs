@@ -1,7 +1,16 @@
 //! Product entrypoint for the app UI Mondrian editor shell.
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mode = std::env::args_os().nth(1);
+fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
+    let mut args = std::env::args_os().skip(1);
+    let mode = args.next();
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--extension")) {
+        return mondrian_app::app_ui::extensions::run_cli(&args.collect::<Vec<_>>())
+            .map_err(Into::into);
+    }
+    run(mode).map(|()| std::process::ExitCode::SUCCESS)
+}
+
+fn run(mode: Option<std::ffi::OsString>) -> Result<(), Box<dyn std::error::Error>> {
     if mode.as_deref()
         == Some(std::ffi::OsStr::new(
             mondrian_app::resource_inspection::RESOURCE_INSPECTION_WORKER_ARGUMENT,
@@ -25,11 +34,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ))
     {
         return mondrian_media::run_media_probe_worker().map_err(Into::into);
-    }
-    if mode.as_deref() == Some(std::ffi::OsStr::new("--extension")) {
-        let args = std::env::args_os().skip(2).collect::<Vec<_>>();
-        println!("{}", mondrian_app::app_ui::extensions::manage(&args)?);
-        return Ok(());
     }
     if mode.as_deref() == Some(std::ffi::OsStr::new("--preview-cache")) {
         let arguments = std::env::args_os().skip(2).collect::<Vec<_>>();

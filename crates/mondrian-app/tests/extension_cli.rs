@@ -546,3 +546,68 @@ fn extension_inventory_binds_updates_rollback_and_dependencies_to_verified_publi
     assert_eq!(installed["dependencies"], pinned);
     run(&["remove", &id], false);
 }
+
+#[test]
+fn extension_inventory_reports_bounded_machine_errors_without_echoing_private_data() {
+    use serde_json::{json, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut requests = std::collections::HashSet::new();
+    let mut rejected = |args: &[&str], reason: Value| {
+        let output = Command::new(env!("CARGO_BIN_EXE_mondrian"))
+            .env("APPDATA", root)
+            .env("HOME", root)
+            .current_dir(root)
+            .args(["--extension", "--json-errors"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let record: Value = serde_json::from_slice(&output.stderr).unwrap();
+        let request = uuid::Uuid::parse_str(record["request"].as_str().unwrap()).unwrap();
+        assert!(requests.insert(request));
+        assert_eq!(record, json!({"api":1,"request":request,"error":reason}));
+    };
+    let private = "private-user-filename.json";
+    rejected(&["check", private], json!({"code":"package"}));
+    rejected(
+        &["access", "studio.absent"],
+        json!({"code":"not_installed"}),
+    );
+    rejected(&["verify-web", private], json!({"code":"usage"}));
+    std::fs::write(
+        root.join(private),
+        include_bytes!("../../../docs/extensions/examples/language-fr.json"),
+    )
+    .unwrap();
+    rejected(
+        &["install", private, "--publisher=untrusted"],
+        json!({"code":"publisher_pin"}),
+    );
+    rejected(
+        &["install", private],
+        json!({"code":"permission_required","permission":"language"}),
+    );
+    let inventory = root.join("mondrian/workbench-extensions.json");
+    assert!(!inventory.exists());
+    let report = run_at(root, &["check", private], true);
+    assert_eq!(
+        report,
+        run_at(root, &["--json-errors", "check", private], true)
+    );
+    run_at(
+        root,
+        &["--json-errors", "install", private, "--allow-language"],
+        true,
+    );
+    let installed = std::fs::read(&inventory).unwrap();
+    rejected(
+        &["install", private, "--allow-language"],
+        json!({"code":"candidate_rejected"}),
+    );
+    assert_eq!(std::fs::read(&inventory).unwrap(), installed);
+    std::fs::write(&inventory, b"broken local state").unwrap();
+    rejected(&["list"], json!({"code":"inventory"}));
+    assert_eq!(std::fs::read(&inventory).unwrap(), b"broken local state");
+}

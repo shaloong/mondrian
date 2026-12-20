@@ -5,6 +5,8 @@ pub(super) use admission::reading_clipboard;
 mod artifact;
 mod broker;
 mod cli;
+#[cfg(test)]
+use std::ffi::OsString;
 mod clip_actions;
 pub(super) use clip_actions::ClipActions;
 mod compute;
@@ -45,7 +47,7 @@ use fluent_bundle::FluentResource;
 use mondrian_editor_state::{Action, AuthoringSessionId};
 use mondrian_ui_widgets::MenuItem;
 use serde::{Deserialize, Serialize};
-use std::{cell::RefCell, collections::BTreeMap, ffi::OsString, rc::Rc, sync::Arc};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc};
 use uuid::Uuid;
 
 use access::{AccessError, Plans};
@@ -224,15 +226,7 @@ pub(super) fn reload() -> Result<()> {
     Ok(())
 }
 
-/// Diagnose the browser independently of user state, or manage the local inventory.
-pub fn manage(args: &[OsString]) -> Result<String> {
-    if args.first().is_some_and(|op| op == "verify-web") {
-        ensure!(args.len() == 1, "expected --extension verify-web");
-        web::verify_runtime()?;
-        return Ok("Web panel rendering, state updates and input are ready".into());
-    }
-    cli::manage(&storage::path()?, args)
-}
+pub use cli::run_cli;
 
 pub(super) fn languages() -> Vec<(Tag, String)> {
     ACTIVE.with_borrow(|slot| {
