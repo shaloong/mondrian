@@ -21,6 +21,7 @@ members = [
     "crates/mondrian-broadcast",
     "crates/mondrian-audio",
     "crates/mondrian-app",
+    "crates/mondrian-extension-runtime",
     "crates/mondrian-editor-state",
     "crates/mondrian-ui-core",
     "crates/mondrian-ui-theme",
