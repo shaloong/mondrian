@@ -435,6 +435,7 @@ jobs:
 
           # 将主程序与 FFmpeg 运行时 DLL 打包到同一目录，确保开箱即用。
           Copy-Item $env:BIN_PATH -Destination $stageDir -Force
+          Copy-Item -LiteralPath 'scripts/install-windows-web.ps1' -Destination $stageDir -ErrorAction Stop
           foreach ($name in 'mondrian-audio-worker.exe', 'mondrian-openfx-worker.exe', 'mondrian-extension-worker.exe') {
             $worker = Join-Path (Split-Path -Parent $env:BIN_PATH) $name
             Copy-Item -LiteralPath $worker -Destination $stageDir -ErrorAction Stop
