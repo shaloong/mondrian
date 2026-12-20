@@ -399,7 +399,8 @@ impl AppUiFrameRenderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         panels: &super::extensions::web::Panels,
-    ) {
+    ) -> usize {
+        let mut uploaded_bytes = 0;
         let renderer = &mut self.ui_renderer;
         self.web_textures.retain(|name, _| {
             if panels.frames().any(|frame| frame.key == *name) {
@@ -459,7 +460,9 @@ impl AppUiFrameRenderer {
                 size,
             );
             *serial = frame.serial;
+            uploaded_bytes += frame.pixels.len();
         }
+        uploaded_bytes
     }
 
     /// Reuse one renderer-owned texture for the currently selected legacy overlay.
@@ -921,9 +924,13 @@ impl TestUiFramebuffer {
         self.renderer.external_texture_count()
     }
 
-    pub(super) fn render(&mut self, commands: Vec<DrawCommand>) -> Vec<u8> {
-        use std::time::Duration;
+    pub(super) fn web_upload_bytes(&mut self, panels: &super::extensions::web::Panels) -> usize {
+        self.renderer.sync_web_panels(&self.device, &self.queue, panels)
+    }
 
+    // Playback submits the workbench without imposing a synchronous GPU
+    // readback on every frame. Pixel tests below share exactly this draw.
+    pub(super) fn submit(&mut self, commands: Vec<DrawCommand>) {
         let renderer = &mut self.renderer;
         let commands = resolve_text_commands(commands, &mut renderer.text_renderer).commands;
         let glyphs = renderer_glyph_uploads(renderer.text_renderer.take_pending_uploads());
@@ -941,7 +948,12 @@ impl TestUiFramebuffer {
         );
         assert_eq!(stats.failed_raster_images, 0);
         assert_eq!(stats.failed_external_textures, 0);
+    }
 
+    pub(super) fn render(&mut self, commands: Vec<DrawCommand>) -> Vec<u8> {
+        use std::time::Duration;
+        self.submit(commands);
+        let size = (self.extent.width, self.extent.height);
         let row_bytes = size.0 * 4;
         let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("offscreen Viewer readback"),

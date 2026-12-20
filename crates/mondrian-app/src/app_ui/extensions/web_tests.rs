@@ -1248,3 +1248,6 @@ fn browser_to_dock_optional_access_gates_reads_and_actions_independently() {
     }
     ACTIVE.with(|slot| slot.take());
 }
+
+#[path = "web_playback_tests.rs"]
+mod playback;
