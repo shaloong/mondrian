@@ -25,6 +25,33 @@ Alpha API 1 支持本机声明式扩展和显式授权的 Wasm 标量与批量�
 同目录的唯一 `.bak` 文件保存原始字节。文件已变化、不可读、超限或备份失败时不会清空清单。
 重置后需从可信包重新安装和授权。
 
+## 验证签名
+
+本地开发可以直接安装未签名清单。分发时可用 [签名工具](../../scripts/sign_extension.py)
+和自己的 Ed25519 PEM 私钥（作者端 Python 需 `cryptography >= 40`，加密私钥加 `--encrypted`）。
+
+```sh
+python scripts/sign_extension.py docs/extensions/examples/review-tools.json review.signed.json --key private.pem
+mondrian --extension check review.signed.json
+mondrian --extension install review.signed.json --publisher="<已独立核实的公钥>"
+```
+
+签名工具只输出公钥，写入新文件。安装者应通过独立可信渠道核对完整公钥。
+管理器在复核时显示公钥或未签名标记。CLI 安装签名包必须提供匹配的公钥，
+未签名包不得带此参数。`check` 与 `access` 的 `publisher` 为公钥或 `null`。
+签名验证内容和密钥的一致性，不能自行证明作者真实身份，也不授予权限。
+
+签名包是仅含三个字符串的 JSON 对象，整体仍限 1 MiB。
+`manifest` 是原始 UTF-8 清单文本，保留换行与空白。
+对 ASCII `mondrian.extension.v1`、一个零字节、清单原文的 UTF-8 字节依次拼接后签名。
+`publisher` 和 `ed25519` 分别为 32 字节公钥和 64 字节签名的标准 Base64（含填充）。
+同 ID 升级、回退须保持相同公钥或始终未签名。换钥、转为签名或取消签名须先卸载。
+依赖项可用 `requires[].publisher` 指定目标公钥。卸载和重置会清除本机绑定。
+管理器和 CLI 按复核中的清单显示直接依赖。
+`check` 与 `access` 的 `dependencies` 逐项给出 `id`、最低版本 `minimum`、实际版本 `revision`、
+启停状态 `enabled`、实际公钥 `publisher` 及是否明确指定该公钥 `pinned`。
+依赖本身有签名不代表调用方指定了公钥。
+
 ## 检查与撤销
 
 `mondrian --extension check <包.json>` 按本机清单预检一次安装或升级，成功时输出 API 版本、
@@ -407,4 +434,4 @@ mondrian --extension install docs/extensions/examples/transform-panel.json --all
 
 每包上限 1 MiB，本机应用数据目录的 `workbench-extensions.json` 上限 8 MiB、128 包、512 个启用的命令和窗口。写入互斥，完整校验后原子替换。缺失或循环依赖、重复 ID、冲突的启用语言或翻译都会阻止变更。
 
-自定义控件、扩展自带脚本、原生代码、签名分发和跨包命令调用仍待验证。参见[架构](../architecture/extension-system.md)、[实施计划](implementation-plan.md)、[术语](../domain/extensions.md)和 [ADR 0011](../adr/0011-use-managed-extension-platform.md)。[源码级效果 SDK](effects/README.md) 与 [OpenFX/VST3/CLAP](../architecture/native-plugin-hosts.md) 有独立的执行与资源契约。
+自定义控件、扩展自带脚本、原生代码、在线分发和跨包命令调用仍待验证。参见[架构](../architecture/extension-system.md)、[实施计划](implementation-plan.md)、[术语](../domain/extensions.md)和 [ADR 0011](../adr/0011-use-managed-extension-platform.md)。[源码级效果 SDK](effects/README.md) 与 [OpenFX/VST3/CLAP](../architecture/native-plugin-hosts.md) 有独立的执行与资源契约。

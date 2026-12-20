@@ -16,6 +16,15 @@ alter a pending installation. A changed inventory requires another review.
 Updates retain one previous package without grants in the same bounded inventory.
 Rollback requires current dependency checks and fresh consent.
 
+An immutable [artifact](../../crates/mondrian-app/src/app_ui/extensions/artifact.rs)
+pairs a parsed package with its optional signed envelope. Both installed revisions
+are verified on read. Projections share the pair. The CLI requires a matching
+publisher pin for signed installs. The manager shows the full key before consent.
+Upgrades and rollback preserve that identity. Dependencies can pin it too.
+The user-owned inventory remains the local trust boundary for grants and key
+continuity. There is no external identity registry or protection against rewriting
+the entire local policy. See the [wire format](../extensions/README.md#验证签名).
+
 Command leaves declare their permissions once. The package review takes the union
 with panel reads and language contributions. The compiler checks every command,
 including denied calls, then publishes only plans whose expanded steps have all
@@ -160,8 +169,8 @@ two supervised browsers, including retiring ones. Each has one outstanding reque
 New bitmaps replace dynamic sRGB textures outside the static atlas. Unmount drops
 the session asynchronously. Window teardown gives supervisors one bounded grace
 period. The optional desktop runtimes and limitations are listed in the
-[author guide](../extensions/README.md#web-镜头面板). Extension JS, publisher
-verification and a general permission broker remain outside this API.
+[author guide](../extensions/README.md#web-镜头面板). Extension JS and a general
+permission broker remain outside this API.
 
 See [Extensions and Permissions](../domain/extensions.md) for terms and
 [Native-format Plugin Hosts](native-plugin-hosts.md) for processing boundaries.
