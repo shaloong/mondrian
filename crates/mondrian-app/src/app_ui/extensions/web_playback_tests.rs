@@ -108,6 +108,20 @@ fn prepare_viewer(host: &AppUiHost) {
     let Some(preparation) = host.viewer_gpu_preparation(Instant::now()) else {
         return;
     };
+    // Mirror Window's cost-based lookahead before the immediate request.
+    // With CPU fallback there are no staged GPU candidates or submissions
+    // to retire. Offsets zero and one already have owners below.
+    if let Some(offset) = host.preferred_cpu_lookahead().filter(|&n| n > 1) {
+        match host.gpu_preview_lookahead_for_current_state(offset) {
+            PreviewGpuFrameState::Loading
+            | PreviewGpuFrameState::Prepared
+            | PreviewGpuFrameState::PreparedRaster(_) => {}
+            PreviewGpuFrameState::Unavailable(reason) => {
+                panic!("lookahead unavailable: {reason:?}")
+            }
+            _ => panic!("unexpected lookahead carrier for CPU playback"),
+        }
+    }
     let candidate = match preparation {
         ViewerGpuPreparation::Current => host.gpu_preview_frame_for_current_state(),
         ViewerGpuPreparation::Successor => host.gpu_preview_successor_for_current_state(),
@@ -286,7 +300,8 @@ fn play(path: &Path, count: usize, gpu: &mut TestUiFramebuffer, source: Option<&
         }
     }
     let elapsed = started.elapsed();
-    let deliveries = host.app_state().playback_evidence_report().deliveries;
+    let evidence = host.app_state().playback_evidence_report();
+    let deliveries = evidence.deliveries;
     if source.is_some() {
         assert_eq!(
             deliveries.failed, 0,
@@ -294,7 +309,14 @@ fn play(path: &Path, count: usize, gpu: &mut TestUiFramebuffer, source: Option<&
         );
         assert!(
             intervals.iter().all(|&n| n >= 2),
-            "frozen Viewer with {count} panels: {intervals:?}"
+            "frozen Viewer with {count} panels: {intervals:?}, draws={}, demands={}, superseded={}, deliveries={deliveries:?}, clock={:?}, scale={:?}, feedback={:?}, lead={:?}",
+            draws.len(),
+            evidence.demand_count,
+            evidence.superseded_demand_count,
+            evidence.clock_residency,
+            evidence.preview_scale_reductions,
+            host.root().viewer_playback_feedback(),
+            host.preferred_cpu_lookahead(),
         );
     }
     assert!(
