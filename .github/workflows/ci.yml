@@ -632,6 +632,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends fonts-noto-cjk fontconfig
           bash scripts/validation/verify-linux-title-font.sh
 
+      - name: 构建扩展包校验所需的 Worker
+        run: cargo build --locked -p mondrian-extension-runtime
+
       - name: 运行完整 app 产品测试
         run: python scripts/cargo_test.py -p mondrian-app --all-targets -- --test-threads=1
 
