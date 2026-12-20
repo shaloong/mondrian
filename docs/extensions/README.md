@@ -1,6 +1,6 @@
 # Mondrian Extension
 
-Alpha API 1 支持本机声明式扩展和显式授权的 Wasm 标量与批量变换。一个 UTF-8 JSON 文件可以注册工作台命令、菜单、模态窗口、停靠工具面板、扩展翻译或宿主语言。安装只读取数据，不执行脚本，也不改变项目文件。
+Alpha API 1 支持本机声明式扩展和显式授权的 Wasm 标量与批量变换。一个 UTF-8 JSON 文件可以注册工作台命令、菜单、模态窗口、停靠工具面板、扩展翻译或宿主语言。安装检查包内容，不调用变换，也不改变项目文件。
 
 ## 图形化管理
 
@@ -22,7 +22,9 @@ Alpha API 1 支持本机声明式扩展和显式授权的 Wasm 标量与批量�
 
 `mondrian --extension check <包.json>` 按本机清单预检一次安装或升级，成功时输出 API 版本、
 包 ID、修订号、所需权限、命令、检查器快捷操作与窗口 ID 的 JSON。不会安装、授权或执行变换。
-已安装同 ID 时仍要求更高版本。该检查覆盖清单和依赖，不能证明 Wasm 代码能运行。
+已安装同 ID 时仍要求更高版本。预检、安装、升级、回退与重新启用都检查候选包的 Wasm。
+与编辑器同目录的 Worker 会检查模块、资源声明、导入与导出签名。纯声明式包无需启动 Worker。
+管理器可在读取或检查期间取消。检查失败保留原版本和授权。通过检查仍可能在运行时触发陷阱或超时。
 
 ```sh
 mondrian --extension revoke studio.scale compute
@@ -250,7 +252,7 @@ target/debug/mondrian --extension install inset.json --allow-selection --allow-e
 [模板](examples/rust-inset/template.json)用 `wasm.source` 引用同一目录树中的
 [Rust 文件](examples/rust-inset/inset.rs)。实现 `pub fn transform(component: u32, value: f32) -> f32`。
 按字段顺序展开标量，示例的第 0、1 项是横纵缩放，第 2 项是不透明度。当前只支持单文件入口和
-`no_std` 环境。工具编译后让 Worker 校验资源、导入和导出签名，再预检安装并输出 JSON 报告。
+`no_std` 环境。工具编译后调用编辑器的 `--extension check` 预检整个候选包并输出 JSON 报告。
 仅在校验成功后创建新的单文件包，输出目录需支持硬链接。重复构建请选择新输出名，升级时提高修订号。
 重载后在编辑菜单预览缩小与淡化。模块检查不会调用变换，陷阱、超时和非法结果仍由运行时处理。
 

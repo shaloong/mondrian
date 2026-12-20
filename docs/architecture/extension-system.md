@@ -12,6 +12,12 @@ compares the reviewed base under the write lock. A changed source file cannot
 alter a pending installation. A changed inventory requires another review.
 Updates retain one previous package without grants in the same bounded inventory.
 Rollback requires current dependency checks and fresh consent.
+Before review, the [admission path](../../crates/mondrian-app/src/app_ui/extensions/admission.rs)
+checks each distinct pair of ABI and Wasm bytes in the candidate package, including
+disabled updates. The CLI uses the same check for preflight, installation, rollback
+and re-enabling. This invokes no guest functions. The desktop runs checks off-thread
+and shares four worker slots with transforms. Cancelling discards the pending result.
+Only the UI thread can advance it to review. Execution still validates the module.
 The UI retains its initial language resources until restart. Command authority
 always follows the newly activated snapshot. Invalid inventories retire commands
 and can be backed up and reset after review. Unreadable inputs cannot be reset.
@@ -51,7 +57,7 @@ a module. The host reads a bounded JSON file off-thread, rechecks the invocation
 and validates all rows before exposing any scalar to a guest. The window owns a cancellable job
 and reaps the process on teardown. A cancelled file read can outlive its window,
 with no runtime handle or delivery path. Its thread retains one of four process-wide
-read permits until the OS operation returns. The host revalidates the request and displays
+read permits shared with package reads until the OS operation returns. The host revalidates the request and displays
 a one-shot change review before admitting the transaction. The interpreter's
 limits do not provide OS containment. A current request's worker rejection,
 invalid reply, timeout or abnormal exit retires the package and dependants in
