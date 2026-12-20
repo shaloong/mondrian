@@ -28,6 +28,30 @@ pub enum DockDropArea {
     Bottom,
 }
 
+/// Application-window tool group. Positions are logical pixels from the
+/// workspace origin. No process, command or mounted widget IDs are persisted.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FloatingToolLayout {
+    pub(super) tabs: Vec<uuid::Uuid>,
+    pub(super) active: uuid::Uuid,
+    pub(super) offset: [f32; 2],
+    pub(super) size: [f32; 2],
+}
+
+impl FloatingToolLayout {
+    pub(super) fn sanitized(mut self, dock: Option<&AppUiWorkspaceLayout>) -> Option<Self> {
+        let mut seen = std::collections::HashSet::new();
+        self.tabs.retain(|id| {
+            seen.insert(*id)
+                && !dock.is_some_and(|tree| tree.contains_panel(PanelKind::Extension(*id)))
+        });
+        if !self.tabs.contains(&self.active) {
+            self.active = *self.tabs.first()?;
+        }
+        Some(self)
+    }
+}
+
 /// Persistable app UI workspace dock tree.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AppUiWorkspaceLayout {
@@ -327,7 +351,7 @@ impl AppUiWorkspaceLayout {
         }
     }
 
-    fn insert_panel_at_tab_index(
+    pub(super) fn insert_panel_at_tab_index(
         self,
         panel: PanelKind,
         target: PanelKind,

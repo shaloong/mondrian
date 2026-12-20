@@ -51,6 +51,9 @@ pub struct AppUiPreferences {
     pub shortcut_overrides: Vec<AppUiShortcutOverride>,
     /// Persisted custom dock layout for the app UI workspace.
     pub custom_workspace_layout: Option<AppUiWorkspaceLayout>,
+    /// Floating tools remain visible across workspace preset switches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floating_tools: Option<super::workspace_layout::FloatingToolLayout>,
     /// Waveform display mode for audio clips on the timeline.
     pub waveform_display: WaveformDisplay,
     /// Presentation-only background visible through transparent Viewer pixels.
@@ -81,6 +84,7 @@ impl Default for AppUiPreferences {
             installed_audio_plugins: Vec::new(),
             installed_openfx_bundles: Vec::new(),
             shortcut_overrides: Vec::new(),
+            floating_tools: None,
             custom_workspace_layout: None,
             waveform_display: WaveformDisplay::BottomAligned,
             viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
@@ -192,6 +196,9 @@ impl AppUiPreferences {
             self.workspace_preset = WorkspacePreset::Editing;
             self.custom_workspace_layout = None;
         }
+        self.floating_tools = self
+            .floating_tools
+            .and_then(|tools| tools.sanitized(self.custom_workspace_layout.as_ref()));
         self
     }
 }
@@ -283,6 +290,7 @@ mod tests {
                 installed_audio_plugins: Vec::new(),
                 installed_openfx_bundles: Vec::new(),
                 shortcut_overrides: Vec::new(),
+                floating_tools: None,
                 custom_workspace_layout: None,
                 waveform_display: WaveformDisplay::BottomAligned,
                 viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
@@ -359,6 +367,7 @@ mod tests {
                 .with_calibration(mondrian_core::DisplayCalibrationPolicy::OsDefault)
                 .expect("OS default ICC policy")
                 .with_icc_rendering_intent(mondrian_core::IccRenderingIntent::RelativeColorimetric),
+            floating_tools: None,
             custom_workspace_layout: Some(AppUiWorkspaceLayout::Split {
                 direction: SplitDirection::Horizontal,
                 ratio: 0.37,
@@ -623,6 +632,7 @@ mod tests {
                 audio_output_layout: default_audio_output_layout(),
                 reference_output: Default::default(),
                 display_management: Default::default(),
+                floating_tools: None,
                 custom_workspace_layout: Some(AppUiWorkspaceLayout::Split {
                     direction: SplitDirection::Vertical,
                     ratio: 12.0,
@@ -692,6 +702,7 @@ mod tests {
                 audio_output_layout: default_audio_output_layout(),
                 reference_output: Default::default(),
                 display_management: Default::default(),
+                floating_tools: None,
                 custom_workspace_layout: Some(AppUiWorkspaceLayout::Panel {
                     kind: mondrian_editor_state::state::PanelKind::Assets,
                     active_index: 0,
@@ -760,6 +771,7 @@ mod tests {
                 installed_audio_plugins: Vec::new(),
                 installed_openfx_bundles: Vec::new(),
                 shortcut_overrides: Vec::new(),
+                floating_tools: None,
                 custom_workspace_layout: None,
                 waveform_display: WaveformDisplay::BottomAligned,
                 viewer_canvas_background: ViewerCanvasBackground::Checkerboard,
@@ -798,6 +810,7 @@ mod tests {
                     AppUiShortcutOverride { id: "unknown.shortcut".to_owned(), binding: None },
                     AppUiShortcutOverride { id: "panel.inspector".to_owned(), binding: None },
                 ],
+                floating_tools: None,
                 custom_workspace_layout: None,
                 waveform_display: WaveformDisplay::BottomAligned,
                 viewer_canvas_background: ViewerCanvasBackground::Checkerboard,

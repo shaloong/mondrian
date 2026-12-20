@@ -24,6 +24,7 @@ use mondrian_ui_widgets::{
 };
 use std::path::Path;
 
+use super::floating_tools::{self, FloatingTools};
 use crate::app::product_action::{
     AudioInstallClapLibraryPayload, AudioInstallVst3PluginPayload, AudioProductAction,
     ProductAction, VisualEffectInstallOpenFxBundlePayload, VisualEffectProductAction,
@@ -81,7 +82,7 @@ use crate::app_ui::preferences_store::AppUiPreferences;
 use crate::app_ui::project_settings_dialog::AppUiProjectSettingsDraft;
 use crate::app_ui::sequence_settings_dialog::AppUiSequenceSettingsDraft;
 use crate::app_ui::title_bar::{TitleBar, TITLE_BAR_HEIGHT};
-use crate::app_ui::workspace_layout::{AppUiWorkspaceLayout, DockDropArea};
+use crate::app_ui::workspace_layout::{AppUiWorkspaceLayout, DockDropArea, FloatingToolLayout};
 use mondrian_core::{ColorSpace, MondrianError, Result, WorkingColorSpace};
 
 /// Default file extension for Mondrian project containers.
@@ -1111,6 +1112,7 @@ pub struct AppUiAppRoot {
     id: WidgetId,
     title_bar: TitleBar,
     dock: DockSplitter,
+    floating: Option<Box<FloatingTools>>,
     status_bar: StatusBar,
     notification_session_id: Option<AuthoringSessionId>,
     models: AppUiPanelModels,
@@ -1548,6 +1550,7 @@ impl AppUiAppRoot {
             preferences.custom_workspace_layout.clone(),
             status_model,
         );
+        root.set_floating(preferences.floating_tools.clone());
         root.status_bar.sync_history(state.status_log());
         root.status_bar.notifications =
             NotificationOverlay::from_existing(&state.notifications, root.preferences_model.locale);
@@ -1621,6 +1624,7 @@ impl AppUiAppRoot {
             id: WidgetId::new(),
             title_bar,
             dock,
+            floating: None,
             status_bar: StatusBar {
                 id: WidgetId::new(),
                 bounds: Rect::ZERO,
@@ -1689,7 +1693,8 @@ impl AppUiAppRoot {
 
     /// Whether `panel` is the active visible tab, without allocating a layout snapshot.
     pub fn is_panel_active(&self, panel: PanelKind) -> bool {
-        is_panel_active_in_widget(&self.dock, panel)
+        self.floating.as_ref().is_some_and(|f| f.active() == panel)
+            || is_panel_active_in_widget(&self.dock, panel)
     }
 
     fn refresh_shell_menu_checked_state(&mut self) {
@@ -1801,7 +1806,8 @@ impl AppUiAppRoot {
             web.clear();
             return Default::default();
         }
-        web.poll(&mut self.dock, density, self.modal.is_none())
+        let interactive = self.modal.is_none();
+        web.poll(self, density, interactive)
     }
 
     pub(super) fn has_extension_save(&self) -> bool {
@@ -1899,8 +1905,10 @@ impl AppUiAppRoot {
             Some(_) => return Ok(None),
             None => None,
         };
+        let mounts = std::iter::once(&self.dock as &dyn Widget)
+            .chain(self.floating.as_deref().map(|f| f as &dyn Widget));
         match self.models.extensions.resolve(
-            &self.dock,
+            mounts,
             action,
             state,
             self.preferences_model.locale,
@@ -2147,6 +2155,7 @@ impl AppUiAppRoot {
         let timeline_state = collect_timeline_view_state(&self.dock);
         let panel_scroll_state = collect_panel_scroll_state(&self.dock);
         self.models = models;
+        self.set_floating(self.floating_layout());
         apply_viewer_zoom_mode(&mut self.models, self.viewer_zoom_mode);
         let mut dock = build_dock_tree_for_workspace(
             self.models.clone(),
@@ -2187,6 +2196,7 @@ impl AppUiAppRoot {
             installed_openfx_bundles: Vec::new(),
             shortcut_overrides: Vec::new(),
             custom_workspace_layout: self.custom_workspace_layout.clone(),
+            floating_tools: self.floating_layout(),
             waveform_display: WaveformDisplay::BottomAligned,
             viewer_canvas_background: self.models.viewer.canvas_background,
             video_scopes: self.models.scopes.settings,
@@ -2498,7 +2508,8 @@ impl AppUiAppRoot {
 
     /// Activate a dock panel or grouped tab in the default app UI layout.
     pub fn activate_panel(&mut self, panel: PanelKind) -> bool {
-        let activated = activate_panel_in_widget(&mut self.dock, panel);
+        let activated = self.floating.as_mut().is_some_and(|f| f.activate(panel))
+            || activate_panel_in_widget(&mut self.dock, panel);
         if activated {
             if self.bounds.width > 0.0 && self.bounds.height > 0.0 {
                 self.layout(self.bounds);
@@ -2519,30 +2530,123 @@ impl AppUiAppRoot {
             return;
         }
         if matches!(panel, PanelKind::Extension(_)) {
-            if let Some(layout) = self.workspace_layout() {
-                // Keep the viewer visible. A custom tree can contain only dynamic tabs.
-                let mut leaf = &layout;
-                while let AppUiWorkspaceLayout::Split { first, .. } = leaf {
-                    leaf = first;
-                }
-                if let AppUiWorkspaceLayout::Panel { kind, .. } = leaf {
-                    let target = [PanelKind::Inspector, PanelKind::Assets]
-                        .into_iter()
-                        .find(|side| layout.contains_panel(*side))
-                        .unwrap_or(*kind);
-                    self.relocate_panel(panel, target, DockDropArea::Center);
-                    self.activate_panel(panel);
-                }
-            }
+            self.dock_tool(panel);
             return;
         }
         self.switch_workspace(preferred_workspace_for_panel(panel));
         self.activate_panel(panel);
     }
 
+    pub(super) fn floating_layout(&self) -> Option<FloatingToolLayout> {
+        self.floating.as_ref().map(|group| group.snapshot())
+    }
+
+    pub(super) fn floating_at(&self, position: Point) -> bool {
+        self.floating.as_ref().is_some_and(|group| group.hit_test(position))
+    }
+
+    fn set_floating(&mut self, layout: Option<FloatingToolLayout>) {
+        self.floating = layout
+            .and_then(|layout| FloatingTools::new(layout, &self.models.extensions, &self.localizer))
+            .map(Box::new);
+        let viewport = self.tool_viewport();
+        if let Some(group) = &mut self.floating {
+            group.layout(viewport);
+        }
+    }
+
+    fn tool_viewport(&self) -> Rect {
+        Rect::new(
+            self.bounds.x,
+            self.bounds.y + TITLE_BAR_HEIGHT,
+            self.bounds.width.max(0.),
+            (self.bounds.height - TITLE_BAR_HEIGHT - STATUS_BAR_HEIGHT).max(0.),
+        )
+    }
+
+    fn remove_floating(&mut self, panel: PanelKind) -> bool {
+        let PanelKind::Extension(id) = panel else {
+            return false;
+        };
+        let Some(mut layout) = self.floating_layout() else {
+            return false;
+        };
+        let Some(index) = layout.tabs.iter().position(|tab| *tab == id) else {
+            return false;
+        };
+        layout.tabs.remove(index);
+        if layout.active == id && !layout.tabs.is_empty() {
+            layout.active = layout.tabs[index.min(layout.tabs.len() - 1)];
+        }
+        self.set_floating(Some(layout));
+        true
+    }
+
+    fn float_tool(&mut self, id: uuid::Uuid) -> Result<()> {
+        let panel = PanelKind::Extension(id);
+        if self.floating.as_mut().is_some_and(|group| group.activate(panel)) {
+            return Ok(());
+        }
+        // Even when a preset is showing, a saved Custom tree may own the tab.
+        // Retire that slot before mounting the floating view.
+        let live = self.workspace_preset == WorkspacePreset::Custom;
+        let saved = if live {
+            self.workspace_layout()
+        } else {
+            self.custom_workspace_layout.clone()
+        };
+        if let Some(tree) = saved.filter(|tree| tree.contains_panel(panel)) {
+            let unavailable = || {
+                native_shell_error(
+                    floating_tools::FLOAT,
+                    "cannot remove the last workspace split",
+                )
+            };
+            let next = tree
+                .without_panel(panel)
+                .filter(AppUiWorkspaceLayout::is_split_root)
+                .ok_or_else(unavailable)?;
+            if live {
+                if !self.commit_dock_change(next, panel) {
+                    return Err(unavailable());
+                }
+            } else {
+                self.custom_workspace_layout = Some(next);
+            }
+        }
+        let mut layout = self.floating_layout().unwrap_or(FloatingToolLayout {
+            tabs: Vec::new(),
+            active: id,
+            offset: [40., 36.],
+            size: [420., 360.],
+        });
+        layout.tabs.push(id);
+        layout.active = id;
+        self.set_floating(Some(layout));
+        Ok(())
+    }
+
+    fn dock_tool(&mut self, panel: PanelKind) {
+        let Some(layout) = self.workspace_layout() else {
+            return;
+        };
+        // Keep the viewer visible. A custom tree can contain only dynamic tabs.
+        let mut leaf = &layout;
+        while let AppUiWorkspaceLayout::Split { first, .. } = leaf {
+            leaf = first;
+        }
+        if let AppUiWorkspaceLayout::Panel { kind, .. } = leaf {
+            let target = [PanelKind::Inspector, PanelKind::Assets]
+                .into_iter()
+                .find(|side| layout.contains_panel(*side))
+                .unwrap_or(*kind);
+            self.relocate_panel(panel, target, DockDropArea::Center);
+        }
+    }
+
     /// Toggle a direct dock panel leaf or a visible grouped tab.
     pub fn toggle_panel(&mut self, panel: PanelKind) {
-        if self.hide_panel(panel) {
+        if self.remove_floating(panel) || self.hide_panel(panel) {
             return;
         }
         self.focus_panel(panel);
@@ -2561,22 +2665,7 @@ impl AppUiAppRoot {
         let Some(next_layout) = layout.relocate_panel(panel, target, area) else {
             return false;
         };
-        if self.workspace_layout().as_ref() == Some(&next_layout) {
-            return false;
-        }
-        let Some(dock) = build_dock_tree_from_layout(self.models.clone(), &next_layout) else {
-            return false;
-        };
-
-        self.workspace_preset = WorkspacePreset::Custom;
-        self.preferences_model.workspace = WorkspacePreset::Custom.display_name().to_owned();
-        self.custom_workspace_layout = Some(next_layout);
-        self.dock = dock;
-        self.refresh_shell_menu_checked_state();
-        if self.bounds.width > 0.0 && self.bounds.height > 0.0 {
-            self.layout(self.bounds);
-        }
-        true
+        self.commit_dock_change(next_layout, panel)
     }
 
     /// Relocate one docked panel tab to an explicit target tab-bar insertion index.
@@ -2589,26 +2678,14 @@ impl AppUiAppRoot {
         let Some(layout) = self.workspace_layout() else {
             return false;
         };
-        let Some(next_layout) = layout.relocate_panel_to_tab_index(panel, target, insert_index)
-        else {
-            return false;
+        let next = if self.floating_layout().is_some_and(
+            |group| matches!(panel, PanelKind::Extension(id) if group.tabs.contains(&id)),
+        ) {
+            layout.insert_panel_at_tab_index(panel, target, insert_index)
+        } else {
+            layout.relocate_panel_to_tab_index(panel, target, insert_index)
         };
-        if self.workspace_layout().as_ref() == Some(&next_layout) {
-            return false;
-        }
-        let Some(dock) = build_dock_tree_from_layout(self.models.clone(), &next_layout) else {
-            return false;
-        };
-
-        self.workspace_preset = WorkspacePreset::Custom;
-        self.preferences_model.workspace = WorkspacePreset::Custom.display_name().to_owned();
-        self.custom_workspace_layout = Some(next_layout);
-        self.dock = dock;
-        self.refresh_shell_menu_checked_state();
-        if self.bounds.width > 0.0 && self.bounds.height > 0.0 {
-            self.layout(self.bounds);
-        }
-        true
+        next.is_some_and(|tree| self.commit_dock_change(tree, panel))
     }
 
     fn hide_panel(&mut self, panel: PanelKind) -> bool {
@@ -2621,7 +2698,11 @@ impl AppUiAppRoot {
         let Some(next_layout) = layout.without_panel(panel) else {
             return false;
         };
-        if !next_layout.is_split_root() {
+        self.commit_dock_change(next_layout, panel)
+    }
+
+    fn commit_dock_change(&mut self, next_layout: AppUiWorkspaceLayout, panel: PanelKind) -> bool {
+        if !next_layout.is_split_root() || self.workspace_layout().as_ref() == Some(&next_layout) {
             return false;
         }
         let Some(dock) = build_dock_tree_from_layout(self.models.clone(), &next_layout) else {
@@ -2631,6 +2712,7 @@ impl AppUiAppRoot {
         self.workspace_preset = WorkspacePreset::Custom;
         self.preferences_model.workspace = WorkspacePreset::Custom.display_name().to_owned();
         self.custom_workspace_layout = Some(next_layout);
+        self.remove_floating(panel);
         self.dock = dock;
         self.refresh_shell_menu_checked_state();
         if self.bounds.width > 0.0 && self.bounds.height > 0.0 {
@@ -2690,6 +2772,33 @@ impl AppUiAppRoot {
             }
             Action::SwitchWorkspace(preset) => {
                 self.switch_workspace(preset);
+                Ok(None)
+            }
+            Action::Custom { namespace, name, payload }
+                if namespace == APP_SHELL_NAMESPACE && name == floating_tools::FLOAT =>
+            {
+                self.float_tool(
+                    serde_json::from_value(payload)
+                        .map_err(|e| app_shell_action_error(&name, e))?,
+                )?;
+                Ok(None)
+            }
+            Action::Custom { namespace, name, payload }
+                if namespace == APP_SHELL_NAMESPACE
+                    && matches!(name.as_str(), floating_tools::DOCK | floating_tools::CLOSE) =>
+            {
+                if let Some(group) = &self.floating
+                    && group.id().0
+                        == serde_json::from_value::<uuid::Uuid>(payload)
+                            .map_err(|e| app_shell_action_error(&name, e))?
+                {
+                    let panel = group.active();
+                    if name == floating_tools::DOCK {
+                        self.dock_tool(panel);
+                    } else {
+                        self.remove_floating(panel);
+                    }
+                }
                 Ok(None)
             }
             Action::Custom { namespace, name, payload }
@@ -3808,12 +3917,11 @@ impl Widget for AppUiAppRoot {
             bounds.width,
             TITLE_BAR_HEIGHT,
         ));
-        self.dock.layout(Rect::new(
-            bounds.x,
-            bounds.y + TITLE_BAR_HEIGHT,
-            bounds.width,
-            (bounds.height - TITLE_BAR_HEIGHT - STATUS_BAR_HEIGHT).max(0.0),
-        ));
+        let viewport = self.tool_viewport();
+        self.dock.layout(viewport);
+        if let Some(group) = &mut self.floating {
+            group.layout(viewport);
+        }
         self.status_bar.layout(Rect::new(
             bounds.x,
             (bounds.y + bounds.height - STATUS_BAR_HEIGHT).max(bounds.y + TITLE_BAR_HEIGHT),
@@ -3843,6 +3951,9 @@ impl Widget for AppUiAppRoot {
 
     fn paint(&self, ctx: &mut PaintContext) {
         self.dock.paint(ctx);
+        if let Some(group) = &self.floating {
+            group.paint(ctx);
+        }
         self.status_bar.paint(ctx);
         self.title_bar.paint(ctx);
         if let Some(modal) = &self.modal {
@@ -3855,7 +3966,7 @@ impl Widget for AppUiAppRoot {
     }
 
     fn child_count(&self) -> usize {
-        3 + usize::from(self.modal.is_some())
+        3 + usize::from(self.floating.is_some()) + usize::from(self.modal.is_some())
     }
 
     fn child(&self, index: usize) -> Option<&dyn Widget> {
@@ -3863,7 +3974,12 @@ impl Widget for AppUiAppRoot {
             0 => Some(&self.dock),
             1 => Some(&self.status_bar),
             2 => Some(&self.title_bar),
-            3 => self.modal.as_ref().map(|modal| modal as &dyn Widget),
+            3 if self.floating.is_some() => {
+                self.floating.as_deref().map(|group| group as &dyn Widget)
+            }
+            index if index == 3 + usize::from(self.floating.is_some()) => {
+                self.modal.as_ref().map(|modal| modal as &dyn Widget)
+            }
             _ => None,
         }
     }
@@ -3873,7 +3989,12 @@ impl Widget for AppUiAppRoot {
             0 => Some(&mut self.dock),
             1 => Some(&mut self.status_bar),
             2 => Some(&mut self.title_bar),
-            3 => self.modal.as_mut().map(|modal| modal as &mut dyn Widget),
+            3 if self.floating.is_some() => {
+                self.floating.as_deref_mut().map(|group| group as &mut dyn Widget)
+            }
+            index if index == 3 + usize::from(self.floating.is_some()) => {
+                self.modal.as_mut().map(|modal| modal as &mut dyn Widget)
+            }
             _ => None,
         }
     }

@@ -28,6 +28,7 @@ mod effect_image_inputs_dialog;
 #[cfg(feature = "validation")]
 mod event_loop_owner;
 pub mod extensions;
+mod floating_tools;
 pub mod host;
 pub mod icons;
 mod inspector_choice;

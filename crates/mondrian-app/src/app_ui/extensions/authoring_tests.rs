@@ -807,7 +807,7 @@ fn dock_actions_require_the_live_mount_and_an_enabled_local_command() {
     let panel = PanelKind::Extension(id);
     let dispatch = |views: &mut DockViews, host: &AppUiHost, action: &Action| {
         views.resolve(
-            host.root().dock(),
+            [host.root() as &dyn Widget],
             action,
             &host.app_state(),
             AppUiLocale::EnUs,

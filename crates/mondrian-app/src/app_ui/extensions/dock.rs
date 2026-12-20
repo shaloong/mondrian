@@ -184,9 +184,9 @@ fn mounted_panel(widget: &dyn Widget, surface: Uuid, command: &str) -> Option<Uu
 }
 
 impl DockViews {
-    pub(in crate::app_ui) fn resolve(
+    pub(in crate::app_ui) fn resolve<'a>(
         &mut self,
-        dock: &dyn Widget,
+        roots: impl IntoIterator<Item = &'a dyn Widget>,
         action: &Action,
         state: &AppState,
         locale: AppUiLocale,
@@ -201,8 +201,10 @@ impl DockViews {
         ensure!(dialog.is_none(), "panel is not interactive");
         let Envelope { surface, message } = serde_json::from_value(payload.clone())?;
         ensure!(message.api == 1, "unsupported panel message");
-        let id =
-            mounted_panel(dock, surface, &message.command).context("panel no longer mounted")?;
+        let id = roots
+            .into_iter()
+            .find_map(|root| mounted_panel(root, surface, &message.command))
+            .context("panel no longer mounted")?;
         ensure!(!self.submitted.contains(&id), "panel already submitted");
         let action = self
             .entries

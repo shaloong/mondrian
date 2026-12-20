@@ -6052,7 +6052,7 @@ fn resize_direction_at_point(
 }
 
 fn splitter_direction_at_cursor(host: &AppUiHost, cursor: Point) -> Option<SplitDirection> {
-    if host.mode() != AppUiMode::Workspace {
+    if host.mode() != AppUiMode::Workspace || host.root().floating_at(cursor) {
         return None;
     }
     host.root()

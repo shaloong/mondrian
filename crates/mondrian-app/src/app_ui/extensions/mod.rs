@@ -213,9 +213,19 @@ struct Invocation {
 
 impl Snapshot {
     fn action(&self, state: &AppState, key: String, dialog: Option<Uuid>) -> Action {
+        self.named_action("invoke", state, key, dialog)
+    }
+
+    fn named_action(
+        &self,
+        name: &str,
+        state: &AppState,
+        key: String,
+        dialog: Option<Uuid>,
+    ) -> Action {
         Action::Custom {
             namespace: NAMESPACE.into(),
-            name: "invoke".into(),
+            name: name.into(),
             payload: serde_json::json!(Invocation {
                 token: self.token,
                 session: state.authoring_session_id(),
@@ -231,6 +241,7 @@ impl Snapshot {
 
 pub(super) fn append(items: &mut Vec<MenuItem>, slot: Slot, state: &AppState, locale: AppUiLocale) {
     let Some(snapshot) = current() else { return };
+    let mut float_label = None;
     for owner in snapshot.inventory.packages.iter().filter(|i| i.enabled) {
         let p = &owner.package;
         let mut rows = Vec::new();
@@ -249,6 +260,18 @@ pub(super) fn append(items: &mut Vec<MenuItem>, slot: Slot, state: &AppState, lo
         }
         for w in p.windows.iter().filter(|w| w.menus.contains(&slot)) {
             add(&w.id, &w.title, true);
+        }
+        for w in p.windows.iter().filter(|w| w.dock && w.menus.contains(&slot)) {
+            let key = format!("{}#{}", p.id, w.id);
+            let message = format!("float/{LABEL_PREFIX}{key}");
+            let prefix = float_label.get_or_insert_with(|| {
+                Localizer::new(locale).expect("valid UI catalogs").text("extension-float-tool")
+            });
+            let title = format!("{} · {}", prefix, snapshot.label(locale, &key, &w.title));
+            rows.push(
+                MenuItem::new(title, snapshot.named_action("float", state, key, None))
+                    .with_message_id(message),
+            );
         }
         if !rows.is_empty() {
             items.push(MenuItem::submenu(p.id.clone(), rows));
@@ -313,11 +336,23 @@ pub(super) fn resolve(
     if name == "reload" && payload.is_null() && dialog.is_none() {
         return Ok(Some(Request::Reload));
     }
-    ensure!(name == "invoke", "unknown extension request");
+    ensure!(
+        name == "invoke" || name == "float",
+        "unknown extension request"
+    );
     let call: Invocation = serde_json::from_value(payload.clone())?;
     let snapshot = call.check(state, dialog)?;
     let (owner, id) = call.key.split_once('#').context("invalid contribution")?;
     let p = &snapshot.active_package(owner).context("inactive package")?.package;
+    if name == "float" {
+        ensure!(
+            dialog.is_none() && p.windows.iter().any(|w| w.dock && w.id == id),
+            "not a dockable window"
+        );
+        return Ok(Some(Request::Run(vec![
+            super::floating_tools::float_action(dock::panel_id(owner, id)),
+        ])));
+    }
     if let Some(plan) = snapshot.plans.get(&call.key) {
         return Ok(Some(plan.resolve(state, &call, dialog, locale)?));
     }
