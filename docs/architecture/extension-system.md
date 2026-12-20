@@ -49,12 +49,15 @@ The [Rust worker](../../crates/mondrian-extension-runtime) runs one binary Wasm
 module per process. Its protocol conveys no project IDs. The scalar ABI maps
 one component at a time. The [batch ABI](../../crates/mondrian-extension-runtime/src/batch.rs)
 presents ordered clip rows once per invocation. Input and output fields have
-separate masks. The broker samples only declared inputs and checks output
+separate masks. Panel and batch queries share the clip's sequence start, exclusive
+end and duration. Only the panel converts to display time. Requested times travel
+as exact, input-only integer pairs in a separate block after the transform rows.
+The broker samples only declared inputs and checks output
 shape, unused lanes and field validity before preparing a review. Commands require
 compute and edit grants plus access to the input source. Selected values and
 user-picked shot metadata are separate grants. File import can also run without
 a module. The host reads a bounded JSON file off-thread, rechecks the invocation
-and validates all rows before exposing any scalar to a guest. The window owns a cancellable job
+and validates all rows before exposing values to a guest. The window owns a cancellable job
 and reaps the process on teardown. A cancelled file read can outlive its window,
 with no runtime handle or delivery path. Its thread retains one of four process-wide
 file permits shared with package reads and shot saves until the OS operation returns. The host revalidates the request and displays
@@ -62,7 +65,10 @@ a one-shot change review before admitting the transaction. Only the disposable w
 a [bounded Rust heap](../../crates/mondrian-extension-runtime/src/heap.rs).
 It charges live allocation sizes including compilation and overlapping resize buffers.
 Exhaustion exits with the rejection status. The parent discards any output.
-This does not bound stack, allocator overhead or OS allocations and provides no OS containment. A current request's worker rejection,
+The heap budget excludes stack, allocator overhead and OS allocations.
+The worker must also install its [platform limits](../../crates/mondrian-extension-runtime/src/confinement.rs)
+before reading the module. Failure to do so is a host launch error and leaves
+the package active. A current request's worker rejection,
 invalid reply, timeout or abnormal exit retires the package and dependants in
 the active snapshot. This preserves disk grants, invalidates outstanding requests
 and restores the built-in action. Reload or replacement never replays work.

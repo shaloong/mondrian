@@ -251,7 +251,7 @@ mondrian --extension install docs/extensions/examples/wasm-scale.json --allow-se
 [示例](examples/wasm-scale.json)默认采用标量接口，`wasm.fields` 给出有序读写字段，`wasm.module` 为二进制字节数组。
 默认从选中片段取值。改用 `"input":"metadata"` 时，按上述文件规则提供 `fields` 中的值，
 用 `--allow-metadata` 取代此步骤的 `--allow-selection`。其他读取选择的命令或布局仍需单独授权。
-一次命令只能有一个变换，不能混合其他属性写入。按片段逐行调用导出的
+一次命令只能有一个变换，不能混合其他属性写入。标量接口按片段逐行调用导出的
 `transform(i32, f32) -> f32`，下标从每行第一个标量的 0 起算。模块不得导入服务。
 缺少 Worker、超时、内存超限或结果无效时整批失败。[运行限制](implementation-plan.md#e2执行容器与权限技术验证)不构成操作系统沙箱。
 
@@ -295,6 +295,21 @@ target/debug/mondrian --extension install match.json --allow-selection --allow-e
 实现 `pub fn propose(input: &[Clip], output: &mut [Clip])`，通过 `use super::Clip;` 导入类型。
 一次调用覆盖整组，按选择顺序一段一行。未读取的属性为 `None`。输出初始为空，每行都要
 恰好填上声明的字段，包括值未变的片段。仍受每事务 32 个属性写入的总上限约束。
+
+### 按时间线位置整理镜头
+
+[最早镜头](examples/rust-earliest/earliest.rs)用 `"reads":["timeline_start","scale"]` 选择时间线上最早的片段。
+起点相同则按选择顺序取第一个。编译安装后重载，先选较晚片段再选较早片段，比较两个匹配命令的预览。
+
+```sh
+python sdk/extensions/build.py docs/extensions/examples/rust-earliest/template.json earliest.json --editor target/debug/mondrian
+target/debug/mondrian --extension install earliest.json --allow-selection --allow-edit --allow-compute
+```
+
+选中片段的 `batch_v1` 可单独或组合读取 `timeline_start`、`timeline_end`（排他）和 `duration`。
+用 `input[i].timing.timeline_start` 等访问，未声明项为 `None`。`Time` 的 `numerator() / denominator()`
+表示精确分数秒，不含显示时间码起点。用 `is_before` 比较，避免先舍入到帧或浮点秒。
+时间不能放入 `fields` 或 `output`，文件输入也不能读取片段时间。需要用当前 SDK 编译带时间输入的模块。
 
 ## 组合布局与相对调整
 
