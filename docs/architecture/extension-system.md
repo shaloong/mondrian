@@ -24,9 +24,12 @@ suppresses the corresponding panel reads or language contributions. Revoking
 required access suspends the active reverse dependency closure. A new snapshot
 invalidates outstanding requests even when the package remains enabled.
 The [manager](../../crates/mondrian-app/src/app_ui/extensions/manager_access.rs) can grant
-optional non-language access for the current load. Confirmation checks the live
-token and the reviewed bytes under the publisher lock. Plans, reads and brokers
-share one effective permission check. The temporary set never enters storage.
+optional non-language access for the current load or just the open project.
+Project grants follow the authoring session, never a file path or sequence ID.
+A session change retires the scoped grants and rotates the activation token.
+Admission and panel reads also check scope before the next UI refresh.
+Confirmation checks the live token and reviewed bytes under the publisher lock.
+The temporary set never enters storage.
 Reopening the manager keeps it. Suspension clears it for the affected packages.
 Reload, saved changes, adoption of an external update and exit clear all of it.
 The [inventory reader](../../crates/mondrian-app/src/app_ui/extensions/monitor.rs) compares the
