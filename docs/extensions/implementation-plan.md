@@ -38,7 +38,7 @@ develop 更新后的源码核对；开始实施时需重新确认，不能把当
 [工作台宿主](../../crates/mondrian-app/src/app_ui/extensions/mod.rs) 已实现单文件包、依赖检查、
 版本递增、显式授权、语言与命令贡献。包不含归档或外部资源路径。安装和启停由
 [产品 CLI 回归](../../crates/mondrian-app/tests/extension_cli.rs) 验证，菜单、撤销、冲突与失效请求见
-[工作台测试](../../crates/mondrian-app/src/app_ui/extensions/tests.rs)。管理器支持搜索、安装复核、启停、移除与冲突提示。损坏清单的独立修复入口仍待补齐。
+[工作台测试](../../crates/mondrian-app/src/app_ui/extensions/tests.rs)。管理器支持搜索、安装复核、启停、移除与冲突提示。损坏清单可在管理器复核、备份并重置。重载保留初始语言资源，同时撤销失效命令和旧请求。
 
 Windows、Ubuntu、macOS 已跑过工作区回归及修复后的扩展定向回归。
 Windows 另实测空项目、管理器与停靠入口。其他平台的桌面操作及图形化安装授权流程待实测。
@@ -54,7 +54,7 @@ Windows 另实测空项目、管理器与停靠入口。其他平台的桌面操
 [计算命令](examples/wasm-scale.json)须独立授予计算、读取与编辑权限。窗口持有后台任务，关闭时取消，
 回到 UI 线程后复核请求身份并强制显示差异。只从编辑器同目录启动 Worker。
 
-Windows、Ubuntu、macOS 各通过 505 项定向回归（6 项默认忽略）。
+Windows、Ubuntu、macOS 各通过 507 项定向回归（6 项默认忽略）。
 另通过其中三个默认忽略的用例，覆盖工作台调度、取消、重载、单次确认、Rust Worker 双片段事务和
 [Wasmtime 对照](../../scripts/probe_extension_wasm.py) 单片段往返。后者需要 `wasmtime==51.0.0`，
 可用 `MONDRIAN_TEST_PYTHON` 指定解释器。Mac 对照使用 Pulley。用以下命令构建后，
