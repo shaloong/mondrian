@@ -1577,6 +1577,37 @@ mod window_cpu_pacing {
     }
 
     #[test]
+    fn raster_gap_can_restart_preparation_without_deferring_an_unopposed_current_request() {
+        let mut play = Playback::new();
+        play.state.advance_playback_clock(std::time::Duration::from_micros(
+            play.period * (WINDOW_CPU_LOOKAHEAD as u64 + 1),
+        ));
+        let runtime = &play.runtime;
+        runtime.request_viewer_cpu_fallback("slow window");
+        let request = play
+            .state
+            .preview_frame_execution_request(play.now())
+            .with_advancing_window_clock();
+        let snapshot = request.snapshot();
+        assert!(snapshot.transport().demand().is_some());
+        play.current.intent = snapshot.transport().playback_intent();
+        play.current.generation = runtime.execution.borrow().generation();
+        play.current.target = PreviewCpuOutputTarget::Raster;
+        play.current.candidate_id = None;
+        play.current.reusable = true;
+        let lead = WINDOW_CPU_LOOKAHEAD;
+        play.observe(-(lead as i64), 1);
+        assert_eq!(play.hint(), Some(CpuLookahead::Prefer(lead)));
+        assert!(!runtime.defer_window_cpu_start(snapshot, &play.current.semantic_key));
+        play.hold(lead as i64);
+        assert_eq!(play.hint(), Some(CpuLookahead::Retain(lead)));
+        assert!(runtime.defer_window_cpu_start(snapshot, &play.current.semantic_key));
+        runtime.retire_cpu_fallback_pending();
+        play.observe(0, 1);
+        assert_eq!(play.hint(), None);
+    }
+
+    #[test]
     fn window_cpu_lookahead_defers_only_competing_work_within_a_bounded_horizon() {
         let play = Playback::new();
         let state = &play.state;

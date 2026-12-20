@@ -229,12 +229,24 @@ impl<O: Clone> PreviewProductionRuntime<O> {
         let transport = snapshot.transport();
         let current = transport.current_frame();
         let priming = output.is_none() && transport.priming_forward();
-        let steady = if priming || transport.recovering_forward() {
+        let recovering = transport.recovering_forward();
+        let steady = if priming || recovering {
             None
         } else {
             let period = app_duration_us(transport.steady_frame_period()?);
-            Some((period, cost.offset(current, period)?))
+            cost.offset(current, period).map(|distance| (period, distance))
         };
+        // On a slow display loop the clock can replace every current demand
+        // before the next poll. Worker time then stops sampling altogether.
+        // A gap can justify a ticketless probe, never a delivery or the
+        // deferral of current work on the strength of an old measurement.
+        let raster_gap = self.viewer_cpu_fallback_active.get()
+            && !priming
+            && (recovering || transport.demand().is_some())
+            && current.saturating_sub(cost.measured.intent.frame) >= WINDOW_CPU_LOOKAHEAD as i64;
+        if !priming && !recovering && !raster_gap && steady.is_none() {
+            return None;
+        }
         let authoring = snapshot.authoring()?;
         let sequence = authoring.active_sequence()?;
         let target = CpuPlaybackTarget {
@@ -268,6 +280,16 @@ impl<O: Clone> PreviewProductionRuntime<O> {
             let (offset, owner, completed) = self.pending_cpu_target(target, 1)?;
             return (offset == 1 && completed && owner == cost.measured)
                 .then_some(CpuLookahead::Prefer(1));
+        }
+        if raster_gap
+            && target.same_playback(cost.measured)
+            && (steady.is_none() || !target.same_run(cost.measured))
+        {
+            let lead = WINDOW_CPU_LOOKAHEAD;
+            if let Some((offset, _, _)) = self.pending_cpu_target(target, span.min(lead)) {
+                return Some(CpuLookahead::Retain(offset));
+            }
+            return (output.is_none() && span > lead).then_some(CpuLookahead::Prefer(lead));
         }
         let Some((period_us, distance)) = steady else {
             return self.recovering_cpu_lookahead(target, cost, span);
