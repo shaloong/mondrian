@@ -168,14 +168,19 @@ pub(super) fn invoke(surface: Uuid, command: &str) -> Action {
 
 // Each tab switch or reconstruction installs a fresh root under PanelSlot.
 // Stop at slots so a sender can never be mistaken for another panel's child.
-pub(super) fn mounted_panel(widget: &dyn Widget, surface: Uuid) -> Option<Uuid> {
+fn mounted_panel(widget: &dyn Widget, surface: Uuid, command: &str) -> Option<Uuid> {
     if let Some(kind) = widget.panel_kind() {
         let PanelKind::Extension(id) = kind else {
             return None;
         };
-        return (widget.child(0)?.id().0 == surface).then_some(id);
+        let root = widget.child(0)?;
+        if let Some(web) = root.as_any().and_then(|a| a.downcast_ref::<super::web::Surface>()) {
+            return web.accepts(surface, command).then_some(id);
+        }
+        return (root.id().0 == surface).then_some(id);
     }
-    (0..widget.child_count()).find_map(|index| mounted_panel(widget.child(index)?, surface))
+    (0..widget.child_count())
+        .find_map(|index| mounted_panel(widget.child(index)?, surface, command))
 }
 
 impl DockViews {
@@ -196,7 +201,8 @@ impl DockViews {
         ensure!(dialog.is_none(), "panel is not interactive");
         let Envelope { surface, message } = serde_json::from_value(payload.clone())?;
         ensure!(message.api == 1, "unsupported panel message");
-        let id = mounted_panel(dock, surface).context("panel no longer mounted")?;
+        let id =
+            mounted_panel(dock, surface, &message.command).context("panel no longer mounted")?;
         ensure!(!self.submitted.contains(&id), "panel already submitted");
         let action = self
             .entries

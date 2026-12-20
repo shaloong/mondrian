@@ -4,7 +4,7 @@ mod source;
 mod transport;
 
 use super::{dock, Action, Localizer, Uuid};
-use anyhow::{ensure, Result};
+use anyhow::Result;
 use mondrian_ui_core::{
     EventContext, EventResult, LayoutConstraint, MouseButton, PaintContext, Point, Rect, Size,
     UiEvent, Widget, WidgetId,
@@ -12,7 +12,9 @@ use mondrian_ui_core::{
 use mondrian_ui_widgets::{Button, Label};
 pub(super) use source::Web;
 use std::{
+    cell::Cell,
     collections::HashMap,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -37,6 +39,7 @@ struct Document {
 enum Status {
     Loading,
     Ready,
+    Unavailable,
     Failed,
 }
 
@@ -50,13 +53,20 @@ pub(super) struct Surface {
     click: Option<[[f32; 2]; 2]>,
     status: Status,
     presented: Option<Uuid>,
-    buttons: Vec<Button>,
+    buttons: Vec<(usize, Button)>,
+    retry: Button,
+    retry_requested: Rc<Cell<bool>>,
     loading: Label,
     failed: Label,
 }
 impl Surface {
     pub fn new(panel: Uuid, projection: Projection, l: &Localizer) -> Self {
+        let retry_requested = Rc::new(Cell::new(false));
+        let request = retry_requested.clone();
         Self {
+            retry_requested,
+            retry: Button::new(l.text("extension-web-retry"))
+                .on_local_activate(move || request.set(true)),
             id: WidgetId::new(),
             panel,
             projection,
@@ -85,21 +95,35 @@ impl Surface {
                 .commands
                 .get(*index)
                 .ok_or_else(|| anyhow::anyhow!("invalid Web command index"))?;
-            let mut control = Button::new(&command.title)
-                .enabled(command.enabled)
-                .on_click(dock::invoke(self.id.0, &command.id));
+            let mut control = Button::new(&command.title).enabled(command.enabled);
+            control.on_click = Some(dock::invoke(control.id().0, &command.id));
             control.layout(Rect::new(
                 bounds.x + l * bounds.width,
                 bounds.y + t * bounds.height,
                 (r - l) * bounds.width,
                 (b - t) * bounds.height,
             ));
-            buttons.push(control);
+            buttons.push((*index, control));
         }
         self.buttons = buttons;
         self.presented = Some(frame.serial);
         Ok(())
     }
+    // A root can outlive multiple renderers. Only buttons on the current
+    // bitmap own dispatch identities. Retry never reuses these identities.
+    fn enabled_buttons<'a>(&'a self, command: &'a str) -> impl Iterator<Item = &'a Button> {
+        self.buttons.iter().filter_map(move |(index, button)| {
+            (self.status == Status::Ready
+                && button.is_enabled()
+                && self.projection.commands[*index].id == command)
+                .then_some(button)
+        })
+    }
+
+    pub(super) fn accepts(&self, sender: Uuid, command: &str) -> bool {
+        self.enabled_buttons(command).any(|b| b.id().0 == sender)
+    }
+
     fn position(&self, p: Point) -> [f32; 2] {
         [
             (p.x - self.bounds.x) / self.bounds.width,
@@ -150,7 +174,20 @@ impl Widget for Surface {
         }
         self.bounds = bounds;
         self.loading.layout(bounds);
-        self.failed.layout(bounds);
+        let size = self.retry.measure(LayoutConstraint::loose(bounds.width, bounds.height));
+        let height = size.height.min(bounds.height);
+        self.failed.layout(Rect::new(
+            bounds.x,
+            bounds.y,
+            bounds.width,
+            (bounds.height - height).max(0.),
+        ));
+        self.retry.layout(Rect::new(
+            bounds.x,
+            bounds.y + bounds.height - height,
+            bounds.width,
+            height,
+        ));
     }
     fn event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
         if self.status != Status::Ready {
@@ -183,20 +220,25 @@ impl Widget for Surface {
         }
     }
     fn child_count(&self) -> usize {
-        if self.status == Status::Ready {
-            self.buttons.len()
-        } else {
-            0
+        match self.status {
+            Status::Ready => self.buttons.len(),
+            Status::Failed => 1,
+            _ => 0,
         }
     }
     fn child(&self, index: usize) -> Option<&dyn Widget> {
-        (index < self.child_count()).then(|| &self.buttons[index] as &dyn Widget)
+        match self.status {
+            Status::Ready => Some(&self.buttons.get(index)?.1),
+            Status::Failed if index == 0 => Some(&self.retry),
+            _ => None,
+        }
     }
     fn child_mut(&mut self, index: usize) -> Option<&mut dyn Widget> {
-        if index >= self.child_count() {
-            return None;
+        match self.status {
+            Status::Ready => Some(&mut self.buttons.get_mut(index)?.1),
+            Status::Failed if index == 0 => Some(&mut self.retry),
+            _ => None,
         }
-        Some(&mut self.buttons[index])
     }
     // Tab, keyboard activation and accessibility use the same Button as
     // native tools. Pointer presses still need DOM hit testing (CSS clipping,
@@ -209,6 +251,9 @@ impl Widget for Surface {
     }
     fn hit_test(&self, point: Point) -> bool {
         self.bounds.contains(point)
+    }
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(self)
@@ -223,12 +268,16 @@ impl Widget for Surface {
                     Rect::new(0., 0., 1., 1.),
                     mondrian_core::Color::WHITE,
                 );
-                for button in &self.buttons {
+                for (_, button) in &self.buttons {
                     button.paint_focus_indicator(ctx);
                 }
             }
             Status::Loading => self.loading.paint(ctx),
-            Status::Failed => self.failed.paint(ctx),
+            Status::Unavailable => self.failed.paint(ctx),
+            Status::Failed => {
+                self.failed.paint(ctx);
+                self.retry.paint(ctx);
+            }
         }
         ctx.pop_clip();
     }
@@ -271,8 +320,12 @@ impl Session {
         supervisors: &mut transport::Supervisors,
     ) -> Result<Status> {
         let click = view.click.take();
+        let retry = view.retry_requested.replace(false);
         if self.failed {
-            return Ok(Status::Failed);
+            if !interactive || !retry {
+                return Ok(Status::Failed);
+            }
+            *self = Self::default();
         }
         if self.worker.is_none() {
             self.worker = supervisors.start()?;
@@ -281,8 +334,20 @@ impl Session {
                 return Ok(Status::Loading);
             }
         }
+        // Check the deadline before consuming a late reply, including when
+        // the UI itself was paused until after the request expired.
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|(_, start)| start.elapsed() >= Duration::from_secs(10))
+        {
+            if let Some(worker) = &self.worker {
+                worker.interrupt();
+            }
+            anyhow::bail!("Web panel deadline");
+        }
         if let Some((Pending::Click(sender), _)) = &mut self.pending {
-            if !interactive || self.shown.as_ref() != Some(&doc) {
+            if !interactive || view.presented.is_none() || self.shown.as_ref() != Some(&doc) {
                 *sender = None;
             }
         }
@@ -306,18 +371,17 @@ impl Session {
                         if sender == view.id && !bytes.is_empty() && interactive =>
                     {
                         let command = std::str::from_utf8(&bytes)?;
-                        poll.actions.push(dock::invoke(sender.0, command));
+                        let action = view
+                            .enabled_buttons(command)
+                            .find_map(|b| b.on_click.clone())
+                            .ok_or_else(|| anyhow::anyhow!("unavailable Web control"))?;
+                        poll.actions.push(action);
                     }
                     _ => {}
                 }
             }
         }
-        if let Some((_, start)) = &self.pending {
-            ensure!(
-                start.elapsed() < Duration::from_secs(10),
-                "Web panel deadline"
-            );
-        } else if self.shown.as_ref() != Some(&doc) {
+        if self.pending.is_none() && self.shown.as_ref() != Some(&doc) {
             self.shown = None;
             self.frame = None;
             let request = Request::Render {
@@ -325,7 +389,7 @@ impl Session {
                 document: source::document(&doc.data, doc.density),
             };
             self.submit(request, Pending::Render(doc.clone()))?;
-        } else if let Some(points) = click.filter(|_| interactive) {
+        } else if let Some(points) = click.filter(|_| interactive && self.pending.is_none()) {
             self.submit(Request::Click(points), Pending::Click(Some(view.id)))?;
         }
         poll.pending |= self.pending.is_some();
@@ -386,6 +450,12 @@ impl Panels {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn interrupt_browser(&self, panel: Uuid) {
+        let session = &self.live[&(panel, super::current().unwrap().token)];
+        session.worker.as_ref().unwrap().interrupt();
+    }
+
     pub(super) fn shutdown(&mut self) -> bool {
         self.clear();
         self.supervisors.drain()
@@ -407,7 +477,7 @@ impl Panels {
         visit(dock, &mut |view| {
             let key = (view.panel, view.projection.activation);
             let status = if token != Some(key.1) || mounted.len() >= transport::MAX_BROWSERS {
-                Status::Failed
+                Status::Unavailable
             } else if let Some(doc) = view.document(density, self.max_dimension) {
                 mounted.push(key);
                 let session = self.live.entry(key).or_default();
@@ -419,8 +489,12 @@ impl Panels {
                         Status::Failed
                     })
             } else {
-                Status::Failed
+                Status::Unavailable
             };
+            if status != Status::Ready {
+                view.presented = None;
+                view.buttons.clear();
+            }
             if !interactive || status != Status::Ready {
                 view.press = None;
                 view.click = None;

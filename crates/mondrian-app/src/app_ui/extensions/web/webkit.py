@@ -32,6 +32,9 @@ def navigation(_view, decision, kind):
     return False
 
 
+# A dead page cannot service a click or repaint. Let the host retire the
+# complete session even when the GTK wrapper itself is still responsive.
+view.connect("web-process-terminated", lambda _view, _reason: Gtk.main_quit())
 view.connect("permission-request", deny)
 view.connect("decide-policy", navigation)
 

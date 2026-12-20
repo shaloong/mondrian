@@ -293,3 +293,139 @@ fn browser_to_dock_texture_to_review_and_undo() {
     assert!(panels.shutdown());
     ACTIVE.with(|slot| slot.take());
 }
+
+// Terminate the actual owned child through the same supervisor interrupt used
+// on a deadline. Never kill a process selected by executable name or stale PID.
+#[test]
+#[ignore = "requires the Web panel runtime and a graphical session"]
+fn browser_to_dock_recovery_retires_queued_actions_and_revoked_requests() {
+    let _guard = theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    install(&path, SOURCE_WEB, FLAGS).unwrap();
+    activate(snapshot(&path));
+    let (state, _) = two_clips();
+    let mut prefs = AppUiPreferences::default();
+    prefs.locale_preference = AppUiLocalePreference::EnUs;
+    let mut host = AppUiHost::new_with_preferences_path(state, prefs, dir.path().join("prefs"));
+    let id = super::super::dock::panel_id("studio.web-shots", "shots");
+    let panel = PanelKind::Extension(id);
+    let pending = PendingUiActions::default();
+    pending.push(Action::FocusPanel(panel));
+    host.drain_pending_actions(
+        &pending,
+        Rect::new(0., 0., 1280., 720.),
+        &NoopPlatformService,
+    );
+    let mut panels = Panels::new(4096);
+    assert!(wait(&mut host, &mut panels, 1.).is_empty());
+    let loc = Localizer::new(AppUiLocale::EnUs).unwrap();
+    let mut views = DockViews::project(&host.app_state(), &loc);
+    let resolve = |views: &mut DockViews, host: &AppUiHost, action: &Action| {
+        views.resolve(
+            host.root().dock(),
+            action,
+            &host.app_state(),
+            AppUiLocale::EnUs,
+            None,
+        )
+    };
+
+    let activate_first = |host: &mut AppUiHost| {
+        let first = mounted(host.root().dock(), panel).unwrap().child(0).unwrap().id();
+        let mut router = EventRouter::new(host.active_root().id());
+        let actions = std::cell::RefCell::new(Vec::new());
+        let dispatch = |action| actions.borrow_mut().push(action);
+        let mut tree = WidgetTreeView::new(host.active_root_mut());
+        assert!(router.focus_widget(&mut tree, first, &dispatch));
+        assert_eq!(
+            router.route(
+                UiEvent::KeyDown { key: KeyCode::Enter, modifiers: Modifiers::none() },
+                &mut tree,
+                &dispatch
+            ),
+            EventResult::Handled
+        );
+        actions.into_inner()
+    };
+    let original = panels.frames().next().unwrap().serial;
+    let root_id = mounted(host.root().dock(), panel).unwrap().id();
+    let mut queued = activate_first(&mut host);
+    assert_eq!(queued.len(), 1);
+    let old = queued.pop().unwrap();
+    assert!(matches!(
+        resolve(&mut views.clone(), &host, &old),
+        Ok(Some(Request::Run(_)))
+    ));
+    panels.interrupt_browser(id);
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while panels.frames().next().is_some() {
+        assert!(Instant::now() < deadline);
+        assert!(host.root_mut().poll_web_panels(&mut panels, 1.).actions.is_empty());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(resolve(&mut views, &host, &old).is_err());
+    let failed = mounted(host.root().dock(), panel).unwrap();
+    assert_eq!(failed.id(), root_id);
+    assert_eq!(failed.child_count(), 1);
+    assert_eq!(
+        failed.child(0).unwrap().accessibility().unwrap().name.as_deref(),
+        Some(loc.text("extension-web-retry").as_str())
+    );
+    for _ in 0..3 {
+        let poll = host.root_mut().poll_web_panels(&mut panels, 1.);
+        assert!(!poll.pending && poll.actions.is_empty());
+    }
+    // Retry is a host-local activation. It cannot replay the queued command.
+    assert!(activate_first(&mut host).is_empty());
+    assert!(wait(&mut host, &mut panels, 1.).is_empty());
+    assert_ne!(panels.frames().next().unwrap().serial, original);
+    assert_eq!(mounted(host.root().dock(), panel).unwrap().id(), root_id);
+    assert!(resolve(&mut views, &host, &old).is_err());
+    let fresh = activate_first(&mut host).pop().unwrap();
+    let first = mounted(host.root().dock(), panel).unwrap().child(0).unwrap();
+    let wrong = super::super::dock::invoke(first.id().0, "apply");
+    assert!(resolve(&mut views, &host, &wrong).is_err());
+    assert!(matches!(
+        resolve(&mut views.clone(), &host, &fresh),
+        Ok(Some(Request::Run(_)))
+    ));
+
+    let position = first.accessibility_bounds().unwrap().center();
+    let mut router = EventRouter::new(host.active_root().id());
+    for event in [
+        UiEvent::MouseDown {
+            position,
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+        },
+        UiEvent::MouseUp {
+            position,
+            button: MouseButton::Left,
+            modifiers: Modifiers::none(),
+        },
+    ] {
+        assert_eq!(
+            router.route(
+                event,
+                &mut WidgetTreeView::new(host.active_root_mut()),
+                &|_| panic!("unexpected command")
+            ),
+            EventResult::Handled
+        );
+    }
+    let poll = host.root_mut().poll_web_panels(&mut panels, 1.);
+    assert!(poll.pending && poll.actions.is_empty());
+    cli::manage(
+        &path,
+        &["revoke".into(), "studio.web-shots".into(), "edit".into()],
+    )
+    .unwrap();
+    activate(snapshot(&path));
+    assert!(wait(&mut host, &mut panels, 1.).is_empty());
+    assert!(panels.is_empty());
+    assert!(resolve(&mut views, &host, &fresh).is_err());
+    assert!(host.root().extension_preview_action().is_none());
+    assert!(panels.shutdown());
+    ACTIVE.with(|slot| slot.take());
+}

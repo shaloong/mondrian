@@ -154,11 +154,12 @@ fn launch(profile: &std::path::Path) -> Result<Child> {
 pub(super) struct Worker {
     requests: SyncSender<Request>,
     replies: Receiver<Result<Reply>>,
-    // Disconnect on Drop, even if the reader is blocked on a partial frame.
-    _keep_alive: mpsc::Sender<()>,
+    // Disconnect for graceful retirement, signal to interrupt a stalled pipe.
+    interrupt: SyncSender<()>,
 }
 
 pub(super) const MAX_BROWSERS: usize = 2;
+const REPLY_CAPACITY: usize = 2;
 
 /// Count retiring processes as well as visible ones. Rapid tab/reload cycles
 /// must not create an unbounded queue of browser processes and profiles.
@@ -172,8 +173,10 @@ impl Supervisors {
             return Ok(None);
         }
         let (requests, jobs) = mpsc::sync_channel::<Request>(1);
-        let (responses, replies) = mpsc::sync_channel(1);
-        let (keep_alive, closed) = mpsc::channel();
+        // There is at most one request in flight. Reserve a second slot for
+        // supervisor failure even when a reply is waiting on the UI thread.
+        let (responses, replies) = mpsc::sync_channel(REPLY_CAPACITY);
+        let (interrupt, closed) = mpsc::sync_channel(1);
         let task = thread::Builder::new().name("panel-supervisor".into()).spawn(move || {
             let result = supervise(jobs, &responses, closed);
             if let Err(error) = result {
@@ -185,7 +188,7 @@ impl Supervisors {
             }
         })?;
         self.0.push(task);
-        Ok(Some(Worker { requests, replies, _keep_alive: keep_alive }))
+        Ok(Some(Worker { requests, replies, interrupt }))
     }
 
     // Window teardown only. The supervisor gives the browser 500 ms to
@@ -210,9 +213,22 @@ impl Worker {
             .map_err(|_| anyhow::anyhow!("browser unavailable"))
     }
 
+    pub fn interrupt(&self) {
+        let _ = self.interrupt.try_send(());
+    }
+
     pub fn poll(&self) -> Result<Option<Reply>> {
         match self.replies.try_recv() {
-            Ok(reply) => reply.map(Some),
+            Ok(reply) => {
+                let reply = reply?;
+                // An already observed exit invalidates the queued reply. A
+                // second success is impossible under the single-flight contract.
+                match self.replies.try_recv() {
+                    Err(mpsc::TryRecvError::Empty) => Ok(Some(reply)),
+                    Ok(Err(error)) => Err(error),
+                    _ => anyhow::bail!("invalid Web panel session"),
+                }
+            }
             Err(mpsc::TryRecvError::Empty) => Ok(None),
             Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!("browser exited"),
         }
@@ -225,7 +241,7 @@ fn supervise(
     closed: Receiver<()>,
 ) -> Result<()> {
     let dir = tempfile::Builder::new().prefix("mondrian-panel-").tempdir()?;
-    if matches!(closed.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
+    if !matches!(closed.try_recv(), Err(mpsc::TryRecvError::Empty)) {
         return Ok(());
     }
     let mut child = launch(dir.path())?;
@@ -242,9 +258,14 @@ fn supervise(
         }
     });
     if io.is_ok() {
-        while closed.recv_timeout(Duration::from_millis(250))
-            == Err(mpsc::RecvTimeoutError::Timeout)
-        {
+        loop {
+            match closed.recv_timeout(Duration::from_millis(250)) {
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Ok(()) => {
+                    let _ = child.kill();
+                }
+            }
             match child.try_wait() {
                 Ok(None) => continue,
                 _ => {
@@ -268,6 +289,17 @@ fn supervise(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exit_invalidates_a_reply_queued_before_the_next_ui_poll() {
+        let (requests, _jobs) = mpsc::sync_channel(1);
+        let (tx, replies) = mpsc::sync_channel(REPLY_CAPACITY);
+        let (interrupt, _closed) = mpsc::sync_channel(1);
+        let worker = Worker { requests, replies, interrupt };
+        tx.try_send(Ok(Reply { data: b"apply".to_vec(), buttons: vec![] })).unwrap();
+        tx.try_send(Err(anyhow::anyhow!("exit"))).unwrap();
+        assert!(worker.poll().is_err());
+    }
+
     #[test]
     fn reject_unframed_short_and_oversized_replies_before_use() {
         let click = Request::Click([[0.; 2]; 2]);
