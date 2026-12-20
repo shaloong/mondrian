@@ -22,6 +22,11 @@ fn web_requires_an_exclusive_dock_and_reviewed_commands() {
         ("/windows/0/dock", json!(false)),
         ("/commands/0/preview", json!(false)),
         ("/windows/0/web/reads", json!(["scale", "scale"])),
+        ("/windows/0/web/reads", json!(["duration", "duration"])),
+        (
+            "/windows/0/web/reads",
+            json!(["timeline_start", "project_path"]),
+        ),
         ("/windows/0/web/html", json!(" ")),
         ("/windows/0/web/css", json!("x".repeat(8193))),
     ] {

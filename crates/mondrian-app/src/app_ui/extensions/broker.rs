@@ -12,8 +12,42 @@ use crate::app_ui::action_availability::app_state_action_enabled;
 use anyhow::{ensure, Context, Result};
 use mondrian_core::automation::PropertyValue;
 use mondrian_editor_state::Action;
-use mondrian_timeline::clip::Transform2D;
+use mondrian_timeline::{clip::Transform2D, Clip};
 use serde::{Deserialize, Serialize};
+
+// Reject the whole selection on a stale reference or overflow. Preserve order
+// so that a preview and its panel cannot disagree about row numbers.
+pub(super) fn map_selected<'a, T>(
+    state: &'a AppState,
+    max: usize,
+    mut map: impl FnMut(&'a Clip, bool, bool) -> Option<T>,
+) -> Option<Vec<T>> {
+    let selected = &state.selection.selected_clips;
+    if selected.is_empty()
+        || selected.len() > max
+        || state.selection.selected_video_transition.is_some()
+        || !state.selection.selected_track_ids.is_empty()
+    {
+        return None;
+    }
+    let seq = state.active_sequence()?;
+    let mut rows = Vec::with_capacity(selected.len());
+    for (i, selection) in selected.iter().enumerate() {
+        if selected[..i].iter().any(|s| s.clip_id == selection.clip_id) {
+            return None;
+        }
+        let video = selection.is_video_track;
+        let tracks = if video {
+            &seq.video_tracks
+        } else {
+            &seq.audio_tracks
+        };
+        let track = tracks.iter().find(|t| t.id == selection.track_id)?;
+        let clip = track.clips.iter().find(|c| c.id == selection.clip_id)?;
+        rows.push(map(clip, video, track.is_locked)?);
+    }
+    Some(rows)
+}
 
 // Never resolve a queued setting against a different clip or a new playhead.
 // Read addresses from the current clip, never from the untrusted manifest.
@@ -25,34 +59,11 @@ pub(super) struct EditTarget {
 }
 
 impl EditTarget {
-    pub(super) fn capture(state: &AppState) -> Option<Self> {
-        Self::capture_up_to(state, 1)
-    }
-
     pub(super) fn capture_up_to(state: &AppState, max: usize) -> Option<Self> {
-        let selected = &state.selection.selected_clips;
-        if selected.is_empty()
-            || selected.len() > max
-            || state.selection.selected_video_transition.is_some()
-            || !state.selection.selected_track_ids.is_empty()
-        {
-            return None;
-        }
         let seq = state.active_sequence()?;
-        let mut clips = Vec::with_capacity(selected.len());
-        for selection in selected {
-            if !selection.is_video_track || clips.contains(&selection.clip_id) {
-                return None;
-            }
-            let location = seq.clip_track_location(selection.clip_id)?;
-            if location.is_locked
-                || !location.is_video_track
-                || location.track_id != selection.track_id
-            {
-                return None;
-            }
-            clips.push(selection.clip_id);
-        }
+        let clips = map_selected(state, max, |clip, video, locked| {
+            (video && !locked).then_some(clip.id)
+        })?;
         Some(Self {
             clips,
             time: state.current_timeline_time().ok()?.unwrap_or(seq.playhead),
@@ -167,33 +178,23 @@ impl Write {
     }
 }
 
-impl EditTarget {
-    pub(super) fn sample(&self, state: &AppState, field: Field) -> Option<Setting> {
-        let [clip] = self.clips.as_slice() else {
-            return None;
-        };
-        self.sample_clip(state, *clip, field)
+// Resolve identity and the visual clock once for all properties of a row.
+pub(super) struct Visual<'a> {
+    clip: &'a Clip,
+    time: mondrian_core::TimelineTime,
+}
+
+impl<'a> Visual<'a> {
+    pub(super) fn at(clip: &'a Clip, playhead: mondrian_core::TimelineTime) -> Option<Self> {
+        Some(Self {
+            clip,
+            time: clip.clamped_visual_author_time(playhead).ok()?,
+        })
     }
 
-    pub(super) fn rows<'a>(
-        &'a self,
-        state: &'a AppState,
-        fields: &'a [Field],
-    ) -> impl Iterator<Item = Vec<Option<Setting>>> + 'a {
-        self.clips
-            .iter()
-            .map(move |id| fields.iter().map(|f| self.sample_clip(state, *id, *f)).collect())
-    }
-
-    fn sample_clip(
-        &self,
-        state: &AppState,
-        id: mondrian_core::ClipId,
-        field: Field,
-    ) -> Option<Setting> {
-        let clip = state.active_sequence()?.find_clip(id)?;
-        let time = clip.clamped_visual_author_time(self.time).ok()?;
-        let t = &clip.transform;
+    pub(super) fn sample(&self, field: Field) -> Option<Setting> {
+        let time = self.time;
+        let t = &self.clip.transform;
         let value = match field {
             Field::Position => Setting::Position(t.get_position(time).into()),
             Field::Scale => Setting::Scale(t.get_scale(time).into()),
@@ -260,10 +261,15 @@ impl Request {
         let abi = &snapshot.plans.get(&call.key).context("unknown command")?.abi;
         let target = call.target.as_ref().context("no selection")?;
         let mut selections = Vec::with_capacity(target.clips.len());
+        let sequence = state.active_sequence().context("missing sequence")?;
         for &id in &target.clips {
+            let clip = sequence.find_clip(id).context("missing selection clip")?;
+            let visual = Visual::at(clip, target.time);
             let mut values = Vec::new();
             let mut sample = |field| -> Result<()> {
-                values.push(target.sample_clip(state, id, field).context("invalid input value")?);
+                values.push(
+                    visual.as_ref().and_then(|v| v.sample(field)).context("invalid input value")?,
+                );
                 Ok(())
             };
             match abi {
@@ -402,13 +408,12 @@ impl Request {
                 .context("clip no longer available")?;
             let label = clip.label.as_deref().unwrap_or_default();
             let location = format!("V{} · #{}  {}", track_index + 1, clip_index + 1, label);
+            let visual = Visual::at(clip, target.time).context("invalid preview time")?;
             let changes = proposal
                 .writes
                 .iter()
                 .map(|&after| {
-                    let before = target
-                        .sample_clip(state, id, after.field())
-                        .context("invalid preview value")?;
+                    let before = visual.sample(after.field()).context("invalid preview value")?;
                     Ok((before, after))
                 })
                 .collect::<Result<_>>()?;

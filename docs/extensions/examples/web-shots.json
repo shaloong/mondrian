@@ -12,7 +12,7 @@
     "id": "shots", "dock": true, "title": "Shot settings", "menus": ["window"],
     "buttons": ["halve", "apply"],
     "web": {
-      "reads": ["scale"],
+      "reads": ["timeline_start", "duration", "scale"],
       "html": "<main><button data-command='halve'></button><button data-command='apply'></button><output data-selection></output></main>",
       "css": "body{margin:0;padding:10px}main{display:grid;gap:8px}button{height:36px;border:0;border-radius:5px}output{font-size:12px;line-height:1.6}"
     }

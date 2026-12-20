@@ -2,7 +2,7 @@
 //! arrives through the confirm button and no step runs before approval.
 use super::{
     broker::{self, Setting},
-    layout::field_label,
+    query::field_label,
     review::ReviewSurface,
     Action, AppState, AppUiLocale, Invocation, Uuid, NAMESPACE,
 };

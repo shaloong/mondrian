@@ -1,9 +1,9 @@
 //! The projection keeps host actions. Widgets receive labels and local command
 //! names, never invocation payloads, parameter addresses or project state.
 use super::{
-    broker::{EditTarget, Field, Setting},
     dock::{self, Row},
     manifest::{Package, Window},
+    query::{self, Query},
     AppState, Localizer, Snapshot,
 };
 use anyhow::{ensure, Result};
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Layout<B = String, V = Field> {
+pub(super) enum Layout<B = String, V = Query> {
     Row(Vec<Self>),
     Column(Vec<Self>),
     Button(B),
@@ -67,7 +67,7 @@ impl Layout {
     fn resolve(
         &self,
         button: &impl Fn(&str) -> Control,
-        value: &impl Fn(Field) -> String,
+        value: &impl Fn(Query) -> String,
     ) -> Content {
         let child = |node: &Self| node.resolve(button, value);
         match self {
@@ -93,28 +93,9 @@ pub(super) fn project(
     let Some(layout) = &w.layout else {
         return Content::Column(w.buttons.iter().map(|id| Content::Button(button(id))).collect());
     };
-    let target = EditTarget::capture(state);
-    layout.resolve(&button, &|field| {
-        display_value(
-            l,
-            field,
-            target.as_ref().and_then(|t| t.sample(state, field)),
-        )
-    })
-}
-
-pub(super) fn display_value(l: &Localizer, field: Field, setting: Option<Setting>) -> String {
-    let label = field_label(l, field);
-    let value = match setting {
-        Some(Setting::Position([x, y]) | Setting::Anchor([x, y])) => {
-            format!("{x:.1}, {y:.1} px")
-        }
-        Some(Setting::Scale([x, y])) => format!("{:.1}%, {:.1}%", x * 100., y * 100.),
-        Some(Setting::RotationDegrees(v)) => format!("{v:.1}°"),
-        Some(Setting::Opacity(v)) => format!("{:.1}%", v * 100.),
-        None => "—".to_owned(),
-    };
-    format!("{label}  {value}")
+    let rows = layout.reads_selection().then(|| query::rows(state, 1)).flatten();
+    let row = rows.as_ref().and_then(|r| r.first());
+    layout.resolve(&button, &|field| field.display(l, row))
 }
 
 impl Content {
@@ -148,14 +129,4 @@ impl Content {
             ),
         }
     }
-}
-
-pub(super) fn field_label(l: &Localizer, field: Field) -> String {
-    l.text(match field {
-        Field::Position => "extension-position",
-        Field::Scale => "extension-scale",
-        Field::RotationDegrees => "extension-rotation",
-        Field::Anchor => "extension-anchor",
-        Field::Opacity => "extension-opacity",
-    })
 }

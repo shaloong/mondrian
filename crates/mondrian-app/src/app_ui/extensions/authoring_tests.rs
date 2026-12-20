@@ -46,6 +46,21 @@ fn selection_and_edit_are_distinct_grants_and_layout_is_bounded() {
     p["windows"][0]["layout"] = json!({"column":[{"value":"scale"},{"button":"go"}]});
     assert!(install(&path, &p.to_string(), &["--allow-edit"]).is_err());
     install(&path, &p.to_string(), &["--allow-selection"]).unwrap();
+    let path = dir.path().join("timing");
+    p["windows"][0]["layout"] = json!({"value":"timeline_start"});
+    assert!(install(&path, &p.to_string(), &[]).is_err());
+    install(&path, &p.to_string(), &["--allow-selection"]).unwrap();
+    let s = snapshot(&path);
+    let pkg = &s.inventory.packages[0].package;
+    let (state, _) = selected_clip_state();
+    let l = Localizer::new(AppUiLocale::EnUs).unwrap();
+    let layout::Content::Value(text) = layout::project(&s, pkg, &pkg.windows[0], &state, &l) else {
+        panic!()
+    };
+    assert!(text.starts_with(&l.text("extension-timeline-start")) && !text.ends_with('—'));
+    let path = dir.path().join("invalid");
+    p["commands"][0]["steps"] = json!([{"set":{"timeline_start":1}}]);
+    assert!(install(&path, &p.to_string(), GRANTS).is_err());
 }
 
 #[test]
@@ -93,8 +108,11 @@ fn broker_rejects_stale_and_out_of_scope_replies_before_mutation() {
 }
 
 fn sample(state: &AppState) -> [broker::Setting; 2] {
-    let target = broker::EditTarget::capture(state).unwrap();
-    [broker::Field::Scale, broker::Field::Opacity].map(|field| target.sample(state, field).unwrap())
+    let seq = state.active_sequence().unwrap();
+    let clip = seq.find_clip(state.selection.selected_clips[0].clip_id).unwrap();
+    let time = state.current_timeline_time().unwrap().unwrap_or(seq.playhead);
+    let visual = broker::Visual::at(clip, time).unwrap();
+    [broker::Field::Scale, broker::Field::Opacity].map(|field| visual.sample(field).unwrap())
 }
 
 fn check_inset(wasm: bool) {
@@ -773,3 +791,76 @@ fn dock_actions_require_the_live_mount_and_an_enabled_local_command() {
 
 #[path = "web_tests.rs"]
 mod web_tests;
+
+#[test]
+fn timing_projection_separates_sequence_origin_duration_and_edit_eligibility() {
+    use crate::app::SelectedClipRef;
+    use crate::app_ui::extensions::query;
+    use mondrian_core::{
+        types::AssetId, Rational, SmpteCountingMode, TimelineDisplaySettings, TimelineTime,
+    };
+    use mondrian_timeline::{Clip, Sequence};
+
+    let mut sequence = Sequence::new("Timing");
+    sequence.settings.frame_rate = Rational::new(24, 1);
+    sequence.settings.timeline_display =
+        TimelineDisplaySettings::timecode(SmpteCountingMode::NonDropFrame, 24 * 60 * 60);
+    let mut state = AppState::new();
+    let mut selected = Vec::new();
+    for video in [false, true] {
+        let track = if video {
+            &mut sequence.video_tracks[0]
+        } else {
+            &mut sequence.audio_tracks[0]
+        };
+        let start = if video {
+            TimelineTime::new(1, 2).unwrap()
+        } else {
+            TimelineTime::ZERO
+        };
+        let mut clip = Clip::new(AssetId::new(), start, TimelineTime::new(3, 2).unwrap()).unwrap();
+        clip.transform.set_scale([1.5, 1.5].into());
+        selected.push(SelectedClipRef {
+            clip_id: clip.id,
+            track_id: track.id,
+            is_video_track: video,
+        });
+        track.add_clip(clip).unwrap();
+        track.is_locked = video;
+    }
+    state.test_set_sequence(Some(sequence));
+    state.selection.selected_clips = selected;
+    let l = Localizer::new(AppUiLocale::EnUs).unwrap();
+    let queries: [query::Query; 4] = serde_json::from_value(json!([
+        "timeline_start",
+        "timeline_end",
+        "duration",
+        "scale"
+    ]))
+    .unwrap();
+    assert!(query::rows(&state, 1).is_none());
+    let rows = query::rows(&state, 2).unwrap();
+    assert_eq!(rows.len(), 2);
+    for (row, expected) in rows.iter().zip([
+        ["01:00:00:00", "01:00:01:12", "00:00:01:12", "—"],
+        [
+            "01:00:00:12",
+            "01:00:02:00",
+            "00:00:01:12",
+            "150.0%, 150.0%",
+        ],
+    ]) {
+        for (query, suffix) in queries.iter().zip(expected) {
+            let value = query.display(&l, Some(row));
+            assert!(value.ends_with(suffix), "{value}");
+        }
+    }
+    state.selection.selected_clips.remove(0);
+    assert!(query::rows(&state, 1).is_some());
+    assert!(broker::EditTarget::capture_up_to(&state, 1).is_none());
+    state.selection.selected_clips.push(state.selection.selected_clips[0]);
+    assert!(query::rows(&state, 2).is_none());
+    state.selection.selected_clips.pop();
+    state.selection.selected_clips[0].is_video_track = false;
+    assert!(query::rows(&state, 1).is_none());
+}

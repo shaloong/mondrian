@@ -17,6 +17,7 @@ pub(super) use manager::Manager;
 mod manifest;
 mod plan;
 mod preview;
+mod query;
 mod review;
 pub(super) use preview::Preview;
 mod storage;

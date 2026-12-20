@@ -1,8 +1,8 @@
 //! Only bounded view data crosses into a browser. Actions, addresses and
 //! project identity remain in the native dock projection.
 use super::super::{
-    broker::{EditTarget, Field},
-    layout::{self, Content},
+    layout::Content,
+    query::{self, Query},
     AppState, Localizer,
 };
 use anyhow::{ensure, Result};
@@ -15,7 +15,7 @@ pub(in crate::app_ui::extensions) struct Web {
     #[serde(default)]
     css: String,
     #[serde(default)]
-    reads: Vec<Field>,
+    reads: Vec<Query>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -117,15 +117,13 @@ impl Web {
         }
         let mut rows = Vec::new();
         if self.reads_selection() {
-            if let Some(target) =
-                EditTarget::capture_up_to(state, mondrian_extension_runtime::batch::MAX_ROWS)
+            if let Some(selection) = query::rows(state, mondrian_extension_runtime::batch::MAX_ROWS)
             {
-                for (i, row) in target.rows(state, &self.reads).enumerate() {
+                for (i, row) in selection.iter().enumerate() {
                     let values = self
                         .reads
                         .iter()
-                        .zip(row)
-                        .map(|(field, value)| layout::display_value(l, *field, value))
+                        .map(|field| field.display(l, Some(row)))
                         .collect::<Vec<_>>();
                     rows.push(format!("{}. {}", i + 1, values.join(" · ")));
                 }
