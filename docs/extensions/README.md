@@ -152,7 +152,8 @@ mondrian --extension grant studio.web-shots metadata
   [限定选择器函数](../../crates/mondrian-app/src/app_ui/extensions/web/source.rs)，如 `color:var(--foreground)`。
   函数名紧跟左括号，不支持单独的分组括号。
   滚轮和触控板可纵向滚动整个文档。滚动期间旧画面仅供显示，停止后只有可见控件参与键盘导航。
-  暂不支持嵌套滚动区、外部资源、扩展脚本或通用 HTML 表单。每窗口最多两个活跃浏览器，
+  每个面板只加载一次宿主文档，后续原位刷新。禁止外部资源、页面跳转与弹窗。
+  暂不支持嵌套滚动区、扩展脚本或通用 HTML 表单。每窗口最多两个活跃浏览器，
   每个面板的宽高受设备上限和 4096 像素限制，面积最多 4,194,304 像素。
 
 - 可在示例的 `web` 对象中加入 `"command_search": true`，在文档上方显示工作台搜索框。

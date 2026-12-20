@@ -105,6 +105,15 @@ without interpreting package strings as HTML. Style validation excludes imports,
 quoted resources, escapes and unlisted functions. The host projects
 selection fields and localized commands, and resolves clicks against the mounted
 widget. One browser owns one document for the lifetime of a panel activation.
+Workers accept the host document once. Electron restricts requests to the initial
+data URL during loading and cancels page-initiated frame navigation. If Chromium
+commits a replacement without a cancellable event, the worker exits and drops
+the reply. Read one Windows pipe request at a time. An outstanding read can
+block exit while the host keeps its writer open. Both WebKit workers install blocking content rules in the supervised temporary profile before
+reading a document and allow only the initial blank navigation. A policy setup
+failure retires the worker. These controls complement the document CSP. They
+do not confer a process-wide network sandbox or authorize third-party scripts.
+
 MWP3 carries the compiled tree only on the first render. Later requests replace the values,
 language and theme on the same elements. Changing command identity requires a
 new activation. The transport owns first-send state even when a resize makes
