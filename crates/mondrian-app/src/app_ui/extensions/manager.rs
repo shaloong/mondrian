@@ -20,6 +20,7 @@ use std::{
 #[derive(Serialize, Deserialize)]
 enum Intent {
     Search(String),
+    CopyFault(String),
     Pick,
     Permissions(String),
     Revoke(Option<Permission>),
@@ -90,7 +91,8 @@ impl Manager {
     }
     fn from_path(path: PathBuf, locale: AppUiLocale) -> Result<Self> {
         let (inventory, recovery) = read_inventory(&path)?;
-        let restart = activate(inventory.clone()) == LanguageUpdate::RestartRequired;
+        let restart =
+            super::fault::apply_configured(inventory.clone())? == LanguageUpdate::RestartRequired;
         let mut manager = Self {
             view: super::review::ReviewSurface::new(),
             labels: super::review::labels(locale)?,
@@ -138,7 +140,8 @@ impl Manager {
                 self.page = Page::Browse;
                 storage::publish(&self.path, &self.inventory.inventory, &next)?;
                 self.inventory = next;
-                self.restart = activate(self.inventory.clone()) == LanguageUpdate::RestartRequired;
+                self.restart = super::fault::apply_configured(self.inventory.clone())?
+                    == LanguageUpdate::RestartRequired;
             }
             (Page::Permissions(id), Intent::Revoke(permission)) => {
                 self.review(Change::Revoke(id.clone(), permission))?
@@ -149,6 +152,15 @@ impl Manager {
                     "unknown package"
                 );
                 self.page = Page::Permissions(id);
+            }
+            (Page::Browse, Intent::CopyFault(id)) => {
+                let snapshot =
+                    super::current().ok_or_else(|| anyhow::anyhow!("inactive workbench"))?;
+                let report =
+                    snapshot.faults.get(&id).ok_or_else(|| anyhow::anyhow!("no active fault"))?;
+                platform
+                    .clipboard_copy(&serde_json::to_string(report)?)
+                    .map_err(|e| anyhow::anyhow!("clipboard: {e:?}"))?;
             }
             (Page::Browse, Intent::Search(query)) => self.query = query.trim().to_lowercase(),
             (Page::Browse, Intent::Pick) => {
@@ -337,6 +349,7 @@ impl Manager {
                 button("extension-pick", Intent::Pick),
                 button("menu-reload-extensions", Intent::Refresh),
             ]));
+            let active = super::current();
             for item in &self.inventory.inventory.packages {
                 let p = &item.package;
                 if !p.id.contains(&self.query)
@@ -353,6 +366,20 @@ impl Manager {
                 items.push(FlexChild::fixed(Box::new(
                     Label::new(self.details(item)).muted(),
                 )));
+                let suspended = item.enabled
+                    && active.as_ref().is_some_and(|s| s.active_package(&p.id).is_none());
+                if suspended {
+                    if let Some(report) = active.as_ref().and_then(|s| s.faults.get(&p.id)) {
+                        items.push(label(text("extension-suspended")));
+                        items.push(label(report.summary()));
+                        items.push(button(
+                            "extension-copy-report",
+                            Intent::CopyFault(p.id.clone()),
+                        ));
+                    } else {
+                        items.push(label(text("extension-suspended-dependency")));
+                    }
+                }
                 let mut actions = vec![button(
                     if item.enabled {
                         "extension-disable"
@@ -375,7 +402,7 @@ impl Manager {
                             "extension-default-clip-actions",
                             Intent::ClipActions(super::clip_actions::DEFAULT.into()),
                         ));
-                    } else {
+                    } else if !suspended {
                         items.push(button(
                             "extension-use-clip-actions",
                             Intent::ClipActions(p.id.clone()),

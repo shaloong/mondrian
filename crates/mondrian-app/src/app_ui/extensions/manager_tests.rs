@@ -309,3 +309,41 @@ fn choosing_an_inspector_provider_requires_confirmation_and_can_restore_default(
     assert_eq!(selected(), None);
     super::super::ACTIVE.with(|slot| slot.take());
 }
+
+#[test]
+fn browsing_and_unrelated_install_preserve_faults_without_persisting_them() {
+    use super::super::{current, fault, ACTIVE};
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let input = dir.path().join("input.json");
+    std::fs::write(
+        &input,
+        include_bytes!("../../../../../docs/extensions/examples/wasm-scale.json"),
+    )
+    .unwrap();
+    let open = || Manager::from_path(path.clone(), AppUiLocale::EnUs).unwrap();
+    let mut manager = open();
+    manager.pick(&input).unwrap();
+    manager.apply(Intent::Confirm, &NoopPlatformService).unwrap();
+    let state = crate::app::AppState::new();
+    let Action::Custom { payload, .. } =
+        current().unwrap().action(&state, "studio.scale#reduce".into(), None)
+    else {
+        panic!()
+    };
+    let invocation = serde_json::from_value(payload).unwrap();
+    fault::suspend(&invocation, Uuid::new_v4(), fault::Code::WorkerExited).unwrap();
+    let mut manager = open();
+    assert!(current().unwrap().active_package("studio.scale").is_none());
+    std::fs::write(&input, SHOT).unwrap();
+    manager.pick(&input).unwrap();
+    manager.apply(Intent::Confirm, &NoopPlatformService).unwrap();
+    assert!(current().unwrap().active_package("studio.scale").is_none());
+    assert!(current().unwrap().active_package("studio.shots").is_some());
+    assert!(storage::load(&path).unwrap().find("studio.scale").unwrap().enabled);
+    manager.apply(Intent::Refresh, &NoopPlatformService).unwrap();
+    assert!(current().unwrap().active_package("studio.scale").is_some());
+    assert!(current().unwrap().faults.is_empty());
+    ACTIVE.with(|slot| slot.take());
+}

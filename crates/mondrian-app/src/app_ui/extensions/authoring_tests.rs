@@ -614,3 +614,6 @@ fn regranting_the_same_revision_never_revives_an_outstanding_request() {
 
 #[path = "metadata_tests.rs"]
 mod metadata;
+
+#[path = "fault_tests.rs"]
+mod faults;

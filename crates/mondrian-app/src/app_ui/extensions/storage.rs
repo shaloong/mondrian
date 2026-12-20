@@ -157,10 +157,9 @@ impl Change {
 pub(super) fn prepare(current: &Inventory, change: Change) -> Result<Snapshot> {
     let mut inventory = current.clone();
     let index = inventory.packages.iter().position(|i| i.package.id == change.id());
-    let retiring = matches!(change, Change::Enable(_, false) | Change::Revoke(..));
     let replacing = matches!(
         change,
-        Change::Install(_) | Change::Rollback(_) | Change::Remove(_)
+        Change::Install(_) | Change::Rollback(_) | Change::Remove(_) | Change::Enable(_, false)
     ) && inventory.clip_actions.as_deref() == Some(change.id());
     match change {
         Change::ClipActions(id) => {
@@ -204,14 +203,7 @@ pub(super) fn prepare(current: &Inventory, change: Change) -> Result<Snapshot> {
         }
     }
     // Do not let a newly installed revision take over the user's Inspector.
-    // Cascaded revocation also retires a dependent provider.
-    if replacing
-        || retiring
-            && inventory
-                .clip_actions
-                .as_ref()
-                .is_some_and(|id| inventory.find(id).is_some_and(|i| !i.enabled))
-    {
+    if replacing {
         inventory.clip_actions = None;
     }
     inventory.packages.sort_by(|a, b| a.package.id.cmp(&b.package.id));

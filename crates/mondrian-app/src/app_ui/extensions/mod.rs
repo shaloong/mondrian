@@ -9,6 +9,7 @@ pub(super) use review::ReviewSurface;
 mod dialog;
 mod dock;
 pub(super) use dock::DockViews;
+mod fault;
 mod language;
 mod layout;
 mod manager;
@@ -49,6 +50,7 @@ type Builtins = BTreeMap<&'static str, AppUiCommandDescriptor>;
 struct Snapshot {
     token: Uuid,
     inventory: Inventory,
+    faults: BTreeMap<String, fault::Report>,
     bundled: manifest::Installed,
     labels: Labels,
     plans: Plans,
@@ -82,6 +84,7 @@ impl Snapshot {
         Ok(Self {
             token: Uuid::new_v4(),
             inventory,
+            faults: BTreeMap::new(),
             bundled,
             labels,
             catalogs: Rc::new(catalogs),

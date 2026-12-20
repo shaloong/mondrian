@@ -392,6 +392,13 @@ impl Request {
 }
 
 impl Request {
+    pub(super) fn fault(&self, request: uuid::Uuid, code: super::fault::Code) -> anyhow::Error {
+        match super::fault::suspend(&self.call, request, code) {
+            Ok(report) => anyhow::anyhow!("extension suspended: {}", report.summary()),
+            Err(error) => error,
+        }
+    }
+
     pub(super) fn metadata_command(&self) -> Option<&str> {
         self.writes
             .iter()
@@ -470,6 +477,10 @@ impl Request {
                     Field::RotationDegrees => Setting::RotationDegrees(next()?),
                 });
             }
+            ensure!(
+                writes.iter().all(|value| value.valid()),
+                "invalid worker value"
+            );
             replies.push(Proposal { api: 1, writes });
         }
         ensure!(values.next().is_none(), "extra worker response");

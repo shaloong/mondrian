@@ -1,9 +1,10 @@
 //! A modal owns admission. The window owns the job across file and worker
 //! stages. Only the host reader sees the path, only scalars reach the guest.
+use super::fault::Code;
 use super::{broker, Action, AppState, AppUiLocale, Preview, ReviewSurface, Uuid};
 use crate::app::ui_actions::app_shell_close_modal_action;
 use anyhow::{ensure, Context, Result};
-use mondrian_extension_runtime::evaluate;
+use mondrian_extension_runtime::{evaluate, Failure};
 use mondrian_platform::{FileDialogOutcome, FileFilter, PlatformService};
 use mondrian_ui_widgets::{Button, FlexChild, Label};
 use std::{
@@ -15,6 +16,7 @@ use std::{
 };
 
 pub(in crate::app_ui) struct Task {
+    id: Uuid,
     request: broker::Request,
     module: Option<Arc<[u8]>>,
     prefix: Vec<Action>,
@@ -30,7 +32,7 @@ type Rows = Vec<Vec<broker::Setting>>;
 
 enum Stage {
     Reading(JoinHandle<Result<Rows>>),
-    Computing(JoinHandle<Result<Vec<f32>>>),
+    Computing(JoinHandle<Result<Vec<f32>, Failure>>),
 }
 
 fn read_metadata(path: &std::path::Path) -> Result<Rows> {
@@ -54,7 +56,13 @@ impl Task {
         prefix: Vec<Action>,
         dialog: Option<Uuid>,
     ) -> Self {
-        Self { request, module, prefix, dialog }
+        Self {
+            id: Uuid::new_v4(),
+            request,
+            module,
+            prefix,
+            dialog,
+        }
     }
 
     fn compute(&self, stop: Arc<AtomicBool>) -> Result<Stage> {
@@ -65,11 +73,9 @@ impl Task {
             worker.is_file(),
             "missing mondrian-extension-worker beside the editor"
         );
-        let handle =
-            thread::Builder::new().name("extension-transform".into()).spawn(move || {
-                evaluate(&worker, &module, width, &values, &stop)
-                    .map_err(|e| anyhow::anyhow!("extension worker: {e:?}"))
-            })?;
+        let handle = thread::Builder::new()
+            .name("extension-transform".into())
+            .spawn(move || evaluate(&worker, &module, width, &values, &stop))?;
         Ok(Stage::Computing(handle))
     }
 
@@ -158,9 +164,16 @@ impl Job {
                 task.request.evaluate()?
             }
             Stage::Computing(handle) => {
-                let values =
-                    handle.join().map_err(|_| anyhow::anyhow!("extension thread stopped"))??;
-                task.request.decode_components(values)?
+                let values = handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("extension thread stopped"))?
+                    .map_err(|error| match Code::classify(&error) {
+                        Some(code) => task.request.fault(task.id, code),
+                        None => anyhow::anyhow!("extension worker: {error:?}"),
+                    })?;
+                task.request
+                    .decode_components(values)
+                    .map_err(|_| task.request.fault(task.id, Code::InvalidReply))?
             }
         };
         Preview::prepare(

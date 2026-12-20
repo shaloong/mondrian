@@ -1621,6 +1621,9 @@ impl AppUiHost {
         let clap_port_presets_changed = self.poll_clap_port_preset_query();
         let outcome = self.root.poll_extension_job(&self.app_state.borrow());
         let extension_changed = outcome.unwrap_or_else(|error| {
+            // A runtime fault can replace the provider and invalidate menu
+            // actions without changing the project's author generation.
+            self.force_model_refresh.set(true);
             self.app_state.borrow_mut().set_status_hint(
                 AppMessage::new("status-shell-action-failed").with_text("err", error.to_string()),
                 true,

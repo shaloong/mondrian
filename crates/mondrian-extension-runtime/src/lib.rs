@@ -21,6 +21,8 @@ pub enum Failure {
     Cancelled,
     Deadline,
     Rejected,
+    /// Abnormal termination rather than a normal rejection by the interpreter.
+    Exited,
     BadReply,
     Io(io::Error),
 }
@@ -92,8 +94,10 @@ pub fn evaluate(
                 if let Some(status) = child.try_wait()? {
                     return if status.success() {
                         Ok(())
-                    } else {
+                    } else if status.code() == Some(1) {
                         Err(Failure::Rejected)
+                    } else {
+                        Err(Failure::Exited)
                     };
                 }
                 thread::sleep(Duration::from_millis(2));

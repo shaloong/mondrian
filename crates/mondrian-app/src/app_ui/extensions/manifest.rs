@@ -399,6 +399,17 @@ impl Inventory {
                 owner.set(p, false);
             }
         }
+        self.suspend(id)
+    }
+
+    // Runtime faults use the same dependency closure, but only on an
+    // in-memory projection. They must never change the user's grants.
+    pub fn suspend(&mut self, id: &str) -> Result<()> {
+        let owner = self
+            .packages
+            .iter_mut()
+            .find(|i| i.package.id == id)
+            .context("package not installed")?;
         owner.enabled = false;
         let mut disabled = BTreeSet::from([id.to_owned()]);
         loop {
@@ -412,6 +423,9 @@ impl Inventory {
                 }
             }
             if disabled.len() == count {
+                if self.clip_actions.as_ref().is_some_and(|provider| disabled.contains(provider)) {
+                    self.clip_actions = None;
+                }
                 return Ok(());
             }
         }
