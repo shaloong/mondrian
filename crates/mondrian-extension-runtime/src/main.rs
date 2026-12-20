@@ -91,8 +91,24 @@ fn read_frame(input: &mut impl Read) -> Result<Job, Box<dyn std::error::Error>> 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use mondrian_extension_runtime::{PROTOCOL_VERSION, WORKER_NAME};
     let mut args = std::env::args_os().skip(1);
+    let mode = args.next();
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--verify-runtime")) {
+        if args.next().as_deref() != Some(std::ffi::OsStr::new("--worker")) || args.next().is_some()
+        {
+            return Err("invalid worker arguments".into());
+        }
+        write!(std::io::stdout().lock(), "{WORKER_NAME}/{PROTOCOL_VERSION}")?;
+        return Ok(());
+    }
+    // main has already installed the process limits. Flush before the
+    // caller can send any module or selection data.
+    {
+        let mut output = std::io::stdout().lock();
+        output.write_all(MAGIC)?;
+        output.flush()?;
+    }
     let mut input = std::io::stdin().lock();
-    let job = match args.next() {
+    let job = match mode {
         None => read_frame(&mut input)?,
         Some(mode) if mode == "--check-module" && args.next().is_none() => Job::Scalar(None),
         Some(mode) if mode == "--check-batch-v1" && args.next().is_none() => {
@@ -100,14 +116,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some(mode) if mode == "--check-timed-batch-v1" && args.next().is_none() => {
             Job::BatchV1 { timed: true, frame: None }
-        }
-        Some(mode)
-            if mode == "--verify-runtime"
-                && args.next().as_deref() == Some(std::ffi::OsStr::new("--worker"))
-                && args.next().is_none() =>
-        {
-            write!(std::io::stdout().lock(), "{WORKER_NAME}/{PROTOCOL_VERSION}")?;
-            return Ok(());
         }
         _ => return Err("invalid worker arguments".into()),
     };

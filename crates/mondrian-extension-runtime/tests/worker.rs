@@ -89,7 +89,7 @@ fn worker_checks_admission_without_executing_the_guest() {
             .unwrap();
         child.stdin.take().unwrap().write_all(code).unwrap();
         let result = child.wait_with_output().unwrap();
-        assert!(result.stdout.is_empty());
+        assert_eq!(result.stdout, mondrian_extension_runtime::MAGIC.as_slice());
         result.status.success()
     };
     // An unreachable body is valid but would trap if called.

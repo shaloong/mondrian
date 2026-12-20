@@ -101,7 +101,7 @@ def measure_worker(binary):
     for rows in (2, 32):
         values = range(1, 2 * rows + 1)
         fmt = f"<{len(values)}f"
-        frame = (b"MXW3" + bytes([0, rows, 2, 0]) + pack(fmt, *values)
+        frame = (b"MXW4" + bytes([0, rows, 2, 0]) + pack(fmt, *values)
                  + bytes(transform["module"]))
         expected = pack(fmt, *(n / 2 for n in values))
         timings = []
@@ -110,7 +110,7 @@ def measure_worker(binary):
             reply = subprocess.run([worker], input=frame, capture_output=True, timeout=10,
                                    env={}, check=True)
             timings.append((perf_counter() - start) * 1000)
-            require(reply.stdout == expected, "unexpected transform result")
+            require(reply.stdout == b"MXW4" + expected, "unexpected transform result")
         print(json.dumps(dict(rows=rows, processes=len(timings),
                               median_ms=round(median(timings), 2),
                               p95_ms=round(sorted(timings)[-2], 2))))

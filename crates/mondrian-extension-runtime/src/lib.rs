@@ -4,18 +4,24 @@ use std::{
     io::{self, Read, Write},
     path::Path,
     process::{Child, Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        OnceLock,
+    },
     thread,
     time::{Duration, Instant},
 };
 
 pub mod batch;
 
+// First launch of a newly installed image can spend several seconds in
+// platform checks, before the interpreter receives any input.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(6);
 const WORKER_TIMEOUT: Duration = Duration::from_secs(3);
 pub const MAX_VALUES: usize = 64;
 pub const MAX_MODULE: usize = 16 * 1024;
 pub const WORKER_NAME: &str = "mondrian-extension-worker";
-pub const MAGIC: &[u8; 4] = b"MXW3";
+pub const MAGIC: &[u8; 4] = b"MXW4";
 /// Reserved for an interpreter rejection. A generic exit (including a
 /// Windows TerminateProcess with status 1) is not a guest decision.
 pub const EXIT_REJECTED: u8 = 65;
@@ -167,7 +173,7 @@ pub fn run(
     if cancel.load(Ordering::Acquire) {
         return Err(Failure::Cancelled);
     }
-    let deadline = Instant::now() + WORKER_TIMEOUT;
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
     let child = launch(worker, None)?;
     let reply = exchange(child, frame, values.len() * 4, cancel, deadline)?;
     let values = reply
@@ -200,7 +206,7 @@ pub fn check_module(
     if cancel.load(Ordering::Acquire) {
         return Err(Failure::Cancelled);
     }
-    let deadline = Instant::now() + WORKER_TIMEOUT;
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
     let child = launch(worker, Some(interface))?;
     exchange(child, module.to_vec(), 0, cancel, deadline).map(|_| ())
 }
@@ -227,6 +233,17 @@ fn launch(worker: &Path, check: Option<Interface>) -> io::Result<Child> {
     command.spawn()
 }
 
+fn check_deadline(launch: Instant, job: Option<Instant>, now: Instant) -> Result<(), Failure> {
+    match job {
+        Some(end) if now >= end => Err(Failure::Deadline),
+        None if now >= launch => Err(Failure::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "extension worker did not become ready",
+        ))),
+        _ => Ok(()),
+    }
+}
+
 // Take ownership before starting the writer. Even a child that dies before
 // reading the frame must be reaped and classified by its exit status.
 fn exchange(
@@ -234,27 +251,55 @@ fn exchange(
     frame: Vec<u8>,
     expected: usize,
     cancel: &AtomicBool,
-    deadline: Instant,
+    launch_deadline: Instant,
 ) -> Result<Vec<u8>, Failure> {
+    let mut output = child.stdout.take().expect("piped stdout");
     let mut input = child.stdin.take().expect("piped stdin");
     // A worker stuck before reading stdin must still be killable. The response
     // fits in a pipe. Only this trusted worker can write it, never guest code.
-    thread::scope(|scope| {
-        let send = thread::Builder::new()
-            .name("extension-input".into())
-            .spawn_scoped(scope, move || -> io::Result<()> { input.write_all(&frame) });
+    let job = OnceLock::new();
+    let output = thread::scope(|scope| {
+        let job = &job;
+        let send = thread::Builder::new().name("extension-input".into()).spawn_scoped(
+            scope,
+            move || -> Result<_, Failure> {
+                // Only the trusted interpreter emits this marker, after its
+                // process policy is in force. Withhold all inputs until then.
+                let mut ready = [0; MAGIC.len()];
+                output.read_exact(&mut ready)?;
+                if &ready != MAGIC {
+                    return Err(Failure::Io(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected extension worker protocol",
+                    )));
+                }
+                let now = Instant::now();
+                check_deadline(launch_deadline, None, now)?;
+                if cancel.load(Ordering::Acquire) {
+                    return Err(Failure::Cancelled);
+                }
+                job.set(now + WORKER_TIMEOUT).expect("single input writer");
+                input.write_all(&frame)?;
+                Ok(output)
+            },
+        );
         let wait = || -> Result<(), Failure> {
             loop {
                 if cancel.load(Ordering::Acquire) {
                     return Err(Failure::Cancelled);
                 }
-                if Instant::now() >= deadline {
-                    return Err(Failure::Deadline);
-                }
+                let now = Instant::now();
+                check_deadline(launch_deadline, job.get().copied(), now)?;
                 if let Some(status) = child.try_wait()? {
                     return if status.success() {
                         Ok(())
                     } else if status.code() == Some(i32::from(EXIT_REJECTED)) {
+                        if job.get().is_none() {
+                            return Err(Failure::Io(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "worker rejected the launch protocol",
+                            )));
+                        }
                         Err(Failure::Rejected)
                     } else if status.code() == Some(i32::from(EXIT_UNAVAILABLE)) {
                         Err(Failure::Io(io::Error::new(
@@ -271,8 +316,7 @@ fn exchange(
         let result = send.map_err(Failure::Io).and_then(|writer| {
             let mut wait = wait;
             wait()?;
-            writer.join().map_err(|_| Failure::BadReply)??;
-            Ok(())
+            writer.join().map_err(|_| Failure::BadReply)?
         });
         if result.is_err() {
             let _ = child.kill();
@@ -281,12 +325,7 @@ fn exchange(
         result
     })?;
     let mut reply = Vec::new();
-    child
-        .stdout
-        .take()
-        .expect("piped stdout")
-        .take((expected + 1) as u64)
-        .read_to_end(&mut reply)?;
+    output.take((expected + 1) as u64).read_to_end(&mut reply)?;
     (reply.len() == expected).then_some(reply).ok_or(Failure::BadReply)
 }
 
@@ -306,7 +345,7 @@ fn worker_termination_is_distinct_from_guest_rejection() {
             vec![0; MAX_MODULE],
             4,
             &stop,
-            Instant::now() + Duration::from_secs(3)
+            Instant::now() + STARTUP_TIMEOUT
         ),
         Err(Failure::Exited)
     ));
@@ -338,7 +377,52 @@ fn policy_failure_before_stdin_is_a_host_error() {
         vec![0; MAX_MODULE],
         4,
         &AtomicBool::new(false),
-        Instant::now() + WORKER_TIMEOUT,
+        Instant::now() + STARTUP_TIMEOUT,
     );
     assert!(matches!(result, Err(Failure::Io(e)) if e.kind() == io::ErrorKind::Unsupported));
+}
+
+#[test]
+fn worker_launch_deadline_is_not_a_guest_execution_failure() {
+    let launch = Instant::now() + STARTUP_TIMEOUT;
+    assert!(matches!(check_deadline(launch,None,launch),
+        Err(Failure::Io(e)) if e.kind() == io::ErrorKind::TimedOut));
+    let ready = launch - WORKER_TIMEOUT / 2;
+    let job = ready + WORKER_TIMEOUT;
+    assert!(check_deadline(launch, Some(job), launch).is_ok());
+    assert!(matches!(
+        check_deadline(launch, Some(job), job),
+        Err(Failure::Deadline)
+    ));
+}
+
+#[test]
+fn worker_wrong_handshake_receives_no_payload() {
+    const CHILD: &str = "MONDRIAN_TEST_WRONG_HANDSHAKE";
+    if std::env::var_os(CHILD).is_some() {
+        let _ = std::io::stdout().write_all(b"NOPE");
+        let _ = std::io::stdout().flush();
+        let mut data = [0u8; 1];
+        std::process::exit(if matches!(std::io::stdin().read(&mut data), Ok(0)) {
+            0
+        } else {
+            1
+        });
+    }
+    let name = thread::current().name().unwrap().to_owned();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &name])
+        .env(CHILD, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let result = exchange(
+        child,
+        vec![1; MAX_MODULE],
+        0,
+        &AtomicBool::new(false),
+        Instant::now() + STARTUP_TIMEOUT,
+    );
+    assert!(matches!(result, Err(Failure::Io(e)) if e.kind()==io::ErrorKind::InvalidData));
 }

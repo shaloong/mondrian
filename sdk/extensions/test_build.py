@@ -95,14 +95,14 @@ class PackageBuild(unittest.TestCase):
         module = bytes(package["commands"][0]["steps"][0]["wasm"]["module"])
         rows = 32
         scales = [(i + 1) / rows for i in range(rows)]
-        header = b"MXW3" + bytes([1, rows, 2, 16])
+        header = b"MXW4" + bytes([1, rows, 2, 16])
         values = b"".join(struct.pack("<8f", 0, 0, scale, 1, 0, 0, 0, 0) for scale in scales)
         worker = self.editor.with_name("mondrian-extension-worker" + self.editor.suffix)
         result = subprocess.run([worker], input=header + values + module, capture_output=True,
                                 timeout=10, check=True, env=self.environment)
         expected = b"".join(struct.pack("<8f", 0, 0, 0, 0, 0, 0, 0, scale)
                             for scale in reversed(scales))
-        self.assertEqual(result.stdout, expected)
+        self.assertEqual(result.stdout, b"MXW4" + expected)
 
 
     def test_exact_times_are_read_only_and_fit_a_full_batch(self):
@@ -140,18 +140,18 @@ class PackageBuild(unittest.TestCase):
                 start = base if i == ref else base + 1
                 rest = (start + 1, 1, 1, 1) if mask == 224 else (0, 0, 0, 0)
                 times.extend(struct.pack("<6q", start, 1, *rest))
-            frame = b"MXW3" + bytes([1, rows, mask | 2, 2]) + visual
+            frame = b"MXW4" + bytes([1, rows, mask | 2, 2]) + visual
             reply = subprocess.run([worker], input=frame + times + code, capture_output=True,
                                    timeout=10, check=True, env=self.environment)
             expected = struct.pack("<8f", 0, 0, scales[ref], 1, 0, 0, 0, 0)
-            self.assertEqual(reply.stdout, expected * rows)
+            self.assertEqual(reply.stdout, b"MXW4" + expected * rows)
             # No zero denominator on a declared time, no hidden fields.
             for offset in ([8, 16] if mask == 32 else [8]):
                 broken = times.copy()
                 struct.pack_into("<q", broken, offset, 0 if offset == 8 else 1)
                 rejected = subprocess.run([worker], input=frame + broken + code, capture_output=True,
                                           timeout=10, env=self.environment)
-                self.assertEqual((rejected.returncode, rejected.stdout), (65, b""))
+                self.assertEqual((rejected.returncode, rejected.stdout), (65, b"MXW4"))
 
 
 if __name__ == "__main__":
