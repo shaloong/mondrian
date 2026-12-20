@@ -286,6 +286,9 @@ impl Plan {
 }
 
 pub(super) fn target(snapshot: &Snapshot, key: &str, state: &AppState) -> Option<ClipTarget> {
+    if !snapshot.applies_to(state) {
+        return None;
+    }
     snapshot.plans.get(key)?.target(state)
 }
 
@@ -383,8 +386,9 @@ impl Plan {
 }
 
 pub(super) fn available(snapshot: &Snapshot, key: &str, state: &AppState) -> bool {
-    snapshot
-        .plans
-        .get(key)
-        .is_some_and(|plan| plan.applicable(state) && plan.actions(state).all(|a| a.is_some()))
+    snapshot.applies_to(state)
+        && snapshot
+            .plans
+            .get(key)
+            .is_some_and(|plan| plan.applicable(state) && plan.actions(state).all(|a| a.is_some()))
 }

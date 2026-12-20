@@ -497,6 +497,16 @@ pub(in crate::app_ui::extensions) fn temporary_selection(path: &Path, allow: boo
     send_access(&mut manager, Intent::Confirm);
 }
 
+pub(in crate::app_ui::extensions) fn project_selection(
+    path: &Path,
+    session: super::super::AuthoringSessionId,
+) {
+    let mut manager =
+        Manager::in_session(path.to_owned(), AppUiLocale::EnUs, Some(session)).unwrap();
+    stage_access(&mut manager, Temporary::Project(Permission::Selection));
+    send_access(&mut manager, Intent::Confirm);
+}
+
 fn web_manager(path: &Path) -> Manager {
     let mut p: serde_json::Value = serde_json::from_str(include_str!(
         "../../../../../docs/extensions/examples/web-shots.json"
@@ -615,5 +625,65 @@ fn temporary_review_cannot_outlive_a_fault_or_race_a_saved_change() {
     assert!(m.diagnostic.contains("inventory changed"));
     assert!(!current().unwrap().inventory.has_temporary());
     assert!(!storage::load(&path).unwrap().find(WEB_ID).unwrap().enabled);
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+fn open_project_access_expires_before_a_new_session_can_use_it() {
+    use super::super::{current, end_expired_access, AppState, Invocation, ACTIVE};
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let mut m = web_manager(&path);
+    let original = std::fs::read(&path).unwrap();
+    send_access(&mut m, Intent::Permissions(WEB_ID.into()));
+    let grant = Temporary::Project(Permission::Selection);
+    assert!(m.review_temporary(WEB_ID.into(), grant).is_err());
+
+    let sequence = mondrian_timeline::Sequence::new("same sequence");
+    let open = || {
+        let mut state = AppState::new();
+        state.test_set_sequence(Some(sequence.clone()));
+        state
+    };
+    let state = open();
+    let reopened = open();
+    let session = state.authoring_session_id().expect("editing session");
+    assert_ne!(Some(session), reopened.authoring_session_id());
+    let manager = || Manager::in_session(path.clone(), AppUiLocale::ZhCn, Some(session)).unwrap();
+    let mut m = manager();
+    stage_access(&mut m, Temporary::Grant(Permission::Metadata));
+    send_access(&mut m, Intent::Confirm);
+    stage_access(&mut m, grant);
+    send_access(&mut m, Intent::Confirm);
+    let m = manager();
+    assert!(m.applies_to(&state));
+    assert!(!m.applies_to(&reopened));
+    let snapshot = current().unwrap();
+    let key = "studio.web-shots#apply";
+    let request = |app: &AppState| -> Invocation {
+        let Action::Custom { payload, .. } = snapshot.action(app, key.into(), None) else {
+            panic!()
+        };
+        serde_json::from_value(payload).unwrap()
+    };
+    assert!(snapshot.plans.contains_key(key));
+    let owner = snapshot.active_package(WEB_ID).unwrap();
+    assert!(owner.may_read_selection(&state));
+    assert!(!owner.may_read_selection(&reopened));
+    assert!(!end_expired_access(&state));
+    let pending = request(&state);
+    assert!(pending.check(&state, None).is_ok());
+    // A newly bound shortcut in the gap before UI refresh is also denied.
+    assert!(request(&reopened).check(&reopened, None).is_err());
+    assert!(end_expired_access(&reopened));
+    assert!(!end_expired_access(&reopened));
+    assert!(pending.check(&state, None).is_err());
+    let active = current().unwrap();
+    assert!(!active.plans.contains_key(key));
+    let item = active.active_package(WEB_ID).unwrap();
+    assert!(!item.has(Permission::Selection));
+    assert!(item.temporary(Permission::Metadata));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
     ACTIVE.with(|slot| slot.take());
 }

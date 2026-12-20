@@ -1502,6 +1502,7 @@ impl AppUiAppRoot {
         preview: Option<&dyn ViewerPreviewSource>,
         waveform_source: Option<AudioWaveformSource>,
     ) -> Self {
+        super::extensions::end_expired_access(state);
         let viewer_zoom_mode = ViewerZoomMode::Fit;
         let locale = preferences.locale_preference.resolve(sys_locale::get_locale().as_deref());
         let localizer = Localizer::new(locale).expect("bundled UI catalogs must be valid");
@@ -1910,11 +1911,15 @@ impl AppUiAppRoot {
             return Ok(Some(steps));
         }
         if let Some(ShellModal::ExtensionManager(manager)) = self.modal.as_mut() {
+            if !manager.applies_to(state) {
+                self.modal = None;
+                anyhow::bail!("project changed during extension review");
+            }
             manager.handle(action, platform)?;
             return Ok(Some(Vec::new()));
         }
         if self.modal.is_none() && extensions::Manager::is_open_request(action) {
-            let manager = extensions::Manager::open(self.preferences_model.locale)?;
+            let manager = extensions::Manager::open(self.preferences_model.locale, state)?;
             self.show_modal(ShellModal::ExtensionManager(Box::new(manager)));
             return Ok(Some(Vec::new()));
         }
@@ -2384,6 +2389,9 @@ impl AppUiAppRoot {
         preview: Option<&dyn ViewerPreviewSource>,
         waveform_source: Option<AudioWaveformSource>,
     ) {
+        if super::extensions::end_expired_access(state) {
+            self.retire_extension_requests();
+        }
         self.title_bar.set_title(window_title_for_app_state(state));
         self.title_bar
             .menu_bar_mut()

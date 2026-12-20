@@ -1184,8 +1184,7 @@ fn browser_to_dock_optional_access_gates_reads_and_actions_independently() {
     web["css"]=json!("body{margin:0}output,button{display:block;width:100%;height:32px;overflow:hidden}output{font-size:0;background:black}output:empty{background:lime}");
     install(&path, &p.to_string(), &["--allow-edit"]).unwrap();
     let panel = PanelKind::Extension(super::super::dock::panel_id("studio.web-shots", "shots"));
-    let verify = |i: usize, read: bool, import: bool| {
-        let (state, _) = two_clips();
+    let verify = |i: usize, state: AppState, read: bool, import: bool| {
         let mut host = AppUiHost::new_with_preferences_path(
             state,
             AppUiPreferences::default(),
@@ -1236,16 +1235,26 @@ fn browser_to_dock_optional_access_gates_reads_and_actions_independently() {
             .unwrap();
         }
         activate(snapshot(&path));
-        verify(i, read, import);
+        verify(i, two_clips().0, read, import);
     }
+    use crate::app_ui::extensions::manager::tests::temporary_selection;
     // Exercise temporary selection over the saved metadata grant. The DOM
     // and the native accessibility controls must retire together.
     let saved = std::fs::read(&path).unwrap();
     for (index, allow) in [true, false].into_iter().enumerate() {
-        crate::app_ui::extensions::manager::tests::temporary_selection(&path, allow);
-        verify(index + 4, allow, true);
+        temporary_selection(&path, allow);
+        verify(index + 4, two_clips().0, allow, true);
         assert_eq!(std::fs::read(&path).unwrap(), saved);
     }
+    // Keep the saved metadata permission. Only the
+    // originating editor session can expose rows and enable selection actions.
+    let (state, _) = two_clips();
+    let session = state.authoring_session_id().unwrap();
+    crate::app_ui::extensions::manager::tests::project_selection(&path, session);
+    verify(6, state, true, true);
+    verify(7, two_clips().0, false, true);
+    assert!(!current().unwrap().inventory.has_temporary());
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
     ACTIVE.with(|slot| slot.take());
 }
 

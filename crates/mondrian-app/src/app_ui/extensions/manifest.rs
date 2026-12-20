@@ -209,7 +209,7 @@ pub(super) struct Installed {
     // The active projection alone can carry temporary access. Neither a
     // manifest nor a saved inventory can declare or restore these decisions.
     #[serde(skip)]
-    temporary: BTreeSet<Permission>,
+    temporary: BTreeMap<Permission, Option<super::AuthoringSessionId>>,
     pub allow_edit: bool,
     #[serde(default)]
     pub allow_selection: bool,
@@ -267,7 +267,18 @@ impl Permission {
 
 impl Installed {
     pub fn has(&self, permission: Permission) -> bool {
-        self.temporary.contains(&permission) || self.saved(permission)
+        self.temporary.contains_key(&permission) || self.saved(permission)
+    }
+
+    // Panels can read selection without invoking a command. Check the
+    // owning permission itself, including during a project transition.
+    pub fn may_read_selection(&self, state: &super::AppState) -> bool {
+        !state.project_lifecycle_blocks_actions()
+            && match self.temporary.get(&Permission::Selection) {
+                Some(Some(id)) => Some(*id) == state.authoring_session_id(),
+                Some(None) => true,
+                None => self.saved(Permission::Selection),
+            }
     }
 
     pub fn has_temporary(&self) -> bool {
@@ -275,7 +286,7 @@ impl Installed {
     }
 
     pub fn temporary(&self, permission: Permission) -> bool {
-        self.temporary.contains(&permission)
+        self.temporary.contains_key(&permission)
     }
 
     fn saved(&self, permission: Permission) -> bool {
@@ -310,7 +321,7 @@ impl Installed {
         let mut item = Self {
             package,
             previous: None,
-            temporary: BTreeSet::new(),
+            temporary: BTreeMap::new(),
             enabled,
             allow_selection: false,
             allow_language: false,
@@ -331,21 +342,29 @@ impl Installed {
         Ok(())
     }
 
-    pub fn grant_temporary(&mut self, permission: Permission) -> Result<()> {
+    pub fn project_access(&self, permission: Permission) -> bool {
+        self.temporary.get(&permission).is_some_and(Option::is_some)
+    }
+
+    pub fn grant_temporary(
+        &mut self,
+        permission: Permission,
+        project: Option<super::AuthoringSessionId>,
+    ) -> Result<()> {
         // Active UI language bundles remain pinned across activations.
         ensure!(
             self.enabled && permission != Permission::Language,
             "temporary access unavailable"
         );
         self.check_optional(permission)?;
-        self.temporary.insert(permission);
+        self.temporary.insert(permission, project);
         Ok(())
     }
 
     pub fn revoke_temporary(&mut self, permission: Option<Permission>) -> Result<()> {
         if let Some(p) = permission {
             ensure!(
-                self.temporary.remove(&p),
+                self.temporary.remove(&p).is_some(),
                 "temporary permission not granted"
             );
         } else {
@@ -541,6 +560,21 @@ impl Package {
 pub(super) type Labels = BTreeMap<String, BTreeMap<String, String>>;
 
 impl Inventory {
+    // None inside the map means the user selected the wider load lifetime.
+    // Compile one scope guard per activation, never scan packages per frame.
+    pub fn project_scope(&self) -> Result<Option<super::AuthoringSessionId>> {
+        let mut ids = self.packages.iter().flat_map(|i| i.temporary.values().flatten().copied());
+        let scope = ids.next();
+        ensure!(ids.all(|id| Some(id) == scope), "mixed project grants");
+        Ok(scope)
+    }
+
+    pub fn end_project_access(&mut self) {
+        for item in &mut self.packages {
+            item.temporary.retain(|_, project| project.is_none());
+        }
+    }
+
     pub fn disabled_since<'a>(
         &'a self,
         previous: &'a Inventory,

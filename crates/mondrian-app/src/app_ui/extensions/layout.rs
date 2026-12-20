@@ -2,7 +2,7 @@
 //! names, never invocation payloads, parameter addresses or project state.
 use super::{
     dock::{self, Row},
-    manifest::{Package, Permission, Window},
+    manifest::{Package, Window},
     query::{self, Query},
     AppState, Localizer, Snapshot,
 };
@@ -93,7 +93,7 @@ pub(super) fn project(
     let Some(layout) = &w.layout else {
         return Content::Column(w.buttons.iter().map(|id| Content::Button(button(id))).collect());
     };
-    let rows = (snapshot.active_package(&p.id).is_some_and(|i| i.has(Permission::Selection))
+    let rows = (snapshot.active_package(&p.id).is_some_and(|i| i.may_read_selection(state))
         && layout.reads_selection())
     .then(|| query::rows(state, 1))
     .flatten();

@@ -57,6 +57,7 @@ const LABEL_PREFIX: &str = "extension:";
 type Builtins = BTreeMap<&'static str, AppUiCommandDescriptor>;
 
 struct Snapshot {
+    project_scope: Option<AuthoringSessionId>,
     token: Uuid,
     source: storage::Source,
     inventory: Inventory,
@@ -68,6 +69,10 @@ struct Snapshot {
 }
 
 impl Snapshot {
+    fn applies_to(&self, state: &AppState) -> bool {
+        self.project_scope.is_none() || self.project_scope == state.authoring_session_id()
+    }
+
     fn compile(inventory: Inventory) -> Result<Self> {
         let builtins = default_commands().into_iter().map(|c| (c.id, c)).collect();
         let bundled = clip_actions::bundled()?;
@@ -93,6 +98,7 @@ impl Snapshot {
         }
         Ok(Self {
             token: Uuid::new_v4(),
+            project_scope: inventory.project_scope()?,
             source: storage::Source::Missing,
             inventory,
             faults: BTreeMap::new(),
@@ -129,6 +135,30 @@ struct Active {
     languages: Arc<language::Catalogs>,
 }
 thread_local! { static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) }; }
+
+// Rebuild only at the session boundary. An invocation can reach admission
+// before the next projection, so also check the scope at point of use.
+pub(super) fn end_expired_access(state: &AppState) -> bool {
+    let Some(active) = current().filter(|s| !s.applies_to(state)) else {
+        return false;
+    };
+    let mut inventory = active.inventory.clone();
+    inventory.end_project_access();
+    match active.reproject(inventory) {
+        Ok(next) => {
+            activate(next);
+        }
+        Err(error) => {
+            tracing::error!(%error, "could not retire project access, suspending extensions");
+            let mut bundled = Snapshot::compile(Inventory::default())
+                .expect("built-in extension inventory must be valid");
+            bundled.source = active.source;
+            bundled.faults = active.faults.clone();
+            activate(bundled);
+        }
+    }
+    true
+}
 
 fn current() -> Option<Rc<Snapshot>> {
     ACTIVE.with_borrow(|slot| slot.as_ref().map(|a| a.snapshot.clone()))
@@ -424,6 +454,7 @@ impl Invocation {
     // full validation at every handoff, never a snapshot cached by the job.
     fn same_context(&self, state: &AppState, snapshot: &Snapshot) -> bool {
         !state.project_lifecycle_blocks_actions()
+            && snapshot.applies_to(state)
             && self.token == snapshot.token
             && self.session == state.authoring_session_id()
             && self.sequence == state.active_sequence_id()

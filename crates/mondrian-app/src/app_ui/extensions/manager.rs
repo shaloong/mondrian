@@ -84,6 +84,7 @@ impl Page {
 pub struct Manager {
     pub(in crate::app_ui) view: super::review::ReviewSurface,
     labels: Localizer,
+    session: Option<super::AuthoringSessionId>,
     token: Uuid,
     path: PathBuf,
     inventory: Rc<Snapshot>,
@@ -97,10 +98,18 @@ impl Manager {
     pub(in crate::app_ui) fn is_open_request(action: &Action) -> bool {
         matches!(action,Action::Custom{namespace,name,payload} if namespace==NAMESPACE && name=="manager" && payload.is_null())
     }
-    pub(in crate::app_ui) fn open(locale: AppUiLocale) -> Result<Self> {
-        Self::from_path(storage::path()?, locale)
+    pub(in crate::app_ui) fn open(locale: AppUiLocale, state: &super::AppState) -> Result<Self> {
+        Self::in_session(storage::path()?, locale, state.authoring_session_id())
     }
+    #[cfg(test)]
     fn from_path(path: PathBuf, locale: AppUiLocale) -> Result<Self> {
+        Self::in_session(path, locale, None)
+    }
+    fn in_session(
+        path: PathBuf,
+        locale: AppUiLocale,
+        session: Option<super::AuthoringSessionId>,
+    ) -> Result<Self> {
         let (inventory, recovery) = read_inventory(&path)?;
         // Reopening an unchanged manager is not a reload. Keep the runtime
         // grants and faults, but never use them as the base for a saved change.
@@ -114,6 +123,7 @@ impl Manager {
         let restart = activation == LanguageUpdate::RestartRequired;
         let mut manager = Self {
             view: super::review::ReviewSurface::new(),
+            session,
             labels: super::review::labels(locale)?,
             token: Uuid::new_v4(),
             path,
@@ -273,6 +283,10 @@ impl Manager {
             _ => anyhow::bail!("request not available on this page"),
         }
         Ok(())
+    }
+
+    pub(in crate::app_ui) fn applies_to(&self, state: &super::AppState) -> bool {
+        self.session == state.authoring_session_id()
     }
 
     pub(in crate::app_ui) fn handle(

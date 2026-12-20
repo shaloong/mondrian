@@ -5,6 +5,7 @@ use super::*;
 #[derive(Serialize, Deserialize, Clone, Copy)]
 pub(super) enum Temporary {
     Grant(Permission),
+    Project(Permission),
     Revoke(Option<Permission>),
 }
 
@@ -20,14 +21,17 @@ impl Manager {
             .find(|i| i.package.id == id && i.enabled)
             .context("inactive extension")?;
         match change {
-            Temporary::Grant(p) => item.grant_temporary(p)?,
+            Temporary::Grant(p) => item.grant_temporary(p, None)?,
+            Temporary::Project(p) => {
+                item.grant_temporary(p, Some(self.session.context("no active project")?))?
+            }
             Temporary::Revoke(p) => item.revoke_temporary(p)?,
         }
         self.stage(
             id,
             active.reproject(inventory)?,
             ReviewKind::Temporary(change, active.token),
-            matches!(change, Temporary::Grant(_)),
+            !matches!(change, Temporary::Revoke(_)),
         )
     }
 
@@ -62,12 +66,22 @@ impl Manager {
                     && p != Permission::Language
                 {
                     if owner.temporary(p) {
-                        items.push(label("extension-temporary-active"));
+                        items.push(label(if owner.project_access(p) {
+                            "extension-project-access-active"
+                        } else {
+                            "extension-temporary-active"
+                        }));
                         items.push(button(
                             "extension-revoke",
                             Intent::Temporary(Temporary::Revoke(Some(p))),
                         ));
                     } else {
+                        if self.session.is_some() {
+                            items.push(button(
+                                "extension-project-access",
+                                Intent::Temporary(Temporary::Project(p)),
+                            ));
+                        }
                         items.push(button(
                             "extension-temporary",
                             Intent::Temporary(Temporary::Grant(p)),
@@ -104,8 +118,11 @@ impl Manager {
             return;
         };
         match review.kind {
-            ReviewKind::Grant(p) | ReviewKind::Temporary(Temporary::Grant(p), _) => {
-                items.push(label(text(if temporary {
+            ReviewKind::Grant(p)
+            | ReviewKind::Temporary(Temporary::Grant(p) | Temporary::Project(p), _) => {
+                items.push(label(text(if item.project_access(p) {
+                    "extension-project-access-confirm"
+                } else if temporary {
                     "extension-temporary-confirm"
                 } else {
                     "extension-grant-confirm"
