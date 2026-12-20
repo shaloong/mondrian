@@ -105,12 +105,13 @@ fn language_packs_use_stable_preferences_and_scoped_translations() {
     install(&path, TOOLS, &[]).unwrap();
     assert!(install(&path, TRANSLATOR, &[]).is_err());
     install(&path, TRANSLATOR, &["--allow-language"]).unwrap();
-    activate(snapshot(&path)).unwrap();
+    assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
     let tag = Tag::try_from("fr-FR".to_owned()).unwrap();
     let preference = AppUiLocalePreference::Pack(tag);
     let locale = preference.resolve(None);
     assert_eq!(locale, AppUiLocale::Pack(tag));
     assert_eq!(AppUiLocalePreference::System.resolve(Some("fr_FR")), locale);
+    assert_eq!(review::labels(locale).unwrap().locale(), AppUiLocale::EnUs);
     let localizer = Localizer::new(locale).unwrap();
     assert_eq!(localizer.text("menu-file"), "Fichier");
     assert_eq!(
@@ -124,10 +125,15 @@ fn language_packs_use_stable_preferences_and_scoped_translations() {
     let conflict = TRANSLATOR.replace("studio.review-fr", "studio.other");
     assert!(install(&path, &conflict, &["--allow-language"]).is_err());
     storage::manage(&path, &["disable".into(), "studio.review-fr".into()]).unwrap();
-    activate(snapshot(&path)).unwrap();
+    assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
     assert_eq!(menu_label(locale, id).unwrap(), "Review tools");
     storage::manage(&path, &["disable".into(), "studio.language-fr".into()]).unwrap();
-    assert!(activate(snapshot(&path)).is_err());
+    // Pending language resources must not keep unrelated commands live.
+    storage::manage(&path, &["disable".into(), "studio.review-tools".into()]).unwrap();
+    let old = current().unwrap();
+    assert_eq!(activate(snapshot(&path)), LanguageUpdate::RestartRequired);
+    assert_ne!(current().unwrap().token, old.token);
+    assert!(menu_label(locale, id).is_none());
     assert_eq!(Localizer::new(locale).unwrap().text("menu-file"), "Fichier");
     ACTIVE.with(|slot| slot.take());
     let saved = serde_json::to_vec(&preference).unwrap();
@@ -141,7 +147,7 @@ fn stale_menu_and_dialog_tickets_fail_closed_and_seek_uses_the_sequence_grid() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("inventory");
     install(&path, TOOLS, &[]).unwrap();
-    activate(snapshot(&path)).unwrap();
+    assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
     let mut state = AppState::new();
     state.test_set_sequence(Some(mondrian_timeline::Sequence::new("review")));
     let action = |id: &str, ticket| {
@@ -167,7 +173,7 @@ fn stale_menu_and_dialog_tickets_fail_closed_and_seek_uses_the_sequence_grid() {
         state.active_sequence().unwrap().time_base()
     );
     assert_eq!(target.frame, state.current_frame() + 12);
-    activate(snapshot(&path)).unwrap();
+    assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
     assert!(resolve(&button, &state, locale, Some(window.ticket)).is_err());
     assert!(resolve(&open, &state, locale, None).is_err());
     let fresh = action("toolbox", None);
@@ -182,7 +188,7 @@ fn actual_menu_and_asset_context_dispatch_through_the_workbench() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("inventory");
     install(&path, TOOLS, &[]).unwrap();
-    activate(snapshot(&path)).unwrap();
+    assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
     let mut state = AppState::new();
     state.test_set_sequence(Some(mondrian_timeline::Sequence::new("Review")));
     let mut host = AppUiHost::new_with_preferences_path(
@@ -264,7 +270,7 @@ fn approved_edit_uses_the_existing_authoring_session_and_one_undo() {
     let path = dir.path().join("inventory");
     let package = json!({"api":1,"id":"studio.cut","revision":1,"commands":[{"id":"copy-shot","title":"Duplicate selected clip","steps":["panel.timeline","edit.duplicate"],"when":"selection","menus":["edit"]}]});
     install(&path, &package.to_string(), &["--allow-edit"]).unwrap();
-    activate(snapshot(&path)).unwrap();
+    assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
     let (state, selected) = selected_clip_state();
     let mut host = AppUiHost::new_with_preferences_path(
         state,
@@ -361,7 +367,7 @@ fn clip_recipe_binds_the_selection_and_commits_multiple_properties_once() {
         package["commands"][0]["steps"][1] = bad;
         assert!(install(&path, &package.to_string(), &["--allow-edit"]).is_err());
     }
-    activate(snapshot(&path)).unwrap();
+    assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
     let (mut state, selected) = selected_clip_state();
     let action = current().unwrap().action(&state, "studio.shot#look".into(), None);
     state.selection.selected_clips.clear();
@@ -409,7 +415,7 @@ fn docked_tool_follows_layout_reorder_reload_and_removal() {
     let path = dir.path().join("inventory");
     let source = include_str!("../../../../../docs/extensions/examples/shot-panel.json");
     install(&path, source, &["--allow-edit"]).unwrap();
-    activate(snapshot(&path)).unwrap();
+    assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
     let (state, _) = selected_clip_state();
     let panel = PanelKind::Extension(dock::panel_id("studio.shots", "shots"));
     let action = current().unwrap().action(&state, "studio.shots#shots".into(), None);
@@ -438,12 +444,12 @@ fn docked_tool_follows_layout_reorder_reload_and_removal() {
         "Shot tools"
     );
     storage::manage(&path, &["disable".into(), "studio.shots".into()]).unwrap();
-    activate(snapshot(&path)).unwrap();
+    assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
     assert!(resolve(&action, &host.app_state(), AppUiLocale::EnUs, None).is_err());
     let missing = DockViews::project(&host.app_state(), &localizer);
     assert_eq!(missing.title(id), localizer.text("extension-missing"));
     storage::manage(&path, &["enable".into(), "studio.shots".into()]).unwrap();
-    activate(snapshot(&path)).unwrap();
+    assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
     assert_eq!(
         DockViews::project(&host.app_state(), &localizer).title(id),
         "Shot tools"

@@ -1,11 +1,11 @@
 //! Modal-local review. Only the host can stage packages or approve a change.
 //! The filesystem and the native picker are touched only on explicit requests.
 use super::{
-    activate_shared,
+    activate,
     manifest::Installed,
-    plan,
+    plan, read_inventory,
     storage::{self, Change},
-    Action, AppUiLocale, Localizer, Snapshot, Uuid, NAMESPACE,
+    Action, AppUiLocale, LanguageUpdate, Localizer, Snapshot, Uuid, NAMESPACE,
 };
 use crate::app::ui_actions::app_shell_close_modal_action;
 use anyhow::{ensure, Context, Result};
@@ -26,6 +26,7 @@ enum Intent {
     Confirm,
     Cancel,
     Refresh,
+    Recover,
 }
 
 fn request(token: Uuid, intent: Intent) -> Action {
@@ -50,6 +51,7 @@ pub struct Manager {
     path: PathBuf,
     inventory: Rc<Snapshot>,
     pending: Option<Review>,
+    recovery: Option<storage::Recovery>,
     query: String,
     diagnostic: String,
     restart: bool,
@@ -63,15 +65,16 @@ impl Manager {
         Self::from_path(storage::path()?, locale)
     }
     fn from_path(path: PathBuf, locale: AppUiLocale) -> Result<Self> {
-        let inventory = Rc::new(Snapshot::compile(storage::load(&path)?)?);
-        let restart = activate_shared(inventory.clone()).is_err();
+        let (inventory, recovery) = read_inventory(&path)?;
+        let restart = activate(inventory.clone()) == LanguageUpdate::RestartRequired;
         let mut manager = Self {
             view: super::review::ReviewSurface::new(),
-            labels: Localizer::new(locale)?,
+            labels: super::review::labels(locale)?,
             token: Uuid::new_v4(),
             path,
             inventory,
             pending: None,
+            recovery,
             query: String::new(),
             diagnostic: String::new(),
             restart,
@@ -102,6 +105,10 @@ impl Manager {
             self.pending.is_none() || matches!(intent, Intent::Confirm | Intent::Cancel),
             "review in progress"
         );
+        ensure!(
+            self.recovery.is_none() || matches!(intent, Intent::Recover | Intent::Refresh),
+            "inventory needs recovery"
+        );
         match intent {
             Intent::Search(query) => self.query = query.trim().to_lowercase(),
             Intent::Pick => {
@@ -119,14 +126,19 @@ impl Manager {
             Intent::Remove(id) => self.review(Change::Remove(id))?,
             Intent::Cancel => self.pending = None,
             Intent::Refresh => {
-                self.inventory = Rc::new(Snapshot::compile(storage::load(&self.path)?)?);
-                self.restart = activate_shared(self.inventory.clone()).is_err();
+                (self.inventory, self.recovery) = read_inventory(&self.path)?;
+                self.restart = activate(self.inventory.clone()) == LanguageUpdate::RestartRequired;
+            }
+            Intent::Recover => {
+                self.recovery.as_ref().context("no damaged inventory")?.reset(&self.path)?;
+                // Inspection already activated the empty inventory.
+                self.recovery = None;
             }
             Intent::Confirm => {
                 let review = self.pending.take().context("no pending change")?;
                 storage::publish(&self.path, &self.inventory.inventory, &review.next)?;
                 self.inventory = Rc::new(review.next);
-                self.restart = activate_shared(self.inventory.clone()).is_err();
+                self.restart = activate(self.inventory.clone()) == LanguageUpdate::RestartRequired;
             }
         }
         Ok(())
@@ -171,7 +183,21 @@ impl Manager {
         }
         let mut items = Vec::new();
         let footer;
-        if let Some(review) = &self.pending {
+        if let Some(recovery) = &self.recovery {
+            items.push(label(text("extension-recovery")));
+            items.push(label(text("extension-backup")));
+            items.push(label(
+                recovery.backup().file_name().unwrap().to_string_lossy().into_owned(),
+            ));
+            footer = row(vec![
+                FlexChild::fixed(Box::new(
+                    Button::new(text("pending-close-cancel"))
+                        .on_click(app_shell_close_modal_action()),
+                )),
+                button("menu-reload-extensions", Intent::Refresh),
+                button("extension-reset", Intent::Recover),
+            ]);
+        } else if let Some(review) = &self.pending {
             let id = &review.id;
             items.push(label(id.clone()));
             if review.removing {
@@ -277,96 +303,5 @@ impl Manager {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use mondrian_platform::NoopPlatformService;
-    use mondrian_ui_core::{
-        types::{Point, Rect},
-        Widget,
-    };
-    #[test]
-    fn manager_commits_reviewed_bytes_and_refuses_stale_confirmation() {
-        let _guard = crate::app_ui::test_utils::theme_test_guard();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("inventory");
-        let input = dir.path().join("shot.json");
-        std::fs::write(
-            &input,
-            include_bytes!("../../../../../docs/extensions/examples/shot-panel.json"),
-        )
-        .unwrap();
-        let mut m = Manager::from_path(path.clone(), AppUiLocale::ZhCn).unwrap();
-        m.view.layout(Rect::new(0., 0., 1080., 720.));
-        m.pick(&input).unwrap();
-        assert!(!path.exists());
-        assert!(m.pending.as_ref().unwrap().next.inventory.packages[0].allow_edit);
-        let confirm = request(m.token, Intent::Confirm);
-        std::fs::write(&input, b"changed after review").unwrap();
-        m.handle(&confirm, &NoopPlatformService).unwrap();
-        assert!(m.diagnostic.is_empty());
-        assert!(m.handle(&confirm, &NoopPlatformService).is_err());
-        assert_eq!(
-            storage::load(&path).unwrap().packages[0].package.id,
-            "studio.shots"
-        );
-        m.handle(
-            &request(m.token, Intent::Search("SHOT".into())),
-            &NoopPlatformService,
-        )
-        .unwrap();
-        assert_eq!(m.query, "shot");
-        m.handle(
-            &request(m.token, Intent::Remove("studio.shots".into())),
-            &NoopPlatformService,
-        )
-        .unwrap();
-        storage::manage(&path, &["disable".into(), "studio.shots".into()]).unwrap();
-        m.handle(&request(m.token, Intent::Confirm), &NoopPlatformService).unwrap();
-        assert!(m.diagnostic.contains("inventory changed"));
-        assert!(!storage::load(&path).unwrap().packages[0].enabled);
-        m.handle(&request(m.token, Intent::Refresh), &NoopPlatformService).unwrap();
-        for intent in [
-            Intent::Enable("studio.shots".into(), true),
-            Intent::Cancel,
-            Intent::Remove("studio.shots".into()),
-            Intent::Confirm,
-        ] {
-            m.handle(&request(m.token, intent), &NoopPlatformService).unwrap();
-            assert!(m.diagnostic.is_empty());
-        }
-        assert!(storage::load(&path).unwrap().packages.is_empty());
-        super::super::ACTIVE.with(|slot| slot.take());
-    }
-
-    #[test]
-    fn list_never_pushes_footer_outside_dialog_including_review() {
-        let _guard = crate::app_ui::test_utils::theme_test_guard();
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("shot.json");
-        std::fs::write(
-            &input,
-            include_bytes!("../../../../../docs/extensions/examples/shot-panel.json"),
-        )
-        .unwrap();
-        let mut manager =
-            Manager::from_path(dir.path().join("inventory"), AppUiLocale::EnUs).unwrap();
-        for review in [false, true] {
-            if review {
-                manager.pick(&input).unwrap();
-                manager.rebuild();
-            }
-            for bounds in [
-                Rect::new(0., 0., 1600., 900.),
-                Rect::new(0., 0., 550., 340.),
-            ] {
-                manager.view.layout(bounds);
-                let content =
-                    manager.view.surface.content_rect(manager.view.surface.card_rect(bounds));
-                let bottom = Point::new(content.x + 5., content.y + content.height - 4.);
-                assert!(manager.view.footer.hit_test(bottom));
-                assert!(!manager.view.list.hit_test(bottom));
-            }
-        }
-        super::super::ACTIVE.with(|slot| slot.take());
-    }
-}
+#[path = "manager_tests.rs"]
+mod tests;

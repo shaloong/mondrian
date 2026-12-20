@@ -4,7 +4,7 @@ use super::{
     broker::{self, Setting},
     layout::field_label,
     review::ReviewSurface,
-    Action, AppState, AppUiLocale, Invocation, Localizer, Uuid, NAMESPACE,
+    Action, AppState, AppUiLocale, Invocation, Uuid, NAMESPACE,
 };
 use crate::app::ui_actions::app_shell_close_modal_action;
 use crate::app_ui::action_availability::app_state_action_enabled;
@@ -48,7 +48,7 @@ impl Preview {
         steps.push(request.finish(state, dialog, proposals)?);
         let ticket = Uuid::new_v4();
         call.dialog = Some(ticket);
-        let l = Localizer::new(locale)?;
+        let l = super::review::labels(locale)?;
         let label = |s| FlexChild::fixed(Box::new(Label::new(s)));
         let header = vec![label(l.text("extension-preview")), label(call.key.clone())];
         let mut items = Vec::new();

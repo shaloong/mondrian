@@ -1,6 +1,6 @@
 //! A modal owns admission, the window owns the running job. Only scalar inputs
 //! and immutable module bytes are sent to the background thread.
-use super::{broker, Action, AppState, AppUiLocale, Localizer, Preview, ReviewSurface, Uuid};
+use super::{broker, Action, AppState, AppUiLocale, Preview, ReviewSurface, Uuid};
 use crate::app::ui_actions::app_shell_close_modal_action;
 use anyhow::{ensure, Context, Result};
 use mondrian_extension_runtime::{evaluate, Failure};
@@ -37,8 +37,9 @@ impl Task {
 
     pub(in crate::app_ui) fn start(
         self: Box<Self>,
-        l: &Localizer,
+        locale: AppUiLocale,
     ) -> Result<(Job, Box<ReviewSurface>)> {
+        let l = super::review::labels(locale)?;
         let (width, values) = self.request.components()?;
         let mut worker = std::env::current_exe()?;
         worker.set_file_name(format!(

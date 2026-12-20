@@ -112,3 +112,15 @@ impl Widget for ReviewSurface {
         }
     }
 }
+
+// A package must not be able to relabel permission grants, cancel/confirm
+// actions, or the names of fields the user is authorizing.
+pub(super) fn labels(
+    locale: super::AppUiLocale,
+) -> Result<super::Localizer, crate::app_ui::localization::LocalizationError> {
+    use super::AppUiLocale;
+    super::Localizer::new(match locale {
+        AppUiLocale::Pack(_) => AppUiLocale::EnUs,
+        builtin => builtin,
+    })
+}

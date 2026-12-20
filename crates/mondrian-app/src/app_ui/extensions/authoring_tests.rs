@@ -53,7 +53,7 @@ fn broker_rejects_stale_and_out_of_scope_replies_before_mutation() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("inventory");
     install(&path, SOURCE, GRANTS).unwrap();
-    activate(snapshot(&path)).unwrap();
+    assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
     let (mut state, selected) = selected_clip_state();
     let revision = state.project_author_generation();
     let invocation = call(&state, "inset");
@@ -86,7 +86,7 @@ fn broker_rejects_stale_and_out_of_scope_replies_before_mutation() {
     let reply = begin(&state).evaluate().unwrap();
     let request = begin(&state);
     storage::manage(&path, &["disable".into(), "studio.transform".into()]).unwrap();
-    activate(snapshot(&path)).unwrap();
+    assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
     assert!(request.finish(&state, None, reply).is_err());
     assert_eq!(state.project_author_generation(), revision);
     ACTIVE.with(|slot| slot.take());
@@ -102,7 +102,7 @@ fn check_inset(wasm: bool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("inventory");
     install(&path, SOURCE, GRANTS).unwrap();
-    activate(snapshot(&path)).unwrap();
+    assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
     let (state, _) = selected_clip_state();
     let mut host = AppUiHost::new_with_preferences_path(
         state,
@@ -234,7 +234,7 @@ fn multi_roundtrip(worker: Option<&Path>) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("inventory");
     install(&path, SOURCE, GRANTS).unwrap();
-    activate(snapshot(&path)).unwrap();
+    assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
     let (mut state, targets) = two_clips();
     let snap = current().unwrap();
     let action = snap.action(&state, "studio.transform#smaller".into(), None);
@@ -338,7 +338,7 @@ fn preview_is_host_owned_cancelable_and_confirms_one_atomic_edit() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("inventory");
     install(&path, SOURCE, GRANTS).unwrap();
-    activate(snapshot(&path)).unwrap();
+    assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
     let (mut state, targets) = two_clips();
     let revision = state.project_author_generation();
     let snap = current().unwrap();
@@ -362,7 +362,7 @@ fn preview_is_host_owned_cancelable_and_confirms_one_atomic_edit() {
     state.selection.selected_clips.reverse();
     assert!(dialog.confirm(&apply, &state).is_err());
     state.selection.selected_clips = targets.to_vec();
-    activate(snapshot(&path)).unwrap();
+    assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
     assert!(dialog.confirm(&apply, &state).is_err());
     assert_eq!(state.project_author_generation(), revision);
     let action = current().unwrap().action(&state, "studio.transform#review".into(), None);
@@ -420,7 +420,7 @@ fn preview_is_inherited_by_callers_and_requires_an_edit() {
         "id":"check","title":"Check","steps":["panel.timeline",{"command":"review"}]
     });
     install(&path, &p.to_string(), GRANTS).unwrap();
-    activate(snapshot(&path)).unwrap();
+    assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
     let (state, _) = selected_clip_state();
     let action = current().unwrap().action(&state, "studio.transform#check".into(), None);
     assert!(matches!(
@@ -474,7 +474,7 @@ fn package_computes_off_thread_then_requires_host_review() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("inventory");
     install(&path, MODULE, COMPUTE_GRANTS).unwrap();
-    activate(snapshot(&path)).unwrap();
+    assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
     let (state, targets) = two_clips();
     let mut host = AppUiHost::new_with_preferences_path(
         state,
@@ -520,7 +520,7 @@ fn package_computes_off_thread_then_requires_host_review() {
     assert!(host.root().extension_preview_action().is_none());
     assert_eq!(read(&host), before);
     start(&mut host);
-    activate(snapshot(&path)).unwrap();
+    assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
     poll(&mut host);
     assert!(host.root().extension_preview_action().is_none());
     assert_eq!(read(&host), before);

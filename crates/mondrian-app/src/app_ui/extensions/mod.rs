@@ -48,7 +48,7 @@ struct Snapshot {
     inventory: Inventory,
     labels: Labels,
     plans: Plans,
-    catalogs: language::Catalogs,
+    catalogs: Rc<language::Catalogs>,
 }
 
 impl Snapshot {
@@ -78,7 +78,7 @@ impl Snapshot {
             token: Uuid::new_v4(),
             inventory,
             labels,
-            catalogs,
+            catalogs: Rc::new(catalogs),
             plans,
         })
     }
@@ -92,35 +92,66 @@ impl Snapshot {
     }
 }
 
-// The native event loop owns one immutable catalog across its views. Formatting
-// and drawing take no locks and never touch storage. Workers receive no registry.
-thread_local! { static ACTIVE: RefCell<Option<Rc<Snapshot>>> = const { RefCell::new(None) }; }
+// Widgets retain their Fluent bundles for the UI lifetime. Pin just the
+// language resources, never an old set of commands or grants.
+struct Active {
+    snapshot: Rc<Snapshot>,
+    languages: Rc<language::Catalogs>,
+}
+thread_local! { static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) }; }
 
 fn current() -> Option<Rc<Snapshot>> {
-    ACTIVE.with(|slot| slot.borrow().clone())
+    ACTIVE.with_borrow(|slot| slot.as_ref().map(|a| a.snapshot.clone()))
 }
 
-fn activate(next: Snapshot) -> Result<()> {
-    activate_shared(Rc::new(next))
+#[derive(PartialEq, Eq, Debug)]
+enum LanguageUpdate {
+    Current,
+    RestartRequired,
 }
-fn activate_shared(next: Rc<Snapshot>) -> Result<()> {
-    if let Some(old) = current() {
-        // Existing widgets retain Fluent bundles. Never mix language generations.
-        ensure!(
-            old.catalogs.len() == next.catalogs.len()
-                && old.catalogs.iter().all(|(tag, a)| next
-                    .catalogs
-                    .get(tag)
-                    .is_some_and(|b| a.source == b.source && a.name == b.name)),
-            "UI language resources changed. Restart Mondrian to apply the new inventory"
-        );
+
+fn activate(snapshot: impl Into<Rc<Snapshot>>) -> LanguageUpdate {
+    let snapshot = snapshot.into();
+    let languages = ACTIVE
+        .with_borrow(|slot| slot.as_ref().map(|a| a.languages.clone()))
+        .unwrap_or_else(|| snapshot.catalogs.clone());
+    let same = languages.len() == snapshot.catalogs.len()
+        && languages.iter().all(|(tag, a)| {
+            snapshot
+                .catalogs
+                .get(tag)
+                .is_some_and(|b| a.source == b.source && a.name == b.name)
+        });
+    ACTIVE.with(|slot| slot.replace(Some(Active { snapshot, languages })));
+    if same {
+        LanguageUpdate::Current
+    } else {
+        LanguageUpdate::RestartRequired
     }
-    ACTIVE.with(|slot| slot.replace(Some(next)));
-    Ok(())
+}
+
+fn read_inventory(path: &std::path::Path) -> Result<(Rc<Snapshot>, Option<storage::Recovery>)> {
+    match storage::inspect(path) {
+        Ok((snapshot, recovery)) => Ok((Rc::new(snapshot), recovery)),
+        Err(e) => {
+            // Invalidating outstanding requests also applies to unreadable files.
+            let _ = activate(Rc::new(Snapshot::compile(Inventory::default())?));
+            Err(e)
+        }
+    }
 }
 
 pub(super) fn reload() -> Result<()> {
-    activate(Snapshot::compile(storage::load(&storage::path()?)?)?)
+    let (next, recovery) = read_inventory(&storage::path()?)?;
+    let activation = activate(next);
+    if let Some(issue) = recovery {
+        return Err(issue.reason.context("invalid inventory; open Manage Extensions to recover"));
+    }
+    ensure!(
+        activation == LanguageUpdate::Current,
+        "commands updated; restart Mondrian to apply UI language changes"
+    );
+    Ok(())
 }
 
 /// Manage one local workbench inventory without starting a window or plugin worker.
@@ -129,13 +160,15 @@ pub fn manage(args: &[OsString]) -> Result<String> {
 }
 
 pub(super) fn languages() -> Vec<(Tag, String)> {
-    current()
-        .map(|s| s.catalogs.iter().map(|(tag, c)| (*tag, c.name.clone())).collect())
-        .unwrap_or_default()
+    ACTIVE.with_borrow(|slot| {
+        slot.as_ref()
+            .map(|s| s.languages.iter().map(|(tag, c)| (*tag, c.name.clone())).collect())
+            .unwrap_or_default()
+    })
 }
 
 pub(super) fn resource(tag: Tag) -> Option<Arc<FluentResource>> {
-    current()?.catalogs.get(&tag).map(|c| c.resource.clone())
+    ACTIVE.with_borrow(|slot| Some(slot.as_ref()?.languages.get(&tag)?.resource.clone()))
 }
 
 pub(super) fn menu_label(locale: AppUiLocale, id: &str) -> Option<String> {

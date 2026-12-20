@@ -1862,7 +1862,7 @@ impl AppUiAppRoot {
                     self.extension_job.is_none(),
                     "previous extension job is retiring"
                 );
-                let (job, view) = task.start(&self.localizer)?;
+                let (job, view) = task.start(self.preferences_model.locale)?;
                 self.extension_job = Some(job);
                 self.show_modal(ShellModal::ExtensionComputing(view));
                 Ok(Some(Vec::new()))

@@ -1,4 +1,4 @@
-//! Data-only workbench packages. No script, DLL, resource path or raw Action payload.
+//! Bounded workbench declarations, including optional inline Wasm. No paths or raw Actions.
 use super::language::{Language, Tag};
 use super::plan::{Plan, Plans};
 use anyhow::{ensure, Context, Result};
