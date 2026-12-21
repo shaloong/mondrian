@@ -11,7 +11,26 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 import zipfile
+
+
+@contextmanager
+def private_host_registry():
+    if sys.platform != "win32":
+        yield None
+        return
+    import winreg
+
+    path = "Software\\Mondrian.NativeProbe." + uuid.uuid4().hex
+    key = winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_ALL_ACCESS)
+    try:
+        with key:
+            winreg.SetValueEx(key, "Fixture", 0, winreg.REG_SZ, "native isolation fixture")
+            assert winreg.QueryValueEx(key, "Fixture")[0] == "native isolation fixture"
+        yield path
+    finally:
+        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, path)
 
 
 def windows_processes():
@@ -201,7 +220,11 @@ def main():
         parser.error("native compiler unavailable")
     source = Path(__file__).resolve().parents[1] / "crates/mondrian-extension-runtime/tests/native_probe.c"
 
-    with tempfile.TemporaryDirectory(prefix="mondrian-native-probe-") as folder, socket.socket() as listener:
+    with (
+        tempfile.TemporaryDirectory(prefix="mondrian-native-probe-") as folder,
+        socket.socket() as listener,
+        private_host_registry() as registry,
+    ):
         root = Path(folder).resolve()
         listener.bind(("127.0.0.1", 0))
         listener.listen()
@@ -230,6 +253,7 @@ def main():
                 )
             header += f"#define PROBE_AAP L{json.dumps(str(ordinary), ensure_ascii=False)}\n"
             header += f"#define PROBE_ARAP L{json.dumps(str(restricted), ensure_ascii=False)}\n"
+            header += f"#define PROBE_REGISTRY L{json.dumps(registry)}\n"
         (root / "native_probe_config.h").write_text(header, encoding="utf-8")
         env = dict(os.environ, MONDRIAN_NATIVE_TEST_SENTINEL="private fixture",
                    MONDRIAN_NATIVE_TEST_PYTHON=sys.executable,

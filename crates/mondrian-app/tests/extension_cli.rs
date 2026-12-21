@@ -930,7 +930,9 @@ fn signed_native_provider_uses_confined_startup_and_retires_bad_or_stalled_worke
     let run = |args: &[&str], ok| run_at(root, args, ok);
     let prepare = |id: &str, revision: u32, variable: &str| {
         let fixture = std::path::PathBuf::from(std::env::var_os(variable).unwrap());
-        let digest = blake3::hash(&std::fs::read(&fixture).unwrap()).to_string();
+        let bytes = std::fs::read(&fixture).unwrap();
+        let digest = blake3::hash(&bytes).to_string();
+        let image_name = format!("image-{digest}");
         let package = sign(
             &json!({
                 "id":id,"api":1,"revision":revision,
@@ -941,14 +943,16 @@ fn signed_native_provider_uses_confined_startup_and_retires_bad_or_stalled_worke
         );
         let pin = format!("--publisher={}", package["publisher"].as_str().unwrap());
         std::fs::write(root.join("provider.json"), package.to_string()).unwrap();
-        std::fs::copy(fixture, root.join("image")).unwrap();
+        // Each signed fixture has an immutable staging source. In particular,
+        // later revisions never replace an executable another process may scan.
+        std::fs::write(root.join(&image_name), &bytes).unwrap();
         run(
             &["install", "provider.json", &pin, "--allow-provide-runtime"],
             true,
         );
         assert!(!root.join("mondrian/runtime-images").join(&digest).exists());
         run(&["verify-provider", id], false);
-        run(&["stage-worker", id, "image"], true);
+        run(&["stage-worker", id, &image_name], true);
         digest
     };
     let id = "studio.native";
@@ -963,7 +967,7 @@ fn signed_native_provider_uses_confined_startup_and_retires_bad_or_stalled_worke
     let image = root.join("mondrian/runtime-images").join(&digest);
     std::fs::write(&image, b"tampered").unwrap();
     run(&verify, false);
-    run(&["stage-worker", id, "image"], true);
+    run(&["stage-worker", id, &format!("image-{digest}")], true);
     run(&["revoke", id, "provide-runtime"], true);
     run(&verify, false);
     run(&["enable", id, "--allow-provide-runtime"], true);

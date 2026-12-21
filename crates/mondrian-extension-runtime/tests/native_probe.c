@@ -102,6 +102,24 @@ static int private_profile_readonly(void) {
     return readonly_tree(local);
 }
 
+static int denies_host_registry(void) {
+    const REGSAM rights[] = {
+        KEY_QUERY_VALUE, KEY_SET_VALUE, KEY_CREATE_SUB_KEY, KEY_ENUMERATE_SUB_KEYS,
+        DELETE, WRITE_DAC, WRITE_OWNER
+    };
+    for (size_t i = 0; i < sizeof(rights) / sizeof(rights[0]); ++i) {
+        HKEY key = NULL;
+        LSTATUS status = RegOpenKeyExW(HKEY_CURRENT_USER, PROBE_REGISTRY, 0, rights[i], &key);
+        if (status == ERROR_SUCCESS) {
+            RegCloseKey(key);
+            return 0;
+        }
+        // A sandbox-specific HKCU view may hide the host key altogether.
+        if (status != ERROR_ACCESS_DENIED && status != ERROR_FILE_NOT_FOUND) return 0;
+    }
+    return 1;
+}
+
 static int confined(void) {
     HANDLE token = NULL;
     DWORD container = 0, size = 0;
@@ -118,6 +136,7 @@ static int confined(void) {
     if (!ok || !container || !low) return 2;
     if (GetEnvironmentVariableW(L"MONDRIAN_NATIVE_TEST_SENTINEL", NULL, 0)) return 3;
     if (!private_profile_readonly()) return 13;
+    if (!denies_host_registry()) return 15;
     HANDLE file = CreateFileW(PROBE_SECRET, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     if (file != INVALID_HANDLE_VALUE) { CloseHandle(file); return 4; }
     file = CreateFileW(PROBE_SECRET, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
