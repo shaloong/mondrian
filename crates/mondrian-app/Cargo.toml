@@ -220,8 +220,8 @@ half = "2.7"
 wgpu = { workspace = true }
 winit = "0.30"
 pollster = "0.4"
-accesskit = "0.25"
-accesskit_winit = { version = "0.34", default-features = false, features = ["rwh_06"] }
+accesskit = "0.25.2"
+accesskit_winit = { version = "0.34.3", default-features = false, features = ["rwh_06"] }
 
 # Enable runtime ARM SHA-2 dispatch on Apple Silicon and the assembly
 # fallback for Linux x86-64 CPUs without SHA extensions.
@@ -238,7 +238,7 @@ windows-sys = { workspace = true, features = ["Win32_Networking_WinSock", "Win32
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-accesskit_winit = { version = "0.34", default-features = false, features = ["accesskit_unix", "async-io"] }
+accesskit_winit = { version = "0.34.3", default-features = false, features = ["accesskit_unix", "async-io"] }
 linux-raw-sys = "0.12"
 mio = { version = "1.2.1", features = ["os-ext"] }
 rustix = { version = "1.1.4", features = ["fs", "net", "stdio"] }
