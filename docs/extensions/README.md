@@ -551,6 +551,17 @@ function transform(clips) {
 脚本上限 64 KiB，计算堆 16 MiB、栈 256 KiB、解释器执行 1 秒，使用三端独立受限进程。
 支持同步 ECMAScript、`console.log(...)`、`print(string)` 与带源码行号的错误诊断。
 无文件、网络、项目句柄及通用宿主调用；输出文本限 4 KiB。
+### 可选 TypeScript 运行时
+
+[独立 SDK](../../sdk/extensions/typescript/Cargo.toml) 构建签名运行时所需的单一原生可执行文件；普通应用构建不包含 TypeScript 编译器。
+
+```sh
+cargo build --release --locked --manifest-path sdk/extensions/typescript/Cargo.toml
+```
+
+按批量计算协议登记生成的 `mondrian-typescript-provider`（Windows 为 `.exe`），声明
+`"script_language":{"name":"TypeScript","extension":"ts","comment":"slash"}`，再签名安装和导入映像。原生编辑器可直接选择该运行时，保存、复核运行和转正式命令。支持单文件类型转译、精确时间值、与内置 JS 相同的选择变换和源码位置诊断。无外部模块加载、完整类型检查器或浏览器/Node API。SDK 使用锁定的 Oxc 0.153.0 及共享 QuickJS 执行逻辑。
+
 ### 可选 Python 运行时
 
 [CPython SDK](../../sdk/extensions/python/build.py) 通过 `batch-transform` 公共协议构建多文件制品。开发者使用可信的 CPython 3.12 或更新版本的共享库与头文件发行版及本机 C 编译器。运行时可携带自己的纯 Python 和原生依赖。明确指定已下载且核验 SHA256 的架构匹配 wheel，仅在临时制品目录离线安装，不运行源码构建流程：

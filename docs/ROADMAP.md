@@ -26,7 +26,7 @@ Windows 原生实例私有存储边界、三端官方与外部 Web Provider 公�
 三端已验宏录制变换回放、[批量计算 Provider](extensions/README.md#批量计算提供者协议-1)、
 [C/C++/Rust 签名原生扩展](extensions/README.md#签名原生扩展)的独立权限、实际编辑与撤销。
 三端已验多文件签名运行时的容量预约、私有资源树及原生来宾直接隔离和取消。 [可选 Python](extensions/README.md#可选-python-运行时) 已通过独立签名的基础和纯/原生依赖环境实际计算与撤销。Windows 修复 LPAC 内的 DLL 桌面激活冲突后通过同一反向验证。
-Python 原生编辑器语言服务、单文件保存重开、临时预览撤销与正式包再执行已通过三端验收。下一步是 TypeScript、更广创作接口、动态 Web 及桌面体验和发布验收。
+Python 原生编辑器语言服务、单文件保存重开、临时预览撤销与正式包再执行已通过三端验收。[可选 TypeScript](extensions/README.md#可选-typescript-运行时)三端已验单文件、精确时间与原始源码位置、真实工作台和正式命令，复用现有 JS 执行与授权。下一步是受控网络元数据、录制与独立脚本等价对照、更广创作接口、动态 Web 及桌面体验和发布验收。
 
 ## 现在 · M1 Alpha 体验与正确性
 

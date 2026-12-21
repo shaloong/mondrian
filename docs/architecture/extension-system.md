@@ -349,7 +349,7 @@ batch provider may describe a script language and filename convention. The nativ
 editor binds one reviewed source, provider publication, query and write scope to
 a temporary run. Saved source retains only the provider requirement and fields;
 promotion compiles a regular runtime command and requires package installation
-review. The Python SDK uses this same path for separately built environments.
+review. The Python SDK uses this same path for separately built environments. TypeScript has an independent optional SDK build; transpilation and mapped diagnostics run in a native instance using the same checked batch payload and JavaScript evaluator.
 The shipped Web engines issue the same MXP1 service greeting only after
 their browser policy is installed. The reserved `mondrian.web-ui` identity
 uses the same window review, publication authority, bounded frames and
