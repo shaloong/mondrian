@@ -464,7 +464,8 @@ Linux 须允许 `close_range(CLOSE_RANGE_CLOEXEC)`（[Linux 5.11 起提供](http
 
 使用与 Rust 相同的模板和 [build.py](../../sdk/extensions/build.py)。将 `wasm.source` 换为模板目录树内的
 `.c` 或 `.cpp` 文件。作者端需要可生成 wasm32 的 Clang 和 wasm-ld。可将 `MONDRIAN_CLANG` 设为
-Clang 可执行文件路径。只构建可信源码，编译过程具有本机权限。用户安装生成的 JSON 即可。
+Clang 可执行文件路径。若驱动默认查找的版本化链接器不存在，可将 `MONDRIAN_WASM_LD`
+设为实际的 `wasm-ld` 文件路径。只构建可信源码，编译过程具有本机权限。用户安装生成的 JSON 即可。
 使用独立环境的 C11 或 C++17 子集，不链接标准库，禁用 C++ 异常和 RTTI，勿依赖全局构造函数。
 
 引入 [mondrian.h](../../sdk/extensions/mondrian.h)，标量模式实现

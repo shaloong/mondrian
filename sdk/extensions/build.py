@@ -22,9 +22,13 @@ def compile_clang(source, output, batch):
     cpp = source.suffix == ".cpp"
     language = ["-x", "c++", "-std=c++17", "-fno-exceptions", "-fno-rtti"] if cpp else [
         "-x", "c", "-std=c11"]
+    # Some toolchains invoke a version-suffixed linker even when wasm-ld
+    # is on PATH. Keep the executable name (lld may dispatch by argv[0]).
+    linker = os.environ.get("MONDRIAN_WASM_LD")
     exports = ["buffer_v1", "timed_buffer_v1", "propose_v1"] if batch else ["transform"]
     subprocess.run([
         os.environ.get("MONDRIAN_CLANG", "clang"), "--target=wasm32-unknown-unknown",
+        *([f"-fuse-ld={Path(linker).absolute()}"] if linker else []),
         *language, "-O2", "-ffreestanding", "-nostdlib", "-ffp-contract=off",
         "-Wl,--no-entry,--strip-all,--export-memory,-z,stack-size=16384",
         "-Wl,--initial-memory=65536,--max-memory=65536",
