@@ -8,6 +8,22 @@ use std::{
 
 pub(super) use super::group::Child;
 
+// Called while waitid(WNOWAIT) still pins the exited leader. Two slots
+// suffice to disprove that it is alone. Fail closed on a libproc error.
+pub(super) fn only_member(leader: libc::pid_t) -> bool {
+    let mut members: [libc::pid_t; 2] = [0; 2];
+    // SAFETY: the byte count describes the whole writable PID array.
+    // proc_listpgrppids returns a count of PIDs, not bytes.
+    let count = unsafe {
+        libc::proc_listpgrppids(
+            leader,
+            members.as_mut_ptr().cast(),
+            std::mem::size_of_val(&members) as libc::c_int,
+        )
+    };
+    count == 1 && members[0] == leader
+}
+
 fn check(code: i32) -> io::Result<()> {
     if code == 0 {
         Ok(())
@@ -104,4 +120,20 @@ pub(super) fn spawn(
         result?;
     }
     Ok(Child::new(pid))
+}
+
+#[test]
+fn reaps_a_lone_worker_without_losing_its_exit_status() {
+    let mut child = Launch {
+        program: Path::new("/bin/sh"),
+        args: ["-c", "exit 23"].map(OsString::from).into(),
+        profile: None,
+        env: Vec::new(),
+    }
+    .start()
+    .unwrap();
+    assert_eq!(
+        child.process.status(true).unwrap().unwrap().code(),
+        Some(23)
+    );
 }

@@ -69,6 +69,15 @@ impl Process for Child {
             // zero (the host group) or -1 (all accessible processes).
             if unsafe { libc::kill(-pid, libc::SIGKILL) } != 0 {
                 let err = io::Error::last_os_error();
+                // Darwin excludes zombies from group signalling. Distinguish
+                // an exited leader alone from an actual permission failure.
+                #[cfg(target_os = "macos")]
+                if err.raw_os_error() == Some(libc::EPERM)
+                    && self.exited(pid, false)?
+                    && super::platform::only_member(pid)
+                {
+                    return Ok(());
+                }
                 if err.raw_os_error() != Some(libc::ESRCH) {
                     return Err(err);
                 }
@@ -80,8 +89,10 @@ impl Process for Child {
 
 impl Drop for Child {
     fn drop(&mut self) {
-        if self.0.is_some() && self.kill().is_ok() {
-            let _ = self.status(true);
+        if self.0.is_some() {
+            // Even on a signalling error, reap an already exited child.
+            let stopped = self.kill().is_ok();
+            let _ = self.status(stopped);
         }
     }
 }
