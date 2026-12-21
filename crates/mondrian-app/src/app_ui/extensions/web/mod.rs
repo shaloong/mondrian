@@ -597,7 +597,7 @@ impl Session {
             *self = Self::default();
         }
         if self.worker.is_none() {
-            self.worker = supervisors.start(Some(view.projection.provider.clone()))?;
+            self.worker = supervisors.start(view.projection.provider.clone())?;
             if self.worker.is_none() {
                 poll.pending = true;
                 return Ok(Status::Loading);
@@ -911,9 +911,10 @@ fn native_controls_leave_space_for_the_document_and_failure_message() {
                 super::Snapshot::compile(super::manifest::Inventory::default()).unwrap();
             snapshot.source = super::storage::Source::of(Some(b"layout fixture"));
             snapshot.publication_path = Some(std::path::PathBuf::from("layout fixture"));
-            super::provider::WebProvider::Official(
-                super::provider::Publication::from_snapshot(&snapshot).unwrap(),
-            )
+            super::provider::WebProvider::Official {
+                publication: super::provider::Publication::from_snapshot(&snapshot).unwrap(),
+                release: None,
+            }
         },
         command_search: true,
         input: Arc::new(source::Input {

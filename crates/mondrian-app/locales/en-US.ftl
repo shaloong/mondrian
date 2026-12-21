@@ -1872,3 +1872,11 @@ extension-web-download-cost = Download
 extension-web-install-cost = Installed
 extension-web-managed-source = Official Electron release · private per-user component
 extension-web-system-source = System Web engine · verified before launch
+
+extension-runtime-release-unavailable = Selected Web runtime release unavailable
+extension-web-current-version = Selected release
+extension-web-retained-version = Retained release
+extension-web-select-version = Use this release
+extension-web-rollback-version = Roll back to retained release
+extension-web-remove-version = Remove release…
+extension-web-removing = Retiring and removing the Web runtime…

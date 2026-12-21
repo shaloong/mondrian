@@ -25,29 +25,60 @@ pub(super) struct Release {
     pub tree_sha256: &'static str,
 }
 
-pub(super) fn release() -> Option<&'static Release> {
-    const X64: Release = Release {
-        version: "45.8.2",
-        arch: "x64",
-        archive_bytes: 158598101,
-        expanded_bytes: 375096692,
-        files: 73,
-        archive_sha256: "995589212d0daceb6e37e828dcc565765c343aba9bf2b7acbc4f912c8b1be3b3",
-        tree_sha256: "d5dafca32826609ad7cb88d97df07720e793a4d5615499aaaa6ae49002beb64b",
-    };
-    const ARM64: Release = Release {
-        version: "45.8.2",
-        arch: "arm64",
-        archive_bytes: 156279973,
-        expanded_bytes: 373727108,
-        files: 73,
-        archive_sha256: "5d12016a128e277d8f765daccd6102ceae349f526b6f77879fb7b75fe8a55e94",
-        tree_sha256: "099273286584d89db13e5745ca30d9d058cc674411c5dd6d11921e44ad95f180",
-    };
+// The preferred release comes first. Rollback targets are current
+// maintained upstream release lines, each independently verified.
+pub(super) fn releases() -> &'static [Release] {
+    const X64: [Release; 2] = [
+        Release {
+            version: "45.8.2",
+            arch: "x64",
+            archive_bytes: 158598101,
+            expanded_bytes: 375096692,
+            files: 73,
+            archive_sha256: "995589212d0daceb6e37e828dcc565765c343aba9bf2b7acbc4f912c8b1be3b3",
+            tree_sha256: "d5dafca32826609ad7cb88d97df07720e793a4d5615499aaaa6ae49002beb64b",
+        },
+        Release {
+            version: "44.13.3",
+            arch: "x64",
+            archive_bytes: 158841923,
+            expanded_bytes: 386889405,
+            files: 73,
+            archive_sha256: "0f3c0bc3c1b41eece303c88aa87755c7368b3394cba0d643079a45b4d5b23ced",
+            tree_sha256: "12db16d29e68cac5f66a49d646e81cb28bae866bc8f99a3c486d8b8b9632780d",
+        },
+    ];
+    const ARM64: [Release; 2] = [
+        Release {
+            version: "45.8.2",
+            arch: "arm64",
+            archive_bytes: 156279973,
+            expanded_bytes: 373727108,
+            files: 73,
+            archive_sha256: "5d12016a128e277d8f765daccd6102ceae349f526b6f77879fb7b75fe8a55e94",
+            tree_sha256: "099273286584d89db13e5745ca30d9d058cc674411c5dd6d11921e44ad95f180",
+        },
+        Release {
+            version: "44.13.3",
+            arch: "arm64",
+            archive_bytes: 156851824,
+            expanded_bytes: 385343661,
+            files: 73,
+            archive_sha256: "48f255a0d40116e9596769e2b109dfcb710e30ff7819febff3182abe410ae333",
+            tree_sha256: "a0c6358ba17db0e76ab20b192d054b9b283eb608b0672a69c58eef7bba6b935c",
+        },
+    ];
     match std::env::consts::ARCH {
-        "x86_64" => Some(&X64),
-        "aarch64" => Some(&ARM64),
-        _ => None,
+        "x86_64" => &X64,
+        "aarch64" => &ARM64,
+        _ => &[],
+    }
+}
+
+pub(super) fn release(version: Option<&str>) -> Option<&'static Release> {
+    match version {
+        Some(id) => releases().iter().find(|release| release.version == id),
+        None => releases().first(),
     }
 }
 
@@ -105,12 +136,12 @@ fn root(inventory: &Path, create: bool) -> Result<PathBuf> {
 fn check_running(stop: &AtomicBool) -> Result<()> {
     ensure!(
         !stop.load(Ordering::Acquire),
-        "runtime installation cancelled"
+        "official Web runtime operation cancelled"
     );
     Ok(())
 }
 
-fn lock(root: &Path, release: &Release, exclusive: bool) -> Result<File> {
+fn lease_file(root: &Path, release: &Release) -> Result<File> {
     let path = root.join(format!("{}.lock", release.key()));
     let file = OpenOptions::new()
         .read(true)
@@ -125,6 +156,11 @@ fn lock(root: &Path, release: &Release, exclusive: bool) -> Result<File> {
         metadata.is_file() && metadata.file_attributes() & REPARSE_POINT == 0,
         "invalid runtime lease"
     );
+    Ok(file)
+}
+
+fn lock(root: &Path, release: &Release, exclusive: bool) -> Result<File> {
+    let file = lease_file(root, release)?;
     if exclusive {
         file.try_lock().context("Web runtime is in use or being installed")?;
     } else {
@@ -362,13 +398,17 @@ impl VerifiedRuntime {
     }
 }
 
-static LIVE: Mutex<Option<Weak<VerifiedRuntime>>> = Mutex::new(None);
+static LIVE: Mutex<Vec<Weak<VerifiedRuntime>>> = Mutex::new(Vec::new());
 
-pub(super) fn acquire(inventory: &Path, stop: Option<&AtomicBool>) -> Result<Arc<VerifiedRuntime>> {
+pub(super) fn acquire(
+    inventory: &Path,
+    version: Option<&str>,
+    stop: Option<&AtomicBool>,
+) -> Result<Arc<VerifiedRuntime>> {
     if let Some(stop) = stop {
         check_running(stop)?;
     }
-    let release = release().context("no official Web runtime for this CPU architecture")?;
+    let release = release(version).context("official Web release unavailable for this platform")?;
     let root = root(inventory, false).context("official Web runtime is not installed")?;
     let directory = root.join(release.key());
     let mut cache =
@@ -376,8 +416,8 @@ pub(super) fn acquire(inventory: &Path, stop: Option<&AtomicBool>) -> Result<Arc
     if let Some(stop) = stop {
         check_running(stop)?;
     }
-    if let Some(runtime) = cache.as_ref().and_then(Weak::upgrade)
-        && runtime.directory == directory
+    cache.retain(|runtime| runtime.strong_count() != 0);
+    if let Some(runtime) = cache.iter().filter_map(Weak::upgrade).find(|r| r.directory == directory)
     {
         return Ok(runtime);
     }
@@ -392,7 +432,7 @@ pub(super) fn acquire(inventory: &Path, stop: Option<&AtomicBool>) -> Result<Arc
     ];
     handles.extend(verify_tree(&directory, release, stop)?);
     let runtime = Arc::new(VerifiedRuntime { directory, _lease: lease, _handles: handles });
-    *cache = Some(Arc::downgrade(&runtime));
+    cache.push(Arc::downgrade(&runtime));
     Ok(runtime)
 }
 
@@ -430,22 +470,34 @@ pub(super) fn has_store(inventory: &Path) -> bool {
 }
 
 pub(super) fn recover_staging(inventory: &Path) -> Result<()> {
-    let Some(release) = release() else {
-        return Ok(());
-    };
     let root = root(inventory, false)?;
-    let _lease = lock(&root, release, true)?;
-    recover_locked(&root, release)
+    for release in releases() {
+        match lock(&root, release, true) {
+            Ok(_lease) => recover_locked(&root, release)?,
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<std::fs::TryLockError>(),
+                    Some(std::fs::TryLockError::WouldBlock)
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
-pub(super) fn installed(inventory: &Path) -> bool {
-    release().is_some_and(|r| {
+pub(super) fn installed(inventory: &Path, version: Option<&str>) -> bool {
+    release(version).is_some_and(|r| {
         root(inventory, false).is_ok_and(|p| p.join(r.key()).join("electron.exe").is_file())
     })
 }
 
-pub(super) fn install(inventory: &Path, archive: &Path, stop: &AtomicBool) -> Result<u64> {
-    let release = release().context("no official Web runtime for this CPU architecture")?;
+pub(super) fn install(
+    inventory: &Path,
+    version: Option<&str>,
+    archive: &Path,
+    stop: &AtomicBool,
+) -> Result<u64> {
+    let release = release(version).context("official Web release unavailable for this platform")?;
     let root = root(inventory, true).context("prepare official runtime storage")?;
     let slot = root.join(release.key());
     let mut archive =
@@ -465,7 +517,7 @@ pub(super) fn install(inventory: &Path, archive: &Path, stop: &AtomicBool) -> Re
         "official Web archive integrity mismatch"
     );
     check_running(stop)?;
-    if slot.try_exists()? && acquire(inventory, Some(stop)).is_ok() {
+    if slot.try_exists()? && acquire(inventory, version, Some(stop)).is_ok() {
         return Ok(release.expanded_bytes);
     }
     check_running(stop)?;
@@ -512,5 +564,49 @@ pub(super) fn install(inventory: &Path, archive: &Path, stop: &AtomicBool) -> Re
     if let Err(error) = stage.close() {
         tracing::warn!(%error,"official Web runtime staging cleanup deferred");
     }
+    Ok(release.expanded_bytes)
+}
+
+/// Reclaim a reviewed slot only after publication invalidates existing
+/// consumers. A retiring browser releases its shared lease before removal.
+pub(super) fn remove(
+    inventory: &Path,
+    version: &str,
+    source: super::storage::Source,
+    stop: &AtomicBool,
+) -> Result<u64> {
+    use std::time::{Duration, Instant};
+    let release = release(Some(version)).context("unsupported official Web release")?;
+    let base = inventory.parent().context("missing runtime data directory")?;
+    if !base.join(STORE).try_exists()? {
+        return Ok(0);
+    }
+    let root = root(inventory, false)?;
+    let slot = root.join(release.key());
+    let lease = lease_file(&root, release)?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        check_running(stop)?;
+        match lease.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25))
+            }
+            Err(error) => return Err(error).context("Web runtime is still in use"),
+        }
+    }
+    let _guard = super::storage::guard_source(inventory, source)?;
+    check_running(stop)?;
+    if !slot.try_exists()? {
+        return Ok(0);
+    }
+    let metadata = fs::symlink_metadata(&slot)?;
+    ensure!(
+        metadata.is_dir()
+            && metadata.file_attributes() & REPARSE_POINT == 0
+            && slot.canonicalize()?.parent() == Some(root.as_path()),
+        "invalid runtime removal path"
+    );
+    fs::remove_dir_all(&slot).context("remove retired official Web runtime")?;
     Ok(release.expanded_bytes)
 }

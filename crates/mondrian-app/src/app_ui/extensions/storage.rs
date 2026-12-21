@@ -199,6 +199,9 @@ pub(super) enum Change {
     Rollback(String),
     ClipActions(String),
     OfficialWeb(bool),
+    OfficialWebSelect(String),
+    OfficialWebRollback,
+    OfficialWebRemove(String),
     Grant(String, Permission),
     Revoke(String, Option<Permission>),
     Enable(String, bool),
@@ -217,7 +220,10 @@ impl Change {
     pub fn id(&self) -> &str {
         match self {
             Self::Install(i) => &i.id,
-            Self::OfficialWeb(_) => super::provider::OFFICIAL_WEB_ID,
+            Self::OfficialWeb(_)
+            | Self::OfficialWebSelect(_)
+            | Self::OfficialWebRollback
+            | Self::OfficialWebRemove(_) => super::provider::OFFICIAL_WEB_ID,
             Self::ClipActions(id)
             | Self::Rollback(id)
             | Self::Enable(id, _)
@@ -263,7 +269,31 @@ pub(super) fn prepare_with_grants(
         Change::Install(_) | Change::Rollback(_) | Change::Remove(_) | Change::Enable(_, false)
     ) && inventory.clip_actions.as_deref() == Some(change.id());
     match change {
-        Change::OfficialWeb(enabled) => inventory.web_provider_disabled = !enabled,
+        Change::OfficialWeb(enabled) => inventory.web_runtime.disabled = !enabled,
+        Change::OfficialWebSelect(version) => select_official_web(&mut inventory, version)?,
+        Change::OfficialWebRollback => {
+            let version = inventory
+                .web_runtime
+                .previous
+                .clone()
+                .context("no retained official Web release")?;
+            select_official_web(&mut inventory, version)?;
+        }
+        Change::OfficialWebRemove(version) => {
+            ensure!(
+                super::provider::official_web_supported(&version),
+                "unsupported official Web release"
+            );
+            if super::provider::official_web_version(&inventory.web_runtime)
+                == Some(version.as_str())
+            {
+                inventory.web_runtime.disabled = true;
+                inventory.web_runtime.selected = Some(version.clone());
+            }
+            if inventory.web_runtime.previous.as_deref() == Some(version.as_str()) {
+                inventory.web_runtime.previous = None;
+            }
+        }
         Change::ClipActions(id) => {
             inventory.clip_actions = (id != super::clip_actions::DEFAULT).then_some(id);
         }
@@ -420,4 +450,17 @@ pub(super) fn lock_inventory(path: &Path) -> Result<fs::File> {
         .open(path.with_extension("lock"))?;
     lock.try_lock().context("another extension update is in progress")?;
     Ok(lock)
+}
+
+fn select_official_web(inventory: &mut Inventory, version: String) -> Result<()> {
+    ensure!(
+        super::provider::official_web_supported(&version),
+        "unsupported official Web release"
+    );
+    let current = super::provider::official_web_version(&inventory.web_runtime).map(str::to_owned);
+    if current.as_deref() != Some(version.as_str()) {
+        inventory.web_runtime.previous = current;
+    }
+    inventory.web_runtime.selected = Some(version);
+    Ok(())
 }

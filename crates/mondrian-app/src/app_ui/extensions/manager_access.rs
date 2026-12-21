@@ -173,7 +173,11 @@ impl Manager {
                     )));
                 }
             }
-            ReviewKind::ClipActions | ReviewKind::Package | ReviewKind::OfficialWeb => return,
+            ReviewKind::ClipActions
+            | ReviewKind::Package
+            | ReviewKind::OfficialWeb
+            | ReviewKind::OfficialWebSelect
+            | ReviewKind::OfficialWebRemove(_) => return,
         }
         for c in &item.package.commands {
             let key = format!("{id}#{}", c.id);

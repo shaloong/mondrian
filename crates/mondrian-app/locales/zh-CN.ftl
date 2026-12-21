@@ -1804,3 +1804,11 @@ extension-web-download-cost = 下载容量
 extension-web-install-cost = 安装容量
 extension-web-managed-source = 官方 Electron 发行版 · 用户独立组件
 extension-web-system-source = 系统 Web 引擎 · 启动前验证
+
+extension-runtime-release-unavailable = 所选 Web 运行时版本不可用
+extension-web-current-version = 当前选择
+extension-web-retained-version = 保留版本
+extension-web-select-version = 使用此版本
+extension-web-rollback-version = 回退至保留版本
+extension-web-remove-version = 卸载版本…
+extension-web-removing = 正在退役并卸载 Web 运行时…

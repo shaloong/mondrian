@@ -1093,7 +1093,15 @@ fn official_web_install_verifies_and_repairs_the_managed_component() {
         std::env::var("MONDRIAN_WEB_ARCHIVE").expect("set the verified official Web ZIP fixture");
     let run = |args: &[&str], ok| run_at(path, args, ok);
     let info = || -> serde_json::Value {
-        serde_json::from_str(&run(&["web-runtime-info"], true)).unwrap()
+        let report: serde_json::Value =
+            serde_json::from_str(&run(&["web-runtime-info"], true)).unwrap();
+        report["releases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|release| release["version"] == report["selected"])
+            .unwrap()
+            .clone()
     };
     let before = info();
     assert_eq!(before["installed"], false);
@@ -1130,4 +1138,66 @@ fn official_web_install_verifies_and_repairs_the_managed_component() {
             .to_string_lossy()
             .starts_with(".stage-"))
     );
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires both actual supported official Web engine archives and a graphical session"]
+fn official_web_release_selection_rollback_and_removal_are_published() {
+    use serde_json::Value;
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str], ok| run_at(home.path(), args, ok);
+    let primary =
+        std::env::var("MONDRIAN_WEB_ARCHIVE").expect("set preferred official Web ZIP fixture");
+    let retained = std::env::var("MONDRIAN_WEB_ROLLBACK_ARCHIVE")
+        .expect("set retained official Web ZIP fixture");
+    let initial: Value = serde_json::from_str(&run(&["web-runtime-info"], true)).unwrap();
+    let default = initial["preferred"].as_str().unwrap();
+    let alternate = initial["releases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|r| r["version"].as_str().filter(|v| *v != default))
+        .unwrap();
+    let access =
+        || -> Value { serde_json::from_str(&run(&["access", "mondrian.web-ui"], true)).unwrap() };
+    let installed = |report: &Value, version: &str| {
+        report["deployment"]["releases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["version"] == version)
+            .unwrap()["installed"]
+            .as_bool()
+            .unwrap()
+    };
+    run(&["install-web", &primary], true);
+    run(&["install-web", &retained, alternate], true);
+    let both = access();
+    assert!(installed(&both, default) && installed(&both, alternate));
+    run(&["select-web", alternate], true);
+    let changed = access();
+    assert_eq!(changed["deployment"]["selected"], alternate);
+    assert_eq!(changed["deployment"]["previous"], default);
+    run(&["verify-web", alternate], true);
+    run(&["select-web", "0.0.0"], false);
+    assert_eq!(access()["deployment"]["selected"], alternate);
+    run(&["rollback-web"], true);
+    let rolled = access();
+    assert_eq!(rolled["deployment"]["selected"], default);
+    assert_eq!(rolled["deployment"]["previous"], alternate);
+    run(&["verify-web", default], true);
+    run(&["remove-web", alternate], true);
+    let remaining = access();
+    assert!(installed(&remaining, default));
+    assert!(!installed(&remaining, alternate));
+    assert_eq!(remaining["enabled"], true);
+    assert!(remaining["deployment"]["previous"].is_null());
+    run(&["rollback-web"], false);
+    run(&["remove-web", default], true);
+    let removed = access();
+    assert!(!installed(&removed, default));
+    assert_eq!(removed["enabled"], false);
+    assert_eq!(removed["launch"], "disabled");
+    run(&["verify-web", default], false);
 }

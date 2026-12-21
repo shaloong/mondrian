@@ -38,7 +38,10 @@ enum Intent {
     Rollback(String),
     ClipActions(String),
     OfficialWeb(bool),
-    OfficialWebInstall,
+    OfficialWebInstall(String),
+    OfficialWebSelect(String),
+    OfficialWebRollback,
+    OfficialWebRemove(String),
     Confirm,
     Cancel,
     Refresh,
@@ -66,6 +69,8 @@ enum ReviewKind {
     Revoke,
     ClipActions,
     OfficialWeb,
+    OfficialWebSelect,
+    OfficialWebRemove(String),
 }
 
 #[derive(Default)]
@@ -146,15 +151,30 @@ impl Manager {
     }
     fn review(&mut self, change: Change) -> Result<()> {
         let id = change.id().to_owned();
-        let kind = match change {
-            Change::Grant(_, permission) => ReviewKind::Grant(permission),
+        let kind = match &change {
+            Change::Grant(_, permission) => ReviewKind::Grant(*permission),
             Change::Revoke(..) => ReviewKind::Revoke,
             Change::ClipActions(_) => ReviewKind::ClipActions,
             Change::OfficialWeb(_) => ReviewKind::OfficialWeb,
+            Change::OfficialWebSelect(_) | Change::OfficialWebRollback => {
+                ReviewKind::OfficialWebSelect
+            }
+            Change::OfficialWebRemove(version) => ReviewKind::OfficialWebRemove(version.clone()),
             _ => ReviewKind::Package,
         };
         let inspect = change.needs_admission();
         let next = storage::prepare(&self.inventory.inventory, change)?;
+        #[cfg(windows)]
+        if matches!(kind, ReviewKind::OfficialWebSelect) {
+            let mut next = next;
+            next.publication_path = Some(self.path.clone());
+            let version = super::provider::official_web_version(&next.inventory.web_runtime)
+                .context("missing selected Web release")?
+                .to_owned();
+            let check = Pending::check_official_web(self.path.clone(), version)?;
+            self.page = Page::Checking(Review { id, next: Rc::new(next), kind }, check);
+            return Ok(());
+        }
         self.stage(id, next, kind, inspect)
     }
     fn stage(
@@ -209,9 +229,9 @@ impl Manager {
     }
 
     #[cfg(windows)]
-    fn stage_official_web(&mut self, archive: PathBuf) -> Result<()> {
+    fn stage_official_web(&mut self, version: String, archive: PathBuf) -> Result<()> {
         self.page = Page::StagingArtifact(
-            Pending::stage_official_web(self.path.clone(), archive)?,
+            Pending::stage_official_web(self.path.clone(), version, archive)?,
             "extension-web-installing",
         );
         Ok(())
@@ -288,8 +308,13 @@ impl Manager {
             (Page::Review(review), Intent::Confirm) => {
                 // Consume consent even if publication loses a race with another editor.
                 let next = review.next.clone();
-                let temporary = match review.kind {
-                    ReviewKind::Temporary(_, token) => Some(token),
+                let temporary = match &review.kind {
+                    ReviewKind::Temporary(_, token) => Some(*token),
+                    _ => None,
+                };
+                #[cfg(windows)]
+                let removing = match &review.kind {
+                    ReviewKind::OfficialWebRemove(version) => Some(version.clone()),
                     _ => None,
                 };
                 self.page = Page::Browse;
@@ -306,6 +331,17 @@ impl Manager {
                 self.inventory = next;
                 self.restart = super::fault::apply_configured(self.inventory.clone())?
                     == LanguageUpdate::RestartRequired;
+                #[cfg(windows)]
+                if let Some(version) = removing {
+                    self.page = Page::StagingArtifact(
+                        Pending::remove_official_web(
+                            self.path.clone(),
+                            version,
+                            self.inventory.source,
+                        )?,
+                        "extension-web-removing",
+                    );
+                }
             }
             (Page::Permissions(id), Intent::Temporary(change)) => {
                 self.review_temporary(id.clone(), change)?
@@ -364,7 +400,7 @@ impl Manager {
                 self.review(Change::OfficialWeb(enabled))?
             }
             #[cfg(windows)]
-            (Page::Browse, Intent::OfficialWebInstall) => {
+            (Page::Browse, Intent::OfficialWebInstall(version)) => {
                 let title = self.labels.text("extension-web-archive-install");
                 if let FileDialogOutcome::Selected(paths) =
                     platform.open_file_dialog(&title, &[FileFilter::new("ZIP", vec!["zip"])])?
@@ -372,8 +408,17 @@ impl Manager {
                     let [path] = paths.as_slice() else {
                         anyhow::bail!("select one Web runtime archive");
                     };
-                    self.stage_official_web(path.clone())?;
+                    self.stage_official_web(version, path.clone())?;
                 }
+            }
+            (Page::Browse, Intent::OfficialWebSelect(version)) => {
+                self.review(Change::OfficialWebSelect(version))?
+            }
+            (Page::Browse, Intent::OfficialWebRollback) => {
+                self.review(Change::OfficialWebRollback)?
+            }
+            (Page::Browse, Intent::OfficialWebRemove(version)) => {
+                self.review(Change::OfficialWebRemove(version))?
             }
             (Page::Browse, Intent::Rollback(id)) => self.review(Change::Rollback(id))?,
             (Page::Browse, Intent::Remove(id)) => self.review(Change::Remove(id))?,
@@ -434,23 +479,22 @@ impl Manager {
             }
         };
         if id == super::provider::OFFICIAL_WEB_ID {
-            let deployment = super::provider::official_web_deployment(&self.path);
+            let deployment = super::provider::official_web_deployment(
+                &self.path,
+                &snapshot.inventory.web_runtime,
+            );
             lines.push(format!(
                 "{} · {} · {}",
                 text("extension-runtime-official"),
                 deployment.engine,
                 text(snapshot.official_web_launch().label())
             ));
-            if let (Some(version), Some(arch), Some(download), Some(disk), Some(installed)) = (
-                deployment.version,
-                deployment.arch,
-                deployment.download_bytes,
-                deployment.installed_bytes,
-                deployment.installed,
-            ) {
+            if let Some(offer) = deployment.selected_offer() {
                 lines.push(format!(
-                    "v{version} · {arch} · {}",
-                    text(if installed {
+                    "v{} · {} · {}",
+                    offer.version,
+                    offer.arch,
+                    text(if offer.installed {
                         "extension-web-files-present"
                     } else {
                         "extension-web-files-missing"
@@ -459,13 +503,24 @@ impl Manager {
                 lines.push(format!(
                     "{} {:.1} MiB · {} {:.1} MiB",
                     text("extension-web-download-cost"),
-                    download as f64 / (1024. * 1024.),
+                    offer.download_bytes as f64 / (1024. * 1024.),
                     text("extension-web-install-cost"),
-                    disk as f64 / (1024. * 1024.)
+                    offer.installed_bytes as f64 / (1024. * 1024.)
                 ));
                 lines.push(text("extension-web-managed-source"));
-            } else if deployment.source == "system" {
+            } else if deployment.source == super::provider::WebDeploymentSource::System {
                 lines.push(text("extension-web-system-source"));
+            } else if let Some(selected) = &deployment.selected {
+                lines.push(format!(
+                    "v{selected} · {}",
+                    text("extension-runtime-release-unavailable")
+                ));
+            }
+            if let Some(previous) = &deployment.previous {
+                lines.push(format!(
+                    "{} v{previous}",
+                    text("extension-web-retained-version")
+                ));
             }
         }
         if let Some(item) = snapshot.inventory.find(id) {
@@ -648,12 +703,19 @@ impl Manager {
                     }
                 }
             } else if matches!(review.kind, ReviewKind::OfficialWeb) {
-                let enabled = !review.next.inventory.web_provider_disabled;
+                let enabled = !review.next.inventory.web_runtime.disabled;
                 items.push(label(text(if enabled {
                     "extension-enable"
                 } else {
                     "extension-disable"
                 })));
+            } else if matches!(review.kind, ReviewKind::OfficialWebSelect) {
+                items.push(label(text("extension-web-select-version")));
+            } else if let ReviewKind::OfficialWebRemove(version) = &review.kind {
+                items.push(label(format!(
+                    "{} v{version}",
+                    text("extension-web-remove-version")
+                )));
             } else if !matches!(review.kind, ReviewKind::Package) {
                 self.permission_review(review, effective, &mut items);
             } else if let Some(item) = review.next.inventory.find(id) {
@@ -722,7 +784,7 @@ impl Manager {
                 items.extend(
                     self.runtime_review(&self.inventory, official).into_iter().map(review_line),
                 );
-                let disabled = self.inventory.inventory.web_provider_disabled;
+                let disabled = self.inventory.inventory.web_runtime.disabled;
                 items.push(button(
                     if disabled {
                         "extension-enable"
@@ -732,11 +794,60 @@ impl Manager {
                     Intent::OfficialWeb(disabled),
                 ));
                 #[cfg(windows)]
-                if super::official_web_windows::release().is_some() {
-                    items.push(button(
-                        "extension-web-archive-install",
-                        Intent::OfficialWebInstall,
-                    ));
+                {
+                    let deployment = super::provider::official_web_deployment(
+                        &self.path,
+                        &self.inventory.inventory.web_runtime,
+                    );
+                    for offer in &deployment.releases {
+                        let current = deployment.selected.as_deref() == Some(offer.version);
+                        let status = if current {
+                            "extension-web-current-version"
+                        } else if offer.installed {
+                            "extension-web-files-present"
+                        } else {
+                            "extension-web-files-missing"
+                        };
+                        if current {
+                            items.push(label(format!("v{} · {}", offer.version, text(status))));
+                        } else {
+                            items.push(label(format!(
+                                "v{} · {} · {:.1} MiB / {:.1} MiB",
+                                offer.version,
+                                text(status),
+                                offer.download_bytes as f64 / (1024. * 1024.),
+                                offer.installed_bytes as f64 / (1024. * 1024.)
+                            )));
+                        }
+                        let mut actions = vec![button(
+                            "extension-web-archive-install",
+                            Intent::OfficialWebInstall(offer.version.into()),
+                        )];
+                        if offer.installed {
+                            if !current {
+                                actions.push(button(
+                                    "extension-web-select-version",
+                                    Intent::OfficialWebSelect(offer.version.into()),
+                                ));
+                            }
+                            actions.push(button(
+                                "extension-web-remove-version",
+                                Intent::OfficialWebRemove(offer.version.into()),
+                            ));
+                        }
+                        items.push(row(actions));
+                    }
+                    if deployment.previous.as_ref().is_some_and(|version| {
+                        deployment
+                            .releases
+                            .iter()
+                            .any(|offer| offer.version == version && offer.installed)
+                    }) {
+                        items.push(button(
+                            "extension-web-rollback-version",
+                            Intent::OfficialWebRollback,
+                        ));
+                    }
                 }
             }
             for item in &self.inventory.inventory.packages {

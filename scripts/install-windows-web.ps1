@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [string]$EditorDirectory,
-    [string]$ArchivePath
+    [string]$ArchivePath,
+    [string]$Version
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -17,9 +18,12 @@ if (-not (Test-Path -LiteralPath $editor -PathType Leaf)) {
 $temporary = $null
 try {
     if ([string]::IsNullOrEmpty($ArchivePath)) {
-        $json = & $editor --extension web-runtime-info
+        $webArgs = @('--extension','web-runtime-info')
+        if ($Version) { $webArgs += $Version }
+        $json = & $editor @webArgs
         if ($LASTEXITCODE -ne 0) { throw 'Unable to read official Web runtime catalog' }
-        $release = $json | ConvertFrom-Json
+        $catalog = $json | ConvertFrom-Json
+        $release = $catalog.releases | Where-Object {$_.version -eq $catalog.selected}
         if (-not $release.download_url) { throw 'No official Web archive for this editor architecture' }
         Write-Host "Download $($release.version) for $($release.arch): $($release.download_bytes) bytes"
         $temporary = Join-Path ([IO.Path]::GetTempPath()) ("mondrian-web-" + [Guid]::NewGuid().ToString('N') + ".zip")
@@ -28,7 +32,9 @@ try {
     } else {
         $ArchivePath = (Get-Item -LiteralPath $ArchivePath).FullName
     }
-    & $editor --extension install-web $ArchivePath
+    $webArgs = @('--extension','install-web',$ArchivePath)
+    if ($Version) { $webArgs += $Version }
+    & $editor @webArgs
     if ($LASTEXITCODE -ne 0) { throw 'Official Web runtime installation failed' }
     Write-Host "Run mondrian.exe --extension verify-web to check the renderer."
 } finally {

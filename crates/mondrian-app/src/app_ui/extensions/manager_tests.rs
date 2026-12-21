@@ -1128,8 +1128,8 @@ fn official_web_runtime_review_publishes_through_the_package_inventory() {
         panic!("official runtime change requires review");
     };
     assert_eq!(review.id, super::super::provider::OFFICIAL_WEB_ID);
-    assert!(review.next.inventory.web_provider_disabled);
-    assert!(!storage::load(&path).unwrap().web_provider_disabled);
+    assert!(review.next.inventory.web_runtime.disabled);
+    assert!(!storage::load(&path).unwrap().web_runtime.disabled);
     let lines = manager.runtime_review(&review.next, &review.id);
     assert!(
         lines.iter().any(|line| line.contains("studio.web-shots#shots")
@@ -1139,13 +1139,13 @@ fn official_web_runtime_review_publishes_through_the_package_inventory() {
     manager.handle(&approval, &NoopPlatformService).unwrap();
     assert!(manager.diagnostic.is_empty());
     let disabled = storage::load(&path).unwrap();
-    assert!(disabled.web_provider_disabled);
+    assert!(disabled.web_runtime.disabled);
     assert_ne!(disabled.publication, original);
     assert!(disabled.find("studio.web-shots").unwrap().enabled);
     send_access(&mut manager, Intent::OfficialWeb(true));
     send_access(&mut manager, Intent::Confirm);
     let enabled = storage::load(&path).unwrap();
-    assert!(!enabled.web_provider_disabled);
+    assert!(!enabled.web_runtime.disabled);
     assert_ne!(enabled.publication, disabled.publication);
     assert!(manager.handle(&approval, &NoopPlatformService).is_err());
     super::super::ACTIVE.with(|slot| slot.take());
@@ -1160,35 +1160,88 @@ fn official_web_archive_import_uses_manager_file_task_and_recovers_owned_staging
     let path = dir.path().join("inventory");
     let archive = std::env::var_os("MONDRIAN_WEB_ARCHIVE")
         .expect("set the verified official Web ZIP fixture");
-    let info = super::super::provider::official_web_deployment(&path);
+    let info = super::super::provider::official_web_deployment(
+        &path,
+        &super::super::manifest::OfficialWebSettings::default(),
+    );
+    let offer = info.selected_offer().unwrap();
     let root = dir.path().join("runtime-web");
     let stale = root.join(format!(
         ".stage-electron-{}-{}-AbCdEf123456",
-        info.version.unwrap(),
-        info.arch.unwrap()
+        offer.version, offer.arch
     ));
     std::fs::create_dir_all(&stale).unwrap();
     std::fs::write(stale.join("partial"), b"staged").unwrap();
     std::fs::write(root.join("keep.txt"), b"unrelated").unwrap();
     let mut manager = Manager::from_path(path.clone(), AppUiLocale::EnUs).unwrap();
-    manager.stage_official_web(PathBuf::from(archive)).unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    while manager.busy() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "official runtime import stalled"
-        );
-        if !manager.poll() {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+    manager
+        .stage_official_web(offer.version.to_owned(), PathBuf::from(archive))
+        .unwrap();
+    let wait = |manager: &mut Manager| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while manager.busy() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "official runtime operation stalled"
+            );
+            if !manager.poll() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
-    }
-    assert!(manager.diagnostic.is_empty(), "{}", manager.diagnostic);
-    assert!(super::super::official_web_windows::installed(&path));
+        assert!(manager.diagnostic.is_empty(), "{}", manager.diagnostic);
+    };
+    wait(&mut manager);
+    assert!(super::super::official_web_windows::installed(
+        &path,
+        Some(offer.version)
+    ));
     assert!(!stale.exists());
     assert_eq!(std::fs::read(root.join("keep.txt")).unwrap(), b"unrelated");
     assert!(
         !path.exists(),
         "artifact import must not change guest inventory"
     );
+    let rollback = std::env::var_os("MONDRIAN_WEB_ROLLBACK_ARCHIVE")
+        .expect("set the verified retained official Web ZIP fixture");
+    let alternate = info.releases.iter().find(|r| r.version != offer.version).unwrap();
+    manager
+        .stage_official_web(alternate.version.to_owned(), PathBuf::from(rollback))
+        .unwrap();
+    wait(&mut manager);
+    assert!(!path.exists());
+    send_access(
+        &mut manager,
+        Intent::OfficialWebSelect(alternate.version.to_owned()),
+    );
+    wait(&mut manager);
+    assert!(!path.exists(), "checking another release is not consent");
+    send_access(&mut manager, Intent::Confirm);
+    assert_eq!(
+        storage::load(&path).unwrap().web_runtime.selected.as_deref(),
+        Some(alternate.version)
+    );
+    send_access(&mut manager, Intent::OfficialWebRollback);
+    wait(&mut manager);
+    send_access(&mut manager, Intent::Confirm);
+    assert_eq!(
+        storage::load(&path).unwrap().web_runtime.selected.as_deref(),
+        Some(offer.version)
+    );
+    send_access(
+        &mut manager,
+        Intent::OfficialWebRemove(alternate.version.to_owned()),
+    );
+    send_access(&mut manager, Intent::Confirm);
+    wait(&mut manager);
+    assert!(!super::super::official_web_windows::installed(
+        &path,
+        Some(alternate.version)
+    ));
+    assert!(super::super::official_web_windows::installed(
+        &path,
+        Some(offer.version)
+    ));
+    assert!(storage::load(&path).unwrap().web_runtime.previous.is_none());
+    assert_eq!(std::fs::read(root.join("keep.txt")).unwrap(), b"unrelated");
     super::super::ACTIVE.with(|slot| slot.take());
 }

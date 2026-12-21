@@ -141,6 +141,7 @@ pub(super) enum Blocker {
     Disabled,
     UnsupportedProtocol,
     UnsupportedTarget,
+    UnsupportedRelease,
     IsolationUnavailable,
     ReadyToLaunch,
 }
@@ -156,6 +157,7 @@ impl Blocker {
             Self::Disabled => "extension-off",
             Self::UnsupportedProtocol => "extension-runtime-protocol",
             Self::UnsupportedTarget => "extension-runtime-target",
+            Self::UnsupportedRelease => "extension-runtime-release-unavailable",
             Self::IsolationUnavailable => "extension-runtime-isolation",
             Self::ReadyToLaunch => "extension-runtime-ready-to-launch",
         }
@@ -192,14 +194,17 @@ pub(super) const OFFICIAL_WEB_ID: &str = "mondrian.web-ui";
 /// session. Only the signed third-party target needs materialization.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum WebProvider {
-    Official(Publication),
+    Official {
+        publication: Publication,
+        release: Option<String>,
+    },
     Native(NativeBinding),
 }
 
 impl WebProvider {
     pub(super) fn authorize(&self) -> Result<()> {
         match self {
-            Self::Official(publication) => publication.authorize(),
+            Self::Official { publication, .. } => publication.authorize(),
             Self::Native(binding) => binding.authorize(),
         }
     }
@@ -333,9 +338,16 @@ impl Snapshot {
     }
 
     pub(super) fn official_web_launch(&self) -> Blocker {
-        if self.inventory.web_provider_disabled {
-            Blocker::Disabled
-        } else if cfg!(any(windows, target_os = "linux", target_os = "macos")) {
+        if self.inventory.web_runtime.disabled {
+            return Blocker::Disabled;
+        }
+        #[cfg(windows)]
+        if super::official_web_windows::release(official_web_version(&self.inventory.web_runtime))
+            .is_none()
+        {
+            return Blocker::UnsupportedRelease;
+        }
+        if cfg!(any(windows, target_os = "linux", target_os = "macos")) {
             Blocker::ReadyToLaunch
         } else {
             Blocker::IsolationUnavailable
@@ -360,7 +372,10 @@ impl Snapshot {
         if w.provider.is_some() {
             self.native_binding(p, w).map(WebProvider::Native)
         } else {
-            Publication::from_snapshot(self).map(WebProvider::Official)
+            Some(WebProvider::Official {
+                publication: Publication::from_snapshot(self)?,
+                release: official_web_version(&self.inventory.web_runtime).map(str::to_owned),
+            })
         }
     }
 
@@ -427,47 +442,117 @@ pub(super) fn official_web_engine() -> &'static str {
     }
 }
 
-/// Deployment and activation are separate: this reports the component
-/// source and cost, while the saved inventory owns each enable decision.
+/// Installed components are separate from saved activation and selection.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum WebDeploymentSource {
+    #[cfg(windows)]
+    ManagedArchive,
+    System,
+    Unsupported,
+}
+
+#[derive(Serialize)]
+pub(super) struct OfficialWebOffer {
+    pub version: &'static str,
+    pub arch: &'static str,
+    pub installed: bool,
+    pub download_bytes: u64,
+    pub installed_bytes: u64,
+    pub download_url: String,
+}
+
 #[derive(Serialize)]
 pub(super) struct OfficialWebDeployment {
     pub engine: &'static str,
-    pub source: &'static str,
-    pub version: Option<&'static str>,
-    pub arch: Option<&'static str>,
-    pub installed: Option<bool>,
-    pub download_bytes: Option<u64>,
-    pub installed_bytes: Option<u64>,
-    pub download_url: Option<String>,
+    pub source: WebDeploymentSource,
+    pub selected: Option<String>,
+    pub previous: Option<String>,
+    pub preferred: Option<&'static str>,
+    pub releases: Vec<OfficialWebOffer>,
 }
 
-pub(super) fn official_web_deployment(inventory: &std::path::Path) -> OfficialWebDeployment {
-    #[cfg(windows)]
-    if let Some(release) = super::official_web_windows::release() {
-        return OfficialWebDeployment {
-            engine: official_web_engine(),
-            source: "managed_archive",
-            version: Some(release.version),
-            arch: Some(release.arch),
-            installed: Some(super::official_web_windows::installed(inventory)),
-            download_bytes: Some(release.archive_bytes),
-            installed_bytes: Some(release.expanded_bytes),
-            download_url: Some(release.url()),
-        };
+impl OfficialWebDeployment {
+    pub(super) fn selected_offer(&self) -> Option<&OfficialWebOffer> {
+        self.releases
+            .iter()
+            .find(|offer| Some(offer.version) == self.selected.as_deref())
     }
-    let _ = inventory;
-    OfficialWebDeployment {
-        engine: official_web_engine(),
-        source: if cfg!(any(target_os = "macos", target_os = "linux")) {
-            "system"
-        } else {
-            "unsupported"
-        },
-        version: None,
-        arch: None,
-        installed: None,
-        download_bytes: None,
-        installed_bytes: None,
-        download_url: None,
+}
+
+pub(super) fn official_web_deployment(
+    inventory: &std::path::Path,
+    settings: &super::manifest::OfficialWebSettings,
+) -> OfficialWebDeployment {
+    #[cfg(windows)]
+    {
+        let releases = super::official_web_windows::releases();
+        OfficialWebDeployment {
+            engine: official_web_engine(),
+            source: if releases.is_empty() {
+                WebDeploymentSource::Unsupported
+            } else {
+                WebDeploymentSource::ManagedArchive
+            },
+            selected: official_web_version(settings).map(str::to_owned),
+            previous: settings.previous.clone(),
+            preferred: releases.first().map(|r| r.version),
+            releases: releases
+                .iter()
+                .map(|r| OfficialWebOffer {
+                    version: r.version,
+                    arch: r.arch,
+                    installed: super::official_web_windows::installed(inventory, Some(r.version)),
+                    download_bytes: r.archive_bytes,
+                    installed_bytes: r.expanded_bytes,
+                    download_url: r.url(),
+                })
+                .collect(),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (inventory, settings);
+        OfficialWebDeployment {
+            engine: official_web_engine(),
+            source: if cfg!(any(target_os = "macos", target_os = "linux")) {
+                WebDeploymentSource::System
+            } else {
+                WebDeploymentSource::Unsupported
+            },
+            selected: None,
+            previous: None,
+            preferred: None,
+            releases: Vec::new(),
+        }
+    }
+}
+
+pub(super) fn official_web_version(
+    settings: &super::manifest::OfficialWebSettings,
+) -> Option<&str> {
+    #[cfg(windows)]
+    {
+        settings
+            .selected
+            .as_deref()
+            .or_else(|| super::official_web_windows::release(None).map(|r| r.version))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = settings;
+        None
+    }
+}
+
+pub(super) fn official_web_supported(version: &str) -> bool {
+    #[cfg(windows)]
+    {
+        super::official_web_windows::release(Some(version)).is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = version;
+        false
     }
 }

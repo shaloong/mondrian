@@ -180,13 +180,26 @@ pub(super) const MAX_BROWSERS: usize = 2;
 pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const REPLY_CAPACITY: usize = 2;
 
+enum Target {
+    Guest(Box<WebProvider>),
+    Diagnostic(Option<String>),
+}
+
 /// Count retiring processes as well as visible ones. Rapid tab/reload cycles
 /// must not create an unbounded queue of browser processes and profiles.
 #[derive(Default)]
 pub(super) struct Supervisors(Vec<thread::JoinHandle<()>>);
 
 impl Supervisors {
-    pub fn start(&mut self, binding: Option<WebProvider>) -> Result<Option<Worker>> {
+    pub fn start(&mut self, binding: WebProvider) -> Result<Option<Worker>> {
+        self.start_target(Target::Guest(Box::new(binding)))
+    }
+
+    fn start_diagnostic(&mut self, version: Option<String>) -> Result<Option<Worker>> {
+        self.start_target(Target::Diagnostic(version))
+    }
+
+    fn start_target(&mut self, target: Target) -> Result<Option<Worker>> {
         self.0.retain(|task| !task.is_finished());
         if self.0.len() >= MAX_BROWSERS {
             return Ok(None);
@@ -199,7 +212,7 @@ impl Supervisors {
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = stopped.clone();
         let task = thread::Builder::new().name("panel-supervisor".into()).spawn(move || {
-            let result = supervise(jobs, &responses, closed, binding, &stop);
+            let result = supervise(jobs, &responses, closed, target, &stop);
             stop.store(true, Ordering::Release);
             if let Err(error) = result
                 && let Err(mpsc::TrySendError::Disconnected(Err(error))) =
@@ -274,9 +287,18 @@ fn supervise(
     jobs: Receiver<Request>,
     responses: &SyncSender<Result<Reply>>,
     closed: Receiver<()>,
-    binding: Option<WebProvider>,
+    target: Target,
     stopped: &Arc<AtomicBool>,
 ) -> Result<()> {
+    let (binding, diagnostic_version) = match target {
+        Target::Guest(binding) => (Some(*binding), None),
+        Target::Diagnostic(version) => (None, version),
+    };
+    #[cfg(not(windows))]
+    ensure!(
+        diagnostic_version.is_none(),
+        "the system Web engine has no selectable archive version"
+    );
     if stopped.load(Ordering::Acquire)
         || !matches!(closed.try_recv(), Err(mpsc::TryRecvError::Empty))
     {
@@ -308,6 +330,10 @@ fn supervise(
             #[cfg(windows)]
             let runtime = super::super::official_web_windows::acquire(
                 &super::super::storage::path()?,
+                match &official {
+                    Some(WebProvider::Official { release, .. }) => release.as_deref(),
+                    _ => diagnostic_version.as_deref(),
+                },
                 Some(stopped),
             )?;
             let worker = launch(
@@ -423,9 +449,11 @@ fn supervise_io(
 
 // Explicit CLI check only. Exercise the shipped protocol without loading
 // installed extensions, editing a project or sending user-supplied markup.
-pub(in crate::app_ui::extensions) fn verify_runtime() -> Result<()> {
+pub(in crate::app_ui::extensions) fn verify_runtime(version: Option<String>) -> Result<()> {
     let mut supervisors = Supervisors::default();
-    let worker = supervisors.start(None)?.expect("fresh supervisor has a free slot");
+    let worker = supervisors
+        .start_diagnostic(version)?
+        .expect("fresh supervisor has a free slot");
     let result = verify_panel(&worker);
     if result.is_err() {
         worker.interrupt();
@@ -583,7 +611,7 @@ mod tests {
 fn browser_to_dock_keeps_the_last_device_pixel_at_odd_extents() {
     let _guard = crate::app_ui::test_utils::theme_test_guard();
     let mut supervisors = Supervisors::default();
-    let worker = supervisors.start(None).unwrap().unwrap();
+    let worker = supervisors.start_diagnostic(None).unwrap().unwrap();
     // Keep one document alive through repeated surface replacement. The
     // final pixel moves on every resize, so an old or padded frame fails.
     for size in [[601, 271], [903, 407]].into_iter().cycle().take(64) {
@@ -654,7 +682,7 @@ fn updates_do_not_transmit_markup_or_interpret_selection_text() {
 #[ignore = "requires a deployed Web panel engine and desktop session"]
 fn browser_to_dock_refreshes_visual_state_and_clicks_without_navigation() {
     let _guard = crate::app_ui::test_utils::theme_test_guard();
-    verify_runtime().unwrap();
+    verify_runtime(None).unwrap();
 }
 
 #[test]
@@ -713,7 +741,7 @@ fn browser_to_dock_releases_unrelated_pipes_while_rendering() {
         assert_ne!(ok, 0);
     }
     let mut supervisors = Supervisors::default();
-    let worker = supervisors.start(None).unwrap().unwrap();
+    let worker = supervisors.start_diagnostic(None).unwrap().unwrap();
     verify_panel(&worker).unwrap();
     let root = std::path::PathBuf::from(std::env::var_os(ISOLATED).unwrap());
     assert!(has_profile(&root));
@@ -737,7 +765,7 @@ fn browser_to_dock_blocks_resources_and_navigation_without_document_csp() {
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
     let mut supervisors = Supervisors::default();
-    let worker = supervisors.start(None).unwrap().unwrap();
+    let worker = supervisors.start_diagnostic(None).unwrap().unwrap();
     let exchange = |request| {
         worker.submit(request).unwrap();
         let deadline = Instant::now() + Duration::from_secs(12);

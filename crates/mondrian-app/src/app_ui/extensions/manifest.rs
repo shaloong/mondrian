@@ -453,6 +453,43 @@ impl Installed {
     }
 }
 
+/// User-owned activation and exact deployment selection for the official
+/// optional runtime. Installed artifacts are independently verified before use.
+#[derive(Default, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct OfficialWebSettings {
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<String>,
+}
+
+impl OfficialWebSettings {
+    fn validate(&self) -> Result<()> {
+        let valid = |version: &str| {
+            version.len() <= 32
+                && version.split('.').count() == 3
+                && version.split('.').all(|part| {
+                    !part.is_empty()
+                        && part.bytes().all(|b| b.is_ascii_digit())
+                        && part.parse::<u32>().is_ok()
+                })
+        };
+        ensure!(
+            self.selected.as_deref().is_none_or(valid)
+                && self.previous.as_deref().is_none_or(valid)
+                && self.previous.as_ref().is_none_or(|previous| self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|selected| selected != previous)),
+            "invalid official Web runtime selection"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Inventory {
@@ -463,9 +500,8 @@ pub(super) struct Inventory {
     pub packages: Vec<Installed>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip_actions: Option<String>,
-    // Runtime activation is a saved host decision, never a guest grant.
     #[serde(default)]
-    pub web_provider_disabled: bool,
+    pub web_runtime: OfficialWebSettings,
 }
 
 pub(super) fn package_id(id: &str) -> bool {
@@ -757,6 +793,7 @@ impl Inventory {
         bundled: &Installed,
     ) -> Result<(Labels, Plans)> {
         let mut plans = Plans::default();
+        self.web_runtime.validate()?;
         ensure!(self.packages.len() <= 128, "too many installed packages");
         ensure!(
             self.packages.iter().all(|i| !i.package.id.starts_with("mondrian.")

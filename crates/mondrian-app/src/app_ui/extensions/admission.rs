@@ -139,9 +139,20 @@ impl Pending<Artifact> {
 
 impl Pending<u64> {
     #[cfg(windows)]
-    pub fn stage_official_web(path: PathBuf, archive: PathBuf) -> Result<Self> {
+    pub fn stage_official_web(path: PathBuf, version: String, archive: PathBuf) -> Result<Self> {
         Self::start(&FILES, move |stop| {
-            super::official_web_windows::install(&path, &archive, stop)
+            super::official_web_windows::install(&path, Some(&version), &archive, stop)
+        })
+    }
+
+    #[cfg(windows)]
+    pub fn remove_official_web(
+        path: PathBuf,
+        version: String,
+        source: storage::Source,
+    ) -> Result<Self> {
+        Self::start(&FILES, move |stop| {
+            super::official_web_windows::remove(&path, &version, source, stop)
         })
     }
 
@@ -159,6 +170,13 @@ impl Pending<u64> {
 }
 
 impl Pending<()> {
+    #[cfg(windows)]
+    pub fn check_official_web(path: PathBuf, version: String) -> Result<Self> {
+        Self::start(&FILES, move |stop| {
+            super::official_web_windows::acquire(&path, Some(&version), Some(stop)).map(|_| ())
+        })
+    }
+
     pub fn check(modules: Modules) -> Result<Self> {
         Self::start(&WORKERS, move |stop| modules.check(stop))
     }

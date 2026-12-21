@@ -8,7 +8,7 @@ use super::{
 use anyhow::{ensure, Context, Result};
 use std::{ffi::OsString, path::Path};
 
-const USAGE: &str = "expected --extension [--json-errors] web-runtime-info | install-web <archive.zip> | verify-web | verify-worker <id> <file> | verify-provider <id> | stage-worker <id> <file> | prune-workers | list | access <id> | check <package.json> | install <package.json> [--publisher=<key>] [grants] | enable <id> [grants] | clip-actions <id|default> | rollback <id> [grants] | disable <id> | grant <id> <permission> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata --allow-copy --allow-paste --allow-save --allow-provide-runtime";
+const USAGE: &str = "expected --extension [--json-errors] web-runtime-info [version] | install-web <archive.zip> [version] | select-web <version> | rollback-web | remove-web <version> | verify-web [version] | verify-worker <id> <file> | verify-provider <id> | stage-worker <id> <file> | prune-workers | list | access <id> | check <package.json> | install <package.json> [--publisher=<key>] [grants] | enable <id> [grants] | clip-actions <id|default> | rollback <id> [grants] | disable <id> | grant <id> <permission> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata --allow-copy --allow-paste --allow-save --allow-provide-runtime";
 
 // The machine-readable channel contains no untrusted text, file names,
 // package payloads or assertion messages. Keep the cause chain for humans.
@@ -76,24 +76,40 @@ pub fn run_cli(args: &[OsString]) -> Result<std::process::ExitCode> {
 
 fn execute(args: &[OsString]) -> Result<String> {
     if args.first().is_some_and(|op| op == "web-runtime-info") {
-        ensure!(args.len() == 1, Refusal::Usage);
+        ensure!(args.len() <= 2, Refusal::Usage);
         let path = storage::path().context(Refusal::Inventory)?;
+        let mut settings = super::manifest::OfficialWebSettings::default();
+        if let Some(version) = args.get(1) {
+            let version = version.to_str().context(Refusal::Usage)?;
+            ensure!(
+                super::provider::official_web_supported(version),
+                Refusal::WebDeployment
+            );
+            settings.selected = Some(version.to_owned());
+        }
         return Ok(serde_json::to_string(
-            &super::provider::official_web_deployment(&path),
+            &super::provider::official_web_deployment(&path, &settings),
         )?);
     }
     if args.first().is_some_and(|op| op == "install-web") {
-        ensure!(args.len() == 2, Refusal::Usage);
+        ensure!((2..=3).contains(&args.len()), Refusal::Usage);
         #[cfg(windows)]
         {
+            let version = args.get(2).map(|v| v.to_str().context(Refusal::Usage)).transpose()?;
+            let release =
+                super::official_web_windows::release(version).context(Refusal::WebDeployment)?;
             let path = storage::path().context(Refusal::Inventory)?;
             let bytes = super::official_web_windows::install(
                 &path,
+                Some(release.version),
                 Path::new(&args[1]),
                 &std::sync::atomic::AtomicBool::new(false),
             )
             .context(Refusal::WebDeployment)?;
-            return Ok(serde_json::json!({"api":1,"installed_bytes":bytes}).to_string());
+            return Ok(
+                serde_json::json!({"api":1,"version":release.version,"installed_bytes":bytes})
+                    .to_string(),
+            );
         }
         #[cfg(not(windows))]
         return Err(anyhow::anyhow!(
@@ -102,8 +118,12 @@ fn execute(args: &[OsString]) -> Result<String> {
         .context(Refusal::WebDeployment);
     }
     if args.first().is_some_and(|op| op == "verify-web") {
-        ensure!(args.len() == 1, Refusal::Usage);
-        super::web::verify_runtime().context(Refusal::WebRuntime)?;
+        ensure!(args.len() <= 2, Refusal::Usage);
+        let version = args
+            .get(1)
+            .map(|v| v.to_str().map(str::to_owned).context(Refusal::Usage))
+            .transpose()?;
+        super::web::verify_runtime(version).context(Refusal::WebRuntime)?;
         return Ok("Web panel rendering, state updates and input are ready".into());
     }
     manage(&storage::path().context(Refusal::Inventory)?, args)
@@ -173,6 +193,46 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
                 .to_string(),
         );
     }
+    if matches!(op, "select-web" | "rollback-web" | "remove-web") {
+        #[cfg(windows)]
+        {
+            let version = || {
+                args.get(1)
+                    .and_then(|arg| arg.to_str())
+                    .map(str::to_owned)
+                    .context(Refusal::Usage)
+            };
+            let change = match op {
+                "select-web" if args.len() == 2 => Change::OfficialWebSelect(version()?),
+                "rollback-web" if args.len() == 1 => Change::OfficialWebRollback,
+                "remove-web" if args.len() == 2 => Change::OfficialWebRemove(version()?),
+                _ => return Err(Refusal::Usage.into()),
+            };
+            let next = storage::prepare(&current, change).context(Refusal::CandidateRejected)?;
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            if op == "remove-web" {
+                let version = version()?;
+                storage::publish(path, source, &next).context(Refusal::Publication)?;
+                let bytes = super::official_web_windows::remove(path, &version, next.source, &stop)
+                    .context(Refusal::WebDeployment)?;
+                return Ok(
+                    serde_json::json!({"api":1,"version":version,"removed_bytes":bytes})
+                        .to_string(),
+                );
+            }
+            let selected = super::provider::official_web_version(&next.inventory.web_runtime)
+                .context(Refusal::WebDeployment)?;
+            let _lease = super::official_web_windows::acquire(path, Some(selected), Some(&stop))
+                .context(Refusal::WebDeployment)?;
+            storage::publish(path, source, &next).context(Refusal::Publication)?;
+            return Ok(serde_json::json!({"api":1,"version":selected}).to_string());
+        }
+        #[cfg(not(windows))]
+        return Err(anyhow::anyhow!(
+            "the system Web engine is updated by its platform package manager"
+        ))
+        .context(Refusal::WebDeployment);
+    }
     let arg = args.get(1).context(Refusal::Usage)?;
     let flags = &args[2..];
     let id = || arg.to_str().map(str::to_owned).context(Refusal::Usage);
@@ -188,8 +248,8 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
             return Ok(serde_json::json!({
                 "api":1, "id":id, "official":true, "service":"web-ui", "protocol":1,
                 "engine":super::provider::official_web_engine(),
-                "deployment":super::provider::official_web_deployment(path),
-                "enabled":!snapshot.inventory.web_provider_disabled,
+                "deployment":super::provider::official_web_deployment(path,&snapshot.inventory.web_runtime),
+                "enabled":!snapshot.inventory.web_runtime.disabled,
                 "launch":snapshot.official_web_launch(),
                 "runtime_consumers":snapshot.runtime_consumers(id),
             })

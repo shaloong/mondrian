@@ -1840,3 +1840,112 @@ fn browser_to_dock_official_disable_retires_the_live_session_without_monitor() {
     assert!(panels.shutdown());
     ACTIVE.with(|slot| slot.take());
 }
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires both qualified official Web versions in the isolated gate's deployment store"]
+fn browser_to_dock_official_release_switch_retires_the_old_binding() {
+    let _guard = theme_test_guard();
+    // The ordinary test gate supplies a fresh, explicitly installed
+    // deployment root. Do not modify a real editor's existing inventory.
+    assert!(
+        std::env::var_os("MONDRIAN_WEB_ROLLBACK_ARCHIVE").is_some(),
+        "explicit version-switch gate required"
+    );
+    let path = storage::path().unwrap();
+    assert!(
+        !path.exists(),
+        "version-switch test requires a fresh isolated user inventory"
+    );
+    let info = super::super::provider::official_web_deployment(
+        &path,
+        &super::super::manifest::OfficialWebSettings::default(),
+    );
+    let preferred = info.preferred.unwrap();
+    let alternate = info.releases.iter().find(|offer| offer.version != preferred).unwrap();
+    assert!(alternate.installed && info.selected_offer().unwrap().installed);
+    let alternate = alternate.version;
+    install(&path, SOURCE_WEB, FLAGS).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let panel = PanelKind::Extension(super::super::dock::panel_id("studio.web-shots", "shots"));
+    let changes = [
+        ("enable", preferred),
+        ("select-web", alternate),
+        ("rollback-web", preferred),
+    ];
+    let publish = |(operation, selected): (&str, &str)| {
+        if operation == "enable" {
+            cli::manage(
+                &path,
+                &[
+                    "enable".into(),
+                    super::super::provider::OFFICIAL_WEB_ID.into(),
+                ],
+            )
+            .unwrap();
+        } else if operation == "select-web" {
+            cli::manage(&path, &["select-web".into(), selected.into()]).unwrap();
+        } else {
+            cli::manage(&path, &["rollback-web".into()]).unwrap();
+        }
+    };
+    publish(changes[0]);
+    for (index, (_, selected)) in changes.into_iter().enumerate() {
+        activate(snapshot(&path));
+        let snapshot = current().unwrap();
+        let package = &snapshot.active_package("studio.web-shots").unwrap().package;
+        let window = &package.windows[0];
+        assert!(
+            matches!(snapshot.web_provider(package,window),Some(super::super::provider::WebProvider::Official{release:Some(version),..}) if version==selected)
+        );
+        let (state, _) = two_clips();
+        let mut host = AppUiHost::new_with_preferences_path(
+            state,
+            AppUiPreferences::default(),
+            dir.path().join(format!("prefs-{index}")),
+        );
+        let pending = PendingUiActions::default();
+        pending.push(Action::FocusPanel(panel));
+        host.drain_pending_actions(
+            &pending,
+            Rect::new(0., 0., 1280., 720.),
+            &NoopPlatformService,
+        );
+        let mut panels = Panels::new(4096);
+        assert!(wait(&mut host, &mut panels, 1.).is_empty());
+        assert!(panels.frames().next().is_some());
+        let action = activate_first(&mut host, panel).pop().unwrap();
+        let loc = Localizer::new(AppUiLocale::EnUs).unwrap();
+        let mut views = DockViews::project(&host.app_state(), &loc);
+        let resolve = |views: &mut DockViews| {
+            views.resolve(
+                [host.root() as &dyn Widget],
+                &action,
+                &host.app_state(),
+                AppUiLocale::EnUs,
+                None,
+            )
+        };
+        let Ok(Some(Request::Preview(mut preview))) = resolve(&mut views.clone()) else {
+            panic!("official release did not create a preview");
+        };
+        if let Some(next) = changes.get(index + 1) {
+            let approval = preview.approval();
+            publish(*next);
+            assert!(resolve(&mut views).is_err());
+            assert!(preview.confirm(&approval, &host.app_state()).is_err());
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while panels.frames().next().is_some() {
+                assert!(
+                    Instant::now() < deadline,
+                    "superseded official release still owns the frame"
+                );
+                assert!(host.root_mut().poll_web_panels(&mut panels, 1.).actions.is_empty());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(panels.shutdown());
+    }
+    ACTIVE.with(|slot| slot.take());
+    std::fs::remove_file(path).unwrap();
+}
