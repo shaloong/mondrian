@@ -3,7 +3,6 @@
 use std::{
     io::{self, Read, Write},
     path::Path,
-    process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         OnceLock,
@@ -13,6 +12,8 @@ use std::{
 };
 
 pub mod batch;
+mod launch;
+use launch::{launch, Process};
 
 // First launch of a newly installed image can spend several seconds in
 // platform checks, before the interpreter receives any input.
@@ -211,26 +212,17 @@ pub fn check_module(
     exchange(child, module.to_vec(), 0, cancel, deadline).map(|_| ())
 }
 
-fn launch(worker: &Path, check: Option<Interface>) -> io::Result<Child> {
-    let mut command = Command::new(worker);
-    if let Some(interface) = check {
-        command.arg(match interface {
-            Interface::Scalar => "--check-module",
-            Interface::BatchV1 => "--check-batch-v1",
-            Interface::TimedBatchV1 => "--check-timed-batch-v1",
-        });
-    }
-    command
-        .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
-    command.spawn()
+#[cfg(test)]
+fn harness_child(name: &str, flag: &str) -> launch::Worker<std::process::Child> {
+    launch::with_pipes(|input, output| {
+        std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", name])
+            .env(flag, "1")
+            .stdin(input)
+            .stdout(output)
+            .spawn()
+    })
+    .unwrap()
 }
 
 fn check_deadline(launch: Instant, job: Option<Instant>, now: Instant) -> Result<(), Failure> {
@@ -247,14 +239,13 @@ fn check_deadline(launch: Instant, job: Option<Instant>, now: Instant) -> Result
 // Take ownership before starting the writer. Even a child that dies before
 // reading the frame must be reaped and classified by its exit status.
 fn exchange(
-    mut child: Child,
+    child: launch::Worker<impl Process>,
     frame: Vec<u8>,
     expected: usize,
     cancel: &AtomicBool,
     launch_deadline: Instant,
 ) -> Result<Vec<u8>, Failure> {
-    let mut output = child.stdout.take().expect("piped stdout");
-    let mut input = child.stdin.take().expect("piped stdin");
+    let launch::Worker { mut process, mut input, mut output } = child;
     // A worker stuck before reading stdin must still be killable. The response
     // fits in a pipe. Only this trusted worker can write it, never guest code.
     let job = OnceLock::new();
@@ -290,7 +281,7 @@ fn exchange(
                 }
                 let now = Instant::now();
                 check_deadline(launch_deadline, job.get().copied(), now)?;
-                if let Some(status) = child.try_wait()? {
+                if let Some(status) = process.status(false)? {
                     return if status.success() {
                         Ok(())
                     } else if status.code() == Some(i32::from(EXIT_REJECTED)) {
@@ -319,8 +310,8 @@ fn exchange(
             writer.join().map_err(|_| Failure::BadReply)?
         });
         if result.is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = process.kill();
+            let _ = process.status(true);
         }
         result
     })?;
@@ -337,8 +328,8 @@ fn worker_termination_is_distinct_from_guest_rejection() {
     let stop = AtomicBool::new(false);
     let mut child = launch(&path, None).unwrap();
     // Keep stdin open mid-header so even the fastest worker cannot finish.
-    child.stdin.as_mut().unwrap().write_all(MAGIC).unwrap();
-    child.kill().unwrap();
+    child.input.write_all(MAGIC).unwrap();
+    child.process.kill().unwrap();
     assert!(matches!(
         exchange(
             child,
@@ -364,13 +355,7 @@ fn policy_failure_before_stdin_is_a_host_error() {
         std::process::exit(EXIT_UNAVAILABLE.into());
     }
     let name = thread::current().name().unwrap().to_owned();
-    let child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", &name])
-        .env(CHILD, "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let child = harness_child(&name, CHILD);
     // Even if the pipe breaks mid-write, the launch failure takes priority.
     let result = exchange(
         child,
@@ -410,13 +395,7 @@ fn worker_wrong_handshake_receives_no_payload() {
         });
     }
     let name = thread::current().name().unwrap().to_owned();
-    let child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", &name])
-        .env(CHILD, "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let child = harness_child(&name, CHILD);
     let result = exchange(
         child,
         vec![1; MAX_MODULE],
@@ -425,4 +404,66 @@ fn worker_wrong_handshake_receives_no_payload() {
         Instant::now() + STARTUP_TIMEOUT,
     );
     assert!(matches!(result, Err(Failure::Io(e)) if e.kind()==io::ErrorKind::InvalidData));
+}
+
+#[test]
+#[ignore = "requires the matching Worker, run this case alone to isolate inheritance"]
+fn worker_does_not_keep_unrelated_pipes_open() {
+    // Do not expose the deliberately inheritable test endpoint to other
+    // tests spawning children in parallel.
+    const ISOLATED: &str = "MONDRIAN_TEST_WORKER_PIPE";
+    if std::env::var_os(ISOLATED).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(ISOLATED, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let path = std::path::PathBuf::from(std::env::var_os("MONDRIAN_EXTENSION_WORKER").unwrap());
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: change only this test's live reader, leaving the writer private.
+        assert_eq!(
+            unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFD, 0) },
+            0
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+        // SAFETY: the test exclusively owns the handle through launch.
+        let ok = unsafe {
+            SetHandleInformation(
+                reader.as_raw_handle(),
+                HANDLE_FLAG_INHERIT,
+                HANDLE_FLAG_INHERIT,
+            )
+        };
+        assert_ne!(ok, 0);
+    }
+    let mut child = launch(&path, None).unwrap();
+    drop(reader);
+    let mut magic = [0; 4];
+    let ready = child.output.read_exact(&mut magic);
+    let result = writer.write(&[1]);
+    let running = child.process.status(false).unwrap().is_none();
+    let _ = child.process.kill();
+    assert!(child.process.status(true).unwrap().is_some());
+    ready.unwrap();
+    assert_eq!(&magic, MAGIC);
+    assert!(running);
+    assert!(
+        matches!(&result,Err(e) if e.kind()==io::ErrorKind::BrokenPipe),
+        "unrelated writer: {result:?}"
+    );
 }
