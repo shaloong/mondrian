@@ -70,6 +70,11 @@ mondrian --extension install review.signed.json --publisher="<已独立核实的
 该高危权限不能列为可选权限。依赖方不会继承授权。用 `revoke <包 ID> provide-runtime`
 撤销，硬依赖方随之停用。恢复提供者后须分别重新启用依赖方。
 
+Web 窗口可在 `web` 同级声明 `provider`，必填 `id`、正整数 `minimum`、`publisher`（签名公钥）。
+此窗口只接受指定发布者的 `web-ui` 服务。`check` 和 `access` 在 `window_providers` 按窗口 ID
+报告绑定要求、实际版本和阻断原因。当前指定外部提供者的窗口均不可打开，不会回退到宿主渲染。
+其他窗口与命令独立可用。不要再用包级 `requires` 声明同一依赖，除非整包都需要它。
+
 ## 检查与撤销
 
 `mondrian --extension check <包.json>` 按本机清单预检一次安装或升级，成功时输出 API 版本、
@@ -424,6 +429,36 @@ Linux 须允许 `close_range(CLOSE_RANGE_CLOEXEC)`（[Linux 5.11 起提供](http
 模块执行被拒绝、返回非法帧、超时或进程异常退出时，工作台会暂停当前包和依赖它的扩展，
 并回退到内置检查器操作。安装清单和授权不变。可在扩展管理器复制诊断，修复后重载扩展
 或安装替代版本，再手动重试。重载不会重放命令。取消、输入文件错误和 Worker 就绪超时不会暂停包。
+
+### Wasm 模块 ABI v1
+
+模块是无导入、无启动函数的 Wasm 二进制，最多 16 KiB、1 页线性内存、1 张有界表（上限 256）。
+一次请求共用 100000 燃料、最大递归深度 64。安装预检实例化并核对导出类型，不调用导出。
+每次执行使用独立实例。只分发模块字节和清单，宿主与 Worker 的通信格式不属于 ABI。
+
+- 标量模式省略 `abi`。导出上文的 `transform`，按 `fields` 顺序展开，二维向量依次为 x、y。
+  每批最多 64 个标量。输入输出均须为有限的 `f32`。
+- 批量模式声明 `abi.batch_v1.reads`。导出线性内存 `memory`、`buffer_v1() -> i32` 和
+  `propose_v1(count: i32, reads: i32, writes: i32) -> i32`。读取任何时间字段时改用
+  `timed_buffer_v1() -> i32` 获取起始字节偏移。整块缓冲区须在内存内，数据采用小端序。
+  一批 1–32 行。后两个参数是读取和写入位掩码，分别来自 `reads` 与 `fields`，均非零。
+  每行视觉数据固定 32 字节，未声明通道须逐位为零。输出在原位置覆盖，未写字段也要清零。
+
+| 字段 | 掩码 | 行内字节偏移 | 类型 |
+| --- | ---: | ---: | --- |
+| `position` | 1 | 0 | 两个 f32 |
+| `scale` | 2 | 8 | 两个 f32 |
+| `anchor` | 4 | 16 | 两个 f32 |
+| `rotation_degrees` | 8 | 24 | f32 |
+| `opacity` | 16 | 28 | f32，0 到 1 |
+
+读取时间时，从缓冲区偏移 `count × 32` 处追加同序的时间行，每行 48 字节。
+`timeline_start`、`timeline_end`、`duration` 掩码依次为 32、64、128，
+行内偏移为 0、16、32。每项是一对有符号 i64，表示秒数的分子和正分母。
+未声明项为 `(0, 0)`。时间只读，宿主只读回视觉行。
+`propose_v1` 返回 0 表示提交候选结果。非零、陷阱、越界、超限、非有限值或非法输出会整批拒绝。
+[独立模块用例](../../crates/mondrian-extension-runtime/tests/batch_abi.rs)覆盖导出、边界与精确时间，
+[Worker 用例](../../crates/mondrian-extension-runtime/tests/worker.rs)覆盖标量、导入、限额和恢复。
 
 ### 从 Rust 源码构建
 

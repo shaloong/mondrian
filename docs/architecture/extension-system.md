@@ -204,7 +204,9 @@ New bitmaps replace dynamic sRGB textures outside the static atlas. Unmount drop
 the session asynchronously. Window teardown gives supervisors one bounded grace
 period. The optional desktop runtimes and limitations are listed in the
 [author guide](../extensions/README.md#web-镜头面板). API 1 accepts [signed provider declarations](../extensions/README.md#运行时提供者登记)
-and records separate approval for the verified publication. Native provider launch,
+and records separate approval for the verified publication. A Web window can pin a
+provider without adding a package-wide dependency. Explicit bindings reserve their
+identities but cannot enter the host renderer. Native provider launch,
 guest JavaScript, a script editor and a general permission broker remain unavailable. The following sections describe the target
 unless they explicitly identify an existing implementation.
 
