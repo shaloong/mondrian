@@ -20,6 +20,8 @@ view = WebKit2.WebView.new_with_context(context)
 view.get_settings().set_hardware_acceleration_policy(WebKit2.HardwareAccelerationPolicy.NEVER)
 window.add(view)
 phase = "waiting"
+initial_bridge = None
+bridge_world = "mondrian.host"
 
 
 def deny(_view, request):
@@ -81,13 +83,14 @@ def clicked(page, result, _):
 
 
 def read_request(_fd, _condition):
-    global extent, phase
+    global extent, phase, initial_bridge
     line = sys.stdin.buffer.readline()
     if not line:
         Gtk.main_quit()
         return False
     command = json.loads(line)
-    if ("document" in command) != (phase == "waiting"):
+    if (("document" in command) != (phase == "waiting")
+            or ("bridge" in command) != (phase == "waiting")):
         Gtk.main_quit()
         return False
     if "size" in command:
@@ -98,26 +101,31 @@ def read_request(_fd, _condition):
         window.show_all()
         window.check_resize()
         if "document" in command:
+            initial_bridge = command["bridge"]
             phase = "loading"
             view.load_html(command["document"], None)
         else:
             present(view, "window.refresh(" + json.dumps(command["update"]) + ");")
     else:
         script = "window.activate(" + json.dumps(command["click"]) + ")"
-        view.evaluate_javascript(script, -1, None, None, None, clicked, None)
+        view.evaluate_javascript(script, -1, bridge_world, None, None, clicked, None)
     return False
 
 
 def present(page, update):
     script = update + "JSON.stringify(window.panelButtons())"
-    page.evaluate_javascript(script, -1, None, None, None, snapshot, None)
+    page.evaluate_javascript(script, -1, bridge_world, None, None, snapshot, None)
 
 
 def loaded(page, event):
-    global phase
+    global phase, initial_bridge
     if event == WebKit2.LoadEvent.FINISHED:
+        if initial_bridge is None:
+            Gtk.main_quit()
+            return
         phase = "active"
-        present(page, "")
+        bridge, initial_bridge = initial_bridge, None
+        present(page, bridge + ";")
 
 
 def install_filter(store, result, _):

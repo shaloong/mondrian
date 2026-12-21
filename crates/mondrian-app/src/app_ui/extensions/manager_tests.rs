@@ -873,7 +873,7 @@ fn native_provider_registration_binds_review_to_signed_revision_without_launch()
     });
     let mut manifest = json!({
         "id": id, "api": 1, "revision": 1,
-        "runtime_provider": {"service": "web-ui", "protocols": [7, 1], "workers": [target]}
+        "runtime_provider": {"service": "web-ui", "protocols": [7, 2], "workers": [target]}
     });
     let run = |args: &[&str]| {
         cli::manage(
@@ -913,7 +913,7 @@ fn native_provider_registration_binds_review_to_signed_revision_without_launch()
     write(&signed);
     let candidate = inspect("check", file);
     assert_eq!(candidate["permissions"], json!(["provide-runtime"]));
-    assert_eq!(candidate["runtime_provider"]["protocol"], 1);
+    assert_eq!(candidate["runtime_provider"]["protocol"], 2);
     assert_eq!(candidate["runtime_provider"]["worker"], target);
     assert_eq!(candidate["runtime_provider"]["launch"], "ready_to_launch");
     assert!(run(&["install", file, &pin]).is_err());
@@ -951,13 +951,13 @@ fn native_provider_registration_binds_review_to_signed_revision_without_launch()
     run(&["enable", id, allow]).unwrap();
 
     manifest["revision"] = json!(2);
-    manifest["runtime_provider"]["protocols"] = json!([7]);
+    manifest["runtime_provider"]["protocols"] = json!([1]);
     write(&signed_manifest(&manifest.to_string()));
     assert_eq!(
         inspect("check", file)["runtime_provider"]["launch"],
         "unsupported_protocol"
     );
-    manifest["runtime_provider"]["protocols"] = json!([1]);
+    manifest["runtime_provider"]["protocols"] = json!([2]);
     manifest["runtime_provider"]["workers"][0]["os"] = json!("other");
     write(&signed_manifest(&manifest.to_string()));
     assert_eq!(
@@ -988,7 +988,7 @@ fn provider_review_resolves_installed_windows_against_the_candidate_even_on_remo
     let signed = signed_manifest(
         &json!({
             "id":id, "api":1, "revision":1, "runtime_provider":{
-                "service":"web-ui","protocols":[1],"workers":[{
+                "service":"web-ui","protocols":[2],"workers":[{
                     "os":std::env::consts::OS,"arch":std::env::consts::ARCH,
                     "blake3":blake3::hash(b"metadata only").to_hex().to_string()
                 }]
@@ -1069,7 +1069,7 @@ fn worker_image_import_from_manager_preserves_grants_and_rejects_stale_review() 
         &json!({
             "id":id, "api":1, "revision":1,
             "runtime_provider":{
-                "service":"web-ui","protocols":[1],"workers":[{
+                "service":"web-ui","protocols":[2],"workers":[{
                     "os":std::env::consts::OS,"arch":std::env::consts::ARCH,
                     "blake3":blake3::hash(image).to_string()
                 }]

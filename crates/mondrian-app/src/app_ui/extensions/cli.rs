@@ -278,7 +278,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
         if op == "access" {
             let snapshot = Snapshot::compile(current).context(Refusal::Inventory)?;
             return Ok(serde_json::json!({
-                "api":1, "id":id, "official":true, "service":"web-ui", "protocol":1,
+                "api":1, "id":id, "official":true, "service":"web-ui", "protocol":super::provider::WEB_PROTOCOL,
                 "engine":super::provider::official_web_engine(),
                 "deployment":super::provider::official_web_deployment(path,&snapshot.inventory.web_runtime),
                 "enabled":!snapshot.inventory.web_runtime.disabled,

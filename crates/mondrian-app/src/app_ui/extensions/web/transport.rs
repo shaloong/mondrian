@@ -84,7 +84,7 @@ impl Request {
                     .replace("PORT", &port.to_string());
                 serde_json::to_writer(
                     &mut *input,
-                    &serde_json::json!({"size":[160,120],"document":document}),
+                    &serde_json::json!({"size":[160,120],"document":document,"bridge":include_str!("offline-bridge.js")}),
                 )?;
                 Some(160 * 120 * 4)
             }
@@ -670,12 +670,11 @@ fn updates_do_not_transmit_markup_or_interpret_selection_text() {
     let mut input = fixture();
     input.selection = "</script><style> & \u{2028} \"\\测试".into();
     let first = input.render([100, 100], "", None, None, true);
-    assert_eq!(
-        first["document"].as_str().unwrap().matches("</script>").count(),
-        1
-    );
+    assert!(!first["document"].as_str().unwrap().contains("<script"));
+    assert!(first["bridge"].as_str().unwrap().contains("window.activate"));
+    assert!(!first["bridge"].as_str().unwrap().contains("</script>"));
     let next = input.render([101, 100], "", None, None, false);
-    assert!(next.get("document").is_none());
+    assert!(next.get("document").is_none() && next.get("bridge").is_none());
     let state: serde_json::Value = serde_json::from_str(next["update"].as_str().unwrap()).unwrap();
     assert_eq!(state["selection"], input.selection);
     assert!(

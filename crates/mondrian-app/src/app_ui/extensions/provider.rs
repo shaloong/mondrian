@@ -12,6 +12,7 @@ use std::{
 };
 
 const PROVIDER_PROTOCOL: u32 = 1;
+pub(super) const WEB_PROTOCOL: u32 = 2;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -177,7 +178,12 @@ impl Declaration {
     pub(super) fn inspect(&self) -> Inspection<'_> {
         // A matching target is a candidate. Actual image integrity, OS
         // confinement and protocol readiness are checked on each launch.
-        let protocol = self.protocols.contains(&PROVIDER_PROTOCOL).then_some(PROVIDER_PROTOCOL);
+        let expected = if self.service == "web-ui" {
+            WEB_PROTOCOL
+        } else {
+            PROVIDER_PROTOCOL
+        };
+        let protocol = self.protocols.contains(&expected).then_some(expected);
         let worker = self
             .workers
             .iter()

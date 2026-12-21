@@ -99,6 +99,9 @@ static int renderer(void) {
             if (!header(length, 0) || !send_bytes("halve", length)) return 5;
             continue;
         }
+        if (frame == 0) {
+            if (!strstr(request, "\"document\":") || !strstr(request, "\"bridge\":")) return 9;
+        } else if (strstr(request, "\"document\":") || strstr(request, "\"bridge\":")) return 9;
         char *size = strstr(request, "\"size\":[");
         unsigned width, height;
         if (!size || sscanf(size, "\"size\":[%u,%u]", &width, &height) != 2

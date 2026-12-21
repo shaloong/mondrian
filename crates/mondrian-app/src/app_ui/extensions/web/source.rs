@@ -212,7 +212,8 @@ impl Input {
             let data = serde_json::json!({"nodes":&*self.nodes,"css":self.css,"state":state})
                 .to_string()
                 .replace('<', "\\u003c");
-            serde_json::json!({"size":size,"document":document(&data)})
+            let bridge = format!("{}({data});void 0", include_str!("panel.js"));
+            serde_json::json!({"size":size,"document":DOCUMENT,"bridge":bridge})
         } else {
             // A string on the wire lets every bridge pass the same inert JSON
             // argument without interpolating localized text into script source.
@@ -236,12 +237,5 @@ pub(super) fn style(theme: &mondrian_ui_theme::Theme, density: f32) -> String {
     format!(":root{{--background:{bg};--foreground:{fg};--control:{control};background:{bg};color:{fg};font:14px system-ui;overflow:hidden;zoom:{density}}} button{{font:inherit;color:inherit;background:var(--control)}} output{{white-space:pre-wrap}}")
 }
 
-fn document(data: &str) -> String {
-    let nonce = uuid::Uuid::new_v4().simple();
-    let script = include_str!("panel.js");
-    format!(
-        r#"<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-<style id="host"></style>
-<body><script nonce="{nonce}">{script}({data})</script>"#
-    )
-}
+const DOCUMENT: &str = r#"<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<style id="host"></style><body></body>"#;

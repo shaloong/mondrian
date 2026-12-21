@@ -60,7 +60,7 @@ mondrian --extension install review.signed.json --publisher="<已独立核实的
 
 目前支持签名登记、映像导入、受限启动、原生 Web UI 与批量计算服务。签名包可在清单顶层声明 `runtime_provider`，
 由包 ID、公钥与签名原文确定身份。服务名 `service` 使用单个 ID 段，例如 `web-ui`。
-`protocols` 列出不重复的正整数版本（最多 16 个，当前识别 1）。`workers` 每个目标一项，最多 32 项，
+`protocols` 列出不重复的正整数版本（最多 16 个，Web UI 使用版本 2、批量计算使用版本 1）。`workers` 每个目标一项，最多 32 项，
 给出宿主平台的 `os`、`arch`（例如 `windows` 和 `x86_64`）与 64 个小写十六进制字符表示的 `blake3` 摘要。
 不要填写启动路径或自称官方。清单无法设置宿主信任。
 
@@ -116,7 +116,7 @@ mondrian --extension enable mondrian.web-ui
 每个来宾窗口启动私有进程，只接收该窗口已授权的投影。缺失绑定的窗口停用，映像或启动失败时显示失败和重试。
 其他窗口与命令独立可用。不要再用包级 `requires` 声明同一依赖，除非整包都需要它。
 
-### Web UI 提供者协议 1
+### Web UI 提供者协议 2
 
 [独立 C 提供者夹具](../../crates/mondrian-extension-runtime/tests/native_web_probe.c)通过正式工作台路径演示握手与双向消息。
 每条消息单独处理，宿主最多保留一个在途请求。官方三端浏览器适配器与外部提供者均在 `MXP1\x06web-ui` 握手成功后接收窗口数据；官方浏览器先安装安全策略再握手。
@@ -124,11 +124,11 @@ mondrian --extension enable mondrian.web-ui
 
 | 请求字段 | 处理 |
 |---|---|
-| `size: [w,h]`、`document` | 建立一次宿主生成的文档，尺寸为物理像素，各边最多 4096 |
+| `size: [w,h]`、`document`、`bridge` | 建立一次宿主生成的文档，加载后在独立的受信 JavaScript 世界执行宿主桥接；尺寸为物理像素，各边最多 4096 |
 | `size`、`update` | 将字符串参数传给文档的 `window.refresh(update)`，滚动更新也使用此入口 |
 | `click: [[x1,y1],[x2,y2]]` | 将实际按下及释放的归一化坐标传给 `window.activate(click)` |
 
-渲染前等待 `window.afterPaint()`，通过 `window.panelButtons()` 获得布局。
+更新、点击、绘制准备及布局查询均在上述独立世界执行，页面自己的全局函数不能覆盖宿主桥接。渲染前等待 `window.afterPaint()`，通过 `window.panelButtons()` 获得布局。
 回复为 ASCII `MWP3`、两个小端 u32（数据长度、布局长度），接着为布局 JSON 和数据。
 渲染数据为紧密排列、左上起始的 RGBA8 像素，长度须等于 `w*h*4`。
 布局为 `{"buttons":[[index,[left,top,right,bottom],is_field]],"top":0,"limit":0}`，

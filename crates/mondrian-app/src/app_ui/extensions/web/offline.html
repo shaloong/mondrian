@@ -34,11 +34,13 @@ if (STUN_PORT !== 0 && typeof RTCPeerConnection !== "undefined") {
     );
   } catch (_) { iceReady = true; }
 }
-window.panelButtons = () => ({buttons: [], top: 0, limit: 0});
-window.afterPaint = () => Promise.resolve();
+// The hostile page can shadow globals, but cannot change the host world.
+window.panelButtons = () => { throw Error("wrong world"); };
+window.afterPaint = window.panelButtons;
+window.activate = () => "must-not-reach-host";
 let step = 0;
-window.activate = points => {
-  if (points[0][0] === 0) {
+function advance() {
+  if (document.documentElement.getAttribute("data-probe-x") === "0") {
     location.assign("about:blank");
     return "must-not-reach-host";
   }
@@ -56,5 +58,8 @@ window.activate = points => {
       return "same";
     default: return "alive";
   }
-};
+}
+document.addEventListener("mondrian-offline-probe", () => {
+  document.documentElement.setAttribute("data-probe-result", advance());
+});
 </script>

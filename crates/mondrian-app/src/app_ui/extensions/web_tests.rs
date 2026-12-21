@@ -1563,7 +1563,7 @@ fn native_provider_to_workbench() {
         let digest = blake3::hash(&std::fs::read(&image).unwrap()).to_string();
         let manifest = json!({
             "id":provider,"api":1,"revision":mode+1,
-            "runtime_provider":{"service":"web-ui","protocols":[1],
+            "runtime_provider":{"service":"web-ui","protocols":[2],
                 "workers":[{"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"blake3":digest}]}
         }).to_string();
         let signed = json!({

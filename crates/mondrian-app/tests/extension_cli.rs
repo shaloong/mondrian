@@ -477,7 +477,7 @@ fn runtime_images_follow_current_and_retained_signed_revisions() {
             &json!({
                 "id":id, "api":1, "revision":revision,
                 "runtime_provider":{
-                    "service":"web-ui","protocols":[1],
+                    "service":"web-ui","protocols":[2],
                     "workers":[{"os":std::env::consts::OS,"arch":std::env::consts::ARCH,
                         "blake3":blake3::hash(image).to_string()}]
                 }
@@ -567,7 +567,7 @@ fn provider_worker_matches_only_the_installed_target_without_launch_or_grant() {
             &json!({
                 "id":id, "api":1, "revision":revision,
                 "runtime_provider":{
-                    "service":"web-ui", "protocols":[1],
+                    "service":"web-ui", "protocols":[2],
                     "workers":[
                         {"os":"other","arch":"test","blake3":hash},
                         {"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"blake3":digest}
@@ -621,7 +621,7 @@ fn provider_approval_stays_local_and_revocation_survives_restart() {
         &json!({
             "id":id, "api":1, "revision":1,
             "runtime_provider":{
-                "service":"web-ui","protocols":[1],
+                "service":"web-ui","protocols":[2],
                 "workers":[{"os":std::env::consts::OS, "arch":std::env::consts::ARCH,
                     "blake3":blake3::hash(b"fixture only").to_hex().to_string()}]
             }
@@ -844,7 +844,7 @@ fn provider_window_rechecks_publisher_revision_and_grant_without_disabling_guest
         let package = sign(
             &json!({
                 "id":id,"api":1,"revision":revision,
-                "runtime_provider":{"service":service,"protocols":[1],
+                "runtime_provider":{"service":service,"protocols":[if service == "web-ui" {2} else {1}],
                     "workers":[{"os":std::env::consts::OS,"arch":std::env::consts::ARCH,
                         "blake3":blake3::hash(b"not executable").to_hex().to_string()}]}
             }),
@@ -934,7 +934,7 @@ fn signed_native_provider_uses_confined_startup_and_retires_bad_or_stalled_worke
         let package = sign(
             &json!({
                 "id":id,"api":1,"revision":revision,
-                "runtime_provider":{"service":"web-ui","protocols":[1],
+                "runtime_provider":{"service":"web-ui","protocols":[2],
                     "workers":[{"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"blake3":digest}]}
             }),
             7,
@@ -957,7 +957,7 @@ fn signed_native_provider_uses_confined_startup_and_retires_bad_or_stalled_worke
     for _ in 0..3 {
         let ready: Value = serde_json::from_str(&run(&verify, true)).unwrap();
         assert_eq!(ready["ready"], true);
-        assert_eq!(ready["protocol"], 1);
+        assert_eq!(ready["protocol"], 2);
         assert_eq!(ready["service"], "web-ui");
     }
     let image = root.join("mondrian/runtime-images").join(&digest);

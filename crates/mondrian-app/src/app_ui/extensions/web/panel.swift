@@ -6,6 +6,7 @@ import WebKit
 private struct Request: Decodable {
     let size: [Int]?
     let document: String?
+    let bridge: String?
     let update: String?
     let click: [[Double]]?
 }
@@ -14,6 +15,8 @@ private final class Panel: NSObject, WKNavigationDelegate {
     private let view: WKWebView
     private enum Phase { case waiting, loading, active }
     private var phase = Phase.waiting
+    private let world = WKContentWorld.world(name: "mondrian.host")
+    private var initialBridge: String?
 
     init(configuration: WKWebViewConfiguration) {
         view = WKWebView(frame: .zero, configuration: configuration)
@@ -45,13 +48,15 @@ private final class Panel: NSObject, WKNavigationDelegate {
     }
 
     private func perform(_ request: Request) {
-        guard (request.document != nil) == (phase == .waiting) else { exit(1) }
+        guard (request.document != nil) == (phase == .waiting),
+              (request.bridge != nil) == (phase == .waiting) else { exit(1) }
         switch (request.size, request.click) {
         case let (.some(size), nil):
             guard size.count == 2, size.allSatisfy({ (1...4096).contains($0) }),
                   size[0] * size[1] <= 4_194_304 else { exit(1) }
             view.setFrameSize(NSSize(width: size[0], height: size[1]))
-            if let html = request.document, request.update == nil {
+            if let html = request.document, let bridge = request.bridge, request.update == nil {
+                initialBridge = bridge
                 phase = .loading
                 view.loadHTMLString(html, baseURL: nil)
             } else if let update = request.update, request.document == nil,
@@ -62,8 +67,8 @@ private final class Panel: NSObject, WKNavigationDelegate {
             guard points.count == 2, points.allSatisfy({ $0.count == 2 }),
                   let data = try? JSONEncoder().encode(points) else { exit(1) }
             let argument = String(decoding: data, as: UTF8.self)
-            view.evaluateJavaScript("window.activate(\(argument))") { result, error in
-                guard let command = result as? String, error == nil else { exit(1) }
+            view.evaluateJavaScript("window.activate(\(argument))", in: nil, in: world) { outcome in
+                guard case let .success(result) = outcome, let command = result as? String else { exit(1) }
                 self.reply(Data(command.utf8))
             }
         default:
@@ -72,15 +77,17 @@ private final class Panel: NSObject, WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard let bridge = initialBridge else { exit(1) }
+        initialBridge = nil
         phase = .active
-        layout("")
+        layout(bridge + ";")
     }
 
     private func layout(_ update: String) {
         // Hidden WebKit pages can suspend animation frames. The static DOM
         // is built synchronously; querying button rectangles forces layout.
-        view.evaluateJavaScript(update + "JSON.stringify(window.panelButtons())") { result, error in
-            guard let layout = result as? String, error == nil else { exit(1) }
+        view.evaluateJavaScript(update + "JSON.stringify(window.panelButtons())", in: nil, in: world) { outcome in
+            guard case let .success(result) = outcome, let layout = result as? String else { exit(1) }
             self.capture(Data(layout.utf8))
         }
     }

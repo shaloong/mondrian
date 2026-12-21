@@ -330,7 +330,7 @@ and retains the host's exclusive instance lease and cleanup rights.
 A startup diagnostic checks the MXP1 service greeting and retires the process.
 Forced editor termination and stale
 instance reclamation are qualified on all three platforms. The native Web
-service uses the [public protocol](../extensions/README.md#web-ui-提供者协议-1)
+service uses the [public protocol](../extensions/README.md#web-ui-提供者协议-2)
 through the existing workbench panel supervisor. A signed provider revision,
 guest window and exact inventory publication bind each separate instance.
 Each saved inventory publication has a fresh identity, including a rollback

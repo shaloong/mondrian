@@ -80,11 +80,13 @@ async function main() {
     if (page.isLoadingMainFrame()) await once(page, "did-stop-loading");
     if (!committed || replaced) throw Error("panel document changed");
   }
+  // The document shares DOM with this world but cannot replace its globals.
+  const panelScript = code => page.executeJavaScriptInIsolatedWorld(1000, [{code}]);
   async function snapshot(w, h) {
     // During resize, copying the compositor surface can fail even after RAF.
     // Wait for a fresh frame and recapture once, without replaying any input.
     for (let attempt = 0; ; attempt++) {
-      await page.executeJavaScript("window.afterPaint()");
+      await panelScript("window.afterPaint()");
       await checkDocument();
       try {
         const image = await page.capturePage(undefined, {stayHidden: true, stayAwake: true});
@@ -106,7 +108,8 @@ async function main() {
   page.setFrameRate(120);
   await writeParts([Buffer.from("MXP1\x06web-ui")]);
   for await (const request of requests()) {
-    if (Object.hasOwn(request, "document") === committed) throw Error("unexpected panel document");
+    if (Object.hasOwn(request, "document") === committed ||
+        Object.hasOwn(request, "bridge") === committed) throw Error("unexpected panel document");
     if (committed) await checkDocument();
     let bytes;
     let layout = Buffer.alloc(0);
@@ -117,14 +120,16 @@ async function main() {
         bootstrapURL = "data:text/html," + encodeURIComponent(request.document);
         await page.loadURL(bootstrapURL);
         bootstrapURL = undefined;
+        await checkDocument();
+        await panelScript(request.bridge);
       } else {
-        await page.executeJavaScript("window.refresh(" + JSON.stringify(request.update) + ")");
+        await panelScript("window.refresh(" + JSON.stringify(request.update) + ")");
       }
       const image = await snapshot(w, h);
-      layout = Buffer.from(await page.executeJavaScript("JSON.stringify(window.panelButtons())"));
+      layout = Buffer.from(await panelScript("JSON.stringify(window.panelButtons())"));
       bytes = image.toBitmap();
     } else {
-      const command = await page.executeJavaScript("window.activate(" + JSON.stringify(request.click) + ")");
+      const command = await panelScript("window.activate(" + JSON.stringify(request.click) + ")");
       bytes = Buffer.from(command);
     }
     await checkDocument();
