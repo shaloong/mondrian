@@ -76,6 +76,7 @@ P1、P2 分项交付和验收。勾选表示整项退出条件通过，分项结
   扩展管理器显示来源、依赖方、下载和磁盘成本，支持显式安装、更新、回退、停用和卸载。
   Windows 验证基础包不含 Electron，macOS 和 Ubuntu 验证系统引擎及缺失依赖提示。
   Linux 在 WebKit 自身沙箱之外应用继承的内核套接字过滤，保留 Unix IPC 和配置命名空间所需的 NETLINK_ROUTE；实测真实页面无 CSP 时的 HTTP、WebSocket 出站和已部署面板回归。macOS 单独 Seatbelt 对 WebKit XPC 的网络限制不充分，正式回归捕获了 STUN UDP 数据包；叠加公共 WebKit 安全模式后通过 HTTP、导航与 STUN 检查，仍需完善系统 XPC 的整体隔离。Windows 45.8.2 在零网络能力 LPAC 初始 Winsock 启动失败（10107、0x80000003）；单独赋予系统注册表读取 capability 仍在主入口前退出；仅在零能力 AppContainer 外层约束内的技术对照在主入口前超时。macOS 独立 App Sandbox 正确签名的无网络权限应用包可完成握手，但 WebContent 对无外部资源的静态页亦被系统终止。两种路径均未达到动态来宾准入。定向应用 Windows 217 项、Ubuntu 214 项、macOS（宏录制前）212 项，CLI 16 项、真实工作台 Windows/Ubuntu 六项及 macOS 五项、原生 Provider 两项与实际浏览器 Windows 19 项/Ubuntu 和 macOS 各 18 项通过。
+  公共 Web 协议 2 的宿主桥在三端独立执行世界内运行，页面同名函数不能覆盖桥。Ubuntu 显式注册文档生命周期世界，macOS Swift helper 随 Cargo 从源码自动重建，旧 Web 握手拒绝。Windows 使用 Chromium 152/156 的 Connection-Allowlist，两个实际版本空名单均阻断 HTTP/WebSocket、预连接和 WebRTC；主动对照普通连接及 TURN 各 5 次，受限时 TCP/UDP/TURN 均为零，渲染进程为受限 token、低于 Low 的完整性级别且无 Node。该证据仅限来宾渲染进程和网络策略。三端生产夹具验证无 CSP 的资源请求、WebSocket、RTC、页面函数遮蔽和文档替换退役，以及正式静态面板回归。Windows 230、Ubuntu/macOS 各 226 项定向 App，CLI 各 16 项，实际脚本六项、独立原生四项、Python/TypeScript/共享权限各一项，真实浏览器 Windows 19 项、Ubuntu/macOS 各 18 项及严格 Clippy 全部通过。0/1/2 个静态面板各两轮均交付 48 帧，无迟到、失败或静态纹理重传，双面板平均轮询最高约 35/63/25 µs（Windows/Ubuntu/macOS）。动态来宾资源与桌面交互仍待验收。
   两个包共享一次安装。打开项目或解析依赖不下载引擎。保留现有声明式面板的兼容回归，
   扩展自带的 Web 脚本另验资源访问和网络隔离。验证无浏览器时原生命令、
   Wasm 和 R3 仍工作，移除运行时只停用依赖它的入口。复跑 E4 的真实交互、播放与发布验收。
@@ -404,7 +405,7 @@ WebKit 页面进程被终止后，GTK 包装进程会退出，即使输入管道
 [内置旋转和重置](../../crates/mondrian-app/src/app_ui/extensions/clip_actions.json)使用与安装包相同的
 命令编译、选择和提交路径。内置动作的权限随程序确定。[片段右键菜单](examples/shot-data.json)在编辑器完成选择后构建。
 [三端回归](../../crates/mondrian-app/src/app_ui/extensions/authoring_tests.rs)覆盖鼠标切换、保留多选、键盘打开预览、确认与过期删除请求。
-后续扩展 Inspector、Viewer 工具、Timeline 工具、
+公共命令注册表已开放 Viewer 缩放切换、基础标题、片段链接/解除链接、启用/停用、入出点修剪、滚动剪辑、清空范围、Lift/Extract；权限和可用性复用内置命令入口，三端已验撤权、选择、Undo/Redo。后续扩展 Inspector、Viewer 工具、Timeline 工具、
 素材与交付提供者。完整工作台/编辑器替换、第三方新创作类型和扩展间贡献协议后续分别
 设计。新增 Clip Content 前必须明确修改 ADR 0007 及其领域契约，不能先塞入任意对象包。
 
