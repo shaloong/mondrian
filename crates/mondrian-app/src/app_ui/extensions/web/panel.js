@@ -54,10 +54,17 @@
   document.head.append(style);
   for (const child of input.nodes) document.body.append(build(child));
   const hit = ([x, y]) => document.elementFromPoint(x * innerWidth, y * innerHeight);
-  const target = point => hit(point)?.closest("button,input,textarea");
+  const target = point => hit(point)?.closest("button,input,textarea,select");
   const guestIds = new WeakMap();
   let guestControls = new Map();
   let nextGuestId = 1;
+  function guestIdentity(element) {
+    if (!guestIds.has(element)) {
+      if (nextGuestId > 0xFFFFFFFF) throw Error("guest control identities exhausted");
+      guestIds.set(element, nextGuestId++);
+    }
+    return guestIds.get(element);
+  }
   let layoutGeneration = 0;
   let generation = 0;
   const bounded = (text, limit) => {
@@ -86,6 +93,13 @@
       if (value !== el.value) return null;
       return {kind: el.tagName === "TEXTAREA" ? "multiline" : "text", value};
     }
+    if (el.tagName === "SELECT" && !el.multiple && el.size <= 1) {
+      if (!el.options.length || el.options.length > 32) return null;
+      const options = Array.from(el.options, option => ({
+        id: guestIdentity(option), label: bounded(option.label, 128), enabled: !option.matches(":disabled")
+      }));
+      return {kind:"select", selected:options[el.selectedIndex]?.id ?? null, options};
+    }
     if (el.tagName === "OUTPUT" || el.getAttribute("role") === "status") {
       const source = el.textContent || "";
       if (!source.trim()) return null;
@@ -96,12 +110,13 @@
     return null;
   };
   const visible = el => el.isConnected && el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true});
+  const guestEnabled = el => !el.matches(":disabled") && !el.readOnly && el.getAttribute("aria-disabled") !== "true";
   function guestLayout() {
     const layout = [];
     let interactiveCount = 0;
     let outputCount = 0;
     guestControls = new Map();
-    for (const el of document.querySelectorAll("button,input,textarea,output,[role=status]")) {
+    for (const el of document.querySelectorAll("button,input,textarea,select,output,[role=status]")) {
       if (interactiveCount >= 24 && outputCount >= 24) break;
       if (buttons.has(el) || !visible(el)) continue;
       const control = guestKind(el);
@@ -118,16 +133,11 @@
           !hits([(l+r)/2,(t+b)/2]) ||
           !hits([l+(r-l)*0.05,t+(b-t)*0.05]) ||
           !hits([r-(r-l)*0.05,b-(b-t)*0.05])) continue;
-      if (!guestIds.has(el)) {
-        if (nextGuestId > 0xFFFFFFFF) throw Error("guest control identities exhausted");
-        guestIds.set(el, nextGuestId++);
-      }
-      const id = guestIds.get(el);
+      const id = guestIdentity(el);
       const bounds = [l,t,r,b];
       const label = bounded(el.getAttribute("aria-label") || el.labels?.[0]?.textContent ||
           (control.kind === "button" ? (el.textContent || el.value) : el.placeholder) || "", 256);
-      const enabled = control.kind !== "output" && !el.disabled && !el.readOnly &&
-          el.getAttribute("aria-disabled") !== "true";
+      const enabled = control.kind !== "output" && guestEnabled(el);
       layout.push({id,bounds,label,enabled,control});
       if (control.kind === "output") {
         outputCount++;
@@ -224,13 +234,20 @@
   if (input.dynamic) {
     window.guestInput = event => {
       const item = guestControls.get(event.id);
-      if (!item || !item.enabled || !visible(item.el) || item.el.disabled || item.el.readOnly) return "";
+      if (!item || !item.enabled || !visible(item.el) || !guestEnabled(item.el)) return "";
       const el = item.el;
       const current = guestKind(el);
       if (!current || current.kind !== item.kind) return "";
       if (event.kind === "activate" && item.kind === "button") el.click();
       else if (event.kind === "checkbox" && item.kind === "checkbox") {
         if (el.checked !== event.checked) el.click();
+      } else if (event.kind === "select" && item.kind === "select") {
+        const index = current.options.findIndex(option => option.id === event.option && option.enabled);
+        if (index >= 0 && el.selectedIndex !== index) {
+          el.selectedIndex = index;
+          el.dispatchEvent(new Event("input", {bubbles:true}));
+          el.dispatchEvent(new Event("change", {bubbles:true}));
+        }
       } else if (event.kind === "text" && (item.kind === "text" || item.kind === "multiline")) {
         let value = bounded(event.value, 4096);
         if (el.maxLength >= 0 && value.length > el.maxLength) {

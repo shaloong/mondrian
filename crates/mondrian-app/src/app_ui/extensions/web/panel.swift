@@ -19,6 +19,7 @@ private struct GuestInput: Codable {
     let id: UInt32
     let value: String?
     let checked: Bool?
+    let option: UInt32?
 }
 
 private final class Panel: NSObject, WKNavigationDelegate {

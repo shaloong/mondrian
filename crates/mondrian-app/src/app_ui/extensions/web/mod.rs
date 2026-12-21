@@ -513,10 +513,11 @@ impl Widget for Surface {
                 if self.ready()
                     && self.controls.iter().any(|c| match c {
                         Control::Field(i) => self.fields[*i].widget().hit_test(*position),
-                        Control::Guest(id) => self
-                            .guest_controls
-                            .get(id)
-                            .is_some_and(|c| c.owns_pointer() && c.widget().hit_test(*position)),
+                        Control::Guest(id) => self.guest_controls.get(id).is_some_and(|c| {
+                            c.owns_pointer()
+                                && (c.widget().hit_test(*position)
+                                    || c.widget().overlay_hit_test(*position))
+                        }),
                         _ => false,
                     }) =>
             {
@@ -832,7 +833,7 @@ impl Session {
                 if self
                     .frame
                     .as_ref()
-                    .is_some_and(|f| f.layout.guest.iter().any(|p| p.id == event.id() && p.enabled))
+                    .is_some_and(|f| f.layout.guest.iter().any(|p| p.accepts(&event)))
                 {
                     self.submit(Request::GuestInput(event), Pending::GuestInput)?;
                 }

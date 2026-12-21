@@ -2,7 +2,7 @@ use super::*;
 use crate::app_ui::{extensions::web::Panels, rendering::TestUiFramebuffer, test_utils::*};
 use mondrian_editor_state::state::PanelKind;
 use mondrian_ui_core::{
-    tree::WidgetTreeView,
+    tree::{WidgetTree, WidgetTreeView},
     widget::{collect_accessibility_nodes, AccessibilityRole},
     EventResult, KeyCode, Modifiers, MouseButton, PaintContext, Point, UiEvent,
 };
@@ -339,6 +339,25 @@ fn browser_to_dock_guest_semantic_controls_keyboard_and_ime() {
       flag.addEventListener("change", () => document.documentElement.style.background = flag.checked ? "#a0a0a0" : "red");
       apply.addEventListener("click", () => document.documentElement.style.background =
         text.value === "镜头🙂" && notes.value === "A\nC" && flag.checked ? "#404040" : "red");
+      const choice = document.createElement("select");
+      choice.setAttribute("aria-label", "Review mode");
+      choice.style.cssText = "position:fixed;left:12px;top:94px;width:45%;height:32px";
+      summary.style.top = "134px";
+      const draft = new Option("Draft", "same", true, true);
+      const locked = new Option("Locked", "same");
+      locked.disabled = true;
+      const review = new Option("Review", "same");
+      choice.append(draft, locked, review);
+      document.body.append(choice);
+      choice.addEventListener("change", () => {
+        const selected = choice.options[choice.selectedIndex];
+        summary.textContent = selected.label;
+        document.documentElement.style.background = selected === review ? "#a04020" : "#2080a0";
+        if (selected === review) {
+          choice.insertBefore(review, draft);
+          selected.selected = true;
+        }
+      });
     "##;
     package["windows"][0]["web"]["script"] = json!(script);
     install(&path, &package.to_string(), &["--allow-compute"]).unwrap();
@@ -379,11 +398,17 @@ fn browser_to_dock_guest_semantic_controls_keyboard_and_ime() {
             AccessibilityRole::TextInput,
             AccessibilityRole::MultilineTextInput,
             AccessibilityRole::Checkbox,
-            AccessibilityRole::Button
+            AccessibilityRole::Button,
+            AccessibilityRole::Menu
         ]
     );
-    for (control, name) in controls.iter().zip(["Shot label", "Review notes", "Ready", "Show note"])
-    {
+    for (control, name) in controls.iter().zip([
+        "Shot label",
+        "Review notes",
+        "Ready",
+        "Show note",
+        "Review mode: Draft",
+    ]) {
         assert_eq!(control.name.as_deref(), Some(name));
         assert!(control.state.focusable);
     }
@@ -488,6 +513,70 @@ fn browser_to_dock_guest_semantic_controls_keyboard_and_ime() {
     let output = nodes.iter().find(|c| c.widget_id == output_id).unwrap();
     assert_eq!(output.name.as_deref(), Some("镜头🙂\nReady\nA\nC"));
     assert!(!output.state.focusable);
+
+    // The browser's values are deliberately identical. Native selection
+    // must operate on stable option identities, skip the disabled row and
+    // follow the DOM's new order after the change event.
+    route(&mut router, &mut host, key(KeyCode::Tab));
+    assert_eq!(router.focused(), Some(ids[4]));
+    route(&mut router, &mut host, key(KeyCode::Enter));
+    assert_eq!(router.captured(), Some(ids[4]));
+    route(&mut router, &mut host, key(KeyCode::Down));
+    route(&mut router, &mut host, key(KeyCode::Enter));
+    wait_color(&mut host, &mut panels, [160, 64, 32, 255]);
+    assert_eq!(router.captured(), None);
+    let nodes = collect_accessibility_nodes(mounted(host.root().dock(), panel).unwrap());
+    assert_eq!(
+        nodes.iter().find(|c| c.widget_id == output_id).unwrap().name.as_deref(),
+        Some("Review")
+    );
+    assert_eq!(
+        nodes.iter().find(|c| c.widget_id == ids[4]).unwrap().name.as_deref(),
+        Some("Review mode: Review")
+    );
+
+    let trigger = {
+        let tree = WidgetTreeView::new(host.active_root_mut());
+        tree.get(ids[4]).unwrap().accessibility_bounds().unwrap().center()
+    };
+    let mouse = |position, down| {
+        if down {
+            UiEvent::MouseDown {
+                position,
+                button: MouseButton::Left,
+                modifiers: Modifiers::none(),
+            }
+        } else {
+            UiEvent::MouseUp {
+                position,
+                button: MouseButton::Left,
+                modifiers: Modifiers::none(),
+            }
+        }
+    };
+    route(&mut router, &mut host, mouse(trigger, true));
+    route(&mut router, &mut host, mouse(trigger, false));
+    let draft = {
+        let tree = WidgetTreeView::new(host.active_root_mut());
+        let menu = tree.get(ids[4]).unwrap();
+        let rows = menu.accessibility_virtual_children();
+        assert_eq!(rows[0].name, "Review");
+        assert!(rows.iter().any(|row| row.name == "Locked" && !row.enabled));
+        rows.iter().find(|row| row.name == "Draft").unwrap().bounds.center()
+    };
+    route(&mut router, &mut host, mouse(draft, true));
+    route(&mut router, &mut host, mouse(draft, false));
+    wait_color(&mut host, &mut panels, [32, 128, 160, 255]);
+    let nodes = collect_accessibility_nodes(mounted(host.root().dock(), panel).unwrap());
+    assert_eq!(
+        nodes.iter().find(|c| c.widget_id == output_id).unwrap().name.as_deref(),
+        Some("Draft")
+    );
+    assert_eq!(
+        nodes.iter().find(|c| c.widget_id == ids[4]).unwrap().name.as_deref(),
+        Some("Review mode: Draft")
+    );
+    assert_eq!(router.captured(), None);
     ACTIVE.with(|slot| slot.take());
 }
 

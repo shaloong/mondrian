@@ -47,6 +47,8 @@ use geometry::{
     scroll_to_visible, trigger_height, trigger_rect, visible_item_count,
 };
 
+type LocalCommandHandler = Box<dyn FnMut(&str)>;
+
 /// Dropdown menu widget.
 ///
 /// Click the trigger to open a popup list. Select an item to dispatch its
@@ -57,10 +59,13 @@ pub struct Dropdown {
     inspection_identity: crate::control_inspection::ControlInspectionIdentity,
     label: String,
     items: Vec<MenuItem>,
+    local_command: Option<LocalCommandHandler>,
+    accessible_name: Option<String>,
     accessibility_ids: OnceCell<Vec<MenuAccessibilityIds>>,
     bounds: Rect,
     enabled: bool,
     open: bool,
+    release_capture_on_event: bool,
     pressed_index: Option<usize>,
     max_visible_items: usize,
     scroll_offset: f32,
@@ -97,10 +102,13 @@ impl Dropdown {
             inspection_identity: crate::control_inspection::ControlInspectionIdentity::default(),
             label: label.into(),
             items,
+            local_command: None,
+            accessible_name: None,
             accessibility_ids: OnceCell::new(),
             bounds: Rect::ZERO,
             enabled: true,
             open: false,
+            release_capture_on_event: false,
             pressed_index: None,
             max_visible_items: 40,
             scroll_offset: 0.0,
@@ -117,16 +125,36 @@ impl Dropdown {
 
     /// Set whether the dropdown accepts input and participates in focus.
     pub fn enabled(mut self, enabled: bool) -> Self {
+        self.set_enabled(enabled);
+        self
+    }
+
+    /// Update the input availability while retaining the control identity.
+    pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         if !enabled {
+            // The setter has no EventContext. Hide the popup immediately and
+            // retire its router capture when the next event reaches this widget.
+            self.release_capture_on_event |= self.open;
             self.open = false;
             self.hover_depth = None;
             self.pressed_index = None;
             self.suppress_next_release = false;
             self.focused = false;
             self.focus_visible = false;
+            self.submenu_chain.clear();
         }
+    }
+
+    /// Route a widget-local menu item to its owner without an app action.
+    pub fn on_local_command(mut self, callback: impl FnMut(&str) + 'static) -> Self {
+        self.local_command = Some(Box::new(callback));
         self
+    }
+
+    /// Provide the field description separately from the displayed selection.
+    pub fn set_accessibility_name(&mut self, name: Option<String>) {
+        self.accessible_name = name;
     }
 
     /// Disable the dropdown.
@@ -428,6 +456,7 @@ impl Dropdown {
         suppress_next_release: bool,
     ) {
         self.open = true;
+        self.release_capture_on_event = false;
         self.hover_depth = self.first_activatable_index().map(|i| (0, i));
         self.pressed_index = None;
         self.suppress_next_release = suppress_next_release;
@@ -438,11 +467,31 @@ impl Dropdown {
 
     fn close(&mut self, ctx: &mut EventContext) {
         self.open = false;
+        self.release_capture_on_event = false;
         self.submenu_chain.clear();
         self.hover_depth = None;
         self.pressed_index = None;
         self.suppress_next_release = false;
         ctx.release_pointer_capture(self.id);
+    }
+
+    fn activate_command(&mut self, activation: MenuItemCommand, ctx: &mut EventContext) {
+        match activation {
+            MenuItemCommand::Action(action) => {
+                if self.is_command_menu() {
+                    ctx.request_menu_action(action);
+                } else {
+                    (ctx.dispatch)(action);
+                }
+            }
+            MenuItemCommand::Focused(command) => ctx.request_edit_command(command),
+            MenuItemCommand::Local(command) => {
+                if let Some(callback) = self.local_command.as_mut() {
+                    callback(&command);
+                }
+            }
+            MenuItemCommand::None => {}
+        }
     }
 }
 
@@ -455,20 +504,6 @@ fn set_checked_recursive(items: &mut [MenuItem], action: &Action, checked: bool)
         if let MenuItemKind::Submenu { ref mut children } = item.kind {
             set_checked_recursive(children, action, checked);
         }
-    }
-}
-
-fn apply_menu_activation(activation: MenuItemCommand, ctx: &mut EventContext, command_menu: bool) {
-    match activation {
-        MenuItemCommand::Action(action) => {
-            if command_menu {
-                ctx.request_menu_action(action);
-            } else {
-                (ctx.dispatch)(action);
-            }
-        }
-        MenuItemCommand::Focused(command) => ctx.request_edit_command(command),
-        MenuItemCommand::Local(_) | MenuItemCommand::None => {}
     }
 }
 
@@ -494,6 +529,9 @@ impl Widget for Dropdown {
     }
 
     fn event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
+        if std::mem::take(&mut self.release_capture_on_event) {
+            ctx.release_pointer_capture(self.id);
+        }
         if matches!(event, UiEvent::FocusLost) {
             self.focused = false;
             self.focus_visible = false;
@@ -602,7 +640,7 @@ impl Widget for Dropdown {
                                     .and_then(|children| children.get(index))
                                     .and_then(menu_item_activation)
                                 {
-                                    apply_menu_activation(command, ctx, self.is_command_menu());
+                                    self.activate_command(command, ctx);
                                     self.close(ctx);
                                 }
                             }
@@ -626,7 +664,7 @@ impl Widget for Dropdown {
                             } else if let Some(activation) =
                                 menu_item_activation(&self.items[released])
                             {
-                                apply_menu_activation(activation, ctx, self.is_command_menu());
+                                self.activate_command(activation, ctx);
                                 self.close(ctx);
                             } else {
                                 self.pressed_index = None;
@@ -725,7 +763,7 @@ impl Widget for Dropdown {
                         PopupKeyOutcome::Handled => self.ensure_hover_visible(),
                         PopupKeyOutcome::Close => self.close(ctx),
                         PopupKeyOutcome::Activate(command) => {
-                            apply_menu_activation(command, ctx, self.is_command_menu());
+                            self.activate_command(command, ctx);
                             self.close(ctx);
                         }
                     }
@@ -800,7 +838,7 @@ impl Widget for Dropdown {
             self.hover_depth,
             self.scroll_offset,
             &self.overlay_viewport,
-            self.open,
+            self.enabled && self.open,
             &self.submenu_chain,
         );
     }
@@ -839,7 +877,7 @@ impl Widget for Dropdown {
         if let Some(node) = self.accessibility() {
             visitor(node);
         }
-        if self.open {
+        if self.enabled && self.open {
             let ids = self
                 .accessibility_ids
                 .get_or_init(|| MenuAccessibilityIds::for_items(&self.items));
@@ -890,12 +928,12 @@ impl Widget for Dropdown {
     fn accessibility(&self) -> Option<AccessibilityNode> {
         Some(
             AccessibilityNode::new(self.id, AccessibilityRole::Menu)
-                .with_name(self.label.clone())
+                .with_name(self.accessible_name.clone().unwrap_or_else(|| self.label.clone()))
                 .with_state(AccessibilityState {
                     focusable: self.enabled,
                     focused: self.focused,
                     disabled: !self.enabled,
-                    expanded: Some(self.open),
+                    expanded: Some(self.enabled && self.open),
                     ..AccessibilityState::default()
                 }),
         )
@@ -954,6 +992,60 @@ mod tests {
     use mondrian_platform_core::NoopPlatformService;
     use mondrian_ui_core::widget::{DrawCommandEncoder, EventRequests, PointerCaptureRequest};
     use std::cell::RefCell;
+
+    #[test]
+    fn dropdown_disabling_retires_capture_and_does_not_reopen_old_menu() {
+        let activated = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let local = activated.clone();
+        let mut menu = Dropdown::new("Mode", vec![MenuItem::local("Draft", "draft")])
+            .on_local_command(move |command| local.borrow_mut().push(command.to_owned()));
+        let mut focus = DummyFocus;
+        let mut shortcut = DummyShortcut;
+        let mut tooltip = DummyTooltip;
+        let mut requests = EventRequests::default();
+        let platform = NoopPlatformService;
+        let mut ctx = EventContext {
+            focus: &mut focus,
+            shortcut: &mut shortcut,
+            tooltip: &mut tooltip,
+            dispatch: &|_| panic!("local item dispatched an app action"),
+            platform: &platform,
+            requests: &mut requests,
+        };
+        menu.open_menu(&mut ctx);
+        assert_eq!(
+            ctx.requests.pointer_capture,
+            Some(PointerCaptureRequest::Capture(menu.id))
+        );
+        menu.set_enabled(false);
+        assert!(!menu.is_open());
+        menu.set_enabled(true);
+        assert!(!menu.is_open());
+        menu.event(
+            &UiEvent::MouseUp {
+                position: Point::new(0., 0.),
+                button: MouseButton::Left,
+                modifiers: Modifiers::none(),
+            },
+            &mut ctx,
+        );
+        assert_eq!(
+            ctx.requests.pointer_capture,
+            Some(PointerCaptureRequest::Release(menu.id))
+        );
+        assert!(activated.borrow().is_empty());
+
+        menu.open_menu(&mut ctx);
+        menu.event(
+            &UiEvent::KeyDown { key: KeyCode::Enter, modifiers: Modifiers::none() },
+            &mut ctx,
+        );
+        assert_eq!(&*activated.borrow(), &["draft"]);
+        assert_eq!(
+            ctx.requests.pointer_capture,
+            Some(PointerCaptureRequest::Release(menu.id))
+        );
+    }
 
     #[test]
     fn localizing_keyed_rows_keeps_open_submenu_and_focus() {

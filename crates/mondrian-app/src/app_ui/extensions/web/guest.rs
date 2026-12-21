@@ -2,23 +2,48 @@
 //! panel: its events can only change the guest DOM, never dispatch an App action.
 use anyhow::{ensure, Result};
 use mondrian_ui_core::{PaintContext, Rect, Widget};
-use mondrian_ui_widgets::{Button, Checkbox, Label, MultilineTextInput, TextInput};
+use mondrian_ui_widgets::{
+    menu::{Dropdown, MenuItem},
+    Button, Checkbox, Label, MultilineTextInput, TextInput,
+};
 use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
 pub(super) const MAX_CONTROLS: usize = 24;
 const MAX_TEXT_BYTES: usize = 4096;
 const MAX_LABEL_BYTES: usize = 256;
+const MAX_SELECT_OPTIONS: usize = 32;
+const MAX_OPTION_LABEL_BYTES: usize = 128;
 const MAX_PENDING: usize = 32;
+
+#[derive(Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SelectOption {
+    id: u32,
+    label: String,
+    enabled: bool,
+}
 
 #[derive(Clone, PartialEq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Kind {
     Button {},
-    Checkbox { checked: bool },
-    Text { value: String },
-    Multiline { value: String },
-    Output { value: String },
+    Checkbox {
+        checked: bool,
+    },
+    Text {
+        value: String,
+    },
+    Multiline {
+        value: String,
+    },
+    Output {
+        value: String,
+    },
+    Select {
+        selected: Option<u32>,
+        options: Vec<SelectOption>,
+    },
 }
 
 #[derive(Clone, PartialEq, Deserialize)]
@@ -45,7 +70,42 @@ impl Placement {
                 "invalid guest text"
             );
         }
+        if let Kind::Select { selected, options } = &self.control {
+            ensure!(
+                !options.is_empty() && options.len() <= MAX_SELECT_OPTIONS,
+                "invalid guest options"
+            );
+            for (index, option) in options.iter().enumerate() {
+                ensure!(
+                    option.id != 0
+                        && !option.label.contains('\0')
+                        && option.label.len() <= MAX_OPTION_LABEL_BYTES
+                        && !options[..index].iter().any(|other| other.id == option.id),
+                    "invalid guest option"
+                );
+            }
+            ensure!(
+                selected.is_none_or(|id| options.iter().any(|option| option.id == id)),
+                "invalid guest selection"
+            );
+        }
         Ok(())
+    }
+
+    /// Inputs must still refer to the published control and its enabled
+    /// option identity at submission time, including third-party providers.
+    pub fn accepts(&self, input: &Input) -> bool {
+        self.enabled
+            && self.id == input.id()
+            && match (&self.control, input) {
+                (Kind::Button {}, Input::Activate { .. })
+                | (Kind::Checkbox { .. }, Input::Checkbox { .. })
+                | (Kind::Text { .. } | Kind::Multiline { .. }, Input::Text { .. }) => true,
+                (Kind::Select { options, .. }, Input::Select { option, .. }) => {
+                    options.iter().any(|choice| choice.id == *option && choice.enabled)
+                }
+                _ => false,
+            }
     }
 }
 
@@ -55,12 +115,16 @@ pub(super) enum Input {
     Activate { id: u32 },
     Text { id: u32, value: String },
     Checkbox { id: u32, checked: bool },
+    Select { id: u32, option: u32 },
 }
 
 impl Input {
     pub fn id(&self) -> u32 {
         match self {
-            Self::Activate { id } | Self::Text { id, .. } | Self::Checkbox { id, .. } => *id,
+            Self::Activate { id }
+            | Self::Text { id, .. }
+            | Self::Checkbox { id, .. }
+            | Self::Select { id, .. } => *id,
         }
     }
 }
@@ -121,12 +185,71 @@ fn output_text(label: &str, value: &str) -> String {
     }
 }
 
+pub(super) struct SelectControl {
+    native: Dropdown,
+    label: String,
+    selected: Option<u32>,
+    options: Vec<SelectOption>,
+}
+
+impl SelectControl {
+    fn new(p: &Placement, selected: Option<u32>, options: &[SelectOption], events: &Queue) -> Self {
+        let queue = events.clone();
+        let id = p.id;
+        let native = Dropdown::new("", Vec::new())
+            .enabled(p.enabled)
+            .with_max_visible_items(8)
+            .on_local_command(move |command| {
+                if let Ok(option) = command.parse::<u32>() {
+                    queue.borrow_mut().push(Input::Select { id, option });
+                }
+            });
+        let mut control = Self {
+            native,
+            label: String::new(),
+            selected: None,
+            options: Vec::new(),
+        };
+        control.update(p, selected, options);
+        control
+    }
+
+    fn update(&mut self, p: &Placement, selected: Option<u32>, options: &[SelectOption]) {
+        self.native.set_enabled(p.enabled);
+        if self.label == p.label && self.selected == selected && self.options.as_slice() == options
+        {
+            return;
+        }
+        let value = selected
+            .and_then(|id| options.iter().find(|option| option.id == id))
+            .map_or("", |option| option.label.as_str());
+        let items = options
+            .iter()
+            .map(|option| {
+                let item = MenuItem::local(&option.label, option.id.to_string())
+                    .checked(selected == Some(option.id));
+                if option.enabled {
+                    item
+                } else {
+                    item.disabled()
+                }
+            })
+            .collect();
+        self.native.set_model(value, items);
+        self.native.set_accessibility_name(Some(output_text(&p.label, value)));
+        self.label.clone_from(&p.label);
+        self.selected = selected;
+        self.options = options.to_vec();
+    }
+}
+
 pub(super) enum Control {
     Button(Box<Button>),
     Checkbox(Box<Checkbox>),
     Text(Box<TextInput>),
     Multiline(Box<MultilineTextInput>),
     Output(Box<Label>),
+    Select(Box<SelectControl>),
 }
 
 impl Control {
@@ -156,6 +279,9 @@ impl Control {
             )),
             Kind::Output { value } => {
                 Self::Output(Box::new(Label::new(output_text(&label, value))))
+            }
+            Kind::Select { selected, options } => {
+                Self::Select(Box::new(SelectControl::new(p, *selected, options, events)))
             }
             Kind::Multiline { value } => Self::Multiline(Box::new(
                 MultilineTextInput::new(label)
@@ -199,6 +325,9 @@ impl Control {
             (Self::Output(t), Kind::Output { value }) => {
                 t.set_text(output_text(&p.label, value));
             }
+            (Self::Select(select), Kind::Select { selected, options }) => {
+                select.update(p, *selected, options);
+            }
             _ => *self = Self::new(p, events),
         }
         self.widget_mut().layout(bounds);
@@ -211,6 +340,7 @@ impl Control {
             Self::Text(w) => w.as_ref(),
             Self::Multiline(w) => w.as_ref(),
             Self::Output(w) => w.as_ref(),
+            Self::Select(w) => &w.native,
         }
     }
 
@@ -221,11 +351,12 @@ impl Control {
             Self::Text(w) => w.as_mut(),
             Self::Multiline(w) => w.as_mut(),
             Self::Output(w) => w.as_mut(),
+            Self::Select(w) => &mut w.native,
         }
     }
 
     pub fn owns_pointer(&self) -> bool {
-        matches!(self, Self::Text(_) | Self::Multiline(_))
+        matches!(self, Self::Text(_) | Self::Multiline(_) | Self::Select(_))
     }
 
     pub fn transient(&self) -> bool {
@@ -233,6 +364,7 @@ impl Control {
             || match self {
                 Self::Text(t) => t.is_composing(),
                 Self::Multiline(t) => t.is_composing(),
+                Self::Select(w) => w.native.is_open(),
                 _ => false,
             }
     }
@@ -244,6 +376,47 @@ impl Control {
             Self::Text(t) => t.paint(ctx),
             Self::Multiline(t) => t.paint(ctx),
             Self::Output(_) => {}
+            Self::Select(w) => w.native.paint(ctx),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_metadata_and_queued_input_require_current_enabled_option_identity() {
+        let mut placement = Placement {
+            id: 7,
+            bounds: [0., 0., 1., 1.],
+            label: "Review".into(),
+            enabled: true,
+            control: Kind::Select {
+                selected: Some(10),
+                options: vec![
+                    SelectOption { id: 10, label: "Draft".into(), enabled: true },
+                    SelectOption { id: 11, label: "Locked".into(), enabled: false },
+                ],
+            },
+        };
+        placement.validate().unwrap();
+        assert!(placement.accepts(&Input::Select { id: 7, option: 10 }));
+        assert!(!placement.accepts(&Input::Select { id: 7, option: 11 }));
+        assert!(!placement.accepts(&Input::Select { id: 7, option: 12 }));
+        assert!(!placement.accepts(&Input::Select { id: 8, option: 10 }));
+        assert!(!placement.accepts(&Input::Activate { id: 7 }));
+
+        let Kind::Select { selected, .. } = &mut placement.control else {
+            unreachable!()
+        };
+        *selected = Some(12);
+        assert!(placement.validate().is_err());
+        let Kind::Select { selected, options } = &mut placement.control else {
+            unreachable!()
+        };
+        *selected = Some(10);
+        options[1].id = 10;
+        assert!(placement.validate().is_err());
     }
 }
