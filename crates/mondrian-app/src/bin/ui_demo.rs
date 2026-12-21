@@ -1554,6 +1554,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
+        // Project semantics once after each event batch, or immediately for
+        // a native accessibility request. Pointer/paint bursts do not need
+        // to rebuild the same tree independently.
+        let publish_accessibility = matches!(
+            &event,
+            Event::AboutToWait | Event::UserEvent(DemoUserEvent::Accessibility(_))
+        );
         match event {
             Event::UserEvent(DemoUserEvent::Accessibility(event)) => {
                 if event.window_id == window.id()
@@ -1830,7 +1837,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             _ => {}
         }
-        if let Some(accessibility) = &mut accessibility {
+        if publish_accessibility && let Some(accessibility) = &mut accessibility {
             accessibility.update(&window, &root, router.focused(), current_bounds.get());
         }
     })?;

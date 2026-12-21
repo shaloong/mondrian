@@ -3527,6 +3527,13 @@ fn run_app_ui_with_initial_state_on_event_loop(
             accessibility.process_event(&session.window, event);
         }
 
+        // Project semantics once after each event batch, or immediately for
+        // a native accessibility request. Pointer/paint bursts do not need
+        // to rebuild the same tree independently.
+        let publish_accessibility = matches!(
+            &event,
+            Event::AboutToWait | Event::UserEvent(AppUiUserEvent::Accessibility(_))
+        );
         match event {
             Event::UserEvent(AppUiUserEvent::Accessibility(event)) => {
                 if event.window_id == session.window.id()
@@ -4279,7 +4286,7 @@ fn run_app_ui_with_initial_state_on_event_loop(
                 _ => {}
             }
             let session = &mut candidate.session;
-            if let Some(accessibility) = &mut session.accessibility {
+            if publish_accessibility && let Some(accessibility) = &mut session.accessibility {
                 accessibility.update(
                     &session.window,
                     host.active_root(),

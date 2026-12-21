@@ -86,26 +86,38 @@
       if (value !== el.value) return null;
       return {kind: el.tagName === "TEXTAREA" ? "multiline" : "text", value};
     }
+    if (el.tagName === "OUTPUT" || el.getAttribute("role") === "status") {
+      const source = el.textContent || "";
+      if (!source.trim()) return null;
+      let value = bounded(source, 4096);
+      if (value !== source) value = bounded(source, 4093) + "…";
+      return {kind:"output", value};
+    }
     return null;
   };
   const visible = el => el.isConnected && el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true});
   function guestLayout() {
     const layout = [];
+    let interactiveCount = 0;
+    let outputCount = 0;
     guestControls = new Map();
-    for (const el of document.querySelectorAll("button,input,textarea")) {
-      if (layout.length >= 24) break;
+    for (const el of document.querySelectorAll("button,input,textarea,output,[role=status]")) {
+      if (interactiveCount >= 24 && outputCount >= 24) break;
       if (buttons.has(el) || !visible(el)) continue;
       const control = guestKind(el);
-      if (!control) continue;
+      if (!control || (control.kind === "output" ? outputCount : interactiveCount) >= 24) continue;
       const rect = el.getBoundingClientRect();
       const [l,t,r,b] = [rect.left / innerWidth, rect.top / innerHeight,
         rect.right / innerWidth, rect.bottom / innerHeight];
       // Native text fields need their entire visible area. Semantic button
       // and checkbox proxies use the same complete viewport hit rectangle.
+      const hits = point => control.kind === "output"
+          ? el.contains(hit(point)) && !target(point)
+          : target(point) === el;
       if (l < 0 || t < 0 || r > 1 || b > 1 || l >= r || t >= b ||
-          target([(l+r)/2,(t+b)/2]) !== el ||
-          target([l+(r-l)*0.05,t+(b-t)*0.05]) !== el ||
-          target([r-(r-l)*0.05,b-(b-t)*0.05]) !== el) continue;
+          !hits([(l+r)/2,(t+b)/2]) ||
+          !hits([l+(r-l)*0.05,t+(b-t)*0.05]) ||
+          !hits([r-(r-l)*0.05,b-(b-t)*0.05])) continue;
       if (!guestIds.has(el)) {
         if (nextGuestId > 0xFFFFFFFF) throw Error("guest control identities exhausted");
         guestIds.set(el, nextGuestId++);
@@ -114,12 +126,21 @@
       const bounds = [l,t,r,b];
       const label = bounded(el.getAttribute("aria-label") || el.labels?.[0]?.textContent ||
           (control.kind === "button" ? (el.textContent || el.value) : el.placeholder) || "", 256);
-      const enabled = !el.disabled && !el.readOnly && el.getAttribute("aria-disabled") !== "true";
+      const enabled = control.kind !== "output" && !el.disabled && !el.readOnly &&
+          el.getAttribute("aria-disabled") !== "true";
       layout.push({id,bounds,label,enabled,control});
-      guestControls.set(id, {el, bounds, kind:control.kind, enabled});
+      if (control.kind === "output") {
+        outputCount++;
+      } else {
+        interactiveCount++;
+        guestControls.set(id, {el, bounds, kind:control.kind, enabled});
+      }
     }
+    // Readouts use spare metadata capacity without displacing input
+    // controls. Keep the resulting semantic traversal in DOM order.
+    let spare = 24 - interactiveCount;
     layoutGeneration = generation;
-    return layout;
+    return layout.filter(item => item.control.kind !== "output" || spare-- > 0);
   }
   // Static panels never probe for activity. Guest script may change its own
   // presentation; explicit invalidation also covers a canvas or bitmap that

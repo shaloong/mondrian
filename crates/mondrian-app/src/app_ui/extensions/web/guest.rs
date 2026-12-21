@@ -2,7 +2,7 @@
 //! panel: its events can only change the guest DOM, never dispatch an App action.
 use anyhow::{ensure, Result};
 use mondrian_ui_core::{PaintContext, Rect, Widget};
-use mondrian_ui_widgets::{Button, Checkbox, MultilineTextInput, TextInput};
+use mondrian_ui_widgets::{Button, Checkbox, Label, MultilineTextInput, TextInput};
 use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
@@ -18,6 +18,7 @@ pub(super) enum Kind {
     Checkbox { checked: bool },
     Text { value: String },
     Multiline { value: String },
+    Output { value: String },
 }
 
 #[derive(Clone, PartialEq, Deserialize)]
@@ -36,7 +37,9 @@ impl Placement {
             self.id != 0 && !self.label.contains('\0') && self.label.len() <= MAX_LABEL_BYTES,
             "invalid guest control"
         );
-        if let Kind::Text { value } | Kind::Multiline { value } = &self.control {
+        if let Kind::Text { value } | Kind::Multiline { value } | Kind::Output { value } =
+            &self.control
+        {
             ensure!(
                 value.len() <= MAX_TEXT_BYTES && !value.contains('\0'),
                 "invalid guest text"
@@ -108,11 +111,22 @@ fn bounded_text(value: &str) -> String {
     value[..end].replace('\0', "")
 }
 
+// A read-only result is drawn by the browser. Its native proxy publishes
+// the same semantic content to the OS, without drawing a second copy.
+fn output_text(label: &str, value: &str) -> String {
+    if label.is_empty() {
+        value.to_owned()
+    } else {
+        format!("{label}: {value}")
+    }
+}
+
 pub(super) enum Control {
     Button(Box<Button>),
     Checkbox(Box<Checkbox>),
     Text(Box<TextInput>),
     Multiline(Box<MultilineTextInput>),
+    Output(Box<Label>),
 }
 
 impl Control {
@@ -140,6 +154,9 @@ impl Control {
                     },
                 ),
             )),
+            Kind::Output { value } => {
+                Self::Output(Box::new(Label::new(output_text(&label, value))))
+            }
             Kind::Multiline { value } => Self::Multiline(Box::new(
                 MultilineTextInput::new(label)
                     .with_text(value.clone())
@@ -179,6 +196,9 @@ impl Control {
                     t.set_text(value.clone());
                 }
             }
+            (Self::Output(t), Kind::Output { value }) => {
+                t.set_text(output_text(&p.label, value));
+            }
             _ => *self = Self::new(p, events),
         }
         self.widget_mut().layout(bounds);
@@ -190,6 +210,7 @@ impl Control {
             Self::Checkbox(w) => w.as_ref(),
             Self::Text(w) => w.as_ref(),
             Self::Multiline(w) => w.as_ref(),
+            Self::Output(w) => w.as_ref(),
         }
     }
 
@@ -199,6 +220,7 @@ impl Control {
             Self::Checkbox(w) => w.as_mut(),
             Self::Text(w) => w.as_mut(),
             Self::Multiline(w) => w.as_mut(),
+            Self::Output(w) => w.as_mut(),
         }
     }
 
@@ -221,6 +243,7 @@ impl Control {
             Self::Checkbox(c) => c.paint_focus_indicator(ctx),
             Self::Text(t) => t.paint(ctx),
             Self::Multiline(t) => t.paint(ctx),
+            Self::Output(_) => {}
         }
     }
 }

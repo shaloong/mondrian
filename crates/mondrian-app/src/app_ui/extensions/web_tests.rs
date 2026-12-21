@@ -335,10 +335,10 @@ fn browser_to_dock_guest_semantic_controls_keyboard_and_ime() {
       document.documentElement.style.background = "red";
       text.maxLength = 4;
       text.addEventListener("input", () => document.documentElement.style.background = text.value === "镜头🙂" ? "lime" : "red");
-      notes.addEventListener("input", () => document.documentElement.style.background = notes.value === "A\nB" ? "#808080" : "red");
+      notes.addEventListener("input", () => document.documentElement.style.background = notes.value === "A\nC" ? "#808080" : "red");
       flag.addEventListener("change", () => document.documentElement.style.background = flag.checked ? "#a0a0a0" : "red");
       apply.addEventListener("click", () => document.documentElement.style.background =
-        text.value === "镜头🙂" && notes.value === "A\nB" && flag.checked ? "#404040" : "red");
+        text.value === "镜头🙂" && notes.value === "A\nC" && flag.checked ? "#404040" : "red");
     "##;
     package["windows"][0]["web"]["script"] = json!(script);
     install(&path, &package.to_string(), &["--allow-compute"]).unwrap();
@@ -363,7 +363,16 @@ fn browser_to_dock_guest_semantic_controls_keyboard_and_ime() {
     let mut panels = Panels::new(4096);
     assert!(wait(&mut host, &mut panels, 1.).is_empty());
     let view = mounted(host.root().dock(), panel).unwrap();
-    let controls = collect_accessibility_nodes(view);
+    let nodes = collect_accessibility_nodes(view);
+    let output = nodes.iter().find(|c| c.role == AccessibilityRole::Label).unwrap();
+    assert_eq!(
+        output.name.as_deref(),
+        Some("Enter a label and notes, then apply to this panel.")
+    );
+    assert!(!output.state.focusable);
+    let output_id = output.widget_id;
+    let all_ids: Vec<_> = nodes.iter().map(|c| c.widget_id).collect();
+    let controls: Vec<_> = nodes.iter().filter(|c| c.state.focusable).collect();
     assert_eq!(
         controls.iter().map(|c| c.role).collect::<Vec<_>>(),
         [
@@ -454,6 +463,12 @@ fn browser_to_dock_guest_semantic_controls_keyboard_and_ime() {
     route(&mut router, &mut host, UiEvent::TextInput("A".into()));
     route(&mut router, &mut host, key(KeyCode::Enter));
     route(&mut router, &mut host, UiEvent::TextInput("B".into()));
+    route(
+        &mut router,
+        &mut host,
+        UiEvent::SetTextSelection { anchor: 2, focus: 3 },
+    );
+    route(&mut router, &mut host, UiEvent::TextInput("C".into()));
     wait_color(&mut host, &mut panels, [128, 128, 128, 255]);
     assert_eq!(router.focused(), Some(ids[1]));
     route(&mut router, &mut host, key(KeyCode::Tab));
@@ -465,13 +480,14 @@ fn browser_to_dock_guest_semantic_controls_keyboard_and_ime() {
     route(&mut router, &mut host, key(KeyCode::Enter));
     wait_color(&mut host, &mut panels, [64, 64, 64, 255]);
     assert_eq!(router.focused(), Some(ids[3]));
+    let nodes = collect_accessibility_nodes(mounted(host.root().dock(), panel).unwrap());
     assert_eq!(
-        collect_accessibility_nodes(mounted(host.root().dock(), panel).unwrap())
-            .iter()
-            .map(|c| c.widget_id)
-            .collect::<Vec<_>>(),
-        ids
+        nodes.iter().map(|c| c.widget_id).collect::<Vec<_>>(),
+        all_ids
     );
+    let output = nodes.iter().find(|c| c.widget_id == output_id).unwrap();
+    assert_eq!(output.name.as_deref(), Some("镜头🙂\nReady\nA\nC"));
+    assert!(!output.state.focusable);
     ACTIVE.with(|slot| slot.take());
 }
 
