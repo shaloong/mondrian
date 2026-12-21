@@ -444,10 +444,73 @@ fn verify_web_runs_the_shipped_engine_without_accessing_the_inventory() {
     assert_eq!(std::fs::read_to_string(inventory).unwrap(), "invalid");
 }
 
-#[test]
-fn extension_inventory_binds_updates_rollback_and_dependencies_to_verified_publishers() {
+fn sign(p: &serde_json::Value, seed: u8) -> serde_json::Value {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use ed25519_dalek::{Signer, SigningKey};
+    use serde_json::json;
+    let key = SigningKey::from_bytes(&[seed; 32]);
+    let manifest = format!("{}\r\n", p);
+    let message = format!("mondrian.extension.v1\0{manifest}");
+    json!({"publisher": STANDARD.encode(key.verifying_key().to_bytes()),
+               "ed25519": STANDARD.encode(key.sign(message.as_bytes()).to_bytes()),
+               "manifest": manifest})
+}
+
+#[test]
+fn provider_approval_stays_local_and_revocation_survives_restart() {
+    use serde_json::{json, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let run = |args: &[&str], ok| run_at(root, args, ok);
+    let access = |id: &str| -> Value { serde_json::from_str(&run(&["access", id], true)).unwrap() };
+    let id = "studio.provider";
+    let provider = sign(
+        &json!({
+            "id":id, "api":1, "revision":1,
+            "runtime_provider":{
+                "service":"web-ui","protocols":[1],
+                "workers":[{"os":std::env::consts::OS, "arch":std::env::consts::ARCH,
+                    "blake3":blake3::hash(b"fixture only").to_hex().to_string()}]
+            }
+        }),
+        3,
+    );
+    let publisher = &provider["publisher"];
+    let pin = format!("--publisher={}", publisher.as_str().unwrap());
+    std::fs::write(root.join("provider.json"), provider.to_string()).unwrap();
+    let allow = "--allow-provide-runtime";
+    run(&["install", "provider.json", &pin, allow], true);
+    let approved = access(id);
+    assert_eq!(approved["granted"], json!(["provide-runtime"]));
+    assert_eq!(
+        approved["runtime_provider"]["launch"],
+        "isolation_unavailable"
+    );
+
+    // This is a hard package dependency, not permission to start a Worker.
+    let child = "studio.consumer";
+    let consumer = json!({
+        "id":child,"api":1,"revision":1,
+        "requires":[{"id":id,"minimum":1,"publisher":publisher}],
+        "commands":[{"id":"focus","title":"Focus","steps":["panel.timeline"]}]
+    });
+    std::fs::write(root.join("consumer.json"), consumer.to_string()).unwrap();
+    run(&["install", "consumer.json", allow], false);
+    run(&["install", "consumer.json"], true);
+    assert_eq!(access(child)["granted"], json!([]));
+    assert_eq!(access(child)["enabled"], true);
+    run(&["revoke", id, "provide-runtime"], true);
+    assert_eq!(access(id)["granted"], json!([]));
+    assert_eq!(access(child)["enabled"], false);
+    run(&["enable", child], false);
+    run(&["enable", id, allow], true);
+    assert_eq!(access(child)["enabled"], false);
+    run(&["enable", child], true);
+    assert_eq!(access(child)["granted"], json!([]));
+}
+
+#[test]
+fn extension_inventory_binds_updates_rollback_and_dependencies_to_verified_publishers() {
     use serde_json::{json, Value};
     use std::fs;
     let dir = tempfile::tempdir().unwrap();
@@ -456,14 +519,6 @@ fn extension_inventory_binds_updates_rollback_and_dependencies_to_verified_publi
     let input = root.join("package.json");
     let inventory = root.join("mondrian/workbench-extensions.json");
     let save = |data: &Value| fs::write(&input, data.to_string()).unwrap();
-    let sign = |p: &Value, seed| {
-        let key = SigningKey::from_bytes(&[seed; 32]);
-        let manifest = format!("{}\r\n", p);
-        let message = format!("mondrian.extension.v1\0{manifest}");
-        json!({"publisher": STANDARD.encode(key.verifying_key().to_bytes()),
-               "ed25519": STANDARD.encode(key.sign(message.as_bytes()).to_bytes()),
-               "manifest": manifest})
-    };
     let mut tool: Value = serde_json::from_str(include_str!(
         "../../../docs/extensions/examples/review-tools.json"
     ))
