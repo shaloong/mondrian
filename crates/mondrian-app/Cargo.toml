@@ -220,15 +220,13 @@ half = "2.7"
 wgpu = { workspace = true }
 winit = "0.30"
 pollster = "0.4"
+accesskit = "0.25"
+accesskit_winit = { version = "0.34", default-features = false, features = ["rwh_06"] }
 
 # Enable runtime ARM SHA-2 dispatch on Apple Silicon and the assembly
 # fallback for Linux x86-64 CPUs without SHA extensions.
 [target.'cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", target_arch = "x86_64")))'.dependencies]
 sha2 = { workspace = true, features = ["asm"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-accesskit = "0.25"
-accesskit_winit = { version = "0.34", default-features = false, features = ["rwh_06"] }
 
 [target.'cfg(windows)'.dependencies]
 # Preserve the official Web archive's existing codec set.
@@ -240,6 +238,7 @@ windows-sys = { workspace = true, features = ["Win32_Networking_WinSock", "Win32
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+accesskit_winit = { version = "0.34", default-features = false, features = ["accesskit_unix", "async-io"] }
 linux-raw-sys = "0.12"
 mio = { version = "1.2.1", features = ["os-ext"] }
 rustix = { version = "1.1.4", features = ["fs", "net", "stdio"] }
@@ -251,7 +250,6 @@ cc = "1"
 winres = "0.1"
 
 [dev-dependencies]
-accesskit = "0.25"
 exr = "1.74.2"
 fontdb = { workspace = true }
 ttf-parser = "0.25"

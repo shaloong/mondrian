@@ -59,4 +59,11 @@ ignore = [
     # require Mondrian to own forks of two otherwise maintained numeric/image
     # crates. Remove this exception as soon as either upstream adopts pastey.
     "RUSTSEC-2024-0436",
+    # AccessKit's supported Linux AT-SPI adapter and atspi-proxies still
+    # require zbus 5. The three INFO advisories record the consolidation of
+    # these crates into zbus 6, with no vulnerability or patched version.
+    # Remove when the upstream AT-SPI/AccessKit graph moves to zbus 6.
+    "RUSTSEC-2026-0370",
+    "RUSTSEC-2026-0371",
+    "RUSTSEC-2026-0372",
 ]

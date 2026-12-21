@@ -1,4 +1,4 @@
-//! macOS accessibility adapter for the existing Widget tree and event router.
+//! Native accessibility adapter for the existing Widget tree and event router.
 
 use accesskit::{
     Action as AxAction, Affine, Node, NodeId, Rect as AxRect, Role, TreeId, TreeInfo, TreeUpdate,
@@ -209,14 +209,14 @@ fn role(role: AccessibilityRole) -> Role {
 }
 
 /// One adapter and node identity map per native window generation.
-pub struct MacAccessibility {
+pub struct WindowAccessibility {
     adapter: Adapter,
     semantics: SemanticTree,
     last_nodes: HashMap<NodeId, Node>,
     initialized: bool,
 }
 
-impl MacAccessibility {
+impl WindowAccessibility {
     pub fn new<E: From<AxEvent> + Send + 'static>(
         event_loop: &ActiveEventLoop,
         window: &Window,
@@ -430,10 +430,7 @@ impl MacAccessibility {
                     window,
                     router,
                     root,
-                    UiEvent::KeyDown {
-                        key: KeyCode::A,
-                        modifiers: Modifiers { meta: true, ..Modifiers::none() },
-                    },
+                    UiEvent::KeyDown { key: KeyCode::A, modifiers: Modifiers::primary() },
                     dispatch,
                 );
                 let event = if value.is_empty() {

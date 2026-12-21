@@ -764,11 +764,9 @@ enum AppUiUserEvent {
     Surface {
         surface_generation: u64,
     },
-    #[cfg(target_os = "macos")]
     Accessibility(accesskit_winit::Event),
 }
 
-#[cfg(target_os = "macos")]
 impl From<accesskit_winit::Event> for AppUiUserEvent {
     fn from(event: accesskit_winit::Event) -> Self {
         Self::Accessibility(event)
@@ -1876,11 +1874,8 @@ struct AppUiWindowSession {
     surface_generation_id: AppUiSurfaceGenerationId,
     role: AppUiWindowRole,
     workspace_placement: WorkspaceWindowPlacement,
-    #[cfg(target_os = "macos")]
-    accessibility: Option<super::accessibility::MacAccessibility>,
-    #[cfg(target_os = "macos")]
-    accessibility_proxy: Option<winit::event_loop::EventLoopProxy<AppUiUserEvent>>,
-    viewer_backend_event_proxy: Option<winit::event_loop::EventLoopProxy<AppUiUserEvent>>,
+    accessibility: Option<super::accessibility::WindowAccessibility>,
+    event_loop_proxy: Option<winit::event_loop::EventLoopProxy<AppUiUserEvent>>,
     window: Arc<winit::window::Window>,
     surface: Arc<wgpu::Surface<'static>>,
     surface_acquisition: Option<SurfaceAcquisition>,
@@ -1933,17 +1928,16 @@ struct AppUiWindowSession {
     playback_thread_scheduling: mondrian_platform::PlaybackThreadScheduling,
 }
 
-#[cfg(target_os = "macos")]
-fn attach_mac_accessibility(
+fn attach_window_accessibility(
     session: &mut AppUiWindowSession,
     event_loop: &winit::event_loop::ActiveEventLoop,
 ) {
     let proxy = session
-        .accessibility_proxy
+        .event_loop_proxy
         .as_ref()
-        .expect("active macOS window has an accessibility event proxy")
+        .expect("active window has an accessibility event proxy")
         .clone();
-    session.accessibility = Some(super::accessibility::MacAccessibility::new(
+    session.accessibility = Some(super::accessibility::WindowAccessibility::new(
         event_loop,
         &session.window,
         proxy,
@@ -2557,11 +2551,6 @@ fn publish_initial_window_candidate(
             session.config.width,
             session.config.height
         );
-        #[cfg(not(target_os = "macos"))]
-        {
-            session.window.set_visible(true);
-            session.window.request_redraw();
-        }
         Ok::<_, String>(())
     }))
     .map_err(|payload| {
@@ -2773,12 +2762,8 @@ fn reopen_window_surface_and_device(
             Ok::<_, Box<dyn std::error::Error>>(sealed)
         },
     )?;
-    session.viewer_backend_event_proxy = retired_session.viewer_backend_event_proxy.take();
-    #[cfg(target_os = "macos")]
-    {
-        session.accessibility_proxy = retired_session.accessibility_proxy.take();
-        attach_mac_accessibility(session, elwt);
-    }
+    session.event_loop_proxy = retired_session.event_loop_proxy.take();
+    attach_window_accessibility(session, elwt);
     session.window.set_visible(true);
     session.window.request_redraw();
     *device = next_device;
@@ -3528,26 +3513,21 @@ fn run_app_ui_with_initial_state_on_event_loop(
             ..
         } = candidate;
         let dispatch_action = |action| pending_actions.push(action);
-        session.viewer_backend_event_proxy.get_or_insert_with(|| preview_work_event_proxy.clone());
+        session.event_loop_proxy.get_or_insert_with(|| preview_work_event_proxy.clone());
 
-        #[cfg(target_os = "macos")]
+        if session.accessibility.is_none() {
+            attach_window_accessibility(session, elwt);
+            session.window.set_visible(true);
+            session.window.request_redraw();
+        }
+        if let Event::WindowEvent { window_id, event } = &event
+            && *window_id == session.window.id()
+            && let Some(accessibility) = &mut session.accessibility
         {
-            if session.accessibility.is_none() {
-                session.accessibility_proxy = Some(preview_work_event_proxy.clone());
-                attach_mac_accessibility(session, elwt);
-                session.window.set_visible(true);
-                session.window.request_redraw();
-            }
-            if let Event::WindowEvent { window_id, event } = &event
-                && *window_id == session.window.id()
-                && let Some(accessibility) = &mut session.accessibility
-            {
-                accessibility.process_event(&session.window, event);
-            }
+            accessibility.process_event(&session.window, event);
         }
 
         match event {
-            #[cfg(target_os = "macos")]
             Event::UserEvent(AppUiUserEvent::Accessibility(event)) => {
                 if event.window_id == session.window.id()
                     && let Some(bridge) = &mut session.accessibility
@@ -4298,9 +4278,7 @@ fn run_app_ui_with_initial_state_on_event_loop(
             }
                 _ => {}
             }
-            #[cfg(target_os = "macos")]
             let session = &mut candidate.session;
-            #[cfg(target_os = "macos")]
             if let Some(accessibility) = &mut session.accessibility {
                 accessibility.update(
                     &session.window,
@@ -5168,11 +5146,8 @@ impl AppUiPreparedWindowSession {
             surface_generation_id,
             role,
             workspace_placement: WorkspaceWindowPlacement::default(),
-            #[cfg(target_os = "macos")]
             accessibility: None,
-            #[cfg(target_os = "macos")]
-            accessibility_proxy: None,
-            viewer_backend_event_proxy: None,
+            event_loop_proxy: None,
             window,
             surface: Arc::new(surface),
             surface_acquisition: None,
@@ -5728,12 +5703,8 @@ fn replace_window_session(
     next_session.openfx_input.window_blur();
     session.openfx_input = std::mem::take(&mut next_session.openfx_input);
     host.cancel_live_openfx_edits();
-    session.viewer_backend_event_proxy = next_session.viewer_backend_event_proxy.take();
-    #[cfg(target_os = "macos")]
-    {
-        session.accessibility_proxy = next_session.accessibility_proxy.take();
-        attach_mac_accessibility(session, elwt);
-    }
+    session.event_loop_proxy = next_session.event_loop_proxy.take();
+    attach_window_accessibility(session, elwt);
     session.window.set_visible(true);
     session.window.request_redraw();
     drop(next_session);

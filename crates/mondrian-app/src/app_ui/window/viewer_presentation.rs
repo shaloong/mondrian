@@ -709,7 +709,7 @@ pub(super) fn prepare_viewer_gpu_preview(
         finish_prepare!();
     }
     {
-        let Some(event_proxy) = session.viewer_backend_event_proxy.clone() else {
+        let Some(event_proxy) = session.event_loop_proxy.clone() else {
             host.record_preview_gpu_output_blocker(&PreviewGpuOutputBlocker::UnsupportedFeature {
                 feature: "viewer_program_backend_preparation".to_owned(),
                 reason: "native Window preparation wake route is unavailable".to_owned(),
