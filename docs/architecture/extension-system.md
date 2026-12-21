@@ -221,7 +221,7 @@ or skipped bases require a full upload. No frame retains a chain of images.
 
 The mounted surface resolves submit indices to commands and input indices to their field slots. It exposes native
 buttons, sliders and text inputs for keyboard focus and accessibility. The workbench paints
-focus over the texture. Dynamic guest readouts expose static text through the native accessibility tree without a second visual layer. The same AccessKit projection serves all desktop platforms. It maps the existing committed edit model into grapheme-safe text ranges and selection actions. Range controls retain host-owned ticks and pointer capture
+focus over the texture. Dynamic guest readouts expose static text through the native accessibility tree without a second visual layer. Guest single-select controls use the native Dropdown and stable option identities. Its local callback updates only the guest DOM, and host and provider reject obsolete or disabled options. The same AccessKit projection serves all desktop platforms. It maps the existing committed edit model into grapheme-safe text ranges and selection actions. Range controls retain host-owned ticks and pointer capture
 across raster updates. Submission requires a current button and matching draft.
 Each range has one named input per command. DOM order controls focus order only.
 A late click from an inactive panel control fails resolution. The workbench drops

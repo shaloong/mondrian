@@ -140,7 +140,7 @@ mondrian --extension enable mondrian.web-ui
 bounds 为完整可见控件的归一化矩形，label 最多 256 UTF-8 字节。control 使用
 `{kind:"button"}`、`{kind:"checkbox",checked:bool}`、`{kind:"text",value:string}` 或
 `{kind:"multiline",value:string}` 或只读 `{kind:"output",value:string}`，文本最多 4096 UTF-8 字节。结果控件不发送输入事件，优先为交互控件保留布局容量。来宾输入分别为
-`{kind:"activate",id}`、`{kind:"checkbox",id,checked}` 或 `{kind:"text",id,value}`。
+`{kind:"activate",id}`、`{kind:"checkbox",id,checked}` 或 `{kind:"text",id,value}`。单选控件使用 `{kind:"select",selected:u32|null,options:[{id,label,enabled}]}`，最多 32 项，每项非零稳定 ID、标签最多 128 UTF-8 字节。对应输入为 `{kind:"select",id,option}`；宿主和来宾分别校验当前启用选项身份。
 提供者收到来宾输入后只更新页面，不能返回宿主命令；下一次强制 probe 必须重新公布当前状态，即使值被拒绝或没有像素变化。
 普通 probe 无更新时可发送两个零长度。点击回复的布局长度为零，数据为命令 ID 的 UTF-8 字节（最多 128），无命令时数据长度为零。
 宿主检查像素长度、控件索引、实际命中范围和权限，所有编辑仍经过相同预览与事务机制。
@@ -380,7 +380,7 @@ Windows 默认诊断首选发行版，也可传入已认可的版本（例如 `v
   滚轮和触控板可纵向滚动整个文档。滚动期间旧画面仅供显示，停止后只有可见控件参与键盘导航。
   每个面板只加载一次宿主文档，后续原位刷新。禁止外部资源、页面跳转与弹窗。
   `web.script` 可选，非空 UTF-8 JavaScript、最多 64 KiB，需单独授予 `compute`。脚本在来宾页面执行，能创建控件、读取已授权的页面快照和修改自己的 DOM；没有 Node、项目对象或直接文件/网络接口。
-  [动态仪表板](examples/web-dashboard.json)演示来宾按钮、复选框、单行及多行文本，以及可被辅助技术读取的动态结果。完整可见的控件复用原生焦点、键盘、文本撤销、IME 与无障碍语义；文本提交触发浏览器 `input`、`change`，组字留在原生编辑器内。来宾控件只修改自己的 DOM，宿主操作继续使用声明按钮和编辑复核。
+  [动态仪表板](examples/web-dashboard.json)演示来宾按钮、复选框、单行及多行文本，以及可被辅助技术读取的动态结果。完整可见的控件复用原生焦点、键盘、文本撤销、IME 与无障碍语义；文本提交触发浏览器 `input`、`change`，组字留在原生编辑器内。来宾控件只修改自己的 DOM，宿主操作继续使用声明按钮和编辑复核。脚本还可创建普通单选 `<select>`（无 `multiple`，`size` 不大于 1），宿主复用原生下拉菜单，按选项身份处理禁用、重排和重复值，并发送 DOM `input`、`change`。
   活跃面板按宿主节奏发送 `mondrian-panel-frame` 事件，动画可结合 `performance.now()` 更新；不要依赖离屏引擎的后台 timer 频率。Canvas 等非 DOM 变化可发送 `mondrian-invalidate`。静止位图复用。
   外部签名 Web Provider 必须声明 `"web_script": true` 并实现[动态协议](#web-ui-提供者协议-2)。未声明时该窗口不可用。
   原生辅助功能桥支持 Windows UIA、Ubuntu AT-SPI 和 macOS AX；Ubuntu 的实际桌面与 IBus 中文输入已验，Windows/macOS 扩展面板的系统输入与读屏仍需桌面验收。其他表单代理和嵌套滚动后续扩展。每窗口最多两个活跃浏览器，
