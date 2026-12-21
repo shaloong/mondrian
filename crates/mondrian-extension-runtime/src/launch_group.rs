@@ -17,6 +17,27 @@ impl Child {
         self.0
     }
 
+    // Native Darwin code may move to another process group even inside its
+    // sandbox. The unreaped child PID remains the identity we own.
+    #[cfg(target_os = "macos")]
+    pub(super) fn kill_owned(&mut self) -> io::Result<()> {
+        if let Some(pid) = self.0 {
+            if pid <= 1 {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            // SAFETY: no other caller reaps the child or releases its PID.
+            if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
+                let error = io::Error::last_os_error();
+                if !matches!(error.raw_os_error(), Some(libc::ESRCH | libc::EPERM))
+                    || !self.exited(pid, false)?
+                {
+                    return Err(error);
+                }
+            }
+        }
+        self.kill()
+    }
+
     fn exited(&mut self, pid: libc::pid_t, blocking: bool) -> io::Result<bool> {
         // WNOWAIT reserves the leader's PID until we have stopped any
         // helpers still holding the worker's input or output pipe.

@@ -34,13 +34,20 @@ impl Process for Confined {
             return self.0.status(false)?.map_or(Err(error), |exit| Ok(Some(exit)));
         }
         if info.ri_phys_footprint > MEMORY_BYTES as u64 {
-            self.0.kill()?;
+            self.0.kill_owned()?;
             return Err(io::ErrorKind::OutOfMemory.into());
         }
         Ok(None)
     }
     fn kill(&mut self) -> io::Result<()> {
-        self.0.kill()
+        self.0.kill_owned()
+    }
+}
+
+impl Drop for Confined {
+    fn drop(&mut self) {
+        let stopped = self.0.kill_owned().is_ok();
+        let _ = self.0.status(stopped);
     }
 }
 
@@ -70,4 +77,42 @@ pub(super) fn spawn(
         env: Vec::new(),
     };
     super::super::platform::spawn(&bootstrap, input, output).map(Confined)
+}
+
+#[cfg(test)]
+#[test]
+fn cancellation_reaps_the_native_child_after_it_changes_process_group() {
+    use std::io::{BufRead, BufReader, Write};
+    const TARGET: &str = "MONDRIAN_TEST_JOIN_GROUP";
+    if let Some(target) = std::env::var_os(TARGET) {
+        let group: libc::pid_t = target.to_str().unwrap().parse().unwrap();
+        // SAFETY: only move our own test child to the test parent's group.
+        assert_eq!(unsafe { libc::setpgid(0, group) }, 0);
+        println!("\njoined group {group}");
+        std::io::stdout().flush().unwrap();
+        std::thread::sleep(Duration::from_secs(20));
+        return;
+    }
+    // SAFETY: a read-only query of the current process group.
+    let group = unsafe { libc::getpgrp() };
+    assert!(group > 1);
+    let executable = std::env::current_exe().unwrap();
+    let name = std::thread::current().name().unwrap().to_owned();
+    let launch = Launch {
+        program: &executable,
+        args: ["--exact", &name, "--nocapture"].map(OsString::from).into(),
+        profile: None,
+        env: vec![(TARGET, group.to_string().into())],
+    };
+    let Worker { process, input, output } = launch.start().unwrap();
+    let mut process = Confined(process);
+    let mut reader = BufReader::new(output);
+    let joined = format!("joined group {group}");
+    assert!(reader.by_ref().lines().any(|line| line.unwrap() == joined));
+    let start = Instant::now();
+    process.kill().unwrap();
+    assert!(!process.status(true).unwrap().unwrap().success());
+    drop(input);
+    reader.read_to_end(&mut Vec::new()).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(5));
 }

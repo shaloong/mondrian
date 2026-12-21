@@ -111,7 +111,15 @@ static int confined(void) {
     pid_t child = fork();
     if (child == 0) _exit(99);
     if (child > 0) { waitpid(child, NULL, 0); return 7; }
-    return errno == EPERM ? 0 : 6;
+    if (errno != EPERM) return 6;
+#ifdef __APPLE__
+    /* Seatbelt can permit changing the process group without forking.
+     * If allowed, exercise the host's exact-child retirement path,
+     * including when the malformed or stalled fixture is cancelled. */
+    pid_t group = getpgid(getppid());
+    if (group > 1 && setpgid(0, group) != 0 && errno != EPERM && errno != EACCES) return 12;
+#endif
+    return 0;
 }
 
 int main(void) {
