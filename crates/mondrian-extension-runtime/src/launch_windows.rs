@@ -1,5 +1,5 @@
 //! Stable std does not expose a spawn-time handle allowlist. Create only
-//! the trusted worker, with a fixed argv and an empty Unicode environment.
+//! trusted workers with explicit argv, environment and standard streams.
 use super::*;
 use std::{
     fs::OpenOptions,
@@ -45,24 +45,55 @@ impl Process for Child {
 }
 
 pub(super) fn spawn(
-    worker: &Path,
-    mode: Option<&str>,
+    launch: &Launch<'_>,
     input: PipeReader,
     output: PipeWriter,
 ) -> io::Result<Child> {
-    let mut path: Vec<u16> = worker.as_os_str().encode_wide().collect();
-    if path.contains(&0) {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    path.push(0);
-    // lpApplicationName is explicit. No path or user input is parsed as argv.
-    let mut command: Vec<u16> = crate::WORKER_NAME.encode_utf16().collect();
-    if let Some(arg) = mode {
-        command.push(b' ' as u16);
-        command.extend(arg.encode_utf16());
+    let wide = |path: &Path| -> io::Result<Vec<u16>> {
+        let mut value: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if value.contains(&0) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        value.push(0);
+        Ok(value)
+    };
+    let path = wide(launch.program)?;
+    let directory = launch.profile.map(wide).transpose()?;
+    // No shell. All arguments are fixed switches or paths to known leaves,
+    // never free-form strings requiring quote/backslash escaping.
+    let mut command = Vec::new();
+    for arg in
+        std::iter::once(launch.program.as_os_str()).chain(launch.args.iter().map(|s| s.as_os_str()))
+    {
+        if !command.is_empty() {
+            command.push(b' ' as u16);
+        }
+        command.push(b'"' as u16);
+        for unit in arg.encode_wide() {
+            if unit == 0 || unit == b'"' as u16 {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            command.push(unit);
+        }
+        if command.last() == Some(&(b'\\' as u16)) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        command.push(b'"' as u16);
     }
     command.push(0);
-    let env = [0u16; 2];
+    // Fixed ASCII keys, ordered case-insensitively. Even an empty block
+    // requires two terminating NULs.
+    let mut env = Vec::new();
+    for (key, value) in &launch.env {
+        env.extend(key.encode_utf16());
+        env.push(b'=' as u16);
+        env.extend(value.encode_wide());
+        env.push(0);
+    }
+    if env.is_empty() {
+        env.push(0);
+    }
+    env.push(0);
     let error = OpenOptions::new().write(true).open(r"\\.\NUL")?;
     let handles = [
         input.as_raw_handle(),
@@ -117,7 +148,7 @@ pub(super) fn spawn(
                     | win::CREATE_UNICODE_ENVIRONMENT
                     | win::EXTENDED_STARTUPINFO_PRESENT,
                 env.as_ptr().cast(),
-                null(),
+                directory.as_ref().map_or(null(), |s| s.as_ptr()),
                 &startup.StartupInfo,
                 &mut info,
             ) != 0;

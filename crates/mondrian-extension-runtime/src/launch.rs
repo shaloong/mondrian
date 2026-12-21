@@ -2,6 +2,7 @@
 //! before the loader or interpreter runs. Never change editor-wide defaults.
 use super::{io, Interface, Path};
 use std::{
+    ffi::OsString,
     io::{PipeReader, PipeWriter},
     process::ExitStatus,
 };
@@ -13,14 +14,15 @@ mod platform;
 #[path = "launch_windows.rs"]
 mod platform;
 
-pub(super) struct Worker<P> {
+/// The supervisor owns the process. The two endpoints can move to an I/O thread.
+pub struct Worker<P> {
     pub process: P,
     pub input: PipeWriter,
     pub output: PipeReader,
 }
 
 // The same exchange and termination logic supervises all three launchers.
-pub(super) trait Process {
+pub trait Process {
     fn status(&mut self, blocking: bool) -> io::Result<Option<ExitStatus>>;
     fn kill(&mut self) -> io::Result<()>;
 }
@@ -40,7 +42,98 @@ pub(super) fn launch(worker: &Path, check: Option<Interface>) -> io::Result<Work
         Interface::BatchV1 => "--check-batch-v1",
         Interface::TimedBatchV1 => "--check-timed-batch-v1",
     });
-    with_pipes(|input, output| platform::spawn(worker, mode, input, output))
+    Launch {
+        program: worker,
+        args: mode.into_iter().map(OsString::from).collect(),
+        profile: None,
+        env: Vec::new(),
+    }
+    .start()
+}
+
+struct Launch<'a> {
+    program: &'a Path,
+    args: Vec<OsString>,
+    profile: Option<&'a Path>,
+    env: Vec<(&'static str, OsString)>,
+}
+
+impl Launch<'_> {
+    fn start(self) -> io::Result<Worker<platform::Child>> {
+        with_pipes(|input, output| platform::spawn(&self, input, output))
+    }
+}
+
+/// Host-owned browser bootstrap only. Extension data travels over the pipe.
+/// The caller owns a fresh private profile until after the child exits.
+pub struct WebLaunch<'a> {
+    pub profile: &'a Path,
+    #[cfg(any(windows, target_os = "macos"))]
+    pub executable: &'a Path,
+    #[cfg(any(windows, target_os = "linux"))]
+    pub bootstrap: &'static str,
+}
+
+impl WebLaunch<'_> {
+    pub fn spawn(self) -> io::Result<Worker<impl Process + use<>>> {
+        let profile = std::path::absolute(self.profile)?;
+        #[cfg(any(windows, target_os = "macos"))]
+        let program = self.executable;
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let program = Path::new("/usr/bin/python3");
+        if !program.is_absolute() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        #[cfg(windows)]
+        let args = {
+            use std::io::Write;
+            let script = profile.join("worker.cjs");
+            std::fs::File::create_new(&script)?.write_all(self.bootstrap.as_bytes())?;
+            let mut data = OsString::from("--user-data-dir=");
+            data.push(profile.join("profile"));
+            vec![data, script.into_os_string()]
+        };
+        #[cfg(target_os = "linux")]
+        let args = ["-I", "-B", "-c", self.bootstrap].into_iter().map(OsString::from).collect();
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let args = Vec::new();
+        Launch {
+            program,
+            args,
+            profile: Some(&profile),
+            env: browser_environment(),
+        }
+        .start()
+    }
+}
+
+// Browser engines need the desktop session. Never forward arbitrary editor
+// variables or apply these exceptions to compute workers.
+fn browser_environment() -> Vec<(&'static str, OsString)> {
+    let names = [
+        "APPDATA",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "DISPLAY",
+        "HOME",
+        "LANG",
+        "LOCALAPPDATA",
+        "LOGNAME",
+        "PATH",
+        "SystemRoot",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "USER",
+        "USERPROFILE",
+        "WAYLAND_DISPLAY",
+        "XAUTHORITY",
+        "XDG_RUNTIME_DIR",
+        "XDG_SESSION_TYPE",
+    ];
+    let env = names.into_iter().filter_map(|key| std::env::var_os(key).map(|v| (key, v)));
+    #[cfg(target_os = "linux")]
+    let env = env.chain([("GDK_SCALE", "1".into()), ("GDK_DPI_SCALE", "1".into())]);
+    env.collect()
 }
 
 #[cfg(any(test, not(any(windows, target_os = "macos"))))]
@@ -60,12 +153,11 @@ impl Process for std::process::Child {
 #[cfg(not(any(windows, target_os = "macos")))]
 mod platform {
     use super::*;
-    use std::process::Child;
+    pub(super) use std::process::Child;
 
     #[cfg(target_os = "linux")]
     pub(super) fn spawn(
-        worker: &Path,
-        mode: Option<&str>,
+        launch: &Launch<'_>,
         input: PipeReader,
         output: PipeWriter,
     ) -> io::Result<Child> {
@@ -73,8 +165,16 @@ mod platform {
             os::unix::process::CommandExt,
             process::{Command, Stdio},
         };
-        let mut cmd = Command::new(worker);
-        cmd.args(mode).env_clear().stdin(input).stdout(output).stderr(Stdio::null());
+        let mut cmd = Command::new(launch.program);
+        if let Some(dir) = launch.profile {
+            cmd.current_dir(dir);
+        }
+        cmd.args(&launch.args)
+            .env_clear()
+            .envs(launch.env.iter().map(|(k, v)| (*k, v)))
+            .stdin(input)
+            .stdout(output)
+            .stderr(Stdio::null());
         // SAFETY: between fork and exec use a raw syscall only. Mark, don't
         // close, so std's own exec-error pipe can still report launch failure.
         unsafe {
@@ -95,12 +195,7 @@ mod platform {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub(super) fn spawn(
-        _: &Path,
-        _: Option<&str>,
-        _: PipeReader,
-        _: PipeWriter,
-    ) -> io::Result<Child> {
+    pub(super) fn spawn(_: &Launch<'_>, _: PipeReader, _: PipeWriter) -> io::Result<Child> {
         Err(io::ErrorKind::Unsupported.into())
     }
 }

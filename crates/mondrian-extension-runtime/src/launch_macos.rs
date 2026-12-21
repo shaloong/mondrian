@@ -58,23 +58,45 @@ fn check(code: i32) -> io::Result<()> {
 }
 
 pub(super) fn spawn(
-    worker: &Path,
-    mode: Option<&str>,
+    launch: &Launch<'_>,
     input: PipeReader,
     output: PipeWriter,
 ) -> io::Result<Child> {
-    let exe = CString::new(worker.as_os_str().as_bytes())?;
-    let mode = mode.map(CString::new).transpose()?;
-    let argv = [
-        exe.as_ptr().cast_mut(),
-        mode.as_ref().map_or(ptr::null_mut(), |s| s.as_ptr().cast_mut()),
-        ptr::null_mut(),
-    ];
-    let env = [ptr::null_mut()];
+    // The non-suffixed API requires macOS 26. Keep the deployment target.
+    unsafe extern "C" {
+        fn posix_spawn_file_actions_addchdir_np(
+            actions: *mut libc::posix_spawn_file_actions_t,
+            path: *const libc::c_char,
+        ) -> libc::c_int;
+    }
+    let directory = launch.profile.map(|p| CString::new(p.as_os_str().as_bytes())).transpose()?;
+    let args = std::iter::once(launch.program.as_os_str())
+        .chain(launch.args.iter().map(|s| s.as_os_str()))
+        .map(|arg| CString::new(arg.as_bytes()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let vars = launch
+        .env
+        .iter()
+        .map(|(key, value)| {
+            let mut var = OsString::from(key);
+            var.push("=");
+            var.push(value);
+            CString::new(var.as_bytes())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let pointers = |strings: &[CString]| {
+        strings
+            .iter()
+            .map(|s| s.as_ptr().cast_mut())
+            .chain([ptr::null_mut()])
+            .collect::<Vec<_>>()
+    };
+    let argv = pointers(&args);
+    let env = pointers(&vars);
     let mut attr = ptr::null_mut();
     let mut actions = ptr::null_mut();
     let mut pid = 0;
-    // SAFETY: Darwin copies the two file actions and arguments synchronously.
+    // SAFETY: Darwin copies the file actions and arguments synchronously.
     // Each initialized object is destroyed on both success and error. All
     // strings, pointer arrays and pipe ends live through posix_spawn.
     unsafe {
@@ -85,6 +107,12 @@ pub(super) fn spawn(
                     &mut attr,
                     libc::POSIX_SPAWN_CLOEXEC_DEFAULT as _,
                 ))?;
+                if let Some(dir) = &directory {
+                    check(posix_spawn_file_actions_addchdir_np(
+                        &mut actions,
+                        dir.as_ptr(),
+                    ))?;
+                }
                 for (src, dst) in [(input.as_raw_fd(), 0), (output.as_raw_fd(), 1)] {
                     check(libc::posix_spawn_file_actions_adddup2(
                         &mut actions,
@@ -101,7 +129,7 @@ pub(super) fn spawn(
                 ))?;
                 check(libc::posix_spawn(
                     &mut pid,
-                    exe.as_ptr(),
+                    args[0].as_ptr(),
                     &actions,
                     &attr,
                     argv.as_ptr(),

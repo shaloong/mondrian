@@ -2,9 +2,9 @@
 //! UI dispatch never waits on a browser pipe.
 use super::source;
 use anyhow::{ensure, Result};
+use mondrian_extension_runtime::{Process, WebLaunch, Worker as BrowserProcess};
 use std::{
     io::{Read, Write},
-    process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver, SyncSender},
     thread,
     time::{Duration, Instant},
@@ -144,71 +144,33 @@ impl Request {
     }
 }
 
-fn launch(profile: &std::path::Path) -> Result<Child> {
-    #[cfg(target_os = "linux")]
-    let mut cmd = {
-        let mut c = Command::new("/usr/bin/python3");
-        c.args(["-I", "-B", "-c", include_str!("webkit.py")]);
-        c
-    };
+fn launch(profile: &std::path::Path) -> Result<BrowserProcess<impl Process + use<>>> {
     #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let worker = crate::app::extension_worker_path()?.with_file_name("mondrian-web-worker");
-        ensure!(
-            worker.is_file(),
-            "missing mondrian-web-worker beside the editor"
-        );
-        Command::new(worker)
-    };
+    let executable = crate::app::extension_worker_path()?.with_file_name("mondrian-web-worker");
     #[cfg(windows)]
-    let mut cmd = {
-        let base = crate::app::extension_worker_path()?.with_file_name("mondrian-web");
-        let engine = base.join("electron.exe");
-        ensure!(
-            engine.is_file(),
-            "missing mondrian-web browser, run install-windows-web.ps1 beside the editor"
-        );
-        let script = profile.join("worker.cjs");
-        std::fs::write(&script, include_str!("electron.cjs"))?;
-        let mut c = Command::new(engine);
-        let mut arg = std::ffi::OsString::from("--user-data-dir=");
-        arg.push(profile.join("profile"));
-        c.arg(arg).arg(script);
-        c
-    };
-    cmd.current_dir(profile).env_clear();
-    for name in [
-        "SystemRoot",
-        "PATH",
-        "TEMP",
-        "TMP",
-        "LANG",
-        "HOME",
-        "USERPROFILE",
-        "LOCALAPPDATA",
-        "APPDATA",
-        "XDG_RUNTIME_DIR",
-        "DISPLAY",
-        "WAYLAND_DISPLAY",
-        "DBUS_SESSION_BUS_ADDRESS",
-        "LOGNAME",
-        "USER",
-        "TMPDIR",
-        "XAUTHORITY",
-        "XDG_SESSION_TYPE",
-    ] {
-        if let Some(value) = std::env::var_os(name) {
-            cmd.env(name, value);
-        }
-    }
-    #[cfg(target_os = "linux")]
-    cmd.env("GDK_SCALE", "1").env("GDK_DPI_SCALE", "1");
+    let executable = crate::app::extension_worker_path()?
+        .with_file_name("mondrian-web")
+        .join("electron.exe");
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
+    ensure!(
+        executable.is_file(),
+        "missing mondrian-web browser, run install-windows-web.ps1 beside the editor"
+    );
+    #[cfg(target_os = "macos")]
+    ensure!(
+        executable.is_file(),
+        "missing mondrian-web-worker beside the editor"
+    );
+    Ok(WebLaunch {
+        profile,
+        #[cfg(any(windows, target_os = "macos"))]
+        executable: &executable,
+        #[cfg(windows)]
+        bootstrap: include_str!("electron.cjs"),
+        #[cfg(target_os = "linux")]
+        bootstrap: include_str!("webkit.py"),
     }
-    Ok(cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?)
+    .spawn()?)
 }
 
 pub(super) struct Worker {
@@ -304,9 +266,7 @@ fn supervise(
     if !matches!(closed.try_recv(), Err(mpsc::TryRecvError::Empty)) {
         return Ok(());
     }
-    let mut child = launch(dir.path())?;
-    let mut input = child.stdin.take().expect("piped input");
-    let mut output = child.stdout.take().expect("piped output");
+    let BrowserProcess { process: mut child, mut input, mut output } = launch(dir.path())?;
     let tx = responses.clone();
     let io = thread::Builder::new().name("panel-pipe".into()).spawn(move || {
         for (index, request) in jobs.iter().enumerate() {
@@ -326,7 +286,7 @@ fn supervise(
                     let _ = child.kill();
                 }
             }
-            match child.try_wait() {
+            match child.status(false) {
                 Ok(None) => continue,
                 _ => {
                     let _ = responses.try_send(Err(anyhow::anyhow!("browser exited")));
@@ -336,11 +296,11 @@ fn supervise(
         }
     }
     let deadline = Instant::now() + Duration::from_millis(500);
-    while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+    while matches!(child.status(false), Ok(None)) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
     }
     let _ = child.kill();
-    let _ = child.wait();
+    let _ = child.status(true);
     io?.join().map_err(|_| anyhow::anyhow!("browser pipe stopped"))?;
     dir.close()?;
     Ok(())
@@ -575,6 +535,75 @@ fn updates_do_not_transmit_markup_or_interpret_selection_text() {
 fn browser_to_dock_refreshes_visual_state_and_clicks_without_navigation() {
     let _guard = crate::app_ui::test_utils::theme_test_guard();
     verify_runtime().unwrap();
+}
+
+#[test]
+#[ignore = "requires a deployed Web panel engine and desktop session"]
+fn browser_to_dock_releases_unrelated_pipes_while_rendering() {
+    fn has_profile(root: &std::path::Path) -> bool {
+        root.read_dir().unwrap().any(|entry| {
+            entry.unwrap().file_name().to_string_lossy().starts_with("mondrian-panel-")
+        })
+    }
+    const ISOLATED: &str = "MONDRIAN_TEST_BROWSER_PIPE";
+    if std::env::var_os(ISOLATED).is_none() {
+        // No parallel tests can inherit the probe. Exercise non-ASCII paths
+        // with spaces and verify cleanup outside the child process.
+        let root = tempfile::Builder::new().prefix("panel 测试 ").tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(ISOLATED, root.path())
+            .env("TMP", root.path())
+            .env("TEMP", root.path())
+            .env("TMPDIR", root.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(!has_profile(root.path()));
+        return;
+    }
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: change only this test's live reader, leaving the writer private.
+        assert_eq!(
+            unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETFD, 0) },
+            0
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+        // SAFETY: the test exclusively owns the handle through launch.
+        let ok = unsafe {
+            SetHandleInformation(
+                reader.as_raw_handle(),
+                HANDLE_FLAG_INHERIT,
+                HANDLE_FLAG_INHERIT,
+            )
+        };
+        assert_ne!(ok, 0);
+    }
+    let mut supervisors = Supervisors::default();
+    let worker = supervisors.start().unwrap().unwrap();
+    verify_panel(&worker).unwrap();
+    let root = std::path::PathBuf::from(std::env::var_os(ISOLATED).unwrap());
+    assert!(has_profile(&root));
+    drop(reader);
+    let result = writer.write(&[1]);
+    let second = verify_panel(&worker);
+    drop(worker);
+    assert!(supervisors.drain());
+    second.unwrap();
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
 }
 
 // Leave the listener open without serving a response. Even an unsuccessful

@@ -13,7 +13,8 @@ use std::{
 
 pub mod batch;
 mod launch;
-use launch::{launch, Process};
+use launch::launch;
+pub use launch::{Process, WebLaunch, Worker};
 
 // First launch of a newly installed image can spend several seconds in
 // platform checks, before the interpreter receives any input.
