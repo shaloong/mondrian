@@ -457,6 +457,90 @@ fn sign(p: &serde_json::Value, seed: u8) -> serde_json::Value {
 }
 
 #[test]
+fn runtime_images_follow_current_and_retained_signed_revisions() {
+    use serde_json::{json, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let run = |args: &[&str], ok| run_at(root, args, ok);
+    let install = |id: &str, revision: u32, image: &[u8]| {
+        let package = sign(
+            &json!({
+                "id":id, "api":1, "revision":revision,
+                "runtime_provider":{
+                    "service":"web-ui","protocols":[1],
+                    "workers":[{"os":std::env::consts::OS,"arch":std::env::consts::ARCH,
+                        "blake3":blake3::hash(image).to_string()}]
+                }
+            }),
+            7,
+        );
+        let pin = format!("--publisher={}", package["publisher"].as_str().unwrap());
+        std::fs::write(root.join("provider.json"), package.to_string()).unwrap();
+        run(
+            &["install", "provider.json", &pin, "--allow-provide-runtime"],
+            true,
+        );
+    };
+    let a = "studio.first";
+    let b = "studio.second";
+    let image1 = b"first image";
+    let image2 = b"updated image";
+    let path1 = root.join("mondrian/runtime-images").join(blake3::hash(image1).to_string());
+    let path2 = root.join("mondrian/runtime-images").join(blake3::hash(image2).to_string());
+    let source = root.join("worker.bin");
+    let inventory = root.join("mondrian/workbench-extensions.json");
+    let access = |id| -> Value { serde_json::from_str(&run(&["access", id], true)).unwrap() };
+    let stage = |id, success| run(&["stage-worker", id, "worker.bin"], success);
+
+    install(a, 1, image1);
+    install(b, 1, image1);
+    let before = std::fs::read(&inventory).unwrap();
+    std::fs::write(&source, b"wrong image").unwrap();
+    stage(a, false);
+    assert!(!path1.exists());
+    std::fs::write(&source, image1).unwrap();
+    stage(a, true);
+    assert_eq!(std::fs::read(&inventory).unwrap(), before);
+    assert_eq!(std::fs::read(&path1).unwrap(), image1);
+    assert_eq!(access(b)["stored_worker_bytes"], image1.len());
+    assert_eq!(
+        access(b)["runtime_provider"]["launch"],
+        "isolation_unavailable"
+    );
+    std::fs::write(&path1, b"corrupted").unwrap();
+    stage(b, true);
+    assert_eq!(std::fs::read(&path1).unwrap(), image1);
+    install(a, 2, image2);
+    assert!(access(a)["stored_worker_bytes"].is_null());
+    std::fs::write(&source, image2).unwrap();
+    stage(a, true);
+    std::fs::remove_file(&source).unwrap();
+    run(&["remove", b], true);
+    assert!(path1.exists(), "retain prior revision");
+    assert!(path2.exists());
+    run(&["rollback", a, "--allow-provide-runtime"], true);
+    assert_eq!(access(a)["stored_worker_bytes"], image1.len());
+    assert!(!path2.exists());
+    run(&["revoke", a, "provide-runtime"], true);
+    assert!(path1.exists());
+    assert_eq!(access(a)["granted"], json!([]));
+    let unknown = path1.with_file_name("unmanaged.txt");
+    std::fs::write(&unknown, b"keep").unwrap();
+    run(&["remove", a], true);
+    assert!(!path1.exists());
+    assert_eq!(std::fs::read(&unknown).unwrap(), b"keep");
+    let orphan = path1.with_file_name(blake3::hash(b"unreferenced").to_string());
+    std::fs::write(&orphan, b"unreferenced").unwrap();
+    let abandoned = path1.with_file_name(".stage-AbCd01234567");
+    std::fs::write(&abandoned, b"interrupted import").unwrap();
+    let result: Value = serde_json::from_str(&run(&["prune-workers"], true)).unwrap();
+    assert_eq!(result["removed"], 2);
+    assert!(!abandoned.exists());
+    assert!(!orphan.exists());
+    assert!(unknown.exists());
+}
+
+#[test]
 fn provider_worker_matches_only_the_installed_target_without_launch_or_grant() {
     use serde_json::{json, Value};
     let dir = tempfile::tempdir().unwrap();

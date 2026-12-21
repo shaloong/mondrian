@@ -8,7 +8,7 @@ use super::{
 use anyhow::{ensure, Context, Result};
 use std::{ffi::OsString, path::Path};
 
-const USAGE: &str = "expected --extension [--json-errors] verify-web | verify-worker <id> <file> | list | access <id> | check <package.json> | install <package.json> [--publisher=<key>] [grants] | enable <id> [grants] | clip-actions <id|default> | rollback <id> [grants] | disable <id> | grant <id> <permission> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata --allow-copy --allow-paste --allow-save --allow-provide-runtime";
+const USAGE: &str = "expected --extension [--json-errors] verify-web | verify-worker <id> <file> | stage-worker <id> <file> | prune-workers | list | access <id> | check <package.json> | install <package.json> [--publisher=<key>] [grants] | enable <id> [grants] | clip-actions <id|default> | rollback <id> [grants] | disable <id> | grant <id> <permission> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata --allow-copy --allow-paste --allow-save --allow-provide-runtime";
 
 // The machine-readable channel contains no untrusted text, file names,
 // package payloads or assertion messages. Keep the cause chain for humans.
@@ -41,6 +41,8 @@ enum Refusal {
     WorkerTarget,
     #[error("unable to match worker file to the signed target")]
     WorkerFile,
+    #[error("unable to publish or reclaim runtime image")]
+    WorkerStorage,
     #[error("extension operation failed")]
     Internal,
 }
@@ -131,12 +133,19 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
             .collect::<Vec<_>>()
             .join("\n"));
     }
+    if op == "prune-workers" {
+        ensure!(args.len() == 1, Refusal::Usage);
+        let snapshot = Snapshot::compile(current).context(Refusal::Inventory)?;
+        let removed = super::runtime_images::prune(path, source, &snapshot.inventory)
+            .context(Refusal::WorkerStorage)?;
+        return Ok(serde_json::json!({"api":1,"removed":removed}).to_string());
+    }
     let arg = args.get(1).context(Refusal::Usage)?;
     let flags = &args[2..];
     let id = || arg.to_str().map(str::to_owned).context(Refusal::Usage);
-    if matches!(op, "access" | "verify-worker") {
+    if matches!(op, "access" | "verify-worker" | "stage-worker") {
         let worker_file = match (op, flags) {
-            ("verify-worker", [file]) => Some(file),
+            ("verify-worker" | "stage-worker", [file]) => Some(file),
             ("access", []) => None,
             _ => return Err(Refusal::Usage.into()),
         };
@@ -146,11 +155,19 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
         if let Some(file) = worker_file {
             let publisher = p.publisher().context(Refusal::WorkerTarget)?;
             let runtime = p.runtime_provider.as_ref().context(Refusal::WorkerTarget)?.inspect();
-            let matched_bytes = runtime
-                .worker
-                .context(Refusal::WorkerTarget)?
-                .verify_file(Path::new(file))
-                .context(Refusal::WorkerFile)?;
+            let worker = runtime.worker.context(Refusal::WorkerTarget)?;
+            let matched_bytes = if op == "stage-worker" {
+                super::runtime_images::stage(
+                    path,
+                    source,
+                    &snapshot.inventory,
+                    worker,
+                    Path::new(file),
+                )
+                .context(Refusal::WorkerStorage)?
+            } else {
+                worker.verify_file(Path::new(file)).context(Refusal::WorkerFile)?
+            };
             return Ok(serde_json::json!({
                 "api": p.api, "id": p.id, "revision": p.revision, "publisher": publisher,
                 "runtime_provider": runtime, "matched_bytes": matched_bytes,
@@ -167,6 +184,10 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
             "runtime_consumers": snapshot.runtime_consumers(&p.id),
             "runtime_provider": p.runtime_provider.as_ref().map(|r| r.inspect()),
             "revision": p.revision,
+            "stored_worker_bytes": p.runtime_provider.as_ref()
+                .and_then(|r| r.inspect().worker)
+                .map(|w| super::runtime_images::stored_bytes(path, w))
+                .transpose().context(Refusal::WorkerStorage)?.flatten(),
             "enabled": item.enabled,
             "permissions": p.permissions().collect::<Vec<_>>(),
             "optional_permissions": p.optional_permissions,

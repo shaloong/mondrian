@@ -362,6 +362,11 @@ pub(super) fn publish(path: &Path, expected: Source, next: &Snapshot) -> Result<
         "inventory changed; reopen the extension manager"
     );
     mondrian_storage::write_durable_file_atomically(path, &bytes)?;
+    // Manifest publication is authoritative. A failed cleanup can be retried
+    // explicitly; never report a committed permission/update as failed.
+    if let Err(error) = super::runtime_images::prune_locked(path, &next.inventory) {
+        tracing::warn!(%error, "runtime image cleanup deferred");
+    }
     Ok(())
 }
 

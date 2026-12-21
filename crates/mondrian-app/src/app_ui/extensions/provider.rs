@@ -25,11 +25,16 @@ pub(super) struct Worker {
     pub blake3: String,
 }
 
+pub(super) const MAX_IMAGE: u64 = 512 * 1024 * 1024;
+
+pub(super) fn image_digest(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
 impl Worker {
     /// Compare the bytes selected by the user with this signed target.
     /// This receipt cannot authorize a later open or a native launch.
     pub(super) fn verify_file(&self, path: &std::path::Path) -> Result<u64> {
-        const MAX_IMAGE: u64 = 512 * 1024 * 1024;
         let mut digest = blake3::Hasher::new();
         let bytes = super::storage::copy_bounded(path, MAX_IMAGE, &mut digest)?;
         ensure!(bytes > 0, "empty worker image");
@@ -72,14 +77,7 @@ impl Declaration {
                     && platforms.insert((&worker.os, &worker.arch)),
                 "invalid or duplicate runtime target"
             );
-            ensure!(
-                worker.blake3.len() == 64
-                    && worker
-                        .blake3
-                        .bytes()
-                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
-                "invalid worker digest"
-            );
+            ensure!(image_digest(&worker.blake3), "invalid worker digest");
         }
         Ok(())
     }

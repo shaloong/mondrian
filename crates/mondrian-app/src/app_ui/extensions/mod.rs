@@ -30,6 +30,7 @@ mod preview;
 mod query;
 mod range;
 mod review;
+mod runtime_images;
 mod save;
 pub(super) mod shortcuts;
 pub(super) use preview::Preview;
