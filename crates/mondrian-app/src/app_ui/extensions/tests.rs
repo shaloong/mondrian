@@ -25,7 +25,9 @@ fn install(path: &Path, package: &str, flags: &[&str]) -> Result<()> {
 }
 
 fn snapshot(path: &Path) -> Snapshot {
-    Snapshot::compile(storage::load(path).unwrap()).unwrap()
+    let (snapshot, recovery) = storage::inspect(path, None).unwrap();
+    assert!(recovery.is_none(), "test inventory must be a valid publication");
+    snapshot
 }
 
 #[test]
