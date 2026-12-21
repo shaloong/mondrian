@@ -12,6 +12,7 @@ use std::{
 };
 
 pub mod batch;
+pub mod batch_frame;
 mod launch;
 pub mod provider_compute;
 pub mod script;

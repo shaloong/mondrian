@@ -19,8 +19,14 @@ const STACK_LIMIT: usize = 256 * 1024;
 const EXECUTION_LIMIT: Duration = Duration::from_secs(1);
 const MAX_PROPOSAL: usize = 32 * 1024;
 
-pub(super) fn run(frame: Batch, source: &str) -> Result<(), Box<dyn std::error::Error>> {
-    if !script::valid_source(source) {
+pub(super) const MAX_EXEC_SOURCE: usize = 256 * 1024;
+
+pub(super) fn run(
+    frame: Batch,
+    source: &str,
+    map_stack: impl FnOnce(&str) -> String,
+) -> Result<Reply, Box<dyn std::error::Error>> {
+    if source.len() > MAX_EXEC_SOURCE || source.trim().is_empty() || source.contains('\0') {
         return Err("invalid JavaScript source".into());
     }
     let input = serde_json::to_vec(&selection(&frame)?)?;
@@ -34,7 +40,7 @@ pub(super) fn run(frame: Batch, source: &str) -> Result<(), Box<dyn std::error::
     let capture = Rc::clone(&output);
     let result = context.with(|ctx| {
         let json = execute(&ctx, source, input, capture)
-            .map_err(|error| format!("{}", CaughtError::from_error(&ctx, error)))?;
+            .map_err(|error| diagnostic(CaughtError::from_error(&ctx, error), map_stack))?;
         let json = json.ok_or("transform must return a selection array")?;
         let text = json.to_string().map_err(|error| error.to_string())?;
         if text.len() > MAX_PROPOSAL {
@@ -60,8 +66,25 @@ pub(super) fn run(frame: Batch, source: &str) -> Result<(), Box<dyn std::error::
             Reply::Rejected { diagnostic, output }
         }
     };
-    serde_json::to_writer(std::io::stdout().lock(), &reply)?;
-    Ok(())
+    Ok(reply)
+}
+
+fn diagnostic(error: CaughtError<'_>, map_stack: impl FnOnce(&str) -> String) -> String {
+    let CaughtError::Exception(exception) = error else {
+        return error.to_string();
+    };
+    let mut text = "Error:".to_owned();
+    if let Some(message) = exception.message() {
+        script::append_text(&mut text, " ");
+        script::append_text(&mut text, &message);
+    }
+    if let Some(stack) = exception.stack() {
+        let mut bounded = String::new();
+        script::append_text(&mut bounded, &stack);
+        script::append_text(&mut text, "\n");
+        script::append_text(&mut text, &map_stack(&bounded));
+    }
+    text
 }
 
 fn execute<'js>(

@@ -11,7 +11,7 @@ mod javascript;
 #[cfg(target_os = "linux")]
 mod seccomp;
 
-use mondrian_extension_runtime::{batch, Layout, MAGIC, MAX_MODULE};
+use mondrian_extension_runtime::{batch, batch_frame::Batch, Layout, MAGIC, MAX_MODULE};
 use std::io::{Read, Write};
 use wasmi::{errors::LimiterError, Config, Engine, Linker, Module, ResourceLimiter, Store};
 
@@ -56,13 +56,6 @@ enum Job {
     BatchV1 { timed: bool, frame: Option<Batch> },
 }
 
-struct Batch {
-    rows: u8,
-    reads: u8,
-    writes: u8,
-    values: Vec<u8>,
-}
-
 fn read_frame(input: &mut impl Read) -> Result<Work, Box<dyn std::error::Error>> {
     let mut header = [0u8; 8];
     input.read_exact(&mut header)?;
@@ -74,10 +67,10 @@ fn read_frame(input: &mut impl Read) -> Result<Work, Box<dyn std::error::Error>>
         header[4] = 1; // the same checked batch shape
     }
     let (layout, rows) = Layout::parse(header[4..].try_into()?).ok_or("invalid shape")?;
-    let mut values = vec![0u8; layout.count(rows).ok_or("invalid frame")? * 4];
-    input.read_exact(&mut values)?;
     Ok(match layout {
         Layout::Scalar { width } => {
+            let mut values = vec![0u8; layout.count(rows).ok_or("invalid frame")? * 4];
+            input.read_exact(&mut values)?;
             if !values
                 .as_chunks::<4>()
                 .0
@@ -89,27 +82,8 @@ fn read_frame(input: &mut impl Read) -> Result<Work, Box<dyn std::error::Error>>
             Work::Wasm(Job::Scalar(Some((width, values))))
         }
         Layout::BatchV1 { reads, writes } => {
-            // Validate the bytes received at the worker boundary as well as the
-            // typed host request. No undeclared lane, including -0, reaches a guest.
-            const VISUAL_BYTES: usize = batch::WIDTH * 4;
-            for row in values.as_chunks::<VISUAL_BYTES>().0 {
-                let lanes = row.as_chunks::<4>().0;
-                let values = core::array::from_fn(|i| f32::from_le_bytes(lanes[i]));
-                batch::Clip::checked(values, reads & batch::ALL).ok_or("invalid visual row")?;
-            }
             let mask = layout.time_mask();
-            if mask != 0 {
-                let start = values.len();
-                const BYTES: usize = batch::TIME_WORDS * 8;
-                values.resize(start + usize::from(rows) * BYTES, 0);
-                input.read_exact(&mut values[start..])?;
-                for row in values[start..].as_chunks::<BYTES>().0 {
-                    let words = row.as_chunks::<8>().0;
-                    let words = core::array::from_fn(|i| i64::from_le_bytes(words[i]));
-                    batch::Timing::checked(words, mask).ok_or("invalid timing")?;
-                }
-            }
-            let frame = Batch { rows, reads, writes, values };
+            let frame = Batch::read(input, rows, reads, writes)?;
             if javascript {
                 Work::Script(frame)
             } else {
@@ -163,7 +137,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     match work {
         Work::Wasm(job) => interpret(job, &code),
-        Work::Script(frame) => javascript::run(frame, std::str::from_utf8(&code)?),
+        Work::Script(frame) => {
+            let reply = javascript::run(frame, std::str::from_utf8(&code)?, str::to_owned)?;
+            serde_json::to_writer(std::io::stdout().lock(), &reply)?;
+            Ok(())
+        }
     }
 }
 

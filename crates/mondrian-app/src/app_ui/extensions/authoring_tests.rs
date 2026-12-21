@@ -2834,5 +2834,178 @@ def transform(clips):
     assert!(!current().unwrap().command_available(&key("base")));
     assert!(current().unwrap().command_available(&key("deps")));
     assert!(!dir.path().join("runtime-images").join(pure_digest).exists());
+    deploy(base, "BASE");
+    activate(snapshot(&path));
+    assert!(
+        review.approve(&ui.host.app_state()).is_err(),
+        "revoked review revived"
+    );
+    assert!(current().unwrap().command_available(&key("base")));
+    let action = current().unwrap().action(&ui.host.app_state(), key("base"), None);
+    ui.run(action, &files);
+    ui.wait();
+    let preview = ui.host.root().extension_preview_action().expect("restored Python provider");
+    ui.run(preview, &files);
+    assert_eq!(read(&ui.host.app_state()), [before[0]; 2]);
+    ui.run(Action::Undo, &files);
+    assert_eq!(read(&ui.host.app_state()), before);
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+#[ignore = "requires the matching independently built TypeScript provider executable"]
+fn typescript_provider_to_workbench() {
+    use super::super::{manifest::Step, ScriptEditor};
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use ed25519_dalek::{Signer, SigningKey};
+    use mondrian_ui_core::widget::{
+        collect_accessibility_nodes, AccessibilityRole, AccessibilityValue,
+    };
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("inventory");
+    let binary =
+        std::path::PathBuf::from(std::env::var_os("MONDRIAN_TYPESCRIPT_PROVIDER").unwrap());
+    let digest = blake3::hash(&std::fs::read(&binary).unwrap()).to_string();
+    let secret = SigningKey::from_bytes(&[15; 32]);
+    let publisher = STANDARD.encode(secret.verifying_key().to_bytes());
+    let id = "studio.typescript";
+    let manifest = json!({"id":id,"api":1,"revision":1,
+    "runtime_provider":{"service":"batch-transform","protocols":[1],
+        "script_language":{"name":"TypeScript","extension":"ts","comment":"slash"},
+        "workers":[{"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"blake3":digest}]
+    }})
+    .to_string();
+    let signed = json!({"publisher":publisher,"manifest":manifest,
+        "ed25519":STANDARD.encode(secret.sign(&[b"mondrian.extension.v1\0".as_slice(),manifest.as_bytes()].concat()).to_bytes())});
+    install(
+        &path,
+        &signed.to_string(),
+        &[
+            "--allow-provide-runtime",
+            &format!("--publisher={publisher}"),
+        ],
+    )
+    .unwrap();
+    cli::manage(
+        &path,
+        &["stage-worker".into(), id.into(), binary.into_os_string()],
+    )
+    .unwrap();
+    assert!(cli::manage(&path, &["verify-provider".into(), id.into()])
+        .unwrap()
+        .contains("\"ready\":true"));
+
+    let (state, targets) = two_clips();
+    let mut ui = ScriptUi::new(state, folder.path(), &path);
+    let read = |s: &AppState| {
+        targets.map(|target| {
+            s.active_sequence()
+                .unwrap()
+                .find_clip(target.clip_id)
+                .unwrap()
+                .transform
+                .get_scale(mondrian_core::TimelineTime::ZERO)
+        })
+    };
+    let before = read(&ui.host.app_state());
+    let expected = before.map(|scale| scale / 4.);
+    let files = ScriptFiles(folder.path().join("example.ts"));
+    let source = r#"interface Clip { scale: [number, number] }
+enum Factor { Quarter = 4 }
+function transform(clips: Clip[]) {
+    if ("require" in globalThis || "process" in globalThis || "fetch" in globalThis) throw new Error("unexpected system API");
+    return clips.map(clip => ({scale:clip.scale.map(v => v / Factor.Quarter)}));
+}
+"#;
+    ui.run(ScriptEditor::open_action(), &files);
+    ui.choose_language("JavaScript", 1, &files);
+    ui.replace_source(source, &files);
+    ui.click("Save script", &files);
+    ui.wait();
+    let saved = std::fs::read_to_string(&files.0).unwrap();
+    assert!(
+        saved.starts_with("// mondrian-script ") && saved.contains(id) && saved.ends_with(source)
+    );
+    ui.replace_source("const invalid: = 1;", &files);
+    ui.click("Open script", &files);
+    ui.wait();
+    assert_eq!(ui.source(), source);
+    ui.click("Review run", &files);
+    ui.click("Run once", &files);
+    assert!(ui.host.root().has_extension_job());
+    ui.wait();
+    assert_eq!(read(&ui.host.app_state()), before);
+    ui.click("Apply changes", &files);
+    assert_eq!(read(&ui.host.app_state()), expected);
+    ui.click("Create extension", &files);
+    ui.click("Review installation", &files);
+    ui.click("Confirm change", &files);
+    let inventory = storage::load(&path).unwrap();
+    let installed = inventory
+        .packages
+        .iter()
+        .find(|item| item.package.id.starts_with("local.script-"))
+        .unwrap();
+    let Step::Runtime { runtime } = &installed.package.commands[0].steps[0] else {
+        panic!("expected TypeScript runtime command")
+    };
+    assert_eq!(runtime.provider.id, id);
+    assert_eq!(runtime.provider.publisher, publisher);
+    assert_eq!(runtime.source, source);
+    let promoted = format!("{}#run", installed.package.id);
+    ui.run(
+        crate::app::ui_actions::app_shell_close_modal_action(),
+        &files,
+    );
+    ui.run(Action::Undo, &files);
+    assert_eq!(read(&ui.host.app_state()), before);
+    let action = current().unwrap().action(&ui.host.app_state(), promoted, None);
+    ui.run(action, &files);
+    ui.wait();
+    let preview = ui.host.root().extension_preview_action().unwrap_or_else(|| {
+        panic!(
+            "published TypeScript: {:?}",
+            ui.host.app_state().status_hint()
+        )
+    });
+    ui.run(preview, &files);
+    assert_eq!(read(&ui.host.app_state()), expected);
+    ui.run(Action::Undo, &files);
+    assert_eq!(read(&ui.host.app_state()), before);
+
+    ui.run(ScriptEditor::open_action(), &files);
+    ui.choose_language("JavaScript", 1, &files);
+    let error_source="interface Clip { scale: [number, number] }\n\nfunction fail(): never {\n    throw new Error('source map fixture');\n}\nfunction transform(clips: Clip[]) { return clips.map(() => fail()); }";
+    ui.replace_source(error_source, &files);
+    ui.click("Review run", &files);
+    ui.click("Run once", &files);
+    ui.wait();
+    assert!(ui.host.root().extension_preview_action().is_none());
+    assert!(collect_accessibility_nodes(ui.host.root()).iter().any(|node|
+        node.role==AccessibilityRole::MultilineTextInput && node.state.read_only
+        && node.name.as_deref()==Some("Script diagnostics")
+        && matches!(&node.value,Some(AccessibilityValue::Text(output)) if output.contains("extension.ts:4:") && output.contains("source map fixture"))
+    ));
+    assert_eq!(read(&ui.host.app_state()), before);
+    assert!(current().unwrap().faults.is_empty());
+    ui.replace_source(
+        "function transform(_clips: unknown[]) { while (true) {} }",
+        &files,
+    );
+    ui.click("Review run", &files);
+    ui.click("Run once", &files);
+    assert!(ui.host.root().has_extension_job());
+    ui.run(
+        crate::app::ui_actions::app_shell_close_modal_action(),
+        &files,
+    );
+    ui.wait();
+    assert!(ui.host.root().extension_preview_action().is_none());
+    assert_eq!(read(&ui.host.app_state()), before);
+    assert!(std::fs::read_dir(folder.path().join("runtime-instances"))
+        .unwrap()
+        .next()
+        .is_none());
     ACTIVE.with(|slot| slot.take());
 }
