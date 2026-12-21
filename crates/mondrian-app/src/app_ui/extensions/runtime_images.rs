@@ -234,36 +234,18 @@ fn owned_leaves(dir: &Path) -> Result<(bool, bool)> {
 fn retire_locked(dir: &Path, id: super::Uuid, owner: Option<fs::File>) -> Result<()> {
     let (image, marker) = owned_leaves(dir)?;
     ensure!(!marker || owner.is_some(), "instance owner was not locked");
-    // On Windows an executable still mapped in a terminating process cannot
-    // be opened for writing without sharing. Defer profile cleanup if the
-    // private image is still being used.
-    #[cfg(windows)]
-    if image {
-        use std::os::windows::fs::OpenOptionsExt;
-        let probe = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .share_mode(0)
-            .custom_flags(0x0020_0000)
-            .open(dir.join(IMAGE))?;
-        let metadata = probe.metadata()?;
-        ensure!(
-            metadata.is_file() && !is_reparse(&metadata),
-            "invalid instance image"
-        );
-        drop(probe);
-    }
-    mondrian_extension_runtime::recover_native_instance(*id.as_bytes())?;
-    if image {
-        fs::remove_file(dir.join(IMAGE))?;
-    }
+    // Retire the private image before the platform identity. A sharing
+    // conflict leaves the owner marker available to recover the same instance.
+    let image_path = image.then(|| dir.join(IMAGE));
+    mondrian_extension_runtime::recover_native_instance(*id.as_bytes(), image_path.as_deref())
+        .context("retire native instance image and platform identity")?;
     // Closing the lock is necessary before Windows permits marker deletion.
     // The global inventory lock still prevents another recovery racing us.
     drop(owner);
     if marker {
-        fs::remove_file(dir.join(OWNER))?;
+        fs::remove_file(dir.join(OWNER)).context("remove native instance owner marker")?;
     }
-    fs::remove_dir(dir)?;
+    fs::remove_dir(dir).context("remove retired native instance directory")?;
     Ok(())
 }
 

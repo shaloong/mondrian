@@ -18,6 +18,7 @@ use windows_sys::Win32::{
         Isolation::{CreateAppContainerProfile, DeleteAppContainerProfile},
         DACL_SECURITY_INFORMATION, NO_INHERITANCE, PSID, SECURITY_CAPABILITIES,
     },
+    Storage::FileSystem::DeleteFileW,
 };
 
 pub(in crate::launch) struct Profile {
@@ -64,6 +65,18 @@ fn delete_profile(name: &[u16]) -> io::Result<()> {
     // SAFETY: only a terminated, host-generated profile name is supplied.
     // Windows treats deletion of a missing profile as success.
     profile_result(unsafe { DeleteAppContainerProfile(name.as_ptr()) })
+}
+
+/// Legacy Win32 deletion checks image mappings and observes delete sharing.
+/// An exclusive read/write open would also reject unrelated read handles.
+pub(super) fn retire_image(path: &Path) -> io::Result<()> {
+    let path = wide(&path.canonicalize()?)?;
+    // SAFETY: the host supplies its private verified image; the path is
+    // terminated and remains live for the duration of the call.
+    if unsafe { DeleteFileW(path.as_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub(super) fn recover_profile(instance: [u8; 16]) -> io::Result<()> {

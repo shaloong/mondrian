@@ -82,10 +82,17 @@ fn spawn(_: &NativeLaunch<'_>, _: PipeReader, _: PipeWriter) -> io::Result<impl 
     Err::<std::process::Child, _>(io::ErrorKind::Unsupported.into())
 }
 
-/// Recover platform-owned resources for an instance whose exclusive
-/// lifecycle lock has been acquired by the host after its worker retired.
-/// The identifier must come from a host-owned instance directory.
-pub fn recover_native_instance(instance: [u8; 16]) -> io::Result<()> {
+/// Recover a private image and platform identity for an instance whose
+/// exclusive lifecycle lock has been acquired by the host. The identifier
+/// and optional image path must come from a host-owned instance directory.
+/// Preserve the platform identity if the executable is still in use.
+pub fn recover_native_instance(instance: [u8; 16], image: Option<&Path>) -> io::Result<()> {
+    if let Some(image) = image {
+        #[cfg(windows)]
+        windows::retire_image(image)?;
+        #[cfg(not(windows))]
+        std::fs::remove_file(image)?;
+    }
     #[cfg(windows)]
     {
         windows::recover_profile(instance)
