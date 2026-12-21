@@ -215,57 +215,8 @@ pub(super) fn spawn(
 }
 
 #[cfg(test)]
-#[test]
-fn worker_retires_descendants_on_cancel_drop_and_leader_exit() {
-    use std::io::{BufRead, Read, Write};
-    use std::process::{Command, Stdio};
-    use std::time::Duration;
-
-    const ROLE: &str = "MONDRIAN_TEST_JOB_ROLE";
-    let executable = std::env::current_exe().unwrap();
-    let name = std::thread::current().name().unwrap().to_owned();
-    let args = ["--exact", &name, "--nocapture"];
-    match std::env::var(ROLE).as_deref() {
-        Ok("helper") => {
-            // Also expire on our own if the lifetime contract regresses.
-            std::thread::sleep(Duration::from_secs(20));
-            return;
-        }
-        Ok("leader") => {
-            let helper = Command::new(&executable)
-                .args(args)
-                .env(ROLE, "helper")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap();
-            writeln!(std::io::stdout().lock(), "\nhelper={}", helper.id()).unwrap();
-            // Deliberately outlive the Windows parent. Closing this copy of
-            // the process handle does not stop the helper.
-            drop(helper);
-            std::io::stdout().flush().unwrap();
-            let _ = std::io::stdin().read(&mut [0]);
-            return;
-        }
-        _ => {}
-    }
-    for mode in ["cancel", "drop", "exit"] {
-        let Worker { mut process, input, output } = Launch {
-            program: &executable,
-            args: args.map(OsString::from).into(),
-            profile: None,
-            env: vec![(ROLE, "leader".into())],
-        }
-        .start()
-        .unwrap();
-        // Keep stdout open for the test harness's final result on normal exit.
-        let mut reader = io::BufReader::new(output);
-        let pid = reader
-            .by_ref()
-            .lines()
-            .find_map(|line| line.unwrap().strip_prefix("helper=")?.parse::<u32>().ok())
-            .unwrap();
+impl Child {
+    pub(super) fn observe_helper(&self, pid: u32) -> impl FnOnce() + use<> {
         // SAFETY: acquire only wait/query access and verify membership in
         // this exact job before checking termination. Never signal by PID.
         unsafe {
@@ -280,7 +231,7 @@ fn worker_retires_descendants_on_cancel_drop_and_leader_exit() {
             assert_ne!(
                 jobs::IsProcessInJob(
                     helper.as_raw_handle(),
-                    process.job.as_ref().unwrap().as_raw_handle(),
+                    self.job.as_ref().unwrap().as_raw_handle(),
                     &mut attached
                 ),
                 0
@@ -290,21 +241,12 @@ fn worker_retires_descendants_on_cancel_drop_and_leader_exit() {
                 win::WaitForSingleObject(helper.as_raw_handle(), 0),
                 WAIT_TIMEOUT
             );
-            match mode {
-                "cancel" => {
-                    process.kill().unwrap();
-                    assert!(!process.status(true).unwrap().unwrap().success());
-                }
-                "drop" => drop(process),
-                _ => {
-                    drop(input);
-                    assert!(process.status(true).unwrap().unwrap().success());
-                }
+            move || {
+                assert_eq!(
+                    win::WaitForSingleObject(helper.as_raw_handle(), 5000),
+                    WAIT_OBJECT_0
+                );
             }
-            assert_eq!(
-                win::WaitForSingleObject(helper.as_raw_handle(), 5000),
-                WAIT_OBJECT_0
-            );
         }
     }
 }

@@ -2,52 +2,11 @@
 use super::*;
 use std::{
     ffi::CString,
-    os::unix::{ffi::OsStrExt, io::AsRawFd, process::ExitStatusExt},
+    os::unix::{ffi::OsStrExt, io::AsRawFd},
     ptr,
 };
 
-pub(super) struct Child(Option<libc::pid_t>);
-
-impl Process for Child {
-    fn status(&mut self, blocking: bool) -> io::Result<Option<ExitStatus>> {
-        let Some(pid) = self.0 else {
-            return Err(io::ErrorKind::NotFound.into());
-        };
-        let mut status = 0;
-        loop {
-            // SAFETY: wait only for our own child and write to one local int.
-            let rc = unsafe {
-                libc::waitpid(pid, &mut status, if blocking { 0 } else { libc::WNOHANG })
-            };
-            if rc == 0 {
-                return Ok(None);
-            }
-            if rc > 0 {
-                self.0 = None;
-                return Ok(Some(ExitStatus::from_raw(status)));
-            }
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            if err.raw_os_error() == Some(libc::ECHILD) {
-                self.0 = None;
-            }
-            return Err(err);
-        }
-    }
-
-    fn kill(&mut self) -> io::Result<()> {
-        // A rejected job can already have been reaped. Never signal a reused PID.
-        if let Some(pid) = self.0 {
-            // SAFETY: this launcher exclusively owns the unreaped child.
-            if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(())
-    }
-}
+pub(super) use super::group::Child;
 
 fn check(code: i32) -> io::Result<()> {
     if code == 0 {
@@ -105,8 +64,10 @@ pub(super) fn spawn(
             let result = (|| {
                 check(libc::posix_spawnattr_setflags(
                     &mut attr,
-                    libc::POSIX_SPAWN_CLOEXEC_DEFAULT as _,
+                    (libc::POSIX_SPAWN_CLOEXEC_DEFAULT | libc::POSIX_SPAWN_SETPGROUP) as _,
                 ))?;
+                // A zero pgroup makes the child its own group leader.
+                check(libc::posix_spawnattr_setpgroup(&mut attr, 0))?;
                 if let Some(dir) = &directory {
                     check(posix_spawn_file_actions_addchdir_np(
                         &mut actions,
@@ -142,5 +103,5 @@ pub(super) fn spawn(
         libc::posix_spawnattr_destroy(&mut attr);
         result?;
     }
-    Ok(Child(Some(pid)))
+    Ok(Child::new(pid))
 }

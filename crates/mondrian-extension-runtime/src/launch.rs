@@ -7,6 +7,9 @@ use std::{
     process::ExitStatus,
 };
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "launch_group.rs"]
+mod group;
 #[cfg(target_os = "macos")]
 #[path = "launch_macos.rs"]
 mod platform;
@@ -136,7 +139,7 @@ fn browser_environment() -> Vec<(&'static str, OsString)> {
     env.collect()
 }
 
-#[cfg(any(test, not(any(windows, target_os = "macos"))))]
+#[cfg(any(test, not(any(windows, target_os = "macos", target_os = "linux"))))]
 impl Process for std::process::Child {
     fn status(&mut self, blocking: bool) -> io::Result<Option<ExitStatus>> {
         if blocking {
@@ -152,7 +155,10 @@ impl Process for std::process::Child {
 
 #[cfg(not(any(windows, target_os = "macos")))]
 mod platform {
+    #[cfg(target_os = "linux")]
+    pub(super) use super::group::Child;
     use super::*;
+    #[cfg(not(target_os = "linux"))]
     pub(super) use std::process::Child;
 
     #[cfg(target_os = "linux")]
@@ -169,7 +175,8 @@ mod platform {
         if let Some(dir) = launch.profile {
             cmd.current_dir(dir);
         }
-        cmd.args(&launch.args)
+        cmd.process_group(0)
+            .args(&launch.args)
             .env_clear()
             .envs(launch.env.iter().map(|(k, v)| (*k, v)))
             .stdin(input)
@@ -191,7 +198,10 @@ mod platform {
                 Ok(())
             });
         }
-        cmd.spawn()
+        // The group owner takes over waiting for this child. Stdio already
+        // belongs to the pipe supervisor; no std::process::Child handles escape.
+        let child = cmd.spawn()?;
+        Ok(Child::new(child.id() as libc::pid_t))
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -199,3 +209,7 @@ mod platform {
         Err(io::ErrorKind::Unsupported.into())
     }
 }
+
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
+#[path = "launch_tree_tests.rs"]
+mod tree_tests;
