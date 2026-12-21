@@ -187,14 +187,24 @@ bridge initializes in its isolated world. They require the owning compute grant;
 external providers must advertise the dynamic feature. The Windows browser Job
 limits total committed memory and process count. WebKitGTK applies per-process
 memory pressure settings. macOS watches system memory pressure and uses the
-system-managed WebContent sandbox. Sustained resource limits, especially on
-WebKit XPC, still need qualification.
+system-managed WebContent sandbox. Real pressure tests qualify Windows and GTK recovery. On macOS a paced 1120 MiB
+WebContent allocation can complete while system headroom remains; closing the
+session recovers it. The system-managed XPC memory boundary has no host-set
+per-view hard quota.
 
 The JSON request carries the compiled tree and optional guest source only on the
 first render. Later requests replace values, language and theme on the same
-elements. Dynamic panels use a bounded heartbeat. Mutations or explicit
-invalidation request a capture, and an unchanged MWP3 probe has zero lengths.
-Visual-only captures preserve native control identities. Changing command identity requires a
+elements. Dynamic panels use a bounded host heartbeat. The bridge emits
+`mondrian-panel-frame` at each probe so offscreen engine timer throttling
+cannot define the mounted surface's animation clock. Mutations or explicit
+invalidation request a capture; an unchanged ordinary MWP3 probe has zero lengths.
+Unchanged full captures back off without an upload. Visual-only captures
+preserve native control identities. A bounded guest control projection exposes
+buttons, checkboxes and native single-line or multiline text input. Local events
+only change the guest DOM; the guest-input reply must be empty. A forced probe
+reconciles any rejected or normalized input with the native proxy without
+invalidating unrelated command identities or uploading unchanged pixels.
+IME preedit and native editor undo remain local. Changing command identity requires a
 new activation. The transport owns first-send state even when a resize makes
 the first bitmap stale before presentation. GTK reads a WebKit page snapshot
 after layout, since the offscreen window can still display a previous frame.
@@ -371,8 +381,9 @@ tree, keeps shared read-only file handles and a version lease throughout
 browser execution, and repairs a damaged inactive slot using a staged
 replacement. The editor and all guest packages share one per-user component.
 macOS and Ubuntu use system engines. Windows managed download, version selection,
-rollback and retirement have been exercised. Dynamic guest-script confinement
-and sustained resource pressure checks remain open.
+rollback and retirement have been exercised. Dynamic guest scripts and actual
+external-provider input have passed the shared protocol and isolation checks.
+macOS WebContent remains subject to the system-managed resource boundary above.
 
 1. **Resolve.** Discover a provider's identity, publisher, interface versions,
    execution targets and optional editor services from metadata. Bind each
@@ -460,8 +471,7 @@ macOS uses a packaged Swift helper with system WebKit, a nonpersistent store and
 a content blocker. Offscreen pages can suspend animation frames. Read layout at
 navigation completion while the DOM is synchronous and static. Keep the viewport
 unchanged, pad the capture rectangle to integral backing-scale multiples and crop
-the result at device resolution. Reject mismatched captures. Revisit readiness
-before allowing asynchronous content.
+the result at device resolution. Reject mismatched captures. Dynamic updates use the host heartbeat rather than offscreen frame callbacks.
 
 The Windows x64 portable package carries a [separate installer](../../scripts/install-windows-web.ps1).
 It validates a pinned upstream archive and publishes a fresh sibling directory.
@@ -653,8 +663,8 @@ Preview/Export parity. Current native-plugin tests are not proof of this sandbox
 ## Remaining implementation decisions
 
 QuickJS is the selected built-in JavaScript engine. Remaining decisions include
-sustained browser and native resource isolation, full guest desktop input, authenticated
-large-data handles and distribution tooling. Qualify each target with measured costs and
+system-managed WebContent resource boundaries, actual desktop input and accessibility,
+authenticated large-data handles and distribution tooling. Qualify each target with measured costs and
 failure cases before expanding the public API.
 
 Mechanism references, not framework adoption decisions:

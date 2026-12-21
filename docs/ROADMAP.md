@@ -1,6 +1,6 @@
 # Mondrian 产品路线图
 
-更新于 2026-12-21 · Alpha · Windows、Ubuntu、macOS 并行开发
+更新于 2026-12-22 · Alpha · Windows、Ubuntu、macOS 并行开发
 
 **当前优先级是让剪辑师独立完成一条片子。** 解码、时间线、色彩、音频、插件和导出已有可运行链路。下一轮从真实工程暴露的问题出发，先修会丢编辑、出错帧、偏色、失同步或卡住操作的缺陷，再打磨高频操作。新效果和性能优化都用这批工程复验。
 
@@ -13,7 +13,7 @@
 | 预览与定位 | CPU 与硬件解码路径、按需调度、过期请求取消、音频时钟、帧复用、持久时间线缓存 | 长 GOP、VFR、跨剪点快速拖动和重负载下的到帧时延、实际设备切换及恢复 |
 | 画面与调色 | 效果栈、基础标题、蒙版形状与跟踪、调整层、LUT、工作空间与显示变换、示波器 | 操纵柄和检查器的一致性、内置效果预设、跨显示器和 HDR 实屏资格 |
 | 音频 | 音频路由图、自动化、侧链、延迟补偿、混音与响度及真峰值分析 | 多声道实际接线、设备重建、长工程监听和交付结果对照 |
-| [工作台扩展](extensions/README.md) | [签名验真与依赖公钥绑定](extensions/README.md#验证签名)（三端已验）、[CLI 错误码](extensions/README.md#自动化错误报告)、升级回退、跨进程自动刷新、[授权范围、缺失权限、最近使用与撤权](extensions/README.md#检查与撤销)、清单恢复、语言包与翻译、[菜单与快捷键](extensions/README.md#为扩展分配快捷键)、[原生面板](extensions/examples/transform-panel.json)、可替换的检查器快捷操作、镜头设置[后台复制](extensions/examples/copy-shots.json)、[可取消的后台粘贴](extensions/examples/paste-shots.json)、[另存](extensions/examples/save-shots.json)与[片段右键导入](extensions/examples/shot-data.json)、音视频片段时间和轨道查询、[混选清单导出](extensions/README.md#导出镜头清单)、按[选择顺序](extensions/examples/rust-match/match.rs)或[精确时间](extensions/examples/rust-earliest/earliest.rs)匹配缩放、预览与原子批写，卸载后可撤销并重开已保存的变换 | [受限 Wasm 计算](extensions/examples/wasm-scale.json)已有 Rust SDK、安装前模块校验、后台调度、堆限额、启动时句柄隔离与[分平台进程限制](extensions/implementation-plan.md#e2执行容器与权限技术验证)、强制确认和故障回退，三端已验临时部署、Worker 慢启动、独立执行期限、取消与终止恢复。[Web 镜头面板](extensions/examples/web-shots.json)安装时检查标记和命令绑定，支持停靠、窗口内浮动组与布局恢复、键鼠、滚动、原生命令搜索、[多字段表单与原子批写](extensions/examples/web-transform.json)、[标题与变换联合复核](extensions/examples/web-title-style.json)、原位刷新、播放头停稳后更新操作和崩溃重试。三端已验[引擎自检](extensions/README.md#web-镜头面板)、渲染进程启动时句柄隔离、临时目录回收与[离线资源和导航限制](extensions/implementation-plan.md#e4真实-web-面板与工作台贡献)，静态面板播放无重复上传，三端已验 CPU 预览叠加滑杆拖动、刷新保留草稿、暂停复核与撤销。复用短标签排版并减少延迟重建期间的重绘，Ubuntu Xvfb 仍有画面跳过。待补交互叠加硬解负载、独立浮窗、系统输入法与读屏实测、[Windows 可选安装](../scripts/install-windows-web.ps1)的托管发布验收、进程级网络与原生隔离、跨会话项目策略和通用权限代理 |
+| [工作台扩展](extensions/README.md) | 三端已验身份与签名、安装升级回退、权限与撤权、语言包、菜单快捷键、原生和 Web 工具面板、批量编辑预览与一次撤销、Wasm/JS/TS/Python/原生 Provider、脚本编辑器和宏录制、受控文件与网络代理、公共创作命令。静态及动态浏览器共用停靠、焦点、资源监督与事务架构 | 实际桌面输入法和读屏、独立窗口及多屏、最终发布归档、硬解播放下长期交互、macOS 系统 WebContent 的资源边界。详见[实施计划](extensions/implementation-plan.md) |
 | 原生插件 | VST3/CLAP 效果器及乐器、事件与状态、原生编辑器。OpenFX 已覆盖选定上下文、时域访问、图像和部分原生 GPU 路径 | 兼容结论限定到插件版本、上下文、端口、像素格式、后端与设备。见[宿主验收范围](dev/plugin-host-sprint.md) |
 | 交付与交换 | 导出队列、离线渲染、原子发布、文件回读及部分专业交付与时间线交换配置 | 预设可发现性、失败定位与重试、跨系统交接、超出支持子集时的损失提示 |
 
@@ -22,11 +22,11 @@
 **Extensions 当前开发范围**　按[实施计划](extensions/implementation-plan.md#runtime-providers)
 已验[签名提供者登记](extensions/README.md#运行时提供者登记)、独立高危授权与撤销。Worker 核验、图形化制品导入与回收、原生受限启动诊断、窗口绑定与权限复核、受信子进程回收、原生实例崩溃回收、外部 Web 服务实例与撤权、[Wasm ABI v1](extensions/README.md#wasm-模块-abi-v1) 和 Rust/C/C++ 构建已通过 Windows、Ubuntu、macOS 定向验证。
 Windows 原生实例私有存储边界、三端官方与外部 Web Provider 公共协议、官方身份与启停、跨发布实例及操作撤权已验。Windows x64 官方 Web 两版本真实安装、切换、回退、卸载和旧会话退役、三端原生资源限额兼容实验及 [JavaScript 选择变换命令](extensions/README.md#受限-javascript-变换)已验。正式脚本包通过同一权限、原生隔离实例、精确时间、预览与一次撤销路径。
-原生单文件脚本编辑器与一次性临时授权、打开保存、输出诊断、取消、预览及转正式包已在三端验证。Windows x64 官方 Web 在线下载、校验与版本退休已验；Linux 浏览器网络内核策略及 macOS WebKit 安全模式已通过真实面板回归。Web 协议 2 的独立宿主桥和真实网络拒绝、旧协议及文档退役三端已验。Windows 两个浏览器版本的网络层与受限渲染进程已验。动态脚本的独立授权、异步刷新、静止复用、死循环退役和撤销已通过三端工作台；持续资源压力及通用桌面输入仍待验收。
+原生单文件脚本编辑器与一次性临时授权、打开保存、输出诊断、取消、预览及转正式包已在三端验证。Windows x64 官方 Web 在线下载、校验与版本退休已验；Linux 浏览器网络内核策略及 macOS WebKit 安全模式已通过真实面板回归。Web 协议 2 的独立宿主桥和真实网络拒绝、旧协议及文档退役三端已验。Windows 两个浏览器版本的网络层与受限渲染进程已验。动态脚本的独立授权、宿主驱动刷新、静止复用、原生来宾按钮/复选框/文本、中文输入、死循环退役、资源压力及撤销已通过三端实际工作台。macOS WebContent 由系统管理，无固定每面板上限；系统桌面辅助功能和输入法尚待验收。
 三端已验宏录制变换回放、[批量计算 Provider](extensions/README.md#批量计算提供者协议-1)、
 [C/C++/Rust 签名原生扩展](extensions/README.md#签名原生扩展)的独立权限、实际编辑与撤销。
 三端已验多文件签名运行时的容量预约、私有资源树及原生来宾直接隔离和取消。 [可选 Python](extensions/README.md#可选-python-运行时) 已通过独立签名的基础和纯/原生依赖环境实际计算与撤销。Windows 修复 LPAC 内的 DLL 桌面激活冲突后通过同一反向验证。
-Python 原生编辑器语言服务、单文件保存重开、临时预览撤销与正式包再执行已通过三端验收。[可选 TypeScript](extensions/README.md#可选-typescript-运行时)三端已验单文件、精确时间与原始源码位置、真实工作台和正式命令，复用现有 JS 执行与授权。受控网络镜头数据、共享 Provider 独立授权与撤权、录制回放及独立脚本等价对照已通过三端验证。公共命令新增 Viewer 缩放、标题、链接、启停、修剪及范围编辑，类型化步骤开放素材库创建、Viewer 分辨率和交付草稿，两轮均通过三端实际产品验收。静态 0/1/2 面板播放均无迟到或重复上传。下一步聚焦动态来宾的通用输入、持续资源与播放压力、更多创作入口，以及真实桌面与发布验收。
+Python 原生编辑器语言服务、单文件保存重开、临时预览撤销与正式包再执行已通过三端验收。[可选 TypeScript](extensions/README.md#可选-typescript-运行时)三端已验单文件、精确时间与原始源码位置、真实工作台和正式命令，复用现有 JS 执行与授权。受控网络镜头数据、共享 Provider 独立授权与撤权、录制回放及独立脚本等价对照已通过三端验证。公共命令新增 Viewer 缩放、标题、链接、启停、修剪及范围编辑，类型化步骤开放素材库创建、Viewer 分辨率和交付草稿，两轮均通过三端实际产品验收。静态 0/1/2 面板播放均无迟到或重复上传。三端同负载原生隔离纯 CPU 成本无稳定退化，Windows 独立进程启动开销较高。下一步聚焦真实桌面与无障碍、更多必要创作入口及发布验收。
 
 ## 现在 · M1 Alpha 体验与正确性
 

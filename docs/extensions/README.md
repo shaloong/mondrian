@@ -127,13 +127,22 @@ mondrian --extension enable mondrian.web-ui
 | `size: [w,h]`、`document`、`bridge` | 建立一次宿主生成的文档，加载后在独立的受信 JavaScript 世界执行宿主桥接；尺寸为物理像素，各边最多 4096 |
 | `size`、`update` | 将字符串参数传给文档的 `window.refresh(update)`，滚动更新也使用此入口 |
 | `click: [[x1,y1],[x2,y2]]` | 将实际按下及释放的归一化坐标传给 `window.activate(click)` |
+| 首次动态渲染额外的 `guest` | 来宾 UTF-8 JavaScript 只执行一次，宿主桥仍在独立世界 |
+| `probe: false/true` | 检查动态更新，true 要求完整位图与布局 |
+| `guest_input: {kind,id,...}` | 本地来宾输入，确认必须返回空数据、空布局 |
 
 更新、点击、绘制准备及布局查询均在上述独立世界执行，页面自己的全局函数不能覆盖宿主桥接。渲染前等待 `window.afterPaint()`，通过 `window.panelButtons()` 获得布局。
 回复为 ASCII `MWP3`、两个小端 u32（数据长度、布局长度），接着为布局 JSON 和数据。
 渲染数据为紧密排列、左上起始的 RGBA8 像素，长度须等于 `w*h*4`。
 布局为 `{"buttons":[[index,[left,top,right,bottom],is_field]],"top":0,"limit":0}`，
-坐标归一化至 [0,1]，滚动位置非负且不大于上限。布局最多 32768 字节、256 个控件。
-点击回复的布局长度为零，数据为命令 ID 的 UTF-8 字节（最多 128），无命令时数据长度为零。
+坐标归一化至 [0,1]，滚动位置非负且不大于上限。布局最多 131072 字节，宿主按钮最多 256 个，动态来宾控件最多 24 个。
+动态布局可含 `guest` 数组，每项为 `{id,bounds,label,enabled,control}`。非零 u32 ID 在当前文档内稳定且唯一，
+bounds 为完整可见控件的归一化矩形，label 最多 256 UTF-8 字节。control 使用
+`{kind:"button"}`、`{kind:"checkbox",checked:bool}`、`{kind:"text",value:string}` 或
+`{kind:"multiline",value:string}`，文本最多 4096 UTF-8 字节。来宾输入分别为
+`{kind:"activate",id}`、`{kind:"checkbox",id,checked}` 或 `{kind:"text",id,value}`。
+提供者收到来宾输入后只更新页面，不能返回宿主命令；下一次强制 probe 必须重新公布当前状态，即使值被拒绝或没有像素变化。
+普通 probe 无更新时可发送两个零长度。点击回复的布局长度为零，数据为命令 ID 的 UTF-8 字节（最多 128），无命令时数据长度为零。
 宿主检查像素长度、控件索引、实际命中范围和权限，所有编辑仍经过相同预览与事务机制。
 提供者不可主动调用项目接口。来宾切换、撤权、换版及异常响应会退役对应实例；重新授权也不会恢复已退役的请求。
 
@@ -349,7 +358,7 @@ mondrian --extension grant studio.web-shots metadata
   切换发布使旧实例、队列操作和预览退役；宿主等待已发现的子进程结束再释放运行时租约。卸载先持久标记版本退役，再回收文件；暂时被外部句柄占用的版本仍不可启动，可在后续回收。保留发行包附带的许可证与 Chromium 声明。
   45.8.2、44.13.3 的 x64 安装、运行、切换、回退与卸载已验。ARM64 官方制品完整性已验，实机执行仍待验。
 - Ubuntu 使用系统 `/usr/bin/python3`、PyGObject、GTK 3、WebKit2 4.1 和 Cairo 桥接组件。
-  安装 `python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-webkit2-4.1`，需要图形会话、可用的 WebKit 沙箱及支持 seccomp 和 `close_range(CLOSE_RANGE_CLOEXEC)` 的内核。Linux 宿主浏览器进程树禁止 IP、数据包套接字和 io_uring，保留桌面 Unix IPC 与 WebKit 沙箱配置所需的路由 netlink。macOS 使用 Seatbelt 与 macOS 13+ 的 WebKit 安全模式叠加防护，静态与动态文档复用资源拒绝策略。Windows 使用 Web renderer 沙箱及浏览器树 Job，Ubuntu 使用 WebKit 公共内存软上限，macOS 动态会话另响应系统内存压力；持续资源压力资格仍待验收。
+  安装 `python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-webkit2-4.1`，需要图形会话、可用的 WebKit 沙箱及支持 seccomp 和 `close_range(CLOSE_RANGE_CLOEXEC)` 的内核。Linux 宿主浏览器进程树禁止 IP、数据包套接字和 io_uring，保留桌面 Unix IPC 与 WebKit 沙箱配置所需的路由 netlink。macOS 使用 Seatbelt 与 macOS 13+ 的 WebKit 安全模式叠加防护，静态与动态文档复用资源拒绝策略。Windows 使用 Web renderer 沙箱及浏览器树 Job，Ubuntu 使用 WebKit 公共内存软上限，macOS 动态会话另响应系统内存压力。真实压力恢复已在三端验证；Windows 与 Ubuntu 在压力试验中阻止增长或退役渲染器。macOS WebContent 由系统管理，未提供固定每面板内存上限。
 
 在图形会话里执行 `mondrian --extension verify-web`（Windows 用 `.\mondrian.exe --extension verify-web`），
 检查引擎启动、像素、按钮位置、启停和点击返回。它不加载用户扩展清单，不修改项目。
@@ -370,9 +379,10 @@ Windows 默认诊断首选发行版，也可传入已认可的版本（例如 `v
   滚轮和触控板可纵向滚动整个文档。滚动期间旧画面仅供显示，停止后只有可见控件参与键盘导航。
   每个面板只加载一次宿主文档，后续原位刷新。禁止外部资源、页面跳转与弹窗。
   `web.script` 可选，非空 UTF-8 JavaScript、最多 64 KiB，需单独授予 `compute`。脚本在来宾页面执行，能创建控件、读取已授权的页面快照和修改自己的 DOM；没有 Node、项目对象或直接文件/网络接口。
-  来宾创建的按钮可响应实际点击，但不能调用宿主命令。宿主控件和编辑复核继续使用声明的按钮。动态变更按需抓帧，静止时只探测活动；Canvas 等非 DOM 更新可以触发 `window.dispatchEvent(new Event("mondrian-invalidate"))`。
-  外部签名 Web Provider 必须在 `runtime_provider` 中声明 `"web_script": true`，实现首次 `guest` 及后续 `probe` 扩展（无变更的 MWP3 回复两个长度均为零）。未声明时该动态窗口不可用。
-  动态通用表单、嵌套滚动及来宾键盘/输入法/无障碍仍在完善。每窗口最多两个活跃浏览器，
+  [动态仪表板](examples/web-dashboard.json)演示来宾按钮、复选框、单行及多行文本。完整可见的控件复用原生焦点、键盘、文本撤销、IME 与无障碍语义；文本提交触发浏览器 `input`、`change`，组字留在原生编辑器内。来宾控件只修改自己的 DOM，宿主操作继续使用声明按钮和编辑复核。
+  活跃面板按宿主节奏发送 `mondrian-panel-frame` 事件，动画可结合 `performance.now()` 更新；不要依赖离屏引擎的后台 timer 频率。Canvas 等非 DOM 变化可发送 `mondrian-invalidate`。静止位图复用。
+  外部签名 Web Provider 必须声明 `"web_script": true` 并实现[动态协议](#web-ui-提供者协议-2)。未声明时该窗口不可用。
+  其他原生表单代理、嵌套滚动、系统桌面 IME 与读屏仍待扩展或实测。每窗口最多两个活跃浏览器，
   每个面板的宽高受设备上限和 4096 像素限制，面积最多 4,194,304 像素。
 
 - 可在示例的 `web` 对象中加入 `"command_search": true`，在文档上方显示工作台搜索框。
