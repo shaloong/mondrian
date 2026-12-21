@@ -107,6 +107,9 @@ pub(super) enum Step {
     Import {
         import: Vec<super::broker::Field>,
     },
+    Fetch {
+        fetch: super::network::Import,
+    },
     Paste {
         paste_settings: Vec<super::broker::Field>,
     },
@@ -142,6 +145,8 @@ pub(super) struct Transform {
 #[serde(deny_unknown_fields)]
 pub(super) struct ScriptTransform {
     pub api: u32,
+    #[serde(default, skip_serializing_if = "Input::is_selection")]
+    pub input: Input,
     pub reads: Vec<super::query::Query>,
     pub fields: Vec<super::broker::Field>,
     pub source: String,
@@ -152,6 +157,8 @@ pub(super) struct ScriptTransform {
 #[serde(deny_unknown_fields)]
 pub(super) struct RuntimeTransform {
     pub api: u32,
+    #[serde(default, skip_serializing_if = "Input::is_selection")]
+    pub input: Input,
     pub reads: Vec<super::query::Query>,
     pub fields: Vec<super::broker::Field>,
     pub source: String,
@@ -163,6 +170,8 @@ pub(super) struct RuntimeTransform {
 #[serde(deny_unknown_fields)]
 pub(super) struct NativeTransform {
     pub api: u32,
+    #[serde(default, skip_serializing_if = "Input::is_selection")]
+    pub input: Input,
     pub reads: Vec<super::query::Query>,
     pub fields: Vec<super::broker::Field>,
     pub entry: String,
@@ -184,12 +193,33 @@ impl Abi {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Input {
     #[default]
     Selection,
     Metadata,
+    Network(super::network::Endpoint),
+}
+
+impl Input {
+    pub(super) fn is_selection(&self) -> bool {
+        matches!(self, Self::Selection)
+    }
+
+    pub(super) fn network_endpoint(&self) -> Option<&super::network::Endpoint> {
+        match self {
+            Self::Network(endpoint) => Some(endpoint),
+            _ => None,
+        }
+    }
+
+    pub(super) fn validate(&self) -> Result<()> {
+        if let Some(endpoint) = self.network_endpoint() {
+            endpoint.parse()?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -310,6 +340,8 @@ pub(super) struct Installed {
     pub allow_paste: bool,
     #[serde(default)]
     pub allow_save: bool,
+    #[serde(default)]
+    pub allow_network: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     runtime_approval: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -328,6 +360,7 @@ pub(super) enum Permission {
     Copy,
     Paste,
     Save,
+    Network,
     #[serde(rename = "provide-runtime")]
     ProvideRuntime,
     #[serde(rename = "execute-native")]
@@ -335,7 +368,7 @@ pub(super) enum Permission {
 }
 
 impl Permission {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Edit,
         Self::Language,
         Self::Selection,
@@ -344,6 +377,7 @@ impl Permission {
         Self::Copy,
         Self::Paste,
         Self::Save,
+        Self::Network,
         Self::ProvideRuntime,
         Self::ExecuteNative,
     ];
@@ -358,6 +392,7 @@ impl Permission {
             Self::Copy => "copy",
             Self::Paste => "paste",
             Self::Save => "save",
+            Self::Network => "network",
             Self::ProvideRuntime => "provide-runtime",
             Self::ExecuteNative => "execute-native",
         }
@@ -398,6 +433,7 @@ impl Installed {
             Permission::Copy => self.allow_copy,
             Permission::Paste => self.allow_paste,
             Permission::Save => self.allow_save,
+            Permission::Network => self.allow_network,
             Permission::ProvideRuntime => self.runtime_approval.is_some(),
             Permission::ExecuteNative => self.native_approval.is_some(),
         }
@@ -413,6 +449,7 @@ impl Installed {
             Permission::Copy => self.allow_copy = granted,
             Permission::Paste => self.allow_paste = granted,
             Permission::Save => self.allow_save = granted,
+            Permission::Network => self.allow_network = granted,
             Permission::ProvideRuntime => {
                 self.runtime_approval =
                     granted.then(|| self.package.signed_publication()).flatten();
@@ -439,6 +476,7 @@ impl Installed {
             allow_copy: false,
             allow_paste: false,
             allow_save: false,
+            allow_network: false,
             runtime_approval: None,
             native_approval: None,
         };
@@ -575,6 +613,13 @@ pub(super) fn valid_text(s: &str, max: usize) -> bool {
 impl Package {
     pub fn permissions(&self) -> impl Iterator<Item = Permission> + '_ {
         Permission::ALL.into_iter().filter(move |p| self.requests(*p))
+    }
+
+    pub(super) fn network_endpoints(&self) -> impl Iterator<Item = &super::network::Endpoint> {
+        self.commands
+            .iter()
+            .flat_map(|command| &command.steps)
+            .filter_map(Step::network_endpoint)
     }
 
     fn requests(&self, permission: Permission) -> bool {

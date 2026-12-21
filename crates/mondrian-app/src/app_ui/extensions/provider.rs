@@ -523,7 +523,11 @@ impl Snapshot {
         self.pinned_binding(
             &runtime.provider,
             mondrian_extension_runtime::provider_compute::SERVICE,
-            runtime.reads.iter().copied().map(Readout::Value).collect(),
+            if runtime.input.is_selection() {
+                runtime.reads.iter().copied().map(Readout::Value).collect()
+            } else {
+                Vec::new()
+            },
         )
     }
 

@@ -297,7 +297,13 @@ fn source(edits: &[RecordedEdit]) -> Result<ScriptTransform> {
         mondrian_extension_runtime::script::valid_source(&source),
         "recorded script exceeds source limit"
     );
-    Ok(ScriptTransform { api: 1, reads, fields, source })
+    Ok(ScriptTransform {
+        api: 1,
+        input: super::manifest::Input::Selection,
+        reads,
+        fields,
+        source,
+    })
 }
 
 pub(in crate::app_ui) fn toggle_action() -> Action {

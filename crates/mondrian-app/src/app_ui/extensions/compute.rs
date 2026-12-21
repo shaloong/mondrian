@@ -1,7 +1,7 @@
 //! A modal owns admission. The window owns the job across input and worker
 //! stages. Only the host reader sees the path, only declared numeric inputs reach the guest.
 use super::activity::{Outcome, Receipt};
-use super::admission::{Permit, CLIPBOARD, FILES, WORKERS};
+use super::admission::{Permit, CLIPBOARD, FILES, NETWORK, WORKERS};
 use super::broker::ReadSource;
 use super::fault::Code;
 use super::manifest::Permission;
@@ -228,6 +228,18 @@ impl Task {
                     self.request.admit_service(state, self.dialog, Permission::Metadata)?;
                 let path = path.clone();
                 let stage = Stage::read(permit, cancel.clone(), move || read_metadata(&path))?;
+                (stage, receipt)
+            }
+            Some(ReadSource::Network(endpoint)) => {
+                let permit = NETWORK.acquire()?;
+                let endpoint = endpoint.clone();
+                let (path, source) = self.request.publication(state, self.dialog)?;
+                let receipt =
+                    self.request.admit_service(state, self.dialog, Permission::Network)?;
+                let stop = cancel.clone();
+                let stage = Stage::read(permit, cancel.clone(), move || {
+                    super::network::read(&endpoint, &path, source, &stop)
+                })?;
                 (stage, receipt)
             }
             None => self.compute(state, cancel.clone())?,

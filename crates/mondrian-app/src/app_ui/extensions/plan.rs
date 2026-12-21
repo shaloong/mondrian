@@ -34,15 +34,37 @@ impl Step {
             Self::Copy { .. } => &[P::Selection, P::Copy],
             Self::Save { .. } | Self::ShotList { .. } => &[P::Selection, P::Save],
             Self::Import { .. } => &[P::Metadata, P::Edit],
+            Self::Fetch { .. } => &[P::Network, P::Edit],
             Self::Paste { .. } => &[P::Paste, P::Edit],
-            Self::JavaScript { .. } | Self::Runtime { .. } => &[P::Compute, P::Selection, P::Edit],
-            Self::Native { .. } => &[P::Compute, P::Selection, P::Edit, P::ExecuteNative],
-            Self::Wasm { wasm } => match wasm.input {
-                Input::Selection => &[P::Compute, P::Selection, P::Edit],
-                Input::Metadata => &[P::Compute, P::Metadata, P::Edit],
-            },
+            Self::JavaScript { javascript } => compute_permissions(&javascript.input, false),
+            Self::Runtime { runtime } => compute_permissions(&runtime.input, false),
+            Self::Native { native } => compute_permissions(&native.input, true),
+            Self::Wasm { wasm } => compute_permissions(&wasm.input, false),
             Self::Builtin(_) | Self::Seek { .. } | Self::Call { .. } => &[],
         }
+    }
+
+    pub(super) fn network_endpoint(&self) -> Option<&super::network::Endpoint> {
+        match self {
+            Self::Fetch { fetch } => Some(&fetch.endpoint),
+            Self::Wasm { wasm } => wasm.input.network_endpoint(),
+            Self::JavaScript { javascript } => javascript.input.network_endpoint(),
+            Self::Runtime { runtime } => runtime.input.network_endpoint(),
+            Self::Native { native } => native.input.network_endpoint(),
+            _ => None,
+        }
+    }
+}
+
+fn compute_permissions(input: &Input, native: bool) -> &'static [super::manifest::Permission] {
+    use super::manifest::Permission as P;
+    match (input, native) {
+        (Input::Selection, false) => &[P::Compute, P::Selection, P::Edit],
+        (Input::Metadata, false) => &[P::Compute, P::Metadata, P::Edit],
+        (Input::Network(_), false) => &[P::Compute, P::Network, P::Edit],
+        (Input::Selection, true) => &[P::Compute, P::Selection, P::Edit, P::ExecuteNative],
+        (Input::Metadata, true) => &[P::Compute, P::Metadata, P::Edit, P::ExecuteNative],
+        (Input::Network(_), true) => &[P::Compute, P::Network, P::Edit, P::ExecuteNative],
     }
 }
 
@@ -105,6 +127,7 @@ pub(super) struct Plan {
     pub(super) output: Option<Output>,
     pub(super) program: Option<Program>,
     pub(super) abi: super::manifest::Abi,
+    pub(super) input: Input,
     pub(super) title: bool,
     multiple: bool,
     preview: bool,
@@ -200,6 +223,40 @@ impl Plan {
         Ok(())
     }
 
+    fn external_input(&mut self, fields: &[Field], input: Input) -> Result<()> {
+        input.validate()?;
+        self.external(
+            fields,
+            if input.is_selection() {
+                Write::Compute
+            } else {
+                Write::Import
+            },
+        )?;
+        self.input = input;
+        Ok(())
+    }
+
+    fn transform(
+        &mut self,
+        fields: &[Field],
+        input: &Input,
+        abi: super::manifest::Abi,
+        program: Program,
+    ) -> Result<()> {
+        ensure!(
+            input.is_selection() || !abi.reads_time(),
+            "timeline queries require selection input"
+        );
+        if let super::manifest::Abi::BatchV1 { reads } = &abi {
+            check_reads(reads)?;
+        }
+        self.external_input(fields, input.clone())?;
+        self.abi = abi;
+        self.program = Some(program);
+        Ok(())
+    }
+
     fn expand(
         &mut self,
         package: &Package,
@@ -241,7 +298,10 @@ impl Plan {
                 Step::ShotList { save_shot_list } => {
                     self.output = Some(Output::ShotList(output_fields(save_shot_list)?));
                 }
-                Step::Import { import } => self.external(import, Write::Import)?,
+                Step::Import { import } => self.external_input(import, Input::Metadata)?,
+                Step::Fetch { fetch } => {
+                    self.external_input(&fetch.fields, Input::Network(fetch.endpoint.clone()))?
+                }
                 Step::Paste { paste_settings } => self.external(paste_settings, Write::Paste)?,
                 Step::Wasm { wasm } => {
                     ensure!(
@@ -249,22 +309,12 @@ impl Plan {
                             && wasm.module.starts_with(b"\0asm\x01\0\0\0"),
                         "expected a bounded binary Wasm module"
                     );
-                    self.external(
+                    self.transform(
                         &wasm.fields,
-                        match wasm.input {
-                            Input::Selection => Write::Compute,
-                            Input::Metadata => Write::Import,
-                        },
+                        &wasm.input,
+                        wasm.abi.clone(),
+                        Program::Wasm(wasm.module.as_slice().into()),
                     )?;
-                    if let super::manifest::Abi::BatchV1 { reads } = &wasm.abi {
-                        ensure!(
-                            wasm.input == Input::Selection || !wasm.abi.reads_time(),
-                            "timeline queries require selection input"
-                        );
-                        check_reads(reads)?;
-                    }
-                    self.abi = wasm.abi.clone();
-                    self.program = Some(Program::Wasm(wasm.module.as_slice().into()));
                 }
                 Step::JavaScript { javascript } => {
                     ensure!(
@@ -272,10 +322,12 @@ impl Plan {
                             && mondrian_extension_runtime::script::valid_source(&javascript.source),
                         "expected bounded JavaScript API v1 source"
                     );
-                    check_reads(&javascript.reads)?;
-                    self.external(&javascript.fields, Write::Compute)?;
-                    self.abi = super::manifest::Abi::BatchV1 { reads: javascript.reads.clone() };
-                    self.program = Some(Program::JavaScript(javascript.source.as_str().into()));
+                    self.transform(
+                        &javascript.fields,
+                        &javascript.input,
+                        super::manifest::Abi::BatchV1 { reads: javascript.reads.clone() },
+                        Program::JavaScript(javascript.source.as_str().into()),
+                    )?;
                 }
                 Step::Runtime { runtime } => {
                     ensure!(
@@ -284,12 +336,14 @@ impl Plan {
                         "expected bounded provider API v1 source"
                     );
                     runtime.provider.validate(&package.id)?;
-                    check_reads(&runtime.reads)?;
-                    self.external(&runtime.fields, Write::Compute)?;
-                    self.abi = super::manifest::Abi::BatchV1 { reads: runtime.reads.clone() };
-                    self.program = Some(Program::External(RuntimeCommand::Provider(
-                        std::sync::Arc::new(runtime.clone()),
-                    )));
+                    self.transform(
+                        &runtime.fields,
+                        &runtime.input,
+                        super::manifest::Abi::BatchV1 { reads: runtime.reads.clone() },
+                        Program::External(RuntimeCommand::Provider(std::sync::Arc::new(
+                            runtime.clone(),
+                        ))),
+                    )?;
                 }
                 Step::Native { native } => {
                     ensure!(
@@ -300,12 +354,14 @@ impl Plan {
                             ),
                         "expected a declared native worker with a valid API v1 entry"
                     );
-                    check_reads(&native.reads)?;
-                    self.external(&native.fields, Write::Compute)?;
-                    self.abi = super::manifest::Abi::BatchV1 { reads: native.reads.clone() };
-                    self.program = Some(Program::External(RuntimeCommand::Native(
-                        std::sync::Arc::new(native.clone()),
-                    )));
+                    self.transform(
+                        &native.fields,
+                        &native.input,
+                        super::manifest::Abi::BatchV1 { reads: native.reads.clone() },
+                        Program::External(RuntimeCommand::Native(std::sync::Arc::new(
+                            native.clone(),
+                        ))),
+                    )?;
                 }
                 Step::Title { title_text: super::manifest::TitleEdit::Replace } => {
                     ensure!(!self.title, "repeated title input");

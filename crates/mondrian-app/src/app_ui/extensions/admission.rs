@@ -28,6 +28,7 @@ pub(in crate::app_ui) fn clipboard_busy() -> bool {
 }
 
 pub(super) static FILES: Pool = Pool::new(4, "too many outstanding extension file operations");
+pub(super) static NETWORK: Pool = Pool::new(4, "too many outstanding extension network operations");
 pub(super) static WORKERS: Pool = Pool::new(4, "extension workers busy");
 
 pub(super) struct Pool {

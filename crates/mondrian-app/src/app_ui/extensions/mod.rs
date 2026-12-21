@@ -26,6 +26,7 @@ pub(super) use manager::Manager;
 pub(super) mod macro_recording;
 mod manifest;
 mod monitor;
+mod network;
 #[cfg(windows)]
 mod official_web_windows;
 mod provider;

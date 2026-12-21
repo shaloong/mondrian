@@ -851,6 +851,7 @@ impl Manager {
                     )));
                 }
                 items.push(label(self.details(item)));
+                self.network_review(&item.package, &mut items);
                 items.push(review_line(text("extension-trust")));
                 for permission in Permission::ALL {
                     if item.has(permission) {

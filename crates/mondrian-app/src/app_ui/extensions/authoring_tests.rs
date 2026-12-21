@@ -752,6 +752,8 @@ fn regranting_the_same_revision_never_revives_an_outstanding_request() {
 
 #[path = "metadata_tests.rs"]
 mod metadata;
+#[path = "network_tests.rs"]
+mod network;
 
 #[path = "fault_tests.rs"]
 mod faults;
@@ -1888,6 +1890,34 @@ fn recorded_workbench_macro_replays_relative_commands_with_one_undo() {
     );
     ui.run(Action::Undo, &NoopPlatformService);
     assert_eq!(read(&ui.host), first);
+
+    // Compare independent source representations with the recorded macro:
+    // identical input scope, one reviewed edit and exact undo on the same state.
+    let alternatives = [
+        "function transform(clips) { return clips.map(c => ({scale:c.scale.map(v => v/4), opacity:Math.fround(c.opacity*Math.fround(0.8))})); }",
+        "function transform(clips) { const result=[]; for (const c of clips) { const scale=[...c.scale]; for(let i=0;i<2;i++){scale[0]=Math.fround(scale[0]*0.5);scale[1]=Math.fround(scale[1]*0.5);} result.push({scale,opacity:Math.fround(c.opacity*Math.fround(0.8))}); } return result; }",
+    ];
+    let files = ScriptFiles(dir.path().join("equivalent.js"));
+    for source in alternatives {
+        let header = json!({"api":1,"reads":["scale","opacity"],"fields":["scale","opacity"]});
+        std::fs::write(&files.0, format!("// mondrian-script {header}\n{source}")).unwrap();
+        ui.run(super::super::ScriptEditor::open_action(), &files);
+        ui.click("Open script", &files);
+        ui.wait();
+        assert_eq!(ui.source(), source);
+        ui.click("Review run", &files);
+        ui.click("Run once", &files);
+        ui.wait();
+        assert_eq!(read(&ui.host), first);
+        ui.click("Apply changes", &files);
+        assert_eq!(read(&ui.host), expected);
+        ui.run(
+            crate::app::ui_actions::app_shell_close_modal_action(),
+            &files,
+        );
+        ui.run(Action::Undo, &files);
+        assert_eq!(read(&ui.host), first);
+    }
     assert_eq!(std::fs::read(&path).unwrap(), baseline);
     ACTIVE.with(|slot| slot.take());
 }
@@ -2852,18 +2882,9 @@ def transform(clips):
     ACTIVE.with(|slot| slot.take());
 }
 
-#[test]
-#[ignore = "requires the matching independently built TypeScript provider executable"]
-fn typescript_provider_to_workbench() {
-    use super::super::{manifest::Step, ScriptEditor};
+fn install_typescript_provider(path: &Path) -> String {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use ed25519_dalek::{Signer, SigningKey};
-    use mondrian_ui_core::widget::{
-        collect_accessibility_nodes, AccessibilityRole, AccessibilityValue,
-    };
-    let _guard = crate::app_ui::test_utils::theme_test_guard();
-    let folder = tempfile::tempdir().unwrap();
-    let path = folder.path().join("inventory");
     let binary =
         std::path::PathBuf::from(std::env::var_os("MONDRIAN_TYPESCRIPT_PROVIDER").unwrap());
     let digest = blake3::hash(&std::fs::read(&binary).unwrap()).to_string();
@@ -2879,7 +2900,7 @@ fn typescript_provider_to_workbench() {
     let signed = json!({"publisher":publisher,"manifest":manifest,
         "ed25519":STANDARD.encode(secret.sign(&[b"mondrian.extension.v1\0".as_slice(),manifest.as_bytes()].concat()).to_bytes())});
     install(
-        &path,
+        path,
         &signed.to_string(),
         &[
             "--allow-provide-runtime",
@@ -2888,13 +2909,28 @@ fn typescript_provider_to_workbench() {
     )
     .unwrap();
     cli::manage(
-        &path,
+        path,
         &["stage-worker".into(), id.into(), binary.into_os_string()],
     )
     .unwrap();
-    assert!(cli::manage(&path, &["verify-provider".into(), id.into()])
+    assert!(cli::manage(path, &["verify-provider".into(), id.into()])
         .unwrap()
         .contains("\"ready\":true"));
+    publisher
+}
+
+#[test]
+#[ignore = "requires the matching independently built TypeScript provider executable"]
+fn typescript_provider_to_workbench() {
+    use super::super::{manifest::Step, ScriptEditor};
+    use mondrian_ui_core::widget::{
+        collect_accessibility_nodes, AccessibilityRole, AccessibilityValue,
+    };
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("inventory");
+    let id = "studio.typescript";
+    let publisher = install_typescript_provider(&path);
 
     let (state, targets) = two_clips();
     let mut ui = ScriptUi::new(state, folder.path(), &path);

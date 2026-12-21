@@ -5,7 +5,7 @@ use super::{
     artifact::Artifact,
     broker::Field,
     draft,
-    manifest::ScriptTransform,
+    manifest::{Input, ScriptTransform},
     provider::{EditorLanguage, Requirement},
     query::{self, Query, Readout, Timing},
     AppState, AppUiLocale, Localizer, Manager, Preview, ReviewSurface, Uuid, NAMESPACE,
@@ -119,6 +119,10 @@ struct Document {
 
 fn encode_file(script: &ScriptTransform, language: Option<&EditorLanguage>) -> Result<String> {
     valid_source_file(&script.source)?;
+    ensure!(
+        script.input.is_selection(),
+        "editor source requires selection input"
+    );
     let mut claims =
         serde_json::json!({"api":script.api,"reads":script.reads,"fields":script.fields});
     let header = if let Some(language) = language {
@@ -164,6 +168,10 @@ fn decode_file(text: String, mut document: Document) -> Result<Document> {
         document.script.api == 1,
         "unsupported script header version"
     );
+    ensure!(
+        document.script.input.is_selection(),
+        "editor source requires selection input"
+    );
     valid_source_file(&document.script.source)?;
     Ok(document)
 }
@@ -190,6 +198,7 @@ impl ScriptEditor {
             token: Uuid::new_v4(),
             script: ScriptTransform {
                 api: 1,
+                input: Input::Selection,
                 reads: vec![Query::Transform(Field::Scale)],
                 fields: vec![Field::Scale],
                 source: DEFAULT_SOURCE.into(),
@@ -666,6 +675,7 @@ mod tests {
     fn script_file_preserves_language_and_rejects_header_confusion() {
         let script = ScriptTransform {
             api: 1,
+            input: Input::Selection,
             reads: vec![Query::Transform(Field::Scale)],
             fields: vec![Field::Scale],
             source: "def transform(clips): return []".into(),

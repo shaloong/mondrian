@@ -188,7 +188,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
             .iter()
             .map(|i| {
                 format!(
-                    "{} revision={} enabled={} edit={} language={} selection={} compute={} metadata={} copy={} paste={} save={} provide-runtime={} previous={} clip_actions={} execute-native={}",
+                    "{} revision={} enabled={} edit={} language={} selection={} compute={} metadata={} copy={} paste={} save={} provide-runtime={} previous={} clip_actions={} execute-native={} network={}",
                     i.package.id,
                     i.package.revision,
                     i.enabled,
@@ -203,7 +203,8 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
                     i.has(Permission::ProvideRuntime),
                     i.previous.as_ref().map_or_else(|| "-".to_string(), |p| p.revision.to_string()),
                     if snapshot.inventory.clip_actions.as_ref() == Some(&i.package.id) { "selected" } else if snapshot.offers_clip_actions(&i.package) { "available" } else { "-" },
-                    i.has(Permission::ExecuteNative)
+                    i.has(Permission::ExecuteNative),
+                    i.has(Permission::Network)
                 )
             })
             .collect::<Vec<_>>()
@@ -346,6 +347,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
             "enabled": item.enabled,
             "permissions": p.permissions().collect::<Vec<_>>(),
             "optional_permissions": p.optional_permissions,
+            "network_endpoints": p.network_endpoints().collect::<Vec<_>>(),
             "granted": p.permissions().filter(|&permission| item.has(permission)).collect::<Vec<_>>(),
             "blocked_commands": blocked,
         }).to_string());
@@ -418,6 +420,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
                 "native_commands": next.native_commands(p),
                 "permissions":p.permissions().collect::<Vec<_>>(),
                 "optional_permissions":p.optional_permissions,
+                "network_endpoints":p.network_endpoints().collect::<Vec<_>>(),
                 "clip_actions":p.clip_actions,
                 "commands":p.commands.iter().map(|c|&c.id).collect::<Vec<_>>(),
                 "windows":p.windows.iter().map(|w|&w.id).collect::<Vec<_>>(),

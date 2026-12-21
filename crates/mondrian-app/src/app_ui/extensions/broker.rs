@@ -1,7 +1,7 @@
 //! Guest data ends at Selection and Proposal. Only the host owns object IDs,
 //! parameter addresses, grants and the single-use request binding.
 use super::{
-    manifest::{Abi, Permission},
+    manifest::{Abi, Input, Permission},
     query::Query,
     AppState, Invocation, Snapshot,
 };
@@ -293,6 +293,7 @@ pub(super) struct Proposal {
 
 pub(super) enum ReadSource<'a> {
     Metadata(&'a str),
+    Network(&'a super::network::Endpoint),
     Clipboard,
 }
 
@@ -369,6 +370,7 @@ pub(in crate::app_ui) struct Request {
     pub(super) selections: Vec<Selection>,
     writes: Vec<Write>,
     abi: Abi,
+    input: Input,
 }
 
 fn authorized<'a>(snapshot: &'a Snapshot, call: &Invocation) -> Result<&'a super::plan::Plan> {
@@ -381,23 +383,13 @@ fn authorized<'a>(snapshot: &'a Snapshot, call: &Invocation) -> Result<&'a super
         item.has(Permission::Edit) && (plan.title || !writes.is_empty()),
         "extension edit denied"
     );
-    ensure!(
-        item.has(Permission::Selection)
-            || !writes.iter().any(|w| matches!(w, Write::Adjust(_) | Write::Compute(_))),
-        "selection access denied"
-    );
-    ensure!(
-        item.has(Permission::Metadata) || !writes.iter().any(|w| matches!(w, Write::Import(_))),
-        "metadata access denied"
-    );
-    ensure!(
-        item.has(Permission::Paste) || !writes.iter().any(|w| matches!(w, Write::Paste(_))),
-        "pasting shot settings denied"
-    );
-    ensure!(
-        item.has(Permission::Compute) || plan.program.is_none(),
-        "module execution denied"
-    );
+    for &permission in &plan.permissions {
+        ensure!(
+            item.has(permission),
+            "extension permission denied: {}",
+            permission.name()
+        );
+    }
     Ok(plan)
 }
 
@@ -426,6 +418,11 @@ impl Request {
         let checked = call.check(state, dialog)?;
         let plan = checked.plan()?;
         let writes = plan.writes.as_slice();
+        ensure!(
+            writes.iter().any(|write| matches!(write, Write::Import(_)))
+                != plan.input.is_selection(),
+            "inconsistent compiled input source"
+        );
         let abi = &plan.abi;
         let target = call.invocation.target.as_ref().context("no selection")?;
         let mut selections = Vec::with_capacity(target.clips.len());
@@ -464,7 +461,8 @@ impl Request {
         }
         let writes = writes.to_vec();
         let abi = abi.clone();
-        Ok(Self { call, selections, writes, abi })
+        let input = plan.input.clone();
+        Ok(Self { call, selections, writes, abi, input })
     }
 
     // Values follow the manifest, never DOM order. Replace the private
@@ -697,8 +695,8 @@ impl Request {
         }
     }
 
-    /// Capture only the saved publication used to admit this request. Native
-    /// runtime image creation and launch recheck it under the inventory lock.
+    /// Capture the saved publication used to admit a mediated service.
+    /// Background network and native execution recheck it independently.
     pub(super) fn publication(
         &self,
         state: &AppState,
@@ -735,7 +733,11 @@ impl Request {
 
     pub(super) fn read_source(&self) -> Option<ReadSource<'_>> {
         match self.writes.first()? {
-            Write::Import(_) => Some(ReadSource::Metadata(&self.call.invocation.key)),
+            Write::Import(_) => match &self.input {
+                Input::Metadata => Some(ReadSource::Metadata(&self.call.invocation.key)),
+                Input::Network(endpoint) => Some(ReadSource::Network(endpoint)),
+                Input::Selection => None,
+            },
             Write::Paste(_) if self.writes.iter().all(|w| matches!(w, Write::Paste(_))) => {
                 Some(ReadSource::Clipboard)
             }

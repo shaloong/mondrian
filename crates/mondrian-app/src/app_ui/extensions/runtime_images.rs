@@ -243,7 +243,7 @@ fn owned_leaves(dir: &Path) -> Result<InstanceLeaves> {
     Ok(leaves)
 }
 
-fn retire_locked(dir: &Path, id: super::Uuid, owner: Option<fs::File>) -> Result<()> {
+fn retire_locked(dir: &Path, id: super::Uuid, owner: &mut Option<fs::File>) -> Result<()> {
     let leaves = owned_leaves(dir)?;
     ensure!(
         !leaves.owner || owner.is_some(),
@@ -270,7 +270,7 @@ fn retire_locked(dir: &Path, id: super::Uuid, owner: Option<fs::File>) -> Result
     if leaves.reservation {
         fs::remove_file(dir.join(RESERVATION))?;
     }
-    drop(owner);
+    drop(owner.take());
     if leaves.owner {
         fs::remove_file(dir.join(OWNER)).context("remove native instance owner marker")?;
     }
@@ -284,7 +284,7 @@ fn recover_instance(dir: &Path, id: super::Uuid) -> Result<bool> {
         metadata.is_dir() && !is_reparse(&metadata),
         "invalid instance directory"
     );
-    let owner = match owner_file(&dir.join(OWNER), false) {
+    let mut owner = match owner_file(&dir.join(OWNER), false) {
         Ok(owner) => match owner.try_lock() {
             Ok(()) => Some(owner),
             Err(fs::TryLockError::WouldBlock) => return Ok(false),
@@ -305,7 +305,7 @@ fn recover_instance(dir: &Path, id: super::Uuid) -> Result<bool> {
         }
         Err(error) => return Err(error),
     };
-    retire_locked(dir, id, owner)?;
+    retire_locked(dir, id, &mut owner)?;
     Ok(true)
 }
 
@@ -411,10 +411,10 @@ impl LaunchImage {
     }
 
     fn retire_locked(&mut self) -> Result<()> {
-        let Some(owner) = self.owner.take() else {
+        if self.owner.is_none() {
             return Ok(());
-        };
-        retire_locked(&self.directory, self.id, Some(owner))
+        }
+        retire_locked(&self.directory, self.id, &mut self.owner)
     }
     fn retire(&mut self) -> Result<()> {
         if self.owner.is_some() {
@@ -432,7 +432,9 @@ impl LaunchImage {
         loop {
             match self.retire() {
                 Err(error)
-                    if storage::inventory_busy(&error) && std::time::Instant::now() < deadline =>
+                    if self.owner.is_some()
+                        && retirement_busy(&error)
+                        && std::time::Instant::now() < deadline =>
                 {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
@@ -441,6 +443,20 @@ impl LaunchImage {
         }
     }
 }
+// A Windows executable may briefly be held without delete sharing by a
+// system scanner after the supervised process has been reaped. Keep the
+// instance owner until recovery succeeds, but release the inventory gate
+// between attempts. Crash recovery remains nonblocking.
+fn retirement_busy(error: &anyhow::Error) -> bool {
+    #[cfg(windows)]
+    if error.downcast_ref::<std::io::Error>().and_then(|e| e.raw_os_error())
+        == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32)
+    {
+        return true;
+    }
+    storage::inventory_busy(error)
+}
+
 impl Drop for LaunchImage {
     fn drop(&mut self) {
         if let Err(error) = self.retire() {
@@ -704,6 +720,36 @@ mod instance_tests {
                 .next()
                 .is_none()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_retirement_keeps_owner_during_a_sharing_conflict() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("inventory");
+        let mut lease = {
+            let _gate = storage::lock_inventory(&path).unwrap();
+            reserve_locked(&path, Source::Missing, 16, None).unwrap()
+        };
+        fs::write(&lease.image, b"private image").unwrap();
+        let blocked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&lease.image)
+            .unwrap();
+        assert!(retirement_busy(&lease.retire().unwrap_err()));
+        assert!(lease.owner.is_some());
+        assert!(!recover_instance(&lease.directory, lease.id).unwrap());
+        let dir = lease.directory.clone();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            drop(blocked);
+        });
+        lease.close().unwrap();
+        release.join().unwrap();
+        assert!(!dir.exists());
     }
 
     #[test]

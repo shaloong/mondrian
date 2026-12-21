@@ -22,6 +22,10 @@ pub(super) fn package(
         super::manifest::package_id(id),
         "invalid extension identity"
     );
+    ensure!(
+        script.input.is_selection(),
+        "temporary scripts require selection input"
+    );
     let step = if let Some(language) = language {
         language.validate()?;
         serde_json::json!({"runtime": {

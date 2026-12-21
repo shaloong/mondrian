@@ -35,6 +35,29 @@ impl Manager {
         )
     }
 
+    pub(super) fn network_review(
+        &self,
+        package: &super::super::manifest::Package,
+        items: &mut Vec<FlexChild>,
+    ) {
+        let endpoints = package
+            .network_endpoints()
+            .map(|endpoint| {
+                format!(
+                    "{} · {}",
+                    self.labels.text(endpoint.scope.label()),
+                    endpoint.display_url()
+                )
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        if !endpoints.is_empty() {
+            items.push(review_line(self.labels.text("extension-network-endpoints")));
+            for endpoint in endpoints {
+                items.push(review_line(endpoint));
+            }
+        }
+    }
+
     pub(super) fn permission_controls(
         &self,
         id: &str,
@@ -56,6 +79,9 @@ impl Manager {
             items.push(review_line(
                 self.labels.text(&format!("extension-grant-{}", p.name())),
             ));
+            if p == Permission::Network {
+                self.network_review(&item.package, items);
+            }
             if let Some(summary) =
                 active.and_then(|s| super::super::activity::summary(s, id, p, &self.labels))
             {
@@ -150,6 +176,9 @@ impl Manager {
                 })));
                 items.push(label(text(&format!("extension-grant-{}", p.name()))));
                 items.push(label(self.details(item)));
+                if p == Permission::Network {
+                    self.network_review(&item.package, items);
+                }
             }
             ReviewKind::Revoke | ReviewKind::Temporary(Temporary::Revoke(_), _) => {
                 items.push(label(text("extension-revoke-confirm")));

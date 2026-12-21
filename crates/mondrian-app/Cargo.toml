@@ -187,6 +187,7 @@ tiny-skia = "0.11"
 
 # 异步
 tokio     = { workspace = true }
+reqwest   = { workspace = true }
 # 日志
 tracing           = { workspace = true }
 # 错误
