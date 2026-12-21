@@ -293,7 +293,7 @@ def main():
                 output = root / (f"guest-{language}.exe" if windows else f"guest-{language}")
                 if language == "RUST":
                     compile_args = [
-                        "rustc", "--edition=2024", "-C", "opt-level=2",
+                        os.environ.get("RUSTC", "rustc"), "--edition=2024", "-C", "opt-level=2", "-D", "warnings",
                         "-C", "panic=abort",
                         *(["-C", "target-feature=+crt-static"] if windows else []),
                         str(sdk / "native.rs"), "-o", str(output),
@@ -316,7 +316,10 @@ def main():
                         "-I", str(sdk), str(sdk / "native.c"), str(examples / filename), "-o", str(output),
                     ]
                     build_env = env
-                subprocess.run(compile_args, cwd=root, env=build_env, check=True, timeout=120)
+                # rustup's repository-pinned toolchain is resolved relative to
+                # its working directory. Keep all emitted artifacts in root.
+                build_dir = source.parents[3] if language == "RUST" else root
+                subprocess.run(compile_args, cwd=build_dir, env=build_env, check=True, timeout=120)
                 env[f"MONDRIAN_NATIVE_GUEST_{language}"] = str(output)
             workbench = subprocess.run([
                 str(args.workbench_test_binary.resolve(strict=True)), "--ignored",

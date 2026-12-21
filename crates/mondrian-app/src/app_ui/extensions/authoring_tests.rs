@@ -2332,13 +2332,19 @@ fn signed_native_guest_to_workbench() {
         let before = read(&ui.host.app_state());
         let action = current().unwrap().action(&ui.host.app_state(), command.into(), None);
         ui.run(action, &NoopPlatformService);
+        assert!(
+            ui.host.root().has_extension_job(),
+            "{language} native command was not admitted: {:?}",
+            ui.host.app_state().status_hint()
+        );
         ui.wait();
         assert_eq!(read(&ui.host.app_state()), before);
-        let review = ui
-            .host
-            .root()
-            .extension_preview_action()
-            .unwrap_or_else(|| panic!("{language} native preview missing"));
+        let review = ui.host.root().extension_preview_action().unwrap_or_else(|| {
+            panic!(
+                "{language} native preview missing: {:?}",
+                ui.host.app_state().status_hint()
+            )
+        });
         ui.run(review, &NoopPlatformService);
         assert_eq!(read(&ui.host.app_state()), [before[1]; 2], "{language}");
         ui.run(Action::Undo, &NoopPlatformService);

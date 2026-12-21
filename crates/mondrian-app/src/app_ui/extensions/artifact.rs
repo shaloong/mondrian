@@ -21,7 +21,7 @@ struct Envelope {
 #[serde(untagged)]
 enum Input {
     Signed(Envelope),
-    Local(Package),
+    Local(Box<Package>),
 }
 
 struct Contents {
@@ -46,7 +46,7 @@ impl TryFrom<Input> for Artifact {
 
     fn try_from(input: Input) -> Result<Self> {
         let envelope = match input {
-            Input::Local(package) => return Ok(Self::local(package)),
+            Input::Local(package) => return Ok(Self::local(*package)),
             Input::Signed(envelope) => envelope,
         };
         ensure!(envelope.ed25519.len() == 88, "invalid signature length");
