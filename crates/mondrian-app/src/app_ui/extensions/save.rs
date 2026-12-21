@@ -1,6 +1,11 @@
 //! Publish a host-owned snapshot outside the project. A dispatched publication
 //! survives reload and Undo. Neither OS handles nor paths go to a guest.
-use super::{admission::FILES, review, AppState, AppUiLocale, Invocation, Uuid};
+use super::{
+    activity::{Outcome, Receipt},
+    admission::FILES,
+    manifest::Permission,
+    review, AppState, AppUiLocale, Invocation, Uuid,
+};
 use anyhow::{ensure, Result};
 use mondrian_platform::{FileDialogOutcome, FileFilter, PlatformService};
 use mondrian_storage::{
@@ -21,7 +26,7 @@ pub(super) enum Document {
     ShotList(String),
 }
 
-pub(in crate::app_ui) struct Publication(JoinHandle<Result<(), FilePublicationFailure>>);
+pub(in crate::app_ui) struct Publication(JoinHandle<Result<(), FilePublicationFailure>>, Receipt);
 
 impl SaveRequest {
     pub(super) fn new(call: Invocation, document: Document) -> Self {
@@ -54,7 +59,7 @@ impl SaveRequest {
         validate_target(&path)?;
         // The picker can run a nested event loop. Revalidate the exact
         // activation, session, author generation and ordered selection.
-        self.call.check(state, dialog)?;
+        let receipt = self.call.admit_service(state, dialog, Permission::Save)?;
         // After dispatch only a user-approved external save remains. It has
         // no callback into the project, and reload/Undo cannot retract it.
         let handle = thread::Builder::new().name("extension-save".into()).spawn(move || {
@@ -66,7 +71,7 @@ impl SaveRequest {
             )
             .map(|_| ())
         })?;
-        Ok(Some(Publication(handle)))
+        Ok(Some(Publication(handle, receipt)))
     }
 }
 
@@ -94,18 +99,21 @@ impl Publication {
 
     // Never include the selected path or filesystem error text in a report.
     pub(in crate::app_ui) fn finish(self) -> Result<(), &'static str> {
-        match self.0.join() {
-            Ok(Ok(())) => Ok(()),
+        let (outcome, result) = match self.0.join() {
+            Ok(Ok(())) => (Outcome::Completed, Ok(())),
             Ok(Err(FilePublicationFailure::BeforeNamespace(_))) => {
-                Err("status-extension-save-failed")
+                (Outcome::Failed, Err("status-extension-save-failed"))
             }
-            Ok(Err(FilePublicationFailure::DurabilityUnconfirmed(_))) => {
-                Err("status-extension-save-durability")
-            }
+            Ok(Err(FilePublicationFailure::DurabilityUnconfirmed(_))) => (
+                Outcome::Unconfirmed,
+                Err("status-extension-save-durability"),
+            ),
             Ok(Err(FilePublicationFailure::NamespaceIndeterminate(_))) | Err(_) => {
-                Err("status-extension-save-unknown")
+                (Outcome::Unconfirmed, Err("status-extension-save-unknown"))
             }
-        }
+        };
+        self.1.finish(outcome);
+        result
     }
 }
 
@@ -113,28 +121,55 @@ impl Publication {
 // must not occupy a file slot, and a disconnected volume must not block copy.
 pub(in crate::app_ui) struct CopyPublication(
     JoinHandle<Result<(), mondrian_platform::ClipboardError>>,
+    Receipt,
 );
 
-impl CopyPublication {
-    pub(in crate::app_ui) fn start(text: String, platform: &dyn PlatformService) -> Result<Self> {
+pub(in crate::app_ui) struct CopyRequest {
+    call: Invocation,
+    text: String,
+}
+
+impl CopyRequest {
+    pub(super) fn new(call: Invocation, text: String) -> Self {
+        Self { call, text }
+    }
+
+    pub(in crate::app_ui) fn start(
+        self,
+        state: &AppState,
+        dialog: Option<Uuid>,
+        platform: &dyn PlatformService,
+    ) -> Result<CopyPublication> {
+        self.call.check(state, dialog)?;
         let permit = super::admission::CLIPBOARD.acquire()?;
         let write = platform
             .clipboard_writer()
             .map_err(|_| anyhow::anyhow!("clipboard unavailable"))?;
+        let receipt = self.call.admit_service(state, dialog, Permission::Copy)?;
+        let text = self.text;
         let worker = thread::Builder::new().name("extension-copy".into()).spawn(move || {
             let _permit = permit;
             write(&text)
         })?;
-        Ok(Self(worker))
+        Ok(CopyPublication(worker, receipt))
     }
+}
 
+impl CopyPublication {
     pub(in crate::app_ui) fn poll(slot: &mut Option<Self>) -> Option<Result<(), &'static str>> {
         if !slot.as_ref()?.0.is_finished() {
             return None;
         }
-        Some(match slot.take()?.0.join() {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) | Err(_) => Err("status-extension-copy-failed"),
+        let Self(handle, receipt) = slot.take()?;
+        Some(match handle.join() {
+            Ok(Ok(())) => {
+                receipt.finish(Outcome::Completed);
+                Ok(())
+            }
+            Ok(Err(_)) | Err(_) => {
+                receipt.finish(Outcome::Unconfirmed);
+                Err("status-extension-copy-failed")
+            }
         })
     }
 }

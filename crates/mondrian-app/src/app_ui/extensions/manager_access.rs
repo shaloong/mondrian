@@ -54,6 +54,11 @@ impl Manager {
         let mut any_saved = false;
         for p in item.package.permissions() {
             items.push(label(&format!("extension-grant-{}", p.name())));
+            if let Some(summary) =
+                active.and_then(|s| super::super::activity::summary(s, id, p, &self.labels))
+            {
+                items.push(review_line(summary));
+            }
             let optional = item.package.optional_permissions.contains(&p);
             if optional {
                 items.push(label("extension-optional"));

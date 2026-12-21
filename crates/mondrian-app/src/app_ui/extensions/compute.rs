@@ -1,8 +1,10 @@
 //! A modal owns admission. The window owns the job across input and worker
 //! stages. Only the host reader sees the path, only declared numeric inputs reach the guest.
+use super::activity::{Outcome, Receipt};
 use super::admission::{Permit, CLIPBOARD, FILES, WORKERS};
 use super::broker::ReadSource;
 use super::fault::Code;
+use super::manifest::Permission;
 use super::{broker, Action, AppState, AppUiLocale, Preview, ReviewSurface, Uuid};
 use crate::app::ui_actions::app_shell_close_modal_action;
 use anyhow::{ensure, Context, Result};
@@ -25,6 +27,7 @@ pub(in crate::app_ui) struct Task {
     dialog: Option<Uuid>,
 }
 pub(in crate::app_ui) struct Job {
+    receipt: Receipt,
     cancel: Arc<AtomicBool>,
     handle: Option<Stage>,
     task: Option<Box<Task>>,
@@ -82,10 +85,11 @@ impl Task {
         }
     }
 
-    fn compute(&self, stop: Arc<AtomicBool>) -> Result<Stage> {
+    fn compute(&self, state: &AppState, stop: Arc<AtomicBool>) -> Result<(Stage, Receipt)> {
         let module = self.module.clone().context("missing transform")?;
         let input = self.request.components()?;
         let permit = WORKERS.acquire()?;
+        let receipt = self.request.admit_service(state, self.dialog, Permission::Compute)?;
         let handle =
             thread::Builder::new().name("extension-transform".into()).spawn(move || {
                 let _permit = permit;
@@ -99,7 +103,7 @@ impl Task {
                     &stop,
                 )
             })?;
-        Ok(Stage::Computing(handle))
+        Ok((Stage::Computing(handle), receipt))
     }
 
     pub(in crate::app_ui) fn start(
@@ -111,7 +115,7 @@ impl Task {
         self.request.revalidate(state, self.dialog)?;
         let l = super::review::labels(locale)?;
         let cancel = Arc::new(AtomicBool::new(false));
-        let handle = match self.request.read_source() {
+        let (handle, receipt) = match self.request.read_source() {
             Some(ReadSource::Clipboard) => {
                 // Never expose clipboard data to a module or execute a prefix.
                 ensure!(
@@ -122,12 +126,14 @@ impl Task {
                 let read = platform
                     .clipboard_reader()
                     .map_err(|_| anyhow::anyhow!("clipboard unavailable"))?;
-                Stage::read(permit, cancel.clone(), move || {
+                let receipt = self.request.admit_service(state, self.dialog, Permission::Paste)?;
+                let stage = Stage::read(permit, cancel.clone(), move || {
                     let text = read()
                         .map_err(|_| anyhow::anyhow!("clipboard read failed"))?
                         .context("clipboard has no text")?;
                     broker::decode_shot_data(text.as_bytes())
-                })?
+                })?;
+                (stage, receipt)
             }
             Some(ReadSource::Metadata(key)) => {
                 let permit = FILES.acquire()?;
@@ -141,11 +147,13 @@ impl Task {
                     anyhow::bail!("select one metadata file")
                 };
                 ensure!(path.is_absolute(), "expected a local file selection");
-                self.request.revalidate(state, self.dialog)?;
+                let receipt =
+                    self.request.admit_service(state, self.dialog, Permission::Metadata)?;
                 let path = path.clone();
-                Stage::read(permit, cancel.clone(), move || read_metadata(&path))?
+                let stage = Stage::read(permit, cancel.clone(), move || read_metadata(&path))?;
+                (stage, receipt)
             }
-            None => self.compute(cancel.clone())?,
+            None => self.compute(state, cancel.clone())?,
         };
         let mut view = Box::new(ReviewSurface::new());
         view.set(
@@ -159,7 +167,12 @@ impl Task {
             )),
         );
         Ok(Some((
-            Job { cancel, handle: Some(handle), task: Some(self) },
+            Job {
+                receipt,
+                cancel,
+                handle: Some(handle),
+                task: Some(self),
+            },
             view,
         )))
     }
@@ -168,6 +181,7 @@ impl Task {
 impl Job {
     pub(in crate::app_ui) fn cancel(&self) {
         self.cancel.store(true, Ordering::Release);
+        self.receipt.finish(Outcome::Cancelled);
     }
     pub(in crate::app_ui) fn poll(&self, state: &AppState) -> bool {
         if self.task.as_ref().is_some_and(|task| !task.request.is_current(state)) {
@@ -191,14 +205,25 @@ impl Job {
     ) -> Result<Option<Preview>> {
         ensure!(self.ready(), "extension stage is still running");
         ensure!(!self.cancel.load(Ordering::Acquire), "extension cancelled");
+        let result = self.advance_ready(state, locale);
+        if result.is_err() {
+            self.receipt.finish(Outcome::Failed);
+        }
+        result
+    }
+
+    fn advance_ready(&mut self, state: &AppState, locale: AppUiLocale) -> Result<Option<Preview>> {
         let mut task = self.task.take().context("consumed extension request")?;
         task.request.revalidate(state, task.dialog)?;
         let proposals = match self.handle.take().context("missing extension stage")? {
             Stage::Reading(handle) => {
                 let rows = handle.join().map_err(|_| anyhow::anyhow!("input thread stopped"))??;
                 task.request.supply_rows(rows)?;
+                self.receipt.finish(Outcome::Completed);
                 if task.module.is_some() {
-                    self.handle = Some(task.compute(self.cancel.clone())?);
+                    let (stage, receipt) = task.compute(state, self.cancel.clone())?;
+                    self.receipt = receipt;
+                    self.handle = Some(stage);
                     self.task = Some(task);
                     return Ok(None);
                 }
@@ -217,6 +242,9 @@ impl Job {
                     .map_err(|_| task.request.fault(task.id, Code::InvalidReply))?
             }
         };
+        // The mediated stage produced a validated result. User approval
+        // and authoring are separate and may still be cancelled or rejected.
+        self.receipt.finish(Outcome::Completed);
         Preview::prepare(
             task.request,
             proposals,

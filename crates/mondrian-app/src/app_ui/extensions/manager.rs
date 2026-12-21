@@ -169,6 +169,12 @@ impl Manager {
         Ok(())
     }
 
+    pub(in crate::app_ui) fn publication_finished(&mut self) {
+        if matches!(self.page, Page::Permissions(_)) {
+            self.rebuild();
+        }
+    }
+
     pub(in crate::app_ui) fn busy(&self) -> bool {
         matches!(self.page, Page::Reading(_) | Page::Checking(..))
     }

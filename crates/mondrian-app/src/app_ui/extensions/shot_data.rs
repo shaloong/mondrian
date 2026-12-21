@@ -4,7 +4,7 @@ use super::super::{
     manifest::Permission,
     plan::Output,
     query,
-    save::{Document, SaveRequest},
+    save::{CopyRequest, Document, SaveRequest},
     Request as HostRequest,
 };
 use super::{AppState, Invocation, Setting, Visual};
@@ -65,7 +65,7 @@ pub(in crate::app_ui::extensions) fn export_selection(
     }
     let text = encode(&ShotData { api: 1, rows })?;
     Ok(if matches!(output, Output::Clipboard(_)) {
-        HostRequest::CopySettings(text)
+        HostRequest::CopySettings(Box::new(CopyRequest::new(call.clone(), text)))
     } else {
         save(Document::Settings(text))
     })

@@ -1,5 +1,6 @@
 //! UI-thread snapshot of validated declarative extensions. No execution on load.
 mod access;
+mod activity;
 mod admission;
 pub(super) use admission::clipboard_busy;
 mod artifact;
@@ -136,6 +137,7 @@ impl Snapshot {
 // Widgets retain their Fluent bundles for the UI lifetime. Pin just the
 // language resources, never an old set of commands or grants.
 struct Active {
+    recent: activity::Recent,
     monitor: monitor::Subscription,
     snapshot: Rc<Snapshot>,
     languages: Arc<language::Catalogs>,
@@ -189,9 +191,22 @@ fn activate(snapshot: impl Into<Rc<Snapshot>>) -> LanguageUpdate {
                 .is_some_and(|b| a.source == b.source && a.name == b.name)
         });
     ACTIVE.with_borrow_mut(|slot| {
-        let monitor = slot.take().map(|a| a.monitor).unwrap_or_default();
+        let mut recent = activity::Recent::new();
+        let monitor = slot
+            .take()
+            .map(|a| {
+                // The manager rotates tokens when reopening the same inventory.
+                // Never attribute old activity to a changed or unreadable inventory.
+                if matches!(snapshot.source, storage::Source::File(_))
+                    && a.snapshot.source == snapshot.source
+                {
+                    recent = a.recent;
+                }
+                a.monitor
+            })
+            .unwrap_or_default();
         monitor.activated(&snapshot);
-        *slot = Some(Active { snapshot, languages, monitor });
+        *slot = Some(Active { snapshot, languages, monitor, recent });
     });
     if same {
         LanguageUpdate::Current
@@ -391,7 +406,7 @@ pub(super) fn reload_item() -> Option<MenuItem> {
 
 pub(super) enum Request {
     Reload,
-    CopySettings(String),
+    CopySettings(Box<save::CopyRequest>),
     SaveJson(Box<save::SaveRequest>),
     Open(Box<ToolDialog>),
     Preview(Box<Preview>),

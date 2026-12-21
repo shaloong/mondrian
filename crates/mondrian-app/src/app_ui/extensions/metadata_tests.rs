@@ -1,4 +1,5 @@
 use super::*;
+use crate::app_ui::extensions::{activity, manifest::Permission, review};
 use mondrian_platform::{
     ClipboardError, ClipboardRead, ClipboardWrite, FileDialogError, FileDialogOutcome, FileFilter,
     FileRevealError, PlatformService,
@@ -20,6 +21,7 @@ const KEY: &str = "studio.shot-data#apply";
 pub(super) enum Desktop {
     Picker(&'static str, Option<Vec<PathBuf>>),
     Clipboard(std::sync::Arc<std::sync::Mutex<Vec<String>>>),
+    ReloadOnPrepare(PathBuf),
     Deferred(std::sync::Mutex<Option<ClipboardRead>>),
     DeferredWrite(std::sync::Mutex<Option<ClipboardWrite>>),
     Save {
@@ -92,6 +94,10 @@ impl PlatformService for Desktop {
                     Ok(())
                 }))
             }
+            Self::ReloadOnPrepare(path) => {
+                activate(snapshot(path));
+                Ok(Box::new(|_| panic!("retired clipboard writer ran")))
+            }
             Self::DeferredWrite(writer) => {
                 Ok(writer.lock().unwrap().take().expect("second clipboard write"))
             }
@@ -104,12 +110,27 @@ impl PlatformService for Desktop {
                 let writes = writes.clone();
                 Ok(Box::new(move || Ok(writes.lock().unwrap().last().cloned())))
             }
+            Desktop::ReloadOnPrepare(path) => {
+                activate(snapshot(path));
+                Ok(Box::new(|| panic!("retired clipboard reader ran")))
+            }
             Desktop::Deferred(read) => {
                 Ok(read.lock().unwrap().take().expect("reader already consumed"))
             }
             _ => panic!("unexpected clipboard read"),
         }
     }
+}
+
+fn last_use(id: &str, permission: Permission) -> Option<String> {
+    let labels = review::labels(AppUiLocale::EnUs).unwrap();
+    activity::summary(&current().unwrap(), id, permission, &labels)
+}
+
+fn assert_result(id: &str, permission: Permission, key: &str) {
+    let result = last_use(id, permission).expect("missing service use");
+    let labels = review::labels(AppUiLocale::EnUs).unwrap();
+    assert!(result.ends_with(&labels.text(key)), "{result}");
 }
 
 fn poll_job(host: &mut AppUiHost, bounds: Rect) {
@@ -300,6 +321,20 @@ fn exercise(wasm: bool) {
     start(&mut host, &picker);
     poll(&mut host);
     let confirm = host.root().extension_preview_action().expect("expected a valid preview");
+    assert_result(
+        "studio.shot-data",
+        Permission::Metadata,
+        "extension-use-completed",
+    );
+    if wasm {
+        assert_result(
+            "studio.shot-data",
+            Permission::Compute,
+            "extension-use-completed",
+        );
+    } else {
+        assert!(last_use("studio.shot-data", Permission::Compute).is_none());
+    }
     assert_eq!(read(&host), before);
     fs::remove_file(file).unwrap();
     run(&mut host, confirm.clone(), &NoopPlatformService);
@@ -447,6 +482,14 @@ fn paste_rejects_undeclared_sources_and_stale_requests_before_clipboard_access()
         }
         let error = job.advance(&state, AppUiLocale::EnUs).err().expect("invalid input accepted");
         assert!(!format!("{error:#}").contains("private-content"));
+        assert_result(
+            "studio.paste-shots",
+            Permission::Paste,
+            "extension-use-failed",
+        );
+        assert!(!last_use("studio.paste-shots", Permission::Paste)
+            .unwrap()
+            .contains("private-content"));
     }
     let stale = bind();
     cli::manage(
@@ -749,6 +792,11 @@ fn slow_clipboard_read_is_bounded_and_late_results_cannot_open_a_preview() {
         assert!(clipboard_busy());
         assert!(host.root().extension_preview_action().is_none());
         if !revoke {
+            assert_result(
+                "studio.paste-shots",
+                Permission::Paste,
+                "extension-use-cancelled",
+            );
             // A cancelled operation still owns the OS slot. A second read
             // would consume the same one-shot reader and panic.
             pending.push(request);
@@ -828,6 +876,9 @@ fn shot_list_is_a_scoped_ordered_report_not_an_edit_or_a_settings_file() {
         .unwrap()
         .unwrap();
     publication.finish().unwrap();
+    let owner = LIST_KEY.split_once('#').unwrap().0;
+    assert_result(owner, Permission::Save, "extension-use-completed");
+    assert!(!last_use(owner, Permission::Save).unwrap().contains("list.json"));
     let data = fs::read(output).unwrap();
     let span = json!({"numerator":"3","denominator":"2"});
     assert_eq!(
@@ -915,5 +966,125 @@ fn issued_copy_leaves_ui_responsive_and_reports_failure_even_after_reload() {
     }
     assert!(!host.root().has_extension_job());
     assert_eq!(host.app_state().project_author_generation(), revision);
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+fn reload_during_clipboard_preparation_retires_both_directions_before_dispatch() {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    install(
+        &path,
+        include_str!("../../../../../docs/extensions/examples/copy-shots.json"),
+        &["--allow-copy", "--allow-selection"],
+    )
+    .unwrap();
+    install(&path, PASTE, PASTE_GRANTS).unwrap();
+    activate(snapshot(&path));
+    let (mut state, _) = two_clips();
+    let desktop = Desktop::ReloadOnPrepare(path.clone());
+    let copy = |state: &AppState| {
+        let action = current().unwrap().action(state, "studio.copy-shots#copy".into(), None);
+        let Some(Request::CopySettings(request)) =
+            resolve(&action, state, AppUiLocale::EnUs, None).unwrap()
+        else {
+            panic!()
+        };
+        request
+    };
+    let old = copy(&state);
+    state.selection.selected_clips.reverse();
+    // This adapter panics if a stale request even prepares the service.
+    assert!(old.start(&state, None, &Picker("unreachable", None)).is_err());
+    assert!(copy(&state).start(&state, None, &desktop).is_err());
+    assert!(!clipboard_busy());
+    assert!(last_use("studio.copy-shots", Permission::Copy).is_none());
+
+    let action = current().unwrap().action(&state, PASTE_KEY.into(), None);
+    let Some(Request::Compute(task)) = resolve(&action, &state, AppUiLocale::EnUs, None).unwrap()
+    else {
+        panic!()
+    };
+    assert!(task.start(&state, &desktop, AppUiLocale::EnUs).is_err());
+    assert!(!clipboard_busy());
+    assert!(last_use("studio.paste-shots", Permission::Paste).is_none());
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+fn permission_activity_tracks_dispatch_scope_and_cannot_cross_a_changed_inventory() {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let mut pkg: Value = serde_json::from_str(include_str!(
+        "../../../../../docs/extensions/examples/copy-shots.json"
+    ))
+    .unwrap();
+    pkg["optional_permissions"] = json!(["copy"]);
+    install(&path, &pkg.to_string(), &["--allow-selection"]).unwrap();
+    let saved = fs::read(&path).unwrap();
+    let base = storage::inspect(&path, None).unwrap().0;
+    let (state, _) = two_clips();
+    let session = state.authoring_session_id().unwrap();
+    let id = "studio.copy-shots";
+    let grant = |scope| {
+        let mut inventory = base.inventory.clone();
+        inventory.packages[0].grant_temporary(Permission::Copy, scope).unwrap();
+        activate(base.reproject(inventory).unwrap());
+    };
+    let send = || {
+        let action = current().unwrap().action(&state, format!("{id}#copy"), None);
+        let Some(Request::CopySettings(request)) =
+            resolve(&action, &state, AppUiLocale::EnUs, None).unwrap()
+        else {
+            panic!()
+        };
+        request.start(&state, None, &Desktop::Clipboard(Default::default())).unwrap()
+    };
+    let finish = |publication| {
+        let mut pending = Some(publication);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(result) = CopyPublication::poll(&mut pending) {
+                result.unwrap();
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    };
+    grant(Some(session));
+    let first = send();
+    let labels = review::labels(AppUiLocale::EnUs).unwrap();
+    let record = last_use(id, Permission::Copy).unwrap();
+    assert!(record.contains(&labels.text("extension-use-project")));
+    assert_eq!(record.split(" · ").nth(1), Some("copy"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while clipboard_busy() {
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    grant(None);
+    let second = send();
+    finish(first);
+    assert_result(id, Permission::Copy, "extension-use-pending");
+    finish(second);
+    assert_result(id, Permission::Copy, "extension-use-completed");
+    assert!(last_use(id, Permission::Copy)
+        .unwrap()
+        .contains(&labels.text("extension-use-load")));
+    assert!(last_use(id, Permission::Selection).is_none());
+    assert_eq!(fs::read(&path).unwrap(), saved);
+    // Manager reopen rotates the activation but keeps the same saved source.
+    activate(storage::inspect(&path, current().as_deref()).unwrap().0);
+    assert_result(id, Permission::Copy, "extension-use-completed");
+    cli::manage(&path, &["grant".into(), id.into(), "copy".into()]).unwrap();
+    activate(storage::inspect(&path, None).unwrap().0);
+    assert!(last_use(id, Permission::Copy).is_none());
+    finish(send());
+    assert!(last_use(id, Permission::Copy)
+        .unwrap()
+        .contains(&labels.text("extension-use-saved")));
     ACTIVE.with(|slot| slot.take());
 }

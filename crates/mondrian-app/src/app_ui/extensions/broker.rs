@@ -557,6 +557,15 @@ impl Request {
         }
     }
 
+    pub(super) fn admit_service(
+        &self,
+        state: &AppState,
+        dialog: Option<uuid::Uuid>,
+        permission: Permission,
+    ) -> Result<super::activity::Receipt> {
+        self.call.admit_service(state, dialog, permission)
+    }
+
     pub(super) fn read_source(&self) -> Option<ReadSource<'_>> {
         match self.writes.first()? {
             Write::Import(_) => Some(ReadSource::Metadata(&self.call.key)),

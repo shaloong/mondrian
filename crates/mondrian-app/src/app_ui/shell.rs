@@ -1823,14 +1823,24 @@ impl AppUiAppRoot {
     }
 
     pub(super) fn poll_extension_copy(&mut self) -> Option<Result<(), &'static str>> {
-        super::extensions::CopyPublication::poll(&mut self.extension_copy)
+        let result = super::extensions::CopyPublication::poll(&mut self.extension_copy)?;
+        self.extension_publication_finished();
+        Some(result)
     }
 
     pub(super) fn poll_extension_save(&mut self) -> Option<Result<(), &'static str>> {
         if !self.extension_save.as_ref()?.finished() {
             return None;
         }
-        Some(self.extension_save.take()?.finish())
+        let result = self.extension_save.take()?.finish();
+        self.extension_publication_finished();
+        Some(result)
+    }
+
+    fn extension_publication_finished(&mut self) {
+        if let Some(ShellModal::ExtensionManager(manager)) = &mut self.modal {
+            manager.publication_finished();
+        }
     }
 
     pub(super) fn has_extension_job(&self) -> bool {
@@ -1983,9 +1993,9 @@ impl AppUiAppRoot {
                 }
                 Ok(Some(Vec::new()))
             }
-            Some(Request::CopySettings(text)) => {
+            Some(Request::CopySettings(request)) => {
                 anyhow::ensure!(!self.has_extension_copy(), "shot copy already pending");
-                self.extension_copy = Some(extensions::CopyPublication::start(text, platform)?);
+                self.extension_copy = Some(request.start(state, ticket, platform)?);
                 if ticket.is_some() {
                     self.modal = None;
                 }
