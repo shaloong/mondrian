@@ -68,6 +68,12 @@ macOS 新签名副本曾仅自检就耗时 3.08 秒。分开计时后，四份�
 [计算命令](examples/wasm-scale.json)须独立授予计算、输入来源与编辑权限。窗口持有后台任务，关闭时取消，
 回到 UI 线程后复核请求身份并强制显示差异。只从编辑器同目录启动 Worker。
 
+[模块预检与执行](../../crates/mondrian-extension-runtime/src/launch.rs)仅继承协议管道和空错误流。
+Windows 使用句柄白名单，macOS 使用 `POSIX_SPAWN_CLOEXEC_DEFAULT`，Linux 在执行前标记其余描述符。
+三端通过 `worker_does_not_keep_unrelated_pipes_open`，Worker 保持运行时关闭无关管道的宿主读端，写端立即报告断管。
+含中文和空格的路径下，各端四路并发通过 24 次预检与 24 次 32 行变换。
+标量缩放 32 行、21 次新进程往返中位数（ms，修改前 / 后）为 Windows 40.12 / 41.70、Ubuntu 2.28 / 2.43、macOS 6.59 / 6.52。单轮观察，未分离系统调度成本。
+
 [进程限制](../../crates/mondrian-extension-runtime/src/confinement.rs)在读取模块之前生效，安装检查、执行和打包自检共用入口。设置失败视为宿主启动错误，不停用调用方。
 Ubuntu x86-64 实测 seccomp 白名单（只允许标准输入读、标准输出写及解释器必需的系统调用）。macOS arm64 将新描述符、文件增长、进程数和 core 上限置零。
 两端实测打开文件和建立套接字被拒。Windows x64 回读验证禁止动态代码、子进程、Win32k 和旧版扩展点。

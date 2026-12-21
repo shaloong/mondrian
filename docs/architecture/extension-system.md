@@ -107,6 +107,12 @@ a [bounded Rust heap](../../crates/mondrian-extension-runtime/src/heap.rs).
 It charges live allocation sizes including compilation and overlapping resize buffers.
 Exhaustion exits with the rejection status. The parent discards any output.
 The heap budget excludes stack, allocator overhead and OS allocations.
+For module admission and execution the [launcher](../../crates/mondrian-extension-runtime/src/launch.rs)
+restricts inheritance to the protocol pipes and null stderr. It clears the environment
+and fails closed if the platform cannot restrict inheritance. This bounds incoming
+handles. It does not govern other processes spawned concurrently by the editor. The host owns
+termination and reaping. The packaged version query is a separate trusted launch
+that takes no module or project input.
 The worker must also install its [platform limits](../../crates/mondrian-extension-runtime/src/confinement.rs)
 before signalling readiness with `MXW4` for both admission and execution.
 The host withholds all input until it receives that marker. The six-second
