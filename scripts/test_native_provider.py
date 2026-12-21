@@ -170,6 +170,8 @@ def main():
     parser.add_argument("--test-binary", type=Path)
     parser.add_argument("--workbench-test-binary", type=Path)
     parser.add_argument("--compiler")
+    parser.add_argument("--resource-pressure", action="store_true",
+                        help="run bounded OS resource pressure checks in addition to normal conformance")
     parser.add_argument("--crash-check", action="store_true")
     parser.add_argument("--editor", type=Path)
     parser.add_argument("--inventory-root", type=Path)
@@ -183,6 +185,13 @@ def main():
     if args.test_binary is None:
         parser.error("test binary required")
     test = args.test_binary.resolve(strict=True)
+    if args.resource_pressure and sys.platform == "darwin":
+        memory = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True))
+        status = subprocess.check_output(["memory_pressure", "-Q"], text=True)
+        free = next(int(line.split()[-1].rstrip("%"))
+                    for line in status.splitlines() if "System-wide memory free percentage" in line)
+        if memory * free // 100 < 3 * 1024**3:
+            raise RuntimeError("resource pressure test requires at least 3 GiB of available memory")
     windows = sys.platform == "win32"
     compiler = shutil.which(args.compiler or ("cl.exe" if windows else "cc"))
     if not compiler:
@@ -222,9 +231,11 @@ def main():
         env = dict(os.environ, MONDRIAN_NATIVE_TEST_SENTINEL="private fixture",
                    MONDRIAN_NATIVE_TEST_PYTHON=sys.executable,
                    MONDRIAN_NATIVE_TEST_RUNNER=str(Path(__file__).resolve()))
-        for mode, variable in enumerate((
-            "MONDRIAN_NATIVE_PROBE", "MONDRIAN_NATIVE_BAD_GREETING", "MONDRIAN_NATIVE_STALLED",
-        )):
+        env.pop("MONDRIAN_NATIVE_PRESSURE", None)
+        variables = ["MONDRIAN_NATIVE_PROBE", "MONDRIAN_NATIVE_BAD_GREETING", "MONDRIAN_NATIVE_STALLED"]
+        if args.resource_pressure:
+            variables.append("MONDRIAN_NATIVE_PRESSURE")
+        for mode, variable in enumerate(variables):
             output = root / (f"probe-{mode}.exe" if windows else f"probe-{mode}")
             if windows:
                 compile_args = [
@@ -239,6 +250,8 @@ def main():
                 ]
             subprocess.run(compile_args, cwd=root, check=True, timeout=90)
             env[variable] = str(output)
+            if variable == "MONDRIAN_NATIVE_PRESSURE":
+                subprocess.run([str(output), "--resource-control"], env=env, check=True, timeout=20)
         completed = subprocess.run([
             str(test), "--ignored", "--exact",
             "signed_native_provider_uses_confined_startup_and_retires_bad_or_stalled_workers",

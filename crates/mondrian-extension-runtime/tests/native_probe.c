@@ -167,13 +167,40 @@ static int confined(void) {
     }
     return 0;
 }
+#if PROBE_MODE == 3
+static int memory_pressure(BOOL ordinary) {
+    const SIZE_T mib = (SIZE_T)1024 * 1024;
+    if (ordinary) {
+        MEMORYSTATUSEX info = {0};
+        info.dwLength = sizeof(info);
+        if (!GlobalMemoryStatusEx(&info) || info.ullAvailPageFile < 2ull*1024*1024*1024)
+            return 20;
+    }
+    void *probe_small = VirtualAlloc(NULL, 16*mib, MEM_RESERVE|MEM_COMMIT, PAGE_READWRITE);
+    if (probe_small == NULL) return 21;
+    ((volatile unsigned char*)probe_small)[0] = 1;
+    VirtualFree(probe_small, 0, MEM_RELEASE);
+    void *probe_large = VirtualAlloc(NULL, 1040*mib, MEM_RESERVE|MEM_COMMIT, PAGE_READWRITE);
+    if (probe_large != NULL) VirtualFree(probe_large, 0, MEM_RELEASE);
+    return (probe_large != NULL) == ordinary ? 0 : 22;
+}
+#endif
+
 int WINAPI wWinMain(HINSTANCE h, HINSTANCE prev, PWSTR command, int show) {
     (void)h; (void)prev; (void)show;
+#if PROBE_MODE == 3
+    if (command != NULL && wcscmp(command, L"--resource-control") == 0)
+        return memory_pressure(TRUE);
+#endif
     // If the child policy ever regresses, the probe must not recursively
     // spawn copies of itself.
     if (command != NULL && *command != 0) return 99;
     int result = confined();
     if (result != 0) return result;
+#if PROBE_MODE == 3
+    result = memory_pressure(FALSE);
+    if (result != 0) return result;
+#endif
 #if PROBE_MODE == 2
     Sleep(30000);
 #else
@@ -199,6 +226,49 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE prev, PWSTR command, int show) {
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#if PROBE_MODE == 3
+#include <sys/mman.h>
+
+static int memory_pressure(int ordinary) {
+    const size_t mib = (size_t)1024 * 1024;
+    void *probe_small = mmap(NULL, 16*mib, PROT_READ|PROT_WRITE,
+                             MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    if (probe_small == MAP_FAILED) {
+#ifdef __APPLE__
+        return ordinary ? 21 : 0;
+#else
+        return 21;
+#endif
+    }
+    ((volatile unsigned char*)probe_small)[0] = 1;
+    munmap(probe_small, 16*mib);
+#ifdef __APPLE__
+    if (ordinary) return 0;
+    // The Darwin guardian owns a soft physical-footprint limit.
+    // If it does not retire us, emit the valid normal greeting so the
+    // host test fails. Touch at most 1152 MiB, in paced 16 MiB increments.
+    const size_t chunk = 16*mib;
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    for (size_t i = 0; i < 72; ++i) {
+        volatile unsigned char *mapped = (volatile unsigned char*)mmap(
+            NULL, chunk, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+        if (mapped == (volatile unsigned char*)MAP_FAILED) return 0;
+        for (size_t j = 0; j < chunk; j += page) mapped[j] = (unsigned char)(i+j+1);
+        usleep(5000);
+    }
+    sleep(1);
+    return 0;
+#else
+    errno = 0;
+    void *probe_large = mmap(NULL, 1040*mib, PROT_READ|PROT_WRITE,
+                             MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    int admitted = probe_large != MAP_FAILED;
+    int error = errno;
+    if (admitted) munmap(probe_large, 1040*mib);
+    return ordinary ? (admitted ? 0 : 22) : (!admitted && error == ENOMEM ? 0 : 22);
+#endif
+}
+#endif
 
 static int confined(void) {
     if (getenv("MONDRIAN_NATIVE_TEST_SENTINEL") != NULL) return 3;
@@ -230,9 +300,20 @@ static int confined(void) {
     return 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+#if PROBE_MODE == 3
+    if (argc == 2 && strcmp(argv[1], "--resource-control") == 0)
+        return memory_pressure(1);
+#else
+    (void)argv;
+#endif
+    if (argc != 1) return 99;
     int result = confined();
     if (result != 0) return result;
+#if PROBE_MODE == 3
+    result = memory_pressure(0);
+    if (result != 0) return result;
+#endif
 #if PROBE_MODE == 2
     sleep(30);
 #else

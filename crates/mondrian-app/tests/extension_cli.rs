@@ -978,7 +978,20 @@ fn signed_native_provider_uses_confined_startup_and_retires_bad_or_stalled_worke
     prepare(stalled, 1, "MONDRIAN_NATIVE_STALLED");
     let start = std::time::Instant::now();
     run(&["verify-provider", stalled], false);
-    assert!(start.elapsed() < std::time::Duration::from_secs(15));
+    let stalled_duration = start.elapsed();
+    assert!(stalled_duration < std::time::Duration::from_secs(15));
+    if std::env::var_os("MONDRIAN_NATIVE_PRESSURE").is_some() {
+        let pressure = "studio.pressure";
+        prepare(pressure, 1, "MONDRIAN_NATIVE_PRESSURE");
+        let start = std::time::Instant::now();
+        run(&["verify-provider", pressure], !cfg!(target_os = "macos"));
+        if cfg!(target_os = "macos") {
+            assert!(
+                start.elapsed() < stalled_duration,
+                "physical footprint guard must retire pressure before the normal startup timeout"
+            );
+        }
+    }
     let runner = std::env::var_os("MONDRIAN_NATIVE_TEST_RUNNER").unwrap();
     let python = std::env::var_os("MONDRIAN_NATIVE_TEST_PYTHON").unwrap();
     let crash = Command::new(python)
