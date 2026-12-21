@@ -276,15 +276,27 @@ def main():
                     compile_args = [compiler, "-O2", f"-DPROBE_MODE={mode}", str(web_source), "-o", str(output)]
                 subprocess.run(compile_args, cwd=root, check=True, timeout=90)
                 env[f"MONDRIAN_NATIVE_WEB_{mode}"] = str(output)
+            compute = source.with_name("native_compute_probe.c")
+            output = root / ("compute.exe" if windows else "compute")
+            if windows:
+                compile_args = [
+                    compiler, "/nologo", "/utf-8", "/O2", "/MT", "/DUNICODE", "/D_UNICODE",
+                    str(compute), f"/Fe:{output}", "/link", "/SUBSYSTEM:WINDOWS",
+                ]
+            else:
+                compile_args = [compiler, "-O2", str(compute), "-o", str(output)]
+            subprocess.run(compile_args, cwd=root, check=True, timeout=90)
+            env["MONDRIAN_NATIVE_COMPUTE"] = str(output)
             workbench = subprocess.run([
                 str(args.workbench_test_binary.resolve(strict=True)), "--ignored",
-                "native_provider_to_workbench", "--test-threads=1", "--nocapture",
+                "native_provider_to_workbench", "native_compute_provider_to_workbench",
+                "--test-threads=1", "--nocapture",
             ], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
             result = workbench.stdout.decode("utf-8", "replace")
             print(result, end="")
             workbench.check_returncode()
-            if "test result: ok. 1 passed;" not in result:
-                raise RuntimeError("native provider workbench conformance test did not run")
+            if "test result: ok. 2 passed;" not in result:
+                raise RuntimeError("native provider workbench conformance tests did not run")
         listener.setblocking(False)
         try:
             connection, _ = listener.accept()

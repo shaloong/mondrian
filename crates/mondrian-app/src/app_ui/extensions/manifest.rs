@@ -96,6 +96,9 @@ pub(super) enum Step {
     JavaScript {
         javascript: ScriptTransform,
     },
+    Runtime {
+        runtime: RuntimeTransform,
+    },
     Import {
         import: Vec<super::broker::Field>,
     },
@@ -137,6 +140,17 @@ pub(super) struct ScriptTransform {
     pub reads: Vec<super::query::Query>,
     pub fields: Vec<super::broker::Field>,
     pub source: String,
+}
+
+/// Source evaluated by an explicitly pinned, independently approved provider.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RuntimeTransform {
+    pub api: u32,
+    pub reads: Vec<super::query::Query>,
+    pub fields: Vec<super::broker::Field>,
+    pub source: String,
+    pub provider: super::provider::Requirement,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]

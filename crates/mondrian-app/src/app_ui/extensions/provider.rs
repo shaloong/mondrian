@@ -123,7 +123,7 @@ impl Requirement {
                 && !self.id.starts_with("mondrian.")
                 && self.id != guest
                 && self.minimum > 0,
-            "invalid window provider"
+            "invalid runtime provider"
         );
         super::artifact::publisher_key(&self.publisher)?;
         Ok(())
@@ -175,6 +175,10 @@ pub(super) struct Publication {
 }
 
 impl Publication {
+    fn is_published(snapshot: &Snapshot) -> bool {
+        snapshot.publication_path.is_some() && matches!(snapshot.source, storage::Source::File(_))
+    }
+
     pub(super) fn from_snapshot(snapshot: &Snapshot) -> Option<Self> {
         let storage::Source::File(_) = snapshot.source else {
             return None;
@@ -213,7 +217,7 @@ impl WebProvider {
 }
 
 /// An owned, exact publication and provider target, resolved by the
-/// workbench. Each mounted guest window starts its own private instance.
+/// workbench. Each guest invocation or mounted window has a private instance.
 /// No worker path or authority can be selected by incoming IPC.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct NativeBinding {
@@ -222,8 +226,14 @@ pub(super) struct NativeBinding {
     revision: u32,
     publisher: String,
     guest: String,
-    window: String,
+    endpoint: Endpoint,
     worker: Worker,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Endpoint {
+    Window(String),
+    Command(String),
 }
 
 impl NativeBinding {
@@ -243,16 +253,16 @@ impl NativeBinding {
         snapshot.source = source;
         snapshot.publication_path = Some(self.publication.path.clone());
         let guest = snapshot.active_package(&self.guest).context("runtime guest not active")?;
-        let window = guest
-            .package
-            .windows
-            .iter()
-            .find(|w| w.id == self.window)
-            .context("runtime window missing")?;
-        ensure!(
-            snapshot.native_binding(&guest.package, window).as_ref() == Some(self),
-            "runtime binding changed"
-        );
+        let current = match &self.endpoint {
+            Endpoint::Window(id) => guest
+                .package
+                .windows
+                .iter()
+                .find(|w| &w.id == id)
+                .and_then(|window| snapshot.native_binding(&guest.package, window)),
+            Endpoint::Command(id) => snapshot.command_binding(&format!("{}#{id}", self.guest)),
+        };
+        ensure!(current.as_ref() == Some(self), "runtime binding changed");
         super::runtime_images::materialize(
             &self.publication.path,
             source,
@@ -277,7 +287,8 @@ pub(super) struct Binding<'a> {
     pub publisher: Option<&'a str>,
     pub official: bool,
     pub revision: Option<u32>,
-    pub selection_fields: &'a [Readout],
+    pub service: &'a str,
+    pub selection_fields: Vec<Readout>,
     pub actual_publisher: Option<&'a str>,
     pub launch: Blocker,
 }
@@ -292,7 +303,7 @@ pub(super) struct Consumer<'a> {
 impl Snapshot {
     // The same resolution serves review and actual workbench admission.
     fn web_binding<'a>(&'a self, w: &'a Window) -> Option<Binding<'a>> {
-        let selection_fields = w.web.as_ref()?.selection_fields();
+        let selection_fields = w.web.as_ref()?.selection_fields().to_vec();
         let Some(pin) = &w.provider else {
             return Some(Binding {
                 id: OFFICIAL_WEB_ID,
@@ -300,14 +311,22 @@ impl Snapshot {
                 publisher: None,
                 official: true,
                 revision: None,
+                service: "web-ui",
                 selection_fields,
                 actual_publisher: None,
                 launch: self.official_web_launch(),
             });
         };
+        Some(self.pinned_binding(pin, "web-ui", selection_fields))
+    }
+
+    fn pin_status(
+        &self,
+        pin: &Requirement,
+        service: &str,
+    ) -> (Option<&super::manifest::Installed>, Blocker) {
         let target = self.inventory.find(&pin.id);
         let actual_publisher = target.and_then(|t| t.package.publisher());
-        let revision = target.map(|t| t.package.revision);
         let launch = match target {
             None => Blocker::MissingProvider,
             Some(_) if actual_publisher != Some(pin.publisher.as_str()) => {
@@ -315,7 +334,7 @@ impl Snapshot {
             }
             Some(t) if t.package.revision < pin.minimum => Blocker::RevisionTooOld,
             Some(t) => match &t.package.runtime_provider {
-                Some(r) if r.service == "web-ui" => {
+                Some(r) if r.service == service => {
                     if !t.has(Permission::ProvideRuntime) {
                         Blocker::PermissionRequired
                     } else if !t.enabled {
@@ -327,16 +346,69 @@ impl Snapshot {
                 _ => Blocker::WrongService,
             },
         };
-        Some(Binding {
+        (target, launch)
+    }
+
+    fn pinned_binding<'a>(
+        &'a self,
+        pin: &'a Requirement,
+        service: &'static str,
+        selection_fields: Vec<Readout>,
+    ) -> Binding<'a> {
+        let (target, launch) = self.pin_status(pin, service);
+        let actual_publisher = target.and_then(|t| t.package.publisher());
+        let revision = target.map(|t| t.package.revision);
+        Binding {
             id: &pin.id,
             minimum: Some(pin.minimum),
             publisher: Some(&pin.publisher),
             official: false,
             revision,
+            service,
             selection_fields,
             actual_publisher,
             launch,
-        })
+        }
+    }
+
+    fn compute_binding<'a>(
+        &'a self,
+        runtime: &'a super::manifest::RuntimeTransform,
+    ) -> Binding<'a> {
+        self.pinned_binding(
+            &runtime.provider,
+            mondrian_extension_runtime::provider_compute::SERVICE,
+            runtime.reads.iter().copied().map(Readout::Value).collect(),
+        )
+    }
+
+    /// A candidate inventory has no live publication yet. Keep the review
+    /// projection and the persisted Inspector choice based on configured grants.
+    pub(super) fn command_configured(&self, key: &str) -> bool {
+        self.plans.contains_key(key)
+            && self.plans.runtime(key).is_none_or(|runtime| {
+                self.pin_status(
+                    &runtime.provider,
+                    mondrian_extension_runtime::provider_compute::SERVICE,
+                )
+                .1 == Blocker::ReadyToLaunch
+            })
+    }
+
+    pub(super) fn command_available(&self, key: &str) -> bool {
+        self.command_configured(key)
+            && (self.plans.runtime(key).is_none() || Publication::is_published(self))
+    }
+
+    pub(super) fn command_binding(&self, key: &str) -> Option<NativeBinding> {
+        let (guest, command) = key.split_once('#')?;
+        self.active_package(guest)?;
+        let runtime = self.plans.runtime(key)?;
+        self.pin_instance(
+            guest,
+            Endpoint::Command(command.to_owned()),
+            self.compute_binding(runtime),
+        )
     }
 
     pub(super) fn official_web_launch(&self) -> Blocker {
@@ -382,20 +454,28 @@ impl Snapshot {
     }
 
     pub(super) fn native_binding(&self, p: &Package, w: &Window) -> Option<NativeBinding> {
-        let pin = w.provider.as_ref()?;
-        let binding = self.web_binding(w)?;
-        if !self.window_available(w) {
+        w.provider.as_ref()?;
+        self.pin_instance(&p.id, Endpoint::Window(w.id.clone()), self.web_binding(w)?)
+    }
+
+    fn pin_instance(
+        &self,
+        guest: &str,
+        endpoint: Endpoint,
+        binding: Binding<'_>,
+    ) -> Option<NativeBinding> {
+        if binding.launch != Blocker::ReadyToLaunch {
             return None;
         }
-        let target = self.inventory.find(&pin.id)?;
+        let target = self.inventory.find(binding.id)?;
         let worker = target.package.runtime_provider.as_ref()?.inspect().worker?;
         Some(NativeBinding {
             publication: Publication::from_snapshot(self)?,
-            provider: pin.id.clone(),
+            provider: binding.id.to_owned(),
             revision: binding.revision?,
             publisher: binding.actual_publisher?.to_owned(),
-            guest: p.id.clone(),
-            window: w.id.clone(),
+            guest: guest.to_owned(),
+            endpoint,
             worker: worker.clone(),
         })
     }
@@ -418,18 +498,41 @@ impl Snapshot {
         self.web_bindings(p, None).collect()
     }
 
+    fn command_bindings<'a>(
+        &'a self,
+        p: &'a Package,
+    ) -> impl Iterator<Item = (&'a str, Binding<'a>)> {
+        p.commands.iter().filter_map(move |command| {
+            let key = format!("{}#{}", p.id, command.id);
+            let runtime = self.plans.runtime(&key)?;
+            Some((command.id.as_str(), self.compute_binding(runtime)))
+        })
+    }
+
+    pub(super) fn command_providers<'a>(
+        &'a self,
+        p: &'a Package,
+    ) -> BTreeMap<&'a str, Binding<'a>> {
+        self.command_bindings(p).collect()
+    }
+
     // This is a review-time query, not an activation dependency or a grant.
     pub(super) fn runtime_consumers<'a>(&'a self, id: &'a str) -> BTreeMap<String, Consumer<'a>> {
         self.inventory
             .packages
             .iter()
             .flat_map(|guest| {
-                self.web_bindings(&guest.package, Some(id)).map(move |(window, binding)| {
-                    (
-                        format!("{}#{window}", guest.package.id),
-                        Consumer { guest_enabled: guest.enabled, binding },
+                self.web_bindings(&guest.package, Some(id))
+                    .chain(
+                        self.command_bindings(&guest.package)
+                            .filter(move |(_, binding)| binding.id == id),
                     )
-                })
+                    .map(move |(entry, binding)| {
+                        (
+                            format!("{}#{entry}", guest.package.id),
+                            Consumer { guest_enabled: guest.enabled, binding },
+                        )
+                    })
             })
             .collect()
     }

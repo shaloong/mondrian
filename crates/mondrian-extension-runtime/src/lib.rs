@@ -13,6 +13,7 @@ use std::{
 
 pub mod batch;
 mod launch;
+pub mod provider_compute;
 pub mod script;
 #[cfg(target_os = "linux")]
 mod seccomp;
@@ -168,13 +169,11 @@ pub fn run(
 
 // Both language adapters project the same checked input lanes. Only the
 // private worker dispatch byte differs.
-fn encode_frame(
+fn validate_batch_input(
     layout: Layout,
     values: &[f32],
     timing: &[batch::Timing],
-    code: &[u8],
-    script: bool,
-) -> Result<Vec<u8>, Failure> {
+) -> Result<u8, Failure> {
     let rows = values
         .len()
         .checked_div(layout.width())
@@ -186,8 +185,21 @@ fn encode_frame(
         || !layout.valid(values, false)
         || timing.len() != time_rows
         || timing.iter().any(|t| t.mask() != time_mask)
-        || (script && !matches!(layout, Layout::BatchV1 { .. }))
     {
+        return Err(Failure::InvalidInput);
+    }
+    Ok(rows)
+}
+
+fn encode_frame(
+    layout: Layout,
+    values: &[f32],
+    timing: &[batch::Timing],
+    code: &[u8],
+    script: bool,
+) -> Result<Vec<u8>, Failure> {
+    let rows = validate_batch_input(layout, values, timing)?;
+    if script && !matches!(layout, Layout::BatchV1 { .. }) {
         return Err(Failure::InvalidInput);
     }
     let mut frame = Vec::with_capacity(
@@ -272,8 +284,22 @@ fn exchange(
     cancel: &AtomicBool,
     launch_deadline: Instant,
 ) -> Result<Vec<u8>, Failure> {
-    let reply = exchange_bounded(child, frame, expected, cancel, launch_deadline)?;
+    let reply = exchange_bounded(
+        child,
+        frame,
+        expected,
+        cancel,
+        launch_deadline,
+        Greeting::Interpreter,
+        || true,
+    )?;
     (reply.len() == expected).then_some(reply).ok_or(Failure::BadReply)
+}
+
+#[derive(Clone, Copy)]
+enum Greeting<'a> {
+    Interpreter,
+    Provider(&'a str),
 }
 
 fn exchange_bounded(
@@ -282,6 +308,8 @@ fn exchange_bounded(
     maximum: usize,
     cancel: &AtomicBool,
     launch_deadline: Instant,
+    greeting: Greeting<'_>,
+    authorize: impl Fn() -> bool + Sync,
 ) -> Result<Vec<u8>, Failure> {
     let launch::Worker { mut process, mut input, mut output } = child;
     // The interpreter consumes a complete frame before replying. Close its
@@ -290,22 +318,30 @@ fn exchange_bounded(
     let job = OnceLock::new();
     let output = thread::scope(|scope| {
         let job = &job;
+        let authorize = &authorize;
         let send = thread::Builder::new().name("extension-input".into()).spawn_scoped(
             scope,
             move || -> Result<_, Failure> {
-                // Only the trusted interpreter emits this marker, after its
-                // process policy is in force. Withhold all inputs until then.
-                let mut ready = [0; MAGIC.len()];
-                output.read_exact(&mut ready)?;
-                if &ready != MAGIC {
-                    return Err(Failure::Io(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "unexpected extension worker protocol",
-                    )));
+                // The interpreter and public service have separate greetings.
+                // No input crosses either boundary until it is verified.
+                match greeting {
+                    Greeting::Interpreter => {
+                        let mut ready = [0; MAGIC.len()];
+                        output.read_exact(&mut ready)?;
+                        if &ready != MAGIC {
+                            return Err(Failure::Io(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "unexpected extension worker protocol",
+                            )));
+                        }
+                    }
+                    Greeting::Provider(service) => {
+                        launch::read_provider_ready(&mut output, service)?
+                    }
                 }
                 let now = Instant::now();
                 check_deadline(launch_deadline, None, now)?;
-                if cancel.load(Ordering::Acquire) {
+                if cancel.load(Ordering::Acquire) || !authorize() {
                     return Err(Failure::Cancelled);
                 }
                 job.set(now + WORKER_TIMEOUT).expect("single input writer");
@@ -317,16 +353,25 @@ fn exchange_bounded(
             },
         );
         let wait = || -> Result<(), Failure> {
+            let mut check_authority_at = Instant::now();
             loop {
                 if cancel.load(Ordering::Acquire) {
                     return Err(Failure::Cancelled);
                 }
                 let now = Instant::now();
+                if now >= check_authority_at {
+                    if !authorize() {
+                        return Err(Failure::Cancelled);
+                    }
+                    check_authority_at = now + Duration::from_millis(100);
+                }
                 check_deadline(launch_deadline, job.get().copied(), now)?;
                 if let Some(status) = process.status(false)? {
                     return if status.success() {
                         Ok(())
-                    } else if status.code() == Some(i32::from(EXIT_REJECTED)) {
+                    } else if matches!(greeting, Greeting::Interpreter)
+                        && status.code() == Some(i32::from(EXIT_REJECTED))
+                    {
                         if job.get().is_none() {
                             return Err(Failure::Io(io::Error::new(
                                 io::ErrorKind::InvalidData,
@@ -334,7 +379,9 @@ fn exchange_bounded(
                             )));
                         }
                         Err(Failure::Rejected)
-                    } else if status.code() == Some(i32::from(EXIT_UNAVAILABLE)) {
+                    } else if matches!(greeting, Greeting::Interpreter)
+                        && status.code() == Some(i32::from(EXIT_UNAVAILABLE))
+                    {
                         Err(Failure::Io(io::Error::new(
                             io::ErrorKind::Unsupported,
                             "could not enforce extension worker policy",

@@ -10,7 +10,7 @@ use super::{broker, Action, AppState, AppUiLocale, Preview, ReviewSurface, Uuid}
 use crate::app::ui_actions::app_shell_close_modal_action;
 use anyhow::{ensure, Context, Result};
 use mondrian_extension_runtime::{
-    run,
+    provider_compute, run,
     script::{self, Reply},
     Failure,
 };
@@ -90,6 +90,17 @@ impl Task {
         }
     }
 
+    fn compute_fault(&self, code: Code) -> anyhow::Error {
+        // An external script and its independent runtime have separate
+        // identities. Failure retires this invocation; it cannot suspend
+        // either package globally on the basis of a guest-controlled input.
+        if let Some(Program::Provider(runtime)) = &self.program {
+            anyhow::anyhow!("runtime {} failed: {code:?}", runtime.provider.id)
+        } else {
+            self.request.fault(self.id, code)
+        }
+    }
+
     fn compute(&self, state: &AppState, stop: Arc<AtomicBool>) -> Result<(Stage, Receipt)> {
         let program = self.program.clone().context("missing transform")?;
         let input = self.request.components()?;
@@ -99,14 +110,18 @@ impl Task {
         } else {
             None
         };
+        let binding = if matches!(&program, Program::Provider(_)) {
+            Some(self.request.provider_binding(state, self.dialog)?)
+        } else {
+            None
+        };
         let receipt = self.request.admit_service(state, self.dialog, Permission::Compute)?;
         let handle =
             thread::Builder::new().name("extension-transform".into()).spawn(move || {
                 let _permit = permit;
-                let worker = crate::app::extension_worker_path()?;
                 match program {
                     Program::Wasm(module) => run(
-                        &worker,
+                        &crate::app::extension_worker_path()?,
                         &module,
                         input.layout,
                         &input.values,
@@ -115,6 +130,7 @@ impl Task {
                     )
                     .map(|values| Reply::Completed { values, output: String::new() }),
                     Program::JavaScript(source) => {
+                        let worker = crate::app::extension_worker_path()?;
                         let (path, authority) = publication.ok_or(Failure::InvalidInput)?;
                         if stop.load(Ordering::Acquire) {
                             return Err(Failure::Cancelled);
@@ -129,6 +145,27 @@ impl Task {
                             &input.values,
                             &input.timing,
                             &stop,
+                        );
+                        let retire = lease.close().map_err(std::io::Error::other);
+                        result.and_then(|reply| {
+                            retire?;
+                            Ok(reply)
+                        })
+                    }
+                    Program::Provider(runtime) => {
+                        let binding = binding.ok_or(Failure::InvalidInput)?;
+                        if stop.load(Ordering::Acquire) {
+                            return Err(Failure::Cancelled);
+                        }
+                        let lease = binding.materialize().map_err(std::io::Error::other)?;
+                        let result = provider_compute::run(
+                            || lease.spawn().map_err(std::io::Error::other),
+                            provider_compute::Program::Script(&runtime.source),
+                            input.layout,
+                            &input.values,
+                            &input.timing,
+                            &stop,
+                            || binding.authorize().is_ok(),
                         );
                         let retire = lease.close().map_err(std::io::Error::other);
                         result.and_then(|reply| {
@@ -270,7 +307,7 @@ impl Job {
                     .join()
                     .map_err(|_| anyhow::anyhow!("extension thread stopped"))?
                     .map_err(|error| match Code::classify(&error) {
-                        Some(code) => task.request.fault(task.id, code),
+                        Some(code) => task.compute_fault(code),
                         None => anyhow::anyhow!("extension worker: {error:?}"),
                     })?;
                 let values = match reply {
@@ -284,7 +321,7 @@ impl Job {
                 };
                 task.request
                     .decode_components(values)
-                    .map_err(|_| task.request.fault(task.id, Code::InvalidReply))?
+                    .map_err(|_| task.compute_fault(Code::InvalidReply))?
             }
         };
         // The mediated stage produced a validated result. User approval

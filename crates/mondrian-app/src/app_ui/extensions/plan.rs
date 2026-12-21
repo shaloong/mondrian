@@ -35,7 +35,7 @@ impl Step {
             Self::Save { .. } | Self::ShotList { .. } => &[P::Selection, P::Save],
             Self::Import { .. } => &[P::Metadata, P::Edit],
             Self::Paste { .. } => &[P::Paste, P::Edit],
-            Self::JavaScript { .. } => &[P::Compute, P::Selection, P::Edit],
+            Self::JavaScript { .. } | Self::Runtime { .. } => &[P::Compute, P::Selection, P::Edit],
             Self::Wasm { wasm } => match wasm.input {
                 Input::Selection => &[P::Compute, P::Selection, P::Edit],
                 Input::Metadata => &[P::Compute, P::Metadata, P::Edit],
@@ -77,6 +77,7 @@ fn output_fields<T: PartialEq + Clone>(fields: &[T]) -> Result<Vec<T>> {
 pub(super) enum Program {
     Wasm(std::sync::Arc<[u8]>),
     JavaScript(std::sync::Arc<str>),
+    Provider(std::sync::Arc<super::manifest::RuntimeTransform>),
 }
 
 #[derive(Default)]
@@ -259,6 +260,18 @@ impl Plan {
                     self.abi = super::manifest::Abi::BatchV1 { reads: javascript.reads.clone() };
                     self.program = Some(Program::JavaScript(javascript.source.as_str().into()));
                 }
+                Step::Runtime { runtime } => {
+                    ensure!(
+                        runtime.api == 1
+                            && mondrian_extension_runtime::script::valid_source(&runtime.source),
+                        "expected bounded provider API v1 source"
+                    );
+                    runtime.provider.validate(&package.id)?;
+                    check_reads(&runtime.reads)?;
+                    self.external(&runtime.fields, Write::Compute)?;
+                    self.abi = super::manifest::Abi::BatchV1 { reads: runtime.reads.clone() };
+                    self.program = Some(Program::Provider(std::sync::Arc::new(runtime.clone())));
+                }
                 Step::Title { title_text: super::manifest::TitleEdit::Replace } => {
                     ensure!(!self.title, "repeated title input");
                     self.title = true
@@ -405,6 +418,7 @@ impl Plan {
 
 pub(super) fn available(snapshot: &Snapshot, key: &str, state: &AppState) -> bool {
     snapshot.applies_to(state)
+        && snapshot.command_available(key)
         && snapshot
             .plans
             .get(key)

@@ -627,13 +627,16 @@ impl Manager {
                     ));
                 }
             }
-            for (window, binding) in snapshot.window_providers(&item.package) {
+            let windows = snapshot.window_providers(&item.package);
+            let commands = snapshot.command_providers(&item.package);
+            for (entry, binding) in windows.into_iter().chain(commands) {
                 let target = binding.minimum.map_or_else(
                     || binding.id.to_owned(),
                     |v| format!("{} ≥ v{v}", binding.id),
                 );
                 lines.push(format!(
-                    "#{window} · {target} · {}{}",
+                    "#{entry} · {target} · {} · {}{}",
+                    binding.service,
                     text(binding.launch.label()),
                     fields(&binding)
                 ));

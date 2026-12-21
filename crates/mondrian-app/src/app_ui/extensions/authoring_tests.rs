@@ -1911,3 +1911,253 @@ fn macro_recording_includes_only_the_completed_native_parameter_gesture() {
     assert!(!path.exists());
     ACTIVE.with(|slot| slot.take());
 }
+
+fn compute_provider_manifest(publisher: &str) -> Value {
+    let commands = ["match-earliest-scale", "invalid", "reject", "stall"].map(|source| {
+        json!({
+            "id":source,"title":source,"menus":["edit"],"when":"selection","multiple":true,
+            "steps":[{"runtime":{"api":1,"reads":["scale","timeline_start"],"fields":["scale"],
+                "source":source,"provider":{"id":"studio.compute-provider","minimum":1,"publisher":publisher}}}]
+        })
+    });
+    json!({"id":"studio.compute-guest","api":1,"revision":1,"commands":commands})
+}
+
+#[test]
+fn compute_provider_requires_exact_pin_and_separate_compute_grant() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use ed25519_dalek::{Signer, SigningKey};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let secret = SigningKey::from_bytes(&[8; 32]);
+    let publisher = STANDARD.encode(secret.verifying_key().to_bytes());
+    let mut guest = compute_provider_manifest(&publisher);
+    guest["clip_actions"] = json!(["match-earliest-scale"]);
+    let mut wrong = guest["commands"][0].clone();
+    wrong["id"] = json!("wrong-publisher");
+    wrong["steps"][0]["runtime"]["provider"]["publisher"] =
+        json!(STANDARD.encode(SigningKey::from_bytes(&[9; 32]).verifying_key().to_bytes()));
+    let mut newer = guest["commands"][0].clone();
+    newer["id"] = json!("newer");
+    newer["steps"][0]["runtime"]["provider"]["minimum"] = json!(3);
+    let commands = guest["commands"].as_array_mut().unwrap();
+    commands.extend([wrong,newer,json!({"id":"composed","title":"Composed","multiple":true,"steps":[{"command":"match-earliest-scale"}]})]);
+    for grant in 0..COMPUTE_GRANTS.len() {
+        let mut grants = COMPUTE_GRANTS.to_vec();
+        grants.remove(grant);
+        assert!(install(&path, &guest.to_string(), &grants).is_err());
+    }
+    install(&path, &guest.to_string(), COMPUTE_GRANTS).unwrap();
+    let entry = "studio.compute-guest#match-earliest-scale";
+    let status = || {
+        let s = snapshot(&path);
+        let guest = s.inventory.find("studio.compute-guest").unwrap();
+        let bindings = s.command_providers(&guest.package);
+        (
+            s.command_available(entry),
+            bindings["match-earliest-scale"].launch,
+        )
+    };
+    use crate::app_ui::extensions::provider::Blocker;
+    assert_eq!(status(), (false, Blocker::MissingProvider));
+    let package = |service: &str, revision: u32, secret: &SigningKey| {
+        let manifest=json!({"id":"studio.compute-provider","api":1,"revision":revision,
+            "runtime_provider":{"service":service,"protocols":[1],"workers":[{"os":std::env::consts::OS,
+                "arch":std::env::consts::ARCH,"blake3":"0".repeat(64)}]}}).to_string();
+        json!({"publisher":STANDARD.encode(secret.verifying_key().to_bytes()),"manifest":manifest,
+            "ed25519":STANDARD.encode(secret.sign(&[b"mondrian.extension.v1\0".as_slice(),manifest.as_bytes()].concat()).to_bytes())})
+    };
+    install(
+        &path,
+        &package("web-ui", 1, &secret).to_string(),
+        &[
+            "--allow-provide-runtime",
+            &format!("--publisher={publisher}"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(status(), (false, Blocker::WrongService));
+    install(
+        &path,
+        &package("batch-transform", 2, &secret).to_string(),
+        &[
+            "--allow-provide-runtime",
+            &format!("--publisher={publisher}"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(status(), (true, Blocker::ReadyToLaunch));
+    cli::manage(
+        &path,
+        &["clip-actions".into(), "studio.compute-guest".into()],
+    )
+    .unwrap();
+    assert_eq!(
+        snapshot(&path).inventory.clip_actions.as_deref(),
+        Some("studio.compute-guest")
+    );
+    let s = snapshot(&path);
+    let consumer = s.inventory.find("studio.compute-guest").unwrap();
+    let bindings = s.command_providers(&consumer.package);
+    assert_eq!(
+        bindings["wrong-publisher"].launch,
+        Blocker::PublisherMismatch
+    );
+    assert_eq!(bindings["newer"].launch, Blocker::RevisionTooOld);
+    assert_eq!(bindings["composed"].launch, Blocker::ReadyToLaunch);
+    assert_eq!(s.runtime_consumers("studio.compute-provider").len(), 7);
+    cli::manage(
+        &path,
+        &[
+            "revoke".into(),
+            "studio.compute-provider".into(),
+            "provide-runtime".into(),
+        ],
+    )
+    .unwrap();
+    assert_eq!(status(), (false, Blocker::PermissionRequired));
+    assert!(snapshot(&path).inventory.clip_actions.is_none());
+}
+
+#[test]
+#[ignore = "requires the independently compiled and signed batch-transform provider"]
+fn native_compute_provider_to_workbench() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::time::{Duration, Instant};
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let secret = SigningKey::from_bytes(&[8; 32]);
+    let publisher = STANDARD.encode(secret.verifying_key().to_bytes());
+    let image = std::path::PathBuf::from(std::env::var_os("MONDRIAN_NATIVE_COMPUTE").unwrap());
+    let digest = blake3::hash(&std::fs::read(&image).unwrap()).to_string();
+    let provider_id = "studio.compute-provider";
+    let manifest=json!({"id":provider_id,"api":1,"revision":1,
+        "runtime_provider":{"service":"batch-transform","protocols":[1],"workers":[{"os":std::env::consts::OS,
+            "arch":std::env::consts::ARCH,"blake3":digest}]}}).to_string();
+    let signed = json!({"publisher":publisher,"manifest":manifest,
+        "ed25519":STANDARD.encode(secret.sign(&[b"mondrian.extension.v1\0".as_slice(),manifest.as_bytes()].concat()).to_bytes())});
+    install(
+        &path,
+        &signed.to_string(),
+        &[
+            "--allow-provide-runtime",
+            &format!("--publisher={publisher}"),
+        ],
+    )
+    .unwrap();
+    cli::manage(
+        &path,
+        &[
+            "stage-worker".into(),
+            provider_id.into(),
+            image.into_os_string(),
+        ],
+    )
+    .unwrap();
+    install(
+        &path,
+        &compute_provider_manifest(&publisher).to_string(),
+        COMPUTE_GRANTS,
+    )
+    .unwrap();
+
+    let (mut state, targets) = two_clips();
+    state.selection.selected_clips.reverse();
+    let mut ui = ScriptUi::new(state, dir.path(), &path);
+    let read = |state: &AppState| {
+        targets.map(|target| {
+            state
+                .active_sequence()
+                .unwrap()
+                .find_clip(target.clip_id)
+                .unwrap()
+                .transform
+                .get_scale(mondrian_core::TimelineTime::ZERO)
+        })
+    };
+    let initial = read(&ui.host.app_state());
+    assert_ne!(initial[0], initial[1]);
+    let invoke = |state: &AppState, command: &str| {
+        current()
+            .unwrap()
+            .action(state, format!("studio.compute-guest#{command}"), None)
+    };
+    let start = invoke(&ui.host.app_state(), "match-earliest-scale");
+    ui.run(start, &NoopPlatformService);
+    ui.wait();
+    assert_eq!(read(&ui.host.app_state()), initial);
+    let review = ui.host.root().extension_preview_action().expect("host preview");
+    ui.run(review, &NoopPlatformService);
+    assert_eq!(read(&ui.host.app_state()), [initial[0]; 2]);
+    ui.run(Action::Undo, &NoopPlatformService);
+    assert_eq!(read(&ui.host.app_state()), initial);
+    let state = ui.host.app_state();
+    let instances = dir.path().join("runtime-instances");
+    let retired = || std::fs::read_dir(&instances).unwrap().next().is_none();
+    let begin = |name| {
+        let Some(Request::Compute(task)) =
+            resolve(&invoke(&state, name), &state, AppUiLocale::EnUs, None).unwrap()
+        else {
+            panic!("provider unavailable");
+        };
+        task.start(&state, &NoopPlatformService, AppUiLocale::EnUs).unwrap().unwrap().0
+    };
+    let wait = |job: &super::super::compute::Job| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !job.poll(&state) {
+            assert!(Instant::now() < deadline, "provider did not retire");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    for command in ["invalid", "reject"] {
+        let mut job = begin(command);
+        wait(&job);
+        let Err(error) = job.advance(&state, AppUiLocale::EnUs) else {
+            panic!("invalid provider reply was accepted");
+        };
+        let text = error.to_string();
+        assert!(
+            if command == "reject" {
+                text.contains("fixture rejection")
+            } else {
+                text.contains("InvalidReply")
+            },
+            "{text}"
+        );
+        assert!(retired());
+        assert!(current().unwrap().faults.is_empty());
+    }
+    let mut job = begin("stall");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while retired() {
+        assert!(Instant::now() < deadline, "provider instance did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // No monitor wake or UI state change is delivered to this job. A saved
+    // provider revoke/regrant must retire the private image independently.
+    cli::manage(
+        &path,
+        &[
+            "revoke".into(),
+            provider_id.into(),
+            "provide-runtime".into(),
+        ],
+    )
+    .unwrap();
+    cli::manage(
+        &path,
+        &[
+            "enable".into(),
+            provider_id.into(),
+            "--allow-provide-runtime".into(),
+        ],
+    )
+    .unwrap();
+    wait(&job);
+    assert!(job.advance(&state, AppUiLocale::EnUs).is_err());
+    assert!(retired());
+    assert_eq!(read(&state), initial);
+    ACTIVE.with(|slot| slot.take());
+}

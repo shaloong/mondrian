@@ -19,7 +19,7 @@ impl Snapshot {
         let (owner, local) = key.split_once('#')?;
         let item = self.inventory.find(owner)?;
         if commands(&item.package).any(|c| c.id == local) {
-            return Some(item.enabled && self.plans.contains_key(key));
+            return Some(item.enabled && self.command_available(key));
         }
         windows(&item.package)
             .find(|w| w.id == local)
@@ -45,7 +45,7 @@ pub(in crate::app_ui) fn entries() -> Vec<(String, String)> {
         let p = &item.package;
         for command in commands(p) {
             let key = format!("{}#{}", p.id, command.id);
-            if snapshot.plans.contains_key(&key) {
+            if snapshot.command_available(&key) {
                 rows.push((key, command.title.clone()));
             }
         }

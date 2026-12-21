@@ -31,7 +31,7 @@ impl Snapshot {
         package
             .clip_actions
             .iter()
-            .any(|id| self.plans.contains_key(&format!("{}#{id}", package.id)))
+            .any(|id| self.command_configured(&format!("{}#{id}", package.id)))
     }
 
     pub(super) fn active_package(&self, id: &str) -> Option<&Installed> {

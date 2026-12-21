@@ -375,6 +375,7 @@ fn authorized<'a>(snapshot: &'a Snapshot, call: &Invocation) -> Result<&'a super
     let (owner, _) = call.key.split_once('#').context("unknown extension")?;
     let item = snapshot.active_package(owner).context("inactive extension")?;
     let plan = snapshot.plans.resolve(&call.key)?.context("unknown command")?;
+    ensure!(snapshot.command_available(&call.key), "runtime unavailable");
     let writes = &plan.writes;
     ensure!(
         item.has(Permission::Edit) && (plan.title || !writes.is_empty()),
@@ -714,6 +715,19 @@ impl Request {
             snapshot.publication_path.clone().context("missing script inventory")?,
             snapshot.source,
         ))
+    }
+
+    pub(super) fn provider_binding(
+        &self,
+        state: &AppState,
+        dialog: Option<uuid::Uuid>,
+    ) -> Result<super::provider::NativeBinding> {
+        let checked = self.call.check(state, dialog)?;
+        checked.plan()?;
+        checked
+            .snapshot
+            .command_binding(&self.call.invocation.key)
+            .context("runtime unavailable")
     }
 
     pub(super) fn read_source(&self) -> Option<ReadSource<'_>> {

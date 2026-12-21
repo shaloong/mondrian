@@ -181,8 +181,8 @@ impl Manager {
         }
         for c in &item.package.commands {
             let key = format!("{id}#{}", c.id);
-            let available = review.next.plans.contains_key(&key);
-            if available != effective.plans.contains_key(&key) {
+            let available = review.next.command_configured(&key);
+            if available != effective.command_configured(&key) {
                 items.push(label(format!(
                     "{} · {key}",
                     text(if available {

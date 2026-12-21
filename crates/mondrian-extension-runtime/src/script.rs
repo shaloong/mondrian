@@ -1,7 +1,8 @@
 //! A language adapter to the existing selection batch. Only the worker owns
 //! the interpreter. The caller supplies the already-authorized isolated process.
 use super::{
-    batch, encode_frame, exchange_bounded, Failure, Layout, Process, Worker, STARTUP_TIMEOUT,
+    batch, encode_frame, exchange_bounded, Failure, Greeting, Layout, Process, Worker,
+    STARTUP_TIMEOUT,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -13,7 +14,7 @@ pub const MAX_SOURCE: usize = 64 * 1024;
 pub const MAX_TEXT: usize = 4 * 1024;
 pub const MODE: u8 = 2;
 // JSON escapes can expand arbitrary text, and batch values have a fixed maximum.
-const MAX_REPLY: usize = 6 * (2 * MAX_TEXT) + 16 * batch::MAX_ROWS * batch::WIDTH + 512;
+pub(super) const MAX_REPLY: usize = 6 * (2 * MAX_TEXT) + 16 * batch::MAX_ROWS * batch::WIDTH + 512;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
@@ -45,11 +46,29 @@ pub fn run<P: Process>(
         return Err(Failure::Cancelled);
     }
     let deadline = Instant::now() + STARTUP_TIMEOUT;
-    let reply = exchange_bounded(launch()?, frame, MAX_REPLY, cancel, deadline)?;
-    let reply: Reply = serde_json::from_slice(&reply).map_err(|_| Failure::BadReply)?;
+    let reply = exchange_bounded(
+        launch()?,
+        frame,
+        MAX_REPLY,
+        cancel,
+        deadline,
+        Greeting::Interpreter,
+        || true,
+    )?;
+    validate_reply(&reply, layout, values.len())
+}
+
+pub(super) fn validate_reply(
+    reply: &[u8],
+    layout: Layout,
+    expected_values: usize,
+) -> Result<Reply, Failure> {
+    let reply: Reply = serde_json::from_slice(reply).map_err(|_| Failure::BadReply)?;
     let valid = match &reply {
         Reply::Completed { values: result, output } => {
-            result.len() == values.len() && layout.valid(result, true) && output.len() <= MAX_TEXT
+            result.len() == expected_values
+                && layout.valid(result, true)
+                && output.len() <= MAX_TEXT
         }
         Reply::Rejected { diagnostic, output } => {
             !diagnostic.is_empty() && diagnostic.len() <= MAX_TEXT && output.len() <= MAX_TEXT
