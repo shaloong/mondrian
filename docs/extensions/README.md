@@ -317,6 +317,7 @@ mondrian --extension remove studio.language-fr
 - 聚焦 `panel.` 后接 `assets`、`viewer`、`timeline`、`inspector`、`effects`、`node_graph`、`export`。
 - 导航 `transport.` 后接 `shuttle_stop`、`shuttle_reverse`、`shuttle_forward`、`go_to_start`、`go_to_end`、`step_back`、`step_forward`。也可使用非零帧偏移或 `edit.select_all`、`edit.deselect_all`、`viewer.cycle_zoom`。
 - 授权编辑后可使用 `timeline.split_at_playhead`、`timeline.mark_in`、`timeline.mark_out`、`edit.duplicate`、`edit.delete_selection`、`edit.ripple_delete_selection`、`timeline.create_basic_title`。
+- [媒体导入](examples/media-ingest.json)使用 `file.import_media`，需编辑授权，作为最终操作打开宿主原生文件选择器。选择由用户作出，路径不进入扩展，文件按现有素材导入任务处理。
 - 同一编辑授权还支持 `timeline.link_selection` / `timeline.unlink_selection`、`timeline.enable_selection` / `timeline.disable_selection`、`timeline.trim_in_to_playhead` / `timeline.trim_out_to_playhead`、`timeline.roll_cut_to_playhead`、`timeline.clear_in_out`、`timeline.lift_range`、`timeline.extract_range`。入口使用和原生命令相同的可用性、锁轨约束及历史记录。
 
 带类型参数的终止步骤使用 `{"action":{"type":"…"}}`，需要编辑权限。可先附加工作区或面板聚焦，

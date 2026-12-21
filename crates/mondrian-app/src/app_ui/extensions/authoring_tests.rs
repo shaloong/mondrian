@@ -1574,6 +1574,138 @@ fn javascript_error_retires_private_instance_without_editing_or_suspending_packa
     ACTIVE.with(|slot| slot.take());
 }
 
+#[test]
+fn public_media_import_uses_the_native_picker_and_existing_asset_job() {
+    use mondrian_assets::AssetLibrary;
+    use mondrian_core::types::AssetSource;
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::{Duration, Instant};
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("inventory");
+    let example = include_str!("../../../../../docs/extensions/examples/media-ingest.json");
+    // The command can compose workspace/focus prefixes but cannot schedule a
+    // second operation after opening the host picker.
+    let mut invalid: Value = serde_json::from_str(example).unwrap();
+    invalid["commands"][0]["steps"] = json!(["file.import_media", "panel.assets"]);
+    assert!(install(&path, &invalid.to_string(), &["--allow-edit"]).is_err());
+    install(&path, example, &[]).unwrap();
+    activate(snapshot(&path));
+    let (mut state, _) = two_clips();
+    state.test_set_asset_library(Some(
+        AssetLibrary::open(temp.path().join("library")).unwrap(),
+    ));
+    let key = "studio.media-ingest#import";
+    let action = |state: &AppState| current().unwrap().action(state, key.into(), None);
+    assert!(resolve(&action(&state), &state, AppUiLocale::EnUs, None).is_err());
+    cli::manage(
+        &path,
+        &["grant".into(), "studio.media-ingest".into(), "edit".into()],
+    )
+    .unwrap();
+    activate(snapshot(&path));
+    assert!(!available(&current().unwrap(), key, &AppState::new()));
+    let Some(Request::Run(run)) =
+        resolve(&action(&state), &state, AppUiLocale::EnUs, None).unwrap()
+    else {
+        panic!("media picker operation missing");
+    };
+    assert_eq!(
+        run.actions.last(),
+        Some(&crate::app::ui_actions::app_shell_import_media_dialog_action())
+    );
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/small/h264-bframes.mp4")
+        .canonicalize()
+        .unwrap();
+    let picker = MediaImportPicker {
+        path: fixture.clone(),
+        select: std::sync::atomic::AtomicBool::new(false),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let mut ui = ScriptUi::new(state, temp.path(), &path);
+    let invoke = action(&ui.host.app_state());
+    ui.run(invoke, &picker);
+    assert_eq!(picker.calls.load(Relaxed), 1);
+    assert_eq!(ui.host.app_state().pending_media_import_batches(), 0);
+    assert!(ui.host.app_state().asset_library().unwrap().list_assets().unwrap().is_empty());
+    picker.select.store(true, Relaxed);
+    let invoke = action(&ui.host.app_state());
+    ui.run(invoke, &picker);
+    assert_eq!(picker.calls.load(Relaxed), 2);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while ui.host.app_state().pending_media_import_batches() != 0 {
+        assert!(Instant::now() < deadline, "media import did not settle");
+        ui.host.poll_background_tasks(ui.bounds);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let assets = ui.host.app_state().asset_library().unwrap().list_assets().unwrap();
+    assert_eq!(assets.len(), 1);
+    let AssetSource::File(imported) = &assets[0].source else {
+        panic!("media asset was not file-backed");
+    };
+    assert_eq!(imported.canonicalize().unwrap(), fixture);
+    assert!(assets[0].folder_id.is_none());
+    let old = action(&ui.host.app_state());
+    cli::manage(
+        &path,
+        &["revoke".into(), "studio.media-ingest".into(), "edit".into()],
+    )
+    .unwrap();
+    activate(snapshot(&path));
+    assert!(resolve(&old, &ui.host.app_state(), AppUiLocale::EnUs, None).is_err());
+    ui.run(old, &picker);
+    assert_eq!(picker.calls.load(Relaxed), 2);
+    ACTIVE.with(|slot| slot.take());
+}
+
+struct MediaImportPicker {
+    path: std::path::PathBuf,
+    select: std::sync::atomic::AtomicBool,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl mondrian_platform::PlatformService for MediaImportPicker {
+    fn clipboard_copy(&self, _: &str) -> Result<(), mondrian_platform::ClipboardError> {
+        Err(mondrian_platform::ClipboardError::Unavailable)
+    }
+    fn clipboard_paste(&self) -> Result<Option<String>, mondrian_platform::ClipboardError> {
+        Err(mondrian_platform::ClipboardError::Unavailable)
+    }
+    fn open_file_dialog(
+        &self,
+        _: &str,
+        filters: &[mondrian_platform::FileFilter],
+    ) -> Result<
+        mondrian_platform::FileDialogOutcome<Vec<std::path::PathBuf>>,
+        mondrian_platform::FileDialogError,
+    > {
+        assert!(filters
+            .iter()
+            .any(|filter| filter.extensions.iter().any(|ext| ext.eq_ignore_ascii_case("mp4"))));
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(if self.select.load(std::sync::atomic::Ordering::Relaxed) {
+            mondrian_platform::FileDialogOutcome::Selected(vec![self.path.clone()])
+        } else {
+            mondrian_platform::FileDialogOutcome::Cancelled
+        })
+    }
+    fn save_file_dialog(
+        &self,
+        _: &str,
+        _: &str,
+        _: &[mondrian_platform::FileFilter],
+    ) -> Result<
+        mondrian_platform::FileDialogOutcome<std::path::PathBuf>,
+        mondrian_platform::FileDialogError,
+    > {
+        panic!("import does not open a save dialog")
+    }
+    fn reveal_in_file_manager(&self, _: &Path) -> Result<(), mondrian_platform::FileRevealError> {
+        Err(mondrian_platform::FileRevealError::Unavailable)
+    }
+}
+
 struct ScriptUi {
     host: AppUiHost,
     pending: PendingUiActions,

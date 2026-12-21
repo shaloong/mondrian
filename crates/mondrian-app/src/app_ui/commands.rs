@@ -107,7 +107,8 @@ pub(super) fn extension_policy(id: &str) -> Option<ExtensionPolicy> {
         | "edit.deselect_all"
         | "viewer.cycle_zoom" => Session,
 
-        "timeline.split_at_playhead"
+        "file.import_media"
+        | "timeline.split_at_playhead"
         | "timeline.mark_in"
         | "timeline.mark_out"
         | "edit.duplicate"
