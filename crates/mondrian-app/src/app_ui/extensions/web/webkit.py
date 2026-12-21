@@ -159,7 +159,10 @@ def read_request(_fd, _condition):
         else:
             present(view, "window.refresh(" + json.dumps(command["update"]) + ");")
     else:
-        script = "window.activate(" + json.dumps(command["click"]) + ")"
+        if "guest_input" in command:
+            script = "window.guestInput(" + json.dumps(command["guest_input"]) + ")"
+        else:
+            script = "window.activate(" + json.dumps(command["click"]) + ")"
         view.evaluate_javascript(script, -1, bridge_world, None, None, clicked, None)
     return False
 

@@ -1,6 +1,7 @@
 //! A window owns browser sessions. Dock widgets own only their latest
 //! presentation and input. Rebuilding the widget does not restart the engine.
 mod field;
+mod guest;
 mod markup;
 mod scroll;
 mod search;
@@ -89,6 +90,7 @@ type Ticks = Option<[u16; MAX_FIELDS]>;
 enum Control {
     Submit(usize, Box<Button>),
     Field(usize),
+    Guest(u32),
 }
 
 pub(super) struct Surface {
@@ -105,6 +107,8 @@ pub(super) struct Surface {
     presented: Option<Uuid>,
     controls: Vec<Control>,
     fields: Vec<Field>,
+    guest_controls: HashMap<u32, guest::Control>,
+    guest_events: guest::Queue,
     text_changed: Rc<Cell<bool>>,
     displayed: Ticks,
     retry: Button,
@@ -137,6 +141,8 @@ impl Surface {
             presented: None,
             controls: Vec::new(),
             fields,
+            guest_controls: HashMap::new(),
+            guest_events: Default::default(),
             text_changed,
             displayed: None,
             loading: Label::new(l.text("extension-web-loading")),
@@ -150,70 +156,103 @@ impl Surface {
     // allowing the same bitmap to bind fresh controls on the next poll.
     pub(super) fn refresh_cursor(&mut self, projection: Projection) {
         self.projection = projection;
+        self.guest_controls.clear();
+        self.guest_events.borrow_mut().clear();
         self.presented = None;
         self.press = None;
         self.click = None;
         self.status = Status::Loading;
     }
 
-    fn present(&mut self, frame: &Frame) -> Result<()> {
+    fn present(&mut self, frame: &Frame, preserve_native: bool) -> Result<()> {
         // Rebind pending submissions locally after editing. The DOM and bitmap
         // contain no text and need no refresh.
         if !self.text_changed.replace(false) && self.presented == Some(frame.serial) {
             return Ok(());
         }
         let bounds = self.bounds;
-        let mut controls = Vec::with_capacity(frame.layout.buttons.len());
-        for transport::Placement(index, [l, t, r, b], input) in &frame.layout.buttons {
-            let model = &self.projection.input;
-            let owner = if *input {
-                model
-                    .fields
-                    .get(*index)
-                    .ok_or_else(|| anyhow::anyhow!("unknown field"))?
-                    .command
-            } else {
-                *index
-            };
-            let command = model
-                .commands
-                .get(owner)
-                .ok_or_else(|| anyhow::anyhow!("invalid Web command index"))?;
-            anyhow::ensure!(
-                self.search.as_ref().is_none_or(|search| search.includes(owner)),
-                "browser returned a filtered Web command"
-            );
+        let mut controls = if preserve_native {
+            std::mem::take(&mut self.controls)
+                .into_iter()
+                .filter(|c| !matches!(c, Control::Guest(_)))
+                .collect()
+        } else {
+            Vec::with_capacity(frame.layout.buttons.len() + frame.layout.guest.len())
+        };
+        if !preserve_native {
+            for transport::Placement(index, [l, t, r, b], input) in &frame.layout.buttons {
+                let model = &self.projection.input;
+                let owner = if *input {
+                    model
+                        .fields
+                        .get(*index)
+                        .ok_or_else(|| anyhow::anyhow!("unknown field"))?
+                        .command
+                } else {
+                    *index
+                };
+                let command = model
+                    .commands
+                    .get(owner)
+                    .ok_or_else(|| anyhow::anyhow!("invalid Web command index"))?;
+                anyhow::ensure!(
+                    self.search.as_ref().is_none_or(|search| search.includes(owner)),
+                    "browser returned a filtered Web command"
+                );
+                let rect = Rect::new(
+                    bounds.x + l * bounds.width,
+                    bounds.y + t * bounds.height,
+                    (r - l) * bounds.width,
+                    (b - t) * bounds.height,
+                );
+                if *input {
+                    let field = &mut self.fields[*index];
+                    anyhow::ensure!(
+                        !controls.iter().any(|c| matches!(c,Control::Field(i) if i==index)),
+                        "duplicate field"
+                    );
+                    field.widget_mut().layout(rect);
+                    controls.push(Control::Field(*index));
+                } else {
+                    let available = command.enabled
+                        && model.text_field(owner).is_none_or(|slot| {
+                            let visible = frame
+                                .layout
+                                .buttons
+                                .iter()
+                                .any(|transport::Placement(i, _, input)| *i == slot && *input);
+                            visible
+                                && matches!(&self.fields[slot],
+                        Field::Text(t) if super::broker::valid_title_input(t.text()))
+                        });
+                    let mut control = Button::new(&command.title).enabled(available);
+                    control.on_click = Some(dock::invoke(control.id().0, &command.id));
+                    control.layout(rect);
+                    controls.push(Control::Submit(*index, Box::new(control)));
+                }
+            }
+        }
+        anyhow::ensure!(
+            self.projection.input.script.is_some() || frame.layout.guest.is_empty(),
+            "guest controls require a dynamic panel"
+        );
+        self.guest_controls
+            .retain(|id, _| frame.layout.guest.iter().any(|p| p.id == *id));
+        for p in &frame.layout.guest {
+            let [l, t, r, b] = p.bounds;
             let rect = Rect::new(
                 bounds.x + l * bounds.width,
                 bounds.y + t * bounds.height,
                 (r - l) * bounds.width,
                 (b - t) * bounds.height,
             );
-            if *input {
-                let field = &mut self.fields[*index];
-                anyhow::ensure!(
-                    !controls.iter().any(|c| matches!(c,Control::Field(i) if i==index)),
-                    "duplicate field"
-                );
-                field.widget_mut().layout(rect);
-                controls.push(Control::Field(*index));
-            } else {
-                let available = command.enabled
-                    && model.text_field(owner).is_none_or(|slot| {
-                        let visible = frame
-                            .layout
-                            .buttons
-                            .iter()
-                            .any(|transport::Placement(i, _, input)| *i == slot && *input);
-                        visible
-                            && matches!(&self.fields[slot],
-                        Field::Text(t) if super::broker::valid_title_input(t.text()))
-                    });
-                let mut control = Button::new(&command.title).enabled(available);
-                control.on_click = Some(dock::invoke(control.id().0, &command.id));
-                control.layout(rect);
-                controls.push(Control::Submit(*index, Box::new(control)));
-            }
+            let queued = self.guest_events.borrow().pending(p.id);
+            let control = self
+                .guest_controls
+                .entry(p.id)
+                .or_insert_with(|| guest::Control::new(p, &self.guest_events));
+            control.update(p, queued, &self.guest_events, rect);
+            controls.push(Control::Guest(p.id));
         }
         self.scroll.settle(
             frame.layout.top,
@@ -438,6 +477,7 @@ impl Widget for Surface {
             _ if self.ready() => match self.controls.get(index)? {
                 Control::Submit(_, b) => Some(b.as_ref()),
                 Control::Field(i) => Some(self.fields.get(*i)?.widget()),
+                Control::Guest(id) => Some(self.guest_controls.get(id)?.widget()),
             },
             Status::Failed if index == 0 => Some(&self.retry),
             _ => None,
@@ -454,6 +494,7 @@ impl Widget for Surface {
             _ if ready => match self.controls.get_mut(index)? {
                 Control::Submit(_, b) => Some(b.as_mut()),
                 Control::Field(i) => Some(self.fields.get_mut(*i)?.widget_mut()),
+                Control::Guest(id) => Some(self.guest_controls.get_mut(id)?.widget_mut()),
             },
             Status::Failed if index == 0 => Some(&mut self.retry),
             _ => None,
@@ -466,9 +507,14 @@ impl Widget for Surface {
         match event {
             UiEvent::MouseDown { position, .. }
                 if self.ready()
-                    && self.controls.iter().any(
-                        |c| matches!(c,Control::Field(i) if self.fields[*i].widget().hit_test(*position)),
-                    ) =>
+                    && self.controls.iter().any(|c| match c {
+                        Control::Field(i) => self.fields[*i].widget().hit_test(*position),
+                        Control::Guest(id) => self
+                            .guest_controls
+                            .get(id)
+                            .is_some_and(|c| c.owns_pointer() && c.widget().hit_test(*position)),
+                        _ => false,
+                    }) =>
             {
                 EventResult::Ignored
             }
@@ -480,7 +526,7 @@ impl Widget for Surface {
         self.fields.iter().any(|f| {
             f.widget().has_active_pointer_interaction()
                 || matches!(f,Field::Text(t) if t.is_composing())
-        })
+        }) || self.guest_controls.values().any(guest::Control::transient)
     }
     fn hit_test(&self, point: Point) -> bool {
         self.bounds.contains(point) || self.search.as_ref().is_some_and(|s| s.field.hit_test(point))
@@ -515,6 +561,7 @@ impl Widget for Surface {
                             }
                             Control::Submit(_, button) => button.paint_focus_indicator(ctx),
                             Control::Field(i) => self.fields[*i].paint(ctx),
+                            Control::Guest(id) => self.guest_controls[id].paint(ctx),
                         }
                     }
                 }
@@ -565,6 +612,7 @@ impl Frame {
 enum Pending {
     Render(Document),
     Probe(Document),
+    GuestInput,
     Click {
         sender: Option<WidgetId>,
         points: [[f32; 2]; 2],
@@ -641,6 +689,7 @@ impl Session {
         {
             *sender = None;
         }
+        let mut preserve_native = false;
         if let Some(worker) = &self.worker
             && let Some(transport::Reply { data: bytes, layout, changes }) = worker.poll()?
         {
@@ -677,6 +726,9 @@ impl Session {
                             || changes.as_ref().is_none_or(|(_, rows)| !rows.is_empty())
                         {
                             let serial = Uuid::new_v4();
+                            preserve_native = previous.layout.buttons == layout.buttons
+                                && view.presented == Some(previous.serial)
+                                && !view.text_changed.get();
                             if previous.layout == layout
                                 && view.presented == Some(previous.serial)
                                 && !view.text_changed.get()
@@ -696,6 +748,10 @@ impl Session {
                             poll.repaint = true;
                         }
                     }
+                }
+                Pending::GuestInput => {
+                    self.next_probe = Some(Instant::now());
+                    self.force_probe = true;
                 }
                 Pending::Click { sender: Some(sender), points }
                     if sender == view.id && !bytes.is_empty() && interactive =>
@@ -755,16 +811,27 @@ impl Session {
                 style: source::style(&doc.theme, doc.density),
             };
             self.submit(request, Pending::Render(doc.clone()))?;
-        } else if self.pending.is_none()
-            && interactive
-            && let Some(top) = view.scroll.take()
-        {
-            self.submit(
-                Request::Scroll { size: doc.size, top },
-                Pending::Render(doc.clone()),
-            )?;
         } else if self.pending.is_none() {
-            if let Some((points, serial)) = view.click.take() {
+            let guest = if interactive && doc.data.script.is_some() {
+                view.guest_events.borrow_mut().take()?
+            } else {
+                view.guest_events.borrow_mut().clear();
+                None
+            };
+            if let Some(event) = guest {
+                if self
+                    .frame
+                    .as_ref()
+                    .is_some_and(|f| f.layout.guest.iter().any(|p| p.id == event.id() && p.enabled))
+                {
+                    self.submit(Request::GuestInput(event), Pending::GuestInput)?;
+                }
+            } else if interactive && let Some(top) = view.scroll.take() {
+                self.submit(
+                    Request::Scroll { size: doc.size, top },
+                    Pending::Render(doc.clone()),
+                )?;
+            } else if let Some((points, serial)) = view.click.take() {
                 if interactive && self.frame.as_ref().is_some_and(|f| f.serial == serial) {
                     self.submit(
                         Request::Click(points),
@@ -809,7 +876,10 @@ impl Session {
             if view.scroll.pending() || matches!(self.pending, Some((Pending::Render(_), _))) {
                 return Ok(Status::Scrolling);
             }
-            view.present(self.frame.as_ref().expect("shown document has a frame"))?;
+            view.present(
+                self.frame.as_ref().expect("shown document has a frame"),
+                preserve_native,
+            )?;
             Status::Ready
         } else if self.shown.as_ref().is_some_and(|shown| shown.same_content(&doc)) {
             Status::Filtering
@@ -950,6 +1020,7 @@ impl Panels {
             if !matches!(status, Status::Ready | Status::Adjusting) {
                 view.presented = None;
                 // Preserve drafts but retire focus and capture with removed controls.
+                view.guest_controls.clear();
                 for control in view.controls.drain(..) {
                     if let Control::Field(i) = control
                         && let Some(field) = view.fields.get_mut(i)
@@ -957,6 +1028,14 @@ impl Panels {
                         field.retire(&view.projection.input, i, &view.text_changed);
                     }
                 }
+            }
+            if !interactive
+                || matches!(
+                    status,
+                    Status::Failed | Status::Unavailable | Status::Loading | Status::Filtering
+                )
+            {
+                view.guest_events.borrow_mut().clear();
             }
             if !interactive || status != Status::Ready {
                 view.press = None;

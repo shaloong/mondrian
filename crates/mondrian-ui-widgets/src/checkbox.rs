@@ -112,6 +112,12 @@ impl Checkbox {
 
     /// Set whether the checkbox accepts user input and participates in focus.
     pub fn enabled(mut self, enabled: bool) -> Self {
+        self.set_enabled(enabled);
+        self
+    }
+
+    /// Update the enabled state without replacing this widget's identity.
+    pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         if !enabled {
             self.focused = false;
@@ -119,7 +125,18 @@ impl Checkbox {
             self.hovered = false;
             self.pressed = false;
         }
-        self
+    }
+
+    pub fn set_label(&mut self, label: impl Into<String>) {
+        self.label = label.into();
+    }
+
+    /// Draw only keyboard focus over an independently painted checkbox.
+    pub fn paint_focus_indicator(&self, ctx: &mut PaintContext) {
+        if self.focus_visible {
+            let radius = ctx.theme.spacing.radius_sm;
+            paint_focus_ring(ctx, self.bounds, radius);
+        }
     }
 
     /// Disable the checkbox.

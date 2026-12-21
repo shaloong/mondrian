@@ -21,6 +21,8 @@ pub(super) struct Placement(pub usize, pub [f32; 4], #[serde(default)] pub bool)
 #[derive(Default, PartialEq, serde::Deserialize)]
 pub(super) struct Layout {
     pub buttons: Vec<Placement>,
+    #[serde(default)]
+    pub guest: Vec<super::guest::Placement>,
     pub top: f64,
     pub limit: f64,
 }
@@ -50,6 +52,7 @@ pub(super) enum Request {
         top: f64,
     },
     Click([[f32; 2]; 2]),
+    GuestInput(super::guest::Input),
     #[cfg(test)]
     OfflineCheck {
         port: u16,
@@ -97,6 +100,11 @@ impl Request {
                 )?;
                 Some(160 * 120 * 4)
             }
+            Self::GuestInput(event) => {
+                ensure!(!first, "guest input requires an initialized panel");
+                serde_json::to_writer(&mut *input, &serde_json::json!({"guest_input":event}))?;
+                None
+            }
             Self::Click(click) => {
                 serde_json::to_writer(&mut *input, &serde_json::json!({"click":click}))?;
                 None
@@ -110,6 +118,10 @@ impl Request {
         let mut len = [0; 4];
         output.read_exact(&mut len)?;
         let len = u32::from_le_bytes(len) as usize;
+        ensure!(
+            !matches!(self, Self::GuestInput(_)) || len == 0,
+            "guest input returned a command"
+        );
         let unchanged = matches!(self, Self::Probe { .. }) && len == 0;
         ensure!(
             unchanged || expected.map_or(len <= 128, |n| len == n),
@@ -120,7 +132,7 @@ impl Request {
         let layout_len = u32::from_le_bytes(layout_len) as usize;
         let layout = if expected.is_some() && !unchanged {
             ensure!(
-                (2..=32768).contains(&layout_len),
+                (2..=131072).contains(&layout_len),
                 "invalid Web layout length"
             );
             let mut bytes = vec![0; layout_len];
@@ -132,12 +144,27 @@ impl Request {
             );
             let items = &layout.buttons;
             ensure!(items.len() <= 256, "too many Web controls");
-            for Placement(_, bounds, _) in items {
+            ensure!(
+                layout.guest.len() <= super::guest::MAX_CONTROLS,
+                "too many guest controls"
+            );
+            for bounds in items
+                .iter()
+                .map(|Placement(_, bounds, _)| bounds)
+                .chain(layout.guest.iter().map(|p| &p.bounds))
+            {
                 ensure!(
                     bounds.iter().all(|v| (0.0..=1.0).contains(v))
                         && bounds[0] < bounds[2]
                         && bounds[1] < bounds[3],
-                    "invalid Web button bounds"
+                    "invalid Web control bounds"
+                );
+            }
+            for (i, p) in layout.guest.iter().enumerate() {
+                p.validate()?;
+                ensure!(
+                    !layout.guest[..i].iter().any(|existing| existing.id == p.id),
+                    "duplicate guest control identity"
                 );
             }
             layout
@@ -491,7 +518,12 @@ fn verify_panel(worker: &Worker) -> Result<()> {
     let size = [320, 160];
     for active in [true, false, true] {
         let input = source::Input {
-            script: None,
+            script: Some(r#"
+                window.activate = () => "wrong-world";
+                const marker = document.createElement("div");
+                marker.style.cssText = "position:fixed;top:0;left:0;width:4px;height:4px;background:rgb(128,128,128);pointer-events:none";
+                document.body.append(marker);
+            "#.into()),
             nodes: super::markup::Markup::try_from("<button data-command='apply'/><output data-selection=''/>".to_owned())?.nodes,
             css: "body{margin:0}button,output{display:block;width:100%;height:80px;border:0;padding:0;opacity:1;background:black}button:enabled,output:empty{background:lime}".into(),
             locale: "en-US".into(),
@@ -524,6 +556,25 @@ fn verify_panel(worker: &Worker) -> Result<()> {
                 "Web panel pixel mismatch"
             );
         }
+        ensure!(
+            reply.data[..4] == [128, 128, 128, 255],
+            "Web guest script did not paint"
+        );
+        let frame = std::sync::Arc::new(super::Frame {
+            key: String::new(),
+            serial: super::Uuid::new_v4(),
+            size,
+            pixels: reply.data,
+            layout: reply.layout,
+            changes: None,
+        });
+        let probe = exchange(Request::Probe { previous: frame.clone(), force: true })?;
+        ensure!(
+            probe.data == frame.pixels && probe.layout == frame.layout,
+            "Web probe changed a quiet document"
+        );
+        let quiet = exchange(Request::Probe { previous: frame, force: false })?;
+        ensure!(quiet.data.is_empty(), "quiet Web panel republished a frame");
         let result = exchange(Request::Click([[0.5, 0.25]; 2]))?;
         ensure!(
             result.data == if active { "apply" } else { "" }.as_bytes(),

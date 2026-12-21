@@ -54,14 +54,80 @@
   document.head.append(style);
   for (const child of input.nodes) document.body.append(build(child));
   const hit = ([x, y]) => document.elementFromPoint(x * innerWidth, y * innerHeight);
-  const target = point => hit(point)?.closest("button,input");
+  const target = point => hit(point)?.closest("button,input,textarea");
+  const guestIds = new WeakMap();
+  let guestControls = new Map();
+  let nextGuestId = 1;
+  let layoutGeneration = 0;
+  let generation = 0;
+  const bounded = (text, limit) => {
+    let bytes = 0;
+    let result = "";
+    for (const ch of text) {
+      const cp = ch.codePointAt(0);
+      if (!cp) continue;
+      const count = cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+      if (bytes + count > limit) break;
+      result += cp >= 0xD800 && cp <= 0xDFFF ? "\uFFFD" : ch;
+      bytes += count;
+    }
+    return result;
+  };
+  const guestKind = el => {
+    if (el.tagName === "BUTTON" || ["button", "submit", "reset"].includes(el.type)) {
+      return {kind: "button"};
+    }
+    if (el.tagName === "INPUT" && el.type === "checkbox") {
+      return {kind: "checkbox", checked: el.checked};
+    }
+    if (el.tagName === "TEXTAREA" || (el.tagName === "INPUT" &&
+        ["text", "search", "email", "tel", "url", "number"].includes(el.type))) {
+      const value = bounded(el.value, 4096);
+      if (value !== el.value) return null;
+      return {kind: el.tagName === "TEXTAREA" ? "multiline" : "text", value};
+    }
+    return null;
+  };
+  const visible = el => el.isConnected && el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true});
+  function guestLayout() {
+    const layout = [];
+    guestControls = new Map();
+    for (const el of document.querySelectorAll("button,input,textarea")) {
+      if (layout.length >= 24) break;
+      if (buttons.has(el) || !visible(el)) continue;
+      const control = guestKind(el);
+      if (!control) continue;
+      const rect = el.getBoundingClientRect();
+      const [l,t,r,b] = [rect.left / innerWidth, rect.top / innerHeight,
+        rect.right / innerWidth, rect.bottom / innerHeight];
+      // Native text fields need their entire visible area. Semantic button
+      // and checkbox proxies use the same complete viewport hit rectangle.
+      if (l < 0 || t < 0 || r > 1 || b > 1 || l >= r || t >= b ||
+          target([(l+r)/2,(t+b)/2]) !== el ||
+          target([l+(r-l)*0.05,t+(b-t)*0.05]) !== el ||
+          target([r-(r-l)*0.05,b-(b-t)*0.05]) !== el) continue;
+      if (!guestIds.has(el)) {
+        if (nextGuestId > 0xFFFFFFFF) throw Error("guest control identities exhausted");
+        guestIds.set(el, nextGuestId++);
+      }
+      const id = guestIds.get(el);
+      const bounds = [l,t,r,b];
+      const label = bounded(el.getAttribute("aria-label") || el.labels?.[0]?.textContent ||
+          (control.kind === "button" ? (el.textContent || el.value) : el.placeholder) || "", 256);
+      const enabled = !el.disabled && !el.readOnly && el.getAttribute("aria-disabled") !== "true";
+      layout.push({id,bounds,label,enabled,control});
+      guestControls.set(id, {el, bounds, kind:control.kind, enabled});
+    }
+    layoutGeneration = generation;
+    return layout;
+  }
   // Static panels never probe for activity. Guest script may change its own
   // presentation; explicit invalidation also covers a canvas or bitmap that
   // has no observable DOM mutations.
   if (input.dynamic) {
     let dirty = true;
     const invalidate = () => { dirty = true; };
-    new MutationObserver(invalidate).observe(document.documentElement, {
+    new MutationObserver(() => { generation++; invalidate(); }).observe(document.documentElement, {
       childList: true, subtree: true, attributes: true, characterData: true
     });
     window.addEventListener("mondrian-invalidate", invalidate);
@@ -94,7 +160,9 @@
     }
     const top = Math.max(0, window.scrollY);
     const root = document.scrollingElement;
-    return {buttons: layout, top, limit: Math.max(top, root.scrollHeight - root.clientHeight)};
+    const result = {buttons: layout, top, limit: Math.max(top, root.scrollHeight - root.clientHeight)};
+    if (input.dynamic) result.guest = guestLayout();
+    return result;
   };
   window.activate = ([down, up]) => {
     const el = target(down);
@@ -103,18 +171,52 @@
       if (el.type !== "button" || el !== target(up) || !control.visible || !control.enabled) return "";
       const id = control.id;
       el.click();
+      if (input.dynamic) window.dispatchEvent(new Event("mondrian-invalidate"));
       return id;
     }
     if (input.dynamic) {
       const start = el ?? hit(down);
       const end = target(up) ?? hit(up);
       if (start && start === end && start instanceof HTMLElement && !buttons.has(start)) {
-        start.click();
+        const published = guestControls.get(guestIds.get(start));
+        if (published) {
+          const [l,t,r,b] = published.bounds;
+          if (published.enabled && [down,up].every(([x,y]) => x>=l && x<=r && y>=t && y<=b)) {
+            start.click();
+          }
+        } else if (generation === layoutGeneration) start.click();
+        window.dispatchEvent(new Event("mondrian-invalidate"));
       }
     }
     // A guest-created control can never produce a native command.
     return "";
   };
+  if (input.dynamic) {
+    window.guestInput = event => {
+      const item = guestControls.get(event.id);
+      if (!item || !item.enabled || !visible(item.el) || item.el.disabled || item.el.readOnly) return "";
+      const el = item.el;
+      const current = guestKind(el);
+      if (!current || current.kind !== item.kind) return "";
+      if (event.kind === "activate" && item.kind === "button") el.click();
+      else if (event.kind === "checkbox" && item.kind === "checkbox") {
+        if (el.checked !== event.checked) el.click();
+      } else if (event.kind === "text" && (item.kind === "text" || item.kind === "multiline")) {
+        let value = bounded(event.value, 4096);
+        if (el.maxLength >= 0 && value.length > el.maxLength) {
+          value = value.slice(0, el.maxLength).replace(/[\uD800-\uDBFF]$/, "");
+        }
+        if (el.value !== value) {
+          el.value = value;
+          // Native text events expose only committed text, including IME
+          // commits. The browser never receives OS preedit or a clipboard API.
+          el.dispatchEvent(new InputEvent("input", {bubbles:true, inputType:"insertText"}));
+          el.dispatchEvent(new Event("change", {bubbles:true}));
+        }
+      }
+      return "";
+    };
+  }
   // The host owns the command list for this activation. Only mutable view
   // values can change. Keep the original elements and hit-test identities.
   const apply = state => {

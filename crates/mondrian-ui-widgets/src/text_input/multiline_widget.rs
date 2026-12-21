@@ -152,6 +152,19 @@ impl MultilineTextInput {
         self
     }
 
+    /// Update the accessible placeholder without disturbing the editing state.
+    pub fn set_placeholder(&mut self, placeholder: impl Into<String>) {
+        let placeholder = placeholder.into();
+        if self.placeholder != placeholder {
+            self.placeholder = placeholder;
+            self.invalidate_cache();
+        }
+    }
+
+    pub fn is_composing(&self) -> bool {
+        self.composition.is_active()
+    }
+
     pub fn text(&self) -> &str {
         self.edit.text()
     }

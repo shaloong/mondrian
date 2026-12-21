@@ -165,6 +165,9 @@ async function main() {
       const image = await snapshot(w, h);
       layout = Buffer.from(await panelScript("JSON.stringify(window.panelButtons())"));
       bytes = image.toBitmap();
+    } else if (Object.hasOwn(request, "guest_input")) {
+      await panelScript("window.guestInput(" + JSON.stringify(request.guest_input) + ")");
+      bytes = Buffer.alloc(0);
     } else {
       const command = await panelScript("window.activate(" + JSON.stringify(request.click) + ")");
       bytes = Buffer.from(command);

@@ -8,9 +8,17 @@ private struct Request: Decodable {
     let document: String?
     let bridge: String?
     let guest: String?
+    let guest_input: GuestInput?
     let probe: Bool?
     let update: String?
     let click: [[Double]]?
+}
+
+private struct GuestInput: Codable {
+    let kind: String
+    let id: UInt32
+    let value: String?
+    let checked: Bool?
 }
 
 private final class Panel: NSObject, WKNavigationDelegate {
@@ -70,6 +78,17 @@ private final class Panel: NSObject, WKNavigationDelegate {
             view.evaluateJavaScript("window.takeDirty()", in: nil, in: world) { outcome in
                 guard case let .success(result) = outcome, let dirty = result as? Bool else { exit(1) }
                 if force || dirty { self.layout("") } else { self.reply(Data()) }
+            }
+            return
+        }
+        if let input = request.guest_input {
+            guard dynamic, phase == .active, request.size == nil, request.click == nil,
+                  request.update == nil, let data = try? JSONEncoder().encode(input) else { exit(1) }
+            let argument = String(decoding: data, as: UTF8.self)
+            view.evaluateJavaScript("window.guestInput(\(argument))", in: nil, in: world) { outcome in
+                guard case let .success(result) = outcome, let text = result as? String,
+                      text.isEmpty else { exit(1) }
+                self.reply(Data())
             }
             return
         }

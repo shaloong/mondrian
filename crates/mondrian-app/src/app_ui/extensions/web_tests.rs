@@ -189,6 +189,137 @@ fn mounted(widget: &dyn Widget, panel: PanelKind) -> Option<&dyn Widget> {
 
 #[test]
 #[ignore = "requires the Web panel runtime and a graphical session"]
+fn browser_to_dock_guest_semantic_controls_keyboard_and_ime() {
+    let _guard = theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let source = include_str!("../../../../../docs/extensions/examples/web-dashboard.json");
+    install(&path, source, &["--allow-compute"]).unwrap();
+    activate(snapshot(&path));
+    let (state, _) = two_clips();
+    let prefs = AppUiPreferences {
+        locale_preference: AppUiLocalePreference::EnUs,
+        ..Default::default()
+    };
+    let mut host = AppUiHost::new_with_preferences_path(state, prefs, dir.path().join("prefs"));
+    let panel = PanelKind::Extension(super::super::dock::panel_id(
+        "studio.web-dashboard",
+        "dashboard",
+    ));
+    let pending = PendingUiActions::default();
+    pending.push(Action::FocusPanel(panel));
+    host.drain_pending_actions(
+        &pending,
+        Rect::new(0., 0., 1280., 720.),
+        &NoopPlatformService,
+    );
+    let mut panels = Panels::new(4096);
+    assert!(wait(&mut host, &mut panels, 1.).is_empty());
+    let view = mounted(host.root().dock(), panel).unwrap();
+    let controls = collect_accessibility_nodes(view);
+    assert_eq!(
+        controls.iter().map(|c| c.role).collect::<Vec<_>>(),
+        [
+            AccessibilityRole::TextInput,
+            AccessibilityRole::MultilineTextInput,
+            AccessibilityRole::Checkbox,
+            AccessibilityRole::Button
+        ]
+    );
+    for (control, name) in controls.iter().zip([
+        "Guest text",
+        "Guest notes",
+        "Guest flag",
+        "Apply presentation",
+    ]) {
+        assert_eq!(control.name.as_deref(), Some(name));
+        assert!(control.state.focusable);
+    }
+    let ids: Vec<_> = controls.iter().map(|c| c.widget_id).collect();
+    let mut router = EventRouter::new(host.active_root().id());
+    let dispatch = |_| panic!("guest control emitted an app action");
+    assert!(router.focus_widget(
+        &mut WidgetTreeView::new(host.active_root_mut()),
+        ids[0],
+        &dispatch
+    ));
+    let route = |router: &mut EventRouter, host: &mut AppUiHost, event| {
+        assert_eq!(
+            router.route(
+                event,
+                &mut WidgetTreeView::new(host.active_root_mut()),
+                &dispatch
+            ),
+            EventResult::Handled
+        );
+    };
+    let key = |key| UiEvent::KeyDown { key, modifiers: Modifiers::none() };
+    let wait_color = |host: &mut AppUiHost, panels: &mut Panels, color: [u8; 4]| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(host.root_mut().poll_web_panels(panels, 1.).actions.is_empty());
+            let frame = panels.frames().next().expect("guest panel disappeared");
+            if frame.pixels[..4] == color {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "guest input was not reflected in the renderer"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let serial = panels.frames().next().unwrap().serial;
+    route(
+        &mut router,
+        &mut host,
+        UiEvent::ImePreedit("candidate".into()),
+    );
+    let ime = router.take_ime_request().unwrap();
+    assert!(ime.enabled && ime.cursor_area.is_some());
+    let until = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < until {
+        assert!(host.root_mut().poll_web_panels(&mut panels, 1.).actions.is_empty());
+        assert_eq!(panels.frames().next().unwrap().serial, serial);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    route(&mut router, &mut host, UiEvent::ImeCancel);
+    route(
+        &mut router,
+        &mut host,
+        UiEvent::ImePreedit("jingtou".into()),
+    );
+    route(&mut router, &mut host, UiEvent::ImeCommit("镜头🙂".into()));
+    wait_color(&mut host, &mut panels, [0, 255, 0, 255]);
+    assert_eq!(router.focused(), Some(ids[0]));
+    route(&mut router, &mut host, key(KeyCode::Tab));
+    assert_eq!(router.focused(), Some(ids[1]));
+    route(&mut router, &mut host, UiEvent::TextInput("A".into()));
+    route(&mut router, &mut host, key(KeyCode::Enter));
+    route(&mut router, &mut host, UiEvent::TextInput("B".into()));
+    wait_color(&mut host, &mut panels, [128, 128, 128, 255]);
+    assert_eq!(router.focused(), Some(ids[1]));
+    route(&mut router, &mut host, key(KeyCode::Tab));
+    assert_eq!(router.focused(), Some(ids[2]));
+    route(&mut router, &mut host, key(KeyCode::Space));
+    wait_color(&mut host, &mut panels, [160, 160, 160, 255]);
+    route(&mut router, &mut host, key(KeyCode::Tab));
+    assert_eq!(router.focused(), Some(ids[3]));
+    route(&mut router, &mut host, key(KeyCode::Enter));
+    wait_color(&mut host, &mut panels, [64, 64, 64, 255]);
+    assert_eq!(router.focused(), Some(ids[3]));
+    assert_eq!(
+        collect_accessibility_nodes(mounted(host.root().dock(), panel).unwrap())
+            .iter()
+            .map(|c| c.widget_id)
+            .collect::<Vec<_>>(),
+        ids
+    );
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+#[ignore = "requires the Web panel runtime and a graphical session"]
 fn browser_to_dock_dynamic_guest_paints_and_cannot_invoke_native_actions() {
     let _guard = theme_test_guard();
     let dir = tempfile::tempdir().unwrap();
