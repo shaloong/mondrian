@@ -10,6 +10,7 @@ use mondrian_editor_state::Action;
 use mondrian_ui_core::shortcut::ShortcutBinding;
 use mondrian_ui_core::types::{KeyCode, Modifiers};
 
+use crate::app::product_action::TimelineTrimPayloadEdge;
 use crate::app::ui_actions::{
     app_shell_about_action, app_shell_cancel_portable_package_export_action,
     app_shell_export_portable_package_dialog_action, app_shell_gallery_capture_current_action,
@@ -17,7 +18,11 @@ use crate::app::ui_actions::{
     app_shell_new_project_dialog_action, app_shell_open_project_dialog_action,
     app_shell_preferences_action, app_shell_project_settings_action, app_shell_quit_action,
     app_shell_save_project_as_dialog_action, app_shell_sequence_settings_action,
-    timeline_create_basic_title_action,
+    timeline_clear_in_out_points_action, timeline_create_basic_title_action,
+    timeline_extract_range_action, timeline_lift_range_action, timeline_link_selected_clips_action,
+    timeline_roll_selected_cut_to_playhead_action, timeline_set_selected_clips_enabled_action,
+    timeline_trim_selected_clips_to_playhead_action, timeline_unlink_selected_clips_action,
+    viewer_cycle_zoom_action,
 };
 
 /// Stable command descriptor consumed by menus, shortcuts, and preferences.
@@ -64,6 +69,63 @@ pub enum AppUiCommandCategory {
     Extensions,
     /// Product help and metadata commands.
     Help,
+}
+
+/// Extension-compatible built-in actions. Focus/workspace actions may be
+/// composed before the one final effect; other actions must be terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExtensionPolicy {
+    Prefix,
+    Session,
+    Edit,
+}
+
+pub(super) fn extension_policy(id: &str) -> Option<ExtensionPolicy> {
+    use ExtensionPolicy::*;
+    Some(match id {
+        "workspace.editing"
+        | "workspace.color"
+        | "workspace.audio"
+        | "workspace.compositing"
+        | "workspace.export"
+        | "panel.assets"
+        | "panel.viewer"
+        | "panel.timeline"
+        | "panel.inspector"
+        | "panel.effects"
+        | "panel.node_graph"
+        | "panel.export" => Prefix,
+
+        "transport.shuttle_stop"
+        | "transport.shuttle_reverse"
+        | "transport.shuttle_forward"
+        | "transport.go_to_start"
+        | "transport.go_to_end"
+        | "transport.step_back"
+        | "transport.step_forward"
+        | "edit.select_all"
+        | "edit.deselect_all"
+        | "viewer.cycle_zoom" => Session,
+
+        "timeline.split_at_playhead"
+        | "timeline.mark_in"
+        | "timeline.mark_out"
+        | "edit.duplicate"
+        | "edit.delete_selection"
+        | "edit.ripple_delete_selection"
+        | "timeline.create_basic_title"
+        | "timeline.link_selection"
+        | "timeline.unlink_selection"
+        | "timeline.enable_selection"
+        | "timeline.disable_selection"
+        | "timeline.trim_in_to_playhead"
+        | "timeline.trim_out_to_playhead"
+        | "timeline.roll_cut_to_playhead"
+        | "timeline.clear_in_out"
+        | "timeline.lift_range"
+        | "timeline.extract_range" => Edit,
+        _ => return None,
+    })
 }
 
 /// Return the descriptor table for built-in app UI commands.
@@ -300,6 +362,94 @@ pub fn default_commands() -> Vec<AppUiCommandDescriptor> {
             AppUiCommandCategory::Timeline,
             Some(ShortcutBinding::new(KeyCode::O, Modifiers::none())),
             action_mark_out,
+        ),
+        command(
+            "timeline.link_selection",
+            "链接片段",
+            "链接片段",
+            AppUiCommandCategory::Timeline,
+            None,
+            timeline_link_selected_clips_action,
+        ),
+        command(
+            "timeline.unlink_selection",
+            "取消链接片段",
+            "取消链接片段",
+            AppUiCommandCategory::Timeline,
+            None,
+            timeline_unlink_selected_clips_action,
+        ),
+        command(
+            "timeline.enable_selection",
+            "启用选中片段",
+            "启用选中片段",
+            AppUiCommandCategory::Timeline,
+            None,
+            action_enable_selection,
+        ),
+        command(
+            "timeline.disable_selection",
+            "禁用选中片段",
+            "禁用选中片段",
+            AppUiCommandCategory::Timeline,
+            None,
+            action_disable_selection,
+        ),
+        command(
+            "timeline.trim_in_to_playhead",
+            "将入点修剪至播放头",
+            "将入点修剪至播放头",
+            AppUiCommandCategory::Timeline,
+            None,
+            action_trim_in_to_playhead,
+        ),
+        command(
+            "timeline.trim_out_to_playhead",
+            "将出点修剪至播放头",
+            "将出点修剪至播放头",
+            AppUiCommandCategory::Timeline,
+            None,
+            action_trim_out_to_playhead,
+        ),
+        command(
+            "timeline.roll_cut_to_playhead",
+            "滚动剪切点至播放头",
+            "滚动剪切点至播放头",
+            AppUiCommandCategory::Timeline,
+            None,
+            timeline_roll_selected_cut_to_playhead_action,
+        ),
+        command(
+            "timeline.clear_in_out",
+            "清除入点和出点",
+            "清除入点和出点",
+            AppUiCommandCategory::Timeline,
+            None,
+            timeline_clear_in_out_points_action,
+        ),
+        command(
+            "timeline.lift_range",
+            "移除范围（Lift）",
+            "移除范围（Lift）",
+            AppUiCommandCategory::Timeline,
+            None,
+            timeline_lift_range_action,
+        ),
+        command(
+            "timeline.extract_range",
+            "提取范围（Extract）",
+            "提取范围（Extract）",
+            AppUiCommandCategory::Timeline,
+            None,
+            timeline_extract_range_action,
+        ),
+        command(
+            "viewer.cycle_zoom",
+            "切换监视器缩放",
+            "切换监视器缩放",
+            AppUiCommandCategory::View,
+            None,
+            viewer_cycle_zoom_action,
         ),
         command(
             "transport.go_to_start",
@@ -570,6 +720,18 @@ fn action_mark_in() -> Action {
 }
 fn action_mark_out() -> Action {
     Action::MarkOutAtPlayhead
+}
+fn action_enable_selection() -> Action {
+    timeline_set_selected_clips_enabled_action(true)
+}
+fn action_disable_selection() -> Action {
+    timeline_set_selected_clips_enabled_action(false)
+}
+fn action_trim_in_to_playhead() -> Action {
+    timeline_trim_selected_clips_to_playhead_action(TimelineTrimPayloadEdge::In)
+}
+fn action_trim_out_to_playhead() -> Action {
+    timeline_trim_selected_clips_to_playhead_action(TimelineTrimPayloadEdge::Out)
 }
 fn action_go_to_start() -> Action {
     Action::GoToStart

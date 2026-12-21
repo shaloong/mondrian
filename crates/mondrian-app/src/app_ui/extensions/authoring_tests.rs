@@ -1252,6 +1252,85 @@ fn queued_structural_context_edit_cannot_follow_a_selection_change() {
     ACTIVE.with(|slot| slot.take());
 }
 
+#[test]
+fn public_editor_commands_reuse_domain_availability_grants_and_undo() {
+    use crate::app::ui_actions::{
+        timeline_set_selected_clips_enabled_action, viewer_cycle_zoom_action,
+    };
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let package = json!({"api":1,"id":"studio.editor-commands","revision":1,
+    "optional_permissions":["edit"],"commands":[
+        {"id":"disable","title":"Disable","menus":["timeline-clip"],
+         "steps":["panel.timeline","timeline.disable_selection"],"when":"selection"},
+        {"id":"enable","title":"Enable","steps":["timeline.enable_selection"],"when":"selection"},
+        {"id":"zoom","title":"Zoom","menus":["view"],
+         "steps":["panel.viewer","viewer.cycle_zoom"]}
+    ]});
+    // Neither a second project mutation nor internal I/O is a public
+    // composable command, even with the edit permission.
+    for bad in [
+        json!(["timeline.disable_selection", "timeline.enable_selection"]),
+        json!(["file.open_project"]),
+    ] {
+        let mut invalid = package.clone();
+        invalid["commands"][0]["steps"] = bad;
+        assert!(install(&path, &invalid.to_string(), &["--allow-edit"]).is_err());
+    }
+    install(&path, &package.to_string(), &[]).unwrap();
+    activate(snapshot(&path));
+    let (state, targets) = two_clips();
+    let read = |s: &AppState| {
+        targets.map(|t| s.active_sequence().unwrap().find_clip(t.clip_id).unwrap().is_disabled)
+    };
+    let before = read(&state);
+    let action = |state: &AppState, id: &str| {
+        current().unwrap().action(state, format!("studio.editor-commands#{id}"), None)
+    };
+    assert!(resolve(&action(&state, "disable"), &state, AppUiLocale::EnUs, None).is_err());
+    let Some(Request::Run(zoom)) =
+        resolve(&action(&state, "zoom"), &state, AppUiLocale::EnUs, None).unwrap()
+    else {
+        panic!("viewer action missing")
+    };
+    assert_eq!(zoom.actions.last(), Some(&viewer_cycle_zoom_action()));
+    let mut ui = ScriptUi::new(state, dir.path(), &path);
+    cli::manage(
+        &path,
+        &[
+            "grant".into(),
+            "studio.editor-commands".into(),
+            "edit".into(),
+        ],
+    )
+    .unwrap();
+    activate(snapshot(&path));
+    let state = ui.host.app_state();
+    let disable = action(&state, "disable");
+    let Some(Request::Run(run)) = resolve(&disable, &state, AppUiLocale::EnUs, None).unwrap()
+    else {
+        panic!("typed timeline action missing")
+    };
+    assert_eq!(
+        run.actions.last(),
+        Some(&timeline_set_selected_clips_enabled_action(false))
+    );
+    drop(state);
+    ui.run(disable, &NoopPlatformService);
+    assert_eq!(read(&ui.host.app_state()), [true; 2]);
+    ui.run(Action::Undo, &NoopPlatformService);
+    assert_eq!(read(&ui.host.app_state()), before);
+    ui.run(Action::Redo, &NoopPlatformService);
+    assert_eq!(read(&ui.host.app_state()), [true; 2]);
+    let enable = action(&ui.host.app_state(), "enable");
+    ui.run(enable, &NoopPlatformService);
+    assert_eq!(read(&ui.host.app_state()), [false; 2]);
+    ui.run(Action::Undo, &NoopPlatformService);
+    assert_eq!(read(&ui.host.app_state()), [true; 2]);
+    ACTIVE.with(|slot| slot.take());
+}
+
 const SCRIPT: &str = include_str!("../../../../../docs/extensions/examples/javascript-match.json");
 
 #[test]

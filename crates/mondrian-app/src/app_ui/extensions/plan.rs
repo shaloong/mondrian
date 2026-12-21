@@ -11,24 +11,14 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use mondrian_editor_state::Action;
 
-fn edits_project(id: &str) -> bool {
-    matches!(
-        id,
-        "timeline.split_at_playhead"
-            | "timeline.mark_in"
-            | "timeline.mark_out"
-            | "edit.duplicate"
-            | "edit.delete_selection"
-            | "edit.ripple_delete_selection"
-    )
-}
+use crate::app_ui::commands::{extension_policy, ExtensionPolicy};
 impl Step {
     // Shared by manifest review and command expansion. Calls inherit the
     // permissions of every leaf, including operations without broker writes.
     pub(super) fn permissions(&self) -> &'static [super::manifest::Permission] {
         use super::manifest::Permission as P;
         match self {
-            Self::Builtin(id) if edits_project(id) => &[P::Edit],
+            Self::Builtin(id) if extension_policy(id) == Some(ExtensionPolicy::Edit) => &[P::Edit],
             Self::Set { .. } | Self::Range { .. } | Self::Title { .. } => &[P::Edit],
             Self::Adjust { .. } => &[P::Selection, P::Edit],
             Self::Copy { .. } => &[P::Selection, P::Copy],
@@ -176,29 +166,13 @@ impl Plan {
                 ensure!(last, "frame offset must be final");
                 continue;
             };
-            if matches!(
-                descriptor.action(),
-                Action::FocusPanel(_) | Action::SwitchWorkspace(_)
-            ) {
-                continue;
-            }
-            ensure!(
-                last,
-                "only workspace and focus commands can precede the last step"
-            );
-            let id = descriptor.id;
-            match id {
-                "transport.shuttle_stop"
-                | "transport.shuttle_reverse"
-                | "transport.shuttle_forward"
-                | "transport.go_to_start"
-                | "transport.go_to_end"
-                | "transport.step_back"
-                | "transport.step_forward"
-                | "edit.select_all"
-                | "edit.deselect_all" => {}
-                id if edits_project(id) => {}
-                _ => anyhow::bail!("unavailable extension command {id}"),
+            match extension_policy(descriptor.id) {
+                Some(ExtensionPolicy::Prefix) => {}
+                Some(ExtensionPolicy::Session | ExtensionPolicy::Edit) => ensure!(
+                    last,
+                    "only workspace and focus commands can precede the last step"
+                ),
+                None => anyhow::bail!("unavailable extension command {}", descriptor.id),
             }
         }
         Ok(plan)
