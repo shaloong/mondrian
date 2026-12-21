@@ -394,7 +394,20 @@ impl LaunchImage {
         Ok(())
     }
     pub(super) fn close(mut self) -> Result<()> {
-        self.retire()
+        // Explicit retirement runs in the worker supervisor or CLI. A saved
+        // update may briefly own the inventory lock just as a revoked child
+        // exits. Allow that publication to finish before reclaiming the lease.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match self.retire() {
+                Err(error)
+                    if storage::inventory_busy(&error) && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                result => return result,
+            }
+        }
     }
 }
 impl Drop for LaunchImage {

@@ -2129,32 +2129,51 @@ fn native_compute_provider_to_workbench() {
         assert!(retired());
         assert!(current().unwrap().faults.is_empty());
     }
+    let await_instance = || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while retired() {
+            assert!(Instant::now() < deadline, "provider instance did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let mut cancelled = begin("stall");
+    await_instance();
+    cancelled.cancel();
+    wait(&cancelled);
+    assert!(cancelled.advance(&state, AppUiLocale::EnUs).is_err());
+    assert!(retired());
+
     let mut job = begin("stall");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while retired() {
-        assert!(Instant::now() < deadline, "provider instance did not start");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    await_instance();
+    assert!(!job.poll(&state));
+    // Private image creation and platform launch hold the saved-inventory
+    // lock. An external CLI can encounter that transient writer conflict.
+    // Retry only that conflict, never a rejected publication or grant.
+    let publish = |args: &[OsString]| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match cli::manage(&path, args) {
+                Ok(_) => break,
+                Err(error) if storage::inventory_busy(&error) => {
+                    assert!(Instant::now() < deadline, "inventory remained busy");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("{error:#}"),
+            }
+        }
+    };
     // No monitor wake or UI state change is delivered to this job. A saved
     // provider revoke/regrant must retire the private image independently.
-    cli::manage(
-        &path,
-        &[
-            "revoke".into(),
-            provider_id.into(),
-            "provide-runtime".into(),
-        ],
-    )
-    .unwrap();
-    cli::manage(
-        &path,
-        &[
-            "enable".into(),
-            provider_id.into(),
-            "--allow-provide-runtime".into(),
-        ],
-    )
-    .unwrap();
+    publish(&[
+        "revoke".into(),
+        provider_id.into(),
+        "provide-runtime".into(),
+    ]);
+    publish(&[
+        "enable".into(),
+        provider_id.into(),
+        "--allow-provide-runtime".into(),
+    ]);
     wait(&job);
     assert!(job.advance(&state, AppUiLocale::EnUs).is_err());
     assert!(retired());

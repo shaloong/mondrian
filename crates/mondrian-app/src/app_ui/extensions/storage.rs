@@ -460,6 +460,14 @@ pub(super) fn check_source(path: &Path, expected: Source) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn inventory_busy(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<fs::TryLockError>()
+            .is_some_and(|lock| matches!(lock, fs::TryLockError::WouldBlock))
+    })
+}
+
 pub(super) fn lock_inventory(path: &Path) -> Result<fs::File> {
     let parent = path.parent().context("no extension directory")?;
     fs::create_dir_all(parent)?;
