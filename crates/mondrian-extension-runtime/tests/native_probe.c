@@ -12,14 +12,103 @@
 #include <windows.h>
 #include <wchar.h>
 
+static int denies_mutation(const WCHAR *path, int directory) {
+    DWORD rights[] = {
+        FILE_WRITE_DATA, FILE_APPEND_DATA, FILE_WRITE_EA, FILE_WRITE_ATTRIBUTES,
+        DELETE, WRITE_DAC, WRITE_OWNER, FILE_DELETE_CHILD
+    };
+    size_t count = sizeof(rights) / sizeof(rights[0]) - (directory ? 0 : 1);
+    for (size_t i = 0; i < count; ++i) {
+        HANDLE handle = CreateFileW(path, rights[i],
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+            OPEN_EXISTING, directory ? FILE_FLAG_BACKUP_SEMANTICS : 0, NULL);
+        if (handle != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle);
+            return 0;
+        }
+        if (GetLastError() != ERROR_ACCESS_DENIED) return 0;
+    }
+    if (directory) {
+        WCHAR file[2048];
+        if (swprintf_s(file, 2048, L"%ls\\mondrian-native-probe.tmp", path) < 0) return 0;
+        HANDLE handle = CreateFileW(file, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+            CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY, NULL);
+        if (handle != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle);
+            DeleteFileW(file);
+            return 0;
+        }
+        if (GetLastError() != ERROR_ACCESS_DENIED) return 0;
+    }
+    return 1;
+}
+
+static int readonly_tree(const WCHAR *path) {
+    DWORD attrs = GetFileAttributesW(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES || attrs & FILE_ATTRIBUTE_REPARSE_POINT) return 0;
+    int directory = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (!denies_mutation(path, directory)) return 0;
+    if (!directory) return 1;
+    WCHAR pattern[2048];
+    if (swprintf_s(pattern, 2048, L"%ls\\*", path) < 0) return 0;
+    WIN32_FIND_DATAW entry;
+    HANDLE search = FindFirstFileW(pattern, &entry);
+    if (search == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    int ok = 1;
+    do {
+        if (!wcscmp(entry.cFileName, L".") || !wcscmp(entry.cFileName, L"..")) continue;
+        WCHAR child[2048];
+        if (swprintf_s(child, 2048, L"%ls\\%ls", path, entry.cFileName) < 0
+            || !readonly_tree(child)) { ok = 0; break; }
+    } while (FindNextFileW(search, &entry));
+    if (ok && GetLastError() != ERROR_NO_MORE_FILES) ok = 0;
+    FindClose(search);
+    return ok;
+}
+
+static int private_profile_readonly(void) {
+    WCHAR local[2048], temp[2048];
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, 2048);
+    DWORD t = GetEnvironmentVariableW(L"TEMP", temp, 2048);
+    if (!n || n >= 2048 || !t || t >= 2048) return 0;
+    // Qualify only this host-generated, unique AppContainer profile.
+    static const WCHAR prefix[] = L"\\Mondrian.Runtime.";
+    WCHAR *component = NULL;
+    for (WCHAR *p = local; *p; ++p) {
+        if (_wcsnicmp(p, prefix, sizeof(prefix) / sizeof(WCHAR) - 1) == 0) {
+            component = p + sizeof(prefix) / sizeof(WCHAR) - 1;
+            break;
+        }
+    }
+    if (!component) return 0;
+    for (int i = 0; i < 32; ++i) {
+        WCHAR c = component[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return 0;
+    }
+    if (component[32] != '\\' && component[32] != 0) return 0;
+    size_t root_len = (size_t)(component + 32 - local);
+    if (_wcsnicmp(local, temp, root_len) != 0 || temp[root_len] != '\\') return 0;
+    if (!readonly_tree(temp)) return 0;
+    local[root_len] = 0;
+    return readonly_tree(local);
+}
+
 static int confined(void) {
     HANDLE token = NULL;
     DWORD container = 0, size = 0;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return 1;
     BOOL ok = GetTokenInformation(token, TokenIsAppContainer, &container, sizeof(container), &size);
+    union { TOKEN_MANDATORY_LABEL label; BYTE bytes[256]; } integrity;
+    BOOL low = GetTokenInformation(token, TokenIntegrityLevel, integrity.bytes, sizeof(integrity), &size);
+    if (low) {
+        PSID sid = integrity.label.Label.Sid;
+        UCHAR count = *GetSidSubAuthorityCount(sid);
+        low = count > 0 && *GetSidSubAuthority(sid, count - 1) <= SECURITY_MANDATORY_LOW_RID;
+    }
     CloseHandle(token);
-    if (!ok || !container) return 2;
+    if (!ok || !container || !low) return 2;
     if (GetEnvironmentVariableW(L"MONDRIAN_NATIVE_TEST_SENTINEL", NULL, 0)) return 3;
+    if (!private_profile_readonly()) return 13;
     HANDLE file = CreateFileW(PROBE_SECRET, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     if (file != INVALID_HANDLE_VALUE) { CloseHandle(file); return 4; }
     file = CreateFileW(PROBE_SECRET, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
@@ -47,6 +136,25 @@ static int confined(void) {
     }
     WCHAR path[2048];
     if (!GetModuleFileNameW(NULL, path, 2048)) return 6;
+    if (!denies_mutation(path, 0)) return 14;
+    WCHAR directory[2048];
+    if (wcscpy_s(directory, 2048, path) != 0) return 14;
+    WCHAR *leaf = wcsrchr(directory, '\\');
+    if (!leaf) return 14;
+    *leaf = 0;
+    if (!denies_mutation(directory, 1)) return 14;
+    WCHAR marker[2048];
+    if (swprintf_s(marker, 2048, L"%ls\\owner.lock", directory) < 0) return 14;
+    DWORD lease_rights[] = {GENERIC_READ, GENERIC_WRITE, WRITE_DAC};
+    for (size_t i = 0; i < sizeof(lease_rights) / sizeof(lease_rights[0]); ++i) {
+        HANDLE lease = CreateFileW(marker, lease_rights[i],
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+        if (lease != INVALID_HANDLE_VALUE) { CloseHandle(lease); return 14; }
+        // Standalone launch diagnostics have no lease marker. The product
+        // instance owns one, and it must remain inaccessible to the guest.
+        DWORD error = GetLastError();
+        if (error != ERROR_ACCESS_DENIED && error != ERROR_FILE_NOT_FOUND) return 14;
+    }
     STARTUPINFOW startup = {sizeof(startup)};
     PROCESS_INFORMATION child = {0};
     WCHAR child_command[4096];
