@@ -1050,3 +1050,56 @@ fn provider_review_resolves_installed_windows_against_the_candidate_even_on_remo
     assert!(!stored.find(WEB_ID).unwrap().enabled);
     super::super::ACTIVE.with(|slot| slot.take());
 }
+
+#[test]
+fn worker_image_import_from_manager_preserves_grants_and_rejects_stale_review() {
+    use serde_json::json;
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let source = dir.path().join("package.json");
+    let file = dir.path().join("worker");
+    let image = b"worker fixture";
+    let id = "studio.runtime";
+    let signed = signed_manifest(
+        &json!({
+            "id":id, "api":1, "revision":1,
+            "runtime_provider":{
+                "service":"web-ui","protocols":[1],"workers":[{
+                    "os":std::env::consts::OS,"arch":std::env::consts::ARCH,
+                    "blake3":blake3::hash(image).to_string()
+                }]
+            }
+        })
+        .to_string(),
+    );
+    std::fs::write(&source, signed.to_string()).unwrap();
+    let mut m = Manager::from_path(path.clone(), AppUiLocale::EnUs).unwrap();
+    pick(&mut m, &source);
+    send_access(&mut m, Intent::Confirm);
+    let original = std::fs::read(&path).unwrap();
+    std::fs::write(&file, image).unwrap();
+    m.stage_worker(id, file.clone()).unwrap();
+    assert!(m.busy());
+    settle(&mut m);
+    assert!(m.diagnostic.is_empty(), "{}", m.diagnostic);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    let worker = m.worker_for(id).unwrap();
+    assert_eq!(
+        super::super::runtime_images::stored_bytes(&path, worker).unwrap(),
+        Some(image.len() as u64)
+    );
+
+    let (inventory, source) = storage::load_base(&path).unwrap();
+    let next = storage::prepare(&inventory, Change::Remove(id.into())).unwrap();
+    storage::publish(&path, source, &next).unwrap();
+    m.stage_worker(id, file).unwrap();
+    settle(&mut m);
+    assert!(m.diagnostic.contains("inventory changed"));
+    assert!(
+        super::super::runtime_images::stored_bytes(&path, m.worker_for(id).unwrap())
+            .unwrap()
+            .is_none()
+    );
+    super::super::ACTIVE.with(|slot| slot.take());
+}

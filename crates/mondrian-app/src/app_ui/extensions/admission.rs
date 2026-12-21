@@ -137,6 +137,20 @@ impl Pending<Artifact> {
     }
 }
 
+impl Pending<u64> {
+    pub fn stage_worker(
+        path: PathBuf,
+        source: storage::Source,
+        inventory: super::manifest::Inventory,
+        worker: super::provider::Worker,
+        input: PathBuf,
+    ) -> Result<Self> {
+        Self::start(&FILES, move |stop| {
+            super::runtime_images::stage(&path, source, &inventory, &worker, &input, stop)
+        })
+    }
+}
+
 impl Pending<()> {
     pub fn check(modules: Modules) -> Result<Self> {
         Self::start(&WORKERS, move |stop| modules.check(stop))
@@ -145,8 +159,8 @@ impl Pending<()> {
 
 impl<T> Drop for Pending<T> {
     fn drop(&mut self) {
-        // No editor handles or publication path escape to this thread. A
-        // cancelled supervisor still owns and reaps its child before release.
+        // No editor handles escape to the thread. A cancelled task retains
+        // its permit and resources until its operation returns.
         self.stop.store(true, Ordering::Release);
     }
 }

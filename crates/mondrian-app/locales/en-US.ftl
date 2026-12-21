@@ -1854,3 +1854,9 @@ extension-temporary-revoke = End all temporary access for this extension
 extension-grant = Review saved access…
 extension-grant-confirm = Allow this access for this installed revision until revoked or replaced?
 extension-revoke-confirm = Revoke the listed access? Required permissions also disable the package and its dependants.
+
+extension-worker-import = Import signed worker image…
+extension-worker-importing = Checking and importing worker image…
+extension-worker-stored = Stored image
+extension-worker-missing = No local image
+extension-worker-invalid = Local image unavailable

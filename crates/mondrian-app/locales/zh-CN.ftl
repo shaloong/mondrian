@@ -1786,3 +1786,9 @@ extension-temporary-revoke = 撤销此扩展的全部临时授权
 extension-grant = 审核持久授权…
 extension-grant-confirm = 允许当前安装版本使用以下权限，直到撤销或更换版本？
 extension-revoke-confirm = 撤销以下权限？撤销必需权限还会停用此扩展及其依赖方。
+
+extension-worker-import = 导入签名工作进程映像…
+extension-worker-importing = 正在核验并导入工作进程映像…
+extension-worker-stored = 已存储的映像
+extension-worker-missing = 本机尚无映像
+extension-worker-invalid = 本机映像不可用

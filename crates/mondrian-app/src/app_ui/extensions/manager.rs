@@ -28,6 +28,7 @@ enum Intent {
     Search(String),
     CopyFault(String),
     Pick,
+    StageWorker(String),
     Permissions(String),
     Temporary(Temporary),
     Grant(Permission),
@@ -70,6 +71,7 @@ enum Page {
     Browse,
     Permissions(String),
     Reading(Pending<Artifact>),
+    StagingWorker(Pending<u64>),
     Checking(Review, Pending<()>),
     Review(Review),
     Recovery(storage::Recovery),
@@ -169,6 +171,27 @@ impl Manager {
         Ok(())
     }
 
+    fn worker_for(&self, id: &str) -> Result<&super::provider::Worker> {
+        let item = self.inventory.inventory.find(id).context("unknown provider")?;
+        item.package
+            .runtime_provider
+            .as_ref()
+            .and_then(|declaration| declaration.inspect().worker)
+            .context("no runtime target for this platform")
+    }
+
+    fn stage_worker(&mut self, id: &str, path: PathBuf) -> Result<()> {
+        let worker = self.worker_for(id)?.clone();
+        self.page = Page::StagingWorker(Pending::stage_worker(
+            self.path.clone(),
+            self.inventory.source,
+            self.inventory.inventory.clone(),
+            worker,
+            path,
+        )?);
+        Ok(())
+    }
+
     pub(in crate::app_ui) fn publication_finished(&mut self) {
         if matches!(self.page, Page::Permissions(_)) {
             self.rebuild();
@@ -176,11 +199,15 @@ impl Manager {
     }
 
     pub(in crate::app_ui) fn busy(&self) -> bool {
-        matches!(self.page, Page::Reading(_) | Page::Checking(..))
+        matches!(
+            self.page,
+            Page::Reading(_) | Page::Checking(..) | Page::StagingWorker(_)
+        )
     }
 
-    // Neither background stage owns a snapshot, UI handle or publication
-    // authority. Only a live page can advance that exact candidate to review.
+    // Package inspection advances only through a live review page. Explicit
+    // image imports run independently against the saved inventory identity,
+    // with no UI handle or authority to change grants.
     pub(in crate::app_ui) fn poll(&mut self) -> bool {
         let result = match &mut self.page {
             Page::Reading(read) => {
@@ -189,6 +216,13 @@ impl Manager {
                 };
                 self.page = Page::Browse;
                 result.and_then(|package| self.review(Change::Install(package)))
+            }
+            Page::StagingWorker(stage) => {
+                let Some(result) = stage.poll() else {
+                    return false;
+                };
+                self.page = Page::Browse;
+                result.map(|_| ())
             }
             Page::Checking(_, check) => {
                 let Some(result) = check.poll() else {
@@ -219,7 +253,11 @@ impl Manager {
                 self.restart = activate(self.inventory.clone()) == LanguageUpdate::RestartRequired;
             }
             (
-                Page::Review(_) | Page::Permissions(_) | Page::Reading(_) | Page::Checking(..),
+                Page::Review(_)
+                | Page::Permissions(_)
+                | Page::Reading(_)
+                | Page::Checking(..)
+                | Page::StagingWorker(_),
                 Intent::Cancel,
             ) => self.page = Page::Browse,
             (Page::Review(review), Intent::Confirm) => {
@@ -279,6 +317,18 @@ impl Manager {
                         anyhow::bail!("select one extension")
                     };
                     self.pick(path)?;
+                }
+            }
+            (Page::Browse, Intent::StageWorker(id)) => {
+                self.worker_for(&id)?;
+                let title = self.labels.text("extension-worker-import");
+                if let FileDialogOutcome::Selected(paths) =
+                    platform.open_file_dialog(&title, &[])?
+                {
+                    let [path] = paths.as_slice() else {
+                        anyhow::bail!("select one worker image")
+                    };
+                    self.stage_worker(&id, path.clone())?;
                 }
             }
             (Page::Browse, Intent::Enable(id, enabled)) => {
@@ -459,7 +509,13 @@ impl Manager {
         let mut items = Vec::new();
         let footer;
         if self.busy() {
-            items.push(label(text("extension-checking-package")));
+            items.push(label(text(
+                if matches!(self.page, Page::StagingWorker(_)) {
+                    "extension-worker-importing"
+                } else {
+                    "extension-checking-package"
+                },
+            )));
             footer = button("pending-close-cancel", Intent::Cancel);
         } else if let Page::Recovery(recovery) = &self.page {
             items.push(label(text("extension-recovery")));
@@ -582,8 +638,25 @@ impl Manager {
                 }
                 items.push(label(p.id.clone()));
                 items.push(review_line(self.publisher_label(item.package.publisher())));
-                if p.runtime_provider.is_some() {
+                if let Some(provider) = &p.runtime_provider {
                     items.push(review_line(text("extension-provider-registration")));
+                    let report = provider.inspect();
+                    items.push(review_line(text(report.launch.label())));
+                    if let Some(worker) = report.worker {
+                        match super::runtime_images::stored_bytes(&self.path, worker) {
+                            Ok(Some(bytes)) => items.push(label(format!(
+                                "{} · {:.2} MiB",
+                                text("extension-worker-stored"),
+                                bytes as f64 / (1024.0 * 1024.0)
+                            ))),
+                            Ok(None) => items.push(label(text("extension-worker-missing"))),
+                            Err(_) => items.push(label(text("extension-worker-invalid"))),
+                        }
+                        items.push(button(
+                            "extension-worker-import",
+                            Intent::StageWorker(p.id.clone()),
+                        ));
+                    }
                 }
                 if effective.active_package(&p.id).is_some_and(Installed::has_temporary) {
                     items.push(label(text("extension-temporary-active")));

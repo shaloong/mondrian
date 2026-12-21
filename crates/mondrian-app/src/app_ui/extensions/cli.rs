@@ -163,6 +163,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
                     &snapshot.inventory,
                     worker,
                     Path::new(file),
+                    &std::sync::atomic::AtomicBool::new(false),
                 )
                 .context(Refusal::WorkerStorage)?
             } else {

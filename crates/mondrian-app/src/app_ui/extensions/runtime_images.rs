@@ -10,6 +10,7 @@ use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 const STORE_MAX: u64 = 2 * 1024 * 1024 * 1024;
@@ -124,8 +125,10 @@ pub(super) fn stage(
     inventory: &Inventory,
     worker: &Worker,
     input: &Path,
+    stop: &AtomicBool,
 ) -> Result<u64> {
     let _lock = storage::guard_source(path, source)?;
+    ensure!(!stop.load(Ordering::Acquire), "image import cancelled");
     ensure!(
         references(inventory).contains(worker.blake3.as_str()),
         "unreferenced worker"
@@ -152,6 +155,7 @@ pub(super) fn stage(
         .rand_bytes(STAGING_RANDOM)
         .tempfile_in(&dir)?;
     let length = storage::copy_bounded(input, room, candidate.as_file_mut())?;
+    ensure!(!stop.load(Ordering::Acquire), "image import cancelled");
     candidate.as_file().sync_all()?;
     ensure!(
         worker.verify_file(candidate.path())? == length,
@@ -160,6 +164,7 @@ pub(super) fn stage(
     if bytes(&target)?.is_some() && worker.verify_file(&target).is_ok() {
         return Ok(length);
     }
+    ensure!(!stop.load(Ordering::Acquire), "image import cancelled");
     candidate.persist(&target).map_err(|e| e.error)?;
     Ok(length)
 }
