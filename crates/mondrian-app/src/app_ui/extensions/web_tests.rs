@@ -1542,3 +1542,216 @@ fn explicit_web_provider_never_falls_through_to_host_or_hides_siblings() {
     assert!(DockViews::project(&state, &labels).has_web());
     assert!(resolve(&original, &state, locale, None).is_err());
 }
+
+#[test]
+#[ignore = "requires compiled independent signed Web provider fixtures"]
+fn native_provider_to_workbench() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use ed25519_dalek::{Signer, SigningKey};
+    let _guard = theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let provider = "studio.provider";
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let publisher = STANDARD.encode(key.verifying_key().to_bytes());
+    let install_provider = |mode: usize| {
+        let image = std::path::PathBuf::from(
+            std::env::var_os(format!("MONDRIAN_NATIVE_WEB_{mode}")).unwrap(),
+        );
+        let digest = blake3::hash(&std::fs::read(&image).unwrap()).to_string();
+        let manifest = json!({
+            "id":provider,"api":1,"revision":mode+1,
+            "runtime_provider":{"service":"web-ui","protocols":[1],
+                "workers":[{"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"blake3":digest}]}
+        }).to_string();
+        let signed = json!({
+            "publisher":publisher,"manifest":manifest,
+            "ed25519":STANDARD.encode(key.sign(&[b"mondrian.extension.v1\0".as_slice(), manifest.as_bytes()].concat()).to_bytes())
+        });
+        install(
+            &path,
+            &signed.to_string(),
+            &[
+                "--allow-provide-runtime",
+                &format!("--publisher={publisher}"),
+            ],
+        )
+        .unwrap();
+        cli::manage(
+            &path,
+            &[
+                "stage-worker".into(),
+                provider.into(),
+                image.into_os_string(),
+            ],
+        )
+        .unwrap();
+    };
+    install_provider(0);
+    let mut guest: Value = serde_json::from_str(SOURCE_WEB).unwrap();
+    guest["windows"][0]["provider"] = web_pin();
+    install(&path, &guest.to_string(), FLAGS).unwrap();
+    guest["id"] = json!("studio.second-guest");
+    guest.as_object_mut().unwrap().remove("translations");
+    install(&path, &guest.to_string(), FLAGS).unwrap();
+    let reload = || {
+        activate(storage::inspect(&path, None).unwrap().0);
+    };
+    let instances = dir.path().join("runtime-instances");
+    let active_instances = || std::fs::read_dir(&instances).unwrap().count();
+    let bounds = Rect::new(0., 0., 1280., 720.);
+    let panel_id = |owner| PanelKind::Extension(super::super::dock::panel_id(owner, "shots"));
+    let panel = panel_id("studio.web-shots");
+    let pending = PendingUiActions::default();
+    let run = |host: &mut AppUiHost, action| {
+        pending.push(action);
+        host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    };
+    let click = |host: &mut AppUiHost, panels: &mut Panels, control: usize| {
+        let position = mounted(host.root().dock(), panel)
+            .unwrap()
+            .child(control)
+            .unwrap()
+            .accessibility_bounds()
+            .unwrap()
+            .center();
+        let mut router = EventRouter::new(host.active_root().id());
+        for event in [
+            UiEvent::MouseDown {
+                position,
+                button: MouseButton::Left,
+                modifiers: Modifiers::none(),
+            },
+            UiEvent::MouseUp {
+                position,
+                button: MouseButton::Left,
+                modifiers: Modifiers::none(),
+            },
+        ] {
+            assert_eq!(
+                router.route(
+                    event,
+                    &mut WidgetTreeView::new(host.active_root_mut()),
+                    &|_| panic!("pointer bypassed provider")
+                ),
+                EventResult::Handled
+            );
+        }
+        wait(host, panels, 1.)
+    };
+
+    reload();
+    let (state, targets) = two_clips();
+    let mut host = AppUiHost::new_with_preferences_path(
+        state,
+        AppUiPreferences::default(),
+        dir.path().join("prefs"),
+    );
+    let read = |host: &AppUiHost| {
+        targets.map(|target| {
+            host.app_state()
+                .active_sequence()
+                .unwrap()
+                .find_clip(target.clip_id)
+                .unwrap()
+                .transform
+                .get_scale(mondrian_core::TimelineTime::ZERO)
+        })
+    };
+    let before = read(&host);
+    let mut panels = Panels::new(4096);
+    run(&mut host, Action::FocusPanel(panel));
+    assert!(wait(&mut host, &mut panels, 1.).is_empty());
+    let frame = panels.frames().next().expect("external provider did not render");
+    assert_eq!(&frame.pixels[..8], &[1, 34, 56, 255, 12, 34, 56, 255]);
+    assert_eq!(active_instances(), 1);
+
+    let mut actions = click(&mut host, &mut panels, 0);
+    assert_eq!(actions.len(), 1);
+    run(&mut host, actions.pop().unwrap());
+    assert_eq!(read(&host), before);
+    let confirm = host
+        .root()
+        .extension_preview_action()
+        .expect("native provider uses host preview");
+    run(&mut host, confirm);
+    assert_eq!(read(&host), before.map(|v| v * 0.5));
+    run(&mut host, Action::Undo);
+    assert_eq!(read(&host), before);
+    assert!(wait(&mut host, &mut panels, 1.).is_empty());
+    let float = float_menu_action(&host, "studio.second-guest#shots");
+    run(&mut host, float);
+    assert!(wait(&mut host, &mut panels, 1.).is_empty());
+    assert_eq!(panels.frames().count(), 2);
+    assert_eq!(active_instances(), 2);
+    assert!(mounted(host.root(), panel_id("studio.second-guest")).is_some());
+    // Both distinct private images must have live, exclusive owner locks.
+    for entry in std::fs::read_dir(&instances).unwrap() {
+        let owner = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(entry.unwrap().path().join("owner.lock"))
+            .unwrap();
+        assert!(matches!(
+            owner.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+    }
+
+    // Replace the saved authority without delivering the editor monitor wake.
+    // A real service must retire on its own and never deliver a late action.
+    cli::manage(
+        &path,
+        &["revoke".into(), provider.into(), "provide-runtime".into()],
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while panels.frames().next().is_some() || active_instances() != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "revoked instances remained alive"
+        );
+        assert!(host.root_mut().poll_web_panels(&mut panels, 1.).actions.is_empty());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    reload();
+    assert!(shortcuts::action("studio.web-shots#shots").is_none());
+    assert!(panels.shutdown());
+    drop(host);
+    cli::manage(
+        &path,
+        &[
+            "enable".into(),
+            provider.into(),
+            "--allow-provide-runtime".into(),
+        ],
+    )
+    .unwrap();
+
+    for mode in 1..=3 {
+        install_provider(mode);
+        reload();
+        let (state, _) = two_clips();
+        let mut host = AppUiHost::new_with_preferences_path(
+            state,
+            AppUiPreferences::default(),
+            dir.path().join(format!("prefs-{mode}")),
+        );
+        let mut panels = Panels::new(4096);
+        run(&mut host, Action::FocusPanel(panel));
+        assert!(wait(&mut host, &mut panels, 1.).is_empty());
+        if mode == 1 {
+            assert!(panels.frames().next().is_some());
+            assert!(
+                click(&mut host, &mut panels, 1).is_empty(),
+                "forged hit executed a command"
+            );
+        }
+        assert!(
+            panels.frames().next().is_none(),
+            "invalid native reply was published"
+        );
+        assert!(panels.shutdown());
+        assert_eq!(active_instances(), 0);
+    }
+}

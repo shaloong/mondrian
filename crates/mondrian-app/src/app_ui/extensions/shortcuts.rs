@@ -23,7 +23,7 @@ impl Snapshot {
         }
         windows(&item.package)
             .find(|w| w.id == local)
-            .map(|w| item.enabled && w.hosted())
+            .map(|w| item.enabled && self.window_available(w))
     }
 }
 
@@ -51,7 +51,7 @@ pub(in crate::app_ui) fn entries() -> Vec<(String, String)> {
         }
         rows.extend(
             windows(p)
-                .filter(|w| w.hosted())
+                .filter(|w| snapshot.window_available(w))
                 .map(|w| (format!("{}#{}", p.id, w.id), w.title.clone())),
         );
     }

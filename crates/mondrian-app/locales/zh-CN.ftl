@@ -1771,6 +1771,7 @@ extension-runtime-permission = 未授权提供运行时
 extension-runtime-protocol = 没有兼容的运行时协议
 extension-runtime-target = 没有适用于此平台的工作进程
 extension-runtime-isolation = 原生工作进程隔离不可用
+extension-runtime-ready-to-launch = 原生目标匹配，启动时验证
 extension-provider-registration = 仅登记，暂不可启动原生运行时
 extension-grant-save = 会将选中镜头的设置或镜头清单写入你选择的新 JSON 文件。写入无法撤销。
 extension-optional = 可选权限

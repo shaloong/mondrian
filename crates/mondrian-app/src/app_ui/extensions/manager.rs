@@ -116,9 +116,11 @@ impl Manager {
         let (inventory, recovery) = read_inventory(&path)?;
         // Reopening an unchanged manager is not a reload. Keep the runtime
         // grants and faults, but never use them as the base for a saved change.
-        let activation = if let Some(active) =
-            super::current().filter(|s| s.source == inventory.source && s.inventory.has_temporary())
-        {
+        let activation = if let Some(active) = super::current().filter(|s| {
+            s.source == inventory.source
+                && s.publication_path == inventory.publication_path
+                && s.inventory.has_temporary()
+        }) {
             activate(active.reproject(active.inventory.clone())?)
         } else {
             super::fault::apply_configured(inventory.clone())?
@@ -151,7 +153,14 @@ impl Manager {
         let next = storage::prepare(&self.inventory.inventory, change)?;
         self.stage(id, next, kind, inspect)
     }
-    fn stage(&mut self, id: String, next: Snapshot, kind: ReviewKind, inspect: bool) -> Result<()> {
+    fn stage(
+        &mut self,
+        id: String,
+        mut next: Snapshot,
+        kind: ReviewKind,
+        inspect: bool,
+    ) -> Result<()> {
+        next.publication_path = Some(self.path.clone());
         let modules = if inspect {
             let item =
                 next.inventory.find(&id).ok_or_else(|| anyhow::anyhow!("missing candidate"))?;

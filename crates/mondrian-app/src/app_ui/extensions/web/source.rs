@@ -165,6 +165,8 @@ impl Web {
         }
         super::Projection {
             activation,
+            project: state.authoring_session_id(),
+            provider: None,
             command_search: self.command_search,
             input: std::sync::Arc::new(Input {
                 nodes: self.html.nodes.clone(),

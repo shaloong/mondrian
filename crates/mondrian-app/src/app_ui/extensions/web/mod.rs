@@ -25,6 +25,8 @@ use transport::{Request, Worker};
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Projection {
     pub activation: Uuid,
+    pub(super) project: Option<super::AuthoringSessionId>,
+    pub(super) provider: Option<super::provider::NativeBinding>,
     command_search: bool,
     input: Arc<source::Input>,
 }
@@ -549,7 +551,10 @@ impl Frame {
 
 enum Pending {
     Render(Document),
-    Click(Option<WidgetId>),
+    Click {
+        sender: Option<WidgetId>,
+        points: [[f32; 2]; 2],
+    },
 }
 
 #[derive(Default)]
@@ -592,7 +597,7 @@ impl Session {
             *self = Self::default();
         }
         if self.worker.is_none() {
-            self.worker = supervisors.start()?;
+            self.worker = supervisors.start(view.projection.provider.clone())?;
             if self.worker.is_none() {
                 poll.pending = true;
                 return Ok(Status::Loading);
@@ -610,7 +615,7 @@ impl Session {
             }
             anyhow::bail!("Web panel deadline");
         }
-        if let Some((Pending::Click(sender), _)) = &mut self.pending
+        if let Some((Pending::Click { sender, .. }, _)) = &mut self.pending
             && (!interactive
                 || !view.can_submit()
                 || view.presented.is_none()
@@ -636,10 +641,33 @@ impl Session {
                     self.shown = Some(rendered);
                     poll.repaint = true;
                 }
-                Pending::Click(Some(sender))
+                Pending::Click { sender: Some(sender), points }
                     if sender == view.id && !bytes.is_empty() && interactive =>
                 {
                     let command = std::str::from_utf8(&bytes)?;
+                    if view.projection.provider.is_some() {
+                        // A renderer may select a DOM control only within its
+                        // published layout, after an actual host pointer gesture.
+                        anyhow::ensure!(
+                            self.frame.as_ref().is_some_and(|frame| {
+                                frame.layout.buttons.iter().any(
+                                    |transport::Placement(index, [l, t, r, b], input)| {
+                                        !input
+                                            && view
+                                                .projection
+                                                .input
+                                                .commands
+                                                .get(*index)
+                                                .is_some_and(|c| c.id == command)
+                                            && points.iter().all(|[x, y]| {
+                                                (*l..=*r).contains(x) && (*t..=*b).contains(y)
+                                            })
+                                    },
+                                )
+                            }),
+                            "external Web click outside the declared control"
+                        );
+                    }
                     if let Some(action) =
                         view.enabled_buttons(command).find_map(|(_, b)| b.on_click.clone())
                     {
@@ -682,7 +710,10 @@ impl Session {
                 Pending::Render(doc.clone()),
             )?;
         } else if let Some(points) = click.filter(|_| interactive && self.pending.is_none()) {
-            self.submit(Request::Click(points), Pending::Click(Some(view.id)))?;
+            self.submit(
+                Request::Click(points),
+                Pending::Click { sender: Some(view.id), points },
+            )?;
         }
         poll.pending |= self.pending.is_some();
         // Keep routing the same slider while the worker catches up. A
@@ -715,7 +746,7 @@ impl Session {
 
 pub(in crate::app_ui) struct Panels {
     max_dimension: u32,
-    live: HashMap<(Uuid, Uuid), Session>,
+    live: HashMap<(Uuid, Uuid, Option<super::AuthoringSessionId>), Session>,
     supervisors: transport::Supervisors,
 }
 
@@ -781,7 +812,12 @@ impl Panels {
 
     #[cfg(test)]
     pub(super) fn interrupt_browser(&self, panel: Uuid) {
-        let session = &self.live[&(panel, super::current().unwrap().token)];
+        let activation = super::current().unwrap().token;
+        let (_, session) = self
+            .live
+            .iter()
+            .find(|((id, token, _), _)| *id == panel && *token == activation)
+            .unwrap();
         session.worker.as_ref().unwrap().interrupt();
     }
 
@@ -809,7 +845,11 @@ impl Panels {
         let mut mounted = Vec::new();
         let token = super::current().map(|s| s.token);
         let mut update = |view: &mut Surface| {
-            let key = (view.panel, view.projection.activation);
+            let key = (
+                view.panel,
+                view.projection.activation,
+                view.projection.project,
+            );
             let status = if token != Some(key.1) || mounted.len() >= transport::MAX_BROWSERS {
                 Status::Unavailable
             } else if let Some(doc) = view.document(density, self.max_dimension) {
@@ -867,6 +907,8 @@ fn native_controls_leave_space_for_the_document_and_failure_message() {
     let loc = Localizer::new(super::AppUiLocale::EnUs).unwrap();
     let projection = Projection {
         activation: Uuid::new_v4(),
+        project: None,
+        provider: None,
         command_search: true,
         input: Arc::new(source::Input {
             locale: loc.locale().language_tag().to_owned(),

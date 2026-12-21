@@ -168,6 +168,7 @@ def crash_check(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--test-binary", type=Path)
+    parser.add_argument("--workbench-test-binary", type=Path)
     parser.add_argument("--compiler")
     parser.add_argument("--crash-check", action="store_true")
     parser.add_argument("--editor", type=Path)
@@ -248,6 +249,29 @@ def main():
         completed.check_returncode()
         if "test result: ok. 1 passed;" not in result:
             raise RuntimeError("native provider conformance test did not run")
+        if args.workbench_test_binary:
+            for mode in range(4):
+                web_source = source.with_name("native_web_probe.c")
+                output = root / (f"web-{mode}.exe" if windows else f"web-{mode}")
+                if windows:
+                    compile_args = [
+                        compiler, "/nologo", "/utf-8", "/O2", "/MT", "/DUNICODE", "/D_UNICODE",
+                        f"/DPROBE_MODE={mode}", str(web_source), f"/Fe:{output}",
+                        "/link", "/SUBSYSTEM:WINDOWS",
+                    ]
+                else:
+                    compile_args = [compiler, "-O2", f"-DPROBE_MODE={mode}", str(web_source), "-o", str(output)]
+                subprocess.run(compile_args, cwd=root, check=True, timeout=90)
+                env[f"MONDRIAN_NATIVE_WEB_{mode}"] = str(output)
+            workbench = subprocess.run([
+                str(args.workbench_test_binary.resolve(strict=True)), "--ignored",
+                "native_provider_to_workbench", "--test-threads=1", "--nocapture",
+            ], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
+            result = workbench.stdout.decode("utf-8", "replace")
+            print(result, end="")
+            workbench.check_returncode()
+            if "test result: ok. 1 passed;" not in result:
+                raise RuntimeError("native provider workbench conformance test did not run")
         listener.setblocking(False)
         try:
             connection, _ = listener.accept()

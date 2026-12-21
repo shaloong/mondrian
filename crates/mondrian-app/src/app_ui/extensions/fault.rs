@@ -98,8 +98,7 @@ pub(super) fn project(
     for id in faults.keys() {
         inventory.suspend(id)?;
     }
-    let mut next = Snapshot::compile(inventory)?;
-    next.source = configured.source;
+    let mut next = configured.reproject(inventory)?;
     next.faults = faults;
     Ok(Some(next))
 }

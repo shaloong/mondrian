@@ -503,10 +503,7 @@ fn runtime_images_follow_current_and_retained_signed_revisions() {
     assert_eq!(std::fs::read(&inventory).unwrap(), before);
     assert_eq!(std::fs::read(&path1).unwrap(), image1);
     assert_eq!(access(b)["stored_worker_bytes"], image1.len());
-    assert_eq!(
-        access(b)["runtime_provider"]["launch"],
-        "isolation_unavailable"
-    );
+    assert_eq!(access(b)["runtime_provider"]["launch"], "ready_to_launch");
     std::fs::write(&path1, b"corrupted").unwrap();
     stage(b, true);
     assert_eq!(std::fs::read(&path1).unwrap(), image1);
@@ -580,10 +577,7 @@ fn provider_worker_matches_only_the_installed_target_without_launch_or_grant() {
     let matched: Value = serde_json::from_str(&run(&check, true)).unwrap();
     assert_eq!(matched["matched_bytes"], length);
     assert_eq!(matched["runtime_provider"]["worker"]["blake3"], hash);
-    assert_eq!(
-        matched["runtime_provider"]["launch"],
-        "isolation_unavailable"
-    );
+    assert_eq!(matched["runtime_provider"]["launch"], "ready_to_launch");
     assert!(!matched.to_string().contains(file));
     install(2, &blake3::hash(b"different").to_string());
     run(&check, false);
@@ -631,10 +625,7 @@ fn provider_approval_stays_local_and_revocation_survives_restart() {
     run(&["install", "provider.json", &pin, allow], true);
     let approved = access(id);
     assert_eq!(approved["granted"], json!(["provide-runtime"]));
-    assert_eq!(
-        approved["runtime_provider"]["launch"],
-        "isolation_unavailable"
-    );
+    assert_eq!(approved["runtime_provider"]["launch"], "ready_to_launch");
 
     // This is a hard package dependency, not permission to start a Worker.
     let child = "studio.consumer";
@@ -903,11 +894,11 @@ fn provider_window_rechecks_publisher_revision_and_grant_without_disabling_guest
     publish(7, 2, "other");
     assert_binding("wrong_service");
     publish(7, 3, "web-ui");
-    assert_binding("isolation_unavailable");
+    assert_binding("ready_to_launch");
     run(&["revoke", id, "provide-runtime"], true);
     assert_binding("permission_required");
     run(&["enable", id, "--allow-provide-runtime"], true);
-    assert_binding("isolation_unavailable");
+    assert_binding("ready_to_launch");
     run(&["remove", id], true);
     assert_binding("missing_provider");
 }

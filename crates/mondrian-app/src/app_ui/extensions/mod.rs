@@ -69,6 +69,7 @@ struct Snapshot {
     project_scope: Option<AuthoringSessionId>,
     token: Uuid,
     source: storage::Source,
+    publication_path: Option<std::path::PathBuf>,
     inventory: Inventory,
     faults: BTreeMap<String, fault::Report>,
     bundled: manifest::Installed,
@@ -109,6 +110,7 @@ impl Snapshot {
             token: Uuid::new_v4(),
             project_scope: inventory.project_scope()?,
             source: storage::Source::Missing,
+            publication_path: None,
             inventory,
             faults: BTreeMap::new(),
             bundled,
@@ -123,6 +125,7 @@ impl Snapshot {
     fn reproject(&self, inventory: Inventory) -> Result<Self> {
         let mut next = Self::compile(inventory)?;
         next.source = self.source;
+        next.publication_path = self.publication_path.clone();
         next.faults = self.faults.clone();
         Ok(next)
     }
@@ -201,6 +204,7 @@ fn activate(snapshot: impl Into<Rc<Snapshot>>) -> LanguageUpdate {
                 // Never attribute old activity to a changed or unreadable inventory.
                 if matches!(snapshot.source, storage::Source::File(_))
                     && a.snapshot.source == snapshot.source
+                    && a.snapshot.publication_path == snapshot.publication_path
                 {
                     recent = a.recent;
                 }
@@ -357,10 +361,18 @@ pub(super) fn append(items: &mut Vec<MenuItem>, slot: Slot, state: &AppState, lo
         for c in p.commands.iter().filter(|c| c.menus.contains(&slot)) {
             add(&c.id, &c.title, false);
         }
-        for w in p.windows.iter().filter(|w| w.hosted() && w.menus.contains(&slot)) {
+        for w in p
+            .windows
+            .iter()
+            .filter(|w| snapshot.window_available(w) && w.menus.contains(&slot))
+        {
             add(&w.id, &w.title, true);
         }
-        for w in p.windows.iter().filter(|w| w.hosted() && w.dock && w.menus.contains(&slot)) {
+        for w in p
+            .windows
+            .iter()
+            .filter(|w| snapshot.window_available(w) && w.dock && w.menus.contains(&slot))
+        {
             let key = format!("{}#{}", p.id, w.id);
             let message = format!("float/{LABEL_PREFIX}{key}");
             let prefix = float_label.get_or_insert_with(|| {
@@ -465,7 +477,8 @@ fn resolve_with_input(
     let p = &snapshot.active_package(owner).ok_or(AccessError::Inactive)?.package;
     if name == "float" {
         ensure!(
-            dialog.is_none() && p.windows.iter().any(|w| w.hosted() && w.dock && w.id == id),
+            dialog.is_none()
+                && p.windows.iter().any(|w| snapshot.window_available(w) && w.dock && w.id == id),
             "not a dockable window"
         );
         return Ok(Some(Request::Run(vec![
@@ -479,7 +492,7 @@ fn resolve_with_input(
     let w = p
         .windows
         .iter()
-        .find(|w| w.hosted() && w.id == id)
+        .find(|w| snapshot.window_available(w) && w.id == id)
         .context("unknown contribution")?;
     if w.dock {
         return Ok(Some(Request::Run(vec![Action::FocusPanel(

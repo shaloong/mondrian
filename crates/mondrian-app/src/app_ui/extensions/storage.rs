@@ -69,7 +69,7 @@ pub(super) fn copy_bounded(path: &Path, max: u64, sink: &mut impl std::io::Write
 }
 // The exact bytes reviewed or published, independent of the session-only
 // suspension of a failed package. Never use timestamps as grant identity.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Source {
     Missing,
     Unreadable,
@@ -119,6 +119,7 @@ pub(super) fn inspect(
     // still matches, and never carry session-only decisions into review.
     if let (Some(active), Some(raw)) = (active, bytes.as_deref())
         && active.source == source
+        && active.publication_path.as_deref() == Some(path)
         && active.faults.is_empty()
         && !active.inventory.has_temporary()
         && encoded(&active.inventory).is_ok_and(|data| data == raw)
@@ -142,6 +143,7 @@ pub(super) fn decode(
         {
             Ok(mut snapshot) => {
                 snapshot.source = source;
+                snapshot.publication_path = Some(path.to_owned());
                 return Ok((snapshot, None));
             }
             Err(reason) => {
@@ -155,6 +157,7 @@ pub(super) fn decode(
     }
     let mut empty = Snapshot::compile(Inventory::default())?;
     empty.source = source;
+    empty.publication_path = Some(path.to_owned());
     Ok((empty, damaged))
 }
 
@@ -167,6 +170,7 @@ impl Recovery {
         let mut empty = Snapshot::compile(Inventory::default())?;
         let bytes = encoded(&empty.inventory)?;
         empty.source = Source::of(Some(&bytes));
+        empty.publication_path = Some(path.to_owned());
         let _lock = lock_inventory(path)?;
         ensure!(
             read(path, INVENTORY_MAX)? == self.bytes,
@@ -374,12 +378,19 @@ pub(super) fn publish(path: &Path, expected: Source, next: &Snapshot) -> Result<
 // A delayed monitor wake cannot authorize a decision on replaced bytes.
 pub(super) fn guard_source(path: &Path, expected: Source) -> Result<fs::File> {
     let lock = lock_inventory(path)?;
+    check_source(path, expected)?;
+    Ok(lock)
+}
+
+// Reads open one atomically published inventory version. No mutation or
+// blocking guest pipe operation needs to hold the publication lock.
+pub(super) fn check_source(path: &Path, expected: Source) -> Result<()> {
     ensure!(
         matches!(expected, Source::File(_))
             && Source::of(inventory_bytes(path)?.as_deref()) == expected,
         "inventory changed; reopen the extension manager"
     );
-    Ok(lock)
+    Ok(())
 }
 
 pub(super) fn lock_inventory(path: &Path) -> Result<fs::File> {

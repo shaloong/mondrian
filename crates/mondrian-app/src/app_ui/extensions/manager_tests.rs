@@ -908,10 +908,7 @@ fn native_provider_registration_binds_review_to_signed_revision_without_launch()
     assert_eq!(candidate["permissions"], json!(["provide-runtime"]));
     assert_eq!(candidate["runtime_provider"]["protocol"], 1);
     assert_eq!(candidate["runtime_provider"]["worker"], target);
-    assert_eq!(
-        candidate["runtime_provider"]["launch"],
-        "isolation_unavailable"
-    );
+    assert_eq!(candidate["runtime_provider"]["launch"], "ready_to_launch");
     assert!(run(&["install", file, &pin]).is_err());
     assert!(run(&["install", file, allow]).is_err());
     assert!(run(&["install", file, &pin, "--allow-compute"]).is_err());
@@ -1033,7 +1030,7 @@ fn provider_review_resolves_installed_windows_against_the_candidate_even_on_remo
     };
     std::fs::write(&source, signed.to_string()).unwrap();
     pick(&mut m, &source);
-    check(&m, "extension-runtime-isolation", true);
+    check(&m, "extension-runtime-ready-to-launch", true);
     assert!(m.inventory.inventory.find(id).is_none());
     send_access(&mut m, Intent::Confirm);
     send_access(&mut m, Intent::Remove(id.into()));

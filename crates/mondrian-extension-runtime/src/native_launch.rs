@@ -132,49 +132,62 @@ pub fn read_provider_ready(output: &mut impl Read, service: &str) -> io::Result<
     Ok(())
 }
 
-/// Explicit provider startup diagnostic. It never forwards a project request.
-/// A stalled, faulty or cancelled process is retired before returning.
+/// Await the versioned service greeting. The worker remains live only after
+/// a valid greeting, with its protocol streams positioned for the first
+/// request. Failure and cancellation terminate and reap the worker.
+pub fn await_provider_ready<P: Process>(
+    mut worker: Worker<P>,
+    service: &str,
+    mut cancelled: impl FnMut() -> bool,
+) -> io::Result<Worker<P>> {
+    let deadline = Instant::now() + READY_TIMEOUT;
+    let result = thread::scope(|scope| {
+        let task = thread::Builder::new()
+            .name("provider-greeting".into())
+            .spawn_scoped(scope, || read_provider_ready(&mut worker.output, service))?;
+        let outcome = loop {
+            if cancelled() {
+                break Err(io::ErrorKind::Interrupted.into());
+            }
+            if Instant::now() >= deadline {
+                break Err(io::ErrorKind::TimedOut.into());
+            }
+            match worker.process.status(false) {
+                Ok(Some(_)) => break Err(io::ErrorKind::UnexpectedEof.into()),
+                Err(error) => break Err(error),
+                Ok(None) if task.is_finished() => break Ok(()),
+                Ok(None) => thread::sleep(Duration::from_millis(2)),
+            }
+        };
+        if outcome.is_err() {
+            // Interrupt the blocking read before joining the scoped task.
+            let _ = worker.process.kill();
+            let _ = worker.process.status(true);
+        }
+        let greeting = task.join().map_err(|_| io::Error::other("provider pipe stopped"))?;
+        outcome.and(greeting)
+    });
+    if let Err(error) = result {
+        drop(worker.input);
+        let _ = worker.process.kill();
+        let _ = worker.process.status(true);
+        return Err(error);
+    }
+    Ok(worker)
+}
+
+/// Explicit startup diagnostic uses the same greeting and process ownership
+/// as a live service, then retires without transferring a project request.
 pub fn verify_provider_ready(
     worker: Worker<impl Process>,
     service: &str,
-    mut cancelled: impl FnMut() -> bool,
+    cancelled: impl FnMut() -> bool,
 ) -> io::Result<()> {
-    let deadline = Instant::now() + READY_TIMEOUT;
-    let Worker { mut process, input, mut output } = worker;
-    thread::scope(|scope| {
-        let task = thread::Builder::new()
-            .name("provider-greeting".into())
-            .spawn_scoped(scope, || read_provider_ready(&mut output, service));
-        match task {
-            Ok(task) => {
-                let result = loop {
-                    if cancelled() {
-                        break Err(io::ErrorKind::Interrupted.into());
-                    }
-                    if Instant::now() >= deadline {
-                        break Err(io::ErrorKind::TimedOut.into());
-                    }
-                    match process.status(false) {
-                        Ok(Some(_)) => break Err(io::ErrorKind::UnexpectedEof.into()),
-                        Err(error) => break Err(error),
-                        Ok(None) if task.is_finished() => break Ok(()),
-                        Ok(None) => thread::sleep(Duration::from_millis(2)),
-                    }
-                };
-                drop(input);
-                let stopped = process.kill().and_then(|()| process.status(true).map(|_| ()));
-                let greeting =
-                    task.join().map_err(|_| io::Error::other("provider pipe stopped"))?;
-                result.and(stopped).and(greeting)
-            }
-            Err(error) => {
-                drop(input);
-                let _ = process.kill();
-                let _ = process.status(true);
-                Err(error)
-            }
-        }
-    })
+    let Worker { mut process, input, .. } = await_provider_ready(worker, service, cancelled)?;
+    drop(input);
+    process.kill()?;
+    process.status(true)?;
+    Ok(())
 }
 
 #[cfg(test)]

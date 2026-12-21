@@ -1,11 +1,15 @@
 //! Bounded, single-flight browser IPC. Only the supervisor owns the child;
 //! UI dispatch never waits on a browser pipe.
-use super::source;
+use super::{super::provider::NativeBinding, source};
 use anyhow::{ensure, Result};
 use mondrian_extension_runtime::{Process, WebLaunch, Worker as BrowserProcess};
 use std::{
     io::{Read, Write},
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+        Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -178,6 +182,7 @@ pub(super) struct Worker {
     replies: Receiver<Result<Reply>>,
     // Disconnect for graceful retirement, signal to interrupt a stalled pipe.
     interrupt: SyncSender<()>,
+    stopped: Arc<AtomicBool>,
 }
 
 pub(super) const MAX_BROWSERS: usize = 2;
@@ -190,7 +195,7 @@ const REPLY_CAPACITY: usize = 2;
 pub(super) struct Supervisors(Vec<thread::JoinHandle<()>>);
 
 impl Supervisors {
-    pub fn start(&mut self) -> Result<Option<Worker>> {
+    pub fn start(&mut self, binding: Option<NativeBinding>) -> Result<Option<Worker>> {
         self.0.retain(|task| !task.is_finished());
         if self.0.len() >= MAX_BROWSERS {
             return Ok(None);
@@ -200,8 +205,11 @@ impl Supervisors {
         // supervisor failure even when a reply is waiting on the UI thread.
         let (responses, replies) = mpsc::sync_channel(REPLY_CAPACITY);
         let (interrupt, closed) = mpsc::sync_channel(1);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = stopped.clone();
         let task = thread::Builder::new().name("panel-supervisor".into()).spawn(move || {
-            let result = supervise(jobs, &responses, closed);
+            let result = supervise(jobs, &responses, closed, binding, &stop);
+            stop.store(true, Ordering::Release);
             if let Err(error) = result
                 && let Err(mpsc::TrySendError::Disconnected(Err(error))) =
                     responses.try_send(Err(error))
@@ -210,7 +218,7 @@ impl Supervisors {
             }
         })?;
         self.0.push(task);
-        Ok(Some(Worker { requests, replies, interrupt }))
+        Ok(Some(Worker { requests, replies, interrupt, stopped }))
     }
 
     // Window teardown only. The supervisor gives the browser 500 ms to
@@ -230,12 +238,14 @@ impl Supervisors {
 
 impl Worker {
     pub fn submit(&self, request: Request) -> Result<()> {
+        ensure!(!self.stopped.load(Ordering::Acquire), "Web panel retired");
         self.requests
             .try_send(request)
             .map_err(|_| anyhow::anyhow!("browser unavailable"))
     }
 
     pub fn interrupt(&self) {
+        self.stopped.store(true, Ordering::Release);
         let _ = self.interrupt.try_send(());
     }
 
@@ -246,14 +256,26 @@ impl Worker {
                 // An already observed exit invalidates the queued reply. A
                 // second success is impossible under the single-flight contract.
                 match self.replies.try_recv() {
-                    Err(mpsc::TryRecvError::Empty) => Ok(Some(reply)),
+                    Err(mpsc::TryRecvError::Empty) => {
+                        ensure!(!self.stopped.load(Ordering::Acquire), "Web panel retired");
+                        Ok(Some(reply))
+                    }
                     Ok(Err(error)) => Err(error),
                     _ => anyhow::bail!("invalid Web panel session"),
                 }
             }
-            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Empty) => {
+                ensure!(!self.stopped.load(Ordering::Acquire), "Web panel retired");
+                Ok(None)
+            }
             Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!("browser exited"),
         }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
     }
 }
 
@@ -261,33 +283,105 @@ fn supervise(
     jobs: Receiver<Request>,
     responses: &SyncSender<Result<Reply>>,
     closed: Receiver<()>,
+    binding: Option<NativeBinding>,
+    stopped: &Arc<AtomicBool>,
 ) -> Result<()> {
-    let dir = tempfile::Builder::new().prefix("mondrian-panel-").tempdir()?;
-    if !matches!(closed.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+    if stopped.load(Ordering::Acquire)
+        || !matches!(closed.try_recv(), Err(mpsc::TryRecvError::Empty))
+    {
         return Ok(());
     }
-    let BrowserProcess { process: mut child, mut input, mut output } = launch(dir.path())?;
+    if let Some(binding) = binding {
+        let lease = binding.materialize()?;
+        if stopped.load(Ordering::Acquire)
+            || !matches!(closed.try_recv(), Err(mpsc::TryRecvError::Empty))
+        {
+            return lease.close();
+        }
+        let worker = binding.spawn(&lease)?;
+        let mut check_at = Instant::now();
+        let worker = mondrian_extension_runtime::await_provider_ready(worker, "web-ui", || {
+            if stopped.load(Ordering::Acquire)
+                || !matches!(closed.try_recv(), Err(mpsc::TryRecvError::Empty))
+            {
+                return true;
+            }
+            let now = Instant::now();
+            if now < check_at {
+                return false;
+            }
+            check_at = now + Duration::from_millis(100);
+            binding.authorize().is_err()
+        })?;
+        let result = supervise_io(worker, jobs, responses, closed, Some(binding), stopped);
+        result.and(lease.close())
+    } else {
+        let dir = tempfile::Builder::new().prefix("mondrian-panel-").tempdir()?;
+        let result = supervise_io(launch(dir.path())?, jobs, responses, closed, None, stopped);
+        result.and(dir.close().map_err(Into::into))
+    }
+}
+
+fn supervise_io(
+    worker: BrowserProcess<impl Process>,
+    jobs: Receiver<Request>,
+    responses: &SyncSender<Result<Reply>>,
+    closed: Receiver<()>,
+    binding: Option<NativeBinding>,
+    stopped: &Arc<AtomicBool>,
+) -> Result<()> {
+    let BrowserProcess { process: mut child, mut input, mut output } = worker;
     let tx = responses.clone();
+    let authority = binding.clone();
+    let stop = stopped.clone();
     let io = thread::Builder::new().name("panel-pipe".into()).spawn(move || {
-        for (index, request) in jobs.iter().enumerate() {
-            let response = request.exchange(&mut input, &mut output, index == 0);
+        let mut first = true;
+        while !stop.load(Ordering::Acquire) {
+            let request = match jobs.recv_timeout(Duration::from_millis(50)) {
+                Ok(request) => request,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            let response = (|| -> Result<Reply> {
+                ensure!(!stop.load(Ordering::Acquire), "Web panel retired");
+                if let Some(binding) = &authority {
+                    binding.authorize()?;
+                }
+                ensure!(!stop.load(Ordering::Acquire), "Web panel retired");
+                let reply = request.exchange(&mut input, &mut output, first)?;
+                if let Some(binding) = &authority {
+                    binding.authorize()?;
+                }
+                ensure!(!stop.load(Ordering::Acquire), "Web panel retired");
+                Ok(reply)
+            })();
+            first = false;
             let failed = response.is_err();
             if tx.try_send(response).is_err() || failed {
                 break;
             }
         }
     });
-    if io.is_ok() {
+    if let Ok(io) = &io {
         loop {
             match closed.recv_timeout(Duration::from_millis(250)) {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Ok(()) => {
                     let _ = child.kill();
+                    break;
                 }
             }
+            if let Some(binding) = &binding
+                && let Err(error) = binding.authorize()
+            {
+                let _ = responses.try_send(Err(error));
+                let _ = child.kill();
+                break;
+            }
             match child.status(false) {
-                Ok(None) => continue,
+                Ok(None) if !io.is_finished() => continue,
+                Ok(None) => break,
                 _ => {
                     let _ = responses.try_send(Err(anyhow::anyhow!("browser exited")));
                     break;
@@ -295,6 +389,7 @@ fn supervise(
             }
         }
     }
+    stopped.store(true, Ordering::Release);
     let deadline = Instant::now() + Duration::from_millis(500);
     while matches!(child.status(false), Ok(None)) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(20));
@@ -302,7 +397,6 @@ fn supervise(
     let _ = child.kill();
     let _ = child.status(true);
     io?.join().map_err(|_| anyhow::anyhow!("browser pipe stopped"))?;
-    dir.close()?;
     Ok(())
 }
 
@@ -310,7 +404,7 @@ fn supervise(
 // installed extensions, editing a project or sending user-supplied markup.
 pub(in crate::app_ui::extensions) fn verify_runtime() -> Result<()> {
     let mut supervisors = Supervisors::default();
-    let worker = supervisors.start()?.expect("fresh supervisor has a free slot");
+    let worker = supervisors.start(None)?.expect("fresh supervisor has a free slot");
     let result = verify_panel(&worker);
     if result.is_err() {
         worker.interrupt();
@@ -379,7 +473,12 @@ mod tests {
         let (requests, _jobs) = mpsc::sync_channel(1);
         let (tx, replies) = mpsc::sync_channel(REPLY_CAPACITY);
         let (interrupt, _closed) = mpsc::sync_channel(1);
-        let worker = Worker { requests, replies, interrupt };
+        let worker = Worker {
+            requests,
+            replies,
+            interrupt,
+            stopped: Arc::new(AtomicBool::new(false)),
+        };
         tx.try_send(Ok(Reply {
             changes: None,
             data: b"apply".to_vec(),
@@ -463,7 +562,7 @@ mod tests {
 fn browser_to_dock_keeps_the_last_device_pixel_at_odd_extents() {
     let _guard = crate::app_ui::test_utils::theme_test_guard();
     let mut supervisors = Supervisors::default();
-    let worker = supervisors.start().unwrap().unwrap();
+    let worker = supervisors.start(None).unwrap().unwrap();
     // Keep one document alive through repeated surface replacement. The
     // final pixel moves on every resize, so an old or padded frame fails.
     for size in [[601, 271], [903, 407]].into_iter().cycle().take(64) {
@@ -593,7 +692,7 @@ fn browser_to_dock_releases_unrelated_pipes_while_rendering() {
         assert_ne!(ok, 0);
     }
     let mut supervisors = Supervisors::default();
-    let worker = supervisors.start().unwrap().unwrap();
+    let worker = supervisors.start(None).unwrap().unwrap();
     verify_panel(&worker).unwrap();
     let root = std::path::PathBuf::from(std::env::var_os(ISOLATED).unwrap());
     assert!(has_profile(&root));
@@ -617,7 +716,7 @@ fn browser_to_dock_blocks_resources_and_navigation_without_document_csp() {
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
     let mut supervisors = Supervisors::default();
-    let worker = supervisors.start().unwrap().unwrap();
+    let worker = supervisors.start(None).unwrap().unwrap();
     let exchange = |request| {
         worker.submit(request).unwrap();
         let deadline = Instant::now() + Duration::from_secs(12);

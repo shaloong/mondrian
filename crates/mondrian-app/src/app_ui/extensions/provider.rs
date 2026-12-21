@@ -2,10 +2,13 @@
 //! provider ID, publisher and revision. No manifest supplies a trusted role,
 //! executable path or launch policy.
 use super::manifest::{package_id, segment, Package, Permission, Window};
-use super::{query::Readout, Snapshot};
-use anyhow::{ensure, Result};
+use super::{query::Readout, runtime_images::LaunchImage, storage, Snapshot};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 const PROVIDER_PROTOCOL: u32 = 1;
 
@@ -17,7 +20,7 @@ pub(super) struct Declaration {
     workers: Vec<Worker>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Worker {
     pub os: String,
@@ -83,8 +86,8 @@ impl Declaration {
     }
 
     pub(super) fn inspect(&self) -> Inspection<'_> {
-        // Registration is not executable admission. No native provider
-        // target is launchable until its confined loader is qualified.
+        // A matching target is a candidate. Actual image integrity, OS
+        // confinement and protocol readiness are checked on each launch.
         let protocol = self.protocols.contains(&PROVIDER_PROTOCOL).then_some(PROVIDER_PROTOCOL);
         let worker = self
             .workers
@@ -94,6 +97,8 @@ impl Declaration {
             Blocker::UnsupportedProtocol
         } else if worker.is_none() {
             Blocker::UnsupportedTarget
+        } else if cfg!(any(windows, target_os = "linux", target_os = "macos")) {
+            Blocker::ReadyToLaunch
         } else {
             Blocker::IsolationUnavailable
         };
@@ -122,15 +127,7 @@ impl Requirement {
     }
 }
 
-impl Window {
-    // Only host-owned windows may reach the existing dock projection.
-    // An admitted external instance will require a separate execution route.
-    pub(super) fn hosted(&self) -> bool {
-        self.provider.is_none()
-    }
-}
-
-#[derive(Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Blocker {
     MissingProvider,
@@ -142,6 +139,7 @@ pub(super) enum Blocker {
     UnsupportedProtocol,
     UnsupportedTarget,
     IsolationUnavailable,
+    ReadyToLaunch,
 }
 
 impl Blocker {
@@ -156,7 +154,62 @@ impl Blocker {
             Self::UnsupportedProtocol => "extension-runtime-protocol",
             Self::UnsupportedTarget => "extension-runtime-target",
             Self::IsolationUnavailable => "extension-runtime-isolation",
+            Self::ReadyToLaunch => "extension-runtime-ready-to-launch",
         }
+    }
+}
+
+/// An owned, exact publication and provider target, resolved by the
+/// workbench. Each mounted guest window starts its own private instance.
+/// No worker path or authority can be selected by incoming IPC.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct NativeBinding {
+    path: PathBuf,
+    source: storage::Source,
+    provider: String,
+    revision: u32,
+    publisher: String,
+    guest: String,
+    window: String,
+    worker: Worker,
+}
+
+impl NativeBinding {
+    pub(super) fn authorize(&self) -> Result<()> {
+        // Admission is linearized against the exact reviewed publication.
+        // Do not retain this lock across an untrusted blocking IPC operation.
+        storage::check_source(&self.path, self.source)
+    }
+
+    pub(super) fn materialize(&self) -> Result<LaunchImage> {
+        let (inventory, source) = storage::load_base(&self.path)?;
+        ensure!(
+            source == self.source,
+            "runtime provider publication changed"
+        );
+        let mut snapshot = Snapshot::compile(inventory)?;
+        snapshot.source = source;
+        snapshot.publication_path = Some(self.path.clone());
+        let guest = snapshot.active_package(&self.guest).context("runtime guest not active")?;
+        let window = guest
+            .package
+            .windows
+            .iter()
+            .find(|w| w.id == self.window)
+            .context("runtime window missing")?;
+        ensure!(
+            snapshot.native_binding(&guest.package, window).as_ref() == Some(self),
+            "runtime binding changed"
+        );
+        super::runtime_images::materialize(&self.path, source, &snapshot.inventory, &self.worker)
+    }
+
+    pub(super) fn spawn(
+        &self,
+        lease: &LaunchImage,
+    ) -> Result<mondrian_extension_runtime::Worker<impl mondrian_extension_runtime::Process + use<>>>
+    {
+        lease.spawn(self.source)
     }
 }
 
@@ -178,51 +231,78 @@ pub(super) struct Consumer<'a> {
 }
 
 impl Snapshot {
-    // Both sides of review use the proposed inventory, even when removal
-    // leaves the windows installed but the target no longer exists.
+    // The same resolution serves review and actual workbench admission.
+    fn web_binding<'a>(&'a self, w: &'a Window) -> Option<Binding<'a>> {
+        let pin = w.provider.as_ref()?;
+        let selection_fields = w.web.as_ref()?.selection_fields();
+        let target = self.inventory.find(&pin.id);
+        let actual_publisher = target.and_then(|t| t.package.publisher());
+        let revision = target.map(|t| t.package.revision);
+        let launch = match target {
+            None => Blocker::MissingProvider,
+            Some(_) if actual_publisher != Some(pin.publisher.as_str()) => {
+                Blocker::PublisherMismatch
+            }
+            Some(t) if t.package.revision < pin.minimum => Blocker::RevisionTooOld,
+            Some(t) => match &t.package.runtime_provider {
+                Some(r) if r.service == "web-ui" => {
+                    if !t.has(Permission::ProvideRuntime) {
+                        Blocker::PermissionRequired
+                    } else if !t.enabled {
+                        Blocker::Disabled
+                    } else {
+                        r.inspect().launch
+                    }
+                }
+                _ => Blocker::WrongService,
+            },
+        };
+        Some(Binding {
+            pin,
+            revision,
+            selection_fields,
+            actual_publisher,
+            launch,
+        })
+    }
+
+    pub(super) fn window_available(&self, w: &Window) -> bool {
+        w.provider.is_none()
+            || self.publication_path.is_some()
+                && matches!(self.source, storage::Source::File(_))
+                && self.web_binding(w).is_some_and(|b| b.launch == Blocker::ReadyToLaunch)
+    }
+
+    pub(super) fn native_binding(&self, p: &Package, w: &Window) -> Option<NativeBinding> {
+        let binding = self.web_binding(w)?;
+        if !self.window_available(w) {
+            return None;
+        }
+        let target = self.inventory.find(&binding.pin.id)?;
+        let worker = target.package.runtime_provider.as_ref()?.inspect().worker?;
+        Some(NativeBinding {
+            path: self.publication_path.clone()?,
+            source: self.source,
+            provider: binding.pin.id.clone(),
+            revision: binding.revision?,
+            publisher: binding.actual_publisher?.to_owned(),
+            guest: p.id.clone(),
+            window: w.id.clone(),
+            worker: worker.clone(),
+        })
+    }
+
     fn web_bindings<'a>(
         &'a self,
         p: &'a Package,
         provider: Option<&'a str>,
     ) -> impl Iterator<Item = (&'a str, Binding<'a>)> {
         p.windows.iter().filter_map(move |w| {
-            let pin = w.provider.as_ref()?;
-            if provider.is_some_and(|id| id != pin.id) {
+            let binding = self.web_binding(w)?;
+            if provider.is_some_and(|id| id != binding.pin.id) {
                 return None;
             }
-            let selection_fields = w.web.as_ref()?.selection_fields();
-            let target = self.inventory.find(&pin.id);
-            let actual_publisher = target.and_then(|t| t.package.publisher());
-            let revision = target.map(|t| t.package.revision);
-            let launch = match target {
-                None => Blocker::MissingProvider,
-                Some(_) if actual_publisher != Some(pin.publisher.as_str()) => {
-                    Blocker::PublisherMismatch
-                }
-                Some(t) if t.package.revision < pin.minimum => Blocker::RevisionTooOld,
-                Some(t) => match &t.package.runtime_provider {
-                    Some(r) if r.service == "web-ui" => {
-                        if !t.has(Permission::ProvideRuntime) {
-                            Blocker::PermissionRequired
-                        } else if !t.enabled {
-                            Blocker::Disabled
-                        } else {
-                            r.inspect().launch
-                        }
-                    }
-                    _ => Blocker::WrongService,
-                },
-            };
-            Some((
-                w.id.as_str(),
-                Binding {
-                    pin,
-                    revision,
-                    selection_fields,
-                    actual_publisher,
-                    launch,
-                },
-            ))
+            Some((w.id.as_str(), binding))
         })
     }
 

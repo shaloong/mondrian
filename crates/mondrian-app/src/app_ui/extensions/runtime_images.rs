@@ -307,6 +307,7 @@ pub(super) fn recover_instances_background(path: PathBuf) {
         .name("extension-instance-recovery".into())
         .spawn(move || {
             let _permit = permit;
+            let _operation = INSTANCE_FILES.lock();
             let result =
                 storage::lock_inventory(&path).and_then(|_lock| prune_instances_locked(&path));
             if let Err(error) = result {
@@ -318,6 +319,11 @@ pub(super) fn recover_instances_background(path: PathBuf) {
     }
 }
 
+// A private image's creation, launch and retirement use the same short
+// process-local gate and cross-process inventory lock, so two mounted
+// windows do not contend with each other's file locks.
+static INSTANCE_FILES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 pub(super) struct LaunchImage {
     inventory: PathBuf,
     owner: Option<fs::File>,
@@ -327,6 +333,25 @@ pub(super) struct LaunchImage {
 }
 
 impl LaunchImage {
+    pub(super) fn spawn(
+        &self,
+        source: Source,
+    ) -> Result<mondrian_extension_runtime::Worker<impl mondrian_extension_runtime::Process + use<>>>
+    {
+        let _operation = INSTANCE_FILES.lock();
+        let _guard = storage::guard_source(&self.inventory, source)?;
+        #[cfg(target_os = "macos")]
+        let guardian = crate::app::extension_worker_path()?;
+        Ok(mondrian_extension_runtime::NativeLaunch {
+            #[cfg(target_os = "macos")]
+            guardian: &guardian,
+            image: &self.image,
+            directory: &self.directory,
+            instance: *self.id.as_bytes(),
+        }
+        .spawn()?)
+    }
+
     fn retire_locked(&mut self) -> Result<()> {
         let Some(owner) = self.owner.take() else {
             return Ok(());
@@ -335,6 +360,7 @@ impl LaunchImage {
     }
     fn retire(&mut self) -> Result<()> {
         if self.owner.is_some() {
+            let _operation = INSTANCE_FILES.lock();
             let _guard = storage::lock_inventory(&self.inventory)?;
             self.retire_locked()?;
         }
@@ -358,6 +384,7 @@ pub(super) fn materialize(
     inventory: &Inventory,
     worker: &Worker,
 ) -> Result<LaunchImage> {
+    let _operation = INSTANCE_FILES.lock();
     let _guard = storage::guard_source(path, source)?;
     ensure!(
         references(inventory).contains(worker.blake3.as_str()),

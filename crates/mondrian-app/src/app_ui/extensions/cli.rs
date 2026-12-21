@@ -321,21 +321,7 @@ fn verify_provider(
     let target = runtime.worker.context(Refusal::WorkerTarget)?;
     let lease = super::runtime_images::materialize(path, source, &snapshot.inventory, target)
         .context(Refusal::WorkerStorage)?;
-    // The same inventory lock protects the precise admission decision until
-    // the isolated process is created. No project data is sent by this check.
-    let guard = storage::guard_source(path, source).context(Refusal::WorkerRuntime)?;
-    #[cfg(target_os = "macos")]
-    let guardian = crate::app::extension_worker_path().context(Refusal::WorkerRuntime)?;
-    let worker = mondrian_extension_runtime::NativeLaunch {
-        #[cfg(target_os = "macos")]
-        guardian: &guardian,
-        image: &lease.image,
-        directory: &lease.directory,
-        instance: *lease.id.as_bytes(),
-    }
-    .spawn()
-    .context(Refusal::WorkerRuntime)?;
-    drop(guard);
+    let worker = lease.spawn(source).context(Refusal::WorkerRuntime)?;
     let mut check_at = Instant::now();
     mondrian_extension_runtime::verify_provider_ready(worker, runtime.service, || {
         let now = Instant::now();

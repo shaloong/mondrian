@@ -73,22 +73,28 @@ impl View {
         w: &Window,
         state: &AppState,
         l: &Localizer,
-    ) -> Self {
+    ) -> Option<Self> {
         let p = &owner.package;
         let key = format!("{}#{}", p.id, w.id);
         let content = super::layout::project(snapshot, p, w, state, l);
-        let web = w
-            .web
-            .as_ref()
-            .map(|source| source.project(state, l, &content, owner, snapshot.token));
-        Self {
+        let provider = if w.provider.is_some() {
+            Some(snapshot.native_binding(p, w)?)
+        } else {
+            None
+        };
+        let web = w.web.as_ref().map(|source| {
+            let mut projection = source.project(state, l, &content, owner, snapshot.token);
+            projection.provider = provider;
+            projection
+        });
+        Some(Self {
             title: snapshot.label(l.locale(), &key, &w.title),
             owner: p.id.clone(),
             window: w.id.clone(),
             frame: state.current_frame(),
             content,
             web,
-        }
+        })
     }
 }
 
@@ -111,11 +117,12 @@ impl DockViews {
         let mut entries = HashMap::new();
         if let Some(snapshot) = &snapshot {
             for owner in snapshot.inventory.packages.iter().filter(|i| i.enabled) {
-                for w in owner.package.windows.iter().filter(|w| w.hosted() && w.dock) {
-                    entries.insert(
-                        panel_id(&owner.package.id, &w.id),
-                        Arc::new(View::project(snapshot, owner, w, state, localizer)),
-                    );
+                for w in
+                    owner.package.windows.iter().filter(|w| snapshot.window_available(w) && w.dock)
+                {
+                    if let Some(view) = View::project(snapshot, owner, w, state, localizer) {
+                        entries.insert(panel_id(&owner.package.id, &w.id), Arc::new(view));
+                    }
                 }
             }
         }
@@ -250,12 +257,17 @@ impl DockViews {
             let Some(owner) = snapshot.active_package(&view.owner) else {
                 continue;
             };
-            let Some(window) =
-                owner.package.windows.iter().find(|w| w.hosted() && w.id == view.window)
+            let Some(window) = owner
+                .package
+                .windows
+                .iter()
+                .find(|w| snapshot.window_available(w) && w.id == view.window)
             else {
                 continue;
             };
-            let next = View::project(snapshot, owner, window, state, l);
+            let Some(next) = View::project(snapshot, owner, window, state, l) else {
+                continue;
+            };
             let changed = next.content != view.content || next.web != view.web;
             let next = Arc::new(next);
             Arc::make_mut(&mut self.entries).insert(id, next.clone());
