@@ -16,7 +16,28 @@ def unique_object(pairs):
     return obj
 
 
+def compile_clang(source, output, batch):
+    """Build a freestanding guest. Every undefined import is a link error."""
+    sdk = Path(__file__).resolve().parent
+    cpp = source.suffix == ".cpp"
+    language = ["-x", "c++", "-std=c++17", "-fno-exceptions", "-fno-rtti"] if cpp else [
+        "-x", "c", "-std=c11"]
+    exports = ["buffer_v1", "timed_buffer_v1", "propose_v1"] if batch else ["transform"]
+    subprocess.run([
+        os.environ.get("MONDRIAN_CLANG", "clang"), "--target=wasm32-unknown-unknown",
+        *language, "-O2", "-ffreestanding", "-nostdlib", "-ffp-contract=off",
+        "-Wl,--no-entry,--strip-all,--export-memory,-z,stack-size=16384",
+        "-Wl,--initial-memory=65536,--max-memory=65536",
+        *[f"-Wl,--export={name}" for name in exports],
+        *(["-DMD_BATCH_V1"] if batch else []),
+        "-I", str(sdk), "-include", str(source), str(sdk / "adapter.c"), "-o", str(output),
+    ], check=True)
+    return output.read_bytes()
+
+
 def compile_transform(source, output, batch):
+    if source.suffix != ".rs":
+        return compile_clang(source, output, batch)
     adapter = Path(__file__).with_name("batch.rs" if batch else "transform.rs").resolve()
     subprocess.run([
         "rustc", "--edition=2021", "--crate-type=cdylib", "--target=wasm32v1-none",
@@ -49,8 +70,8 @@ def build(editor, template, output):
                     if "module" in wasm:
                         raise ValueError("specify one of wasm.source and wasm.module")
                     source = (template.parent / wasm.pop("source")).resolve(strict=True)
-                    if not source.is_relative_to(template.parent) or source.suffix != ".rs":
-                        raise ValueError("expected Rust source under the template directory")
+                    if not source.is_relative_to(template.parent) or source.suffix not in {".rs", ".c", ".cpp"}:
+                        raise ValueError("expected Rust, C or C++ source under the template directory")
                     key = (source, batch)
                     if key not in modules:
                         modules[key] = compile_transform(source, work / f"{len(modules)}.wasm", batch)

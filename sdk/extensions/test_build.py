@@ -154,5 +154,87 @@ class PackageBuild(unittest.TestCase):
                 self.assertEqual((rejected.returncode, rejected.stdout), (65, b"MXW4"))
 
 
+    @unittest.skipUnless(os.environ.get("MONDRIAN_CLANG"), "set MONDRIAN_CLANG for C/C++ SDK tests")
+    def test_guest_languages_share_the_worker_contract(self):
+        worker = self.editor.with_name("mondrian-extension-worker" + self.editor.suffix)
+        step = self.package["commands"][0]["steps"][0]
+
+        def compile_guest(suffix, source, reads=None, accepted=True):
+            file = self.input.with_name("guest." + suffix)
+            file.write_text(source, encoding="utf-8")
+            step["wasm"] = {"source": file.name, "fields": ["scale"]}
+            if reads:
+                step["wasm"]["abi"] = {"batch_v1": {"reads": reads}}
+            self.input.write_text(json.dumps(self.package), encoding="utf-8")
+            self.build(accepted)
+            if not accepted:
+                self.assertFalse(self.output.exists())
+                return
+            package = json.loads(self.output.read_bytes())
+            self.output.unlink()
+            return bytes(package["commands"][0]["steps"][0]["wasm"]["module"])
+
+        def execute(module, shape, data, expected):
+            result = subprocess.run([worker], input=b"MXW4" + bytes(shape) + data + module,
+                                    capture_output=True, timeout=10, env=self.environment)
+            self.assertEqual(result.returncode, 65 if expected is None else 0)
+            self.assertEqual(result.stdout, b"MXW4" + (expected or b""))
+
+        rust = "pub fn transform(i:u32,v:f32)->f32 { if i==0 { v*0.5 } else { v } }"
+        native = """#include "mondrian.h"
+float md_transform(uint32_t i, float v) { return i == 0 ? v * 0.5f : v; }
+"""
+        batch_rust = """use super::Clip;
+pub fn propose(input: &[Clip], output: &mut [Clip]) {
+    for (i, row) in input.iter().enumerate() {
+        let n = row.timing.timeline_start.map_or(i as i64, |t| t.numerator());
+        if n < 0 { return; }
+        output[i].scale = input[(n & 1) as usize].scale;
+    }
+}"""
+        batch_native = """#include "mondrian.h"
+int md_propose(const MdBatch *b, MdProposal *out) {
+    if (b->count < 2 || b->reads != (b->timing ? MD_START | MD_SCALE : MD_SCALE) || b->writes != MD_SCALE)
+        return 1;
+    for (uint32_t i = 0; i < b->count; ++i) {
+        const int64_t n = b->timing ? b->timing[i].timeline_start.numerator : i;
+        if (n < 0) return 1;
+        const MdTransform *row = b->input + (n & 1);
+        out[i].values.scale[0] = row->scale[0];
+        out[i].values.scale[1] = row->scale[1];
+        out[i].fields = MD_SCALE;
+    }
+    return 0;
+}"""
+        rows = 32
+        visual = [struct.pack("<8f", 0, 0, i+1, i+2, 0, 0, 0, 0) for i in range(rows)]
+        times = [struct.pack("<6q", (1 << 53) + i, 1, 0, 0, 0, 0) for i in range(rows)]
+        for language in ("rs", "c", "cpp"):
+            with self.subTest(language=language):
+                scalar = compile_guest(language, rust if language == "rs" else native)
+                execute(scalar, [0, 2, 2, 0], struct.pack("<4f", 2, 3, 4, 5),
+                        struct.pack("<4f", 1, 3, 2, 5))
+                source = batch_rust if language == "rs" else batch_native
+                plain = compile_guest(language, source, ["scale"])
+                execute(plain, [1, 3, 2, 2], b"".join(visual[:3]), visual[0] + visual[1] + visual[0])
+                batch = compile_guest(language, source, ["scale", "timeline_start"])
+                execute(batch, [1, rows, 34, 2], b"".join(visual + times),
+                        b"".join(visual[i % 2] for i in range(rows)))
+                # Reject the final row. No prefix of an earlier proposal may escape.
+                negative = struct.pack("<6q", -1, 1, 0, 0, 0, 0)
+                execute(batch, [1, rows, 34, 2], b"".join(visual + times[:-1] + [negative]), None)
+                # Same interpreter fuel budget for every authoring language.
+                spin = ("pub fn transform(_:u32,_:f32)->f32 { loop {} }" if language == "rs"
+                        else "volatile unsigned busy = 1;\n" +
+                        native.replace("return i == 0", "while (busy) {} return i == 0"))
+                execute(compile_guest(language, spin), [0, 1, 2, 0], struct.pack("<2f", 1, 1), None)
+                if language != "rs":
+                    compile_guest(language, native.replace("v * 0.5f", "ambient()")
+                                  .replace("float md_transform", "float ambient(void); float md_transform"),
+                                  accepted=False)
+                    compile_guest(language, "volatile char big[65536];\n" +
+                                  native.replace("v * 0.5f", "big[i]"), accepted=False)
+
+
 if __name__ == "__main__":
     unittest.main()

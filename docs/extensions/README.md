@@ -460,6 +460,32 @@ Linux 须允许 `close_range(CLOSE_RANGE_CLOEXEC)`（[Linux 5.11 起提供](http
 [独立模块用例](../../crates/mondrian-extension-runtime/tests/batch_abi.rs)覆盖导出、边界与精确时间，
 [Worker 用例](../../crates/mondrian-extension-runtime/tests/worker.rs)覆盖标量、导入、限额和恢复。
 
+### 从 C 或 C++ 源码构建
+
+使用与 Rust 相同的模板和 [build.py](../../sdk/extensions/build.py)。将 `wasm.source` 换为模板目录树内的
+`.c` 或 `.cpp` 文件。作者端需要可生成 wasm32 的 Clang 和 wasm-ld。可将 `MONDRIAN_CLANG` 设为
+Clang 可执行文件路径。只构建可信源码，编译过程具有本机权限。用户安装生成的 JSON 即可。
+使用独立环境的 C11 或 C++17 子集，不链接标准库，禁用 C++ 异常和 RTTI，勿依赖全局构造函数。
+
+引入 [mondrian.h](../../sdk/extensions/mondrian.h)，标量模式实现
+`float md_transform(uint32_t component, float value)`。批量模式下，`input` 是只读变换数组，
+没读时间时 `timing` 为空指针。输出数组已清零，逐行设置 `fields`，必须与声明的写掩码一致。
+例如使用下方匹配首个片段的模板，可将以下代码保存为同目录的 `match.cpp` 并修改模板中的源文件名。
+
+```cpp
+#include "mondrian.h"
+
+int md_propose(const MdBatch *batch, MdProposal *out) {
+    if (batch->reads != MD_SCALE || batch->writes != MD_SCALE) return 1;
+    for (uint32_t i = 0; i < batch->count; ++i) {
+        out[i].values.scale[0] = batch->input[0].scale[0];
+        out[i].values.scale[1] = batch->input[0].scale[1];
+        out[i].fields = MD_SCALE;
+    }
+    return 0;
+}
+```
+
 ### 从 Rust 源码构建
 
 [构建工具](../../sdk/extensions/build.py)需要 Python 3.9+、Rust 和同一构建目录的编辑器与 Worker。
