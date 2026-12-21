@@ -313,7 +313,12 @@ fn prune_instances_locked(path: &Path) -> Result<usize> {
 // Startup recovery is bounded by the ordinary file-task pool. It never
 // blocks the UI on a profile deletion or takes a running instance's lock.
 pub(super) fn recover_instances_background(path: PathBuf) {
-    if !matches!(directory(&path, INSTANCES, false), Ok(Some(_))) {
+    let native = matches!(directory(&path, INSTANCES, false), Ok(Some(_)));
+    #[cfg(windows)]
+    let official = super::official_web_windows::has_store(&path);
+    #[cfg(not(windows))]
+    let official = false;
+    if !native && !official {
         return;
     }
     let Ok(permit) = super::admission::FILES.acquire() else {
@@ -323,11 +328,17 @@ pub(super) fn recover_instances_background(path: PathBuf) {
         .name("extension-instance-recovery".into())
         .spawn(move || {
             let _permit = permit;
-            let _operation = INSTANCE_FILES.lock();
-            let result =
-                storage::lock_inventory(&path).and_then(|_lock| prune_instances_locked(&path));
-            if let Err(error) = result {
-                tracing::warn!(%error, "native instance recovery deferred");
+            if native {
+                let _operation = INSTANCE_FILES.lock();
+                let result =
+                    storage::lock_inventory(&path).and_then(|_lock| prune_instances_locked(&path));
+                if let Err(error) = result {
+                    tracing::warn!(%error, "native instance recovery deferred");
+                }
+            }
+            #[cfg(windows)]
+            if official && let Err(error) = super::official_web_windows::recover_staging(&path) {
+                tracing::debug!(%error, "official runtime staging recovery deferred");
             }
         })
     {

@@ -1,0 +1,497 @@
+//! Host-managed, versioned official Windows Web engine. An extension can
+//! never choose an executable path or supply the expected artifact identity.
+use anyhow::{ensure, Context, Result};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    fs::{self, File, OpenOptions},
+    io::{BufReader, Read, Seek, SeekFrom, Write},
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, Weak,
+    },
+};
+
+#[derive(Clone, Copy, serde::Serialize)]
+pub(super) struct Release {
+    pub version: &'static str,
+    pub arch: &'static str,
+    pub archive_bytes: u64,
+    pub expanded_bytes: u64,
+    pub files: usize,
+    pub archive_sha256: &'static str,
+    pub tree_sha256: &'static str,
+}
+
+pub(super) fn release() -> Option<&'static Release> {
+    const X64: Release = Release {
+        version: "45.8.2",
+        arch: "x64",
+        archive_bytes: 158598101,
+        expanded_bytes: 375096692,
+        files: 73,
+        archive_sha256: "995589212d0daceb6e37e828dcc565765c343aba9bf2b7acbc4f912c8b1be3b3",
+        tree_sha256: "d5dafca32826609ad7cb88d97df07720e793a4d5615499aaaa6ae49002beb64b",
+    };
+    const ARM64: Release = Release {
+        version: "45.8.2",
+        arch: "arm64",
+        archive_bytes: 156279973,
+        expanded_bytes: 373727108,
+        files: 73,
+        archive_sha256: "5d12016a128e277d8f765daccd6102ceae349f526b6f77879fb7b75fe8a55e94",
+        tree_sha256: "099273286584d89db13e5745ca30d9d058cc674411c5dd6d11921e44ad95f180",
+    };
+    match std::env::consts::ARCH {
+        "x86_64" => Some(&X64),
+        "aarch64" => Some(&ARM64),
+        _ => None,
+    }
+}
+
+impl Release {
+    fn key(&self) -> String {
+        format!("electron-{}-{}", self.version, self.arch)
+    }
+
+    pub(super) fn url(&self) -> String {
+        format!(
+            "https://github.com/electron/electron/releases/download/v{0}/electron-v{0}-win32-{1}.zip",
+            self.version, self.arch
+        )
+    }
+}
+
+const STORE: &str = "runtime-web";
+const TREE_DOMAIN: &[u8] = b"mondrian.web.runtime.v1\0";
+const REPARSE_POINT: u32 = 0x400;
+const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const SHARE_READ: u32 = 1;
+const SHARE_WRITE: u32 = 2;
+
+fn root(inventory: &Path, create: bool) -> Result<PathBuf> {
+    let base = inventory.parent().context("missing runtime data directory")?;
+    ensure!(base.is_absolute(), "invalid machine data directory");
+    if create {
+        fs::create_dir_all(base)?;
+    }
+    let base = base.canonicalize()?;
+    let dir = base.join(STORE);
+    if create {
+        match fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    for path in [base.as_path(), dir.as_path()] {
+        let metadata = fs::symlink_metadata(path)?;
+        ensure!(
+            metadata.is_dir() && metadata.file_attributes() & REPARSE_POINT == 0,
+            "invalid official runtime store"
+        );
+    }
+    let resolved = dir.canonicalize()?;
+    ensure!(
+        resolved.parent() == Some(base.as_path()),
+        "runtime store escaped its application data directory"
+    );
+    Ok(resolved)
+}
+
+fn check_running(stop: &AtomicBool) -> Result<()> {
+    ensure!(
+        !stop.load(Ordering::Acquire),
+        "runtime installation cancelled"
+    );
+    Ok(())
+}
+
+fn lock(root: &Path, release: &Release, exclusive: bool) -> Result<File> {
+    let path = root.join(format!("{}.lock", release.key()));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(OPEN_REPARSE_POINT)
+        .share_mode(SHARE_READ | SHARE_WRITE)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.file_attributes() & REPARSE_POINT == 0,
+        "invalid runtime lease"
+    );
+    if exclusive {
+        file.try_lock().context("Web runtime is in use or being installed")?;
+    } else {
+        file.try_lock_shared().context("Web runtime is being changed")?;
+    }
+    Ok(file)
+}
+
+fn checked_name(name: &str) -> Result<PathBuf> {
+    ensure!(
+        !name.is_empty() && name.len() <= 512 && name.is_ascii(),
+        "invalid runtime archive path"
+    );
+    let mut path = PathBuf::new();
+    for part in name.split('/') {
+        ensure!(
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+                && !part.ends_with('.'),
+            "invalid runtime archive path"
+        );
+        // DOS devices remain reserved even when an extension is supplied.
+        let stem = part.split('.').next().unwrap().to_ascii_uppercase();
+        let numbered = stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit();
+        ensure!(
+            !numbered && !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL"),
+            "reserved runtime archive path"
+        );
+        path.push(part);
+    }
+    Ok(path)
+}
+
+fn hash_file(
+    file: &mut File,
+    size: u64,
+    buffer: &mut [u8],
+    stop: Option<&AtomicBool>,
+) -> Result<[u8; 32]> {
+    let mut digest = Sha256::new();
+    let mut remaining = size;
+    loop {
+        if let Some(stop) = stop {
+            check_running(stop)?;
+        }
+        let n = file.read(buffer)?;
+        if n == 0 {
+            break;
+        }
+        remaining = remaining.checked_sub(n as u64).context("runtime file grew while verifying")?;
+        digest.update(&buffer[..n]);
+    }
+    ensure!(remaining == 0, "runtime file truncated while verifying");
+    Ok(digest.finalize().into())
+}
+
+fn hex(bytes: &[u8; 32]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn extract(archive: &mut File, output: &Path, release: &Release, stop: &AtomicBool) -> Result<()> {
+    archive.seek(SeekFrom::Start(0))?;
+    let mut zip = zip::ZipArchive::new(BufReader::new(archive))?;
+    ensure!(
+        !zip.has_duplicate_names() && zip.len() <= release.files + 64,
+        "invalid runtime archive entries"
+    );
+    let mut names = BTreeSet::new();
+    let mut count = 0;
+    let mut total = 0u64;
+    let mut buffer = vec![0; 256 * 1024];
+    for index in 0..zip.len() {
+        check_running(stop)?;
+        let mut entry = zip.by_index(index)?;
+        ensure!(!entry.is_symlink(), "runtime archive contains a link");
+        let directory = entry.is_dir();
+        let name = entry.name()?;
+        let name = if directory {
+            name.strip_suffix('/').context("invalid runtime directory")?
+        } else {
+            name.as_ref()
+        };
+        let relative = checked_name(name)?;
+        ensure!(
+            names.insert(name.to_ascii_lowercase()),
+            "duplicate runtime archive path"
+        );
+        let path = output.join(relative);
+        if directory {
+            fs::create_dir_all(&path)?;
+            continue;
+        }
+        let bytes = entry.size();
+        total = total.checked_add(bytes).context("runtime archive size overflow")?;
+        count += 1;
+        ensure!(
+            count <= release.files && total <= release.expanded_bytes,
+            "runtime archive exceeds declared cost"
+        );
+        fs::create_dir_all(path.parent().context("missing runtime path")?)?;
+        let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        let mut remaining = bytes;
+        loop {
+            check_running(stop)?;
+            let n = entry.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            remaining = remaining
+                .checked_sub(n as u64)
+                .context("expanded runtime entry exceeds declared size")?;
+            file.write_all(&buffer[..n])?;
+        }
+        ensure!(remaining == 0, "truncated runtime archive entry");
+        file.sync_all()?;
+    }
+    ensure!(
+        count == release.files && total == release.expanded_bytes,
+        "unexpected runtime archive cost"
+    );
+    Ok(())
+}
+
+fn protected_open(path: &Path, directory: bool, share: u32) -> Result<File> {
+    // File handles deny writes and deletion while a runtime is admitted.
+    // The outer store and data directory allow other authorized writes.
+    let flags = OPEN_REPARSE_POINT | if directory { BACKUP_SEMANTICS } else { 0 };
+    let file = OpenOptions::new().read(true).share_mode(share).custom_flags(flags).open(path)?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.file_attributes() & REPARSE_POINT == 0
+            && if directory {
+                metadata.is_dir()
+            } else {
+                metadata.is_file()
+            },
+        "invalid runtime artifact"
+    );
+    Ok(file)
+}
+
+fn verify_tree(slot: &Path, release: &Release, stop: Option<&AtomicBool>) -> Result<Vec<File>> {
+    let mut handles = Vec::new();
+    let mut dirs = vec![slot.to_owned()];
+    let mut records = Vec::new();
+    let mut total = 0u64;
+    let mut buffer = vec![0; 256 * 1024];
+    while let Some(dir) = dirs.pop() {
+        if let Some(stop) = stop {
+            check_running(stop)?;
+        }
+        handles.push(protected_open(&dir, true, SHARE_READ)?);
+        for entry in fs::read_dir(&dir)? {
+            if let Some(stop) = stop {
+                check_running(stop)?;
+            }
+            let path = entry?.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            ensure!(
+                metadata.file_attributes() & REPARSE_POINT == 0,
+                "runtime tree contains a link"
+            );
+            if metadata.is_dir() {
+                dirs.push(path);
+                ensure!(
+                    dirs.len() + handles.len() <= release.files + 64,
+                    "runtime directory budget exceeded"
+                );
+                continue;
+            }
+            let relative = path
+                .strip_prefix(slot)?
+                .to_str()
+                .context("invalid runtime filename")?
+                .replace('\\', "/");
+            checked_name(&relative)?;
+            let mut file = protected_open(&path, false, SHARE_READ)?;
+            let size = file.metadata()?.len();
+            total = total.checked_add(size).context("runtime tree exceeds size budget")?;
+            ensure!(
+                total <= release.expanded_bytes && records.len() < release.files,
+                "unexpected runtime tree cost"
+            );
+            let digest = hash_file(&mut file, size, &mut buffer, stop)?;
+            records.push((relative, size, digest));
+            handles.push(file);
+        }
+    }
+    ensure!(
+        records.len() == release.files && total == release.expanded_bytes,
+        "unexpected runtime tree extent"
+    );
+    records.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut tree = Sha256::new();
+    tree.update(TREE_DOMAIN);
+    for (name, bytes, digest) in records {
+        tree.update((name.len() as u32).to_le_bytes());
+        tree.update(name.as_bytes());
+        tree.update(bytes.to_le_bytes());
+        tree.update(digest);
+    }
+    ensure!(
+        format!("{:x}", tree.finalize()) == release.tree_sha256,
+        "official Web runtime integrity mismatch"
+    );
+    Ok(handles)
+}
+
+pub(super) struct VerifiedRuntime {
+    directory: PathBuf,
+    _lease: File,
+    _handles: Vec<File>,
+}
+
+impl VerifiedRuntime {
+    pub(super) fn executable(&self) -> PathBuf {
+        self.directory.join("electron.exe")
+    }
+}
+
+static LIVE: Mutex<Option<Weak<VerifiedRuntime>>> = Mutex::new(None);
+
+pub(super) fn acquire(inventory: &Path, stop: Option<&AtomicBool>) -> Result<Arc<VerifiedRuntime>> {
+    if let Some(stop) = stop {
+        check_running(stop)?;
+    }
+    let release = release().context("no official Web runtime for this CPU architecture")?;
+    let root = root(inventory, false).context("official Web runtime is not installed")?;
+    let directory = root.join(release.key());
+    let mut cache =
+        LIVE.lock().map_err(|_| anyhow::anyhow!("official Web runtime lock poisoned"))?;
+    if let Some(stop) = stop {
+        check_running(stop)?;
+    }
+    if let Some(runtime) = cache.as_ref().and_then(Weak::upgrade)
+        && runtime.directory == directory
+    {
+        return Ok(runtime);
+    }
+    let lease = lock(&root, release, false)?;
+    let mut handles = vec![
+        protected_open(
+            root.parent().context("missing machine data directory")?,
+            true,
+            SHARE_READ | SHARE_WRITE,
+        )?,
+        protected_open(&root, true, SHARE_READ | SHARE_WRITE)?,
+    ];
+    handles.extend(verify_tree(&directory, release, stop)?);
+    let runtime = Arc::new(VerifiedRuntime { directory, _lease: lease, _handles: handles });
+    *cache = Some(Arc::downgrade(&runtime));
+    Ok(runtime)
+}
+
+fn recover_locked(root: &Path, release: &Release) -> Result<()> {
+    let prefix = format!(".stage-{}-", release.key());
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(suffix) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if suffix.len() != 12 || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if !metadata.is_dir() || metadata.file_attributes() & REPARSE_POINT != 0 {
+            continue;
+        }
+        let path = path.canonicalize()?;
+        ensure!(
+            path.parent() == Some(root),
+            "runtime recovery path escaped store"
+        );
+        fs::remove_dir_all(path)?;
+    }
+    Ok(())
+}
+
+pub(super) fn has_store(inventory: &Path) -> bool {
+    root(inventory, false).is_ok()
+}
+
+pub(super) fn recover_staging(inventory: &Path) -> Result<()> {
+    let Some(release) = release() else {
+        return Ok(());
+    };
+    let root = root(inventory, false)?;
+    let _lease = lock(&root, release, true)?;
+    recover_locked(&root, release)
+}
+
+pub(super) fn installed(inventory: &Path) -> bool {
+    release().is_some_and(|r| {
+        root(inventory, false).is_ok_and(|p| p.join(r.key()).join("electron.exe").is_file())
+    })
+}
+
+pub(super) fn install(inventory: &Path, archive: &Path, stop: &AtomicBool) -> Result<u64> {
+    let release = release().context("no official Web runtime for this CPU architecture")?;
+    let root = root(inventory, true)?;
+    let slot = root.join(release.key());
+    let mut archive = protected_open(archive, false, SHARE_READ)?;
+    ensure!(
+        archive.metadata()?.len() == release.archive_bytes,
+        "unexpected official Web archive size"
+    );
+    let digest = hash_file(
+        &mut archive,
+        release.archive_bytes,
+        &mut vec![0; 256 * 1024],
+        Some(stop),
+    )?;
+    ensure!(
+        hex(&digest) == release.archive_sha256,
+        "official Web archive integrity mismatch"
+    );
+    check_running(stop)?;
+    if slot.try_exists()? && acquire(inventory, Some(stop)).is_ok() {
+        return Ok(release.expanded_bytes);
+    }
+    check_running(stop)?;
+    let _lease = lock(&root, release, true)?;
+    recover_locked(&root, release)?;
+    let replacing = slot.try_exists()?;
+    if replacing && verify_tree(&slot, release, Some(stop)).is_ok() {
+        return Ok(release.expanded_bytes);
+    }
+    check_running(stop)?;
+    let prefix = format!(".stage-{}-", release.key());
+    let stage = tempfile::Builder::new().prefix(&prefix).rand_bytes(12).tempdir_in(&root)?;
+    let unpacked = stage.path().join("runtime");
+    fs::create_dir(&unpacked)?;
+    extract(&mut archive, &unpacked, release, stop)?;
+    drop(verify_tree(&unpacked, release, Some(stop))?);
+    check_running(stop)?;
+    // Repair only the known managed slot, after a complete independently
+    // validated replacement is ready and no instance owns its lease.
+    let retired = stage.path().join("retired");
+    if replacing {
+        let metadata = fs::symlink_metadata(&slot)?;
+        ensure!(
+            metadata.is_dir()
+                && metadata.file_attributes() & REPARSE_POINT == 0
+                && slot.canonicalize()?.parent() == Some(root.as_path()),
+            "invalid existing runtime slot"
+        );
+        fs::rename(&slot, &retired)?;
+    }
+    if let Err(error) = fs::rename(&unpacked, &slot) {
+        if replacing {
+            fs::rename(&retired, &slot).context("restore prior runtime slot")?;
+        }
+        return Err(error.into());
+    }
+    if let Err(error) = stage.close() {
+        tracing::warn!(%error,"official Web runtime staging cleanup deferred");
+    }
+    Ok(release.expanded_bytes)
+}

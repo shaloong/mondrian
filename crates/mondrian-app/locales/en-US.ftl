@@ -1863,3 +1863,12 @@ extension-worker-missing = No local image
 extension-worker-invalid = Local image unavailable
 
 extension-runtime-official = Official Web UI provider
+
+extension-web-archive-install = Install verified Web runtime archive…
+extension-web-installing = Verifying and installing the Web runtime…
+extension-web-files-present = Runtime files present; verified before launch
+extension-web-files-missing = Runtime files missing
+extension-web-download-cost = Download
+extension-web-install-cost = Installed
+extension-web-managed-source = Official Electron release · private per-user component
+extension-web-system-source = System Web engine · verified before launch

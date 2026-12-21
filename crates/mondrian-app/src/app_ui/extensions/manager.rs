@@ -38,6 +38,7 @@ enum Intent {
     Rollback(String),
     ClipActions(String),
     OfficialWeb(bool),
+    OfficialWebInstall,
     Confirm,
     Cancel,
     Refresh,
@@ -73,7 +74,7 @@ enum Page {
     Browse,
     Permissions(String),
     Reading(Pending<Artifact>),
-    StagingWorker(Pending<u64>),
+    StagingArtifact(Pending<u64>, &'static str),
     Checking(Review, Pending<()>),
     Review(Review),
     Recovery(storage::Recovery),
@@ -194,13 +195,25 @@ impl Manager {
 
     fn stage_worker(&mut self, id: &str, path: PathBuf) -> Result<()> {
         let worker = self.worker_for(id)?.clone();
-        self.page = Page::StagingWorker(Pending::stage_worker(
-            self.path.clone(),
-            self.inventory.source,
-            self.inventory.inventory.clone(),
-            worker,
-            path,
-        )?);
+        self.page = Page::StagingArtifact(
+            Pending::stage_worker(
+                self.path.clone(),
+                self.inventory.source,
+                self.inventory.inventory.clone(),
+                worker,
+                path,
+            )?,
+            "extension-worker-importing",
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn stage_official_web(&mut self, archive: PathBuf) -> Result<()> {
+        self.page = Page::StagingArtifact(
+            Pending::stage_official_web(self.path.clone(), archive)?,
+            "extension-web-installing",
+        );
         Ok(())
     }
 
@@ -213,7 +226,7 @@ impl Manager {
     pub(in crate::app_ui) fn busy(&self) -> bool {
         matches!(
             self.page,
-            Page::Reading(_) | Page::Checking(..) | Page::StagingWorker(_)
+            Page::Reading(_) | Page::Checking(..) | Page::StagingArtifact(..)
         )
     }
 
@@ -229,7 +242,7 @@ impl Manager {
                 self.page = Page::Browse;
                 result.and_then(|package| self.review(Change::Install(package)))
             }
-            Page::StagingWorker(stage) => {
+            Page::StagingArtifact(stage, _) => {
                 let Some(result) = stage.poll() else {
                     return false;
                 };
@@ -269,7 +282,7 @@ impl Manager {
                 | Page::Permissions(_)
                 | Page::Reading(_)
                 | Page::Checking(..)
-                | Page::StagingWorker(_),
+                | Page::StagingArtifact(..),
                 Intent::Cancel,
             ) => self.page = Page::Browse,
             (Page::Review(review), Intent::Confirm) => {
@@ -350,6 +363,18 @@ impl Manager {
             (Page::Browse, Intent::OfficialWeb(enabled)) => {
                 self.review(Change::OfficialWeb(enabled))?
             }
+            #[cfg(windows)]
+            (Page::Browse, Intent::OfficialWebInstall) => {
+                let title = self.labels.text("extension-web-archive-install");
+                if let FileDialogOutcome::Selected(paths) =
+                    platform.open_file_dialog(&title, &[FileFilter::new("ZIP", vec!["zip"])])?
+                {
+                    let [path] = paths.as_slice() else {
+                        anyhow::bail!("select one Web runtime archive");
+                    };
+                    self.stage_official_web(path.clone())?;
+                }
+            }
             (Page::Browse, Intent::Rollback(id)) => self.review(Change::Rollback(id))?,
             (Page::Browse, Intent::Remove(id)) => self.review(Change::Remove(id))?,
             _ => anyhow::bail!("request not available on this page"),
@@ -409,12 +434,39 @@ impl Manager {
             }
         };
         if id == super::provider::OFFICIAL_WEB_ID {
+            let deployment = super::provider::official_web_deployment(&self.path);
             lines.push(format!(
                 "{} · {} · {}",
                 text("extension-runtime-official"),
-                super::provider::official_web_engine(),
+                deployment.engine,
                 text(snapshot.official_web_launch().label())
             ));
+            if let (Some(version), Some(arch), Some(download), Some(disk), Some(installed)) = (
+                deployment.version,
+                deployment.arch,
+                deployment.download_bytes,
+                deployment.installed_bytes,
+                deployment.installed,
+            ) {
+                lines.push(format!(
+                    "v{version} · {arch} · {}",
+                    text(if installed {
+                        "extension-web-files-present"
+                    } else {
+                        "extension-web-files-missing"
+                    })
+                ));
+                lines.push(format!(
+                    "{} {:.1} MiB · {} {:.1} MiB",
+                    text("extension-web-download-cost"),
+                    download as f64 / (1024. * 1024.),
+                    text("extension-web-install-cost"),
+                    disk as f64 / (1024. * 1024.)
+                ));
+                lines.push(text("extension-web-managed-source"));
+            } else if deployment.source == "system" {
+                lines.push(text("extension-web-system-source"));
+            }
         }
         if let Some(item) = snapshot.inventory.find(id) {
             if let Some(provider) = &item.package.runtime_provider {
@@ -538,8 +590,8 @@ impl Manager {
         let footer;
         if self.busy() {
             items.push(label(text(
-                if matches!(self.page, Page::StagingWorker(_)) {
-                    "extension-worker-importing"
+                if let Page::StagingArtifact(_, label) = &self.page {
+                    label
                 } else {
                     "extension-checking-package"
                 },
@@ -679,6 +731,13 @@ impl Manager {
                     },
                     Intent::OfficialWeb(disabled),
                 ));
+                #[cfg(windows)]
+                if super::official_web_windows::release().is_some() {
+                    items.push(button(
+                        "extension-web-archive-install",
+                        Intent::OfficialWebInstall,
+                    ));
+                }
             }
             for item in &self.inventory.inventory.packages {
                 let p = &item.package;

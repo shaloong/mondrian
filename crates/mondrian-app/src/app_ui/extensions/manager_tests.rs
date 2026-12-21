@@ -1150,3 +1150,45 @@ fn official_web_runtime_review_publishes_through_the_package_inventory() {
     assert!(manager.handle(&approval, &NoopPlatformService).is_err());
     super::super::ACTIVE.with(|slot| slot.take());
 }
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires the actual official Web runtime archive"]
+fn official_web_archive_import_uses_manager_file_task_and_recovers_owned_staging() {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let archive = std::env::var_os("MONDRIAN_WEB_ARCHIVE")
+        .expect("set the verified official Web ZIP fixture");
+    let info = super::super::provider::official_web_deployment(&path);
+    let root = dir.path().join("runtime-web");
+    let stale = root.join(format!(
+        ".stage-electron-{}-{}-AbCdEf123456",
+        info.version.unwrap(),
+        info.arch.unwrap()
+    ));
+    std::fs::create_dir_all(&stale).unwrap();
+    std::fs::write(stale.join("partial"), b"staged").unwrap();
+    std::fs::write(root.join("keep.txt"), b"unrelated").unwrap();
+    let mut manager = Manager::from_path(path.clone(), AppUiLocale::EnUs).unwrap();
+    manager.stage_official_web(PathBuf::from(archive)).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while manager.busy() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "official runtime import stalled"
+        );
+        if !manager.poll() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    assert!(manager.diagnostic.is_empty(), "{}", manager.diagnostic);
+    assert!(super::super::official_web_windows::installed(&path));
+    assert!(!stale.exists());
+    assert_eq!(std::fs::read(root.join("keep.txt")).unwrap(), b"unrelated");
+    assert!(
+        !path.exists(),
+        "artifact import must not change guest inventory"
+    );
+    super::super::ACTIVE.with(|slot| slot.take());
+}

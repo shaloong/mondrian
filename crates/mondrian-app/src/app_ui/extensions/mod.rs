@@ -23,6 +23,8 @@ mod manager;
 pub(super) use manager::Manager;
 mod manifest;
 mod monitor;
+#[cfg(windows)]
+mod official_web_windows;
 mod provider;
 pub(super) use monitor::Monitor;
 mod plan;

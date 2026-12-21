@@ -144,19 +144,11 @@ impl Request {
 
 fn launch(
     profile: &std::path::Path,
+    #[cfg(windows)] executable: &std::path::Path,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> Result<BrowserProcess<impl Process + use<>>> {
     #[cfg(target_os = "macos")]
     let executable = crate::app::extension_worker_path()?.with_file_name("mondrian-web-worker");
-    #[cfg(windows)]
-    let executable = crate::app::extension_worker_path()?
-        .with_file_name("mondrian-web")
-        .join("electron.exe");
-    #[cfg(windows)]
-    ensure!(
-        executable.is_file(),
-        "missing mondrian-web browser, run install-windows-web.ps1 beside the editor"
-    );
     #[cfg(target_os = "macos")]
     ensure!(
         executable.is_file(),
@@ -164,7 +156,9 @@ fn launch(
     );
     Ok(WebLaunch {
         profile,
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(windows)]
+        executable,
+        #[cfg(target_os = "macos")]
         executable: &executable,
         #[cfg(windows)]
         bootstrap: include_str!("electron.cjs"),
@@ -311,8 +305,15 @@ fn supervise(
                 binding.authorize()?;
             }
             let dir = tempfile::Builder::new().prefix("mondrian-panel-").tempdir()?;
+            #[cfg(windows)]
+            let runtime = super::super::official_web_windows::acquire(
+                &super::super::storage::path()?,
+                Some(stopped),
+            )?;
             let worker = launch(
                 dir.path(),
+                #[cfg(windows)]
+                &runtime.executable(),
                 &mut startup_cancelled(&closed, stopped, official.as_ref()),
             )?;
             let result = supervise_io(worker, jobs, responses, closed, official, stopped);

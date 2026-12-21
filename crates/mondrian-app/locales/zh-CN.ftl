@@ -1795,3 +1795,12 @@ extension-worker-missing = 本机尚无映像
 extension-worker-invalid = 本机映像不可用
 
 extension-runtime-official = 官方 Web UI 提供者
+
+extension-web-archive-install = 安装已验证的 Web 运行时压缩包…
+extension-web-installing = 正在验证并安装 Web 运行时…
+extension-web-files-present = 运行时文件已存在，启动前验证
+extension-web-files-missing = 缺少运行时文件
+extension-web-download-cost = 下载容量
+extension-web-install-cost = 安装容量
+extension-web-managed-source = 官方 Electron 发行版 · 用户独立组件
+extension-web-system-source = 系统 Web 引擎 · 启动前验证

@@ -426,3 +426,48 @@ pub(super) fn official_web_engine() -> &'static str {
         _ => "unsupported",
     }
 }
+
+/// Deployment and activation are separate: this reports the component
+/// source and cost, while the saved inventory owns each enable decision.
+#[derive(Serialize)]
+pub(super) struct OfficialWebDeployment {
+    pub engine: &'static str,
+    pub source: &'static str,
+    pub version: Option<&'static str>,
+    pub arch: Option<&'static str>,
+    pub installed: Option<bool>,
+    pub download_bytes: Option<u64>,
+    pub installed_bytes: Option<u64>,
+    pub download_url: Option<String>,
+}
+
+pub(super) fn official_web_deployment(inventory: &std::path::Path) -> OfficialWebDeployment {
+    #[cfg(windows)]
+    if let Some(release) = super::official_web_windows::release() {
+        return OfficialWebDeployment {
+            engine: official_web_engine(),
+            source: "managed_archive",
+            version: Some(release.version),
+            arch: Some(release.arch),
+            installed: Some(super::official_web_windows::installed(inventory)),
+            download_bytes: Some(release.archive_bytes),
+            installed_bytes: Some(release.expanded_bytes),
+            download_url: Some(release.url()),
+        };
+    }
+    let _ = inventory;
+    OfficialWebDeployment {
+        engine: official_web_engine(),
+        source: if cfg!(any(target_os = "macos", target_os = "linux")) {
+            "system"
+        } else {
+            "unsupported"
+        },
+        version: None,
+        arch: None,
+        installed: None,
+        download_bytes: None,
+        installed_bytes: None,
+        download_url: None,
+    }
+}

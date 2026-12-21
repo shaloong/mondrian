@@ -229,6 +229,7 @@ accesskit = "0.25"
 accesskit_winit = { version = "0.34", default-features = false, features = ["rwh_06"] }
 
 [target.'cfg(windows)'.dependencies]
+zip.workspace = true
 raw-window-handle = "0.6"
 windows-sys = { workspace = true, features = ["Win32_Networking_WinSock", "Win32_Security", "Win32_UI_WindowsAndMessaging", "Win32_System_Performance"] }
 

@@ -435,6 +435,12 @@ fn web_check_rejects_arguments_before_starting_a_browser() {
 #[ignore = "requires a deployed Web panel engine and desktop session"]
 fn verify_web_runs_the_shipped_engine_without_accessing_the_inventory() {
     let home = tempfile::tempdir().unwrap();
+    #[cfg(windows)]
+    {
+        let archive = std::env::var("MONDRIAN_WEB_ARCHIVE")
+            .expect("set the verified official Web ZIP fixture");
+        run_at(home.path(), &["install-web", &archive], true);
+    }
     let inventory = home.path().join("mondrian/workbench-extensions.json");
     std::fs::create_dir(inventory.parent().unwrap()).unwrap();
     std::fs::write(&inventory, "invalid").unwrap();
@@ -1058,4 +1064,53 @@ fn official_web_provider_is_a_host_owned_independent_runtime() {
     run(&["enable", id], true);
     run(&["grant", id, "provide-runtime"], false);
     run(&["enable", id, "--allow-provide-runtime"], false);
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires the actual official Web engine archive and a graphical session"]
+fn official_web_install_verifies_and_repairs_the_managed_component() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path();
+    let archive =
+        std::env::var("MONDRIAN_WEB_ARCHIVE").expect("set the verified official Web ZIP fixture");
+    let run = |args: &[&str], ok| run_at(path, args, ok);
+    let info = || -> serde_json::Value {
+        serde_json::from_str(&run(&["web-runtime-info"], true)).unwrap()
+    };
+    let before = info();
+    assert_eq!(before["installed"], false);
+    assert!(before["download_bytes"].as_u64().unwrap() > 0);
+    let installed: serde_json::Value =
+        serde_json::from_str(&run(&["install-web", &archive], true)).unwrap();
+    assert_eq!(installed["installed_bytes"], before["installed_bytes"]);
+    let report = info();
+    assert_eq!(report["installed"], true);
+    run(&["verify-web"], true);
+    let slot = path.join("mondrian/runtime-web").join(format!(
+        "electron-{}-{}",
+        report["version"].as_str().unwrap(),
+        report["arch"].as_str().unwrap()
+    ));
+    let license = slot.join("LICENSE");
+    let original = std::fs::read(&license).unwrap();
+    let mut changed = original.clone();
+    changed[0] ^= 1;
+    std::fs::write(&license, &changed).unwrap();
+    run(&["verify-web"], false);
+    let bad = path.join("bad.zip");
+    std::fs::write(&bad, b"not a verified runtime archive").unwrap();
+    run(&["install-web", bad.to_str().unwrap()], false);
+    assert_eq!(std::fs::read(&license).unwrap(), changed);
+    run(&["install-web", &archive], true);
+    assert_eq!(std::fs::read(&license).unwrap(), original);
+    run(&["verify-web"], true);
+    run(&["install-web", &archive], true);
+    assert!(
+        std::fs::read_dir(slot.parent().unwrap()).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".stage-"))
+    );
 }

@@ -8,7 +8,7 @@ use super::{
 use anyhow::{ensure, Context, Result};
 use std::{ffi::OsString, path::Path};
 
-const USAGE: &str = "expected --extension [--json-errors] verify-web | verify-worker <id> <file> | verify-provider <id> | stage-worker <id> <file> | prune-workers | list | access <id> | check <package.json> | install <package.json> [--publisher=<key>] [grants] | enable <id> [grants] | clip-actions <id|default> | rollback <id> [grants] | disable <id> | grant <id> <permission> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata --allow-copy --allow-paste --allow-save --allow-provide-runtime";
+const USAGE: &str = "expected --extension [--json-errors] web-runtime-info | install-web <archive.zip> | verify-web | verify-worker <id> <file> | verify-provider <id> | stage-worker <id> <file> | prune-workers | list | access <id> | check <package.json> | install <package.json> [--publisher=<key>] [grants] | enable <id> [grants] | clip-actions <id|default> | rollback <id> [grants] | disable <id> | grant <id> <permission> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata --allow-copy --allow-paste --allow-save --allow-provide-runtime";
 
 // The machine-readable channel contains no untrusted text, file names,
 // package payloads or assertion messages. Keep the cause chain for humans.
@@ -37,6 +37,8 @@ enum Refusal {
     Publication,
     #[error("Web panel runtime check failed")]
     WebRuntime,
+    #[error("official Web runtime installation failed")]
+    WebDeployment,
     #[error("no signed runtime worker for this platform")]
     WorkerTarget,
     #[error("unable to match worker file to the signed target")]
@@ -73,6 +75,32 @@ pub fn run_cli(args: &[OsString]) -> Result<std::process::ExitCode> {
 }
 
 fn execute(args: &[OsString]) -> Result<String> {
+    if args.first().is_some_and(|op| op == "web-runtime-info") {
+        ensure!(args.len() == 1, Refusal::Usage);
+        let path = storage::path().context(Refusal::Inventory)?;
+        return Ok(serde_json::to_string(
+            &super::provider::official_web_deployment(&path),
+        )?);
+    }
+    if args.first().is_some_and(|op| op == "install-web") {
+        ensure!(args.len() == 2, Refusal::Usage);
+        #[cfg(windows)]
+        {
+            let path = storage::path().context(Refusal::Inventory)?;
+            let bytes = super::official_web_windows::install(
+                &path,
+                Path::new(&args[1]),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .context(Refusal::WebDeployment)?;
+            return Ok(serde_json::json!({"api":1,"installed_bytes":bytes}).to_string());
+        }
+        #[cfg(not(windows))]
+        return Err(anyhow::anyhow!(
+            "the official Web engine uses system components on this platform"
+        ))
+        .context(Refusal::WebDeployment);
+    }
     if args.first().is_some_and(|op| op == "verify-web") {
         ensure!(args.len() == 1, Refusal::Usage);
         super::web::verify_runtime().context(Refusal::WebRuntime)?;
@@ -160,6 +188,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
             return Ok(serde_json::json!({
                 "api":1, "id":id, "official":true, "service":"web-ui", "protocol":1,
                 "engine":super::provider::official_web_engine(),
+                "deployment":super::provider::official_web_deployment(path),
                 "enabled":!snapshot.inventory.web_provider_disabled,
                 "launch":snapshot.official_web_launch(),
                 "runtime_consumers":snapshot.runtime_consumers(id),

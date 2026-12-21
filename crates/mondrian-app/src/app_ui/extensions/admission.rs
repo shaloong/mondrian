@@ -138,6 +138,13 @@ impl Pending<Artifact> {
 }
 
 impl Pending<u64> {
+    #[cfg(windows)]
+    pub fn stage_official_web(path: PathBuf, archive: PathBuf) -> Result<Self> {
+        Self::start(&FILES, move |stop| {
+            super::official_web_windows::install(&path, &archive, stop)
+        })
+    }
+
     pub fn stage_worker(
         path: PathBuf,
         source: storage::Source,
