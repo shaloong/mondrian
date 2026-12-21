@@ -64,6 +64,8 @@ mondrian --extension install review.signed.json --publisher="<已独立核实的
 给出宿主平台的 `os`、`arch`（例如 `windows` 和 `x86_64`）与 64 个小写十六进制字符表示的 `blake3` 摘要。
 不要填写启动路径或自称官方。清单无法设置宿主信任。
 
+需要多个运行时文件时，目标的 `bundle` 为 `{"files": N, "expanded_bytes": B}`，摘要覆盖完整 ZIP32。只接受普通文件、目录、stored 或 deflate、无链接的可移植相对路径。必须含根目录 `worker.exe`（Windows）或 `worker`，文件总数和实际展开大小须精确匹配签名声明。ZIP 上限 512 MiB，展开上限 1 GiB、4096 个文件；每实例预留独立容量，展开后只读交付给该来宾。使用同一导入、核验与退役命令。
+
 `check` 与 `access` 的 `runtime_provider` 报告匹配的协议、当前平台声明及 `launch` 阻断原因。
 `unsupported_protocol`、`unsupported_target`、`isolation_unavailable` 分别表示协议、目标或平台适配器不匹配。
 `ready_to_launch` 表示声明匹配；实际映像、隔离条件和握手在启动时验证。
@@ -181,7 +183,7 @@ mondrian --extension enable mondrian.web-ui
 包含 SDK 目录。Windows 使用无控制台入口（MSVC `/SUBSYSTEM:WINDOWS`），Rust SDK 已声明相应入口。
 Rust 以 `MONDRIAN_NATIVE_SOURCE` 指定实际回调源码绝对路径并编译 `native.rs`。
 签名安装后仍须 `stage-worker <包 ID> <文件>`。可用 `verify-native <包 ID>` 执行无项目数据握手验收。
-运行时权限不会替代来宾的原生执行权限。三端已通过 C、C++、Rust 真实编辑、预览、撤销和原生失败恢复。
+运行时权限不会替代来宾的原生执行权限。三端已通过 C、C++、Rust 真实编辑、预览、撤销、原生失败恢复及来宾本身的文件、网络、子进程和中途取消反向验证。
 
 ## 检查与撤销
 
@@ -549,6 +551,17 @@ function transform(clips) {
 脚本上限 64 KiB，计算堆 16 MiB、栈 256 KiB、解释器执行 1 秒，使用三端独立受限进程。
 支持同步 ECMAScript、`console.log(...)`、`print(string)` 与带源码行号的错误诊断。
 无文件、网络、项目句柄及通用宿主调用；输出文本限 4 KiB。
+### 可选 Python 运行时
+
+[CPython SDK](../../sdk/extensions/python/build.py) 通过 `batch-transform` 公共协议构建多文件制品。开发者使用可信的 CPython 3.12 或更新版本的共享库与头文件发行版及本机 C 编译器。运行时可携带自己的纯 Python 和原生依赖。明确指定已下载且核验 SHA256 的架构匹配 wheel，仅在临时制品目录离线安装，不运行源码构建流程：
+
+```sh
+python sdk/extensions/python/build.py --python /absolute/path/to/python --output python-runtime.zip
+# 有额外 wheel 时附加 --wheel <SHA256>=/absolute/path/to/file.whl
+```
+
+使用输出的 `bundle` 大小声明，并计算该 ZIP 的 BLAKE3 摘要，将对应平台目标放入签名提供者清单。安装、导入和握手复用上面的管理器或 CLI。使用 `runtime` 命令的 `source` 定义 `transform(clips)`，字段和时间值与 [批量计算协议](#批量计算提供者协议-1) 一致。Python 依赖属于对应制品的私有环境，更新须重新签名及复核。Windows 构建工具仅对制品中的私有 DLL 副本处理已确认可省略的桌面激活清单，不接受其他 Side-by-side 依赖；不修改源发行版或 wheel。本机系统 API、窗口、任意文件和网络不属于该服务契约。
+
 ### 原生脚本编辑器
 
 从「编辑」菜单打开脚本编辑器，直接输入上述 `transform(clips)` 源码。选择该脚本需要读取和写入的字段，复核运行范围后确认本次运行。源码、授权字段、项目或选区变化会使复核失效。运行可取消；成功结果展示可复制的输出和批量变更预览，确认后可一次撤销。

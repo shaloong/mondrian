@@ -25,7 +25,8 @@ Windows 原生实例私有存储边界、三端官方与外部 Web Provider 公�
 原生单文件脚本编辑器与一次性临时授权、打开保存、输出诊断、取消、预览及转正式包已在三端验证。Windows x64 官方 Web 在线下载、校验与版本退休已验；Linux 浏览器网络内核策略及 macOS WebKit 安全模式已通过真实面板回归。继续推进更广的创作接口、动态 Web 来宾跨平台资源隔离及持续资源验收。
 三端已验宏录制变换回放、[批量计算 Provider](extensions/README.md#批量计算提供者协议-1)、
 [C/C++/Rust 签名原生扩展](extensions/README.md#签名原生扩展)的独立权限、实际编辑与撤销。
-下一步是可选多文件运行时及 Python、原生来宾直接资源隔离/取消对照、TypeScript 和动态 Web 安全收口。
+三端已验多文件签名运行时的容量预约、私有资源树及原生来宾直接隔离和取消。 [可选 Python](extensions/README.md#可选-python-运行时) 已通过独立签名的基础和纯/原生依赖环境实际计算与撤销。Windows 修复 LPAC 内的 DLL 桌面激活冲突后通过同一反向验证。
+下一步是 Python 原生编辑器语言服务、TypeScript、更广创作接口、动态 Web 及桌面体验和发布验收。
 
 ## 现在 · M1 Alpha 体验与正确性
 
