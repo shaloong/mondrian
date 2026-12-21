@@ -1,7 +1,7 @@
 # Extension 实施与验收计划
 
 当前 [Alpha API 1](README.md) 支持声明式包、受限 Wasm 变换和受限 Web 面板。
-[Runtime Providers](#runtime-providers) 与临时扩展已纳入本轮开发范围，尚未开放。
+[Runtime Providers](#runtime-providers) 已可登记签名声明，尚未开放原生运行时启动与临时扩展。
 现有 Web 面板只运行宿主脚本。当前的临时授权也不能直接运行单文件源码。
 
 范围与约束以 [Extension 架构](../architecture/extension-system.md) 和
@@ -30,13 +30,14 @@ R3 可复用同一批宿主接口。现有桌面交互、播放负载、输入�
 
 依据 [ADR 0011 的修订](../adr/0011-use-managed-extension-platform.md) 和
 [运行时架构](../architecture/extension-system.md#runtime-providers)，P0 纳入首个可执行版本的退出条件。
-P1、P2 分项交付和验收。以下各项均待验收。按新增范围重新估算剩余工作，
-保留已有实测记录，不能从现有面板和计算 Worker 的通过数推算新增任务完成度。
+P1、P2 分项交付和验收。勾选表示整项退出条件通过，分项结果保留在对应条目。
 
 #### P0 · 本轮交付
 
 - [ ] **R1 · 公共 Runtime Provider 接口与隔离（E1、E2、E5）。**
-  先定义版本协商、发布者绑定、依赖和可选入口、启动、取消、退役及诊断。
+  [签名声明](../../crates/mondrian-app/src/app_ui/extensions/provider.rs)与独立高危授权已通过[三端登记与跨进程撤权测试](../../crates/mondrian-app/tests/extension_cli.rs)。
+  `check` / `access` 区分协议不匹配、目标缺失和隔离不可用。摘要来自签名清单，尚未验真本机可执行文件。
+  仍需可选入口绑定、实例启动、取消、退役及诊断。
   宿主按实例绑定提供者版本、调用扩展和请求，掌握授权、资源限制与进程终止。
   提供运行时单列高危权限。第三方首次启用须确认，决定可查看、撤销，同范围不反复询问。
   宿主核验的官方组件仅免此项警告。发布者变化或新增权限须重新审查。
@@ -309,7 +310,9 @@ Windows 每轮仍有 12–21 次迟交，Ubuntu 即使没有迟交也会跳过�
 [播放中拖动](../../crates/mondrian-app/src/app_ui/extensions/web_playback_tests.rs)曾在 Ubuntu 松手后因工作台重建将不透明度恢复为初值。
 三端通过 `web_panel_playback_preserves_drag_until_review`，在捕获期间请求重建，松手后暂停、复核最终输入并一次撤销。另验中文输入失焦重建、旧按钮失效与选择重排清空草稿。
 `MONDRIAN_PANEL_FOOTAGE` 使用 33 秒 FFmpeg testsrc2（H.264，960×540，30000/1001 fps）。同一面板按静置、拖动、拖动、静置各播 30 秒，CPU 预览、离屏 UI、编辑器注入指针（最高 60 次/秒），拖动各轮每个十秒段都有画面变化和面板上传。
-Viewer 采样变化次数（静置 / 拖动）为 Windows 676–677 / 671–714、Ubuntu Xvfb 521–553 / 395–397、macOS 899 / 899。Windows 拖动仍有 21–34 次迟交。Ubuntu 拖动时提交中位约 39 ms，每轮事件循环平均面板轮询约 0.065 ms，需分离合成与解码调度成本。
+Viewer 采样变化次数（静置 / 拖动）为 Windows 665–688 / 690–697、Ubuntu Xvfb 751–752 / 706–713、macOS 899 / 899。Windows 拖动每轮仍有 9–16 次迟交。采样只检查画面变化，不等于显示帧率。
+Ubuntu Xvfb（GTX 950，Vulkan）同机分段计时：[短标签排版复用](../../crates/mondrian-ui-text/src/paint_cache.rs)前后，拖动文字阶段中位 37.04 → 0.10 ms，包含主机提交的一轮中位 43.27 → 2.11 ms（单独构建 App，计入字形上传，不等 GPU 完成）。
+另在工作区构建中分离延迟重建与重绘请求，Ubuntu 拖动每轮绘制 6214–6218 → 3877–3916 次，提交 P95 6.49–6.57 ms。Mac 绘制次数变化很小。文本失焦或捕获结束后再重建，预览交付与强制更新不等待。
 [批量标题](../../crates/mondrian-app/src/app_ui/extensions/title_tests.rs)三端通过输入框点击、中文组字与取消、提交、本地撤销、
 旧操作拒绝、两标题预览与一次项目撤销。输入期间复用同一浏览器帧，事件由编辑器测试注入。
 [混合表单](examples/web-title-style.json)三端验证复核时撤权、先输入文字再修改滑杆、过期按钮失效。

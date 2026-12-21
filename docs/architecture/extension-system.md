@@ -203,9 +203,9 @@ two supervised browsers, including retiring ones. Each has one outstanding reque
 New bitmaps replace dynamic sRGB textures outside the static atlas. Unmount drops
 the session asynchronously. Window teardown gives supervisors one bounded grace
 period. The optional desktop runtimes and limitations are listed in the
-[author guide](../extensions/README.md#web-镜头面板). API 1 does not expose
-guest JavaScript, a script editor, a general permission broker or public
-Runtime Provider registration. The following sections describe the target
+[author guide](../extensions/README.md#web-镜头面板). API 1 accepts [signed provider declarations](../extensions/README.md#运行时提供者登记)
+and records separate approval for the verified publication. Native provider launch,
+guest JavaScript, a script editor and a general permission broker remain unavailable. The following sections describe the target
 unless they explicitly identify an existing implementation.
 
 See [Extensions and Permissions](../domain/extensions.md) for terms and
@@ -279,8 +279,8 @@ work/memory admission, cancellation, deadlines, and cleanup on crash/disable.
 The host supplies the minimal launch and confinement mechanisms. A provider
 must start via a host-supported container without depending on itself. Reject
 dependency cycles before activation. Both official and third-party authors
-use the same versioned interface. The operations below define responsibilities,
-with wire formats and manifest fields still open.
+use the same versioned interface. The operations below define responsibilities. Registration currently selects a
+declared protocol and target. The execution wire format and guest binding are still open.
 
 1. **Resolve.** Discover a provider's identity, publisher, interface versions,
    execution targets and optional editor services from metadata. Bind each

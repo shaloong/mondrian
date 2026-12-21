@@ -56,6 +56,20 @@ mondrian --extension install review.signed.json --publisher="<已独立核实的
 启停状态 `enabled`、实际公钥 `publisher` 及是否明确指定该公钥 `pinned`。
 依赖本身有签名不代表调用方指定了公钥。
 
+## 运行时提供者登记
+
+目前仅支持登记，不能启动原生提供者。签名包可在清单顶层声明 `runtime_provider`，
+由包 ID、公钥与签名原文确定身份。服务名 `service` 使用单个 ID 段，例如 `web-ui`。
+`protocols` 列出不重复的正整数版本（最多 16 个，当前识别 1）。`workers` 每个目标一项，最多 32 项，
+给出宿主平台的 `os`、`arch`（例如 `windows` 和 `x86_64`）与 64 个小写十六进制字符表示的 `blake3` 摘要。
+不要填写启动路径或自称官方。清单无法设置宿主信任。
+
+`check` 与 `access` 的 `runtime_provider` 报告匹配的协议、当前平台声明及 `launch` 阻断原因。
+`unsupported_protocol`、`unsupported_target`、`isolation_unavailable` 分别表示协议、平台、隔离条件不满足。
+登记不会下载或校验 Worker 文件。CLI 安装时除公钥绑定外还需 `--allow-provide-runtime`。
+该高危权限不能列为可选权限。依赖方不会继承授权。用 `revoke <包 ID> provide-runtime`
+撤销，硬依赖方随之停用。恢复提供者后须分别重新启用依赖方。
+
 ## 检查与撤销
 
 `mondrian --extension check <包.json>` 按本机清单预检一次安装或升级，成功时输出 API 版本、
