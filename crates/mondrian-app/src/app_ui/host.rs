@@ -174,6 +174,16 @@ impl AppUiBackgroundTaskPollOutcome {
     }
 }
 
+/// A deferred rebuild still belongs to the host, but cannot advance by
+/// repainting the same captured widgets. A new invalidation reopens it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModelRefresh {
+    Clean,
+    Requested,
+    Deferred,
+    Forced,
+}
+
 /// Product-facing app UI session state.
 pub struct AppUiHost {
     startup: AppUiStartupScreen,
@@ -202,8 +212,7 @@ pub struct AppUiHost {
     last_playback_frame_advance: Cell<Option<(mondrian_playback::FrameDemandIdentity, Instant)>>,
     mode: AppUiMode,
     system_theme_preset: ThemePreset,
-    ui_dirty: Cell<bool>,
-    force_model_refresh: Cell<bool>,
+    model_refresh: Cell<ModelRefresh>,
     preview_dirty: Cell<bool>,
     pending_close_action: Option<PendingCloseAction>,
     /// Guarded close/quit intent whose Project persistence barrier is still
@@ -1418,7 +1427,13 @@ impl AppUiHost {
 
     /// Mark the root as needing a model refresh from `AppState`.
     pub fn mark_dirty(&self) {
-        self.ui_dirty.set(true);
+        if self.model_refresh.get() != ModelRefresh::Forced {
+            self.model_refresh.set(ModelRefresh::Requested);
+        }
+    }
+
+    fn force_model_refresh(&self) {
+        self.model_refresh.set(ModelRefresh::Forced);
     }
 
     /// Update the desktop system theme used by `ThemePreference::System`.
@@ -1439,20 +1454,28 @@ impl AppUiHost {
         true
     }
 
-    /// Whether the existing visible UI projection needs a refresh before paint.
+    /// Whether any projection work is outstanding, including a deferred rebuild.
     /// GPU capacity release and ticketless preparation are not visual changes.
     pub(crate) fn has_pending_ui_refresh(&self) -> bool {
-        self.ui_dirty.get() || self.preview_dirty.get()
+        self.model_refresh.get() != ModelRefresh::Clean || self.preview_dirty.get()
+    }
+
+    /// Only schedule a redraw for work that can make progress. Preview
+    /// delivery stays independent of a gesture deferring widget replacement.
+    pub(crate) fn needs_ui_redraw(&self) -> bool {
+        self.has_pending_ui_refresh()
+            && (self.preview_dirty.get()
+                || self.model_refresh.get() != ModelRefresh::Deferred
+                || !self.has_transient_interaction())
     }
 
     /// Refresh the root widget models when editor state changed.
     pub fn refresh_if_dirty(&mut self, bounds: Rect) {
-        let full_refresh = self.ui_dirty.replace(false);
-        let force_model_refresh = self.force_model_refresh.replace(false);
+        let refresh = self.model_refresh.replace(ModelRefresh::Clean);
         let preview_refresh = self.preview_dirty.replace(false);
         let next_mode = mode_for_app_state(&self.app_state.borrow());
         let mode_changed = next_mode != self.mode;
-        if !full_refresh && !mode_changed {
+        if refresh == ModelRefresh::Clean && !mode_changed {
             if preview_refresh && self.mode == AppUiMode::Workspace {
                 self.refresh_preview_state_without_rebuild();
                 self.sync_playback_feedback_from_viewer();
@@ -1463,7 +1486,7 @@ impl AppUiHost {
         // validation of the author owner it is allowed to edit.
         if let Err(error) = self.root.synchronize_resource_draft(&self.app_state.borrow()) {
             tracing::warn!(%error, "failed to refresh resource asset catalog before input deferral");
-            self.ui_dirty.set(true);
+            self.mark_dirty();
         }
         let stale_parameter_gesture = {
             let state = self.app_state.borrow();
@@ -1477,10 +1500,10 @@ impl AppUiHost {
         let next_mode = mode_for_app_state(&self.app_state.borrow());
         if next_mode == self.mode
             && !stale_parameter_gesture
-            && !force_model_refresh
+            && refresh != ModelRefresh::Forced
             && widget_tree_has_transient_interaction(self.active_root())
         {
-            self.ui_dirty.set(true);
+            self.model_refresh.set(ModelRefresh::Deferred);
             // Retain input widgets without retaining an obsolete author picture.
             // Full author dirtiness requires the same current Preview projection
             // even when no separate media-worker repaint was requested.
@@ -1516,7 +1539,7 @@ impl AppUiHost {
             && let Err(error) = self.app_state.borrow_mut().finish_parameter_gesture()
         {
             tracing::warn!(%error, "failed to seal parameter gesture before model replacement");
-            self.ui_dirty.set(true);
+            self.mark_dirty();
             return;
         }
         // The renewed widget tree owns a new canvas paint slot.
@@ -1674,7 +1697,7 @@ impl AppUiHost {
         let extension_changed = outcome.unwrap_or_else(|error| {
             // A runtime fault can replace the provider and invalidate menu
             // actions without changing the project's author generation.
-            self.force_model_refresh.set(true);
+            self.force_model_refresh();
             self.app_state.borrow_mut().set_status_hint(
                 AppMessage::new("status-shell-action-failed").with_text("err", error.to_string()),
                 true,
@@ -2094,7 +2117,7 @@ impl AppUiHost {
                         for step in steps.into_iter().rev() {
                             actions.push_front(step);
                         }
-                        self.force_model_refresh.set(true);
+                        self.force_model_refresh();
                     }
                     Ok(None) => continue,
                     // A queued click on an old bitmap must not rebuild the
@@ -2329,14 +2352,12 @@ impl AppUiHost {
                 clip_menu = None;
                 tracing::warn!("custom UI action failed: {err}");
                 if parameter_gesture {
-                    self.force_model_refresh.set(true);
-                    self.mark_dirty();
+                    self.force_model_refresh();
                 }
             }
             if begins_parameter_gesture && !self.app_state.borrow().parameter_gesture_is_current() {
                 // A rejected start still owns a locally captured stale control.
-                self.force_model_refresh.set(true);
-                self.mark_dirty();
+                self.force_model_refresh();
             }
             let transport_intent = self.app_state.borrow().preview_transport_intent();
             self.preview_service.synchronize_transport_intent(transport_intent);
@@ -2361,7 +2382,7 @@ impl AppUiHost {
         if needs_layout && self.mode == window_mode {
             TreeWalker::layout(self.active_root_mut(), bounds);
             if let Some(request) = clip_menu
-                && !self.ui_dirty.get()
+                && self.model_refresh.get() == ModelRefresh::Clean
             {
                 self.root.show_clip_menu(request, &self.app_state.borrow());
             }

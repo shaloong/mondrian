@@ -688,7 +688,7 @@ fn completed_current_gpu_observation_keeps_the_visible_picture_without_a_new_del
         panic!("original publication must remain Ready");
     };
     host.preview_dirty.set(false);
-    host.ui_dirty.set(false);
+    host.model_refresh.set(ModelRefresh::Clean);
     for _ in 0..2 {
         assert_eq!(
             host.present_current_viewer_output(
@@ -801,7 +801,7 @@ fn settled_gpu_model_projection_keeps_the_admitted_picture_without_republishing(
     ));
     assert!(host.app_state.borrow().pending_playback_frame_demand_identity().is_none());
     let evidence = host.app_state.borrow().playback_evidence_report();
-    host.ui_dirty.set(false);
+    host.model_refresh.set(ModelRefresh::Clean);
     host.preview_dirty.set(false);
 
     for iteration in 0..10 {
@@ -909,7 +909,7 @@ fn reused_gpu_model_projection_preserves_the_window_presentation_ticket() {
     ));
     assert!(host.app_state.borrow().pending_playback_frame_demand_identity().is_none());
     let completed_evidence = host.app_state.borrow().playback_evidence_report();
-    host.ui_dirty.set(false);
+    host.model_refresh.set(ModelRefresh::Clean);
     host.preview_dirty.set(false);
     host.refresh_window_preview_state();
     assert_eq!(
@@ -1156,7 +1156,7 @@ fn settled_gpu_preparation_does_not_self_schedule_preview_refresh() {
     let before = window_preview_state_external_texture_key(&host.window_preview_state.borrow())
         .expect("visible GPU output")
         .to_owned();
-    host.ui_dirty.set(false);
+    host.model_refresh.set(ModelRefresh::Clean);
     host.preview_dirty.set(false);
 
     for _ in 0..1_000 {
@@ -1300,7 +1300,7 @@ fn exact_gpu_artifact_revocation_clears_its_visible_widget_projection() {
         ViewerFrameContent::ExternalTexture(output),
     ));
 
-    host.ui_dirty.set(false);
+    host.model_refresh.set(ModelRefresh::Clean);
     host.preview_dirty.set(false);
     assert!(!host.has_pending_ui_refresh());
     assert!(
@@ -2201,7 +2201,7 @@ fn transport_action_drain_does_not_request_preview_refresh() {
         "transport actions must update controls without synchronously requesting preview"
     );
     assert!(
-        !host.ui_dirty.get(),
+        host.model_refresh.get() == ModelRefresh::Clean,
         "transport actions should not leave a full preview-backed refresh queued"
     );
 }
@@ -2222,13 +2222,13 @@ fn preview_presentation_refresh_keeps_shell_widget_identity_and_global_refresh_c
 
     assert!(host.preview_dirty.get());
     assert!(
-        !host.ui_dirty.get(),
+        host.model_refresh.get() == ModelRefresh::Clean,
         "Preview presentation changes must not request a global model rebuild"
     );
     host.refresh_if_dirty(bounds);
 
     assert!(!host.preview_dirty.get());
-    assert!(!host.ui_dirty.get());
+    assert!(host.model_refresh.get() == ModelRefresh::Clean);
     assert_eq!(
         host.root().title_bar_id_for_test(),
         titlebar_id,
@@ -2334,7 +2334,7 @@ fn loading_feedback_does_not_stop_transport_or_request_preview_refresh() {
         "buffering control sync must not synchronously request preview"
     );
     assert!(
-        !host.ui_dirty.get(),
+        host.model_refresh.get() == ModelRefresh::Clean,
         "buffering control sync should not leave a full preview-backed refresh queued"
     );
 }
@@ -6740,6 +6740,21 @@ fn host_defers_dirty_refresh_while_shell_overlay_is_open() {
         widget_tree_has_transient_interaction(host.active_root()),
         "dirty model refresh should not rebuild away an active menu/search overlay"
     );
+    assert!(host.has_pending_ui_refresh());
+    assert!(!host.needs_ui_redraw());
+    host.preview_dirty.set(true);
+    assert!(host.needs_ui_redraw());
+    host.refresh_if_dirty(bounds);
+    assert!(!host.needs_ui_redraw());
+    host.mark_dirty();
+    assert!(host.needs_ui_redraw());
+    host.refresh_if_dirty(bounds);
+    assert!(!host.needs_ui_redraw());
+    host.force_model_refresh();
+    host.mark_dirty();
+    assert!(host.needs_ui_redraw());
+    host.refresh_if_dirty(bounds);
+    assert!(!host.has_pending_ui_refresh());
 }
 
 #[test]
@@ -8118,7 +8133,7 @@ fn host_ignores_disabled_editor_action_without_false_failure() {
     assert!(host.app_state().status_hint().is_none());
 
     assert!(
-        !host.ui_dirty.get(),
+        host.model_refresh.get() == ModelRefresh::Clean,
         "failed editor actions should refresh the root immediately"
     );
 }

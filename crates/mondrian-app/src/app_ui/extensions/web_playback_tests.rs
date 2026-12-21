@@ -387,8 +387,7 @@ fn play(
         turns += 1;
         assert!(result.actions.is_empty());
         assert_eq!(panels.frames().count(), count);
-        if changed || background.repaint_required || result.repaint || host.has_pending_ui_refresh()
-        {
+        if changed || background.repaint_required || result.repaint || host.needs_ui_redraw() {
             host.refresh_if_dirty(BOUNDS);
             let bytes = gpu.web_upload_bytes(&panels);
             let interval = (3 * host.app_state().current_frame() / end).clamp(0, 2) as usize;
@@ -457,7 +456,9 @@ fn play(
         host.mark_dirty();
         host.refresh_if_dirty(BOUNDS);
         assert!(host.has_pending_ui_refresh());
+        assert!(!host.needs_ui_redraw());
         drag.release(&mut host, &mut panels, original != 0.);
+        assert!(host.needs_ui_redraw());
     }
     dispatch(&mut host, Action::TogglePlay);
     assert!(!host.is_playback_active());

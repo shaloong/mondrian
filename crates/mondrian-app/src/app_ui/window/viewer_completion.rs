@@ -580,7 +580,7 @@ pub(super) fn drive_viewer_heterogeneous_completion(
     let poll = poll_viewer_heterogeneous_completion(device, session, host);
     ViewerHeterogeneousCompletionDrive {
         redraw_required: poll == ViewerHeterogeneousCompletionPoll::TerminalChange
-            && host.has_pending_ui_refresh(),
+            && host.needs_ui_redraw(),
         next_wake: session.viewer_gpu_submissions.next_wake().map(|wake| wake.max(now)),
     }
 }

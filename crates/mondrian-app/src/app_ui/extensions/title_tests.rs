@@ -215,12 +215,14 @@ fn browser_to_dock_native_title_ime_review_and_atomic_undo() {
     host.mark_dirty();
     host.refresh_if_dirty(bounds);
     assert!(host.has_pending_ui_refresh());
+    assert!(!host.needs_ui_redraw());
     assert_eq!(submit(&host), retired);
     assert!(router.focus_widget(
         &mut WidgetTreeView::new(host.active_root_mut()),
         retired,
         &|_| panic!()
     ));
+    assert!(host.needs_ui_redraw());
     host.refresh_if_dirty(bounds);
     assert!(wait(&mut host, &mut panels, density).is_empty());
     assert!(check(&host, retired).is_err());

@@ -116,7 +116,7 @@ impl AppUiHost {
             {
                 tracing::warn!(%error, "could not cancel disabled OpenFX parameter gesture");
             }
-            self.force_model_refresh.set(true);
+            self.force_model_refresh();
             self.preview_dirty.set(true);
         }
     }

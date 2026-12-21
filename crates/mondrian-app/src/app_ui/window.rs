@@ -3644,7 +3644,7 @@ fn run_app_ui_with_initial_state_on_event_loop(
             Event::UserEvent(AppUiUserEvent::ViewerGpuCompletion) => {
                 if poll_viewer_heterogeneous_completion(device, session, &host)
                     == ViewerHeterogeneousCompletionPoll::TerminalChange
-                    && host.has_pending_ui_refresh()
+                    && host.needs_ui_redraw()
                 {
                     sync_window_session_role(
                         &mut host,
@@ -4235,7 +4235,7 @@ fn run_app_ui_with_initial_state_on_event_loop(
                 if let Some(delay) = host.resource_inspection_next_wake_delay() {
                     elwt.set_control_flow(control_flow_wake_no_later_than(elwt.control_flow(), Instant::now() + delay));
                 }
-                if host.has_pending_ui_refresh() {
+                if host.needs_ui_redraw() {
                     session.window.request_redraw();
                 }
                 if let Some(deadline) = host.playback_next_wake_deadline() {
