@@ -101,7 +101,7 @@ as exact, input-only integer pairs in a separate block after the transform rows.
 The broker samples only declared inputs and checks output
 shape, unused lanes and field validity before preparing a review. Commands require
 compute and edit grants plus access to the input source. Selected values and
-user-picked shot metadata are separate grants. File import can also run without
+user-picked shot metadata are separate grants. A fixed network metadata endpoint has its own grant and declared public or local address scope; the host pins the resolved addresses, applies system TLS trust and bounds data and time. Only declared decoded fields enter the guest. File import can also run without
 a module. The host reads a bounded JSON file off-thread, rechecks the invocation
 and validates all rows before exposing values to a guest. The window owns a cancellable job
 and reaps the process on teardown. A cancelled file read can outlive its window,

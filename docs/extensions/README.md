@@ -551,6 +551,35 @@ function transform(clips) {
 脚本上限 64 KiB，计算堆 16 MiB、栈 256 KiB、解释器执行 1 秒，使用三端独立受限进程。
 支持同步 ECMAScript、`console.log(...)`、`print(string)` 与带源码行号的错误诊断。
 无文件、网络、项目句柄及通用宿主调用；输出文本限 4 KiB。
+### 受控网络镜头数据
+
+可在包内声明固定 HTTP(S) GET 目标，复用与文件导入相同的镜头数据格式和编辑预览。
+例如将 [镜头数据](examples/shot-data-input.json)放在本地 HTTP 服务目录，命令可声明：
+
+```json
+{
+  "fetch": {
+    "endpoint": {
+      "url": "http://127.0.0.1:8765/shot-data-input.json",
+      "scope": "local"
+    },
+    "fields": ["scale"]
+  }
+}
+```
+
+在声明 `optional_permissions: ["network"]` 时单独启用联网权限（CLI 为
+`mondrian --extension grant <id> network`），编辑权限仍独立。复核显示完整目标与地址范围；
+`public`（默认）仅连接公有地址，局域网与回环等本地目标须明确选择 `local`。
+请求阶段解析并固定已校验地址，HTTPS 使用系统信任根；禁止重定向、代理、URL 凭证、
+环境凭证或 Cookie。响应在既有文件格式及大小限制内。最多四项网络任务并发，每项限时十秒，
+取消、撤权及切换项目后迟到的结果不能产生项目修改。项目 Undo 只撤销已确认的编辑。
+
+Wasm、JavaScript、签名原生计算及可选运行时也可将输入声明为
+`"input":{"network":{"url":"https://example.com/shots.json","scope":"public"}}`。
+宿主仅将已授权、声明字段的数据交给该实例，无通用套接字或项目数据访问权限。
+同一 Provider 的不同来宾独立复核、读取与撤权。
+
 ### 可选 TypeScript 运行时
 
 [独立 SDK](../../sdk/extensions/typescript/Cargo.toml) 构建签名运行时所需的单一原生可执行文件；普通应用构建不包含 TypeScript 编译器。
