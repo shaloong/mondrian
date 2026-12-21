@@ -336,11 +336,7 @@ mondrian --extension grant studio.web-shots metadata
 面板运行时由宿主部署，扩展不能指定路径。缺少运行时只影响对应面板。
 
 - macOS 使用系统 WebKit。[应用打包脚本](../../scripts/package-macos-app.sh)会编译并签名独立的 `mondrian-web-worker`。
-  本地开发时更新协议后需从仓库根目录重新构建辅助程序，将输出放在编辑器旁（示例使用 debug 构建）。
-
-  ```sh
-  xcrun swiftc -O crates/mondrian-app/src/app_ui/extensions/web/panel.swift -o "${CARGO_TARGET_DIR:-target}/debug/mondrian-web-worker"
-  ```
+  本地 Cargo 构建会按目标架构和 Swift 源码更新同目录辅助程序。
 
 - Windows 使用用户级、各扩展共享的官方 Electron 组件。管理器显示认可的发行源和容量，可显式联网下载并验证、导入离线 ZIP、修复、选择、回退或卸载。下载后台执行，可取消并显示进度。
   `mondrian --extension web-runtime-info` 查询此构建认可的版本、首选版本、下载及安装容量；
@@ -353,7 +349,7 @@ mondrian --extension grant studio.web-shots metadata
   切换发布使旧实例、队列操作和预览退役；宿主等待已发现的子进程结束再释放运行时租约。卸载先持久标记版本退役，再回收文件；暂时被外部句柄占用的版本仍不可启动，可在后续回收。保留发行包附带的许可证与 Chromium 声明。
   45.8.2、44.13.3 的 x64 安装、运行、切换、回退与卸载已验。ARM64 官方制品完整性已验，实机执行仍待验。
 - Ubuntu 使用系统 `/usr/bin/python3`、PyGObject、GTK 3、WebKit2 4.1 和 Cairo 桥接组件。
-  安装 `python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-webkit2-4.1`，需要图形会话、可用的 WebKit 沙箱及支持 seccomp 和 `close_range(CLOSE_RANGE_CLOEXEC)` 的内核。Linux 宿主浏览器进程树禁止 IP、数据包套接字和 io_uring，保留桌面 Unix IPC 与 WebKit 沙箱配置所需的路由 netlink。macOS 使用 Seatbelt 与 macOS 13+ 的 WebKit 安全模式叠加防护，既有静态文档策略仍生效。第三方动态 Web 脚本待完整跨平台资源隔离验收。
+  安装 `python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-webkit2-4.1`，需要图形会话、可用的 WebKit 沙箱及支持 seccomp 和 `close_range(CLOSE_RANGE_CLOEXEC)` 的内核。Linux 宿主浏览器进程树禁止 IP、数据包套接字和 io_uring，保留桌面 Unix IPC 与 WebKit 沙箱配置所需的路由 netlink。macOS 使用 Seatbelt 与 macOS 13+ 的 WebKit 安全模式叠加防护，静态与动态文档复用资源拒绝策略。Windows 使用 Web renderer 沙箱及浏览器树 Job，Ubuntu 使用 WebKit 公共内存软上限，macOS 动态会话另响应系统内存压力；持续资源压力资格仍待验收。
 
 在图形会话里执行 `mondrian --extension verify-web`（Windows 用 `.\mondrian.exe --extension verify-web`），
 检查引擎启动、像素、按钮位置、启停和点击返回。它不加载用户扩展清单，不修改项目。
@@ -361,7 +357,7 @@ Windows 默认诊断首选发行版，也可传入已认可的版本（例如 `v
 
 **面板声明**
 
-- 仅限 `dock: true`。`buttons` 中每个命令只列一次，必须有 `preview: true`，唯一例外是直接调用系统另存对话框的单步 `save_settings` 或 `save_shot_list`。不与 `layout` 共用。
+- 仅限 `dock: true`。只读或纯页面工具可省略 `buttons`。`buttons` 中每个命令只列一次，必须有 `preview: true`，唯一例外是直接调用系统另存对话框的单步 `save_settings` 或 `save_shot_list`。不与 `layout` 共用。
 - `web.html` 为 XML 片段，最多 16 KiB、256 个节点（含空白文本），顶层深度为 0，最大深度为 16。
   标签小写且闭合，属性值加引号。文本中的 `&` 和 `<` 写作 `&amp;` 和 `&lt;`。禁用命名空间、DTD、注释和处理指令。
   支持文本和 `main section div span p h1 h2 h3 strong small em ul ol li button input output br hr`，
@@ -373,7 +369,10 @@ Windows 默认诊断首选发行版，也可传入已认可的版本（例如 `v
   函数名紧跟左括号，不支持单独的分组括号。
   滚轮和触控板可纵向滚动整个文档。滚动期间旧画面仅供显示，停止后只有可见控件参与键盘导航。
   每个面板只加载一次宿主文档，后续原位刷新。禁止外部资源、页面跳转与弹窗。
-  暂不支持嵌套滚动区、扩展脚本或通用 HTML 表单。每窗口最多两个活跃浏览器，
+  `web.script` 可选，非空 UTF-8 JavaScript、最多 64 KiB，需单独授予 `compute`。脚本在来宾页面执行，能创建控件、读取已授权的页面快照和修改自己的 DOM；没有 Node、项目对象或直接文件/网络接口。
+  来宾创建的按钮可响应实际点击，但不能调用宿主命令。宿主控件和编辑复核继续使用声明的按钮。动态变更按需抓帧，静止时只探测活动；Canvas 等非 DOM 更新可以触发 `window.dispatchEvent(new Event("mondrian-invalidate"))`。
+  外部签名 Web Provider 必须在 `runtime_provider` 中声明 `"web_script": true`，实现首次 `guest` 及后续 `probe` 扩展（无变更的 MWP3 回复两个长度均为零）。未声明时该动态窗口不可用。
+  动态通用表单、嵌套滚动及来宾键盘/输入法/无障碍仍在完善。每窗口最多两个活跃浏览器，
   每个面板的宽高受设备上限和 4096 像素限制，面积最多 4,194,304 像素。
 
 - 可在示例的 `web` 对象中加入 `"command_search": true`，在文档上方显示工作台搜索框。
@@ -381,7 +380,7 @@ Windows 默认诊断首选发行版，也可传入已认可的版本（例如 `v
   撤销只改搜索框，Tab 转到匹配的可用按钮。重新挂载后查询清空，不修改选择或命令作用范围。
   筛选只向浏览器传递各按钮是否匹配，不传递搜索原文或剪贴板内容。
 
-浏览器退出或请求超过 10 秒后，点「重新加载面板」可原位重试。宿主撤下旧画面和按钮，
+浏览器退出或初始请求超过 10 秒（动态会话后续请求超过 3 秒）后，点「重新加载面板」可原位重试。宿主撤下旧画面和按钮，
 重新生成当前选择的视图。重试不会重放先前的命令。若缺少运行时，请先安装再重试。
 
 按钮可左键点击，也可用 Tab / Shift+Tab 按 DOM 顺序移动焦点，按 Enter 或空格执行。

@@ -174,19 +174,27 @@ the browser tree, including its WebKit networking process. On macOS Seatbelt
 restricts the wrapper; WebKit's separate XPC service needs independent
 controls, including the public WebKit lockdown preference on macOS 13+.
 
-Workers accept the host document once. Electron restricts requests to the initial
-data URL during loading and cancels page-initiated frame navigation. If Chromium
+Workers accept the host document once. Electron serves the initial in-memory
+document from a private scheme with a browser network allowlist and cancels
+page-initiated frame navigation. If Chromium
 commits a replacement without a cancellable event, the worker exits and drops
 the reply. Read one Windows pipe request at a time. An outstanding read can
 block exit while the host keeps its writer open. Both WebKit workers install blocking content rules in the supervised temporary profile before
 reading a document and allow only the initial blank navigation. A policy setup
 failure retires the worker. These controls complement the document CSP.
-Dynamic guest scripts remain disabled pending complete cross-platform
-resource isolation, particularly Windows browser process startup and the
-macOS WebKit XPC boundary.
+Dynamic panels pass optional guest JavaScript to the page world after the host
+bridge initializes in its isolated world. They require the owning compute grant;
+external providers must advertise the dynamic feature. The Windows browser Job
+limits total committed memory and process count. WebKitGTK applies per-process
+memory pressure settings. macOS watches system memory pressure and uses the
+system-managed WebContent sandbox. Sustained resource limits, especially on
+WebKit XPC, still need qualification.
 
-MWP3 carries the compiled tree only on the first render. Later requests replace the values,
-language and theme on the same elements. Changing command identity requires a
+The JSON request carries the compiled tree and optional guest source only on the
+first render. Later requests replace values, language and theme on the same
+elements. Dynamic panels use a bounded heartbeat. Mutations or explicit
+invalidation request a capture, and an unchanged MWP3 probe has zero lengths.
+Visual-only captures preserve native control identities. Changing command identity requires a
 new activation. The transport owns first-send state even when a resize makes
 the first bitmap stale before presentation. GTK reads a WebKit page snapshot
 after layout, since the offscreen window can still display a previous frame.
@@ -236,8 +244,9 @@ provider without adding a package-wide dependency. Explicit bindings reserve the
 identities but cannot enter the host renderer. The explicit native provider
 startup diagnostic verifies a signed image and retires its confined process.
 Provider window dispatch and native single-file script editing now share the
-existing admission and transaction path. Dynamic Web guest JavaScript and a general
-permission broker remain open. The following sections describe the target unless
+existing admission and transaction path. Guest pointer events change page
+presentation without returning native actions. Broader mediated services and
+full guest desktop input remain open. The following sections describe the target unless
 they explicitly identify an existing implementation.
 
 See [Extensions and Permissions](../domain/extensions.md) for terms and
@@ -644,7 +653,7 @@ Preview/Export parity. Current native-plugin tests are not proof of this sandbox
 ## Remaining implementation decisions
 
 QuickJS is the selected built-in JavaScript engine. Remaining decisions include
-dynamic Web guest confinement, sustained native resource isolation, authenticated
+sustained browser and native resource isolation, full guest desktop input, authenticated
 large-data handles and distribution tooling. Qualify each target with measured costs and
 failure cases before expanding the public API.
 
