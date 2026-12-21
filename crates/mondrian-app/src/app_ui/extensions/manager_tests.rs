@@ -249,7 +249,14 @@ fn permission_review_is_scoped_cancelable_and_retires_old_requests() {
     send(&mut manager, Intent::Enable(name, true));
     settle(&mut manager);
     send(&mut manager, Intent::Confirm);
-    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let mut before: serde_json::Value = serde_json::from_slice(&before).unwrap();
+    let mut restored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_ne!(
+        before.as_object_mut().unwrap().remove("publication").unwrap(),
+        restored.as_object_mut().unwrap().remove("publication").unwrap()
+    );
+    assert_eq!(before, restored);
     assert_ne!(original.token, super::super::current().unwrap().token);
     super::super::ACTIVE.with(|slot| slot.take());
 }
