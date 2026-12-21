@@ -14,7 +14,7 @@ pub(super) use compute::Job;
 pub(super) use review::ReviewSurface;
 mod dialog;
 mod dock;
-pub(super) use dock::DockViews;
+pub(super) use dock::{DockViews, InactivePanelControl};
 mod fault;
 mod language;
 mod layout;

@@ -2097,6 +2097,12 @@ impl AppUiHost {
                         self.force_model_refresh.set(true);
                     }
                     Ok(None) => continue,
+                    // A queued click on an old bitmap must not rebuild the
+                    // workbench and discard edits in the replacement form.
+                    Err(error) if error.is::<super::extensions::InactivePanelControl>() => {
+                        tracing::debug!("inactive extension panel input ignored");
+                        continue;
+                    }
                     Err(error) => {
                         self.app_state.borrow_mut().set_status_hint(
                             AppMessage::new("status-shell-action-failed")

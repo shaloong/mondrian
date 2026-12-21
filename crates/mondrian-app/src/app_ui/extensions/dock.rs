@@ -296,6 +296,12 @@ pub(super) fn invoke(surface: Uuid, command: &str) -> Action {
     }
 }
 
+// An event may outlive the presented control. Reject it during resolution
+// without treating it as a failed invocation of a live command.
+#[derive(Debug, thiserror::Error)]
+#[error("panel control is no longer active")]
+pub(in crate::app_ui) struct InactivePanelControl;
+
 // Each tab switch or reconstruction installs a fresh root under PanelSlot.
 // Stop at slots so a sender can never be mistaken for another panel's child.
 fn mounted_panel(
@@ -338,7 +344,7 @@ impl DockViews {
         let (id, input) = roots
             .into_iter()
             .find_map(|root| mounted_panel(root, surface, &message.command))
-            .context("panel no longer mounted")?;
+            .ok_or(InactivePanelControl)?;
         ensure!(!self.submitted.contains(&id), "panel already submitted");
         let action = self
             .entries

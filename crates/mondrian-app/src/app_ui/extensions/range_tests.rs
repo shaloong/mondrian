@@ -382,9 +382,19 @@ fn browser_to_dock_form_uses_named_fields_in_dom_order_and_undoes_both_clips_onc
     }
     assert!(wait(&mut host, &mut panels, density).is_empty());
     assert!(pixels != panels.frames().next().unwrap().pixels);
+    let current = mounted(host.root(), panel).unwrap();
+    let button = current.child(2).unwrap().id();
+    let surface = current.id();
+    assert_ne!(button, nodes[2].widget_id);
     run(&mut host, stale);
     assert!(host.root().extension_preview_action().is_none());
-    let button = mounted(host.root(), panel).unwrap().child(2).unwrap().id();
+    let still_mounted = mounted(host.root(), panel).unwrap();
+    assert_eq!(
+        still_mounted.id(),
+        surface,
+        "rejected clicks must preserve the draft"
+    );
+    assert_eq!(still_mounted.child(2).unwrap().id(), button);
     run(&mut host, dock::invoke(button.0, "apply"));
     let confirm = host.root().extension_preview_action().expect("review both values");
     assert_eq!(read(&host), before);
