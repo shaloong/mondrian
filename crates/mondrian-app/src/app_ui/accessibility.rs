@@ -657,7 +657,7 @@ mod tests {
         assert!(!node.supports_action(AxAction::Focus));
         assert!(!node.supports_action(AxAction::SetValue));
 
-        label.set_text("Updated");
+        label.set_text("Updated".to_owned());
         let snapshot = tree.snapshot(&label, None, bounds, 1.0);
         let node = &snapshot.nodes.iter().find(|(key, _)| *key == id).unwrap().1;
         assert_eq!(node.value(), Some("Updated"));
