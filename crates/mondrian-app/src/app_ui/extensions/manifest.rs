@@ -184,21 +184,9 @@ impl Command {
             )
     }
 
-    pub fn panel_field(&self) -> Option<&'static str> {
-        match self.steps.as_slice() {
-            [Step::Title { .. }] => Some("text"),
-            steps if !steps.is_empty() && steps.iter().all(|s| matches!(s, Step::Range { .. })) => {
-                Some("range")
-            }
-            _ => None,
-        }
-    }
-
-    pub fn ranges(&self) -> impl Iterator<Item = super::range::Range> + '_ {
-        self.steps.iter().filter_map(|step| match step {
-            Step::Range { range } => Some(*range),
-            _ => None,
-        })
+    pub fn is_panel_form(&self) -> bool {
+        !self.steps.is_empty()
+            && self.steps.iter().all(|s| matches!(s, Step::Title { .. } | Step::Range { .. }))
     }
 }
 
@@ -563,7 +551,7 @@ impl Package {
             self.clip_actions.iter().all(|id| self.commands.iter().any(|c| c.id == *id)),
             "unknown clip action"
         );
-        for c in self.commands.iter().filter(|c| c.panel_field().is_some()) {
+        for c in self.commands.iter().filter(|c| c.is_panel_form()) {
             ensure!(
                 c.menus.is_empty()
                     && !self.clip_actions.contains(&c.id)
@@ -604,7 +592,7 @@ impl Package {
                 w.buttons.iter().all(|id| self
                     .commands
                     .iter()
-                    .any(|c| &c.id == id && (w.web.is_some() || c.panel_field().is_none()))),
+                    .any(|c| &c.id == id && (w.web.is_some() || !c.is_panel_form()))),
                 "unknown button command"
             );
         }

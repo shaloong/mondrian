@@ -2,6 +2,7 @@
 //! project identity remain in the native dock projection.
 use super::super::{
     layout::Content,
+    manifest::Step,
     query::{self, Readout},
     AppState, Localizer,
 };
@@ -127,12 +128,15 @@ impl Web {
                     let spec = owner.package.commands.iter().find(|c| c.id == control.id);
                     if let Some(spec) = spec {
                         let command = commands.len();
-                        if spec.panel_field() == Some("text") {
-                            fields.push(Binding { command, label: title.clone(), range: None });
-                        }
-                        for range in spec.ranges() {
-                            let label = query::field_label(l, range.field);
-                            fields.push(Binding { command, label, range: Some(range) });
+                        for step in &spec.steps {
+                            let (label, range) = match step {
+                                Step::Title { .. } => (title.clone(), None),
+                                Step::Range { range } => {
+                                    (query::field_label(l, range.field), Some(*range))
+                                }
+                                _ => continue,
+                            };
+                            fields.push(Binding { command, label, range });
                         }
                     }
                     commands.push(Command {

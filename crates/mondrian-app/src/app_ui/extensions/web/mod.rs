@@ -256,19 +256,17 @@ impl Surface {
     ) -> Option<Option<super::PanelInput>> {
         let (index, _) = self.enabled_buttons(command).find(|(_, b)| b.id().0 == sender)?;
         let model = &self.projection.input;
-        if let Some(slot) = model.text_field(index) {
-            let Field::Text(field) = &self.fields[slot] else {
-                return None;
-            };
-            return Some(Some(super::PanelInput::Text(field.text().to_owned())));
-        }
-        let mut ticks = Vec::new();
+        let mut input = super::PanelInput::default();
         for (slot, binding) in model.fields.iter().enumerate() {
-            if binding.command == index {
-                ticks.push(self.displayed?[slot]);
+            if binding.command != index {
+                continue;
+            }
+            match &self.fields[slot] {
+                Field::Text(field) => input.title = Some(field.text().to_owned()),
+                Field::Range(_) => input.ticks.push(self.displayed?[slot]),
             }
         }
-        Some((!ticks.is_empty()).then_some(super::PanelInput::Ticks(ticks)))
+        Some((input.title.is_some() || !input.ticks.is_empty()).then_some(input))
     }
 
     fn position(&self, p: Point) -> [f32; 2] {

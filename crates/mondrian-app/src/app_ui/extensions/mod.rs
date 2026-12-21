@@ -408,9 +408,12 @@ pub(super) fn resolve(
     resolve_with_input(action, state, locale, dialog, None)
 }
 
-enum PanelInput {
-    Ticks(Vec<u16>),
-    Text(String),
+// Captured together from the current native controls. Text never crosses
+// the browser or Wasm boundary. Ticks follow only the numeric steps.
+#[derive(Default)]
+struct PanelInput {
+    title: Option<String>,
+    ticks: Vec<u16>,
 }
 
 fn resolve_with_input(

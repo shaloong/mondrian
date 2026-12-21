@@ -47,7 +47,7 @@ impl Layout {
                 }
             }
             Self::Button(id) => ensure!(
-                package.commands.iter().any(|c| c.id == *id && c.panel_field().is_none()),
+                package.commands.iter().any(|c| c.id == *id && !c.is_panel_form()),
                 "unknown button command"
             ),
             Self::Value(_) => (),

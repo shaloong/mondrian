@@ -72,7 +72,7 @@ pub(super) struct Plan {
     pub(super) output: Option<Output>,
     pub(super) module: Option<std::sync::Arc<[u8]>>,
     pub(super) abi: super::manifest::Abi,
-    title: bool,
+    pub(super) title: bool,
     multiple: bool,
     preview: bool,
     pub sequence: bool,
@@ -90,14 +90,10 @@ impl Plan {
         let mut plan = Self { multiple: command.multiple, ..Default::default() };
         let mut budget = 8;
         plan.expand(package, command, &mut budget, builtins)?;
-        ensure!(
-            !plan.title || (command.preview && command.panel_field() == Some("text")),
-            "title input requires a standalone reviewed command"
-        );
-        if plan.writes.iter().any(|w| matches!(w, Write::Range(_))) {
+        if plan.title || plan.writes.iter().any(|w| matches!(w, Write::Range(_))) {
             ensure!(
-                command.preview && command.panel_field() == Some("range"),
-                "panel ranges require a standalone reviewed form"
+                command.preview && command.is_panel_form(),
+                "panel inputs require a standalone reviewed form"
             );
         }
         ensure!(
@@ -198,6 +194,7 @@ impl Plan {
                             | Step::Adjust { .. }
                             | Step::Call { .. }
                             | Step::Range { .. }
+                            | Step::Title { .. }
                     ),
                 "settings must form one terminal batch"
             );
@@ -244,6 +241,7 @@ impl Plan {
                     self.module = Some(wasm.module.as_slice().into());
                 }
                 Step::Title { title_text: super::manifest::TitleEdit::Replace } => {
+                    ensure!(!self.title, "repeated title input");
                     self.title = true
                 }
                 Step::Range { range } => {
@@ -307,7 +305,7 @@ impl Plan {
             Some(Output::File(fields) | Output::Clipboard(fields)) => {
                 (WRITES / fields.len(), Access::Read)
             }
-            None if self.title => (WRITES, Access::Title),
+            None if self.title => (WRITES / (1 + self.writes.len()), Access::Title),
             None if !self.writes.is_empty() => (WRITES / self.writes.len(), Access::Edit),
             None => return None,
         };
@@ -343,20 +341,14 @@ impl Plan {
         input: Option<super::PanelInput>,
     ) -> Result<super::Request> {
         ensure!(self.applicable(state), "command no longer available");
-        if self.title {
-            let Some(super::PanelInput::Text(text)) = input else {
-                anyhow::bail!("missing title input")
-            };
-            ensure!(dialog.is_none(), "nested title preview");
-            return Ok(super::Request::Preview(Box::new(super::Preview::title(
-                call, state, locale, text,
-            )?)));
-        }
-        let ticks = match input {
-            Some(super::PanelInput::Ticks(ticks)) => Some(ticks),
-            Some(super::PanelInput::Text(_)) => anyhow::bail!("unexpected title input"),
-            None => None,
-        };
+        let needs_input = self.title || self.writes.iter().any(|w| matches!(w, Write::Range(_)));
+        ensure!(
+            needs_input == input.is_some(),
+            "unexpected or missing panel input"
+        );
+        let super::PanelInput { title, ticks } = input.unwrap_or_default();
+        ensure!(title.is_some() == self.title, "unexpected or missing title");
+        ensure!(!needs_input || dialog.is_none(), "nested panel preview");
         if self.output.is_some() {
             return super::broker::export_selection(call, state, dialog);
         }
@@ -364,9 +356,9 @@ impl Plan {
             .actions(state)
             .collect::<Option<Vec<_>>>()
             .context("command no longer available")?;
-        if !self.writes.is_empty() {
+        if self.title || !self.writes.is_empty() {
             let mut request = super::broker::Request::begin(call, state, dialog)?;
-            request.bind_ranges(ticks.as_deref())?;
+            request.bind_ranges((!ticks.is_empty()).then_some(ticks.as_slice()))?;
             if self.writes.iter().any(|w| w.external()) {
                 return Ok(super::Request::Compute(Box::new(
                     super::compute::Task::new(request, self.module.clone(), actions, dialog),
@@ -375,7 +367,7 @@ impl Plan {
             let proposal = request.evaluate()?;
             if self.preview {
                 return Ok(super::Request::Preview(Box::new(super::Preview::prepare(
-                    request, proposal, actions, state, dialog, locale,
+                    request, proposal, actions, state, dialog, locale, title,
                 )?)));
             }
             actions.push(request.finish(state, dialog, proposal)?);

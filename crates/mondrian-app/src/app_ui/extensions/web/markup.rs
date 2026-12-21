@@ -152,25 +152,30 @@ impl Binding<'_> {
             self.submits += 1;
             return Ok(());
         }
-        let expected = self.spec.panel_field();
-        let key = match expected {
-            Some("range") => {
-                let key = match (field, self.spec.steps.as_slice()) {
-                    (Some(key), _) => key,
-                    (None, [Step::Range { range }]) => range.field,
-                    _ => bail!("missing panel field name"),
-                };
-                ensure!(
-                    self.spec.ranges().any(|r| r.field == key),
-                    "unknown panel field"
-                );
+        let key = match (kind, field) {
+            (Some("text"), None)
+                if self.spec.steps.iter().any(|s| matches!(s, Step::Title { .. })) =>
+            {
+                None
+            }
+            (Some("range") | None, Some(key))
+                if self
+                    .spec
+                    .steps
+                    .iter()
+                    .any(|s| matches!(s, Step::Range { range } if range.field == key)) =>
+            {
                 Some(key)
             }
-            Some("text") if field.is_none() => None,
+            (Some("range"), None) => {
+                let [Step::Range { range }] = self.spec.steps.as_slice() else {
+                    bail!("missing panel field name");
+                };
+                Some(range.field)
+            }
             _ => bail!("unexpected field binding"),
         };
         if tag == "input" {
-            ensure!(kind == expected, "wrong input type");
             ensure!(!self.inputs.contains(&key), "duplicate input");
             self.inputs.push(key);
         }
@@ -209,7 +214,7 @@ impl Markup {
         check(&self.nodes, &mut bindings)?;
         let mut fields = 0;
         for binding in bindings {
-            if binding.spec.panel_field().is_some() {
+            if binding.spec.is_panel_form() {
                 ensure!(
                     binding.inputs.len() == binding.spec.steps.len() && binding.submits > 0,
                     "incomplete panel form"

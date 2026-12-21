@@ -11,7 +11,7 @@
   const outputs = [];
   function binding(node, command) {
     const slot = fields.findIndex(f => input.state.commands[f.command] === command &&
-      (node.field == null || f.range?.field === node.field));
+      (node.kind === "text" ? !f.range : f.range && (node.field == null || f.range.field === node.field)));
     if (slot < 0) throw Error("missing host field");
     return slot;
   }

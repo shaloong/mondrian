@@ -173,6 +173,23 @@ impl Write {
         }
     }
 
+    fn check_value(&self, setting: Setting, bound: Option<&Write>) -> Result<()> {
+        ensure!(
+            setting.valid() && self.field() == setting.field(),
+            "invalid or out-of-scope write"
+        );
+        if let Write::Range(_) = self {
+            ensure!(
+                matches!(bound, Some(Write::Set(fixed)) if *fixed == setting),
+                "changed panel value"
+            );
+        }
+        if let Write::Set(fixed) = self {
+            ensure!(*fixed == setting, "changed constant write");
+        }
+        Ok(())
+    }
+
     fn evaluate(self, selection: &[Setting]) -> Result<Setting> {
         use Setting::*;
         let delta = match self {
@@ -268,7 +285,7 @@ fn authorized<'a>(snapshot: &'a Snapshot, call: &Invocation) -> Result<&'a super
     let plan = snapshot.plans.resolve(&call.key)?.context("unknown command")?;
     let writes = &plan.writes;
     ensure!(
-        item.has(Permission::Edit) && !writes.is_empty(),
+        item.has(Permission::Edit) && (plan.title || !writes.is_empty()),
         "extension edit denied"
     );
     ensure!(
@@ -398,38 +415,87 @@ impl Request {
         dialog: Option<uuid::Uuid>,
         proposals: Vec<Proposal>,
     ) -> Result<Action> {
+        self.build(state, dialog, proposals, None)
+    }
+
+    pub(super) fn review(
+        self,
+        state: &AppState,
+        dialog: Option<uuid::Uuid>,
+        proposals: Vec<Proposal>,
+        title: Option<String>,
+    ) -> Result<(Invocation, Action, Review)> {
+        let mut review = Review { title, rows: Vec::with_capacity(proposals.len()) };
+        let action = self.build(state, dialog, proposals, Some(&mut review))?;
+        Ok((self.call, action, review))
+    }
+
+    // Derive each row and its writes from the same clip. A text replacement
+    // comes only from the native review path, never a numeric guest proposal.
+    fn build(
+        &self,
+        state: &AppState,
+        dialog: Option<uuid::Uuid>,
+        proposals: Vec<Proposal>,
+        mut review: Option<&mut Review>,
+    ) -> Result<Action> {
         let snapshot = self.call.check(state, dialog)?;
-        let allowed = &authorized(&snapshot, &self.call)?.writes;
-        let target = self.call.target.context("no selection")?;
+        let plan = authorized(&snapshot, &self.call)?;
+        let allowed = &plan.writes;
+        let title = review.as_ref().and_then(|r| r.title.as_deref());
+        ensure!(
+            plan.title == title.is_some() && title.is_none_or(valid_title_input),
+            "invalid title input"
+        );
+        let target = self.call.target.as_ref().context("no selection")?;
         ensure!(
             proposals.len() == target.clips.len(),
             "missing or extra clip reply"
         );
+        let sequence = state.active_sequence().context("missing sequence")?;
         let mut batch = Vec::with_capacity(proposals.len());
-        for (clip_id, proposal) in target.clips.into_iter().zip(proposals) {
+        for (&clip_id, proposal) in target.clips.iter().zip(proposals) {
             ensure!(
                 proposal.api == 1 && proposal.writes.len() == allowed.len(),
                 "invalid edit proposal"
             );
-            let bag = state
-                .active_sequence()
-                .and_then(|seq| seq.find_clip(clip_id))
-                .context("missing clip")?
-                .intrinsic_parameter_bag();
-            let mut writes = Vec::with_capacity(allowed.len());
-            for (slot, (rule, setting)) in allowed.iter().zip(proposal.writes).enumerate() {
-                ensure!(
-                    setting.valid() && rule.field() == setting.field(),
-                    "invalid or out-of-scope write"
-                );
-                if let Write::Range(_) = rule {
-                    ensure!(
-                        matches!(self.writes.get(slot), Some(Write::Set(fixed)) if *fixed == setting),
-                        "changed panel value"
-                    );
+            let (location, clip) = if review.is_some() {
+                locate(sequence, clip_id)?
+            } else {
+                (
+                    String::new(),
+                    sequence.find_clip(clip_id).context("missing clip")?,
+                )
+            };
+            let bag = clip.intrinsic_parameter_bag();
+            let mut writes = Vec::with_capacity(allowed.len() + usize::from(plan.title));
+            let mut row = ClipDiff { location, original: None, changes: Vec::new() };
+            if let Some(text) = review.as_ref().and_then(|r| r.title.as_deref()) {
+                ensure!(clip.is_basic_title(), "expected basic title");
+                let path = mondrian_core::BasicTitle::TEXT_PATH;
+                let Some(PropertyValue::Text(original)) =
+                    bag.property(path).map(|p| p.static_value())
+                else {
+                    anyhow::bail!("missing title text")
+                };
+                if original != text {
+                    row.original = Some(original.clone());
+                    writes.push(ParameterValueWrite::Value {
+                        parameter: bag.address_for_path(path).context("missing title parameter")?,
+                        value: PropertyValue::Text(text.to_owned()),
+                    });
                 }
-                if let Write::Set(fixed) = rule {
-                    ensure!(*fixed == setting, "changed constant write");
+            }
+            let visual = if review.is_some() && !allowed.is_empty() {
+                Some(Visual::at(clip, target.time).context("invalid preview time")?)
+            } else {
+                None
+            };
+            for (slot, (rule, setting)) in allowed.iter().zip(proposal.writes).enumerate() {
+                rule.check_value(setting, self.writes.get(slot))?;
+                if let Some(visual) = &visual {
+                    let before = visual.sample(setting.field()).context("invalid preview value")?;
+                    row.changes.push((before, setting));
                 }
                 let (path, value) = setting.property();
                 writes.push(ParameterValueWrite::Value {
@@ -437,7 +503,12 @@ impl Request {
                     value,
                 });
             }
-            batch.push(ClipWriteParameterValuesPayload { clip_id, writes });
+            if !writes.is_empty() {
+                if let Some(review) = &mut review {
+                    review.rows.push(row);
+                }
+                batch.push(ClipWriteParameterValuesPayload { clip_id, writes });
+            }
         }
         batch_action(state, batch)
     }
@@ -461,89 +532,21 @@ fn batch_action(
     Ok(action)
 }
 
-// Title content is never a numeric guest field. Only the trusted review
-// surface can see the original. Keep the complete diff bounded, even for
-// project files containing large or multiline titles.
-pub(super) fn title_replacement(
-    call: &Invocation,
-    state: &AppState,
-    text: &str,
-) -> Result<(Action, Vec<(String, String)>)> {
-    use mondrian_core::BasicTitle;
-    let snapshot = call.check(state, None)?;
-    let (owner, _) = call.key.split_once('#').context("invalid extension")?;
-    ensure!(
-        snapshot.active_package(owner).is_some_and(|p| p.has(Permission::Edit)),
-        "extension edit denied"
-    );
-    ensure!(valid_title_input(text), "invalid title text");
-    let target = call.target.as_ref().context("missing title selection")?;
-    let sequence = state.active_sequence().context("missing sequence")?;
-    let mut rows = Vec::with_capacity(target.clips.len());
-    let mut batch = Vec::with_capacity(target.clips.len());
-    for &clip_id in &target.clips {
-        let (location, clip) = locate(sequence, clip_id)?;
-        ensure!(clip.is_basic_title(), "expected basic title");
-        let bag = clip.intrinsic_parameter_bag();
-        let path = BasicTitle::TEXT_PATH;
-        let Some(PropertyValue::Text(original)) = bag.property(path).map(|p| p.static_value())
-        else {
-            anyhow::bail!("missing title text")
-        };
-        if original == text {
-            continue;
-        }
-        rows.push((location, original.clone()));
-        batch.push(ClipWriteParameterValuesPayload {
-            clip_id,
-            writes: vec![ParameterValueWrite::Value {
-                parameter: bag.address_for_path(path).context("missing title parameter")?,
-                value: PropertyValue::Text(text.to_owned()),
-            }],
-        });
-    }
-    Ok((batch_action(state, batch)?, rows))
-}
-
 pub(super) fn valid_title_input(text: &str) -> bool {
     text.len() <= 1024 && !text.trim().is_empty() && !text.chars().any(char::is_control)
 }
 
 // Only the host formats the diff. Previewing a constant write does not
 // disclose the original property to a package without selection permission.
-pub(super) struct ClipDiff {
-    pub location: String,
-    pub changes: Vec<(Setting, Setting)>,
+pub(super) struct Review {
+    pub title: Option<String>,
+    pub rows: Vec<ClipDiff>,
 }
 
-impl Request {
-    pub(super) fn inspect(
-        &self,
-        state: &AppState,
-        proposals: &[Proposal],
-    ) -> Result<(Invocation, Vec<ClipDiff>)> {
-        let target = self.call.target.as_ref().context("missing selection")?;
-        let sequence = state.active_sequence().context("missing sequence")?;
-        ensure!(
-            proposals.len() == target.clips.len(),
-            "missing or extra clip reply"
-        );
-        let mut rows = Vec::with_capacity(proposals.len());
-        for (&id, proposal) in target.clips.iter().zip(proposals) {
-            let (location, clip) = locate(sequence, id)?;
-            let visual = Visual::at(clip, target.time).context("invalid preview time")?;
-            let changes = proposal
-                .writes
-                .iter()
-                .map(|&after| {
-                    let before = visual.sample(after.field()).context("invalid preview value")?;
-                    Ok((before, after))
-                })
-                .collect::<Result<_>>()?;
-            rows.push(ClipDiff { location, changes });
-        }
-        Ok((self.call.clone(), rows))
-    }
+pub(super) struct ClipDiff {
+    pub location: String,
+    pub original: Option<String>,
+    pub changes: Vec<(Setting, Setting)>,
 }
 
 impl Request {

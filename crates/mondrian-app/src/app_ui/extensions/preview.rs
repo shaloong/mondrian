@@ -43,14 +43,27 @@ impl Preview {
         state: &AppState,
         dialog: Option<Uuid>,
         locale: AppUiLocale,
+        title: Option<String>,
     ) -> Result<Self> {
-        let (call, rows) = request.inspect(state, &proposals)?;
-        steps.push(request.finish(state, dialog, proposals)?);
+        let (call, action, review) = request.review(state, dialog, proposals, title)?;
+        steps.push(action);
         let l = super::review::labels(locale)?;
-        let label = |s| FlexChild::fixed(Box::new(Label::new(s)));
+        let label = |s| FlexChild::fixed(Box::new(Label::new(s).wrapped()));
         let mut items = Vec::new();
-        for row in rows {
-            items.push(FlexChild::fixed(Box::new(Label::new(row.location).muted())));
+        if let Some(text) = &review.title {
+            items.push(label(l.text("extension-title-replacement")));
+            items.push(label(format!("{text:?}")));
+            if review.rows.iter().any(|row| row.original.is_some()) {
+                items.push(label(l.text("extension-title-originals")));
+            }
+        }
+        for row in review.rows {
+            items.push(FlexChild::fixed(Box::new(
+                Label::new(row.location).muted().wrapped(),
+            )));
+            if let Some(original) = row.original {
+                items.push(label(format!("{original:?}")));
+            }
             for (before, after) in row.changes {
                 let field = field_label(&l, after.field());
                 items.push(label(format!(
@@ -61,27 +74,6 @@ impl Preview {
             }
         }
         Ok(Self::review(call, steps, items, &l))
-    }
-
-    pub(super) fn title(
-        call: &Invocation,
-        state: &AppState,
-        locale: AppUiLocale,
-        text: String,
-    ) -> Result<Self> {
-        let (action, rows) = broker::title_replacement(call, state, &text)?;
-        let l = super::review::labels(locale)?;
-        let line = |s| FlexChild::fixed(Box::new(Label::new(s).wrapped()));
-        let mut items = vec![
-            line(l.text("extension-title-replacement")),
-            line(format!("{text:?}")),
-            line(l.text("extension-title-originals")),
-        ];
-        for (location, original) in rows {
-            items.push(line(location));
-            items.push(line(format!("{original:?}")));
-        }
-        Ok(Self::review(call.clone(), vec![action], items, &l))
     }
 
     fn review(
