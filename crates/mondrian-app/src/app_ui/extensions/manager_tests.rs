@@ -848,3 +848,126 @@ fn signed_inventory_reopen_cost() {
         println!("{op} median {:?}", samples[samples.len() / 2]);
     }
 }
+
+#[test]
+fn native_provider_registration_binds_review_to_signed_revision_without_launch() {
+    use crate::app_ui::extensions::cli;
+    use serde_json::{json, Value};
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let source = dir.path().join("provider.json");
+    let file = source.to_str().unwrap();
+    let id = "studio.runtime";
+    let target = json!({
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "blake3": blake3::hash(b"uninstalled worker").to_hex().to_string()
+    });
+    let mut manifest = json!({
+        "id": id, "api": 1, "revision": 1,
+        "runtime_provider": {"service": "web-ui", "protocols": [7, 1], "workers": [target]}
+    });
+    let run = |args: &[&str]| {
+        cli::manage(
+            &path,
+            &args.iter().map(std::ffi::OsString::from).collect::<Vec<_>>(),
+        )
+    };
+    let inspect =
+        |op: &str, arg: &str| -> Value { serde_json::from_str(&run(&[op, arg]).unwrap()).unwrap() };
+    let write = |v: &Value| std::fs::write(&source, v.to_string()).unwrap();
+    let signed = signed_manifest(&manifest.to_string());
+    let pin = format!("--publisher={}", signed["publisher"].as_str().unwrap());
+    let allow = "--allow-provide-runtime";
+
+    write(&manifest);
+    assert!(run(&["check", file]).is_err());
+    for (key, value) in [
+        ("official", json!(true)),
+        ("path", json!("worker")),
+        ("protocols", json!([1, 1])),
+        ("workers", json!([target, target])),
+        (
+            "workers",
+            json!([{"os":"linux","arch":"x86_64","blake3":"invalid"}]),
+        ),
+    ] {
+        let mut invalid = manifest.clone();
+        invalid["runtime_provider"][key] = value;
+        write(&signed_manifest(&invalid.to_string()));
+        assert!(run(&["check", file]).is_err(), "{key}");
+    }
+    let mut optional = manifest.clone();
+    optional["optional_permissions"] = json!(["provide-runtime"]);
+    write(&signed_manifest(&optional.to_string()));
+    assert!(run(&["check", file]).is_err());
+
+    write(&signed);
+    let candidate = inspect("check", file);
+    assert_eq!(candidate["permissions"], json!(["provide-runtime"]));
+    assert_eq!(candidate["runtime_provider"]["protocol"], 1);
+    assert_eq!(candidate["runtime_provider"]["worker"], target);
+    assert_eq!(
+        candidate["runtime_provider"]["launch"],
+        "isolation_unavailable"
+    );
+    assert!(run(&["install", file, &pin]).is_err());
+    assert!(run(&["install", file, allow]).is_err());
+    assert!(run(&["install", file, &pin, "--allow-compute"]).is_err());
+    assert!(!path.exists());
+    let mut manager = Manager::from_path(path.clone(), AppUiLocale::EnUs).unwrap();
+    pick(&mut manager, &source);
+    assert!(matches!(manager.page, Page::Review(_)));
+    assert!(!path.exists());
+    send_access(&mut manager, Intent::Confirm);
+    let access = inspect("access", id);
+    assert_eq!(access["granted"], json!(["provide-runtime"]));
+    assert_eq!(access["runtime_provider"], candidate["runtime_provider"]);
+    let mut stale = storage::load(&path).unwrap();
+    let mut replacement = manifest.clone();
+    replacement["runtime_provider"]["service"] = json!("different");
+    stale.packages[0].package =
+        serde_json::from_value(signed_manifest(&replacement.to_string())).unwrap();
+    assert!(
+        Snapshot::compile(stale).is_err(),
+        "approval must not transfer"
+    );
+    write(&signed_manifest(&replacement.to_string()));
+    assert!(
+        run(&["install", file, &pin, allow]).is_err(),
+        "same revision cannot replace reviewed bytes"
+    );
+
+    run(&["disable", id]).unwrap();
+    run(&["enable", id]).unwrap();
+    run(&["revoke", id, "provide-runtime"]).unwrap();
+    assert!(run(&["enable", id]).is_err());
+    assert_eq!(inspect("access", id)["enabled"], false);
+    run(&["enable", id, allow]).unwrap();
+
+    manifest["revision"] = json!(2);
+    manifest["runtime_provider"]["protocols"] = json!([7]);
+    write(&signed_manifest(&manifest.to_string()));
+    assert_eq!(
+        inspect("check", file)["runtime_provider"]["launch"],
+        "unsupported_protocol"
+    );
+    manifest["runtime_provider"]["protocols"] = json!([1]);
+    manifest["runtime_provider"]["workers"][0]["os"] = json!("other");
+    write(&signed_manifest(&manifest.to_string()));
+    assert_eq!(
+        inspect("check", file)["runtime_provider"]["launch"],
+        "unsupported_target"
+    );
+    assert!(run(&["install", file, &pin]).is_err());
+    assert_eq!(inspect("access", id)["revision"], 1);
+    run(&["install", file, &pin, allow]).unwrap();
+    assert!(run(&["rollback", id]).is_err());
+    run(&["rollback", id, allow]).unwrap();
+    assert_eq!(
+        inspect("access", id)["runtime_provider"],
+        candidate["runtime_provider"]
+    );
+    super::super::ACTIVE.with(|slot| slot.take());
+}

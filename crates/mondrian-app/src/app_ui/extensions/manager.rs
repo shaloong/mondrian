@@ -329,6 +329,20 @@ impl Manager {
             return;
         };
         items.push(review_line(self.publisher_label(item.package.publisher())));
+        if let Some(provider) = &item.package.runtime_provider {
+            let report = provider.inspect();
+            items.push(review_line(format!(
+                "{} · {}",
+                self.labels.text("extension-provider-registration"),
+                report.service
+            )));
+            if let Some(worker) = report.worker {
+                items.push(review_line(format!(
+                    "{} / {} · BLAKE3 {}",
+                    worker.os, worker.arch, worker.blake3
+                )));
+            }
+        }
         for dep in snapshot.dependencies(id) {
             let status = self.labels.text(if dep.enabled {
                 "extension-on"
@@ -446,7 +460,7 @@ impl Manager {
                 items.push(review_line(text("extension-trust")));
                 for permission in Permission::ALL {
                     if item.has(permission) {
-                        items.push(label(text(&format!(
+                        items.push(review_line(text(&format!(
                             "extension-grant-{}",
                             permission.name()
                         ))));
@@ -500,6 +514,9 @@ impl Manager {
                 }
                 items.push(label(p.id.clone()));
                 items.push(review_line(self.publisher_label(item.package.publisher())));
+                if p.runtime_provider.is_some() {
+                    items.push(review_line(text("extension-provider-registration")));
+                }
                 if effective.active_package(&p.id).is_some_and(Installed::has_temporary) {
                     items.push(label(text("extension-temporary-active")));
                 }

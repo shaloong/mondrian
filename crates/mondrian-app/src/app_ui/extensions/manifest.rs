@@ -14,6 +14,8 @@ pub(super) struct Package {
     pub revision: u32,
     #[serde(default)]
     requires: Vec<Dependency>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_provider: Option<super::provider::Declaration>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub optional_permissions: Vec<Permission>,
     #[serde(default)]
@@ -265,6 +267,8 @@ pub(super) struct Installed {
     pub allow_paste: bool,
     #[serde(default)]
     pub allow_save: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime_approval: Option<String>,
     pub allow_language: bool,
 }
 
@@ -279,10 +283,12 @@ pub(super) enum Permission {
     Copy,
     Paste,
     Save,
+    #[serde(rename = "provide-runtime")]
+    ProvideRuntime,
 }
 
 impl Permission {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Edit,
         Self::Language,
         Self::Selection,
@@ -291,6 +297,7 @@ impl Permission {
         Self::Copy,
         Self::Paste,
         Self::Save,
+        Self::ProvideRuntime,
     ];
 
     pub fn name(self) -> &'static str {
@@ -303,6 +310,7 @@ impl Permission {
             Self::Copy => "copy",
             Self::Paste => "paste",
             Self::Save => "save",
+            Self::ProvideRuntime => "provide-runtime",
         }
     }
 }
@@ -341,6 +349,7 @@ impl Installed {
             Permission::Copy => self.allow_copy,
             Permission::Paste => self.allow_paste,
             Permission::Save => self.allow_save,
+            Permission::ProvideRuntime => self.runtime_approval.is_some(),
         }
     }
 
@@ -354,6 +363,13 @@ impl Installed {
             Permission::Copy => self.allow_copy = granted,
             Permission::Paste => self.allow_paste = granted,
             Permission::Save => self.allow_save = granted,
+            Permission::ProvideRuntime => {
+                self.runtime_approval = if granted {
+                    self.package.signed_publication()
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -373,6 +389,7 @@ impl Installed {
             allow_copy: false,
             allow_paste: false,
             allow_save: false,
+            runtime_approval: None,
         };
         item.grant_required();
         item
@@ -442,7 +459,7 @@ pub(super) struct Inventory {
     pub clip_actions: Option<String>,
 }
 
-fn segment(s: &str) -> bool {
+pub(super) fn segment(s: &str) -> bool {
     (1..=48).contains(&s.len())
         && s.as_bytes()[0].is_ascii_lowercase()
         && !s.ends_with('-')
@@ -464,6 +481,7 @@ impl Package {
 
     fn requests(&self, permission: Permission) -> bool {
         match permission {
+            Permission::ProvideRuntime => self.runtime_provider.is_some(),
             Permission::Language => {
                 !self.languages.is_empty() || self.translations.iter().any(|t| t.target != self.id)
             }
@@ -500,8 +518,26 @@ impl Package {
             self.commands.len() <= 64 && self.windows.len() <= 16 && self.requires.len() <= 32,
             "too many contributions"
         );
+        if let Some(provider) = &self.runtime_provider {
+            ensure!(
+                owner.package.publisher().is_some(),
+                "a runtime provider must be signed"
+            );
+            ensure!(
+                !self.optional_permissions.contains(&Permission::ProvideRuntime),
+                "providing a runtime requires dedicated approval"
+            );
+            if owner.runtime_approval.is_some() {
+                ensure!(
+                    owner.runtime_approval == owner.package.signed_publication(),
+                    "runtime approval belongs to another publication"
+                );
+            }
+            provider.validate()?;
+        }
         ensure!(
-            !self.commands.is_empty()
+            self.runtime_provider.is_some()
+                || !self.commands.is_empty()
                 || !self.languages.is_empty()
                 || !self.translations.is_empty(),
             "empty package"

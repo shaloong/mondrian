@@ -23,6 +23,7 @@ mod manager;
 pub(super) use manager::Manager;
 mod manifest;
 mod monitor;
+mod provider;
 pub(super) use monitor::Monitor;
 mod plan;
 mod preview;

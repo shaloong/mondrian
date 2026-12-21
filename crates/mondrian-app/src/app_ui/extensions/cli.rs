@@ -8,7 +8,7 @@ use super::{
 use anyhow::{ensure, Context, Result};
 use std::{ffi::OsString, path::Path};
 
-const USAGE: &str = "expected --extension [--json-errors] verify-web | list | access <id> | check <package.json> | install <package.json> [--publisher=<key>] [grants] | enable <id> [grants] | clip-actions <id|default> | rollback <id> [grants] | disable <id> | grant <id> <permission> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata --allow-copy --allow-paste --allow-save";
+const USAGE: &str = "expected --extension [--json-errors] verify-web | list | access <id> | check <package.json> | install <package.json> [--publisher=<key>] [grants] | enable <id> [grants] | clip-actions <id|default> | rollback <id> [grants] | disable <id> | grant <id> <permission> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata --allow-copy --allow-paste --allow-save --allow-provide-runtime";
 
 // The machine-readable channel contains no untrusted text, file names,
 // package payloads or assertion messages. Keep the cause chain for humans.
@@ -107,7 +107,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
             .iter()
             .map(|i| {
                 format!(
-                    "{} revision={} enabled={} edit={} language={} selection={} compute={} metadata={} copy={} paste={} save={} previous={} clip_actions={}",
+                    "{} revision={} enabled={} edit={} language={} selection={} compute={} metadata={} copy={} paste={} save={} provide-runtime={} previous={} clip_actions={}",
                     i.package.id,
                     i.package.revision,
                     i.enabled,
@@ -119,6 +119,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
                     i.allow_copy,
                     i.allow_paste,
                     i.allow_save,
+                    i.has(Permission::ProvideRuntime),
                     i.previous.as_ref().map_or_else(|| "-".to_string(), |p| p.revision.to_string()),
                     if snapshot.inventory.clip_actions.as_ref() == Some(&i.package.id) { "selected" } else if snapshot.offers_clip_actions(&i.package) { "available" } else { "-" }
                 )
@@ -140,6 +141,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
             "id": p.id,
             "publisher": p.publisher(),
             "dependencies": snapshot.dependencies(&p.id),
+            "runtime_provider": p.runtime_provider.as_ref().map(|r| r.inspect()),
             "revision": p.revision,
             "enabled": item.enabled,
             "permissions": p.permissions().collect::<Vec<_>>(),
@@ -208,6 +210,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
             return Ok(serde_json::json!({
                 "api":p.api,"id":p.id,"revision":p.revision,"publisher":p.publisher(),
                 "dependencies": next.dependencies(&p.id),
+                "runtime_provider": p.runtime_provider.as_ref().map(|r| r.inspect()),
                 "permissions":p.permissions().collect::<Vec<_>>(),
                 "optional_permissions":p.optional_permissions,
                 "clip_actions":p.clip_actions,

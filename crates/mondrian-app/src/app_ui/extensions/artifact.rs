@@ -71,6 +71,12 @@ impl Artifact {
         Self(Arc::new(Contents { package, envelope: None }))
     }
 
+    /// Bind a saved approval to the exact verified publication, even if a
+    /// publisher signs two different manifests with the same revision number.
+    pub(super) fn signed_publication(&self) -> Option<String> {
+        self.0.envelope.as_ref().map(|e| format!("{}.{}", e.publisher, e.ed25519))
+    }
+
     pub(super) fn publisher(&self) -> Option<&str> {
         self.0.envelope.as_ref().map(|p| p.publisher.as_str())
     }
