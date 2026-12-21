@@ -111,7 +111,7 @@ impl DockViews {
         let mut entries = HashMap::new();
         if let Some(snapshot) = &snapshot {
             for owner in snapshot.inventory.packages.iter().filter(|i| i.enabled) {
-                for w in owner.package.windows.iter().filter(|w| w.dock) {
+                for w in owner.package.windows.iter().filter(|w| w.hosted() && w.dock) {
                     entries.insert(
                         panel_id(&owner.package.id, &w.id),
                         Arc::new(View::project(snapshot, owner, w, state, localizer)),
@@ -250,7 +250,9 @@ impl DockViews {
             let Some(owner) = snapshot.active_package(&view.owner) else {
                 continue;
             };
-            let Some(window) = owner.package.windows.iter().find(|w| w.id == view.window) else {
+            let Some(window) =
+                owner.package.windows.iter().find(|w| w.hosted() && w.id == view.window)
+            else {
                 continue;
             };
             let next = View::project(snapshot, owner, window, state, l);

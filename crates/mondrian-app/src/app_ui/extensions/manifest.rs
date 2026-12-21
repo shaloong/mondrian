@@ -203,6 +203,8 @@ pub(super) struct Window {
     pub layout: Option<super::layout::Layout>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web: Option<super::web::Web>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<super::provider::Requirement>,
     #[serde(default)]
     pub dock: bool,
     pub menus: Vec<Slot>,
@@ -459,6 +461,10 @@ pub(super) struct Inventory {
     pub clip_actions: Option<String>,
 }
 
+pub(super) fn package_id(id: &str) -> bool {
+    id.len() <= 128 && id.contains('.') && id.split('.').all(segment)
+}
+
 pub(super) fn segment(s: &str) -> bool {
     (1..=48).contains(&s.len())
         && s.as_bytes()[0].is_ascii_lowercase()
@@ -510,10 +516,7 @@ impl Package {
             self.api == 1 && self.revision > 0,
             "unsupported api or revision"
         );
-        ensure!(
-            self.id.len() <= 128 && self.id.contains('.') && self.id.split('.').all(segment),
-            "invalid or reserved package id"
-        );
+        ensure!(package_id(&self.id), "invalid or reserved package id");
         ensure!(
             self.commands.len() <= 64 && self.windows.len() <= 16 && self.requires.len() <= 32,
             "too many contributions"
@@ -597,6 +600,10 @@ impl Package {
         }
         for w in &self.windows {
             ensure!(!w.menus.is_empty(), "missing menu for {}", w.id);
+            if let Some(pin) = &w.provider {
+                ensure!(w.web.is_some(), "only Web windows can request a runtime");
+                pin.validate(&self.id)?;
+            }
             if let Some(web) = &w.web {
                 ensure!(
                     w.dock && w.layout.is_none(),

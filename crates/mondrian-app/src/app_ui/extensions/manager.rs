@@ -343,6 +343,26 @@ impl Manager {
                 )));
             }
         }
+        for (window, binding) in snapshot.window_providers(&item.package) {
+            let pin = binding.pin;
+            items.push(review_line(format!(
+                "#{window} · {} ≥ v{} · {}",
+                pin.id,
+                pin.minimum,
+                self.labels.text(binding.launch.label())
+            )));
+            items.push(review_line(format!(
+                "{} · {}",
+                self.labels.text("extension-key-pinned"),
+                self.publisher_label(Some(&pin.publisher))
+            )));
+            if let Some(version) = binding.revision {
+                items.push(review_line(format!(
+                    "v{version} · {}",
+                    self.publisher_label(binding.actual_publisher)
+                )));
+            }
+        }
         for dep in snapshot.dependencies(id) {
             let status = self.labels.text(if dep.enabled {
                 "extension-on"

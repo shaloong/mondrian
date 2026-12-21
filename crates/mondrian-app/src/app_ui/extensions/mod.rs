@@ -354,10 +354,10 @@ pub(super) fn append(items: &mut Vec<MenuItem>, slot: Slot, state: &AppState, lo
         for c in p.commands.iter().filter(|c| c.menus.contains(&slot)) {
             add(&c.id, &c.title, false);
         }
-        for w in p.windows.iter().filter(|w| w.menus.contains(&slot)) {
+        for w in p.windows.iter().filter(|w| w.hosted() && w.menus.contains(&slot)) {
             add(&w.id, &w.title, true);
         }
-        for w in p.windows.iter().filter(|w| w.dock && w.menus.contains(&slot)) {
+        for w in p.windows.iter().filter(|w| w.hosted() && w.dock && w.menus.contains(&slot)) {
             let key = format!("{}#{}", p.id, w.id);
             let message = format!("float/{LABEL_PREFIX}{key}");
             let prefix = float_label.get_or_insert_with(|| {
@@ -462,7 +462,7 @@ fn resolve_with_input(
     let p = &snapshot.active_package(owner).ok_or(AccessError::Inactive)?.package;
     if name == "float" {
         ensure!(
-            dialog.is_none() && p.windows.iter().any(|w| w.dock && w.id == id),
+            dialog.is_none() && p.windows.iter().any(|w| w.hosted() && w.dock && w.id == id),
             "not a dockable window"
         );
         return Ok(Some(Request::Run(vec![
@@ -473,7 +473,11 @@ fn resolve_with_input(
         return Ok(Some(plan.resolve(state, &call, dialog, locale, input)?));
     }
     ensure!(dialog.is_none(), "nested extension dialog");
-    let w = p.windows.iter().find(|w| w.id == id).context("unknown contribution")?;
+    let w = p
+        .windows
+        .iter()
+        .find(|w| w.hosted() && w.id == id)
+        .context("unknown contribution")?;
     if w.dock {
         return Ok(Some(Request::Run(vec![Action::FocusPanel(
             mondrian_editor_state::state::PanelKind::Extension(dock::panel_id(owner, id)),

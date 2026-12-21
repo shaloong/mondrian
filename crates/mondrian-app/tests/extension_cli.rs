@@ -666,3 +666,78 @@ fn extension_inventory_reports_bounded_machine_errors_without_echoing_private_da
     rejected(&["list"], json!({"code":"inventory"}));
     assert_eq!(std::fs::read(&inventory).unwrap(), b"broken local state");
 }
+
+#[test]
+fn provider_window_rechecks_publisher_revision_and_grant_without_disabling_guest() {
+    use serde_json::{json, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let run = |args: &[&str], ok| run_at(root, args, ok);
+    let id = "studio.runtime";
+    let publish = |seed, revision, service: &str| {
+        let package = sign(
+            &json!({
+                "id":id,"api":1,"revision":revision,
+                "runtime_provider":{"service":service,"protocols":[1],
+                    "workers":[{"os":std::env::consts::OS,"arch":std::env::consts::ARCH,
+                        "blake3":blake3::hash(b"not executable").to_hex().to_string()}]}
+            }),
+            seed,
+        );
+        let pin = format!("--publisher={}", package["publisher"].as_str().unwrap());
+        std::fs::write(root.join("runtime.json"), package.to_string()).unwrap();
+        run(
+            &["install", "runtime.json", &pin, "--allow-provide-runtime"],
+            true,
+        );
+    };
+    let mut guest: Value = serde_json::from_str(include_str!(
+        "../../../docs/extensions/examples/web-shots.json"
+    ))
+    .unwrap();
+    let publisher = sign(&json!({}), 7)["publisher"].clone();
+    guest["windows"][0]["provider"] = json!({"id":id,"minimum":2,"publisher":publisher});
+    std::fs::write(root.join("guest.json"), guest.to_string()).unwrap();
+    let checked: Value = serde_json::from_str(&run(&["check", "guest.json"], true)).unwrap();
+    let assert_binding = |reason: &str| {
+        let result: Value =
+            serde_json::from_str(&run(&["access", guest["id"].as_str().unwrap()], true)).unwrap();
+        assert_eq!(result["enabled"], true);
+        assert_eq!(result["blocked_commands"], json!({}));
+        assert!(!result["granted"].as_array().unwrap().contains(&json!("provide-runtime")));
+        let binding = &result["window_providers"]["shots"];
+        assert_eq!(binding["launch"], reason);
+        assert_eq!(binding["publisher"], publisher);
+        assert_eq!(binding["id"], id);
+    };
+    assert_eq!(
+        checked["window_providers"]["shots"]["launch"],
+        "missing_provider"
+    );
+    run(
+        &[
+            "install",
+            "guest.json",
+            "--allow-edit",
+            "--allow-selection",
+            "--allow-metadata",
+        ],
+        true,
+    );
+    assert_binding("missing_provider");
+    publish(9, 2, "web-ui");
+    assert_binding("publisher_mismatch");
+    run(&["remove", id], true);
+    publish(7, 1, "web-ui");
+    assert_binding("revision_too_old");
+    publish(7, 2, "other");
+    assert_binding("wrong_service");
+    publish(7, 3, "web-ui");
+    assert_binding("isolation_unavailable");
+    run(&["revoke", id, "provide-runtime"], true);
+    assert_binding("permission_required");
+    run(&["enable", id, "--allow-provide-runtime"], true);
+    assert_binding("isolation_unavailable");
+    run(&["remove", id], true);
+    assert_binding("missing_provider");
+}

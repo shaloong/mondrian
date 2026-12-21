@@ -141,6 +141,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
             "id": p.id,
             "publisher": p.publisher(),
             "dependencies": snapshot.dependencies(&p.id),
+            "window_providers": snapshot.window_providers(p),
             "runtime_provider": p.runtime_provider.as_ref().map(|r| r.inspect()),
             "revision": p.revision,
             "enabled": item.enabled,
@@ -210,6 +211,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
             return Ok(serde_json::json!({
                 "api":p.api,"id":p.id,"revision":p.revision,"publisher":p.publisher(),
                 "dependencies": next.dependencies(&p.id),
+                "window_providers": next.window_providers(p),
                 "runtime_provider": p.runtime_provider.as_ref().map(|r| r.inspect()),
                 "permissions":p.permissions().collect::<Vec<_>>(),
                 "optional_permissions":p.optional_permissions,

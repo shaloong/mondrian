@@ -35,6 +35,12 @@ struct Contents {
 #[serde(try_from = "Input")]
 pub(super) struct Artifact(Arc<Contents>);
 
+pub(super) fn publisher_key(publisher: &str) -> Result<VerifyingKey> {
+    ensure!(publisher.len() == 44, "invalid signing key length");
+    let key = STANDARD.decode(publisher).context("invalid publisher encoding")?;
+    VerifyingKey::try_from(key.as_slice()).map_err(|_| anyhow::anyhow!("invalid publisher key"))
+}
+
 impl TryFrom<Input> for Artifact {
     type Error = anyhow::Error;
 
@@ -43,13 +49,8 @@ impl TryFrom<Input> for Artifact {
             Input::Local(package) => return Ok(Self::local(package)),
             Input::Signed(envelope) => envelope,
         };
-        ensure!(
-            envelope.publisher.len() == 44 && envelope.ed25519.len() == 88,
-            "invalid signing key or signature length"
-        );
-        let key = STANDARD.decode(&envelope.publisher).context("invalid publisher encoding")?;
-        let key = VerifyingKey::try_from(key.as_slice())
-            .map_err(|_| anyhow::anyhow!("invalid publisher key"))?;
+        ensure!(envelope.ed25519.len() == 88, "invalid signature length");
+        let key = publisher_key(&envelope.publisher)?;
         let bytes = STANDARD.decode(&envelope.ed25519).context("invalid signature encoding")?;
         let signature = Signature::try_from(bytes.as_slice())
             .map_err(|_| anyhow::anyhow!("invalid signature"))?;

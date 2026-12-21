@@ -1,10 +1,11 @@
 //! Discovery is metadata-only. The enclosing verified artifact owns the
 //! provider ID, publisher and revision. No manifest supplies a trusted role,
 //! executable path or launch policy.
-use super::manifest::segment;
+use super::manifest::{package_id, segment, Package, Permission, Window};
+use super::Snapshot;
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const PROVIDER_PROTOCOL: u32 = 1;
 
@@ -29,7 +30,7 @@ pub(super) struct Inspection<'a> {
     pub service: &'a str,
     protocol: Option<u32>,
     pub worker: Option<&'a Worker>,
-    launch: &'static str,
+    launch: Blocker,
 }
 
 impl Declaration {
@@ -76,12 +77,119 @@ impl Declaration {
             .iter()
             .find(|w| w.os == std::env::consts::OS && w.arch == std::env::consts::ARCH);
         let launch = if protocol.is_none() {
-            "unsupported_protocol"
+            Blocker::UnsupportedProtocol
         } else if worker.is_none() {
-            "unsupported_target"
+            Blocker::UnsupportedTarget
         } else {
-            "isolation_unavailable"
+            Blocker::IsolationUnavailable
         };
         Inspection { service: &self.service, protocol, worker, launch }
+    }
+}
+
+// Optional at the package boundary, mandatory for the specific entry. A
+// provider pin is never satisfied by the in-host renderer or by an alias.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Requirement {
+    pub id: String,
+    pub minimum: u32,
+    pub publisher: String,
+}
+
+impl Requirement {
+    pub(super) fn validate(&self, guest: &str) -> Result<()> {
+        ensure!(
+            package_id(&self.id) && self.id != guest && self.minimum > 0,
+            "invalid window provider"
+        );
+        super::artifact::publisher_key(&self.publisher)?;
+        Ok(())
+    }
+}
+
+impl Window {
+    // Only host-owned windows may reach the existing dock projection.
+    // An admitted external instance will require a separate execution route.
+    pub(super) fn hosted(&self) -> bool {
+        self.provider.is_none()
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Blocker {
+    MissingProvider,
+    PublisherMismatch,
+    RevisionTooOld,
+    WrongService,
+    PermissionRequired,
+    Disabled,
+    UnsupportedProtocol,
+    UnsupportedTarget,
+    IsolationUnavailable,
+}
+
+impl Blocker {
+    pub(super) fn label(&self) -> &'static str {
+        match self {
+            Self::MissingProvider => "extension-runtime-missing",
+            Self::PublisherMismatch => "extension-runtime-publisher",
+            Self::RevisionTooOld => "extension-runtime-revision",
+            Self::WrongService => "extension-runtime-service",
+            Self::PermissionRequired => "extension-runtime-permission",
+            Self::Disabled => "extension-off",
+            Self::UnsupportedProtocol => "extension-runtime-protocol",
+            Self::UnsupportedTarget => "extension-runtime-target",
+            Self::IsolationUnavailable => "extension-runtime-isolation",
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct Binding<'a> {
+    #[serde(flatten)]
+    pub pin: &'a Requirement,
+    pub revision: Option<u32>,
+    pub actual_publisher: Option<&'a str>,
+    pub launch: Blocker,
+}
+
+impl Snapshot {
+    // Always resolve against the inventory under review, including during
+    // rollback. Never import grants from the provider into the guest.
+    pub(super) fn window_providers<'a>(&'a self, p: &'a Package) -> BTreeMap<&'a str, Binding<'a>> {
+        p.windows
+            .iter()
+            .filter_map(|w| {
+                let pin = w.provider.as_ref()?;
+                let target = self.inventory.find(&pin.id);
+                let actual_publisher = target.and_then(|t| t.package.publisher());
+                let revision = target.map(|t| t.package.revision);
+                let launch = match target {
+                    None => Blocker::MissingProvider,
+                    Some(_) if actual_publisher != Some(pin.publisher.as_str()) => {
+                        Blocker::PublisherMismatch
+                    }
+                    Some(t) if t.package.revision < pin.minimum => Blocker::RevisionTooOld,
+                    Some(t) => match &t.package.runtime_provider {
+                        Some(r) if r.service == "web-ui" => {
+                            if !t.has(Permission::ProvideRuntime) {
+                                Blocker::PermissionRequired
+                            } else if !t.enabled {
+                                Blocker::Disabled
+                            } else {
+                                r.inspect().launch
+                            }
+                        }
+                        _ => Blocker::WrongService,
+                    },
+                };
+                Some((
+                    w.id.as_str(),
+                    Binding { pin, revision, actual_publisher, launch },
+                ))
+            })
+            .collect()
     }
 }

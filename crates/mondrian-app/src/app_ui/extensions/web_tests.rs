@@ -103,6 +103,11 @@ fn browser_to_dock_texture_to_review_and_undo() {
     let path = dir.path().join("inventory");
     // Sentinel primary colors catch BGRA/RGBA swaps after actual texture sampling.
     let mut p: Value = serde_json::from_str(SOURCE_WEB).unwrap();
+    // A missing optional runtime must not prevent a sibling from rendering.
+    let mut external = p["windows"][0].clone();
+    external["id"] = json!("external");
+    external["provider"] = web_pin();
+    p["windows"].as_array_mut().unwrap().push(external);
     // Hidden controls must not introduce invisible Tab stops.
     let html = &mut p["windows"][0]["web"]["html"];
     *html = json!(format!(
@@ -1462,4 +1467,78 @@ fn floating_native_actions_follow_steps_and_new_docks_use_the_settled_cursor() {
     run(&mut host, fresh);
     assert!(host.root().extension_preview_action().is_some());
     ACTIVE.with(|slot| slot.take());
+}
+
+fn web_pin() -> Value {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    json!({"id":"studio.provider","minimum":1,"publisher":STANDARD.encode(key.verifying_key().to_bytes())})
+}
+
+#[test]
+fn explicit_web_provider_never_falls_through_to_host_or_hides_siblings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let mut guest: Value = serde_json::from_str(SOURCE_WEB).unwrap();
+    let pin = web_pin();
+    for (field, bad) in [
+        ("id", guest["id"].clone()),
+        ("id", json!("bad")),
+        ("minimum", json!(0)),
+        ("publisher", json!("wrong")),
+        ("publisher", Value::Null),
+    ] {
+        let mut invalid = pin.clone();
+        invalid[field] = bad;
+        guest["windows"][0]["provider"] = invalid;
+        assert!(install(&path, &guest.to_string(), FLAGS).is_err());
+        assert!(!path.exists());
+    }
+    install(&path, SOURCE_WEB, FLAGS).unwrap();
+    activate(snapshot(&path));
+    let (state, _) = two_clips();
+    let key = "studio.web-shots#shots";
+    let locale = AppUiLocale::EnUs;
+    let original = current().unwrap().action(&state, key.into(), None);
+    assert!(matches!(
+        resolve(&original, &state, locale, None),
+        Ok(Some(Request::Run(_)))
+    ));
+    let sibling = json!({"id":"native","title":"Native","buttons":["halve"],"menus":["window"]});
+    guest["windows"][0]["provider"] = pin;
+    guest["windows"].as_array_mut().unwrap().push(sibling);
+    guest["revision"] = json!(guest["revision"].as_u64().unwrap() + 1);
+    install(&path, &guest.to_string(), FLAGS).unwrap();
+    activate(snapshot(&path));
+    assert!(resolve(&original, &state, locale, None).is_err());
+    let snapshot_now = current().unwrap();
+    for name in ["invoke", "float"] {
+        let forged = snapshot_now.named_action(name, &state, key.into(), None, None);
+        assert!(resolve(&forged, &state, locale, None).is_err());
+    }
+    assert!(shortcuts::installed(key));
+    assert!(shortcuts::action(key).is_none());
+    assert!(!shortcuts::entries().iter().any(|(id, _)| id == key));
+    let native = "studio.web-shots#native";
+    assert!(shortcuts::action(native).is_some());
+    let open = snapshot_now.action(&state, native.into(), None);
+    assert!(matches!(
+        resolve(&open, &state, locale, None),
+        Ok(Some(Request::Open(_)))
+    ));
+    let mut menu = vec![];
+    append(&mut menu, Slot::Window, &state, locale);
+    let MenuItemKind::Submenu { children } = &menu[0].kind else {
+        panic!("missing package")
+    };
+    assert_eq!(children.len(), 1);
+    let labels = Localizer::new(locale).unwrap();
+    assert!(!DockViews::project(&state, &labels).has_web());
+    let mut rollback = vec![OsString::from("rollback"), "studio.web-shots".into()];
+    rollback.extend(FLAGS.iter().map(OsString::from));
+    cli::manage(&path, &rollback).unwrap();
+    activate(snapshot(&path));
+    assert!(shortcuts::action(key).is_some());
+    assert!(DockViews::project(&state, &labels).has_web());
+    assert!(resolve(&original, &state, locale, None).is_err());
 }

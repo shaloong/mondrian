@@ -21,7 +21,9 @@ impl Snapshot {
         if commands(&item.package).any(|c| c.id == local) {
             return Some(item.enabled && self.plans.contains_key(key));
         }
-        windows(&item.package).any(|w| w.id == local).then_some(item.enabled)
+        windows(&item.package)
+            .find(|w| w.id == local)
+            .map(|w| item.enabled && w.hosted())
     }
 }
 
@@ -47,7 +49,11 @@ pub(in crate::app_ui) fn entries() -> Vec<(String, String)> {
                 rows.push((key, command.title.clone()));
             }
         }
-        rows.extend(windows(p).map(|w| (format!("{}#{}", p.id, w.id), w.title.clone())));
+        rows.extend(
+            windows(p)
+                .filter(|w| w.hosted())
+                .map(|w| (format!("{}#{}", p.id, w.id), w.title.clone())),
+        );
     }
     rows
 }
