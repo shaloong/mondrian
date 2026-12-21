@@ -19,7 +19,9 @@ impl Step {
         use super::manifest::Permission as P;
         match self {
             Self::Builtin(id) if extension_policy(id) == Some(ExtensionPolicy::Edit) => &[P::Edit],
-            Self::Set { .. } | Self::Range { .. } | Self::Title { .. } => &[P::Edit],
+            Self::Action { .. } | Self::Set { .. } | Self::Range { .. } | Self::Title { .. } => {
+                &[P::Edit]
+            }
             Self::Adjust { .. } => &[P::Selection, P::Edit],
             Self::Copy { .. } => &[P::Selection, P::Copy],
             Self::Save { .. } | Self::ShotList { .. } => &[P::Selection, P::Save],
@@ -59,8 +61,66 @@ fn compute_permissions(input: &Input, native: bool) -> &'static [super::manifest
 }
 
 use super::broker::{Access, ClipTarget, Field, Write};
+/// Parameterized public actions are an explicit closed subset of product
+/// operations. No generic Custom action, project path or unvalidated ID can
+/// cross this interface.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum PublicAction {
+    CreateSolidColorAsset,
+    CreateAdjustmentLayerAsset,
+    CreateAssetFolder,
+    SetViewerPreviewResolution {
+        scale: f32,
+    },
+    SetExportPreset {
+        preset: mondrian_export::BuiltinExportPreset,
+    },
+}
+
+impl PublicAction {
+    fn validate(&self) -> Result<()> {
+        if let Self::SetViewerPreviewResolution { scale } = self {
+            ensure!(
+                *scale == crate::app::preview_quality::normalize_preview_resolution_scale(*scale),
+                "invalid preview resolution scale"
+            );
+        }
+        Ok(())
+    }
+
+    fn action(&self) -> Action {
+        use crate::app::{
+            product_action::{
+                AssetCreateFolderPayload, ExportDraftEdit, ViewerSetPreviewResolutionScalePayload,
+            },
+            ui_actions::{
+                asset_create_adjustment_layer_action, asset_create_folder_action,
+                asset_create_solid_color_action, export_edit_draft_action,
+                viewer_set_preview_resolution_scale_action,
+            },
+        };
+        match self {
+            Self::CreateSolidColorAsset => asset_create_solid_color_action(None),
+            Self::CreateAdjustmentLayerAsset => asset_create_adjustment_layer_action(None),
+            Self::CreateAssetFolder => {
+                asset_create_folder_action(AssetCreateFolderPayload { parent_folder_id: None })
+            }
+            Self::SetViewerPreviewResolution { scale } => {
+                viewer_set_preview_resolution_scale_action(ViewerSetPreviewResolutionScalePayload {
+                    scale: *scale,
+                })
+            }
+            Self::SetExportPreset { preset } => {
+                export_edit_draft_action(ExportDraftEdit::BuiltinPreset(*preset))
+            }
+        }
+    }
+}
+
 pub(super) enum Operation {
     Builtin(super::AppUiCommandDescriptor),
+    Public(PublicAction),
     Seek(i32),
 }
 
@@ -163,7 +223,7 @@ impl Plan {
         for (i, operation) in plan.operations.iter().enumerate() {
             let last = i + 1 == plan.operations.len() && plan.writes.is_empty();
             let Operation::Builtin(descriptor) = operation else {
-                ensure!(last, "frame offset must be final");
+                ensure!(last, "public action or frame offset must be final");
                 continue;
             };
             match extension_policy(descriptor.id) {
@@ -371,6 +431,10 @@ impl Plan {
                         .context("unknown local command")?;
                     self.expand(package, target, budget, builtins)?;
                 }
+                Step::Action { action } => {
+                    action.validate()?;
+                    self.operations.push(Operation::Public(action.clone()));
+                }
                 Step::Builtin(id) => {
                     let descriptor = builtins.get(id.as_str()).context("unknown command")?;
                     self.operations.push(Operation::Builtin(descriptor.clone()));
@@ -419,6 +483,7 @@ impl Plan {
         self.operations.iter().map(move |step| {
             let action = match step {
                 Operation::Builtin(descriptor) => descriptor.action(),
+                Operation::Public(action) => action.action(),
                 Operation::Seek(offset_frames) => {
                     let seq = state.active_sequence()?;
                     let target =

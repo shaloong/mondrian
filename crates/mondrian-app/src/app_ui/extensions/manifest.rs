@@ -80,6 +80,9 @@ impl super::Snapshot {
 #[serde(untagged, deny_unknown_fields)]
 pub(super) enum Step {
     Builtin(String),
+    Action {
+        action: super::plan::PublicAction,
+    },
     Title {
         title_text: TitleEdit,
     },

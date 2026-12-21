@@ -1331,6 +1331,130 @@ fn public_editor_commands_reuse_domain_availability_grants_and_undo() {
     ACTIVE.with(|slot| slot.take());
 }
 
+#[test]
+fn public_parameterized_actions_use_product_domains_and_permissions() {
+    use mondrian_assets::AssetLibrary;
+    use mondrian_core::types::{AssetSource, GeneratedAssetKind};
+    use mondrian_export::BuiltinExportPreset;
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let (mut state, _) = two_clips();
+    let previous_scale = state.active_sequence().unwrap().settings.preview.resolution_scale;
+    let scale = if previous_scale == 0.25 { 0.5 } else { 0.25 };
+    let preset = if state.export_draft.selected_builtin_preset == BuiltinExportPreset::Proxy720p {
+        BuiltinExportPreset::PngSequence
+    } else {
+        BuiltinExportPreset::Proxy720p
+    };
+    let package = json!({"api":1,"id":"studio.product-actions","revision":1,
+    "optional_permissions":["edit"],"commands":[
+        {"id":"folder","title":"New root folder","menus":["assets"],
+         "steps":[{"action":{"type":"create_asset_folder"}}]},
+        {"id":"solid","title":"New solid","steps":[{"action":{"type":"create_solid_color_asset"}}]},
+        {"id":"layer","title":"New adjustment","steps":[{"action":{"type":"create_adjustment_layer_asset"}}]},
+        {"id":"quality","title":"Viewer quality","menus":["view"],
+         "steps":["panel.viewer",{"action":{"type":"set_viewer_preview_resolution","scale":scale}}]},
+        {"id":"draft","title":"Delivery preset","menus":["edit"],
+         "steps":["panel.export",{"action":{"type":"set_export_preset","preset":preset}}]}
+    ]});
+    for steps in [
+        json!([{"action":{"type":"create_asset_folder","parent_folder_id":"unknown"}}]),
+        json!([{"action":{"type":"set_viewer_preview_resolution","scale":0.0}}]),
+        json!([{"action":{"type":"set_export_preset","preset":"unknown"}}]),
+        json!([{"action":{"type":"create_solid_color_asset"}},{"action":{"type":"create_asset_folder"}}]),
+        json!([{"action":{"type":"create_asset_folder"}},"panel.assets"]),
+        json!([{"action":{"type":"enqueue_export","path":"output.mp4"}}]),
+    ] {
+        let mut invalid = package.clone();
+        invalid["commands"][0]["steps"] = steps;
+        assert!(
+            install(&path, &invalid.to_string(), &[]).is_err(),
+            "{invalid}"
+        );
+    }
+    install(&path, &package.to_string(), &[]).unwrap();
+    activate(snapshot(&path));
+    let key = |id: &str| format!("studio.product-actions#{id}");
+    let action = |state: &AppState, id: &str| current().unwrap().action(state, key(id), None);
+    assert!(resolve(&action(&state, "quality"), &state, AppUiLocale::EnUs, None).is_err());
+    cli::manage(
+        &path,
+        &[
+            "grant".into(),
+            "studio.product-actions".into(),
+            "edit".into(),
+        ],
+    )
+    .unwrap();
+    activate(snapshot(&path));
+    // An edit grant does not manufacture a library or an active sequence.
+    assert!(resolve(&action(&state, "folder"), &state, AppUiLocale::EnUs, None).is_err());
+    state.test_set_asset_library(Some(
+        AssetLibrary::open(dir.path().join("library")).unwrap(),
+    ));
+    let mut ui = ScriptUi::new(state, dir.path(), &path);
+    for id in ["folder", "solid", "layer", "quality", "draft"] {
+        let request = action(&ui.host.app_state(), id);
+        ui.run(request, &NoopPlatformService);
+    }
+    {
+        let state = ui.host.app_state();
+        let library = state.asset_library().unwrap();
+        let folders = library.list_folders().unwrap();
+        assert_eq!(folders.len(), 1);
+        assert!(folders[0].parent_id.is_none());
+        let assets = library.list_assets().unwrap();
+        assert_eq!(assets.len(), 2);
+        for kind in [
+            GeneratedAssetKind::SolidColor,
+            GeneratedAssetKind::AdjustmentLayer,
+        ] {
+            assert!(
+                assets
+                    .iter()
+                    .any(|a| a.folder_id.is_none()
+                        && a.source == AssetSource::Generated(kind.clone()))
+            );
+        }
+        assert_eq!(
+            state.active_sequence().unwrap().settings.preview.resolution_scale,
+            scale
+        );
+        assert_eq!(state.export_draft.selected_builtin_preset, preset);
+        assert_eq!(state.export_draft.preset, preset.preset());
+        assert!(state.export_jobs_snapshot().is_empty());
+        assert!(state.export_draft.output_path.is_empty());
+    }
+    ui.run(Action::Undo, &NoopPlatformService);
+    assert_eq!(
+        ui.host.app_state().active_sequence().unwrap().settings.preview.resolution_scale,
+        previous_scale
+    );
+    assert_eq!(
+        ui.host.app_state().export_draft.selected_builtin_preset,
+        preset
+    );
+    ui.run(Action::Redo, &NoopPlatformService);
+    assert_eq!(
+        ui.host.app_state().active_sequence().unwrap().settings.preview.resolution_scale,
+        scale
+    );
+    let old = action(&ui.host.app_state(), "folder");
+    cli::manage(
+        &path,
+        &[
+            "revoke".into(),
+            "studio.product-actions".into(),
+            "edit".into(),
+        ],
+    )
+    .unwrap();
+    activate(snapshot(&path));
+    assert!(resolve(&old, &ui.host.app_state(), AppUiLocale::EnUs, None).is_err());
+    ACTIVE.with(|slot| slot.take());
+}
+
 const SCRIPT: &str = include_str!("../../../../../docs/extensions/examples/javascript-match.json");
 
 #[test]
