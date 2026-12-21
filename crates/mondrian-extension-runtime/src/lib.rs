@@ -33,6 +33,18 @@ const WORKER_TIMEOUT: Duration = Duration::from_secs(3);
 pub const MAX_VALUES: usize = 64;
 pub const MAX_MODULE: usize = 16 * 1024;
 pub const WORKER_NAME: &str = "mondrian-extension-worker";
+pub const WEB_PROVIDER_PROTOCOL: u32 = 2;
+
+/// Service protocol numbers are used by both manifest negotiation and the
+/// executable's readiness frame. A stale helper must fail before receiving
+/// any document or project data.
+pub fn provider_service_protocol(service: &str) -> u32 {
+    if service == "web-ui" {
+        WEB_PROVIDER_PROTOCOL
+    } else {
+        1
+    }
+}
 pub const MAGIC: &[u8; 4] = b"MXW5";
 /// Reserved for an interpreter rejection. A generic exit (including a
 /// Windows TerminateProcess with status 1) is not a guest decision.

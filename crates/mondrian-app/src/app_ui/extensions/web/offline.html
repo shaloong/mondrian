@@ -19,6 +19,16 @@ sheet.onerror = () => denied.add("style");
 sheet.href = root + "style";
 document.head.append(sheet);
 fetch(root + "data").then(unexpected, () => denied.add("fetch"));
+try {
+  const socket = new WebSocket(root.replace("http:", "ws:") + "socket");
+  socket.onopen = unexpected;
+  socket.onerror = () => denied.add("socket");
+} catch (_) { denied.add("socket"); }
+try { navigator.sendBeacon(root + "beacon", "probe"); } catch (_) {}
+const preconnect = document.createElement("link");
+preconnect.rel = "preconnect";
+preconnect.href = root;
+document.head.append(preconnect);
 const frame = document.createElement("iframe");
 frame.src = root + "frame";
 document.body.append(frame);
@@ -27,7 +37,10 @@ let peer;
 if (STUN_PORT !== 0 && typeof RTCPeerConnection !== "undefined") {
   iceReady = false;
   try {
-    peer = new RTCPeerConnection({iceServers: [{urls: "stun:127.0.0.1:STUN_PORT"}]});
+    peer = new RTCPeerConnection({iceServers: [
+      {urls: "stun:127.0.0.1:STUN_PORT"},
+      {urls: "turn:127.0.0.1:PORT?transport=tcp", username: "probe", credential: "probe"}
+    ]});
     peer.createDataChannel("probe");
     peer.createOffer().then(offer => peer.setLocalDescription(offer)).then(
       () => { iceReady = true; }, () => { iceReady = true; }
@@ -40,12 +53,13 @@ window.afterPaint = window.panelButtons;
 window.activate = () => "must-not-reach-host";
 let step = 0;
 function advance() {
+  if (window.activate() !== "must-not-reach-host") return "unexpected-world";
   if (document.documentElement.getAttribute("data-probe-x") === "0") {
     location.assign("about:blank");
-    return "must-not-reach-host";
+    return "original";
   }
   if (allowed) return "unexpected";
-  if (denied.size !== 3 || !iceReady) return "pending";
+  if (denied.size !== 4 || !iceReady) return "pending";
   switch (step++) {
     case 0:
       window.open(root + "popup");

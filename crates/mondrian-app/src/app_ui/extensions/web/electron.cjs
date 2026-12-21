@@ -1,6 +1,6 @@
 // Optional desktop renderer. Only the editor supplies documents over stdin.
 // There is no preload, renderer IPC bridge, Node environment or project API.
-const { app, BrowserWindow } = require("electron");
+const { app, BrowserWindow, protocol } = require("electron");
 const { once } = require("node:events");
 const fs = require("node:fs");
 
@@ -44,6 +44,12 @@ async function writeParts(parts) {
 }
 
 app.enableSandbox();
+// Both supported release lines implement Connection-Allowlist at the
+// browser network layer, including WebRTC and preconnection requests.
+if (Number(process.versions.chrome.split(".")[0]) < 152) throw Error("panel network isolation unavailable");
+protocol.registerSchemesAsPrivileged([{
+  scheme: "mondrian-panel", privileges: {standard: true, secure: true, supportFetchAPI: true}
+}]);
 app.disableHardwareAcceleration();
 app.commandLine.appendSwitch("force-device-scale-factor", "1");
 app.commandLine.appendSwitch("disable-background-networking");
@@ -98,7 +104,19 @@ async function main() {
       }
     }
   }
-  let bootstrapURL;
+  let bootstrapURL, bootstrapDocument;
+  // Serve exactly the host-owned in-memory document. No path resolver, local
+  // file source or network proxy can be reached through this scheme.
+  page.session.protocol.handle("mondrian-panel", request => {
+    if (request.method !== "GET" || request.url !== bootstrapURL || typeof bootstrapDocument !== "string") {
+      return new Response("", {status: 403});
+    }
+    return new Response(bootstrapDocument, {headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Connection-Allowlist": "(); redirects=block; webrtc=block",
+      "Cache-Control": "no-store"
+    }});
+  });
   page.session.webRequest.onBeforeRequest((info, cb) => {
     cb({cancel: info.resourceType !== "mainFrame" || info.url !== bootstrapURL});
   });
@@ -106,7 +124,7 @@ async function main() {
   // Bound the two-frame paint barrier on demand. The static document has
   // no animation loop, and idle panels do not request more snapshots.
   page.setFrameRate(120);
-  await writeParts([Buffer.from("MXP1\x06web-ui")]);
+  await writeParts([Buffer.from("MXP2\x06web-ui")]);
   for await (const request of requests()) {
     if (Object.hasOwn(request, "document") === committed ||
         Object.hasOwn(request, "bridge") === committed) throw Error("unexpected panel document");
@@ -117,11 +135,14 @@ async function main() {
       const [w, h] = request.size;
       win.setContentSize(w, h);
       if (request.document) {
-        bootstrapURL = "data:text/html," + encodeURIComponent(request.document);
+        bootstrapURL = "mondrian-panel://panel/";
+        bootstrapDocument = request.document;
         await page.loadURL(bootstrapURL);
-        bootstrapURL = undefined;
+        bootstrapURL = bootstrapDocument = undefined;
         await checkDocument();
-        await panelScript(request.bridge);
+        // Initialization installs functions and need not yield a value that
+        // can be cloned out of the isolated world.
+        await panelScript(request.bridge + "\n;void 0");
       } else {
         await panelScript("window.refresh(" + JSON.stringify(request.update) + ")");
       }

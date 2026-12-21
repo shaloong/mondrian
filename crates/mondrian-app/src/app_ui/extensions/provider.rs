@@ -11,8 +11,7 @@ use std::{
     path::PathBuf,
 };
 
-const PROVIDER_PROTOCOL: u32 = 1;
-pub(super) const WEB_PROTOCOL: u32 = 2;
+pub(super) const WEB_PROTOCOL: u32 = mondrian_extension_runtime::WEB_PROVIDER_PROTOCOL;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -178,11 +177,7 @@ impl Declaration {
     pub(super) fn inspect(&self) -> Inspection<'_> {
         // A matching target is a candidate. Actual image integrity, OS
         // confinement and protocol readiness are checked on each launch.
-        let expected = if self.service == "web-ui" {
-            WEB_PROTOCOL
-        } else {
-            PROVIDER_PROTOCOL
-        };
+        let expected = mondrian_extension_runtime::provider_service_protocol(&self.service);
         let protocol = self.protocols.contains(&expected).then_some(expected);
         let worker = self
             .workers

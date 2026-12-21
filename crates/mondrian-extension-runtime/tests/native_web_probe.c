@@ -74,7 +74,7 @@ static int renderer(void) {
     static unsigned char row[4096 * 4];
     static const char layout[] = "{\"buttons\":[[0,[0.1,0.1,0.9,0.45],false],[1,[0.1,0.55,0.9,0.9],false]],\"top\":0,\"limit\":0}";
     unsigned frame = 0;
-    if (!send_bytes("MXP1\006web-ui", 11)) return 1;
+    if (!send_bytes("MXP2\006web-ui", 11)) return 1;
     for (;;) {
         int next = line(request, sizeof(request));
         if (next <= 0) return next != 0;

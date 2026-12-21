@@ -768,71 +768,73 @@ fn browser_to_dock_blocks_resources_and_navigation_without_document_csp() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
-    #[cfg(unix)]
     let stun = {
         let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         socket.set_nonblocking(true).unwrap();
         socket
     };
-    #[cfg(unix)]
     let stun_port = stun.local_addr().unwrap().port();
-    // The Windows provider retains the existing static-document boundary.
-    #[cfg(windows)]
-    let stun_port = 0;
     let mut supervisors = Supervisors::default();
     let worker = supervisors.start_diagnostic(None).unwrap().unwrap();
-    let exchange = |request| {
-        worker.submit(request).unwrap();
+    let exchange = |worker: &Worker, request| -> Result<Reply> {
+        worker.submit(request)?;
         let deadline = Instant::now() + Duration::from_secs(12);
         loop {
             assert_eq!(
                 listener.accept().unwrap_err().kind(),
                 std::io::ErrorKind::WouldBlock
             );
-            if let Some(reply) = worker.poll().unwrap() {
-                return reply;
+            if let Some(reply) = worker.poll()? {
+                return Ok(reply);
             }
             assert!(Instant::now() < deadline, "browser did not respond");
             thread::sleep(Duration::from_millis(10));
         }
     };
-    exchange(Request::OfflineCheck { port, stun_port });
-    let click = || String::from_utf8(exchange(Request::Click([[0.5, 0.5]; 2])).data).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(4);
-    let mut stage = click();
-    while stage == "pending" && Instant::now() < deadline {
-        stage = click();
+    let click = |worker: &Worker, points| -> Result<String> {
+        Ok(String::from_utf8(
+            exchange(worker, Request::Click(points))?.data,
+        )?)
+    };
+    let wait_blocked = |worker: &Worker| {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut stage = click(worker, [[0.5, 0.5]; 2]).unwrap();
+        while stage == "pending" && Instant::now() < deadline {
+            stage = click(worker, [[0.5, 0.5]; 2]).unwrap();
+        }
+        assert_eq!(stage, "blocked");
+    };
+    exchange(&worker, Request::OfflineCheck { port, stun_port }).unwrap();
+    wait_blocked(&worker);
+    assert_eq!(click(&worker, [[0.5, 0.5]; 2]).unwrap(), "navigate");
+    // A cancelled reload may invalidate the renderer's execution context
+    // even when the destination cannot load. Retire on that ambiguity.
+    // Any reply must instead come from the original still-running document.
+    if let Ok(stage) = click(&worker, [[0.5, 0.5]; 2]) {
+        assert_eq!(stage, "same");
+        for _ in 0..3 {
+            thread::sleep(Duration::from_millis(50));
+            assert_eq!(click(&worker, [[0.5, 0.5]; 2]).unwrap(), "alive");
+        }
     }
-    assert_eq!(stage, "blocked");
-    assert_eq!(click(), "navigate");
-    // An attempted reload of the initial URL must leave the original
-    // document alive (about:blank on WebKit, a data URL on Chromium).
-    assert_eq!(click(), "same");
-    for _ in 0..3 {
-        thread::sleep(Duration::from_millis(50));
-        assert_eq!(click(), "alive");
+    drop(worker);
+    assert!(supervisors.drain());
+
+    // Independently exercise an internal blank navigation regardless of
+    // the preceding reload outcome. A replacement cannot publish a reply.
+    let worker = supervisors.start_diagnostic(None).unwrap().unwrap();
+    exchange(&worker, Request::OfflineCheck { port, stun_port }).unwrap();
+    if let Ok(stage) = click(&worker, [[0., 0.]; 2]) {
+        assert_eq!(stage, "original");
+        wait_blocked(&worker);
     }
-    // Chromium can commit an internal blank page without a cancellable
-    // navigation. The worker must retire without returning a command.
-    #[cfg(windows)]
-    {
-        worker.submit(Request::Click([[0., 0.]; 2])).unwrap();
-        assert!(worker
-            .replies
-            .recv_timeout(Duration::from_secs(4))
-            .expect("document replacement did not retire the worker")
-            .is_err());
-    }
-    #[cfg(unix)]
-    {
-        // Let the ICE agent try its local STUN destination before retiring
-        // the process; a browser with WebRTC disabled has no such client.
-        thread::sleep(Duration::from_secs(2));
-        assert_eq!(
-            stun.recv_from(&mut [0; 128]).unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
-        );
-    }
+    // Give both the UDP and TCP ICE attempts time to reach the canary if
+    // a browser policy erroneously allowed them.
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(
+        stun.recv_from(&mut [0; 128]).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     drop(worker);
     assert!(supervisors.drain());
     assert_eq!(

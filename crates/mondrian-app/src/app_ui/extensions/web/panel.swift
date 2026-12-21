@@ -152,7 +152,7 @@ store.compileContentRuleList(forIdentifier: "BlockResources", encodedContentRule
     configuration.userContentController.add(list)
     let instance = Panel(configuration: configuration)
     panel = instance
-    FileHandle.standardOutput.write(Data("MXP1\u{6}web-ui".utf8))
+    FileHandle.standardOutput.write(Data("MXP2\u{6}web-ui".utf8))
     instance.receive()
 }
 app.run()

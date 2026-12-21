@@ -17,6 +17,11 @@ fn main() {
     emit_cargo_build_attestation();
     build_openfx_host();
 
+    #[cfg(target_os = "macos")]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        build_macos_web_worker();
+    }
+
     #[cfg(target_os = "linux")]
     emit_linux_link_resource_policy();
 
@@ -157,6 +162,33 @@ fn build_openfx_host() {
         println!("cargo:rustc-link-lib=framework=IOSurface");
         println!("cargo:rustc-link-lib=framework=CoreFoundation");
     }
+}
+
+#[cfg(target_os = "macos")]
+fn build_macos_web_worker() {
+    use std::{path::PathBuf, process::Command};
+    const SOURCE: &str = "src/app_ui/extensions/web/panel.swift";
+    println!("cargo:rerun-if-changed={SOURCE}");
+    let architecture = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("aarch64") => "arm64",
+        Ok("x86_64") => "x86_64",
+        other => panic!("Unsupported macOS Web worker architecture: {other:?}"),
+    };
+    // Match the supported macOS baseline used by the application bundle.
+    let target = format!("{architecture}-apple-macosx13.0");
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
+    let staged = out_dir.join("mondrian-web-worker");
+    let status = Command::new("xcrun")
+        .args(["swiftc", "-O", "-target", &target, SOURCE, "-o"])
+        .arg(&staged)
+        .status()
+        .expect("launch Swift compiler for the Web worker");
+    assert!(status.success(), "Swift Web worker compilation failed");
+    let profile_dir = out_dir.ancestors().nth(3).expect("Cargo profile directory");
+    // Rename the complete new executable beside the matching editor. Until
+    // compilation succeeds any previous helper remains intact.
+    std::fs::rename(&staged, profile_dir.join("mondrian-web-worker"))
+        .expect("deploy compiled Swift Web worker");
 }
 
 #[cfg(target_os = "linux")]

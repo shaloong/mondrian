@@ -327,7 +327,7 @@ also reclaim orphaned AppContainer profiles. The
 apply confinement before execution. Windows replaces the fresh private
 AppContainer profile's default write grants with protected read/execute ACLs,
 and retains the host's exclusive instance lease and cleanup rights.
-A startup diagnostic checks the MXP1 service greeting and retires the process.
+A startup diagnostic checks the versioned service greeting and retires the process.
 Forced editor termination and stale
 instance reclamation are qualified on all three platforms. The native Web
 service uses the [public protocol](../extensions/README.md#web-ui-提供者协议-2)
@@ -350,7 +350,7 @@ editor binds one reviewed source, provider publication, query and write scope to
 a temporary run. Saved source retains only the provider requirement and fields;
 promotion compiles a regular runtime command and requires package installation
 review. The Python SDK uses this same path for separately built environments. TypeScript has an independent optional SDK build; transpilation and mapped diagnostics run in a native instance using the same checked batch payload and JavaScript evaluator.
-The shipped Web engines issue the same MXP1 service greeting only after
+The shipped Web engines issue the same MXP2 service greeting only after
 their browser policy is installed. The reserved `mondrian.web-ui` identity
 uses the same window review, publication authority, bounded frames and
 click geometry checks as signed external providers. Its enable decision is

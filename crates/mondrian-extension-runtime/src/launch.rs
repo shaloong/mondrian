@@ -162,12 +162,13 @@ fn read_web_ready(output: &mut impl io::Read) -> io::Result<()> {
 #[cfg(test)]
 #[test]
 fn shipped_web_greeting_uses_public_service_and_only_known_preamble() {
-    assert!(read_web_ready(&mut &b"MXP1\x06web-ui"[..]).is_ok());
-    assert!(read_web_ready(&mut &b"MXP1\x06python"[..]).is_err());
-    assert!(read_web_ready(&mut &b"junkMXP1\x06web-ui"[..]).is_err());
-    let mut prefixed = &b"\r\nMXP1\x06web-ui"[..];
+    assert!(read_web_ready(&mut &b"MXP2\x06web-ui"[..]).is_ok());
+    assert!(read_web_ready(&mut &b"MXP1\x06web-ui"[..]).is_err());
+    assert!(read_web_ready(&mut &b"MXP2\x06python"[..]).is_err());
+    assert!(read_web_ready(&mut &b"junkMXP2\x06web-ui"[..]).is_err());
+    let mut prefixed = &b"\r\nMXP2\x06web-ui"[..];
     assert_eq!(read_web_ready(&mut prefixed).is_ok(), cfg!(windows));
-    assert!(read_provider_ready(&mut &b"\r\nMXP1\x06web-ui"[..], "web-ui").is_err());
+    assert!(read_provider_ready(&mut &b"\r\nMXP2\x06web-ui"[..], "web-ui").is_err());
 }
 
 // Browser engines need the desktop session. Never forward arbitrary editor

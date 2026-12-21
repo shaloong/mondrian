@@ -109,15 +109,22 @@ pub fn recover_native_instance(instance: [u8; 16], image: Option<&Path>) -> io::
     }
 }
 
-/// Provider protocol 1 opens with MXP1, one byte of service name length
-/// and that many ASCII bytes. No project data is sent before this greeting.
+/// A provider opens with its service's versioned MXP greeting, one byte of
+/// service name length and that many ASCII bytes. No project data is sent
+/// before this greeting.
 pub fn read_provider_ready(output: &mut impl Read, service: &str) -> io::Result<()> {
     let mut header = [0; 5];
     output.read_exact(&mut header)?;
+    let expected = [
+        b'M',
+        b'X',
+        b'P',
+        b'0' + crate::provider_service_protocol(service) as u8,
+    ];
     if service.is_empty()
         || service.len() > 64
         || !service.is_ascii()
-        || &header[..4] != b"MXP1"
+        || header[..4] != expected
         || usize::from(header[4]) != service.len()
     {
         return Err(io::Error::new(
@@ -212,13 +219,15 @@ mod tests {
     use super::*;
     #[test]
     fn native_greeting_rejects_wrong_length_version_and_service() {
-        let mut correct = &b"MXP1\x06web-ui"[..];
+        let mut correct = &b"MXP2\x06web-ui"[..];
         read_provider_ready(&mut correct, "web-ui").unwrap();
+        let mut batch = &b"MXP1\x0fbatch-transform"[..];
+        read_provider_ready(&mut batch, "batch-transform").unwrap();
         for bytes in [
-            &b"MXP2\x06web-ui"[..],
-            &b"MXP1\x07web-ui!"[..],
-            &b"MXP1\x06python"[..],
-            &b"MXP1\x06we"[..],
+            &b"MXP1\x06web-ui"[..],
+            &b"MXP2\x07web-ui!"[..],
+            &b"MXP2\x06python"[..],
+            &b"MXP2\x06we"[..],
         ] {
             let mut bytes = bytes;
             assert!(read_provider_ready(&mut bytes, "web-ui").is_err());

@@ -211,7 +211,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE prev, PWSTR command, int show) {
 #elif defined(PROBE_GUEST)
     const char *ready = "MXP1\017batch-transform";
 #else
-    const char *ready = "MXP1\006web-ui";
+    const char *ready = "MXP2\006web-ui";
 #endif
     DWORD written = 0, got = 0;
     if (!WriteFile(output, ready, (DWORD)strlen(ready), &written, NULL) || written != strlen(ready)) return 8;
@@ -324,7 +324,7 @@ int main(int argc, char **argv) {
 #elif defined(PROBE_GUEST)
     const char *ready = "MXP1\017batch-transform";
 #else
-    const char *ready = "MXP1\006web-ui";
+    const char *ready = "MXP2\006web-ui";
 #endif
     if (write(STDOUT_FILENO, ready, strlen(ready)) != (ssize_t)strlen(ready)) return 8;
     char byte;
