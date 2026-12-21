@@ -83,7 +83,7 @@ Windows、Ubuntu、macOS 通过当前 Worker、扩展和工作台定向回归。
 cargo build --locked -p mondrian-app -p mondrian-extension-runtime
 cargo test --locked -p mondrian-extension-runtime -- --include-ignored
 cargo test --locked -p mondrian-app --test plugin_worker_contract
-cargo test --locked -p mondrian-app --lib app_ui::extensions::tests::authoring:: -- --ignored --skip browser_to_dock --skip isolated_system_clipboard
+cargo test --locked -p mondrian-app --lib app_ui::extensions::tests::authoring:: -- --ignored --skip web_tests:: --skip isolated_system_clipboard
 ```
 
 三端本机 validation 构建通过 Worker 缺失、错位、协议识别与 `--verify-runtime` 校验。
@@ -235,13 +235,17 @@ Windows 每轮仍有 12–21 次迟交，Ubuntu 即使没有迟交也会跳过�
 [多字段变换](examples/web-transform.json)三端真实面板按清单反序排列滑杆，验证字段名、旧点击不清空草稿、两段同时修改缩放与不透明度和一次撤销。
 单滑杆独立页面（601×271、1×）交替设置 0.1 / 0.9，逐帧检查滑轨区域变化。预热 10 次后测 60 次，
 从发送到整帧返回的中位数 / P95（ms）为 Windows 17.27 / 24.89、Ubuntu Xvfb 4.50 / 5.22、macOS 0.44 / 0.51，不含编辑器合成。
+`web_range_sustained_drag_preview_and_undo`（需桌面、浏览器及 wgpu 适配器，使用 `--ignored --test-threads=1 --nocapture`）在 1.5×、448×606 像素面板连续拖动两分钟。
+每 30 秒重建纹理，逐像素对照局部更新与整图重传，四轮均一致，最后验证双片段复核与一次撤销。
+按相同接收帧统计，变化行上传量占整帧的 13.3%（Windows）、12.8%（Ubuntu Xvfb）、14.1%（macOS）。
+只计拖动期间交给纹理写入的字节，不含重建、浏览器整帧回传、驱动开销或并发播放。
 [批量标题](../../crates/mondrian-app/src/app_ui/extensions/title_tests.rs)三端通过输入框点击、中文组字与取消、提交、本地撤销、
 旧操作拒绝、两标题预览与一次项目撤销。输入期间复用同一浏览器帧，事件由编辑器测试注入。
 [混合表单](examples/web-title-style.json)三端验证复核时撤权、先输入文字再修改滑杆、过期按钮失效。
 两段中一段原文相同，确认只改一处文字和两处不透明度，撤销一次恢复完整序列。
 三端实测安装、非法升级保留原包、撤权、移除及 7 项 Worker 和 SDK 回归。单标题 / 混合示例交替预检
 各 9 次的中位数（含启动，validation，ms）为 Windows 86.23 / 82.13、Ubuntu 10.93 / 10.79、macOS 19.38 / 18.75，仅作同机对照。
-尚未实测桌面拖放和多屏。独立系统窗口、进程级网络隔离、系统输入法与读屏、发布归档和长时交互负载仍待验证。扩展 JS/TS 仍未开放。
+尚未实测桌面拖放和多屏。独立系统窗口、进程级网络隔离、系统输入法与读屏、发布归档和长时交互叠加播放仍待验证。扩展 JS/TS 仍未开放。
 
 **退出条件：** 面板可停靠/浮动、缩放、键盘访问和使用输入法；隐藏、关闭、扩展禁用、
 崩溃和重启后的布局恢复行为明确。浏览器网络资源与导航也受策略控制，不只检查 SDK fetch。

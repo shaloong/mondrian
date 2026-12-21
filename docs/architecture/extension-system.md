@@ -151,6 +151,13 @@ A frame carries pixels, the document scroll range and bounded viewport rectangle
 in DOM order. The dock coalesces wheel deltas into one absolute position. It keeps
 fractional motion locally and sends whole pixels to avoid engine-specific rounding.
 Until the viewport settles, the old bitmap is display-only and pending clicks expire.
+
+The browser still sends full bitmaps. For same-size document updates the pipe
+thread compares against the previous immutable frame. The renderer uploads
+the row span between the first and last differences only if the texture holds
+that exact base. Identical pixels advance the serial without a write. Missing
+or skipped bases require a full upload. No frame retains a chain of images.
+
 The mounted surface resolves submit indices to commands and input indices to their field slots. It exposes native
 buttons, sliders and text inputs for keyboard focus and accessibility. The workbench paints
 focus over the texture. Range controls retain host-owned ticks and pointer capture
