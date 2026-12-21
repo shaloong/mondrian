@@ -394,13 +394,13 @@ pub(super) fn materialize(
     );
     let id = super::Uuid::new_v4();
     let directory = root.join(id.simple().to_string());
-    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        fs::DirBuilder::new().mode(0o700).create(&directory)?;
     }
-    builder.create(&directory)?;
+    #[cfg(not(unix))]
+    fs::create_dir(&directory)?;
     #[cfg(target_os = "macos")]
     let directory = directory.canonicalize()?;
     #[cfg(not(target_os = "macos"))]
