@@ -305,8 +305,17 @@ also reclaim orphaned AppContainer profiles. The
 [platform launchers](../../crates/mondrian-extension-runtime/src/native_launch.rs)
 apply confinement before execution. A startup diagnostic checks the MXP1
 service greeting and retires the process. Forced editor termination and stale
-instance reclamation are qualified on all three platforms. Service request
-encoding and live guest binding are still open.
+instance reclamation are qualified on all three platforms. The native Web
+service uses the [public protocol](../extensions/README.md#web-ui-提供者协议-1)
+through the existing workbench panel supervisor. A signed provider revision,
+guest window and exact inventory publication bind each separate instance.
+Each saved inventory publication has a fresh identity, including a rollback
+or a grant restored to its earlier value. Admission checks the saved source
+before dispatch and after receiving a response. A retired panel cancels
+queued requests and rejects late replies. Layout and hit testing are
+validated against the host projection before routing the original editing
+action. A guest channel cannot manage providers or access the project API.
+The optional official Web provider and resource pressure checks remain open.
 
 1. **Resolve.** Discover a provider's identity, publisher, interface versions,
    execution targets and optional editor services from metadata. Bind each

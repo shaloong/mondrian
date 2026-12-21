@@ -58,14 +58,15 @@ mondrian --extension install review.signed.json --publisher="<已独立核实的
 
 ## 运行时提供者登记
 
-目前支持签名登记、映像导入与受限启动诊断，外部提供者的实际窗口服务仍待接入。签名包可在清单顶层声明 `runtime_provider`，
+目前支持签名登记、映像导入、受限启动及实际原生 Web UI 服务。签名包可在清单顶层声明 `runtime_provider`，
 由包 ID、公钥与签名原文确定身份。服务名 `service` 使用单个 ID 段，例如 `web-ui`。
 `protocols` 列出不重复的正整数版本（最多 16 个，当前识别 1）。`workers` 每个目标一项，最多 32 项，
 给出宿主平台的 `os`、`arch`（例如 `windows` 和 `x86_64`）与 64 个小写十六进制字符表示的 `blake3` 摘要。
 不要填写启动路径或自称官方。清单无法设置宿主信任。
 
 `check` 与 `access` 的 `runtime_provider` 报告匹配的协议、当前平台声明及 `launch` 阻断原因。
-`unsupported_protocol`、`unsupported_target`、`isolation_unavailable` 分别表示协议、平台、隔离条件不满足。
+`unsupported_protocol`、`unsupported_target`、`isolation_unavailable` 分别表示协议、目标或平台适配器不匹配。
+`ready_to_launch` 表示声明匹配；实际映像、隔离条件和握手在启动时验证。
 登记不会下载或校验 Worker 文件。CLI 安装时除公钥绑定外还需 `--allow-provide-runtime`。
 该高危权限不能列为可选权限。依赖方不会继承授权。用 `revoke <包 ID> provide-runtime`
 撤销，硬依赖方随之停用。恢复提供者后须分别重新启用依赖方。
@@ -93,14 +94,36 @@ BLAKE3 摘要。指定非空普通文件（上限 512 MiB），末级不能是�
 [三端真实原生验收](../../scripts/test_native_provider.py) 使用独立 C 夹具检查文件、网络、子进程、环境和握手，
 并通过强制结束编辑器、观察实际 Worker 退出和回收遗留实例。Windows 还对照 LPAC 的普通应用包与受限应用包 ACL。
 需使用可用的 Ubuntu bubblewrap、macOS sandbox-exec
-或 Windows LPAC。Windows 已验无控制台 CRT 入口；本轮未开放任意原生代码的正式服务调用。
+或 Windows LPAC。Windows 已验无控制台 CRT 入口。原生 Worker 目前开放 `web-ui` 窗口服务，通用原生扩展仍待实现。
 
 Web 窗口可在 `web` 同级声明 `provider`，必填 `id`、正整数 `minimum`、`publisher`（签名公钥）。
 此窗口只接受指定发布者的 `web-ui` 服务。`check` 和 `access` 在 `window_providers` 按窗口 ID
 报告绑定要求、实际版本和阻断原因。提供者侧的 `runtime_consumers` 以 `调用包 ID#窗口 ID`
 列出同一组绑定，`guest_enabled` 只表示调用包启用。两侧的 `selection_fields` 都只列出窗口声明的
-选择字段，不含项目数据，也不会授予读取权限。当前指定外部提供者的窗口均不可打开，不会回退到宿主渲染。
+选择字段，不含项目数据，也不会授予读取权限。打开目标窗口前须安装并授权匹配提供者、导入其签名映像。
+每个来宾窗口启动私有进程，只接收该窗口已授权的投影。缺失绑定的窗口停用，映像或启动失败时显示失败和重试。
 其他窗口与命令独立可用。不要再用包级 `requires` 声明同一依赖，除非整包都需要它。
+
+### Web UI 提供者协议 1
+
+[独立 C 提供者夹具](../../crates/mondrian-extension-runtime/tests/native_web_probe.c)通过正式工作台路径演示握手与双向消息。
+每条消息单独处理，宿主最多保留一个在途请求。进程仅在 `MXP1\x06web-ui` 握手成功后收到窗口数据。
+请求为 UTF-8 JSON，每条以换行结束。
+
+| 请求字段 | 处理 |
+|---|---|
+| `size: [w,h]`、`document` | 建立一次宿主生成的文档，尺寸为物理像素，各边最多 4096 |
+| `size`、`update` | 将字符串参数传给文档的 `window.refresh(update)`，滚动更新也使用此入口 |
+| `click: [[x1,y1],[x2,y2]]` | 将实际按下及释放的归一化坐标传给 `window.activate(click)` |
+
+渲染前等待 `window.afterPaint()`，通过 `window.panelButtons()` 获得布局。
+回复为 ASCII `MWP3`、两个小端 u32（数据长度、布局长度），接着为布局 JSON 和数据。
+渲染数据为紧密排列、左上起始的 RGBA8 像素，长度须等于 `w*h*4`。
+布局为 `{"buttons":[[index,[left,top,right,bottom],is_field]],"top":0,"limit":0}`，
+坐标归一化至 [0,1]，滚动位置非负且不大于上限。布局最多 32768 字节、256 个控件。
+点击回复的布局长度为零，数据为命令 ID 的 UTF-8 字节（最多 128），无命令时数据长度为零。
+宿主检查像素长度、控件索引、实际命中范围和权限，所有编辑仍经过相同预览与事务机制。
+提供者不可主动调用项目接口。来宾切换、撤权、换版及异常响应会退役对应实例；重新授权也不会恢复已退役的请求。
 
 ## 检查与撤销
 
