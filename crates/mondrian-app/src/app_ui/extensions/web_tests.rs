@@ -333,7 +333,11 @@ fn browser_to_dock_texture_to_review_and_undo() {
 }
 
 fn activate_first(host: &mut AppUiHost, panel: PanelKind) -> Vec<Action> {
-    let first = mounted(host.root(), panel).unwrap().child(0).unwrap().id();
+    activate_control(host, panel, 0)
+}
+
+fn activate_control(host: &mut AppUiHost, panel: PanelKind, index: usize) -> Vec<Action> {
+    let first = mounted(host.root(), panel).unwrap().child(index).unwrap().id();
     let mut router = EventRouter::new(host.active_root().id());
     let actions = std::cell::RefCell::new(Vec::new());
     let dispatch = |action| actions.borrow_mut().push(action);

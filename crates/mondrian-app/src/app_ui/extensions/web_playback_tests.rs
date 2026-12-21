@@ -186,50 +186,25 @@ fn viewer(host: &AppUiHost, commands: &[DrawCommand], media: bool) -> Option<(Re
     })
 }
 
-fn play(path: &Path, count: usize, gpu: &mut TestUiFramebuffer, source: Option<&Path>) -> Rect {
-    let (state, end) = match source {
-        Some(media) => footage(media, &path.with_extension("library")),
-        None => (cuts(), FPS * 2),
-    };
-    let mut host =
-        AppUiHost::new_with_preferences_path(state, AppUiPreferences::default(), path.to_owned());
-    let mut panels = Panels::new(4096);
-    TreeWalker::layout(host.active_root_mut(), BOUNDS);
-    host.request_viewer_cpu_fallback("measure panel cost with a fixed CPU Preview and GPU UI");
-    host.refresh_if_dirty(BOUNDS);
-    // Replace the same native dock tab in each run, then add a floating
-    // window. Never gain time by shrinking or hiding the Viewer.
-    let owner = if count == 0 {
-        "studio.shots"
-    } else {
-        "studio.web-shots"
-    };
-    dispatch(
-        &mut host,
-        Action::FocusPanel(PanelKind::Extension(super::super::super::dock::panel_id(
-            owner, "shots",
-        ))),
-    );
-    if count == 2 {
-        let action = float_menu_action(&host, "studio.web-shots#alternate");
-        dispatch(&mut host, action);
-    }
-    assert!(wait(&mut host, &mut panels, 1.).is_empty());
-    assert_eq!(panels.frames().count(), count);
-    let expected: usize = panels.frames().map(|f| f.pixels.len()).sum();
-    assert_eq!(gpu.web_upload_bytes(&panels), expected);
+fn prime(
+    host: &mut AppUiHost,
+    panels: &mut Panels,
+    gpu: &mut TestUiFramebuffer,
+    count: usize,
+    media: bool,
+) -> (Rect, Sample) {
     let deadline = Instant::now() + Duration::from_secs(15);
-    let (canvas, mut previous) = loop {
-        prepare_viewer(&host);
+    loop {
+        prepare_viewer(host);
         host.poll_background_tasks(BOUNDS);
         host.refresh_if_dirty(BOUNDS);
-        assert!(wait(&mut host, &mut panels, 1.).is_empty());
-        let commands = draw(&host, &panels);
-        if let Some((rect, sample)) = viewer(&host, &commands, source.is_some())
+        assert!(wait(host, panels, 1.).is_empty());
+        let commands = draw(host, panels);
+        if let Some((rect, sample)) = viewer(host, &commands, media)
             && sample != Sample::Cut(false)
         {
             gpu.render(commands);
-            break (rect, sample);
+            return (rect, sample);
         }
         if Instant::now() >= deadline {
             let rasters = commands
@@ -248,8 +223,139 @@ fn play(path: &Path, count: usize, gpu: &mut TestUiFramebuffer, source: Option<&
             );
         }
         std::thread::sleep(Duration::from_millis(3));
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Workload {
+    Shots(usize),
+    Opacity { drag: bool },
+}
+
+struct Drag {
+    router: EventRouter,
+    bounds: Rect,
+    next: Instant,
+    inputs: usize,
+}
+
+impl Drag {
+    fn begin(host: &mut AppUiHost, panel: PanelKind) -> Self {
+        let slider = mounted(host.root(), panel).unwrap().child(0).unwrap();
+        assert_eq!(
+            slider.accessibility().unwrap().role,
+            AccessibilityRole::Slider
+        );
+        let mut drag = Self {
+            router: EventRouter::new(host.active_root().id()),
+            bounds: slider.accessibility_bounds().unwrap(),
+            next: Instant::now(),
+            inputs: 0,
+        };
+        drag.send(
+            host,
+            UiEvent::MouseDown {
+                position: drag.bounds.center(),
+                button: MouseButton::Left,
+                modifiers: Modifiers::none(),
+            },
+        );
+        drag
+    }
+
+    fn send(&mut self, host: &mut AppUiHost, event: UiEvent) {
+        assert_eq!(
+            self.router.route(
+                event,
+                &mut WidgetTreeView::new(host.active_root_mut()),
+                &|_| panic!("drag dispatched a command")
+            ),
+            EventResult::Handled
+        );
+    }
+
+    fn advance(&mut self, host: &mut AppUiHost, now: Instant, start: Instant) {
+        assert!(host.has_transient_interaction() && self.router.captured().is_some());
+        if now < self.next {
+            return;
+        }
+        // Coalesce missed pointer samples. Never block playback on a bitmap.
+        self.next = now + Duration::from_secs_f64(1. / 60.);
+        let phase = now.duration_since(start).as_secs_f32() % 2.;
+        let x = self.bounds.x + self.bounds.width * (0.05 + 0.9 * (phase - 1.).abs());
+        self.send(
+            host,
+            UiEvent::MouseMove {
+                position: Point::new(x, self.bounds.center().y),
+                modifiers: Modifiers::none(),
+            },
+        );
+        self.inputs += 1;
+    }
+
+    fn release(mut self, host: &mut AppUiHost, panels: &mut Panels, minimum: bool) {
+        let offset = if minimum { 1. } else { self.bounds.width - 1. };
+        let position = Point::new(self.bounds.x + offset, self.bounds.center().y);
+        let modifiers = Modifiers::none();
+        self.send(host, UiEvent::MouseMove { position, modifiers });
+        self.send(
+            host,
+            UiEvent::MouseUp { position, modifiers, button: MouseButton::Left },
+        );
+        assert!(self.router.captured().is_none() && !host.has_transient_interaction());
+        assert!(wait(host, panels, 1.).is_empty());
+    }
+}
+
+fn play(
+    path: &Path,
+    workload: Workload,
+    gpu: &mut TestUiFramebuffer,
+    source: Option<&Path>,
+) -> Rect {
+    let (mut state, end) = match source {
+        Some(media) => footage(media, &path.with_extension("library")),
+        None => (cuts(), FPS * 2),
     };
+    let (count, owner, window) = match workload {
+        Workload::Shots(0) => (0, "studio.shots", "shots"),
+        Workload::Shots(n) => (n, "studio.web-shots", "shots"),
+        Workload::Opacity { .. } => {
+            let id = state.active_sequence().unwrap().video_tracks[0].clips[0].id;
+            state.select_clip_by_id(id).unwrap();
+            (1, "studio.web-opacity", "mix")
+        }
+    };
+    let panel = PanelKind::Extension(super::super::super::dock::panel_id(owner, window));
+    let mut host =
+        AppUiHost::new_with_preferences_path(state, AppUiPreferences::default(), path.to_owned());
+    let mut panels = Panels::new(4096);
+    TreeWalker::layout(host.active_root_mut(), BOUNDS);
+    host.request_viewer_cpu_fallback("measure panel cost with a fixed CPU Preview and GPU UI");
+    host.refresh_if_dirty(BOUNDS);
+    // Replace the same native dock tab in each run, then add a floating
+    // window. Never gain time by shrinking or hiding the Viewer.
+    dispatch(&mut host, Action::FocusPanel(panel));
+    if count == 2 {
+        let action = float_menu_action(&host, "studio.web-shots#alternate");
+        dispatch(&mut host, action);
+    }
+    assert!(wait(&mut host, &mut panels, 1.).is_empty());
+    assert_eq!(panels.frames().count(), count);
+    let expected: usize = panels.frames().map(|f| f.pixels.len()).sum();
+    assert_eq!(gpu.web_upload_bytes(&panels), expected);
+    let (canvas, mut previous) = prime(&mut host, &mut panels, gpu, count, source.is_some());
     dispatch(&mut host, Action::TogglePlay);
+    let revision = host.app_state().project_author_generation();
+    let opacity = |host: &AppUiHost| {
+        host.app_state().active_sequence().unwrap().video_tracks[0].clips[0]
+            .transform
+            .evaluate_opacity(TimelineTime::ZERO)
+    };
+    let original = opacity(&host);
+    let mut drag =
+        matches!(workload, Workload::Opacity { drag: true }).then(|| Drag::begin(&mut host, panel));
+    let mut updates = [0usize; 3];
     let started = Instant::now();
     let mut poll_time = Duration::ZERO;
     let mut turns = 0u32;
@@ -269,6 +375,9 @@ fn play(path: &Path, count: usize, gpu: &mut TestUiFramebuffer, source: Option<&
             host.app_state().playback_diagnostic_snapshot(),host.root().viewer_playback_feedback(),host.app_state().playback_evidence_report().deliveries,host.app_state().pending_playback_frame_demand_identity(),draws.len()
         );
         let tick = Instant::now();
+        if let Some(drag) = &mut drag {
+            drag.advance(&mut host, tick, started);
+        }
         let changed = host.advance_playback_clock(tick, BOUNDS);
         let background = host.poll_background_tasks(BOUNDS);
         prepare_viewer(&host);
@@ -281,14 +390,18 @@ fn play(path: &Path, count: usize, gpu: &mut TestUiFramebuffer, source: Option<&
         if changed || background.repaint_required || result.repaint || host.has_pending_ui_refresh()
         {
             host.refresh_if_dirty(BOUNDS);
-            uploaded += gpu.web_upload_bytes(&panels);
+            let bytes = gpu.web_upload_bytes(&panels);
+            let interval = (3 * host.app_state().current_frame() / end).clamp(0, 2) as usize;
+            if bytes > 0 {
+                updates[interval] += 1;
+                uploaded += bytes;
+            }
             let commands = draw(&host, &panels);
             if let Some((rect, frame)) = viewer(&host, &commands, source.is_some()) {
                 assert_eq!(rect, canvas);
                 if frame != previous {
                     changes += 1;
-                    let interval = (3 * host.app_state().current_frame() / end).clamp(0, 2);
-                    intervals[interval as usize] += 1;
+                    intervals[interval] += 1;
                     previous = frame;
                 }
             }
@@ -325,11 +438,40 @@ fn play(path: &Path, count: usize, gpu: &mut TestUiFramebuffer, source: Option<&
         deliveries.ready,
         deliveries.late
     );
-    assert_eq!(uploaded, 0, "static browser frames were uploaded again");
+    if let Some(drag) = &drag {
+        assert!(
+            updates.iter().all(|&n| n >= 2),
+            "frozen slider: {updates:?} for {} inputs",
+            drag.inputs
+        );
+    } else {
+        assert_eq!(uploaded, 0, "static browser frames were uploaded again");
+    }
     draws.sort_unstable();
-    eprintln!("panel-playback count={count} elapsed={elapsed:?} draws={} changes={changes} thirds={intervals:?} frames={end} ready={} late={} failed={} poll={:?} submit50={:?} submit95={:?} initial={expected} reupload={uploaded}",draws.len(),deliveries.ready,deliveries.late,deliveries.failed,poll_time/turns,draws[draws.len()/2],draws[(draws.len()*95).div_ceil(100)-1]);
+    eprintln!("panel-playback count={count} workload={workload:?} updates={updates:?} inputs={} elapsed={elapsed:?} draws={} changes={changes} thirds={intervals:?} frames={end} ready={} late={} failed={} poll={:?} submit50={:?} submit95={:?} initial={expected} reupload={uploaded}",drag.as_ref().map_or(0, |d| d.inputs),draws.len(),deliveries.ready,deliveries.late,deliveries.failed,poll_time/turns,draws[draws.len()/2],draws[(draws.len()*95).div_ceil(100)-1]);
+    assert_eq!(host.app_state().project_author_generation(), revision);
+    let adjusting = drag.is_some();
+    if let Some(drag) = drag {
+        drag.release(&mut host, &mut panels, original != 0.);
+    }
     dispatch(&mut host, Action::TogglePlay);
     assert!(!host.is_playback_active());
+    if adjusting {
+        // A playhead refresh must preserve the final draft, never auto-apply it.
+        host.refresh_if_dirty(BOUNDS);
+        assert!(wait(&mut host, &mut panels, 1.).is_empty());
+        let mut actions = activate_control(&mut host, panel, 1);
+        assert_eq!(actions.len(), 1);
+        let apply = actions.pop().unwrap();
+        dispatch(&mut host, apply);
+        let confirm = host.root().extension_preview_action().expect("review after playback");
+        assert_eq!(host.app_state().project_author_generation(), revision);
+        assert_eq!(opacity(&host), original);
+        dispatch(&mut host, confirm);
+        assert_eq!(opacity(&host), if original == 0. { 1. } else { 0. });
+        dispatch(&mut host, Action::Undo);
+        assert_eq!(opacity(&host), original);
+    }
     assert!(panels.shutdown());
     assert_eq!(gpu.sync_web_panels(&panels), 0);
     canvas
@@ -365,9 +507,34 @@ fn compare(source: Option<&Path>) {
     for (run, count) in [0, 1, 2, 2, 1, 0].into_iter().enumerate() {
         let canvas = play(
             &dir.path().join(format!("prefs-{run}")),
-            count,
+            Workload::Shots(count),
             &mut gpu,
             source,
+        );
+        assert_eq!(*reference.get_or_insert(canvas), canvas);
+    }
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+#[ignore = "set MONDRIAN_PANEL_FOOTAGE to moving video over 30 s, requires browser workers and GPU UI"]
+fn web_panel_playback_preserves_drag_until_review() {
+    let _guard = theme_test_guard();
+    let source = std::env::var_os("MONDRIAN_PANEL_FOOTAGE").expect("set MONDRIAN_PANEL_FOOTAGE");
+    let source = Path::new(&source).canonicalize().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let opacity = include_str!("../../../../../docs/extensions/examples/web-opacity.json");
+    install(&path, opacity, &["--allow-edit"]).unwrap();
+    activate(snapshot(&path));
+    let mut gpu = TestUiFramebuffer::new(SIZE);
+    let mut reference = None;
+    for (run, drag) in [false, true, true, false].into_iter().enumerate() {
+        let canvas = play(
+            &dir.path().join(format!("prefs-{run}")),
+            Workload::Opacity { drag },
+            &mut gpu,
+            Some(&source),
         );
         assert_eq!(*reference.get_or_insert(canvas), canvas);
     }
