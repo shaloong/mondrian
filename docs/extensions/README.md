@@ -280,17 +280,22 @@ mondrian --extension grant studio.web-shots metadata
   xcrun swiftc -O crates/mondrian-app/src/app_ui/extensions/web/panel.swift -o "${CARGO_TARGET_DIR:-target}/debug/mondrian-web-worker"
   ```
 
-- Windows 使用用户级、各扩展共享的官方 Electron 组件。管理器可选择官方 ZIP 安装或修复，CLI 提供
-  `mondrian --extension web-runtime-info` 查询适用版本、下载与安装容量，`mondrian --extension install-web <ZIP>` 显式导入。
-  便携包也附[安装脚本](../../scripts/install-windows-web.ps1)，可显式联网下载、或传 `-ArchivePath <路径>` 使用官方离线包。
-  源码开发可传 `-EditorDirectory <含 mondrian.exe 的目录>`。当前目录是用户应用数据下 `mondrian/runtime-web/` 中的独立版本目录。
-  安装校验整个 ZIP，启动前校验完整文件树并持有资源租约。保留发行包附带的许可证与 Chromium 声明。
-  x64 真实运行已验，ARM64 官方制品完整性已验，实际 Windows ARM64 硬件仍待验收。
+- Windows 使用用户级、各扩展共享的官方 Electron 组件。管理器可显式导入或修复官方 ZIP、选择已安装版本、回退或卸载。
+  `mondrian --extension web-runtime-info` 查询此构建认可的版本、首选版本、下载及安装容量；
+  `mondrian --extension access mondrian.web-ui` 查询用户选择、保留版本、启停及调用方。
+  `mondrian --extension install-web <ZIP> [版本]` 只导入制品，`select-web <版本>` 发布选择，
+  `rollback-web` 切换到保留版本，`remove-web <版本>` 卸载。卸载当前版本会停用该运行时，安装后可重新启用。
+  便携包附[安装脚本](../../scripts/install-windows-web.ps1)，用户可显式联网下载或以 `-ArchivePath <路径>` 导入离线包，
+  用 `-Version <版本>` 选择认可的发行版，源码开发可传 `-EditorDirectory <含 mondrian.exe 的目录>`。
+  每个版本存放于用户应用数据的 `mondrian/runtime-web/` 独立目录。安装核验整个 ZIP，启动核验完整文件树并持有租约。
+  切换发布使旧实例、队列操作和预览退役；卸载在旧进程释放租约后回收对应目录。保留发行包附带的许可证与 Chromium 声明。
+  45.8.2、44.13.3 的 x64 安装、运行、切换、回退与卸载已验。ARM64 官方制品完整性已验，实机执行仍待验。
 - Ubuntu 使用系统 `/usr/bin/python3`、PyGObject、GTK 3、WebKit2 4.1 和 Cairo 桥接组件。
   安装 `python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-webkit2-4.1`，需要图形会话、可用的 WebKit 沙箱和允许 `close_range(CLOSE_RANGE_CLOEXEC)` 的内核。
 
 在图形会话里执行 `mondrian --extension verify-web`（Windows 用 `.\mondrian.exe --extension verify-web`），
 检查引擎启动、像素、按钮位置、启停和点击返回。它不加载用户扩展清单，不修改项目。
+Windows 默认诊断首选发行版，也可传入已认可的版本（例如 `verify-web 44.13.3`）；系统引擎平台没有独立归档版本参数。
 
 **面板声明**
 
