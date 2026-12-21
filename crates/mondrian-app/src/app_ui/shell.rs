@@ -1796,6 +1796,7 @@ impl AppUiAppRoot {
     pub(super) fn extension_preview_action(&self) -> Option<Action> {
         match self.modal.as_ref()? {
             ShellModal::ExtensionPreview(preview) => Some(preview.approval()),
+            ShellModal::ExtensionScript(editor) => editor.preview_action(),
             _ => None,
         }
     }
@@ -1848,10 +1849,14 @@ impl AppUiAppRoot {
             || self.has_extension_copy()
             || self.extension_job.is_some()
             || matches!(&self.modal, Some(ShellModal::ExtensionManager(m)) if m.busy())
+            || matches!(&self.modal, Some(ShellModal::ExtensionScript(editor)) if editor.busy())
     }
 
     pub(super) fn retire_extension_requests(&mut self) {
         self.cancel_extension_job();
+        if let Some(ShellModal::ExtensionScript(editor)) = &mut self.modal {
+            editor.retire_run();
+        }
         // Keep an already dispatched external publication and unrelated
         // host dialogs. Every extension review belongs to the old snapshot.
         if matches!(
@@ -1879,10 +1884,18 @@ impl AppUiAppRoot {
         {
             return Ok(true);
         }
+        if let Some(ShellModal::ExtensionScript(editor)) = &mut self.modal
+            && editor.poll_io()
+        {
+            return Ok(true);
+        }
         let Some(job) = &self.extension_job else {
             return Ok(false);
         };
-        let visible = matches!(self.modal, Some(ShellModal::ExtensionComputing(_)));
+        let script_visible =
+            matches!(&self.modal,Some(ShellModal::ExtensionScript(editor)) if editor.running());
+        let visible =
+            script_visible || matches!(self.modal, Some(ShellModal::ExtensionComputing(_)));
         let blocked = state.project_lifecycle_blocks_actions();
         if !visible || blocked {
             job.cancel();
@@ -1897,7 +1910,11 @@ impl AppUiAppRoot {
             return Ok(false);
         }
         if blocked {
-            self.modal = None;
+            if let Some(ShellModal::ExtensionScript(editor)) = &mut self.modal {
+                editor.retire_run();
+            } else {
+                self.modal = None;
+            }
         } else {
             match job.advance(state, self.preferences_model.locale) {
                 Ok(None) => {
@@ -1905,11 +1922,19 @@ impl AppUiAppRoot {
                     return Ok(false);
                 }
                 Ok(Some(preview)) => {
-                    self.show_modal(ShellModal::ExtensionPreview(Box::new(preview)))
+                    if let Some(ShellModal::ExtensionScript(editor)) = &mut self.modal {
+                        editor.completed(preview)?;
+                    } else {
+                        self.show_modal(ShellModal::ExtensionPreview(Box::new(preview)));
+                    }
                 }
                 Err(error) => {
-                    self.modal = None;
-                    return Err(error);
+                    if let Some(ShellModal::ExtensionScript(editor)) = &mut self.modal {
+                        editor.failed(&error);
+                    } else {
+                        self.modal = None;
+                        return Err(error);
+                    }
                 }
             }
         }
@@ -1921,15 +1946,15 @@ impl AppUiAppRoot {
         action: &Action,
         state: &AppState,
         platform: &dyn PlatformService,
-    ) -> anyhow::Result<Option<Vec<Action>>> {
-        use super::extensions::{self, Request};
+    ) -> anyhow::Result<ExtensionDispatch> {
+        use super::extensions::{self, Request, ScriptEditorOutcome};
         if state.project_lifecycle_blocks_actions() {
             anyhow::bail!("project transition in progress");
         }
         if let Some(ShellModal::ExtensionPreview(preview)) = self.modal.as_mut() {
             let steps = preview.confirm(action, state)?;
             self.modal = None;
-            return Ok(Some(steps));
+            return Ok(ExtensionDispatch::Refresh(steps));
         }
         if let Some(ShellModal::ExtensionManager(manager)) = self.modal.as_mut() {
             if !manager.applies_to(state) {
@@ -1937,16 +1962,48 @@ impl AppUiAppRoot {
                 anyhow::bail!("project changed during extension review");
             }
             manager.handle(action, platform)?;
-            return Ok(Some(Vec::new()));
+            return Ok(ExtensionDispatch::Refresh(Vec::new()));
+        }
+        if let Some(ShellModal::ExtensionScript(editor)) = &mut self.modal {
+            match editor.handle(action, state, platform)? {
+                ScriptEditorOutcome::None => {}
+                ScriptEditorOutcome::Apply(steps) => return Ok(ExtensionDispatch::Refresh(steps)),
+                ScriptEditorOutcome::Install(manager) => {
+                    self.show_modal(ShellModal::ExtensionManager(manager));
+                    return Ok(ExtensionDispatch::Refresh(Vec::new()));
+                }
+                ScriptEditorOutcome::Task(task) => {
+                    if self.extension_job.is_some() {
+                        editor.failed(&anyhow::anyhow!("previous extension job is retiring"));
+                    } else {
+                        match task.start(state, platform, self.preferences_model.locale) {
+                            Ok(Some((job, view))) => {
+                                editor.working_view(*view);
+                                self.extension_job = Some(job);
+                            }
+                            Ok(None) => {
+                                editor.cancel_phase();
+                            }
+                            Err(error) => editor.failed(&error),
+                        }
+                    }
+                }
+            }
+            return Ok(ExtensionDispatch::Local);
+        }
+        if self.modal.is_none() && extensions::ScriptEditor::is_open_request(action) {
+            let editor = extensions::ScriptEditor::open(self.preferences_model.locale)?;
+            self.show_modal(ShellModal::ExtensionScript(Box::new(editor)));
+            return Ok(ExtensionDispatch::Local);
         }
         if self.modal.is_none() && extensions::Manager::is_open_request(action) {
             let manager = extensions::Manager::open(self.preferences_model.locale, state)?;
             self.show_modal(ShellModal::ExtensionManager(Box::new(manager)));
-            return Ok(Some(Vec::new()));
+            return Ok(ExtensionDispatch::Refresh(Vec::new()));
         }
         let ticket = match self.modal.as_ref() {
             Some(ShellModal::ExtensionTool(tool)) => Some(tool.ticket),
-            Some(_) => return Ok(None),
+            Some(_) => return Ok(ExtensionDispatch::Ignored),
             None => None,
         };
         let mounts = std::iter::once(&self.dock as &dyn Widget)
@@ -1958,7 +2015,7 @@ impl AppUiAppRoot {
             self.preferences_model.locale,
             ticket,
         )? {
-            None => Ok(None),
+            None => Ok(ExtensionDispatch::Ignored),
             Some(Request::Compute(task)) => {
                 anyhow::ensure!(
                     self.extension_job.is_none(),
@@ -1967,19 +2024,19 @@ impl AppUiAppRoot {
                 let Some((job, view)) =
                     task.start(state, platform, self.preferences_model.locale)?
                 else {
-                    return Ok(Some(Vec::new()));
+                    return Ok(ExtensionDispatch::Refresh(Vec::new()));
                 };
                 self.extension_job = Some(job);
                 self.show_modal(ShellModal::ExtensionComputing(view));
-                Ok(Some(Vec::new()))
+                Ok(ExtensionDispatch::Refresh(Vec::new()))
             }
             Some(Request::Preview(preview)) => {
                 self.show_modal(ShellModal::ExtensionPreview(preview));
-                Ok(Some(Vec::new()))
+                Ok(ExtensionDispatch::Refresh(Vec::new()))
             }
             Some(Request::Open(dialog)) => {
                 self.show_modal(ShellModal::ExtensionTool(dialog));
-                Ok(Some(Vec::new()))
+                Ok(ExtensionDispatch::Refresh(Vec::new()))
             }
             Some(Request::SaveJson(request)) => {
                 anyhow::ensure!(!self.has_extension_save(), "shot save already pending");
@@ -1991,7 +2048,7 @@ impl AppUiAppRoot {
                         self.modal = None;
                     }
                 }
-                Ok(Some(Vec::new()))
+                Ok(ExtensionDispatch::Refresh(Vec::new()))
             }
             Some(Request::CopySettings(request)) => {
                 anyhow::ensure!(!self.has_extension_copy(), "shot copy already pending");
@@ -1999,17 +2056,17 @@ impl AppUiAppRoot {
                 if ticket.is_some() {
                     self.modal = None;
                 }
-                Ok(Some(Vec::new()))
+                Ok(ExtensionDispatch::Refresh(Vec::new()))
             }
             Some(Request::Run(actions)) => {
                 if ticket.is_some() {
                     self.modal = None;
                 }
-                Ok(Some(actions))
+                Ok(ExtensionDispatch::Refresh(actions))
             }
             Some(Request::Reload) => {
                 extensions::reload()?;
-                Ok(Some(Vec::new()))
+                Ok(ExtensionDispatch::Refresh(Vec::new()))
             }
         }
     }
@@ -3365,7 +3422,13 @@ impl AppUiAppRoot {
             Action::Custom { namespace, name, .. }
                 if namespace == APP_SHELL_NAMESPACE && name == APP_SHELL_CLOSE_MODAL =>
             {
-                self.modal = None;
+                if let Some(ShellModal::ExtensionScript(editor)) = &mut self.modal
+                    && editor.cancel_phase()
+                {
+                    self.cancel_extension_job();
+                } else {
+                    self.modal = None;
+                }
                 Ok(None)
             }
             action => try_resolve_app_shell_action(
@@ -10290,4 +10353,12 @@ mod tests {
         assert_eq!(root.models.viewer.zoom_label, "适合");
         assert_eq!(root.models.viewer.zoom_scale, None);
     }
+}
+
+/// A local extension view change needs layout and paint, but a script
+/// keystroke must not rebuild timeline, viewer or workbench projections.
+pub(super) enum ExtensionDispatch {
+    Ignored,
+    Local,
+    Refresh(Vec<Action>),
 }

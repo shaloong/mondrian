@@ -71,6 +71,10 @@ pub(super) enum Access {
 }
 
 impl ClipTarget {
+    pub(super) fn len(&self) -> usize {
+        self.clips.len()
+    }
+
     pub(super) fn capture_up_to(state: &AppState, max: usize, access: Access) -> Option<Self> {
         let seq = state.active_sequence()?;
         let clips = map_selected(state, max, |clip, video, locked| {
@@ -272,8 +276,76 @@ pub(super) enum ReadSource<'a> {
     Clipboard,
 }
 
+/// A serialized package action can only enter the published route. The editor
+/// supplies a separate, non-serializable owner for each expressly approved run.
+/// Both authorities share one context and transaction implementation.
+pub(super) struct EditAuthority {
+    invocation: Invocation,
+    draft: Option<std::rc::Rc<super::draft::Run>>,
+}
+
+struct CheckedAuthority<'a> {
+    snapshot: std::rc::Rc<Snapshot>,
+    authority: &'a EditAuthority,
+}
+
+impl CheckedAuthority<'_> {
+    fn plan(&self) -> Result<&super::plan::Plan> {
+        if let Some(draft) = &self.authority.draft {
+            Ok(&draft.plan)
+        } else {
+            authorized(&self.snapshot, &self.authority.invocation)
+        }
+    }
+}
+
+impl EditAuthority {
+    fn published(call: &Invocation) -> Self {
+        Self { invocation: call.clone(), draft: None }
+    }
+
+    fn draft(run: std::rc::Rc<super::draft::Run>) -> Self {
+        Self {
+            invocation: run.invocation.clone(),
+            draft: Some(run),
+        }
+    }
+
+    fn check(&self, state: &AppState, dialog: Option<uuid::Uuid>) -> Result<CheckedAuthority<'_>> {
+        let call = &self.invocation;
+        let snapshot = if let Some(draft) = &self.draft {
+            ensure!(draft.live(), "script approval expired");
+            let snapshot = super::current().context("inactive workbench")?;
+            call.check_context(state, dialog, &snapshot, || draft.plan.target(state))?;
+            let path =
+                snapshot.publication_path.as_deref().context("missing workbench inventory")?;
+            super::storage::check_epoch(path, snapshot.source)?;
+            snapshot
+        } else {
+            call.check(state, dialog)?
+        };
+        Ok(CheckedAuthority { snapshot, authority: self })
+    }
+
+    pub(super) fn confirm_context(&self, state: &AppState, ticket: uuid::Uuid) -> Result<()> {
+        self.check(state, Some(ticket))?.plan().map(|_| ())
+    }
+
+    pub(super) fn set_dialog(&mut self, ticket: uuid::Uuid) {
+        self.invocation.dialog = Some(ticket);
+    }
+
+    pub(super) fn title(&self, localizer: &super::Localizer) -> String {
+        if self.draft.is_some() {
+            localizer.text("extension-script-editor")
+        } else {
+            self.invocation.key.clone()
+        }
+    }
+}
+
 pub(in crate::app_ui) struct Request {
-    call: Invocation,
+    call: EditAuthority,
     pub(super) selections: Vec<Selection>,
     writes: Vec<Write>,
     abi: Abi,
@@ -314,11 +386,27 @@ impl Request {
         state: &AppState,
         dialog: Option<uuid::Uuid>,
     ) -> Result<Self> {
-        let snapshot = call.check(state, dialog)?;
-        let plan = authorized(&snapshot, call)?;
+        Self::begin_authority(EditAuthority::published(call), state, dialog)
+    }
+
+    pub(super) fn begin_draft(
+        draft: std::rc::Rc<super::draft::Run>,
+        state: &AppState,
+    ) -> Result<Self> {
+        let dialog = draft.invocation.dialog;
+        Self::begin_authority(EditAuthority::draft(draft), state, dialog)
+    }
+
+    fn begin_authority(
+        call: EditAuthority,
+        state: &AppState,
+        dialog: Option<uuid::Uuid>,
+    ) -> Result<Self> {
+        let checked = call.check(state, dialog)?;
+        let plan = checked.plan()?;
         let writes = plan.writes.as_slice();
         let abi = &plan.abi;
-        let target = call.target.as_ref().context("no selection")?;
+        let target = call.invocation.target.as_ref().context("no selection")?;
         let mut selections = Vec::with_capacity(target.clips.len());
         let sequence = state.active_sequence().context("missing sequence")?;
         for &id in &target.clips {
@@ -353,12 +441,9 @@ impl Request {
             }
             selections.push(Selection { api: 1, values, timing });
         }
-        Ok(Self {
-            call: call.clone(),
-            selections,
-            writes: writes.to_vec(),
-            abi: abi.clone(),
-        })
+        let writes = writes.to_vec();
+        let abi = abi.clone();
+        Ok(Self { call, selections, writes, abi })
     }
 
     // Values follow the manifest, never DOM order. Replace the private
@@ -424,7 +509,7 @@ impl Request {
         dialog: Option<uuid::Uuid>,
         proposals: Vec<Proposal>,
         title: Option<String>,
-    ) -> Result<(Invocation, Action, Review)> {
+    ) -> Result<(EditAuthority, Action, Review)> {
         let mut review = Review { title, rows: Vec::with_capacity(proposals.len()) };
         let action = self.build(state, dialog, proposals, Some(&mut review))?;
         Ok((self.call, action, review))
@@ -439,15 +524,15 @@ impl Request {
         proposals: Vec<Proposal>,
         mut review: Option<&mut Review>,
     ) -> Result<Action> {
-        let snapshot = self.call.check(state, dialog)?;
-        let plan = authorized(&snapshot, &self.call)?;
+        let checked = self.call.check(state, dialog)?;
+        let plan = checked.plan()?;
         let allowed = &plan.writes;
         let title = review.as_ref().and_then(|r| r.title.as_deref());
         ensure!(
             plan.title == title.is_some() && title.is_none_or(valid_title_input),
             "invalid title input"
         );
-        let target = self.call.target.as_ref().context("no selection")?;
+        let target = self.call.invocation.target.as_ref().context("no selection")?;
         ensure!(
             proposals.len() == target.clips.len(),
             "missing or extra clip reply"
@@ -551,7 +636,11 @@ pub(super) struct ClipDiff {
 
 impl Request {
     pub(super) fn fault(&self, request: uuid::Uuid, code: super::fault::Code) -> anyhow::Error {
-        match super::fault::suspend(&self.call, request, code) {
+        if let Some(draft) = &self.call.draft {
+            draft.revoke();
+            return anyhow::anyhow!("script worker failed: {code:?}");
+        }
+        match super::fault::suspend(&self.call.invocation, request, code) {
             Ok(report) => anyhow::anyhow!("extension suspended: {}", report.summary()),
             Err(error) => error,
         }
@@ -563,7 +652,16 @@ impl Request {
         dialog: Option<uuid::Uuid>,
         permission: Permission,
     ) -> Result<super::activity::Receipt> {
-        self.call.admit_service(state, dialog, permission)
+        if self.call.draft.is_some() {
+            let checked = self.call.check(state, dialog)?;
+            ensure!(
+                checked.plan()?.permissions.contains(&permission),
+                "script service denied"
+            );
+            Ok(super::activity::Receipt::draft())
+        } else {
+            self.call.invocation.admit_service(state, dialog, permission)
+        }
     }
 
     /// Capture only the saved publication used to admit this request. Native
@@ -573,10 +671,11 @@ impl Request {
         state: &AppState,
         dialog: Option<uuid::Uuid>,
     ) -> Result<(std::path::PathBuf, super::storage::Source)> {
-        let snapshot = self.call.check(state, dialog)?;
-        authorized(&snapshot, &self.call)?;
+        let checked = self.call.check(state, dialog)?;
+        checked.plan()?;
+        let snapshot = &checked.snapshot;
         ensure!(
-            matches!(snapshot.source, super::storage::Source::File(_)),
+            self.call.draft.is_some() || matches!(snapshot.source, super::storage::Source::File(_)),
             "script requires a reviewed publication"
         );
         Ok((
@@ -587,7 +686,7 @@ impl Request {
 
     pub(super) fn read_source(&self) -> Option<ReadSource<'_>> {
         match self.writes.first()? {
-            Write::Import(_) => Some(ReadSource::Metadata(&self.call.key)),
+            Write::Import(_) => Some(ReadSource::Metadata(&self.call.invocation.key)),
             Write::Paste(_) if self.writes.iter().all(|w| matches!(w, Write::Paste(_))) => {
                 Some(ReadSource::Clipboard)
             }
@@ -596,14 +695,14 @@ impl Request {
     }
 
     pub(super) fn is_current(&self, state: &AppState) -> bool {
-        super::current().is_some_and(|snapshot| self.call.same_context(state, &snapshot))
+        self.call.draft.as_ref().is_none_or(|draft| draft.live())
+            && super::current()
+                .is_some_and(|snapshot| self.call.invocation.same_context(state, &snapshot))
     }
 
     // Recheck after the picker and after I/O, before handing any data to a guest.
     pub(super) fn revalidate(&self, state: &AppState, dialog: Option<uuid::Uuid>) -> Result<()> {
-        let snapshot = self.call.check(state, dialog)?;
-        authorized(&snapshot, &self.call)?;
-        Ok(())
+        self.call.check(state, dialog)?.plan().map(|_| ())
     }
 
     pub(super) fn supply_rows(&mut self, rows: Vec<Vec<Setting>>) -> Result<()> {

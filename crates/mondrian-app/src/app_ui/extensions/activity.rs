@@ -26,6 +26,10 @@ pub(super) enum Outcome {
 pub(super) struct Receipt(Rc<Cell<Outcome>>);
 
 impl Receipt {
+    pub(super) fn draft() -> Self {
+        Self(Rc::new(Cell::new(Outcome::Pending)))
+    }
+
     pub fn finish(&self, outcome: Outcome) {
         if self.0.get() == Outcome::Pending {
             self.0.set(outcome);

@@ -112,6 +112,24 @@ impl Manager {
     pub(in crate::app_ui) fn open(locale: AppUiLocale, state: &super::AppState) -> Result<Self> {
         Self::in_session(storage::path()?, locale, state.authoring_session_id())
     }
+    pub(super) fn review_generated(
+        locale: AppUiLocale,
+        state: &super::AppState,
+        package: Artifact,
+    ) -> Result<Self> {
+        let path = super::current()
+            .and_then(|snapshot| snapshot.publication_path.clone())
+            .context("missing workbench inventory")?;
+        let mut manager = Self::in_session(path, locale, state.authoring_session_id())?;
+        ensure!(
+            matches!(manager.page, Page::Browse),
+            "recover the extension inventory before installing"
+        );
+        manager.review(Change::Install(package))?;
+        manager.rebuild();
+        Ok(manager)
+    }
+
     #[cfg(test)]
     fn from_path(path: PathBuf, locale: AppUiLocale) -> Result<Self> {
         Self::in_session(path, locale, None)

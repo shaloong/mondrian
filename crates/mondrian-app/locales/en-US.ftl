@@ -1882,3 +1882,20 @@ extension-web-remove-version = Remove release…
 extension-web-removing = Retiring and removing the Web runtime…
 
 extension-script-output = Script output
+
+extension-script-editor = Script Editor
+extension-script-default-title = My script
+extension-script-reads = Read fields
+extension-script-writes = Write fields
+extension-script-review = Review run
+extension-script-review-description = Allow this source to read and propose changes for the selected clips. Confirm the edit preview to apply changes.
+extension-script-selection = Selected clips
+extension-script-run-once = Run once
+extension-script-open = Open script
+extension-script-save = Save script
+extension-script-create = Create extension
+extension-script-id = Extension ID
+extension-script-title = Command title
+extension-script-create-review = Review installation
+extension-script-loaded = Script opened
+extension-script-saved = Script saved

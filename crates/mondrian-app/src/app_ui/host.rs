@@ -2113,13 +2113,14 @@ impl AppUiHost {
                 let result =
                     self.root.extension_request(&action, &self.app_state.borrow(), platform);
                 match result {
-                    Ok(Some(steps)) => {
+                    Ok(super::shell::ExtensionDispatch::Refresh(steps)) => {
                         for step in steps.into_iter().rev() {
                             actions.push_front(step);
                         }
                         self.force_model_refresh();
                     }
-                    Ok(None) => continue,
+                    Ok(super::shell::ExtensionDispatch::Local) => {}
+                    Ok(super::shell::ExtensionDispatch::Ignored) => continue,
                     // A queued click on an old bitmap must not rebuild the
                     // workbench and discard edits in the replacement form.
                     Err(error) if error.is::<super::extensions::InactivePanelControl>() => {

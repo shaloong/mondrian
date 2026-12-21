@@ -1363,3 +1363,336 @@ fn javascript_error_retires_private_instance_without_editing_or_suspending_packa
         .is_none());
     ACTIVE.with(|slot| slot.take());
 }
+
+struct ScriptUi {
+    host: AppUiHost,
+    pending: PendingUiActions,
+    bounds: Rect,
+}
+
+impl ScriptUi {
+    fn new(state: AppState, dir: &Path, path: &Path) -> Self {
+        activate(snapshot(path));
+        // Button assertions below refer to the English localization, independent
+        // of the desktop language on the validation machine.
+        let prefs = AppUiPreferences {
+            locale_preference: crate::app_ui::localization::AppUiLocalePreference::EnUs,
+            ..Default::default()
+        };
+        let host = AppUiHost::new_with_preferences_path(state, prefs, dir.join("prefs"));
+        Self {
+            host,
+            pending: PendingUiActions::default(),
+            bounds: Rect::new(0., 0., 1280., 720.),
+        }
+    }
+
+    fn run(&mut self, action: Action, platform: &dyn mondrian_platform::PlatformService) {
+        self.pending.push(action);
+        self.host.drain_pending_actions(&self.pending, self.bounds, platform);
+    }
+
+    fn click(&mut self, title: &str, platform: &dyn mondrian_platform::PlatformService) {
+        use mondrian_ui_core::{
+            tree::WidgetTreeView,
+            widget::{collect_accessibility_nodes, AccessibilityRole},
+            EventResult, KeyCode, Modifiers, UiEvent,
+        };
+        let nodes = collect_accessibility_nodes(self.host.root());
+        let id = nodes
+            .iter()
+            .find(|node| {
+                node.role == AccessibilityRole::Button && node.name.as_deref() == Some(title)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing script button {title}; visible buttons: {:?}",
+                    nodes
+                        .iter()
+                        .filter(|node| node.role == AccessibilityRole::Button)
+                        .filter_map(|node| node.name.as_deref())
+                        .collect::<Vec<_>>()
+                )
+            })
+            .widget_id;
+        {
+            let mut router = mondrian_ui_events::EventRouter::new(self.host.active_root().id());
+            let mut tree = WidgetTreeView::new(self.host.active_root_mut());
+            let dispatch = |action| self.pending.push(action);
+            assert!(router.focus_widget(&mut tree, id, &dispatch));
+            assert_eq!(
+                router.route(
+                    UiEvent::KeyDown { key: KeyCode::Enter, modifiers: Modifiers::none() },
+                    &mut tree,
+                    &dispatch
+                ),
+                EventResult::Handled
+            );
+        }
+        self.host.drain_pending_actions(&self.pending, self.bounds, platform);
+    }
+
+    fn source(&self) -> String {
+        use mondrian_ui_core::widget::{
+            collect_accessibility_nodes, AccessibilityRole, AccessibilityValue,
+        };
+        let input = collect_accessibility_nodes(self.host.root())
+            .into_iter()
+            .find(|node| {
+                node.role == AccessibilityRole::MultilineTextInput
+                    && node.name.as_deref() == Some("JavaScript")
+            })
+            .expect("native script input");
+        let Some(AccessibilityValue::Text(source)) = input.value else {
+            panic!("script editor has no text value")
+        };
+        source
+    }
+
+    fn replace_source(&mut self, source: &str, platform: &dyn mondrian_platform::PlatformService) {
+        use mondrian_ui_core::{
+            tree::WidgetTreeView,
+            widget::{collect_accessibility_nodes, AccessibilityRole},
+            EventResult, KeyCode, Modifiers, UiEvent,
+        };
+        let id = collect_accessibility_nodes(self.host.root())
+            .into_iter()
+            .find(|node| {
+                node.role == AccessibilityRole::MultilineTextInput
+                    && node.name.as_deref() == Some("JavaScript")
+                    && !node.state.read_only
+            })
+            .unwrap()
+            .widget_id;
+        {
+            let mut router = mondrian_ui_events::EventRouter::new(self.host.active_root().id());
+            let mut tree = WidgetTreeView::new(self.host.active_root_mut());
+            let dispatch = |action| self.pending.push(action);
+            assert!(router.focus_widget(&mut tree, id, &dispatch));
+            assert_eq!(
+                router.route(
+                    UiEvent::KeyDown { key: KeyCode::A, modifiers: Modifiers::primary() },
+                    &mut tree,
+                    &dispatch
+                ),
+                EventResult::Handled
+            );
+            assert_eq!(
+                router.route(UiEvent::TextInput(source.into()), &mut tree, &dispatch),
+                EventResult::Handled
+            );
+        }
+        self.host.drain_pending_actions(&self.pending, self.bounds, platform);
+        assert_eq!(self.source(), source);
+    }
+
+    fn wait(&mut self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while self.host.root().has_extension_job() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "script editor operation stalled"
+            );
+            let _ = self.host.poll_background_tasks(self.bounds);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+struct ScriptFiles(std::path::PathBuf);
+impl mondrian_platform::PlatformService for ScriptFiles {
+    fn clipboard_copy(&self, _: &str) -> Result<(), mondrian_platform::ClipboardError> {
+        Err(mondrian_platform::ClipboardError::Unavailable)
+    }
+    fn clipboard_paste(&self) -> Result<Option<String>, mondrian_platform::ClipboardError> {
+        Err(mondrian_platform::ClipboardError::Unavailable)
+    }
+    fn open_file_dialog(
+        &self,
+        _: &str,
+        filters: &[mondrian_platform::FileFilter],
+    ) -> Result<
+        mondrian_platform::FileDialogOutcome<Vec<std::path::PathBuf>>,
+        mondrian_platform::FileDialogError,
+    > {
+        assert_eq!(filters[0].extensions, ["js"]);
+        Ok(mondrian_platform::FileDialogOutcome::Selected(vec![self
+            .0
+            .clone()]))
+    }
+    fn save_file_dialog(
+        &self,
+        _: &str,
+        name: &str,
+        filters: &[mondrian_platform::FileFilter],
+    ) -> Result<
+        mondrian_platform::FileDialogOutcome<std::path::PathBuf>,
+        mondrian_platform::FileDialogError,
+    > {
+        assert_eq!(name, "script.js");
+        assert_eq!(filters[0].extensions, ["js"]);
+        Ok(mondrian_platform::FileDialogOutcome::Selected(
+            self.0.clone(),
+        ))
+    }
+    fn reveal_in_file_manager(&self, _: &Path) -> Result<(), mondrian_platform::FileRevealError> {
+        Err(mondrian_platform::FileRevealError::Unavailable)
+    }
+}
+
+#[test]
+fn script_editor_saves_single_file_and_creates_extension_only_after_manager_consent() {
+    use crate::app_ui::extensions::{
+        manifest::{Permission, Step},
+        ScriptEditor,
+    };
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let files = ScriptFiles(dir.path().join("example.js"));
+    let mut ui = ScriptUi::new(two_clips().0, dir.path(), &path);
+    ui.run(ScriptEditor::open_action(), &files);
+    let source = "function transform(clips) { return clips.map(c => ({scale:c.scale})); }";
+    ui.replace_source(source, &files);
+    ui.click("Save script", &files);
+    ui.wait();
+    let saved = std::fs::read_to_string(&files.0).unwrap();
+    assert!(saved.starts_with("// mondrian-script ") && saved.ends_with(source));
+    assert!(!path.exists());
+    ui.replace_source("function transform(clips) { return []; }", &files);
+    ui.click("Open script", &files);
+    ui.wait();
+    assert_eq!(ui.source(), source);
+    ui.click("Create extension", &files);
+    ui.click("Review installation", &files);
+    assert!(!path.exists(), "conversion preview is not install consent");
+    ui.click("Confirm change", &files);
+    let inventory = storage::load(&path).unwrap();
+    assert_eq!(inventory.packages.len(), 1);
+    let installed = &inventory.packages[0];
+    assert!(installed.package.id.starts_with("local.script-"));
+    assert!(
+        installed.has(Permission::Compute)
+            && installed.has(Permission::Edit)
+            && installed.has(Permission::Selection)
+    );
+    let Step::JavaScript { javascript } = &installed.package.commands[0].steps[0] else {
+        panic!("expected actual script command")
+    };
+    assert_eq!(javascript.source, source);
+    assert_eq!(
+        javascript.reads,
+        vec![super::super::query::Query::Transform(broker::Field::Scale)]
+    );
+    assert_eq!(javascript.fields, vec![broker::Field::Scale]);
+    let key = format!("{}#run", installed.package.id);
+    assert!(current().unwrap().plans.contains_key(&key));
+    assert!(super::super::shortcuts::entries().iter().any(|(entry, _)| entry == &key));
+    let mut shortcut = super::super::shortcuts::action(&key).unwrap();
+    assert!(super::super::shortcuts::bind(
+        &mut shortcut,
+        &ui.host.app_state()
+    ));
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+fn temporary_script_approval_binds_selection_and_publication_and_is_single_use() {
+    use crate::app_ui::extensions::{draft, manifest::ScriptTransform};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    activate(snapshot(&path));
+    let script: ScriptTransform = serde_json::from_value(
+        serde_json::from_str::<Value>(SCRIPT).unwrap()["commands"][0]["steps"][0]["javascript"]
+            .clone(),
+    )
+    .unwrap();
+    let (mut state, _) = two_clips();
+    let review = draft::Run::review(&script, &state).unwrap();
+    assert!(review.task(&state).is_err());
+    state.selection.selected_clips.reverse();
+    assert!(review.approve(&state).is_err());
+    state.selection.selected_clips.reverse();
+    assert!(
+        review.approve(&state).is_err(),
+        "a failed review cannot revive"
+    );
+    let fresh = draft::Run::review(&script, &state).unwrap();
+    fresh.approve(&state).unwrap();
+    assert!(fresh.task(&state).is_ok());
+    assert!(fresh.task(&state).is_err());
+    fresh.revoke();
+    let stale = draft::Run::review(&script, &state).unwrap();
+    std::fs::write(&path, b"external publication").unwrap();
+    assert!(stale.approve(&state).is_err());
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+#[ignore = "requires the actual matching Worker and platform native runtime isolation"]
+fn script_editor_runs_temporary_source_previews_and_undoes_without_installing() {
+    use crate::app_ui::extensions::ScriptEditor;
+    use mondrian_ui_core::widget::collect_accessibility_nodes;
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let (state, targets) = two_clips();
+    let mut ui = ScriptUi::new(state, dir.path(), &path);
+    let read = |host: &AppUiHost| {
+        targets.map(|target| {
+            let state = host.app_state();
+            let scale = state
+                .active_sequence()
+                .unwrap()
+                .find_clip(target.clip_id)
+                .unwrap()
+                .transform
+                .get_scale(mondrian_core::TimelineTime::ZERO);
+            [scale.x, scale.y]
+        })
+    };
+    let before = read(&ui.host);
+    ui.run(ScriptEditor::open_action(), &NoopPlatformService);
+    let source="function transform(clips) { console.log('draft output'); return clips.map(c => ({scale:c.scale.map(v => v / 4)})); }";
+    ui.replace_source(source, &NoopPlatformService);
+    ui.click("Review run", &NoopPlatformService);
+    assert!(!ui.host.root().has_extension_job());
+    ui.click("Cancel", &NoopPlatformService);
+    assert_eq!(ui.source(), source);
+    ui.click("Review run", &NoopPlatformService);
+    ui.click("Run once", &NoopPlatformService);
+    assert!(ui.host.root().has_extension_job());
+    ui.wait();
+    assert_eq!(read(&ui.host), before);
+    let approval = ui
+        .host
+        .root()
+        .extension_preview_action()
+        .expect("temporary script must use host review");
+    assert!(collect_accessibility_nodes(ui.host.root())
+        .iter()
+        .any(|node| node.name.as_deref().is_some_and(|name| name.contains("draft output"))));
+    ui.click("Apply changes", &NoopPlatformService);
+    assert_eq!(
+        read(&ui.host),
+        before.map(|scale| scale.map(|value| value / 4.))
+    );
+    assert_eq!(ui.source(), source);
+    assert!(!path.exists());
+    assert!(std::fs::read_dir(dir.path().join("runtime-instances"))
+        .unwrap()
+        .next()
+        .is_none());
+    ui.run(approval, &NoopPlatformService);
+    assert_eq!(
+        read(&ui.host),
+        before.map(|scale| scale.map(|value| value / 4.))
+    );
+    ui.run(
+        crate::app::ui_actions::app_shell_close_modal_action(),
+        &NoopPlatformService,
+    );
+    ui.run(Action::Undo, &NoopPlatformService);
+    assert_eq!(read(&ui.host), before);
+    ACTIVE.with(|slot| slot.take());
+}

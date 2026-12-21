@@ -100,7 +100,7 @@ pub(super) struct Pending<T> {
 }
 
 impl<T: Send + 'static> Pending<T> {
-    fn start(
+    pub(super) fn start(
         pool: &'static Pool,
         work: impl FnOnce(&AtomicBool) -> Result<T> + Send + 'static,
     ) -> Result<Self> {

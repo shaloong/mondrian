@@ -1814,3 +1814,20 @@ extension-web-remove-version = 卸载版本…
 extension-web-removing = 正在退役并卸载 Web 运行时…
 
 extension-script-output = 脚本输出
+
+extension-script-editor = 脚本编辑器
+extension-script-default-title = 我的脚本
+extension-script-reads = 读取字段
+extension-script-writes = 写入字段
+extension-script-review = 复核运行
+extension-script-review-description = 授予本次源码读取和提出所选片段修改的权限。确认编辑预览后才会应用修改。
+extension-script-selection = 所选片段
+extension-script-run-once = 仅本次运行
+extension-script-open = 打开脚本
+extension-script-save = 保存脚本
+extension-script-create = 创建扩展
+extension-script-id = 扩展 ID
+extension-script-title = 命令标题
+extension-script-create-review = 复核安装
+extension-script-loaded = 脚本已打开
+extension-script-saved = 脚本已保存

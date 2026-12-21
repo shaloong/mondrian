@@ -56,7 +56,7 @@ impl SaveRequest {
         else {
             return Ok(None);
         };
-        validate_target(&path)?;
+        validate_target(&path, "json")?;
         // The picker can run a nested event loop. Revalidate the exact
         // activation, session, author generation and ordered selection.
         let receipt = self.call.admit_service(state, dialog, Permission::Save)?;
@@ -75,12 +75,12 @@ impl SaveRequest {
     }
 }
 
-fn validate_target(path: &Path) -> Result<()> {
+pub(super) fn validate_target(path: &Path, extension: &str) -> Result<()> {
     ensure!(
         path.is_absolute()
-            && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            && path.extension().is_some_and(|e| e.eq_ignore_ascii_case(extension))
             && !path.components().any(|c| c == std::path::Component::ParentDir),
-        "select a new JSON file"
+        "select a local .{extension} file"
     );
     #[cfg(windows)]
     ensure!(

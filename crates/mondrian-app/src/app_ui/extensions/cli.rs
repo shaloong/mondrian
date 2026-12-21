@@ -433,7 +433,7 @@ fn verify_provider(
     let target = runtime.worker.context(Refusal::WorkerTarget)?;
     let lease = super::runtime_images::materialize(path, source, &snapshot.inventory, target)
         .context(Refusal::WorkerStorage)?;
-    let worker = lease.spawn(source).context(Refusal::WorkerRuntime)?;
+    let worker = lease.spawn().context(Refusal::WorkerRuntime)?;
     let mut check_at = Instant::now();
     mondrian_extension_runtime::verify_provider_ready(worker, runtime.service, || {
         let now = Instant::now();

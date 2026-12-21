@@ -424,6 +424,27 @@ pub(super) fn guard_source(path: &Path, expected: Source) -> Result<fs::File> {
     Ok(lock)
 }
 
+/// A reviewed local draft may run before the first extension is published.
+/// Preserve that exact absence as an epoch and refuse unreadable state.
+pub(super) fn check_epoch(path: &Path, expected: Source) -> Result<()> {
+    match expected {
+        Source::Missing => {
+            ensure!(
+                inventory_bytes(path)?.is_none(),
+                "inventory changed after script review"
+            );
+            Ok(())
+        }
+        _ => check_source(path, expected),
+    }
+}
+
+pub(super) fn guard_epoch(path: &Path, expected: Source) -> Result<fs::File> {
+    let lock = lock_inventory(path)?;
+    check_epoch(path, expected)?;
+    Ok(lock)
+}
+
 // Reads open one atomically published inventory version. No mutation or
 // blocking guest pipe operation needs to hold the publication lock.
 pub(super) fn check_source(path: &Path, expected: Source) -> Result<()> {

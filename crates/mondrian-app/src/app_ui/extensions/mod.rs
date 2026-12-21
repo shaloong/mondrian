@@ -15,6 +15,7 @@ pub(super) use compute::Job;
 pub(super) use review::ReviewSurface;
 mod dialog;
 mod dock;
+mod draft;
 pub(super) use dock::{DockViews, InactivePanelControl};
 mod fault;
 mod language;
@@ -34,6 +35,8 @@ mod range;
 mod review;
 mod runtime_images;
 mod save;
+mod script_editor;
+pub(super) use script_editor::{Outcome as ScriptEditorOutcome, ScriptEditor};
 pub(super) mod shortcuts;
 pub(super) use preview::Preview;
 pub(super) use save::{CopyPublication, Publication};
@@ -395,6 +398,11 @@ pub(super) fn append(items: &mut Vec<MenuItem>, slot: Slot, state: &AppState, lo
     }
 }
 
+pub(super) fn script_editor_item() -> MenuItem {
+    MenuItem::new("Script Editor", ScriptEditor::open_action())
+        .with_message_id("extension-script-editor")
+}
+
 pub(super) fn manager_item() -> MenuItem {
     MenuItem::new(
         "Manage Extensions",
@@ -529,18 +537,31 @@ impl Invocation {
             && self.revision == state.project_author_generation()
     }
 
-    fn check(&self, state: &AppState, dialog: Option<Uuid>) -> Result<Rc<Snapshot>> {
-        let snapshot = current().ok_or(AccessError::Inactive)?;
+    fn check_context(
+        &self,
+        state: &AppState,
+        dialog: Option<Uuid>,
+        snapshot: &Snapshot,
+        target: impl FnOnce() -> Option<broker::ClipTarget>,
+    ) -> Result<()> {
         ensure!(
-            self.same_context(state, &snapshot)
+            self.same_context(state, snapshot)
                 && self.dialog == dialog
                 && self
                     .menu_selection
                     .as_deref()
                     .is_none_or(|expected| selection_stamp(state) == expected)
-                && self.target == plan::target(&snapshot, &self.key, state),
+                && self.target == target(),
             AccessError::Stale
         );
+        Ok(())
+    }
+
+    fn check(&self, state: &AppState, dialog: Option<Uuid>) -> Result<Rc<Snapshot>> {
+        let snapshot = current().ok_or(AccessError::Inactive)?;
+        self.check_context(state, dialog, &snapshot, || {
+            plan::target(&snapshot, &self.key, state)
+        })?;
         let (owner, _) = self.key.split_once('#').ok_or(AccessError::Stale)?;
         if owner != clip_actions::DEFAULT {
             let path = snapshot.publication_path.as_deref().ok_or(AccessError::Stale)?;

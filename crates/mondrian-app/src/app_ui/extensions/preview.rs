@@ -1,10 +1,10 @@
 //! An approval refers only to this host-owned draft. No parameter payload
 //! arrives through the confirm button and no step runs before approval.
 use super::{
-    broker::{self, Setting},
+    broker::{self, EditAuthority, Setting},
     query::field_label,
     review::ReviewSurface,
-    Action, AppState, AppUiLocale, Invocation, Uuid, NAMESPACE,
+    Action, AppState, AppUiLocale, Uuid, NAMESPACE,
 };
 use crate::app::ui_actions::app_shell_close_modal_action;
 use crate::app_ui::action_availability::app_state_action_enabled;
@@ -14,7 +14,7 @@ use mondrian_ui_widgets::{Button, FlexChild, FlexContainer, Label};
 pub struct Preview {
     pub(in crate::app_ui) view: ReviewSurface,
     ticket: Uuid,
-    call: Invocation,
+    call: EditAuthority,
     steps: Option<Vec<Action>>,
 }
 
@@ -87,15 +87,15 @@ impl Preview {
     }
 
     fn review(
-        mut call: Invocation,
+        mut call: EditAuthority,
         steps: Vec<Action>,
         items: Vec<FlexChild>,
         l: &super::Localizer,
     ) -> Self {
         let ticket = Uuid::new_v4();
-        call.dialog = Some(ticket);
+        call.set_dialog(ticket);
         let label = |s| FlexChild::fixed(Box::new(Label::new(s)));
-        let header = vec![label(l.text("extension-preview")), label(call.key.clone())];
+        let header = vec![label(l.text("extension-preview")), label(call.title(l))];
         let footer = FlexChild::fixed(Box::new(
             FlexContainer::row(vec![
                 FlexChild::fixed(Box::new(
@@ -122,7 +122,7 @@ impl Preview {
             matches!(action,Action::Custom{namespace,name,payload} if namespace==NAMESPACE && name=="confirm-edit" && *payload==serde_json::json!(self.ticket)),
             "not the active edit preview"
         );
-        self.call.check(state, Some(self.ticket))?;
+        self.call.confirm_context(state, self.ticket)?;
         let steps = self.steps.as_ref().context("already confirmed")?;
         ensure!(
             steps.iter().all(|step| app_state_action_enabled(step, state)),

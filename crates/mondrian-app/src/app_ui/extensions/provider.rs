@@ -266,7 +266,7 @@ impl NativeBinding {
         lease: &LaunchImage,
     ) -> Result<mondrian_extension_runtime::Worker<impl mondrian_extension_runtime::Process + use<>>>
     {
-        lease.spawn(self.publication.source)
+        lease.spawn()
     }
 }
 

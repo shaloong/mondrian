@@ -315,7 +315,7 @@ pub(super) fn target(snapshot: &Snapshot, key: &str, state: &AppState) -> Option
 }
 
 impl Plan {
-    fn target(&self, state: &AppState) -> Option<ClipTarget> {
+    pub(super) fn target(&self, state: &AppState) -> Option<ClipTarget> {
         use crate::app::product_action::MAX_ATOMIC_PARAMETER_WRITES as WRITES;
         let (limit, access) = match &self.output {
             // Lists are read-only, with the same selection bound as the Web panel.

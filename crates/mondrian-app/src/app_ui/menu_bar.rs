@@ -243,7 +243,10 @@ pub fn default_menu_items_for_app_state_with_shortcut_overrides(
     use super::extensions::{self, Slot};
     for ((_, rows), menu) in items.iter_mut().zip(MENU_BAR_LABEL_IDS) {
         let slot = match menu {
-            "menu-edit" => Slot::Edit,
+            "menu-edit" => {
+                rows.push(extensions::script_editor_item());
+                Slot::Edit
+            }
             "menu-view" => Slot::View,
             "menu-window" => Slot::Window,
             "menu-help" => {

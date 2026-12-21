@@ -123,7 +123,7 @@ impl Task {
                             super::runtime_images::materialize_builtin(&path, authority, &worker)
                                 .map_err(std::io::Error::other)?;
                         let result = script::run(
-                            || lease.spawn(authority).map_err(std::io::Error::other),
+                            || lease.spawn().map_err(std::io::Error::other),
                             &source,
                             input.layout,
                             &input.values,

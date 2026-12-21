@@ -39,6 +39,7 @@ pub enum ShellModal {
     MusicalTime(Box<crate::app_ui::musical_time_dialog::MusicalTimeDialog>),
     EffectImageInputs(Box<super::effect_image_inputs_dialog::EffectImageInputsDialog>),
     ExtensionManager(Box<super::extensions::Manager>),
+    ExtensionScript(Box<super::extensions::ScriptEditor>),
     ExtensionPreview(Box<super::extensions::Preview>),
     ExtensionComputing(Box<super::extensions::ReviewSurface>),
     ExtensionTool(Box<super::extensions::ToolDialog>),
@@ -285,6 +286,7 @@ impl Widget for ShellModal {
             Self::ExtensionManager(dialog) => dialog.view.id(),
             Self::ExtensionPreview(dialog) => dialog.view.id(),
             Self::ExtensionComputing(dialog) => dialog.id(),
+            Self::ExtensionScript(dialog) => dialog.view().id(),
             Self::ExtensionTool(dialog) => dialog.id(),
             Self::ClapPortPreset(dialog) => dialog.id(),
         }
@@ -307,6 +309,7 @@ impl Widget for ShellModal {
             Self::ExtensionManager(dialog) => dialog.view.measure(constraint),
             Self::ExtensionPreview(dialog) => dialog.view.measure(constraint),
             Self::ExtensionComputing(dialog) => dialog.measure(constraint),
+            Self::ExtensionScript(dialog) => dialog.view().measure(constraint),
             Self::ExtensionTool(dialog) => dialog.measure(constraint),
             Self::ClapPortPreset(dialog) => dialog.measure(constraint),
         }
@@ -329,6 +332,7 @@ impl Widget for ShellModal {
             Self::ExtensionManager(dialog) => dialog.view.layout(bounds),
             Self::ExtensionPreview(dialog) => dialog.view.layout(bounds),
             Self::ExtensionComputing(dialog) => dialog.layout(bounds),
+            Self::ExtensionScript(dialog) => dialog.view_mut().layout(bounds),
             Self::ExtensionTool(dialog) => dialog.layout(bounds),
             Self::ClapPortPreset(dialog) => dialog.layout(bounds),
         }
@@ -351,6 +355,7 @@ impl Widget for ShellModal {
             Self::ExtensionManager(dialog) => dialog.view.event(event, ctx),
             Self::ExtensionPreview(dialog) => dialog.view.event(event, ctx),
             Self::ExtensionComputing(dialog) => dialog.event(event, ctx),
+            Self::ExtensionScript(dialog) => dialog.view_mut().event(event, ctx),
             Self::ExtensionTool(dialog) => dialog.event(event, ctx),
             Self::ClapPortPreset(dialog) => dialog.event(event, ctx),
         }
@@ -373,6 +378,7 @@ impl Widget for ShellModal {
             Self::ExtensionManager(dialog) => dialog.view.paint(ctx),
             Self::ExtensionPreview(dialog) => dialog.view.paint(ctx),
             Self::ExtensionComputing(dialog) => dialog.paint(ctx),
+            Self::ExtensionScript(dialog) => dialog.view().paint(ctx),
             Self::ExtensionTool(dialog) => dialog.paint(ctx),
             Self::ClapPortPreset(dialog) => dialog.paint(ctx),
         }
@@ -395,6 +401,7 @@ impl Widget for ShellModal {
             Self::ExtensionManager(dialog) => dialog.view.hit_test(point),
             Self::ExtensionPreview(dialog) => dialog.view.hit_test(point),
             Self::ExtensionComputing(dialog) => dialog.hit_test(point),
+            Self::ExtensionScript(dialog) => dialog.view().hit_test(point),
             Self::ExtensionTool(dialog) => dialog.hit_test(point),
             Self::ClapPortPreset(dialog) => dialog.hit_test(point),
         }
@@ -421,6 +428,7 @@ impl Widget for ShellModal {
             Self::ExtensionManager(dialog) => dialog.view.can_focus(),
             Self::ExtensionPreview(dialog) => dialog.view.can_focus(),
             Self::ExtensionComputing(dialog) => dialog.can_focus(),
+            Self::ExtensionScript(dialog) => dialog.view().can_focus(),
             Self::ExtensionTool(dialog) => dialog.can_focus(),
             Self::ClapPortPreset(dialog) => dialog.can_focus(),
         }
@@ -443,6 +451,7 @@ impl Widget for ShellModal {
             Self::ExtensionManager(dialog) => dialog.view.accepts_text_input(),
             Self::ExtensionPreview(dialog) => dialog.view.accepts_text_input(),
             Self::ExtensionComputing(dialog) => dialog.accepts_text_input(),
+            Self::ExtensionScript(dialog) => dialog.view().accepts_text_input(),
             Self::ExtensionTool(dialog) => dialog.accepts_text_input(),
             Self::ClapPortPreset(dialog) => dialog.accepts_text_input(),
         }
@@ -465,6 +474,7 @@ impl Widget for ShellModal {
             Self::ExtensionManager(dialog) => dialog.view.child_count(),
             Self::ExtensionPreview(dialog) => dialog.view.child_count(),
             Self::ExtensionComputing(dialog) => dialog.child_count(),
+            Self::ExtensionScript(dialog) => dialog.view().child_count(),
             Self::ExtensionTool(dialog) => dialog.child_count(),
             Self::ClapPortPreset(dialog) => dialog.child_count(),
         }
@@ -487,6 +497,7 @@ impl Widget for ShellModal {
             Self::ExtensionManager(dialog) => dialog.view.child(index),
             Self::ExtensionPreview(dialog) => dialog.view.child(index),
             Self::ExtensionComputing(dialog) => dialog.child(index),
+            Self::ExtensionScript(dialog) => dialog.view().child(index),
             Self::ExtensionTool(dialog) => dialog.child(index),
             Self::ClapPortPreset(dialog) => dialog.child(index),
         }
@@ -509,6 +520,7 @@ impl Widget for ShellModal {
             Self::ExtensionManager(dialog) => dialog.view.child_mut(index),
             Self::ExtensionPreview(dialog) => dialog.view.child_mut(index),
             Self::ExtensionComputing(dialog) => dialog.child_mut(index),
+            Self::ExtensionScript(dialog) => dialog.view_mut().child_mut(index),
             Self::ExtensionTool(dialog) => dialog.child_mut(index),
             Self::ClapPortPreset(dialog) => dialog.child_mut(index),
         }

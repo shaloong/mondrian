@@ -353,6 +353,7 @@ static INSTANCE_FILES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 pub(super) struct LaunchImage {
     inventory: PathBuf,
+    publication: Source,
     owner: Option<fs::File>,
     pub id: super::Uuid,
     pub image: PathBuf,
@@ -362,11 +363,10 @@ pub(super) struct LaunchImage {
 impl LaunchImage {
     pub(super) fn spawn(
         &self,
-        source: Source,
     ) -> Result<mondrian_extension_runtime::Worker<impl mondrian_extension_runtime::Process + use<>>>
     {
         let _operation = INSTANCE_FILES.lock();
-        let _guard = storage::guard_source(&self.inventory, source)?;
+        let _guard = storage::guard_epoch(&self.inventory, self.publication)?;
         #[cfg(target_os = "macos")]
         let guardian = crate::app::extension_worker_path()?;
         Ok(mondrian_extension_runtime::NativeLaunch {
@@ -420,7 +420,7 @@ pub(super) fn materialize(
     let store = directory(path, "runtime-images", false)?.context("runtime image not installed")?;
     let image = store.join(&worker.blake3);
     let image_bytes = bytes(&image)?.context("runtime image missing")?;
-    materialize_locked(path, &image, image_bytes, |private, length| {
+    materialize_locked(path, source, &image, image_bytes, |private, length| {
         ensure!(
             worker.verify_file(private)? == length,
             "runtime image changed"
@@ -437,13 +437,14 @@ pub(super) fn materialize_builtin(
     worker: &Path,
 ) -> Result<LaunchImage> {
     let _operation = INSTANCE_FILES.lock();
-    let _guard = storage::guard_source(path, source)?;
+    let _guard = storage::guard_epoch(path, source)?;
     let image_bytes = bytes(worker)?.context("shipped interpreter missing")?;
-    materialize_locked(path, worker, image_bytes, |_, _| Ok(()))
+    materialize_locked(path, source, worker, image_bytes, |_, _| Ok(()))
 }
 
 fn materialize_locked(
     path: &Path,
+    publication: Source,
     image: &Path,
     image_bytes: u64,
     verify: impl FnOnce(&Path, u64) -> Result<()>,
@@ -492,6 +493,7 @@ fn materialize_locked(
     owner.try_lock()?;
     let mut lease = LaunchImage {
         inventory: path.to_owned(),
+        publication,
         owner: Some(owner),
         image: directory.join(IMAGE),
         directory,
