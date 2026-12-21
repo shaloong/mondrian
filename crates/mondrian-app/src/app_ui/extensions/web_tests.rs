@@ -431,17 +431,25 @@ fn browser_to_dock_guest_semantic_controls_keyboard_and_ime() {
         );
     };
     let key = |key| UiEvent::KeyDown { key, modifiers: Modifiers::none() };
-    let wait_color = |host: &mut AppUiHost, panels: &mut Panels, color: [u8; 4]| {
+    let wait_color = |host: &mut AppUiHost, panels: &mut Panels, rgba: [u8; 4]| {
+        // Transport stores the engine's native order; the renderer selects
+        // the matching sRGB texture format without a CPU swizzle.
+        let expected = if cfg!(target_os = "linux") {
+            rgba
+        } else {
+            [rgba[2], rgba[1], rgba[0], rgba[3]]
+        };
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             assert!(host.root_mut().poll_web_panels(panels, 1.).actions.is_empty());
             let frame = panels.frames().next().expect("guest panel disappeared");
-            if frame.pixels[..4] == color {
+            if frame.pixels[..4] == expected {
                 break;
             }
             assert!(
                 Instant::now() < deadline,
-                "guest input was not reflected in the renderer"
+                "guest input was not reflected in the renderer: expected {expected:?}, observed {:?}",
+                &frame.pixels[..4]
             );
             std::thread::sleep(Duration::from_millis(10));
         }

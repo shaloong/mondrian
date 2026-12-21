@@ -133,7 +133,7 @@ mondrian --extension enable mondrian.web-ui
 
 更新、点击、绘制准备及布局查询均在上述独立世界执行，页面自己的全局函数不能覆盖宿主桥接。渲染前等待 `window.afterPaint()`，通过 `window.panelButtons()` 获得布局。
 回复为 ASCII `MWP3`、两个小端 u32（数据长度、布局长度），接着为布局 JSON 和数据。
-渲染数据为紧密排列、左上起始的 RGBA8 像素，长度须等于 `w*h*4`。
+渲染数据为紧密排列、左上起始的 sRGB 四通道 8 位像素，Ubuntu 使用 RGBA8，Windows/macOS 使用 BGRA8，长度须等于 `w*h*4`。提供者使用目标平台对应的通道顺序，宿主直接上传匹配格式的纹理。
 布局为 `{"buttons":[[index,[left,top,right,bottom],is_field]],"top":0,"limit":0}`，
 坐标归一化至 [0,1]，滚动位置非负且不大于上限。布局最多 131072 字节，宿主按钮最多 256 个，动态来宾控件最多 24 个。
 动态布局可含 `guest` 数组，每项为 `{id,bounds,label,enabled,control}`。非零 u32 ID 在当前文档内稳定且唯一，
