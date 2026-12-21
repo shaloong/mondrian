@@ -419,11 +419,12 @@ impl AppUiFrameRenderer {
             }
             let [width, height] = frame.size;
             let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
-            if self
+            let resident = self
                 .web_textures
                 .get(&frame.key)
-                .is_none_or(|(_, texture)| texture.size() != size)
-            {
+                .filter(|(_, texture)| texture.size() == size)
+                .map(|(serial, _)| *serial);
+            if resident.is_none() {
                 let texture = device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("Web panel"),
                     size,
@@ -449,18 +450,26 @@ impl AppUiFrameRenderer {
             }
             let (serial, texture) =
                 self.web_textures.get_mut(&frame.key).expect("registered panel texture");
-            queue.write_texture(
-                texture.as_image_copy(),
-                &frame.pixels,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(width * 4),
-                    rows_per_image: Some(height),
-                },
-                size,
-            );
+            let rows = frame.upload_rows(resident);
+            if !rows.is_empty() {
+                let mut target = texture.as_image_copy();
+                target.origin.y = rows.start;
+                let stride = width as usize * 4;
+                let data = &frame.pixels[rows.start as usize * stride..rows.end as usize * stride];
+                queue.write_texture(
+                    target,
+                    data,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(width * 4),
+                        rows_per_image: None,
+                    },
+                    wgpu::Extent3d { height: rows.end - rows.start, ..size },
+                );
+                uploaded_bytes += data.len();
+            }
+            // A layout-only change still advances the base for the next bitmap.
             *serial = frame.serial;
-            uploaded_bytes += frame.pixels.len();
         }
         uploaded_bytes
     }

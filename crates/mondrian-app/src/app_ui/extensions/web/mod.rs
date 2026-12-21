@@ -515,6 +515,30 @@ pub(in crate::app_ui) struct Frame {
     pub size: [u32; 2],
     pub pixels: Vec<u8>,
     layout: transport::Layout,
+    changes: Option<(Uuid, std::ops::Range<u32>)>,
+}
+
+impl Frame {
+    // The pipe thread compares complete rows. Keep a single contiguous
+    // band so a change never creates more than one queue write.
+    fn changed_rows(&self, pixels: &[u8]) -> std::ops::Range<u32> {
+        let stride = self.size[0] as usize * 4;
+        let mut rows =
+            self.pixels.chunks_exact(stride).zip(pixels.chunks_exact(stride)).enumerate();
+        let Some((first, _)) = rows.find(|(_, (a, b))| a != b) else {
+            return 0..0;
+        };
+        let last = rows.rfind(|(_, (a, b))| a != b).map_or(first, |(row, _)| row);
+        first as u32..(last + 1) as u32
+    }
+
+    // A skipped frame, remount or recreated device needs a complete image.
+    pub(in crate::app_ui) fn upload_rows(&self, resident: Option<Uuid>) -> std::ops::Range<u32> {
+        match &self.changes {
+            Some((base, rows)) if Some(*base) == resident => rows.clone(),
+            _ => 0..self.size[1],
+        }
+    }
 }
 
 enum Pending {
@@ -527,7 +551,7 @@ struct Session {
     worker: Option<Worker>,
     pending: Option<(Pending, Instant)>,
     shown: Option<Document>,
-    frame: Option<Frame>,
+    frame: Option<Arc<Frame>>,
     failed: bool,
 }
 impl Session {
@@ -589,19 +613,20 @@ impl Session {
             *sender = None;
         }
         if let Some(worker) = &self.worker
-            && let Some(transport::Reply { data: bytes, layout }) = worker.poll()?
+            && let Some(transport::Reply { data: bytes, layout, changes }) = worker.poll()?
         {
             let (pending, _) =
                 self.pending.take().ok_or_else(|| anyhow::anyhow!("unsolicited Web reply"))?;
             match pending {
                 Pending::Render(rendered) if rendered.same_content(&doc) => {
-                    self.frame = Some(Frame {
+                    self.frame = Some(Arc::new(Frame {
                         key: view.key.clone(),
                         serial: Uuid::new_v4(),
                         size: doc.size,
                         pixels: bytes,
                         layout,
-                    });
+                        changes,
+                    }));
                     self.shown = Some(rendered);
                     poll.repaint = true;
                 }
@@ -634,6 +659,7 @@ impl Session {
                 self.frame = None;
             }
             let request = Request::Render {
+                previous: self.frame.clone(),
                 size: doc.size,
                 input: doc.data.clone(),
                 visible: doc.visible.clone(),
@@ -741,7 +767,7 @@ impl Panels {
     }
 
     pub fn frames(&self) -> impl Iterator<Item = &Frame> {
-        self.live.values().filter_map(|s| s.frame.as_ref())
+        self.live.values().filter_map(|s| s.frame.as_deref())
     }
     pub fn is_empty(&self) -> bool {
         self.live.is_empty()
@@ -847,4 +873,33 @@ fn native_controls_leave_space_for_the_document_and_failure_message() {
     assert!(view.document(1., 4096).is_none());
     view.layout(bounds);
     assert!(view.document(1., 4096).is_some());
+}
+
+#[test]
+fn panel_upload_requires_the_exact_base_including_after_skips() {
+    let mut frame = Frame {
+        key: String::new(),
+        serial: Uuid::new_v4(),
+        size: [3, 5],
+        pixels: vec![0; 3 * 5 * 4],
+        layout: Default::default(),
+        changes: None,
+    };
+    let base = frame.serial;
+    let stride = frame.size[0] as usize * 4;
+    assert_eq!(frame.upload_rows(Some(base)), 0..5);
+    assert_eq!(frame.changed_rows(&frame.pixels), 0..0);
+    for first in 0..5 {
+        for last in first..5 {
+            let mut pixels = frame.pixels.clone();
+            pixels[first * stride] = 1;
+            pixels[(last + 1) * stride - 1] = 2;
+            let rows = frame.changed_rows(&pixels);
+            assert_eq!(rows, first as u32..last as u32 + 1);
+            frame.changes = Some((base, rows.clone()));
+            assert_eq!(frame.upload_rows(Some(base)), rows);
+            assert_eq!(frame.upload_rows(Some(Uuid::new_v4())), 0..5);
+            assert_eq!(frame.upload_rows(None), 0..5);
+        }
+    }
 }

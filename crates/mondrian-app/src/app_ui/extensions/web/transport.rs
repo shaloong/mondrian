@@ -24,10 +24,13 @@ pub(super) struct Layout {
 pub(super) struct Reply {
     pub data: Vec<u8>,
     pub layout: Layout,
+    pub changes: Option<(super::Uuid, std::ops::Range<u32>)>,
 }
 
 pub(super) enum Request {
     Render {
+        // Shared only within the host. Never serialized to the browser.
+        previous: Option<std::sync::Arc<super::Frame>>,
         size: [u32; 2],
         input: std::sync::Arc<source::Input>,
         style: String,
@@ -51,7 +54,7 @@ impl Request {
         first: bool,
     ) -> Result<Reply> {
         let expected = match self {
-            Self::Render { size, input: model, style, visible, ticks } => {
+            Self::Render { size, input: model, style, visible, ticks, .. } => {
                 serde_json::to_writer(
                     &mut *input,
                     &model.render(*size, style, visible.as_deref(), *ticks, first),
@@ -131,7 +134,13 @@ impl Request {
         };
         let mut data = vec![0; len];
         output.read_exact(&mut data)?;
-        Ok(Reply { data, layout })
+        let changes = match self {
+            Self::Render { previous: Some(frame), size, .. } if *size == frame.size => {
+                Some((frame.serial, frame.changed_rows(&data)))
+            }
+            _ => None,
+        };
+        Ok(Reply { data, layout, changes })
     }
 }
 
@@ -369,6 +378,7 @@ fn verify_panel(worker: &Worker) -> Result<()> {
             commands: vec![source::Command { id:"apply".into(), title:"Apply".into(), enabled:active }],
         };
         let reply = exchange(Request::Render {
+            previous: None,
             size,
             input: input.into(),
             ticks: None,
@@ -411,6 +421,7 @@ mod tests {
         let (interrupt, _closed) = mpsc::sync_channel(1);
         let worker = Worker { requests, replies, interrupt };
         tx.try_send(Ok(Reply {
+            changes: None,
             data: b"apply".to_vec(),
             layout: Layout::default(),
         }))
@@ -423,6 +434,7 @@ mod tests {
     fn reject_unframed_short_and_oversized_replies_before_use() {
         let click = Request::Click([[0.; 2]; 2]);
         let render = Request::Render {
+            previous: None,
             size: [1, 1],
             input: fixture().into(),
             ticks: None,
@@ -505,6 +517,7 @@ fn browser_to_dock_keeps_the_last_device_pixel_at_odd_extents() {
 fn check_device_edge(worker: &Worker, size: [u32; 2]) {
     worker
         .submit(Request::Render {
+            previous: None,
             size,
             input: fixture().into(),
             ticks: None,

@@ -191,57 +191,37 @@ fn exercise_range(windows: usize) {
     assert!(host.has_transient_interaction());
     assert!(check(&host).is_err());
     assert!(host.root_mut().poll_web_panels(&mut panels, density).pending);
-    // Never wait for a browser reply between moves. Count accepted frames
-    // independently of pointer samples, without counting the same frame twice.
-    for window in 0..windows {
-        let period = Duration::from_millis(8);
-        let mut costs = Vec::new();
-        let mut frames = 0;
-        let mut bytes = 0u64;
-        let first = panels.frames().next().unwrap();
-        let mut last = first.serial;
-        let size = first.size;
-        let reference = first.pixels.clone();
-        let mut changed = false;
-        let since = Instant::now();
-        while since.elapsed() < Duration::from_secs(30) {
-            let sample = Instant::now();
-            let phase = since.elapsed().as_secs_f32() % 2.;
-            let x = bounds.x + bounds.width * (0.05 + 0.9 * (phase - 1.).abs());
-            let position = Point::new(x, start.y);
-            route(
-                &mut router,
-                &mut host,
-                UiEvent::MouseMove { position, modifiers },
-            );
-            let poll = host.root_mut().poll_web_panels(&mut panels, density);
-            costs.push(sample.elapsed());
-            assert!(poll.actions.is_empty());
-            let mut current = panels.frames();
-            let frame = current.next().expect("lost range frame during drag");
-            assert!(current.next().is_none());
-            assert_eq!(frame.size, size);
-            if last != frame.serial {
-                last = frame.serial;
-                frames += 1;
-                bytes += frame.pixels.len() as u64;
-                if !changed {
-                    changed = frame.pixels != reference;
-                }
-                assert_eq!(
-                    mounted(host.root(), panel).unwrap().child(0).unwrap().id(),
-                    slider
+    if windows > 0 {
+        let [width, height] = panels.frames().next().unwrap().size;
+        let mut gpu = TestUiFramebuffer::new((width.next_multiple_of(64), height));
+        for window in 0..windows {
+            sample_drag(window, &mut gpu, &mut panels, |panels, ratio| {
+                let start_time = Instant::now();
+                let position = Point::new(bounds.x + bounds.width * ratio, start.y);
+                route(
+                    &mut router,
+                    &mut host,
+                    UiEvent::MouseMove { position, modifiers },
                 );
-            }
-            std::thread::sleep(period.saturating_sub(sample.elapsed()));
+                let poll = host.root_mut().poll_web_panels(panels, density);
+                let cost = start_time.elapsed();
+                assert!(poll.actions.is_empty());
+                if poll.repaint {
+                    assert_eq!(
+                        mounted(host.root(), panel).unwrap().child(0).unwrap().id(),
+                        slider
+                    );
+                }
+                cost
+            });
+            assert_eq!(
+                mounted(host.root(), panel).unwrap().child(0).unwrap().id(),
+                slider
+            );
+            assert!(host.has_transient_interaction());
+            assert!(check(&host).is_err());
+            assert_eq!(read(&host), before);
         }
-        let elapsed = since.elapsed();
-        assert!(frames > 0 && changed);
-        assert!(host.has_transient_interaction());
-        assert!(check(&host).is_err());
-        assert_eq!(read(&host), before);
-        costs.sort_unstable();
-        eprintln!("range window {window} {size:?} {elapsed:?} moves={} frames={frames} bytes={bytes} route+poll p50={:?} p95={:?}",costs.len(),costs[costs.len()/2],costs[costs.len()*95/100]);
     }
     route(
         &mut router,
@@ -465,4 +445,71 @@ fn browser_to_dock_form_uses_named_fields_in_dom_order_and_undoes_both_clips_onc
     assert_eq!(read(&host), before);
     assert!(panels.shutdown());
     ACTIVE.with(|slot| slot.take());
+}
+
+// Never wait for the browser between moves. Compare the bytes actually
+// uploaded with a full upload of exactly the same sequence of received frames.
+fn sample_drag(
+    window: usize,
+    gpu: &mut TestUiFramebuffer,
+    panels: &mut Panels,
+    mut step: impl FnMut(&mut Panels, f32) -> Duration,
+) {
+    use mondrian_ui_renderer::command::ExternalTextureKey;
+    let period = Duration::from_millis(8);
+    let mut costs = Vec::new();
+    let mut frames = 0;
+    let (mut bytes, mut uploaded) = (0u64, 0u64);
+    let first = panels.frames().next().unwrap();
+    let mut last = first.serial;
+    let size = first.size;
+    let key = ExternalTextureKey::new(first.key.clone()).unwrap();
+    let draw = || {
+        let mut e = DrawEncoder::new();
+        e.draw_external_texture(
+            key.clone(),
+            Rect::new(0., 0., size[0] as f32, size[1] as f32),
+            Rect::new(0., 0., 1., 1.),
+            mondrian_core::Color::WHITE,
+        );
+        e.finish()
+    };
+    gpu.web_upload_bytes(panels);
+    gpu.submit(draw());
+    let reference = first.pixels.clone();
+    let mut changed = false;
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(30) {
+        let sample = Instant::now();
+        let phase = since.elapsed().as_secs_f32() % 2.;
+        costs.push(step(panels, 0.05 + 0.9 * (phase - 1.).abs()));
+        let mut current = panels.frames();
+        let frame = current.next().expect("lost range frame during drag");
+        assert!(current.next().is_none());
+        assert_eq!(frame.size, size);
+        if last != frame.serial {
+            last = frame.serial;
+            if !changed {
+                changed = frame.pixels != reference;
+            }
+            frames += 1;
+            bytes += frame.pixels.len() as u64;
+            uploaded += gpu.web_upload_bytes(panels) as u64;
+            gpu.submit(draw());
+        }
+        std::thread::sleep(period.saturating_sub(sample.elapsed()));
+    }
+    let elapsed = since.elapsed();
+    assert!(frames > 0 && changed && uploaded > 0 && uploaded < bytes);
+    let partial = gpu.render(draw());
+    // Recreate the texture from the complete bitmap and compare every pixel.
+    assert_eq!(gpu.web_upload_bytes(&Panels::new(4096)), 0);
+    assert_eq!(
+        gpu.web_upload_bytes(panels),
+        panels.frames().next().unwrap().pixels.len()
+    );
+    assert!(partial == gpu.render(draw()));
+    costs.sort_unstable();
+    eprintln!("range window {window} {size:?} {elapsed:?} moves={} frames={frames} bytes={bytes} uploaded={uploaded} route+poll p50={:?} p95={:?}",
+         costs.len(),costs[costs.len()/2],costs[costs.len()*95/100]);
 }
