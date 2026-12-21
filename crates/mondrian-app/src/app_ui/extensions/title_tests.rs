@@ -208,9 +208,20 @@ fn browser_to_dock_native_title_ime_review_and_atomic_undo() {
     assert!(wait(&mut host, &mut panels, density).is_empty());
     assert!(check(&host, old).is_err());
     assert_eq!(panels.frames().next().unwrap().serial, serial);
+    // Focused text input defers a model rebuild. Only after focus moves
+    // away should the old button expire and the draft reach a new field.
     let retired = submit(&host);
+    let bounds = Rect::new(0., 0., 1280., 720.);
     host.mark_dirty();
-    host.refresh_if_dirty(Rect::new(0., 0., 1280., 720.));
+    host.refresh_if_dirty(bounds);
+    assert!(host.has_pending_ui_refresh());
+    assert_eq!(submit(&host), retired);
+    assert!(router.focus_widget(
+        &mut WidgetTreeView::new(host.active_root_mut()),
+        retired,
+        &|_| panic!()
+    ));
+    host.refresh_if_dirty(bounds);
     assert!(wait(&mut host, &mut panels, density).is_empty());
     assert!(check(&host, retired).is_err());
     assert_eq!(panels.frames().next().unwrap().serial, serial);
