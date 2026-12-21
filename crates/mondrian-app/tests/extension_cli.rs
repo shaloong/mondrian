@@ -457,6 +457,71 @@ fn sign(p: &serde_json::Value, seed: u8) -> serde_json::Value {
 }
 
 #[test]
+fn provider_worker_matches_only_the_installed_target_without_launch_or_grant() {
+    use serde_json::{json, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let run = |args: &[&str], ok| run_at(root, args, ok);
+    let id = "studio.worker";
+    let file = "私有 worker.bin";
+    let check = ["verify-worker", id, file];
+    let allow = "--allow-provide-runtime";
+    // A real native executable, never invoked by this operation.
+    let mut image = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+    let mut digest = blake3::Hasher::new();
+    let length = std::io::copy(&mut image, &mut digest).unwrap();
+    let hash = digest.finalize().to_string();
+    let install = |revision: u32, digest: &str| {
+        let package = sign(
+            &json!({
+                "id":id, "api":1, "revision":revision,
+                "runtime_provider":{
+                    "service":"web-ui", "protocols":[1],
+                    "workers":[
+                        {"os":"other","arch":"test","blake3":hash},
+                        {"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"blake3":digest}
+                    ]
+                }
+            }),
+            3,
+        );
+        let pin = format!("--publisher={}", package["publisher"].as_str().unwrap());
+        std::fs::write(root.join("provider.json"), package.to_string()).unwrap();
+        run(&["install", "provider.json", &pin, allow], true);
+    };
+    install(1, &hash);
+    run(&check, false);
+    run(&["verify-worker", id, "."], false);
+    std::fs::copy(std::env::current_exe().unwrap(), root.join(file)).unwrap();
+    let matched: Value = serde_json::from_str(&run(&check, true)).unwrap();
+    assert_eq!(matched["matched_bytes"], length);
+    assert_eq!(matched["runtime_provider"]["worker"]["blake3"], hash);
+    assert_eq!(
+        matched["runtime_provider"]["launch"],
+        "isolation_unavailable"
+    );
+    assert!(!matched.to_string().contains(file));
+    install(2, &blake3::hash(b"different").to_string());
+    run(&check, false);
+    run(&["rollback", id, allow], true);
+    run(&["revoke", id, "provide-runtime"], true);
+    let access = ["access", id];
+    let disabled = run(&access, true);
+    assert_eq!(
+        serde_json::from_str::<Value>(&run(&check, true)).unwrap(),
+        matched
+    );
+    assert_eq!(run(&access, true), disabled);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(root.join(file))
+        .unwrap()
+        .set_len(length - 1)
+        .unwrap();
+    run(&check, false);
+}
+
+#[test]
 fn provider_approval_stays_local_and_revocation_survives_restart() {
     use serde_json::{json, Value};
     let dir = tempfile::tempdir().unwrap();
@@ -631,6 +696,10 @@ fn extension_inventory_reports_bounded_machine_errors_without_echoing_private_da
         json!({"code":"not_installed"}),
     );
     rejected(&["verify-web", private], json!({"code":"usage"}));
+    rejected(
+        &["verify-worker", "studio.missing"],
+        json!({"code":"usage"}),
+    );
     std::fs::write(
         root.join(private),
         include_bytes!("../../../docs/extensions/examples/language-fr.json"),
@@ -657,6 +726,10 @@ fn extension_inventory_reports_bounded_machine_errors_without_echoing_private_da
         true,
     );
     let installed = std::fs::read(&inventory).unwrap();
+    rejected(
+        &["verify-worker", "studio.language-fr", private],
+        json!({"code":"worker_target"}),
+    );
     rejected(
         &["install", private, "--allow-language"],
         json!({"code":"candidate_rejected"}),

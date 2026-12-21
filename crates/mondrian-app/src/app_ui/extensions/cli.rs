@@ -8,7 +8,7 @@ use super::{
 use anyhow::{ensure, Context, Result};
 use std::{ffi::OsString, path::Path};
 
-const USAGE: &str = "expected --extension [--json-errors] verify-web | list | access <id> | check <package.json> | install <package.json> [--publisher=<key>] [grants] | enable <id> [grants] | clip-actions <id|default> | rollback <id> [grants] | disable <id> | grant <id> <permission> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata --allow-copy --allow-paste --allow-save --allow-provide-runtime";
+const USAGE: &str = "expected --extension [--json-errors] verify-web | verify-worker <id> <file> | list | access <id> | check <package.json> | install <package.json> [--publisher=<key>] [grants] | enable <id> [grants] | clip-actions <id|default> | rollback <id> [grants] | disable <id> | grant <id> <permission> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata --allow-copy --allow-paste --allow-save --allow-provide-runtime";
 
 // The machine-readable channel contains no untrusted text, file names,
 // package payloads or assertion messages. Keep the cause chain for humans.
@@ -37,6 +37,10 @@ enum Refusal {
     Publication,
     #[error("Web panel runtime check failed")]
     WebRuntime,
+    #[error("no signed runtime worker for this platform")]
+    WorkerTarget,
+    #[error("unable to match worker file to the signed target")]
+    WorkerFile,
     #[error("extension operation failed")]
     Internal,
 }
@@ -130,11 +134,29 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
     let arg = args.get(1).context(Refusal::Usage)?;
     let flags = &args[2..];
     let id = || arg.to_str().map(str::to_owned).context(Refusal::Usage);
-    if op == "access" {
-        ensure!(flags.is_empty(), Refusal::Usage);
+    if matches!(op, "access" | "verify-worker") {
+        let worker_file = match (op, flags) {
+            ("verify-worker", [file]) => Some(file),
+            ("access", []) => None,
+            _ => return Err(Refusal::Usage.into()),
+        };
         let snapshot = Snapshot::compile(current).context(Refusal::Inventory)?;
         let item = snapshot.inventory.find(&id()?).context(Refusal::NotInstalled)?;
         let p = &item.package;
+        if let Some(file) = worker_file {
+            let publisher = p.publisher().context(Refusal::WorkerTarget)?;
+            let runtime = p.runtime_provider.as_ref().context(Refusal::WorkerTarget)?.inspect();
+            let matched_bytes = runtime
+                .worker
+                .context(Refusal::WorkerTarget)?
+                .verify_file(Path::new(file))
+                .context(Refusal::WorkerFile)?;
+            return Ok(serde_json::json!({
+                "api": p.api, "id": p.id, "revision": p.revision, "publisher": publisher,
+                "runtime_provider": runtime, "matched_bytes": matched_bytes,
+            })
+            .to_string());
+        }
         let blocked: std::collections::BTreeMap<_, _> = snapshot.plans.blocked(p).collect();
         return Ok(serde_json::json!({
             "api": p.api,

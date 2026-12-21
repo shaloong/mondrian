@@ -20,6 +20,14 @@ pub(super) fn path() -> Result<PathBuf> {
     Ok(base.join("workbench-extensions.json"))
 }
 pub(super) fn read(path: &Path, max: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    copy_bounded(path, max, &mut bytes)?;
+    Ok(bytes)
+}
+
+// Only consume the sink after success. The opened object can grow between
+// metadata and EOF, so even a streaming consumer needs the read limit.
+pub(super) fn copy_bounded(path: &Path, max: u64, sink: &mut impl std::io::Write) -> Result<u64> {
     let metadata = fs::symlink_metadata(path)?;
     ensure!(
         metadata.is_file() && metadata.len() <= max,
@@ -55,9 +63,8 @@ pub(super) fn read(path: &Path, max: u64) -> Result<Vec<u8>> {
         opened.is_file() && opened.len() <= max,
         "expected a bounded regular file"
     );
-    let mut bytes = Vec::new();
-    file.take(max + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= max, "file exceeds size budget");
+    let bytes = std::io::copy(&mut file.take(max + 1), sink)?;
+    ensure!(bytes <= max, "file exceeds size budget");
     Ok(bytes)
 }
 // The exact bytes reviewed or published, independent of the session-only

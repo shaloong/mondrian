@@ -25,6 +25,22 @@ pub(super) struct Worker {
     pub blake3: String,
 }
 
+impl Worker {
+    /// Compare the bytes selected by the user with this signed target.
+    /// This receipt cannot authorize a later open or a native launch.
+    pub(super) fn verify_file(&self, path: &std::path::Path) -> Result<u64> {
+        const MAX_IMAGE: u64 = 512 * 1024 * 1024;
+        let mut digest = blake3::Hasher::new();
+        let bytes = super::storage::copy_bounded(path, MAX_IMAGE, &mut digest)?;
+        ensure!(bytes > 0, "empty worker image");
+        ensure!(
+            digest.finalize().to_string() == self.blake3,
+            "worker digest mismatch"
+        );
+        Ok(bytes)
+    }
+}
+
 #[derive(Serialize)]
 pub(super) struct Inspection<'a> {
     pub service: &'a str,
