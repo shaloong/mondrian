@@ -8,7 +8,7 @@ use super::{
 use anyhow::{ensure, Context, Result};
 use std::{ffi::OsString, path::Path};
 
-const USAGE: &str = "expected --extension [--json-errors] verify-web | verify-worker <id> <file> | stage-worker <id> <file> | prune-workers | list | access <id> | check <package.json> | install <package.json> [--publisher=<key>] [grants] | enable <id> [grants] | clip-actions <id|default> | rollback <id> [grants] | disable <id> | grant <id> <permission> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata --allow-copy --allow-paste --allow-save --allow-provide-runtime";
+const USAGE: &str = "expected --extension [--json-errors] verify-web | verify-worker <id> <file> | verify-provider <id> | stage-worker <id> <file> | prune-workers | list | access <id> | check <package.json> | install <package.json> [--publisher=<key>] [grants] | enable <id> [grants] | clip-actions <id|default> | rollback <id> [grants] | disable <id> | grant <id> <permission> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata --allow-copy --allow-paste --allow-save --allow-provide-runtime";
 
 // The machine-readable channel contains no untrusted text, file names,
 // package payloads or assertion messages. Keep the cause chain for humans.
@@ -43,6 +43,8 @@ enum Refusal {
     WorkerFile,
     #[error("unable to publish or reclaim runtime image")]
     WorkerStorage,
+    #[error("native runtime startup check failed")]
+    WorkerRuntime,
     #[error("extension operation failed")]
     Internal,
 }
@@ -143,6 +145,10 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
     let arg = args.get(1).context(Refusal::Usage)?;
     let flags = &args[2..];
     let id = || arg.to_str().map(str::to_owned).context(Refusal::Usage);
+    if op == "verify-provider" {
+        ensure!(flags.is_empty(), Refusal::Usage);
+        return verify_provider(path, source, current, &id()?);
+    }
     if matches!(op, "access" | "verify-worker" | "stage-worker") {
         let worker_file = match (op, flags) {
             ("verify-worker" | "stage-worker", [file]) => Some(file),
@@ -290,4 +296,53 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
     check_modules().context(Refusal::ModuleCheck)?;
     storage::publish(path, source, &next).context(Refusal::Publication)?;
     Ok(report)
+}
+
+fn verify_provider(
+    path: &Path,
+    source: storage::Source,
+    inventory: super::manifest::Inventory,
+    id: &str,
+) -> Result<String> {
+    use std::time::{Duration, Instant};
+    let snapshot = Snapshot::compile(inventory).context(Refusal::Inventory)?;
+    let item = snapshot.inventory.find(id).context(Refusal::NotInstalled)?;
+    let p = &item.package;
+    let publisher = p.publisher().context(Refusal::WorkerTarget)?;
+    let runtime = p.runtime_provider.as_ref().context(Refusal::WorkerTarget)?.inspect();
+    ensure!(
+        item.enabled && item.has(Permission::ProvideRuntime),
+        Refusal::PermissionRequired { permission: Permission::ProvideRuntime.name() }
+    );
+    let protocol = runtime.protocol.context(Refusal::WorkerTarget)?;
+    let target = runtime.worker.context(Refusal::WorkerTarget)?;
+    let lease = super::runtime_images::materialize(path, source, &snapshot.inventory, target)
+        .context(Refusal::WorkerStorage)?;
+    // The same inventory lock protects the precise admission decision until
+    // the isolated process is created. No project data is sent by this check.
+    let guard = storage::guard_source(path, source).context(Refusal::WorkerRuntime)?;
+    let worker = mondrian_extension_runtime::NativeLaunch {
+        image: &lease.image,
+        directory: &lease.directory,
+        instance: *super::Uuid::new_v4().as_bytes(),
+    }
+    .spawn()
+    .context(Refusal::WorkerRuntime)?;
+    drop(guard);
+    let mut check_at = Instant::now();
+    mondrian_extension_runtime::verify_provider_ready(worker, runtime.service, || {
+        let now = Instant::now();
+        if now < check_at {
+            return false;
+        }
+        check_at = now + Duration::from_millis(100);
+        storage::guard_source(path, source).is_err()
+    })
+    .context(Refusal::WorkerRuntime)?;
+    let _guard = storage::guard_source(path, source).context(Refusal::WorkerRuntime)?;
+    Ok(serde_json::json!({
+        "api":p.api,"id":p.id,"revision":p.revision,"publisher":publisher,
+        "service":runtime.service,"protocol":protocol,"ready":true,
+    })
+    .to_string())
 }

@@ -168,3 +168,50 @@ pub(super) fn stage(
     candidate.persist(&target).map_err(|e| e.error)?;
     Ok(length)
 }
+
+// A process receives a private verified copy, never an execution handle to
+// the shared store. Its lifetime is tied to the supervisor that owns it.
+pub(super) struct LaunchImage {
+    _directory: tempfile::TempDir,
+    pub image: PathBuf,
+    pub directory: PathBuf,
+}
+
+pub(super) fn materialize(
+    path: &Path,
+    source: Source,
+    inventory: &Inventory,
+    worker: &Worker,
+) -> Result<LaunchImage> {
+    let _guard = storage::guard_source(path, source)?;
+    ensure!(
+        references(inventory).contains(worker.blake3.as_str()),
+        "unreferenced worker"
+    );
+    let store = directory(path, false)?.context("runtime image not installed")?;
+    let lease = tempfile::Builder::new().prefix("mondrian-native-").tempdir()?;
+    #[cfg(target_os = "macos")]
+    let directory = lease.path().canonicalize()?;
+    #[cfg(not(target_os = "macos"))]
+    let directory = std::path::absolute(lease.path())?;
+    let image = directory.join(if cfg!(windows) {
+        "worker.exe"
+    } else {
+        "worker"
+    });
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&image)?;
+    let length =
+        storage::copy_bounded(&store.join(&worker.blake3), provider::MAX_IMAGE, &mut file)?;
+    file.sync_all()?;
+    drop(file);
+    ensure!(
+        worker.verify_file(&image)? == length,
+        "runtime image changed"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o500))?;
+    }
+    Ok(LaunchImage { _directory: lease, image, directory })
+}

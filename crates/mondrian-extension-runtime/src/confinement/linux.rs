@@ -3,7 +3,7 @@
 use super::io;
 use libc::{sock_filter, sock_fprog};
 
-fn audit_arch() -> io::Result<u32> {
+pub(crate) fn audit_arch() -> io::Result<u32> {
     if !cfg!(all(target_pointer_width = "64", target_endian = "little")) {
         return Err(io::ErrorKind::Unsupported.into());
     }
@@ -16,7 +16,7 @@ fn audit_arch() -> io::Result<u32> {
     }
 }
 
-fn load(offset: u32) -> sock_filter {
+pub(crate) fn load(offset: u32) -> sock_filter {
     sock_filter {
         code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
         jt: 0,
@@ -25,7 +25,7 @@ fn load(offset: u32) -> sock_filter {
     }
 }
 
-fn equal(value: u32, yes: u8, no: u8) -> sock_filter {
+pub(crate) fn equal(value: u32, yes: u8, no: u8) -> sock_filter {
     sock_filter {
         code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
         jt: yes,
@@ -34,7 +34,7 @@ fn equal(value: u32, yes: u8, no: u8) -> sock_filter {
     }
 }
 
-fn action(k: u32) -> sock_filter {
+pub(crate) fn action(k: u32) -> sock_filter {
     sock_filter {
         code: (libc::BPF_RET | libc::BPF_K) as u16,
         jt: 0,

@@ -49,7 +49,7 @@ impl Worker {
 #[derive(Serialize)]
 pub(super) struct Inspection<'a> {
     pub service: &'a str,
-    protocol: Option<u32>,
+    pub protocol: Option<u32>,
     pub worker: Option<&'a Worker>,
     pub launch: Blocker,
 }

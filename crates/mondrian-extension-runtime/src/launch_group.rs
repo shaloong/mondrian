@@ -12,6 +12,11 @@ impl Child {
         Self(Some(pid))
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn pid(&self) -> Option<libc::pid_t> {
+        self.0
+    }
+
     fn exited(&mut self, pid: libc::pid_t, blocking: bool) -> io::Result<bool> {
         // WNOWAIT reserves the leader's PID until we have stopped any
         // helpers still holding the worker's input or output pipe.

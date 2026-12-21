@@ -14,7 +14,9 @@ use std::{
 pub mod batch;
 mod launch;
 use launch::launch;
-pub use launch::{Process, WebLaunch, Worker};
+pub use launch::{
+    read_provider_ready, verify_provider_ready, NativeLaunch, Process, WebLaunch, Worker,
+};
 
 // First launch of a newly installed image can spend several seconds in
 // platform checks, before the interpreter receives any input.

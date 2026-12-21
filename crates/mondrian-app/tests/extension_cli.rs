@@ -911,3 +911,63 @@ fn provider_window_rechecks_publisher_revision_and_grant_without_disabling_guest
     run(&["remove", id], true);
     assert_binding("missing_provider");
 }
+
+#[test]
+#[ignore = "requires the compiled native conformance fixtures and live private host probe"]
+fn signed_native_provider_uses_confined_startup_and_retires_bad_or_stalled_workers() {
+    use serde_json::{json, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let run = |args: &[&str], ok| run_at(root, args, ok);
+    let prepare = |id: &str, revision: u32, variable: &str| {
+        let fixture = std::path::PathBuf::from(std::env::var_os(variable).unwrap());
+        let digest = blake3::hash(&std::fs::read(&fixture).unwrap()).to_string();
+        let package = sign(
+            &json!({
+                "id":id,"api":1,"revision":revision,
+                "runtime_provider":{"service":"web-ui","protocols":[1],
+                    "workers":[{"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"blake3":digest}]}
+            }),
+            7,
+        );
+        let pin = format!("--publisher={}", package["publisher"].as_str().unwrap());
+        std::fs::write(root.join("provider.json"), package.to_string()).unwrap();
+        std::fs::copy(fixture, root.join("image")).unwrap();
+        run(
+            &["install", "provider.json", &pin, "--allow-provide-runtime"],
+            true,
+        );
+        assert!(!root.join("mondrian/runtime-images").join(&digest).exists());
+        run(&["verify-provider", id], false);
+        run(&["stage-worker", id, "image"], true);
+        digest
+    };
+    let id = "studio.native";
+    let digest = prepare(id, 1, "MONDRIAN_NATIVE_PROBE");
+    let verify = ["verify-provider", id];
+    for _ in 0..3 {
+        let ready: Value = serde_json::from_str(&run(&verify, true)).unwrap();
+        assert_eq!(ready["ready"], true);
+        assert_eq!(ready["protocol"], 1);
+        assert_eq!(ready["service"], "web-ui");
+    }
+    let image = root.join("mondrian/runtime-images").join(&digest);
+    std::fs::write(&image, b"tampered").unwrap();
+    run(&verify, false);
+    run(&["stage-worker", id, "image"], true);
+    run(&["revoke", id, "provide-runtime"], true);
+    run(&verify, false);
+    run(&["enable", id, "--allow-provide-runtime"], true);
+    run(&verify, true);
+
+    prepare(id, 2, "MONDRIAN_NATIVE_BAD_GREETING");
+    run(&verify, false);
+    run(&["rollback", id, "--allow-provide-runtime"], true);
+    run(&verify, true);
+
+    let stalled = "studio.stalled";
+    prepare(stalled, 1, "MONDRIAN_NATIVE_STALLED");
+    let start = std::time::Instant::now();
+    run(&["verify-provider", stalled], false);
+    assert!(start.elapsed() < std::time::Duration::from_secs(15));
+}

@@ -1,6 +1,10 @@
 //! Worker pipes are the entire IPC contract. Restrict inheritance at spawn,
 //! before the loader or interpreter runs. Never change editor-wide defaults.
 use super::{io, Interface, Path};
+
+#[path = "native_launch.rs"]
+mod native;
+pub use native::{read_provider_ready, verify_provider_ready, NativeLaunch};
 use std::{
     ffi::OsString,
     io::{PipeReader, PipeWriter},
