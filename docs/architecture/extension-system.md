@@ -151,11 +151,15 @@ A frame carries pixels, the document scroll range and bounded viewport rectangle
 in DOM order. The dock coalesces wheel deltas into one absolute position. It keeps
 fractional motion locally and sends whole pixels to avoid engine-specific rounding.
 Until the viewport settles, the old bitmap is display-only and pending clicks expire.
-The mounted surface maps each index back to a host command and exposes native
+The mounted surface resolves submit indices to commands and input indices to their field slots. It exposes native
 buttons, sliders and text inputs for keyboard focus and accessibility. The workbench paints
 focus over the texture. Range controls retain host-owned ticks and pointer capture
 across raster updates. Submission requires a current button and matching draft.
-The host maps the tick to the declared field and freezes that value for review.
+Each range has one named input per command. DOM order controls focus order only.
+A late click from an inactive panel control fails resolution. The workbench drops
+it without rebuilding the active draft or suppressing errors from live commands.
+The host binds the complete set of ticks in declaration order before review,
+then checks every proposed value against that snapshot for every selected clip.
 A text slot supplies geometry only. The native editor owns composition and local
 undo. Committed edits expire button identities without requesting a new bitmap.
 The host resolves a visible text slot to a reviewed static title write using the

@@ -206,7 +206,7 @@ mondrian --extension grant studio.web-shots metadata
 
 **面板声明**
 
-- 仅限 `dock: true`。列入 `buttons` 的命令必须有 `preview: true`，唯一例外是直接调用系统另存对话框的单步 `save_settings` 或 `save_shot_list`。不与 `layout` 共用。
+- 仅限 `dock: true`。`buttons` 中每个命令只列一次，必须有 `preview: true`，唯一例外是直接调用系统另存对话框的单步 `save_settings` 或 `save_shot_list`。不与 `layout` 共用。
 - `web.html` 为 XML 片段，最多 16 KiB、256 个节点（含空白文本），顶层深度为 0，最大深度为 16。
   标签小写且闭合，属性值加引号。文本中的 `&` 和 `<` 写作 `&amp;` 和 `&lt;`。禁用命名空间、DTD、注释和处理指令。
   支持文本和 `main section div span p h1 h2 h3 strong small em ul ol li button input output br hr`，
@@ -240,10 +240,25 @@ mondrian --extension grant studio.web-shots metadata
 
 - 在同一面板中用一个 `<input type="range" data-command="fade"/>` 和独立的 `<button data-command="fade"/>`
   绑定同一命令。保持水平轨道完整可见、无变换和遮挡。控件不可嵌套，禁止自设 `value`。
-- 命令须声明 `preview: true`，唯一一步为 `{"range":{"field":"opacity","min":0,"max":1,"steps":100,"initial":75}}`。
+- 命令须声明 `preview: true`，只能包含 `range` 步骤，例如 `{"range":{"field":"opacity","min":0,"max":1,"steps":100,"initial":75}}`。
   可选字段为 `opacity`（0 到 1）、`rotation_degrees` 或 `scale`（两轴相同）。上下界有限且严格递增。
   `steps` 是等分数（1 到 65535），`initial` 为从 0 到 `steps` 的整数刻度，含两端。例中初值为 0.75。
   此命令只从 Web 面板提交，不可放进菜单、原生按钮或其他命令。
+
+### 同时调整多个属性
+
+安装[批量变换](examples/web-transform.json)时授予 `--allow-edit`。示例在一个命令里声明缩放和不透明度，
+面板先显示不透明度。每个属性只能声明一次，且须有一个同名输入。多个属性共用一个提交按钮。
+以不透明度为例，下面的输出显示本地化属性名和待提交值。
+
+```html
+<output data-command="apply" data-field="opacity"/>
+<input type="range" data-command="apply" data-field="opacity"/>
+```
+
+单滑杆可省略输入上的 `data-field`。输出可省略，若使用必须同时指定命令和字段。
+复核时显示每段的变更。每次提交最多 32 个属性值，因此每段改两个属性时最多选 16 段。
+确认后一次撤销可恢复所有片段的全部修改。标题文本仍须独立提交。
 
 ### 批量标题
 
