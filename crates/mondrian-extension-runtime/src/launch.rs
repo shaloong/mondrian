@@ -59,6 +59,8 @@ pub(super) fn launch(worker: &Path, check: Option<Interface>) -> io::Result<Work
         args: mode.into_iter().map(OsString::from).collect(),
         profile: None,
         env: Vec::new(),
+        #[cfg(target_os = "linux")]
+        browser_networkless: false,
     }
     .start()
 }
@@ -68,6 +70,8 @@ struct Launch<'a> {
     args: Vec<OsString>,
     profile: Option<&'a Path>,
     env: Vec<(&'static str, OsString)>,
+    #[cfg(target_os = "linux")]
+    browser_networkless: bool,
 }
 
 impl Launch<'_> {
@@ -75,6 +79,9 @@ impl Launch<'_> {
         with_pipes(|input, output| platform::spawn(&self, input, output))
     }
 }
+
+#[cfg(target_os = "macos")]
+const BROWSER_NETWORK_PROFILE: &str = "(version 1)(allow default)(deny network*)";
 
 /// Host-owned browser bootstrap only. Extension data travels over the pipe.
 /// The caller owns a fresh private profile until after the child exits.
@@ -93,7 +100,13 @@ impl WebLaunch<'_> {
     ) -> io::Result<Worker<impl Process + use<>>> {
         let profile = std::path::absolute(self.profile)?;
         #[cfg(any(windows, target_os = "macos"))]
+        if !self.executable.is_absolute() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        #[cfg(windows)]
         let program = self.executable;
+        #[cfg(target_os = "macos")]
+        let program = Path::new("/usr/bin/sandbox-exec");
         #[cfg(not(any(windows, target_os = "macos")))]
         let program = Path::new("/usr/bin/python3");
         if !program.is_absolute() {
@@ -110,13 +123,21 @@ impl WebLaunch<'_> {
         };
         #[cfg(target_os = "linux")]
         let args = ["-I", "-B", "-c", self.bootstrap].into_iter().map(OsString::from).collect();
-        #[cfg(not(any(windows, target_os = "linux")))]
+        #[cfg(target_os = "macos")]
+        let args = vec![
+            "-p".into(),
+            BROWSER_NETWORK_PROFILE.into(),
+            self.executable.as_os_str().to_owned(),
+        ];
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         let args = Vec::new();
         let worker = Launch {
             program,
             args,
             profile: Some(&profile),
             env: browser_environment(),
+            #[cfg(target_os = "linux")]
+            browser_networkless: true,
         }
         .start()?;
         native::await_provider_ready_with(worker, read_web_ready, cancelled)
@@ -210,6 +231,10 @@ mod platform {
             os::unix::process::CommandExt,
             process::{Command, Stdio},
         };
+        let filter = launch
+            .browser_networkless
+            .then(crate::seccomp::browser_network_rules)
+            .transpose()?;
         let mut cmd = Command::new(launch.program);
         if let Some(dir) = launch.profile {
             cmd.current_dir(dir);
@@ -224,7 +249,22 @@ mod platform {
         // SAFETY: between fork and exec use a raw syscall only. Mark, don't
         // close, so std's own exec-error pipe can still report launch failure.
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
+                if let Some(rules) = &filter {
+                    let program = libc::sock_fprog {
+                        len: rules.len() as u16,
+                        filter: rules.as_ptr().cast_mut(),
+                    };
+                    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                        || libc::prctl(
+                            libc::PR_SET_SECCOMP,
+                            libc::SECCOMP_MODE_FILTER,
+                            &raw const program,
+                        ) != 0
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
                 if libc::syscall(
                     libc::SYS_close_range,
                     3u32,

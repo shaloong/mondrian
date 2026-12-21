@@ -22,6 +22,18 @@ fetch(root + "data").then(unexpected, () => denied.add("fetch"));
 const frame = document.createElement("iframe");
 frame.src = root + "frame";
 document.body.append(frame);
+let iceReady = true;
+let peer;
+if (STUN_PORT !== 0 && typeof RTCPeerConnection !== "undefined") {
+  iceReady = false;
+  try {
+    peer = new RTCPeerConnection({iceServers: [{urls: "stun:127.0.0.1:STUN_PORT"}]});
+    peer.createDataChannel("probe");
+    peer.createOffer().then(offer => peer.setLocalDescription(offer)).then(
+      () => { iceReady = true; }, () => { iceReady = true; }
+    );
+  } catch (_) { iceReady = true; }
+}
 window.panelButtons = () => ({buttons: [], top: 0, limit: 0});
 window.afterPaint = () => Promise.resolve();
 let step = 0;
@@ -31,7 +43,7 @@ window.activate = points => {
     return "must-not-reach-host";
   }
   if (allowed) return "unexpected";
-  if (denied.size !== 3) return "pending";
+  if (denied.size !== 3 || !iceReady) return "pending";
   switch (step++) {
     case 0:
       window.open(root + "popup");

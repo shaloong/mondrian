@@ -47,7 +47,10 @@ pub(super) enum Request {
     },
     Click([[f32; 2]; 2]),
     #[cfg(test)]
-    OfflineCheck(u16),
+    OfflineCheck {
+        port: u16,
+        stun_port: u16,
+    },
 }
 
 impl Request {
@@ -74,9 +77,11 @@ impl Request {
                 Some(size[0] as usize * size[1] as usize * 4)
             }
             #[cfg(test)]
-            Self::OfflineCheck(port) => {
+            Self::OfflineCheck { port, stun_port } => {
                 ensure!(first, "offline fixture must be the first document");
-                let document = include_str!("offline.html").replace("PORT", &port.to_string());
+                let document = include_str!("offline.html")
+                    .replace("STUN_PORT", &stun_port.to_string())
+                    .replace("PORT", &port.to_string());
                 serde_json::to_writer(
                     &mut *input,
                     &serde_json::json!({"size":[160,120],"document":document}),
@@ -764,6 +769,17 @@ fn browser_to_dock_blocks_resources_and_navigation_without_document_csp() {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
+    #[cfg(unix)]
+    let stun = {
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        socket
+    };
+    #[cfg(unix)]
+    let stun_port = stun.local_addr().unwrap().port();
+    // The Windows provider retains the existing static-document boundary.
+    #[cfg(windows)]
+    let stun_port = 0;
     let mut supervisors = Supervisors::default();
     let worker = supervisors.start_diagnostic(None).unwrap().unwrap();
     let exchange = |request| {
@@ -781,7 +797,7 @@ fn browser_to_dock_blocks_resources_and_navigation_without_document_csp() {
             thread::sleep(Duration::from_millis(10));
         }
     };
-    exchange(Request::OfflineCheck(port));
+    exchange(Request::OfflineCheck { port, stun_port });
     let click = || String::from_utf8(exchange(Request::Click([[0.5, 0.5]; 2])).data).unwrap();
     let deadline = Instant::now() + Duration::from_secs(4);
     let mut stage = click();
@@ -807,6 +823,16 @@ fn browser_to_dock_blocks_resources_and_navigation_without_document_csp() {
             .recv_timeout(Duration::from_secs(4))
             .expect("document replacement did not retire the worker")
             .is_err());
+    }
+    #[cfg(unix)]
+    {
+        // Let the ICE agent try its local STUN destination before retiring
+        // the process; a browser with WebRTC disabled has no such client.
+        thread::sleep(Duration::from_secs(2));
+        assert_eq!(
+            stun.recv_from(&mut [0; 128]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
     drop(worker);
     assert!(supervisors.drain());
