@@ -324,9 +324,13 @@ uses the same window review, publication authority, bounded frames and
 click geometry checks as signed external providers. Its enable decision is
 persisted with the machine inventory. Extension invocations and edit preview
 confirmation recheck that publication at admission, including operations
-already queued outside the provider channel. Shared artifact installation,
-version management, guest-script confinement and resource pressure checks
-remain open.
+already queued outside the provider channel. The optional Windows browser is an explicitly imported official archive.
+The host verifies the catalog's archive digest and complete installed file
+tree, keeps shared read-only file handles and a version lease throughout
+browser execution, and repairs a damaged inactive slot using a staged
+replacement. The editor and all guest packages share one per-user component.
+macOS and Ubuntu use system engines. Version selection, update and retirement,
+guest-script confinement and sustained resource pressure checks remain open.
 
 1. **Resolve.** Discover a provider's identity, publisher, interface versions,
    execution targets and optional editor services from metadata. Bind each

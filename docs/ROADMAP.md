@@ -21,7 +21,8 @@
 
 **Extensions 当前开发范围**　按[实施计划](extensions/implementation-plan.md#runtime-providers)
 已验[签名提供者登记](extensions/README.md#运行时提供者登记)、独立高危授权与撤销。Worker 核验、图形化制品导入与回收、原生受限启动诊断、窗口绑定与权限复核、受信子进程回收、原生实例崩溃回收、外部 Web 服务实例与撤权、[Wasm ABI v1](extensions/README.md#wasm-模块-abi-v1) 和 Rust/C/C++ 构建已通过 Windows、Ubuntu、macOS 定向验证。
-Windows 原生实例私有存储边界、三端官方与外部 Web Provider 公共协议、官方身份与启停、跨发布实例及操作撤权已验。继续推进官方 Web 共享制品安装和版本管理、资源压力验收及内置 JavaScript 单文件临时扩展。
+Windows 原生实例私有存储边界、三端官方与外部 Web Provider 公共协议、官方身份与启停、跨发布实例及操作撤权已验。Windows x64 官方 Web 共享制品安装与修复、三端原生资源限额实际对照及 QuickJS 三端引擎探针已验。
+继续推进官方 Web 版本管理与动态来宾隔离、持续资源验收和内置 JavaScript 单文件编辑器及执行链。
 首轮验收包括无浏览器完成批量编辑、一次撤销，以及官方和第三方运行时的权限隔离。宏录制、
 TypeScript、可选 Python 和通用原生执行按 R5、R7、R8 分项跟进。
 
