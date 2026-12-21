@@ -13,7 +13,7 @@ Wasm 仅开放受限变换，浏览器引擎和分发方式仍待验证。
 | [Authoring Session](../../crates/mondrian-editor-state/src/session.rs) | 项目快照、作者代、事务、Undo/Redo | 选择变换已按会话和作者代复核。后续扩展查询对象，保持可变对象和内部闭包在宿主内 |
 | [Product Action](../../crates/mondrian-app/src/app/product_action.rs) | 类型化产品操作与外部消息解码 | 对外版本、参数校验、调用者授权和请求终态；未知消息不能自动获得任意操作权限 |
 | [命令描述符](../../crates/mondrian-app/src/app_ui/commands.rs) | 内置命令的稳定 ID、标题、绑定和 Action 工厂 | 扩展可组合白名单动作并按上下文启停，公开的可执行命令协议待验证 |
-| [面板身份](../../crates/mondrian-editor-state/src/state.rs)与[工作台组装](../../crates/mondrian-app/src/app_ui/panels.rs) | 稳定贡献 ID、原生布局、受限 Web 停靠、选择值、键盘按钮、数值滑杆与布局恢复 | 输入法、读屏实测与运行时分发 |
+| [面板身份](../../crates/mondrian-editor-state/src/state.rs)与[工作台组装](../../crates/mondrian-app/src/app_ui/panels.rs) | 稳定贡献 ID、原生布局、Web 停靠与窗口内浮动、选择值、键盘、表单与布局恢复 | 输入法、读屏实测与运行时分发 |
 | [Fluent 本地化](../../crates/mondrian-app/src/app_ui/localization.rs) | 内置与外置语言、不可变 formatter、回退 | 宿主语言包变更需要重启，扩展标题支持重载 |
 | [用户偏好](../../crates/mondrian-app/src/app_ui/preferences_store.rs) | 本机语言、工作区与原生插件选择等状态 | 安装与授权使用独立本机清单，扩展私有数据仍待设计 |
 | [PlatformService](../../crates/mondrian-platform-core/src/desktop.rs) | 平台对话框、剪贴板等内部接口 | 受授权的窄服务适配；不把整个内部服务或 OS handle 暴露给扩展 |
@@ -144,7 +144,7 @@ Authoring Session 与作者版本；批量编辑形成一个事务，不让外�
 宿主绑定本次挂载，按展示的控件查找实际动作，再走已有授权与事务。三端回归覆盖关闭重开、
 未展示及禁用命令、非法消息、重复提交和重载失效。[Web 镜头面板](README.md#web-镜头面板)共用此入口。
 
-三端通过 MWP3 真实面板 15 项回归，包含原位交替启停与点击、连续纵向滚动、边界复用及旧点击失效。
+三端通过 MWP3 真实面板 16 项回归，包含原位交替启停与点击、连续纵向滚动、边界复用及旧点击失效。
 按[部署说明](README.md#web-镜头面板)准备引擎及图形环境。修改 Swift 后须重新编译同配置的辅助程序。用 `cargo build --locked -p mondrian-app --bin mondrian` 构建同配置编辑器，再用
 `cargo test --locked -p mondrian-app --lib browser_to_dock -- --ignored --test-threads=1` 复验。
 覆盖真实浏览器、601×271 末行末列单像素、1× / 1.5× GPU 颜色回读、静止复用、左键、Tab 正反向导航、焦点提示、
@@ -232,11 +232,15 @@ Windows 每轮仍有 12–21 次迟交，Ubuntu 即使没有迟交也会跳过�
 [数值输入](../../crates/mondrian-app/src/app_ui/extensions/range_tests.rs)三端验证拖动中刷新、键盘端点与步进、过期提交拒绝、两段预览和一次撤销。
 同一示例通过三端 CLI 安装、非法升级保留原包、重新授权、回退、撤权和移除。
 [多字段变换](examples/web-transform.json)三端真实面板按清单反序排列滑杆，验证字段名、旧点击不清空草稿、两段同时修改缩放与不透明度和一次撤销。
-601×271、1×，在独立页面交替设置 0.1 / 0.9，逐帧检查滑轨区域变化。预热 10 次后测 60 次，
+单滑杆独立页面（601×271、1×）交替设置 0.1 / 0.9，逐帧检查滑轨区域变化。预热 10 次后测 60 次，
 从发送到整帧返回的中位数 / P95（ms）为 Windows 17.27 / 24.89、Ubuntu Xvfb 4.50 / 5.22、macOS 0.44 / 0.51，不含编辑器合成。
 [批量标题](../../crates/mondrian-app/src/app_ui/extensions/title_tests.rs)三端通过输入框点击、中文组字与取消、提交、本地撤销、
 旧操作拒绝、两标题预览与一次项目撤销。输入期间复用同一浏览器帧，事件由编辑器测试注入。
-尚未实测桌面拖放和多屏。独立系统窗口、进程级网络隔离、混合类型表单、系统输入法与读屏、发布归档和长时交互负载仍待验证。扩展 JS/TS 仍未开放。
+[混合表单](examples/web-title-style.json)三端验证复核时撤权、先输入文字再修改滑杆、过期按钮失效。
+两段中一段原文相同，确认只改一处文字和两处不透明度，撤销一次恢复完整序列。
+三端实测安装、非法升级保留原包、撤权、移除及 7 项 Worker 和 SDK 回归。单标题 / 混合示例交替预检
+各 9 次的中位数（含启动，validation，ms）为 Windows 86.23 / 82.13、Ubuntu 10.93 / 10.79、macOS 19.38 / 18.75，仅作同机对照。
+尚未实测桌面拖放和多屏。独立系统窗口、进程级网络隔离、系统输入法与读屏、发布归档和长时交互负载仍待验证。扩展 JS/TS 仍未开放。
 
 **退出条件：** 面板可停靠/浮动、缩放、键盘访问和使用输入法；隐藏、关闭、扩展禁用、
 崩溃和重启后的布局恢复行为明确。浏览器网络资源与导航也受策略控制，不只检查 SDK fetch。

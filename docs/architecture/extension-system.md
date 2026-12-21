@@ -162,9 +162,10 @@ The host binds the complete set of ticks in declaration order before review,
 then checks every proposed value against that snapshot for every selected clip.
 A text slot supplies geometry only. The native editor owns composition and local
 undo. Committed edits expire button identities without requesting a new bitmap.
-The host resolves a visible text slot to a reviewed static title write using the
-same parameter batch as numeric edits. Panel messages carry no draft, original
-title, numeric write value or project address.
+A form can combine one title slot with named ranges. The host limits the
+selection by the declared number of fields per clip. It builds the review
+and parameter writes together per clip, omitting unchanged text only. Neither
+the browser nor the compute worker receives the original title or its replacement.
 
 Optional command search uses a
 native field outside the texture. IME, composition, local undo and clipboard
@@ -212,11 +213,10 @@ Workbench registries own UI slots and command routing. Effects, Audio, Media,
 and other domains continue to own admission and execution of their providers.
 There is no universal registry that replaces their semantic authorities.
 
-A future manifest needs stable Extension identity, version, host/API compatibility,
-resources, contributions, runtime entries/targets, activation conditions,
-dependencies, and requested permission scopes. Exact schema, field names,
-archive extension, URL scheme, signing, and registry protocol are not selected.
-Do not present illustrative package examples as supported public APIs.
+[API 1](../extensions/README.md) defines local JSON packages, stable IDs,
+revision checks, contributions, permission declarations and dependencies.
+The optional signed envelope binds publisher identity across revisions.
+Archive format, URL schemes and registry protocols remain open.
 
 Contribution IDs are distinct from package, runtime-instance, authored-instance,
 and native-format identities. Replacement points define compatible interfaces,
@@ -326,12 +326,10 @@ normal app exit until it returns. OS transfer has no independent time or allocat
 budget. The 16 KiB parser accepts only API 1 data matching the declared fields
 and selection. Clipboard data cannot feed Wasm or appear in diagnostics.
 
-The host brokers external filesystem reads/writes, network access, credentials,
-device/clipboard/screen access, launching or connecting to local programs, and
-other sensitive services. Scope can identify a selected file/directory, service
-origin, or concrete companion. Private Extension storage can be provided by
-default with quotas; it does not imply access to other Extensions or arbitrary
-user files. Project access also follows declared/authorized API scopes.
+Alpha exposes only the file and clipboard operations above. Additional services
+require separate grants and enforcement for their specific targets, including
+network origins, credentials, devices, screen capture and companion applications.
+Private storage would need per-package quotas and isolation from user files.
 
 | Current outcome | Required behavior |
 | --- | --- |
@@ -344,8 +342,8 @@ user files. Project access also follows declared/authorized API scopes.
 These are semantic outcomes, not frozen error enum names. File pickers may grant
 access to the selected target. The host remembers user decisions for the chosen
 scope/lifetime, provides inspection/revocation, and avoids re-prompting after a
-denial. Grant storage identity, lifetime, upgrade handling and UI require later
-design; new requested authority must not inherit unrelated prior consent.
+denial. The manager distinguishes persistent, load and project-session grants.
+New authority must not inherit unrelated prior consent.
 The broker revalidates current policy and concrete target on each admission,
 including redirected network destinations and filesystem aliases/symlinks.
 Revocation stops subsequent admissions and cancels ongoing work where feasible;
@@ -414,9 +412,10 @@ Avoid speculative generic object bags as a substitute for those contracts.
 
 See the [implementation readiness plan](../extensions/implementation-plan.md)
 for current source entry points, work-package dependencies, experiments and
-acceptance scenarios. It schedules no runtime work before the native-host prerequisite.
+acceptance scenarios. The stages below describe dependencies. See the plan for
+verified combinations and the remaining release requirements.
 
-1. **Current prerequisite:** finish the intended native audio/video host scope.
+1. **Native prerequisites:** preserve the qualified audio/video host scope.
    Retain native binary identity, compiled semantics, and qualification evidence.
    Source APIs use Extension/External terminology. Preserve authored keys and
    the project wire representation independently of source naming.
@@ -449,12 +448,10 @@ Preview/Export parity. Current native-plugin tests are not proof of this sandbox
 
 ## Remaining implementation decisions
 
-No further product decision blocks this documentation. Resolve these by focused
-prototypes after native-plugin work: browser engine/distribution/embedding; Rust
-container coverage and OS isolation; headless JS runtime; authenticated protocol
-and large-data handles; permission scopes/lifetimes/upgrade UI; process budgets;
-manifest/archive/schema and development tools. Bring material compatibility,
-footprint or capability tradeoffs back for product selection with measurements.
+Open decisions include browser distribution, process isolation, headless JS,
+authenticated large-data handles, additional permission scopes and package
+distribution. Qualify each supported target with measured costs and failure
+cases before expanding the public API.
 
 Mechanism references, not framework adoption decisions:
 [Electron sandbox](https://www.electronjs.org/docs/latest/tutorial/sandbox),

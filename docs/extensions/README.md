@@ -165,7 +165,8 @@ mondrian --extension remove studio.language-fr
 | `windows` | 每个窗口声明 `id`、`title` 和非空 `menus`。`buttons` 引用 1 至 8 个本包命令。默认模态，`"dock": true` 时可用 `layout` 替代 `buttons`，或给 `buttons` 配置 `web` |
 | `steps` | 字符串调用内置命令，`{"command":"focus"}` 调用本包命令，`{"offset_frames":-12}` 按当前序列帧率相对定位，最早到第零帧。`set` 写入绝对值，`adjust` 按当前值调整。引用和展开内容合计最多 8 步，禁止循环 |
 
-除独占执行的 `copy_settings` 外，可以先执行以下工作区或面板动作，末尾可接一个其他动作或一组片段属性写入。
+普通命令可以先切换工作区或聚焦面板，末尾可接一个其他动作或一组片段属性写入。
+剪贴板操作、另存和 Web 输入表单各自独立执行，不能附带工作区操作。
 
 - 工作区 `workspace.` 后接 `editing`、`color`、`audio`、`compositing`、`export`。
 - 聚焦 `panel.` 后接 `assets`、`viewer`、`timeline`、`inspector`、`effects`、`node_graph`、`export`。
@@ -240,7 +241,7 @@ mondrian --extension grant studio.web-shots metadata
 
 - 在同一面板中用一个 `<input type="range" data-command="fade"/>` 和独立的 `<button data-command="fade"/>`
   绑定同一命令。保持水平轨道完整可见、无变换和遮挡。控件不可嵌套，禁止自设 `value`。
-- 命令须声明 `preview: true`，只能包含 `range` 步骤，例如 `{"range":{"field":"opacity","min":0,"max":1,"steps":100,"initial":75}}`。
+- 命令须声明 `preview: true`，用 `range` 声明数值输入，例如 `{"range":{"field":"opacity","min":0,"max":1,"steps":100,"initial":75}}`。
   可选字段为 `opacity`（0 到 1）、`rotation_degrees` 或 `scale`（两轴相同）。上下界有限且严格递增。
   `steps` 是等分数（1 到 65535），`initial` 为从 0 到 `steps` 的整数刻度，含两端。例中初值为 0.75。
   此命令只从 Web 面板提交，不可放进菜单、原生按钮或其他命令。
@@ -256,9 +257,9 @@ mondrian --extension grant studio.web-shots metadata
 <input type="range" data-command="apply" data-field="opacity"/>
 ```
 
-单滑杆可省略输入上的 `data-field`。输出可省略，若使用必须同时指定命令和字段。
+命令仅含一个滑杆且没有文字框时，可省略输入上的 `data-field`。输出可省略，若使用必须同时指定命令和字段。
 复核时显示每段的变更。每次提交最多 32 个属性值，因此每段改两个属性时最多选 16 段。
-确认后一次撤销可恢复所有片段的全部修改。标题文本仍须独立提交。
+确认后一次撤销可恢复所有片段的全部修改。
 
 ### 批量标题
 
@@ -268,8 +269,10 @@ mondrian --extension grant studio.web-shots metadata
 
 - 用一个 `<input type="text" data-command="replace"/>` 和独立的 `<button data-command="replace"/>`
   绑定同一命令。输入框必须完整可见。宿主绘制编辑框和提交按钮，网页只提供位置，不能预填或读取文字。
-- 声明 `preview: true`，唯一一步为 `{"title_text":"replace"}`。仅允许从此类 Web 控件触发。
-  `multiple: true` 支持一次最多 32 个标题。提交单行、非纯空白、无控制字符的文字，最多 1024 个 UTF-8 字节，保留首尾空格。
+- 声明 `preview: true`，用一个 `{"title_text":"replace"}` 声明文字输入。仅允许从此类 Web 控件触发。
+  单独替换文字时，`multiple: true` 支持一次最多 32 个标题。提交单行、非纯空白、无控制字符的文字，最多 1024 个 UTF-8 字节，保留首尾空格。
+- [标题与不透明度](examples/web-title-style.json)把文字和滑杆绑定到同一命令。文字框不写 `data-field`，每个滑杆都要指定字段。
+  只允许文字替换和不同属性的 `range` 步骤。按每段声明的字段数计算上限，示例最多 16 段。原文相同的标题仍会应用数值变换。
 
 ## 停靠面板与批量写入
 
