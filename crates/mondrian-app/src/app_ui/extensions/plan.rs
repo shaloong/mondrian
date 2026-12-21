@@ -67,9 +67,9 @@ use super::broker::{Access, ClipTarget, Field, Write};
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum PublicAction {
-    CreateSolidColorAsset,
-    CreateAdjustmentLayerAsset,
-    CreateAssetFolder,
+    CreateSolidColorAsset {},
+    CreateAdjustmentLayerAsset {},
+    CreateAssetFolder {},
     SetViewerPreviewResolution {
         scale: f32,
     },
@@ -101,9 +101,9 @@ impl PublicAction {
             },
         };
         match self {
-            Self::CreateSolidColorAsset => asset_create_solid_color_action(None),
-            Self::CreateAdjustmentLayerAsset => asset_create_adjustment_layer_action(None),
-            Self::CreateAssetFolder => {
+            Self::CreateSolidColorAsset {} => asset_create_solid_color_action(None),
+            Self::CreateAdjustmentLayerAsset {} => asset_create_adjustment_layer_action(None),
+            Self::CreateAssetFolder {} => {
                 asset_create_folder_action(AssetCreateFolderPayload { parent_folder_id: None })
             }
             Self::SetViewerPreviewResolution { scale } => {
