@@ -310,6 +310,17 @@ mondrian --extension remove studio.language-fr
 - 授权编辑后可使用 `timeline.split_at_playhead`、`timeline.mark_in`、`timeline.mark_out`、`edit.duplicate`、`edit.delete_selection`、`edit.ripple_delete_selection`、`timeline.create_basic_title`。
 - 同一编辑授权还支持 `timeline.link_selection` / `timeline.unlink_selection`、`timeline.enable_selection` / `timeline.disable_selection`、`timeline.trim_in_to_playhead` / `timeline.trim_out_to_playhead`、`timeline.roll_cut_to_playhead`、`timeline.clear_in_out`、`timeline.lift_range`、`timeline.extract_range`。入口使用和原生命令相同的可用性、锁轨约束及历史记录。
 
+带类型参数的终止步骤使用 `{"action":{"type":"…"}}`，需要编辑权限。可先附加工作区或面板聚焦，
+受控动作及帧偏移之后不得再接其他步骤。
+
+| `type` | 参数和产品语义 |
+| --- | --- |
+| `create_solid_color_asset`、`create_adjustment_layer_asset`、`create_asset_folder` | 无附加字段。在当前项目的素材库根目录创建对象，走素材库原生操作。 |
+| `set_viewer_preview_resolution` | `scale` 为 0.125 至 1 的有限数值，修改活动序列的预览分辨率，支持项目 Undo/Redo。 |
+| `set_export_preset` | `preset` 为内置交付预设 ID，例如 `proxy720p`。更新当前应用会话的交付草稿，不排队或写出文件。 |
+
+素材库创建和交付草稿沿用各领域自身的持久化和会话语义，不进入序列 Undo；撤权只控制未来操作。
+
 ## Web 镜头面板
 
 安装[示例](examples/web-shots.json)，授予读取选择和编辑权限即可预览缩放。导入需要另行授予镜头数据权限。
