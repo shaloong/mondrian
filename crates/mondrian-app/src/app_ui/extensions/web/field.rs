@@ -52,13 +52,17 @@ impl Field {
     // retain only committed content.
     pub fn retire(&mut self, model: &source::Input, slot: usize, changed: &Rc<Cell<bool>>) {
         let mut next = Self::new(model, slot, changed);
-        match (&*self, &mut next) {
+        next.restore_value(self);
+        *self = next;
+    }
+
+    pub fn restore_value(&mut self, previous: &Self) {
+        match (previous, self) {
             (Self::Text(old), Self::Text(new)) => new.set_text(old.text().to_owned()),
             (Self::Range(old), Self::Range(new)) => {
                 new.set_value(old.value());
             }
-            _ => return,
+            _ => {}
         }
-        *self = next;
     }
 }

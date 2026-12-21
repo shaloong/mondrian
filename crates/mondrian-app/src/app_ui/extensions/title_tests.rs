@@ -208,7 +208,14 @@ fn browser_to_dock_native_title_ime_review_and_atomic_undo() {
     assert!(wait(&mut host, &mut panels, density).is_empty());
     assert!(check(&host, old).is_err());
     assert_eq!(panels.frames().next().unwrap().serial, serial);
+    let retired = submit(&host);
+    host.mark_dirty();
+    host.refresh_if_dirty(Rect::new(0., 0., 1280., 720.));
+    assert!(wait(&mut host, &mut panels, density).is_empty());
+    assert!(check(&host, retired).is_err());
+    assert_eq!(panels.frames().next().unwrap().serial, serial);
     let current = submit(&host);
+    assert_ne!(retired, current);
     assert!(router.focus_widget(
         &mut WidgetTreeView::new(host.active_root_mut()),
         current,

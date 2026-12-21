@@ -29,6 +29,12 @@ pub(super) struct Projection {
     input: Arc<source::Input>,
 }
 
+impl Projection {
+    pub(super) fn has_fields(&self) -> bool {
+        !self.input.fields.is_empty()
+    }
+}
+
 #[derive(PartialEq, Clone)]
 struct Document {
     size: [u32; 2],
@@ -736,6 +742,24 @@ fn visit(widget: &mut dyn Widget, each: &mut impl FnMut(&mut Surface)) {
             visit(child, each);
         }
     }
+}
+
+// Transfer only committed field contents between matching live mounts in
+// one synchronous rebuild. New widgets keep their own IDs, callbacks and
+// empty focus, undo, IME and pending-click state. Nothing survives unmount.
+pub(in crate::app_ui) fn restore_form_values(previous: &mut dyn Widget, next: &mut dyn Widget) {
+    visit(previous, &mut |old| {
+        if old.fields.is_empty() {
+            return;
+        }
+        visit(next, &mut |new| {
+            if old.panel == new.panel && old.projection == new.projection {
+                for (field, previous) in new.fields.iter_mut().zip(&old.fields) {
+                    field.restore_value(previous);
+                }
+            }
+        });
+    });
 }
 
 impl Drop for Panels {

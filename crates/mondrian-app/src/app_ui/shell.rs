@@ -2190,8 +2190,12 @@ impl AppUiAppRoot {
         let asset_grid_state = collect_asset_grid_state(&self.dock);
         let panel_list_state = collect_panel_list_state(&self.dock);
         let panel_scroll_state = collect_panel_scroll_state(&self.dock);
+        let keep_forms =
+            same_author_scope && self.models.extensions.same_form_scope(&models.extensions);
         self.models = models;
-        self.set_floating(self.floating_layout());
+        let floating_layout = self.floating_layout();
+        let mut previous_floating = self.floating.take();
+        self.set_floating(floating_layout);
         apply_viewer_zoom_mode(&mut self.models, self.viewer_zoom_mode);
         let mut dock = build_dock_tree_for_workspace(
             self.models.clone(),
@@ -2208,7 +2212,7 @@ impl AppUiAppRoot {
                 timeline.restore_keyboard_identity(previous)
             });
         }
-        self.dock = dock;
+        let mut previous_dock = std::mem::replace(&mut self.dock, dock);
         self.dock.restore_layout(&layout);
         restore_curve_view_state(&mut self.dock, &curve_states);
         restore_control_inspection_state(&mut self.dock, &control_states);
@@ -2224,6 +2228,16 @@ impl AppUiAppRoot {
             restore_panel_list_state(&mut self.dock, &panel_list_state);
             restore_timeline_view_state(&mut self.dock, &timeline_state);
             restore_panel_scroll_state(&mut self.dock, &panel_scroll_state);
+        }
+        if keep_forms {
+            use super::extensions::web::restore_form_values;
+            restore_form_values(&mut previous_dock, &mut self.dock);
+            if let (Some(previous), Some(next)) = (
+                previous_floating.as_deref_mut(),
+                self.floating.as_deref_mut(),
+            ) {
+                restore_form_values(previous, next);
+            }
         }
     }
 

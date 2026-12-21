@@ -98,6 +98,9 @@ pub(in crate::app_ui) struct DockViews {
     activation: Option<Uuid>,
     frame: i64,
     missing: String,
+    // Drafts belong to the ordered edit targets, even if two selections
+    // would display identical readouts. The shell checks session and sequence.
+    form_scope: Option<(u64, Arc<[crate::app::SelectedClipRef]>)>,
     // Local to the live model, never shared with its tab factories. A successful
     // extension dispatch requests a fresh model before the next UI turn.
     submitted: HashSet<Uuid>,
@@ -117,12 +120,28 @@ impl DockViews {
             }
         }
         Self {
+            form_scope: (state.selected_clips().len() <= super::query::MAX_ROWS
+                && entries
+                    .values()
+                    .any(|v| v.web.as_ref().is_some_and(super::web::Projection::has_fields)))
+            .then(|| {
+                (
+                    state.project_author_generation(),
+                    Arc::from(state.selected_clips()),
+                )
+            }),
             activation: snapshot.map(|s| s.token),
             frame: state.current_frame(),
             entries: Arc::new(entries),
             missing: localizer.text("extension-missing"),
             submitted: HashSet::new(),
         }
+    }
+
+    pub(in crate::app_ui) fn same_form_scope(&self, next: &Self) -> bool {
+        self.form_scope.is_some()
+            && self.form_scope == next.form_scope
+            && self.activation == next.activation
     }
 
     pub(in crate::app_ui) fn title(&self, id: Uuid) -> &str {

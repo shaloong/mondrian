@@ -452,6 +452,11 @@ fn play(
     assert_eq!(host.app_state().project_author_generation(), revision);
     let adjusting = drag.is_some();
     if let Some(drag) = drag {
+        // A background model update can land while capture defers the
+        // rebuild. Reproduce this independently of decoder scheduling.
+        host.mark_dirty();
+        host.refresh_if_dirty(BOUNDS);
+        assert!(host.has_pending_ui_refresh());
         drag.release(&mut host, &mut panels, original != 0.);
     }
     dispatch(&mut host, Action::TogglePlay);

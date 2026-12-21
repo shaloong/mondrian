@@ -152,6 +152,7 @@ fn exercise_range(windows: usize) {
     let nodes = collect_accessibility_nodes(view);
     assert_eq!(nodes.len(), 2);
     assert_eq!(nodes[0].role, AccessibilityRole::Slider);
+    let initial = nodes[0].value.clone();
     let slider = nodes[0].widget_id;
     let bounds = view.child(0).unwrap().accessibility_bounds().unwrap();
     let stale = dock::invoke(nodes[1].widget_id.0, "fade");
@@ -280,6 +281,40 @@ fn exercise_range(windows: usize) {
     assert_eq!(read(&host), [0.01; 2]);
     run(&mut host, Action::Undo);
     assert_eq!(read(&host), before);
+    assert!(wait(&mut host, &mut panels, density).is_empty());
+    let value = |host: &AppUiHost| {
+        mounted(host.root(), panel)
+            .unwrap()
+            .child(0)
+            .unwrap()
+            .accessibility()
+            .unwrap()
+            .value
+    };
+    assert_eq!(value(&host), initial, "do not carry a draft across an edit");
+
+    // Same pixels, different target order. Neither text nor slider drafts
+    // may follow the controls into this new selection.
+    let id = mounted(host.root(), panel).unwrap().child(0).unwrap().id();
+    assert!(router.focus_widget(
+        &mut WidgetTreeView::new(host.active_root_mut()),
+        id,
+        &|_| panic!()
+    ));
+    let key = match &initial {
+        Some(mondrian_ui_core::AccessibilityValue::Number { value, max, .. }) if value == max => {
+            KeyCode::Home
+        }
+        _ => KeyCode::End,
+    };
+    route(&mut router, &mut host, UiEvent::KeyDown { key, modifiers });
+    assert!(wait(&mut host, &mut panels, density).is_empty());
+    assert_ne!(value(&host), initial);
+    host.with_validation_app_state_mut(|state| state.selection.selected_clips.reverse());
+    host.mark_dirty();
+    host.refresh_if_dirty(Rect::new(0., 0., 1280., 720.));
+    assert!(wait(&mut host, &mut panels, density).is_empty());
+    assert_eq!(value(&host), initial);
     assert!(panels.shutdown());
     ACTIVE.with(|slot| slot.take());
 }
