@@ -724,6 +724,9 @@ impl Request {
     ) -> Result<super::provider::NativeBinding> {
         let checked = self.call.check(state, dialog)?;
         checked.plan()?;
+        if let Some(draft) = &self.call.draft {
+            return draft.binding.clone().context("script runtime unavailable");
+        }
         checked
             .snapshot
             .command_binding(&self.call.invocation.key)

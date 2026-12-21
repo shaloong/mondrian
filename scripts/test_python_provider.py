@@ -25,7 +25,7 @@ def main():
         env=dict(os.environ)
         for name,wheels in [("BASE",[]),("DEPS",args.wheel)]:
             output=root/f"{name.lower()}.zip"
-            command=[str(python),str(builder),"--python",str(python),"--output",str(output)]
+            command=[str(python),"-B",str(builder),"--python",str(python),"--output",str(output)]
             for wheel in wheels:
                 command.extend(["--wheel",wheel])
             built=subprocess.run(command,check=True,capture_output=True,timeout=240)

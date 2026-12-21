@@ -1432,6 +1432,46 @@ impl ScriptUi {
         self.host.drain_pending_actions(&self.pending, self.bounds, platform);
     }
 
+    fn choose_language(
+        &mut self,
+        current: &str,
+        index: usize,
+        platform: &dyn mondrian_platform::PlatformService,
+    ) {
+        use mondrian_ui_core::{
+            tree::WidgetTreeView,
+            widget::{collect_accessibility_nodes, AccessibilityRole},
+            EventResult, KeyCode, Modifiers, UiEvent,
+        };
+        let id = collect_accessibility_nodes(self.host.root())
+            .into_iter()
+            .find(|node| {
+                node.role == AccessibilityRole::Menu && node.name.as_deref() == Some(current)
+            })
+            .expect("script language selector")
+            .widget_id;
+        {
+            let mut router = mondrian_ui_events::EventRouter::new(self.host.active_root().id());
+            let mut tree = WidgetTreeView::new(self.host.active_root_mut());
+            let dispatch = |action| self.pending.push(action);
+            assert!(router.focus_widget(&mut tree, id, &dispatch));
+            let keys = std::iter::once(KeyCode::Enter)
+                .chain(std::iter::repeat_n(KeyCode::Down, index))
+                .chain(std::iter::once(KeyCode::Enter));
+            for key in keys {
+                assert_eq!(
+                    router.route(
+                        UiEvent::KeyDown { key, modifiers: Modifiers::none() },
+                        &mut tree,
+                        &dispatch
+                    ),
+                    EventResult::Handled
+                );
+            }
+        }
+        self.host.drain_pending_actions(&self.pending, self.bounds, platform);
+    }
+
     fn source(&self) -> String {
         use mondrian_ui_core::widget::{
             collect_accessibility_nodes, AccessibilityRole, AccessibilityValue,
@@ -1439,8 +1479,7 @@ impl ScriptUi {
         let input = collect_accessibility_nodes(self.host.root())
             .into_iter()
             .find(|node| {
-                node.role == AccessibilityRole::MultilineTextInput
-                    && node.name.as_deref() == Some("JavaScript")
+                node.role == AccessibilityRole::MultilineTextInput && !node.state.read_only
             })
             .expect("native script input");
         let Some(AccessibilityValue::Text(source)) = input.value else {
@@ -1458,9 +1497,7 @@ impl ScriptUi {
         let id = collect_accessibility_nodes(self.host.root())
             .into_iter()
             .find(|node| {
-                node.role == AccessibilityRole::MultilineTextInput
-                    && node.name.as_deref() == Some("JavaScript")
-                    && !node.state.read_only
+                node.role == AccessibilityRole::MultilineTextInput && !node.state.read_only
             })
             .unwrap()
             .widget_id;
@@ -1515,7 +1552,10 @@ impl mondrian_platform::PlatformService for ScriptFiles {
         mondrian_platform::FileDialogOutcome<Vec<std::path::PathBuf>>,
         mondrian_platform::FileDialogError,
     > {
-        assert_eq!(filters[0].extensions, ["js"]);
+        assert_eq!(
+            filters[0].extensions,
+            [self.0.extension().unwrap().to_str().unwrap()]
+        );
         Ok(mondrian_platform::FileDialogOutcome::Selected(vec![self
             .0
             .clone()]))
@@ -1529,8 +1569,14 @@ impl mondrian_platform::PlatformService for ScriptFiles {
         mondrian_platform::FileDialogOutcome<std::path::PathBuf>,
         mondrian_platform::FileDialogError,
     > {
-        assert_eq!(name, "script.js");
-        assert_eq!(filters[0].extensions, ["js"]);
+        assert_eq!(
+            name,
+            format!("script.{}", self.0.extension().unwrap().to_str().unwrap())
+        );
+        assert_eq!(
+            filters[0].extensions,
+            [self.0.extension().unwrap().to_str().unwrap()]
+        );
         Ok(mondrian_platform::FileDialogOutcome::Selected(
             self.0.clone(),
         ))
@@ -1608,7 +1654,7 @@ fn temporary_script_approval_binds_selection_and_publication_and_is_single_use()
     )
     .unwrap();
     let (mut state, _) = two_clips();
-    let review = draft::Run::review(&script, &state).unwrap();
+    let review = draft::Run::review(&script, None, &state).unwrap();
     assert!(review.task(&state).is_err());
     state.selection.selected_clips.reverse();
     assert!(review.approve(&state).is_err());
@@ -1617,12 +1663,12 @@ fn temporary_script_approval_binds_selection_and_publication_and_is_single_use()
         review.approve(&state).is_err(),
         "a failed review cannot revive"
     );
-    let fresh = draft::Run::review(&script, &state).unwrap();
+    let fresh = draft::Run::review(&script, None, &state).unwrap();
     fresh.approve(&state).unwrap();
     assert!(fresh.task(&state).is_ok());
     assert!(fresh.task(&state).is_err());
     fresh.revoke();
-    let stale = draft::Run::review(&script, &state).unwrap();
+    let stale = draft::Run::review(&script, None, &state).unwrap();
     std::fs::write(&path, b"external publication").unwrap();
     assert!(stale.approve(&state).is_err());
     ACTIVE.with(|slot| slot.take());
@@ -2531,7 +2577,7 @@ fn python_provider_to_workbench() {
                 .unwrap();
         let digest = blake3::hash(&std::fs::read(&archive).unwrap()).to_string();
         let manifest = json!({"id":id,"api":1,"revision":1,
-            "runtime_provider":{"service":"batch-transform","protocols":[1],"workers":[{
+            "runtime_provider":{"service":"batch-transform","protocols":[1],"script_language":metadata["script_language"],"workers":[{
                 "os":std::env::consts::OS,"arch":std::env::consts::ARCH,"blake3":digest,
                 "bundle":metadata["bundle"]}]}})
         .to_string();
@@ -2693,7 +2739,97 @@ def transform(clips):
         .unwrap()
         .next()
         .is_none());
+    drop(state);
+    // The same provider now serves the native editor and a generated command.
+    // Language choices distinguish two independently published environments.
+    use super::super::ScriptEditor;
+    let files = ScriptFiles(dir.path().join("example.py"));
+    let source = r#"from packaging.version import Version
+assert Version("2.1") > Version("2.0")
+def transform(clips):
+    print("Python editor")
+    return [{"scale":[value/4 for value in clip["scale"]]} for clip in clips]
+"#;
+    ui.run(ScriptEditor::open_action(), &files);
+    ui.choose_language("JavaScript", 2, &files);
+    ui.replace_source(source, &files);
+    ui.click("Save script", &files);
+    ui.wait();
+    let text = std::fs::read_to_string(&files.0).unwrap();
+    assert!(text.starts_with("# mondrian-script ") && text.ends_with(source));
+    assert!(text.contains(deps));
+    ui.choose_language("Python · studio.python-deps", 1, &files);
+    ui.click("Open script", &files);
+    ui.wait();
+    assert_eq!(ui.source(), source);
+    ui.click("Review run", &files);
+    ui.click("Cancel", &files);
+    assert_eq!(ui.source(), source);
+    ui.click("Review run", &files);
+    ui.click("Run once", &files);
+    ui.wait();
+    assert_eq!(read(&ui.host.app_state()), before);
+    ui.click("Apply changes", &files);
+    assert_eq!(read(&ui.host.app_state()), before.map(|scale| scale / 4.));
+    assert_eq!(ui.source(), source);
+    ui.click("Create extension", &files);
+    ui.click("Review installation", &files);
+    ui.click("Confirm change", &files);
+    let inventory = storage::load(&path).unwrap();
+    let installed = inventory
+        .packages
+        .iter()
+        .find(|item| item.package.id.starts_with("local.script-"))
+        .unwrap();
+    let super::super::manifest::Step::Runtime { runtime } = &installed.package.commands[0].steps[0]
+    else {
+        panic!("promotion must preserve the selected runtime")
+    };
+    assert_eq!(runtime.provider.id, deps);
+    assert_eq!(runtime.provider.publisher, publisher);
+    assert_eq!(runtime.source, source);
+    let promoted = format!("{}#run", installed.package.id);
+    assert!(current().unwrap().command_available(&promoted));
+    ui.run(
+        crate::app::ui_actions::app_shell_close_modal_action(),
+        &files,
+    );
+    ui.run(Action::Undo, &files);
+    assert_eq!(read(&ui.host.app_state()), before);
+    let action = current().unwrap().action(&ui.host.app_state(), promoted, None);
+    ui.run(action, &files);
+    assert!(
+        ui.host.root().has_extension_job(),
+        "{:?}",
+        ui.host.app_state().status_hint()
+    );
+    ui.wait();
+    let preview = ui.host.root().extension_preview_action().unwrap_or_else(|| {
+        panic!(
+            "promoted Python preview: {:?}",
+            ui.host.app_state().status_hint()
+        )
+    });
+    ui.run(preview, &files);
+    assert_eq!(read(&ui.host.app_state()), before.map(|scale| scale / 4.));
+    ui.run(Action::Undo, &files);
+    assert_eq!(read(&ui.host.app_state()), before);
+    // A stale draft review is single-use and cannot revive after the provider
+    // publication is removed. The other signed language remains available.
+    let language = current()
+        .unwrap()
+        .editor_languages()
+        .into_iter()
+        .find(|choice| choice.provider.id == base)
+        .unwrap();
+    let draft = serde_json::from_value(json!({
+        "api":1,"reads":["scale"],"fields":["scale"],"source":pure
+    }))
+    .unwrap();
+    let review =
+        super::super::draft::Run::review(&draft, Some(&language), &ui.host.app_state()).unwrap();
     cli::manage(&path, &["remove".into(), base.into()]).unwrap();
+    assert!(review.approve(&ui.host.app_state()).is_err());
     activate(snapshot(&path));
     assert!(!current().unwrap().command_available(&key("base")));
     assert!(current().unwrap().command_available(&key("deps")));

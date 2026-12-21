@@ -19,6 +19,61 @@ pub(super) struct Declaration {
     service: String,
     protocols: Vec<u32>,
     workers: Vec<Worker>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    script_language: Option<ScriptLanguage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum LineComment {
+    Slash,
+    Hash,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ScriptLanguage {
+    pub name: String,
+    pub extension: String,
+    pub comment: LineComment,
+}
+
+impl ScriptLanguage {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            super::manifest::valid_text(&self.name, 64)
+                && self.extension.len() <= 12
+                && segment(&self.extension)
+                && self.extension.bytes().all(|c| c.is_ascii_alphanumeric()),
+            "invalid script language"
+        );
+        Ok(())
+    }
+
+    pub(super) fn header(&self) -> &'static str {
+        match self.comment {
+            LineComment::Slash => "// mondrian-script ",
+            LineComment::Hash => "# mondrian-script ",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct EditorLanguage {
+    pub provider: Requirement,
+    pub language: ScriptLanguage,
+}
+
+impl EditorLanguage {
+    pub(super) fn validate(&self) -> Result<()> {
+        self.provider.validate(super::draft::GUEST)?;
+        self.language.validate()
+    }
+
+    pub(super) fn label(&self) -> String {
+        format!("{} · {}", self.language.name, self.provider.id)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,12 +127,21 @@ pub(super) struct Inspection<'a> {
     pub service: &'a str,
     pub protocol: Option<u32>,
     pub worker: Option<&'a Worker>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub script_language: Option<&'a ScriptLanguage>,
     pub launch: Blocker,
 }
 
 impl Declaration {
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(segment(&self.service), "invalid runtime service");
+        if let Some(language) = &self.script_language {
+            ensure!(
+                self.service == mondrian_extension_runtime::provider_compute::SERVICE,
+                "script language requires the batch-transform service"
+            );
+            language.validate()?;
+        }
         let mut protocols = BTreeSet::new();
         ensure!(
             (1..=16).contains(&self.protocols.len())
@@ -106,6 +170,10 @@ impl Declaration {
         Ok(())
     }
 
+    pub(super) fn has_script_language(&self) -> bool {
+        self.script_language.is_some()
+    }
+
     pub(super) fn inspect(&self) -> Inspection<'_> {
         // A matching target is a candidate. Actual image integrity, OS
         // confinement and protocol readiness are checked on each launch.
@@ -123,13 +191,19 @@ impl Declaration {
         } else {
             Blocker::IsolationUnavailable
         };
-        Inspection { service: &self.service, protocol, worker, launch }
+        Inspection {
+            service: &self.service,
+            protocol,
+            worker,
+            script_language: self.script_language.as_ref(),
+            launch,
+        }
     }
 }
 
 // Optional at the package boundary, mandatory for the specific entry. A
 // provider pin is never satisfied by the in-host renderer or by an alias.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Requirement {
     pub id: String,
@@ -255,6 +329,7 @@ pub(super) struct NativeBinding {
 enum Endpoint {
     Window(String),
     Command(String),
+    Draft(Box<EditorLanguage>),
 }
 
 impl NativeBinding {
@@ -276,15 +351,19 @@ impl NativeBinding {
         let mut snapshot = Snapshot::compile(inventory)?;
         snapshot.source = source;
         snapshot.publication_path = Some(self.publication.path.clone());
-        let guest = snapshot.active_package(&self.guest).context("runtime guest not active")?;
         let current = match &self.endpoint {
-            Endpoint::Window(id) => guest
-                .package
-                .windows
-                .iter()
-                .find(|w| &w.id == id)
-                .and_then(|window| snapshot.native_binding(&guest.package, window)),
+            Endpoint::Window(id) => {
+                let guest =
+                    snapshot.active_package(&self.guest).context("runtime guest not active")?;
+                guest
+                    .package
+                    .windows
+                    .iter()
+                    .find(|w| &w.id == id)
+                    .and_then(|window| snapshot.native_binding(&guest.package, window))
+            }
             Endpoint::Command(id) => snapshot.command_binding(&format!("{}#{id}", self.guest)),
+            Endpoint::Draft(language) => snapshot.draft_binding(language),
         };
         ensure!(current.as_ref() == Some(self), "runtime binding changed");
         super::runtime_images::materialize(
@@ -394,6 +473,47 @@ impl Snapshot {
             actual_publisher,
             launch,
         }
+    }
+
+    /// Only independently approved and enabled signed runtimes can be
+    /// selected by the native editor. Discovery never executes a provider.
+    pub(super) fn editor_languages(&self) -> Vec<EditorLanguage> {
+        let mut languages = self
+            .inventory
+            .packages
+            .iter()
+            .filter_map(|item| {
+                let declaration = item.package.runtime_provider.as_ref()?;
+                let choice = EditorLanguage {
+                    provider: Requirement {
+                        id: item.package.id.clone(),
+                        minimum: item.package.revision,
+                        publisher: item.package.publisher()?.to_owned(),
+                    },
+                    language: declaration.script_language.clone()?,
+                };
+                self.draft_binding(&choice)?;
+                Some(choice)
+            })
+            .collect::<Vec<_>>();
+        languages.sort_by(|a, b| a.provider.id.cmp(&b.provider.id));
+        languages
+    }
+
+    pub(super) fn draft_binding(&self, choice: &EditorLanguage) -> Option<NativeBinding> {
+        let service = mondrian_extension_runtime::provider_compute::SERVICE;
+        choice.validate().ok()?;
+        let target = self.inventory.find(&choice.provider.id)?;
+        let declaration = target.package.runtime_provider.as_ref()?;
+        if declaration.script_language.as_ref()? != &choice.language {
+            return None;
+        }
+        let binding = self.pinned_binding(&choice.provider, service, Vec::new());
+        self.pin_instance(
+            super::draft::GUEST,
+            Endpoint::Draft(Box::new(choice.clone())),
+            binding,
+        )
     }
 
     fn compute_binding<'a>(

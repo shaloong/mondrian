@@ -6,6 +6,7 @@ use super::{
     broker::Field,
     draft,
     manifest::ScriptTransform,
+    provider::{EditorLanguage, Requirement},
     query::{self, Query, Readout, Timing},
     AppState, AppUiLocale, Localizer, Manager, Preview, ReviewSurface, Uuid, NAMESPACE,
 };
@@ -15,7 +16,8 @@ use mondrian_extension_runtime::script::MAX_SOURCE;
 use mondrian_platform::{FileDialogOutcome, FileFilter, PlatformService};
 use mondrian_storage::{write_durable_file_atomically_with_mode, FilePublicationMode};
 use mondrian_ui_widgets::{
-    Button, Checkbox, FlexChild, FlexContainer, Label, MultilineTextInput, TextInput,
+    Button, Checkbox, Dropdown, FlexChild, FlexContainer, Label, MenuItem, MultilineTextInput,
+    TextInput,
 };
 use serde::{Deserialize, Serialize};
 use std::{rc::Rc, sync::atomic::Ordering};
@@ -35,6 +37,7 @@ const TIMES: [Timing; 3] = [Timing::TimelineStart, Timing::TimelineEnd, Timing::
 #[derive(Serialize, Deserialize)]
 enum Intent {
     Source(String),
+    Language(Option<Requirement>),
     Read(Query, bool),
     Write(Field, bool),
     Review,
@@ -50,7 +53,7 @@ enum Intent {
 
 enum Phase {
     Editing,
-    Reading(Pending<ScriptTransform>),
+    Reading(Pending<Document>),
     Saving(Pending<()>),
     Review(Rc<draft::Run>),
     Working(Rc<draft::Run>),
@@ -75,6 +78,7 @@ pub struct ScriptEditor {
     locale: AppUiLocale,
     token: Uuid,
     script: ScriptTransform,
+    language: Option<EditorLanguage>,
     identity: String,
     title: String,
     feedback: Option<Feedback>,
@@ -108,30 +112,60 @@ fn valid_source_file(source: &str) -> Result<()> {
     Ok(())
 }
 
-fn encode_file(script: &ScriptTransform) -> Result<String> {
+struct Document {
+    script: ScriptTransform,
+    language: Option<EditorLanguage>,
+}
+
+fn encode_file(script: &ScriptTransform, language: Option<&EditorLanguage>) -> Result<String> {
     valid_source_file(&script.source)?;
-    let claims = serde_json::json!({"api":script.api,"reads":script.reads,"fields":script.fields});
-    let text = format!("{FILE_HEADER}{claims}\n{}", script.source);
+    let mut claims =
+        serde_json::json!({"api":script.api,"reads":script.reads,"fields":script.fields});
+    let header = if let Some(language) = language {
+        language.validate()?;
+        claims["language"] = serde_json::to_value(language)?;
+        language.language.header()
+    } else {
+        FILE_HEADER
+    };
+    let text = format!("{header}{claims}\n{}", script.source);
     ensure!(text.len() <= MAX_FILE, "script file exceeds the size limit");
     Ok(text)
 }
 
-fn decode_file(text: String, mut fallback: ScriptTransform) -> Result<ScriptTransform> {
-    if let Some(rest) = text.strip_prefix(FILE_HEADER) {
+fn decode_file(text: String, mut document: Document) -> Result<Document> {
+    let header = [FILE_HEADER, "# mondrian-script "]
+        .into_iter()
+        .find_map(|prefix| text.strip_prefix(prefix).map(|rest| (prefix, rest)));
+    if let Some((prefix, rest)) = header {
         let (header, source) = rest.split_once('\n').context("invalid script header")?;
         let mut claims: serde_json::Map<String, serde_json::Value> = serde_json::from_str(header)?;
         ensure!(
             !claims.contains_key("source"),
             "invalid script header source"
         );
+        document.language = claims.remove("language").map(serde_json::from_value).transpose()?;
+        let expected = if let Some(language) = &document.language {
+            language.validate()?;
+            language.language.header()
+        } else {
+            FILE_HEADER
+        };
+        ensure!(
+            prefix == expected,
+            "script header does not match the declared language"
+        );
         claims.insert("source".into(), source.into());
-        fallback = serde_json::from_value(serde_json::Value::Object(claims))?;
+        document.script = serde_json::from_value(serde_json::Value::Object(claims))?;
     } else {
-        fallback.source = text;
+        document.script.source = text;
     }
-    ensure!(fallback.api == 1, "unsupported script header version");
-    valid_source_file(&fallback.source)?;
-    Ok(fallback)
+    ensure!(
+        document.script.api == 1,
+        "unsupported script header version"
+    );
+    valid_source_file(&document.script.source)?;
+    Ok(document)
 }
 
 impl ScriptEditor {
@@ -160,6 +194,7 @@ impl ScriptEditor {
                 fields: vec![Field::Scale],
                 source: DEFAULT_SOURCE.into(),
             },
+            language: None,
             identity: format!("local.script-{}", Uuid::new_v4().simple()),
             title,
             feedback: None,
@@ -274,8 +309,9 @@ impl ScriptEditor {
         let Some(result) = result else { return false };
         self.phase = Phase::Editing;
         match result {
-            Ok(Some(script)) => {
-                self.script = script;
+            Ok(Some(document)) => {
+                self.script = document.script;
+                self.language = document.language;
                 self.feedback = Some(Feedback::Notice(
                     self.labels.text("extension-script-loaded"),
                 ));
@@ -314,6 +350,20 @@ impl ScriptEditor {
                 self.script.source = source;
                 return Ok(Outcome::None);
             }
+            (Phase::Editing, Intent::Language(provider)) => {
+                let language = provider
+                    .map(|pin| {
+                        super::current()
+                            .context("inactive workbench")?
+                            .editor_languages()
+                            .into_iter()
+                            .find(|choice| choice.provider == pin)
+                            .context("script runtime unavailable")
+                    })
+                    .transpose()?;
+                self.language = language;
+                self.feedback = None;
+            }
             (Phase::Editing, Intent::Read(field, enabled)) => {
                 change(&mut self.script.reads, field, enabled);
                 return Ok(Outcome::None);
@@ -323,7 +373,11 @@ impl ScriptEditor {
                 return Ok(Outcome::None);
             }
             (Phase::Editing, Intent::Review) => {
-                self.phase = Phase::Review(draft::Run::review(&self.script, state)?);
+                self.phase = Phase::Review(draft::Run::review(
+                    &self.script,
+                    self.language.as_ref(),
+                    state,
+                )?);
                 self.feedback = None;
             }
             (Phase::Review(run), Intent::Approve) => {
@@ -341,35 +395,40 @@ impl ScriptEditor {
                 }
             }
             (Phase::Editing, Intent::Open) => {
+                let (name, extension) = self.file_type();
                 let FileDialogOutcome::Selected(paths) = platform.open_file_dialog(
                     &self.labels.text("extension-script-open"),
-                    &[FileFilter::new("JavaScript", vec!["js"])],
+                    &[FileFilter::new(name, vec![extension])],
                 )?
                 else {
                     return Ok(Outcome::None);
                 };
                 let [path] = paths.as_slice() else {
-                    anyhow::bail!("select one JavaScript file")
+                    anyhow::bail!("select one script file")
                 };
                 ensure!(path.is_absolute(), "expected a local script path");
                 let path = path.clone();
-                let fallback = self.script.clone();
+                let fallback = Document {
+                    script: self.script.clone(),
+                    language: self.language.clone(),
+                };
                 self.phase = Phase::Reading(Pending::start(&FILES, move |_| {
                     let bytes = super::storage::read(&path, MAX_FILE as u64)?;
                     decode_file(String::from_utf8(bytes)?, fallback)
                 })?);
             }
             (Phase::Editing, Intent::Save) => {
-                let text = encode_file(&self.script)?;
+                let text = encode_file(&self.script, self.language.as_ref())?;
+                let (name, extension) = self.file_type();
                 let FileDialogOutcome::Selected(path) = platform.save_file_dialog(
                     &self.labels.text("extension-script-save"),
-                    "script.js",
-                    &[FileFilter::new("JavaScript", vec!["js"])],
+                    &format!("script.{extension}"),
+                    &[FileFilter::new(name, vec![extension])],
                 )?
                 else {
                     return Ok(Outcome::None);
                 };
-                super::save::validate_target(&path, "js")?;
+                super::save::validate_target(&path, extension)?;
                 self.phase = Phase::Saving(Pending::start(&FILES, move |stop| {
                     ensure!(!stop.load(Ordering::Acquire), "cancelled script save");
                     write_durable_file_atomically_with_mode(
@@ -390,8 +449,12 @@ impl ScriptEditor {
                 return Ok(Outcome::None);
             }
             (Phase::Create, Intent::Install) => {
-                let package =
-                    Artifact::local(draft::package(&self.script, &self.identity, &self.title)?);
+                let package = Artifact::local(draft::package(
+                    &self.script,
+                    self.language.as_ref(),
+                    &self.identity,
+                    &self.title,
+                )?);
                 return Ok(Outcome::Install(Box::new(Manager::review_generated(
                     self.locale,
                     state,
@@ -406,6 +469,21 @@ impl ScriptEditor {
         }
         self.rebuild();
         Ok(Outcome::None)
+    }
+
+    fn file_type(&self) -> (&str, &str) {
+        self.language.as_ref().map_or(("JavaScript", "js"), |choice| {
+            (
+                choice.language.name.as_str(),
+                choice.language.extension.as_str(),
+            )
+        })
+    }
+
+    fn language_label(&self) -> String {
+        self.language
+            .as_ref()
+            .map_or_else(|| "JavaScript".into(), EditorLanguage::label)
     }
 
     fn rebuild(&mut self) {
@@ -423,8 +501,29 @@ impl ScriptEditor {
         let mut footer = Vec::new();
         match &self.phase {
             Phase::Editing => {
+                let mut languages = vec![MenuItem::new(
+                    "JavaScript",
+                    action(token, Intent::Language(None)),
+                )];
+                if let Some(snapshot) = super::current() {
+                    languages.extend(snapshot.editor_languages().into_iter().map(|choice| {
+                        MenuItem::new(
+                            choice.label(),
+                            action(token, Intent::Language(Some(choice.provider))),
+                        )
+                    }));
+                }
+                items.push(label(text("extension-script-language")));
                 items.push(FlexChild::fixed(Box::new(
-                    MultilineTextInput::new("JavaScript")
+                    Dropdown::new(self.language_label(), languages).with_max_visible_items(8),
+                )));
+                if self.language.as_ref().is_some_and(|choice| {
+                    super::current().is_none_or(|snapshot| snapshot.draft_binding(choice).is_none())
+                }) {
+                    items.push(label(text("extension-script-runtime-unavailable")));
+                }
+                items.push(FlexChild::fixed(Box::new(
+                    MultilineTextInput::new(self.file_type().0)
                         .min_lines(10)
                         .with_text(self.script.source.clone())
                         .on_change(move |source| action(token, Intent::Source(source.to_owned()))),
@@ -464,6 +563,7 @@ impl ScriptEditor {
             }
             Phase::Review(run) => {
                 items.push(label(text("extension-script-review-description")));
+                items.push(label(self.language_label()));
                 items.push(label(format!(
                     "{} · {}",
                     text("extension-script-selection"),
@@ -492,7 +592,7 @@ impl ScriptEditor {
                     text("extension-script-writes")
                 )));
                 items.push(FlexChild::fixed(Box::new(
-                    MultilineTextInput::new("JavaScript")
+                    MultilineTextInput::new(self.file_type().0)
                         .min_lines(8)
                         .with_text(self.script.source.clone())
                         .read_only(true),
@@ -554,5 +654,45 @@ impl ScriptEditor {
 impl Drop for ScriptEditor {
     fn drop(&mut self) {
         self.revoke();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::provider::{LineComment, ScriptLanguage};
+    use super::*;
+
+    #[test]
+    fn script_file_preserves_language_and_rejects_header_confusion() {
+        let script = ScriptTransform {
+            api: 1,
+            reads: vec![Query::Transform(Field::Scale)],
+            fields: vec![Field::Scale],
+            source: "def transform(clips): return []".into(),
+        };
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let publisher = STANDARD
+            .encode(ed25519_dalek::SigningKey::from_bytes(&[14; 32]).verifying_key().to_bytes());
+        let language = EditorLanguage {
+            provider: Requirement { id: "studio.python".into(), minimum: 3, publisher },
+            language: ScriptLanguage {
+                name: "Python".into(),
+                extension: "py".into(),
+                comment: LineComment::Hash,
+            },
+        };
+        let encoded = encode_file(&script, Some(&language)).unwrap();
+        let fallback = || Document { script: script.clone(), language: None };
+        let restored = decode_file(encoded.clone(), fallback()).unwrap();
+        assert_eq!(restored.language, Some(language.clone()));
+        assert_eq!(restored.script.source, script.source);
+        assert!(decode_file(encoded.replacen("#", "//", 1), fallback()).is_err());
+        let mut malformed = language;
+        malformed.language.extension = "../py".into();
+        assert!(encode_file(&script, Some(&malformed)).is_err());
+        let mut fallback = fallback();
+        fallback.language = restored.language;
+        let js = encode_file(&script, None).unwrap();
+        assert!(decode_file(js, fallback).unwrap().language.is_none());
     }
 }

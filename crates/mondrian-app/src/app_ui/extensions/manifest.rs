@@ -633,7 +633,8 @@ impl Package {
         );
         if let Some(native) = &self.native_worker {
             ensure!(
-                native.inspect().service == mondrian_extension_runtime::provider_compute::SERVICE
+                !native.has_script_language()
+                    && native.inspect().service == mondrian_extension_runtime::provider_compute::SERVICE
                     && self.commands.iter().flat_map(|c| &c.steps).any(|s| matches!(s, Step::Native { .. })),
                 "native worker must implement the batch-transform service and declare a native command"
             );
