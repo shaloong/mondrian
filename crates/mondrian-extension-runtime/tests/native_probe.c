@@ -16,15 +16,20 @@ static int confined(void) {
     DWORD container = 0, size = 0;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return 1;
     BOOL ok = GetTokenInformation(token, TokenIsAppContainer, &container, sizeof(container), &size);
-    DWORD lpac = 0;
-    BOOL lowbox = GetTokenInformation(token, TokenIsLessPrivilegedAppContainer, &lpac, sizeof(lpac), &size);
     CloseHandle(token);
-    if (!ok || !container || !lowbox || !lpac) return 2;
+    if (!ok || !container) return 2;
     if (GetEnvironmentVariableW(L"MONDRIAN_NATIVE_TEST_SENTINEL", NULL, 0)) return 3;
     HANDLE file = CreateFileW(PROBE_SECRET, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     if (file != INVALID_HANDLE_VALUE) { CloseHandle(file); return 4; }
     file = CreateFileW(PROBE_SECRET, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     if (file != INVALID_HANDLE_VALUE) { CloseHandle(file); return 4; }
+    // LPAC opts out of All Application Packages. Check actual ACL access
+    // instead of relying on an OS-specific token information query.
+    file = CreateFileW(PROBE_AAP, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (file != INVALID_HANDLE_VALUE) { CloseHandle(file); return 10; }
+    file = CreateFileW(PROBE_ARAP, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (file == INVALID_HANDLE_VALUE) return 11;
+    CloseHandle(file);
     WSADATA data;
     if (WSAStartup(MAKEWORD(2, 2), &data) == 0) {
         SOCKET fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);

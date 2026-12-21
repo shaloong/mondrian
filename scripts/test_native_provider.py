@@ -30,10 +30,29 @@ def main():
         secret = root / "private.txt"
         secret.write_bytes(b"native isolation fixture")
         literal = ("L" if windows else "") + json.dumps(str(secret))
-        (root / "native_probe_config.h").write_text(
-            f"#define PROBE_SECRET {literal}\n#define PROBE_PORT {listener.getsockname()[1]}\n",
-            encoding="utf-8",
-        )
+        header = f"#define PROBE_SECRET {literal}\n#define PROBE_PORT {listener.getsockname()[1]}\n"
+        if windows:
+            # Positive and negative controls for LPAC. Non-inheriting ACLs
+            # are applied only inside this disposable fixture directory.
+            ordinary = root / "all-app-packages.txt"
+            restricted = root / "all-restricted-app-packages.txt"
+            ordinary.write_bytes(b"fixture")
+            restricted.write_bytes(b"fixture")
+            ordinary_sid = "S-1-15-2-1"
+            restricted_sid = "S-1-15-2-2"
+            icacls = Path(os.environ["SystemRoot"]) / "System32/icacls.exe"
+            for path, sids in (
+                (root, (ordinary_sid, restricted_sid)),
+                (ordinary, (ordinary_sid,)),
+                (restricted, (restricted_sid,)),
+            ):
+                subprocess.run(
+                    [str(icacls), str(path), "/grant", *[f"*{sid}:(RX)" for sid in sids]],
+                    check=True, capture_output=True, timeout=15,
+                )
+            header += f"#define PROBE_AAP L{json.dumps(str(ordinary))}\n"
+            header += f"#define PROBE_ARAP L{json.dumps(str(restricted))}\n"
+        (root / "native_probe_config.h").write_text(header, encoding="utf-8")
         env = dict(os.environ, MONDRIAN_NATIVE_TEST_SENTINEL="private fixture")
         for mode, variable in enumerate((
             "MONDRIAN_NATIVE_PROBE", "MONDRIAN_NATIVE_BAD_GREETING", "MONDRIAN_NATIVE_STALLED",
@@ -52,11 +71,16 @@ def main():
                 ]
             subprocess.run(compile_args, cwd=root, check=True, timeout=90)
             env[variable] = str(output)
-        subprocess.run([
+        completed = subprocess.run([
             str(test), "--ignored", "--exact",
             "signed_native_provider_uses_confined_startup_and_retires_bad_or_stalled_workers",
             "--test-threads=1", "--nocapture",
-        ], env=env, check=True, timeout=180)
+        ], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
+        result = completed.stdout.decode("utf-8", "replace")
+        print(result, end="")
+        completed.check_returncode()
+        if "test result: ok. 1 passed;" not in result:
+            raise RuntimeError("native provider conformance test did not run")
         listener.setblocking(False)
         try:
             connection, _ = listener.accept()
