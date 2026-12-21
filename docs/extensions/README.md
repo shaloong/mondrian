@@ -80,7 +80,8 @@ BLAKE3 摘要。指定非空普通文件（上限 512 MiB），末级不能是�
 `access` 的 `stored_worker_bytes` 为当前目标本机已存的字节数或 `null`，启动前仍须验真。
 相同摘要只保留一份。当前与上一版本的清单共同保留引用，撤权不删除制品，
 回退或卸载最后一个引用后自动回收。中断后的未发布文件可由
-`mondrian --extension prune-workers` 或下次清单更新回收。
+`mondrian --extension prune-workers` 或下次清单更新回收。编辑器启动与显式回收也检查遗留私有实例，
+保留仍持锁的实例及未知文件。JSON 的 `removed_instances` 表示回收的实例数。
 管理器也可对已安装提供者选择「导入签名工作进程映像」，并在后台核验、显示本机容量，以及取消待发布文件。
 导入不增加授权，也不改变 `launch` 的隔离结果。
 
@@ -90,7 +91,8 @@ BLAKE3 摘要。指定非空普通文件（上限 512 MiB），末级不能是�
 成功输出 ID、版本、发布者、服务、协议及 `ready: true`，全程不发送项目数据。
 
 [三端真实原生验收](../../scripts/test_native_provider.py) 使用独立 C 夹具检查文件、网络、子进程、环境和握手，
-Windows 还对照 LPAC 的普通应用包与受限应用包 ACL。需使用可用的 Ubuntu bubblewrap、macOS sandbox-exec
+并通过强制结束编辑器、观察实际 Worker 退出和回收遗留实例。Windows 还对照 LPAC 的普通应用包与受限应用包 ACL。
+需使用可用的 Ubuntu bubblewrap、macOS sandbox-exec
 或 Windows LPAC。Windows 已验无控制台 CRT 入口；本轮未开放任意原生代码的正式服务调用。
 
 Web 窗口可在 `web` 同级声明 `provider`，必填 `id`、正整数 `minimum`、`publisher`（签名公钥）。

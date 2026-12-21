@@ -121,7 +121,11 @@ kill-on-close job at creation. Unix isolates the process group and stops remaini
 members before reaping the leader so its ID cannot be recycled during cleanup.
 This does not contain arbitrary native code or cover helpers that leave the group.
 The confined Darwin native launcher therefore also signals its exact unreaped
-child PID. A separate guardian for editor crash recovery remains open.
+child PID. For native providers a trusted standalone guardian retains ownership
+of the child. Its private control pipe closes on editor exit, including when
+the editor is killed. It retires and reaps the child. Only the guardian receives
+the control descriptor. Windows uses kill-on-close jobs and Linux the sandbox
+parent lifetime.
 The packaged version query is a separate trusted launch
 that takes no module or project input.
 The worker must also install its [platform limits](../../crates/mondrian-extension-runtime/src/confinement.rs)
@@ -294,11 +298,15 @@ declared protocol and target. The read-only `verify-worker` check compares a loc
 file with the installed signed target. Explicit import publishes a bounded verified
 copy keyed by digest. Current and retained manifests own its lifetime. The
 inventory writer lock guards imports and reclamation. No source path or approval
-is retained. Launch independently verifies a private image copy. The
+is retained. Launch independently verifies a private image copy. Each instance
+has a unique directory and owns a file lock through retirement. Startup and
+explicit reclamation skip live locks and unknown files; on Windows they
+also reclaim orphaned AppContainer profiles. The
 [platform launchers](../../crates/mondrian-extension-runtime/src/native_launch.rs)
 apply confinement before execution. A startup diagnostic checks the MXP1
-service greeting and retires the process. Service request encoding, live guest
-binding and crash recovery are still open.
+service greeting and retires the process. Forced editor termination and stale
+instance reclamation are qualified on all three platforms. Service request
+encoding and live guest binding are still open.
 
 1. **Resolve.** Discover a provider's identity, publisher, interface versions,
    execution targets and optional editor services from metadata. Bind each
