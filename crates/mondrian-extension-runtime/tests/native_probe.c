@@ -207,7 +207,7 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE prev, PWSTR command, int show) {
     HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
     HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
 #if PROBE_MODE == 1
-    const char *ready = "MXP2\006web-ui";
+    const char *ready = "MXP1\006web-ui";
 #elif defined(PROBE_GUEST)
     const char *ready = "MXP1\017batch-transform";
 #else
@@ -320,7 +320,7 @@ int main(int argc, char **argv) {
     sleep(30);
 #else
 #if PROBE_MODE == 1
-    const char *ready = "MXP2\006web-ui";
+    const char *ready = "MXP1\006web-ui";
 #elif defined(PROBE_GUEST)
     const char *ready = "MXP1\017batch-transform";
 #else
