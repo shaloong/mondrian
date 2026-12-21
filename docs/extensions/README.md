@@ -75,6 +75,14 @@ BLAKE3 摘要。指定非空普通文件（上限 512 MiB），末级不能是�
 成功时输出发布者、版本、`runtime_provider` 与匹配字节数 `matched_bytes`。停用或撤权后仍可核对。
 它不安装或执行文件、不保存路径，也不验证可执行格式、系统签名或隔离条件。换版或换文件须重新核对。
 
+`mondrian --extension stage-worker <已安装提供者 ID> <文件>` 将明确选择的文件导入本机共享制品目录，
+复制后核对签名摘要再发布。每个映像上限 512 MiB，已发布映像合计上限 2 GiB。
+`access` 的 `stored_worker_bytes` 为当前目标本机已存的字节数或 `null`，启动前仍须验真。
+相同摘要只保留一份。当前与上一版本的清单共同保留引用，撤权不删除制品，
+回退或卸载最后一个引用后自动回收。中断后的未发布文件可由
+`mondrian --extension prune-workers` 或下次清单更新回收。
+导入不增加授权，也不改变 `launch` 的隔离结果。
+
 Web 窗口可在 `web` 同级声明 `provider`，必填 `id`、正整数 `minimum`、`publisher`（签名公钥）。
 此窗口只接受指定发布者的 `web-ui` 服务。`check` 和 `access` 在 `window_providers` 按窗口 ID
 报告绑定要求、实际版本和阻断原因。提供者侧的 `runtime_consumers` 以 `调用包 ID#窗口 ID`
@@ -126,6 +134,7 @@ mondrian --extension enable studio.scale --allow-compute
 - `candidate_rejected` 表示拟议变更未通过检查，包括依赖冲突、版本或签名身份不连续。
 - `permission_required` 给出首个未经明确批准的必需权限。应向用户展示完整权限清单，不能自动加授权参数重试。
 - `worker_target` 表示无适用的签名目标，`worker_file` 表示文件不可读、不合规或摘要不匹配。
+  `worker_storage` 表示本机制品导入、查询或回收失败。
 - `module_check`、`publication`、`web_runtime` 对应模块检查、清单发布和浏览器自检失败。
   `internal` 或未知代码均按失败处理。人工排查可去掉该选项查看原因。
 

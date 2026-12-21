@@ -287,8 +287,10 @@ must start via a host-supported container without depending on itself. Reject
 dependency cycles before activation. Both official and third-party authors
 use the same versioned interface. The operations below define responsibilities. Registration currently selects a
 declared protocol and target. The read-only `verify-worker` check compares a local
-file with the installed signed target. No path or approval is retained. Launch
-must independently verify the image it actually uses. The execution wire format
+file with the installed signed target. Explicit import publishes a bounded verified
+copy keyed by digest. Current and retained manifests own its lifetime. The
+inventory writer lock guards imports and reclamation. No source path or approval
+is retained. Launch must independently verify the image it actually uses. The execution wire format
 and guest binding are still open.
 
 1. **Resolve.** Discover a provider's identity, publisher, interface versions,
