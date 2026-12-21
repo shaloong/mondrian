@@ -151,7 +151,9 @@ Authoring Session 与作者版本；批量编辑形成一个事务，不让外�
 宿主绑定本次挂载，按展示的控件查找实际动作，再走已有授权与事务。三端回归覆盖关闭重开、
 未展示及禁用命令、非法消息、重复提交和重载失效。[Web 镜头面板](README.md#web-镜头面板)共用此入口。
 
-三端通过 MWP3 真实面板 16 项回归，包含原位交替启停与点击、连续纵向滚动、边界复用及旧点击失效。
+三端通过 MWP3 真实面板 17 项回归，包含原位交替启停与点击、连续纵向滚动、边界复用及旧点击失效。
+[渲染进程](../../crates/mondrian-app/src/app_ui/extensions/web/transport.rs)复用 E2 的启动隔离。三端验证含空格和中文的临时目录、渲染中无关管道断开后再次交互，以及正常退出清理。
+`verify-web` 端到端中位数（validation，预热后 5 次，ms）为 Windows 797、Ubuntu Xvfb 667、macOS 218。包含引擎启动、绘制、点击和退出。macOS 新构建首次运行 3629 ms，单次观测。
 按[部署说明](README.md#web-镜头面板)准备引擎及图形环境。修改 Swift 后须重新编译同配置的辅助程序。用 `cargo build --locked -p mondrian-app --bin mondrian` 构建同配置编辑器，再用
 `cargo test --locked -p mondrian-app --lib browser_to_dock -- --ignored --test-threads=1` 复验。
 覆盖真实浏览器、601×271 末行末列单像素、1× / 1.5× GPU 颜色回读、静止复用、左键、Tab 正反向导航、焦点提示、

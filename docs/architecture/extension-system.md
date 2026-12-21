@@ -139,6 +139,11 @@ without interpreting package strings as HTML. Style validation excludes imports,
 quoted resources, escapes and unlisted functions. The host projects
 selection fields and localized commands, and resolves clicks against the mounted
 widget. One browser owns one document for the lifetime of a panel activation.
+The renderer uses the same spawn-time handle restriction as compute workers.
+It gets a private working directory and an allowlist of desktop environment
+variables. Only the host chooses the executable, arguments and bootstrap.
+This boundary covers the initial process, not its descendants or network access.
+
 Workers accept the host document once. Electron restricts requests to the initial
 data URL during loading and cancels page-initiated frame navigation. If Chromium
 commits a replacement without a cancellable event, the worker exits and drops
