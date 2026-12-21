@@ -128,6 +128,8 @@ def install_filter(store, result, _):
     except Exception:
         Gtk.main_quit()
         return
+    sys.stdout.buffer.write(b"MXP1\x06web-ui")
+    sys.stdout.buffer.flush()
     GLib.io_add_watch(sys.stdin, GLib.IO_IN | GLib.IO_HUP, read_request)
 
 

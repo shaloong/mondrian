@@ -136,15 +136,27 @@ pub fn read_provider_ready(output: &mut impl Read, service: &str) -> io::Result<
 /// a valid greeting, with its protocol streams positioned for the first
 /// request. Failure and cancellation terminate and reap the worker.
 pub fn await_provider_ready<P: Process>(
-    mut worker: Worker<P>,
+    worker: Worker<P>,
     service: &str,
+    cancelled: impl FnMut() -> bool,
+) -> io::Result<Worker<P>> {
+    await_provider_ready_with(
+        worker,
+        |output| read_provider_ready(output, service),
+        cancelled,
+    )
+}
+
+pub(super) fn await_provider_ready_with<P: Process>(
+    mut worker: Worker<P>,
+    read_ready: impl FnOnce(&mut std::io::PipeReader) -> io::Result<()> + Send,
     mut cancelled: impl FnMut() -> bool,
 ) -> io::Result<Worker<P>> {
     let deadline = Instant::now() + READY_TIMEOUT;
     let result = thread::scope(|scope| {
         let task = thread::Builder::new()
             .name("provider-greeting".into())
-            .spawn_scoped(scope, || read_provider_ready(&mut worker.output, service))?;
+            .spawn_scoped(scope, || read_ready(&mut worker.output))?;
         let outcome = loop {
             if cancelled() {
                 break Err(io::ErrorKind::Interrupted.into());

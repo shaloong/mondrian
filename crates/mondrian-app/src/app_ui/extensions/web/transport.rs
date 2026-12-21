@@ -92,12 +92,6 @@ impl Request {
         input.flush()?;
         let mut tag = [0; 4];
         output.read_exact(&mut tag)?;
-        // A GUI executable attaching standard handles on Windows may emit
-        // a single initial CRLF. Never search past arbitrary unframed bytes.
-        if cfg!(windows) && first && tag.starts_with(b"\r\n") {
-            tag.copy_within(2.., 0);
-            output.read_exact(&mut tag[2..])?;
-        }
         ensure!(&tag == b"MWP3", "invalid Web panel frame");
         let mut len = [0; 4];
         output.read_exact(&mut len)?;
@@ -148,7 +142,10 @@ impl Request {
     }
 }
 
-fn launch(profile: &std::path::Path) -> Result<BrowserProcess<impl Process + use<>>> {
+fn launch(
+    profile: &std::path::Path,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<BrowserProcess<impl Process + use<>>> {
     #[cfg(target_os = "macos")]
     let executable = crate::app::extension_worker_path()?.with_file_name("mondrian-web-worker");
     #[cfg(windows)]
@@ -174,7 +171,7 @@ fn launch(profile: &std::path::Path) -> Result<BrowserProcess<impl Process + use
         #[cfg(target_os = "linux")]
         bootstrap: include_str!("webkit.py"),
     }
-    .spawn()?)
+    .spawn(cancelled)?)
 }
 
 pub(super) struct Worker {
@@ -317,7 +314,11 @@ fn supervise(
         result.and(lease.close())
     } else {
         let dir = tempfile::Builder::new().prefix("mondrian-panel-").tempdir()?;
-        let result = supervise_io(launch(dir.path())?, jobs, responses, closed, None, stopped);
+        let worker = launch(dir.path(), &mut || {
+            stopped.load(Ordering::Acquire)
+                || !matches!(closed.try_recv(), Err(mpsc::TryRecvError::Empty))
+        })?;
+        let result = supervise_io(worker, jobs, responses, closed, None, stopped);
         result.and(dir.close().map_err(Into::into))
     }
 }

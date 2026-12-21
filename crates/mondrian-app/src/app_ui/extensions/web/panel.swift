@@ -138,7 +138,9 @@ private var panel: Panel?
 store.compileContentRuleList(forIdentifier: "BlockResources", encodedContentRuleList: rules) { list, error in
     guard let list, error == nil else { exit(1) }
     configuration.userContentController.add(list)
-    panel = Panel(configuration: configuration)
-    panel?.receive()
+    let instance = Panel(configuration: configuration)
+    panel = instance
+    FileHandle.standardOutput.write(Data("MXP1\u{6}web-ui".utf8))
+    instance.receive()
 }
 app.run()

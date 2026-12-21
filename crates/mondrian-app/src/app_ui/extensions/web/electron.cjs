@@ -32,6 +32,17 @@ async function* requests() {
   }
 }
 
+async function writeParts(parts) {
+  for (const part of parts) {
+    if (process.platform === "win32") {
+      let offset = 0;
+      while (offset < part.length) offset += fs.writeSync(1, part, offset, part.length - offset);
+    } else {
+      await new Promise((ok, fail) => process.stdout.write(part, e => e ? fail(e) : ok()));
+    }
+  }
+}
+
 app.enableSandbox();
 app.disableHardwareAcceleration();
 app.commandLine.appendSwitch("force-device-scale-factor", "1");
@@ -93,6 +104,7 @@ async function main() {
   // Bound the two-frame paint barrier on demand. The static document has
   // no animation loop, and idle panels do not request more snapshots.
   page.setFrameRate(120);
+  await writeParts([Buffer.from("MXP1\x06web-ui")]);
   for await (const request of requests()) {
     if (Object.hasOwn(request, "document") === committed) throw Error("unexpected panel document");
     if (committed) await checkDocument();
@@ -119,14 +131,7 @@ async function main() {
     const header = Buffer.from("MWP3........");
     header.writeUInt32LE(bytes.length, 4);
     header.writeUInt32LE(layout.length, 8);
-    for (const part of [header, layout, bytes]) {
-      if (process.platform === "win32") {
-        let offset = 0;
-        while (offset < part.length) offset += fs.writeSync(1, part, offset, part.length - offset);
-      } else {
-        await new Promise((ok, fail) => process.stdout.write(part, e => e ? fail(e) : ok()));
-      }
-    }
+    await writeParts([header, layout, bytes]);
   }
   win.destroy();
   app.quit();

@@ -87,7 +87,10 @@ pub struct WebLaunch<'a> {
 }
 
 impl WebLaunch<'_> {
-    pub fn spawn(self) -> io::Result<Worker<impl Process + use<>>> {
+    pub fn spawn(
+        self,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> io::Result<Worker<impl Process + use<>>> {
         let profile = std::path::absolute(self.profile)?;
         #[cfg(any(windows, target_os = "macos"))]
         let program = self.executable;
@@ -109,14 +112,41 @@ impl WebLaunch<'_> {
         let args = ["-I", "-B", "-c", self.bootstrap].into_iter().map(OsString::from).collect();
         #[cfg(not(any(windows, target_os = "linux")))]
         let args = Vec::new();
-        Launch {
+        let worker = Launch {
             program,
             args,
             profile: Some(&profile),
             env: browser_environment(),
         }
-        .start()
+        .start()?;
+        native::await_provider_ready_with(worker, read_web_ready, cancelled)
     }
+}
+
+// The shipped Windows GUI executable can emit one initial CRLF when
+// attaching stdio. Normalize it here, before the common greeting parser;
+// the public native provider protocol and subsequent frames stay strict.
+fn read_web_ready(output: &mut impl io::Read) -> io::Result<()> {
+    if cfg!(windows) {
+        let mut prefix = [0; 2];
+        output.read_exact(&mut prefix)?;
+        if prefix == *b"\r\n" {
+            return read_provider_ready(output, "web-ui");
+        }
+        return read_provider_ready(&mut io::Read::chain(prefix.as_slice(), output), "web-ui");
+    }
+    read_provider_ready(output, "web-ui")
+}
+
+#[cfg(test)]
+#[test]
+fn shipped_web_greeting_uses_public_service_and_only_known_preamble() {
+    assert!(read_web_ready(&mut &b"MXP1\x06web-ui"[..]).is_ok());
+    assert!(read_web_ready(&mut &b"MXP1\x06python"[..]).is_err());
+    assert!(read_web_ready(&mut &b"junkMXP1\x06web-ui"[..]).is_err());
+    let mut prefixed = &b"\r\nMXP1\x06web-ui"[..];
+    assert_eq!(read_web_ready(&mut prefixed).is_ok(), cfg!(windows));
+    assert!(read_provider_ready(&mut &b"\r\nMXP1\x06web-ui"[..], "web-ui").is_err());
 }
 
 // Browser engines need the desktop session. Never forward arbitrary editor
