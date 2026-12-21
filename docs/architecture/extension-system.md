@@ -221,7 +221,7 @@ or skipped bases require a full upload. No frame retains a chain of images.
 
 The mounted surface resolves submit indices to commands and input indices to their field slots. It exposes native
 buttons, sliders and text inputs for keyboard focus and accessibility. The workbench paints
-focus over the texture. Range controls retain host-owned ticks and pointer capture
+focus over the texture. Dynamic guest readouts expose static text through the native accessibility tree without a second visual layer. The same AccessKit projection serves all desktop platforms. It maps the existing committed edit model into grapheme-safe text ranges and selection actions. Range controls retain host-owned ticks and pointer capture
 across raster updates. Submission requires a current button and matching draft.
 Each range has one named input per command. DOM order controls focus order only.
 A late click from an inactive panel control fails resolution. The workbench drops
@@ -663,8 +663,7 @@ Preview/Export parity. Current native-plugin tests are not proof of this sandbox
 ## Remaining implementation decisions
 
 QuickJS is the selected built-in JavaScript engine. Remaining decisions include
-system-managed WebContent resource boundaries, actual desktop input and accessibility,
-authenticated large-data handles and distribution tooling. Qualify each target with measured costs and
+system-managed WebContent resource boundaries, remaining Windows/macOS desktop input and accessibility qualification, multi-window surface ownership, authenticated large-data handles and distribution tooling. Qualify each target with measured costs and
 failure cases before expanding the public API.
 
 Mechanism references, not framework adoption decisions:

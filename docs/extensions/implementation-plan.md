@@ -14,7 +14,7 @@
 | [Authoring Session](../../crates/mondrian-editor-state/src/session.rs) | 项目快照、作者代、事务、Undo/Redo | 选择变换已按会话和作者代复核。后续扩展查询对象，保持可变对象和内部闭包在宿主内 |
 | [Product Action](../../crates/mondrian-app/src/app/product_action.rs) | 类型化产品操作与外部消息解码 | 对外版本、参数校验、调用者授权和请求终态；未知消息不能自动获得任意操作权限 |
 | [命令描述符](../../crates/mondrian-app/src/app_ui/commands.rs) | 内置命令的稳定 ID、标题、绑定和 Action 工厂 | 扩展可组合白名单动作并按上下文启停，公开的可执行命令协议待验证 |
-| [面板身份](../../crates/mondrian-editor-state/src/state.rs)与[工作台组装](../../crates/mondrian-app/src/app_ui/panels.rs) | 稳定贡献 ID、原生布局、Web 停靠与窗口内浮动、选择值、键盘、表单与布局恢复 | 输入法、读屏实测与运行时分发 |
+| [面板身份](../../crates/mondrian-editor-state/src/state.rs)与[工作台组装](../../crates/mondrian-app/src/app_ui/panels.rs) | 稳定贡献 ID、原生布局、Web 停靠与窗口内浮动、选择值、键盘、表单与布局恢复 | Windows/macOS 面板实际桌面输入法、读屏、运行时分发 |
 | [Fluent 本地化](../../crates/mondrian-app/src/app_ui/localization.rs) | 内置与外置语言、不可变 formatter、回退 | 宿主语言包变更需要重启，扩展标题支持重载 |
 | [用户偏好](../../crates/mondrian-app/src/app_ui/preferences_store.rs) | 本机语言、工作区与原生插件选择等状态 | 安装与授权使用独立本机清单，扩展私有数据仍待设计 |
 | [PlatformService](../../crates/mondrian-platform-core/src/desktop.rs) | 平台对话框、剪贴板等内部接口 | 受授权的窄服务适配；不把整个内部服务或 OS handle 暴露给扩展 |
@@ -257,7 +257,7 @@ Authoring Session 与作者版本；批量编辑形成一个事务，不让外�
 [原生停靠面板](../../crates/mondrian-app/src/app_ui/extensions/dock.rs)按挂载身份解析命令。宿主验证当前控件、选择、权限和草稿，再走原生动作与一次事务。Web 面板共用该入口，支持停靠、窗口内浮动组、多标签、布局恢复、原位刷新、关闭与重试。三端实测鼠标、Tab/Shift+Tab、Enter/Space、缩放、连续滚动、过期消息、选择重排、在途撤权、崩溃与重载。隐藏、禁用及裁剪的控件退出焦点导航。
 [传输](../../crates/mondrian-app/src/app_ui/extensions/web/transport.rs)校验物理像素、几何和命令索引；同尺寸帧比较脏行，静止位图不重传。真实 601×271 末行末列与 1×/1.5× GPU 像素回读通过。旧布局与迟到回复不能执行操作。三端真实浏览器经独立执行世界、防导航和网络测试，动态来宾需独立计算授权。系统套件资源及授权详见 R1/R2。
 
-[多字段变换](examples/web-transform.json)、[批量标题](examples/web-titles.json)和[混合表单](examples/web-title-style.json)三端通过预览、确认、撤权、一次撤销、原生 IME 组字/提交/取消、本地撤销、拖动刷新保留草稿；宿主输入不进入浏览器。动态[仪表板](examples/web-dashboard.json)验证独立来宾按钮、复选框、单行及多行文本、原生语义、键盘和中文输入。DOM 拒绝或截断输入后即使位图未变化也恢复权威值。宿主帧事件驱动活跃面板，避免 macOS 离屏 timer 节流；无变化时复用纹理。以上输入由实际编辑器事件路由注入，系统候选窗、辅助功能客户端、桌面拖放、多屏和真正独立系统窗口尚待验收。
+[多字段变换](examples/web-transform.json)、[批量标题](examples/web-titles.json)和[混合表单](examples/web-title-style.json)三端通过预览、确认、撤权、一次撤销、原生 IME 组字/提交/取消、本地撤销、拖动刷新保留草稿；宿主输入不进入浏览器。动态[仪表板](examples/web-dashboard.json)验证独立来宾按钮、复选框、单行及多行文本、原生语义、键盘和中文输入。DOM 拒绝或截断输入后即使位图未变化也恢复权威值。宿主帧事件驱动活跃面板，避免 macOS 离屏 timer 节流；无变化时复用纹理。三端统一 AccessKit 平台适配和 Unicode 字素文本范围、选区、动态只读结果；工作台/App 340 项以上、控件 311 项、输入路由 53 项、浏览器 Windows 21 项/Ubuntu/macOS 各 20 项及严格 Clippy 通过；静态文本映射与原生素材导入另验 7 项均通过。Ubuntu 26.04.1 在隔离 Xvfb/X11 会话以真实 AT-SPI 创建项目、打开仪表板、编辑中英文及 Emoji、操作选区与读回结果；使用实际 IBus libpinyin 完成预编辑、提交、Tab、空格与 Enter。Windows 实际启动页 UIA 树已确认，Windows/macOS 面板的系统输入和读屏、桌面拖放、多屏和真正独立系统窗口仍待验收。
 
 [播放回归](../../crates/mondrian-app/src/app_ui/extensions/web_playback_tests.rs)运行 `web_panel_playback_keeps_the_viewer_live_without_static_reuploads` 和 `web_panel_playback_keeps_dynamic_guest_updates_and_viewer_live`（需浏览器和 GPU）。1280×720 工作台按 0/1/2/2/1/0 面板播放相同 320×180、24 fps 双色剪切，真实播放时钟每轮两秒。三端相同候选均交付 48 帧、无迟到或失败，静态单/双面板首传 483184/954688 字节后零重复上传。动态每段持续变化，局部脏行上传，比整图更省数据。该测量含离屏工作台，未覆盖物理交换链和声卡。
 `web_panel_playback_decodes_media_without_static_reuploads` 与 `web_panel_playback_preserves_drag_until_review` 使用 960×540 H.264 30000/1001 fps 连续素材，0/1/2 静态面板和滑杆交互各播 30 秒，三个区间均有画面变化，静态面板零重传。早期 Windows 有 9–21 次迟交，Ubuntu Xvfb 有目标帧跳过。短标签排版复用后 Ubuntu 同机拖动文字阶段中位 37.04 → 0.10 ms，单轮提交 43.27 → 2.11 ms；不等 GPU 完成。实际硬解、原生交换链、同机持续动态交互仍待验。
@@ -310,7 +310,7 @@ WebKit 页面进程被终止后，GTK 包装进程会退出，即使输入管道
 命令编译、选择和提交路径。内置动作的权限随程序确定。[片段右键菜单](examples/shot-data.json)在编辑器完成选择后构建。
 [三端回归](../../crates/mondrian-app/src/app_ui/extensions/authoring_tests.rs)覆盖鼠标切换、保留多选、键盘打开预览、确认与过期删除请求。
 公共命令注册表已开放 Viewer 缩放切换、基础标题、片段链接/解除链接、启用/停用、入出点修剪、滚动剪辑、清空范围、Lift/Extract；权限和可用性复用内置命令入口，三端已验撤权、选择、Undo/Redo。后续扩展 Inspector、Viewer 工具、Timeline 工具、
-素材与交付提供者。[类型化公共步骤](README.md#编写命令)已接入素材库根目录的纯色、调整层及文件夹创建、Viewer 分辨率和内置交付预设草稿。三端验证独立授权、空工作站拒绝、严格参数及终止步骤、真实素材库结果、Viewer Undo/Redo、交付不排队及撤权。实际领域和 App 回归 Windows 263 项、Ubuntu/macOS 各 259 项，CLI 各 16 项，严格 Clippy 通过。素材库与交付草稿保持其原生领域语义。完整工作台/编辑器替换、第三方新创作类型和扩展间贡献协议后续分别
+素材与交付提供者。[类型化公共步骤](README.md#编写命令)已接入素材库根目录的纯色、调整层及文件夹创建、Viewer 分辨率和内置交付预设草稿。三端验证独立授权、空工作站拒绝、严格参数及终止步骤、真实素材库结果、Viewer Undo/Redo、交付不排队及撤权。实际领域和 App 回归 Windows 263 项、Ubuntu/macOS 各 259 项，CLI 各 16 项，严格 Clippy 通过。素材库与交付草稿保持其原生领域语义。[公共媒体导入](examples/media-ingest.json)三端通过同一原生动作入口、授权及撤权、拒绝非终点步骤、取消选择及实际 H.264 素材入库。媒体路径由宿主拥有。完整工作台/编辑器替换、第三方新创作类型和扩展间贡献协议后续分别
 设计。新增 Clip Content 前必须明确修改 ADR 0007 及其领域契约，不能先塞入任意对象包。
 
 **退出条件：** 每次增加的能力都有实际使用者和领域验收；公共接口的能力足以服务内置
