@@ -362,9 +362,13 @@ than trigger a host prompt. The initial executable release must prove its stated
 restrictions; if a required platform/container cannot enforce them, reject that
 entry rather than label unrestricted execution as managed.
 
-Runtime records identify the Extension, operation, requested/granted scope, and
-outcome without collecting secrets or content by default. Declared permissions,
-observed broker activity, and enforced restrictions remain distinct evidence.
+The UI [rechecks each service dispatch](../../crates/mondrian-app/src/app_ui/extensions/activity.rs)
+after preparation. For file input, save, copy, paste and compute, it holds only
+the latest admitted command ID, grant lifetime and outcome per package and
+permission. A late completion updates only its own receipt. Changing the
+inventory discards these records. Admission does not prove OS access, project
+commit or cancellation of a side effect. Denials and declared permissions
+remain separate from this in-memory view.
 
 ### Companion applications
 

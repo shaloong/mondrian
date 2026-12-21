@@ -109,6 +109,7 @@ Windows 使用未优化 validation 构建，不作平台间速度比较。
 Ubuntu 私有 Xvfb 下真实系统剪贴板三轮通过跨项目复制与粘贴，另用 xclip 三轮验证首个后台写线程结束后仍可跨进程粘贴。
 仅在独立桌面设置 `MONDRIAN_TEST_ISOLATED_CLIPBOARD=1`，运行忽略用例 `isolated_system_clipboard_transfers_shot_settings_between_projects` 会覆盖剪贴板。
 Windows、macOS 系统剪贴板和原生 Wayland 未实测。扩展复制和粘贴均在后台执行，16 KiB 仅限制宿主解码。三端验证阻塞写入、重入拒绝、重载后报错及退出保护。
+[权限页](README.md#图形化管理)显示五类服务最近一次获准调用。三端覆盖准备读写时重载、迟到结果隔离、三种授权范围及清单变化清空。
 
 在承诺 SDK 兼容面之前，对真实 Web 环境和 Rust 候选容器做最小验证。使用同一组文件、
 网络、子进程/伴随应用和跨扩展访问场景，分别证明已有授权可执行、拒绝/越界无法绕过。
