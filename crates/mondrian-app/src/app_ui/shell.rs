@@ -1106,6 +1106,14 @@ fn apply_viewer_zoom_mode_to_model(model: &mut ViewerPanelModel, mode: ViewerZoo
     model.zoom_scale = mode.scale();
 }
 
+/// A local extension view change needs layout and paint, but a script
+/// keystroke must not rebuild timeline, viewer or workbench projections.
+pub(super) enum ExtensionDispatch {
+    Ignored,
+    Local,
+    Refresh(Vec<Action>),
+}
+
 /// Root widget for the app UI editor window.
 pub struct AppUiAppRoot {
     native_visual_gui: std::sync::Arc<crate::app::preview_native_gui::PreviewNativeGuiRegistry>,
@@ -10353,12 +10361,4 @@ mod tests {
         assert_eq!(root.models.viewer.zoom_label, "适合");
         assert_eq!(root.models.viewer.zoom_scale, None);
     }
-}
-
-/// A local extension view change needs layout and paint, but a script
-/// keystroke must not rebuild timeline, viewer or workbench projections.
-pub(super) enum ExtensionDispatch {
-    Ignored,
-    Local,
-    Refresh(Vec<Action>),
 }
