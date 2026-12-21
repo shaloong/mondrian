@@ -74,6 +74,11 @@ labels, values and local command names. The shell binds an invocation only
 if the sender is still mounted under the active panel slot, the command is
 enabled in that panel's projection, and that projection has not submitted yet.
 A rebuilt widget gets a new mount even when the persisted panel ID is unchanged.
+During a workbench model refresh, matching live forms can transfer slider values
+and committed text within the same dock or floating group. This requires the same
+authoring session, sequence, revision, bounded ordered selection, activation, panel
+and Web projection. The new controls own their callbacks and identities. No focus,
+composition, undo history or pending click transfers. Drafts never enter saved layouts.
 Reading selected clip values and editing require separate grants.
 [Panel queries](../../crates/mondrian-app/src/app_ui/extensions/query.rs) and edits
 validate the same ordered clip references. Audio and locked tracks can supply
