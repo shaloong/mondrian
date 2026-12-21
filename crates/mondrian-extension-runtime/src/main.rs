@@ -1,5 +1,10 @@
 //! Binary-only transforms. The interpreter exists only in this
 //! disposable process. Guest code only sees checked selection data.
+//! Windows uses inherited pipes; a low-privilege AppContainer cannot
+//! initialize a console as part of the executable loader.
+
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod confinement;
 mod heap;
 mod javascript;

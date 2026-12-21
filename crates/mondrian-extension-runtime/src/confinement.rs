@@ -39,17 +39,47 @@ const POLICIES: [win::PROCESS_MITIGATION_POLICY; 4] = [
 ];
 
 #[cfg(windows)]
+fn policy_flags(policy: win::PROCESS_MITIGATION_POLICY) -> io::Result<u32> {
+    let mut flags = 0u32;
+    // SAFETY: Each policy selected above has a DWORD payload, written
+    // synchronously to this initialized value.
+    if unsafe {
+        win::GetProcessMitigationPolicy(
+            win::GetCurrentProcess(),
+            policy,
+            (&raw mut flags).cast(),
+            size_of_val(&flags),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(flags)
+}
+
+#[cfg(windows)]
 pub(super) fn enter() -> io::Result<()> {
     for policy in POLICIES {
-        // Each selected policy has a single DWORD. Bit zero respectively
-        // prohibits dynamic code, children, Win32k calls and legacy hooks.
-        let flags = 1u32;
-        // SAFETY: the API reads this matching DWORD only during the call.
-        if unsafe {
-            win::SetProcessMitigationPolicy(policy, (&raw const flags).cast(), size_of_val(&flags))
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
+        // Bit zero respectively prohibits dynamic code, children, Win32k
+        // calls and legacy hooks. Preserve creation-time and OS restrictions,
+        // including the LPAC filesystem-control restriction on the Win32k policy.
+        let existing = policy_flags(policy)?;
+        let flags = existing | 1;
+        if flags != existing {
+            // SAFETY: this matching DWORD is read only during the call.
+            if unsafe {
+                win::SetProcessMitigationPolicy(
+                    policy,
+                    (&raw const flags).cast(),
+                    size_of_val(&flags),
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        if policy_flags(policy)? & flags != flags {
+            return Err(io::Error::other("incomplete worker mitigation policy"));
         }
     }
     Ok(())
