@@ -280,18 +280,18 @@ mondrian --extension grant studio.web-shots metadata
   xcrun swiftc -O crates/mondrian-app/src/app_ui/extensions/web/panel.swift -o "${CARGO_TARGET_DIR:-target}/debug/mondrian-web-worker"
   ```
 
-- Windows 使用用户级、各扩展共享的官方 Electron 组件。管理器可显式导入或修复官方 ZIP、选择已安装版本、回退或卸载。
+- Windows 使用用户级、各扩展共享的官方 Electron 组件。管理器显示认可的发行源和容量，可显式联网下载并验证、导入离线 ZIP、修复、选择、回退或卸载。下载后台执行，可取消并显示进度。
   `mondrian --extension web-runtime-info` 查询此构建认可的版本、首选版本、下载及安装容量；
   `mondrian --extension access mondrian.web-ui` 查询用户选择、保留版本、启停及调用方。
-  `mondrian --extension install-web <ZIP> [版本]` 只导入制品，`select-web <版本>` 发布选择，
+  `mondrian --extension download-web [版本]` 从固定官方发行目录下载并导入，`install-web <ZIP> [版本]` 导入离线制品，`select-web <版本>` 发布选择，
   `rollback-web` 切换到保留版本，`remove-web <版本>` 卸载。卸载当前版本会停用该运行时，安装后可重新启用。
   便携包附[安装脚本](../../scripts/install-windows-web.ps1)，用户可显式联网下载或以 `-ArchivePath <路径>` 导入离线包，
   用 `-Version <版本>` 选择认可的发行版，源码开发可传 `-EditorDirectory <含 mondrian.exe 的目录>`。
   每个版本存放于用户应用数据的 `mondrian/runtime-web/` 独立目录。安装核验整个 ZIP，启动核验完整文件树并持有租约。
-  切换发布使旧实例、队列操作和预览退役；卸载在旧进程释放租约后回收对应目录。保留发行包附带的许可证与 Chromium 声明。
+  切换发布使旧实例、队列操作和预览退役；宿主等待已发现的子进程结束再释放运行时租约。卸载先持久标记版本退役，再回收文件；暂时被外部句柄占用的版本仍不可启动，可在后续回收。保留发行包附带的许可证与 Chromium 声明。
   45.8.2、44.13.3 的 x64 安装、运行、切换、回退与卸载已验。ARM64 官方制品完整性已验，实机执行仍待验。
 - Ubuntu 使用系统 `/usr/bin/python3`、PyGObject、GTK 3、WebKit2 4.1 和 Cairo 桥接组件。
-  安装 `python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-webkit2-4.1`，需要图形会话、可用的 WebKit 沙箱和允许 `close_range(CLOSE_RANGE_CLOEXEC)` 的内核。
+  安装 `python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-webkit2-4.1`，需要图形会话、可用的 WebKit 沙箱及支持 seccomp 和 `close_range(CLOSE_RANGE_CLOEXEC)` 的内核。Linux 宿主浏览器进程树禁止 IP、数据包套接字和 io_uring，保留桌面 Unix IPC 与 WebKit 沙箱配置所需的路由 netlink。macOS 使用 Seatbelt 与 macOS 13+ 的 WebKit 安全模式叠加防护，既有静态文档策略仍生效。第三方动态 Web 脚本待完整跨平台资源隔离验收。
 
 在图形会话里执行 `mondrian --extension verify-web`（Windows 用 `.\mondrian.exe --extension verify-web`），
 检查引擎启动、像素、按钮位置、启停和点击返回。它不加载用户扩展清单，不修改项目。
@@ -508,6 +508,8 @@ function transform(clips) {
 可打开或保存本地 `.js` 文件。编辑器保存的第一行是 `// mondrian-script ` 加上声明 API 版本、读取及写入字段的 JSON。打开未带声明的普通源码时，沿用编辑器中的字段选择，运行仍须重新复核。
 
 编辑器也可将当前脚本生成正式扩展包，通过常规安装和权限复核后，在编辑菜单或配置的[快捷键](#为扩展分配快捷键)中运行。临时授权不会随文件或包持久化。当前公开脚本接口覆盖选择变换，其他创作操作继续按公共接口扩展。
+
+编辑菜单的 **Record Transform Macro** 可录制当前选区的公共绝对/相对变换及完成的原生参数手势，停止后打开可编辑的 JavaScript。选择、时间或项目变化终止当前录制；取消手势不生成步骤，不支持的编辑会提示。录制的脚本以当前选区为输入，仍由同一编辑器复核、预览及一次撤销。Windows、Ubuntu 已通过真实回放，macOS 本轮待验。
 
 ## 受限 Wasm 变换
 

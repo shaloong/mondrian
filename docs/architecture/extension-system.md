@@ -116,8 +116,9 @@ For module admission and execution the [launcher](../../crates/mondrian-extensio
 restricts inheritance to the protocol pipes and null stderr. It clears the environment
 and fails closed if the platform cannot restrict inheritance. This bounds incoming
 handles. It does not govern other processes spawned concurrently by the editor. The host owns
-termination and reaping. For trusted Web and interpreter workers, Windows assigns a
-kill-on-close job at creation. Unix isolates the process group and stops remaining
+termination and reaping. Windows assigns a kill-on-close job at creation and
+retains verified process handles to wait for discovered descendants before
+runtime lease release. A durable retirement marker withdraws artifact admission before reclamation; temporarily locked files remain retired until recovery. Unix isolates the process group and stops remaining
 members before reaping the leader so its ID cannot be recycled during cleanup.
 This does not contain arbitrary native code or cover helpers that leave the group.
 The confined Darwin native launcher therefore also signals its exact unreaped
@@ -167,7 +168,11 @@ widget. One browser owns one document for the lifetime of a panel activation.
 The renderer uses the same spawn-time handle restriction as compute workers.
 It gets a private working directory and an allowlist of desktop environment
 variables. Only the host chooses the executable, arguments and bootstrap.
-This boundary covers the initial process, not its descendants or network access.
+The initial handle and environment policy complements separate process-tree
+and network restrictions. Linux installs a pre-exec socket filter inherited by
+the browser tree, including its WebKit networking process. On macOS Seatbelt
+restricts the wrapper; WebKit's separate XPC service needs independent
+controls, including the public WebKit lockdown preference on macOS 13+.
 
 Workers accept the host document once. Electron restricts requests to the initial
 data URL during loading and cancels page-initiated frame navigation. If Chromium
@@ -175,8 +180,10 @@ commits a replacement without a cancellable event, the worker exits and drops
 the reply. Read one Windows pipe request at a time. An outstanding read can
 block exit while the host keeps its writer open. Both WebKit workers install blocking content rules in the supervised temporary profile before
 reading a document and allow only the initial blank navigation. A policy setup
-failure retires the worker. These controls complement the document CSP. They
-do not confer a process-wide network sandbox or authorize third-party scripts.
+failure retires the worker. These controls complement the document CSP.
+Dynamic guest scripts remain disabled pending complete cross-platform
+resource isolation, particularly Windows browser process startup and the
+macOS WebKit XPC boundary.
 
 MWP3 carries the compiled tree only on the first render. Later requests replace the values,
 language and theme on the same elements. Changing command identity requires a
