@@ -230,6 +230,8 @@ accesskit = "0.25"
 accesskit_winit = { version = "0.34", default-features = false, features = ["rwh_06"] }
 
 [target.'cfg(windows)'.dependencies]
+# Preserve the official Web archive's existing codec set.
+zip = { workspace = true, features = ["aes-crypto", "bzip2", "time", "zstd"] }
 raw-window-handle = "0.6"
 windows-sys = { workspace = true, features = ["Win32_Networking_WinSock", "Win32_Networking_WinHttp", "Win32_Security", "Win32_UI_WindowsAndMessaging", "Win32_System_Performance"] }
 

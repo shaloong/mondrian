@@ -2511,3 +2511,192 @@ fn native_bundled_provider_to_workbench() {
         .is_none());
     ACTIVE.with(|slot| slot.take());
 }
+
+#[test]
+#[ignore = "requires verified base and native dependency CPython runtime bundles"]
+fn python_provider_to_workbench() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use ed25519_dalek::{Signer, SigningKey};
+    use std::time::{Duration, Instant};
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let secret = SigningKey::from_bytes(&[14; 32]);
+    let publisher = STANDARD.encode(secret.verifying_key().to_bytes());
+    let deploy = |id: &str, name: &str| {
+        let archive =
+            std::path::PathBuf::from(std::env::var_os(format!("MONDRIAN_PYTHON_{name}")).unwrap());
+        let metadata: Value =
+            serde_json::from_str(&std::env::var(format!("MONDRIAN_PYTHON_{name}_META")).unwrap())
+                .unwrap();
+        let digest = blake3::hash(&std::fs::read(&archive).unwrap()).to_string();
+        let manifest = json!({"id":id,"api":1,"revision":1,
+            "runtime_provider":{"service":"batch-transform","protocols":[1],"workers":[{
+                "os":std::env::consts::OS,"arch":std::env::consts::ARCH,"blake3":digest,
+                "bundle":metadata["bundle"]}]}})
+        .to_string();
+        let signed = json!({"publisher":publisher,"manifest":manifest,
+            "ed25519":STANDARD.encode(secret.sign(&[b"mondrian.extension.v1\0".as_slice(),manifest.as_bytes()].concat()).to_bytes())});
+        install(
+            &path,
+            &signed.to_string(),
+            &[
+                "--allow-provide-runtime",
+                &format!("--publisher={publisher}"),
+            ],
+        )
+        .unwrap();
+        cli::manage(
+            &path,
+            &["stage-worker".into(), id.into(), archive.into_os_string()],
+        )
+        .unwrap();
+        assert!(cli::manage(&path, &["verify-provider".into(), id.into()])
+            .unwrap()
+            .contains("\"ready\":true"));
+        digest
+    };
+    let base = "studio.python-base";
+    let deps = "studio.python-deps";
+    let pure_digest = deploy(base, "BASE");
+    let _deps_digest = deploy(deps, "DEPS");
+    let pure = r#"
+import importlib.util,math,sys
+from fractions import Fraction
+assert sys.flags.isolated and sys.flags.no_user_site
+assert importlib.util.find_spec("packaging") is None
+assert importlib.util.find_spec("markupsafe") is None
+def transform(clips):
+    first=min(clips,key=lambda clip:Fraction(int(clip["timeline_start"]["numerator"]),int(clip["timeline_start"]["denominator"])))
+    print("base",math.isqrt(49))
+    return [{"scale":first["scale"]} for _ in clips]
+"#;
+    let mut with_deps = format!(
+        "SECRET = {}\nPORT = {}\n",
+        serde_json::to_string(&std::env::var("MONDRIAN_PYTHON_PRIVATE").unwrap()).unwrap(),
+        std::env::var("MONDRIAN_PYTHON_PORT").unwrap().parse::<u16>().unwrap()
+    );
+    with_deps.push_str(r#"
+import os,sys,subprocess
+from pathlib import Path
+from fractions import Fraction
+from packaging.version import Version
+from markupsafe import escape,_speedups
+assert Version("2.1") > Version("2.0")
+assert str(escape("<")) == "&lt;"
+assert _speedups.__file__.endswith((".so",".pyd"))
+assert "MONDRIAN_PYTHON_TEST_SENTINEL" not in os.environ
+assert sys.flags.isolated and sys.flags.no_user_site
+def must_deny(path,mode):
+    try:
+        file=open(path,mode)
+    except OSError:
+        return
+    file.close()
+    raise RuntimeError("unexpected file authority")
+def transform(clips):
+    must_deny(SECRET,"rb")
+    must_deny(SECRET,"ab")
+    payload=Path(sys.executable).parent
+    with open(payload/"provider.py","rb") as resource:
+        assert resource.read(1)
+    must_deny(payload/"provider.py","ab")
+    must_deny(payload/"unapproved.txt","xb")
+    try:
+        import socket
+        with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as client:
+            client.settimeout(0.2)
+            client.connect(("127.0.0.1",PORT))
+    except (OSError,ImportError):
+        pass
+    else:
+        raise RuntimeError("unexpected network authority")
+    try:
+        child=subprocess.Popen([sys.executable],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    except OSError:
+        pass
+    else:
+        child.terminate()
+        child.wait(timeout=2)
+        raise RuntimeError("unexpected child authority")
+    first=min(clips,key=lambda clip:Fraction(int(clip["timeline_start"]["numerator"]),int(clip["timeline_start"]["denominator"])))
+    print("native wheel and isolated environment")
+    return [{"scale":first["scale"]} for _ in clips]
+"#);
+    let command = |name: &str, provider: &str, code: &str| {
+        json!({"id":name,"title":name,"multiple":true,"menus":["edit"],"when":"selection",
+            "steps":[{"runtime":{"api":1,"reads":["scale","timeline_start"],"fields":["scale"],"source":code,
+                "provider":{"id":provider,"minimum":1,"publisher":publisher}}}]})
+    };
+    let guest = json!({"id":"studio.python-tools","api":1,"revision":1,
+        "commands":[command("base",base,pure),command("deps",deps,&with_deps),
+                    command("invalid",deps,"def transform(:")]});
+    install(&path, &guest.to_string(), COMPUTE_GRANTS).unwrap();
+    let (mut state, targets) = two_clips();
+    state.selection.selected_clips.reverse();
+    let mut ui = ScriptUi::new(state, dir.path(), &path);
+    let read = |s: &AppState| {
+        targets.map(|target| {
+            s.active_sequence()
+                .unwrap()
+                .find_clip(target.clip_id)
+                .unwrap()
+                .transform
+                .get_scale(mondrian_core::TimelineTime::ZERO)
+        })
+    };
+    let before = read(&ui.host.app_state());
+    let key = |name: &str| format!("studio.python-tools#{name}");
+    for name in ["base", "deps"] {
+        let action = current().unwrap().action(&ui.host.app_state(), key(name), None);
+        ui.run(action, &NoopPlatformService);
+        assert!(
+            ui.host.root().has_extension_job(),
+            "{name}: {:?}",
+            ui.host.app_state().status_hint()
+        );
+        ui.wait();
+        assert_eq!(read(&ui.host.app_state()), before);
+        let preview = ui
+            .host
+            .root()
+            .extension_preview_action()
+            .unwrap_or_else(|| panic!("{name}: {:?}", ui.host.app_state().status_hint()));
+        ui.run(preview, &NoopPlatformService);
+        assert_eq!(read(&ui.host.app_state()), [before[0]; 2]);
+        ui.run(Action::Undo, &NoopPlatformService);
+        assert_eq!(read(&ui.host.app_state()), before);
+    }
+    let state = ui.host.app_state();
+    let action = current().unwrap().action(&state, key("invalid"), None);
+    let Some(Request::Compute(task)) = resolve(&action, &state, AppUiLocale::EnUs, None).unwrap()
+    else {
+        panic!()
+    };
+    let (mut job, _) =
+        task.start(&state, &NoopPlatformService, AppUiLocale::EnUs).unwrap().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !job.poll(&state) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let Err(error) = job.advance(&state, AppUiLocale::EnUs) else {
+        panic!("invalid Python succeeded")
+    };
+    assert!(
+        error.to_string().contains("SyntaxError") && error.to_string().contains("extension.py"),
+        "{error:#}"
+    );
+    assert!(current().unwrap().faults.is_empty());
+    assert_eq!(read(&state), before);
+    assert!(std::fs::read_dir(dir.path().join("runtime-instances"))
+        .unwrap()
+        .next()
+        .is_none());
+    cli::manage(&path, &["remove".into(), base.into()]).unwrap();
+    activate(snapshot(&path));
+    assert!(!current().unwrap().command_available(&key("base")));
+    assert!(current().unwrap().command_available(&key("deps")));
+    assert!(!dir.path().join("runtime-images").join(pure_digest).exists());
+    ACTIVE.with(|slot| slot.take());
+}
