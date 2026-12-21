@@ -1389,7 +1389,12 @@ fn public_parameterized_actions_use_product_domains_and_permissions() {
     .unwrap();
     activate(snapshot(&path));
     // An edit grant does not manufacture a library or an active sequence.
-    assert!(resolve(&action(&state, "folder"), &state, AppUiLocale::EnUs, None).is_err());
+    let empty = AppState::new();
+    assert!(empty.asset_library().is_none());
+    for id in ["folder", "quality"] {
+        assert!(!available(&current().unwrap(), &key(id), &empty));
+        assert!(resolve(&action(&empty, id), &empty, AppUiLocale::EnUs, None).is_err());
+    }
     state.test_set_asset_library(Some(
         AssetLibrary::open(dir.path().join("library")).unwrap(),
     ));
