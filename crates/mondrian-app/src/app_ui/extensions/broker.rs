@@ -117,6 +117,26 @@ impl Setting {
         }
     }
 
+    pub(super) fn from_clip_write(clip: &Clip, write: &ParameterValueWrite) -> Option<Self> {
+        let ParameterValueWrite::Value { parameter, value } = write else {
+            return None;
+        };
+        let options: Vec<Self> = match value {
+            PropertyValue::Vec2(v) => vec![
+                Self::Position((*v).into()),
+                Self::Scale((*v).into()),
+                Self::Anchor((*v).into()),
+            ],
+            PropertyValue::Float(v) => vec![Self::RotationDegrees(*v), Self::Opacity(*v)],
+            _ => return None,
+        };
+        let bag = clip.intrinsic_parameter_bag();
+        options.into_iter().find(|setting| {
+            setting.valid()
+                && bag.address_for_path(setting.property().0).as_ref() == Some(parameter)
+        })
+    }
+
     pub(super) fn valid(self) -> bool {
         match self {
             Self::Opacity(v) => (0.0..=1.0).contains(&v),
@@ -490,6 +510,18 @@ impl Request {
                 })
             })
             .collect()
+    }
+
+    // An editable recording is captured from these exact bound operations.
+    // External data and script results are never converted to replayable intent.
+    pub(super) fn recorded_edit(
+        &self,
+        has_title: bool,
+    ) -> Option<super::macro_recording::RecordedEdit> {
+        if has_title {
+            return None;
+        }
+        super::macro_recording::RecordedEdit::new(self.call.invocation.target.clone(), &self.writes)
     }
 
     // Consume the request. A late, malformed or out-of-scope reply cannot partially

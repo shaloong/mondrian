@@ -2090,9 +2090,12 @@ impl AppUiHost {
         }
 
         let mut needs_layout = false;
-        let mut actions = std::collections::VecDeque::from(actions);
+        let mut actions = actions
+            .into_iter()
+            .map(|action| (action, None))
+            .collect::<std::collections::VecDeque<_>>();
         let mut clip_menu = None;
-        while let Some(action) = actions.pop_front() {
+        while let Some((action, recorded)) = actions.pop_front() {
             // Selection rebuilds the dock. Open only on the resulting model,
             // and never let a later queued input inherit this right click.
             let action = if let Some(request) = super::clip_menu::Request::decode(&action) {
@@ -2115,7 +2118,16 @@ impl AppUiHost {
                 match result {
                     Ok(super::shell::ExtensionDispatch::Refresh(steps)) => {
                         for step in steps.into_iter().rev() {
-                            actions.push_front(step);
+                            actions.push_front((step, None));
+                        }
+                        self.force_model_refresh();
+                    }
+                    Ok(super::shell::ExtensionDispatch::Record(steps, intent)) => {
+                        // Only the final authoring action owns this public
+                        // intent, even when focus/workspace actions precede it.
+                        let mut intent = Some(intent);
+                        for step in steps.into_iter().rev() {
+                            actions.push_front((step, intent.take()));
                         }
                         self.force_model_refresh();
                     }
@@ -2349,11 +2361,54 @@ impl AppUiHost {
                 .map(mondrian_editor_state::AuthoringSession::author_generation);
             let lightweight_transport_refresh =
                 action_prefers_transport_refresh_without_preview(&action);
-            if let Err(err) = self.dispatch_editor_action(action) {
-                clip_menu = None;
-                tracing::warn!("custom UI action failed: {err}");
-                if parameter_gesture {
-                    self.force_model_refresh();
+            use super::extensions::macro_recording::{GestureEvent, Intent, RecordedEdit};
+            let recording = self.root.recording_macro();
+            let recorded = recorded.or_else(|| {
+                if recording {
+                    RecordedEdit::editor_action(&action, &self.app_state.borrow())
+                        .map(Intent::Replay)
+                } else {
+                    None
+                }
+            });
+            let gesture = if recording {
+                parameter_gesture_action
+                    .as_ref()
+                    .and_then(|action| GestureEvent::from_action(action, &self.app_state.borrow()))
+            } else {
+                None
+            };
+            // External effects are deliberately absent from generated source.
+            let unsupported = matches!(
+                &action,
+                Action::SaveProject
+                    | Action::SaveProjectAs(_)
+                    | Action::ImportMedia(_)
+                    | Action::Copy
+                    | Action::Cut
+                    | Action::Paste
+            );
+            match self.dispatch_editor_action(action) {
+                Ok(()) if recording => {
+                    let state = self.app_state.borrow();
+                    let changed = state
+                        .authoring
+                        .as_ref()
+                        .map(mondrian_editor_state::AuthoringSession::author_generation)
+                        != generation_before;
+                    if let Some(event) = gesture {
+                        self.root.observe_macro_gesture(event, &state, changed);
+                    } else {
+                        self.root.observe_macro_action(recorded, &state, changed, unsupported);
+                    }
+                }
+                Ok(()) => {}
+                Err(err) => {
+                    clip_menu = None;
+                    tracing::warn!("custom UI action failed: {err}");
+                    if parameter_gesture {
+                        self.force_model_refresh();
+                    }
                 }
             }
             if begins_parameter_gesture && !self.app_state.borrow().parameter_gesture_is_current() {

@@ -1112,6 +1112,7 @@ pub(super) enum ExtensionDispatch {
     Ignored,
     Local,
     Refresh(Vec<Action>),
+    Record(Vec<Action>, super::extensions::macro_recording::Intent),
 }
 
 /// Root widget for the app UI editor window.
@@ -1139,6 +1140,7 @@ pub struct AppUiAppRoot {
     extension_job: Option<super::extensions::Job>,
     extension_save: Option<super::extensions::Publication>,
     extension_copy: Option<super::extensions::CopyPublication>,
+    macro_recorder: Option<super::extensions::macro_recording::Recorder>,
     bounds: Rect,
 }
 
@@ -1669,6 +1671,7 @@ impl AppUiAppRoot {
             extension_job: None,
             extension_save: None,
             extension_copy: None,
+            macro_recorder: None,
             bounds: Rect::ZERO,
         };
         root.refresh_shell_menu_checked_state();
@@ -1712,6 +1715,7 @@ impl AppUiAppRoot {
         let layout = self.workspace_layout();
         self.title_bar
             .refresh_shell_menu_checked_state(self.workspace_preset, layout.as_ref());
+        self.title_bar.menu_bar_mut().set_macro_recording(self.macro_recorder.is_some());
     }
 
     /// Promote modified built-in layouts to Custom and refresh the custom
@@ -1949,6 +1953,62 @@ impl AppUiAppRoot {
         Ok(true)
     }
 
+    pub(super) fn recording_macro(&self) -> bool {
+        self.macro_recorder.is_some()
+    }
+
+    pub(super) fn observe_macro_action(
+        &mut self,
+        intent: Option<super::extensions::macro_recording::Intent>,
+        state: &AppState,
+        changed: bool,
+        unsupported: bool,
+    ) {
+        let Some(recorder) = &mut self.macro_recorder else {
+            return;
+        };
+        if !recorder.same_project(state) {
+            self.macro_recorder = None;
+            return;
+        }
+        recorder.reconcile(state);
+        if let Some(super::extensions::macro_recording::Intent::Replay(edit)) = intent {
+            if changed {
+                recorder.record(edit, state);
+            }
+        } else if changed || unsupported {
+            recorder.skip();
+        }
+    }
+
+    pub(super) fn observe_macro_gesture(
+        &mut self,
+        event: super::extensions::macro_recording::GestureEvent,
+        state: &AppState,
+        changed: bool,
+    ) {
+        if let Some(recorder) = &mut self.macro_recorder {
+            if recorder.same_project(state) {
+                recorder.gesture(event, state, changed);
+            } else {
+                self.macro_recorder = None;
+            }
+        }
+    }
+
+    fn macro_action(
+        &self,
+        steps: Vec<Action>,
+        edit: Option<super::extensions::macro_recording::RecordedEdit>,
+    ) -> ExtensionDispatch {
+        use super::extensions::macro_recording::Intent;
+        if self.recording_macro() {
+            ExtensionDispatch::Record(steps, edit.map_or(Intent::Unsupported, Intent::Replay))
+        } else {
+            ExtensionDispatch::Refresh(steps)
+        }
+    }
+
     pub(super) fn extension_request(
         &mut self,
         action: &Action,
@@ -1961,8 +2021,9 @@ impl AppUiAppRoot {
         }
         if let Some(ShellModal::ExtensionPreview(preview)) = self.modal.as_mut() {
             let steps = preview.confirm(action, state)?;
+            let recorded = preview.take_recorded_edit();
             self.modal = None;
-            return Ok(ExtensionDispatch::Refresh(steps));
+            return Ok(self.macro_action(steps, recorded));
         }
         if let Some(ShellModal::ExtensionManager(manager)) = self.modal.as_mut() {
             if !manager.applies_to(state) {
@@ -1975,7 +2036,7 @@ impl AppUiAppRoot {
         if let Some(ShellModal::ExtensionScript(editor)) = &mut self.modal {
             match editor.handle(action, state, platform)? {
                 ScriptEditorOutcome::None => {}
-                ScriptEditorOutcome::Apply(steps) => return Ok(ExtensionDispatch::Refresh(steps)),
+                ScriptEditorOutcome::Apply(steps) => return Ok(self.macro_action(steps, None)),
                 ScriptEditorOutcome::Install(manager) => {
                     self.show_modal(ShellModal::ExtensionManager(manager));
                     return Ok(ExtensionDispatch::Refresh(Vec::new()));
@@ -1998,6 +2059,23 @@ impl AppUiAppRoot {
                 }
             }
             return Ok(ExtensionDispatch::Local);
+        }
+        if self.modal.is_none() && extensions::macro_recording::is_toggle(action) {
+            anyhow::ensure!(
+                state.active_parameter_gesture.is_none(),
+                "finish or cancel the current gesture before toggling recording"
+            );
+            if let Some(recorder) = self.macro_recorder.take() {
+                let editor = extensions::ScriptEditor::from_recording(
+                    self.preferences_model.locale,
+                    recorder,
+                    state,
+                )?;
+                self.show_modal(ShellModal::ExtensionScript(Box::new(editor)));
+            } else {
+                self.macro_recorder = Some(extensions::macro_recording::Recorder::start(state)?);
+            }
+            return Ok(ExtensionDispatch::Refresh(Vec::new()));
         }
         if self.modal.is_none() && extensions::ScriptEditor::is_open_request(action) {
             let editor = extensions::ScriptEditor::open(self.preferences_model.locale)?;
@@ -2052,6 +2130,9 @@ impl AppUiAppRoot {
                     request.start(state, ticket, self.preferences_model.locale, platform)?
                 {
                     self.extension_save = Some(save);
+                    if let Some(recorder) = &mut self.macro_recorder {
+                        recorder.skip();
+                    }
                     if ticket.is_some() {
                         self.modal = None;
                     }
@@ -2061,6 +2142,9 @@ impl AppUiAppRoot {
             Some(Request::CopySettings(request)) => {
                 anyhow::ensure!(!self.has_extension_copy(), "shot copy already pending");
                 self.extension_copy = Some(request.start(state, ticket, platform)?);
+                if let Some(recorder) = &mut self.macro_recorder {
+                    recorder.skip();
+                }
                 if ticket.is_some() {
                     self.modal = None;
                 }
@@ -2070,7 +2154,13 @@ impl AppUiAppRoot {
                 if ticket.is_some() {
                     self.modal = None;
                 }
-                Ok(ExtensionDispatch::Refresh(actions))
+                let recorded = self
+                    .recording_macro()
+                    .then(|| {
+                        extensions::macro_recording::RecordedEdit::invocation(action, state, ticket)
+                    })
+                    .flatten();
+                Ok(self.macro_action(actions, recorded))
             }
             Some(Request::Reload) => {
                 extensions::reload()?;
@@ -2500,7 +2590,24 @@ impl AppUiAppRoot {
         if super::extensions::end_expired_access(state) {
             self.retire_extension_requests();
         }
-        self.title_bar.set_title(window_title_for_app_state(state));
+        if self
+            .macro_recorder
+            .as_ref()
+            .is_some_and(|recorder| !recorder.same_project(state))
+        {
+            self.macro_recorder = None;
+        }
+        if let Some(recorder) = &mut self.macro_recorder {
+            recorder.reconcile(state);
+        }
+        let mut title = window_title_for_app_state(state);
+        if self.recording_macro() {
+            title = format!(
+                "{title} · {}",
+                self.localizer.text("extension-macro-recording")
+            );
+        }
+        self.title_bar.set_title(title);
         self.title_bar
             .menu_bar_mut()
             .refresh_for_app_state_with_shortcut_overrides(state, &preferences.shortcut_overrides);

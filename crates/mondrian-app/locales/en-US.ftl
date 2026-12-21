@@ -1885,6 +1885,10 @@ extension-web-removing = Retiring and removing the Web runtime…
 
 extension-script-output = Script output
 
+extension-macro-record = Record Transform Macro
+extension-macro-recording = Macro recording
+extension-macro-title = Recorded Transform
+extension-macro-skipped = Unsupported operations were omitted. Review the recorded script before replaying.
 extension-script-editor = Script Editor
 extension-script-default-title = My script
 extension-script-reads = Read fields

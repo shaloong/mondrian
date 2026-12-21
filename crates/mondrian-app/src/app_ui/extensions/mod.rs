@@ -22,6 +22,7 @@ mod language;
 mod layout;
 mod manager;
 pub(super) use manager::Manager;
+pub(super) mod macro_recording;
 mod manifest;
 mod monitor;
 #[cfg(windows)]
@@ -401,6 +402,12 @@ pub(super) fn append(items: &mut Vec<MenuItem>, slot: Slot, state: &AppState, lo
 pub(super) fn script_editor_item() -> MenuItem {
     MenuItem::new("Script Editor", ScriptEditor::open_action())
         .with_message_id("extension-script-editor")
+}
+
+pub(super) fn macro_recording_item() -> MenuItem {
+    MenuItem::new("Record Transform Macro", macro_recording::toggle_action())
+        .checked(false)
+        .with_message_id("extension-macro-record")
 }
 
 pub(super) fn manager_item() -> MenuItem {

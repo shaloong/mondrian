@@ -245,6 +245,7 @@ pub fn default_menu_items_for_app_state_with_shortcut_overrides(
         let slot = match menu {
             "menu-edit" => {
                 rows.push(extensions::script_editor_item());
+                rows.push(extensions::macro_recording_item());
                 Slot::Edit
             }
             "menu-view" => Slot::View,
@@ -506,6 +507,13 @@ impl MenuBar {
 
     fn open_menu_index(&self) -> Option<usize> {
         self.menus.iter().position(Dropdown::is_open)
+    }
+
+    pub(crate) fn set_macro_recording(&mut self, recording: bool) {
+        self.set_checked_for_action(
+            &super::extensions::macro_recording::toggle_action(),
+            recording,
+        );
     }
 
     fn set_checked_for_action(&mut self, action: &Action, checked: bool) {

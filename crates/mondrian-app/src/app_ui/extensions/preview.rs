@@ -16,6 +16,7 @@ pub struct Preview {
     ticket: Uuid,
     call: EditAuthority,
     steps: Option<Vec<Action>>,
+    recorded: Option<super::macro_recording::RecordedEdit>,
 }
 
 fn value(s: Setting) -> String {
@@ -51,6 +52,7 @@ impl Preview {
         locale: AppUiLocale,
         details: Details,
     ) -> Result<Self> {
+        let recorded = request.recorded_edit(details.title.is_some());
         let (call, action, review) = request.review(state, dialog, proposals, details.title)?;
         steps.push(action);
         let l = super::review::labels(locale)?;
@@ -89,7 +91,7 @@ impl Preview {
                 )));
             }
         }
-        Ok(Self::review(call, steps, items, &l))
+        Ok(Self::review(call, steps, items, &l, recorded))
     }
 
     fn review(
@@ -97,6 +99,7 @@ impl Preview {
         steps: Vec<Action>,
         items: Vec<FlexChild>,
         l: &super::Localizer,
+        recorded: Option<super::macro_recording::RecordedEdit>,
     ) -> Self {
         let ticket = Uuid::new_v4();
         call.set_dialog(ticket);
@@ -116,7 +119,7 @@ impl Preview {
         ));
         let mut view = ReviewSurface::new();
         view.set(header, items, footer);
-        Self { view, ticket, call, steps: Some(steps) }
+        Self { view, ticket, call, steps: Some(steps), recorded }
     }
 
     pub(in crate::app_ui) fn confirm(
@@ -135,6 +138,12 @@ impl Preview {
             "preview no longer applicable"
         );
         self.steps.take().context("already confirmed")
+    }
+
+    pub(in crate::app_ui) fn take_recorded_edit(
+        &mut self,
+    ) -> Option<super::macro_recording::RecordedEdit> {
+        self.recorded.take()
     }
 
     #[cfg(test)]

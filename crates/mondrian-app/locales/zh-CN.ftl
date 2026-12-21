@@ -1817,6 +1817,10 @@ extension-web-removing = 正在退役并卸载 Web 运行时…
 
 extension-script-output = 脚本输出
 
+extension-macro-record = 录制变换宏
+extension-macro-recording = 正在录制宏
+extension-macro-title = 录制的变换
+extension-macro-skipped = 已省略不支持录制的操作，请复核脚本后再运行。
 extension-script-editor = 脚本编辑器
 extension-script-default-title = 我的脚本
 extension-script-reads = 读取字段

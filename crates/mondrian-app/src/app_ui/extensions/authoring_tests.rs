@@ -1728,3 +1728,187 @@ fn script_editor_runs_temporary_source_previews_and_undoes_without_installing() 
     assert_eq!(read(&ui.host), before);
     ACTIVE.with(|slot| slot.take());
 }
+
+#[test]
+fn recording_preserves_public_relative_intent_and_rejects_changed_scope() {
+    use super::super::macro_recording::{RecordedEdit, Recorder};
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    install(&path, SOURCE, GRANTS).unwrap();
+    activate(snapshot(&path));
+    let (mut state, _) = two_clips();
+    let mut recorder = Recorder::start(&state).unwrap();
+    let action = current().unwrap().action(&state, "studio.transform#smaller".into(), None);
+    recorder.record(
+        RecordedEdit::invocation(&action, &state, None).unwrap(),
+        &state,
+    );
+    state.selection.selected_clips.reverse();
+    let another = current().unwrap().action(&state, "studio.transform#larger".into(), None);
+    recorder.record(
+        RecordedEdit::invocation(&another, &state, None).unwrap(),
+        &state,
+    );
+    let (script, skipped) = recorder.finish(&state).unwrap();
+    assert_eq!(skipped, 1);
+    assert_eq!(script.fields, vec![broker::Field::Scale]);
+    assert_eq!(
+        script.reads,
+        vec![super::super::query::Query::Transform(broker::Field::Scale)]
+    );
+    assert!(script.source.contains("transform(clips)") && script.source.contains("clip["));
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+#[ignore = "requires the actual matching Worker and platform native runtime isolation"]
+fn recorded_workbench_macro_replays_relative_commands_with_one_undo() {
+    use super::super::macro_recording::toggle_action;
+    use mondrian_ui_core::widget::collect_accessibility_nodes;
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    install(&path, SOURCE, GRANTS).unwrap();
+    let (state, targets) = two_clips();
+    let mut ui = ScriptUi::new(state, dir.path(), &path);
+    let baseline = std::fs::read(&path).unwrap();
+    let read = |host: &AppUiHost| {
+        targets.map(|target| {
+            let state = host.app_state();
+            let clip = state.active_sequence().unwrap().find_clip(target.clip_id).unwrap();
+            let scale = clip.transform.get_scale(mondrian_core::TimelineTime::ZERO);
+            (
+                [scale.x, scale.y],
+                clip.transform.evaluate_opacity(mondrian_core::TimelineTime::ZERO),
+            )
+        })
+    };
+    let invoke = |ui: &mut ScriptUi, id: &str| {
+        let action =
+            current()
+                .unwrap()
+                .action(&ui.host.app_state(), format!("studio.transform#{id}"), None);
+        ui.run(action, &NoopPlatformService);
+    };
+    let original = read(&ui.host);
+    ui.run(toggle_action(), &NoopPlatformService);
+    assert!(ui.host.root().recording_macro());
+    invoke(&mut ui, "smaller");
+    let first = read(&ui.host);
+    assert_eq!(
+        first,
+        original.map(|(scale, opacity)| (scale.map(|x| x * 0.5), opacity))
+    );
+    invoke(&mut ui, "review");
+    assert!(ui.host.root().extension_preview_action().is_some());
+    ui.click("Cancel", &NoopPlatformService);
+    assert_eq!(read(&ui.host), first);
+    invoke(&mut ui, "review");
+    ui.click("Apply changes", &NoopPlatformService);
+    assert_eq!(
+        read(&ui.host),
+        first.map(|(scale, opacity)| (scale.map(|x| x * 0.5), opacity * 0.8))
+    );
+    // Undo is not silently turned into a raw replay action. The recording
+    // keeps its valid operations and explicitly reports the omitted edit.
+    ui.run(Action::Undo, &NoopPlatformService);
+    assert_eq!(read(&ui.host), first);
+    ui.run(toggle_action(), &NoopPlatformService);
+    assert!(!ui.host.root().recording_macro());
+    let script = ui.source();
+    assert!(script.contains("transform(clips)"));
+    assert!(
+        collect_accessibility_nodes(ui.host.root()).iter().any(|node| node
+            .name
+            .as_deref()
+            .is_some_and(|s| s.contains("Unsupported operations were omitted")))
+    );
+    for target in targets {
+        let identity = serde_json::to_string(&target.clip_id).unwrap();
+        assert!(!script.contains(identity.trim_matches('"')));
+    }
+    ui.click("Review run", &NoopPlatformService);
+    ui.click("Run once", &NoopPlatformService);
+    ui.wait();
+    assert_eq!(read(&ui.host), first);
+    ui.click("Apply changes", &NoopPlatformService);
+    let expected = first.map(|(scale, opacity)| (scale.map(|x| (x * 0.5) * 0.5), opacity * 0.8));
+    assert_eq!(read(&ui.host), expected);
+    ui.run(
+        crate::app::ui_actions::app_shell_close_modal_action(),
+        &NoopPlatformService,
+    );
+    ui.run(Action::Undo, &NoopPlatformService);
+    assert_eq!(read(&ui.host), first);
+    assert_eq!(std::fs::read(&path).unwrap(), baseline);
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+fn macro_recording_includes_only_the_completed_native_parameter_gesture() {
+    use super::super::macro_recording::toggle_action;
+    use crate::app::{
+        parameter_gesture::{ParameterGestureAction, ParameterGestureEdit},
+        product_action::{ClipWriteParameterValuesPayload, ParameterValueWrite},
+    };
+    use mondrian_core::{automation::PropertyValue, AuthoringGestureId};
+    use mondrian_timeline::clip::Transform2D;
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let (mut state, targets) = two_clips();
+    state.selection.selected_clips = vec![targets[0]];
+    let mut ui = ScriptUi::new(state, dir.path(), &path);
+    let payload = |ui: &ScriptUi, scale: f32| {
+        let state = ui.host.app_state();
+        let clip = state.active_sequence().unwrap().find_clip(targets[0].clip_id).unwrap();
+        let bag = clip.intrinsic_parameter_bag();
+        ParameterGestureEdit::Clip(ClipWriteParameterValuesPayload {
+            clip_id: targets[0].clip_id,
+            writes: vec![ParameterValueWrite::Value {
+                parameter: bag.address_for_path(Transform2D::SCALE_PATH).unwrap(),
+                value: PropertyValue::Vec2([scale, scale].into()),
+            }],
+        })
+    };
+    ui.run(toggle_action(), &NoopPlatformService);
+    let kept = AuthoringGestureId::new();
+    let edit = payload(&ui, 3.0);
+    ui.run(
+        ParameterGestureAction::Begin { gesture_id: kept, edit }.action(),
+        &NoopPlatformService,
+    );
+    let edit = payload(&ui, 5.0);
+    ui.run(
+        ParameterGestureAction::Update { gesture_id: kept, edit }.action(),
+        &NoopPlatformService,
+    );
+    ui.run(
+        ParameterGestureAction::Finish { gesture_id: kept }.action(),
+        &NoopPlatformService,
+    );
+    let cancelled = AuthoringGestureId::new();
+    let edit = payload(&ui, 7.0);
+    ui.run(
+        ParameterGestureAction::Begin { gesture_id: cancelled, edit }.action(),
+        &NoopPlatformService,
+    );
+    ui.run(
+        ParameterGestureAction::Cancel { gesture_id: cancelled }.action(),
+        &NoopPlatformService,
+    );
+    {
+        let state = ui.host.app_state();
+        let clip = state.active_sequence().unwrap().find_clip(targets[0].clip_id).unwrap();
+        let actual = clip.transform.get_scale(mondrian_core::TimelineTime::ZERO);
+        assert_eq!([actual.x, actual.y], [5.0, 5.0]);
+    }
+    ui.run(toggle_action(), &NoopPlatformService);
+    let source = ui.source();
+    let compact = source.split_whitespace().collect::<String>();
+    assert!(compact.contains("[5.0,5.0]"));
+    assert!(!compact.contains("[3.0,3.0]") && !compact.contains("[7.0,7.0]"));
+    assert!(!path.exists());
+    ACTIVE.with(|slot| slot.take());
+}

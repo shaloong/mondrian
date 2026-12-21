@@ -170,6 +170,25 @@ impl ScriptEditor {
         Ok(editor)
     }
 
+    pub(in crate::app_ui) fn from_recording(
+        locale: AppUiLocale,
+        recorder: super::macro_recording::Recorder,
+        state: &AppState,
+    ) -> Result<Self> {
+        let (script, skipped) = recorder.finish(state)?;
+        let mut editor = Self::open(locale)?;
+        editor.script = script;
+        editor.title = editor.labels.text("extension-macro-title");
+        if skipped > 0 {
+            editor.feedback = Some(Feedback::Notice(format!(
+                "{} ({skipped})",
+                editor.labels.text("extension-macro-skipped")
+            )));
+        }
+        editor.rebuild();
+        Ok(editor)
+    }
+
     pub(in crate::app_ui) fn view(&self) -> &ReviewSurface {
         match &self.phase {
             Phase::Preview(_, preview) => &preview.view,
