@@ -154,7 +154,13 @@ impl SemanticTree {
         self.widgets.insert(id, semantic.widget_id);
         let mut node = Node::new(role(semantic.role));
         if let Some(name) = semantic.name {
-            node.set_label(name);
+            // AccessKit exposes the text of a static Label through its value,
+            // including the accessible name computed by UIA and AT-SPI.
+            if semantic.role == AccessibilityRole::Label {
+                node.set_value(name);
+            } else {
+                node.set_label(name);
+            }
         }
         if let Some(bounds) = visible_bounds {
             node.set_bounds(ax_rect(bounds));
@@ -633,6 +639,28 @@ mod tests {
         let focused = semantics.snapshot(&button, Some(widget_id), window_bounds, 2.0);
         assert_eq!(focused.focus, native_id);
         assert_eq!(semantics.ids[&widget_id], native_id);
+    }
+
+    #[test]
+    fn native_static_label_keeps_readable_text_across_adapters() {
+        use mondrian_ui_widgets::label::Label;
+
+        let mut label = Label::new("镜头🙂\nReady");
+        let bounds = Rect::new(0., 0., 280., 80.);
+        label.layout(bounds);
+        let mut tree = SemanticTree::default();
+        let snapshot = tree.snapshot(&label, None, bounds, 1.0);
+        let id = tree.ids[&label.id()];
+        let node = &snapshot.nodes.iter().find(|(key, _)| *key == id).unwrap().1;
+        assert_eq!(node.role(), Role::Label);
+        assert_eq!(node.value(), Some("镜头🙂\nReady"));
+        assert!(!node.supports_action(AxAction::Focus));
+        assert!(!node.supports_action(AxAction::SetValue));
+
+        label.set_text("Updated");
+        let snapshot = tree.snapshot(&label, None, bounds, 1.0);
+        let node = &snapshot.nodes.iter().find(|(key, _)| *key == id).unwrap().1;
+        assert_eq!(node.value(), Some("Updated"));
     }
 
     #[test]
