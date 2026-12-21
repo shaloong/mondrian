@@ -127,11 +127,22 @@ async function main() {
   await writeParts([Buffer.from("MXP2\x06web-ui")]);
   for await (const request of requests()) {
     if (Object.hasOwn(request, "document") === committed ||
-        Object.hasOwn(request, "bridge") === committed) throw Error("unexpected panel document");
+        Object.hasOwn(request, "bridge") === committed ||
+        (Object.hasOwn(request, "guest") && (committed || typeof request.guest !== "string"))) {
+      throw Error("unexpected panel document");
+    }
     if (committed) await checkDocument();
     let bytes;
     let layout = Buffer.alloc(0);
-    if (request.size) {
+    if (Object.hasOwn(request, "probe")) {
+      const dirty = await panelScript("window.takeDirty()");
+      if (request.probe || dirty) {
+        const [w, h] = win.getContentSize();
+        const image = await snapshot(w, h);
+        layout = Buffer.from(await panelScript("JSON.stringify(window.panelButtons())"));
+        bytes = image.toBitmap();
+      } else bytes = Buffer.alloc(0);
+    } else if (request.size) {
       const [w, h] = request.size;
       win.setContentSize(w, h);
       if (request.document) {
@@ -143,6 +154,11 @@ async function main() {
         // Initialization installs functions and need not yield a value that
         // can be cloned out of the isolated world.
         await panelScript(request.bridge + "\n;void 0");
+        if (Object.hasOwn(request, "guest")) {
+          // Guest code runs only in the page world, subject to the renderer
+          // sandbox and network policy. No isolated bridge globals cross it.
+          await page.executeJavaScript(request.guest + "\n;void 0");
+        }
       } else {
         await panelScript("window.refresh(" + JSON.stringify(request.update) + ")");
       }

@@ -1855,6 +1855,7 @@ extension-runtime-revision = Runtime version too old
 extension-runtime-service = Web UI service unavailable
 extension-runtime-permission = Runtime approval required
 extension-runtime-protocol = No compatible runtime protocol
+extension-runtime-feature = Runtime does not support the requested panel feature
 extension-runtime-target = No worker for this platform
 extension-runtime-isolation = Native worker isolation unavailable
 extension-runtime-ready-to-launch = Matching runtime; verified on launch

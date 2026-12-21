@@ -40,8 +40,8 @@ fn worker_retires_descendants_on_cancel_drop_and_leader_exit() {
             args: args.map(OsString::from).into(),
             profile: None,
             env: vec![(ROLE, "leader".into())],
-            #[cfg(target_os = "linux")]
-            browser_networkless: false,
+            #[cfg(any(windows, target_os = "linux"))]
+            browser: false,
         }
         .start()
         .unwrap();
@@ -132,7 +132,7 @@ fn browser_network_policy_survives_exec_and_preserves_local_ipc() {
         args: args.map(OsString::from).into(),
         profile: None,
         env: vec![(ROLE, "leader".into())],
-        browser_networkless: true,
+        browser: true,
     }
     .start()
     .unwrap();

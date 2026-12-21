@@ -16,6 +16,8 @@ pub(in crate::app_ui::extensions) struct Web {
     html: Markup,
     #[serde(default)]
     css: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    script: Option<String>,
     #[serde(default)]
     reads: Vec<Readout>,
     #[serde(default)]
@@ -26,6 +28,7 @@ pub(in crate::app_ui::extensions) struct Web {
 pub(super) struct Input {
     pub nodes: std::sync::Arc<[Node]>,
     pub css: String,
+    pub script: Option<std::sync::Arc<str>>,
     pub commands: Vec<Command>,
     pub fields: Vec<Binding>,
     pub selection: String,
@@ -98,6 +101,12 @@ impl Web {
         commands: &[super::super::manifest::Command],
     ) -> Result<()> {
         ensure!(self.css.len() <= 8192, "invalid web document size");
+        ensure!(
+            self.script.as_ref().is_none_or(|script| {
+                !script.trim().is_empty() && script.len() <= 65_536 && !script.contains('\0')
+            }),
+            "invalid web script"
+        );
         self.html.check_commands(buttons, commands)?;
         check_style(&self.css)?;
         ensure!(
@@ -110,6 +119,10 @@ impl Web {
     // Review reads only the declaration, never a projected selection.
     pub fn selection_fields(&self) -> &[Readout] {
         &self.reads
+    }
+
+    pub fn has_script(&self) -> bool {
+        self.script.is_some()
     }
 
     pub fn reads_selection(&self) -> bool {
@@ -172,6 +185,7 @@ impl Web {
             input: std::sync::Arc::new(Input {
                 nodes: self.html.nodes.clone(),
                 css: self.css.clone(),
+                script: self.script.as_deref().map(std::sync::Arc::from),
                 commands,
                 fields,
                 selection: rows.join("\n"),
@@ -209,11 +223,15 @@ impl Input {
             "locale": self.locale, "style": style, "visible": visible, "ticks": ticks,
         });
         if first {
-            let data = serde_json::json!({"nodes":&*self.nodes,"css":self.css,"state":state})
+            let data = serde_json::json!({"nodes":&*self.nodes,"css":self.css,"state":state,"dynamic":self.script.is_some()})
                 .to_string()
                 .replace('<', "\\u003c");
             let bridge = format!("{}({data});void 0", include_str!("panel.js"));
-            serde_json::json!({"size":size,"document":DOCUMENT,"bridge":bridge})
+            let mut request = serde_json::json!({"size":size,"document":DOCUMENT,"bridge":bridge});
+            if let Some(script) = self.script.as_deref() {
+                request["guest"] = serde_json::Value::String(script.into());
+            }
+            request
         } else {
             // A string on the wire lets every bridge pass the same inert JSON
             // argument without interpolating localized text into script source.

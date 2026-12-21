@@ -7,6 +7,8 @@ private struct Request: Decodable {
     let size: [Int]?
     let document: String?
     let bridge: String?
+    let guest: String?
+    let probe: Bool?
     let update: String?
     let click: [[Double]]?
 }
@@ -17,11 +19,22 @@ private final class Panel: NSObject, WKNavigationDelegate {
     private var phase = Phase.waiting
     private let world = WKContentWorld.world(name: "mondrian.host")
     private var initialBridge: String?
+    private var initialGuest: String?
+    private var dynamic = false
+    private var pressure: DispatchSourceMemoryPressure?
 
     init(configuration: WKWebViewConfiguration) {
         view = WKWebView(frame: .zero, configuration: configuration)
         super.init()
         view.navigationDelegate = self
+        // WebContent is a system-managed process. Retire dynamic sessions
+        // on OS memory pressure even when no project rendering is occurring.
+        let monitor = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        monitor.setEventHandler { [weak self] in
+            if self?.dynamic == true { exit(1) }
+        }
+        monitor.resume()
+        pressure = monitor
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
@@ -49,7 +62,17 @@ private final class Panel: NSObject, WKNavigationDelegate {
 
     private func perform(_ request: Request) {
         guard (request.document != nil) == (phase == .waiting),
-              (request.bridge != nil) == (phase == .waiting) else { exit(1) }
+              (request.bridge != nil) == (phase == .waiting),
+              request.guest == nil || phase == .waiting else { exit(1) }
+        if let force = request.probe {
+            guard dynamic, phase == .active, request.size == nil, request.click == nil,
+                  request.update == nil else { exit(1) }
+            view.evaluateJavaScript("window.takeDirty()", in: nil, in: world) { outcome in
+                guard case let .success(result) = outcome, let dirty = result as? Bool else { exit(1) }
+                if force || dirty { self.layout("") } else { self.reply(Data()) }
+            }
+            return
+        }
         switch (request.size, request.click) {
         case let (.some(size), nil):
             guard size.count == 2, size.allSatisfy({ (1...4096).contains($0) }),
@@ -57,6 +80,8 @@ private final class Panel: NSObject, WKNavigationDelegate {
             view.setFrameSize(NSSize(width: size[0], height: size[1]))
             if let html = request.document, let bridge = request.bridge, request.update == nil {
                 initialBridge = bridge
+                initialGuest = request.guest
+                dynamic = request.guest != nil
                 phase = .loading
                 view.loadHTMLString(html, baseURL: nil)
             } else if let update = request.update, request.document == nil,
@@ -80,7 +105,18 @@ private final class Panel: NSObject, WKNavigationDelegate {
         guard let bridge = initialBridge else { exit(1) }
         initialBridge = nil
         phase = .active
-        layout(bridge + ";")
+        if let guest = initialGuest {
+            initialGuest = nil
+            view.evaluateJavaScript(bridge + "\n;void 0", in: nil, in: world) { outcome in
+                guard case .success = outcome else { exit(1) }
+                self.view.evaluateJavaScript(guest + "\n;void 0", in: nil, in: .page) { result in
+                    guard case .success = result else { exit(1) }
+                    self.layout("")
+                }
+            }
+        } else {
+            layout(bridge + ";")
+        }
     }
 
     private func layout(_ update: String) {

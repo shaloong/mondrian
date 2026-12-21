@@ -372,14 +372,14 @@ pub(super) fn append(items: &mut Vec<MenuItem>, slot: Slot, state: &AppState, lo
         for w in p
             .windows
             .iter()
-            .filter(|w| snapshot.window_available(w) && w.menus.contains(&slot))
+            .filter(|w| snapshot.window_available(p, w) && w.menus.contains(&slot))
         {
             add(&w.id, &w.title, true);
         }
         for w in p
             .windows
             .iter()
-            .filter(|w| snapshot.window_available(w) && w.dock && w.menus.contains(&slot))
+            .filter(|w| snapshot.window_available(p, w) && w.dock && w.menus.contains(&slot))
         {
             let key = format!("{}#{}", p.id, w.id);
             let message = format!("float/{LABEL_PREFIX}{key}");
@@ -508,7 +508,9 @@ fn resolve_with_input(
     if name == "float" {
         ensure!(
             dialog.is_none()
-                && p.windows.iter().any(|w| snapshot.window_available(w) && w.dock && w.id == id),
+                && p.windows
+                    .iter()
+                    .any(|w| snapshot.window_available(p, w) && w.dock && w.id == id),
             "not a dockable window"
         );
         return Ok(Some(Request::Run(RunActions::plain(vec![
@@ -522,7 +524,7 @@ fn resolve_with_input(
     let w = p
         .windows
         .iter()
-        .find(|w| snapshot.window_available(w) && w.id == id)
+        .find(|w| snapshot.window_available(p, w) && w.id == id)
         .context("unknown contribution")?;
     if w.dock {
         return Ok(Some(Request::Run(RunActions::plain(vec![

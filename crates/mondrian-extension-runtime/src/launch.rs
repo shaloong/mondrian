@@ -59,8 +59,8 @@ pub(super) fn launch(worker: &Path, check: Option<Interface>) -> io::Result<Work
         args: mode.into_iter().map(OsString::from).collect(),
         profile: None,
         env: Vec::new(),
-        #[cfg(target_os = "linux")]
-        browser_networkless: false,
+        #[cfg(any(windows, target_os = "linux"))]
+        browser: false,
     }
     .start()
 }
@@ -70,8 +70,8 @@ struct Launch<'a> {
     args: Vec<OsString>,
     profile: Option<&'a Path>,
     env: Vec<(&'static str, OsString)>,
-    #[cfg(target_os = "linux")]
-    browser_networkless: bool,
+    #[cfg(any(windows, target_os = "linux"))]
+    browser: bool,
 }
 
 impl Launch<'_> {
@@ -136,8 +136,8 @@ impl WebLaunch<'_> {
             args,
             profile: Some(&profile),
             env: browser_environment(),
-            #[cfg(target_os = "linux")]
-            browser_networkless: true,
+            #[cfg(any(windows, target_os = "linux"))]
+            browser: true,
         }
         .start()?;
         native::await_provider_ready_with(worker, read_web_ready, cancelled)
@@ -281,7 +281,7 @@ mod platform {
             os::unix::process::CommandExt,
             process::{Command, Stdio},
         };
-        let filter = launch.browser_networkless.then(browser_network_rules).transpose()?;
+        let filter = launch.browser.then(browser_network_rules).transpose()?;
         let mut cmd = Command::new(launch.program);
         if let Some(dir) = launch.profile {
             cmd.current_dir(dir);

@@ -19,7 +19,13 @@ use mondrian_ui_widgets::{Button, Label};
 use scroll::Scroll;
 use search::Search;
 pub(super) use source::Web;
-use std::{cell::Cell, collections::HashMap, rc::Rc, sync::Arc, time::Instant};
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use transport::{Request, Worker};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -93,8 +99,8 @@ pub(super) struct Surface {
     bounds: Rect,
     scroll: Scroll,
     search: Option<Box<Search>>,
-    press: Option<[f32; 2]>,
-    click: Option<[[f32; 2]; 2]>,
+    press: Option<([f32; 2], Uuid)>,
+    click: Option<([[f32; 2]; 2], Uuid)>,
     status: Status,
     presented: Option<Uuid>,
     controls: Vec<Control>,
@@ -379,23 +385,30 @@ impl Widget for Surface {
             return EventResult::Handled;
         }
         if !self.can_submit() {
+            if matches!(event, UiEvent::MouseUp { button: MouseButton::Left, .. }) {
+                self.press = None;
+                ctx.release_pointer_capture(self.id);
+            }
             return EventResult::Ignored;
         }
         match event {
             UiEvent::MouseDown { position, button: MouseButton::Left, .. }
                 if self.bounds.contains(*position) =>
             {
-                self.press = Some(self.position(*position));
+                let Some(serial) = self.presented else {
+                    return EventResult::Ignored;
+                };
+                self.press = Some((self.position(*position), serial));
                 ctx.request_pointer_capture(self.id);
                 EventResult::Handled
             }
             UiEvent::MouseUp { position, button: MouseButton::Left, .. } => {
-                let Some(down) = self.press.take() else {
+                ctx.release_pointer_capture(self.id);
+                let Some((down, serial)) = self.press.take() else {
                     return EventResult::Ignored;
                 };
-                ctx.release_pointer_capture(self.id);
-                if self.bounds.contains(*position) {
-                    self.click = Some([down, self.position(*position)]);
+                if self.bounds.contains(*position) && self.presented == Some(serial) {
+                    self.click = Some(([down, self.position(*position)], serial));
                 }
                 EventResult::Handled
             }
@@ -551,6 +564,7 @@ impl Frame {
 
 enum Pending {
     Render(Document),
+    Probe(Document),
     Click {
         sender: Option<WidgetId>,
         points: [[f32; 2]; 2],
@@ -563,6 +577,8 @@ struct Session {
     pending: Option<(Pending, Instant)>,
     shown: Option<Document>,
     frame: Option<Arc<Frame>>,
+    next_probe: Option<Instant>,
+    force_probe: bool,
     failed: bool,
 }
 impl Session {
@@ -584,7 +600,6 @@ impl Session {
             view.press = None;
             view.click = None;
         }
-        let click = view.click.take();
         if !interactive && view.scroll.pending() {
             view.scroll = Scroll::default();
             view.presented = None;
@@ -605,11 +620,14 @@ impl Session {
         }
         // Check the deadline before consuming a late reply, including when
         // the UI itself was paused until after the request expired.
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|(_, start)| start.elapsed() >= transport::REQUEST_TIMEOUT)
-        {
+        if self.pending.as_ref().is_some_and(|(_, start)| {
+            let timeout = if doc.data.script.is_some() && self.shown.is_some() {
+                Duration::from_secs(3)
+            } else {
+                transport::REQUEST_TIMEOUT
+            };
+            start.elapsed() >= timeout
+        }) {
             if let Some(worker) = &self.worker {
                 worker.interrupt();
             }
@@ -639,7 +657,45 @@ impl Session {
                         changes,
                     }));
                     self.shown = Some(rendered);
+                    if doc.data.script.is_some() {
+                        self.next_probe = Some(Instant::now() + Duration::from_millis(100));
+                    }
                     poll.repaint = true;
+                }
+                Pending::Probe(rendered) => {
+                    let changed = !bytes.is_empty();
+                    self.next_probe = Some(
+                        Instant::now() + Duration::from_millis(if changed { 33 } else { 100 }),
+                    );
+                    if changed && rendered == doc {
+                        let previous = self.frame.as_ref().expect("probed document has a frame");
+                        if view.has_transient_interaction() {
+                            // A dynamic redraw must not move a captured native field.
+                            // The renderer consumed its dirty bit, so request a fresh frame.
+                            self.force_probe = true;
+                        } else if previous.layout != layout
+                            || changes.as_ref().is_none_or(|(_, rows)| !rows.is_empty())
+                        {
+                            let serial = Uuid::new_v4();
+                            if previous.layout == layout
+                                && view.presented == Some(previous.serial)
+                                && !view.text_changed.get()
+                            {
+                                // A visual-only guest refresh leaves native command identities,
+                                // focus, and drafts intact.
+                                view.presented = Some(serial);
+                            }
+                            self.frame = Some(Arc::new(Frame {
+                                key: view.key.clone(),
+                                serial,
+                                size: doc.size,
+                                pixels: bytes,
+                                layout,
+                                changes,
+                            }));
+                            poll.repaint = true;
+                        }
+                    }
                 }
                 Pending::Click { sender: Some(sender), points }
                     if sender == view.id && !bytes.is_empty() && interactive =>
@@ -707,11 +763,32 @@ impl Session {
                 Request::Scroll { size: doc.size, top },
                 Pending::Render(doc.clone()),
             )?;
-        } else if let Some(points) = click.filter(|_| interactive && self.pending.is_none()) {
-            self.submit(
-                Request::Click(points),
-                Pending::Click { sender: Some(view.id), points },
-            )?;
+        } else if self.pending.is_none() {
+            if let Some((points, serial)) = view.click.take() {
+                if interactive && self.frame.as_ref().is_some_and(|f| f.serial == serial) {
+                    self.submit(
+                        Request::Click(points),
+                        Pending::Click { sender: Some(view.id), points },
+                    )?;
+                    if doc.data.script.is_some() {
+                        self.next_probe = Some(Instant::now());
+                    }
+                }
+            } else if let Some(deadline) = self.next_probe
+                && view.press.is_none()
+                && !view.has_transient_interaction()
+            {
+                if deadline <= Instant::now() {
+                    let previous = self.frame.clone().expect("probed document has a frame");
+                    let force = std::mem::take(&mut self.force_probe);
+                    self.submit(
+                        Request::Probe { previous, force },
+                        Pending::Probe(doc.clone()),
+                    )?;
+                } else {
+                    poll.wake = Some(poll.wake.map_or(deadline, |current| current.min(deadline)));
+                }
+            }
         }
         poll.pending |= self.pending.is_some();
         // Keep routing the same slider while the worker catches up. A
@@ -753,6 +830,7 @@ pub(in crate::app_ui) struct Poll {
     pub actions: Vec<Action>,
     pub repaint: bool,
     pub pending: bool,
+    pub wake: Option<Instant>,
 }
 
 fn visit(widget: &mut dyn Widget, each: &mut impl FnMut(&mut Surface)) {
@@ -918,6 +996,7 @@ fn native_controls_leave_space_for_the_document_and_failure_message() {
         },
         command_search: true,
         input: Arc::new(source::Input {
+            script: None,
             locale: loc.locale().language_tag().to_owned(),
             commands: vec![],
             fields: vec![],

@@ -381,6 +381,7 @@ pub(super) fn spawn(
         args: Vec::new(),
         profile: Some(launch.directory),
         env: environment()?,
+        browser: false,
     };
     platform::spawn_native(&launch, input, output, profile)
 }

@@ -53,7 +53,24 @@
   style.textContent = input.css;
   document.head.append(style);
   for (const child of input.nodes) document.body.append(build(child));
-  const target = ([x, y]) => document.elementFromPoint(x * innerWidth, y * innerHeight)?.closest("button,input");
+  const hit = ([x, y]) => document.elementFromPoint(x * innerWidth, y * innerHeight);
+  const target = point => hit(point)?.closest("button,input");
+  // Static panels never probe for activity. Guest script may change its own
+  // presentation; explicit invalidation also covers a canvas or bitmap that
+  // has no observable DOM mutations.
+  if (input.dynamic) {
+    let dirty = true;
+    const invalidate = () => { dirty = true; };
+    new MutationObserver(invalidate).observe(document.documentElement, {
+      childList: true, subtree: true, attributes: true, characterData: true
+    });
+    window.addEventListener("mondrian-invalidate", invalidate);
+    window.takeDirty = () => {
+      const changed = dirty || document.getAnimations().some(a => a.playState === "running");
+      dirty = false;
+      return changed;
+    };
+  }
   // Match the bitmap in viewport coordinates. The editor owns names, focus,
   // enabled state and actions. No DOM-supplied action or label crosses back.
   window.panelButtons = () => {
@@ -81,11 +98,22 @@
   };
   window.activate = ([down, up]) => {
     const el = target(down);
-    if (!el || el.type !== "button" || el !== target(up) || !buttons.get(el)?.visible || !buttons.get(el).enabled) return "";
-    let command = "";
-    el.addEventListener("click", () => command = buttons.get(el).id, {once:true});
-    el.click();
-    return command;
+    const control = buttons.get(el);
+    if (control) {
+      if (el.type !== "button" || el !== target(up) || !control.visible || !control.enabled) return "";
+      const id = control.id;
+      el.click();
+      return id;
+    }
+    if (input.dynamic) {
+      const start = el ?? hit(down);
+      const end = target(up) ?? hit(up);
+      if (start && start === end && start instanceof HTMLElement && !buttons.has(start)) {
+        start.click();
+      }
+    }
+    // A guest-created control can never produce a native command.
+    return "";
   };
   // The host owns the command list for this activation. Only mutable view
   // values can change. Keep the original elements and hit-test identities.
@@ -129,7 +157,7 @@
       if (el.textContent !== state.selection) el.textContent = state.selection;
     }
     // Keep hit testing in sync with the bitmap, including after a style change.
-    for (const animation of document.getAnimations()) animation.pause();
+    if (!input.dynamic) for (const animation of document.getAnimations()) animation.pause();
   };
   // The host scrolls the viewport in device pixels. An extension cannot
   // defer the move until after the browser has reported its hit rectangles.

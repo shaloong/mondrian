@@ -78,14 +78,21 @@ impl View {
         let key = format!("{}#{}", p.id, w.id);
         let content = super::layout::project(snapshot, p, w, state, l);
         let web = match &w.web {
-            Some(source) => Some(source.project(
-                state,
-                l,
-                &content,
-                owner,
-                snapshot.token,
-                snapshot.web_provider(p, w)?,
-            )),
+            Some(source) => {
+                if source.has_script()
+                    && !owner.may_access(state, super::manifest::Permission::Compute)
+                {
+                    return None;
+                }
+                Some(source.project(
+                    state,
+                    l,
+                    &content,
+                    owner,
+                    snapshot.token,
+                    snapshot.web_provider(p, w)?,
+                ))
+            }
             None => None,
         };
         Some(Self {
@@ -118,8 +125,11 @@ impl DockViews {
         let mut entries = HashMap::new();
         if let Some(snapshot) = &snapshot {
             for owner in snapshot.inventory.packages.iter().filter(|i| i.enabled) {
-                for w in
-                    owner.package.windows.iter().filter(|w| snapshot.window_available(w) && w.dock)
+                for w in owner
+                    .package
+                    .windows
+                    .iter()
+                    .filter(|w| snapshot.window_available(&owner.package, w) && w.dock)
                 {
                     if let Some(view) = View::project(snapshot, owner, w, state, localizer) {
                         entries.insert(panel_id(&owner.package.id, &w.id), Arc::new(view));
@@ -262,7 +272,7 @@ impl DockViews {
                 .package
                 .windows
                 .iter()
-                .find(|w| snapshot.window_available(w) && w.id == view.window)
+                .find(|w| snapshot.window_available(&owner.package, w) && w.id == view.window)
             else {
                 continue;
             };

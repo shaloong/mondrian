@@ -19,6 +19,8 @@ pub(super) struct Declaration {
     service: String,
     protocols: Vec<u32>,
     workers: Vec<Worker>,
+    #[serde(default)]
+    web_script: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     script_language: Option<ScriptLanguage>,
 }
@@ -127,6 +129,7 @@ pub(super) struct Inspection<'a> {
     pub service: &'a str,
     pub protocol: Option<u32>,
     pub worker: Option<&'a Worker>,
+    pub web_script: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub script_language: Option<&'a ScriptLanguage>,
     pub launch: Blocker,
@@ -135,6 +138,10 @@ pub(super) struct Inspection<'a> {
 impl Declaration {
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(segment(&self.service), "invalid runtime service");
+        ensure!(
+            !self.web_script || self.service == "web-ui",
+            "web script requires the web-ui service"
+        );
         if let Some(language) = &self.script_language {
             ensure!(
                 self.service == mondrian_extension_runtime::provider_compute::SERVICE,
@@ -196,6 +203,7 @@ impl Declaration {
             service: &self.service,
             protocol,
             worker,
+            web_script: self.web_script,
             script_language: self.script_language.as_ref(),
             launch,
         }
@@ -236,6 +244,7 @@ pub(super) enum Blocker {
     PermissionRequired,
     Disabled,
     UnsupportedProtocol,
+    UnsupportedFeature,
     UnsupportedTarget,
     #[cfg(windows)]
     UnsupportedRelease,
@@ -253,6 +262,7 @@ impl Blocker {
             Self::PermissionRequired => "extension-runtime-permission",
             Self::Disabled => "extension-off",
             Self::UnsupportedProtocol => "extension-runtime-protocol",
+            Self::UnsupportedFeature => "extension-runtime-feature",
             Self::UnsupportedTarget => "extension-runtime-target",
             #[cfg(windows)]
             Self::UnsupportedRelease => "extension-runtime-release-unavailable",
@@ -422,7 +432,18 @@ impl Snapshot {
                 launch: self.official_web_launch(),
             });
         };
-        Some(self.pinned_binding(pin, "web-ui", selection_fields))
+        let mut binding = self.pinned_binding(pin, "web-ui", selection_fields);
+        if binding.launch == Blocker::ReadyToLaunch
+            && w.web.as_ref().is_some_and(super::web::Web::has_script)
+            && !self
+                .inventory
+                .find(&pin.id)
+                .and_then(|p| p.package.runtime_provider.as_ref())
+                .is_some_and(|r| r.web_script)
+        {
+            binding.launch = Blocker::UnsupportedFeature;
+        }
+        Some(binding)
     }
 
     fn pin_status(
@@ -599,9 +620,14 @@ impl Snapshot {
         }
     }
 
-    pub(super) fn window_available(&self, w: &Window) -> bool {
-        if w.web.is_none() {
+    pub(super) fn window_available(&self, p: &Package, w: &Window) -> bool {
+        let Some(web) = &w.web else {
             return true;
+        };
+        if web.has_script()
+            && !self.inventory.find(&p.id).is_some_and(|o| o.has(Permission::Compute))
+        {
+            return false;
         }
         self.web_binding(w).is_some_and(|b| b.launch == Blocker::ReadyToLaunch)
             && (w.provider.is_none()
@@ -611,7 +637,7 @@ impl Snapshot {
 
     pub(super) fn web_provider(&self, p: &Package, w: &Window) -> Option<WebProvider> {
         w.web.as_ref()?;
-        if !self.window_available(w) {
+        if !self.window_available(p, w) {
             return None;
         }
         if w.provider.is_some() {

@@ -4227,7 +4227,8 @@ fn run_app_ui_with_initial_state_on_event_loop(
                 }
                 if !session.web_panels.is_empty() {
                     let delay = if web.pending { 16 } else { 500 };
-                    elwt.set_control_flow(control_flow_wake_no_later_than(elwt.control_flow(), Instant::now() + Duration::from_millis(delay)));
+                    let deadline = Instant::now() + Duration::from_millis(delay);
+                    elwt.set_control_flow(control_flow_wake_no_later_than(elwt.control_flow(), web.wake.map_or(deadline, |wake| wake.min(deadline))));
                 }
                 if host.root().has_extension_job() {
                     elwt.set_control_flow(control_flow_wake_no_later_than(elwt.control_flow(), Instant::now() + Duration::from_millis(16)));

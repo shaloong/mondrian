@@ -1787,6 +1787,7 @@ extension-runtime-revision = 运行时版本过低
 extension-runtime-service = 不提供 Web UI 服务
 extension-runtime-permission = 未授权提供运行时
 extension-runtime-protocol = 没有兼容的运行时协议
+extension-runtime-feature = 运行时不支持此面板所需能力
 extension-runtime-target = 没有适用于此平台的工作进程
 extension-runtime-isolation = 原生工作进程隔离不可用
 extension-runtime-ready-to-launch = 运行时目标匹配，启动时验证

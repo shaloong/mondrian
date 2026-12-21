@@ -410,11 +410,15 @@ impl Installed {
     // Panels can read selection without invoking a command. Check the
     // owning permission itself, including during a project transition.
     pub fn may_read_selection(&self, state: &super::AppState) -> bool {
+        self.may_access(state, Permission::Selection)
+    }
+
+    pub fn may_access(&self, state: &super::AppState, permission: Permission) -> bool {
         !state.project_lifecycle_blocks_actions()
-            && match self.temporary.get(&Permission::Selection) {
+            && match self.temporary.get(&permission) {
                 Some(Some(id)) => Some(*id) == state.authoring_session_id(),
                 Some(None) => true,
-                None => self.saved(Permission::Selection),
+                None => self.saved(permission),
             }
     }
 
@@ -632,6 +636,14 @@ impl Package {
             Permission::Language => {
                 !self.languages.is_empty() || self.translations.iter().any(|t| t.target != self.id)
             }
+            Permission::Compute
+                if self
+                    .windows
+                    .iter()
+                    .any(|w| w.web.as_ref().is_some_and(super::web::Web::has_script)) =>
+            {
+                true
+            }
             Permission::Selection
                 if self.windows.iter().any(|w| {
                     w.layout.as_ref().is_some_and(super::layout::Layout::reads_selection)
@@ -712,6 +724,7 @@ impl Package {
         ensure!(
             self.runtime_provider.is_some()
                 || !self.commands.is_empty()
+                || !self.windows.is_empty()
                 || !self.languages.is_empty()
                 || !self.translations.is_empty(),
             "empty package"
@@ -797,7 +810,7 @@ impl Package {
                 layout.validate(self)?;
             } else {
                 ensure!(
-                    (1..=MAX_BUTTONS).contains(&w.buttons.len()),
+                    w.buttons.len() <= MAX_BUTTONS && (w.web.is_some() || !w.buttons.is_empty()),
                     "invalid window {}",
                     w.id
                 );

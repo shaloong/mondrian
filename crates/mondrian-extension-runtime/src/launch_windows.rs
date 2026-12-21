@@ -29,9 +29,9 @@ pub(super) struct Child {
     profile: Option<Profile>,
 }
 
-// Lifetime boundary only. The browser may create helpers before its first
-// handshake, so assign at creation and keep the sole job handle in the host.
-fn worker_job(native: bool) -> io::Result<OwnedHandle> {
+// The browser may create helpers before its first handshake. Apply a budget
+// to the entire private process tree at creation and retain the sole job handle.
+fn worker_job(native: bool, browser: bool) -> io::Result<OwnedHandle> {
     // SAFETY: null attributes create an unnamed, non-inheritable job. Take
     // ownership immediately so every configuration or launch error closes it.
     let handle = unsafe { jobs::CreateJobObjectW(null(), null()) };
@@ -50,6 +50,12 @@ fn worker_job(native: bool) -> io::Result<OwnedHandle> {
         limits.BasicLimitInformation.PerProcessUserTimeLimit =
             super::native::CPU_SECONDS as i64 * 10_000_000;
         limits.ProcessMemoryLimit = super::native::MEMORY_BYTES;
+    } else if browser {
+        limits.BasicLimitInformation.LimitFlags |=
+            jobs::JOB_OBJECT_LIMIT_ACTIVE_PROCESS | jobs::JOB_OBJECT_LIMIT_JOB_MEMORY;
+        // Includes renderer, GPU/utility, and Chromium's other helpers.
+        limits.BasicLimitInformation.ActiveProcessLimit = 16;
+        limits.JobMemoryLimit = super::native::MEMORY_BYTES;
     }
     // SAFETY: the size and class describe the initialized limits value.
     if unsafe {
@@ -312,7 +318,7 @@ fn spawn_inner(
         output.as_raw_handle(),
         error.as_raw_handle(),
     ];
-    let job = worker_job(profile.is_some())?;
+    let job = worker_job(profile.is_some(), launch.browser)?;
     let capabilities = profile.as_ref().map(Profile::capabilities);
     let lpac = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
     let child_policy = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;

@@ -46,6 +46,98 @@ fn web_requires_an_exclusive_dock_and_reviewed_commands() {
 }
 
 #[test]
+fn web_script_requires_its_own_compute_grant_and_bounded_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    // A stand-alone dashboard needs no fabricated command or edit grant.
+    let dashboard = json!({"api":1,"id":"studio.dashboard","revision":1,
+        "windows":[{"id":"main","title":"Dashboard","dock":true,"menus":["window"],
+            "web":{"html":"<main></main>","script":"document.body.textContent = 'Ready';"}}]});
+    install(&path, &dashboard.to_string(), &["--allow-compute"]).unwrap();
+    let snap = snapshot(&path);
+    let p = &snap.inventory.find("studio.dashboard").unwrap().package;
+    assert!(snap.window_available(p, &p.windows[0]));
+    let mut pkg: Value = serde_json::from_str(SOURCE_WEB).unwrap();
+    for script in [
+        String::new(),
+        " ".repeat(8),
+        "\0fetch(1)".to_owned(),
+        "x".repeat(65_537),
+    ] {
+        pkg["windows"][0]["web"]["script"] = json!(script);
+        assert!(install(
+            &path,
+            &pkg.to_string(),
+            &[
+                "--allow-edit",
+                "--allow-selection",
+                "--allow-metadata",
+                "--allow-compute"
+            ]
+        )
+        .is_err());
+    }
+    pkg["windows"][0]["web"]["script"] = json!("document.body.dataset.ready = 'yes';");
+    assert!(install(&path, &pkg.to_string(), FLAGS).is_err());
+    pkg["optional_permissions"] = json!(["metadata", "compute"]);
+    install(&path, &pkg.to_string(), FLAGS).unwrap();
+    let snap = snapshot(&path);
+    let p = &snap.inventory.find("studio.web-shots").unwrap().package;
+    assert!(!snap.window_available(p, &p.windows[0]));
+    assert!(snap.command_available("studio.web-shots#halve"));
+    cli::manage(
+        &path,
+        &["grant".into(), "studio.web-shots".into(), "compute".into()],
+    )
+    .unwrap();
+    let snap = snapshot(&path);
+    let p = &snap.inventory.find("studio.web-shots").unwrap().package;
+    assert!(snap.window_available(p, &p.windows[0]));
+
+    // A signed provider implementing static protocol 2 must explicitly
+    // advertise the guest script and dirty-probe extension.
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use ed25519_dalek::{Signer, SigningKey};
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let publisher = STANDARD.encode(key.verifying_key().to_bytes());
+    let provider = |revision, service, web_script| {
+        let manifest = json!({"id":"studio.provider","api":1,"revision":revision,
+            "runtime_provider":{"service":service,"protocols":[2],"web_script":web_script,
+                "workers":[{"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"blake3":"0".repeat(64)}]}}).to_string();
+        json!({"publisher":publisher,"manifest":manifest,
+            "ed25519":STANDARD.encode(key.sign(&[b"mondrian.extension.v1\0".as_slice(),manifest.as_bytes()].concat()).to_bytes())}).to_string()
+    };
+    let approval = format!("--publisher={publisher}");
+    let grants = ["--allow-provide-runtime", approval.as_str()];
+    assert!(install(&path, &provider(1, "batch-transform", true), &grants).is_err());
+    install(&path, &provider(1, "web-ui", false), &grants).unwrap();
+    pkg["windows"][0]["provider"] = web_pin();
+    pkg["revision"] = json!(3);
+    install(
+        &path,
+        &pkg.to_string(),
+        &[
+            "--allow-edit",
+            "--allow-selection",
+            "--allow-metadata",
+            "--allow-compute",
+        ],
+    )
+    .unwrap();
+    let snap = snapshot(&path);
+    let p = &snap.inventory.find("studio.web-shots").unwrap().package;
+    assert_eq!(
+        snap.window_providers(p)["shots"].launch,
+        provider::Blocker::UnsupportedFeature
+    );
+    assert!(!snap.window_available(p, &p.windows[0]));
+    install(&path, &provider(2, "web-ui", true), &grants).unwrap();
+    let snap = snapshot(&path);
+    let p = &snap.inventory.find("studio.web-shots").unwrap().package;
+    assert!(snap.window_available(p, &p.windows[0]));
+}
+
+#[test]
 fn web_styles_cannot_request_resources_even_before_browser_launch() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("inventory");
@@ -93,6 +185,207 @@ fn mounted(widget: &dyn Widget, panel: PanelKind) -> Option<&dyn Widget> {
         return widget.child(0);
     }
     (0..widget.child_count()).find_map(|i| mounted(widget.child(i)?, panel))
+}
+
+#[test]
+#[ignore = "requires the Web panel runtime and a graphical session"]
+fn browser_to_dock_dynamic_guest_paints_and_cannot_invoke_native_actions() {
+    let _guard = theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let mut p: Value = serde_json::from_str(SOURCE_WEB).unwrap();
+    p["optional_permissions"] = json!(["metadata", "compute"]);
+    p["windows"][0]["web"]["script"] = json!(
+        r#"
+      // This symbol must never replace the isolated host bridge.
+      window.activate = () => "halve";
+      document.documentElement.style.background = "red";
+      const guest = document.createElement("button");
+      guest.textContent = "Change";
+      guest.style.cssText = "position:fixed;left:0;bottom:0;width:50%;height:32px;background:blue";
+      guest.onclick = () => {
+        // An actual guest action changes the viewport asynchronously; the
+        // idle heartbeat must fetch it without a new project projection.
+        setTimeout(() => document.documentElement.style.background = "lime", 100);
+      };
+      document.body.append(guest);
+      const block = document.createElement("button");
+      block.textContent = "Block";
+      block.style.cssText = "position:fixed;right:0;bottom:0;width:50%;height:32px";
+      block.onclick = () => { while (true) {} };
+      document.body.append(block);
+    "#
+    );
+    install(
+        &path,
+        &p.to_string(),
+        &[
+            "--allow-edit",
+            "--allow-selection",
+            "--allow-metadata",
+            "--allow-compute",
+        ],
+    )
+    .unwrap();
+    activate(snapshot(&path));
+    let (state, targets) = two_clips();
+    let prefs = AppUiPreferences {
+        locale_preference: AppUiLocalePreference::EnUs,
+        ..Default::default()
+    };
+    let mut host = AppUiHost::new_with_preferences_path(state, prefs, dir.path().join("prefs"));
+    let bounds = Rect::new(0., 0., 1280., 720.);
+    let panel = PanelKind::Extension(super::super::dock::panel_id("studio.web-shots", "shots"));
+    let pending = PendingUiActions::default();
+    let run = |host: &mut AppUiHost, action| {
+        pending.push(action);
+        host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    };
+    let read = |host: &AppUiHost| {
+        targets.map(|t| {
+            host.app_state()
+                .active_sequence()
+                .unwrap()
+                .find_clip(t.clip_id)
+                .unwrap()
+                .transform
+                .get_scale(mondrian_core::TimelineTime::ZERO)
+        })
+    };
+    let before = read(&host);
+    run(&mut host, Action::FocusPanel(panel));
+    let mut panels = Panels::new(4096);
+    assert!(wait(&mut host, &mut panels, 1.).is_empty());
+    let original = panels.frames().next().unwrap().serial;
+    let view = mounted(host.root().dock(), panel).unwrap();
+    let native_control = view.child(0).unwrap().id();
+    let mut encoder = DrawEncoder::new();
+    view.paint(&mut PaintContext {
+        encoder: &mut encoder,
+        theme: &mondrian_ui_theme::current_theme(),
+        clip_rect: bounds,
+        pixels_per_point: 1.,
+    });
+    let rect = encoder
+        .finish()
+        .iter()
+        .find_map(|c| match c {
+            DrawCommand::ExternalTexture { bounds, .. } => Some(*bounds),
+            _ => None,
+        })
+        .unwrap();
+    let click = |host: &mut AppUiHost, point: Point| {
+        let mut router = EventRouter::new(host.active_root().id());
+        for event in [
+            UiEvent::MouseDown {
+                position: point,
+                button: MouseButton::Left,
+                modifiers: Modifiers::none(),
+            },
+            UiEvent::MouseUp {
+                position: point,
+                button: MouseButton::Left,
+                modifiers: Modifiers::none(),
+            },
+        ] {
+            assert_eq!(
+                router.route(
+                    event,
+                    &mut WidgetTreeView::new(host.active_root_mut()),
+                    &|_| panic!("pointer bypassed Web input")
+                ),
+                EventResult::Handled
+            );
+        }
+    };
+    click(
+        &mut host,
+        Point::new(rect.x + rect.width * 0.25, rect.y + rect.height - 12.),
+    );
+    let deadline = Instant::now() + Duration::from_secs(6);
+    loop {
+        let poll = host.root_mut().poll_web_panels(&mut panels, 1.);
+        assert!(
+            poll.actions.is_empty(),
+            "guest control invoked a native command"
+        );
+        let frame = panels.frames().next().expect("dynamic panel disappeared");
+        if frame.serial != original && frame.pixels[..4] == [0, 255, 0, 255] {
+            break;
+        }
+        assert!(Instant::now() < deadline, "guest repaint timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(read(&host), before);
+    assert_eq!(
+        mounted(host.root().dock(), panel).unwrap().child(0).unwrap().id(),
+        native_control
+    );
+    // A quiet guest is probed without reallocating or republishing its last frame.
+    let settled = panels.frames().next().unwrap().serial;
+    let until = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < until {
+        assert!(host.root_mut().poll_web_panels(&mut panels, 1.).actions.is_empty());
+        assert_eq!(panels.frames().next().unwrap().serial, settled);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let position = mounted(host.root().dock(), panel)
+        .unwrap()
+        .child(0)
+        .unwrap()
+        .accessibility_bounds()
+        .unwrap()
+        .center();
+    click(&mut host, position);
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let action = loop {
+        let mut poll = host.root_mut().poll_web_panels(&mut panels, 1.);
+        if let Some(action) = poll.actions.pop() {
+            assert!(poll.actions.is_empty());
+            break action;
+        }
+        assert!(Instant::now() < deadline, "native command timed out");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    run(&mut host, action);
+    assert_eq!(read(&host), before);
+    let confirm = host.root().extension_preview_action().unwrap();
+    run(&mut host, confirm);
+    assert_eq!(read(&host), before.map(|v| v * 0.5));
+    run(&mut host, Action::Undo);
+    assert_eq!(read(&host), before);
+    assert!(wait(&mut host, &mut panels, 1.).is_empty());
+    let serial = panels.frames().next().unwrap().serial;
+    click(
+        &mut host,
+        Point::new(rect.x + rect.width * 0.75, rect.y + rect.height - 12.),
+    );
+    let deadline = Instant::now() + Duration::from_secs(7);
+    while panels.frames().next().is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "nonresponsive guest was not retired"
+        );
+        let poll = host.root_mut().poll_web_panels(&mut panels, 1.);
+        assert!(poll.actions.is_empty());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(read(&host), before);
+    assert!(current().unwrap().command_available("studio.web-shots#halve"));
+    // Retrying opens a new instance, never replays the blocked guest event.
+    assert!(activate_first(&mut host, panel).is_empty());
+    assert!(wait(&mut host, &mut panels, 1.).is_empty());
+    assert_ne!(panels.frames().next().unwrap().serial, serial);
+    cli::manage(
+        &path,
+        &["revoke".into(), "studio.web-shots".into(), "compute".into()],
+    )
+    .unwrap();
+    activate(snapshot(&path));
+    assert!(wait(&mut host, &mut panels, 1.).is_empty());
+    assert_eq!(panels.frames().count(), 0);
+    assert!(current().unwrap().command_available("studio.web-shots#halve"));
+    ACTIVE.with(|slot| slot.take());
 }
 
 #[test]

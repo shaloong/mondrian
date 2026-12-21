@@ -11,7 +11,18 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("WebKit2", "4.1")
 from gi.repository import Gdk, GLib, Gtk, WebKit2
 
-context = WebKit2.WebContext.new_ephemeral()
+# WebKit's public memory-pressure settings apply to its sandboxed Web and
+# networking processes. Their periodic kill thresholds are soft limits;
+# reserve headroom for raster snapshots and avoid pressure on ordinary panels.
+pressure = WebKit2.MemoryPressureSettings.new()
+pressure.set_memory_limit(768)
+pressure.set_poll_interval(1.0)
+pressure.set_kill_threshold(1.0)
+WebKit2.WebsiteDataManager.set_memory_pressure_settings(pressure)
+context = WebKit2.WebContext(
+    website_data_manager=WebKit2.WebsiteDataManager.new_ephemeral(),
+    memory_pressure_settings=pressure)
+context.set_cache_model(WebKit2.CacheModel.DOCUMENT_VIEWER)
 context.set_sandbox_enabled(True)
 if not context.get_sandbox_enabled() or not context.is_ephemeral():
     raise RuntimeError("WebKit sandbox unavailable")
@@ -21,6 +32,7 @@ view.get_settings().set_hardware_acceleration_policy(WebKit2.HardwareAcceleratio
 window.add(view)
 phase = "waiting"
 initial_bridge = None
+initial_guest = None
 bridge_world = "mondrian.host"
 # A registered user-script world has document lifetime. Evaluating code in
 # an otherwise unregistered named world can create transient globals.
@@ -106,18 +118,33 @@ def clicked(page, result, _):
         reply(command)
 
 
+def probed(page, result, force):
+    try:
+        dirty = page.evaluate_javascript_finish(result).to_boolean()
+    except GLib.Error:
+        Gtk.main_quit()
+        return
+    if force or dirty:
+        present(page, "")
+    else:
+        reply(b"")
+
+
 def read_request(_fd, _condition):
-    global extent, phase, initial_bridge
+    global extent, phase, initial_bridge, initial_guest
     line = sys.stdin.buffer.readline()
     if not line:
         Gtk.main_quit()
         return False
     command = json.loads(line)
     if (("document" in command) != (phase == "waiting")
-            or ("bridge" in command) != (phase == "waiting")):
+            or ("bridge" in command) != (phase == "waiting")
+            or ("guest" in command and (phase != "waiting" or not isinstance(command["guest"], str)))):
         Gtk.main_quit()
         return False
-    if "size" in command:
+    if "probe" in command:
+        view.evaluate_javascript("window.takeDirty()", -1, bridge_world, None, None, probed, command["probe"])
+    elif "size" in command:
         extent = command["size"]
         view.set_size_request(*extent)
         window.set_default_size(*extent)
@@ -126,6 +153,7 @@ def read_request(_fd, _condition):
         window.check_resize()
         if "document" in command:
             initial_bridge = command["bridge"]
+            initial_guest = command.get("guest")
             phase = "loading"
             view.load_html(command["document"], None)
         else:
@@ -141,15 +169,29 @@ def present(page, update):
     page.evaluate_javascript(script, -1, bridge_world, None, None, snapshot, None)
 
 
+def guest_ready(page, result, _):
+    if evaluated(page, result) is not None:
+        present(page, "")
+
+
+def bridge_ready(page, result, guest):
+    if evaluated(page, result) is not None:
+        page.evaluate_javascript(guest + "\n;void 0", -1, None, None, None, guest_ready, None)
+
+
 def loaded(page, event):
-    global phase, initial_bridge
+    global phase, initial_bridge, initial_guest
     if event == WebKit2.LoadEvent.FINISHED:
         if initial_bridge is None:
             Gtk.main_quit()
             return
         phase = "active"
         bridge, initial_bridge = initial_bridge, None
-        present(page, bridge + ";")
+        guest, initial_guest = initial_guest, None
+        if guest is None:
+            present(page, bridge + ";")
+        else:
+            page.evaluate_javascript(bridge + "\n;void 0", -1, bridge_world, None, None, bridge_ready, guest)
 
 
 def install_filter(store, result, _):

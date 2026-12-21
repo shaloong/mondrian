@@ -15,10 +15,10 @@ use std::{
 };
 
 /// Command index into the host projection and normalized viewport edges.
-#[derive(serde::Deserialize)]
+#[derive(PartialEq, serde::Deserialize)]
 pub(super) struct Placement(pub usize, pub [f32; 4], #[serde(default)] pub bool);
 
-#[derive(Default, serde::Deserialize)]
+#[derive(Default, PartialEq, serde::Deserialize)]
 pub(super) struct Layout {
     pub buttons: Vec<Placement>,
     pub top: f64,
@@ -40,6 +40,10 @@ pub(super) enum Request {
         style: String,
         visible: Option<std::sync::Arc<[bool]>>,
         ticks: super::Ticks,
+    },
+    Probe {
+        previous: std::sync::Arc<super::Frame>,
+        force: bool,
     },
     Scroll {
         size: [u32; 2],
@@ -67,6 +71,11 @@ impl Request {
                     &model.render(*size, style, visible.as_deref(), *ticks, first),
                 )?;
                 Some(size[0] as usize * size[1] as usize * 4)
+            }
+            Self::Probe { previous, force } => {
+                ensure!(!first, "cannot probe an uninitialized panel");
+                serde_json::to_writer(&mut *input, &serde_json::json!({"probe":force}))?;
+                Some(previous.size[0] as usize * previous.size[1] as usize * 4)
             }
             Self::Scroll { size, top } => {
                 let update = serde_json::json!({"top":top}).to_string();
@@ -101,14 +110,15 @@ impl Request {
         let mut len = [0; 4];
         output.read_exact(&mut len)?;
         let len = u32::from_le_bytes(len) as usize;
+        let unchanged = matches!(self, Self::Probe { .. }) && len == 0;
         ensure!(
-            expected.map_or(len <= 128, |n| len == n),
+            unchanged || expected.map_or(len <= 128, |n| len == n),
             "unexpected Web panel reply length"
         );
         let mut layout_len = [0; 4];
         output.read_exact(&mut layout_len)?;
         let layout_len = u32::from_le_bytes(layout_len) as usize;
-        let layout = if expected.is_some() {
+        let layout = if expected.is_some() && !unchanged {
             ensure!(
                 (2..=32768).contains(&layout_len),
                 "invalid Web layout length"
@@ -140,6 +150,9 @@ impl Request {
         let changes = match self {
             Self::Render { previous: Some(frame), size, .. } if *size == frame.size => {
                 Some((frame.serial, frame.changed_rows(&data)))
+            }
+            Self::Probe { previous, .. } if !unchanged => {
+                Some((previous.serial, previous.changed_rows(&data)))
             }
             _ => None,
         };
@@ -478,6 +491,7 @@ fn verify_panel(worker: &Worker) -> Result<()> {
     let size = [320, 160];
     for active in [true, false, true] {
         let input = source::Input {
+            script: None,
             nodes: super::markup::Markup::try_from("<button data-command='apply'/><output data-selection=''/>".to_owned())?.nodes,
             css: "body{margin:0}button,output{display:block;width:100%;height:80px;border:0;padding:0;opacity:1;background:black}button:enabled,output:empty{background:lime}".into(),
             locale: "en-US".into(),
@@ -656,6 +670,7 @@ fn check_device_edge(worker: &Worker, size: [u32; 2]) {
 #[cfg(test)]
 fn fixture() -> source::Input {
     source::Input {
+        script: None,
         locale: "en-US".into(),
         fields: vec![],
         commands: vec![],
