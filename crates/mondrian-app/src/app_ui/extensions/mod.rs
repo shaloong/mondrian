@@ -444,7 +444,18 @@ pub(super) enum Request {
     Open(Box<ToolDialog>),
     Preview(Box<Preview>),
     Compute(Box<compute::Task>),
-    Run(Vec<Action>),
+    Run(RunActions),
+}
+
+pub(super) struct RunActions {
+    pub actions: Vec<Action>,
+    pub recorded: Option<macro_recording::RecordedEdit>,
+}
+
+impl RunActions {
+    fn plain(actions: Vec<Action>) -> Self {
+        Self { actions, recorded: None }
+    }
 }
 
 pub(super) fn resolve(
@@ -498,9 +509,9 @@ fn resolve_with_input(
                 && p.windows.iter().any(|w| snapshot.window_available(w) && w.dock && w.id == id),
             "not a dockable window"
         );
-        return Ok(Some(Request::Run(vec![
+        return Ok(Some(Request::Run(RunActions::plain(vec![
             super::floating_tools::float_action(dock::panel_id(owner, id)),
-        ])));
+        ]))));
     }
     if let Some(plan) = snapshot.plans.resolve(&call.key)? {
         return Ok(Some(plan.resolve(state, &call, dialog, locale, input)?));
@@ -512,9 +523,11 @@ fn resolve_with_input(
         .find(|w| snapshot.window_available(w) && w.id == id)
         .context("unknown contribution")?;
     if w.dock {
-        return Ok(Some(Request::Run(vec![Action::FocusPanel(
-            mondrian_editor_state::state::PanelKind::Extension(dock::panel_id(owner, id)),
-        )])));
+        return Ok(Some(Request::Run(RunActions::plain(vec![
+            Action::FocusPanel(mondrian_editor_state::state::PanelKind::Extension(
+                dock::panel_id(owner, id),
+            )),
+        ]))));
     }
     let ticket = Uuid::new_v4();
     let title = snapshot.label(locale, &call.key, &w.title);

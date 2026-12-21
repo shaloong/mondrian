@@ -375,6 +375,7 @@ impl Plan {
             .actions(state)
             .collect::<Option<Vec<_>>>()
             .context("command no longer available")?;
+        let mut recorded = None;
         if self.title || !self.writes.is_empty() {
             let mut request = super::broker::Request::begin(call, state, dialog)?;
             request.bind_ranges((!ticks.is_empty()).then_some(ticks.as_slice()))?;
@@ -395,9 +396,10 @@ impl Plan {
                     super::preview::Details { title, output: String::new() },
                 )?)));
             }
+            recorded = request.recorded_edit(self.title);
             actions.push(request.finish(state, dialog, proposal)?);
         }
-        Ok(super::Request::Run(actions))
+        Ok(super::Request::Run(super::RunActions { actions, recorded }))
     }
 }
 

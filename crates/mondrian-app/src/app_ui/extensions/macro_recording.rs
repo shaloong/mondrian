@@ -4,7 +4,7 @@ use super::{
     broker::{self, Access, ClipTarget, Field, Setting, Write},
     manifest::ScriptTransform,
     query::{self, Query},
-    Action, AppState, AuthoringSessionId, Invocation, NAMESPACE,
+    Action, AppState, AuthoringSessionId, NAMESPACE,
 };
 use crate::app::{
     parameter_gesture::{ParameterGestureAction, ParameterGestureEdit},
@@ -31,28 +31,6 @@ impl RecordedEdit {
             return None;
         }
         Some(Self { target: target?, writes: writes.to_vec() })
-    }
-
-    // Direct declarative commands have no dynamic inputs. Resolve the same
-    // published plan that produced the already accepted editor action.
-    pub(in crate::app_ui) fn invocation(
-        action: &Action,
-        state: &AppState,
-        dialog: Option<super::Uuid>,
-    ) -> Option<Self> {
-        let Action::Custom { namespace, name, payload } = action else {
-            return None;
-        };
-        if namespace != NAMESPACE || name != "invoke" {
-            return None;
-        }
-        let call: Invocation = serde_json::from_value(payload.clone()).ok()?;
-        let snapshot = call.check(state, dialog).ok()?;
-        let plan = snapshot.plans.resolve(&call.key).ok()??;
-        if plan.title {
-            return None;
-        }
-        Self::new(call.target.clone(), &plan.writes)
     }
 
     // A direct, complete native parameter write is the same public absolute

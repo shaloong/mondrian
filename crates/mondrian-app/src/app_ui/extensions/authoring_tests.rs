@@ -1731,7 +1731,7 @@ fn script_editor_runs_temporary_source_previews_and_undoes_without_installing() 
 
 #[test]
 fn recording_preserves_public_relative_intent_and_rejects_changed_scope() {
-    use super::super::macro_recording::{RecordedEdit, Recorder};
+    use super::super::macro_recording::Recorder;
     let _guard = crate::app_ui::test_utils::theme_test_guard();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("inventory");
@@ -1740,16 +1740,17 @@ fn recording_preserves_public_relative_intent_and_rejects_changed_scope() {
     let (mut state, _) = two_clips();
     let mut recorder = Recorder::start(&state).unwrap();
     let action = current().unwrap().action(&state, "studio.transform#smaller".into(), None);
-    recorder.record(
-        RecordedEdit::invocation(&action, &state, None).unwrap(),
-        &state,
-    );
+    let Some(Request::Run(run)) = resolve(&action, &state, AppUiLocale::EnUs, None).unwrap() else {
+        panic!("expected a direct command");
+    };
+    recorder.record(run.recorded.unwrap(), &state);
     state.selection.selected_clips.reverse();
     let another = current().unwrap().action(&state, "studio.transform#larger".into(), None);
-    recorder.record(
-        RecordedEdit::invocation(&another, &state, None).unwrap(),
-        &state,
-    );
+    let Some(Request::Run(run)) = resolve(&another, &state, AppUiLocale::EnUs, None).unwrap()
+    else {
+        panic!("expected a direct command");
+    };
+    recorder.record(run.recorded.unwrap(), &state);
     let (script, skipped) = recorder.finish(&state).unwrap();
     assert_eq!(skipped, 1);
     assert_eq!(script.fields, vec![broker::Field::Scale]);
@@ -1873,31 +1874,29 @@ fn macro_recording_includes_only_the_completed_native_parameter_gesture() {
         })
     };
     ui.run(toggle_action(), &NoopPlatformService);
+    // The headless fixture has no captured widget that defers a model
+    // refresh. Deliver each real gesture as one input batch so rebuilding
+    // the widget tree does not implicitly seal it between events.
     let kept = AuthoringGestureId::new();
-    let edit = payload(&ui, 3.0);
-    ui.run(
-        ParameterGestureAction::Begin { gesture_id: kept, edit }.action(),
-        &NoopPlatformService,
-    );
-    let edit = payload(&ui, 5.0);
-    ui.run(
-        ParameterGestureAction::Update { gesture_id: kept, edit }.action(),
-        &NoopPlatformService,
-    );
-    ui.run(
-        ParameterGestureAction::Finish { gesture_id: kept }.action(),
-        &NoopPlatformService,
-    );
+    let begin = payload(&ui, 3.0);
+    let update = payload(&ui, 5.0);
+    for action in [
+        ParameterGestureAction::Begin { gesture_id: kept, edit: begin },
+        ParameterGestureAction::Update { gesture_id: kept, edit: update },
+        ParameterGestureAction::Finish { gesture_id: kept },
+    ] {
+        ui.pending.push(action.action());
+    }
+    ui.host.drain_pending_actions(&ui.pending, ui.bounds, &NoopPlatformService);
     let cancelled = AuthoringGestureId::new();
     let edit = payload(&ui, 7.0);
-    ui.run(
-        ParameterGestureAction::Begin { gesture_id: cancelled, edit }.action(),
-        &NoopPlatformService,
-    );
-    ui.run(
-        ParameterGestureAction::Cancel { gesture_id: cancelled }.action(),
-        &NoopPlatformService,
-    );
+    for action in [
+        ParameterGestureAction::Begin { gesture_id: cancelled, edit },
+        ParameterGestureAction::Cancel { gesture_id: cancelled },
+    ] {
+        ui.pending.push(action.action());
+    }
+    ui.host.drain_pending_actions(&ui.pending, ui.bounds, &NoopPlatformService);
     {
         let state = ui.host.app_state();
         let clip = state.active_sequence().unwrap().find_clip(targets[0].clip_id).unwrap();

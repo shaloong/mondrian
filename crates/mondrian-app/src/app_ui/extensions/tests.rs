@@ -26,7 +26,10 @@ fn install(path: &Path, package: &str, flags: &[&str]) -> Result<()> {
 
 fn snapshot(path: &Path) -> Snapshot {
     let (snapshot, recovery) = storage::inspect(path, None).unwrap();
-    assert!(recovery.is_none(), "test inventory must be a valid publication");
+    assert!(
+        recovery.is_none(),
+        "test inventory must be a valid publication"
+    );
     snapshot
 }
 
@@ -162,12 +165,12 @@ fn stale_menu_and_dialog_tickets_fail_closed_and_seek_uses_the_sequence_grid() {
     };
     let button = action("next", Some(window.ticket));
     assert!(resolve(&button, &state, locale, Some(Uuid::new_v4())).is_err());
-    let Some(Request::Run(actions)) =
-        resolve(&button, &state, locale, Some(window.ticket)).unwrap()
+    let Some(Request::Run(run)) = resolve(&button, &state, locale, Some(window.ticket)).unwrap()
     else {
         panic!("expected action")
     };
-    let [Action::Seek(target)] = actions.as_slice() else {
+    assert!(run.recorded.is_none());
+    let [Action::Seek(target)] = run.actions.as_slice() else {
         panic!("expected seek")
     };
     assert_eq!(

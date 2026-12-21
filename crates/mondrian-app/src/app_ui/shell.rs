@@ -2150,17 +2150,11 @@ impl AppUiAppRoot {
                 }
                 Ok(ExtensionDispatch::Refresh(Vec::new()))
             }
-            Some(Request::Run(actions)) => {
+            Some(Request::Run(run)) => {
                 if ticket.is_some() {
                     self.modal = None;
                 }
-                let recorded = self
-                    .recording_macro()
-                    .then(|| {
-                        extensions::macro_recording::RecordedEdit::invocation(action, state, ticket)
-                    })
-                    .flatten();
-                Ok(self.macro_action(actions, recorded))
+                Ok(self.macro_action(run.actions, run.recorded))
             }
             Some(Request::Reload) => {
                 extensions::reload()?;
