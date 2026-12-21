@@ -336,6 +336,12 @@ before dispatch and after receiving a response. A retired panel cancels
 queued requests and rejects late replies. Layout and hit testing are
 validated against the host projection before routing the original editing
 action. A guest channel cannot manage providers or access the project API.
+The same native launch authority supports the public batch-transform service.
+A command pins its provider's package, publisher, minimum revision and exact
+publication. The host supplies only its granted numeric fields and exact
+sequence times. A bounded reply goes through the existing authoring broker,
+preview and atomic history transaction. A native guest instead supplies its
+own signed target and requires a separate execute-native approval.
 The shipped Web engines issue the same MXP1 service greeting only after
 their browser policy is installed. The reserved `mondrian.web-ui` identity
 uses the same window review, publication authority, bounded frames and
@@ -347,8 +353,9 @@ The host verifies the catalog's archive digest and complete installed file
 tree, keeps shared read-only file handles and a version lease throughout
 browser execution, and repairs a damaged inactive slot using a staged
 replacement. The editor and all guest packages share one per-user component.
-macOS and Ubuntu use system engines. Version selection, update and retirement,
-guest-script confinement and sustained resource pressure checks remain open.
+macOS and Ubuntu use system engines. Windows managed download, version selection,
+rollback and retirement have been exercised. Dynamic guest-script confinement
+and sustained resource pressure checks remain open.
 
 1. **Resolve.** Discover a provider's identity, publisher, interface versions,
    execution targets and optional editor services from metadata. Bind each

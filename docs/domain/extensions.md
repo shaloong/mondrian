@@ -39,8 +39,9 @@ load-order-based replacement, or a second global processing authority.
 A public contribution that supplies an execution environment to a guest
 Extension. The host resolves the provider and binds each execution instance
 to one guest. Providing a runtime is a high-risk permission distinct from
-the guest's use of host services. Official and third-party providers implement
-the same contract.
+the guest's use of host services. An Extension's own signed native worker has
+a separate execute-native grant and uses the same host-owned process and
+authoring boundary. Official and third-party providers implement the same contract.
 _Avoid_: Treating a language SDK as a runtime, sharing permissions across
 guests, or allowing a provider to define host security policy.
 

@@ -58,7 +58,7 @@ mondrian --extension install review.signed.json --publisher="<已独立核实的
 
 ## 运行时提供者登记
 
-目前支持签名登记、映像导入、受限启动及实际原生 Web UI 服务。签名包可在清单顶层声明 `runtime_provider`，
+目前支持签名登记、映像导入、受限启动、原生 Web UI 与批量计算服务。签名包可在清单顶层声明 `runtime_provider`，
 由包 ID、公钥与签名原文确定身份。服务名 `service` 使用单个 ID 段，例如 `web-ui`。
 `protocols` 列出不重复的正整数版本（最多 16 个，当前识别 1）。`workers` 每个目标一项，最多 32 项，
 给出宿主平台的 `os`、`arch`（例如 `windows` 和 `x86_64`）与 64 个小写十六进制字符表示的 `blake3` 摘要。
@@ -94,7 +94,7 @@ BLAKE3 摘要。指定非空普通文件（上限 512 MiB），末级不能是�
 [三端真实原生验收](../../scripts/test_native_provider.py) 使用独立 C 夹具检查文件、网络、子进程、环境和握手，
 并通过强制结束编辑器、观察实际 Worker 退出和回收遗留实例。Windows 还对照 LPAC 的普通应用包与受限应用包 ACL。
 需使用可用的 Ubuntu bubblewrap、macOS sandbox-exec
-或 Windows LPAC。Windows 已验无控制台 CRT 入口、私有 Profile 和实例目录只读、宿主租约不可访问。原生 Worker 目前开放 `web-ui` 窗口服务，通用原生扩展仍待实现。
+或 Windows LPAC。Windows 已验无控制台 CRT 入口、私有 Profile 和实例目录只读、宿主租约不可访问。原生 Worker 也提供 `batch-transform` 服务，供签名运行时与独立授权的原生扩展使用。
 
 未声明 `provider` 的 Web 窗口使用宿主保留的 `mondrian.web-ui`。管理器显示官方来源及依赖窗口，
 CLI 可查询和启停该运行时：
@@ -135,6 +135,54 @@ mondrian --extension enable mondrian.web-ui
 宿主检查像素长度、控件索引、实际命中范围和权限，所有编辑仍经过相同预览与事务机制。
 提供者不可主动调用项目接口。来宾切换、撤权、换版及异常响应会退役对应实例；重新授权也不会恢复已退役的请求。
 
+### 批量计算提供者协议 1
+
+命令可使用 `runtime` 步骤，包含 `api: 1`、`reads`、`fields`、UTF-8 `source` 及与 Web 相同的 `provider` 公钥、ID、最低修订号绑定。目标须提供 `batch-transform`，调用包分别授权 selection、edit、compute。提供者的授权及发布身份独立复核；缺失或不匹配只停用相关命令。管理器和 CLI 的 `command_providers`、`runtime_consumers` 显示绑定及读入范围。
+
+每次计算使用独立实例。握手为 `MXP1\x0fbatch-transform`。随后宿主发送一次请求并关闭 stdin：
+
+| 布局 | 内容 |
+|---|---|
+| 4 字节 | `MXB1` |
+| 4 个 u8 | 选区行数（1–32）、批量读取掩码、写入掩码、程序种类（0 原生入口，1 脚本源码） |
+| u32 LE | 程序长度 |
+| 每行 8 个 f32 LE | 位置、缩放、锚点、旋转和不透明度，顺序与 [Wasm ABI v1](#wasm-模块-abi-v1) 一致，未声明分量为正零 |
+| 可选每行 6 个 i64 LE | 声明任一时间读字段时附加起点、终点、时长的精确分数，未声明用 (0,0) |
+| 程序 | 原生入口名（最多 64 字节字母数字、下划线或连字符）或 UTF-8 源码（最多 64 KiB） |
+
+回复至 stdout 为单个 JSON 对象、随后退出。成功为 `{"status":"completed","values":[...],"output":""}`，
+包含同形状的写入分量，未声明的分量为正零。拒绝为 `{"status":"rejected","diagnostic":"...","output":""}`，
+诊断及输出分别最多 4 KiB UTF-8。宿主校验完整形状、数值和授权，在工作台复核后提交一次可撤销事务。
+取消、撤权、宿主发布变化以及超时使该实例退役，禁止旧响应修改项目。
+
+### 签名原生扩展
+
+如扩展自身包含原生代码，在签名清单顶层使用 `native_worker`（与提供者的目标声明结构相同，服务为
+`batch-transform`）。原生来宾与可供其他扩展调用的运行时分别拥有包身份和权限。
+安装及升降版需要明确的 `--allow-execute-native`，以及实际命令所需的 edit、selection、compute。
+例如：
+
+~~~json
+{
+  "api": 1, "id": "studio.native-tool", "revision": 1,
+  "native_worker": {
+    "service": "batch-transform", "protocols": [1],
+    "workers": [{"os":"windows","arch":"x86_64","blake3":"<实际映像的 64 个十六进制字符的 BLAKE3 摘要>"}]
+  },
+  "commands": [{
+    "id":"match","title":"Match scale","multiple":true,"preview":true,
+    "steps":[{"native":{"api":1,"entry":"match-scale","reads":["scale"],"fields":["scale"]}}]
+  }]
+}
+~~~
+
+使用 [C11 / C++17](../../sdk/extensions/native.h) 或 [Rust](../../sdk/extensions/native.rs) 适配器编入单个原生可执行文件。
+[三个独立样例](examples/native-match) 实现同一个选择变换。原生 C/C++ 将 `sdk/extensions/native.c` 与回调源文件共同编译，
+包含 SDK 目录。Windows 使用无控制台入口（MSVC `/SUBSYSTEM:WINDOWS`），Rust SDK 已声明相应入口。
+Rust 以 `MONDRIAN_NATIVE_SOURCE` 指定实际回调源码绝对路径并编译 `native.rs`。
+签名安装后仍须 `stage-worker <包 ID> <文件>`。可用 `verify-native <包 ID>` 执行无项目数据握手验收。
+运行时权限不会替代来宾的原生执行权限。三端已通过 C、C++、Rust 真实编辑、预览、撤销和原生失败恢复。
+
 ## 检查与撤销
 
 `mondrian --extension check <包.json>` 按本机清单预检一次安装或升级，成功时输出 API 版本、
@@ -148,7 +196,7 @@ mondrian --extension revoke studio.scale compute
 mondrian --extension enable studio.scale --allow-compute
 ```
 
-撤销时可选 `edit`、`selection`、`metadata`、`copy`、`paste`、`save`、`compute` 或 `language`，省略时撤销全部。命令输出受影响的包。
+撤销时可指定任一已授予权限（包括 `provide-runtime`、`execute-native`），省略时撤销全部。命令输出受影响的包。
 启用只需补齐缺少的必需权限。升级或回退都重新复核，可选权限不会从其他版本继承。
 权限由实际操作推导。包可以把其中一部分列在 `optional_permissions`，禁止重复或声明未使用的权限。
 可选项默认关闭。管理器可单独复核授权，CLI 可用 `grant`，也可在安装、启用或回退时显式传入对应的 `--allow-*`。
@@ -509,7 +557,7 @@ function transform(clips) {
 
 编辑器也可将当前脚本生成正式扩展包，通过常规安装和权限复核后，在编辑菜单或配置的[快捷键](#为扩展分配快捷键)中运行。临时授权不会随文件或包持久化。当前公开脚本接口覆盖选择变换，其他创作操作继续按公共接口扩展。
 
-编辑菜单的 **Record Transform Macro** 可录制当前选区的公共绝对/相对变换及完成的原生参数手势，停止后打开可编辑的 JavaScript。选择、时间或项目变化终止当前录制；取消手势不生成步骤，不支持的编辑会提示。录制的脚本以当前选区为输入，仍由同一编辑器复核、预览及一次撤销。Windows、Ubuntu 已通过真实回放，macOS 本轮待验。
+编辑菜单的 **Record Transform Macro** 可录制当前选区的公共绝对/相对变换及完成的原生参数手势，停止后打开可编辑的 JavaScript。选择、时间或项目变化终止当前录制；取消手势不生成步骤，不支持的编辑会提示。录制的脚本以当前选区为输入，仍由同一编辑器复核、预览及一次撤销。Windows、Ubuntu、macOS 均已通过真实回放。
 
 ## 受限 Wasm 变换
 
