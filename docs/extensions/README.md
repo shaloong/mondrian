@@ -58,7 +58,7 @@ mondrian --extension install review.signed.json --publisher="<已独立核实的
 
 ## 运行时提供者登记
 
-目前仅支持登记，不能启动原生提供者。签名包可在清单顶层声明 `runtime_provider`，
+目前支持签名登记、映像导入与受限启动诊断，外部提供者的实际窗口服务仍待接入。签名包可在清单顶层声明 `runtime_provider`，
 由包 ID、公钥与签名原文确定身份。服务名 `service` 使用单个 ID 段，例如 `web-ui`。
 `protocols` 列出不重复的正整数版本（最多 16 个，当前识别 1）。`workers` 每个目标一项，最多 32 项，
 给出宿主平台的 `os`、`arch`（例如 `windows` 和 `x86_64`）与 64 个小写十六进制字符表示的 `blake3` 摘要。
@@ -81,7 +81,17 @@ BLAKE3 摘要。指定非空普通文件（上限 512 MiB），末级不能是�
 相同摘要只保留一份。当前与上一版本的清单共同保留引用，撤权不删除制品，
 回退或卸载最后一个引用后自动回收。中断后的未发布文件可由
 `mondrian --extension prune-workers` 或下次清单更新回收。
+管理器也可对已安装提供者选择「导入签名工作进程映像」，并在后台核验、显示本机容量，以及取消待发布文件。
 导入不增加授权，也不改变 `launch` 的隔离结果。
+
+`mondrian --extension verify-provider <已安装提供者 ID>` 显式启动一次已授权、当前启用的签名映像。
+宿主重新核验独立的映像副本，通过操作系统隔离后启动，收到协议 1 的启动握手即回收实例。
+握手为二进制 `MXP1`、一个字节的服务名长度（1–64）、该长度的 ASCII 服务名。
+成功输出 ID、版本、发布者、服务、协议及 `ready: true`，全程不发送项目数据。
+
+[三端真实原生验收](../../scripts/test_native_provider.py) 使用独立 C 夹具检查文件、网络、子进程、环境和握手，
+Windows 还对照 LPAC 的普通应用包与受限应用包 ACL。需使用可用的 Ubuntu bubblewrap、macOS sandbox-exec
+或 Windows LPAC。Windows 已验无控制台 CRT 入口；本轮未开放任意原生代码的正式服务调用。
 
 Web 窗口可在 `web` 同级声明 `provider`，必填 `id`、正整数 `minimum`、`publisher`（签名公钥）。
 此窗口只接受指定发布者的 `web-ui` 服务。`check` 和 `access` 在 `window_providers` 按窗口 ID
@@ -133,6 +143,7 @@ mondrian --extension enable studio.scale --allow-compute
 - `inventory`、`package`、`publisher_pin` 分别表示本机清单读取或校验失败、候选文件读取或验签失败、安装公钥参数不匹配。
 - `candidate_rejected` 表示拟议变更未通过检查，包括依赖冲突、版本或签名身份不连续。
 - `permission_required` 给出首个未经明确批准的必需权限。应向用户展示完整权限清单，不能自动加授权参数重试。
+- `worker_runtime` 表示受限启动、握手、退役或授权时效检查失败。
 - `worker_target` 表示无适用的签名目标，`worker_file` 表示文件不可读、不合规或摘要不匹配。
   `worker_storage` 表示本机制品导入、查询或回收失败。
 - `module_check`、`publication`、`web_runtime` 对应模块检查、清单发布和浏览器自检失败。

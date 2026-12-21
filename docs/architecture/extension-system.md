@@ -210,8 +210,10 @@ period. The optional desktop runtimes and limitations are listed in the
 [author guide](../extensions/README.md#web-镜头面板). API 1 accepts [signed provider declarations](../extensions/README.md#运行时提供者登记)
 and records separate approval for the verified publication. A Web window can pin a
 provider without adding a package-wide dependency. Explicit bindings reserve their
-identities but cannot enter the host renderer. Native provider launch,
-guest JavaScript, a script editor and a general permission broker remain unavailable. The following sections describe the target
+identities but cannot enter the host renderer. The explicit native provider
+startup diagnostic verifies a signed image and retires its confined process.
+Provider window dispatch, guest JavaScript, a script editor and a general
+permission broker remain unavailable. The following sections describe the target
 unless they explicitly identify an existing implementation.
 
 See [Extensions and Permissions](../domain/extensions.md) for terms and
@@ -290,8 +292,11 @@ declared protocol and target. The read-only `verify-worker` check compares a loc
 file with the installed signed target. Explicit import publishes a bounded verified
 copy keyed by digest. Current and retained manifests own its lifetime. The
 inventory writer lock guards imports and reclamation. No source path or approval
-is retained. Launch must independently verify the image it actually uses. The execution wire format
-and guest binding are still open.
+is retained. Launch independently verifies a private image copy. The
+[platform launchers](../../crates/mondrian-extension-runtime/src/native_launch.rs)
+apply confinement before execution. A startup diagnostic checks the MXP1
+service greeting and retires the process. Service request encoding, live guest
+binding and crash recovery are still open.
 
 1. **Resolve.** Discover a provider's identity, publisher, interface versions,
    execution targets and optional editor services from metadata. Bind each
