@@ -32,6 +32,7 @@ pub enum DockDropArea {
 /// workspace origin. No process, command or mounted widget IDs are persisted.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FloatingToolLayout {
+    pub(super) group_id: uuid::Uuid,
     pub(super) tabs: Vec<uuid::Uuid>,
     pub(super) active: uuid::Uuid,
     pub(super) offset: [f32; 2],
@@ -39,16 +40,42 @@ pub struct FloatingToolLayout {
 }
 
 impl FloatingToolLayout {
-    pub(super) fn sanitized(mut self, dock: Option<&AppUiWorkspaceLayout>) -> Option<Self> {
-        let mut seen = std::collections::HashSet::new();
-        self.tabs.retain(|id| {
-            seen.insert(*id)
-                && !dock.is_some_and(|tree| tree.contains_panel(PanelKind::Extension(*id)))
-        });
-        if !self.tabs.contains(&self.active) {
-            self.active = *self.tabs.first()?;
+    pub(super) fn remove_tab(&mut self, id: uuid::Uuid) -> bool {
+        let Some(index) = self.tabs.iter().position(|tab| *tab == id) else {
+            return false;
+        };
+        self.tabs.remove(index);
+        if self.active == id && !self.tabs.is_empty() {
+            self.active = self.tabs[index.min(self.tabs.len() - 1)];
         }
-        Some(self)
+        true
+    }
+
+    /// Preserve one mount per panel and one persistent identity per group.
+    /// Groups are ordered from back to front.
+    pub(super) fn sanitize_groups(
+        layouts: Vec<Self>,
+        dock: Option<&AppUiWorkspaceLayout>,
+    ) -> Vec<Self> {
+        let mut panels = std::collections::HashSet::new();
+        let mut groups = std::collections::HashSet::new();
+        layouts
+            .into_iter()
+            .filter_map(|mut layout| {
+                layout.tabs.retain(|id| {
+                    !dock.is_some_and(|tree| tree.contains_panel(PanelKind::Extension(*id)))
+                        && panels.insert(*id)
+                });
+                if !layout.tabs.contains(&layout.active) {
+                    layout.active = *layout.tabs.first()?;
+                }
+                if layout.group_id.is_nil() || !groups.insert(layout.group_id) {
+                    layout.group_id = uuid::Uuid::new_v4();
+                    groups.insert(layout.group_id);
+                }
+                Some(layout)
+            })
+            .collect()
     }
 }
 

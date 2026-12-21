@@ -404,10 +404,18 @@ impl MenuBar {
         for (menu, message_id) in self.menus.iter_mut().zip(MENU_BAR_LABEL_IDS) {
             menu.set_label(localizer.text(message_id));
             menu.localize_item_labels(|message_id| {
-                if let Some(id) = message_id.strip_prefix("float/")
+                let floating = message_id
+                    .strip_prefix("float/")
+                    .map(|id| (id, "extension-float-tool"))
+                    .or_else(|| {
+                        message_id
+                            .strip_prefix("float-separate/")
+                            .map(|id| (id, "extension-float-separate"))
+                    });
+                if let Some((id, label)) = floating
                     && let Some(title) = super::extensions::menu_label(self.locale, id)
                 {
-                    return format!("{} · {title}", localizer.text("extension-float-tool"));
+                    return format!("{} · {title}", localizer.text(label));
                 }
                 super::extensions::menu_label(self.locale, message_id)
                     .unwrap_or_else(|| localizer.text(message_id))

@@ -1747,6 +1747,7 @@ extension-web-retry = Reload panel
 extension-web-unavailable = Web panel unavailable. Check the runtime or reopen the panel.
 extension-missing = Extension unavailable
 extension-float-tool = Float
+extension-float-separate = Float Separately
 extension-dock-tool = Dock
 extension-close-tool = Close
 extension-close-panel = Close panel

@@ -1121,7 +1121,7 @@ pub struct AppUiAppRoot {
     id: WidgetId,
     title_bar: TitleBar,
     dock: DockSplitter,
-    floating: Option<Box<FloatingTools>>,
+    floating: Vec<FloatingTools>,
     status_bar: StatusBar,
     notification_session_id: Option<AuthoringSessionId>,
     models: AppUiPanelModels,
@@ -1636,7 +1636,7 @@ impl AppUiAppRoot {
             id: WidgetId::new(),
             title_bar,
             dock,
-            floating: None,
+            floating: Vec::new(),
             status_bar: StatusBar {
                 id: WidgetId::new(),
                 bounds: Rect::ZERO,
@@ -1707,7 +1707,7 @@ impl AppUiAppRoot {
 
     /// Whether `panel` is the active visible tab, without allocating a layout snapshot.
     pub fn is_panel_active(&self, panel: PanelKind) -> bool {
-        self.floating.as_ref().is_some_and(|f| f.active() == panel)
+        self.floating.iter().any(|group| group.active() == panel)
             || is_panel_active_in_widget(&self.dock, panel)
     }
 
@@ -1822,8 +1822,12 @@ impl AppUiAppRoot {
             web.clear();
             return Default::default();
         }
-        let mounts = std::iter::once(&mut self.dock as &mut dyn Widget)
-            .chain(self.floating.as_deref_mut().map(|group| group as &mut dyn Widget));
+        let mounts = self
+            .floating
+            .iter_mut()
+            .rev()
+            .map(|group| group as &mut dyn Widget)
+            .chain(std::iter::once(&mut self.dock as &mut dyn Widget));
         web.poll(mounts, density, self.modal.is_none())
     }
 
@@ -2093,7 +2097,7 @@ impl AppUiAppRoot {
             None => None,
         };
         let mounts = std::iter::once(&self.dock as &dyn Widget)
-            .chain(self.floating.as_deref().map(|f| f as &dyn Widget));
+            .chain(self.floating.iter().map(|group| group as &dyn Widget));
         match self.models.extensions.resolve(
             mounts,
             action,
@@ -2342,8 +2346,8 @@ impl AppUiAppRoot {
         let keep_forms =
             same_author_scope && self.models.extensions.same_form_scope(&models.extensions);
         self.models = models;
-        let floating_layout = self.floating_layout();
-        let mut previous_floating = self.floating.take();
+        let floating_layout = self.floating_layouts();
+        let mut previous_floating = std::mem::take(&mut self.floating);
         self.set_floating(floating_layout);
         apply_viewer_zoom_mode(&mut self.models, self.viewer_zoom_mode);
         let mut dock = build_dock_tree_for_workspace(
@@ -2381,11 +2385,12 @@ impl AppUiAppRoot {
         if keep_forms {
             use super::extensions::web::restore_form_values;
             restore_form_values(&mut previous_dock, &mut self.dock);
-            if let (Some(previous), Some(next)) = (
-                previous_floating.as_deref_mut(),
-                self.floating.as_deref_mut(),
-            ) {
-                restore_form_values(previous, next);
+            for next in &mut self.floating {
+                if let Some(previous) =
+                    previous_floating.iter_mut().find(|group| group.group_id() == next.group_id())
+                {
+                    restore_form_values(previous, next);
+                }
             }
         }
     }
@@ -2402,7 +2407,7 @@ impl AppUiAppRoot {
             installed_openfx_bundles: Vec::new(),
             shortcut_overrides: Vec::new(),
             custom_workspace_layout: self.custom_workspace_layout.clone(),
-            floating_tools: self.floating_layout(),
+            floating_tools: self.floating_layouts(),
             waveform_display: WaveformDisplay::BottomAligned,
             viewer_canvas_background: self.models.viewer.canvas_background,
             video_scopes: self.models.scopes.settings,
@@ -2416,7 +2421,7 @@ impl AppUiAppRoot {
 
     pub(super) fn refresh_extension_cursor(&mut self, state: &AppState, layout_changed: bool) {
         let roots = std::iter::once(&mut self.dock as &mut dyn Widget)
-            .chain(self.floating.as_deref_mut().map(|group| group as &mut dyn Widget));
+            .chain(self.floating.iter_mut().map(|group| group as &mut dyn Widget));
         self.models
             .extensions
             .refresh_cursor(roots, state, &self.localizer, layout_changed);
@@ -2771,8 +2776,8 @@ impl AppUiAppRoot {
 
     /// Activate a dock panel or grouped tab in the default app UI layout.
     pub fn activate_panel(&mut self, panel: PanelKind) -> bool {
-        let activated = self.floating.as_mut().is_some_and(|f| f.activate(panel))
-            || activate_panel_in_widget(&mut self.dock, panel);
+        let activated =
+            self.activate_floating(panel) || activate_panel_in_widget(&mut self.dock, panel);
         if activated {
             if self.bounds.width > 0.0 && self.bounds.height > 0.0 {
                 self.layout(self.bounds);
@@ -2800,22 +2805,42 @@ impl AppUiAppRoot {
         self.activate_panel(panel);
     }
 
-    pub(super) fn floating_layout(&self) -> Option<FloatingToolLayout> {
-        self.floating.as_ref().map(|group| group.snapshot())
+    pub(super) fn floating_layouts(&self) -> Vec<FloatingToolLayout> {
+        self.floating.iter().map(FloatingTools::snapshot).collect()
     }
 
     pub(super) fn floating_at(&self, position: Point) -> bool {
-        self.floating.as_ref().is_some_and(|group| group.hit_test(position))
+        self.floating.iter().any(|group| group.hit_test(position))
     }
 
-    fn set_floating(&mut self, layout: Option<FloatingToolLayout>) {
-        self.floating = layout
-            .and_then(|layout| FloatingTools::new(layout, &self.models.extensions, &self.localizer))
-            .map(Box::new);
-        let viewport = self.tool_viewport();
-        if let Some(group) = &mut self.floating {
-            group.layout(viewport);
+    fn mount_floating(&self, layout: FloatingToolLayout) -> Option<FloatingTools> {
+        let mut group = FloatingTools::new(layout, &self.models.extensions, &self.localizer)?;
+        group.layout(self.tool_viewport());
+        Some(group)
+    }
+
+    fn set_floating(&mut self, layouts: Vec<FloatingToolLayout>) {
+        let layouts =
+            FloatingToolLayout::sanitize_groups(layouts, self.custom_workspace_layout.as_ref());
+        self.floating =
+            layouts.into_iter().filter_map(|layout| self.mount_floating(layout)).collect();
+    }
+
+    fn raise_floating(&mut self, index: usize) -> bool {
+        if index + 1 == self.floating.len() {
+            return false;
         }
+        let group = self.floating.remove(index);
+        self.floating.push(group);
+        true
+    }
+
+    fn activate_floating(&mut self, panel: PanelKind) -> bool {
+        let Some(index) = self.floating.iter_mut().position(|group| group.activate(panel)) else {
+            return false;
+        };
+        self.raise_floating(index);
+        true
     }
 
     fn tool_viewport(&self) -> Rect {
@@ -2827,27 +2852,73 @@ impl AppUiAppRoot {
         )
     }
 
+    fn replace_floating(&mut self, index: usize, layout: FloatingToolLayout) {
+        let mut previous = self.floating.remove(index);
+        if let Some(mut next) = self.mount_floating(layout) {
+            super::extensions::web::restore_form_values(&mut previous, &mut next);
+            self.floating.insert(index, next);
+        }
+    }
+
     fn remove_floating(&mut self, panel: PanelKind) -> bool {
         let PanelKind::Extension(id) = panel else {
             return false;
         };
-        let Some(mut layout) = self.floating_layout() else {
+        let Some(index) = self.floating.iter().position(|group| group.contains_panel(panel)) else {
             return false;
         };
-        let Some(index) = layout.tabs.iter().position(|tab| *tab == id) else {
-            return false;
-        };
-        layout.tabs.remove(index);
-        if layout.active == id && !layout.tabs.is_empty() {
-            layout.active = layout.tabs[index.min(layout.tabs.len() - 1)];
-        }
-        self.set_floating(Some(layout));
+        let mut layout = self.floating[index].snapshot();
+        assert!(layout.remove_tab(id));
+        self.replace_floating(index, layout);
         true
     }
 
-    fn float_tool(&mut self, id: uuid::Uuid) -> Result<()> {
+    fn new_floating_layout(&self, id: uuid::Uuid, size: [f32; 2]) -> FloatingToolLayout {
+        let viewport = self.tool_viewport();
+        let offset =
+            self.floating.last().map(FloatingTools::snapshot).map_or([40_f32, 36.], |front| {
+                let space = [
+                    (viewport.width - size[0]).max(0.),
+                    (viewport.height - size[1]).max(0.),
+                ];
+                let mut offset = front.offset;
+                for axis in 0..2 {
+                    offset[axis] += 32.;
+                    if offset[axis] > space[axis] {
+                        offset[axis] = [40_f32, 36.][axis].min(space[axis]);
+                    }
+                }
+                offset
+            });
+        FloatingToolLayout {
+            group_id: uuid::Uuid::new_v4(),
+            tabs: vec![id],
+            active: id,
+            offset,
+            size,
+        }
+    }
+
+    fn float_tool(&mut self, id: uuid::Uuid, separate: bool) -> Result<()> {
         let panel = PanelKind::Extension(id);
-        if self.floating.as_mut().is_some_and(|group| group.activate(panel)) {
+        if let Some(index) = self.floating.iter().position(|group| group.contains_panel(panel)) {
+            let mut previous_layout = self.floating[index].snapshot();
+            if !separate || previous_layout.tabs.len() == 1 {
+                self.activate_floating(panel);
+                return Ok(());
+            }
+            // Remount only the two affected groups. Preserve matching committed
+            // drafts, but never move focus, IME state, or old command identities.
+            let separated = self.new_floating_layout(id, previous_layout.size);
+            assert!(previous_layout.remove_tab(id));
+            let mut previous = self.floating.remove(index);
+            let mut remaining =
+                self.mount_floating(previous_layout).expect("remaining floating tabs");
+            let mut next = self.mount_floating(separated).expect("one separated tab");
+            super::extensions::web::restore_form_values(&mut previous, &mut remaining);
+            super::extensions::web::restore_form_values(&mut previous, &mut next);
+            self.floating.insert(index, remaining);
+            self.floating.push(next);
             return Ok(());
         }
         // Even when a preset is showing, a saved Custom tree may own the tab.
@@ -2877,15 +2948,16 @@ impl AppUiAppRoot {
                 self.custom_workspace_layout = Some(next);
             }
         }
-        let mut layout = self.floating_layout().unwrap_or(FloatingToolLayout {
-            tabs: Vec::new(),
-            active: id,
-            offset: [40., 36.],
-            size: [420., 360.],
-        });
-        layout.tabs.push(id);
-        layout.active = id;
-        self.set_floating(Some(layout));
+        if !separate && let Some(index) = self.floating.len().checked_sub(1) {
+            let mut layout = self.floating[index].snapshot();
+            layout.tabs.push(id);
+            layout.active = id;
+            self.replace_floating(index, layout);
+        } else {
+            let layout = self.new_floating_layout(id, [420., 360.]);
+            let group = self.mount_floating(layout).expect("one floating tab");
+            self.floating.push(group);
+        }
         Ok(())
     }
 
@@ -2941,9 +3013,7 @@ impl AppUiAppRoot {
         let Some(layout) = self.workspace_layout() else {
             return false;
         };
-        let next = if self.floating_layout().is_some_and(
-            |group| matches!(panel, PanelKind::Extension(id) if group.tabs.contains(&id)),
-        ) {
+        let next = if self.floating.iter().any(|group| group.contains_panel(panel)) {
             layout.insert_panel_at_tab_index(panel, target, insert_index)
         } else {
             layout.relocate_panel_to_tab_index(panel, target, insert_index)
@@ -3040,22 +3110,20 @@ impl AppUiAppRoot {
             Action::Custom { namespace, name, payload }
                 if namespace == APP_SHELL_NAMESPACE && name == floating_tools::FLOAT =>
             {
-                self.float_tool(
-                    serde_json::from_value(payload)
-                        .map_err(|e| app_shell_action_error(&name, e))?,
-                )?;
+                let request: floating_tools::FloatToolRequest = serde_json::from_value(payload)
+                    .map_err(|e| app_shell_action_error(&name, e))?;
+                self.float_tool(request.panel, request.separate)?;
                 Ok(None)
             }
             Action::Custom { namespace, name, payload }
                 if namespace == APP_SHELL_NAMESPACE
                     && matches!(name.as_str(), floating_tools::DOCK | floating_tools::CLOSE) =>
             {
-                if let Some(group) = &self.floating
-                    && group.id().0
-                        == serde_json::from_value::<uuid::Uuid>(payload)
-                            .map_err(|e| app_shell_action_error(&name, e))?
+                let id: uuid::Uuid = serde_json::from_value(payload)
+                    .map_err(|e| app_shell_action_error(&name, e))?;
+                if let Some(panel) =
+                    self.floating.iter().find(|group| group.id().0 == id).map(FloatingTools::active)
                 {
-                    let panel = group.active();
                     if name == floating_tools::DOCK {
                         self.dock_tool(panel);
                     } else {
@@ -4198,7 +4266,7 @@ impl Widget for AppUiAppRoot {
         ));
         let viewport = self.tool_viewport();
         self.dock.layout(viewport);
-        if let Some(group) = &mut self.floating {
+        for group in &mut self.floating {
             group.layout(viewport);
         }
         self.status_bar.layout(Rect::new(
@@ -4210,6 +4278,17 @@ impl Widget for AppUiAppRoot {
         if let Some(modal) = &mut self.modal {
             modal.layout(bounds);
         }
+    }
+
+    fn before_child_event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
+        if self.modal.is_none()
+            && let UiEvent::MouseDown { position, button: MouseButton::Left, .. } = event
+            && let Some(index) = self.floating.iter().rposition(|group| group.hit_test(*position))
+            && self.raise_floating(index)
+        {
+            ctx.request_repaint();
+        }
+        EventResult::Ignored
     }
 
     fn event(&mut self, event: &UiEvent, ctx: &mut EventContext) -> EventResult {
@@ -4230,7 +4309,7 @@ impl Widget for AppUiAppRoot {
 
     fn paint(&self, ctx: &mut PaintContext) {
         self.dock.paint(ctx);
-        if let Some(group) = &self.floating {
+        for group in &self.floating {
             group.paint(ctx);
         }
         self.status_bar.paint(ctx);
@@ -4245,7 +4324,7 @@ impl Widget for AppUiAppRoot {
     }
 
     fn child_count(&self) -> usize {
-        3 + usize::from(self.floating.is_some()) + usize::from(self.modal.is_some())
+        3 + self.floating.len() + usize::from(self.modal.is_some())
     }
 
     fn child(&self, index: usize) -> Option<&dyn Widget> {
@@ -4253,10 +4332,10 @@ impl Widget for AppUiAppRoot {
             0 => Some(&self.dock),
             1 => Some(&self.status_bar),
             2 => Some(&self.title_bar),
-            3 if self.floating.is_some() => {
-                self.floating.as_deref().map(|group| group as &dyn Widget)
+            index if index < 3 + self.floating.len() => {
+                self.floating.get(index - 3).map(|group| group as &dyn Widget)
             }
-            index if index == 3 + usize::from(self.floating.is_some()) => {
+            index if index == 3 + self.floating.len() => {
                 self.modal.as_ref().map(|modal| modal as &dyn Widget)
             }
             _ => None,
@@ -4268,10 +4347,10 @@ impl Widget for AppUiAppRoot {
             0 => Some(&mut self.dock),
             1 => Some(&mut self.status_bar),
             2 => Some(&mut self.title_bar),
-            3 if self.floating.is_some() => {
-                self.floating.as_deref_mut().map(|group| group as &mut dyn Widget)
+            index if index < 3 + self.floating.len() => {
+                self.floating.get_mut(index - 3).map(|group| group as &mut dyn Widget)
             }
-            index if index == 3 + usize::from(self.floating.is_some()) => {
+            index if index == 3 + self.floating.len() => {
                 self.modal.as_mut().map(|modal| modal as &mut dyn Widget)
             }
             _ => None,

@@ -2542,7 +2542,7 @@ impl AppUiHost {
             return;
         }
         if self.root.sync_custom_workspace_layout_from_dock()
-            || self.preferences.floating_tools != self.root.floating_layout()
+            || self.preferences.floating_tools != self.root.floating_layouts()
         {
             self.persist_workspace_preferences_from_root();
         }
@@ -2551,7 +2551,7 @@ impl AppUiHost {
     fn persist_root_workspace_change(&mut self, previous: WorkspacePreset) {
         let current = self.root.workspace_preset();
         if current != previous
-            || self.preferences.floating_tools != self.root.floating_layout()
+            || self.preferences.floating_tools != self.root.floating_layouts()
             || self.preferences.custom_workspace_layout
                 != self.root.custom_workspace_layout().cloned()
         {
@@ -2562,7 +2562,7 @@ impl AppUiHost {
     fn persist_workspace_preferences_from_root(&mut self) {
         let preset = self.root.workspace_preset();
         let custom_workspace_layout = self.root.custom_workspace_layout().cloned();
-        let floating_tools = self.root.floating_layout();
+        let floating_tools = self.root.floating_layouts();
         if self.preferences.workspace_preset == preset
             && self.preferences.floating_tools == floating_tools
             && self.preferences.custom_workspace_layout == custom_workspace_layout

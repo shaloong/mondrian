@@ -1679,6 +1679,7 @@ extension-web-retry = 重新加载面板
 extension-web-unavailable = Web 面板不可用，请检查运行时或重新打开面板
 extension-missing = 扩展不可用
 extension-float-tool = 浮动
+extension-float-separate = 独立浮动
 extension-dock-tool = 停靠
 extension-close-tool = 关闭
 extension-close-panel = 关闭面板

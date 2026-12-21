@@ -347,6 +347,7 @@ pub(super) fn append(items: &mut Vec<MenuItem>, slot: Slot, state: &AppState, lo
     let Some(snapshot) = current() else { return };
     let menu_selection = (slot == Slot::TimelineClip).then(|| selection_stamp(state));
     let mut float_label = None;
+    let mut separate_label = None;
     for owner in snapshot.inventory.packages.iter().filter(|i| i.enabled) {
         let p = &owner.package;
         let mut rows = Vec::new();
@@ -382,18 +383,34 @@ pub(super) fn append(items: &mut Vec<MenuItem>, slot: Slot, state: &AppState, lo
             .filter(|w| snapshot.window_available(p, w) && w.dock && w.menus.contains(&slot))
         {
             let key = format!("{}#{}", p.id, w.id);
-            let message = format!("float/{LABEL_PREFIX}{key}");
             let prefix = float_label.get_or_insert_with(|| {
                 Localizer::new(locale).expect("valid UI catalogs").text("extension-float-tool")
             });
-            let title = format!("{} · {}", prefix, snapshot.label(locale, &key, &w.title));
-            rows.push(
-                MenuItem::new(
-                    title,
-                    snapshot.named_action("float", state, key, None, menu_selection.as_deref()),
-                )
-                .with_message_id(message),
-            );
+            let separate = separate_label.get_or_insert_with(|| {
+                Localizer::new(locale)
+                    .expect("valid UI catalogs")
+                    .text("extension-float-separate")
+            });
+            let panel_title = snapshot.label(locale, &key, &w.title);
+            for (request, label) in [
+                ("float", prefix.as_str()),
+                ("float-separate", separate.as_str()),
+            ] {
+                let message = format!("{request}/{LABEL_PREFIX}{key}");
+                rows.push(
+                    MenuItem::new(
+                        format!("{label} · {panel_title}"),
+                        snapshot.named_action(
+                            request,
+                            state,
+                            key.clone(),
+                            None,
+                            menu_selection.as_deref(),
+                        ),
+                    )
+                    .with_message_id(message),
+                );
+            }
         }
         if !rows.is_empty() {
             items.push(MenuItem::submenu(p.id.clone(), rows));
@@ -498,14 +515,14 @@ fn resolve_with_input(
         return Ok(Some(Request::Reload));
     }
     ensure!(
-        name == "invoke" || name == "float",
+        matches!(name.as_str(), "invoke" | "float" | "float-separate"),
         "unknown extension request"
     );
     let call: Invocation = serde_json::from_value(payload.clone())?;
     let snapshot = call.check(state, dialog)?;
     let (owner, id) = call.key.split_once('#').context("invalid contribution")?;
     let p = &snapshot.active_package(owner).ok_or(AccessError::Inactive)?.package;
-    if name == "float" {
+    if matches!(name.as_str(), "float" | "float-separate") {
         ensure!(
             dialog.is_none()
                 && p.windows
@@ -514,7 +531,10 @@ fn resolve_with_input(
             "not a dockable window"
         );
         return Ok(Some(Request::Run(RunActions::plain(vec![
-            super::floating_tools::float_action(dock::panel_id(owner, id)),
+            super::floating_tools::float_action(
+                dock::panel_id(owner, id),
+                name == "float-separate",
+            ),
         ]))));
     }
     if let Some(plan) = snapshot.plans.resolve(&call.key)? {

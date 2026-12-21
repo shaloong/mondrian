@@ -15,11 +15,18 @@ pub(super) const FLOAT: &str = "float_extension_tool";
 pub(super) const DOCK: &str = "dock_active_tool";
 pub(super) const CLOSE: &str = "close_active_tool";
 
-pub(super) fn float_action(id: Uuid) -> Action {
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FloatToolRequest {
+    pub panel: Uuid,
+    pub separate: bool,
+}
+
+pub(super) fn float_action(panel: Uuid, separate: bool) -> Action {
     Action::Custom {
         namespace: APP_SHELL_NAMESPACE.into(),
         name: FLOAT.into(),
-        payload: id.to_string().into(),
+        payload: serde_json::json!(FloatToolRequest { panel, separate }),
     }
 }
 
@@ -34,6 +41,7 @@ struct Drag {
 
 pub(super) struct FloatingTools {
     id: WidgetId,
+    group_id: Uuid,
     panel: DockPanel,
     dock: Button,
     close: Button,
@@ -78,6 +86,7 @@ impl FloatingTools {
         };
         Some(Self {
             id,
+            group_id: layout.group_id,
             panel,
             dock: control("extension-dock-tool", DOCK),
             close: control("extension-close-tool", CLOSE),
@@ -102,7 +111,21 @@ impl FloatingTools {
                 _ => None,
             })
             .collect();
-        FloatingToolLayout { tabs, active, offset: self.offset, size: self.size }
+        FloatingToolLayout {
+            group_id: self.group_id,
+            tabs,
+            active,
+            offset: self.offset,
+            size: self.size,
+        }
+    }
+
+    pub(super) fn group_id(&self) -> Uuid {
+        self.group_id
+    }
+
+    pub(super) fn contains_panel(&self, panel: PanelKind) -> bool {
+        self.panel.tab_kinds().contains(&panel)
     }
 
     pub(super) fn active(&self) -> PanelKind {

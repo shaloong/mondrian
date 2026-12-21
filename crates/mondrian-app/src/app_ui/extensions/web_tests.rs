@@ -1608,6 +1608,10 @@ fn browser_to_dock_restores_only_window_identity_across_processes() {
 }
 
 fn float_menu_action(host: &AppUiHost, key: &str) -> Action {
+    floating_menu_action(host, key, "float")
+}
+
+fn floating_menu_action(host: &AppUiHost, key: &str, request: &str) -> Action {
     let mut menus = Vec::new();
     append(
         &mut menus,
@@ -1626,7 +1630,7 @@ fn float_menu_action(host: &AppUiHost, key: &str) -> Action {
                 .filter_map(MenuItem::action)
                 .find(|a| {
                     matches!(a,
-            Action::Custom {name, payload, ..} if name == "float" && payload["key"] == key)
+            Action::Custom {name, payload, ..} if name == request && payload["key"] == key)
                 })
                 .cloned()
         })
@@ -1696,7 +1700,7 @@ fn floating_tools_use_one_workspace_mount_and_persist_only_geometry_and_ids() {
     run(&mut host, Action::SwitchWorkspace(WorkspacePreset::Custom));
     assert!(host.root().is_panel_active(panel));
     assert!(!host.root().workspace_layout().unwrap().contains_panel(panel));
-    let layout = host.root().floating_layout().unwrap();
+    let layout = host.root().floating_layouts()[0].clone();
     let start = Point::new(
         layout.offset[0] + 12.,
         crate::app_ui::title_bar::TITLE_BAR_HEIGHT + layout.offset[1] + 10.,
@@ -1707,7 +1711,7 @@ fn floating_tools_use_one_workspace_mount_and_persist_only_geometry_and_ids() {
         start,
         Point::new(start.x + 55., start.y + 22.),
     );
-    let moved = host.root().floating_layout().unwrap();
+    let moved = host.root().floating_layouts()[0].clone();
     assert_eq!(
         moved.offset,
         [layout.offset[0] + 55., layout.offset[1] + 22.]
@@ -1722,13 +1726,13 @@ fn floating_tools_use_one_workspace_mount_and_persist_only_geometry_and_ids() {
         corner,
         Point::new(corner.x + 60., corner.y + 80.),
     );
-    let resized = load_app_ui_preferences_from(&prefs).floating_tools.unwrap();
+    let resized = load_app_ui_preferences_from(&prefs).floating_tools[0].clone();
     assert_eq!(resized.size, [layout.size[0] + 60., layout.size[1] + 80.]);
     run(&mut host, second);
     run(&mut host, open.clone());
     run(&mut host, Action::FocusPanel(other));
     let saved = load_app_ui_preferences_from(&prefs);
-    let group = saved.floating_tools.as_ref().unwrap();
+    let group = &saved.floating_tools[0];
     assert_eq!(group.tabs, vec![id, other_id]);
     assert_eq!(group.active, other_id);
     drop(host);
@@ -1738,17 +1742,100 @@ fn floating_tools_use_one_workspace_mount_and_persist_only_geometry_and_ids() {
     assert!(restored.root().floating_at(Point::new(50., 80.)));
     restored.root_mut().layout(bounds);
     assert!(restored.root().is_panel_active(other));
-    assert_eq!(
-        restored.root().floating_layout().unwrap().size,
-        resized.size
-    );
+    assert_eq!(restored.root().floating_layouts()[0].size, resized.size);
     run(&mut restored, Action::TogglePanel(other));
-    assert_eq!(restored.root().floating_layout().unwrap(), resized);
+    assert_eq!(restored.root().floating_layouts(), vec![resized]);
     assert!(restored.root_mut().relocate_panel_to_tab_index(panel, PanelKind::Timeline, 0));
-    assert!(restored.root().floating_layout().is_none());
+    assert!(restored.root().floating_layouts().is_empty());
     assert!(restored.root().workspace_layout().unwrap().is_panel_active(panel));
     activate(snapshot(&path));
     assert!(resolve(&open, &restored.app_state(), AppUiLocale::EnUs, None).is_err());
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+fn independent_floating_groups_keep_single_mounts_geometry_and_front_order() {
+    use crate::app_ui::preferences_store::load_app_ui_preferences_from;
+    let _guard = theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let prefs = dir.path().join("prefs");
+    install(&path, SOURCE_WEB, FLAGS).unwrap();
+    install(
+        &path,
+        include_str!("../../../../../docs/extensions/examples/shot-panel.json"),
+        &["--allow-edit"],
+    )
+    .unwrap();
+    activate(snapshot(&path));
+    let id = super::super::dock::panel_id("studio.web-shots", "shots");
+    let panel = PanelKind::Extension(id);
+    let other_id = super::super::dock::panel_id("studio.shots", "shots");
+    let other = PanelKind::Extension(other_id);
+    let bounds = Rect::new(0., 0., 1200., 800.);
+    let (state, _) = two_clips();
+    let mut host =
+        AppUiHost::new_with_preferences_path(state, AppUiPreferences::default(), prefs.clone());
+    let run = |host: &mut AppUiHost, action| {
+        let pending = PendingUiActions::default();
+        pending.push(action);
+        host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    };
+    let first = float_menu_action(&host, "studio.web-shots#shots");
+    let second = float_menu_action(&host, "studio.shots#shots");
+    run(&mut host, first);
+    run(&mut host, second);
+    let original = host.root().floating_layouts();
+    assert_eq!(original.len(), 1);
+    assert_eq!(original[0].tabs, [id, other_id]);
+    let separate = floating_menu_action(&host, "studio.shots#shots", "float-separate");
+    run(&mut host, separate.clone());
+    let groups = host.root().floating_layouts();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].group_id, original[0].group_id);
+    assert_ne!(groups[0].group_id, groups[1].group_id);
+    assert_eq!(groups[0].tabs, [id]);
+    assert_eq!(groups[1].tabs, [other_id]);
+    assert!(host.root().is_panel_active(panel) && host.root().is_panel_active(other));
+    assert!(!host.root().workspace_layout().unwrap().contains_panel(panel));
+    assert!(!host.root().workspace_layout().unwrap().contains_panel(other));
+    // Repeated separate on the single front panel must be idempotent.
+    run(&mut host, separate);
+    assert_eq!(host.root().floating_layouts(), groups);
+    let start = Point::new(
+        groups[0].offset[0] + 12.,
+        crate::app_ui::title_bar::TITLE_BAR_HEIGHT + groups[0].offset[1] + 10.,
+    );
+    drag(
+        &mut host,
+        bounds,
+        start,
+        Point::new(start.x + 44., start.y + 20.),
+    );
+    let moved = host.root().floating_layouts();
+    assert_eq!(moved[0], groups[1]);
+    assert_eq!(moved[1].group_id, groups[0].group_id);
+    assert_eq!(
+        moved[1].offset,
+        [groups[0].offset[0] + 44., groups[0].offset[1] + 20.]
+    );
+    assert_eq!(moved[1].size, groups[0].size);
+    assert_eq!(load_app_ui_preferences_from(&prefs).floating_tools, moved);
+    drop(host);
+
+    let (state, _) = two_clips();
+    let saved = load_app_ui_preferences_from(&prefs);
+    let mut restored = AppUiHost::new_with_preferences_path(state, saved, prefs);
+    restored.root_mut().layout(bounds);
+    assert_eq!(restored.root().floating_layouts(), moved);
+    run(&mut restored, Action::FocusPanel(other));
+    assert_eq!(restored.root().floating_layouts()[1], groups[1]);
+    run(&mut restored, Action::TogglePanel(other));
+    assert_eq!(restored.root().floating_layouts(), vec![moved[1].clone()]);
+    assert!(restored.root().is_panel_active(panel));
+    assert!(restored.root_mut().relocate_panel_to_tab_index(panel, PanelKind::Timeline, 0));
+    assert!(restored.root().floating_layouts().is_empty());
+    assert!(restored.root().workspace_layout().unwrap().is_panel_active(panel));
     ACTIVE.with(|slot| slot.take());
 }
 
@@ -1849,7 +1936,7 @@ fn browser_to_dock_floating_remount_rejects_old_controls_and_routes_new_input() 
         EventResult::Handled
     );
     host.drain_pending_actions(&pending, bounds, &platform);
-    assert!(host.root().floating_layout().is_none());
+    assert!(host.root().floating_layouts().is_empty());
     assert!(host.root().workspace_layout().unwrap().is_panel_active(panel));
     assert!(wait(&mut host, &mut panels, 1.).is_empty());
     assert_eq!(panels.frames().count(), 1);
@@ -1862,6 +1949,132 @@ fn browser_to_dock_floating_remount_rejects_old_controls_and_routes_new_input() 
     assert!(!refresh.pending && refresh.actions.is_empty());
     assert_eq!(panels.frames().next().unwrap().serial, serial);
     let fresh = activate_first(&mut host, panel).pop().unwrap();
+    run(&mut host, fresh);
+    assert!(host.root().extension_preview_action().is_some());
+    assert!(panels.shutdown());
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+#[ignore = "requires the Web panel runtime and a graphical session"]
+fn browser_to_dock_independent_floating_groups_keep_distinct_sessions_and_input() {
+    let _guard = theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let mut package: Value = serde_json::from_str(SOURCE_WEB).unwrap();
+    let mut secondary = package["windows"][0].clone();
+    secondary["id"] = json!("independent");
+    secondary["title"] = json!("Independent shots");
+    package["windows"].as_array_mut().unwrap().push(secondary);
+    install(&path, &package.to_string(), FLAGS).unwrap();
+    activate(snapshot(&path));
+    let (state, _) = two_clips();
+    let prefs = AppUiPreferences {
+        locale_preference: AppUiLocalePreference::EnUs,
+        ..Default::default()
+    };
+    let mut host = AppUiHost::new_with_preferences_path(state, prefs, dir.path().join("prefs"));
+    let primary = PanelKind::Extension(super::super::dock::panel_id("studio.web-shots", "shots"));
+    let secondary = PanelKind::Extension(super::super::dock::panel_id(
+        "studio.web-shots",
+        "independent",
+    ));
+    let bounds = Rect::new(0., 0., 1280., 720.);
+    let run = |host: &mut AppUiHost, action| {
+        let pending = PendingUiActions::default();
+        pending.push(action);
+        host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    };
+    let open = float_menu_action(&host, "studio.web-shots#shots");
+    run(&mut host, open);
+    let separate = floating_menu_action(&host, "studio.web-shots#independent", "float-separate");
+    run(&mut host, separate);
+    let mut panels = Panels::new(4096);
+    assert!(wait(&mut host, &mut panels, 1.).is_empty());
+    assert_eq!(panels.frames().count(), 2);
+    let serials = |panels: &Panels| {
+        panels
+            .frames()
+            .map(|frame| (frame.key.clone(), frame.serial))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = serials(&panels);
+    let top = host.root().floating_layouts()[1].clone();
+    let start = Point::new(
+        top.offset[0] + 12.,
+        crate::app_ui::title_bar::TITLE_BAR_HEIGHT + top.offset[1] + 10.,
+    );
+    drag(
+        &mut host,
+        bounds,
+        start,
+        Point::new(start.x + 600., start.y),
+    );
+    assert!(wait(&mut host, &mut panels, 1.).is_empty());
+    // Repositioning a group changes no document, size, or browser identity.
+    assert_eq!(serials(&panels), before);
+
+    let click = |host: &mut AppUiHost, panels: &mut Panels, panel| {
+        let point = mounted(host.root(), panel)
+            .unwrap()
+            .child(0)
+            .unwrap()
+            .accessibility_bounds()
+            .unwrap()
+            .center();
+        let mut router = EventRouter::new(host.active_root().id());
+        for event in [
+            UiEvent::MouseDown {
+                position: point,
+                button: MouseButton::Left,
+                modifiers: Modifiers::none(),
+            },
+            UiEvent::MouseUp {
+                position: point,
+                button: MouseButton::Left,
+                modifiers: Modifiers::none(),
+            },
+        ] {
+            assert_eq!(
+                router.route(
+                    event,
+                    &mut WidgetTreeView::new(host.active_root_mut()),
+                    &|_| panic!("browser generated an eager app action")
+                ),
+                EventResult::Handled
+            );
+        }
+        let mut actions = wait(host, panels, 1.);
+        assert_eq!(actions.len(), 1);
+        actions.pop().unwrap()
+    };
+    let first = click(&mut host, &mut panels, primary);
+    let second = click(&mut host, &mut panels, secondary);
+    let loc = Localizer::new(AppUiLocale::EnUs).unwrap();
+    let mut views = DockViews::project(&host.app_state(), &loc);
+    for action in [&first, &second] {
+        assert!(matches!(
+            views
+                .resolve(
+                    [host.root() as &dyn Widget],
+                    action,
+                    &host.app_state(),
+                    loc.locale(),
+                    None
+                )
+                .unwrap(),
+            Some(Request::Preview(_))
+        ));
+    }
+    let old_primary = first;
+    run(&mut host, Action::TogglePanel(primary));
+    assert!(wait(&mut host, &mut panels, 1.).is_empty());
+    assert_eq!(panels.frames().count(), 1);
+    assert!(mounted(host.root(), primary).is_none());
+    assert!(mounted(host.root(), secondary).is_some());
+    run(&mut host, old_primary);
+    assert!(host.root().extension_preview_action().is_none());
+    let fresh = click(&mut host, &mut panels, secondary);
     run(&mut host, fresh);
     assert!(host.root().extension_preview_action().is_some());
     assert!(panels.shutdown());
