@@ -99,6 +99,16 @@ fn range_rejects_unbound_or_modified_proposals() {
 #[test]
 #[ignore = "requires a deployed Web panel engine and desktop session"]
 fn browser_to_dock_range_drag_keyboard_preview_and_undo() {
+    exercise_range(0);
+}
+
+#[test]
+#[ignore = "two minutes of sustained pointer input on a deployed Web panel"]
+fn web_range_sustained_drag_preview_and_undo() {
+    exercise_range(4);
+}
+
+fn exercise_range(windows: usize) {
     let _guard = theme_test_guard();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store");
@@ -163,15 +173,14 @@ fn browser_to_dock_range_drag_keyboard_preview_and_undo() {
     let start = bounds.center();
     let end = Point::new(bounds.x + 1., start.y);
     let route = |router: &mut EventRouter, host: &mut AppUiHost, event: UiEvent| {
-        let label = format!("{event:?}");
         assert_eq!(
             router.route(
-                event,
+                event.clone(),
                 &mut WidgetTreeView::new(host.active_root_mut()),
                 &|_| panic!("unexpected editor command")
             ),
             EventResult::Handled,
-            "{label}"
+            "{event:?}"
         );
     };
     route(
@@ -182,6 +191,58 @@ fn browser_to_dock_range_drag_keyboard_preview_and_undo() {
     assert!(host.has_transient_interaction());
     assert!(check(&host).is_err());
     assert!(host.root_mut().poll_web_panels(&mut panels, density).pending);
+    // Never wait for a browser reply between moves. Count accepted frames
+    // independently of pointer samples, without counting the same frame twice.
+    for window in 0..windows {
+        let period = Duration::from_millis(8);
+        let mut costs = Vec::new();
+        let mut frames = 0;
+        let mut bytes = 0u64;
+        let first = panels.frames().next().unwrap();
+        let mut last = first.serial;
+        let size = first.size;
+        let reference = first.pixels.clone();
+        let mut changed = false;
+        let since = Instant::now();
+        while since.elapsed() < Duration::from_secs(30) {
+            let sample = Instant::now();
+            let phase = since.elapsed().as_secs_f32() % 2.;
+            let x = bounds.x + bounds.width * (0.05 + 0.9 * (phase - 1.).abs());
+            let position = Point::new(x, start.y);
+            route(
+                &mut router,
+                &mut host,
+                UiEvent::MouseMove { position, modifiers },
+            );
+            let poll = host.root_mut().poll_web_panels(&mut panels, density);
+            costs.push(sample.elapsed());
+            assert!(poll.actions.is_empty());
+            let mut current = panels.frames();
+            let frame = current.next().expect("lost range frame during drag");
+            assert!(current.next().is_none());
+            assert_eq!(frame.size, size);
+            if last != frame.serial {
+                last = frame.serial;
+                frames += 1;
+                bytes += frame.pixels.len() as u64;
+                if !changed {
+                    changed = frame.pixels != reference;
+                }
+                assert_eq!(
+                    mounted(host.root(), panel).unwrap().child(0).unwrap().id(),
+                    slider
+                );
+            }
+            std::thread::sleep(period.saturating_sub(sample.elapsed()));
+        }
+        let elapsed = since.elapsed();
+        assert!(frames > 0 && changed);
+        assert!(host.has_transient_interaction());
+        assert!(check(&host).is_err());
+        assert_eq!(read(&host), before);
+        costs.sort_unstable();
+        eprintln!("range window {window} {size:?} {elapsed:?} moves={} frames={frames} bytes={bytes} route+poll p50={:?} p95={:?}",costs.len(),costs[costs.len()/2],costs[costs.len()*95/100]);
+    }
     route(
         &mut router,
         &mut host,
