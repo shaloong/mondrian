@@ -139,6 +139,22 @@ impl Pending<Artifact> {
 
 impl Pending<u64> {
     #[cfg(windows)]
+    pub fn download_official_web(
+        path: PathBuf,
+        version: String,
+        progress: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Result<Self> {
+        Self::start(&FILES, move |stop| {
+            super::official_web_windows::download_and_install(
+                &path,
+                Some(&version),
+                stop,
+                &progress,
+            )
+        })
+    }
+
+    #[cfg(windows)]
     pub fn stage_official_web(path: PathBuf, version: String, archive: PathBuf) -> Result<Self> {
         Self::start(&FILES, move |stop| {
             super::official_web_windows::install(&path, Some(&version), &archive, stop)

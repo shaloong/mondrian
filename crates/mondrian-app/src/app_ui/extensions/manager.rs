@@ -16,8 +16,13 @@ use anyhow::{ensure, Context, Result};
 mod access;
 use access::Temporary;
 use mondrian_platform::{FileDialogOutcome, FileFilter, PlatformService};
+use mondrian_ui_core::{tree::WidgetTreeView, types::WidgetId, Widget, WidgetTree};
 use mondrian_ui_widgets::{Button, FlexChild, FlexContainer, Label, TextInput};
 use serde::{Deserialize, Serialize};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use std::{
     path::{Path, PathBuf},
     rc::Rc,
@@ -39,6 +44,7 @@ enum Intent {
     ClipActions(String),
     OfficialWeb(bool),
     OfficialWebInstall(String),
+    OfficialWebDownload(String),
     OfficialWebSelect(String),
     OfficialWebRollback,
     OfficialWebRemove(String),
@@ -79,10 +85,32 @@ enum Page {
     Browse,
     Permissions(String),
     Reading(Pending<Artifact>),
-    StagingArtifact(Pending<u64>, &'static str),
+    StagingArtifact(Pending<u64>, &'static str, Option<DownloadProgress>),
     Checking(Review, Pending<()>),
     Review(Review),
     Recovery(storage::Recovery),
+}
+
+struct DownloadProgress {
+    loaded: Arc<AtomicU64>,
+    total: u64,
+    shown: u64,
+    label: Option<WidgetId>,
+}
+
+impl DownloadProgress {
+    fn percent(&self) -> u64 {
+        self.loaded.load(Ordering::Relaxed).min(self.total) * 100 / self.total
+    }
+
+    fn text(&self) -> String {
+        format!(
+            "{}% · {:.1} / {:.1} MiB",
+            self.shown,
+            self.loaded.load(Ordering::Relaxed).min(self.total) as f64 / (1024. * 1024.),
+            self.total as f64 / (1024. * 1024.)
+        )
+    }
 }
 
 impl Page {
@@ -242,6 +270,7 @@ impl Manager {
                 path,
             )?,
             "extension-worker-importing",
+            None,
         );
         Ok(())
     }
@@ -251,6 +280,25 @@ impl Manager {
         self.page = Page::StagingArtifact(
             Pending::stage_official_web(self.path.clone(), version, archive)?,
             "extension-web-installing",
+            None,
+        );
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn download_official_web(&mut self, version: String) -> Result<()> {
+        let release = super::official_web_windows::release(Some(&version))
+            .context("unknown official Web release")?;
+        let loaded = Arc::new(AtomicU64::new(0));
+        self.page = Page::StagingArtifact(
+            Pending::download_official_web(self.path.clone(), version, loaded.clone())?,
+            "extension-web-downloading",
+            Some(DownloadProgress {
+                loaded,
+                total: release.archive_bytes,
+                shown: 0,
+                label: None,
+            }),
         );
         Ok(())
     }
@@ -280,8 +328,25 @@ impl Manager {
                 self.page = Page::Browse;
                 result.and_then(|package| self.review(Change::Install(package)))
             }
-            Page::StagingArtifact(stage, _) => {
+            Page::StagingArtifact(stage, _, progress) => {
                 let Some(result) = stage.poll() else {
+                    let Some(progress) = progress else {
+                        return false;
+                    };
+                    let percent = progress.percent();
+                    if percent == progress.shown {
+                        return false;
+                    }
+                    progress.shown = percent;
+                    if let Some(id) = progress.label
+                        && let Some(label) = WidgetTreeView::new(&mut self.view)
+                            .get_mut(id)
+                            .and_then(Widget::as_any_mut)
+                            .and_then(|w| w.downcast_mut::<Label>())
+                    {
+                        label.set_text(progress.text());
+                        return true;
+                    }
                     return false;
                 };
                 self.page = Page::Browse;
@@ -358,6 +423,7 @@ impl Manager {
                             self.inventory.source,
                         )?,
                         "extension-web-removing",
+                        None,
                     );
                 }
             }
@@ -416,6 +482,10 @@ impl Manager {
             (Page::Browse, Intent::ClipActions(id)) => self.review(Change::ClipActions(id))?,
             (Page::Browse, Intent::OfficialWeb(enabled)) => {
                 self.review(Change::OfficialWeb(enabled))?
+            }
+            #[cfg(windows)]
+            (Page::Browse, Intent::OfficialWebDownload(version)) => {
+                self.download_official_web(version)?
             }
             #[cfg(windows)]
             (Page::Browse, Intent::OfficialWebInstall(version)) => {
@@ -663,12 +733,18 @@ impl Manager {
         let footer;
         if self.busy() {
             items.push(label(text(
-                if let Page::StagingArtifact(_, label) = &self.page {
+                if let Page::StagingArtifact(_, label, _) = &self.page {
                     label
                 } else {
                     "extension-checking-package"
                 },
             )));
+            if let Page::StagingArtifact(_, _, Some(progress)) = &mut self.page {
+                progress.shown = progress.percent();
+                let label = Label::new(progress.text()).wrapped();
+                progress.label = Some(label.id());
+                items.push(FlexChild::fixed(Box::new(label)));
+            }
             footer = button("pending-close-cancel", Intent::Cancel);
         } else if let Page::Recovery(recovery) = &self.page {
             items.push(label(text("extension-recovery")));
@@ -819,24 +895,25 @@ impl Manager {
                     );
                     for offer in &deployment.releases {
                         let current = deployment.selected.as_deref() == Some(offer.version);
-                        let status = if current {
+                        let status = if current && offer.installed {
                             "extension-web-current-version"
                         } else if offer.installed {
                             "extension-web-files-present"
                         } else {
                             "extension-web-files-missing"
                         };
-                        if current {
-                            items.push(label(format!("v{} · {}", offer.version, text(status))));
-                        } else {
-                            items.push(label(format!(
-                                "v{} · {} · {:.1} MiB / {:.1} MiB",
-                                offer.version,
-                                text(status),
-                                offer.download_bytes as f64 / (1024. * 1024.),
-                                offer.installed_bytes as f64 / (1024. * 1024.)
-                            )));
-                        }
+                        items.push(label(format!(
+                            "v{} · {} · {:.1} MiB / {:.1} MiB",
+                            offer.version,
+                            text(status),
+                            offer.download_bytes as f64 / (1024. * 1024.),
+                            offer.installed_bytes as f64 / (1024. * 1024.)
+                        )));
+                        items.push(review_line(offer.download_url.clone()));
+                        items.push(button(
+                            "extension-web-download",
+                            Intent::OfficialWebDownload(offer.version.into()),
+                        ));
                         let mut actions = vec![button(
                             "extension-web-archive-install",
                             Intent::OfficialWebInstall(offer.version.into()),

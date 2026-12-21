@@ -1201,6 +1201,18 @@ fn official_web_archive_import_uses_manager_file_task_and_recovers_owned_staging
         !path.exists(),
         "artifact import must not change guest inventory"
     );
+    let download_stage = root.join(format!(
+        ".download-electron-{}-{}-AbCdEf123456",
+        offer.version, offer.arch
+    ));
+    std::fs::create_dir(&download_stage).unwrap();
+    send_access(
+        &mut manager,
+        Intent::OfficialWebDownload(offer.version.to_owned()),
+    );
+    wait(&mut manager);
+    assert!(!download_stage.exists());
+    assert!(!path.exists(), "downloading cannot grant new permissions");
     let rollback = std::env::var_os("MONDRIAN_WEB_ROLLBACK_ARCHIVE")
         .expect("set the verified retained official Web ZIP fixture");
     let alternate = info.releases.iter().find(|r| r.version != offer.version).unwrap();
@@ -1243,5 +1255,53 @@ fn official_web_archive_import_uses_manager_file_task_and_recovers_owned_staging
     ));
     assert!(storage::load(&path).unwrap().web_runtime.previous.is_none());
     assert_eq!(std::fs::read(root.join("keep.txt")).unwrap(), b"unrelated");
+    super::super::ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+fn download_progress_updates_in_place_and_cancel_retires_the_task() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let home = tempfile::tempdir().unwrap();
+    let mut m = Manager::from_path(home.path().join("inventory"), AppUiLocale::EnUs).unwrap();
+    let loaded = Arc::new(AtomicU64::new(0));
+    let (finished, rx) = mpsc::channel();
+    let (started, entered) = mpsc::channel();
+    let pending = Pending::start(&super::super::admission::FILES, move |stop| {
+        let _ = started.send(());
+        while !stop.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let _ = finished.send(());
+        Ok(0u64)
+    })
+    .unwrap();
+    entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    m.page = Page::StagingArtifact(
+        pending,
+        "extension-web-downloading",
+        Some(DownloadProgress {
+            loaded: loaded.clone(),
+            total: 1000,
+            shown: 0,
+            label: None,
+        }),
+    );
+    m.rebuild();
+    let original = m.token;
+    let Page::StagingArtifact(_, _, Some(progress)) = &m.page else {
+        panic!("missing progress");
+    };
+    let id = progress.label.unwrap();
+    loaded.store(500, Ordering::Relaxed);
+    assert!(m.poll());
+    assert_eq!(m.token, original);
+    let node = WidgetTreeView::new(&mut m.view).get(id).unwrap().accessibility().unwrap();
+    assert!(node.name.unwrap().starts_with("50%"));
+    assert!(!m.poll());
+    m.handle(&request(original, Intent::Cancel), &NoopPlatformService).unwrap();
+    assert!(!m.busy());
+    rx.recv_timeout(Duration::from_secs(2)).unwrap();
     super::super::ACTIVE.with(|slot| slot.take());
 }

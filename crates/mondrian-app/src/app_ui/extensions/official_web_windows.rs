@@ -1,5 +1,7 @@
 //! Host-managed, versioned official Windows Web engine. An extension can
 //! never choose an executable path or supply the expected artifact identity.
+mod download;
+
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::{
@@ -9,7 +11,7 @@ use std::{
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, Weak,
     },
 };
@@ -142,7 +144,16 @@ fn check_running(stop: &AtomicBool) -> Result<()> {
 }
 
 fn lease_file(root: &Path, release: &Release) -> Result<File> {
-    let path = root.join(format!("{}.lock", release.key()));
+    open_lease(&root.join(format!("{}.lock", release.key())))
+}
+
+fn download_lock(root: &Path, release: &Release) -> Result<File> {
+    let file = open_lease(&root.join(format!("{}.download.lock", release.key())))?;
+    file.try_lock().context("official Web archive download already in progress")?;
+    Ok(file)
+}
+
+fn open_lease(path: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -437,14 +448,17 @@ pub(super) fn acquire(
 }
 
 fn recover_locked(root: &Path, release: &Release) -> Result<()> {
-    let prefix = format!(".stage-{}-", release.key());
+    recover_prefix(root, &format!(".stage-{}-", release.key()))
+}
+
+fn recover_prefix(root: &Path, prefix: &str) -> Result<()> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else {
             continue;
         };
-        let Some(suffix) = name.strip_prefix(&prefix) else {
+        let Some(suffix) = name.strip_prefix(prefix) else {
             continue;
         };
         if suffix.len() != 12 || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
@@ -472,23 +486,75 @@ pub(super) fn has_store(inventory: &Path) -> bool {
 pub(super) fn recover_staging(inventory: &Path) -> Result<()> {
     let root = root(inventory, false)?;
     for release in releases() {
-        match lock(&root, release, true) {
-            Ok(_lease) => recover_locked(&root, release)?,
-            Err(error)
-                if matches!(
-                    error.downcast_ref::<std::fs::TryLockError>(),
-                    Some(std::fs::TryLockError::WouldBlock)
-                ) => {}
-            Err(error) => return Err(error),
-        }
+        recover_if_idle(
+            &root,
+            &format!(".stage-{}-", release.key()),
+            lock(&root, release, true),
+        )?;
+        recover_if_idle(
+            &root,
+            &format!(".download-{}-", release.key()),
+            download_lock(&root, release),
+        )?;
     }
     Ok(())
+}
+
+fn recover_if_idle(root: &Path, prefix: &str, lease: Result<File>) -> Result<()> {
+    match lease {
+        Ok(_lease) => recover_prefix(root, prefix),
+        Err(error)
+            if matches!(
+                error.downcast_ref::<std::fs::TryLockError>(),
+                Some(std::fs::TryLockError::WouldBlock)
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) fn installed(inventory: &Path, version: Option<&str>) -> bool {
     release(version).is_some_and(|r| {
         root(inventory, false).is_ok_and(|p| p.join(r.key()).join("electron.exe").is_file())
     })
+}
+
+/// Explicit catalogue download. It shares the regular archive installer
+/// and holds a separate lease so an already-mounted runtime can keep rendering.
+pub(super) fn download_and_install(
+    inventory: &Path,
+    version: Option<&str>,
+    stop: &AtomicBool,
+    progress: &AtomicU64,
+) -> Result<u64> {
+    let release = release(version).context("official Web release unavailable for this platform")?;
+    let root = root(inventory, true).context("prepare official runtime storage")?;
+    let _download = download_lock(&root, release)?;
+    let prefix = format!(".download-{}-", release.key());
+    recover_prefix(&root, &prefix)?;
+    check_running(stop)?;
+    if acquire(inventory, Some(release.version), Some(stop)).is_ok() {
+        progress.store(release.archive_bytes, Ordering::Relaxed);
+        return Ok(release.expanded_bytes);
+    }
+    check_running(stop)?;
+    let stage = tempfile::Builder::new().prefix(&prefix).rand_bytes(12).tempdir_in(&root)?;
+    let archive = stage.path().join("archive.zip");
+    let result = (|| {
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&archive)?;
+        download::fetch(release, &mut file, stop, progress)
+            .context("download official Web archive")?;
+        file.sync_all()?;
+        drop(file);
+        check_running(stop)?;
+        install(inventory, Some(release.version), &archive, stop)
+    })();
+    if let Err(error) = stage.close() {
+        tracing::warn!(%error,"official Web download staging cleanup deferred");
+    }
+    result
 }
 
 pub(super) fn install(
@@ -582,6 +648,7 @@ pub(super) fn remove(
         return Ok(0);
     }
     let root = root(inventory, false)?;
+    let _download = download_lock(&root, release)?;
     let slot = root.join(release.key());
     let lease = lease_file(&root, release)?;
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -609,4 +676,32 @@ pub(super) fn remove(
     );
     fs::remove_dir_all(&slot).context("remove retired official Web runtime")?;
     Ok(release.expanded_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_preserves_active_downloads_and_unrelated_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let inventory = dir.path().join("inventory");
+        let release = release(None).unwrap();
+        let root = root(&inventory, true).unwrap();
+        let stage = root.join(format!(".download-{}-123456789012", release.key()));
+        let unrelated = root.join(format!(".download-{}-keep", release.key()));
+        fs::create_dir(&stage).unwrap();
+        fs::create_dir(&unrelated).unwrap();
+        let lease = download_lock(&root, release).unwrap();
+        assert!(download_lock(&root, release).is_err());
+        // The download lease does not interfere with the runtime lease.
+        let runtime = lock(&root, release, true).unwrap();
+        recover_staging(&inventory).unwrap();
+        assert!(stage.exists());
+        drop(runtime);
+        drop(lease);
+        recover_staging(&inventory).unwrap();
+        assert!(!stage.exists());
+        assert!(unrelated.exists());
+    }
 }

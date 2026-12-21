@@ -1131,6 +1131,9 @@ fn official_web_install_verifies_and_repairs_the_managed_component() {
     assert_eq!(std::fs::read(&license).unwrap(), original);
     run(&["verify-web"], true);
     run(&["install-web", &archive], true);
+    let online: serde_json::Value = serde_json::from_str(&run(&["download-web"], true)).unwrap();
+    assert_eq!(online["installed_bytes"], before["installed_bytes"]);
+    run(&["download-web", "invalid"], false);
     assert!(
         std::fs::read_dir(slot.parent().unwrap()).unwrap().all(|entry| !entry
             .unwrap()

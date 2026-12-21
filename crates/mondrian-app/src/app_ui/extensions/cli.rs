@@ -8,7 +8,7 @@ use super::{
 use anyhow::{ensure, Context, Result};
 use std::{ffi::OsString, path::Path};
 
-const USAGE: &str = "expected --extension [--json-errors] web-runtime-info [version] | install-web <archive.zip> [version] | select-web <version> | rollback-web | remove-web <version> | verify-web [version] | verify-worker <id> <file> | verify-provider <id> | stage-worker <id> <file> | prune-workers | list | access <id> | check <package.json> | install <package.json> [--publisher=<key>] [grants] | enable <id> [grants] | clip-actions <id|default> | rollback <id> [grants] | disable <id> | grant <id> <permission> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata --allow-copy --allow-paste --allow-save --allow-provide-runtime";
+const USAGE: &str = "expected --extension [--json-errors] web-runtime-info [version] | install-web <archive.zip> [version] | download-web [version] | select-web <version> | rollback-web | remove-web <version> | verify-web [version] | verify-worker <id> <file> | verify-provider <id> | stage-worker <id> <file> | prune-workers | list | access <id> | check <package.json> | install <package.json> [--publisher=<key>] [grants] | enable <id> [grants] | clip-actions <id|default> | rollback <id> [grants] | disable <id> | grant <id> <permission> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata --allow-copy --allow-paste --allow-save --allow-provide-runtime";
 
 // The machine-readable channel contains no untrusted text, file names,
 // package payloads or assertion messages. Keep the cause chain for humans.
@@ -91,20 +91,41 @@ fn execute(args: &[OsString]) -> Result<String> {
             &super::provider::official_web_deployment(&path, &settings),
         )?);
     }
-    if args.first().is_some_and(|op| op == "install-web") {
-        ensure!((2..=3).contains(&args.len()), Refusal::Usage);
+    if args.first().is_some_and(|op| op == "install-web" || op == "download-web") {
+        let online = args[0] == "download-web";
+        ensure!(
+            if online {
+                args.len() <= 2
+            } else {
+                (2..=3).contains(&args.len())
+            },
+            Refusal::Usage
+        );
         #[cfg(windows)]
         {
-            let version = args.get(2).map(|v| v.to_str().context(Refusal::Usage)).transpose()?;
+            let version = args
+                .get(if online { 1 } else { 2 })
+                .map(|v| v.to_str().context(Refusal::Usage))
+                .transpose()?;
             let release =
                 super::official_web_windows::release(version).context(Refusal::WebDeployment)?;
             let path = storage::path().context(Refusal::Inventory)?;
-            let bytes = super::official_web_windows::install(
-                &path,
-                Some(release.version),
-                Path::new(&args[1]),
-                &std::sync::atomic::AtomicBool::new(false),
-            )
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let bytes = if online {
+                super::official_web_windows::download_and_install(
+                    &path,
+                    Some(release.version),
+                    &stop,
+                    &std::sync::atomic::AtomicU64::new(0),
+                )
+            } else {
+                super::official_web_windows::install(
+                    &path,
+                    Some(release.version),
+                    Path::new(&args[1]),
+                    &stop,
+                )
+            }
             .context(Refusal::WebDeployment)?;
             return Ok(
                 serde_json::json!({"api":1,"version":release.version,"installed_bytes":bytes})
