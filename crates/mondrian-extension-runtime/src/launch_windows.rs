@@ -10,7 +10,6 @@ use std::{
         process::ExitStatusExt,
     },
     ptr::{null, null_mut},
-    thread,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::System::WindowsProgramming::{
