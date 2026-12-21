@@ -16,6 +16,8 @@ pub(super) struct Package {
     requires: Vec<Dependency>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_provider: Option<super::provider::Declaration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_worker: Option<super::provider::Declaration>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub optional_permissions: Vec<Permission>,
     #[serde(default)]
@@ -99,6 +101,9 @@ pub(super) enum Step {
     Runtime {
         runtime: RuntimeTransform,
     },
+    Native {
+        native: NativeTransform,
+    },
     Import {
         import: Vec<super::broker::Field>,
     },
@@ -151,6 +156,16 @@ pub(super) struct RuntimeTransform {
     pub fields: Vec<super::broker::Field>,
     pub source: String,
     pub provider: super::provider::Requirement,
+}
+
+/// Select an entry of this package's reviewed native worker image.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NativeTransform {
+    pub api: u32,
+    pub reads: Vec<super::query::Query>,
+    pub fields: Vec<super::broker::Field>,
+    pub entry: String,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -297,6 +312,8 @@ pub(super) struct Installed {
     pub allow_save: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     runtime_approval: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_approval: Option<String>,
     pub allow_language: bool,
 }
 
@@ -313,10 +330,12 @@ pub(super) enum Permission {
     Save,
     #[serde(rename = "provide-runtime")]
     ProvideRuntime,
+    #[serde(rename = "execute-native")]
+    ExecuteNative,
 }
 
 impl Permission {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Edit,
         Self::Language,
         Self::Selection,
@@ -326,6 +345,7 @@ impl Permission {
         Self::Paste,
         Self::Save,
         Self::ProvideRuntime,
+        Self::ExecuteNative,
     ];
 
     pub fn name(self) -> &'static str {
@@ -339,6 +359,7 @@ impl Permission {
             Self::Paste => "paste",
             Self::Save => "save",
             Self::ProvideRuntime => "provide-runtime",
+            Self::ExecuteNative => "execute-native",
         }
     }
 }
@@ -378,6 +399,7 @@ impl Installed {
             Permission::Paste => self.allow_paste,
             Permission::Save => self.allow_save,
             Permission::ProvideRuntime => self.runtime_approval.is_some(),
+            Permission::ExecuteNative => self.native_approval.is_some(),
         }
     }
 
@@ -392,11 +414,11 @@ impl Installed {
             Permission::Paste => self.allow_paste = granted,
             Permission::Save => self.allow_save = granted,
             Permission::ProvideRuntime => {
-                self.runtime_approval = if granted {
-                    self.package.signed_publication()
-                } else {
-                    None
-                }
+                self.runtime_approval =
+                    granted.then(|| self.package.signed_publication()).flatten();
+            }
+            Permission::ExecuteNative => {
+                self.native_approval = granted.then(|| self.package.signed_publication()).flatten();
             }
         }
     }
@@ -418,6 +440,7 @@ impl Installed {
             allow_paste: false,
             allow_save: false,
             runtime_approval: None,
+            native_approval: None,
         };
         item.grant_required();
         item
@@ -557,6 +580,7 @@ impl Package {
     fn requests(&self, permission: Permission) -> bool {
         match permission {
             Permission::ProvideRuntime => self.runtime_provider.is_some(),
+            Permission::ExecuteNative => self.native_worker.is_some(),
             Permission::Language => {
                 !self.languages.is_empty() || self.translations.iter().any(|t| t.target != self.id)
             }
@@ -580,6 +604,19 @@ impl Package {
         self.commands.iter().any(|c| c.id == name) || self.windows.iter().any(|w| w.id == name)
     }
 
+    // One native role per package. Reusable providers and their native guests
+    // are independently installable, reviewable and revocable.
+    pub(super) fn worker_declaration(&self) -> Option<(Permission, &super::provider::Declaration)> {
+        self.runtime_provider
+            .as_ref()
+            .map(|declaration| (Permission::ProvideRuntime, declaration))
+            .or_else(|| {
+                self.native_worker
+                    .as_ref()
+                    .map(|declaration| (Permission::ExecuteNative, declaration))
+            })
+    }
+
     fn validate(&self, owner: &Installed) -> Result<()> {
         ensure!(
             self.api == 1 && self.revision > 0,
@@ -590,22 +627,38 @@ impl Package {
             self.commands.len() <= 64 && self.windows.len() <= 16 && self.requires.len() <= 32,
             "too many contributions"
         );
-        if let Some(provider) = &self.runtime_provider {
+        ensure!(
+            self.runtime_provider.is_none() || self.native_worker.is_none(),
+            "runtime provider and native guest require separate package identities"
+        );
+        if let Some(native) = &self.native_worker {
+            ensure!(
+                native.inspect().service == mondrian_extension_runtime::provider_compute::SERVICE
+                    && self.commands.iter().flat_map(|c| &c.steps).any(|s| matches!(s, Step::Native { .. })),
+                "native worker must implement the batch-transform service and declare a native command"
+            );
+        }
+        if let Some((permission, declaration)) = self.worker_declaration() {
             ensure!(
                 owner.package.publisher().is_some(),
-                "a runtime provider must be signed"
+                "native worker must be signed"
             );
             ensure!(
-                !self.optional_permissions.contains(&Permission::ProvideRuntime),
-                "providing a runtime requires dedicated approval"
+                !self.optional_permissions.contains(&permission),
+                "native execution requires dedicated approval"
             );
-            if owner.runtime_approval.is_some() {
+            let approval = match permission {
+                Permission::ProvideRuntime => &owner.runtime_approval,
+                Permission::ExecuteNative => &owner.native_approval,
+                _ => unreachable!("native role"),
+            };
+            if approval.is_some() {
                 ensure!(
-                    owner.runtime_approval == owner.package.signed_publication(),
-                    "runtime approval belongs to another publication"
+                    *approval == owner.package.signed_publication(),
+                    "native approval belongs to another publication"
                 );
             }
-            provider.validate()?;
+            declaration.validate()?;
         }
         ensure!(
             self.runtime_provider.is_some()

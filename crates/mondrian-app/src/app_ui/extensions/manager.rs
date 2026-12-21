@@ -251,11 +251,10 @@ impl Manager {
     }
 
     fn worker_for(&self, id: &str) -> Result<&super::provider::Worker> {
-        let item = self.inventory.inventory.find(id).context("unknown provider")?;
+        let item = self.inventory.inventory.find(id).context("unknown extension")?;
         item.package
-            .runtime_provider
-            .as_ref()
-            .and_then(|declaration| declaration.inspect().worker)
+            .worker_declaration()
+            .and_then(|(_, declaration)| declaration.inspect().worker)
             .context("no runtime target for this platform")
     }
 
@@ -612,11 +611,15 @@ impl Manager {
             }
         }
         if let Some(item) = snapshot.inventory.find(id) {
-            if let Some(provider) = &item.package.runtime_provider {
+            if let Some((role, provider)) = item.package.worker_declaration() {
                 let report = provider.inspect();
                 lines.push(format!(
                     "{} · {} · {}",
-                    text("extension-provider-registration"),
+                    text(if role == Permission::ProvideRuntime {
+                        "extension-provider-registration"
+                    } else {
+                        "extension-native-registration"
+                    }),
                     report.service,
                     text(report.launch.label())
                 ));
@@ -626,6 +629,12 @@ impl Manager {
                         worker.os, worker.arch, worker.blake3
                     ));
                 }
+            }
+            for (command, entry) in snapshot.native_commands(&item.package) {
+                lines.push(format!(
+                    "#{command} · {} · {entry}",
+                    text("extension-native-entry")
+                ));
             }
             let windows = snapshot.window_providers(&item.package);
             let commands = snapshot.command_providers(&item.package);
@@ -964,8 +973,12 @@ impl Manager {
                 }
                 items.push(label(p.id.clone()));
                 items.push(review_line(self.publisher_label(item.package.publisher())));
-                if let Some(provider) = &p.runtime_provider {
-                    items.push(review_line(text("extension-provider-registration")));
+                if let Some((role, provider)) = p.worker_declaration() {
+                    items.push(review_line(text(if role == Permission::ProvideRuntime {
+                        "extension-provider-registration"
+                    } else {
+                        "extension-native-registration"
+                    })));
                     let report = provider.inspect();
                     items.push(review_line(text(report.launch.label())));
                     if let Some(worker) = report.worker {

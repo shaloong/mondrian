@@ -8,7 +8,7 @@ use super::{
 use anyhow::{ensure, Context, Result};
 use std::{ffi::OsString, path::Path};
 
-const USAGE: &str = "expected --extension [--json-errors] web-runtime-info [version] | install-web <archive.zip> [version] | download-web [version] | select-web <version> | rollback-web | remove-web <version> | verify-web [version] | verify-worker <id> <file> | verify-provider <id> | stage-worker <id> <file> | prune-workers | list | access <id> | check <package.json> | install <package.json> [--publisher=<key>] [grants] | enable <id> [grants] | clip-actions <id|default> | rollback <id> [grants] | disable <id> | grant <id> <permission> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata --allow-copy --allow-paste --allow-save --allow-provide-runtime";
+const USAGE: &str = "expected --extension [--json-errors] web-runtime-info [version] | install-web <archive.zip> [version] | download-web [version] | select-web <version> | rollback-web | remove-web <version> | verify-web [version] | verify-worker <id> <file> | verify-provider <id> | verify-native <id> | stage-worker <id> <file> | prune-workers | list | access <id> | check <package.json> | install <package.json> [--publisher=<key>] [grants] | enable <id> [grants] | clip-actions <id|default> | rollback <id> [grants] | disable <id> | grant <id> <permission> | revoke <id> [permission] | remove <id>. Grants: --allow-edit --allow-selection --allow-compute --allow-language --allow-metadata --allow-copy --allow-paste --allow-save --allow-provide-runtime --allow-execute-native";
 
 // The machine-readable channel contains no untrusted text, file names,
 // package payloads or assertion messages. Keep the cause chain for humans.
@@ -188,7 +188,7 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
             .iter()
             .map(|i| {
                 format!(
-                    "{} revision={} enabled={} edit={} language={} selection={} compute={} metadata={} copy={} paste={} save={} provide-runtime={} previous={} clip_actions={}",
+                    "{} revision={} enabled={} edit={} language={} selection={} compute={} metadata={} copy={} paste={} save={} provide-runtime={} previous={} clip_actions={} execute-native={}",
                     i.package.id,
                     i.package.revision,
                     i.enabled,
@@ -202,7 +202,8 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
                     i.allow_save,
                     i.has(Permission::ProvideRuntime),
                     i.previous.as_ref().map_or_else(|| "-".to_string(), |p| p.revision.to_string()),
-                    if snapshot.inventory.clip_actions.as_ref() == Some(&i.package.id) { "selected" } else if snapshot.offers_clip_actions(&i.package) { "available" } else { "-" }
+                    if snapshot.inventory.clip_actions.as_ref() == Some(&i.package.id) { "selected" } else if snapshot.offers_clip_actions(&i.package) { "available" } else { "-" },
+                    i.has(Permission::ExecuteNative)
                 )
             })
             .collect::<Vec<_>>()
@@ -261,9 +262,14 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
     let arg = args.get(1).context(Refusal::Usage)?;
     let flags = &args[2..];
     let id = || arg.to_str().map(str::to_owned).context(Refusal::Usage);
-    if op == "verify-provider" {
+    if matches!(op, "verify-provider" | "verify-native") {
         ensure!(flags.is_empty(), Refusal::Usage);
-        return verify_provider(path, source, current, &id()?);
+        let role = if op == "verify-provider" {
+            Permission::ProvideRuntime
+        } else {
+            Permission::ExecuteNative
+        };
+        return verify_provider(path, source, current, &id()?, role);
     }
     if arg == super::provider::OFFICIAL_WEB_ID && matches!(op, "access" | "enable" | "disable") {
         ensure!(flags.is_empty(), Refusal::Usage);
@@ -296,7 +302,8 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
         let p = &item.package;
         if let Some(file) = worker_file {
             let publisher = p.publisher().context(Refusal::WorkerTarget)?;
-            let runtime = p.runtime_provider.as_ref().context(Refusal::WorkerTarget)?.inspect();
+            let (role, declaration) = p.worker_declaration().context(Refusal::WorkerTarget)?;
+            let runtime = declaration.inspect();
             let worker = runtime.worker.context(Refusal::WorkerTarget)?;
             let matched_bytes = if op == "stage-worker" {
                 super::runtime_images::stage(
@@ -313,7 +320,9 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
             };
             return Ok(serde_json::json!({
                 "api": p.api, "id": p.id, "revision": p.revision, "publisher": publisher,
-                "runtime_provider": runtime, "matched_bytes": matched_bytes,
+                "runtime_provider": (role == Permission::ProvideRuntime).then_some(&runtime),
+                "native_worker": (role == Permission::ExecuteNative).then_some(&runtime),
+                "matched_bytes": matched_bytes,
             })
             .to_string());
         }
@@ -327,9 +336,11 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
             "command_providers": snapshot.command_providers(p),
             "runtime_consumers": snapshot.runtime_consumers(&p.id),
             "runtime_provider": p.runtime_provider.as_ref().map(|r| r.inspect()),
+            "native_worker": p.native_worker.as_ref().map(|r| r.inspect()),
+            "native_commands": snapshot.native_commands(p),
             "revision": p.revision,
-            "stored_worker_bytes": p.runtime_provider.as_ref()
-                .and_then(|r| r.inspect().worker)
+            "stored_worker_bytes": p.worker_declaration()
+                .and_then(|(_,r)|r.inspect().worker)
                 .map(|w| super::runtime_images::stored_bytes(path, w))
                 .transpose().context(Refusal::WorkerStorage)?.flatten(),
             "enabled": item.enabled,
@@ -403,6 +414,8 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
                 "command_providers": next.command_providers(p),
                 "runtime_consumers": next.runtime_consumers(&p.id),
                 "runtime_provider": p.runtime_provider.as_ref().map(|r| r.inspect()),
+                "native_worker": p.native_worker.as_ref().map(|r| r.inspect()),
+                "native_commands": next.native_commands(p),
                 "permissions":p.permissions().collect::<Vec<_>>(),
                 "optional_permissions":p.optional_permissions,
                 "clip_actions":p.clip_actions,
@@ -441,16 +454,19 @@ fn verify_provider(
     source: storage::Source,
     inventory: super::manifest::Inventory,
     id: &str,
+    role: Permission,
 ) -> Result<String> {
     use std::time::{Duration, Instant};
     let snapshot = Snapshot::compile(inventory).context(Refusal::Inventory)?;
     let item = snapshot.inventory.find(id).context(Refusal::NotInstalled)?;
     let p = &item.package;
     let publisher = p.publisher().context(Refusal::WorkerTarget)?;
-    let runtime = p.runtime_provider.as_ref().context(Refusal::WorkerTarget)?.inspect();
+    let (actual, declaration) = p.worker_declaration().context(Refusal::WorkerTarget)?;
+    ensure!(role == actual, Refusal::WorkerTarget);
+    let runtime = declaration.inspect();
     ensure!(
-        item.enabled && item.has(Permission::ProvideRuntime),
-        Refusal::PermissionRequired { permission: Permission::ProvideRuntime.name() }
+        item.enabled && item.has(role),
+        Refusal::PermissionRequired { permission: role.name() }
     );
     let protocol = runtime.protocol.context(Refusal::WorkerTarget)?;
     let target = runtime.worker.context(Refusal::WorkerTarget)?;

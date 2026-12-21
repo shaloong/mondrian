@@ -1,7 +1,8 @@
 //! Discovery is metadata-only. The enclosing verified artifact owns the
 //! provider ID, publisher and revision. No manifest supplies a trusted role,
 //! executable path or launch policy.
-use super::manifest::{package_id, segment, Package, Permission, Window};
+use super::manifest::{package_id, segment, Installed, Package, Permission, Window};
+use super::plan::RuntimeCommand;
 use super::{query::Readout, runtime_images::LaunchImage, storage, Snapshot};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -222,7 +223,7 @@ impl WebProvider {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct NativeBinding {
     publication: Publication,
-    provider: String,
+    owner: String,
     revision: u32,
     publisher: String,
     guest: String,
@@ -386,13 +387,17 @@ impl Snapshot {
     /// projection and the persisted Inspector choice based on configured grants.
     pub(super) fn command_configured(&self, key: &str) -> bool {
         self.plans.contains_key(key)
-            && self.plans.runtime(key).is_none_or(|runtime| {
-                self.pin_status(
-                    &runtime.provider,
-                    mondrian_extension_runtime::provider_compute::SERVICE,
-                )
-                .1 == Blocker::ReadyToLaunch
-            })
+            && match self.plans.runtime(key) {
+                None => true,
+                Some(RuntimeCommand::Provider(runtime)) => {
+                    self.pin_status(
+                        &runtime.provider,
+                        mondrian_extension_runtime::provider_compute::SERVICE,
+                    )
+                    .1 == Blocker::ReadyToLaunch
+                }
+                Some(RuntimeCommand::Native(_)) => self.native_target(key).is_some(),
+            }
     }
 
     pub(super) fn command_available(&self, key: &str) -> bool {
@@ -400,15 +405,32 @@ impl Snapshot {
             && (self.plans.runtime(key).is_none() || Publication::is_published(self))
     }
 
+    fn native_target(&self, key: &str) -> Option<(&Installed, &Worker)> {
+        let (owner, _) = key.split_once('#')?;
+        let item = self.active_package(owner)?;
+        if !item.has(Permission::ExecuteNative) {
+            return None;
+        }
+        let target = item.package.native_worker.as_ref()?.inspect();
+        if target.launch != Blocker::ReadyToLaunch {
+            return None;
+        }
+        Some((item, target.worker?))
+    }
+
     pub(super) fn command_binding(&self, key: &str) -> Option<NativeBinding> {
         let (guest, command) = key.split_once('#')?;
         self.active_package(guest)?;
-        let runtime = self.plans.runtime(key)?;
-        self.pin_instance(
-            guest,
-            Endpoint::Command(command.to_owned()),
-            self.compute_binding(runtime),
-        )
+        let endpoint = Endpoint::Command(command.to_owned());
+        match self.plans.runtime(key)? {
+            RuntimeCommand::Provider(runtime) => {
+                self.pin_instance(guest, endpoint, self.compute_binding(runtime))
+            }
+            RuntimeCommand::Native(_) => {
+                let (owner, worker) = self.native_target(key)?;
+                self.bind_worker(guest, endpoint, owner, worker)
+            }
+        }
     }
 
     pub(super) fn official_web_launch(&self) -> Blocker {
@@ -469,11 +491,21 @@ impl Snapshot {
         }
         let target = self.inventory.find(binding.id)?;
         let worker = target.package.runtime_provider.as_ref()?.inspect().worker?;
+        self.bind_worker(guest, endpoint, target, worker)
+    }
+
+    fn bind_worker(
+        &self,
+        guest: &str,
+        endpoint: Endpoint,
+        owner: &Installed,
+        worker: &Worker,
+    ) -> Option<NativeBinding> {
         Some(NativeBinding {
             publication: Publication::from_snapshot(self)?,
-            provider: binding.id.to_owned(),
-            revision: binding.revision?,
-            publisher: binding.actual_publisher?.to_owned(),
+            owner: owner.package.id.clone(),
+            revision: owner.package.revision,
+            publisher: owner.package.publisher()?.to_owned(),
             guest: guest.to_owned(),
             endpoint,
             worker: worker.clone(),
@@ -504,7 +536,9 @@ impl Snapshot {
     ) -> impl Iterator<Item = (&'a str, Binding<'a>)> {
         p.commands.iter().filter_map(move |command| {
             let key = format!("{}#{}", p.id, command.id);
-            let runtime = self.plans.runtime(&key)?;
+            let RuntimeCommand::Provider(runtime) = self.plans.runtime(&key)? else {
+                return None;
+            };
             Some((command.id.as_str(), self.compute_binding(runtime)))
         })
     }
@@ -514,6 +548,19 @@ impl Snapshot {
         p: &'a Package,
     ) -> BTreeMap<&'a str, Binding<'a>> {
         self.command_bindings(p).collect()
+    }
+
+    pub(super) fn native_commands<'a>(&'a self, p: &'a Package) -> BTreeMap<&'a str, &'a str> {
+        p.commands
+            .iter()
+            .filter_map(|command| {
+                let key = format!("{}#{}", p.id, command.id);
+                let RuntimeCommand::Native(native) = self.plans.runtime(&key)? else {
+                    return None;
+                };
+                Some((command.id.as_str(), native.entry.as_str()))
+            })
+            .collect()
     }
 
     // This is a review-time query, not an activation dependency or a grant.

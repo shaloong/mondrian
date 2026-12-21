@@ -81,7 +81,7 @@ fn references(inventory: &Inventory) -> BTreeSet<&str> {
         .packages
         .iter()
         .flat_map(|item| std::iter::once(&item.package).chain(item.previous.iter()))
-        .filter_map(|p| p.runtime_provider.as_ref()?.inspect().worker)
+        .filter_map(|p| p.worker_declaration()?.1.inspect().worker)
         .map(|worker| worker.blake3.as_str())
         .collect()
 }

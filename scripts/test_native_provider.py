@@ -287,16 +287,47 @@ def main():
                 compile_args = [compiler, "-O2", str(compute), "-o", str(output)]
             subprocess.run(compile_args, cwd=root, check=True, timeout=90)
             env["MONDRIAN_NATIVE_COMPUTE"] = str(output)
+            sdk = source.parents[3] / "sdk/extensions"
+            examples = source.parents[3] / "docs/extensions/examples/native-match"
+            for language, filename in [("C", "match.c"), ("CPP", "match.cpp"), ("RUST", "match.rs")]:
+                output = root / (f"guest-{language}.exe" if windows else f"guest-{language}")
+                if language == "RUST":
+                    compile_args = [
+                        "rustc", "--edition=2024", "-C", "opt-level=2",
+                        "-C", "panic=abort",
+                        *(["-C", "target-feature=+crt-static"] if windows else []),
+                        str(sdk / "native.rs"), "-o", str(output),
+                    ]
+                    build_env = dict(env, MONDRIAN_NATIVE_SOURCE=str(examples / filename))
+                elif windows:
+                    compile_args = [
+                        compiler, "/nologo", "/utf-8", "/O2", "/MT", "/DUNICODE", "/D_UNICODE",
+                        *(["/TP", "/std:c++17", "/EHsc"] if language == "CPP" else ["/TC", "/std:c11"]),
+                        f"/I{sdk}", str(sdk / "native.c"), str(examples / filename),
+                        f"/Fe:{output}", "/link", "/SUBSYSTEM:WINDOWS",
+                    ]
+                    build_env = env
+                else:
+                    command = shutil.which("c++") if language == "CPP" else compiler
+                    if not command:
+                        raise RuntimeError("C++ compiler unavailable")
+                    compile_args = [
+                        command, "-O2", *(["-x", "c++", "-std=c++17"] if language == "CPP" else ["-std=c11"]),
+                        "-I", str(sdk), str(sdk / "native.c"), str(examples / filename), "-o", str(output),
+                    ]
+                    build_env = env
+                subprocess.run(compile_args, cwd=root, env=build_env, check=True, timeout=120)
+                env[f"MONDRIAN_NATIVE_GUEST_{language}"] = str(output)
             workbench = subprocess.run([
                 str(args.workbench_test_binary.resolve(strict=True)), "--ignored",
                 "native_provider_to_workbench", "native_compute_provider_to_workbench",
-                "--test-threads=1", "--nocapture",
+                "signed_native_guest_to_workbench", "--test-threads=1", "--nocapture",
             ], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
             result = workbench.stdout.decode("utf-8", "replace")
             print(result, end="")
             workbench.check_returncode()
-            if "test result: ok. 2 passed;" not in result:
-                raise RuntimeError("native provider workbench conformance tests did not run")
+            if "test result: ok. 3 passed;" not in result:
+                raise RuntimeError("native provider and guest workbench conformance tests did not run")
         listener.setblocking(False)
         try:
             connection, _ = listener.accept()

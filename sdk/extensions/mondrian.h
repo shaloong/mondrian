@@ -1,4 +1,4 @@
-// Mondrian API 1. Freestanding C11 / C++17, wasm32 only.
+// Mondrian API 1. Shared batch values; md_transform/md_propose are Wasm callbacks.
 #ifndef MONDRIAN_GUEST_V1_H
 #define MONDRIAN_GUEST_V1_H
 #include <stdint.h>

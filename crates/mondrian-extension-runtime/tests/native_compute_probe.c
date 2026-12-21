@@ -58,7 +58,7 @@ static int worker(void) {
     char source[128], reply[256], extra;
     if (!send_all("MXP1\017batch-transform", 20)) return 1;
     if (!read_all(header, sizeof(header)) || memcmp(header, "MXB1", 4)
-        || header[4] != 2 || header[5] != (2|32) || header[6] != 2 || header[7] != 1)
+        || header[4] != 2 || header[5] != (2|32) || header[6] != 2 || header[7] > 1)
         return 2;
     uint64_t length = le(header+8, 4);
     if (!length || length >= sizeof(source) || !read_all(visual, sizeof(visual))

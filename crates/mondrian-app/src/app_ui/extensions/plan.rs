@@ -36,6 +36,7 @@ impl Step {
             Self::Import { .. } => &[P::Metadata, P::Edit],
             Self::Paste { .. } => &[P::Paste, P::Edit],
             Self::JavaScript { .. } | Self::Runtime { .. } => &[P::Compute, P::Selection, P::Edit],
+            Self::Native { .. } => &[P::Compute, P::Selection, P::Edit, P::ExecuteNative],
             Self::Wasm { wasm } => match wasm.input {
                 Input::Selection => &[P::Compute, P::Selection, P::Edit],
                 Input::Metadata => &[P::Compute, P::Metadata, P::Edit],
@@ -77,7 +78,23 @@ fn output_fields<T: PartialEq + Clone>(fields: &[T]) -> Result<Vec<T>> {
 pub(super) enum Program {
     Wasm(std::sync::Arc<[u8]>),
     JavaScript(std::sync::Arc<str>),
+    External(RuntimeCommand),
+}
+
+#[derive(Clone)]
+pub(super) enum RuntimeCommand {
     Provider(std::sync::Arc<super::manifest::RuntimeTransform>),
+    Native(std::sync::Arc<super::manifest::NativeTransform>),
+}
+
+impl RuntimeCommand {
+    pub(super) fn program(&self) -> mondrian_extension_runtime::provider_compute::Program<'_> {
+        use mondrian_extension_runtime::provider_compute::Program;
+        match self {
+            Self::Provider(runtime) => Program::Script(&runtime.source),
+            Self::Native(native) => Program::NativeEntry(&native.entry),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -270,7 +287,25 @@ impl Plan {
                     check_reads(&runtime.reads)?;
                     self.external(&runtime.fields, Write::Compute)?;
                     self.abi = super::manifest::Abi::BatchV1 { reads: runtime.reads.clone() };
-                    self.program = Some(Program::Provider(std::sync::Arc::new(runtime.clone())));
+                    self.program = Some(Program::External(RuntimeCommand::Provider(
+                        std::sync::Arc::new(runtime.clone()),
+                    )));
+                }
+                Step::Native { native } => {
+                    ensure!(
+                        package.native_worker.is_some()
+                            && native.api == 1
+                            && mondrian_extension_runtime::provider_compute::valid_entry(
+                                &native.entry
+                            ),
+                        "expected a declared native worker with a valid API v1 entry"
+                    );
+                    check_reads(&native.reads)?;
+                    self.external(&native.fields, Write::Compute)?;
+                    self.abi = super::manifest::Abi::BatchV1 { reads: native.reads.clone() };
+                    self.program = Some(Program::External(RuntimeCommand::Native(
+                        std::sync::Arc::new(native.clone()),
+                    )));
                 }
                 Step::Title { title_text: super::manifest::TitleEdit::Replace } => {
                     ensure!(!self.title, "repeated title input");

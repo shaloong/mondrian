@@ -2,9 +2,9 @@
 //! rejected command, never its executable plan or a second copy of grants.
 use super::{
     manifest::{Installed, Package, Permission},
-    plan::Plan,
+    plan::{Plan, RuntimeCommand},
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum AccessError {
@@ -24,12 +24,12 @@ pub(super) struct Plans {
     admitted: BTreeMap<String, Result<Plan, Vec<Permission>>>,
     // Retain only declarative provider requirements for review even when a
     // package is disabled or lacks user grants. No executable denied plan.
-    runtimes: BTreeMap<String, Arc<super::manifest::RuntimeTransform>>,
+    runtimes: BTreeMap<String, RuntimeCommand>,
 }
 
 impl Plans {
     pub(super) fn admit(&mut self, key: String, item: &Installed, plan: Plan) {
-        if let Some(super::plan::Program::Provider(runtime)) = &plan.program {
+        if let Some(super::plan::Program::External(runtime)) = &plan.program {
             self.runtimes.insert(key.clone(), runtime.clone());
         }
         if !item.enabled {
@@ -56,8 +56,8 @@ impl Plans {
         self.get(key).is_some()
     }
 
-    pub(super) fn runtime(&self, key: &str) -> Option<&super::manifest::RuntimeTransform> {
-        self.runtimes.get(key).map(Arc::as_ref)
+    pub(super) fn runtime(&self, key: &str) -> Option<&RuntimeCommand> {
+        self.runtimes.get(key)
     }
 
     pub(super) fn resolve(&self, key: &str) -> Result<Option<&Plan>, AccessError> {

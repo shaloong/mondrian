@@ -5,7 +5,7 @@ use super::admission::{Permit, CLIPBOARD, FILES, WORKERS};
 use super::broker::ReadSource;
 use super::fault::Code;
 use super::manifest::Permission;
-use super::plan::Program;
+use super::plan::{Program, RuntimeCommand};
 use super::{broker, Action, AppState, AppUiLocale, Preview, ReviewSurface, Uuid};
 use crate::app::ui_actions::app_shell_close_modal_action;
 use anyhow::{ensure, Context, Result};
@@ -94,7 +94,7 @@ impl Task {
         // An external script and its independent runtime have separate
         // identities. Failure retires this invocation; it cannot suspend
         // either package globally on the basis of a guest-controlled input.
-        if let Some(Program::Provider(runtime)) = &self.program {
+        if let Some(Program::External(RuntimeCommand::Provider(runtime))) = &self.program {
             anyhow::anyhow!("runtime {} failed: {code:?}", runtime.provider.id)
         } else {
             self.request.fault(self.id, code)
@@ -110,7 +110,7 @@ impl Task {
         } else {
             None
         };
-        let binding = if matches!(&program, Program::Provider(_)) {
+        let binding = if matches!(&program, Program::External(_)) {
             Some(self.request.provider_binding(state, self.dialog)?)
         } else {
             None
@@ -152,7 +152,7 @@ impl Task {
                             Ok(reply)
                         })
                     }
-                    Program::Provider(runtime) => {
+                    Program::External(runtime) => {
                         let binding = binding.ok_or(Failure::InvalidInput)?;
                         if stop.load(Ordering::Acquire) {
                             return Err(Failure::Cancelled);
@@ -160,7 +160,7 @@ impl Task {
                         let lease = binding.materialize().map_err(std::io::Error::other)?;
                         let result = provider_compute::run(
                             || lease.spawn().map_err(std::io::Error::other),
-                            provider_compute::Program::Script(&runtime.source),
+                            runtime.program(),
                             input.layout,
                             &input.values,
                             &input.timing,

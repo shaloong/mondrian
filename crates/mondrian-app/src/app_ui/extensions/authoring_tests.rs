@@ -2180,3 +2180,194 @@ fn native_compute_provider_to_workbench() {
     assert_eq!(read(&state), initial);
     ACTIVE.with(|slot| slot.take());
 }
+
+fn native_guest_package(revision: u32, digest: &str, entry: &str, timed: bool) -> Value {
+    json!({"id":"studio.native-guest","api":1,"revision":revision,
+        "native_worker":{"service":"batch-transform","protocols":[1],"workers":[{
+            "os":std::env::consts::OS,"arch":std::env::consts::ARCH,"blake3":digest}]},
+        "commands":[{"id":"match","title":"Native match","menus":["edit"],"multiple":true,"when":"selection",
+            "steps":[{"native":{"api":1,"entry":entry,
+                "reads":if timed {vec!["scale","timeline_start"]} else {vec!["scale"]},
+                "fields":["scale"]}}]}]})
+}
+
+fn signed_native_guest(package: &Value) -> (String, String) {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use ed25519_dalek::{Signer, SigningKey};
+    let secret = SigningKey::from_bytes(&[11; 32]);
+    let publisher = STANDARD.encode(secret.verifying_key().to_bytes());
+    let manifest = package.to_string();
+    let signed = json!({"publisher":publisher,"manifest":manifest,
+        "ed25519":STANDARD.encode(secret.sign(&[b"mondrian.extension.v1\0".as_slice(),manifest.as_bytes()].concat()).to_bytes())});
+    (signed.to_string(), publisher)
+}
+
+#[test]
+fn native_guest_approval_is_distinct_and_bound_to_the_signed_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let package = native_guest_package(1, &"0".repeat(64), "match-scale", false);
+    let (signed, publisher) = signed_native_guest(&package);
+    let key_flag = format!("--publisher={publisher}");
+    let grants = [
+        COMPUTE_GRANTS,
+        &[key_flag.as_str(), "--allow-execute-native"],
+    ]
+    .concat();
+    assert!(install(&path, &package.to_string(), &grants).is_err());
+    assert!(install(
+        &path,
+        &signed,
+        &[COMPUTE_GRANTS, &[key_flag.as_str()]].concat()
+    )
+    .is_err());
+    assert!(install(
+        &path,
+        &signed,
+        &[
+            COMPUTE_GRANTS,
+            &[key_flag.as_str(), "--allow-provide-runtime"]
+        ]
+        .concat()
+    )
+    .is_err());
+    for invalid in [("entry", json!("path/to/worker")), ("api", json!(2))] {
+        let mut invalid_package = package.clone();
+        invalid_package["commands"][0]["steps"][0]["native"][invalid.0] = invalid.1;
+        assert!(install(&path, &signed_native_guest(&invalid_package).0, &grants).is_err());
+    }
+    let mut invalid = package.clone();
+    invalid["optional_permissions"] = json!(["execute-native"]);
+    assert!(install(&path, &signed_native_guest(&invalid).0, &grants).is_err());
+    invalid = package.clone();
+    invalid["runtime_provider"] = invalid["native_worker"].clone();
+    assert!(install(&path, &signed_native_guest(&invalid).0, &grants).is_err());
+
+    install(&path, &signed, &grants).unwrap();
+    let s = snapshot(&path);
+    let guest = s.inventory.find("studio.native-guest").unwrap();
+    use crate::app_ui::extensions::manifest::Permission;
+    assert!(guest.has(Permission::ExecuteNative));
+    assert!(!guest.has(Permission::ProvideRuntime));
+    assert!(s.command_available("studio.native-guest#match"));
+    assert_eq!(s.native_commands(&guest.package)["match"], "match-scale");
+    let mut update = package;
+    update["revision"] = json!(2);
+    let (update, _) = signed_native_guest(&update);
+    assert!(install(
+        &path,
+        &update,
+        &[COMPUTE_GRANTS, &[key_flag.as_str()]].concat()
+    )
+    .is_err());
+    install(&path, &update, &grants).unwrap();
+    let mut inventory = storage::load(&path).unwrap();
+    assert_eq!(inventory.packages[0].package.revision, 2);
+    // The retained signed image cannot acquire authorization merely by swapping the artifact.
+    inventory.packages[0].package = inventory.packages[0].previous.take().unwrap();
+    assert!(Snapshot::compile(inventory).is_err());
+    cli::manage(
+        &path,
+        &[
+            "revoke".into(),
+            "studio.native-guest".into(),
+            "execute-native".into(),
+        ],
+    )
+    .unwrap();
+    assert!(!snapshot(&path).command_available("studio.native-guest#match"));
+}
+
+#[test]
+#[ignore = "requires signed C, C++ and Rust native workers and an independent protocol failure fixture"]
+fn signed_native_guest_to_workbench() {
+    use std::time::{Duration, Instant};
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let id = "studio.native-guest";
+    let command = "studio.native-guest#match";
+    let deploy = |name: &str, revision: u32, entry: &str, timed: bool| {
+        let image = std::path::PathBuf::from(std::env::var_os(name).unwrap());
+        let digest = blake3::hash(&std::fs::read(&image).unwrap()).to_string();
+        let (signed, publisher) =
+            signed_native_guest(&native_guest_package(revision, &digest, entry, timed));
+        let flag = format!("--publisher={publisher}");
+        install(
+            &path,
+            &signed,
+            &[COMPUTE_GRANTS, &[flag.as_str(), "--allow-execute-native"]].concat(),
+        )
+        .unwrap();
+        cli::manage(
+            &path,
+            &["stage-worker".into(), id.into(), image.into_os_string()],
+        )
+        .unwrap();
+        assert!(cli::manage(&path, &["verify-provider".into(), id.into()]).is_err());
+        assert!(cli::manage(&path, &["verify-native".into(), id.into()])
+            .unwrap()
+            .contains("\"ready\":true"));
+    };
+    for (index, language) in ["C", "CPP", "RUST"].into_iter().enumerate() {
+        deploy(
+            &format!("MONDRIAN_NATIVE_GUEST_{language}"),
+            (index + 1) as u32,
+            "match-scale",
+            false,
+        );
+        let (mut state, targets) = two_clips();
+        state.selection.selected_clips.reverse();
+        let mut ui = ScriptUi::new(state, dir.path(), &path);
+        let read = |s: &AppState| {
+            targets.map(|target| {
+                s.active_sequence()
+                    .unwrap()
+                    .find_clip(target.clip_id)
+                    .unwrap()
+                    .transform
+                    .get_scale(mondrian_core::TimelineTime::ZERO)
+            })
+        };
+        let before = read(&ui.host.app_state());
+        let action = current().unwrap().action(&ui.host.app_state(), command.into(), None);
+        ui.run(action, &NoopPlatformService);
+        ui.wait();
+        assert_eq!(read(&ui.host.app_state()), before);
+        let review = ui
+            .host
+            .root()
+            .extension_preview_action()
+            .unwrap_or_else(|| panic!("{language} native preview missing"));
+        ui.run(review, &NoopPlatformService);
+        assert_eq!(read(&ui.host.app_state()), [before[1]; 2], "{language}");
+        ui.run(Action::Undo, &NoopPlatformService);
+        assert_eq!(read(&ui.host.app_state()), before);
+        assert!(std::fs::read_dir(dir.path().join("runtime-instances"))
+            .unwrap()
+            .next()
+            .is_none());
+    }
+    deploy("MONDRIAN_NATIVE_COMPUTE", 4, "invalid", true);
+    activate(snapshot(&path));
+    let (state, _) = two_clips();
+    let action = current().unwrap().action(&state, command.into(), None);
+    let Some(Request::Compute(task)) = resolve(&action, &state, AppUiLocale::EnUs, None).unwrap()
+    else {
+        panic!()
+    };
+    let (mut job, _) =
+        task.start(&state, &NoopPlatformService, AppUiLocale::EnUs).unwrap().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !job.poll(&state) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(job.advance(&state, AppUiLocale::EnUs).is_err());
+    assert!(current().unwrap().active_package(id).is_none());
+    assert!(current().unwrap().faults.contains_key(id));
+    assert!(snapshot(&path).active_package(id).is_some());
+    activate(snapshot(&path));
+    assert!(current().unwrap().command_available(command));
+    ACTIVE.with(|slot| slot.take());
+}
