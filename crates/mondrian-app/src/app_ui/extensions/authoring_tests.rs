@@ -2336,20 +2336,28 @@ fn native_compute_provider_to_workbench() {
         &[
             "stage-worker".into(),
             provider_id.into(),
-            image.into_os_string(),
+            image.as_os_str().to_owned(),
         ],
     )
     .unwrap();
-    install(
-        &path,
-        &compute_provider_manifest(&publisher).to_string(),
-        COMPUTE_GRANTS,
-    )
-    .unwrap();
+    let benchmark = std::env::var_os("MONDRIAN_NATIVE_BENCHMARK").is_some();
+    let mut guest_manifest = compute_provider_manifest(&publisher);
+    if benchmark {
+        let mut command = guest_manifest["commands"][0].clone();
+        command["id"] = json!("benchmark");
+        command["title"] = json!("benchmark");
+        command["steps"][0]["runtime"]["source"] = json!("benchmark");
+        guest_manifest["commands"].as_array_mut().unwrap().push(command);
+    }
+    install(&path, &guest_manifest.to_string(), COMPUTE_GRANTS).unwrap();
 
     let (mut state, targets) = two_clips();
     state.selection.selected_clips.reverse();
     let mut ui = ScriptUi::new(state, dir.path(), &path);
+    if benchmark {
+        let binding = current().unwrap().command_binding("studio.compute-guest#benchmark").unwrap();
+        super::native_provider_bench::measure(&binding, &image);
+    }
     let read = |state: &AppState| {
         targets.map(|target| {
             state
@@ -2377,6 +2385,22 @@ fn native_compute_provider_to_workbench() {
     assert_eq!(read(&ui.host.app_state()), [initial[0]; 2]);
     ui.run(Action::Undo, &NoopPlatformService);
     assert_eq!(read(&ui.host.app_state()), initial);
+    if benchmark {
+        let start = Instant::now();
+        let action = invoke(&ui.host.app_state(), "benchmark");
+        ui.run(action, &NoopPlatformService);
+        ui.wait();
+        let review = ui.host.root().extension_preview_action().expect("benchmark host preview");
+        eprintln!(
+            "native-isolation workbench-preview sample_ms={:.3}",
+            start.elapsed().as_secs_f64() * 1000.
+        );
+        assert_eq!(read(&ui.host.app_state()), initial);
+        ui.run(review, &NoopPlatformService);
+        assert_eq!(read(&ui.host.app_state()), [initial[0]; 2]);
+        ui.run(Action::Undo, &NoopPlatformService);
+        assert_eq!(read(&ui.host.app_state()), initial);
+    }
     let state = ui.host.app_state();
     let instances = dir.path().join("runtime-instances");
     let retired = || std::fs::read_dir(&instances).unwrap().next().is_none();

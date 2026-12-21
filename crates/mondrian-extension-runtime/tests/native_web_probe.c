@@ -72,8 +72,13 @@ static int line(char *out, unsigned capacity) {
 static int renderer(void) {
     static char request[128 * 1024];
     static unsigned char row[4096 * 4];
+#if PROBE_MODE >= 4
+    static const char dynamic_layout[] = "{\"buttons\":[[0,[0.1,0.1,0.9,0.45],false],[1,[0.1,0.55,0.9,0.9],false]],"
+        "\"guest\":[{\"id\":1,\"bounds\":[0.1,0.46,0.9,0.54],\"label\":\"Guest toggle\",\"enabled\":true,\"control\":{\"kind\":\"button\"}}],\"top\":0,\"limit\":0}";
+    int dirty = 0, dynamic = 0;
+#endif
     static const char layout[] = "{\"buttons\":[[0,[0.1,0.1,0.9,0.45],false],[1,[0.1,0.55,0.9,0.9],false]],\"top\":0,\"limit\":0}";
-    unsigned frame = 0;
+    unsigned frame = 0, width = 0, height = 0;
     if (!send_bytes("MXP2\006web-ui", 11)) return 1;
     for (;;) {
         int next = line(request, sizeof(request));
@@ -85,6 +90,27 @@ static int renderer(void) {
 #if PROBE_MODE == 2
         send_bytes("BAD!", 4);
         return 2;
+#endif
+#if PROBE_MODE >= 4
+        if (strstr(request, "\"guest_input\":")) {
+            if (!frame || !dynamic || !strstr(request, "\"id\":1") || !strstr(request, "\"kind\":\"activate\"")) return 10;
+#if PROBE_MODE == 5
+            if (!header(5, 0) || !send_bytes("halve", 5)) return 11;
+#else
+            dirty = 1;
+            if (!header(0, 0)) return 11;
+#endif
+            continue;
+        }
+        if (strstr(request, "\"probe\":")) {
+            if (!frame || !dynamic) return 12;
+            if (!dirty && !strstr(request, "\"probe\":true")) {
+                if (!header(0, 0)) return 12;
+                continue;
+            }
+            dirty = 0;
+            goto paint;
+        }
 #endif
         char *click = strstr(request, "\"click\":[[");
         if (click) {
@@ -101,13 +127,23 @@ static int renderer(void) {
         }
         if (frame == 0) {
             if (!strstr(request, "\"document\":") || !strstr(request, "\"bridge\":")) return 9;
-        } else if (strstr(request, "\"document\":") || strstr(request, "\"bridge\":")) return 9;
+#if PROBE_MODE >= 4
+            dynamic = strstr(request, "\"guest\":") != NULL;
+#endif
+        } else if (strstr(request, "\"document\":") || strstr(request, "\"bridge\":") || strstr(request, "\"guest\":")) return 9;
         char *size = strstr(request, "\"size\":[");
-        unsigned width, height;
         if (!size || sscanf(size, "\"size\":[%u,%u]", &width, &height) != 2
                 || !width || !height || width > 4096 || height > 4096) return 6;
-        if (!header(width * height * 4, sizeof(layout) - 1)
-                || !send_bytes(layout, sizeof(layout) - 1)) return 7;
+#if PROBE_MODE >= 4
+paint:
+        ;
+        const char *current_layout = dynamic ? dynamic_layout : layout;
+#else
+        const char *current_layout = layout;
+#endif
+        unsigned layout_size = (unsigned)strlen(current_layout);
+        if (!header(width * height * 4, layout_size)
+                || !send_bytes(current_layout, layout_size)) return 7;
         for (unsigned x = 0; x < width; ++x) {
             row[x * 4] = 12;
             row[x * 4 + 1] = 34;

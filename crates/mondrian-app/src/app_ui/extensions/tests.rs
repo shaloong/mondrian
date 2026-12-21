@@ -486,6 +486,8 @@ fn docked_tool_follows_layout_reorder_reload_and_removal() {
 
 #[path = "authoring_tests.rs"]
 mod authoring;
+#[path = "native_provider_bench.rs"]
+mod native_provider_bench;
 
 #[test]
 fn rollback_never_changes_package_identity_or_publishes_a_broken_candidate() {

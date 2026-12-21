@@ -171,6 +171,8 @@ def main():
     parser.add_argument("--test-binary", type=Path)
     parser.add_argument("--workbench-test-binary", type=Path)
     parser.add_argument("--compiler")
+    parser.add_argument("--benchmark", action="store_true",
+                        help="compare identical trusted native work in ordinary and confined processes")
     parser.add_argument("--resource-pressure", action="store_true",
                         help="run bounded OS resource pressure checks in addition to normal conformance")
     parser.add_argument("--crash-check", action="store_true")
@@ -232,6 +234,11 @@ def main():
         env = dict(os.environ, MONDRIAN_NATIVE_TEST_SENTINEL="private fixture",
                    MONDRIAN_NATIVE_TEST_PYTHON=sys.executable,
                    MONDRIAN_NATIVE_TEST_RUNNER=str(Path(__file__).resolve()))
+        env.pop("MONDRIAN_NATIVE_BENCHMARK", None)
+        if args.benchmark:
+            if not args.workbench_test_binary:
+                raise RuntimeError("--benchmark requires --workbench-test-binary")
+            env["MONDRIAN_NATIVE_BENCHMARK"] = "1"
         env.pop("MONDRIAN_NATIVE_PRESSURE", None)
         env.pop("MONDRIAN_NATIVE_CPU_STALLED", None)
         variables = ["MONDRIAN_NATIVE_PROBE", "MONDRIAN_NATIVE_BAD_GREETING", "MONDRIAN_NATIVE_STALLED"]
@@ -265,7 +272,7 @@ def main():
         if "test result: ok. 1 passed;" not in result:
             raise RuntimeError("native provider conformance test did not run")
         if args.workbench_test_binary:
-            for mode in range(4):
+            for mode in range(6):
                 web_source = source.with_name("native_web_probe.c")
                 output = root / (f"web-{mode}.exe" if windows else f"web-{mode}")
                 if windows:

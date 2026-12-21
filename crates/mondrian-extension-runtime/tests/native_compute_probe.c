@@ -1,6 +1,8 @@
 /* Independently implemented public batch-transform service fixture.
  * The test language has four explicit commands; it is not an interpreter. */
 #include <stdint.h>
+#include <inttypes.h>
+#include <time.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -110,10 +112,47 @@ static int check_bundle(const char *program) {
 #endif
 #endif
 
+/* Controlled cost comparison uses this exact executable in an ordinary
+ * independent process and an actual authorized private provider instance. */
+static uint64_t wall_ns(void) {
+#ifdef _WIN32
+    LARGE_INTEGER counter, frequency;
+    if (!QueryPerformanceCounter(&counter) || !QueryPerformanceFrequency(&frequency)) return 0;
+    return (uint64_t)((long double)counter.QuadPart * 1000000000.0L / frequency.QuadPart);
+#else
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t)) return 0;
+    return (uint64_t)t.tv_sec * UINT64_C(1000000000) + (uint64_t)t.tv_nsec;
+#endif
+}
+static uint64_t cpu_ns(void) {
+#ifdef _WIN32
+    FILETIME created, exited, kernel, user;
+    ULARGE_INTEGER k, u;
+    if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return 0;
+    k.LowPart = kernel.dwLowDateTime; k.HighPart = kernel.dwHighDateTime;
+    u.LowPart = user.dwLowDateTime; u.HighPart = user.dwHighDateTime;
+    return (k.QuadPart + u.QuadPart) * UINT64_C(100);
+#else
+    struct timespec t;
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t)) return 0;
+    return (uint64_t)t.tv_sec * UINT64_C(1000000000) + (uint64_t)t.tv_nsec;
+#endif
+}
+static uint64_t compute_fixture(void) {
+    volatile uint64_t value = 1;
+    for (unsigned i = 0; i < 100000000u; ++i) {
+        value = value * UINT64_C(6364136223846793005) + i;
+    }
+    return value;
+}
+
 static int worker(void) {
+    uint64_t entry_wall = wall_ns();
     unsigned char header[12], visual[2][32], time[2][48];
     char source[128], reply[256], extra;
     if (!send_all("MXP1\017batch-transform", 20)) return 1;
+    uint64_t greeting_ns = wall_ns() - entry_wall;
     if (!read_all(header, sizeof(header)) || memcmp(header, "MXB1", 4)
         || header[4] != 2 || header[5] != (2|32) || header[6] != 2 || header[7] > 1)
         return 2;
@@ -139,11 +178,22 @@ static int worker(void) {
         return send_text("{\"status\":\"rejected\",\"diagnostic\":\"fixture rejection\",\"output\":\"ran\"}") ? 0 : 9;
     if (!strcmp(source, "invalid"))
         return send_text("{\"status\":\"completed\",\"values\":[1],\"output\":\"\"}") ? 0 : 9;
-    if (strcmp(source, "match-earliest-scale")) return 10;
+    int benchmark = !strcmp(source, "benchmark");
+    if (!benchmark && strcmp(source, "match-earliest-scale")) return 10;
     float sx = f32(visual[first]+8), sy = f32(visual[first]+12);
+    char report[112] = "fixture";
+    if (benchmark) {
+        uint64_t start_wall = wall_ns(), start_cpu = cpu_ns();
+        uint64_t checksum = compute_fixture();
+        uint64_t elapsed_cpu = cpu_ns() - start_cpu, elapsed_wall = wall_ns() - start_wall;
+        if (!elapsed_cpu || !elapsed_wall) return 13;
+        int count = snprintf(report, sizeof(report), "bench:%" PRIu64 ":%" PRIu64 ":%" PRIu64 ":%" PRIu64,
+            elapsed_cpu, elapsed_wall, greeting_ns, checksum);
+        if (count <= 0 || count >= sizeof(report)) return 14;
+    }
     int n = snprintf(reply, sizeof(reply),
-        "{\"status\":\"completed\",\"values\":[0,0,%.9g,%.9g,0,0,0,0,0,0,%.9g,%.9g,0,0,0,0],\"output\":\"fixture\"}",
-        (double)sx, (double)sy, (double)sx, (double)sy);
+        "{\"status\":\"completed\",\"values\":[0,0,%.9g,%.9g,0,0,0,0,0,0,%.9g,%.9g,0,0,0,0],\"output\":\"%s\"}",
+        (double)sx, (double)sy, (double)sx, (double)sy, report);
     return n > 0 && n < sizeof(reply) && send_all(reply, (unsigned)n) ? 0 : 11;
 }
 #ifdef _WIN32

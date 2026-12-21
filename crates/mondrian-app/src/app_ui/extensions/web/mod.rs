@@ -236,9 +236,23 @@ impl Surface {
             self.projection.input.script.is_some() || frame.layout.guest.is_empty(),
             "guest controls require a dynamic panel"
         );
-        self.guest_controls
-            .retain(|id, _| frame.layout.guest.iter().any(|p| p.id == *id));
-        for p in &frame.layout.guest {
+        self.sync_guest(&frame.layout.guest);
+        controls.extend(frame.layout.guest.iter().map(|p| Control::Guest(p.id)));
+        self.scroll.settle(
+            frame.layout.top,
+            frame.layout.limit,
+            f64::from(frame.size[1]) / f64::from(bounds.height),
+        );
+        self.controls = controls;
+        self.displayed = self.ticks();
+        self.presented = Some(frame.serial);
+        Ok(())
+    }
+
+    fn sync_guest(&mut self, placements: &[guest::Placement]) {
+        let bounds = self.bounds;
+        self.guest_controls.retain(|id, _| placements.iter().any(|p| p.id == *id));
+        for p in placements {
             let [l, t, r, b] = p.bounds;
             let rect = Rect::new(
                 bounds.x + l * bounds.width,
@@ -252,17 +266,7 @@ impl Surface {
                 .entry(p.id)
                 .or_insert_with(|| guest::Control::new(p, &self.guest_events));
             control.update(p, queued, &self.guest_events, rect);
-            controls.push(Control::Guest(p.id));
         }
-        self.scroll.settle(
-            frame.layout.top,
-            frame.layout.limit,
-            f64::from(frame.size[1]) / f64::from(bounds.height),
-        );
-        self.controls = controls;
-        self.displayed = self.ticks();
-        self.presented = Some(frame.serial);
-        Ok(())
     }
 
     fn ticks(&self) -> Ticks {
@@ -611,7 +615,7 @@ impl Frame {
 
 enum Pending {
     Render(Document),
-    Probe(Document),
+    Probe(Document, bool),
     GuestInput,
     Click {
         sender: Option<WidgetId>,
@@ -711,20 +715,17 @@ impl Session {
                     }
                     poll.repaint = true;
                 }
-                Pending::Probe(rendered) => {
-                    let changed = !bytes.is_empty();
-                    self.next_probe = Some(
-                        Instant::now() + Duration::from_millis(if changed { 33 } else { 100 }),
-                    );
-                    if changed && rendered == doc {
+                Pending::Probe(rendered, force) => {
+                    let mut changed = false;
+                    if !bytes.is_empty() && rendered == doc {
                         let previous = self.frame.as_ref().expect("probed document has a frame");
-                        if view.has_transient_interaction() {
+                        changed = previous.layout != layout
+                            || changes.as_ref().is_none_or(|(_, rows)| !rows.is_empty());
+                        if (changed || force) && view.has_transient_interaction() {
                             // A dynamic redraw must not move a captured native field.
                             // The renderer consumed its dirty bit, so request a fresh frame.
                             self.force_probe = true;
-                        } else if previous.layout != layout
-                            || changes.as_ref().is_none_or(|(_, rows)| !rows.is_empty())
-                        {
+                        } else if changed {
                             let serial = Uuid::new_v4();
                             preserve_native = previous.layout.buttons == layout.buttons
                                 && view.presented == Some(previous.serial)
@@ -746,8 +747,17 @@ impl Session {
                                 changes,
                             }));
                             poll.repaint = true;
+                        } else if force {
+                            // The DOM may reject or normalize a native edit
+                            // without changing its bitmap or layout. Restore
+                            // that authoritative value without a texture write.
+                            view.sync_guest(&layout.guest);
+                            poll.repaint = true;
                         }
                     }
+                    self.next_probe = Some(
+                        Instant::now() + Duration::from_millis(if changed { 33 } else { 100 }),
+                    );
                 }
                 Pending::GuestInput => {
                     self.next_probe = Some(Instant::now());
@@ -850,7 +860,7 @@ impl Session {
                     let force = std::mem::take(&mut self.force_probe);
                     self.submit(
                         Request::Probe { previous, force },
-                        Pending::Probe(doc.clone()),
+                        Pending::Probe(doc.clone(), force),
                     )?;
                 } else {
                     poll.wake = Some(poll.wake.map_or(deadline, |current| current.min(deadline)));

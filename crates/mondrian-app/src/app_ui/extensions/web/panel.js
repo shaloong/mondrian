@@ -127,11 +127,20 @@
   if (input.dynamic) {
     let dirty = true;
     const invalidate = () => { dirty = true; };
-    new MutationObserver(() => { generation++; invalidate(); }).observe(document.documentElement, {
+    const observer = new MutationObserver(() => { generation++; invalidate(); });
+    observer.observe(document.documentElement, {
       childList: true, subtree: true, attributes: true, characterData: true
     });
     window.addEventListener("mondrian-invalidate", invalidate);
     window.takeDirty = () => {
+      // A mounted surface is active in the editor even when its browser
+      // window is offscreen. Give guest UI a bounded host-driven frame event
+      // instead of depending on the engine's background timer frequency.
+      window.dispatchEvent(new Event("mondrian-panel-frame"));
+      if (observer.takeRecords().length) {
+        generation++;
+        invalidate();
+      }
       const changed = dirty || document.getAnimations().some(a => a.playState === "running");
       dirty = false;
       return changed;

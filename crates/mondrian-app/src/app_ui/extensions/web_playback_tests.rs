@@ -530,10 +530,14 @@ fn compare(source: Option<&Path>, dynamic: bool) {
           marker.style.cssText = "position:fixed;right:0;bottom:0;width:16px;height:16px;background:red;pointer-events:none";
           document.body.append(marker);
           let alternate = false;
-          setInterval(() => {
+          let last = performance.now();
+          window.addEventListener("mondrian-panel-frame", () => {
+            const now = performance.now();
+            if (now - last < 125) return;
+            last = now;
             alternate = !alternate;
             marker.style.background = alternate ? "lime" : "red";
-          }, 125);
+          });
         "#
         );
     }

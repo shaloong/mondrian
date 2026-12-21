@@ -122,7 +122,7 @@ impl Request {
             !matches!(self, Self::GuestInput(_)) || len == 0,
             "guest input returned a command"
         );
-        let unchanged = matches!(self, Self::Probe { .. }) && len == 0;
+        let unchanged = matches!(self, Self::Probe { force: false, .. }) && len == 0;
         ensure!(
             unchanged || expected.map_or(len <= 128, |n| len == n),
             "unexpected Web panel reply length"

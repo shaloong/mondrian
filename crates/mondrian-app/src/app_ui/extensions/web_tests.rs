@@ -201,28 +201,30 @@ fn web_dynamic_renderer_resource_pressure_is_bounded_and_recoverable() {
                 const root = document.documentElement;
                 root.style.background = "#202020";
                 let retained = [];
-                let timer;
+                let mode = 0;
                 function exercise(count, finished) {
-                  clearInterval(timer);
-                  retained = [];
-                  root.style.background = "#303030";
-                  timer = setInterval(() => {
-                    try {
-                      const block = new Uint8Array(16 * 1024 * 1024);
-                      for (let i = 0; i < block.length; i += 4096) block[i] = 1;
-                      retained.push(block);
-                    } catch (_) {
-                      clearInterval(timer);
-                      retained = [];
-                      root.style.background = "#a0a0a0";
-                      return;
-                    }
-                    if (retained.length === count) {
-                      clearInterval(timer);
-                      retained = [];
-                      root.style.background = finished;
-                    }
-                  }, 100);
+                  if (mode !== count) {
+                    retained = [];
+                    mode = count;
+                  }
+                  try {
+                    const block = new Uint8Array(16 * 1024 * 1024);
+                    for (let i = 0; i < block.length; i += 4096) block[i] = 1;
+                    retained.push(block);
+                  } catch (_) {
+                    retained = [];
+                    mode = 0;
+                    root.style.background = "#a0a0a0";
+                    return;
+                  }
+                  if (retained.length === count) {
+                    retained = [];
+                    mode = 0;
+                    root.style.background = finished;
+                  } else {
+                    const n = retained.length;
+                    root.style.background = `rgb(${n},${n},${n})`;
+                  }
                 }
                 for (const [label, count, color] of [["Baseline",8,"#606060"],["Pressure",70,"#e0e0e0"]]) {
                   const button = document.createElement("button");
@@ -253,37 +255,50 @@ fn web_dynamic_renderer_resource_pressure_is_bounded_and_recoverable() {
     );
     let mut panels = Panels::new(4096);
     assert!(wait(&mut host, &mut panels, 1.).is_empty());
-    assert!(activate_control(&mut host, panel, 0).is_empty());
-    let deadline = Instant::now() + Duration::from_secs(8);
-    loop {
-        assert!(host.root_mut().poll_web_panels(&mut panels, 1.).actions.is_empty());
-        let frame = panels.frames().next().expect("128 MiB control failed");
-        if frame.pixels[..4] == [96, 96, 96, 255] {
-            break;
+    // Pace allocation from the host, rather than from a background page
+    // timer whose frequency differs among graphical engines.
+    let pulse = |host: &mut AppUiHost, panels: &mut Panels, control, expected: u8| {
+        assert!(host.root_mut().poll_web_panels(panels, 1.).actions.is_empty());
+        if panels.frames().next().is_none() {
+            return Some("renderer retired");
         }
-        assert!(Instant::now() < deadline, "128 MiB control did not finish");
-        std::thread::sleep(Duration::from_millis(15));
+        assert!(activate_control(host, panel, control).is_empty());
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            assert!(host.root_mut().poll_web_panels(panels, 1.).actions.is_empty());
+            let Some(frame) = panels.frames().next() else {
+                return Some("renderer retired");
+            };
+            if frame.pixels[..4] == [160, 160, 160, 255] {
+                return Some("allocation rejected");
+            }
+            if frame.pixels[..4] == [expected, expected, expected, 255] {
+                return None;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "allocation step {expected} did not settle"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    for i in 1..=8 {
+        assert!(
+            pulse(&mut host, &mut panels, 0, if i == 8 { 96 } else { i }).is_none(),
+            "128 MiB positive control failed"
+        );
+        std::thread::sleep(Duration::from_millis(100));
     }
     let original = panels.frames().next().unwrap().serial;
     let started = Instant::now();
-    assert!(activate_control(&mut host, panel, 1).is_empty());
-    let outcome = loop {
-        assert!(host.root_mut().poll_web_panels(&mut panels, 1.).actions.is_empty());
-        let Some(frame) = panels.frames().next() else {
-            break "renderer retired";
-        };
-        if frame.pixels[..4] == [160, 160, 160, 255] {
-            break "allocation rejected";
+    let mut outcome = "fixture reached 1120 MiB";
+    for i in 1..=70 {
+        if let Some(result) = pulse(&mut host, &mut panels, 1, if i == 70 { 224 } else { i }) {
+            outcome = result;
+            break;
         }
-        if frame.pixels[..4] == [224, 224, 224, 255] {
-            break "fixture reached 1120 MiB";
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(20),
-            "memory-pressure fixture did not settle"
-        );
-        std::thread::sleep(Duration::from_millis(15));
-    };
+        std::thread::sleep(Duration::from_millis(100));
+    }
     eprintln!(
         "web-resource-pressure {outcome} elapsed={:?}",
         started.elapsed()
@@ -318,6 +333,7 @@ fn browser_to_dock_guest_semantic_controls_keyboard_and_ime() {
     let script = package["windows"][0]["web"]["script"].as_str().unwrap().to_owned()
         + r##"
       document.documentElement.style.background = "red";
+      text.maxLength = 4;
       text.addEventListener("input", () => document.documentElement.style.background = text.value === "镜头🙂" ? "lime" : "red");
       notes.addEventListener("input", () => document.documentElement.style.background = notes.value === "A\nB" ? "#808080" : "red");
       flag.addEventListener("change", () => document.documentElement.style.background = flag.checked ? "#a0a0a0" : "red");
@@ -418,6 +434,20 @@ fn browser_to_dock_guest_semantic_controls_keyboard_and_ime() {
     );
     route(&mut router, &mut host, UiEvent::ImeCommit("镜头🙂".into()));
     wait_color(&mut host, &mut panels, [0, 255, 0, 255]);
+    assert_eq!(router.focused(), Some(ids[0]));
+    let settled = panels.frames().next().unwrap().serial;
+    route(&mut router, &mut host, UiEvent::TextInput("x".into()));
+    assert!(wait(&mut host, &mut panels, 1.).is_empty());
+    let text = mounted(host.root().dock(), panel)
+        .unwrap()
+        .child(0)
+        .unwrap()
+        .as_any()
+        .unwrap()
+        .downcast_ref::<mondrian_ui_widgets::TextInput>()
+        .unwrap();
+    assert_eq!(text.text(), "镜头🙂");
+    assert_eq!(panels.frames().next().unwrap().serial, settled);
     assert_eq!(router.focused(), Some(ids[0]));
     route(&mut router, &mut host, key(KeyCode::Tab));
     assert_eq!(router.focused(), Some(ids[1]));
@@ -2114,7 +2144,7 @@ fn native_provider_to_workbench() {
         let digest = blake3::hash(&std::fs::read(&image).unwrap()).to_string();
         let manifest = json!({
             "id":provider,"api":1,"revision":mode+1,
-            "runtime_provider":{"service":"web-ui","protocols":[2],
+            "runtime_provider":{"service":"web-ui","protocols":[2],"web_script":mode>=4,
                 "workers":[{"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"blake3":digest}]}
         }).to_string();
         let signed = json!({
@@ -2321,6 +2351,60 @@ fn native_provider_to_workbench() {
             panels.frames().next().is_none(),
             "invalid native reply was published"
         );
+        assert!(panels.shutdown());
+        assert_eq!(active_instances(), 0);
+    }
+    let mut dynamic: Value = serde_json::from_str(SOURCE_WEB).unwrap();
+    dynamic["revision"] = json!(dynamic["revision"].as_u64().unwrap() + 1);
+    dynamic["windows"][0]["provider"] = web_pin();
+    dynamic["windows"][0]["web"]["script"] = json!("document.body.dataset.dynamic = 'yes';");
+    install(
+        &path,
+        &dynamic.to_string(),
+        &[
+            "--allow-edit",
+            "--allow-selection",
+            "--allow-metadata",
+            "--allow-compute",
+        ],
+    )
+    .unwrap();
+    // An independently implemented signed renderer exercises the optional
+    // semantic input/probe contract, including an attempted authority escape.
+    for mode in 4..=5 {
+        install_provider(mode);
+        reload();
+        let (state, _) = two_clips();
+        let mut host = AppUiHost::new_with_preferences_path(
+            state,
+            AppUiPreferences::default(),
+            dir.path().join(format!("prefs-{mode}")),
+        );
+        let mut panels = Panels::new(4096);
+        run(&mut host, Action::FocusPanel(panel));
+        assert!(wait(&mut host, &mut panels, 1.).is_empty());
+        let original = panels.frames().next().unwrap().serial;
+        let view = mounted(host.root().dock(), panel).unwrap();
+        assert_eq!(view.child_count(), 3);
+        let button = view.child(2).unwrap();
+        assert_eq!(
+            button.accessibility().unwrap().name.as_deref(),
+            Some("Guest toggle")
+        );
+        assert!(activate_control(&mut host, panel, 2).is_empty());
+        assert!(wait(&mut host, &mut panels, 1.).is_empty());
+        if mode == 4 {
+            let frame = panels.frames().next().unwrap();
+            assert_ne!(frame.serial, original);
+            assert_eq!(&frame.pixels[..4], &[2, 34, 56, 255]);
+        } else {
+            assert!(
+                panels.frames().next().is_none(),
+                "guest input returned a native command"
+            );
+        }
+        assert!(host.root().extension_preview_action().is_none());
+        assert!(current().unwrap().command_available("studio.web-shots#halve"));
         assert!(panels.shutdown());
         assert_eq!(active_instances(), 0);
     }
