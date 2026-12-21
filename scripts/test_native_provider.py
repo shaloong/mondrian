@@ -233,9 +233,10 @@ def main():
                    MONDRIAN_NATIVE_TEST_PYTHON=sys.executable,
                    MONDRIAN_NATIVE_TEST_RUNNER=str(Path(__file__).resolve()))
         env.pop("MONDRIAN_NATIVE_PRESSURE", None)
+        env.pop("MONDRIAN_NATIVE_CPU_STALLED", None)
         variables = ["MONDRIAN_NATIVE_PROBE", "MONDRIAN_NATIVE_BAD_GREETING", "MONDRIAN_NATIVE_STALLED"]
         if args.resource_pressure:
-            variables.append("MONDRIAN_NATIVE_PRESSURE")
+            variables.extend(["MONDRIAN_NATIVE_PRESSURE", "MONDRIAN_NATIVE_CPU_STALLED"])
         for mode, variable in enumerate(variables):
             output = root / (f"probe-{mode}.exe" if windows else f"probe-{mode}")
             if windows:

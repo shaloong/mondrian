@@ -6,6 +6,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if PROBE_MODE == 4
+static void consume_cpu(void) {
+    volatile uint64_t value = 1;
+    for (;;) {
+        value = value * UINT64_C(6364136223846793005) + UINT64_C(1);
+    }
+}
+#endif
+
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -203,6 +212,8 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE prev, PWSTR command, int show) {
 #endif
 #if PROBE_MODE == 2
     Sleep(30000);
+#elif PROBE_MODE == 4
+    consume_cpu();
 #else
     HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
     HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
@@ -318,6 +329,8 @@ int main(int argc, char **argv) {
 #endif
 #if PROBE_MODE == 2
     sleep(30);
+#elif PROBE_MODE == 4
+    consume_cpu();
 #else
 #if PROBE_MODE == 1
     const char *ready = "MXP1\006web-ui";

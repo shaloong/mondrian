@@ -188,13 +188,144 @@ fn mounted(widget: &dyn Widget, panel: PanelKind) -> Option<&dyn Widget> {
 }
 
 #[test]
+#[ignore = "requires a graphical session and at least 3 GiB of available memory"]
+fn web_dynamic_renderer_resource_pressure_is_bounded_and_recoverable() {
+    let _guard = theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    // The fixture touches every 4 KiB page, keeps the allocations live, and
+    // never attempts to allocate more than 1120 MiB. It runs only on demand.
+    let source = json!({"api":1,"id":"studio.web-pressure","revision":1,
+        "windows":[{"id":"pressure","title":"Pressure","dock":true,"menus":["window"],
+            "web":{"html":"<main></main>","script":r##"
+                const root = document.documentElement;
+                root.style.background = "#202020";
+                let retained = [];
+                let timer;
+                function exercise(count, finished) {
+                  clearInterval(timer);
+                  retained = [];
+                  root.style.background = "#303030";
+                  timer = setInterval(() => {
+                    try {
+                      const block = new Uint8Array(16 * 1024 * 1024);
+                      for (let i = 0; i < block.length; i += 4096) block[i] = 1;
+                      retained.push(block);
+                    } catch (_) {
+                      clearInterval(timer);
+                      retained = [];
+                      root.style.background = "#a0a0a0";
+                      return;
+                    }
+                    if (retained.length === count) {
+                      clearInterval(timer);
+                      retained = [];
+                      root.style.background = finished;
+                    }
+                  }, 100);
+                }
+                for (const [label, count, color] of [["Baseline",8,"#606060"],["Pressure",70,"#e0e0e0"]]) {
+                  const button = document.createElement("button");
+                  button.textContent = label;
+                  button.style.cssText = "display:block;width:80%;height:32px;margin:16px";
+                  button.onclick = () => exercise(count,color);
+                  document.body.append(button);
+                }
+            "##}}]});
+    install(&path, &source.to_string(), &["--allow-compute"]).unwrap();
+    activate(snapshot(&path));
+    let (state, _) = two_clips();
+    let prefs = AppUiPreferences {
+        locale_preference: AppUiLocalePreference::EnUs,
+        ..Default::default()
+    };
+    let mut host = AppUiHost::new_with_preferences_path(state, prefs, dir.path().join("prefs"));
+    let panel = PanelKind::Extension(super::super::dock::panel_id(
+        "studio.web-pressure",
+        "pressure",
+    ));
+    let pending = PendingUiActions::default();
+    pending.push(Action::FocusPanel(panel));
+    host.drain_pending_actions(
+        &pending,
+        Rect::new(0., 0., 1280., 720.),
+        &NoopPlatformService,
+    );
+    let mut panels = Panels::new(4096);
+    assert!(wait(&mut host, &mut panels, 1.).is_empty());
+    assert!(activate_control(&mut host, panel, 0).is_empty());
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        assert!(host.root_mut().poll_web_panels(&mut panels, 1.).actions.is_empty());
+        let frame = panels.frames().next().expect("128 MiB control failed");
+        if frame.pixels[..4] == [96, 96, 96, 255] {
+            break;
+        }
+        assert!(Instant::now() < deadline, "128 MiB control did not finish");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let original = panels.frames().next().unwrap().serial;
+    let started = Instant::now();
+    assert!(activate_control(&mut host, panel, 1).is_empty());
+    let outcome = loop {
+        assert!(host.root_mut().poll_web_panels(&mut panels, 1.).actions.is_empty());
+        let Some(frame) = panels.frames().next() else {
+            break "renderer retired";
+        };
+        if frame.pixels[..4] == [160, 160, 160, 255] {
+            break "allocation rejected";
+        }
+        if frame.pixels[..4] == [224, 224, 224, 255] {
+            break "fixture reached 1120 MiB";
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "memory-pressure fixture did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    eprintln!(
+        "web-resource-pressure {outcome} elapsed={:?}",
+        started.elapsed()
+    );
+    // macOS WebContent is system-managed. Do not advertise a per-WebView
+    // ceiling on that engine merely because the controlled run was healthy.
+    if cfg!(any(windows, target_os = "linux")) {
+        assert_ne!(
+            outcome, "fixture reached 1120 MiB",
+            "configured renderer budget did not intervene"
+        );
+    }
+    if panels.frames().next().is_none() {
+        assert!(activate_first(&mut host, panel).is_empty());
+        assert!(wait(&mut host, &mut panels, 1.).is_empty());
+        assert_ne!(panels.frames().next().unwrap().serial, original);
+    }
+    assert!(panels.shutdown());
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
 #[ignore = "requires the Web panel runtime and a graphical session"]
 fn browser_to_dock_guest_semantic_controls_keyboard_and_ime() {
     let _guard = theme_test_guard();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("inventory");
-    let source = include_str!("../../../../../docs/extensions/examples/web-dashboard.json");
-    install(&path, source, &["--allow-compute"]).unwrap();
+    let mut package: Value = serde_json::from_str(include_str!(
+        "../../../../../docs/extensions/examples/web-dashboard.json"
+    ))
+    .unwrap();
+    let script = package["windows"][0]["web"]["script"].as_str().unwrap().to_owned()
+        + r##"
+      document.documentElement.style.background = "red";
+      text.addEventListener("input", () => document.documentElement.style.background = text.value === "镜头🙂" ? "lime" : "red");
+      notes.addEventListener("input", () => document.documentElement.style.background = notes.value === "A\nB" ? "#808080" : "red");
+      flag.addEventListener("change", () => document.documentElement.style.background = flag.checked ? "#a0a0a0" : "red");
+      apply.addEventListener("click", () => document.documentElement.style.background =
+        text.value === "镜头🙂" && notes.value === "A\nB" && flag.checked ? "#404040" : "red");
+    "##;
+    package["windows"][0]["web"]["script"] = json!(script);
+    install(&path, &package.to_string(), &["--allow-compute"]).unwrap();
     activate(snapshot(&path));
     let (state, _) = two_clips();
     let prefs = AppUiPreferences {
@@ -226,12 +357,8 @@ fn browser_to_dock_guest_semantic_controls_keyboard_and_ime() {
             AccessibilityRole::Button
         ]
     );
-    for (control, name) in controls.iter().zip([
-        "Guest text",
-        "Guest notes",
-        "Guest flag",
-        "Apply presentation",
-    ]) {
+    for (control, name) in controls.iter().zip(["Shot label", "Review notes", "Ready", "Show note"])
+    {
         assert_eq!(control.name.as_deref(), Some(name));
         assert!(control.state.focusable);
     }

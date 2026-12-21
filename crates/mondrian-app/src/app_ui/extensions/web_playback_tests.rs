@@ -229,6 +229,7 @@ fn prime(
 #[derive(Clone, Copy, Debug)]
 enum Workload {
     Shots(usize),
+    DynamicShots(usize),
     Opacity { drag: bool },
 }
 
@@ -318,8 +319,8 @@ fn play(
         None => (cuts(), FPS * 2),
     };
     let (count, owner, window) = match workload {
-        Workload::Shots(0) => (0, "studio.shots", "shots"),
-        Workload::Shots(n) => (n, "studio.web-shots", "shots"),
+        Workload::Shots(0) | Workload::DynamicShots(0) => (0, "studio.shots", "shots"),
+        Workload::Shots(n) | Workload::DynamicShots(n) => (n, "studio.web-shots", "shots"),
         Workload::Opacity { .. } => {
             let id = state.active_sequence().unwrap().video_tracks[0].clips[0].id;
             state.select_clip_by_id(id).unwrap();
@@ -443,6 +444,20 @@ fn play(
             "frozen slider: {updates:?} for {} inputs",
             drag.inputs
         );
+    } else if matches!(workload, Workload::DynamicShots(n) if n > 0) {
+        assert!(
+            updates.iter().all(|&n| n > 0),
+            "dynamic panel stopped updating: {updates:?}"
+        );
+        let naive = expected * updates.iter().sum::<usize>();
+        assert!(
+            uploaded > 0 && uploaded < naive,
+            "small guest updates did not reuse texture rows"
+        );
+        assert_eq!(
+            deliveries.failed, 0,
+            "dynamic panel caused failed Viewer deliveries"
+        );
     } else {
         assert_eq!(uploaded, 0, "static browser frames were uploaded again");
     }
@@ -486,7 +501,13 @@ fn play(
 #[test]
 #[ignore = "requires real browser workers and GPU UI rendering"]
 fn web_panel_playback_keeps_the_viewer_live_without_static_reuploads() {
-    compare(None);
+    compare(None, false);
+}
+
+#[test]
+#[ignore = "requires real browser workers and GPU UI rendering"]
+fn web_panel_playback_keeps_dynamic_guest_updates_and_viewer_live() {
+    compare(None, true);
 }
 
 #[test]
@@ -494,18 +515,36 @@ fn web_panel_playback_keeps_the_viewer_live_without_static_reuploads() {
 fn web_panel_playback_decodes_media_without_static_reuploads() {
     let source = std::env::var_os("MONDRIAN_PANEL_FOOTAGE").expect("set MONDRIAN_PANEL_FOOTAGE");
     let source = Path::new(&source).canonicalize().unwrap();
-    compare(Some(&source));
+    compare(Some(&source), false);
 }
 
-fn compare(source: Option<&Path>) {
+fn compare(source: Option<&Path>, dynamic: bool) {
     let _guard = theme_test_guard();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("inventory");
     let mut package: Value = serde_json::from_str(SOURCE_WEB).unwrap();
+    if dynamic {
+        package["windows"][0]["web"]["script"] = json!(
+            r#"
+          const marker = document.createElement("div");
+          marker.style.cssText = "position:fixed;right:0;bottom:0;width:16px;height:16px;background:red;pointer-events:none";
+          document.body.append(marker);
+          let alternate = false;
+          setInterval(() => {
+            alternate = !alternate;
+            marker.style.background = alternate ? "lime" : "red";
+          }, 125);
+        "#
+        );
+    }
     let mut second = package["windows"][0].clone();
     second["id"] = json!("alternate");
     package["windows"].as_array_mut().unwrap().push(second);
-    install(&path, &package.to_string(), FLAGS).unwrap();
+    let mut grants = FLAGS.to_vec();
+    if dynamic {
+        grants.push("--allow-compute");
+    }
+    install(&path, &package.to_string(), &grants).unwrap();
     install(&path, NATIVE, &["--allow-edit"]).unwrap();
     activate(snapshot(&path));
     let mut gpu = TestUiFramebuffer::new(SIZE);
@@ -513,7 +552,11 @@ fn compare(source: Option<&Path>) {
     for (run, count) in [0, 1, 2, 2, 1, 0].into_iter().enumerate() {
         let canvas = play(
             &dir.path().join(format!("prefs-{run}")),
-            Workload::Shots(count),
+            if dynamic {
+                Workload::DynamicShots(count)
+            } else {
+                Workload::Shots(count)
+            },
             &mut gpu,
             source,
         );

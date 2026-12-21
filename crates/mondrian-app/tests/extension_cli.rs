@@ -992,6 +992,22 @@ fn signed_native_provider_uses_confined_startup_and_retires_bad_or_stalled_worke
             );
         }
     }
+    if std::env::var_os("MONDRIAN_NATIVE_CPU_STALLED").is_some() {
+        let cpu = "studio.cpu-stalled";
+        prepare(cpu, 1, "MONDRIAN_NATIVE_CPU_STALLED");
+        let start = std::time::Instant::now();
+        run(&["verify-provider", cpu], false);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(15),
+            "CPU-bound process did not retire"
+        );
+        assert!(
+            elapsed >= stalled_duration / 2,
+            "CPU fixture exited before the startup deadline"
+        );
+        eprintln!("native CPU-bound startup retired in {elapsed:?}, blocked-pipe control {stalled_duration:?}");
+    }
     let runner = std::env::var_os("MONDRIAN_NATIVE_TEST_RUNNER").unwrap();
     let python = std::env::var_os("MONDRIAN_NATIVE_TEST_PYTHON").unwrap();
     let crash = Command::new(python)
