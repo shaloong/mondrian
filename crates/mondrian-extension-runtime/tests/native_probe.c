@@ -208,11 +208,13 @@ int WINAPI wWinMain(HINSTANCE h, HINSTANCE prev, PWSTR command, int show) {
     HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
 #if PROBE_MODE == 1
     const char *ready = "MXP2\006web-ui";
+#elif defined(PROBE_GUEST)
+    const char *ready = "MXP1\017batch-transform";
 #else
     const char *ready = "MXP1\006web-ui";
 #endif
     DWORD written = 0, got = 0;
-    if (!WriteFile(output, ready, 11, &written, NULL) || written != 11) return 8;
+    if (!WriteFile(output, ready, (DWORD)strlen(ready), &written, NULL) || written != strlen(ready)) return 8;
     char byte;
     if (ReadFile(input, &byte, 1, &got, NULL) && got != 0) return 9;
 #endif
@@ -319,10 +321,12 @@ int main(int argc, char **argv) {
 #else
 #if PROBE_MODE == 1
     const char *ready = "MXP2\006web-ui";
+#elif defined(PROBE_GUEST)
+    const char *ready = "MXP1\017batch-transform";
 #else
     const char *ready = "MXP1\006web-ui";
 #endif
-    if (write(STDOUT_FILENO, ready, 11) != 11) return 8;
+    if (write(STDOUT_FILENO, ready, strlen(ready)) != (ssize_t)strlen(ready)) return 8;
     char byte;
     if (read(STDIN_FILENO, &byte, 1) > 0) return 9;
 #endif

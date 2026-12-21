@@ -28,6 +28,13 @@ pub(super) fn read(path: &Path, max: u64) -> Result<Vec<u8>> {
 // Only consume the sink after success. The opened object can grow between
 // metadata and EOF, so even a streaming consumer needs the read limit.
 pub(super) fn copy_bounded(path: &Path, max: u64, sink: &mut impl std::io::Write) -> Result<u64> {
+    let file = open_bounded(path, max)?;
+    let bytes = std::io::copy(&mut file.take(max + 1), sink)?;
+    ensure!(bytes <= max, "file exceeds size budget");
+    Ok(bytes)
+}
+
+pub(super) fn open_bounded(path: &Path, max: u64) -> Result<fs::File> {
     let metadata = fs::symlink_metadata(path)?;
     ensure!(
         metadata.is_file() && metadata.len() <= max,
@@ -63,9 +70,7 @@ pub(super) fn copy_bounded(path: &Path, max: u64, sink: &mut impl std::io::Write
         opened.is_file() && opened.len() <= max,
         "expected a bounded regular file"
     );
-    let bytes = std::io::copy(&mut file.take(max + 1), sink)?;
-    ensure!(bytes <= max, "file exceeds size budget");
-    Ok(bytes)
+    Ok(file)
 }
 // The exact bytes reviewed or published, independent of the session-only
 // suspension of a failed package. Never use timestamps as grant identity.

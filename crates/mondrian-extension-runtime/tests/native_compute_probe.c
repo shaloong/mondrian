@@ -7,6 +7,7 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <wchar.h>
 static int input(char *buf, unsigned len) {
     DWORD got;
     return ReadFile(GetStdHandle(STD_INPUT_HANDLE), buf, len, &got, NULL) ? (int)got : 0;
@@ -53,6 +54,62 @@ static float f32(const unsigned char *bytes) {
     memcpy(&value, &bits, 4);
     return value;
 }
+#ifdef BUNDLE_PROBE
+/* Validate real, signed sibling resources and read-only payload authority
+ * before sending the public service greeting. */
+#ifdef _WIN32
+static int check_bundle(void) {
+    wchar_t path[32768];
+    DWORD size=GetModuleFileNameW(NULL,path,32768);
+    if (!size || size>=32740) return 0;
+    wchar_t *leaf=wcsrchr(path,L'\\');
+    if(!leaf) return 0;
+    ++leaf;
+    wcscpy(leaf,L"data.txt");
+    HANDLE file=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,0,NULL);
+    if(file==INVALID_HANDLE_VALUE)return 0;
+    char data[16];DWORD got=0;
+    BOOL ok=ReadFile(file,data,sizeof(data),&got,NULL);
+    CloseHandle(file);
+    if(!ok || got!=sizeof(data) || memcmp(data,"verified payload",16))return 0;
+    file=CreateFileW(path,GENERIC_WRITE,FILE_SHARE_READ,NULL,OPEN_EXISTING,0,NULL);
+    if(file!=INVALID_HANDLE_VALUE){CloseHandle(file);return 0;}
+    wcscpy(leaf,L"new.txt");
+    file=CreateFileW(path,GENERIC_WRITE,0,NULL,CREATE_NEW,0,NULL);
+    if(file!=INVALID_HANDLE_VALUE){CloseHandle(file);return 0;}
+    wcscpy(leaf,L"..\\reserved");
+    file=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ,NULL,OPEN_EXISTING,0,NULL);
+    if(file!=INVALID_HANDLE_VALUE){CloseHandle(file);return 0;}
+    return 1;
+}
+#else
+#include <fcntl.h>
+static int check_bundle(const char *program) {
+    char path[4096];
+    const char *leaf=strrchr(program,'/');
+    if(!leaf || leaf-program>4000)return 0;
+    unsigned length=(unsigned)(leaf-program)+1;
+    memcpy(path,program,length);
+    strcpy(path+length,"data.txt");
+    int fd=open(path,O_RDONLY);
+    if(fd<0)return 0;
+    char data[16];
+    int n=(int)read(fd,data,sizeof(data));
+    close(fd);
+    if(n!=sizeof(data)||memcmp(data,"verified payload",16))return 0;
+    fd=open(path,O_WRONLY);
+    if(fd>=0){close(fd);return 0;}
+    strcpy(path+length,"new.txt");
+    fd=open(path,O_WRONLY|O_CREAT|O_EXCL,0600);
+    if(fd>=0){close(fd);return 0;}
+    strcpy(path+length,"../reserved");
+    fd=open(path,O_RDONLY);
+    if(fd>=0){close(fd);return 0;}
+    return 1;
+}
+#endif
+#endif
+
 static int worker(void) {
     unsigned char header[12], visual[2][32], time[2][48];
     char source[128], reply[256], extra;
@@ -92,8 +149,19 @@ static int worker(void) {
 #ifdef _WIN32
 int WINAPI wWinMain(HINSTANCE h, HINSTANCE prev, PWSTR command, int show) {
     (void)h; (void)prev; (void)command; (void)show;
+#ifdef BUNDLE_PROBE
+    if(!check_bundle())return 12;
+#endif
     return worker();
 }
 #else
-int main(void) { return worker(); }
+int main(int argc,char **argv) {
+    (void)argc;
+#ifdef BUNDLE_PROBE
+    if(!check_bundle(argv[0]))return 12;
+#else
+    (void)argv;
+#endif
+    return worker();
+}
 #endif

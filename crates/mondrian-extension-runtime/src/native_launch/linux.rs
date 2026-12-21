@@ -107,37 +107,41 @@ pub(super) fn spawn(
         "--cap-drop",
         "ALL",
     ]);
-    // Only operating-system shared libraries are mounted. The worker image
-    // is the sole executable from the extension's private directory.
+    // The OS libraries and the verified runtime payload are read-only.
+    // A single-image worker sees no instance directory or lease file.
     for path in ["/usr/lib", "/usr/lib64", "/lib", "/lib64"] {
         if Path::new(path).is_dir() {
             cmd.args(["--ro-bind", path, path]);
         }
     }
-    cmd.arg("--ro-bind")
-        .arg(launch.image)
-        .arg("/worker")
-        .args([
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--size",
-            "16777216",
-            "--tmpfs",
-            "/tmp",
-            "--chdir",
-            "/tmp",
-            "--clearenv",
-            "--seccomp",
-        ])
-        .arg(fd.to_string())
-        .arg("/worker")
-        .process_group(0)
-        .env_clear()
-        .stdin(input)
-        .stdout(output)
-        .stderr(Stdio::null());
+    let executable = if let Some(payload) = launch.payload {
+        cmd.arg("--ro-bind").arg(payload).arg("/runtime");
+        Path::new("/runtime").join(launch.image.file_name().ok_or(io::ErrorKind::InvalidInput)?)
+    } else {
+        cmd.arg("--ro-bind").arg(launch.image).arg("/worker");
+        Path::new("/worker").to_owned()
+    };
+    cmd.args([
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--size",
+        "16777216",
+        "--tmpfs",
+        "/tmp",
+        "--chdir",
+        "/tmp",
+        "--clearenv",
+        "--seccomp",
+    ])
+    .arg(fd.to_string())
+    .arg(executable)
+    .process_group(0)
+    .env_clear()
+    .stdin(input)
+    .stdout(output)
+    .stderr(Stdio::null());
     // SAFETY: raw async-signal-safe syscalls only after fork. Preserve the
     // seccomp fd explicitly; bubblewrap consumes and closes it before exec.
     unsafe {

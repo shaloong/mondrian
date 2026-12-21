@@ -2266,6 +2266,18 @@ fn native_guest_approval_is_distinct_and_bound_to_the_signed_revision() {
     // The retained signed image cannot acquire authorization merely by swapping the artifact.
     inventory.packages[0].package = inventory.packages[0].previous.take().unwrap();
     assert!(Snapshot::compile(inventory).is_err());
+    assert!(cli::manage(&path, &["rollback".into(), "studio.native-guest".into()]).is_err());
+    let args = std::iter::once("rollback")
+        .chain(std::iter::once("studio.native-guest"))
+        .chain(COMPUTE_GRANTS.iter().copied())
+        .chain(["--allow-execute-native"])
+        .map(OsString::from)
+        .collect::<Vec<_>>();
+    cli::manage(&path, &args).unwrap();
+    assert_eq!(
+        snapshot(&path).inventory.find("studio.native-guest").unwrap().package.revision,
+        1
+    );
     cli::manage(
         &path,
         &[
@@ -2354,7 +2366,43 @@ fn signed_native_guest_to_workbench() {
             .next()
             .is_none());
     }
-    deploy("MONDRIAN_NATIVE_COMPUTE", 4, "invalid", true);
+    // Apply the file/network/child-process policy to the direct signed
+    // guest role too. The independently compiled fixture greets only after
+    // the actual OS boundary checks have succeeded.
+    deploy("MONDRIAN_NATIVE_GUEST_POLICY", 4, "match-scale", false);
+    deploy("MONDRIAN_NATIVE_COMPUTE", 5, "stall", true);
+    activate(snapshot(&path));
+    let (state, _) = two_clips();
+    let action = current().unwrap().action(&state, command.into(), None);
+    let Some(Request::Compute(task)) = resolve(&action, &state, AppUiLocale::EnUs, None).unwrap()
+    else {
+        panic!()
+    };
+    let (mut cancelled, _) =
+        task.start(&state, &NoopPlatformService, AppUiLocale::EnUs).unwrap().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while std::fs::read_dir(dir.path().join("runtime-instances"))
+        .unwrap()
+        .next()
+        .is_none()
+    {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    cancelled.cancel();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !cancelled.poll(&state) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(cancelled.advance(&state, AppUiLocale::EnUs).is_err());
+    assert!(current().unwrap().active_package(id).is_some());
+    assert!(current().unwrap().faults.is_empty());
+    assert!(std::fs::read_dir(dir.path().join("runtime-instances"))
+        .unwrap()
+        .next()
+        .is_none());
+    deploy("MONDRIAN_NATIVE_COMPUTE", 6, "invalid", true);
     activate(snapshot(&path));
     let (state, _) = two_clips();
     let action = current().unwrap().action(&state, command.into(), None);
@@ -2375,5 +2423,91 @@ fn signed_native_guest_to_workbench() {
     assert!(snapshot(&path).active_package(id).is_some());
     activate(snapshot(&path));
     assert!(current().unwrap().command_available(command));
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+#[ignore = "requires a signed bundled native provider and its real sibling data fixture"]
+fn native_bundled_provider_to_workbench() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use ed25519_dalek::{Signer, SigningKey};
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let secret = SigningKey::from_bytes(&[8; 32]);
+    let publisher = STANDARD.encode(secret.verifying_key().to_bytes());
+    let archive = std::path::PathBuf::from(std::env::var_os("MONDRIAN_NATIVE_BUNDLE").unwrap());
+    let size = std::env::var("MONDRIAN_NATIVE_BUNDLE_BYTES").unwrap().parse::<u64>().unwrap();
+    let digest = blake3::hash(&std::fs::read(&archive).unwrap()).to_string();
+    let manifest=json!({"id":"studio.compute-provider","api":1,"revision":1,
+        "runtime_provider":{"service":"batch-transform","protocols":[1],"workers":[{"os":std::env::consts::OS,
+            "arch":std::env::consts::ARCH,"blake3":digest,"bundle":{"files":2,"expanded_bytes":size}}]}}).to_string();
+    let signed = json!({"publisher":publisher,"manifest":manifest,
+        "ed25519":STANDARD.encode(secret.sign(&[b"mondrian.extension.v1\0".as_slice(),manifest.as_bytes()].concat()).to_bytes())});
+    install(
+        &path,
+        &signed.to_string(),
+        &[
+            "--allow-provide-runtime",
+            &format!("--publisher={publisher}"),
+        ],
+    )
+    .unwrap();
+    cli::manage(
+        &path,
+        &[
+            "stage-worker".into(),
+            "studio.compute-provider".into(),
+            archive.into_os_string(),
+        ],
+    )
+    .unwrap();
+    install(
+        &path,
+        &compute_provider_manifest(&publisher).to_string(),
+        COMPUTE_GRANTS,
+    )
+    .unwrap();
+    let (mut state, targets) = two_clips();
+    state.selection.selected_clips.reverse();
+    let mut ui = ScriptUi::new(state, dir.path(), &path);
+    let read = |s: &AppState| {
+        targets.map(|target| {
+            s.active_sequence()
+                .unwrap()
+                .find_clip(target.clip_id)
+                .unwrap()
+                .transform
+                .get_scale(mondrian_core::TimelineTime::ZERO)
+        })
+    };
+    let before = read(&ui.host.app_state());
+    let action = current().unwrap().action(
+        &ui.host.app_state(),
+        "studio.compute-guest#match-earliest-scale".into(),
+        None,
+    );
+    ui.run(action, &NoopPlatformService);
+    assert!(
+        ui.host.root().has_extension_job(),
+        "{:?}",
+        ui.host.app_state().status_hint()
+    );
+    ui.wait();
+    let review = ui.host.root().extension_preview_action().unwrap_or_else(|| {
+        panic!(
+            "bundle preview missing: {:?}",
+            ui.host.app_state().status_hint()
+        )
+    });
+    assert_eq!(read(&ui.host.app_state()), before);
+    ui.run(review, &NoopPlatformService);
+    assert_eq!(read(&ui.host.app_state()), [before[0]; 2]);
+    ui.run(Action::Undo, &NoopPlatformService);
+    assert_eq!(read(&ui.host.app_state()), before);
+    assert!(std::fs::read_dir(dir.path().join("runtime-instances"))
+        .unwrap()
+        .next()
+        .is_none());
     ACTIVE.with(|slot| slot.take());
 }

@@ -250,6 +250,14 @@ impl Manager {
         Ok(())
     }
 
+    fn worker_import_label(worker: &super::provider::Worker) -> &'static str {
+        if worker.bundle.is_some() {
+            "extension-worker-bundle-import"
+        } else {
+            "extension-worker-import"
+        }
+    }
+
     fn worker_for(&self, id: &str) -> Result<&super::provider::Worker> {
         let item = self.inventory.inventory.find(id).context("unknown extension")?;
         item.package
@@ -464,8 +472,7 @@ impl Manager {
                 }
             }
             (Page::Browse, Intent::StageWorker(id)) => {
-                self.worker_for(&id)?;
-                let title = self.labels.text("extension-worker-import");
+                let title = self.labels.text(Self::worker_import_label(self.worker_for(&id)?));
                 if let FileDialogOutcome::Selected(paths) =
                     platform.open_file_dialog(&title, &[])?
                 {
@@ -628,6 +635,14 @@ impl Manager {
                         "{} / {} · BLAKE3 {}",
                         worker.os, worker.arch, worker.blake3
                     ));
+                    if let Some(bundle) = &worker.bundle {
+                        lines.push(format!(
+                            "{} {:.2} MiB · {}",
+                            text("extension-worker-expanded"),
+                            bundle.expanded_bytes as f64 / (1024.0 * 1024.0),
+                            bundle.files
+                        ));
+                    }
                 }
             }
             for (command, entry) in snapshot.native_commands(&item.package) {
@@ -982,6 +997,14 @@ impl Manager {
                     let report = provider.inspect();
                     items.push(review_line(text(report.launch.label())));
                     if let Some(worker) = report.worker {
+                        if let Some(bundle) = &worker.bundle {
+                            items.push(label(format!(
+                                "{} {:.2} MiB · {}",
+                                text("extension-worker-expanded"),
+                                bundle.expanded_bytes as f64 / (1024.0 * 1024.0),
+                                bundle.files
+                            )));
+                        }
                         match super::runtime_images::stored_bytes(&self.path, worker) {
                             Ok(Some(bytes)) => items.push(label(format!(
                                 "{} · {:.2} MiB",
@@ -992,7 +1015,7 @@ impl Manager {
                             Err(_) => items.push(label(text("extension-worker-invalid"))),
                         }
                         items.push(button(
-                            "extension-worker-import",
+                            Self::worker_import_label(worker),
                             Intent::StageWorker(p.id.clone()),
                         ));
                     }

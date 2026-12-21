@@ -1,6 +1,7 @@
 //! The signed inventory owns both current and retained revision references.
 //! A machine-local store shares only bytes, never a grant or execution context.
 use super::{
+    bundle,
     manifest::Inventory,
     provider::{self, Worker},
     storage::{self, Source},
@@ -9,6 +10,7 @@ use anyhow::{ensure, Context, Result};
 use std::{
     collections::BTreeSet,
     fs,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -163,7 +165,7 @@ pub(super) fn stage(
     ensure!(!stop.load(Ordering::Acquire), "image import cancelled");
     candidate.as_file().sync_all()?;
     ensure!(
-        worker.verify_file(candidate.path())? == length,
+        worker.verify_artifact(candidate.path(), Some(stop))? == length,
         "changed staged image"
     );
     if bytes(&target)?.is_some() && worker.verify_file(&target).is_ok() {
@@ -179,11 +181,8 @@ pub(super) fn stage(
 // a subsequent host can reclaim only these known instance directories.
 const INSTANCES: &str = "runtime-instances";
 const OWNER: &str = "owner.lock";
-const IMAGE: &str = if cfg!(windows) {
-    "worker.exe"
-} else {
-    "worker"
-};
+const IMAGE: &str = bundle::WORKER;
+const RESERVATION: &str = "reserved";
 
 fn instance_id(name: &str) -> Option<super::Uuid> {
     let id = super::Uuid::parse_str(name).ok()?;
@@ -213,36 +212,66 @@ fn owner_file(path: &Path, create: bool) -> Result<fs::File> {
     Ok(owner)
 }
 
-fn owned_leaves(dir: &Path) -> Result<(bool, bool)> {
-    let (mut image, mut owner) = (false, false);
+#[derive(Default)]
+struct InstanceLeaves {
+    image: bool,
+    payload: bool,
+    archive: bool,
+    reservation: bool,
+    owner: bool,
+}
+
+fn owned_leaves(dir: &Path) -> Result<InstanceLeaves> {
+    let mut leaves = InstanceLeaves::default();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let metadata = fs::symlink_metadata(entry.path())?;
-        ensure!(
-            metadata.is_file() && !is_reparse(&metadata),
-            "invalid instance leaf"
-        );
+        ensure!(!is_reparse(&metadata), "invalid private instance object");
         match entry.file_name().to_str() {
-            Some(IMAGE) => image = true,
-            Some(OWNER) => owner = true,
+            Some(bundle::PAYLOAD) if metadata.is_dir() => leaves.payload = true,
+            Some(IMAGE) if metadata.is_file() => leaves.image = true,
+            Some(bundle::ARCHIVE) if metadata.is_file() => leaves.archive = true,
+            Some(RESERVATION) if metadata.is_file() => leaves.reservation = true,
+            Some(OWNER) if metadata.is_file() => leaves.owner = true,
             _ => anyhow::bail!("unknown instance leaf"),
         }
     }
-    Ok((image, owner))
+    ensure!(
+        !leaves.image || (!leaves.payload && !leaves.archive),
+        "mixed private payload shape"
+    );
+    Ok(leaves)
 }
 
 fn retire_locked(dir: &Path, id: super::Uuid, owner: Option<fs::File>) -> Result<()> {
-    let (image, marker) = owned_leaves(dir)?;
-    ensure!(!marker || owner.is_some(), "instance owner was not locked");
-    // Retire the private image before the platform identity. A sharing
-    // conflict leaves the owner marker available to recover the same instance.
-    let image_path = image.then(|| dir.join(IMAGE));
-    mondrian_extension_runtime::recover_native_instance(*id.as_bytes(), image_path.as_deref())
+    let leaves = owned_leaves(dir)?;
+    ensure!(
+        !leaves.owner || owner.is_some(),
+        "instance owner was not locked"
+    );
+    let image = if leaves.image {
+        Some(dir.join(IMAGE))
+    } else if leaves.payload {
+        let worker = dir.join(bundle::PAYLOAD).join(IMAGE);
+        bytes(&worker)?.map(|_| worker)
+    } else {
+        None
+    };
+    // The platform's executable mapping check must precede profile removal,
+    // including after a crash. Remaining bundle files have no live owner.
+    mondrian_extension_runtime::recover_native_instance(*id.as_bytes(), image.as_deref())
         .context("retire native instance image and platform identity")?;
-    // Closing the lock is necessary before Windows permits marker deletion.
-    // The global inventory lock still prevents another recovery racing us.
+    if leaves.payload {
+        bundle::remove_payload(&dir.join(bundle::PAYLOAD))?;
+    }
+    if leaves.archive {
+        fs::remove_file(dir.join(bundle::ARCHIVE))?;
+    }
+    if leaves.reservation {
+        fs::remove_file(dir.join(RESERVATION))?;
+    }
     drop(owner);
-    if marker {
+    if leaves.owner {
         fs::remove_file(dir.join(OWNER)).context("remove native instance owner marker")?;
     }
     fs::remove_dir(dir).context("remove retired native instance directory")?;
@@ -346,9 +375,9 @@ pub(super) fn recover_instances_background(path: PathBuf) {
     }
 }
 
-// A private image's creation, launch and retirement use the same short
-// process-local gate and cross-process inventory lock, so two mounted
-// windows do not contend with each other's file locks.
+// Reservation, launch and retirement use the inventory gate. The owner
+// file lock protects the private instance while copying or extracting an
+// artifact without blocking saved inventory publication.
 static INSTANCE_FILES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 pub(super) struct LaunchImage {
@@ -357,6 +386,7 @@ pub(super) struct LaunchImage {
     owner: Option<fs::File>,
     pub id: super::Uuid,
     pub image: PathBuf,
+    payload: Option<PathBuf>,
     pub directory: PathBuf,
 }
 
@@ -373,6 +403,7 @@ impl LaunchImage {
             #[cfg(target_os = "macos")]
             guardian: &guardian,
             image: &self.image,
+            payload: self.payload.as_deref(),
             directory: &self.directory,
             instance: *self.id.as_bytes(),
         }
@@ -423,23 +454,29 @@ pub(super) fn materialize(
     source: Source,
     inventory: &Inventory,
     worker: &Worker,
+    stop: Option<&AtomicBool>,
 ) -> Result<LaunchImage> {
-    let _operation = INSTANCE_FILES.lock();
-    let _guard = storage::guard_source(path, source)?;
-    ensure!(
-        references(inventory).contains(worker.blake3.as_str()),
-        "unreferenced worker"
-    );
-    let store = directory(path, "runtime-images", false)?.context("runtime image not installed")?;
-    let image = store.join(&worker.blake3);
-    let image_bytes = bytes(&image)?.context("runtime image missing")?;
-    materialize_locked(path, source, &image, image_bytes, |private, length| {
+    let (lease, file, len) = {
+        let _operation = INSTANCE_FILES.lock();
+        let _guard = storage::guard_source(path, source)?;
         ensure!(
-            worker.verify_file(private)? == length,
-            "runtime image changed"
+            references(inventory).contains(worker.blake3.as_str()),
+            "unreferenced worker"
         );
-        Ok(())
-    })
+        let store =
+            directory(path, "runtime-images", false)?.context("runtime image not installed")?;
+        let file = storage::open_bounded(&store.join(&worker.blake3), provider::MAX_IMAGE)?;
+        let len = file.metadata()?.len();
+        let lease = reserve_locked(path, source, len, worker.bundle.as_ref())?;
+        (lease, file, len)
+    };
+    lease.populate(
+        file,
+        len,
+        Some(&worker.blake3),
+        worker.bundle.as_ref(),
+        stop,
+    )
 }
 
 /// The shipped interpreter has the editor's installation authority. It uses
@@ -448,30 +485,61 @@ pub(super) fn materialize_builtin(
     path: &Path,
     source: Source,
     worker: &Path,
+    stop: Option<&AtomicBool>,
 ) -> Result<LaunchImage> {
-    let _operation = INSTANCE_FILES.lock();
-    let _guard = storage::guard_epoch(path, source)?;
-    let image_bytes = bytes(worker)?.context("shipped interpreter missing")?;
-    materialize_locked(path, source, worker, image_bytes, |_, _| Ok(()))
+    let (lease, file, len) = {
+        let _operation = INSTANCE_FILES.lock();
+        let _guard = storage::guard_epoch(path, source)?;
+        let file = storage::open_bounded(worker, provider::MAX_IMAGE)?;
+        let len = file.metadata()?.len();
+        (reserve_locked(path, source, len, None)?, file, len)
+    };
+    lease.populate(file, len, None, None, stop)
 }
 
-fn materialize_locked(
+fn reserved_bytes(dir: &Path) -> Result<u64> {
+    let reservation = dir.join(RESERVATION);
+    if bytes(&reservation)?.is_some() {
+        let data = storage::read(&reservation, 8)?;
+        let count = u64::from_le_bytes(
+            data.try_into().map_err(|_| anyhow::anyhow!("invalid native reservation"))?,
+        );
+        ensure!(
+            (1..=INSTANCE_MAX).contains(&count),
+            "invalid native reservation"
+        );
+        return Ok(count);
+    }
+    // A still-running single-image instance from before reservations has
+    // finished its copy under the inventory gate. No extracted bundle can
+    // exist without a reservation published first.
+    ensure!(
+        !dir.join(bundle::PAYLOAD).exists() && !dir.join(bundle::ARCHIVE).exists(),
+        "missing native reservation"
+    );
+    Ok(bytes(&dir.join(IMAGE))?.unwrap_or(0))
+}
+
+fn reserve_locked(
     path: &Path,
     publication: Source,
-    image: &Path,
     image_bytes: u64,
-    verify: impl FnOnce(&Path, u64) -> Result<()>,
+    bundle_spec: Option<&bundle::Spec>,
 ) -> Result<LaunchImage> {
     ensure!(
         (1..=provider::MAX_IMAGE).contains(&image_bytes),
         "invalid runtime image size"
     );
+    if let Some(spec) = bundle_spec {
+        spec.validate()?;
+    }
+    let required = image_bytes
+        .checked_add(bundle_spec.map_or(0, |spec| spec.expanded_bytes))
+        .context("native reservation overflow")?;
     if let Err(error) = prune_instances_locked(path) {
-        tracing::warn!(%error, "native instance recovery deferred");
+        tracing::warn!(%error,"native instance recovery deferred");
     }
     let root = directory(path, INSTANCES, true)?.context("missing instance store")?;
-    // Retain the same storage ceiling even if a terminating process delays
-    // cleanup. This is independent of the shared signed-image capacity.
     let mut allocated = 0u64;
     for entry in fs::read_dir(&root)? {
         let entry = entry?;
@@ -482,11 +550,11 @@ fn materialize_locked(
                 metadata.is_dir() && !is_reparse(&metadata),
                 "invalid instance directory"
             );
-            allocated = allocated.saturating_add(bytes(&dir.join(IMAGE))?.unwrap_or(0));
+            allocated = allocated.saturating_add(reserved_bytes(&dir)?);
         }
     }
     ensure!(
-        image_bytes <= INSTANCE_MAX.saturating_sub(allocated),
+        required <= INSTANCE_MAX.saturating_sub(allocated),
         "native instance storage budget exceeded"
     );
     let id = super::Uuid::new_v4();
@@ -504,40 +572,139 @@ fn materialize_locked(
     let directory = std::path::absolute(directory)?;
     let owner = owner_file(&directory.join(OWNER), true)?;
     owner.try_lock()?;
+    let payload = bundle_spec.map(|_| directory.join(bundle::PAYLOAD));
+    let image = payload.as_ref().unwrap_or(&directory).join(IMAGE);
     let mut lease = LaunchImage {
         inventory: path.to_owned(),
         publication,
         owner: Some(owner),
-        image: directory.join(IMAGE),
+        image,
+        payload,
         directory,
         id,
     };
     let result = (|| -> Result<()> {
-        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&lease.image)?;
-        let length = storage::copy_bounded(image, image_bytes, &mut file)?;
-        ensure!(length == image_bytes, "runtime image changed size");
-        file.sync_all()?;
-        drop(file);
-        verify(&lease.image, length)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&lease.image, fs::Permissions::from_mode(0o500))?;
-        }
+        let mut reservation = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(lease.directory.join(RESERVATION))?;
+        reservation.write_all(&required.to_le_bytes())?;
         Ok(())
     })();
     if let Err(error) = result {
         if let Err(cleanup) = lease.retire_locked() {
-            tracing::warn!(%cleanup, "failed native image cleanup deferred");
+            tracing::warn!(%cleanup,"native reservation recovery deferred");
         }
         return Err(error);
     }
     Ok(lease)
 }
 
+impl LaunchImage {
+    fn populate(
+        self,
+        mut input: fs::File,
+        len: u64,
+        digest: Option<&str>,
+        spec: Option<&bundle::Spec>,
+        stop: Option<&AtomicBool>,
+    ) -> Result<Self> {
+        let result = (|| -> Result<()> {
+            let target = if spec.is_some() {
+                self.directory.join(bundle::ARCHIVE)
+            } else {
+                self.image.clone()
+            };
+            let mut file = fs::OpenOptions::new().create_new(true).write(true).open(&target)?;
+            let mut remaining = len;
+            let mut hash = blake3::Hasher::new();
+            let mut buffer = vec![0; 256 * 1024];
+            loop {
+                ensure!(
+                    !stop.is_some_and(|s| s.load(Ordering::Acquire)),
+                    "native preparation cancelled"
+                );
+                let n = input.read(&mut buffer)?;
+                if n == 0 {
+                    break;
+                }
+                remaining =
+                    remaining.checked_sub(n as u64).context("runtime image grew while copying")?;
+                if digest.is_some() {
+                    hash.update(&buffer[..n]);
+                }
+                file.write_all(&buffer[..n])?;
+            }
+            ensure!(remaining == 0, "runtime image truncated while copying");
+            if let Some(digest) = digest {
+                ensure!(
+                    hash.finalize().to_string() == digest,
+                    "runtime image changed"
+                );
+            }
+            // The private copy is disposable. Successful writes and close
+            // precede launch; a crash leaves only a recoverable instance.
+            drop(file);
+            if let Some(spec) = spec {
+                let mut archive = storage::open_bounded(&target, provider::MAX_IMAGE)?;
+                bundle::check_or_extract(&mut archive, spec, self.payload.as_deref(), stop)?;
+                drop(archive);
+                fs::remove_file(target)?;
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&self.image, fs::Permissions::from_mode(0o500))?;
+                }
+            }
+            ensure!(
+                !stop.is_some_and(|s| s.load(Ordering::Acquire)),
+                "native preparation cancelled"
+            );
+            Ok(())
+        })();
+        if let Err(error) = result {
+            if let Err(cleanup) = self.close() {
+                tracing::warn!(%cleanup,"native preparation cleanup deferred");
+            }
+            return Err(error);
+        }
+        Ok(self)
+    }
+}
+
 #[cfg(test)]
 mod instance_tests {
     use super::*;
+
+    #[test]
+    fn private_reservation_counts_pending_payload_before_any_file_is_copied() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("inventory");
+        let spec = bundle::Spec { files: 1, expanded_bytes: 1024 * 1024 * 1024 };
+        let lease = {
+            let _gate = storage::lock_inventory(&path).unwrap();
+            reserve_locked(&path, Source::Missing, provider::MAX_IMAGE, Some(&spec)).unwrap()
+        };
+        assert!(!lease.image.exists());
+        assert_eq!(
+            reserved_bytes(&lease.directory).unwrap(),
+            provider::MAX_IMAGE + spec.expanded_bytes
+        );
+        {
+            let _gate = storage::lock_inventory(&path).unwrap();
+            assert!(
+                reserve_locked(&path, Source::Missing, provider::MAX_IMAGE, Some(&spec)).is_err()
+            );
+        }
+        lease.close().unwrap();
+        assert!(
+            fs::read_dir(directory(&path, INSTANCES, false).unwrap().unwrap())
+                .unwrap()
+                .next()
+                .is_none()
+        );
+    }
 
     #[test]
     fn stale_instance_recovery_respects_live_owner_and_unknown_leaves() {

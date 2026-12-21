@@ -311,7 +311,7 @@ fn supervise(
     }
     match binding {
         Some(WebProvider::Native(binding)) => {
-            let lease = binding.materialize()?;
+            let lease = binding.materialize(Some(stopped))?;
             if stopped.load(Ordering::Acquire)
                 || !matches!(closed.try_recv(), Err(mpsc::TryRecvError::Empty))
             {

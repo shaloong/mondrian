@@ -2,6 +2,7 @@
 //! never choose an executable path or supply the expected artifact identity.
 mod download;
 
+use super::bundle::checked_name;
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::{
@@ -178,37 +179,6 @@ fn lock(root: &Path, release: &Release, exclusive: bool) -> Result<File> {
         file.try_lock_shared().context("Web runtime is being changed")?;
     }
     Ok(file)
-}
-
-fn checked_name(name: &str) -> Result<PathBuf> {
-    ensure!(
-        !name.is_empty() && name.len() <= 512 && name.is_ascii(),
-        "invalid runtime archive path"
-    );
-    let mut path = PathBuf::new();
-    for part in name.split('/') {
-        ensure!(
-            !part.is_empty()
-                && part != "."
-                && part != ".."
-                && part
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
-                && !part.ends_with('.'),
-            "invalid runtime archive path"
-        );
-        // DOS devices remain reserved even when an extension is supplied.
-        let stem = part.split('.').next().unwrap().to_ascii_uppercase();
-        let numbered = stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.as_bytes()[3].is_ascii_digit();
-        ensure!(
-            !numbered && !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL"),
-            "reserved runtime archive path"
-        );
-        path.push(part);
-    }
-    Ok(path)
 }
 
 fn hash_file(

@@ -233,10 +233,18 @@ fn main() -> std::process::ExitCode {
     {
         let mut args = std::env::args_os().skip(1);
         if args.next().is_some_and(|flag| flag == "--native-guard") {
-            if let Some(image) = args.next()
+            let image = args.next();
+            let bundled = match args.next() {
+                None => Some(false),
+                Some(flag) if flag == "--bundle" => Some(true),
+                _ => None,
+            };
+            if let (Some(image), Some(bundled)) = (image, bundled)
                 && args.next().is_none()
-                && let Ok(code) =
-                    mondrian_extension_runtime::run_native_guard(std::path::Path::new(&image))
+                && let Ok(code) = mondrian_extension_runtime::run_native_guard(
+                    std::path::Path::new(&image),
+                    bundled,
+                )
             {
                 return std::process::ExitCode::from(code);
             }

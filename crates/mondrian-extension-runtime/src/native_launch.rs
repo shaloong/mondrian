@@ -31,6 +31,8 @@ pub struct NativeLaunch<'a> {
     #[cfg(target_os = "macos")]
     pub guardian: &'a Path,
     pub image: &'a Path,
+    /// Optional verified read-only payload tree, separate from the host lease.
+    pub payload: Option<&'a Path>,
     pub directory: &'a Path,
     pub instance: [u8; 16],
 }
@@ -41,7 +43,10 @@ impl NativeLaunch<'_> {
     pub fn spawn(self) -> io::Result<Worker<impl Process + use<>>> {
         if !self.image.is_absolute()
             || !self.directory.is_absolute()
-            || self.image.parent() != Some(self.directory)
+            || self.image.parent() != Some(self.payload.unwrap_or(self.directory))
+            || self
+                .payload
+                .is_some_and(|p| !p.is_absolute() || p.parent() != Some(self.directory))
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }

@@ -206,6 +206,7 @@ sys-locale = { workspace = true }
 uuid = { workspace = true }
 url = { workspace = true }
 sha2 = { workspace = true }
+zip.workspace = true
 blake3 = { workspace = true }
 base64 = { workspace = true }
 ed25519-dalek = { workspace = true }
@@ -229,7 +230,6 @@ accesskit = "0.25"
 accesskit_winit = { version = "0.34", default-features = false, features = ["rwh_06"] }
 
 [target.'cfg(windows)'.dependencies]
-zip.workspace = true
 raw-window-handle = "0.6"
 windows-sys = { workspace = true, features = ["Win32_Networking_WinSock", "Win32_Networking_WinHttp", "Win32_Security", "Win32_UI_WindowsAndMessaging", "Win32_System_Performance"] }
 

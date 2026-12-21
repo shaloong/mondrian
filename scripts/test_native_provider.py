@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 
 
 def windows_processes():
@@ -287,6 +288,30 @@ def main():
                 compile_args = [compiler, "-O2", str(compute), "-o", str(output)]
             subprocess.run(compile_args, cwd=root, check=True, timeout=90)
             env["MONDRIAN_NATIVE_COMPUTE"] = str(output)
+            policy = root / ("native-guest-policy.exe" if windows else "native-guest-policy")
+            if windows:
+                compile_args = [
+                    compiler, "/nologo", "/utf-8", "/O2", "/MT", "/DUNICODE", "/D_UNICODE",
+                    "/DPROBE_MODE=0", "/DPROBE_GUEST=1", f"/I{root}", str(source), f"/Fe:{policy}",
+                    "Ws2_32.lib", "Advapi32.lib", "/link", "/SUBSYSTEM:WINDOWS",
+                ]
+            else:
+                compile_args = [compiler, "-O2", "-DPROBE_MODE=0", "-DPROBE_GUEST=1", "-I", str(root), str(source), "-o", str(policy)]
+            subprocess.run(compile_args,cwd=root,check=True,timeout=90)
+            env["MONDRIAN_NATIVE_GUEST_POLICY"]=str(policy)
+            bundled=root/("bundle-probe.exe" if windows else "bundle-probe")
+            if windows:
+                compile_args=[compiler,"/nologo","/utf-8","/O2","/MT","/DUNICODE","/D_UNICODE","/DBUNDLE_PROBE",
+                    str(compute),f"/Fe:{bundled}","/link","/SUBSYSTEM:WINDOWS"]
+            else:
+                compile_args=[compiler,"-O2","-DBUNDLE_PROBE",str(compute),"-o",str(bundled)]
+            subprocess.run(compile_args,cwd=root,check=True,timeout=90)
+            archive=root/"bundle.zip"
+            with zipfile.ZipFile(archive,"w",compression=zipfile.ZIP_DEFLATED,allowZip64=False) as bundle:
+                bundle.write(bundled,"worker.exe" if windows else "worker")
+                bundle.writestr("data.txt",b"verified payload")
+            env["MONDRIAN_NATIVE_BUNDLE"]=str(archive)
+            env["MONDRIAN_NATIVE_BUNDLE_BYTES"]=str(bundled.stat().st_size+16)
             sdk = source.parents[3] / "sdk/extensions"
             examples = source.parents[3] / "docs/extensions/examples/native-match"
             for language, filename in [("C", "match.c"), ("CPP", "match.cpp"), ("RUST", "match.rs")]:
@@ -324,12 +349,13 @@ def main():
             workbench = subprocess.run([
                 str(args.workbench_test_binary.resolve(strict=True)), "--ignored",
                 "native_provider_to_workbench", "native_compute_provider_to_workbench",
-                "signed_native_guest_to_workbench", "--test-threads=1", "--nocapture",
+                "signed_native_guest_to_workbench", "native_bundled_provider_to_workbench",
+                "--test-threads=1", "--nocapture",
             ], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=180)
             result = workbench.stdout.decode("utf-8", "replace")
             print(result, end="")
             workbench.check_returncode()
-            if "test result: ok. 3 passed;" not in result:
+            if "test result: ok. 4 passed;" not in result:
                 raise RuntimeError("native provider and guest workbench conformance tests did not run")
         listener.setblocking(False)
         try:

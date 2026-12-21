@@ -5,6 +5,7 @@ mod admission;
 pub(super) use admission::clipboard_busy;
 mod artifact;
 mod broker;
+mod bundle;
 mod cli;
 #[cfg(test)]
 use std::ffi::OsString;

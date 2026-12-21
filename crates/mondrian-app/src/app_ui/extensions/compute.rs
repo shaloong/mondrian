@@ -135,9 +135,13 @@ impl Task {
                         if stop.load(Ordering::Acquire) {
                             return Err(Failure::Cancelled);
                         }
-                        let lease =
-                            super::runtime_images::materialize_builtin(&path, authority, &worker)
-                                .map_err(std::io::Error::other)?;
+                        let lease = super::runtime_images::materialize_builtin(
+                            &path,
+                            authority,
+                            &worker,
+                            Some(&stop),
+                        )
+                        .map_err(std::io::Error::other)?;
                         let result = script::run(
                             || lease.spawn().map_err(std::io::Error::other),
                             &source,
@@ -157,7 +161,8 @@ impl Task {
                         if stop.load(Ordering::Acquire) {
                             return Err(Failure::Cancelled);
                         }
-                        let lease = binding.materialize().map_err(std::io::Error::other)?;
+                        let lease =
+                            binding.materialize(Some(&stop)).map_err(std::io::Error::other)?;
                         let result = provider_compute::run(
                             || lease.spawn().map_err(std::io::Error::other),
                             runtime.program(),

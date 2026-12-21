@@ -27,6 +27,8 @@ pub(super) struct Worker {
     pub os: String,
     pub arch: String,
     pub blake3: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<super::bundle::Spec>,
 }
 
 pub(super) const MAX_IMAGE: u64 = 512 * 1024 * 1024;
@@ -39,13 +41,28 @@ impl Worker {
     /// Compare the bytes selected by the user with this signed target.
     /// This receipt cannot authorize a later open or a native launch.
     pub(super) fn verify_file(&self, path: &std::path::Path) -> Result<u64> {
+        self.verify_artifact(path, None)
+    }
+
+    pub(super) fn verify_artifact(
+        &self,
+        path: &std::path::Path,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<u64> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = storage::open_bounded(path, MAX_IMAGE)?;
         let mut digest = blake3::Hasher::new();
-        let bytes = super::storage::copy_bounded(path, MAX_IMAGE, &mut digest)?;
-        ensure!(bytes > 0, "empty worker image");
+        let mut reader = (&mut file).take(MAX_IMAGE + 1);
+        let bytes = std::io::copy(&mut reader, &mut digest)?;
+        ensure!(bytes > 0 && bytes <= MAX_IMAGE, "invalid worker image size");
         ensure!(
             digest.finalize().to_string() == self.blake3,
             "worker digest mismatch"
         );
+        if let Some(bundle) = &self.bundle {
+            file.seek(SeekFrom::Start(0))?;
+            super::bundle::check_or_extract(&mut file, bundle, None, stop)?;
+        }
         Ok(bytes)
     }
 }
@@ -82,6 +99,9 @@ impl Declaration {
                 "invalid or duplicate runtime target"
             );
             ensure!(image_digest(&worker.blake3), "invalid worker digest");
+            if let Some(bundle) = &worker.bundle {
+                bundle.validate()?;
+            }
         }
         Ok(())
     }
@@ -244,7 +264,10 @@ impl NativeBinding {
         self.publication.authorize()
     }
 
-    pub(super) fn materialize(&self) -> Result<LaunchImage> {
+    pub(super) fn materialize(
+        &self,
+        stop: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<LaunchImage> {
         let (inventory, source) = storage::load_base(&self.publication.path)?;
         ensure!(
             source == self.publication.source,
@@ -269,6 +292,7 @@ impl NativeBinding {
             source,
             &snapshot.inventory,
             &self.worker,
+            stop,
         )
     }
 

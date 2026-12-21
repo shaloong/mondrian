@@ -89,9 +89,13 @@ pub(super) fn spawn(
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let (read, write) = io::pipe()?;
+    let mut args = vec!["--native-guard".into(), launch.image.as_os_str().to_owned()];
+    if launch.payload.is_some() {
+        args.push("--bundle".into());
+    }
     let guard = Launch {
         program: launch.guardian,
-        args: vec!["--native-guard".into(), launch.image.as_os_str().to_owned()],
+        args,
         profile: Some(launch.directory),
         env: Vec::new(),
     };
@@ -123,14 +127,19 @@ fn retired(timeout_ms: i32) -> io::Result<bool> {
 /// Private mode of the shipped worker binary. Only the host supplies fd 3,
 /// a pipe with one host-owned writer, and the verified image path. The
 /// guardian never handles provider messages or loads provider code itself.
-pub fn run_native_guard(image: &Path) -> io::Result<u8> {
-    let directory = image.parent().ok_or(io::ErrorKind::InvalidInput)?;
+pub fn run_native_guard(image: &Path, bundled: bool) -> io::Result<u8> {
+    let parent = image.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let directory = if bundled {
+        parent.parent().ok_or(io::ErrorKind::InvalidInput)?
+    } else {
+        parent
+    };
     if !image.is_absolute() || retired(0)? {
         return Err(io::ErrorKind::Interrupted.into());
     }
     let mut binding = OsString::from("WORKER=");
     binding.push(image);
-    let args = vec![
+    let mut args = vec![
         "-c".into(),
         BOOTSTRAP.into(),
         "mondrian-native".into(),
@@ -138,10 +147,19 @@ pub fn run_native_guard(image: &Path) -> io::Result<u8> {
         "/usr/bin/sandbox-exec".into(),
         "-D".into(),
         binding,
-        "-p".into(),
-        POLICY.into(),
-        image.as_os_str().to_owned(),
     ];
+    let mut policy = POLICY.to_owned();
+    if bundled {
+        let mut payload = OsString::from("PAYLOAD=");
+        payload.push(parent);
+        args.extend(["-D".into(), payload]);
+        policy.push_str(
+            r#"(allow file-read* (subpath (param "PAYLOAD")))
+(allow file-map-executable (subpath (param "PAYLOAD")))
+"#,
+        );
+    }
+    args.extend(["-p".into(), policy.into(), image.as_os_str().to_owned()]);
     let bootstrap = Launch {
         program: Path::new("/bin/sh"),
         args,

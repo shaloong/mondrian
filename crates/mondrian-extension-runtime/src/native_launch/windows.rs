@@ -172,40 +172,65 @@ impl Profile {
             return Err(io::ErrorKind::InvalidData.into());
         }
 
-        // First validate the complete new profile tree. Do not follow a
-        // reparse point or apply any ACL outside the generated moniker.
-        let mut pending = vec![root.to_owned()];
-        let mut objects = Vec::new();
-        while let Some(object) = pending.pop() {
-            let metadata = std::fs::symlink_metadata(&object)?;
-            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return Err(io::Error::other("reparse point in AppContainer profile"));
-            }
-            if metadata.is_dir() {
-                for entry in std::fs::read_dir(&object)? {
-                    pending.push(entry?.path());
-                }
-            }
-            objects.push((object, metadata.is_dir()));
+        restrict_tree(root, &user_sid, &container_sid, true)?;
+        // The instance root has host-only ownership and capacity markers.
+        // The guest receives traversal plus read/execute access to its own
+        // verified payload only, never inherited instance-wide permissions.
+        let metadata = std::fs::symlink_metadata(launch.directory)?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !metadata.is_dir() {
+            return Err(io::ErrorKind::InvalidData.into());
         }
-        for (object, directory) in objects {
-            set_private_acl(&object, directory, directory, &user_sid, &container_sid)?;
-        }
-        // The instance directory contains a host-only lease marker. Give
-        // the guest traversal rights on the directory and read/execute on
-        // the verified image, never inheritable guest access on this tree.
-        for (object, directory) in [(launch.directory, true), (launch.image, false)] {
-            let metadata = std::fs::symlink_metadata(object)?;
-            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-                || (directory && !metadata.is_dir())
-                || (!directory && !metadata.is_file())
+        set_private_acl(launch.directory, true, false, &user_sid, &container_sid)?;
+        if let Some(payload) = launch.payload {
+            restrict_tree(payload, &user_sid, &container_sid, false)?;
+        } else {
+            let metadata = std::fs::symlink_metadata(launch.image)?;
+            if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !metadata.is_file()
             {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            set_private_acl(object, directory, false, &user_sid, &container_sid)?;
+            set_private_acl(launch.image, false, false, &user_sid, &container_sid)?;
         }
         Ok(())
     }
+}
+
+// Validate the host-created tree before changing any ACL. Reparse points
+// and special files never enter the payload or the private profile.
+fn restrict_tree(root: &Path, user: &str, container: &str, inherit_guest: bool) -> io::Result<()> {
+    const MAX_OBJECTS: usize = 8193;
+    let mut pending = vec![root.to_owned()];
+    let mut objects = Vec::new();
+    while let Some(object) = pending.pop() {
+        let metadata = std::fs::symlink_metadata(&object)?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || !(metadata.is_dir() || metadata.is_file())
+        {
+            return Err(io::Error::other("invalid private native tree"));
+        }
+        if metadata.is_dir() {
+            for entry in std::fs::read_dir(&object)? {
+                if pending.len() + objects.len() >= MAX_OBJECTS {
+                    return Err(io::Error::other("oversized private native tree"));
+                }
+                pending.push(entry?.path());
+            }
+        }
+        objects.push((object, metadata.is_dir()));
+        if pending.len() + objects.len() > MAX_OBJECTS {
+            return Err(io::Error::other("oversized private native tree"));
+        }
+    }
+    for (object, directory) in objects {
+        set_private_acl(
+            &object,
+            directory,
+            inherit_guest && directory,
+            user,
+            container,
+        )?;
+    }
+    Ok(())
 }
 
 fn sid_string(sid: PSID) -> io::Result<String> {

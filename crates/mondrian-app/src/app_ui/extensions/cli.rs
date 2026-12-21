@@ -470,7 +470,7 @@ fn verify_provider(
     );
     let protocol = runtime.protocol.context(Refusal::WorkerTarget)?;
     let target = runtime.worker.context(Refusal::WorkerTarget)?;
-    let lease = super::runtime_images::materialize(path, source, &snapshot.inventory, target)
+    let lease = super::runtime_images::materialize(path, source, &snapshot.inventory, target, None)
         .context(Refusal::WorkerStorage)?;
     let worker = lease.spawn().context(Refusal::WorkerRuntime)?;
     let mut check_at = Instant::now();
