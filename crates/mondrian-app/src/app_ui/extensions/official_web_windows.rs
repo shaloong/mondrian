@@ -231,7 +231,11 @@ fn extract(archive: &mut File, output: &Path, release: &Release, stop: &AtomicBo
             "runtime archive exceeds declared cost"
         );
         fs::create_dir_all(path.parent().context("missing runtime path")?)?;
-        let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .with_context(|| format!("create official runtime file {}", path.display()))?;
         let mut remaining = bytes;
         loop {
             check_running(stop)?;
@@ -245,7 +249,8 @@ fn extract(archive: &mut File, output: &Path, release: &Release, stop: &AtomicBo
             file.write_all(&buffer[..n])?;
         }
         ensure!(remaining == 0, "truncated runtime archive entry");
-        file.sync_all()?;
+        file.sync_all()
+            .with_context(|| format!("flush official runtime file {}", path.display()))?;
     }
     ensure!(
         count == release.files && total == release.expanded_bytes,
@@ -282,8 +287,13 @@ fn verify_tree(slot: &Path, release: &Release, stop: Option<&AtomicBool>) -> Res
         if let Some(stop) = stop {
             check_running(stop)?;
         }
-        handles.push(protected_open(&dir, true, SHARE_READ)?);
-        for entry in fs::read_dir(&dir)? {
+        handles.push(
+            protected_open(&dir, true, SHARE_READ)
+                .with_context(|| format!("hold official runtime directory {}", dir.display()))?,
+        );
+        for entry in fs::read_dir(&dir)
+            .with_context(|| format!("list official runtime directory {}", dir.display()))?
+        {
             if let Some(stop) = stop {
                 check_running(stop)?;
             }
@@ -307,7 +317,8 @@ fn verify_tree(slot: &Path, release: &Release, stop: Option<&AtomicBool>) -> Res
                 .context("invalid runtime filename")?
                 .replace('\\', "/");
             checked_name(&relative)?;
-            let mut file = protected_open(&path, false, SHARE_READ)?;
+            let mut file = protected_open(&path, false, SHARE_READ)
+                .with_context(|| format!("hold official runtime file {}", path.display()))?;
             let size = file.metadata()?.len();
             total = total.checked_add(size).context("runtime tree exceeds size budget")?;
             ensure!(
@@ -435,9 +446,10 @@ pub(super) fn installed(inventory: &Path) -> bool {
 
 pub(super) fn install(inventory: &Path, archive: &Path, stop: &AtomicBool) -> Result<u64> {
     let release = release().context("no official Web runtime for this CPU architecture")?;
-    let root = root(inventory, true)?;
+    let root = root(inventory, true).context("prepare official runtime storage")?;
     let slot = root.join(release.key());
-    let mut archive = protected_open(archive, false, SHARE_READ)?;
+    let mut archive =
+        protected_open(archive, false, SHARE_READ).context("open official Web archive")?;
     ensure!(
         archive.metadata()?.len() == release.archive_bytes,
         "unexpected official Web archive size"
@@ -457,19 +469,26 @@ pub(super) fn install(inventory: &Path, archive: &Path, stop: &AtomicBool) -> Re
         return Ok(release.expanded_bytes);
     }
     check_running(stop)?;
-    let _lease = lock(&root, release, true)?;
-    recover_locked(&root, release)?;
+    let _lease = lock(&root, release, true).context("reserve official runtime version")?;
+    recover_locked(&root, release).context("recover prior official runtime staging")?;
     let replacing = slot.try_exists()?;
     if replacing && verify_tree(&slot, release, Some(stop)).is_ok() {
         return Ok(release.expanded_bytes);
     }
     check_running(stop)?;
     let prefix = format!(".stage-{}-", release.key());
-    let stage = tempfile::Builder::new().prefix(&prefix).rand_bytes(12).tempdir_in(&root)?;
+    let stage = tempfile::Builder::new()
+        .prefix(&prefix)
+        .rand_bytes(12)
+        .tempdir_in(&root)
+        .context("create official runtime staging directory")?;
     let unpacked = stage.path().join("runtime");
     fs::create_dir(&unpacked)?;
-    extract(&mut archive, &unpacked, release, stop)?;
-    drop(verify_tree(&unpacked, release, Some(stop))?);
+    extract(&mut archive, &unpacked, release, stop).context("extract official Web archive")?;
+    drop(
+        verify_tree(&unpacked, release, Some(stop))
+            .context("verify staged official Web runtime")?,
+    );
     check_running(stop)?;
     // Repair only the known managed slot, after a complete independently
     // validated replacement is ready and no instance owns its lease.
@@ -488,7 +507,7 @@ pub(super) fn install(inventory: &Path, archive: &Path, stop: &AtomicBool) -> Re
         if replacing {
             fs::rename(&retired, &slot).context("restore prior runtime slot")?;
         }
-        return Err(error.into());
+        return Err(error).context("publish official Web runtime directory");
     }
     if let Err(error) = stage.close() {
         tracing::warn!(%error,"official Web runtime staging cleanup deferred");

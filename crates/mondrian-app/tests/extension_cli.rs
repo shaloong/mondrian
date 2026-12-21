@@ -10,7 +10,11 @@ fn run_at(root: &std::path::Path, args: &[&str], success: bool) -> String {
         .args(args)
         .output()
         .unwrap();
-    assert_eq!(output.status.success(), success, "{output:?}");
+    assert_eq!(
+        output.status.success(),
+        success,
+        "extension {args:?}: {output:?}"
+    );
     String::from_utf8(output.stdout).unwrap()
 }
 
