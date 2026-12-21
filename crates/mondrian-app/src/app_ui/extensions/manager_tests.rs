@@ -971,3 +971,82 @@ fn native_provider_registration_binds_review_to_signed_revision_without_launch()
     );
     super::super::ACTIVE.with(|slot| slot.take());
 }
+
+#[test]
+fn provider_review_resolves_installed_windows_against_the_candidate_even_on_removal() {
+    use serde_json::{json, Value};
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let source = dir.path().join("package.json");
+    let mut m = Manager::from_path(path.clone(), AppUiLocale::ZhCn).unwrap();
+    let id = "studio.runtime";
+    let signed = signed_manifest(
+        &json!({
+            "id":id, "api":1, "revision":1, "runtime_provider":{
+                "service":"web-ui","protocols":[1],"workers":[{
+                    "os":std::env::consts::OS,"arch":std::env::consts::ARCH,
+                    "blake3":blake3::hash(b"metadata only").to_hex().to_string()
+                }]
+            }
+        })
+        .to_string(),
+    );
+    let mut guest: Value = serde_json::from_str(include_str!(
+        "../../../../../docs/extensions/examples/web-shots.json"
+    ))
+    .unwrap();
+    let mut other = guest["windows"][0].clone();
+    other["id"] = json!("other");
+    other["provider"] = json!({"id":"someone.else","minimum":1,"publisher":signed["publisher"]});
+    guest["windows"].as_array_mut().unwrap().push(other);
+    guest["windows"][0]["provider"] = json!({"id":id,"minimum":1,"publisher":signed["publisher"]});
+    guest["windows"][0]["web"]["reads"] =
+        json!(["track_kind", "track_locked", "duration", "opacity"]);
+    std::fs::write(&source, guest.to_string()).unwrap();
+    pick(&mut m, &source);
+    send_access(&mut m, Intent::Confirm);
+
+    let check = |m: &Manager, reason: &str, enabled: bool| {
+        let Page::Review(review) = &m.page else {
+            panic!("expected review")
+        };
+        let lines = m.runtime_review(&review.next, id);
+        let line = lines.iter().find(|s| s.contains("studio.web-shots#shots")).unwrap();
+        for label in [
+            reason,
+            "extension-track-kind-field",
+            "extension-track-locked-field",
+            "extension-duration",
+            "extension-opacity",
+            if enabled {
+                "extension-on"
+            } else {
+                "extension-off"
+            },
+        ] {
+            let localized = m.labels.text(label);
+            assert_ne!(localized, label);
+            assert!(line.contains(&localized), "{line}");
+        }
+        assert!(!lines.iter().any(|s| s.contains("#other")));
+    };
+    std::fs::write(&source, signed.to_string()).unwrap();
+    pick(&mut m, &source);
+    check(&m, "extension-runtime-isolation", true);
+    assert!(m.inventory.inventory.find(id).is_none());
+    send_access(&mut m, Intent::Confirm);
+    send_access(&mut m, Intent::Remove(id.into()));
+    check(&m, "extension-runtime-missing", true);
+    send_access(&mut m, Intent::Cancel);
+    assert!(m.inventory.inventory.find(id).is_some());
+    send_access(&mut m, Intent::Enable(WEB_ID.into(), false));
+    send_access(&mut m, Intent::Confirm);
+    send_access(&mut m, Intent::Remove(id.into()));
+    check(&m, "extension-runtime-missing", false);
+    send_access(&mut m, Intent::Confirm);
+    let stored = storage::load(&path).unwrap();
+    assert!(stored.find(id).is_none());
+    assert!(!stored.find(WEB_ID).unwrap().enabled);
+    super::super::ACTIVE.with(|slot| slot.take());
+}

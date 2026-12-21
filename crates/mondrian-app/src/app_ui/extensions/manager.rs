@@ -324,45 +324,93 @@ impl Manager {
         }
     }
 
-    fn identity(&self, snapshot: &Snapshot, id: &str, items: &mut Vec<FlexChild>) {
-        let Some(item) = snapshot.inventory.find(id) else {
-            return;
+    fn runtime_review(&self, snapshot: &Snapshot, id: &str) -> Vec<String> {
+        let mut lines = Vec::new();
+        let text = |key| self.labels.text(key);
+        let fields = |binding: &super::provider::Binding<'_>| {
+            let labels = binding
+                .selection_fields
+                .iter()
+                .map(|field| field.label(&self.labels))
+                .collect::<Vec<_>>();
+            if labels.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " · {} {}",
+                    text("extension-runtime-fields"),
+                    labels.join(", ")
+                )
+            }
         };
-        items.push(review_line(self.publisher_label(item.package.publisher())));
-        if let Some(provider) = &item.package.runtime_provider {
-            let report = provider.inspect();
-            items.push(review_line(format!(
-                "{} · {}",
-                self.labels.text("extension-provider-registration"),
-                report.service
-            )));
-            if let Some(worker) = report.worker {
-                items.push(review_line(format!(
-                    "{} / {} · BLAKE3 {}",
-                    worker.os, worker.arch, worker.blake3
-                )));
+        if let Some(item) = snapshot.inventory.find(id) {
+            if let Some(provider) = &item.package.runtime_provider {
+                let report = provider.inspect();
+                lines.push(format!(
+                    "{} · {} · {}",
+                    text("extension-provider-registration"),
+                    report.service,
+                    text(report.launch.label())
+                ));
+                if let Some(worker) = report.worker {
+                    lines.push(format!(
+                        "{} / {} · BLAKE3 {}",
+                        worker.os, worker.arch, worker.blake3
+                    ));
+                }
+            }
+            for (window, binding) in snapshot.window_providers(&item.package) {
+                let pin = binding.pin;
+                lines.push(format!(
+                    "#{window} · {} ≥ v{} · {}{}",
+                    pin.id,
+                    pin.minimum,
+                    text(binding.launch.label()),
+                    fields(&binding)
+                ));
+                lines.push(format!(
+                    "{} · {}",
+                    text("extension-key-pinned"),
+                    self.publisher_label(Some(&pin.publisher))
+                ));
+                if let Some(version) = binding.revision {
+                    lines.push(format!(
+                        "v{version} · {}",
+                        self.publisher_label(binding.actual_publisher)
+                    ));
+                }
             }
         }
-        for (window, binding) in snapshot.window_providers(&item.package) {
-            let pin = binding.pin;
-            items.push(review_line(format!(
-                "#{window} · {} ≥ v{} · {}",
-                pin.id,
-                pin.minimum,
-                self.labels.text(binding.launch.label())
-            )));
-            items.push(review_line(format!(
-                "{} · {}",
-                self.labels.text("extension-key-pinned"),
-                self.publisher_label(Some(&pin.publisher))
-            )));
-            if let Some(version) = binding.revision {
-                items.push(review_line(format!(
-                    "v{version} · {}",
-                    self.publisher_label(binding.actual_publisher)
-                )));
-            }
+        let consumers = snapshot.runtime_consumers(id);
+        if !consumers.is_empty() {
+            lines.push(text("extension-runtime-windows"));
         }
+        for (key, consumer) in consumers {
+            let status = text(if consumer.guest_enabled {
+                "extension-on"
+            } else {
+                "extension-off"
+            });
+            let binding = consumer.binding;
+            lines.push(format!(
+                "{key} · {status} · ≥ v{} · {}{}",
+                binding.pin.minimum,
+                text(binding.launch.label()),
+                fields(&binding)
+            ));
+        }
+        lines
+    }
+
+    fn identity(&self, snapshot: &Snapshot, id: &str, items: &mut Vec<FlexChild>) {
+        // Removal has no candidate identity. Show the exact publication being
+        // removed while evaluating its consumers against the new inventory.
+        if let Some(item) =
+            snapshot.inventory.find(id).or_else(|| self.inventory.inventory.find(id))
+        {
+            items.push(review_line(self.publisher_label(item.package.publisher())));
+        }
+        items.extend(self.runtime_review(snapshot, id).into_iter().map(review_line));
         for dep in snapshot.dependencies(id) {
             let status = self.labels.text(if dep.enabled {
                 "extension-on"

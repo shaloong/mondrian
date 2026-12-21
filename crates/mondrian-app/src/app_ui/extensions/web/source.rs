@@ -107,6 +107,11 @@ impl Web {
         Ok(())
     }
 
+    // Review reads only the declaration, never a projected selection.
+    pub fn selection_fields(&self) -> &[Readout] {
+        &self.reads
+    }
+
     pub fn reads_selection(&self) -> bool {
         !self.reads.is_empty()
     }

@@ -2,7 +2,7 @@
 //! provider ID, publisher and revision. No manifest supplies a trusted role,
 //! executable path or launch policy.
 use super::manifest::{package_id, segment, Package, Permission, Window};
-use super::Snapshot;
+use super::{query::Readout, Snapshot};
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,7 +30,7 @@ pub(super) struct Inspection<'a> {
     pub service: &'a str,
     protocol: Option<u32>,
     pub worker: Option<&'a Worker>,
-    launch: Blocker,
+    pub launch: Blocker,
 }
 
 impl Declaration {
@@ -151,44 +151,83 @@ pub(super) struct Binding<'a> {
     #[serde(flatten)]
     pub pin: &'a Requirement,
     pub revision: Option<u32>,
+    pub selection_fields: &'a [Readout],
     pub actual_publisher: Option<&'a str>,
     pub launch: Blocker,
 }
 
+#[derive(Serialize)]
+pub(super) struct Consumer<'a> {
+    pub guest_enabled: bool,
+    #[serde(flatten)]
+    pub binding: Binding<'a>,
+}
+
 impl Snapshot {
-    // Always resolve against the inventory under review, including during
-    // rollback. Never import grants from the provider into the guest.
-    pub(super) fn window_providers<'a>(&'a self, p: &'a Package) -> BTreeMap<&'a str, Binding<'a>> {
-        p.windows
-            .iter()
-            .filter_map(|w| {
-                let pin = w.provider.as_ref()?;
-                let target = self.inventory.find(&pin.id);
-                let actual_publisher = target.and_then(|t| t.package.publisher());
-                let revision = target.map(|t| t.package.revision);
-                let launch = match target {
-                    None => Blocker::MissingProvider,
-                    Some(_) if actual_publisher != Some(pin.publisher.as_str()) => {
-                        Blocker::PublisherMismatch
-                    }
-                    Some(t) if t.package.revision < pin.minimum => Blocker::RevisionTooOld,
-                    Some(t) => match &t.package.runtime_provider {
-                        Some(r) if r.service == "web-ui" => {
-                            if !t.has(Permission::ProvideRuntime) {
-                                Blocker::PermissionRequired
-                            } else if !t.enabled {
-                                Blocker::Disabled
-                            } else {
-                                r.inspect().launch
-                            }
+    // Both sides of review use the proposed inventory, even when removal
+    // leaves the windows installed but the target no longer exists.
+    fn web_bindings<'a>(
+        &'a self,
+        p: &'a Package,
+        provider: Option<&'a str>,
+    ) -> impl Iterator<Item = (&'a str, Binding<'a>)> {
+        p.windows.iter().filter_map(move |w| {
+            let pin = w.provider.as_ref()?;
+            if provider.is_some_and(|id| id != pin.id) {
+                return None;
+            }
+            let selection_fields = w.web.as_ref()?.selection_fields();
+            let target = self.inventory.find(&pin.id);
+            let actual_publisher = target.and_then(|t| t.package.publisher());
+            let revision = target.map(|t| t.package.revision);
+            let launch = match target {
+                None => Blocker::MissingProvider,
+                Some(_) if actual_publisher != Some(pin.publisher.as_str()) => {
+                    Blocker::PublisherMismatch
+                }
+                Some(t) if t.package.revision < pin.minimum => Blocker::RevisionTooOld,
+                Some(t) => match &t.package.runtime_provider {
+                    Some(r) if r.service == "web-ui" => {
+                        if !t.has(Permission::ProvideRuntime) {
+                            Blocker::PermissionRequired
+                        } else if !t.enabled {
+                            Blocker::Disabled
+                        } else {
+                            r.inspect().launch
                         }
-                        _ => Blocker::WrongService,
-                    },
-                };
-                Some((
-                    w.id.as_str(),
-                    Binding { pin, revision, actual_publisher, launch },
-                ))
+                    }
+                    _ => Blocker::WrongService,
+                },
+            };
+            Some((
+                w.id.as_str(),
+                Binding {
+                    pin,
+                    revision,
+                    selection_fields,
+                    actual_publisher,
+                    launch,
+                },
+            ))
+        })
+    }
+
+    pub(super) fn window_providers<'a>(&'a self, p: &'a Package) -> BTreeMap<&'a str, Binding<'a>> {
+        self.web_bindings(p, None).collect()
+    }
+
+    // This is a review-time query, not an activation dependency or a grant.
+    pub(super) fn runtime_consumers<'a>(&'a self, id: &'a str) -> BTreeMap<String, Consumer<'a>> {
+        self.inventory
+            .packages
+            .iter()
+            .flat_map(|guest| {
+                self.web_bindings(&guest.package, Some(id)).map(move |(window, binding)| {
+                    (
+                        format!("{}#{window}", guest.package.id),
+                        Consumer { guest_enabled: guest.enabled, binding },
+                    )
+                })
             })
             .collect()
     }

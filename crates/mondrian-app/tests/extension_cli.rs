@@ -709,6 +709,19 @@ fn provider_window_rechecks_publisher_revision_and_grant_without_disabling_guest
         assert_eq!(binding["launch"], reason);
         assert_eq!(binding["publisher"], publisher);
         assert_eq!(binding["id"], id);
+        assert_eq!(
+            binding["selection_fields"],
+            guest["windows"][0]["web"]["reads"]
+        );
+        if reason != "missing_provider" {
+            let provider: Value = serde_json::from_str(&run(&["access", id], true)).unwrap();
+            let mut reverse = provider["runtime_consumers"]["studio.web-shots#shots"].clone();
+            assert_eq!(
+                reverse.as_object_mut().unwrap().remove("guest_enabled"),
+                Some(json!(true))
+            );
+            assert_eq!(&reverse, binding);
+        }
     };
     assert_eq!(
         checked["window_providers"]["shots"]["launch"],

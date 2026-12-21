@@ -68,6 +68,14 @@ pub(super) fn rows(state: &AppState, max: usize) -> Option<Vec<Row<'_>>> {
 }
 
 impl Timing {
+    fn label(self, l: &Localizer) -> String {
+        l.text(match self {
+            Timing::TimelineStart => "extension-timeline-start",
+            Timing::TimelineEnd => "extension-timeline-end",
+            Timing::Duration => "extension-duration",
+        })
+    }
+
     pub(super) fn value(self, clip: &Clip) -> Option<mondrian_core::TimelineTime> {
         match self {
             Self::TimelineStart => Some(clip.position),
@@ -85,11 +93,7 @@ impl Query {
                 display_value(l, field, setting)
             }
             Self::Timing(timing) => {
-                let label = l.text(match timing {
-                    Timing::TimelineStart => "extension-timeline-start",
-                    Timing::TimelineEnd => "extension-timeline-end",
-                    Timing::Duration => "extension-duration",
-                });
+                let label = timing.label(l);
                 let value = row.and_then(|r| {
                     let time = timing.value(r.clip)?;
                     let display = match timing {
@@ -129,6 +133,15 @@ pub(super) fn field_label(l: &Localizer, field: Field) -> String {
 }
 
 impl Readout {
+    pub(super) fn label(self, l: &Localizer) -> String {
+        match self {
+            Self::Value(Query::Transform(field)) => field_label(l, field),
+            Self::Value(Query::Timing(timing)) => timing.label(l),
+            Self::Track(TrackField::TrackKind) => l.text("extension-track-kind-field"),
+            Self::Track(TrackField::TrackLocked) => l.text("extension-track-locked-field"),
+        }
+    }
+
     pub(super) fn display(self, l: &Localizer, row: Option<&Row<'_>>) -> String {
         let label = match self {
             Self::Value(query) => return query.display(l, row),
