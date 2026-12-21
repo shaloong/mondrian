@@ -9,7 +9,7 @@ use super::{
 use crate::app::ui_actions::app_shell_close_modal_action;
 use crate::app_ui::action_availability::app_state_action_enabled;
 use anyhow::{ensure, Context, Result};
-use mondrian_ui_widgets::{Button, FlexChild, FlexContainer, Label};
+use mondrian_ui_widgets::{Button, FlexChild, FlexContainer, Label, MultilineTextInput};
 
 pub struct Preview {
     pub(in crate::app_ui) view: ReviewSurface,
@@ -57,8 +57,14 @@ impl Preview {
         let label = |s| FlexChild::fixed(Box::new(Label::new(s).wrapped()));
         let mut items = Vec::new();
         if !details.output.is_empty() {
-            items.push(label(l.text("extension-script-output")));
-            items.push(label(details.output));
+            let title = l.text("extension-script-output");
+            items.push(label(title.clone()));
+            items.push(FlexChild::fixed(Box::new(
+                MultilineTextInput::new(title)
+                    .with_text(details.output)
+                    .min_lines(2)
+                    .read_only(true),
+            )));
         }
         if let Some(text) = &review.title {
             items.push(label(l.text("extension-title-replacement")));

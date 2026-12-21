@@ -1632,7 +1632,9 @@ fn temporary_script_approval_binds_selection_and_publication_and_is_single_use()
 #[ignore = "requires the actual matching Worker and platform native runtime isolation"]
 fn script_editor_runs_temporary_source_previews_and_undoes_without_installing() {
     use crate::app_ui::extensions::ScriptEditor;
-    use mondrian_ui_core::widget::collect_accessibility_nodes;
+    use mondrian_ui_core::widget::{
+        collect_accessibility_nodes, AccessibilityRole, AccessibilityValue,
+    };
     let _guard = crate::app_ui::test_utils::theme_test_guard();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("inventory");
@@ -1669,9 +1671,11 @@ fn script_editor_runs_temporary_source_previews_and_undoes_without_installing() 
         .root()
         .extension_preview_action()
         .expect("temporary script must use host review");
-    assert!(collect_accessibility_nodes(ui.host.root())
-        .iter()
-        .any(|node| node.name.as_deref().is_some_and(|name| name.contains("draft output"))));
+    assert!(collect_accessibility_nodes(ui.host.root()).iter().any(|node|
+        node.role==AccessibilityRole::MultilineTextInput && node.state.read_only
+        && node.name.as_deref()==Some("Script output")
+        && matches!(&node.value,Some(AccessibilityValue::Text(output)) if output.contains("draft output"))
+    ));
     ui.click("Apply changes", &NoopPlatformService);
     assert_eq!(
         read(&ui.host),
@@ -1684,10 +1688,38 @@ fn script_editor_runs_temporary_source_previews_and_undoes_without_installing() 
         .next()
         .is_none());
     ui.run(approval, &NoopPlatformService);
-    assert_eq!(
-        read(&ui.host),
-        before.map(|scale| scale.map(|value| value / 4.))
+    let applied = before.map(|scale| scale.map(|value| value / 4.));
+    assert_eq!(read(&ui.host), applied);
+    let failing="function transform(clips) { console.log('before error'); throw new Error('draft error'); }";
+    ui.replace_source(failing, &NoopPlatformService);
+    ui.click("Review run", &NoopPlatformService);
+    ui.click("Run once", &NoopPlatformService);
+    ui.wait();
+    assert!(ui.host.root().extension_preview_action().is_none());
+    assert_eq!(ui.source(), failing);
+    assert!(collect_accessibility_nodes(ui.host.root()).iter().any(|node|
+        node.role==AccessibilityRole::MultilineTextInput && node.state.read_only
+        && node.name.as_deref()==Some("Script diagnostics")
+        && matches!(&node.value,Some(AccessibilityValue::Text(output)) if output.contains("draft error") && output.contains("extension.js") && output.contains("before error"))
+    ));
+    assert_eq!(read(&ui.host), applied);
+    let slow = "function transform(clips) { while(true) {} }";
+    ui.replace_source(slow, &NoopPlatformService);
+    ui.click("Review run", &NoopPlatformService);
+    ui.click("Run once", &NoopPlatformService);
+    assert!(ui.host.root().has_extension_job());
+    ui.run(
+        crate::app::ui_actions::app_shell_close_modal_action(),
+        &NoopPlatformService,
     );
+    ui.wait();
+    assert!(ui.host.root().extension_preview_action().is_none());
+    assert_eq!(ui.source(), slow);
+    assert_eq!(read(&ui.host), applied);
+    assert!(std::fs::read_dir(dir.path().join("runtime-instances"))
+        .unwrap()
+        .next()
+        .is_none());
     ui.run(
         crate::app::ui_actions::app_shell_close_modal_action(),
         &NoopPlatformService,

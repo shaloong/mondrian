@@ -1831,3 +1831,5 @@ extension-script-title = 命令标题
 extension-script-create-review = 复核安装
 extension-script-loaded = 脚本已打开
 extension-script-saved = 脚本已保存
+
+extension-script-diagnostic = 脚本诊断

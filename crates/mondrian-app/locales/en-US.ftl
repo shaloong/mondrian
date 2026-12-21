@@ -1899,3 +1899,5 @@ extension-script-title = Command title
 extension-script-create-review = Review installation
 extension-script-loaded = Script opened
 extension-script-saved = Script saved
+
+extension-script-diagnostic = Script diagnostics

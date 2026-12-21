@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::{rc::Rc, sync::atomic::Ordering};
 
 const FILE_HEADER: &str = "// mondrian-script ";
+const DEFAULT_SOURCE: &str = "function transform(clips) {\n    return clips.map(clip => ({ scale: clip.scale.map(value => value * 0.5) }));\n}\n";
 const MAX_FILE: usize = MAX_SOURCE + 4096;
 const FIELDS: [Field; 5] = [
     Field::Position,
@@ -64,6 +65,11 @@ pub(in crate::app_ui) enum Outcome {
     Install(Box<Manager>),
 }
 
+enum Feedback {
+    Notice(String),
+    Diagnostic(String),
+}
+
 pub struct ScriptEditor {
     labels: Localizer,
     locale: AppUiLocale,
@@ -71,7 +77,7 @@ pub struct ScriptEditor {
     script: ScriptTransform,
     identity: String,
     title: String,
-    diagnostic: String,
+    feedback: Option<Feedback>,
     phase: Phase,
     view: ReviewSurface,
 }
@@ -144,15 +150,21 @@ impl ScriptEditor {
     pub(in crate::app_ui) fn open(locale: AppUiLocale) -> Result<Self> {
         let labels = super::review::labels(locale)?;
         let title = labels.text("extension-script-default-title");
-        let mut editor=Self{
-            labels,locale,
-            token:Uuid::new_v4(),
-            script:ScriptTransform {
-                api:1,reads:vec![Query::Transform(Field::Scale)],fields:vec![Field::Scale],
-                source:"function transform(clips) {\n    return clips.map(clip => ({ scale: clip.scale.map(value => value * 0.5) }));\n}\n".into()
+        let mut editor = Self {
+            labels,
+            locale,
+            token: Uuid::new_v4(),
+            script: ScriptTransform {
+                api: 1,
+                reads: vec![Query::Transform(Field::Scale)],
+                fields: vec![Field::Scale],
+                source: DEFAULT_SOURCE.into(),
             },
-            identity:format!("local.script-{}",Uuid::new_v4().simple()),title,
-            diagnostic:String::new(),phase:Phase::Editing,view:ReviewSurface::new(),
+            identity: format!("local.script-{}", Uuid::new_v4().simple()),
+            title,
+            feedback: None,
+            phase: Phase::Editing,
+            view: ReviewSurface::new(),
         };
         editor.rebuild();
         Ok(editor)
@@ -193,7 +205,7 @@ impl ScriptEditor {
         }
         self.revoke();
         self.phase = Phase::Editing;
-        self.diagnostic.clear();
+        self.feedback = None;
         self.rebuild();
         true
     }
@@ -210,7 +222,7 @@ impl ScriptEditor {
     pub(in crate::app_ui) fn failed(&mut self, error: &anyhow::Error) {
         self.revoke();
         self.phase = Phase::Editing;
-        self.diagnostic = error.to_string();
+        self.feedback = Some(Feedback::Diagnostic(error.to_string()));
         self.rebuild();
     }
 
@@ -245,10 +257,14 @@ impl ScriptEditor {
         match result {
             Ok(Some(script)) => {
                 self.script = script;
-                self.diagnostic = self.labels.text("extension-script-loaded");
+                self.feedback = Some(Feedback::Notice(
+                    self.labels.text("extension-script-loaded"),
+                ));
             }
-            Ok(None) => self.diagnostic = self.labels.text("extension-script-saved"),
-            Err(error) => self.diagnostic = error.to_string(),
+            Ok(None) => {
+                self.feedback = Some(Feedback::Notice(self.labels.text("extension-script-saved")))
+            }
+            Err(error) => self.feedback = Some(Feedback::Diagnostic(error.to_string())),
         }
         self.rebuild();
         true
@@ -289,6 +305,7 @@ impl ScriptEditor {
             }
             (Phase::Editing, Intent::Review) => {
                 self.phase = Phase::Review(draft::Run::review(&self.script, state)?);
+                self.feedback = None;
             }
             (Phase::Review(run), Intent::Approve) => {
                 let run = run.clone();
@@ -490,8 +507,22 @@ impl ScriptEditor {
             }
             Phase::Working(_) | Phase::Preview(..) => return,
         }
-        if !self.diagnostic.is_empty() {
-            items.push(label(self.diagnostic.clone()));
+        match &self.feedback {
+            Some(Feedback::Notice(message)) => items.insert(0, label(message.clone())),
+            Some(Feedback::Diagnostic(message)) => {
+                let title = text("extension-script-diagnostic");
+                items.insert(0, label(title.clone()));
+                items.insert(
+                    1,
+                    FlexChild::fixed(Box::new(
+                        MultilineTextInput::new(title)
+                            .with_text(message.clone())
+                            .min_lines(2)
+                            .read_only(true),
+                    )),
+                );
+            }
+            None => {}
         }
         self.view.set(
             header,
