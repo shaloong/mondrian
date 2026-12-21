@@ -10,12 +10,17 @@ use std::{
         process::ExitStatusExt,
     },
     ptr::{null, null_mut},
+    thread,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::System::WindowsProgramming::{
     PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT, PROCESS_CREATION_CHILD_PROCESS_RESTRICTED,
 };
 use windows_sys::Win32::{
-    Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Foundation::{
+        SetHandleInformation, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, HANDLE_FLAG_INHERIT,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
+    },
     System::{JobObjects as jobs, Threading as win},
 };
 
@@ -62,6 +67,139 @@ fn worker_job(native: bool) -> io::Result<OwnedHandle> {
     Ok(job)
 }
 
+// Closing a kill-on-close job starts termination but does not wait for the
+// browser's renderer/utility processes to release their executable mappings.
+// Hold actual process handles before requesting termination. The PID list is
+// only a discovery snapshot, never an authority to signal an individual PID.
+fn job_members(job: &OwnedHandle) -> io::Result<Vec<OwnedHandle>> {
+    let mut capacity = 32usize;
+    loop {
+        let mut buffer = vec![0usize; capacity + 2];
+        let bytes = size_of_val(buffer.as_slice()) as u32;
+        // SAFETY: the aligned buffer includes the complete fixed header and
+        // capacity for the variable-length process ID array.
+        let ok = unsafe {
+            jobs::QueryInformationJobObject(
+                job.as_raw_handle(),
+                jobs::JobObjectBasicProcessIdList,
+                buffer.as_mut_ptr().cast(),
+                bytes,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_MORE_DATA as i32) && capacity < 4096 {
+                capacity *= 2;
+                continue;
+            }
+            return Err(error);
+        }
+        // SAFETY: a successful query initialized the header and returned ID
+        // count. Validate that count against the allocation before reading.
+        let ids = unsafe {
+            let header = &*buffer.as_ptr().cast::<jobs::JOBOBJECT_BASIC_PROCESS_ID_LIST>();
+            let count = header.NumberOfProcessIdsInList as usize;
+            if count > capacity {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let data = buffer
+                .as_ptr()
+                .cast::<u8>()
+                .add(std::mem::offset_of!(
+                    jobs::JOBOBJECT_BASIC_PROCESS_ID_LIST,
+                    ProcessIdList
+                ))
+                .cast::<usize>();
+            std::slice::from_raw_parts(data, count)
+        };
+        let mut members = Vec::with_capacity(ids.len());
+        for &pid in ids {
+            let pid = u32::try_from(pid).map_err(|_| io::ErrorKind::InvalidData)?;
+            // SAFETY: request only wait/query access. Validate job membership
+            // on the opened process handle to exclude PID reuse.
+            let raw = unsafe {
+                win::OpenProcess(
+                    win::PROCESS_SYNCHRONIZE | win::PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    pid,
+                )
+            };
+            if raw.is_null() {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                    continue;
+                }
+                return Err(error);
+            }
+            let member = unsafe { OwnedHandle::from_raw_handle(raw) };
+            let mut attached = 0;
+            if unsafe {
+                jobs::IsProcessInJob(
+                    member.as_raw_handle(),
+                    job.as_raw_handle(),
+                    &raw mut attached,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if attached != 0 {
+                members.push(member);
+            }
+        }
+        return Ok(members);
+    }
+}
+
+impl Child {
+    fn retire_job(&mut self) -> io::Result<()> {
+        let Some(job) = self.job.as_ref() else {
+            return Ok(());
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let members = job_members(job)?;
+            let mut active = false;
+            for member in &members {
+                // A terminated process can remain associated with the job
+                // while handles still reference it. Do not wait for those
+                // references to disappear.
+                match unsafe { win::WaitForSingleObject(member.as_raw_handle(), 0) } {
+                    WAIT_OBJECT_0 => {}
+                    WAIT_TIMEOUT => active = true,
+                    _ => return Err(io::Error::last_os_error()),
+                }
+            }
+            if !active {
+                break;
+            }
+            // SAFETY: this live job belongs exclusively to the host. The
+            // members are wait handles only, never used to send termination.
+            if unsafe { jobs::TerminateJobObject(job.as_raw_handle(), 1) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            for member in members {
+                let timeout = deadline.saturating_duration_since(Instant::now()).as_millis() as u32;
+                match unsafe { win::WaitForSingleObject(member.as_raw_handle(), timeout) } {
+                    WAIT_OBJECT_0 => {}
+                    WAIT_TIMEOUT => {
+                        return Err(io::Error::other("plugin process tree retirement timed out"))
+                    }
+                    _ => return Err(io::Error::last_os_error()),
+                }
+            }
+            // Re-query in case a child was being assigned during the
+            // previous snapshot. The job remains owned throughout.
+            if Instant::now() >= deadline {
+                return Err(io::Error::other("plugin process tree retirement timed out"));
+            }
+        }
+        self.job.take();
+        Ok(())
+    }
+}
+
 impl Process for Child {
     fn status(&mut self, blocking: bool) -> io::Result<Option<ExitStatus>> {
         let handle = self.process.as_raw_handle();
@@ -70,9 +208,9 @@ impl Process for Child {
             match win::WaitForSingleObject(handle, if blocking { win::INFINITE } else { 0 }) {
                 WAIT_TIMEOUT => Ok(None),
                 WAIT_OBJECT_0 => {
-                    // Close the job before the supervisor joins pipe threads.
-                    // A leftover helper may still hold a duplicate endpoint.
-                    self.job.take();
+                    // Retire descendants before releasing the instance's
+                    // runtime lease or joining threads that own pipe ends.
+                    self.retire_job()?;
                     if let Some(profile) = self.profile.as_mut() {
                         profile.retire()?;
                     }
@@ -87,22 +225,16 @@ impl Process for Child {
         }
     }
     fn kill(&mut self) -> io::Result<()> {
-        let Some(job) = &self.job else {
-            return Ok(());
-        };
-        // SAFETY: this live job belongs only to this launch.
-        if unsafe { jobs::TerminateJobObject(job.as_raw_handle(), 1) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        self.retire_job()
     }
 }
 
 impl Drop for Child {
     fn drop(&mut self) {
-        if self.profile.is_some() {
-            let _ = self.kill();
-            let _ = self.status(true);
+        if self.retire_job().is_ok()
+            && let Some(profile) = self.profile.as_mut()
+        {
+            let _ = profile.retire();
         }
     }
 }
@@ -322,7 +454,7 @@ impl Child {
             );
             move || {
                 assert_eq!(
-                    win::WaitForSingleObject(helper.as_raw_handle(), 5000),
+                    win::WaitForSingleObject(helper.as_raw_handle(), 0),
                     WAIT_OBJECT_0
                 );
             }

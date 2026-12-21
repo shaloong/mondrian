@@ -674,7 +674,33 @@ pub(super) fn remove(
             && slot.canonicalize()?.parent() == Some(root.as_path()),
         "invalid runtime removal path"
     );
-    fs::remove_dir_all(&slot).context("remove retired official Web runtime")?;
+    // First retire the complete slot atomically. A Windows image mapping
+    // or external reader may delay reclamation; never partially delete an
+    // installed version and leave it visible to the next consumer.
+    recover_locked(&root, release).context("recover prior official runtime staging")?;
+    let prefix = format!(".stage-{}-", release.key());
+    let stage = tempfile::Builder::new().prefix(&prefix).rand_bytes(12).tempdir_in(&root)?;
+    let retired = stage.path().join("retired");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        check_running(stop)?;
+        match fs::rename(&slot, &retired) {
+            Ok(()) => break,
+            Err(error)
+                if matches!(
+                    error.raw_os_error().map(|code| code as u32),
+                    Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION)
+                        | Some(windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION)
+                ) && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => return Err(error).context("retire official Web runtime directory"),
+        }
+    }
+    if let Err(error) = stage.close() {
+        tracing::warn!(%error,"retired official Web runtime cleanup deferred");
+    }
     Ok(release.expanded_bytes)
 }
 
