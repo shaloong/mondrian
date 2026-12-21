@@ -302,7 +302,7 @@ fn authorized<'a>(snapshot: &'a Snapshot, call: &Invocation) -> Result<&'a super
         "pasting shot settings denied"
     );
     ensure!(
-        item.has(Permission::Compute) || plan.module.is_none(),
+        item.has(Permission::Compute) || plan.program.is_none(),
         "module execution denied"
     );
     Ok(plan)
@@ -564,6 +564,25 @@ impl Request {
         permission: Permission,
     ) -> Result<super::activity::Receipt> {
         self.call.admit_service(state, dialog, permission)
+    }
+
+    /// Capture only the saved publication used to admit this request. Native
+    /// runtime image creation and launch recheck it under the inventory lock.
+    pub(super) fn publication(
+        &self,
+        state: &AppState,
+        dialog: Option<uuid::Uuid>,
+    ) -> Result<(std::path::PathBuf, super::storage::Source)> {
+        let snapshot = self.call.check(state, dialog)?;
+        authorized(&snapshot, &self.call)?;
+        ensure!(
+            matches!(snapshot.source, super::storage::Source::File(_)),
+            "script requires a reviewed publication"
+        );
+        Ok((
+            snapshot.publication_path.clone().context("missing script inventory")?,
+            snapshot.source,
+        ))
     }
 
     pub(super) fn read_source(&self) -> Option<ReadSource<'_>> {

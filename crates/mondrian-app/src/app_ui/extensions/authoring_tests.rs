@@ -1249,3 +1249,117 @@ fn queued_structural_context_edit_cannot_follow_a_selection_change() {
     assert!(resolve(action, &state, AppUiLocale::EnUs, None).is_err());
     ACTIVE.with(|slot| slot.take());
 }
+
+const SCRIPT: &str = include_str!("../../../../../docs/extensions/examples/javascript-match.json");
+
+#[test]
+fn javascript_uses_the_same_grants_and_declared_batch_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    for omit in 0..COMPUTE_GRANTS.len() {
+        let mut grants = COMPUTE_GRANTS.to_vec();
+        grants.remove(omit);
+        assert!(install(&path, SCRIPT, &grants).is_err());
+        assert!(!path.exists());
+    }
+    let original: Value = serde_json::from_str(SCRIPT).unwrap();
+    for (pointer, value) in [
+        ("/api", json!(2)),
+        ("/reads", json!(["scale", "scale"])),
+        ("/reads", json!(["project"])),
+        ("/fields", json!([])),
+        ("/fields", json!(["scale", "scale"])),
+        ("/source", json!(" ")),
+        ("/source", json!("\0")),
+    ] {
+        let mut package = original.clone();
+        *package["commands"][0]["steps"][0]["javascript"].pointer_mut(pointer).unwrap() = value;
+        assert!(
+            install(&path, &package.to_string(), COMPUTE_GRANTS).is_err(),
+            "{pointer}"
+        );
+    }
+    let mut mixed = original.clone();
+    mixed["commands"][0]["steps"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"set":{"opacity":0.5}}));
+    assert!(install(&path, &mixed.to_string(), COMPUTE_GRANTS).is_err());
+    install(&path, SCRIPT, COMPUTE_GRANTS).unwrap();
+    activate(snapshot(&path));
+    let (state, _) = two_clips();
+    let action = current().unwrap().action(&state, "studio.javascript-match#match".into(), None);
+    assert!(matches!(
+        resolve(&action, &state, AppUiLocale::EnUs, None).unwrap(),
+        Some(Request::Compute(_))
+    ));
+    ACTIVE.with(|slot| slot.take());
+}
+
+#[test]
+#[ignore = "requires the actual matching Worker and platform native runtime isolation"]
+fn javascript_matches_earliest_shot_through_workbench_and_undo() {
+    let (mut state, targets) = two_clips();
+    state.selection.selected_clips.reverse();
+    verify_guest_selection(
+        SCRIPT,
+        "studio.javascript-match#match",
+        state,
+        targets,
+        |before| {
+            assert_ne!(before[0].0, before[1].0);
+            before.map(|(_, _, opacity)| (before[0].0, before[0].1, opacity))
+        },
+    );
+}
+
+#[test]
+#[ignore = "requires the actual matching Worker and platform native runtime isolation"]
+fn javascript_error_retires_private_instance_without_editing_or_suspending_package() {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let mut package: Value = serde_json::from_str(SCRIPT).unwrap();
+    package["commands"][0]["steps"][0]["javascript"]["source"]=json!(
+        "function transform(clips) { console.log('ran'); throw new Error('intentional script error'); }"
+    );
+    install(&path, &package.to_string(), COMPUTE_GRANTS).unwrap();
+    activate(snapshot(&path));
+    let (state, _) = two_clips();
+    let before = state.project_author_generation();
+    let action = current().unwrap().action(&state, "studio.javascript-match#match".into(), None);
+    let Some(Request::Compute(task)) = resolve(&action, &state, AppUiLocale::EnUs, None).unwrap()
+    else {
+        panic!("script request missing")
+    };
+    let (mut job, _) =
+        task.start(&state, &NoopPlatformService, AppUiLocale::EnUs).unwrap().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !job.poll(&state) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "script error did not return"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let Err(error) = job.advance(&state, AppUiLocale::EnUs) else {
+        panic!("invalid script produced a preview")
+    };
+    let message = error.to_string();
+    assert!(
+        message.contains("intentional script error")
+            && message.contains("extension.js")
+            && message.contains("ran"),
+        "{message}"
+    );
+    assert_eq!(state.project_author_generation(), before);
+    let snapshot = current().unwrap();
+    assert!(snapshot.active_package("studio.javascript-match").is_some());
+    assert!(snapshot.faults.is_empty());
+    // The native provider uses one private runtime directory per invocation.
+    assert!(std::fs::read_dir(dir.path().join("runtime-instances"))
+        .unwrap()
+        .next()
+        .is_none());
+    ACTIVE.with(|slot| slot.take());
+}

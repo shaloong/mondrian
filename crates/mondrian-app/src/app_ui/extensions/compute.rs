@@ -5,10 +5,15 @@ use super::admission::{Permit, CLIPBOARD, FILES, WORKERS};
 use super::broker::ReadSource;
 use super::fault::Code;
 use super::manifest::Permission;
+use super::plan::Program;
 use super::{broker, Action, AppState, AppUiLocale, Preview, ReviewSurface, Uuid};
 use crate::app::ui_actions::app_shell_close_modal_action;
 use anyhow::{ensure, Context, Result};
-use mondrian_extension_runtime::{run, Failure};
+use mondrian_extension_runtime::{
+    run,
+    script::{self, Reply},
+    Failure,
+};
 use mondrian_platform::{FileDialogOutcome, FileFilter, PlatformService};
 use mondrian_ui_widgets::{Button, FlexChild, Label};
 use std::{
@@ -22,7 +27,7 @@ use std::{
 pub(in crate::app_ui) struct Task {
     id: Uuid,
     request: broker::Request,
-    module: Option<Arc<[u8]>>,
+    program: Option<Program>,
     prefix: Vec<Action>,
     dialog: Option<Uuid>,
 }
@@ -37,7 +42,7 @@ type Rows = Vec<Vec<broker::Setting>>;
 
 enum Stage {
     Reading(JoinHandle<Result<Rows>>),
-    Computing(JoinHandle<Result<Vec<f32>, Failure>>),
+    Computing(JoinHandle<Result<Reply, Failure>>),
 }
 
 impl Stage {
@@ -72,36 +77,66 @@ pub(super) fn read_metadata(path: &std::path::Path) -> Result<Rows> {
 impl Task {
     pub(super) fn new(
         request: broker::Request,
-        module: Option<Arc<[u8]>>,
+        program: Option<Program>,
         prefix: Vec<Action>,
         dialog: Option<Uuid>,
     ) -> Self {
         Self {
             id: Uuid::new_v4(),
             request,
-            module,
+            program,
             prefix,
             dialog,
         }
     }
 
     fn compute(&self, state: &AppState, stop: Arc<AtomicBool>) -> Result<(Stage, Receipt)> {
-        let module = self.module.clone().context("missing transform")?;
+        let program = self.program.clone().context("missing transform")?;
         let input = self.request.components()?;
         let permit = WORKERS.acquire()?;
+        let publication = if matches!(&program, Program::JavaScript(_)) {
+            Some(self.request.publication(state, self.dialog)?)
+        } else {
+            None
+        };
         let receipt = self.request.admit_service(state, self.dialog, Permission::Compute)?;
         let handle =
             thread::Builder::new().name("extension-transform".into()).spawn(move || {
                 let _permit = permit;
                 let worker = crate::app::extension_worker_path()?;
-                run(
-                    &worker,
-                    &module,
-                    input.layout,
-                    &input.values,
-                    &input.timing,
-                    &stop,
-                )
+                match program {
+                    Program::Wasm(module) => run(
+                        &worker,
+                        &module,
+                        input.layout,
+                        &input.values,
+                        &input.timing,
+                        &stop,
+                    )
+                    .map(|values| Reply::Completed { values, output: String::new() }),
+                    Program::JavaScript(source) => {
+                        let (path, authority) = publication.ok_or(Failure::InvalidInput)?;
+                        if stop.load(Ordering::Acquire) {
+                            return Err(Failure::Cancelled);
+                        }
+                        let lease =
+                            super::runtime_images::materialize_builtin(&path, authority, &worker)
+                                .map_err(std::io::Error::other)?;
+                        let result = script::run(
+                            || lease.spawn(authority).map_err(std::io::Error::other),
+                            &source,
+                            input.layout,
+                            &input.values,
+                            &input.timing,
+                            &stop,
+                        );
+                        let retire = lease.close().map_err(std::io::Error::other);
+                        result.and_then(|reply| {
+                            retire?;
+                            Ok(reply)
+                        })
+                    }
+                }
             })?;
         Ok((Stage::Computing(handle), receipt))
     }
@@ -119,7 +154,7 @@ impl Task {
             Some(ReadSource::Clipboard) => {
                 // Never expose clipboard data to a module or execute a prefix.
                 ensure!(
-                    self.module.is_none() && self.prefix.is_empty(),
+                    self.program.is_none() && self.prefix.is_empty(),
                     "unexpected clipboard request"
                 );
                 let permit = CLIPBOARD.acquire()?;
@@ -215,12 +250,13 @@ impl Job {
     fn advance_ready(&mut self, state: &AppState, locale: AppUiLocale) -> Result<Option<Preview>> {
         let mut task = self.task.take().context("consumed extension request")?;
         task.request.revalidate(state, task.dialog)?;
+        let mut details = super::preview::Details::default();
         let proposals = match self.handle.take().context("missing extension stage")? {
             Stage::Reading(handle) => {
                 let rows = handle.join().map_err(|_| anyhow::anyhow!("input thread stopped"))??;
                 task.request.supply_rows(rows)?;
                 self.receipt.finish(Outcome::Completed);
-                if task.module.is_some() {
+                if task.program.is_some() {
                     let (stage, receipt) = task.compute(state, self.cancel.clone())?;
                     self.receipt = receipt;
                     self.handle = Some(stage);
@@ -230,13 +266,22 @@ impl Job {
                 task.request.evaluate()?
             }
             Stage::Computing(handle) => {
-                let values = handle
+                let reply = handle
                     .join()
                     .map_err(|_| anyhow::anyhow!("extension thread stopped"))?
                     .map_err(|error| match Code::classify(&error) {
                         Some(code) => task.request.fault(task.id, code),
                         None => anyhow::anyhow!("extension worker: {error:?}"),
                     })?;
+                let values = match reply {
+                    Reply::Completed { values, output } => {
+                        details.output = output;
+                        values
+                    }
+                    Reply::Rejected { diagnostic, output } => {
+                        anyhow::bail!("{diagnostic}\n{output}");
+                    }
+                };
                 task.request
                     .decode_components(values)
                     .map_err(|_| task.request.fault(task.id, Code::InvalidReply))?
@@ -252,7 +297,7 @@ impl Job {
             state,
             task.dialog,
             locale,
-            None,
+            details,
         )
         .map(Some)
     }

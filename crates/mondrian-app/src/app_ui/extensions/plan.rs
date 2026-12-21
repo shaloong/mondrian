@@ -35,6 +35,7 @@ impl Step {
             Self::Save { .. } | Self::ShotList { .. } => &[P::Selection, P::Save],
             Self::Import { .. } => &[P::Metadata, P::Edit],
             Self::Paste { .. } => &[P::Paste, P::Edit],
+            Self::JavaScript { .. } => &[P::Compute, P::Selection, P::Edit],
             Self::Wasm { wasm } => match wasm.input {
                 Input::Selection => &[P::Compute, P::Selection, P::Edit],
                 Input::Metadata => &[P::Compute, P::Metadata, P::Edit],
@@ -56,6 +57,14 @@ pub(super) enum Output {
     ShotList(Vec<super::query::Readout>),
 }
 
+fn check_reads(reads: &[super::query::Query]) -> Result<()> {
+    ensure!(
+        !reads.is_empty() && reads.iter().enumerate().all(|(i, field)| !reads[..i].contains(field)),
+        "batch input fields must be nonempty and unique"
+    );
+    Ok(())
+}
+
 fn output_fields<T: PartialEq + Clone>(fields: &[T]) -> Result<Vec<T>> {
     ensure!(
         !fields.is_empty() && fields.iter().enumerate().all(|(i, f)| !fields[..i].contains(f)),
@@ -64,13 +73,19 @@ fn output_fields<T: PartialEq + Clone>(fields: &[T]) -> Result<Vec<T>> {
     Ok(fields.to_vec())
 }
 
+#[derive(Clone)]
+pub(super) enum Program {
+    Wasm(std::sync::Arc<[u8]>),
+    JavaScript(std::sync::Arc<str>),
+}
+
 #[derive(Default)]
 pub(super) struct Plan {
     pub permissions: std::collections::BTreeSet<super::manifest::Permission>,
     pub operations: Vec<Operation>,
     pub(super) writes: Vec<Write>,
     pub(super) output: Option<Output>,
-    pub(super) module: Option<std::sync::Arc<[u8]>>,
+    pub(super) program: Option<Program>,
     pub(super) abi: super::manifest::Abi,
     pub(super) title: bool,
     multiple: bool,
@@ -228,17 +243,21 @@ impl Plan {
                             wasm.input == Input::Selection || !wasm.abi.reads_time(),
                             "timeline queries require selection input"
                         );
-                        ensure!(
-                            !reads.is_empty()
-                                && reads
-                                    .iter()
-                                    .enumerate()
-                                    .all(|(i, field)| !reads[..i].contains(field)),
-                            "batch input fields must be nonempty and unique"
-                        );
+                        check_reads(reads)?;
                     }
                     self.abi = wasm.abi.clone();
-                    self.module = Some(wasm.module.as_slice().into());
+                    self.program = Some(Program::Wasm(wasm.module.as_slice().into()));
+                }
+                Step::JavaScript { javascript } => {
+                    ensure!(
+                        javascript.api == 1
+                            && mondrian_extension_runtime::script::valid_source(&javascript.source),
+                        "expected bounded JavaScript API v1 source"
+                    );
+                    check_reads(&javascript.reads)?;
+                    self.external(&javascript.fields, Write::Compute)?;
+                    self.abi = super::manifest::Abi::BatchV1 { reads: javascript.reads.clone() };
+                    self.program = Some(Program::JavaScript(javascript.source.as_str().into()));
                 }
                 Step::Title { title_text: super::manifest::TitleEdit::Replace } => {
                     ensure!(!self.title, "repeated title input");
@@ -361,13 +380,19 @@ impl Plan {
             request.bind_ranges((!ticks.is_empty()).then_some(ticks.as_slice()))?;
             if self.writes.iter().any(|w| w.external()) {
                 return Ok(super::Request::Compute(Box::new(
-                    super::compute::Task::new(request, self.module.clone(), actions, dialog),
+                    super::compute::Task::new(request, self.program.clone(), actions, dialog),
                 )));
             }
             let proposal = request.evaluate()?;
             if self.preview {
                 return Ok(super::Request::Preview(Box::new(super::Preview::prepare(
-                    request, proposal, actions, state, dialog, locale, title,
+                    request,
+                    proposal,
+                    actions,
+                    state,
+                    dialog,
+                    locale,
+                    super::preview::Details { title, output: String::new() },
                 )?)));
             }
             actions.push(request.finish(state, dialog, proposal)?);

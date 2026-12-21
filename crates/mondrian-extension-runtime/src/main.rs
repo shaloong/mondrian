@@ -1,7 +1,8 @@
 //! Binary-only transforms. The interpreter exists only in this
-//! disposable process. No imports or start functions.
+//! disposable process. Guest code only sees checked selection data.
 mod confinement;
 mod heap;
+mod javascript;
 #[cfg(target_os = "linux")]
 mod seccomp;
 
@@ -40,6 +41,11 @@ impl ResourceLimiter for GuestLimits {
     }
 }
 
+enum Work {
+    Wasm(Job),
+    Script(Batch),
+}
+
 enum Job {
     Scalar(Option<(u8, Vec<u8>)>),
     BatchV1 { timed: bool, frame: Option<Batch> },
@@ -52,11 +58,15 @@ struct Batch {
     values: Vec<u8>,
 }
 
-fn read_frame(input: &mut impl Read) -> Result<Job, Box<dyn std::error::Error>> {
+fn read_frame(input: &mut impl Read) -> Result<Work, Box<dyn std::error::Error>> {
     let mut header = [0u8; 8];
     input.read_exact(&mut header)?;
     if &header[..4] != MAGIC {
         return Err("wrong protocol".into());
+    }
+    let javascript = header[4] == mondrian_extension_runtime::script::MODE;
+    if javascript {
+        header[4] = 1; // the same checked batch shape
     }
     let (layout, rows) = Layout::parse(header[4..].try_into()?).ok_or("invalid shape")?;
     let mut values = vec![0u8; layout.count(rows).ok_or("invalid frame")? * 4];
@@ -71,7 +81,7 @@ fn read_frame(input: &mut impl Read) -> Result<Job, Box<dyn std::error::Error>> 
             {
                 return Err("invalid scalar input".into());
             }
-            Job::Scalar(Some((width, values)))
+            Work::Wasm(Job::Scalar(Some((width, values))))
         }
         Layout::BatchV1 { reads, writes } => {
             // Validate the bytes received at the worker boundary as well as the
@@ -94,9 +104,11 @@ fn read_frame(input: &mut impl Read) -> Result<Job, Box<dyn std::error::Error>> 
                     batch::Timing::checked(words, mask).ok_or("invalid timing")?;
                 }
             }
-            Job::BatchV1 {
-                timed: mask != 0,
-                frame: Some(Batch { rows, reads, writes, values }),
+            let frame = Batch { rows, reads, writes, values };
+            if javascript {
+                Work::Script(frame)
+            } else {
+                Work::Wasm(Job::BatchV1 { timed: mask != 0, frame: Some(frame) })
             }
         }
     })
@@ -122,23 +134,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         output.flush()?;
     }
     let mut input = std::io::stdin().lock();
-    let job = match mode {
-        None => read_frame(&mut input)?,
-        Some(mode) if mode == "--check-module" && args.next().is_none() => Job::Scalar(None),
+    let work = match mode {
+        None if args.next().is_none() => read_frame(&mut input)?,
+        Some(mode) if mode == "--check-module" && args.next().is_none() => {
+            Work::Wasm(Job::Scalar(None))
+        }
         Some(mode) if mode == "--check-batch-v1" && args.next().is_none() => {
-            Job::BatchV1 { timed: false, frame: None }
+            Work::Wasm(Job::BatchV1 { timed: false, frame: None })
         }
         Some(mode) if mode == "--check-timed-batch-v1" && args.next().is_none() => {
-            Job::BatchV1 { timed: true, frame: None }
+            Work::Wasm(Job::BatchV1 { timed: true, frame: None })
         }
         _ => return Err("invalid worker arguments".into()),
     };
+    let limit = match &work {
+        Work::Wasm(_) => MAX_MODULE,
+        Work::Script(_) => mondrian_extension_runtime::script::MAX_SOURCE,
+    };
     let mut code = Vec::new();
-    input.take(MAX_MODULE as u64 + 1).read_to_end(&mut code)?;
-    if code.len() > MAX_MODULE {
+    input.take(limit as u64 + 1).read_to_end(&mut code)?;
+    if code.len() > limit {
         return Err("oversize".into());
     }
-    interpret(job, &code)
+    match work {
+        Work::Wasm(job) => interpret(job, &code),
+        Work::Script(frame) => javascript::run(frame, std::str::from_utf8(&code)?),
+    }
 }
 
 fn interpret(job: Job, code: &[u8]) -> Result<(), Box<dyn std::error::Error>> {

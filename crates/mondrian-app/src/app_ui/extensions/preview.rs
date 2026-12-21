@@ -35,6 +35,12 @@ fn confirm_action(ticket: Uuid) -> Action {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Details {
+    pub title: Option<String>,
+    pub output: String,
+}
+
 impl Preview {
     pub(super) fn prepare(
         request: broker::Request,
@@ -43,13 +49,17 @@ impl Preview {
         state: &AppState,
         dialog: Option<Uuid>,
         locale: AppUiLocale,
-        title: Option<String>,
+        details: Details,
     ) -> Result<Self> {
-        let (call, action, review) = request.review(state, dialog, proposals, title)?;
+        let (call, action, review) = request.review(state, dialog, proposals, details.title)?;
         steps.push(action);
         let l = super::review::labels(locale)?;
         let label = |s| FlexChild::fixed(Box::new(Label::new(s).wrapped()));
         let mut items = Vec::new();
+        if !details.output.is_empty() {
+            items.push(label(l.text("extension-script-output")));
+            items.push(label(details.output));
+        }
         if let Some(text) = &review.title {
             items.push(label(l.text("extension-title-replacement")));
             items.push(label(format!("{text:?}")));

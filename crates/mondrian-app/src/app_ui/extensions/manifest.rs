@@ -93,6 +93,9 @@ pub(super) enum Step {
     Wasm {
         wasm: Transform,
     },
+    JavaScript {
+        javascript: ScriptTransform,
+    },
     Import {
         import: Vec<super::broker::Field>,
     },
@@ -125,6 +128,15 @@ pub(super) struct Transform {
     pub input: Input,
     pub fields: Vec<super::broker::Field>,
     pub module: Vec<u8>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ScriptTransform {
+    pub api: u32,
+    pub reads: Vec<super::query::Query>,
+    pub fields: Vec<super::broker::Field>,
+    pub source: String,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]

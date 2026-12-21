@@ -13,6 +13,7 @@ use std::{
 
 pub mod batch;
 mod launch;
+pub mod script;
 #[cfg(target_os = "linux")]
 mod seccomp;
 use launch::launch;
@@ -30,7 +31,7 @@ const WORKER_TIMEOUT: Duration = Duration::from_secs(3);
 pub const MAX_VALUES: usize = 64;
 pub const MAX_MODULE: usize = 16 * 1024;
 pub const WORKER_NAME: &str = "mondrian-extension-worker";
-pub const MAGIC: &[u8; 4] = b"MXW4";
+pub const MAGIC: &[u8; 4] = b"MXW5";
 /// Reserved for an interpreter rejection. A generic exit (including a
 /// Windows TerminateProcess with status 1) is not a guest decision.
 pub const EXIT_REJECTED: u8 = 65;
@@ -148,37 +149,10 @@ pub fn run(
     timing: &[batch::Timing],
     cancel: &AtomicBool,
 ) -> Result<Vec<f32>, Failure> {
-    let rows = values
-        .len()
-        .checked_div(layout.width())
-        .and_then(|n| u8::try_from(n).ok())
-        .ok_or(Failure::InvalidInput)?;
-    let time_mask = layout.time_mask();
-    let time_rows = if time_mask == 0 { 0 } else { usize::from(rows) };
-    if !worker.is_absolute()
-        || !module.starts_with(b"\0asm")
-        || module.len() > MAX_MODULE
-        || layout.count(rows) != Some(values.len())
-        || !layout.valid(values, false)
-        || timing.len() != time_rows
-        || timing.iter().any(|t| t.mask() != time_mask)
-    {
+    if !worker.is_absolute() || !module.starts_with(b"\0asm") || module.len() > MAX_MODULE {
         return Err(Failure::InvalidInput);
     }
-    let mut frame = Vec::with_capacity(
-        8 + values.len() * 4 + timing.len() * batch::TIME_WORDS * 8 + module.len(),
-    );
-    frame.extend_from_slice(MAGIC);
-    frame.extend(layout.header(rows));
-    for n in values {
-        frame.extend(n.to_le_bytes());
-    }
-    for row in timing {
-        for word in row.pack() {
-            frame.extend(word.to_le_bytes());
-        }
-    }
-    frame.extend_from_slice(module);
+    let frame = encode_frame(layout, values, timing, module, false)?;
     if cancel.load(Ordering::Acquire) {
         return Err(Failure::Cancelled);
     }
@@ -190,6 +164,51 @@ pub fn run(
         .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
         .collect::<Vec<_>>();
     layout.valid(&values, true).then_some(values).ok_or(Failure::BadReply)
+}
+
+// Both language adapters project the same checked input lanes. Only the
+// private worker dispatch byte differs.
+fn encode_frame(
+    layout: Layout,
+    values: &[f32],
+    timing: &[batch::Timing],
+    code: &[u8],
+    script: bool,
+) -> Result<Vec<u8>, Failure> {
+    let rows = values
+        .len()
+        .checked_div(layout.width())
+        .and_then(|n| u8::try_from(n).ok())
+        .ok_or(Failure::InvalidInput)?;
+    let time_mask = layout.time_mask();
+    let time_rows = if time_mask == 0 { 0 } else { usize::from(rows) };
+    if layout.count(rows) != Some(values.len())
+        || !layout.valid(values, false)
+        || timing.len() != time_rows
+        || timing.iter().any(|t| t.mask() != time_mask)
+        || (script && !matches!(layout, Layout::BatchV1 { .. }))
+    {
+        return Err(Failure::InvalidInput);
+    }
+    let mut frame = Vec::with_capacity(
+        8 + values.len() * 4 + timing.len() * batch::TIME_WORDS * 8 + code.len(),
+    );
+    frame.extend_from_slice(MAGIC);
+    let mut header = layout.header(rows);
+    if script {
+        header[0] = script::MODE;
+    }
+    frame.extend(header);
+    for n in values {
+        frame.extend(n.to_le_bytes());
+    }
+    for row in timing {
+        for word in row.pack() {
+            frame.extend(word.to_le_bytes());
+        }
+    }
+    frame.extend_from_slice(code);
+    Ok(frame)
 }
 
 /// The exported functions and memory required by one command.
@@ -253,9 +272,21 @@ fn exchange(
     cancel: &AtomicBool,
     launch_deadline: Instant,
 ) -> Result<Vec<u8>, Failure> {
+    let reply = exchange_bounded(child, frame, expected, cancel, launch_deadline)?;
+    (reply.len() == expected).then_some(reply).ok_or(Failure::BadReply)
+}
+
+fn exchange_bounded(
+    child: launch::Worker<impl Process>,
+    frame: Vec<u8>,
+    maximum: usize,
+    cancel: &AtomicBool,
+    launch_deadline: Instant,
+) -> Result<Vec<u8>, Failure> {
     let launch::Worker { mut process, mut input, mut output } = child;
-    // A worker stuck before reading stdin must still be killable. The response
-    // fits in a pipe. Only this trusted worker can write it, never guest code.
+    // The interpreter consumes a complete frame before replying. Close its
+    // input then read concurrently with process observation; diagnostics can
+    // exceed pipe capacity. Cancellation still kills and reaps the worker.
     let job = OnceLock::new();
     let output = thread::scope(|scope| {
         let job = &job;
@@ -279,7 +310,10 @@ fn exchange(
                 }
                 job.set(now + WORKER_TIMEOUT).expect("single input writer");
                 input.write_all(&frame)?;
-                Ok(output)
+                drop(input);
+                let mut reply = Vec::with_capacity(maximum.min(4096));
+                output.take((maximum + 1) as u64).read_to_end(&mut reply)?;
+                (reply.len() <= maximum).then_some(reply).ok_or(Failure::BadReply)
             },
         );
         let wait = || -> Result<(), Failure> {
@@ -323,9 +357,7 @@ fn exchange(
         }
         result
     })?;
-    let mut reply = Vec::new();
-    output.take((expected + 1) as u64).read_to_end(&mut reply)?;
-    (reply.len() == expected).then_some(reply).ok_or(Failure::BadReply)
+    Ok(output)
 }
 
 #[test]

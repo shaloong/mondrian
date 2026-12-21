@@ -418,7 +418,36 @@ pub(super) fn materialize(
         "unreferenced worker"
     );
     let store = directory(path, "runtime-images", false)?.context("runtime image not installed")?;
-    let image_bytes = bytes(&store.join(&worker.blake3))?.context("runtime image missing")?;
+    let image = store.join(&worker.blake3);
+    let image_bytes = bytes(&image)?.context("runtime image missing")?;
+    materialize_locked(path, &image, image_bytes, |private, length| {
+        ensure!(
+            worker.verify_file(private)? == length,
+            "runtime image changed"
+        );
+        Ok(())
+    })
+}
+
+/// The shipped interpreter has the editor's installation authority. It uses
+/// the same private instance store and platform lease as signed providers.
+pub(super) fn materialize_builtin(
+    path: &Path,
+    source: Source,
+    worker: &Path,
+) -> Result<LaunchImage> {
+    let _operation = INSTANCE_FILES.lock();
+    let _guard = storage::guard_source(path, source)?;
+    let image_bytes = bytes(worker)?.context("shipped interpreter missing")?;
+    materialize_locked(path, worker, image_bytes, |_, _| Ok(()))
+}
+
+fn materialize_locked(
+    path: &Path,
+    image: &Path,
+    image_bytes: u64,
+    verify: impl FnOnce(&Path, u64) -> Result<()>,
+) -> Result<LaunchImage> {
     ensure!(
         (1..=provider::MAX_IMAGE).contains(&image_bytes),
         "invalid runtime image size"
@@ -470,14 +499,11 @@ pub(super) fn materialize(
     };
     let result = (|| -> Result<()> {
         let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&lease.image)?;
-        let length = storage::copy_bounded(&store.join(&worker.blake3), image_bytes, &mut file)?;
+        let length = storage::copy_bounded(image, image_bytes, &mut file)?;
         ensure!(length == image_bytes, "runtime image changed size");
         file.sync_all()?;
         drop(file);
-        ensure!(
-            worker.verify_file(&lease.image)? == length,
-            "runtime image changed"
-        );
+        verify(&lease.image, length)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

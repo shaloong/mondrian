@@ -1,5 +1,5 @@
 //! Additional process limits for the disposable interpreter. Never install
-//! these in the client. The guest boundary remains Wasm with zero imports.
+//! these in the client. Interpreters expose no unrestricted host imports.
 use std::io;
 
 #[cfg(target_os = "linux")]
