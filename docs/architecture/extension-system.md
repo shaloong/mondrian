@@ -228,9 +228,10 @@ and records separate approval for the verified publication. A Web window can pin
 provider without adding a package-wide dependency. Explicit bindings reserve their
 identities but cannot enter the host renderer. The explicit native provider
 startup diagnostic verifies a signed image and retires its confined process.
-Provider window dispatch, guest JavaScript, a script editor and a general
-permission broker remain unavailable. The following sections describe the target
-unless they explicitly identify an existing implementation.
+Provider window dispatch and native single-file script editing now share the
+existing admission and transaction path. Dynamic Web guest JavaScript and a general
+permission broker remain open. The following sections describe the target unless
+they explicitly identify an existing implementation.
 
 See [Extensions and Permissions](../domain/extensions.md) for terms and
 [Native-format Plugin Hosts](native-plugin-hosts.md) for processing boundaries.
@@ -370,7 +371,7 @@ guest-script confinement and sustained resource pressure checks remain open.
 
 ### Temporary Extensions and automation
 
-The native workbench runs a single JavaScript source buffer without a manifest,
+The native [script editor](../extensions/README.md#原生脚本编辑器) runs a single JavaScript source buffer without a manifest,
 external editor, compiler, package installation or browser. Each run gets a
 fresh identity, reviewed source snapshot, scoped grants, output, diagnostics
 and cancellation. Editing the source invalidates pending review. End the run
@@ -620,9 +621,9 @@ Preview/Export parity. Current native-plugin tests are not proof of this sandbox
 
 ## Remaining implementation decisions
 
-Open decisions include the JavaScript engine, browser backend per platform,
-OS confinement mechanisms, provider protocol encoding, authenticated large-data
-handles and distribution tooling. Qualify each target with measured costs and
+QuickJS is the selected built-in JavaScript engine. Remaining decisions include
+dynamic Web guest confinement, sustained native resource isolation, authenticated
+large-data handles and distribution tooling. Qualify each target with measured costs and
 failure cases before expanding the public API.
 
 Mechanism references, not framework adoption decisions:
