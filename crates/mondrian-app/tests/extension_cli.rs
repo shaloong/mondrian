@@ -446,7 +446,7 @@ fn verify_web_runs_the_shipped_engine_without_accessing_the_inventory() {
         run_at(home.path(), &["install-web", &archive], true);
     }
     let inventory = home.path().join("mondrian/workbench-extensions.json");
-    std::fs::create_dir(inventory.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(inventory.parent().unwrap()).unwrap();
     std::fs::write(&inventory, "invalid").unwrap();
     run_at(home.path(), &["list"], false);
     let result = run_at(home.path(), &["verify-web"], true);
