@@ -182,6 +182,10 @@ def build(python, output, compiler, wheels):
         root.mkdir()
         prepare_runtime(root, info, base, version, include, compiler, source)
         install_wheels(python, wheels, root / "site-packages", temporary)
+        headless_dlls = 0
+        if sys.platform == "win32":
+            from windows_payload import prepare
+            headless_dlls = prepare(root)
         candidate = temporary / "provider.zip"
         cost = 0
         count = 0
@@ -206,8 +210,9 @@ def build(python, output, compiler, wheels):
                 output.unlink()
                 raise
         return {"python": ".".join(map(str, info["version"])),
+                "script_language": {"name": "Python", "extension": "py", "comment": "hash"},
                 "bundle": {"files": count, "expanded_bytes": cost},
-                "archive_bytes": output.stat().st_size}
+                "archive_bytes": output.stat().st_size, "headless_dlls": headless_dlls}
 
 
 def main():
