@@ -123,6 +123,10 @@ fn execute(args: &[OsString]) -> Result<String> {
             .get(1)
             .map(|v| v.to_str().map(str::to_owned).context(Refusal::Usage))
             .transpose()?;
+        ensure!(
+            version.as_deref().is_none_or(super::provider::official_web_supported),
+            Refusal::Usage
+        );
         super::web::verify_runtime(version).context(Refusal::WebRuntime)?;
         return Ok("Web panel rendering, state updates and input are ready".into());
     }
