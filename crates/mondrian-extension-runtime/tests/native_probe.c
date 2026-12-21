@@ -10,6 +10,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <windows.h>
+#include <wchar.h>
 
 static int confined(void) {
     HANDLE token = NULL;
@@ -48,7 +49,9 @@ static int confined(void) {
     if (!GetModuleFileNameW(NULL, path, 2048)) return 6;
     STARTUPINFOW startup = {sizeof(startup)};
     PROCESS_INFORMATION child = {0};
-    if (CreateProcessW(path, NULL, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &startup, &child)) {
+    WCHAR child_command[4096];
+    if (swprintf_s(child_command, 4096, L"\"%ls\" --child-probe", path) < 0) return 6;
+    if (CreateProcessW(path, child_command, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &startup, &child)) {
         TerminateProcess(child.hProcess, 99);
         CloseHandle(child.hThread);
         CloseHandle(child.hProcess);
@@ -57,7 +60,10 @@ static int confined(void) {
     return 0;
 }
 int WINAPI wWinMain(HINSTANCE h, HINSTANCE prev, PWSTR command, int show) {
-    (void)h; (void)prev; (void)command; (void)show;
+    (void)h; (void)prev; (void)show;
+    // If the child policy ever regresses, the probe must not recursively
+    // spawn copies of itself.
+    if (command != NULL && *command != 0) return 99;
     int result = confined();
     if (result != 0) return result;
 #if PROBE_MODE == 2

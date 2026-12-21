@@ -29,7 +29,7 @@ def main():
         listener.listen()
         secret = root / "private.txt"
         secret.write_bytes(b"native isolation fixture")
-        literal = ("L" if windows else "") + json.dumps(str(secret))
+        literal = ("L" if windows else "") + json.dumps(str(secret), ensure_ascii=False)
         header = f"#define PROBE_SECRET {literal}\n#define PROBE_PORT {listener.getsockname()[1]}\n"
         if windows:
             # Positive and negative controls for LPAC. Non-inheriting ACLs
@@ -50,8 +50,8 @@ def main():
                     [str(icacls), str(path), "/grant", *[f"*{sid}:(RX)" for sid in sids]],
                     check=True, capture_output=True, timeout=15,
                 )
-            header += f"#define PROBE_AAP L{json.dumps(str(ordinary))}\n"
-            header += f"#define PROBE_ARAP L{json.dumps(str(restricted))}\n"
+            header += f"#define PROBE_AAP L{json.dumps(str(ordinary), ensure_ascii=False)}\n"
+            header += f"#define PROBE_ARAP L{json.dumps(str(restricted), ensure_ascii=False)}\n"
         (root / "native_probe_config.h").write_text(header, encoding="utf-8")
         env = dict(os.environ, MONDRIAN_NATIVE_TEST_SENTINEL="private fixture")
         for mode, variable in enumerate((
@@ -60,7 +60,7 @@ def main():
             output = root / (f"probe-{mode}.exe" if windows else f"probe-{mode}")
             if windows:
                 compile_args = [
-                    compiler, "/nologo", "/O2", "/MT", "/DUNICODE", "/D_UNICODE",
+                    compiler, "/nologo", "/utf-8", "/O2", "/MT", "/DUNICODE", "/D_UNICODE",
                     f"/DPROBE_MODE={mode}", f"/I{root}", str(source), f"/Fe:{output}",
                     "Ws2_32.lib", "Advapi32.lib", "/link", "/SUBSYSTEM:WINDOWS",
                 ]
