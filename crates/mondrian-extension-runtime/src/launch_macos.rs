@@ -8,10 +8,10 @@ use std::{
 
 pub(super) use super::group::Child;
 
-// Called while waitid(WNOWAIT) still pins the exited leader. Two slots
-// suffice to disprove that it is alone. Fail closed on a libproc error.
-pub(super) fn only_member(leader: libc::pid_t) -> bool {
-    let mut members: [libc::pid_t; 2] = [0; 2];
+// waitid(WNOWAIT) still pins the exited leader. libproc can also list
+// helpers awaiting reaping. Never signal an individual PID from this list.
+pub(super) fn no_live_members(leader: libc::pid_t) -> bool {
+    let mut members: [libc::pid_t; 256] = [0; 256];
     // SAFETY: the byte count describes the whole writable PID array.
     // proc_listpgrppids returns a count of PIDs, not bytes.
     let count = unsafe {
@@ -21,7 +21,22 @@ pub(super) fn only_member(leader: libc::pid_t) -> bool {
             std::mem::size_of_val(&members) as libc::c_int,
         )
     };
-    count == 1 && members[0] == leader
+    // Any error or possible truncation leaves the permission error intact.
+    if count <= 0 || count as usize >= members.len() {
+        return false;
+    }
+    let group = &members[..count as usize];
+    group.contains(&leader)
+        && group.iter().all(|&pid| {
+            if pid == leader {
+                return true;
+            }
+            // SAFETY: getpgid is read-only. Darwin returns ESRCH for
+            // zombies as well as already reaped processes.
+            pid > 1
+                && unsafe { libc::getpgid(pid) } == -1
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        })
 }
 
 fn check(code: i32) -> io::Result<()> {
@@ -136,4 +151,46 @@ fn reaps_a_lone_worker_without_losing_its_exit_status() {
         child.process.status(true).unwrap().unwrap().code(),
         Some(23)
     );
+}
+
+#[test]
+fn distinguishes_a_live_helper_from_two_unreaped_children() {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let start = |group| {
+        Command::new("/bin/cat")
+            .process_group(group)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let exit_without_reaping = |child: &mut std::process::Child| {
+        drop(child.stdin.take());
+        // SAFETY: wait only for our child, retaining its PID until wait().
+        unsafe {
+            let mut info = std::mem::zeroed();
+            assert_eq!(
+                libc::waitid(
+                    libc::P_PID,
+                    child.id() as _,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT
+                ),
+                0
+            );
+        }
+    };
+    let mut leader = start(0);
+    let group = leader.id() as libc::pid_t;
+    let mut helper = start(group);
+    exit_without_reaping(&mut leader);
+    let with_live_helper = no_live_members(group);
+    exit_without_reaping(&mut helper);
+    let all_exited = no_live_members(group);
+    helper.wait().unwrap();
+    leader.wait().unwrap();
+    assert!(!with_live_helper);
+    assert!(all_exited);
 }

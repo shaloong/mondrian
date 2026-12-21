@@ -70,11 +70,11 @@ impl Process for Child {
             if unsafe { libc::kill(-pid, libc::SIGKILL) } != 0 {
                 let err = io::Error::last_os_error();
                 // Darwin excludes zombies from group signalling. Distinguish
-                // an exited leader alone from an actual permission failure.
+                // an all-zombie group from an actual permission failure.
                 #[cfg(target_os = "macos")]
                 if err.raw_os_error() == Some(libc::EPERM)
                     && self.exited(pid, false)?
-                    && super::platform::only_member(pid)
+                    && super::platform::no_live_members(pid)
                 {
                     return Ok(());
                 }
