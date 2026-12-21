@@ -13,6 +13,8 @@ use std::{
 
 pub mod batch;
 mod launch;
+#[cfg(target_os = "linux")]
+mod seccomp;
 use launch::launch;
 pub use launch::{
     read_provider_ready, verify_provider_ready, NativeLaunch, Process, WebLaunch, Worker,

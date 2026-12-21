@@ -3,7 +3,7 @@
 use std::io;
 
 #[cfg(target_os = "linux")]
-pub(super) mod linux;
+mod linux;
 #[cfg(target_os = "linux")]
 pub(super) use linux::enter;
 

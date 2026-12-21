@@ -2,6 +2,8 @@
 //! disposable process. No imports or start functions.
 mod confinement;
 mod heap;
+#[cfg(target_os = "linux")]
+mod seccomp;
 
 use mondrian_extension_runtime::{batch, Layout, MAGIC, MAX_MODULE};
 use std::io::{Read, Write};

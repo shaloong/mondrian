@@ -1,8 +1,8 @@
 //! Namespaces hold native code away from the user's filesystem and network.
 //! seccomp is installed by bubblewrap before exec, including the loader.
 use super::*;
-use crate::confinement::linux::{action, audit_arch, equal, load};
 use crate::launch::group::Child;
+use crate::seccomp::{action, audit_arch, equal, load};
 use std::{
     fs::File,
     io::{Seek, SeekFrom, Write},
