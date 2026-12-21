@@ -96,7 +96,17 @@ BLAKE3 摘要。指定非空普通文件（上限 512 MiB），末级不能是�
 需使用可用的 Ubuntu bubblewrap、macOS sandbox-exec
 或 Windows LPAC。Windows 已验无控制台 CRT 入口、私有 Profile 和实例目录只读、宿主租约不可访问。原生 Worker 目前开放 `web-ui` 窗口服务，通用原生扩展仍待实现。
 
-Web 窗口可在 `web` 同级声明 `provider`，必填 `id`、正整数 `minimum`、`publisher`（签名公钥）。
+未声明 `provider` 的 Web 窗口使用宿主保留的 `mondrian.web-ui`。管理器显示官方来源及依赖窗口，
+CLI 可查询和启停该运行时：
+
+```sh
+mondrian --extension access mondrian.web-ui
+mondrian --extension disable mondrian.web-ui
+mondrian --extension enable mondrian.web-ui
+```
+
+启停随清单发布。旧来宾进程退役，已排队操作及未确认的编辑预览需要重新复核。独立的原生窗口和命令保持可用。
+对于第三方 Web 窗口，可在 `web` 同级声明 `provider`，必填 `id`、正整数 `minimum`、`publisher`（签名公钥）。
 此窗口只接受指定发布者的 `web-ui` 服务。`check` 和 `access` 在 `window_providers` 按窗口 ID
 报告绑定要求、实际版本和阻断原因。提供者侧的 `runtime_consumers` 以 `调用包 ID#窗口 ID`
 列出同一组绑定，`guest_enabled` 只表示调用包启用。两侧的 `selection_fields` 都只列出窗口声明的

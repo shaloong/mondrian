@@ -318,9 +318,15 @@ before dispatch and after receiving a response. A retired panel cancels
 queued requests and rejects late replies. Layout and hit testing are
 validated against the host projection before routing the original editing
 action. A guest channel cannot manage providers or access the project API.
-The shipped Web engines now issue the same MXP1 service greeting only after
-their browser policy is installed. Provider catalog and installation management,
-guest-script confinement and resource pressure checks remain open.
+The shipped Web engines issue the same MXP1 service greeting only after
+their browser policy is installed. The reserved `mondrian.web-ui` identity
+uses the same window review, publication authority, bounded frames and
+click geometry checks as signed external providers. Its enable decision is
+persisted with the machine inventory. Extension invocations and edit preview
+confirmation recheck that publication at admission, including operations
+already queued outside the provider channel. Shared artifact installation,
+version management, guest-script confinement and resource pressure checks
+remain open.
 
 1. **Resolve.** Discover a provider's identity, publisher, interface versions,
    execution targets and optional editor services from metadata. Bind each
