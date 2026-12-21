@@ -119,7 +119,10 @@ pub(super) struct Requirement {
 impl Requirement {
     pub(super) fn validate(&self, guest: &str) -> Result<()> {
         ensure!(
-            package_id(&self.id) && self.id != guest && self.minimum > 0,
+            package_id(&self.id)
+                && !self.id.starts_with("mondrian.")
+                && self.id != guest
+                && self.minimum > 0,
             "invalid window provider"
         );
         super::artifact::publisher_key(&self.publisher)?;
@@ -159,13 +162,55 @@ impl Blocker {
     }
 }
 
+/// The saved inventory publication is the authority for a mounted provider.
+/// A restored grant or enable decision cannot revive an earlier instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Publication {
+    path: PathBuf,
+    source: storage::Source,
+}
+
+impl Publication {
+    pub(super) fn from_snapshot(snapshot: &Snapshot) -> Option<Self> {
+        let storage::Source::File(_) = snapshot.source else {
+            return None;
+        };
+        Some(Self {
+            path: snapshot.publication_path.clone()?,
+            source: snapshot.source,
+        })
+    }
+
+    fn authorize(&self) -> Result<()> {
+        storage::check_source(&self.path, self.source)
+    }
+}
+
+pub(super) const OFFICIAL_WEB_ID: &str = "mondrian.web-ui";
+
+/// Both engine sources obey the saved publication and the same workbench
+/// session. Only the signed third-party target needs materialization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum WebProvider {
+    Official(Publication),
+    Native(NativeBinding),
+}
+
+impl WebProvider {
+    pub(super) fn authorize(&self) -> Result<()> {
+        match self {
+            Self::Official(publication) => publication.authorize(),
+            Self::Native(binding) => binding.authorize(),
+        }
+    }
+}
+
 /// An owned, exact publication and provider target, resolved by the
 /// workbench. Each mounted guest window starts its own private instance.
 /// No worker path or authority can be selected by incoming IPC.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct NativeBinding {
-    path: PathBuf,
-    source: storage::Source,
+    publication: Publication,
     provider: String,
     revision: u32,
     publisher: String,
@@ -176,20 +221,20 @@ pub(super) struct NativeBinding {
 
 impl NativeBinding {
     pub(super) fn authorize(&self) -> Result<()> {
-        // Admission is linearized against the exact reviewed publication.
-        // Do not retain this lock across an untrusted blocking IPC operation.
-        storage::check_source(&self.path, self.source)
+        // Admission checks the exact reviewed publication without holding
+        // its writer lock across blocking provider IPC.
+        self.publication.authorize()
     }
 
     pub(super) fn materialize(&self) -> Result<LaunchImage> {
-        let (inventory, source) = storage::load_base(&self.path)?;
+        let (inventory, source) = storage::load_base(&self.publication.path)?;
         ensure!(
-            source == self.source,
+            source == self.publication.source,
             "runtime provider publication changed"
         );
         let mut snapshot = Snapshot::compile(inventory)?;
         snapshot.source = source;
-        snapshot.publication_path = Some(self.path.clone());
+        snapshot.publication_path = Some(self.publication.path.clone());
         let guest = snapshot.active_package(&self.guest).context("runtime guest not active")?;
         let window = guest
             .package
@@ -201,7 +246,12 @@ impl NativeBinding {
             snapshot.native_binding(&guest.package, window).as_ref() == Some(self),
             "runtime binding changed"
         );
-        super::runtime_images::materialize(&self.path, source, &snapshot.inventory, &self.worker)
+        super::runtime_images::materialize(
+            &self.publication.path,
+            source,
+            &snapshot.inventory,
+            &self.worker,
+        )
     }
 
     pub(super) fn spawn(
@@ -209,14 +259,16 @@ impl NativeBinding {
         lease: &LaunchImage,
     ) -> Result<mondrian_extension_runtime::Worker<impl mondrian_extension_runtime::Process + use<>>>
     {
-        lease.spawn(self.source)
+        lease.spawn(self.publication.source)
     }
 }
 
 #[derive(Serialize)]
 pub(super) struct Binding<'a> {
-    #[serde(flatten)]
-    pub pin: &'a Requirement,
+    pub id: &'a str,
+    pub minimum: Option<u32>,
+    pub publisher: Option<&'a str>,
+    pub official: bool,
     pub revision: Option<u32>,
     pub selection_fields: &'a [Readout],
     pub actual_publisher: Option<&'a str>,
@@ -233,8 +285,19 @@ pub(super) struct Consumer<'a> {
 impl Snapshot {
     // The same resolution serves review and actual workbench admission.
     fn web_binding<'a>(&'a self, w: &'a Window) -> Option<Binding<'a>> {
-        let pin = w.provider.as_ref()?;
         let selection_fields = w.web.as_ref()?.selection_fields();
+        let Some(pin) = &w.provider else {
+            return Some(Binding {
+                id: OFFICIAL_WEB_ID,
+                minimum: None,
+                publisher: None,
+                official: true,
+                revision: None,
+                selection_fields,
+                actual_publisher: None,
+                launch: self.official_web_launch(),
+            });
+        };
         let target = self.inventory.find(&pin.id);
         let actual_publisher = target.and_then(|t| t.package.publisher());
         let revision = target.map(|t| t.package.revision);
@@ -258,7 +321,10 @@ impl Snapshot {
             },
         };
         Some(Binding {
-            pin,
+            id: &pin.id,
+            minimum: Some(pin.minimum),
+            publisher: Some(&pin.publisher),
+            official: false,
             revision,
             selection_fields,
             actual_publisher,
@@ -266,24 +332,49 @@ impl Snapshot {
         })
     }
 
+    pub(super) fn official_web_launch(&self) -> Blocker {
+        if self.inventory.web_provider_disabled {
+            Blocker::Disabled
+        } else if cfg!(any(windows, target_os = "linux", target_os = "macos")) {
+            Blocker::ReadyToLaunch
+        } else {
+            Blocker::IsolationUnavailable
+        }
+    }
+
     pub(super) fn window_available(&self, w: &Window) -> bool {
-        w.provider.is_none()
-            || self.publication_path.is_some()
-                && matches!(self.source, storage::Source::File(_))
-                && self.web_binding(w).is_some_and(|b| b.launch == Blocker::ReadyToLaunch)
+        if w.web.is_none() {
+            return true;
+        }
+        self.web_binding(w).is_some_and(|b| b.launch == Blocker::ReadyToLaunch)
+            && (w.provider.is_none()
+                || self.publication_path.is_some()
+                    && matches!(self.source, storage::Source::File(_)))
+    }
+
+    pub(super) fn web_provider(&self, p: &Package, w: &Window) -> Option<WebProvider> {
+        w.web.as_ref()?;
+        if !self.window_available(w) {
+            return None;
+        }
+        if w.provider.is_some() {
+            self.native_binding(p, w).map(WebProvider::Native)
+        } else {
+            Publication::from_snapshot(self).map(WebProvider::Official)
+        }
     }
 
     pub(super) fn native_binding(&self, p: &Package, w: &Window) -> Option<NativeBinding> {
+        let pin = w.provider.as_ref()?;
         let binding = self.web_binding(w)?;
         if !self.window_available(w) {
             return None;
         }
-        let target = self.inventory.find(&binding.pin.id)?;
+        let target = self.inventory.find(&pin.id)?;
         let worker = target.package.runtime_provider.as_ref()?.inspect().worker?;
         Some(NativeBinding {
-            path: self.publication_path.clone()?,
-            source: self.source,
-            provider: binding.pin.id.clone(),
+            publication: Publication::from_snapshot(self)?,
+            provider: pin.id.clone(),
             revision: binding.revision?,
             publisher: binding.actual_publisher?.to_owned(),
             guest: p.id.clone(),
@@ -299,7 +390,7 @@ impl Snapshot {
     ) -> impl Iterator<Item = (&'a str, Binding<'a>)> {
         p.windows.iter().filter_map(move |w| {
             let binding = self.web_binding(w)?;
-            if provider.is_some_and(|id| id != binding.pin.id) {
+            if provider.is_some_and(|id| id != binding.id) {
                 return None;
             }
             Some((w.id.as_str(), binding))
@@ -324,5 +415,14 @@ impl Snapshot {
                 })
             })
             .collect()
+    }
+}
+
+pub(super) fn official_web_engine() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "Electron",
+        "linux" => "WebKitGTK",
+        "macos" => "WebKit",
+        _ => "unsupported",
     }
 }

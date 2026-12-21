@@ -77,16 +77,17 @@ impl View {
         let p = &owner.package;
         let key = format!("{}#{}", p.id, w.id);
         let content = super::layout::project(snapshot, p, w, state, l);
-        let provider = if w.provider.is_some() {
-            Some(snapshot.native_binding(p, w)?)
-        } else {
-            None
+        let web = match &w.web {
+            Some(source) => Some(source.project(
+                state,
+                l,
+                &content,
+                owner,
+                snapshot.token,
+                snapshot.web_provider(p, w)?,
+            )),
+            None => None,
         };
-        let web = w.web.as_ref().map(|source| {
-            let mut projection = source.project(state, l, &content, owner, snapshot.token);
-            projection.provider = provider;
-            projection
-        });
         Some(Self {
             title: snapshot.label(l.locale(), &key, &w.title),
             owner: p.id.clone(),

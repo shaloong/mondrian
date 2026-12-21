@@ -152,6 +152,25 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
         ensure!(flags.is_empty(), Refusal::Usage);
         return verify_provider(path, source, current, &id()?);
     }
+    if arg == super::provider::OFFICIAL_WEB_ID && matches!(op, "access" | "enable" | "disable") {
+        ensure!(flags.is_empty(), Refusal::Usage);
+        let id = super::provider::OFFICIAL_WEB_ID;
+        if op == "access" {
+            let snapshot = Snapshot::compile(current).context(Refusal::Inventory)?;
+            return Ok(serde_json::json!({
+                "api":1, "id":id, "official":true, "service":"web-ui", "protocol":1,
+                "engine":super::provider::official_web_engine(),
+                "enabled":!snapshot.inventory.web_provider_disabled,
+                "launch":snapshot.official_web_launch(),
+                "runtime_consumers":snapshot.runtime_consumers(id),
+            })
+            .to_string());
+        }
+        let next = storage::prepare(&current, Change::OfficialWeb(op == "enable"))
+            .context(Refusal::CandidateRejected)?;
+        storage::publish(path, source, &next).context(Refusal::Publication)?;
+        return Ok(format!("{op} {id}"));
+    }
     if matches!(op, "access" | "verify-worker" | "stage-worker") {
         let worker_file = match (op, flags) {
             ("verify-worker" | "stage-worker", [file]) => Some(file),

@@ -26,7 +26,7 @@ use transport::{Request, Worker};
 pub(super) struct Projection {
     pub activation: Uuid,
     pub(super) project: Option<super::AuthoringSessionId>,
-    pub(super) provider: Option<super::provider::NativeBinding>,
+    pub(super) provider: super::provider::WebProvider,
     command_search: bool,
     input: Arc<source::Input>,
 }
@@ -597,7 +597,7 @@ impl Session {
             *self = Self::default();
         }
         if self.worker.is_none() {
-            self.worker = supervisors.start(view.projection.provider.clone())?;
+            self.worker = supervisors.start(Some(view.projection.provider.clone()))?;
             if self.worker.is_none() {
                 poll.pending = true;
                 return Ok(Status::Loading);
@@ -645,29 +645,27 @@ impl Session {
                     if sender == view.id && !bytes.is_empty() && interactive =>
                 {
                     let command = std::str::from_utf8(&bytes)?;
-                    if view.projection.provider.is_some() {
-                        // A renderer may select a DOM control only within its
-                        // published layout, after an actual host pointer gesture.
-                        anyhow::ensure!(
-                            self.frame.as_ref().is_some_and(|frame| {
-                                frame.layout.buttons.iter().any(
-                                    |transport::Placement(index, [l, t, r, b], input)| {
-                                        !input
-                                            && view
-                                                .projection
-                                                .input
-                                                .commands
-                                                .get(*index)
-                                                .is_some_and(|c| c.id == command)
-                                            && points.iter().all(|[x, y]| {
-                                                (*l..=*r).contains(x) && (*t..=*b).contains(y)
-                                            })
-                                    },
-                                )
-                            }),
-                            "external Web click outside the declared control"
-                        );
-                    }
+                    // A renderer may select a DOM control only within its
+                    // published layout, after an actual host pointer gesture.
+                    anyhow::ensure!(
+                        self.frame.as_ref().is_some_and(|frame| {
+                            frame.layout.buttons.iter().any(
+                                |transport::Placement(index, [l, t, r, b], input)| {
+                                    !input
+                                        && view
+                                            .projection
+                                            .input
+                                            .commands
+                                            .get(*index)
+                                            .is_some_and(|c| c.id == command)
+                                        && points.iter().all(|[x, y]| {
+                                            (*l..=*r).contains(x) && (*t..=*b).contains(y)
+                                        })
+                                },
+                            )
+                        }),
+                        "Web click outside the declared control"
+                    );
                     if let Some(action) =
                         view.enabled_buttons(command).find_map(|(_, b)| b.on_click.clone())
                     {
@@ -908,7 +906,15 @@ fn native_controls_leave_space_for_the_document_and_failure_message() {
     let projection = Projection {
         activation: Uuid::new_v4(),
         project: None,
-        provider: None,
+        provider: {
+            let mut snapshot =
+                super::Snapshot::compile(super::manifest::Inventory::default()).unwrap();
+            snapshot.source = super::storage::Source::of(Some(b"layout fixture"));
+            snapshot.publication_path = Some(std::path::PathBuf::from("layout fixture"));
+            super::provider::WebProvider::Official(
+                super::provider::Publication::from_snapshot(&snapshot).unwrap(),
+            )
+        },
         command_search: true,
         input: Arc::new(source::Input {
             locale: loc.locale().language_tag().to_owned(),

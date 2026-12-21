@@ -481,6 +481,8 @@ fn browser_to_dock_recovery_retires_queued_actions_and_revoked_requests() {
         .output()
         .unwrap();
     assert!(result.status.success(), "{result:?}");
+    // The disk publication is authoritative even before the monitor wakes.
+    assert!(resolve(&mut views, &host, &fresh).is_err());
     let published = Instant::now();
     receiver.recv_timeout(Duration::from_secs(12)).unwrap();
     let notified = Instant::now();
@@ -1771,4 +1773,70 @@ fn native_provider_to_workbench() {
         assert!(panels.shutdown());
         assert_eq!(active_instances(), 0);
     }
+}
+
+#[test]
+#[ignore = "requires the deployed official Web engine and graphical session"]
+fn browser_to_dock_official_disable_retires_the_live_session_without_monitor() {
+    let _guard = theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    install(&path, SOURCE_WEB, FLAGS).unwrap();
+    activate(snapshot(&path));
+    let (state, _) = two_clips();
+    let mut host = AppUiHost::new_with_preferences_path(
+        state,
+        AppUiPreferences::default(),
+        dir.path().join("prefs"),
+    );
+    let panel = PanelKind::Extension(super::super::dock::panel_id("studio.web-shots", "shots"));
+    let pending = PendingUiActions::default();
+    pending.push(Action::FocusPanel(panel));
+    let bounds = Rect::new(0., 0., 1280., 720.);
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    let mut panels = Panels::new(4096);
+    assert!(wait(&mut host, &mut panels, 1.).is_empty());
+    assert!(panels.frames().next().is_some());
+    let action = activate_first(&mut host, panel).pop().unwrap();
+    let loc = Localizer::new(AppUiLocale::EnUs).unwrap();
+    let mut views = DockViews::project(&host.app_state(), &loc);
+    let resolve = |views: &mut DockViews| {
+        views.resolve(
+            [host.root() as &dyn Widget],
+            &action,
+            &host.app_state(),
+            AppUiLocale::EnUs,
+            None,
+        )
+    };
+    let Ok(Some(Request::Preview(mut preview))) = resolve(&mut views.clone()) else {
+        panic!("live official panel did not produce an edit preview");
+    };
+    let approval = preview.approval();
+    let change = |op: &str| {
+        cli::manage(
+            &path,
+            &[op.into(), super::super::provider::OFFICIAL_WEB_ID.into()],
+        )
+        .unwrap();
+    };
+    // Publish as an independent manager would. Leave the old UI snapshot
+    // mounted until it observes retirement from its own provider supervisor.
+    change("disable");
+    assert!(resolve(&mut views).is_err());
+    assert!(preview.confirm(&approval, &host.app_state()).is_err());
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while panels.frames().next().is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "official Web provider did not retire"
+        );
+        assert!(host.root_mut().poll_web_panels(&mut panels, 1.).actions.is_empty());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    change("enable");
+    assert!(wait(&mut host, &mut panels, 1.).is_empty());
+    assert!(panels.frames().next().is_none());
+    assert!(panels.shutdown());
+    ACTIVE.with(|slot| slot.take());
 }

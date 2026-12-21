@@ -463,6 +463,9 @@ pub(super) struct Inventory {
     pub packages: Vec<Installed>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip_actions: Option<String>,
+    // Runtime activation is a saved host decision, never a guest grant.
+    #[serde(default)]
+    pub web_provider_disabled: bool,
 }
 
 pub(super) fn package_id(id: &str) -> bool {

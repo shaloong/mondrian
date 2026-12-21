@@ -198,6 +198,7 @@ pub(super) enum Change {
     Install(Artifact),
     Rollback(String),
     ClipActions(String),
+    OfficialWeb(bool),
     Grant(String, Permission),
     Revoke(String, Option<Permission>),
     Enable(String, bool),
@@ -216,6 +217,7 @@ impl Change {
     pub fn id(&self) -> &str {
         match self {
             Self::Install(i) => &i.id,
+            Self::OfficialWeb(_) => super::provider::OFFICIAL_WEB_ID,
             Self::ClipActions(id)
             | Self::Rollback(id)
             | Self::Enable(id, _)
@@ -261,6 +263,7 @@ pub(super) fn prepare_with_grants(
         Change::Install(_) | Change::Rollback(_) | Change::Remove(_) | Change::Enable(_, false)
     ) && inventory.clip_actions.as_deref() == Some(change.id());
     match change {
+        Change::OfficialWeb(enabled) => inventory.web_provider_disabled = !enabled,
         Change::ClipActions(id) => {
             inventory.clip_actions = (id != super::clip_actions::DEFAULT).then_some(id);
         }

@@ -1,6 +1,6 @@
 //! Bounded, single-flight browser IPC. Only the supervisor owns the child;
 //! UI dispatch never waits on a browser pipe.
-use super::{super::provider::NativeBinding, source};
+use super::{super::provider::WebProvider, source};
 use anyhow::{ensure, Result};
 use mondrian_extension_runtime::{Process, WebLaunch, Worker as BrowserProcess};
 use std::{
@@ -192,7 +192,7 @@ const REPLY_CAPACITY: usize = 2;
 pub(super) struct Supervisors(Vec<thread::JoinHandle<()>>);
 
 impl Supervisors {
-    pub fn start(&mut self, binding: Option<NativeBinding>) -> Result<Option<Worker>> {
+    pub fn start(&mut self, binding: Option<WebProvider>) -> Result<Option<Worker>> {
         self.0.retain(|task| !task.is_finished());
         if self.0.len() >= MAX_BROWSERS {
             return Ok(None);
@@ -280,7 +280,7 @@ fn supervise(
     jobs: Receiver<Request>,
     responses: &SyncSender<Result<Reply>>,
     closed: Receiver<()>,
-    binding: Option<NativeBinding>,
+    binding: Option<WebProvider>,
     stopped: &Arc<AtomicBool>,
 ) -> Result<()> {
     if stopped.load(Ordering::Acquire)
@@ -288,38 +288,57 @@ fn supervise(
     {
         return Ok(());
     }
-    if let Some(binding) = binding {
-        let lease = binding.materialize()?;
-        if stopped.load(Ordering::Acquire)
-            || !matches!(closed.try_recv(), Err(mpsc::TryRecvError::Empty))
-        {
-            return lease.close();
-        }
-        let worker = binding.spawn(&lease)?;
-        let mut check_at = Instant::now();
-        let worker = mondrian_extension_runtime::await_provider_ready(worker, "web-ui", || {
+    match binding {
+        Some(WebProvider::Native(binding)) => {
+            let lease = binding.materialize()?;
             if stopped.load(Ordering::Acquire)
                 || !matches!(closed.try_recv(), Err(mpsc::TryRecvError::Empty))
             {
-                return true;
+                return lease.close();
             }
-            let now = Instant::now();
-            if now < check_at {
-                return false;
+            let worker = binding.spawn(&lease)?;
+            let authority = WebProvider::Native(binding);
+            let worker = mondrian_extension_runtime::await_provider_ready(
+                worker,
+                "web-ui",
+                startup_cancelled(&closed, stopped, Some(&authority)),
+            )?;
+            let result = supervise_io(worker, jobs, responses, closed, Some(authority), stopped);
+            result.and(lease.close())
+        }
+        official => {
+            if let Some(binding) = &official {
+                binding.authorize()?;
             }
-            check_at = now + Duration::from_millis(100);
-            binding.authorize().is_err()
-        })?;
-        let result = supervise_io(worker, jobs, responses, closed, Some(binding), stopped);
-        result.and(lease.close())
-    } else {
-        let dir = tempfile::Builder::new().prefix("mondrian-panel-").tempdir()?;
-        let worker = launch(dir.path(), &mut || {
-            stopped.load(Ordering::Acquire)
-                || !matches!(closed.try_recv(), Err(mpsc::TryRecvError::Empty))
-        })?;
-        let result = supervise_io(worker, jobs, responses, closed, None, stopped);
-        result.and(dir.close().map_err(Into::into))
+            let dir = tempfile::Builder::new().prefix("mondrian-panel-").tempdir()?;
+            let worker = launch(
+                dir.path(),
+                &mut startup_cancelled(&closed, stopped, official.as_ref()),
+            )?;
+            let result = supervise_io(worker, jobs, responses, closed, official, stopped);
+            result.and(dir.close().map_err(Into::into))
+        }
+    }
+}
+
+fn startup_cancelled<'a>(
+    closed: &'a Receiver<()>,
+    stopped: &'a AtomicBool,
+    authority: Option<&'a WebProvider>,
+) -> impl FnMut() -> bool + 'a {
+    let mut check_at = Instant::now();
+    move || {
+        if stopped.load(Ordering::Acquire)
+            || !matches!(closed.try_recv(), Err(mpsc::TryRecvError::Empty))
+        {
+            return true;
+        }
+        let now = Instant::now();
+        if now < check_at {
+            return false;
+        }
+        check_at = now + Duration::from_millis(100);
+        authority.is_some_and(|binding| binding.authorize().is_err())
     }
 }
 
@@ -328,7 +347,7 @@ fn supervise_io(
     jobs: Receiver<Request>,
     responses: &SyncSender<Result<Reply>>,
     closed: Receiver<()>,
-    binding: Option<NativeBinding>,
+    binding: Option<WebProvider>,
     stopped: &Arc<AtomicBool>,
 ) -> Result<()> {
     let BrowserProcess { process: mut child, mut input, mut output } = worker;

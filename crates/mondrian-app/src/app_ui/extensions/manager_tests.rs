@@ -1107,3 +1107,46 @@ fn worker_image_import_from_manager_preserves_grants_and_rejects_stale_review() 
     );
     super::super::ACTIVE.with(|slot| slot.take());
 }
+
+#[test]
+fn official_web_runtime_review_publishes_through_the_package_inventory() {
+    let _guard = crate::app_ui::test_utils::theme_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("inventory");
+    let file = dir.path().join("guest.json");
+    std::fs::write(
+        &file,
+        include_str!("../../../../../docs/extensions/examples/web-shots.json"),
+    )
+    .unwrap();
+    let mut manager = Manager::from_path(path.clone(), AppUiLocale::EnUs).unwrap();
+    pick(&mut manager, &file);
+    send_access(&mut manager, Intent::Confirm);
+    let original = storage::load(&path).unwrap().publication;
+    send_access(&mut manager, Intent::OfficialWeb(false));
+    let Page::Review(review) = &manager.page else {
+        panic!("official runtime change requires review");
+    };
+    assert_eq!(review.id, super::super::provider::OFFICIAL_WEB_ID);
+    assert!(review.next.inventory.web_provider_disabled);
+    assert!(!storage::load(&path).unwrap().web_provider_disabled);
+    let lines = manager.runtime_review(&review.next, &review.id);
+    assert!(
+        lines.iter().any(|line| line.contains("studio.web-shots#shots")
+            && line.contains(&manager.labels.text("extension-off")))
+    );
+    let approval = request(manager.token, Intent::Confirm);
+    manager.handle(&approval, &NoopPlatformService).unwrap();
+    assert!(manager.diagnostic.is_empty());
+    let disabled = storage::load(&path).unwrap();
+    assert!(disabled.web_provider_disabled);
+    assert_ne!(disabled.publication, original);
+    assert!(disabled.find("studio.web-shots").unwrap().enabled);
+    send_access(&mut manager, Intent::OfficialWeb(true));
+    send_access(&mut manager, Intent::Confirm);
+    let enabled = storage::load(&path).unwrap();
+    assert!(!enabled.web_provider_disabled);
+    assert_ne!(enabled.publication, disabled.publication);
+    assert!(manager.handle(&approval, &NoopPlatformService).is_err());
+    super::super::ACTIVE.with(|slot| slot.take());
+}

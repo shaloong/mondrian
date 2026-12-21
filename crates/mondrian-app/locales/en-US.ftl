@@ -1839,7 +1839,7 @@ extension-runtime-permission = Runtime approval required
 extension-runtime-protocol = No compatible runtime protocol
 extension-runtime-target = No worker for this platform
 extension-runtime-isolation = Native worker isolation unavailable
-extension-runtime-ready-to-launch = Matching native target; verified on launch
+extension-runtime-ready-to-launch = Matching runtime; verified on launch
 extension-provider-registration = Registration only. Native runtime launch unavailable.
 extension-grant-save = Writes selected shot settings or a shot list to a new JSON file you choose. This cannot be undone.
 extension-optional = Optional
@@ -1861,3 +1861,5 @@ extension-worker-importing = Checking and importing worker image…
 extension-worker-stored = Stored image
 extension-worker-missing = No local image
 extension-worker-invalid = Local image unavailable
+
+extension-runtime-official = Official Web UI provider

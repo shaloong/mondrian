@@ -539,6 +539,11 @@ impl Invocation {
                 && self.target == plan::target(&snapshot, &self.key, state),
             AccessError::Stale
         );
+        let (owner, _) = self.key.split_once('#').ok_or(AccessError::Stale)?;
+        if owner != clip_actions::DEFAULT {
+            let path = snapshot.publication_path.as_deref().ok_or(AccessError::Stale)?;
+            storage::check_source(path, snapshot.source).map_err(|_| AccessError::Stale)?;
+        }
         Ok(snapshot)
     }
 }

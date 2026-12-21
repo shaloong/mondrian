@@ -123,6 +123,7 @@ impl Web {
         content: &Content,
         owner: &super::super::manifest::Installed,
         activation: uuid::Uuid,
+        provider: super::super::provider::WebProvider,
     ) -> super::Projection {
         let mut commands = Vec::new();
         let mut fields = Vec::new();
@@ -166,7 +167,7 @@ impl Web {
         super::Projection {
             activation,
             project: state.authoring_session_id(),
-            provider: None,
+            provider,
             command_search: self.command_search,
             input: std::sync::Arc::new(Input {
                 nodes: self.html.nodes.clone(),

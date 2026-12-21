@@ -986,3 +986,76 @@ fn signed_native_provider_uses_confined_startup_and_retires_bad_or_stalled_worke
     assert!(crash.status.success(), "{crash:?}");
     println!("{}", String::from_utf8_lossy(&crash.stdout));
 }
+
+#[test]
+fn official_web_provider_is_a_host_owned_independent_runtime() {
+    use serde_json::{json, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str], ok| run_at(dir.path(), args, ok);
+    let id = "mondrian.web-ui";
+    let access = || -> Value { serde_json::from_str(&run(&["access", id], true)).unwrap() };
+    assert_eq!(access()["official"], true);
+    assert_eq!(access()["enabled"], true);
+    let mut guest: Value = serde_json::from_str(include_str!(
+        "../../../docs/extensions/examples/web-shots.json"
+    ))
+    .unwrap();
+    guest["windows"].as_array_mut().unwrap().push(json!({
+        "id":"native","title":"Native","buttons":["halve"],"menus":["window"]
+    }));
+    let path = dir.path().join("guest.json");
+    // An extension cannot claim the reserved provider identity or attach an
+    // arbitrary publisher key to it.
+    let mut forged = guest.clone();
+    forged["windows"][0]["provider"] = json!({
+        "id":id,"minimum":1,"publisher":sign(&json!({}), 7)["publisher"]
+    });
+    std::fs::write(&path, forged.to_string()).unwrap();
+    run(&["check", "guest.json"], false);
+    std::fs::write(&path, guest.to_string()).unwrap();
+    run(
+        &[
+            "install",
+            "guest.json",
+            "--allow-edit",
+            "--allow-selection",
+            "--allow-metadata",
+        ],
+        true,
+    );
+    let guest_id = guest["id"].as_str().unwrap();
+    let key = format!("{guest_id}#shots");
+    for enabled in [true, false, true] {
+        let provider = access();
+        assert_eq!(provider["enabled"], enabled);
+        let guest_access: Value = serde_json::from_str(&run(&["access", guest_id], true)).unwrap();
+        assert_eq!(guest_access["enabled"], true);
+        assert_eq!(guest_access["blocked_commands"], json!({}));
+        assert!(guest_access["window_providers"].get("native").is_none());
+        let binding = &guest_access["window_providers"]["shots"];
+        assert_eq!(binding["official"], true);
+        assert_eq!(binding["id"], id);
+        assert_eq!(
+            binding["launch"],
+            if enabled {
+                "ready_to_launch"
+            } else {
+                "disabled"
+            }
+        );
+        let mut reverse = provider["runtime_consumers"][&key].clone();
+        assert_eq!(
+            reverse.as_object_mut().unwrap().remove("guest_enabled"),
+            Some(json!(true))
+        );
+        assert_eq!(&reverse, binding);
+        if enabled {
+            run(&["disable", id], true);
+        } else {
+            run(&["enable", id], true);
+        }
+    }
+    run(&["enable", id], true);
+    run(&["grant", id, "provide-runtime"], false);
+    run(&["enable", id, "--allow-provide-runtime"], false);
+}

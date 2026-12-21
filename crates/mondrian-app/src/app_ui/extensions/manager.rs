@@ -37,6 +37,7 @@ enum Intent {
     Remove(String),
     Rollback(String),
     ClipActions(String),
+    OfficialWeb(bool),
     Confirm,
     Cancel,
     Refresh,
@@ -63,6 +64,7 @@ enum ReviewKind {
     Grant(Permission),
     Revoke,
     ClipActions,
+    OfficialWeb,
 }
 
 #[derive(Default)]
@@ -147,6 +149,7 @@ impl Manager {
             Change::Grant(_, permission) => ReviewKind::Grant(permission),
             Change::Revoke(..) => ReviewKind::Revoke,
             Change::ClipActions(_) => ReviewKind::ClipActions,
+            Change::OfficialWeb(_) => ReviewKind::OfficialWeb,
             _ => ReviewKind::Package,
         };
         let inspect = change.needs_admission();
@@ -344,6 +347,9 @@ impl Manager {
                 self.review(Change::Enable(id, enabled))?
             }
             (Page::Browse, Intent::ClipActions(id)) => self.review(Change::ClipActions(id))?,
+            (Page::Browse, Intent::OfficialWeb(enabled)) => {
+                self.review(Change::OfficialWeb(enabled))?
+            }
             (Page::Browse, Intent::Rollback(id)) => self.review(Change::Rollback(id))?,
             (Page::Browse, Intent::Remove(id)) => self.review(Change::Remove(id))?,
             _ => anyhow::bail!("request not available on this page"),
@@ -402,6 +408,14 @@ impl Manager {
                 )
             }
         };
+        if id == super::provider::OFFICIAL_WEB_ID {
+            lines.push(format!(
+                "{} · {} · {}",
+                text("extension-runtime-official"),
+                super::provider::official_web_engine(),
+                text(snapshot.official_web_launch().label())
+            ));
+        }
         if let Some(item) = snapshot.inventory.find(id) {
             if let Some(provider) = &item.package.runtime_provider {
                 let report = provider.inspect();
@@ -419,19 +433,24 @@ impl Manager {
                 }
             }
             for (window, binding) in snapshot.window_providers(&item.package) {
-                let pin = binding.pin;
+                let target = binding.minimum.map_or_else(
+                    || binding.id.to_owned(),
+                    |v| format!("{} ≥ v{v}", binding.id),
+                );
                 lines.push(format!(
-                    "#{window} · {} ≥ v{} · {}{}",
-                    pin.id,
-                    pin.minimum,
+                    "#{window} · {target} · {}{}",
                     text(binding.launch.label()),
                     fields(&binding)
                 ));
-                lines.push(format!(
-                    "{} · {}",
-                    text("extension-key-pinned"),
-                    self.publisher_label(Some(&pin.publisher))
-                ));
+                if binding.official {
+                    lines.push(text("extension-runtime-official"));
+                } else {
+                    lines.push(format!(
+                        "{} · {}",
+                        text("extension-key-pinned"),
+                        self.publisher_label(binding.publisher)
+                    ));
+                }
                 if let Some(version) = binding.revision {
                     lines.push(format!(
                         "v{version} · {}",
@@ -451,9 +470,9 @@ impl Manager {
                 "extension-off"
             });
             let binding = consumer.binding;
+            let minimum = binding.minimum.map_or_else(String::new, |v| format!(" · ≥ v{v}"));
             lines.push(format!(
-                "{key} · {status} · ≥ v{} · {}{}",
-                binding.pin.minimum,
+                "{key} · {status}{minimum} · {}{}",
                 text(binding.launch.label()),
                 fields(&binding)
             ));
@@ -576,6 +595,13 @@ impl Manager {
                         items.push(label(format!("{id}#{key}")));
                     }
                 }
+            } else if matches!(review.kind, ReviewKind::OfficialWeb) {
+                let enabled = !review.next.inventory.web_provider_disabled;
+                items.push(label(text(if enabled {
+                    "extension-enable"
+                } else {
+                    "extension-disable"
+                })));
             } else if !matches!(review.kind, ReviewKind::Package) {
                 self.permission_review(review, effective, &mut items);
             } else if let Some(item) = review.next.inventory.find(id) {
@@ -633,6 +659,27 @@ impl Manager {
                 button("extension-pick", Intent::Pick),
                 button("menu-reload-extensions", Intent::Refresh),
             ]));
+            let official = super::provider::OFFICIAL_WEB_ID;
+            let engine = super::provider::official_web_engine();
+            let title = text("extension-runtime-official");
+            if official.contains(&self.query)
+                || engine.to_lowercase().contains(&self.query)
+                || title.to_lowercase().contains(&self.query)
+            {
+                items.push(label(official.into()));
+                items.extend(
+                    self.runtime_review(&self.inventory, official).into_iter().map(review_line),
+                );
+                let disabled = self.inventory.inventory.web_provider_disabled;
+                items.push(button(
+                    if disabled {
+                        "extension-enable"
+                    } else {
+                        "extension-disable"
+                    },
+                    Intent::OfficialWeb(disabled),
+                ));
+            }
             for item in &self.inventory.inventory.packages {
                 let p = &item.package;
                 if !p.id.contains(&self.query)
