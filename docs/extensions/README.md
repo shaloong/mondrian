@@ -94,7 +94,7 @@ BLAKE3 摘要。指定非空普通文件（上限 512 MiB），末级不能是�
 [三端真实原生验收](../../scripts/test_native_provider.py) 使用独立 C 夹具检查文件、网络、子进程、环境和握手，
 并通过强制结束编辑器、观察实际 Worker 退出和回收遗留实例。Windows 还对照 LPAC 的普通应用包与受限应用包 ACL。
 需使用可用的 Ubuntu bubblewrap、macOS sandbox-exec
-或 Windows LPAC。Windows 已验无控制台 CRT 入口。原生 Worker 目前开放 `web-ui` 窗口服务，通用原生扩展仍待实现。
+或 Windows LPAC。Windows 已验无控制台 CRT 入口、私有 Profile 和实例目录只读、宿主租约不可访问。原生 Worker 目前开放 `web-ui` 窗口服务，通用原生扩展仍待实现。
 
 Web 窗口可在 `web` 同级声明 `provider`，必填 `id`、正整数 `minimum`、`publisher`（签名公钥）。
 此窗口只接受指定发布者的 `web-ui` 服务。`check` 和 `access` 在 `window_providers` 按窗口 ID
@@ -107,7 +107,7 @@ Web 窗口可在 `web` 同级声明 `provider`，必填 `id`、正整数 `minimu
 ### Web UI 提供者协议 1
 
 [独立 C 提供者夹具](../../crates/mondrian-extension-runtime/tests/native_web_probe.c)通过正式工作台路径演示握手与双向消息。
-每条消息单独处理，宿主最多保留一个在途请求。进程仅在 `MXP1\x06web-ui` 握手成功后收到窗口数据。
+每条消息单独处理，宿主最多保留一个在途请求。官方三端浏览器适配器与外部提供者均在 `MXP1\x06web-ui` 握手成功后接收窗口数据；官方浏览器先安装安全策略再握手。
 请求为 UTF-8 JSON，每条以换行结束。
 
 | 请求字段 | 处理 |
