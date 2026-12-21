@@ -459,6 +459,7 @@ pub(super) struct OfficialWebOffer {
     pub version: &'static str,
     pub arch: &'static str,
     pub installed: bool,
+    pub retirement_pending: bool,
     pub download_bytes: u64,
     pub installed_bytes: u64,
     pub download_url: String,
@@ -505,6 +506,9 @@ pub(super) fn official_web_deployment(
                     version: r.version,
                     arch: r.arch,
                     installed: super::official_web_windows::installed(inventory, Some(r.version)),
+                    retirement_pending: super::official_web_windows::retirement_pending(
+                        inventory, r.version,
+                    ),
                     download_bytes: r.archive_bytes,
                     installed_bytes: r.expanded_bytes,
                     download_url: r.url(),

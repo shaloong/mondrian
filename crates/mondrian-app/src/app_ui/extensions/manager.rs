@@ -895,7 +895,9 @@ impl Manager {
                     );
                     for offer in &deployment.releases {
                         let current = deployment.selected.as_deref() == Some(offer.version);
-                        let status = if current && offer.installed {
+                        let status = if offer.retirement_pending {
+                            "extension-web-retirement-pending"
+                        } else if current && offer.installed {
                             "extension-web-current-version"
                         } else if offer.installed {
                             "extension-web-files-present"
@@ -918,13 +920,13 @@ impl Manager {
                             "extension-web-archive-install",
                             Intent::OfficialWebInstall(offer.version.into()),
                         )];
-                        if offer.installed {
-                            if !current {
-                                actions.push(button(
-                                    "extension-web-select-version",
-                                    Intent::OfficialWebSelect(offer.version.into()),
-                                ));
-                            }
+                        if offer.installed && !current {
+                            actions.push(button(
+                                "extension-web-select-version",
+                                Intent::OfficialWebSelect(offer.version.into()),
+                            ));
+                        }
+                        if offer.installed || offer.retirement_pending {
                             actions.push(button(
                                 "extension-web-remove-version",
                                 Intent::OfficialWebRemove(offer.version.into()),

@@ -510,6 +510,10 @@ fn reclaim_slot(root: &Path, release: &Release) -> Result<bool> {
             && slot.canonicalize()?.parent() == Some(root),
         "invalid runtime removal path"
     );
+    ensure!(
+        is_retired(root, release)?,
+        "runtime must be retired before reclaiming"
+    );
     fs::remove_dir_all(&slot).context("reclaim retired official Web runtime")?;
     Ok(true)
 }
@@ -626,6 +630,12 @@ pub(super) fn installed(inventory: &Path, version: Option<&str>) -> bool {
             is_retired(&p, r).is_ok_and(|retired| !retired)
                 && p.join(r.key()).join("electron.exe").is_file()
         })
+    })
+}
+
+pub(super) fn retirement_pending(inventory: &Path, version: &str) -> bool {
+    release(Some(version)).is_some_and(|release| {
+        root(inventory, false).is_ok_and(|root| is_retired(&root, release).unwrap_or(true))
     })
 }
 
@@ -807,6 +817,7 @@ mod tests {
         mark_retired(&root, release).unwrap();
         assert!(reclaim_slot(&root, release).is_err());
         assert!(is_retired(&root, release).unwrap());
+        assert!(retirement_pending(&inventory, release.version));
         assert!(!installed(&inventory, Some(release.version)));
         drop(lease);
         assert!(acquire(&inventory, Some(release.version), None)
@@ -818,6 +829,7 @@ mod tests {
         recover_staging(&inventory).unwrap();
         assert!(!slot.exists());
         assert!(!is_retired(&root, release).unwrap());
+        assert!(!retirement_pending(&inventory, release.version));
     }
 
     #[test]
