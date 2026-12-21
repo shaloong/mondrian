@@ -456,6 +456,10 @@ impl Installed {
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Inventory {
+    // A distinct publication identity even when a subsequent grant or
+    // rollback restores the same semantic inventory content.
+    #[serde(default, skip_serializing_if = "super::Uuid::is_nil")]
+    pub publication: super::Uuid,
     pub packages: Vec<Installed>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip_actions: Option<String>,

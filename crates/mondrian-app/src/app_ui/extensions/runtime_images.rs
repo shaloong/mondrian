@@ -249,47 +249,63 @@ fn retire_locked(dir: &Path, id: super::Uuid, owner: Option<fs::File>) -> Result
     Ok(())
 }
 
+fn recover_instance(dir: &Path, id: super::Uuid) -> Result<bool> {
+    let metadata = fs::symlink_metadata(dir)?;
+    ensure!(
+        metadata.is_dir() && !is_reparse(&metadata),
+        "invalid instance directory"
+    );
+    let owner = match owner_file(&dir.join(OWNER), false) {
+        Ok(owner) => match owner.try_lock() {
+            Ok(()) => Some(owner),
+            Err(fs::TryLockError::WouldBlock) => return Ok(false),
+            Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+        },
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            // A crash between directory creation and owner publication
+            // can leave an empty directory, never an executable.
+            ensure!(
+                fs::read_dir(dir)?.next().is_none(),
+                "instance missing its owner marker"
+            );
+            None
+        }
+        Err(error) => return Err(error),
+    };
+    retire_locked(dir, id, owner)?;
+    Ok(true)
+}
+
 fn prune_instances_locked(path: &Path) -> Result<usize> {
     let Some(root) = directory(path, INSTANCES, false)? else {
         return Ok(0);
     };
     let mut removed = 0;
+    let mut deferred = None;
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(id) = name.to_str().and_then(instance_id) else {
             continue;
         };
-        let dir = entry.path();
-        let metadata = fs::symlink_metadata(&dir)?;
-        ensure!(
-            metadata.is_dir() && !is_reparse(&metadata),
-            "invalid instance directory"
-        );
-        let owner_path = dir.join(OWNER);
-        let owner = match owner_file(&owner_path, false) {
-            Ok(owner) => match owner.try_lock() {
-                Ok(()) => Some(owner),
-                Err(fs::TryLockError::WouldBlock) => continue,
-                Err(fs::TryLockError::Error(error)) => return Err(error.into()),
-            },
-            Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                // A crash between directory creation and owner publication
-                // can leave an empty directory, never an executable.
-                ensure!(
-                    fs::read_dir(&dir)?.next().is_none(),
-                    "instance missing its owner marker"
-                );
-                None
+        // A sharing conflict or unknown leaf in one instance must not
+        // prevent recovery of unrelated, safely reclaimable instances.
+        match recover_instance(&entry.path(), id) {
+            Ok(true) => removed += 1,
+            Ok(false) => {}
+            Err(error) => {
+                if deferred.is_none() {
+                    deferred = Some(error);
+                }
             }
-            Err(error) => return Err(error),
-        };
-        retire_locked(&dir, id, owner)?;
-        removed += 1;
+        }
+    }
+    if let Some(error) = deferred {
+        return Err(error);
     }
     Ok(removed)
 }
@@ -486,7 +502,15 @@ mod instance_tests {
         assert!(dir.join(IMAGE).exists());
         drop(owner);
         fs::write(dir.join("unrecognized"), b"keep me").unwrap();
+        let second = root.join(super::super::Uuid::new_v4().simple().to_string());
+        fs::create_dir(&second).unwrap();
+        drop(owner_file(&second.join(OWNER), true).unwrap());
+        fs::write(second.join(IMAGE), b"private image").unwrap();
         assert!(prune_instances_locked(&path).is_err());
+        assert!(
+            !second.exists(),
+            "an unknown leaf blocked independent recovery"
+        );
         assert!(dir.join(IMAGE).exists());
         assert!(dir.join("unrecognized").exists());
         fs::remove_file(dir.join("unrecognized")).unwrap();

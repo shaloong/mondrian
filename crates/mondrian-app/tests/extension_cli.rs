@@ -706,7 +706,15 @@ fn extension_inventory_binds_updates_rollback_and_dependencies_to_verified_publi
     }
     fs::write(&inventory, upgraded.to_string()).unwrap();
     run(&["rollback", &id], true);
-    assert_eq!(fs::read(&inventory).unwrap(), original);
+    let mut restored: Value = serde_json::from_slice(&fs::read(&inventory).unwrap()).unwrap();
+    let mut original: Value = serde_json::from_slice(&original).unwrap();
+    // Semantic state is restored, but old runtime publication authority
+    // can never become valid again after a rollback.
+    assert_ne!(
+        restored.as_object_mut().unwrap().remove("publication").unwrap(),
+        original.as_object_mut().unwrap().remove("publication").unwrap()
+    );
+    assert_eq!(restored, original);
     let access: Value = serde_json::from_str(&run(&["access", &id], true)).unwrap();
     assert_eq!(access["publisher"], publisher);
     let mut child: Value = serde_json::from_str(include_str!(

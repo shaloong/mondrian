@@ -1698,13 +1698,25 @@ fn native_provider_to_workbench() {
         ));
     }
 
-    // Replace the saved authority without delivering the editor monitor wake.
-    // A real service must retire on its own and never deliver a late action.
+    // Revoke and immediately restore the saved authority without delivering
+    // the editor monitor wake. The original publication must never be
+    // admitted again even if the final effective grants are identical.
+    let before_revoke = storage::load_base(&path).unwrap().1;
     cli::manage(
         &path,
         &["revoke".into(), provider.into(), "provide-runtime".into()],
     )
     .unwrap();
+    cli::manage(
+        &path,
+        &[
+            "enable".into(),
+            provider.into(),
+            "--allow-provide-runtime".into(),
+        ],
+    )
+    .unwrap();
+    assert_ne!(storage::load_base(&path).unwrap().1, before_revoke);
     let deadline = Instant::now() + Duration::from_secs(8);
     while panels.frames().next().is_some() || active_instances() != 0 {
         assert!(
@@ -1714,6 +1726,11 @@ fn native_provider_to_workbench() {
         assert!(host.root_mut().poll_web_panels(&mut panels, 1.).actions.is_empty());
         std::thread::sleep(Duration::from_millis(20));
     }
+    cli::manage(
+        &path,
+        &["revoke".into(), provider.into(), "provide-runtime".into()],
+    )
+    .unwrap();
     reload();
     assert!(shortcuts::action("studio.web-shots#shots").is_none());
     assert!(panels.shutdown());

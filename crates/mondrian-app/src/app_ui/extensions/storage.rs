@@ -167,7 +167,11 @@ impl Recovery {
     }
 
     pub fn reset(&self, path: &Path) -> Result<Snapshot> {
-        let mut empty = Snapshot::compile(Inventory::default())?;
+        let inventory = Inventory {
+            publication: super::Uuid::new_v4(),
+            ..Inventory::default()
+        };
+        let mut empty = Snapshot::compile(inventory)?;
         let bytes = encoded(&empty.inventory)?;
         empty.source = Source::of(Some(&bytes));
         empty.publication_path = Some(path.to_owned());
@@ -327,6 +331,7 @@ pub(super) fn prepare_with_grants(
         inventory.clip_actions = None;
     }
     inventory.packages.sort_by(|a, b| a.package.id.cmp(&b.package.id));
+    inventory.publication = super::Uuid::new_v4();
     let mut snapshot = Snapshot::compile(inventory)?;
     // Revoking the last usable action returns the slot to the built-in
     // provider. A later grant must not take the slot back automatically.
@@ -358,6 +363,10 @@ pub(super) fn publish(path: &Path, expected: Source, next: &Snapshot) -> Result<
         "cannot publish a runtime projection"
     );
     let bytes = encoded(&next.inventory)?;
+    ensure!(
+        !next.inventory.publication.is_nil() && Source::of(Some(&bytes)) == next.source,
+        "invalid prepared publication identity"
+    );
     // The incoming base was verified before review. Compare its exact bytes
     // under the writer lock without parsing or verifying the inventory again.
     let _lock = lock_inventory(path)?;
@@ -385,9 +394,13 @@ pub(super) fn guard_source(path: &Path, expected: Source) -> Result<fs::File> {
 // Reads open one atomically published inventory version. No mutation or
 // blocking guest pipe operation needs to hold the publication lock.
 pub(super) fn check_source(path: &Path, expected: Source) -> Result<()> {
+    let Source::File(expected) = expected else {
+        anyhow::bail!("inventory not published");
+    };
+    let mut hash = blake3::Hasher::new();
+    copy_bounded(path, INVENTORY_MAX, &mut hash)?;
     ensure!(
-        matches!(expected, Source::File(_))
-            && Source::of(inventory_bytes(path)?.as_deref()) == expected,
+        hash.finalize() == expected,
         "inventory changed; reopen the extension manager"
     );
     Ok(())
