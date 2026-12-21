@@ -426,9 +426,41 @@ fn preview_is_host_owned_cancelable_and_confirms_one_atomic_edit() {
         read(&host),
         before.map(|(scale, opacity)| (scale * 0.5, opacity * 0.8))
     );
+    // Committed edits belong to the project. Neither history nor reopening
+    // the saved sequence should need the package or replay its invocation.
+    let edited = host.app_state().active_sequence().unwrap().clone();
+    let archive = dir.path().join("review.mdp");
+    host.with_validation_app_state_mut(|state| state.save_project_file_as(archive.clone()))
+        .unwrap();
+    let retired =
+        current()
+            .unwrap()
+            .action(&host.app_state(), "studio.transform#review".into(), None);
+    assert!(matches!(
+        resolve(&retired, &host.app_state(), AppUiLocale::EnUs, None).unwrap(),
+        Some(Request::Preview(_))
+    ));
+    cli::manage(&path, &["remove".into(), "studio.transform".into()]).unwrap();
+    assert_eq!(activate(snapshot(&path)), LanguageUpdate::Current);
+    assert!(current().unwrap().active_package("studio.transform").is_none());
+    assert!(resolve(&retired, &host.app_state(), AppUiLocale::EnUs, None).is_err());
     pending.push(Action::Undo);
     host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
     assert_eq!(read(&host), before);
+    pending.push(Action::Redo);
+    host.drain_pending_actions(&pending, bounds, &NoopPlatformService);
+    let check = |state: &AppState| {
+        assert!(state.active_sequence().unwrap().author_state_eq_ignoring_revision(&edited));
+    };
+    check(&host.app_state());
+    drop(host);
+
+    let mut reopened = AppState::new();
+    reopened.open_project_file(archive).unwrap();
+    check(&reopened);
+    assert!(!reopened.can_undo_action() && !reopened.can_redo_action());
+    reopened.selection.selected_clips = targets.to_vec();
+    assert!(resolve(&retired, &reopened, AppUiLocale::EnUs, None).is_err());
     ACTIVE.with(|slot| slot.take());
 }
 
