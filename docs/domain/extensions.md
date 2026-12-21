@@ -8,12 +8,21 @@ For current package capabilities see the [Alpha API 1 guide](../extensions/READM
 
 ### Extension
 
-The independently managed unit of installation, identity, version, dependencies,
-activation, and removal. It contains contributions, resources, and optional Web
-or Rust executable entries. Resource-only language packs and themes are valid
+The unit of identity, activation and lifecycle for contributions, resources
+and optional executable entries. Installed packages carry a version and
+dependencies. Resource-only language packs and themes are valid
 Extensions. One Extension may combine UI, automation, and processing contributions.
 _Avoid_: Extension defined as a Rust crate, effect, native DLL, or mandatory
 background process; treating format compatibility as package distribution.
+
+### Temporary Extension
+
+A script run under a fresh host identity without package installation. A user
+can save the source or promote it to an installed Extension. A macro is a
+composition of replayable public actions. Recording or generating code changes
+its origin only.
+_Avoid_: Confusing a temporary run with a temporary Permission Grant for an
+installed package, or treating saved code as authorization to run it.
 
 ### Contribution and Extension Point
 
@@ -25,11 +34,21 @@ and lifecycle. Definitions remain admitted by their owning domains.
 _Avoid_: Arbitrary access to AppState, registration as permission to execute,
 load-order-based replacement, or a second global processing authority.
 
+### Runtime Provider
+
+A public contribution that supplies an execution environment to a guest
+Extension. The host resolves the provider and binds each execution instance
+to one guest. Providing a runtime is a high-risk permission distinct from
+the guest's use of host services. Official and third-party providers implement
+the same contract.
+_Avoid_: Treating a language SDK as a runtime, sharing permissions across
+guests, or allowing a provider to define host security policy.
+
 ### Execution Container
 
-The restricted environment for executable Extension code. Web entries have real
-HTML/CSS/DOM; Rust entries may use a WASM runtime or an OS-sandboxed native Worker.
-The implementation is unresolved, while permission semantics are shared.
+The host-enforced boundary around executable code. A native Worker can run
+machine code under OS restrictions. A Web surface uses an isolated browser.
+JavaScript automation can run without a Web surface.
 _Avoid_: SDK cooperation, panic catching, or a child-process deadline described
 as a security sandbox; native Rust trait objects used as a stable cross-binary API.
 

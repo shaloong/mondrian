@@ -203,16 +203,19 @@ two supervised browsers, including retiring ones. Each has one outstanding reque
 New bitmaps replace dynamic sRGB textures outside the static atlas. Unmount drops
 the session asynchronously. Window teardown gives supervisors one bounded grace
 period. The optional desktop runtimes and limitations are listed in the
-[author guide](../extensions/README.md#web-镜头面板). Extension JS and a general
-permission broker remain outside this API.
+[author guide](../extensions/README.md#web-镜头面板). API 1 does not expose
+guest JavaScript, a script editor, a general permission broker or public
+Runtime Provider registration. The following sections describe the target
+unless they explicitly identify an existing implementation.
 
 See [Extensions and Permissions](../domain/extensions.md) for terms and
 [Native-format Plugin Hosts](native-plugin-hosts.md) for processing boundaries.
 
 ## Product contract
 
-An Extension is a managed package, not a specific language or processing ABI.
-It may contain resources only, Web entries, Rust entries, or a combination.
+An Extension may be installed or run temporarily. Its contributions determine
+which runtimes it needs. A native command and an optional Web panel can share a
+package without making the command depend on a browser.
 
 | Surface | Initial direction | Longer-term direction |
 | --- | --- | --- |
@@ -221,6 +224,8 @@ It may contain resources only, Web entries, Rust entries, or a combination.
 | Editing | Public queries, atomic edits, automation over existing objects | Viewer tools/overlays and Timeline interaction tools |
 | Content | Existing object types and admitted effect/audio definitions | Third-party generators and new authored types with domain-owned contracts |
 | Integration | Asset sources, service integration, analysis and delivery providers | Versioned inter-Extension APIs and defined contribution points |
+| Automation | Single-file JavaScript and reusable commands | Editable recorded macros and optional language services |
+| Runtime Providers | Official Web UI and a third-party conformance sample through one public interface | Optional Python and additional community providers |
 
 Adding and composing public capabilities and replacing designated implementations
 are required. Full Timeline-editor, Viewer, and workspace replacement is a
@@ -250,14 +255,14 @@ versioned dependencies and cannot transfer another caller's authority implicitly
 ## Runtime topology
 
 ```text
-Extension package (resources / Web entries / Rust entries)
+Installed Extension or temporary source
   -> Extension management and compatibility admission
-     -> resource contributions (no executable runtime required)
-     -> isolated Web environment (real HTML/CSS/DOM)
-     -> Rust execution container (WASM and/or OS-sandboxed native Worker)
-        -> authenticated, versioned host protocol
-           -> permission broker and scoped host services
-           -> Workbench interfaces / Authoring Session / domain providers
+     -> resources and declarative actions handled by the host
+     -> executable entry bound to a host-created instance
+        -> built-in JavaScript or Wasm
+        -> optional Runtime Provider (Web UI, Python, other languages)
+     -> authenticated host requests checked by the permission broker
+        -> Workbench / Authoring Session / domain services
 
 Native-format plugin Adapter -> domain-owned processing Worker
 ```
@@ -268,16 +273,83 @@ and public domain semantics must agree. Browser-engine sandboxing, native OS
 restrictions, and host-side validation enforce the boundary. IPC callers cannot
 self-assert another Extension's identity. Limits include bounded messages,
 work/memory admission, cancellation, deadlines, and cleanup on crash/disable.
-Process/instance grouping remains an implementation decision with explicit
-cross-Extension isolation requirements.
 
-Rust support does not imply every crate can run unchanged. WASM restricts native
-dependencies; native Workers require per-platform OS containment. Direct
-`std::fs`, sockets, FFI, or subprocesses cannot bypass policy. SDK-mediated work
-provides portable scoped access; unsupported direct operations fail. A cooperative
-SDK wrapper or supervised Worker alone cannot establish this guarantee.
+### Runtime Providers
+
+The host supplies the minimal launch and confinement mechanisms. A provider
+must start via a host-supported container without depending on itself. Reject
+dependency cycles before activation. Both official and third-party authors
+use the same versioned interface. The operations below define responsibilities,
+with wire formats and manifest fields still open.
+
+1. **Resolve.** Discover a provider's identity, publisher, interface versions,
+   execution targets and optional editor services from metadata. Bind each
+   entry to a compatible provider and revision. Respect publisher pins and
+   explicit user selection. Report conflicts, missing dependencies and
+   unsupported platforms without silently substituting another provider.
+2. **Install.** Show the provider, affected contributions, download size and
+   installed cost before adding a shared runtime. Require explicit installation.
+   Opening a project or resolving a dependency cannot download or execute code.
+   Disable only affected entries when an optional dependency is absent.
+3. **Start.** On demand, verify the selected artifact, provider authorization
+   and platform restrictions. The host creates the execution instance and
+   passes bounded inputs over a dedicated authenticated channel. Use separate
+   confined processes for mutually untrusted guests of a native provider.
+   Share installed files without pooling guest memory or credentials.
+4. **Run.** Route requests using the host-bound provider revision, guest
+   identity, instance generation and request ID. Check the guest's current
+   grants against the operation and target before dispatch. Keep provider
+   management operations out of guest channels. Treat diagnostics,
+   results and UI events as untrusted input. Providers can see source and data
+   delivered to their instance. Disclose this when reviewing a provider.
+5. **Retire.** On cancel, fault, revocation, disable, replacement or removal,
+   retire affected bindings, reject late replies, release handles and terminate
+   unresponsive children. Recheck compatibility and authority after upgrade or
+   rollback. List affected dependents before removing shared files. Keep user
+   data recoverable and unrelated commands available.
+
+### Temporary Extensions and automation
+
+The native workbench runs a single JavaScript source buffer without a manifest,
+external editor, compiler, package installation or browser. Each run gets a
+fresh identity, reviewed source snapshot, scoped grants, output, diagnostics
+and cancellation. Editing the source invalidates pending review. End the run
+and retire grants on completion, cancellation or project change. Saving source
+does not activate it. Promotion adds package identity, dependencies and optional
+shortcut bindings through normal admission without rewriting the script.
+
+Recording captures replayable public actions and parameters as editable
+JavaScript. Flag unsupported steps and leave external side effects out of
+automatic replay. Handwritten, recorded and AI-generated scripts all resolve
+the current selection through bounded queries. Preview a batch of proposed
+edits, recheck permissions, project, author generation and selection, then
+commit once through the Authoring Session. A rejected or stale batch leaves
+the project unchanged. Undo covers project edits only.
+
+### Languages and execution formats
+
+| Entry | Execution and distribution |
+| --- | --- |
+| Declarative command or resource | Host handling with no guest engine |
+| JavaScript automation | Built-in lightweight runtime in a restricted Worker, no DOM or browser dependency |
+| TypeScript | Optional transpilation to JavaScript with the same grants |
+| Rust, C or C++ targeting Wasm | Author-side SDKs produce modules for one versioned ABI. Validate exports, imports, memory, data layout and limits regardless of source language |
+| Web panel | Shared optional Web UI provider using an isolated browser surface |
+| Python | Optional provider with a managed interpreter and isolated dependency environments. Native dependencies require separate qualification |
+| Native provider or future native guest | Host-launched OS-sandboxed Worker with a versioned process protocol. Native guest support requires its own qualification |
+
+Wasm does not admit arbitrary native dependencies. Direct file access, sockets,
+FFI and child processes remain subject to containment. No language SDK can
+grant these capabilities. A provider may offer syntax checks, diagnostics and
+completion to the workbench without gaining edit authority.
 
 ## Web UI
+
+Move the existing platform adapters behind the first public Runtime Provider.
+The host retains surface ownership, event routing and permission checks. The
+provider owns browser-specific rendering and input translation. Large engines
+are optional downloads. Reuse system engines where qualified. No unused
+provider should keep a background process alive.
 
 The target Web API includes browser HTML, CSS, DOM, JS, and build-time-transpiled TS.
 It should allow browser-compatible bundled frontend frameworks and libraries.
@@ -319,6 +391,19 @@ Installing or trusting an Extension is not blanket consent to host access.
 Contributions describe offered features; permission declarations describe
 requested authority. Neither declaration is user authorization. Permission Grants
 are distinct from the existing execution resource grants and domain validators.
+
+Providing a runtime requires a high-risk grant. Show the provider identity,
+publisher, data exposure and requested capabilities. Remember the decision
+within its reviewed scope. Reassess changed publishers, artifacts and new
+authority before activation. Only a host-verified official identity and
+approved artifact may skip the provider warning under host policy. A name,
+package prefix or self-signature is insufficient. Revocation applies to official
+providers too.
+
+The grant permits hosting code. Project edits, file access, network access and
+process launch need separate authorization. Neither trust nor grants flow across dependencies or between
+guests. Restrict direct OS access for every guest and its descendants even
+when the provider is official. Unrestricted execution is outside this contract.
 
 The `copy` grant authorizes only host-serialized shot settings. It also requires
 selection access and a current ordered clip binding. Clipboard export cannot
@@ -450,10 +535,10 @@ verified combinations and the remaining release requirements.
    lifecycle; prove resource-only language-pack loading, locale discovery,
    translation namespaces, fallback, disable/update and recovery. Keep Fluent and
    the current product fallback; installation must not require starting code.
-3. **First executable release:** implement and qualify chosen restricted Web/Rust
-   containers, permission broker, SDKs, scoped authoring/commands and Web panels.
-   A Rust container is advertised only when actually qualified. Validate an
-   end-to-end editing tool with one Undo step and explicit authorization failure.
+3. **First executable release:** qualify the broker, restricted Workers, Wasm
+   SDK, public provider contract, optional Web UI and single-file JavaScript
+   against the [active work packages](../extensions/implementation-plan.md#runtime-providers).
+   Verify one-step Undo, denial and operation with the browser absent.
 4. **Broader workbench:** designated replacement, Inspector/tools/overlays,
    providers and migration of useful built-ins to public interfaces. Verify
    selection conflicts, disable restoration, crash recovery and absence handling.
@@ -475,10 +560,10 @@ Preview/Export parity. Current native-plugin tests are not proof of this sandbox
 
 ## Remaining implementation decisions
 
-Open decisions include browser distribution, process isolation, headless JS,
-authenticated large-data handles, additional permission scopes and package
-distribution. Qualify each supported target with measured costs and failure
-cases before expanding the public API.
+Open decisions include the JavaScript engine, browser backend per platform,
+OS confinement mechanisms, provider protocol encoding, authenticated large-data
+handles and distribution tooling. Qualify each target with measured costs and
+failure cases before expanding the public API.
 
 Mechanism references, not framework adoption decisions:
 [Electron sandbox](https://www.electronjs.org/docs/latest/tutorial/sandbox),
