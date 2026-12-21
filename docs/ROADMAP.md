@@ -20,7 +20,7 @@
 **证据范围**　已有完整样例工程回归、三端工作区回归和具名第三方插件实测。样例工程验证过的功能可以继续迭代。每次准备发布，仍需在同一候选上核验目标设备、安装包和实际用户路径。普通测试通过不能代替忽略的硬件测试、人工体验验收或持续负载测量。
 
 **Extensions 当前开发范围**　按[实施计划 R1–R4](extensions/implementation-plan.md#runtime-providers)
-已验[签名提供者登记](extensions/README.md#运行时提供者登记)、独立高危授权与撤销。Web 窗口独立绑定、[Wasm ABI v1](extensions/README.md#wasm-模块-abi-v1) 和 Rust/C/C++ 构建已通过 Windows 定向验证，Ubuntu 与 macOS 待复验。
+已验[签名提供者登记](extensions/README.md#运行时提供者登记)、独立高危授权与撤销。Web 窗口独立绑定、[Wasm ABI v1](extensions/README.md#wasm-模块-abi-v1) 和 Rust/C/C++ 构建已通过 Windows 与 Ubuntu 定向验证，macOS 待复验。
 原生提供者仍不能启动。继续推进实例隔离、可选 Web UI 和内置 JavaScript 单文件临时扩展。
 首轮验收包括无浏览器完成批量编辑、一次撤销，以及官方和第三方运行时的权限隔离。宏录制、
 TypeScript、C/C++ SDK、可选 Python 和通用原生执行按 R5–R8 分项跟进。

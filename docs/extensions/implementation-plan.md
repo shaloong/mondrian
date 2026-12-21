@@ -37,8 +37,8 @@ P1、P2 分项交付和验收。勾选表示整项退出条件通过，分项结
 - [ ] **R1 · 公共 Runtime Provider 接口与隔离（E1、E2、E5）。**
   [签名声明](../../crates/mondrian-app/src/app_ui/extensions/provider.rs)与独立高危授权已通过[三端登记与跨进程撤权测试](../../crates/mondrian-app/tests/extension_cli.rs)。
   `check` / `access` 区分协议不匹配、目标缺失和隔离不可用。摘要来自签名清单，尚未验真本机可执行文件。
-  Web 窗口可独立绑定提供者。Windows 通过同包原生窗口、Web 渲染、快捷键、跨进程撤权和回退；
-  Ubuntu 与 macOS 待复验。仍需实例启动、取消、退役及诊断。
+  Web 窗口可独立绑定提供者。Windows 和 Ubuntu 通过同包原生窗口、Web 渲染、快捷键、跨进程撤权和回退；
+  macOS 待复验。仍需实例启动、取消、退役及诊断。
   宿主按实例绑定提供者版本、调用扩展和请求，掌握授权、资源限制与进程终止。
   提供运行时单列高危权限。第三方首次启用须确认，决定可查看、撤销，同范围不反复询问。
   宿主核验的官方组件仅免此项警告。发布者变化或新增权限须重新审查。
@@ -61,7 +61,7 @@ P1、P2 分项交付和验收。勾选表示整项退出条件通过，分项结
   AI 生成的源码走同一路径。
 - [ ] **R4 · 语言无关的 Wasm ABI（E2、E3）。**
   [模块契约与独立用例](README.md#wasm-模块-abi-v1)覆盖导出签名、导入限制、内存布局、精确时间、错误与资源上限。
-  Windows 通过 Worker 及 Rust SDK 实包回归。Ubuntu 与 macOS 待复验。
+  Windows 和 Ubuntu 已通过 Worker 及 Rust SDK 实包回归，macOS 待复验。
   内部 Worker 帧格式保持私有，工具链只在开发端使用。
 
 #### P1 · 后续工作流与语言支持
@@ -70,8 +70,9 @@ P1、P2 分项交付和验收。勾选表示整项退出条件通过，分项结
   JavaScript，提示不可录制的步骤，禁止无提示重放外部副作用。对照手写、录制和 AI 生成的
   同一批修改，核对授权、差异和撤销结果。可选转译支持 TypeScript，错误定位回原文件。
 - [ ] **R6 · C/C++ SDK（E3，依赖 R4）。** [C11 / C++17 构建](README.md#从-c-或-c-源码构建)复用现有预检与 Worker。
-  Windows 同一 Worker 通过 Rust、C、C++ 标量、普通与定时批次、末行拒绝和燃料耗尽对照。
-  设置 `MONDRIAN_EDITOR` 与 `MONDRIAN_CLANG` 运行 [SDK 回归](../../sdk/extensions/test_build.py)。Ubuntu 与 macOS 待验。
+  Windows（Clang 18）与 Ubuntu（Clang 21，显式指定 wasm-ld）各自用同一 Worker 通过
+  Rust、C、C++ 标量、普通与定时批次、末行拒绝和燃料耗尽对照。
+  设置 `MONDRIAN_EDITOR` 与 `MONDRIAN_CLANG` 运行 [SDK 回归](../../sdk/extensions/test_build.py)。macOS 待验。
 - [ ] **R7 · 可选 Python（E2、E3、E5，依赖 R1、R3）。** 通过公共接口提供解释器、
   独立依赖环境和编辑器语言服务。复验单文件执行、授权、环境隔离、卸载与恢复。
   分别报告纯脚本和原生依赖覆盖，依赖安装过程也须满足隔离要求。
