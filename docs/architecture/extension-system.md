@@ -120,6 +120,8 @@ termination and reaping. For trusted Web and Wasm workers, Windows assigns a
 kill-on-close job at creation. Unix isolates the process group and stops remaining
 members before reaping the leader so its ID cannot be recycled during cleanup.
 This does not contain arbitrary native code or cover helpers that leave the group.
+The confined Darwin native launcher therefore also signals its exact unreaped
+child PID. A separate guardian for editor crash recovery remains open.
 The packaged version query is a separate trusted launch
 that takes no module or project input.
 The worker must also install its [platform limits](../../crates/mondrian-extension-runtime/src/confinement.rs)
