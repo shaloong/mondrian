@@ -13,6 +13,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+const INSTANCE_MAX: u64 = 2 * 1024 * 1024 * 1024;
 const STORE_MAX: u64 = 2 * 1024 * 1024 * 1024;
 const STAGING_PREFIX: &str = ".stage-";
 const STAGING_RANDOM: usize = 12;
@@ -35,11 +36,8 @@ fn is_reparse(metadata: &fs::Metadata) -> bool {
     }
 }
 
-fn directory(inventory: &Path, create: bool) -> Result<Option<PathBuf>> {
-    let dir = inventory
-        .parent()
-        .context("missing extension directory")?
-        .join("runtime-images");
+fn directory(inventory: &Path, leaf: &str, create: bool) -> Result<Option<PathBuf>> {
+    let dir = inventory.parent().context("missing extension directory")?.join(leaf);
     if create {
         match fs::create_dir(&dir) {
             Ok(()) => {}
@@ -72,7 +70,7 @@ fn bytes(path: &Path) -> Result<Option<u64>> {
 }
 
 pub(super) fn stored_bytes(inventory: &Path, worker: &Worker) -> Result<Option<u64>> {
-    let Some(dir) = directory(inventory, false)? else {
+    let Some(dir) = directory(inventory, "runtime-images", false)? else {
         return Ok(None);
     };
     bytes(&dir.join(&worker.blake3))
@@ -91,7 +89,7 @@ fn references(inventory: &Inventory) -> BTreeSet<&str> {
 // Caller owns the inventory writer lock. Only names that are managed digests
 // are eligible for removal. Unknown entries are never touched.
 pub(super) fn prune_locked(path: &Path, inventory: &Inventory) -> Result<usize> {
-    let Some(dir) = directory(path, false)? else {
+    let Some(dir) = directory(path, "runtime-images", false)? else {
         return Ok(0);
     };
     let referenced = references(inventory);
@@ -111,9 +109,16 @@ pub(super) fn prune_locked(path: &Path, inventory: &Inventory) -> Result<usize> 
     Ok(removed)
 }
 
-pub(super) fn prune(path: &Path, source: Source, inventory: &Inventory) -> Result<usize> {
-    let _lock = storage::guard_source(path, source)?;
-    prune_locked(path, inventory)
+pub(super) fn prune(path: &Path, source: Source, inventory: &Inventory) -> Result<(usize, usize)> {
+    let _lock = storage::lock_inventory(path)?;
+    ensure!(
+        Source::of(storage::inventory_bytes(path)?.as_deref()) == source,
+        "inventory changed; retry runtime cleanup"
+    );
+    Ok((
+        prune_locked(path, inventory)?,
+        prune_instances_locked(path)?,
+    ))
 }
 
 // Import explicitly. Under the same lock as manifest publication, the
@@ -134,7 +139,7 @@ pub(super) fn stage(
         "unreferenced worker"
     );
     prune_locked(path, inventory)?;
-    let dir = directory(path, true)?.context("missing runtime store")?;
+    let dir = directory(path, "runtime-images", true)?.context("missing runtime store")?;
     let target = dir.join(&worker.blake3);
 
     let mut retained = 0u64;
@@ -169,12 +174,200 @@ pub(super) fn stage(
     Ok(length)
 }
 
-// A process receives a private verified copy, never an execution handle to
-// the shared store. Its lifetime is tied to the supervisor that owns it.
+// Each execution owns a private image and an OS identity. The lock stays
+// held through launch, processing and retirement. A crash releases the lock;
+// a subsequent host can reclaim only these known instance directories.
+const INSTANCES: &str = "runtime-instances";
+const OWNER: &str = "owner.lock";
+const IMAGE: &str = if cfg!(windows) {
+    "worker.exe"
+} else {
+    "worker"
+};
+
+fn instance_id(name: &str) -> Option<super::Uuid> {
+    let id = super::Uuid::parse_str(name).ok()?;
+    (id.simple().to_string() == name).then_some(id)
+}
+
+fn owner_file(path: &Path, create: bool) -> Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create_new(create);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let owner = options.open(path)?;
+    let metadata = owner.metadata()?;
+    ensure!(
+        metadata.is_file() && !is_reparse(&metadata),
+        "invalid instance owner"
+    );
+    Ok(owner)
+}
+
+fn owned_leaves(dir: &Path) -> Result<(bool, bool)> {
+    let (mut image, mut owner) = (false, false);
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let metadata = fs::symlink_metadata(entry.path())?;
+        ensure!(
+            metadata.is_file() && !is_reparse(&metadata),
+            "invalid instance leaf"
+        );
+        match entry.file_name().to_str() {
+            Some(IMAGE) => image = true,
+            Some(OWNER) => owner = true,
+            _ => anyhow::bail!("unknown instance leaf"),
+        }
+    }
+    Ok((image, owner))
+}
+
+fn retire_locked(dir: &Path, id: super::Uuid, owner: Option<fs::File>) -> Result<()> {
+    let (image, marker) = owned_leaves(dir)?;
+    ensure!(!marker || owner.is_some(), "instance owner was not locked");
+    // On Windows an executable still mapped in a terminating process cannot
+    // be opened for writing without sharing. Defer profile cleanup if the
+    // private image is still being used.
+    #[cfg(windows)]
+    if image {
+        use std::os::windows::fs::OpenOptionsExt;
+        let probe = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .custom_flags(0x0020_0000)
+            .open(dir.join(IMAGE))?;
+        let metadata = probe.metadata()?;
+        ensure!(
+            metadata.is_file() && !is_reparse(&metadata),
+            "invalid instance image"
+        );
+        drop(probe);
+    }
+    mondrian_extension_runtime::recover_native_instance(*id.as_bytes())?;
+    if image {
+        fs::remove_file(dir.join(IMAGE))?;
+    }
+    // Closing the lock is necessary before Windows permits marker deletion.
+    // The global inventory lock still prevents another recovery racing us.
+    drop(owner);
+    if marker {
+        fs::remove_file(dir.join(OWNER))?;
+    }
+    fs::remove_dir(dir)?;
+    Ok(())
+}
+
+fn prune_instances_locked(path: &Path) -> Result<usize> {
+    let Some(root) = directory(path, INSTANCES, false)? else {
+        return Ok(0);
+    };
+    let mut removed = 0;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(instance_id) else {
+            continue;
+        };
+        let dir = entry.path();
+        let metadata = fs::symlink_metadata(&dir)?;
+        ensure!(
+            metadata.is_dir() && !is_reparse(&metadata),
+            "invalid instance directory"
+        );
+        let owner_path = dir.join(OWNER);
+        let owner = match owner_file(&owner_path, false) {
+            Ok(owner) => match owner.try_lock() {
+                Ok(()) => Some(owner),
+                Err(fs::TryLockError::WouldBlock) => continue,
+                Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+            },
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                // A crash between directory creation and owner publication
+                // can leave an empty directory, never an executable.
+                ensure!(
+                    fs::read_dir(&dir)?.next().is_none(),
+                    "instance missing its owner marker"
+                );
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        retire_locked(&dir, id, owner)?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
+// Startup recovery is bounded by the ordinary file-task pool. It never
+// blocks the UI on a profile deletion or takes a running instance's lock.
+pub(super) fn recover_instances_background(path: PathBuf) {
+    if !matches!(directory(&path, INSTANCES, false), Ok(Some(_))) {
+        return;
+    }
+    let Ok(permit) = super::admission::FILES.acquire() else {
+        return;
+    };
+    if let Err(error) = std::thread::Builder::new()
+        .name("extension-instance-recovery".into())
+        .spawn(move || {
+            let _permit = permit;
+            let result =
+                storage::lock_inventory(&path).and_then(|_lock| prune_instances_locked(&path));
+            if let Err(error) = result {
+                tracing::warn!(%error, "native instance recovery deferred");
+            }
+        })
+    {
+        tracing::warn!(%error, "native instance recovery could not start");
+    }
+}
+
 pub(super) struct LaunchImage {
-    _directory: tempfile::TempDir,
+    inventory: PathBuf,
+    owner: Option<fs::File>,
+    pub id: super::Uuid,
     pub image: PathBuf,
     pub directory: PathBuf,
+}
+
+impl LaunchImage {
+    fn retire_locked(&mut self) -> Result<()> {
+        let Some(owner) = self.owner.take() else {
+            return Ok(());
+        };
+        retire_locked(&self.directory, self.id, Some(owner))
+    }
+    fn retire(&mut self) -> Result<()> {
+        if self.owner.is_some() {
+            let _guard = storage::lock_inventory(&self.inventory)?;
+            self.retire_locked()?;
+        }
+        Ok(())
+    }
+    pub(super) fn close(mut self) -> Result<()> {
+        self.retire()
+    }
+}
+impl Drop for LaunchImage {
+    fn drop(&mut self) {
+        if let Err(error) = self.retire() {
+            tracing::warn!(%error, "native instance cleanup deferred");
+        }
+    }
 }
 
 pub(super) fn materialize(
@@ -188,30 +381,107 @@ pub(super) fn materialize(
         references(inventory).contains(worker.blake3.as_str()),
         "unreferenced worker"
     );
-    let store = directory(path, false)?.context("runtime image not installed")?;
-    let lease = tempfile::Builder::new().prefix("mondrian-native-").tempdir()?;
-    #[cfg(target_os = "macos")]
-    let directory = lease.path().canonicalize()?;
-    #[cfg(not(target_os = "macos"))]
-    let directory = std::path::absolute(lease.path())?;
-    let image = directory.join(if cfg!(windows) {
-        "worker.exe"
-    } else {
-        "worker"
-    });
-    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&image)?;
-    let length =
-        storage::copy_bounded(&store.join(&worker.blake3), provider::MAX_IMAGE, &mut file)?;
-    file.sync_all()?;
-    drop(file);
+    let store = directory(path, "runtime-images", false)?.context("runtime image not installed")?;
+    let image_bytes = bytes(&store.join(&worker.blake3))?.context("runtime image missing")?;
     ensure!(
-        worker.verify_file(&image)? == length,
-        "runtime image changed"
+        (1..=provider::MAX_IMAGE).contains(&image_bytes),
+        "invalid runtime image size"
     );
+    if let Err(error) = prune_instances_locked(path) {
+        tracing::warn!(%error, "native instance recovery deferred");
+    }
+    let root = directory(path, INSTANCES, true)?.context("missing instance store")?;
+    // Retain the same storage ceiling even if a terminating process delays
+    // cleanup. This is independent of the shared signed-image capacity.
+    let mut allocated = 0u64;
+    for entry in fs::read_dir(&root)? {
+        let entry = entry?;
+        if entry.file_name().to_str().and_then(instance_id).is_some() {
+            let dir = entry.path();
+            let metadata = fs::symlink_metadata(&dir)?;
+            ensure!(
+                metadata.is_dir() && !is_reparse(&metadata),
+                "invalid instance directory"
+            );
+            allocated = allocated.saturating_add(bytes(&dir.join(IMAGE))?.unwrap_or(0));
+        }
+    }
+    ensure!(
+        image_bytes <= INSTANCE_MAX.saturating_sub(allocated),
+        "native instance storage budget exceeded"
+    );
+    let id = super::Uuid::new_v4();
+    let directory = root.join(id.simple().to_string());
+    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&image, fs::Permissions::from_mode(0o500))?;
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
-    Ok(LaunchImage { _directory: lease, image, directory })
+    builder.create(&directory)?;
+    #[cfg(target_os = "macos")]
+    let directory = directory.canonicalize()?;
+    #[cfg(not(target_os = "macos"))]
+    let directory = std::path::absolute(directory)?;
+    let owner = owner_file(&directory.join(OWNER), true)?;
+    owner.try_lock()?;
+    let mut lease = LaunchImage {
+        inventory: path.to_owned(),
+        owner: Some(owner),
+        image: directory.join(IMAGE),
+        directory,
+        id,
+    };
+    let result = (|| -> Result<()> {
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&lease.image)?;
+        let length = storage::copy_bounded(&store.join(&worker.blake3), image_bytes, &mut file)?;
+        ensure!(length == image_bytes, "runtime image changed size");
+        file.sync_all()?;
+        drop(file);
+        ensure!(
+            worker.verify_file(&lease.image)? == length,
+            "runtime image changed"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&lease.image, fs::Permissions::from_mode(0o500))?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        if let Err(cleanup) = lease.retire_locked() {
+            tracing::warn!(%cleanup, "failed native image cleanup deferred");
+        }
+        return Err(error);
+    }
+    Ok(lease)
+}
+
+#[cfg(test)]
+mod instance_tests {
+    use super::*;
+
+    #[test]
+    fn stale_instance_recovery_respects_live_owner_and_unknown_leaves() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("inventory.json");
+        let root = directory(&path, INSTANCES, true).unwrap().unwrap();
+        let id = super::super::Uuid::new_v4();
+        let dir = root.join(id.simple().to_string());
+        fs::create_dir(&dir).unwrap();
+        let owner = owner_file(&dir.join(OWNER), true).unwrap();
+        owner.try_lock().unwrap();
+        fs::write(dir.join(IMAGE), b"private image").unwrap();
+        assert_eq!(prune_instances_locked(&path).unwrap(), 0);
+        assert!(dir.join(IMAGE).exists());
+        drop(owner);
+        fs::write(dir.join("unrecognized"), b"keep me").unwrap();
+        assert!(prune_instances_locked(&path).is_err());
+        assert!(dir.join(IMAGE).exists());
+        assert!(dir.join("unrecognized").exists());
+        fs::remove_file(dir.join("unrecognized")).unwrap();
+        assert_eq!(prune_instances_locked(&path).unwrap(), 1);
+        assert!(!dir.exists());
+    }
 }

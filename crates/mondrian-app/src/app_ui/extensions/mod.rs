@@ -231,7 +231,9 @@ fn read_inventory(path: &std::path::Path) -> Result<(Rc<Snapshot>, Option<storag
 }
 
 pub(super) fn reload() -> Result<()> {
-    let (next, recovery) = read_inventory(&storage::path()?)?;
+    let path = storage::path()?;
+    runtime_images::recover_instances_background(path.clone());
+    let (next, recovery) = read_inventory(&path)?;
     let activation = activate(next);
     if let Some(issue) = recovery {
         return Err(issue.reason.context("invalid inventory; open Manage Extensions to recover"));

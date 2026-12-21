@@ -382,7 +382,7 @@ pub(super) fn guard_source(path: &Path, expected: Source) -> Result<fs::File> {
     Ok(lock)
 }
 
-fn lock_inventory(path: &Path) -> Result<fs::File> {
+pub(super) fn lock_inventory(path: &Path) -> Result<fs::File> {
     let parent = path.parent().context("no extension directory")?;
     fs::create_dir_all(parent)?;
     let lock = fs::OpenOptions::new()

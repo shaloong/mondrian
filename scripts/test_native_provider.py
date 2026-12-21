@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the signed native-provider CLI contract with actual OS fixtures."""
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -9,13 +10,177 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
+
+
+def windows_processes():
+    import ctypes
+    from ctypes import wintypes as w
+
+    class Entry(ctypes.Structure):
+        _fields_ = [
+            ("size", w.DWORD), ("usage", w.DWORD), ("pid", w.DWORD),
+            ("heap", ctypes.c_size_t), ("module", w.DWORD), ("threads", w.DWORD),
+            ("parent", w.DWORD), ("priority", w.LONG), ("flags", w.DWORD),
+            ("name", w.WCHAR * 260),
+        ]
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateToolhelp32Snapshot.argtypes = [w.DWORD, w.DWORD]
+    kernel.CreateToolhelp32Snapshot.restype = w.HANDLE
+    for function in (kernel.Process32FirstW, kernel.Process32NextW):
+        function.argtypes = [w.HANDLE, ctypes.POINTER(Entry)]
+        function.restype = w.BOOL
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+    handle = kernel.CreateToolhelp32Snapshot(2, 0)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    rows = []
+    try:
+        entry = Entry()
+        entry.size = ctypes.sizeof(entry)
+        present = kernel.Process32FirstW(handle, ctypes.byref(entry))
+        while present:
+            rows.append((entry.pid, entry.parent, entry.name))
+            present = kernel.Process32NextW(handle, ctypes.byref(entry))
+        return rows
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def processes():
+    if sys.platform == "win32":
+        return windows_processes()
+    result = subprocess.run(["ps", "-axo", "pid=,ppid=,comm="],
+                            capture_output=True, text=True, check=True, timeout=10)
+    rows = []
+    for line in result.stdout.splitlines():
+        pid, parent, name = line.strip().split(None, 2)
+        rows.append((int(pid), int(parent), Path(name).name))
+    return rows
+
+
+def descendants(parent):
+    rows = processes()
+    ids = {parent}
+    while True:
+        added = {pid for pid, owner, _ in rows if owner in ids}
+        if added <= ids:
+            break
+        ids.update(added)
+    return [(pid, name) for pid, _, name in rows if pid in ids and pid != parent]
+
+
+@contextmanager
+def exit_watch(pid):
+    """Observe death of this process identity, never a recycled numeric PID."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes as w
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+        kernel.OpenProcess.restype = w.HANDLE
+        kernel.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
+        kernel.WaitForSingleObject.restype = w.DWORD
+        kernel.CloseHandle.argtypes = [w.HANDLE]
+        handle = kernel.OpenProcess(0x00100000, False, pid)
+        if not handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+        def wait(seconds):
+            result = kernel.WaitForSingleObject(handle, int(seconds * 1000))
+            if result not in (0, 258):
+                raise ctypes.WinError(ctypes.get_last_error())
+            return result == 0
+        try:
+            yield wait
+        finally:
+            kernel.CloseHandle(handle)
+    elif sys.platform == "linux":
+        import select
+        fd = os.pidfd_open(pid)
+        try:
+            poller = select.poll()
+            poller.register(fd, select.POLLIN)
+            yield lambda seconds: bool(poller.poll(int(seconds * 1000)))
+        finally:
+            os.close(fd)
+    elif sys.platform == "darwin":
+        import select
+        queue = select.kqueue()
+        try:
+            queue.control([select.kevent(
+                pid, filter=select.KQ_FILTER_PROC,
+                flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                fflags=select.KQ_NOTE_EXIT,
+            )], 0, 0)
+            yield lambda seconds: bool(queue.control([], 1, seconds))
+        finally:
+            queue.close()
+    else:
+        raise RuntimeError("crash qualification unsupported")
+
+
+def crash_check(args):
+    editor = args.editor.resolve(strict=True)
+    root = args.inventory_root.resolve(strict=True)
+    env = dict(os.environ, HOME=str(root), APPDATA=str(root))
+    instances = root / "mondrian/runtime-instances"
+    child = subprocess.Popen([str(editor), "--extension", "verify-provider", args.provider],
+                             env=env, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        deadline = time.monotonic() + 5
+        image_name = "worker.exe" if sys.platform == "win32" else "worker"
+        while True:
+            native = [pid for pid, name in descendants(child.pid) if name == image_name]
+            if len(native) == 1:
+                break
+            if len(native) > 1 or child.poll() is not None or time.monotonic() >= deadline:
+                raise RuntimeError(f"expected one live native descendant, observed {native}")
+            time.sleep(0.025)
+        with exit_watch(native[0]) as wait:
+            if wait(0.10) or child.poll() is not None:
+                raise RuntimeError("native fixture exited before host crash")
+            if not instances.is_dir() or not any(instances.iterdir()):
+                raise RuntimeError("missing live instance lease")
+            child.kill()
+            child.wait(timeout=10)
+            if not wait(4.0):
+                # The compiled failure fixture has its own finite timeout.
+                # Wait for it rather than signaling a potentially reused PID.
+                wait(31)
+                raise RuntimeError("native child outlived the crashed editor")
+        cleaned = subprocess.run(
+            [str(editor), "--extension", "prune-workers"], cwd=root, env=env,
+            capture_output=True, check=True, timeout=20,
+        )
+        report = json.loads(cleaned.stdout)
+        if report["removed_instances"] < 1 or any(instances.iterdir()):
+            raise RuntimeError("crashed instance resources were not recovered")
+        print("editor crash: real native child exited; private image and instance recovered")
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=10)
+        child.stdout.close()
+        child.stderr.close()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--test-binary", required=True, type=Path)
+    parser.add_argument("--test-binary", type=Path)
     parser.add_argument("--compiler")
+    parser.add_argument("--crash-check", action="store_true")
+    parser.add_argument("--editor", type=Path)
+    parser.add_argument("--inventory-root", type=Path)
+    parser.add_argument("--provider")
     args = parser.parse_args()
+    if args.crash_check:
+        if not (args.editor and args.inventory_root and args.provider):
+            parser.error("crash check requires editor, inventory root and provider")
+        crash_check(args)
+        return
+    if args.test_binary is None:
+        parser.error("test binary required")
     test = args.test_binary.resolve(strict=True)
     windows = sys.platform == "win32"
     compiler = shutil.which(args.compiler or ("cl.exe" if windows else "cc"))
@@ -53,7 +218,9 @@ def main():
             header += f"#define PROBE_AAP L{json.dumps(str(ordinary), ensure_ascii=False)}\n"
             header += f"#define PROBE_ARAP L{json.dumps(str(restricted), ensure_ascii=False)}\n"
         (root / "native_probe_config.h").write_text(header, encoding="utf-8")
-        env = dict(os.environ, MONDRIAN_NATIVE_TEST_SENTINEL="private fixture")
+        env = dict(os.environ, MONDRIAN_NATIVE_TEST_SENTINEL="private fixture",
+                   MONDRIAN_NATIVE_TEST_PYTHON=sys.executable,
+                   MONDRIAN_NATIVE_TEST_RUNNER=str(Path(__file__).resolve()))
         for mode, variable in enumerate((
             "MONDRIAN_NATIVE_PROBE", "MONDRIAN_NATIVE_BAD_GREETING", "MONDRIAN_NATIVE_STALLED",
         )):

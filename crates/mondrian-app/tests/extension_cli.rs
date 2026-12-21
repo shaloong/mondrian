@@ -970,4 +970,20 @@ fn signed_native_provider_uses_confined_startup_and_retires_bad_or_stalled_worke
     let start = std::time::Instant::now();
     run(&["verify-provider", stalled], false);
     assert!(start.elapsed() < std::time::Duration::from_secs(15));
+    let runner = std::env::var_os("MONDRIAN_NATIVE_TEST_RUNNER").unwrap();
+    let python = std::env::var_os("MONDRIAN_NATIVE_TEST_PYTHON").unwrap();
+    let crash = Command::new(python)
+        .arg(runner)
+        .args([
+            "--crash-check",
+            "--editor",
+            env!("CARGO_BIN_EXE_mondrian"),
+            "--inventory-root",
+        ])
+        .arg(root)
+        .args(["--provider", stalled])
+        .output()
+        .unwrap();
+    assert!(crash.status.success(), "{crash:?}");
+    println!("{}", String::from_utf8_lossy(&crash.stdout));
 }

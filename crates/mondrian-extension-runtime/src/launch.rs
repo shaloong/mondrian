@@ -4,7 +4,11 @@ use super::{io, Interface, Path};
 
 #[path = "native_launch.rs"]
 mod native;
-pub use native::{read_provider_ready, verify_provider_ready, NativeLaunch};
+#[cfg(target_os = "macos")]
+pub use native::run_native_guard;
+pub use native::{
+    read_provider_ready, recover_native_instance, verify_provider_ready, NativeLaunch,
+};
 use std::{
     ffi::OsString,
     io::{PipeReader, PipeWriter},

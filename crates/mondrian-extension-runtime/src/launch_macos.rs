@@ -2,7 +2,10 @@
 use super::*;
 use std::{
     ffi::CString,
-    os::unix::{ffi::OsStrExt, io::AsRawFd},
+    os::unix::{
+        ffi::OsStrExt,
+        io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
+    },
     ptr,
 };
 
@@ -52,6 +55,35 @@ pub(super) fn spawn(
     input: PipeReader,
     output: PipeWriter,
 ) -> io::Result<Child> {
+    spawn_from_fds(launch, input.as_fd(), output.as_fd(), None)
+}
+
+// The guardian additionally receives its private lifetime pipe at fd 3.
+// Move low-numbered sources out of the destination range before composing
+// the actions. The same helper also passes the guardian's stdio to its child.
+pub(super) fn spawn_from_fds(
+    launch: &Launch<'_>,
+    input: BorrowedFd<'_>,
+    output: BorrowedFd<'_>,
+    control: Option<BorrowedFd<'_>>,
+) -> io::Result<Child> {
+    fn duplicate_low(fd: BorrowedFd<'_>) -> io::Result<Option<OwnedFd>> {
+        if fd.as_raw_fd() >= 4 {
+            return Ok(None);
+        }
+        // SAFETY: duplicate the caller's live fd into a non-destination slot.
+        let raw = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 4) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Some(unsafe { OwnedFd::from_raw_fd(raw) }))
+    }
+    let input_owned = duplicate_low(input)?;
+    let output_owned = duplicate_low(output)?;
+    let control_owned = control.map(duplicate_low).transpose()?.flatten();
+    let input = input_owned.as_ref().map_or(input, |fd| fd.as_fd());
+    let output = output_owned.as_ref().map_or(output, |fd| fd.as_fd());
+    let control = control.map(|fd| control_owned.as_ref().map_or(fd, |owned| owned.as_fd()));
     // The non-suffixed API requires macOS 26. Keep the deployment target.
     unsafe extern "C" {
         fn posix_spawn_file_actions_addchdir_np(
@@ -110,6 +142,13 @@ pub(super) fn spawn(
                         &mut actions,
                         src,
                         dst,
+                    ))?;
+                }
+                if let Some(control) = control {
+                    check(libc::posix_spawn_file_actions_adddup2(
+                        &mut actions,
+                        control.as_raw_fd(),
+                        3,
                     ))?;
                 }
                 check(libc::posix_spawn_file_actions_addopen(

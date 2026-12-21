@@ -51,14 +51,28 @@ fn profile_result(code: i32) -> io::Result<()> {
     }
 }
 
+fn profile_name(instance: [u8; 16]) -> io::Result<Vec<u16>> {
+    use std::fmt::Write;
+    let mut id = String::from("Mondrian.Runtime.");
+    for byte in instance {
+        write!(&mut id, "{byte:02x}").map_err(io::Error::other)?;
+    }
+    Ok(id.encode_utf16().chain([0]).collect())
+}
+
+fn delete_profile(name: &[u16]) -> io::Result<()> {
+    // SAFETY: only a terminated, host-generated profile name is supplied.
+    // Windows treats deletion of a missing profile as success.
+    profile_result(unsafe { DeleteAppContainerProfile(name.as_ptr()) })
+}
+
+pub(super) fn recover_profile(instance: [u8; 16]) -> io::Result<()> {
+    delete_profile(&profile_name(instance)?)
+}
+
 impl Profile {
     fn new(instance: [u8; 16]) -> io::Result<Self> {
-        use std::fmt::Write;
-        let mut id = String::from("Mondrian.Runtime.");
-        for byte in instance {
-            write!(&mut id, "{byte:02x}").map_err(io::Error::other)?;
-        }
-        let name: Vec<u16> = id.encode_utf16().chain([0]).collect();
+        let name = profile_name(instance)?;
         let mut sid = null_mut();
         // SAFETY: the UTF-16 name is terminated, and the output owns a SID
         // only on success. No additional capabilities are requested.
@@ -82,7 +96,7 @@ impl Profile {
     pub(in crate::launch) fn retire(&mut self) -> io::Result<()> {
         if self.live {
             // SAFETY: the owned name remains valid and identifies only this profile.
-            profile_result(unsafe { DeleteAppContainerProfile(self.name.as_ptr()) })?;
+            delete_profile(&self.name)?;
             self.live = false;
         }
         Ok(())

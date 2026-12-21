@@ -3,7 +3,11 @@
 //! the physical footprint because Darwin lacks an enforceable RLIMIT_AS.
 use super::*;
 use crate::launch::{group::Child, Launch};
-use std::{ffi::OsString, process::ExitStatus};
+use std::{
+    ffi::OsString,
+    os::fd::{AsFd, BorrowedFd},
+    process::ExitStatus,
+};
 
 const POLICY: &str = r#"(version 1)
 (deny default)
@@ -51,13 +55,81 @@ impl Drop for Confined {
     }
 }
 
+// A dedicated trusted process owns the real native child. Only the host
+// retains the lifetime writer. Closing it (including SIGKILL of the host)
+// wakes the guardian, which kills and reaps its exact child before exiting.
+pub(super) struct Guarded {
+    guard: Child,
+    control: Option<PipeWriter>,
+}
+
+impl Process for Guarded {
+    fn status(&mut self, blocking: bool) -> io::Result<Option<ExitStatus>> {
+        self.guard.status(blocking)
+    }
+    fn kill(&mut self) -> io::Result<()> {
+        self.control.take();
+        Ok(())
+    }
+}
+
+impl Drop for Guarded {
+    fn drop(&mut self) {
+        self.control.take();
+        let _ = self.guard.status(true);
+    }
+}
+
 pub(super) fn spawn(
     launch: &NativeLaunch<'_>,
     input: PipeReader,
     output: PipeWriter,
-) -> io::Result<Confined> {
+) -> io::Result<Guarded> {
+    if !launch.guardian.is_absolute() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let (read, write) = io::pipe()?;
+    let guard = Launch {
+        program: launch.guardian,
+        args: vec!["--native-guard".into(), launch.image.as_os_str().to_owned()],
+        profile: Some(launch.directory),
+        env: Vec::new(),
+    };
+    let child = super::super::platform::spawn_from_fds(
+        &guard,
+        input.as_fd(),
+        output.as_fd(),
+        Some(read.as_fd()),
+    )?;
+    Ok(Guarded { guard: child, control: Some(write) })
+}
+
+fn retired(timeout_ms: i32) -> io::Result<bool> {
+    let mut control = libc::pollfd { fd: 3, events: libc::POLLIN, revents: 0 };
+    loop {
+        // SAFETY: fd 3 is the dedicated lifetime channel; poll does not read
+        // or relay any data. Any event (including EOF) retires this instance.
+        let result = unsafe { libc::poll(&mut control, 1, timeout_ms) };
+        if result >= 0 {
+            return Ok(result != 0);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// Private mode of the shipped worker binary. Only the host supplies fd 3,
+/// a pipe with one host-owned writer, and the verified image path. The
+/// guardian never handles provider messages or loads provider code itself.
+pub fn run_native_guard(image: &Path) -> io::Result<u8> {
+    let directory = image.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    if !image.is_absolute() || retired(0)? {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     let mut binding = OsString::from("WORKER=");
-    binding.push(launch.image);
+    binding.push(image);
     let args = vec![
         "-c".into(),
         BOOTSTRAP.into(),
@@ -68,15 +140,38 @@ pub(super) fn spawn(
         binding,
         "-p".into(),
         POLICY.into(),
-        launch.image.as_os_str().to_owned(),
+        image.as_os_str().to_owned(),
     ];
     let bootstrap = Launch {
         program: Path::new("/bin/sh"),
         args,
-        profile: Some(launch.directory),
+        profile: Some(directory),
         env: Vec::new(),
     };
-    super::super::platform::spawn(&bootstrap, input, output).map(Confined)
+    // SAFETY: the dedicated guardian has host-provided standard pipe ends.
+    // Darwin CLOEXEC_DEFAULT prevents fd 3 from entering the native image.
+    let mut child = Confined(super::super::platform::spawn_from_fds(
+        &bootstrap,
+        unsafe { BorrowedFd::borrow_raw(0) },
+        unsafe { BorrowedFd::borrow_raw(1) },
+        None,
+    )?);
+    // SAFETY: the guardian exclusively owns its copies; the child has its
+    // own descriptors. EOF now reflects actual native process retirement.
+    unsafe {
+        libc::close(0);
+        libc::close(1);
+    }
+    loop {
+        if retired(20)? {
+            child.kill()?;
+            child.status(true)?;
+            return Ok(0);
+        }
+        if let Some(status) = child.status(false)? {
+            return Ok(status.code().and_then(|code| u8::try_from(code).ok()).unwrap_or(1));
+        }
+    }
 }
 
 #[cfg(test)]

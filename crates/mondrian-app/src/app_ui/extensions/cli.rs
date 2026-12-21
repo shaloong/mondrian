@@ -138,9 +138,12 @@ pub(super) fn manage(path: &Path, args: &[OsString]) -> Result<String> {
     if op == "prune-workers" {
         ensure!(args.len() == 1, Refusal::Usage);
         let snapshot = Snapshot::compile(current).context(Refusal::Inventory)?;
-        let removed = super::runtime_images::prune(path, source, &snapshot.inventory)
+        let (removed, instances) = super::runtime_images::prune(path, source, &snapshot.inventory)
             .context(Refusal::WorkerStorage)?;
-        return Ok(serde_json::json!({"api":1,"removed":removed}).to_string());
+        return Ok(
+            serde_json::json!({"api":1,"removed":removed,"removed_instances":instances})
+                .to_string(),
+        );
     }
     let arg = args.get(1).context(Refusal::Usage)?;
     let flags = &args[2..];
@@ -321,10 +324,14 @@ fn verify_provider(
     // The same inventory lock protects the precise admission decision until
     // the isolated process is created. No project data is sent by this check.
     let guard = storage::guard_source(path, source).context(Refusal::WorkerRuntime)?;
+    #[cfg(target_os = "macos")]
+    let guardian = crate::app::extension_worker_path().context(Refusal::WorkerRuntime)?;
     let worker = mondrian_extension_runtime::NativeLaunch {
+        #[cfg(target_os = "macos")]
+        guardian: &guardian,
         image: &lease.image,
         directory: &lease.directory,
-        instance: *super::Uuid::new_v4().as_bytes(),
+        instance: *lease.id.as_bytes(),
     }
     .spawn()
     .context(Refusal::WorkerRuntime)?;
@@ -339,7 +346,11 @@ fn verify_provider(
         storage::guard_source(path, source).is_err()
     })
     .context(Refusal::WorkerRuntime)?;
-    let _guard = storage::guard_source(path, source).context(Refusal::WorkerRuntime)?;
+    {
+        let _guard = storage::guard_source(path, source).context(Refusal::WorkerRuntime)?;
+        // The diagnostic result is valid only for the same saved publication.
+    }
+    lease.close().context(Refusal::WorkerStorage)?;
     Ok(serde_json::json!({
         "api":p.api,"id":p.id,"revision":p.revision,"publisher":publisher,
         "service":runtime.service,"protocol":protocol,"ready":true,

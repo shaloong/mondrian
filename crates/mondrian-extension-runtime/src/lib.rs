@@ -16,8 +16,11 @@ mod launch;
 #[cfg(target_os = "linux")]
 mod seccomp;
 use launch::launch;
+#[cfg(target_os = "macos")]
+pub use launch::run_native_guard;
 pub use launch::{
-    read_provider_ready, verify_provider_ready, NativeLaunch, Process, WebLaunch, Worker,
+    read_provider_ready, recover_native_instance, verify_provider_ready, NativeLaunch, Process,
+    WebLaunch, Worker,
 };
 
 // First launch of a newly installed image can spend several seconds in

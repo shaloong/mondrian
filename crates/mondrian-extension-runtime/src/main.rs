@@ -203,6 +203,20 @@ fn interpret(job: Job, code: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn main() -> std::process::ExitCode {
+    #[cfg(target_os = "macos")]
+    {
+        let mut args = std::env::args_os().skip(1);
+        if args.next().is_some_and(|flag| flag == "--native-guard") {
+            if let Some(image) = args.next()
+                && args.next().is_none()
+                && let Ok(code) =
+                    mondrian_extension_runtime::run_native_guard(std::path::Path::new(&image))
+            {
+                return std::process::ExitCode::from(code);
+            }
+            return std::process::ExitCode::from(mondrian_extension_runtime::EXIT_UNAVAILABLE);
+        }
+    }
     // No module bytes, including admission probes, before process hardening.
     // Failure here is a broken runtime, never a guest rejection.
     if confinement::enter().is_err() {
