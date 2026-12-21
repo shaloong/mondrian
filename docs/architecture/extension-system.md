@@ -286,7 +286,10 @@ The host supplies the minimal launch and confinement mechanisms. A provider
 must start via a host-supported container without depending on itself. Reject
 dependency cycles before activation. Both official and third-party authors
 use the same versioned interface. The operations below define responsibilities. Registration currently selects a
-declared protocol and target. The execution wire format and guest binding are still open.
+declared protocol and target. The read-only `verify-worker` check compares a local
+file with the installed signed target. No path or approval is retained. Launch
+must independently verify the image it actually uses. The execution wire format
+and guest binding are still open.
 
 1. **Resolve.** Discover a provider's identity, publisher, interface versions,
    execution targets and optional editor services from metadata. Bind each

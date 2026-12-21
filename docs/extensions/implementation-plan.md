@@ -36,10 +36,11 @@ P1、P2 分项交付和验收。勾选表示整项退出条件通过，分项结
 
 - [ ] **R1 · 公共 Runtime Provider 接口与隔离（E1、E2、E5）。**
   [签名声明](../../crates/mondrian-app/src/app_ui/extensions/provider.rs)与独立高危授权已通过[三端登记与跨进程撤权测试](../../crates/mondrian-app/tests/extension_cli.rs)。
-  `check` / `access` 区分协议不匹配、目标缺失和隔离不可用。摘要来自签名清单，尚未验真本机可执行文件。
+  `check` / `access` 区分协议不匹配、目标缺失和隔离不可用。
+  `verify-worker` 在三端通过签名目标、版本切换、回退、撤权及同长度篡改测试。
+  仅核对文件内容。启动仍须确保实际执行的映像与已验字节一致。
   管理器与 CLI 可双向复核窗口绑定、受影响的调用包及选择字段。
-  Windows 和 Ubuntu 通过同包原生窗口、Web 渲染、快捷键、跨进程撤权和回退；
-  macOS 待复验。仍需实例启动、取消、退役及诊断。
+  三端通过同包原生窗口、Web 渲染、快捷键、跨进程撤权和回退。仍需实例启动、取消、退役及诊断。
   宿主按实例绑定提供者版本、调用扩展和请求，掌握授权、资源限制与进程终止。
   提供运行时单列高危权限。第三方首次启用须确认，决定可查看、撤销，同范围不反复询问。
   宿主核验的官方组件仅免此项警告。发布者变化或新增权限须重新审查。
@@ -60,9 +61,9 @@ P1、P2 分项交付和验收。勾选表示整项退出条件通过，分项结
   复用 R1 的实例与权限管理。验证每次运行独立身份、源码变化使复核失效、超时和取消可回收、
   切换项目后拒绝旧结果。按 E3 预览并一次撤销整批修改。保存和升级不转移临时授权。
   AI 生成的源码走同一路径。
-- [ ] **R4 · 语言无关的 Wasm ABI（E2、E3）。**
+- [x] **R4 · 语言无关的 Wasm ABI（E2、E3）。**
   [模块契约与独立用例](README.md#wasm-模块-abi-v1)覆盖导出签名、导入限制、内存布局、精确时间、错误与资源上限。
-  Windows 和 Ubuntu 已通过 Worker 及 Rust SDK 实包回归，macOS 待复验。
+  Windows、Ubuntu 和 macOS 均通过 Worker 及 Rust SDK 实包回归。
   内部 Worker 帧格式保持私有，工具链只在开发端使用。
 
 #### P1 · 后续工作流与语言支持
@@ -70,10 +71,10 @@ P1、P2 分项交付和验收。勾选表示整项退出条件通过，分项结
 - [ ] **R5 · 宏与 TypeScript（E3、E6，依赖 R3）。** 将可重放的公共操作录成可编辑
   JavaScript，提示不可录制的步骤，禁止无提示重放外部副作用。对照手写、录制和 AI 生成的
   同一批修改，核对授权、差异和撤销结果。可选转译支持 TypeScript，错误定位回原文件。
-- [ ] **R6 · C/C++ SDK（E3，依赖 R4）。** [C11 / C++17 构建](README.md#从-c-或-c-源码构建)复用现有预检与 Worker。
-  Windows（Clang 18）与 Ubuntu（Clang 21，显式指定 wasm-ld）各自用同一 Worker 通过
-  Rust、C、C++ 标量、普通与定时批次、末行拒绝和燃料耗尽对照。
-  设置 `MONDRIAN_EDITOR` 与 `MONDRIAN_CLANG` 运行 [SDK 回归](../../sdk/extensions/test_build.py)。macOS 待验。
+- [x] **R6 · C/C++ SDK（E3，依赖 R4）。** [C11 / C++17 构建](README.md#从-c-或-c-源码构建)复用现有预检与 Worker。
+  三端各自用同一 Worker 通过 Rust、C、C++ 标量、普通与定时批次、末行拒绝和燃料耗尽对照。
+  [SDK 六项回归](../../sdk/extensions/test_build.py)在 Windows Clang 18 和 Ubuntu Clang 21
+  通过直接与 LTO 两条路径。macOS arm64 使用 Apple Clang 21、LTO 与 Rust 1.97.1 的 wasm-ld。
 - [ ] **R7 · 可选 Python（E2、E3、E5，依赖 R1、R3）。** 通过公共接口提供解释器、
   独立依赖环境和编辑器语言服务。复验单文件执行、授权、环境隔离、卸载与恢复。
   分别报告纯脚本和原生依赖覆盖，依赖安装过程也须满足隔离要求。
@@ -135,15 +136,16 @@ macOS 新签名副本曾仅自检就耗时 3.08 秒。分开计时后，四份�
 [模块预检与执行](../../crates/mondrian-extension-runtime/src/launch.rs)仅继承协议管道和空错误流。
 Windows 使用句柄白名单，macOS 使用 `POSIX_SPAWN_CLOEXEC_DEFAULT`，Linux 在执行前标记其余描述符。
 [辅助进程回收](../../crates/mondrian-extension-runtime/src/launch_tree_tests.rs)覆盖受信 Web 和 Wasm 启动器。
-Windows 作业对象和 Ubuntu 独立进程组均通过取消、释放及主进程正常退出后的管道关闭测试。
-macOS 进程组待验。此机制不保证回收主动脱组的进程，原生提供者仍需单独验证 OS 隔离。
+Windows 作业对象和 Ubuntu、macOS 独立进程组均通过取消、释放及主进程正常退出后的管道关闭测试。
+macOS 另通过 100 轮退出回归，包括辅助进程已退出但尚未回收的情形。
+此机制不保证回收主动脱组的进程，原生提供者仍需单独验证 OS 隔离。
 同一 validation Worker 执行 32 行双列标量变换，release 宿主交替预热 10 对、测 100 对，每次校验输出。
 回收改动前后端到端中位数/P95（毫秒，含启动与通信）Windows 41.21/49.05 → 41.07/47.30，
-Ubuntu 2.437/2.468 → 2.444/2.469。只比较各机本次启动器变更，不代表原生隔离成本。
+Ubuntu 2.437/2.468 → 2.444/2.469，macOS 6.641/6.882 → 6.695/7.066。
+只比较各机本次启动器变更，不代表原生隔离成本。
 
 三端通过 `worker_does_not_keep_unrelated_pipes_open`，Worker 保持运行时关闭无关管道的宿主读端，写端立即报告断管。
 含中文和空格的路径下，各端四路并发通过 24 次预检与 24 次 32 行变换。
-标量缩放 32 行、21 次新进程往返中位数（ms，修改前 / 后）为 Windows 40.12 / 41.70、Ubuntu 2.28 / 2.43、macOS 6.59 / 6.52。单轮观察，未分离系统调度成本。
 
 [进程限制](../../crates/mondrian-extension-runtime/src/confinement.rs)在读取模块之前生效，安装检查、执行和打包自检共用入口。设置失败视为宿主启动错误，不停用调用方。
 Ubuntu x86-64 实测 seccomp 白名单（只允许标准输入读、标准输出写及解释器必需的系统调用）。macOS arm64 将新描述符、文件增长、进程数和 core 上限置零。

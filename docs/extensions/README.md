@@ -70,6 +70,11 @@ mondrian --extension install review.signed.json --publisher="<已独立核实的
 该高危权限不能列为可选权限。依赖方不会继承授权。用 `revoke <包 ID> provide-runtime`
 撤销，硬依赖方随之停用。恢复提供者后须分别重新启用依赖方。
 
+`mondrian --extension verify-worker <已安装提供者 ID> <文件>` 按本机 OS 和架构流式核对当前签名版本的
+BLAKE3 摘要。指定非空普通文件（上限 512 MiB），末级不能是符号链接或 Windows 重解析点。
+成功时输出发布者、版本、`runtime_provider` 与匹配字节数 `matched_bytes`。停用或撤权后仍可核对。
+它不安装或执行文件、不保存路径，也不验证可执行格式、系统签名或隔离条件。换版或换文件须重新核对。
+
 Web 窗口可在 `web` 同级声明 `provider`，必填 `id`、正整数 `minimum`、`publisher`（签名公钥）。
 此窗口只接受指定发布者的 `web-ui` 服务。`check` 和 `access` 在 `window_providers` 按窗口 ID
 报告绑定要求、实际版本和阻断原因。提供者侧的 `runtime_consumers` 以 `调用包 ID#窗口 ID`
@@ -120,6 +125,7 @@ mondrian --extension enable studio.scale --allow-compute
 - `inventory`、`package`、`publisher_pin` 分别表示本机清单读取或校验失败、候选文件读取或验签失败、安装公钥参数不匹配。
 - `candidate_rejected` 表示拟议变更未通过检查，包括依赖冲突、版本或签名身份不连续。
 - `permission_required` 给出首个未经明确批准的必需权限。应向用户展示完整权限清单，不能自动加授权参数重试。
+- `worker_target` 表示无适用的签名目标，`worker_file` 表示文件不可读、不合规或摘要不匹配。
 - `module_check`、`publication`、`web_runtime` 对应模块检查、清单发布和浏览器自检失败。
   `internal` 或未知代码均按失败处理。人工排查可去掉该选项查看原因。
 
