@@ -72,7 +72,9 @@ mondrian --extension install review.signed.json --publisher="<已独立核实的
 
 Web 窗口可在 `web` 同级声明 `provider`，必填 `id`、正整数 `minimum`、`publisher`（签名公钥）。
 此窗口只接受指定发布者的 `web-ui` 服务。`check` 和 `access` 在 `window_providers` 按窗口 ID
-报告绑定要求、实际版本和阻断原因。当前指定外部提供者的窗口均不可打开，不会回退到宿主渲染。
+报告绑定要求、实际版本和阻断原因。提供者侧的 `runtime_consumers` 以 `调用包 ID#窗口 ID`
+列出同一组绑定，`guest_enabled` 只表示调用包启用。两侧的 `selection_fields` 都只列出窗口声明的
+选择字段，不含项目数据，也不会授予读取权限。当前指定外部提供者的窗口均不可打开，不会回退到宿主渲染。
 其他窗口与命令独立可用。不要再用包级 `requires` 声明同一依赖，除非整包都需要它。
 
 ## 检查与撤销

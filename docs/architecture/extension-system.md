@@ -116,7 +116,11 @@ For module admission and execution the [launcher](../../crates/mondrian-extensio
 restricts inheritance to the protocol pipes and null stderr. It clears the environment
 and fails closed if the platform cannot restrict inheritance. This bounds incoming
 handles. It does not govern other processes spawned concurrently by the editor. The host owns
-termination and reaping. The packaged version query is a separate trusted launch
+termination and reaping. For trusted Web and Wasm workers, Windows assigns a
+kill-on-close job at creation. Unix isolates the process group and stops remaining
+members before reaping the leader so its ID cannot be recycled during cleanup.
+This does not contain arbitrary native code or cover helpers that leave the group.
+The packaged version query is a separate trusted launch
 that takes no module or project input.
 The worker must also install its [platform limits](../../crates/mondrian-extension-runtime/src/confinement.rs)
 before signalling readiness with `MXW4` for both admission and execution.
