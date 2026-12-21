@@ -1164,6 +1164,18 @@ fn official_web_release_selection_rollback_and_removal_are_published() {
         .unwrap();
     let access =
         || -> Value { serde_json::from_str(&run(&["access", "mondrian.web-ui"], true)).unwrap() };
+    let slot = |version: &str| {
+        let release = initial["releases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["version"] == version)
+            .unwrap();
+        home.path().join("mondrian/runtime-web").join(format!(
+            "electron-{version}-{}",
+            release["arch"].as_str().unwrap()
+        ))
+    };
     let installed = |report: &Value, version: &str| {
         report["deployment"]["releases"]
             .as_array()
@@ -1191,6 +1203,10 @@ fn official_web_release_selection_rollback_and_removal_are_published() {
     assert_eq!(rolled["deployment"]["previous"], alternate);
     run(&["verify-web", default], true);
     run(&["remove-web", alternate], true);
+    assert!(
+        !slot(alternate).exists(),
+        "successful retirement must reclaim an idle version"
+    );
     let remaining = access();
     assert!(installed(&remaining, default));
     assert!(!installed(&remaining, alternate));
@@ -1198,6 +1214,10 @@ fn official_web_release_selection_rollback_and_removal_are_published() {
     assert!(remaining["deployment"]["previous"].is_null());
     run(&["rollback-web"], false);
     run(&["remove-web", default], true);
+    assert!(
+        !slot(default).exists(),
+        "successful retirement must reclaim the current version"
+    );
     let removed = access();
     assert!(!installed(&removed, default));
     assert_eq!(removed["enabled"], false);

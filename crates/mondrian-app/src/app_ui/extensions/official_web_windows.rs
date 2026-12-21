@@ -421,6 +421,10 @@ pub(super) fn acquire(
     }
     let release = release(version).context("official Web release unavailable for this platform")?;
     let root = root(inventory, false).context("official Web runtime is not installed")?;
+    ensure!(
+        !is_retired(&root, release)?,
+        "official Web runtime is retired"
+    );
     let directory = root.join(release.key());
     let mut cache =
         LIVE.lock().map_err(|_| anyhow::anyhow!("official Web runtime lock poisoned"))?;
@@ -433,6 +437,10 @@ pub(super) fn acquire(
         return Ok(runtime);
     }
     let lease = lock(&root, release, false)?;
+    ensure!(
+        !is_retired(&root, release)?,
+        "official Web runtime is retired"
+    );
     let mut handles = vec![
         protected_open(
             root.parent().context("missing machine data directory")?,
@@ -445,6 +453,96 @@ pub(super) fn acquire(
     let runtime = Arc::new(VerifiedRuntime { directory, _lease: lease, _handles: handles });
     cache.push(Arc::downgrade(&runtime));
     Ok(runtime)
+}
+
+// A directory can remain on disk after retirement on Windows, including
+// while the kernel or another reader retains one of its files. The durable
+// retirement marker is the logical deletion boundary. Both admission and the
+// cheap deployment projection consult it, under the version lease on writes.
+fn retired_path(root: &Path, release: &Release) -> PathBuf {
+    root.join(format!("{}.retired", release.key()))
+}
+
+fn is_retired(root: &Path, release: &Release) -> Result<bool> {
+    match fs::symlink_metadata(retired_path(root, release)) {
+        Ok(meta) => {
+            ensure!(
+                meta.is_file() && meta.file_attributes() & REPARSE_POINT == 0,
+                "invalid runtime retirement marker"
+            );
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn mark_retired(root: &Path, release: &Release) -> Result<()> {
+    if !is_retired(root, release)? {
+        mondrian_storage::write_durable_file_atomically_with_mode(
+            &retired_path(root, release),
+            b"retired",
+            mondrian_storage::FilePublicationMode::CreateNew,
+        )?;
+    }
+    Ok(())
+}
+
+fn clear_retired(root: &Path, release: &Release) -> Result<()> {
+    if is_retired(root, release)? {
+        fs::remove_file(retired_path(root, release))?;
+    }
+    Ok(())
+}
+
+// Only an already retired or never published slot may be reclaimed. The
+// marker stays present through partial deletion and failed replacement.
+fn reclaim_slot(root: &Path, release: &Release) -> Result<bool> {
+    let slot = root.join(release.key());
+    let metadata = match fs::symlink_metadata(&slot) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(
+        metadata.is_dir()
+            && metadata.file_attributes() & REPARSE_POINT == 0
+            && slot.canonicalize()?.parent() == Some(root),
+        "invalid runtime removal path"
+    );
+    fs::remove_dir_all(&slot).context("reclaim retired official Web runtime")?;
+    Ok(true)
+}
+
+fn reclaim_with_retry(root: &Path, release: &Release, stop: &AtomicBool) -> Result<bool> {
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        check_running(stop)?;
+        match reclaim_slot(root, release) {
+            Ok(removed) => return Ok(removed),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(|e| e.raw_os_error())
+                    .is_some_and(|code| {
+                        matches!(
+                            code as u32,
+                            ERROR_ACCESS_DENIED | ERROR_LOCK_VIOLATION | ERROR_SHARING_VIOLATION
+                        )
+                    })
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(25))
+            }
+            Err(error) => {
+                return Err(error).context("runtime remains retired; disk reclamation deferred")
+            }
+        }
+    }
 }
 
 fn recover_locked(root: &Path, release: &Release) -> Result<()> {
@@ -486,23 +584,30 @@ pub(super) fn has_store(inventory: &Path) -> bool {
 pub(super) fn recover_staging(inventory: &Path) -> Result<()> {
     let root = root(inventory, false)?;
     for release in releases() {
-        recover_if_idle(
-            &root,
-            &format!(".stage-{}-", release.key()),
-            lock(&root, release, true),
-        )?;
-        recover_if_idle(
-            &root,
-            &format!(".download-{}-", release.key()),
-            download_lock(&root, release),
-        )?;
+        let runtime = recover_if_idle(lock(&root, release, true), || {
+            recover_locked(&root, release)?;
+            if is_retired(&root, release)? {
+                reclaim_slot(&root, release)?;
+                clear_retired(&root, release)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = runtime {
+            tracing::debug!(%error,version=release.version,"official Web retirement recovery deferred");
+        }
+        let download = recover_if_idle(download_lock(&root, release), || {
+            recover_prefix(&root, &format!(".download-{}-", release.key()))
+        });
+        if let Err(error) = download {
+            tracing::debug!(%error,version=release.version,"official Web download recovery deferred");
+        }
     }
     Ok(())
 }
 
-fn recover_if_idle(root: &Path, prefix: &str, lease: Result<File>) -> Result<()> {
+fn recover_if_idle(lease: Result<File>, recover: impl FnOnce() -> Result<()>) -> Result<()> {
     match lease {
-        Ok(_lease) => recover_prefix(root, prefix),
+        Ok(_lease) => recover(),
         Err(error)
             if matches!(
                 error.downcast_ref::<std::fs::TryLockError>(),
@@ -517,7 +622,10 @@ fn recover_if_idle(root: &Path, prefix: &str, lease: Result<File>) -> Result<()>
 
 pub(super) fn installed(inventory: &Path, version: Option<&str>) -> bool {
     release(version).is_some_and(|r| {
-        root(inventory, false).is_ok_and(|p| p.join(r.key()).join("electron.exe").is_file())
+        root(inventory, false).is_ok_and(|p| {
+            is_retired(&p, r).is_ok_and(|retired| !retired)
+                && p.join(r.key()).join("electron.exe").is_file()
+        })
     })
 }
 
@@ -538,6 +646,20 @@ pub(super) fn download_and_install(
     if acquire(inventory, Some(release.version), Some(stop)).is_ok() {
         progress.store(release.archive_bytes, Ordering::Relaxed);
         return Ok(release.expanded_bytes);
+    }
+    check_running(stop)?;
+    // A user can reinstall an intact, previously retired version without
+    // transferring the same archive again. Full tree verification is required
+    // before clearing the retirement boundary.
+    if is_retired(&root, release)? {
+        let _lease = lock(&root, release, true)?;
+        let slot = root.join(release.key());
+        if verify_tree(&slot, release, Some(stop)).is_ok() {
+            check_running(stop)?;
+            clear_retired(&root, release)?;
+            progress.store(release.archive_bytes, Ordering::Relaxed);
+            return Ok(release.expanded_bytes);
+        }
     }
     check_running(stop)?;
     let stage = tempfile::Builder::new().prefix(&prefix).rand_bytes(12).tempdir_in(&root)?;
@@ -591,6 +713,8 @@ pub(super) fn install(
     recover_locked(&root, release).context("recover prior official runtime staging")?;
     let replacing = slot.try_exists()?;
     if replacing && verify_tree(&slot, release, Some(stop)).is_ok() {
+        check_running(stop)?;
+        clear_retired(&root, release)?;
         return Ok(release.expanded_bytes);
     }
     check_running(stop)?;
@@ -608,25 +732,15 @@ pub(super) fn install(
             .context("verify staged official Web runtime")?,
     );
     check_running(stop)?;
-    // Repair only the known managed slot, after a complete independently
-    // validated replacement is ready and no instance owns its lease.
-    let retired = stage.path().join("retired");
+    // The replacement is independently verified. If the old slot is corrupt,
+    // retire it before reclamation so partial deletion cannot publish it.
     if replacing {
-        let metadata = fs::symlink_metadata(&slot)?;
-        ensure!(
-            metadata.is_dir()
-                && metadata.file_attributes() & REPARSE_POINT == 0
-                && slot.canonicalize()?.parent() == Some(root.as_path()),
-            "invalid existing runtime slot"
-        );
-        fs::rename(&slot, &retired)?;
+        mark_retired(&root, release)?;
+        reclaim_with_retry(&root, release, stop)?;
     }
-    if let Err(error) = fs::rename(&unpacked, &slot) {
-        if replacing {
-            fs::rename(&retired, &slot).context("restore prior runtime slot")?;
-        }
-        return Err(error).context("publish official Web runtime directory");
-    }
+    check_running(stop)?;
+    fs::rename(&unpacked, &slot).context("publish official Web runtime directory")?;
+    clear_retired(&root, release)?;
     if let Err(error) = stage.close() {
         tracing::warn!(%error,"official Web runtime staging cleanup deferred");
     }
@@ -664,49 +778,47 @@ pub(super) fn remove(
     }
     let _guard = super::storage::guard_source(inventory, source)?;
     check_running(stop)?;
-    if !slot.try_exists()? {
+    if !slot.try_exists()? && !is_retired(&root, release)? {
         return Ok(0);
     }
-    let metadata = fs::symlink_metadata(&slot)?;
-    ensure!(
-        metadata.is_dir()
-            && metadata.file_attributes() & REPARSE_POINT == 0
-            && slot.canonicalize()?.parent() == Some(root.as_path()),
-        "invalid runtime removal path"
-    );
-    // First retire the complete slot atomically. A Windows image mapping
-    // or external reader may delay reclamation; never partially delete an
-    // installed version and leave it visible to the next consumer.
-    recover_locked(&root, release).context("recover prior official runtime staging")?;
-    let prefix = format!(".stage-{}-", release.key());
-    let stage = tempfile::Builder::new().prefix(&prefix).rand_bytes(12).tempdir_in(&root)?;
-    let retired = stage.path().join("retired");
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        check_running(stop)?;
-        match fs::rename(&slot, &retired) {
-            Ok(()) => break,
-            Err(error)
-                if matches!(
-                    error.raw_os_error().map(|code| code as u32),
-                    Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION)
-                        | Some(windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION)
-                ) && Instant::now() < deadline =>
-            {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            Err(error) => return Err(error).context("retire official Web runtime directory"),
-        }
-    }
-    if let Err(error) = stage.close() {
-        tracing::warn!(%error,"retired official Web runtime cleanup deferred");
-    }
-    Ok(release.expanded_bytes)
+    mark_retired(&root, release)?;
+    let removed = reclaim_with_retry(&root, release, stop)?;
+    clear_retired(&root, release)?;
+    Ok(if removed { release.expanded_bytes } else { 0 })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_slot_remains_unavailable_until_locked_files_are_reclaimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let inventory = dir.path().join("inventory");
+        let release = release(None).unwrap();
+        let root = root(&inventory, true).unwrap();
+        let slot = root.join(release.key());
+        fs::create_dir(&slot).unwrap();
+        let image = slot.join("electron.exe");
+        fs::write(&image, b"test").unwrap();
+        assert!(installed(&inventory, Some(release.version)));
+        let lease = lock(&root, release, true).unwrap();
+        let hold = protected_open(&image, false, SHARE_READ).unwrap();
+        mark_retired(&root, release).unwrap();
+        assert!(reclaim_slot(&root, release).is_err());
+        assert!(is_retired(&root, release).unwrap());
+        assert!(!installed(&inventory, Some(release.version)));
+        drop(lease);
+        assert!(acquire(&inventory, Some(release.version), None)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("retired"));
+        drop(hold);
+        recover_staging(&inventory).unwrap();
+        assert!(!slot.exists());
+        assert!(!is_retired(&root, release).unwrap());
+    }
 
     #[test]
     fn recovery_preserves_active_downloads_and_unrelated_entries() {
