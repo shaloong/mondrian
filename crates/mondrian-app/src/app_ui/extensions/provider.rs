@@ -141,6 +141,7 @@ pub(super) enum Blocker {
     Disabled,
     UnsupportedProtocol,
     UnsupportedTarget,
+    #[cfg(windows)]
     UnsupportedRelease,
     IsolationUnavailable,
     ReadyToLaunch,
@@ -157,6 +158,7 @@ impl Blocker {
             Self::Disabled => "extension-off",
             Self::UnsupportedProtocol => "extension-runtime-protocol",
             Self::UnsupportedTarget => "extension-runtime-target",
+            #[cfg(windows)]
             Self::UnsupportedRelease => "extension-runtime-release-unavailable",
             Self::IsolationUnavailable => "extension-runtime-isolation",
             Self::ReadyToLaunch => "extension-runtime-ready-to-launch",
