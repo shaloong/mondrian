@@ -101,9 +101,9 @@ P1、P2 分项交付和验收。勾选表示整项退出条件通过，分项结
   三端各自用同一 Worker 通过 Rust、C、C++ 标量、普通与定时批次、末行拒绝和燃料耗尽对照。
   [SDK 六项回归](../../sdk/extensions/test_build.py)在 Windows Clang 18 和 Ubuntu Clang 21
   通过直接与 LTO 两条路径。macOS arm64 使用 Apple Clang 21、LTO 与 Rust 1.97.1 的 wasm-ld。
-- [ ] **R7 · 可选 Python（E2、E3、E5，依赖 R1、R3）。** 通过公共接口提供解释器、
+- [x] **R7 · 可选 Python（E2、E3、E5，依赖 R1、R3）。** 通过公共接口提供解释器、
   独立依赖环境和编辑器语言服务。复验单文件执行、授权、环境隔离、卸载与恢复。
-  [Python SDK](README.md#可选-python-运行时)已在 Windows x64、Ubuntu x64、macOS arm64 使用 CPython 3.12.16 实际工作台通过两个分别签名的环境。基础包不含扩展依赖；另一包离线装入预先核验的 Packaging 26.4 与 MarkupSafe 3.0.4（含原生模块）。精确时间、批量变换、一次撤销、语法诊断、跨环境导入失败、文件写入/外部读取、联网和子进程拒绝、移除一方后另一方保留通过。基础/扩展 ZIP 约 14–20 MB，展开约 39–58 MB；Windows SDK 对私有副本移除验证过的桌面 DLL 激活元数据，仍保留 LPAC 隔离，拒绝陌生激活依赖。编辑器语言选择、临时执行、源码另存和转包待完成。
+  [Python SDK](README.md#可选-python-运行时)已在 Windows x64、Ubuntu x64、macOS arm64 使用 CPython 3.12.16 实际工作台通过两个分别签名的环境。基础包不含扩展依赖；另一包离线装入预先核验的 Packaging 26.4 与 MarkupSafe 3.0.4（含原生模块）。精确时间、批量变换、一次撤销、语法诊断、跨环境导入失败、文件写入/外部读取、联网和子进程拒绝、移除一方后另一方保留通过。基础/扩展 ZIP 约 14–20 MB，展开约 39–58 MB；Windows SDK 对私有副本移除验证过的桌面 DLL 激活元数据，仍保留 LPAC 隔离，拒绝陌生激活依赖。三端另通过原生语言选择、同语言不同签名环境、Python 单文件保存/换环境后重开、临时复核与取消、预览撤销、生成正式命令再执行及运行时移除后的旧复核拒绝。依赖以开发者预核验的本地 wheel 构建，无产品内任意在线安装或 GUI 接口。三端同源回归全部通过：Windows 应用 222 项、Ubuntu/macOS 各 219 项、CLI 各 16 项、实际脚本六项、原生 Provider/来宾四项、Python 一项、浏览器 Windows 19 项/Ubuntu/macOS 各 18 项，严格 Clippy 通过。
 
 #### P2 · 通用原生执行
 

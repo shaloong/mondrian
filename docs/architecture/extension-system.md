@@ -276,7 +276,7 @@ There is no universal registry that replaces their semantic authorities.
 [API 1](../extensions/README.md) defines local JSON packages, stable IDs,
 revision checks, contributions, permission declarations and dependencies.
 The optional signed envelope binds publisher identity across revisions.
-Archive format, URL schemes and registry protocols remain open.
+General Extension package archives, URL schemes and registry protocols remain open.
 
 Contribution IDs are distinct from package, runtime-instance, authored-instance,
 and native-format identities. Replacement points define compatible interfaces,
@@ -315,8 +315,11 @@ use the same versioned interface. The operations below define responsibilities. 
 declared protocol and target. The read-only `verify-worker` check compares a local
 file with the installed signed target. Explicit import publishes a bounded verified
 copy keyed by digest. Current and retained manifests own its lifetime. The
-inventory writer lock guards imports and reclamation. No source path or approval
-is retained. Launch independently verifies a private image copy. Each instance
+inventory writer lock guards imports, capacity reservation and reclamation. No
+source path or approval is retained. A signed ZIP32 worker bundle declares the
+exact expanded byte/file cost and contains a fixed entry plus read-only runtime
+resources. Copy and expansion happen outside the inventory lock after reservation;
+launch rechecks the exact publication. Each instance
 has a unique directory and owns a file lock through retirement. Startup and
 explicit reclamation skip live locks and unknown files; on Windows they
 also reclaim orphaned AppContainer profiles. The
@@ -341,7 +344,12 @@ A command pins its provider's package, publisher, minimum revision and exact
 publication. The host supplies only its granted numeric fields and exact
 sequence times. A bounded reply goes through the existing authoring broker,
 preview and atomic history transaction. A native guest instead supplies its
-own signed target and requires a separate execute-native approval.
+own signed target and requires a separate execute-native approval. A signed
+batch provider may describe a script language and filename convention. The native
+editor binds one reviewed source, provider publication, query and write scope to
+a temporary run. Saved source retains only the provider requirement and fields;
+promotion compiles a regular runtime command and requires package installation
+review. The Python SDK uses this same path for separately built environments.
 The shipped Web engines issue the same MXP1 service greeting only after
 their browser policy is installed. The reserved `mondrian.web-ui` identity
 uses the same window review, publication authority, bounded frames and
