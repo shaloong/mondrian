@@ -59,15 +59,27 @@ fn read_frame(input: &mut impl Read) -> Result<Job, Box<dyn std::error::Error>> 
     let (layout, rows) = Layout::parse(header[4..].try_into()?).ok_or("invalid shape")?;
     let mut values = vec![0u8; layout.count(rows).ok_or("invalid frame")? * 4];
     input.read_exact(&mut values)?;
-    if !values
-        .chunks_exact(4)
-        .all(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()).is_finite())
-    {
-        return Err("invalid input".into());
-    }
     Ok(match layout {
-        Layout::Scalar { width } => Job::Scalar(Some((width, values))),
+        Layout::Scalar { width } => {
+            if !values
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|&bytes| f32::from_le_bytes(bytes).is_finite())
+            {
+                return Err("invalid scalar input".into());
+            }
+            Job::Scalar(Some((width, values)))
+        }
         Layout::BatchV1 { reads, writes } => {
+            // Validate the bytes received at the worker boundary as well as the
+            // typed host request. No undeclared lane, including -0, reaches a guest.
+            const VISUAL_BYTES: usize = batch::WIDTH * 4;
+            for row in values.as_chunks::<VISUAL_BYTES>().0 {
+                let lanes = row.as_chunks::<4>().0;
+                let values = core::array::from_fn(|i| f32::from_le_bytes(lanes[i]));
+                batch::Clip::checked(values, reads & batch::ALL).ok_or("invalid visual row")?;
+            }
             let mask = layout.time_mask();
             if mask != 0 {
                 let start = values.len();
@@ -198,5 +210,27 @@ fn main() -> std::process::ExitCode {
         std::process::ExitCode::SUCCESS
     } else {
         std::process::ExitCode::from(mondrian_extension_runtime::EXIT_REJECTED)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_rejects_hidden_visual_data_before_running_any_guest() {
+        let read = |hidden: f32, declared: f32| {
+            let mut frame = MAGIC.to_vec();
+            frame.extend([1, 1, batch::SCALE, batch::OPACITY]);
+            for value in [hidden, 0., declared, 1., 0., 0., 0., 0.] {
+                frame.extend(value.to_le_bytes());
+            }
+            read_frame(&mut frame.as_slice())
+        };
+        assert!(read(0., 1.).is_ok());
+        for hidden in [-0., 1., f32::NAN] {
+            assert!(read(hidden, 1.).is_err());
+        }
+        assert!(read(0., f32::INFINITY).is_err());
     }
 }
