@@ -116,7 +116,7 @@ For module admission and execution the [launcher](../../crates/mondrian-extensio
 restricts inheritance to the protocol pipes and null stderr. It clears the environment
 and fails closed if the platform cannot restrict inheritance. This bounds incoming
 handles. It does not govern other processes spawned concurrently by the editor. The host owns
-termination and reaping. For trusted Web and Wasm workers, Windows assigns a
+termination and reaping. For trusted Web and interpreter workers, Windows assigns a
 kill-on-close job at creation. Unix isolates the process group and stops remaining
 members before reaping the leader so its ID cannot be recycled during cleanup.
 This does not contain arbitrary native code or cover helpers that leave the group.
@@ -129,7 +129,7 @@ parent lifetime.
 The packaged version query is a separate trusted launch
 that takes no module or project input.
 The worker must also install its [platform limits](../../crates/mondrian-extension-runtime/src/confinement.rs)
-before signalling readiness with `MXW4` for both admission and execution.
+before signalling readiness with `MXW5` for both admission and execution.
 The host withholds all input until it receives that marker. The six-second
 startup budget includes process creation, though the OS spawn call itself
 cannot be interrupted. Startup timeout and policy failure leave the package
@@ -138,6 +138,16 @@ execution. A current request's worker rejection, invalid reply, execution
 timeout or abnormal exit retires the package and dependants in
 the active snapshot. This preserves disk grants, invalidates outstanding requests
 and restores the built-in action. Reload or replacement never replays work.
+
+The built-in [JavaScript command](../extensions/README.md#受限-javascript-变换) uses the same
+typed selection reads, edit proposals, permission receipts and host review as Wasm.
+Its native interpreter image is materialized through the signed-provider instance store's
+private lease and launched through the same platform confinement, with additional
+interpreter limits. It receives source and declared fields only. Script diagnostics and
+bounded output do not grant access or edit the project. An ordinary script exception
+returns a diagnostic for the user; abnormal process exit or invalid replies still retire
+the failing installed revision. Exact rational times are decimal strings on the JavaScript
+boundary; all resulting writes return through the existing batch transaction.
 
 Docked and [floating tools](../../crates/mondrian-app/src/app_ui/floating_tools.rs)
 share one window, browser budget and command validation path. The floating tab

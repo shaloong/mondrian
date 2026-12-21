@@ -476,6 +476,33 @@ mondrian --extension install docs/extensions/examples/shot-data.json --allow-edi
 取消会丢弃结果并让出窗口。断开的存储设备可能延迟返回，包读取、镜头导入和保存共享 4 个文件操作名额，
 用尽时请等已有操作返回后重试。
 
+## 受限 JavaScript 变换
+
+[示例](examples/javascript-match.json)使用内置轻量运行时按精确时间找到最早镜头，并统一选中镜头的缩放。
+安装后在「编辑」菜单运行，查看差异及脚本输出，再确认。一次撤销恢复整批修改。
+
+```sh
+mondrian --extension install docs/extensions/examples/javascript-match.json --allow-selection --allow-edit --allow-compute
+```
+
+命令步骤的 `javascript` 对象声明 `api: 1`、`reads`、`fields` 和 UTF-8 `source`。
+`function transform(clips)` 接收按选择顺序排列的对象，只含已声明字段。
+变换字段使用 `position`、`scale`、`anchor`、`rotation_degrees` 和 `opacity`；
+`timeline_start`、`timeline_end`、`duration` 为只读的精确时间（`numerator`、`denominator` 十进制字符串，可用 `BigInt` 比较）。
+返回每段一行且只包含 `fields` 中的完整写入对象，例如：
+
+```js
+function transform(clips) {
+    console.log("Matching", clips.length, "shots");
+    return clips.map(() => ({ scale: clips[0].scale }));
+}
+```
+
+脚本上限 64 KiB，计算堆 16 MiB、栈 256 KiB、解释器执行 1 秒，使用三端独立受限进程。
+支持同步 ECMAScript、`console.log(...)`、`print(string)` 与带源码行号的错误诊断。
+无文件、网络、项目句柄及通用宿主调用；输出文本限 4 KiB。
+当前入口是正式扩展包中的选择变换命令，原生临时脚本编辑与更多创作操作正在实现。
+
 ## 受限 Wasm 变换
 
 仅为可信包授权。开发时将编辑器和 Worker 构建到同一目录。

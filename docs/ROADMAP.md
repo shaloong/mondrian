@@ -21,8 +21,8 @@
 
 **Extensions 当前开发范围**　按[实施计划](extensions/implementation-plan.md#runtime-providers)
 已验[签名提供者登记](extensions/README.md#运行时提供者登记)、独立高危授权与撤销。Worker 核验、图形化制品导入与回收、原生受限启动诊断、窗口绑定与权限复核、受信子进程回收、原生实例崩溃回收、外部 Web 服务实例与撤权、[Wasm ABI v1](extensions/README.md#wasm-模块-abi-v1) 和 Rust/C/C++ 构建已通过 Windows、Ubuntu、macOS 定向验证。
-Windows 原生实例私有存储边界、三端官方与外部 Web Provider 公共协议、官方身份与启停、跨发布实例及操作撤权已验。Windows x64 官方 Web 两版本真实安装、切换、回退、卸载和旧会话退役、三端原生资源限额兼容实验及 QuickJS 三端引擎探针已验。
-继续推进动态 Web 来宾隔离与在线管理、持续资源验收和内置 JavaScript 单文件编辑器及执行链。
+Windows 原生实例私有存储边界、三端官方与外部 Web Provider 公共协议、官方身份与启停、跨发布实例及操作撤权已验。Windows x64 官方 Web 两版本真实安装、切换、回退、卸载和旧会话退役、三端原生资源限额兼容实验及 [JavaScript 选择变换命令](extensions/README.md#受限-javascript-变换)已验。正式脚本包通过同一权限、原生隔离实例、精确时间、预览与一次撤销路径。
+继续推进原生单文件脚本编辑器与临时授权、更广的创作接口、动态 Web 来宾隔离与在线管理及持续资源验收。
 首轮验收包括无浏览器完成批量编辑、一次撤销，以及官方和第三方运行时的权限隔离。宏录制、
 TypeScript、可选 Python 和通用原生执行按 R5、R7、R8 分项跟进。
 
