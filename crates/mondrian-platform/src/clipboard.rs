@@ -27,7 +27,11 @@ pub(super) fn reader() -> Result<ClipboardRead, ClipboardError> {
     Ok(Box::new(move || {
         let _reservation = reservation;
         let mut clipboard = arboard::Clipboard::new().map_err(|_| ClipboardError::Unavailable)?;
-        clipboard.get_text().map(Some).map_err(|_| ClipboardError::ReadFailed)
+        match clipboard.get_text() {
+            Ok(text) => Ok(Some(text)),
+            Err(arboard::Error::ContentNotAvailable) => Ok(None),
+            Err(_) => Err(ClipboardError::ReadFailed),
+        }
     }))
 }
 
@@ -37,9 +41,9 @@ pub(super) fn writer() -> Result<ClipboardWrite, ClipboardError> {
     // desktop thread retains the owner even after a short-lived worker exits.
     #[cfg(target_os = "linux")]
     let owner = {
-        use std::sync::{Arc, OnceLock};
+        use std::sync::{Arc, Mutex};
         thread_local! {
-            static OWNER: Arc<OnceLock<arboard::Clipboard>> = Arc::default();
+            static OWNER: Arc<Mutex<Option<arboard::Clipboard>>> = Arc::default();
         }
         OWNER.with(Arc::clone)
     };
@@ -48,7 +52,13 @@ pub(super) fn writer() -> Result<ClipboardWrite, ClipboardError> {
         let mut clipboard = arboard::Clipboard::new().map_err(|_| ClipboardError::Unavailable)?;
         clipboard.set_text(text).map_err(|_| ClipboardError::WriteFailed)?;
         #[cfg(target_os = "linux")]
-        let _ = owner.set(clipboard);
+        {
+            // Keep the most recent backend alive, including a Wayland to
+            // XWayland fallback after a display/session change.
+            let previous =
+                owner.lock().map_err(|_| ClipboardError::WriteFailed)?.replace(clipboard);
+            drop(previous);
+        }
         Ok(())
     }))
 }

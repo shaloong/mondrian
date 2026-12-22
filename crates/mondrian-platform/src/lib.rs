@@ -304,11 +304,17 @@ mod tests {
         }
         assert!(std::env::var("DISPLAY").unwrap().starts_with(':'));
         assert!(std::env::var_os("XDG_RUNTIME_DIR").is_none());
+        assert_eq!(SystemPlatformService.clipboard_paste(), Ok(None));
         let check = |text: &str| {
             let pasted =
                 Command::new("xclip").args(["-selection", "clipboard", "-o"]).output().unwrap();
             assert!(pasted.status.success(), "{pasted:?}");
             assert_eq!(pasted.stdout, text.as_bytes());
+            let reader = SystemPlatformService.clipboard_reader().unwrap();
+            assert_eq!(
+                std::thread::spawn(reader).join().unwrap().unwrap().as_deref(),
+                Some(text)
+            );
         };
         for text in ["first shot", "第二段", "replacement"] {
             // Start with the worker so a prior synchronous owner cannot
