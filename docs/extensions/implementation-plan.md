@@ -13,8 +13,8 @@
 | --- | --- | --- |
 | [Authoring Session](../../crates/mondrian-editor-state/src/session.rs) | 项目快照、作者代、事务、Undo/Redo | 选择变换已按会话和作者代复核。后续扩展查询对象，保持可变对象和内部闭包在宿主内 |
 | [Product Action](../../crates/mondrian-app/src/app/product_action.rs) | 类型化产品操作与外部消息解码 | 对外版本、参数校验、调用者授权和请求终态；未知消息不能自动获得任意操作权限 |
-| [命令描述符](../../crates/mondrian-app/src/app_ui/commands.rs) | 内置命令的稳定 ID、标题、绑定和 Action 工厂 | 扩展可组合白名单动作并按上下文启停，公开的可执行命令协议待验证 |
-| [面板身份](../../crates/mondrian-editor-state/src/state.rs)与[工作台组装](../../crates/mondrian-app/src/app_ui/panels.rs) | 稳定贡献 ID、原生布局、Web 停靠与独立浮动组、选择值、实际键盘和中文输入、表单与布局恢复 | Windows/macOS 辅助动作对照、运行时分发 |
+| [命令描述符](../../crates/mondrian-app/src/app_ui/commands.rs) | 内置命令的稳定 ID、标题、绑定和 Action 工厂 | 扩展可组合白名单动作并按上下文启停，公开命令协议已实测；后续扩展相同入口的领域能力 |
+| [面板身份](../../crates/mondrian-editor-state/src/state.rs)与[工作台组装](../../crates/mondrian-app/src/app_ui/panels.rs) | 稳定贡献 ID、原生布局、Web 停靠与独立浮动组、选择值、实际键盘和中文输入、表单与布局恢复 | Windows 全局焦点对照及其余分发验收 |
 | [Fluent 本地化](../../crates/mondrian-app/src/app_ui/localization.rs) | 内置与外置语言、不可变 formatter、回退 | 宿主语言包变更需要重启，扩展标题支持重载 |
 | [用户偏好](../../crates/mondrian-app/src/app_ui/preferences_store.rs) | 本机语言、工作区与原生插件选择等状态 | 安装与授权使用独立本机清单，扩展私有数据仍待设计 |
 | [PlatformService](../../crates/mondrian-platform-core/src/desktop.rs) | 平台对话框、剪贴板等内部接口 | 受授权的窄服务适配；不把整个内部服务或 OS handle 暴露给扩展 |
@@ -264,7 +264,7 @@ Authoring Session 与作者版本；批量编辑形成一个事务，不让外�
 `web_range_sustained_drag_preview_and_undo` 三端 2 分钟，1.5× 448×606 像素面板连续拖动，局部更新逐像素与完整位图一致，变化行上传占整帧的 13.3%/12.8%/14.1%，最终通过双片段复核与一次撤销。数据只计纹理写入。
 三端实际 600×270 静态浏览器自检端到端中位数（预热 5 次）为 Windows 797 ms/Ubuntu Xvfb 667 ms/macOS 218 ms；含引擎启动、绘制、点击、退出，不含编辑器合成或播放。Windows 单/双静态面板私有提交中位 120/238 MiB，Ubuntu PSS 221/314 MiB，不跨平台横比。真实资源压力恢复详见 R2。
 
-macOS 构建随程序部署同源 WebKit helper，Windows 便携包附[可选安装脚本](../../scripts/install-windows-web.ps1)，Ubuntu 使用系统组件。三端 CLI `verify-web` 独立验证绘制、输入及动态更新，Windows 可选择两个实际受支持版本。Windows 本地便携测试含缺少引擎、包损坏、在线安装、拒绝重复安装和退出回收；macOS arm64 本地 helper 已构建。三端本地 validation 独立归档解包、自检、三类 Worker 与实际 Web 引擎均通过（App opt0，未运行正式 ThinLTO release）。Windows 便携包约 98.7 MB、Ubuntu 102.4 MB、macOS 82.6 MB。Mac 按仓库配方构建并链接 FFmpeg 8.1.2 精度补丁、libaom 与 VideoToolbox 后重新验收；旧 Homebrew 构建缺少 libaom 编码器，已排除出发布验证。macOS arm64 正式 ThinLTO release 本地归档约 65.2 MB，严格签名检查、解包、三类 Worker、FFmpeg 及真实 WebKit 渲染与输入均通过。Windows、Ubuntu 正式优化归档与余下桌面条件仍待验。
+macOS 构建随程序部署同源 WebKit helper，Windows 便携包附[可选安装脚本](../../scripts/install-windows-web.ps1)，Ubuntu 使用系统组件。三端 CLI `verify-web` 独立验证绘制、输入及动态更新，Windows 可选择两个实际受支持版本。Windows 本地便携测试含缺少引擎、包损坏、在线安装、拒绝重复安装和退出回收；macOS arm64 本地 helper 已构建。三端本地 validation 独立归档解包、自检、三类 Worker 与实际 Web 引擎均通过（App opt0，未运行正式 ThinLTO release）。Windows 便携包约 98.7 MB、Ubuntu 102.4 MB、macOS 82.6 MB。Mac 按仓库配方构建并链接 FFmpeg 8.1.2 精度补丁、libaom 与 VideoToolbox 后重新验收；旧 Homebrew 构建缺少 libaom 编码器，已排除出发布验证。macOS arm64 正式 ThinLTO release 本地归档约 65.2 MB，严格签名检查、解包、三类 Worker、FFmpeg 及真实 WebKit 渲染与输入均通过。Ubuntu x64 正式 ThinLTO release 本地归档约 82.6 MB，递归依赖闭包、对应 FFmpeg 源包、解包、三类 Worker、X11/Xvfb 与真实 Wayland 会话 WebKit 自检均通过。标准 Linux 发布配方未引入 NV codec headers，当前归档无 NVDEC；硬件场景使用同精度补丁与 ABI 的已验 NVDEC 本机 Runtime，按实际后端另记。Windows 正式优化归档与余下桌面条件仍待验。
 
 **退出条件：** 面板可停靠/浮动、缩放、键盘访问和使用输入法；隐藏、关闭、扩展禁用、
 崩溃和重启后的布局恢复行为明确。浏览器网络资源与导航也受策略控制，不只检查 SDK fetch。
