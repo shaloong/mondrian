@@ -136,6 +136,7 @@ fn public_extension_sdk_contract_compiles_from_crate_reexports() {
     let _lut = EffectRenderOp::Lut3D {
         lut: Arc::new(PreparedLut3D::new(lut)),
         intensity: 1.0,
+        options: Default::default(),
     };
 
     let _dsl_signature: fn(&mut EffectGraphDsl<'_>, EffectGraphValue, EffectGraphValue) =

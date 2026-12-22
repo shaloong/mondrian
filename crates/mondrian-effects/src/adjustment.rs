@@ -1171,8 +1171,8 @@ pub(crate) fn apply_render_op(
         | EffectRenderOp::TemporalGrain { .. } => {
             return Err(EffectExecutionError::TemporalFrameProviderRequired);
         }
-        EffectRenderOp::Lut3D { lut, intensity } => {
-            lut.apply_rgba8_in_place(working, *intensity);
+        EffectRenderOp::Lut3D { lut, intensity, options } => {
+            lut.apply_rgba8_in_place_with_options(working, *intensity, *options);
         }
         EffectRenderOp::Custom { key, params, processor, .. } => {
             if let Some(processor) = processor {
@@ -3580,8 +3580,10 @@ fn apply_render_op_f32_region_impl<E>(
         EffectRenderOp::TemporalFrameBlend { .. }
         | EffectRenderOp::TemporalFrameResample { .. }
         | EffectRenderOp::TemporalGrain { .. } => Ok(false),
-        EffectRenderOp::Lut3D { lut, intensity } => {
-            lut.apply_rgba_f32_in_place_controlled(working, *intensity, checkpoint)?;
+        EffectRenderOp::Lut3D { lut, intensity, options } => {
+            lut.apply_rgba_f32_in_place_with_options_controlled(
+                working, *intensity, *options, checkpoint,
+            )?;
             Ok(true)
         }
         EffectRenderOp::ColorProfileConverter { lut, sqrt_input } => {
@@ -6108,6 +6110,7 @@ mod tests {
                 ops: vec![EffectRenderOp::Lut3D {
                     lut: Arc::new(crate::PreparedLut3D::new(lut)),
                     intensity: 1.0,
+                    options: Default::default(),
                 }],
             },
             0,

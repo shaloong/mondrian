@@ -868,8 +868,8 @@ pub use linear_color_key::{
     MatchColours, LINEAR_COLOR_KEY_MAX_PERCENT,
 };
 pub use lut::{
-    Lut3D, LutLibrary, LutLibraryEntry, LutPreparationCache, LutPreparationCacheConfig,
-    LutPreparationCacheDiagnostics,
+    Lut3D, Lut3DOptions, LutInputRange, LutInterpolation, LutLibrary, LutLibraryEntry,
+    LutPreparationCache, LutPreparationCacheConfig, LutPreparationCacheDiagnostics,
 };
 pub use magnify::{
     is_declared_blend_mode, magnify_frame_f32, MagnifyError, MagnifyGrade, MagnifyLink,

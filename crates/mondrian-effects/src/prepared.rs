@@ -512,6 +512,44 @@ pub(crate) fn validate_effect_schema_in_project(
             )
         })
         .collect::<HashMap<_, _>>();
+    if effect.effect_type == crate::EffectType::Lut3D {
+        // CMT-01's three apply controls are additive: old projects omit them
+        // and therefore resolve their defaults in the evaluator without
+        // rewriting the stored node. The original fields remain mandatory,
+        // and every descriptor that is present must still match its binding.
+        for (parameter_id, actual_schema) in &actual {
+            let Some(expected_schema) = expected.get(parameter_id) else {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!("missing parameter schema `{parameter_id}`"),
+                });
+            };
+            if *actual_schema != *expected_schema {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!(
+                        "parameter schema `{parameter_id}` differs from the bound definition"
+                    ),
+                });
+            }
+        }
+        for parameter in ["processing_space", "path", "intensity"] {
+            let parameter_id = effect
+                .effect_type
+                .parameter_id(parameter)
+                .expect("built-in LUT parameter identity");
+            if !actual.contains_key(&parameter_id) {
+                return Err(EffectGraphBuildError::InvalidAuthorState {
+                    effect_key: effect.effect_type.key(),
+                    effect_id: effect.id,
+                    reason: format!("missing parameter schema `{parameter_id}`"),
+                });
+            }
+        }
+        return Ok(());
+    }
     if effect.effect_type == crate::EffectType::Vignette {
         // Vignette is additive: old projects carry only the legacy pair, and a
         // controlled payload may omit members that default from the schema.

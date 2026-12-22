@@ -243,6 +243,8 @@ pub enum EffectGpuPointOp {
         intensity: f32,
         /// Use a square-root coordinate for a cube baked on a quadratic input grid.
         sqrt_input: bool,
+        /// Additive authored interpolation, input-domain, and inversion controls.
+        options: crate::Lut3DOptions,
     },
     /// CRT scanlines: a coordinate-driven band pattern carried whole, so the
     /// shader reads the exact packed controls and never re-derives them.
@@ -981,15 +983,17 @@ pub(crate) fn lower_point_op(
             right: *right,
             bottom: *bottom,
         }),
-        EffectRenderOp::Lut3D { lut, intensity } => Ok(EffectGpuPointOp::Lut3D {
+        EffectRenderOp::Lut3D { lut, intensity, options } => Ok(EffectGpuPointOp::Lut3D {
             lut: Arc::clone(lut),
             intensity: *intensity,
             sqrt_input: false,
+            options: *options,
         }),
         EffectRenderOp::ColorProfileConverter { lut, sqrt_input } => Ok(EffectGpuPointOp::Lut3D {
             lut: Arc::clone(lut),
             intensity: 1.0,
             sqrt_input: *sqrt_input,
+            options: crate::Lut3DOptions::default(),
         }),
         EffectRenderOp::HueSaturation { grade } => {
             Ok(EffectGpuPointOp::HueSaturation { grade: *grade })
@@ -1474,7 +1478,11 @@ mod tests {
             saturation: 0.9,
             working_color_space: mondrian_core::WorkingColorSpace::LinearRec709,
         });
-        builder.append_unary(EffectRenderOp::Lut3D { lut: Arc::clone(&lut), intensity: 0.75 });
+        builder.append_unary(EffectRenderOp::Lut3D {
+            lut: Arc::clone(&lut),
+            intensity: 0.75,
+            options: Default::default(),
+        });
         builder.append_unary(EffectRenderOp::Crop { left: 0.0, top: 0.0, right: 0.1, bottom: 0.0 });
         let compiled = compile_reference_render_graph(builder.finish()).expect("valid graph");
         let plan = lower_effect_graph_to_gpu_plan(&compiled).expect("fused GPU grade chain");
@@ -1482,7 +1490,7 @@ mod tests {
         assert_eq!(plan.operations().len(), 3);
         assert!(matches!(
             &plan.operations()[1],
-            EffectGpuPointOp::Lut3D { lut: lowered, intensity, sqrt_input: false }
+            EffectGpuPointOp::Lut3D { lut: lowered, intensity, sqrt_input: false, .. }
                 if Arc::ptr_eq(lowered, &lut) && *intensity == 0.75
         ));
         assert_eq!(plan.node_ids().len(), 3);

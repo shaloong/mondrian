@@ -1720,6 +1720,8 @@ pub enum EffectRenderOp {
     Lut3D {
         lut: Arc<PreparedLut3D>,
         intensity: f32,
+        /// Additive sampling, inversion, and input-domain semantics.
+        options: crate::Lut3DOptions,
     },
     Custom {
         key: String,
@@ -2297,10 +2299,11 @@ impl std::fmt::Debug for EffectRenderOp {
             Self::Plasma { grade } => {
                 formatter.debug_struct("Plasma").field("grade", grade).finish()
             }
-            Self::Lut3D { lut, intensity } => formatter
+            Self::Lut3D { lut, intensity, options } => formatter
                 .debug_struct("Lut3D")
                 .field("semantic_fingerprint", lut.semantic_fingerprint())
                 .field("intensity", intensity)
+                .field("options", options)
                 .finish(),
             Self::Custom { key, params, cache_key, cache_policy, processor } => formatter
                 .debug_struct("Custom")
@@ -3719,10 +3722,11 @@ impl EffectRenderOp {
                 125u8.hash(state);
                 grade.hash_signature(state);
             }
-            EffectRenderOp::Lut3D { lut, intensity } => {
-                6u8.hash(state);
+            EffectRenderOp::Lut3D { lut, intensity, options } => {
+                "mondrian.effect.render-op.lut-3d.v2".hash(state);
                 lut.semantic_fingerprint().hash(state);
                 intensity.to_bits().hash(state);
+                options.hash_semantics(state);
             }
             EffectRenderOp::Equalize { grade } => {
                 177u8.hash(state);
@@ -5091,6 +5095,54 @@ fn default_properties_for(effect_type: EffectType) -> PropertyBag {
                 Some(0.0),
                 Some(1.0),
                 Some(0.01),
+            );
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "interpolation",
+                "LUT",
+                "插值方式",
+                "tetrahedral",
+                vec![
+                    ParameterEnumOption::new(
+                        "trilinear",
+                        "三线性",
+                        "builtin.lut_3d.interpolation.trilinear",
+                    ),
+                    ParameterEnumOption::new(
+                        "tetrahedral",
+                        "四面体",
+                        "builtin.lut_3d.interpolation.tetrahedral",
+                    ),
+                ],
+            );
+            define_builtin_property(
+                &mut properties,
+                &effect_type,
+                "invert",
+                "LUT",
+                "反转",
+                PropertyValue::Bool(false),
+                None,
+                None,
+                None,
+            );
+            define_builtin_enum_property(
+                &mut properties,
+                &effect_type,
+                "input_range",
+                "LUT",
+                "输入范围",
+                "auto",
+                vec![
+                    ParameterEnumOption::new("auto", "自动", "builtin.lut_3d.input_range.auto"),
+                    ParameterEnumOption::new("full", "全范围", "builtin.lut_3d.input_range.full"),
+                    ParameterEnumOption::new(
+                        "video",
+                        "视频范围",
+                        "builtin.lut_3d.input_range.video",
+                    ),
+                ],
             );
         }
         EffectType::ColorWheel => {
@@ -21550,6 +21602,9 @@ fn builtin_graph_preparer_for(effect_type: &EffectType) -> Option<EffectGraphPre
     let processing_space_id = builtin_parameter_id(effect_type, "processing_space");
     let path_id = builtin_parameter_id(effect_type, "path");
     let intensity_id = builtin_parameter_id(effect_type, "intensity");
+    let interpolation_id = builtin_parameter_id(effect_type, "interpolation");
+    let invert_id = builtin_parameter_id(effect_type, "invert");
+    let input_range_id = builtin_parameter_id(effect_type, "input_range");
     Some(Arc::new(move |effect, _working_color_space, resources| {
         let processing_key = effect
             .evaluate_enum_parameter(&processing_space_id, TimelineTime::ZERO)
@@ -21604,12 +21659,53 @@ fn builtin_graph_preparer_for(effect_type: &EffectType) -> Option<EffectGraphPre
         let fingerprint = *prepared_lut.semantic_fingerprint();
         let evaluator_lut = Arc::clone(&prepared_lut);
         let evaluator_intensity_id = intensity_id.clone();
+        let evaluator_interpolation_id = interpolation_id.clone();
+        let evaluator_invert_id = invert_id.clone();
+        let evaluator_input_range_id = input_range_id.clone();
         let evaluator: EffectGraphBuilder = Arc::new(move |effect, context, graph| {
+            let invalid = |reason: String| EffectGraphBuildError::InvalidAuthorState {
+                effect_key: effect.effect_type.key(),
+                effect_id: effect.id,
+                reason,
+            };
+            let interpolation =
+                match effect.evaluate_parameter(&evaluator_interpolation_id, context.time) {
+                    None => crate::LutInterpolation::Tetrahedral,
+                    Some(PropertyValue::Enum(key)) => crate::LutInterpolation::from_key(&key)
+                        .ok_or_else(|| {
+                            invalid(format!("LUT interpolation {key} is not a declared option"))
+                        })?,
+                    Some(_) => {
+                        return Err(invalid(
+                            "LUT interpolation must be an enumeration".to_owned(),
+                        ));
+                    }
+                };
+            let invert = match effect.evaluate_parameter(&evaluator_invert_id, context.time) {
+                None => false,
+                Some(PropertyValue::Bool(value)) => value,
+                Some(_) => return Err(invalid("LUT invert must be a boolean".to_owned())),
+            };
+            let input_range =
+                match effect.evaluate_parameter(&evaluator_input_range_id, context.time) {
+                    None => crate::LutInputRange::Auto,
+                    Some(PropertyValue::Enum(key)) => crate::LutInputRange::from_key(&key)
+                        .ok_or_else(|| {
+                            invalid(format!("LUT input range {key} is not a declared option"))
+                        })?,
+                    Some(_) => {
+                        return Err(invalid("LUT input range must be an enumeration".to_owned()));
+                    }
+                };
             let intensity =
                 effect.evaluate_f32_parameter(&evaluator_intensity_id, context.time, 1.0);
             if intensity > 1.0e-4 {
                 graph.append_unary_in_domain(
-                    EffectRenderOp::Lut3D { lut: Arc::clone(&evaluator_lut), intensity },
+                    EffectRenderOp::Lut3D {
+                        lut: Arc::clone(&evaluator_lut),
+                        intensity,
+                        options: crate::Lut3DOptions { interpolation, invert, input_range },
+                    },
                     EffectColorDomainContract::preserving(processing_domain),
                 );
             }
@@ -32873,8 +32969,8 @@ mod tests {
     use crate::graph::EffectGraphNodeKind;
     use mondrian_core::{
         automation::{
-            Keyframe, PropertyHost, PropertyMutation, PropertyValue, QualifierSample,
-            QualifierSampleOperation, QualifierSampleSet,
+            Keyframe, PropertyHost, PropertyMutation, PropertyValue, PropertyValueType,
+            QualifierSample, QualifierSampleOperation, QualifierSampleSet,
         },
         TimelineTime, WorkingColorSpace,
     };
@@ -36082,6 +36178,328 @@ mod tests {
                 | EffectGraphNodeKind::DomainEffect { op: EffectRenderOp::Lut3D { .. }, .. }
         )));
 
+        let _ = std::fs::remove_file(path);
+    }
+
+    const CMT01_CUBE: &str = "TITLE CMT01 interpolation golden
+LUT_3D_SIZE 2
+0 0 0
+0 0 0
+0 0 0
+0 0 1
+0 0 0
+0 1 0
+1 0 0
+1 1 1
+";
+
+    fn write_cmt01_cube(label: &str) -> std::path::PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("mondrian-cmt01-{label}-{unique}.cube"));
+        std::fs::write(&path, CMT01_CUBE).expect("write CMT-01 cube");
+        path
+    }
+
+    fn author_cmt01_lut(path: &std::path::Path, intensity: f32) -> EffectNode {
+        let effect_type = EffectType::Lut3D;
+        let mut effect = EffectNode::with_defaults(effect_type.clone());
+        for (parameter, value) in [
+            (
+                "processing_space",
+                PropertyValue::Enum("scene_linear".to_owned()),
+            ),
+            (
+                "path",
+                PropertyValue::Resource(ParameterResourceReference::ExternalFile {
+                    path: path.to_path_buf().into(),
+                }),
+            ),
+            ("intensity", PropertyValue::Float(intensity)),
+        ] {
+            effect
+                .set_static_value_by_parameter(
+                    &effect_type.parameter_id(parameter).expect("LUT parameter id"),
+                    value,
+                )
+                .expect("author LUT parameter");
+        }
+        effect
+    }
+
+    fn authored_lut_op(graph: &EffectRenderGraph) -> Option<&EffectRenderOp> {
+        graph.nodes.iter().find_map(|node| match &node.kind {
+            EffectGraphNodeKind::UnaryEffect { op: op @ EffectRenderOp::Lut3D { .. }, .. }
+            | EffectGraphNodeKind::DomainEffect { op: op @ EffectRenderOp::Lut3D { .. }, .. } => {
+                Some(op)
+            }
+            _ => None,
+        })
+    }
+
+    fn authored_lut_options(graph: &EffectRenderGraph) -> Option<crate::Lut3DOptions> {
+        match authored_lut_op(graph) {
+            Some(EffectRenderOp::Lut3D { options, .. }) => Some(*options),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn lut_apply_controls_expose_exact_schema_defaults_and_choices() {
+        let effect_type = EffectType::Lut3D;
+        let properties = default_properties_for(effect_type.clone());
+        assert_eq!(properties.iter().count(), 6);
+        let property = |parameter: &str| {
+            properties
+                .property(&effect_type.property_path(parameter))
+                .unwrap_or_else(|| panic!("LUT parameter {parameter} should be defined"))
+        };
+        for (parameter, label, default, kind) in [
+            (
+                "interpolation",
+                "插值方式",
+                PropertyValue::Enum("tetrahedral".to_owned()),
+                PropertyValueType::Enum,
+            ),
+            (
+                "invert",
+                "反转",
+                PropertyValue::Bool(false),
+                PropertyValueType::Bool,
+            ),
+            (
+                "input_range",
+                "输入范围",
+                PropertyValue::Enum("auto".to_owned()),
+                PropertyValueType::Enum,
+            ),
+        ] {
+            let property = property(parameter);
+            assert_eq!(property.descriptor.display_name, label);
+            assert_eq!(property.descriptor.schema.value_type, kind);
+            assert_eq!(property.descriptor.schema.default_value, default);
+            assert_eq!(
+                property.descriptor.ui_metadata.group_name.as_deref(),
+                Some("LUT")
+            );
+        }
+        let expected = [
+            (
+                "trilinear",
+                "三线性",
+                "builtin.lut_3d.interpolation.trilinear",
+            ),
+            (
+                "tetrahedral",
+                "四面体",
+                "builtin.lut_3d.interpolation.tetrahedral",
+            ),
+        ];
+        let interpolation = property("interpolation").descriptor.schema.enum_options.clone();
+        assert_eq!(interpolation.len(), expected.len());
+        for (actual, (key, name, message_id)) in interpolation.iter().zip(expected) {
+            assert_eq!(actual.key, key);
+            assert_eq!(actual.display_name, name);
+            assert_eq!(actual.message_id, message_id);
+        }
+        let expected = [
+            ("auto", "自动", "builtin.lut_3d.input_range.auto"),
+            ("full", "全范围", "builtin.lut_3d.input_range.full"),
+            ("video", "视频范围", "builtin.lut_3d.input_range.video"),
+        ];
+        let ranges = property("input_range").descriptor.schema.enum_options.clone();
+        assert_eq!(ranges.len(), expected.len());
+        for (actual, (key, name, message_id)) in ranges.iter().zip(expected) {
+            assert_eq!(actual.key, key);
+            assert_eq!(actual.display_name, name);
+            assert_eq!(actual.message_id, message_id);
+        }
+        assert_eq!(
+            effect_type.parameter_id("invert").expect("invert id").as_str(),
+            "mondrian.effect.builtin.lut_3d.invert"
+        );
+    }
+
+    #[test]
+    fn lut_apply_controls_author_defaults_and_missing_legacy_properties() {
+        let path = write_cmt01_cube("defaults");
+        let effect = author_cmt01_lut(&path, 1.0);
+        let defaults = crate::Lut3DOptions::default();
+        for (parameter, value) in [
+            (
+                "interpolation",
+                PropertyValue::Enum("tetrahedral".to_owned()),
+            ),
+            ("invert", PropertyValue::Bool(false)),
+            ("input_range", PropertyValue::Enum("auto".to_owned())),
+        ] {
+            assert_eq!(
+                effect.evaluate_parameter(
+                    &EffectType::Lut3D.parameter_id(parameter).expect("parameter id"),
+                    tt(0)
+                ),
+                Some(value)
+            );
+        }
+        let graph =
+            build_effect_render_graph(std::slice::from_ref(&effect), tt(0), TEST_WORKING_SPACE)
+                .expect("default LUT graph");
+        assert_eq!(authored_lut_options(&graph), Some(defaults));
+
+        let mut document = serde_json::to_value(&effect).expect("serialize LUT");
+        let bag = document
+            .get_mut("properties")
+            .and_then(|properties| properties.get_mut("properties"))
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("serialized property bag");
+        for parameter in ["interpolation", "invert", "input_range"] {
+            let path = EffectType::Lut3D.property_path(parameter);
+            assert!(
+                bag.remove(&path).is_some(),
+                "the legacy fixture should omit {parameter}"
+            );
+        }
+        let legacy: EffectNode =
+            serde_json::from_value(document.clone()).expect("legacy LUT without apply controls");
+        for parameter in ["interpolation", "invert", "input_range"] {
+            let id = EffectType::Lut3D.parameter_id(parameter).expect("parameter id");
+            assert_eq!(legacy.evaluate_parameter(&id, tt(0)), None);
+        }
+        let legacy_graph = build_effect_render_graph(&[legacy], tt(0), TEST_WORKING_SPACE)
+            .expect("legacy LUT graph");
+        assert_eq!(authored_lut_options(&legacy_graph), Some(defaults));
+        let (
+            Some(EffectRenderOp::Lut3D { lut, .. }),
+            Some(EffectRenderOp::Lut3D { lut: fresh, .. }),
+        ) = (authored_lut_op(&legacy_graph), authored_lut_op(&graph))
+        else {
+            panic!("both graphs must contain the LUT op");
+        };
+        assert_eq!(lut.semantic_fingerprint(), fresh.semantic_fingerprint());
+        let quarter = [0.25; 3];
+        assert_eq!(
+            lut.sample_with_options(quarter, defaults).map(f32::to_bits),
+            quarter.map(f32::to_bits)
+        );
+        let required_bag = document
+            .get_mut("properties")
+            .and_then(|properties| properties.get_mut("properties"))
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("serialized property bag");
+        assert!(required_bag.remove(&EffectType::Lut3D.property_path("intensity")).is_some());
+        let missing_required: EffectNode =
+            serde_json::from_value(document).expect("LUT missing a legacy field");
+        let error = build_effect_render_graph(&[missing_required], tt(0), TEST_WORKING_SPACE)
+            .expect_err("a legacy LUT must still provide its original fields");
+        assert!(
+            matches!(
+                &error,
+                EffectGraphBuildError::InvalidAuthorState { reason, .. }
+                    if reason.contains("missing parameter schema")
+                        && reason.contains("lut_3d.intensity")
+            ),
+            "unexpected legacy-LUT error: {error:?}"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn lut_apply_controls_reject_malformed_serialized_values_inside_the_builder() {
+        let path = write_cmt01_cube("malformed");
+        let base = author_cmt01_lut(&path, 1.0);
+        for (parameter, replacement, expected) in [
+            (
+                "interpolation",
+                serde_json::json!({"Enum": "linear"}),
+                "effect.lut_3d.interpolation",
+            ),
+            (
+                "interpolation",
+                serde_json::json!({"Float": 0.5}),
+                "effect.lut_3d.interpolation",
+            ),
+            (
+                "invert",
+                serde_json::json!({"Float": 1.0}),
+                "effect.lut_3d.invert",
+            ),
+            (
+                "input_range",
+                serde_json::json!({"Enum": "limited"}),
+                "effect.lut_3d.input_range",
+            ),
+            (
+                "input_range",
+                serde_json::json!({"Bool": true}),
+                "effect.lut_3d.input_range",
+            ),
+        ] {
+            let mut document = serde_json::to_value(&base).expect("serialize LUT");
+            overwrite_static_value(
+                &mut document,
+                &EffectType::Lut3D.property_path(parameter),
+                replacement,
+            );
+            let tampered: EffectNode =
+                serde_json::from_value(document).expect("reopen tampered LUT");
+            let error = build_effect_render_graph(&[tampered], tt(0), TEST_WORKING_SPACE)
+                .expect_err("malformed apply controls must fail in the builder");
+            match &error {
+                EffectGraphBuildError::InvalidAuthorState { reason, .. } => {
+                    assert!(reason.contains(expected), "unexpected reason: {reason}");
+                }
+                other => panic!("unexpected builder error: {other:?}"),
+            }
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn lut_apply_controls_enter_the_graph_signature_without_reloading_the_file() {
+        let path = write_cmt01_cube("signature");
+        let mut effect = author_cmt01_lut(&path, 0.75);
+        let interpolation = EffectType::Lut3D
+            .parameter_id("interpolation")
+            .expect("interpolation parameter ID");
+        let muted = build_effect_render_graph(&[effect.clone()], tt(0), TEST_WORKING_SPACE)
+            .expect("default LUT");
+        effect
+            .set_static_value_by_parameter(
+                &interpolation,
+                PropertyValue::Enum("trilinear".to_owned()),
+            )
+            .expect("set trilinear interpolation");
+        let trilinear = build_effect_render_graph(&[effect.clone()], tt(0), TEST_WORKING_SPACE)
+            .expect("trilinear LUT");
+        assert_ne!(muted.signature_hash(), trilinear.signature_hash());
+        let muted_op = authored_lut_op(&muted).expect("default LUT op");
+        let trilinear_op = authored_lut_op(&trilinear).expect("trilinear LUT op");
+        let mut muted_state = std::collections::hash_map::DefaultHasher::new();
+        let mut trilinear_state = std::collections::hash_map::DefaultHasher::new();
+        muted_op.hash_signature(&mut muted_state);
+        trilinear_op.hash_signature(&mut trilinear_state);
+        assert_ne!(
+            std::hash::Hasher::finish(&muted_state),
+            std::hash::Hasher::finish(&trilinear_state)
+        );
+        let (EffectRenderOp::Lut3D { lut: before, .. }, EffectRenderOp::Lut3D { lut: after, .. }) =
+            (muted_op, trilinear_op)
+        else {
+            unreachable!("both operations are LUTs");
+        };
+        assert_eq!(before.semantic_fingerprint(), after.semantic_fingerprint());
+
+        let expected = crate::Lut3DOptions {
+            interpolation: crate::LutInterpolation::Trilinear,
+            ..Default::default()
+        };
+        assert_eq!(authored_lut_options(&trilinear), Some(expected));
+        assert_eq!(
+            before.sample_with_options([0.25; 3], expected).map(f32::to_bits),
+            [0.0625f32; 3].map(f32::to_bits)
+        );
         let _ = std::fs::remove_file(path);
     }
 

@@ -5697,6 +5697,7 @@ mod tests {
                 EffectRenderOp::Lut3D {
                     lut: Arc::new(crate::PreparedLut3D::new(lut)),
                     intensity: 0.5,
+                    options: Default::default(),
                 },
             ],
         })
