@@ -66,7 +66,10 @@ fn run(path: PathBuf, state: Arc<Mutex<State>>, stop: mpsc::Receiver<()>, wake: 
         let now = Instant::now();
         if last.is_none_or(|(old, checked)| old != key || now.duration_since(checked) >= VERIFY) {
             last = Some((key, now));
-            if scan(&path, &state, token) && !wake() {
+            let changed = scan(&path, &state, token);
+            // The read may have blocked in the filesystem across teardown.
+            // Check retirement before sending another event-loop wake.
+            if !matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) || (changed && !wake()) {
                 break;
             }
         }
@@ -185,10 +188,13 @@ impl Monitor {
 impl Drop for Monitor {
     fn drop(&mut self) {
         let _ = self.stop.send(());
-        if let Some(reader) = self.reader.take()
-            && reader.join().is_err()
-        {
-            tracing::error!("extension inventory reader failed");
+        if let Some(reader) = self.reader.take() {
+            // This thread owns no runtime process or mutable app state.
+            // Dropping its handle is safe if an OS read has not returned.
+            // A completed read checks the stop channel before waking.
+            if reader.is_finished() && reader.join().is_err() {
+                tracing::error!("extension inventory reader failed");
+            }
         }
     }
 }
@@ -198,6 +204,31 @@ mod tests {
     use super::*;
     use crate::app_ui::extensions::read_inventory;
     use std::fs;
+
+    #[test]
+    fn monitor_shutdown_does_not_join_a_blocked_filesystem_reader() {
+        let snapshot = Snapshot::compile(Inventory::default()).unwrap();
+        let state = Arc::new(Mutex::new(State::new(&snapshot)));
+        let (stop, retired) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let (finished, done) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            blocked.recv().unwrap();
+            assert!(retired.recv().is_ok());
+            finished.send(()).unwrap();
+        });
+        let monitor = Monitor { state, stop, reader: Some(reader) };
+        let (dropped, closed) = mpsc::channel();
+        let closer = thread::spawn(move || {
+            drop(monitor);
+            dropped.send(()).unwrap();
+        });
+        let result = closed.recv_timeout(Duration::from_secs(2));
+        release.send(()).unwrap();
+        done.recv_timeout(Duration::from_secs(2)).unwrap();
+        closer.join().unwrap();
+        assert!(result.is_ok(), "monitor waited for a blocked reader");
+    }
 
     #[test]
     fn coalesce_replacements_and_reject_a_scan_racing_local_consent() {

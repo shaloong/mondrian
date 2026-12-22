@@ -1,13 +1,14 @@
 //! A reviewed, fixed GET endpoint supplies bounded shot data. An Extension
 //! never receives a general-purpose socket, an ambient credential, or the
 //! ability to repurpose another package's publication.
-use super::{broker, storage};
+use super::{admission::Pool, broker, storage};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
+    thread,
     time::Duration,
 };
 use url::{Host, Url};
@@ -16,6 +17,28 @@ const MAX_URL: usize = 2048;
 const MAX_DESTINATIONS: usize = 32;
 const DEADLINE: Duration = Duration::from_secs(10);
 const RECHECK: Duration = Duration::from_millis(100);
+
+// OS name resolution can block after a request is cancelled. Bound those
+// calls independently of the HTTP operations and never wait for them when
+// the request's deadline expires.
+static RESOLVERS: Pool = Pool::new(4, "extension name resolution busy");
+
+async fn resolve_bounded(
+    pool: &'static Pool,
+    lookup: impl FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
+) -> Result<Vec<SocketAddr>> {
+    let permit = pool.acquire()?;
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    thread::Builder::new().name("extension-resolver".into()).spawn(move || {
+        // A timed-out caller cannot release the slot while getaddrinfo runs.
+        let _permit = permit;
+        let _ = sender.send(lookup());
+    })?;
+    receiver
+        .await
+        .context("name resolver stopped")?
+        .map_err(|_| anyhow::anyhow!("network endpoint resolution failed"))
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -157,11 +180,14 @@ async fn fetch_bytes(endpoint: &Endpoint, check: &impl Fn() -> Result<()>) -> Re
         .pool_max_idle_per_host(0);
     if let Some(Host::Domain(name)) = url.host() {
         let port = url.port_or_known_default().context("missing endpoint port")?;
-        let mut addresses = tokio::net::lookup_host((name, port))
-            .await
-            .map_err(|_| anyhow::anyhow!("network endpoint resolution failed"))?
-            .take(MAX_DESTINATIONS + 1)
-            .collect::<Vec<_>>();
+        let lookup_name = name.to_owned();
+        let mut addresses = resolve_bounded(&RESOLVERS, move || {
+            Ok((lookup_name.as_str(), port)
+                .to_socket_addrs()?
+                .take(MAX_DESTINATIONS + 1)
+                .collect())
+        })
+        .await?;
         ensure!(
             !addresses.is_empty() && addresses.len() <= MAX_DESTINATIONS,
             "invalid network destination set"
@@ -256,8 +282,54 @@ mod tests {
     use std::{
         io::{Read, Write},
         net::TcpListener,
-        thread,
     };
+
+    #[test]
+    fn cancelled_dns_lookup_retains_its_budget_without_stalling_http_shutdown() {
+        static POOL: Pool = Pool::new(1, "resolver busy");
+        let (started_tx, started) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (finished, shutdown) = std::sync::mpsc::channel();
+        let caller = thread::spawn(move || {
+            let runtime =
+                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                let lookup = resolve_bounded(&POOL, move || {
+                    let _ = started_tx.send(());
+                    blocked.recv().unwrap();
+                    Ok(Vec::new())
+                });
+                tokio::pin!(lookup);
+                tokio::select! {
+                    _ = &mut lookup => panic!("blocked lookup completed"),
+                    result = started => result.unwrap(),
+                }
+                assert!(POOL.acquire().is_err());
+            });
+            // No Tokio blocking task is left to join.
+            drop(runtime);
+            finished.send(()).unwrap();
+        });
+        let stopped = shutdown.recv_timeout(Duration::from_secs(2));
+        // The resolver still holds its permit after the caller's shutdown.
+        let busy = POOL.acquire().is_err();
+        release.send(()).unwrap();
+        caller.join().unwrap();
+        assert!(stopped.is_ok(), "DNS blocked runtime shutdown");
+        assert!(busy, "cancelled DNS lookup released its budget early");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(permit) = POOL.acquire() {
+                drop(permit);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "resolver permit leaked"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     #[test]
     fn endpoint_parsing_distinguishes_public_and_local_address_scopes() {

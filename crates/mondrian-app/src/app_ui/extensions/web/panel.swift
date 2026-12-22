@@ -196,9 +196,9 @@ let configuration = WKWebViewConfiguration()
 configuration.websiteDataStore = .nonPersistent()
 // The WebContent networking service can outlive the launching process's
 // Seatbelt context. Use the public WebKit security mode as a separate layer.
-if #available(macOS 13.0, *) {
-    configuration.defaultWebpagePreferences.isLockdownModeEnabled = true
-}
+guard #available(macOS 13.0, *) else { exit(1) }
+configuration.defaultWebpagePreferences.isLockdownModeEnabled = true
+guard configuration.defaultWebpagePreferences.isLockdownModeEnabled else { exit(1) }
 let rules = #"[{"trigger":{"url-filter":".*"},"action":{"type":"block"}}]"#
 let directory = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
 guard let store = WKContentRuleListStore(url: directory) else { exit(1) }
