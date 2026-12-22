@@ -2,7 +2,7 @@
 
 当前 [Alpha API 1](README.md) 支持声明式包、受限 Wasm 和 JavaScript、签名原生计算、原生脚本编辑器及静态、受控动态 Web 面板。
 [Runtime Providers](#runtime-providers) 支持签名登记、多文件制品、受控原生实例、外部 Web UI 和批量计算。
-动态来宾输入（含三端实际中文 IME）、多浮动组、原生隔离、本地独立包和完整常规 Workspace 回归均有三端结果。剩余为系统辅助动作对照、原生硬解播放、正式优化归档及 macOS WebContent 资源边界。
+E0–E6 与 R1–R8 的 Alpha 1 交付范围已验收。Windows x64、Ubuntu x64、macOS arm64 已通过实际扩展、常规 Workspace、正式优化本地归档与桌面双动态面板硬解播放。支持范围、资源策略及尚需扩展的能力保留在各条目，后续发布按目标平台重新验收。
 
 范围与约束以 [Extension 架构](../architecture/extension-system.md) 和
 [ADR 0011](../adr/0011-use-managed-extension-platform.md) 为准。内部签名不构成对外协议。
@@ -14,7 +14,7 @@
 | [Authoring Session](../../crates/mondrian-editor-state/src/session.rs) | 项目快照、作者代、事务、Undo/Redo | 选择变换已按会话和作者代复核。后续扩展查询对象，保持可变对象和内部闭包在宿主内 |
 | [Product Action](../../crates/mondrian-app/src/app/product_action.rs) | 类型化产品操作与外部消息解码 | 对外版本、参数校验、调用者授权和请求终态；未知消息不能自动获得任意操作权限 |
 | [命令描述符](../../crates/mondrian-app/src/app_ui/commands.rs) | 内置命令的稳定 ID、标题、绑定和 Action 工厂 | 扩展可组合白名单动作并按上下文启停，公开命令协议已实测；后续扩展相同入口的领域能力 |
-| [面板身份](../../crates/mondrian-editor-state/src/state.rs)与[工作台组装](../../crates/mondrian-app/src/app_ui/panels.rs) | 稳定贡献 ID、原生布局、Web 停靠与独立浮动组、选择值、实际键盘和中文输入、表单与布局恢复 | Windows 全局焦点对照及其余分发验收 |
+| [面板身份](../../crates/mondrian-editor-state/src/state.rs)与[工作台组装](../../crates/mondrian-app/src/app_ui/panels.rs) | 稳定贡献 ID、原生布局、Web 停靠与独立浮动组、选择值、实际键盘和中文输入、表单与布局恢复 | 外部文件拖放、独立系统窗口和跨显示器布局待扩展 |
 | [Fluent 本地化](../../crates/mondrian-app/src/app_ui/localization.rs) | 内置与外置语言、不可变 formatter、回退 | 宿主语言包变更需要重启，扩展标题支持重载 |
 | [用户偏好](../../crates/mondrian-app/src/app_ui/preferences_store.rs) | 本机语言、工作区与原生插件选择等状态 | 安装与授权使用独立本机清单，扩展私有数据仍待设计 |
 | [PlatformService](../../crates/mondrian-platform-core/src/desktop.rs) | 平台对话框、剪贴板等内部接口 | 受授权的窄服务适配；不把整个内部服务或 OS handle 暴露给扩展 |
@@ -77,7 +77,7 @@ P1、P2 分项交付和验收。勾选表示整项退出条件通过，分项结
   | macOS | 173.63/174.34 / 173.52/173.72 | 202.61/203.46 / 222.90/224.67 | 241.60 |
 
   纯计算未见稳定额外开销。每次独立启动的固定成本在 Windows 最大，普通/隔离 spawn 中位数 46.32/102.86 ms，制品复制准备 2.50/20.28 ms；Ubuntu 0.25/2.50 与 0.06/0.94 ms；macOS 启动由守护接管，spawn 1.16/0.16 ms 不等于真正就绪，准备 0.15/0.67 ms。独立进程往返不是常驻解释器热启动；Windows/macOS 的短计算总往返高于 5% 目标。当前保留按次隔离与一次事务复核。三端实际预览、提交与一次撤销通过。
-- [ ] **R2 · 可选 Web UI（E1、E4、E5，依赖 R1）。**
+- [x] **R2 · 可选 Web UI（E1、E4、E5，依赖 R1）。**
   官方与签名第三方共用 MXP2、工作台帧、生命周期、公钥/版本绑定与撤权。Windows x64 两个实际发行版 45.8.2/44.13.3 的在线、离线安装、更新、回退、卸载、校验、损坏修复和在途退役通过；同一用户共享制品，引用以进程租约回收。ARM64 制品完整性已验，实机执行待验。macOS/Ubuntu 复用系统引擎。
   三端独立宿主执行世界通过页面函数遮蔽、无 CSP 的 HTTP/WebSocket/RTC 与文档替换测试。Windows 两版空 Connection-Allowlist 的真实 TCP/UDP/TURN 对照通过，渲染 token 受限且无 Node；Linux 继承内核 IP/packet/io_uring 限制并使用 WebKit 沙箱；macOS Seatbelt 加 WebKit 安全模式通过网络对照，XPC 系统服务仍由 OS 管理。不得将页面隔离结果外推为整个浏览器进程或任意原生 API 断网证明。
   动态脚本以独立 compute 授权执行，外部 Provider 声明 web_script。三端真实渲染、原生语义控件、宿主帧事件、旧实例与权限拒绝、死循环退役、撤权、重试和直接文件网络反向用例通过。独立签名 C 提供者通过来宾输入协议并拒绝来自来宾输入的命令。
@@ -85,7 +85,7 @@ P1、P2 分项交付和验收。勾选表示整项退出条件通过，分项结
   三端同一大块的 App、CLI、真实原生 Provider、实际浏览器、静态和动态 0/1/2 面板播放及桌面交互结果详见 E4。
   两个包共享一次安装。打开项目或解析依赖不下载引擎。保留现有声明式面板的兼容回归，
   扩展自带的 Web 脚本另验资源访问和网络隔离。验证无浏览器时原生命令、
-  Wasm 和 R3 仍工作，移除运行时只停用依赖它的入口。复跑 E4 的真实交互、播放与发布验收。
+  Wasm 和 R3 仍工作，移除运行时只停用依赖它的入口。E4 三端真实交互、播放与本地优化归档通过。macOS WebContent 采用系统资源策略，固定每面板内存上限及 Windows ARM64 实机验证属于后续平台工作。
 - [x] **R3 · 轻量 JavaScript 与临时扩展（E2、E3、E6）。**
   在原生编辑器中直接运行单文件源码，支持停止、错误定位、输出、预览、保存为本地脚本、
   转为正式扩展和绑定快捷键。无需浏览器、外部 IDE、手写清单或用户编译。
@@ -257,14 +257,22 @@ Authoring Session 与作者版本；批量编辑形成一个事务，不让外�
 [原生停靠面板](../../crates/mondrian-app/src/app_ui/extensions/dock.rs)按挂载身份解析命令。宿主验证当前控件、选择、权限和草稿，再走原生动作与一次事务。Web 面板共用该入口，支持停靠、独立窗口内浮动组、多标签、布局恢复、原位刷新、关闭与重试。三端通过独立组拆分、移动缩放、置前、重启恢复、单一挂载、双浏览器独立输入和旧命令退役回归。三端实测鼠标、Tab/Shift+Tab、Enter/Space、缩放、连续滚动、过期消息、选择重排、在途撤权、崩溃与重载。隐藏、禁用及裁剪的控件退出焦点导航。
 [传输](../../crates/mondrian-app/src/app_ui/extensions/web/transport.rs)校验物理像素、几何和命令索引；同尺寸帧比较脏行，静止位图不重传。真实 601×271 末行末列与 1×/1.5× GPU 像素回读通过。旧布局与迟到回复不能执行操作。三端真实浏览器经独立执行世界、防导航和网络测试，动态来宾需独立计算授权。系统套件资源及授权详见 R1/R2。
 
-[多字段变换](examples/web-transform.json)、[批量标题](examples/web-titles.json)和[混合表单](examples/web-title-style.json)三端通过预览、确认、撤权、一次撤销、原生 IME 组字/提交/取消、本地撤销、拖动刷新保留草稿；宿主输入不进入浏览器。动态[仪表板](examples/web-dashboard.json)验证独立来宾按钮、复选框、单行及多行文本、原生语义、键盘和中文输入。DOM 拒绝或截断输入后即使位图未变化也恢复权威值。宿主帧事件驱动活跃面板，避免 macOS 离屏 timer 节流；无变化时复用纹理。三端统一 AccessKit 平台适配和 Unicode 字素文本范围、选区、动态只读结果。同一生产源码的 Workspace 常规 lib/bin/integration 回归 Windows 10670、Ubuntu 10585、macOS 10583 项全部通过（未含 ignored/examples/doctests）。另三端实际浏览器 Windows 22 项、Ubuntu/macOS 各 21 项及严格 Clippy 通过。Ubuntu 26.04.1 在隔离 Xvfb/X11 会话以真实 AT-SPI 创建项目、打开仪表板、编辑中英文及 Emoji、操作选区与读回结果；使用实际 IBus libpinyin 完成预编辑、提交、Tab、空格与 Enter。单选控件三端真实浏览器验证重复值、禁用项、DOM 重排、原生键鼠及结果更新，公共菜单 73 项、CLI 16 项、实际 Native Provider CLI 1 项/工作台 4 项、严格 Clippy 通过。动态双面板播放三端均交付 48 帧且无迟到或失败。Windows 实际 UIA 节点、文本和 Emoji 选区、Microsoft 拼音预编辑/提交/取消、多行、Tab/Space/Enter、实屏移动缩放停靠与重启布局均实测通过。macOS 独立解包应用在 2× Retina 虚拟显示器通过实际 Apple 拼音同场景、多行、Tab/Space/Enter、移动缩放停靠；VoiceOver 字幕确认真实文本、复选框名称与状态、按钮和焦点边界。macOS 正式优化归档用实际 VoiceOver 的 Caps Lock+Space 分别执行来宾复选框和按钮，语义从 unchecked 变为 checked 并读回独立脚本结果，已恢复系统设置；Windows UIA 观察工具报告的全局焦点与可见焦点差异仍待独立对照。桌面外部素材拖放和跨显示器/独立系统窗口仍待验。
+[多字段变换](examples/web-transform.json)、[批量标题](examples/web-titles.json)和[混合表单](examples/web-title-style.json)三端通过预览、确认、撤权、一次撤销、原生 IME 组字/提交/取消、本地撤销、拖动刷新保留草稿；宿主输入不进入浏览器。动态[仪表板](examples/web-dashboard.json)验证独立来宾按钮、复选框、单行及多行文本、原生语义、键盘和中文输入。DOM 拒绝或截断输入后即使位图未变化也恢复权威值。宿主帧事件驱动活跃面板，避免 macOS 离屏 timer 节流；无变化时复用纹理。三端统一 AccessKit 平台适配和 Unicode 字素文本范围、选区、动态只读结果。同一生产源码的 Workspace 常规 lib/bin/integration 回归 Windows 10670、Ubuntu 10585、macOS 10583 项全部通过（未含 ignored/examples/doctests）。另三端实际浏览器 Windows 22 项、Ubuntu/macOS 各 21 项及严格 Clippy 通过。Ubuntu 26.04.1 在隔离 Xvfb/X11 会话以真实 AT-SPI 创建项目、打开仪表板、编辑中英文及 Emoji、操作选区与读回结果；使用实际 IBus libpinyin 完成预编辑、提交、Tab、空格与 Enter。单选控件三端真实浏览器验证重复值、禁用项、DOM 重排、原生键鼠及结果更新，公共菜单 73 项、CLI 16 项、实际 Native Provider CLI 1 项/工作台 4 项、严格 Clippy 通过。动态双面板播放三端均交付 48 帧且无迟到或失败。Windows 实际 UIA 节点、文本和 Emoji 选区、Microsoft 拼音预编辑/提交/取消、多行、Tab/Space/Enter、实屏移动缩放停靠与重启布局均实测通过。macOS 独立解包应用在 2× Retina 虚拟显示器通过实际 Apple 拼音同场景、多行、Tab/Space/Enter、移动缩放停靠；VoiceOver 字幕确认真实文本、复选框名称与状态、按钮和焦点边界。macOS 正式优化归档用实际 VoiceOver 的 Caps Lock+Space 分别执行来宾复选框和按钮，语义从 unchecked 变为 checked 并读回独立脚本结果，已恢复系统设置；Windows 正式优化归档通过实际 Narrator 独立对照，焦点框从来宾复选框经 Tab 移至 Show note；两次 Insert+Enter 主操作分别改变复选状态及脚本结果，系统设置已恢复。此前 UIA 观察工具仍报告旧焦点，实际系统辅助操作成功。外部素材拖放及跨显示器/独立系统窗口留作后续扩展。
 
 [播放回归](../../crates/mondrian-app/src/app_ui/extensions/web_playback_tests.rs)运行 `web_panel_playback_keeps_the_viewer_live_without_static_reuploads` 和 `web_panel_playback_keeps_dynamic_guest_updates_and_viewer_live`（需浏览器和 GPU）。1280×720 工作台按 0/1/2/2/1/0 面板播放相同 320×180、24 fps 双色剪切，真实播放时钟每轮两秒。三端相同候选均交付 48 帧、无迟到或失败，静态单/双面板首传 483184/954688 字节后零重复上传。动态每段持续变化，局部脏行上传，比整图更省数据。该测量含离屏工作台，未覆盖物理交换链和声卡。
-`web_panel_playback_decodes_media_without_static_reuploads` 与 `web_panel_playback_preserves_drag_until_review` 使用 960×540 H.264 30000/1001 fps 连续素材，0/1/2 静态面板和滑杆交互各播 30 秒，三个区间均有画面变化，静态面板零重传。早期 Windows 有 9–21 次迟交，Ubuntu Xvfb 有目标帧跳过。短标签排版复用后 Ubuntu 同机拖动文字阶段中位 37.04 → 0.10 ms，单轮提交 43.27 → 2.11 ms；不等 GPU 完成。新增 `web_panel_playback_decodes_media_with_dynamic_guests` 以同一素材交替 0/1/2/2/1/0 各播 30 秒，真实动态浏览器持续刷新，CPU Preview 与 GPU UI 合成。三端所有轮次无失败；画面变化数（无面板 / 双面板各两轮）Windows 669、688 / 687、669，Ubuntu 760、763 / 754、752，macOS 均为 899。Windows 无面板迟交 4、9 次、双面板 7、14 次，Ubuntu/macOS 各轮零迟交。工作台单轮提交墙钟 P95（ms，不等 GPU 完成）分别为 Windows 无面板 14.72–15.02 / 两面板 15.47–16.05，Ubuntu 6.14–6.43 / 5.84–6.32，macOS 1.77–1.78 / 2.02–2.03。Windows 与 Ubuntu 的 CPU Preview 有目标帧跳过；双面板未观察到明显的持续画面交付下降。此对照未含硬解、原生交换链与设备音频。另用 macOS 正式优化解包应用、M4 Metal、原生 2× 显示交换链、无代理/预览缓存、720p/29.97 fps 全分辨率 Viewer，以同一 960×540 H.264 素材从 F2 分别无面板、双独立动态面板播放至 F960。累计 961（含初始准备）及新增 960（含 seek）次帧注册，零记录失败/拒绝/降级；采样帧均为 VideoToolbox CVPixelBuffer 原生导入零拷贝，双面板时提交三条外部纹理批次。播放中分别输入和执行两个独立脚本表单，结果一致。Windows、Ubuntu 原生硬解对应场景待验。
+`web_panel_playback_decodes_media_without_static_reuploads` 与 `web_panel_playback_preserves_drag_until_review` 使用 960×540 H.264 30000/1001 fps 连续素材，0/1/2 静态面板和滑杆交互各播 30 秒，三个区间均有画面变化，静态面板零重传。早期 Windows 有 9–21 次迟交，Ubuntu Xvfb 有目标帧跳过。短标签排版复用后 Ubuntu 同机拖动文字阶段中位 37.04 → 0.10 ms，单轮提交 43.27 → 2.11 ms；不等 GPU 完成。新增 `web_panel_playback_decodes_media_with_dynamic_guests` 以同一素材交替 0/1/2/2/1/0 各播 30 秒，真实动态浏览器持续刷新，CPU Preview 与 GPU UI 合成。三端所有轮次无失败；画面变化数（无面板 / 双面板各两轮）Windows 669、688 / 687、669，Ubuntu 760、763 / 754、752，macOS 均为 899。Windows 无面板迟交 4、9 次、双面板 7、14 次，Ubuntu/macOS 各轮零迟交。工作台单轮提交墙钟 P95（ms，不等 GPU 完成）分别为 Windows 无面板 14.72–15.02 / 两面板 15.47–16.05，Ubuntu 6.14–6.43 / 5.84–6.32，macOS 1.77–1.78 / 2.02–2.03。Windows 与 Ubuntu 的 CPU Preview 有目标帧跳过；双面板未观察到明显的持续画面交付下降。此对照未含硬解、原生交换链与设备音频。另用三端正式优化应用的实际桌面交换链，无代理/预览缓存、720p/29.97 fps 项目、Viewer 1/1，播放 960×540 H.264 素材 F2 至 F960。先无面板，再开两个独立动态面板且维持预览区域，播放期间分别输入并执行表单，结果正确。原生 Viewer 帧注册（第一轮含初始准备，第二轮含 seek）为：
+
+| 平台 / GPU | 实际导入路径 | 无面板 / 双面板新增注册 |
+| --- | --- | --- |
+| Windows x64 / RTX 3050 Laptop / DX12 | D3D12VA 同设备零拷贝 | 961 / 960 |
+| Ubuntu x64 / GTX 950 / Vulkan Wayland | CUDA 设备内存，一次 GPU 桥接 | 961 / 959 |
+| macOS arm64 / M4 / Metal | VideoToolbox CVPixelBuffer 零拷贝 | 961 / 960 |
+
+三端零记录失败、拒绝、降级、GPU blocker 及 CPU 上传/读回，双面板实际提交三条外部纹理批次。Ubuntu 实际 Viewer 输出 640×360（桌面尺寸），Windows 1280×720；注册数用于同机比较，不作为跨设备 GPU 耗时或声卡验收。Ubuntu 硬件场景使用同精度补丁及 ABI 的 NVDEC 本机 Runtime。
 `web_range_sustained_drag_preview_and_undo` 三端 2 分钟，1.5× 448×606 像素面板连续拖动，局部更新逐像素与完整位图一致，变化行上传占整帧的 13.3%/12.8%/14.1%，最终通过双片段复核与一次撤销。数据只计纹理写入。
 三端实际 600×270 静态浏览器自检端到端中位数（预热 5 次）为 Windows 797 ms/Ubuntu Xvfb 667 ms/macOS 218 ms；含引擎启动、绘制、点击、退出，不含编辑器合成或播放。Windows 单/双静态面板私有提交中位 120/238 MiB，Ubuntu PSS 221/314 MiB，不跨平台横比。真实资源压力恢复详见 R2。
 
-macOS 构建随程序部署同源 WebKit helper，Windows 便携包附[可选安装脚本](../../scripts/install-windows-web.ps1)，Ubuntu 使用系统组件。三端 CLI `verify-web` 独立验证绘制、输入及动态更新，Windows 可选择两个实际受支持版本。Windows 本地便携测试含缺少引擎、包损坏、在线安装、拒绝重复安装和退出回收；macOS arm64 本地 helper 已构建。三端本地 validation 独立归档解包、自检、三类 Worker 与实际 Web 引擎均通过（App opt0，未运行正式 ThinLTO release）。Windows 便携包约 98.7 MB、Ubuntu 102.4 MB、macOS 82.6 MB。Mac 按仓库配方构建并链接 FFmpeg 8.1.2 精度补丁、libaom 与 VideoToolbox 后重新验收；旧 Homebrew 构建缺少 libaom 编码器，已排除出发布验证。macOS arm64 正式 ThinLTO release 本地归档约 65.2 MB，严格签名检查、解包、三类 Worker、FFmpeg 及真实 WebKit 渲染与输入均通过。Ubuntu x64 正式 ThinLTO release 本地归档约 82.6 MB，递归依赖闭包、对应 FFmpeg 源包、解包、三类 Worker、X11/Xvfb 与真实 Wayland 会话 WebKit 自检均通过。标准 Linux 发布配方未引入 NV codec headers，当前归档无 NVDEC；硬件场景使用同精度补丁与 ABI 的已验 NVDEC 本机 Runtime，按实际后端另记。Windows 正式优化归档与余下桌面条件仍待验。
+macOS 构建随程序部署同源 WebKit helper，Windows 便携包附[可选安装脚本](../../scripts/install-windows-web.ps1)，Ubuntu 使用系统组件。三端 CLI `verify-web` 独立验证绘制、输入及动态更新。Windows 可选择两个实际版本，便携包覆盖缺少引擎、包损坏、在线/离线安装和退出回收。三端正式 ThinLTO release 本地独立归档及解包运行时检查均通过，含三类 Worker、FFmpeg 和实际 Web 引擎；Windows x64 约 78.9 MB、Ubuntu x64 82.6 MB、macOS arm64 65.2 MB。Windows 以隔离 PATH 验证缺少可选引擎时拒绝和独立安装后的自检；Ubuntu 验证递归依赖闭包、对应 FFmpeg 源包、X11/Xvfb 与实际 Wayland；Mac 验证本地严格签名与 FFmpeg 8.1.2 精度补丁、libaom、VideoToolbox。当前为本地 Alpha 归档，公开签名、公证、远端发布流程及 Windows ARM64 实机后续验收。标准 Linux 归档仍需补齐 NV codec headers，再验收其中的 NVDEC。
 
 **退出条件：** 面板可停靠/浮动、缩放、键盘访问和使用输入法；隐藏、关闭、扩展禁用、
 崩溃和重启后的布局恢复行为明确。浏览器网络资源与导航也受策略控制，不只检查 SDK fetch。
