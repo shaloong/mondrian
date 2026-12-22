@@ -2,7 +2,7 @@
 
 当前 [Alpha API 1](README.md) 支持声明式包、受限 Wasm 和 JavaScript、签名原生计算、原生脚本编辑器及静态、受控动态 Web 面板。
 [Runtime Providers](#runtime-providers) 支持签名登记、多文件制品、受控原生实例、外部 Web UI 和批量计算。
-动态来宾常用输入、实际资源压力恢复与原生隔离成本已有三端结果。系统桌面交互、发布和 macOS WebContent 的系统级资源边界仍待收口。
+动态来宾输入（含三端实际中文 IME）、多浮动组、原生隔离与本地包已有跨平台结果。系统辅助动作的少数对照、长期硬解播放、正式发布与 macOS WebContent 资源边界仍待收口。
 
 范围与约束以 [Extension 架构](../architecture/extension-system.md) 和
 [ADR 0011](../adr/0011-use-managed-extension-platform.md) 为准。内部签名不构成对外协议。
@@ -14,7 +14,7 @@
 | [Authoring Session](../../crates/mondrian-editor-state/src/session.rs) | 项目快照、作者代、事务、Undo/Redo | 选择变换已按会话和作者代复核。后续扩展查询对象，保持可变对象和内部闭包在宿主内 |
 | [Product Action](../../crates/mondrian-app/src/app/product_action.rs) | 类型化产品操作与外部消息解码 | 对外版本、参数校验、调用者授权和请求终态；未知消息不能自动获得任意操作权限 |
 | [命令描述符](../../crates/mondrian-app/src/app_ui/commands.rs) | 内置命令的稳定 ID、标题、绑定和 Action 工厂 | 扩展可组合白名单动作并按上下文启停，公开的可执行命令协议待验证 |
-| [面板身份](../../crates/mondrian-editor-state/src/state.rs)与[工作台组装](../../crates/mondrian-app/src/app_ui/panels.rs) | 稳定贡献 ID、原生布局、Web 停靠与窗口内浮动、选择值、键盘、表单与布局恢复 | Windows/macOS 面板实际桌面输入法、读屏、运行时分发 |
+| [面板身份](../../crates/mondrian-editor-state/src/state.rs)与[工作台组装](../../crates/mondrian-app/src/app_ui/panels.rs) | 稳定贡献 ID、原生布局、Web 停靠与独立浮动组、选择值、实际键盘和中文输入、表单与布局恢复 | Windows/macOS 辅助动作对照、运行时分发 |
 | [Fluent 本地化](../../crates/mondrian-app/src/app_ui/localization.rs) | 内置与外置语言、不可变 formatter、回退 | 宿主语言包变更需要重启，扩展标题支持重载 |
 | [用户偏好](../../crates/mondrian-app/src/app_ui/preferences_store.rs) | 本机语言、工作区与原生插件选择等状态 | 安装与授权使用独立本机清单，扩展私有数据仍待设计 |
 | [PlatformService](../../crates/mondrian-platform-core/src/desktop.rs) | 平台对话框、剪贴板等内部接口 | 受授权的窄服务适配；不把整个内部服务或 OS handle 暴露给扩展 |
@@ -82,7 +82,7 @@ P1、P2 分项交付和验收。勾选表示整项退出条件通过，分项结
   三端独立宿主执行世界通过页面函数遮蔽、无 CSP 的 HTTP/WebSocket/RTC 与文档替换测试。Windows 两版空 Connection-Allowlist 的真实 TCP/UDP/TURN 对照通过，渲染 token 受限且无 Node；Linux 继承内核 IP/packet/io_uring 限制并使用 WebKit 沙箱；macOS Seatbelt 加 WebKit 安全模式通过网络对照，XPC 系统服务仍由 OS 管理。不得将页面隔离结果外推为整个浏览器进程或任意原生 API 断网证明。
   动态脚本以独立 compute 授权执行，外部 Provider 声明 web_script。三端真实渲染、原生语义控件、宿主帧事件、旧实例与权限拒绝、死循环退役、撤权、重试和直接文件网络反向用例通过。独立签名 C 提供者通过来宾输入协议并拒绝来自来宾输入的命令。
   Windows 浏览器 Job 限总提交 1 GiB/16 进程，Linux WebKit 每 Web/网络进程 768 MB/1 s 软限额，macOS 响应系统内存压力与 3 s 热请求期限。宿主逐次驱动 16 MiB 分配的真实压力试验，Windows 分配被拒绝（7.59 s），Ubuntu 渲染器退役（5.78 s）；macOS 在有充足系统内存时完成 1120 MiB 有界夹具（10.44 s），随后关闭和重启通过。后者无固定每 WebContent 上限。
-  同候选三端 App Windows 232 项、Ubuntu/macOS 各 228 项，CLI 各 16 项，实际原生四项、浏览器 Windows 21 项/Ubuntu/macOS 各 20 项及严格 Clippy 通过。静态和动态 0/1/2 面板播放、资源以及桌面交互的条件详见 E4。
+  三端同一大块的 App、CLI、真实原生 Provider、实际浏览器、静态和动态 0/1/2 面板播放及桌面交互结果详见 E4。
   两个包共享一次安装。打开项目或解析依赖不下载引擎。保留现有声明式面板的兼容回归，
   扩展自带的 Web 脚本另验资源访问和网络隔离。验证无浏览器时原生命令、
   Wasm 和 R3 仍工作，移除运行时只停用依赖它的入口。复跑 E4 的真实交互、播放与发布验收。
@@ -254,10 +254,10 @@ Authoring Session 与作者版本；批量编辑形成一个事务，不让外�
 
 ### E4：真实 Web 面板与工作台贡献
 
-[原生停靠面板](../../crates/mondrian-app/src/app_ui/extensions/dock.rs)按挂载身份解析命令。宿主验证当前控件、选择、权限和草稿，再走原生动作与一次事务。Web 面板共用该入口，支持停靠、窗口内浮动组、多标签、布局恢复、原位刷新、关闭与重试。三端实测鼠标、Tab/Shift+Tab、Enter/Space、缩放、连续滚动、过期消息、选择重排、在途撤权、崩溃与重载。隐藏、禁用及裁剪的控件退出焦点导航。
+[原生停靠面板](../../crates/mondrian-app/src/app_ui/extensions/dock.rs)按挂载身份解析命令。宿主验证当前控件、选择、权限和草稿，再走原生动作与一次事务。Web 面板共用该入口，支持停靠、独立窗口内浮动组、多标签、布局恢复、原位刷新、关闭与重试。三端通过独立组拆分、移动缩放、置前、重启恢复、单一挂载、双浏览器独立输入和旧命令退役回归。三端实测鼠标、Tab/Shift+Tab、Enter/Space、缩放、连续滚动、过期消息、选择重排、在途撤权、崩溃与重载。隐藏、禁用及裁剪的控件退出焦点导航。
 [传输](../../crates/mondrian-app/src/app_ui/extensions/web/transport.rs)校验物理像素、几何和命令索引；同尺寸帧比较脏行，静止位图不重传。真实 601×271 末行末列与 1×/1.5× GPU 像素回读通过。旧布局与迟到回复不能执行操作。三端真实浏览器经独立执行世界、防导航和网络测试，动态来宾需独立计算授权。系统套件资源及授权详见 R1/R2。
 
-[多字段变换](examples/web-transform.json)、[批量标题](examples/web-titles.json)和[混合表单](examples/web-title-style.json)三端通过预览、确认、撤权、一次撤销、原生 IME 组字/提交/取消、本地撤销、拖动刷新保留草稿；宿主输入不进入浏览器。动态[仪表板](examples/web-dashboard.json)验证独立来宾按钮、复选框、单行及多行文本、原生语义、键盘和中文输入。DOM 拒绝或截断输入后即使位图未变化也恢复权威值。宿主帧事件驱动活跃面板，避免 macOS 离屏 timer 节流；无变化时复用纹理。三端统一 AccessKit 平台适配和 Unicode 字素文本范围、选区、动态只读结果；工作台/App 340 项以上、控件 311 项、输入路由 53 项、浏览器 Windows 21 项/Ubuntu/macOS 各 20 项及严格 Clippy 通过；静态文本映射与原生素材导入另验 7 项均通过。Ubuntu 26.04.1 在隔离 Xvfb/X11 会话以真实 AT-SPI 创建项目、打开仪表板、编辑中英文及 Emoji、操作选区与读回结果；使用实际 IBus libpinyin 完成预编辑、提交、Tab、空格与 Enter。单选控件三端真实浏览器验证重复值、禁用项、DOM 重排、原生键鼠及结果更新，公共菜单 73 项、CLI 16 项、实际 Native Provider CLI 1 项/工作台 4 项、严格 Clippy 通过。动态双面板播放 Linux/macOS 均交付 48 帧且无迟到或失败。Windows 实际启动页 UIA 树已确认，Windows/macOS 面板的系统输入和读屏、桌面拖放、多屏和真正独立系统窗口仍待验收。
+[多字段变换](examples/web-transform.json)、[批量标题](examples/web-titles.json)和[混合表单](examples/web-title-style.json)三端通过预览、确认、撤权、一次撤销、原生 IME 组字/提交/取消、本地撤销、拖动刷新保留草稿；宿主输入不进入浏览器。动态[仪表板](examples/web-dashboard.json)验证独立来宾按钮、复选框、单行及多行文本、原生语义、键盘和中文输入。DOM 拒绝或截断输入后即使位图未变化也恢复权威值。宿主帧事件驱动活跃面板，避免 macOS 离屏 timer 节流；无变化时复用纹理。三端统一 AccessKit 平台适配和 Unicode 字素文本范围、选区、动态只读结果。当前候选 App 完整 lib 回归 Windows 3495、Ubuntu 3475、macOS 3477 项通过，真实浏览器 Windows 22 项、Ubuntu/macOS 各 21 项及严格 Clippy 通过。Ubuntu 26.04.1 在隔离 Xvfb/X11 会话以真实 AT-SPI 创建项目、打开仪表板、编辑中英文及 Emoji、操作选区与读回结果；使用实际 IBus libpinyin 完成预编辑、提交、Tab、空格与 Enter。单选控件三端真实浏览器验证重复值、禁用项、DOM 重排、原生键鼠及结果更新，公共菜单 73 项、CLI 16 项、实际 Native Provider CLI 1 项/工作台 4 项、严格 Clippy 通过。动态双面板播放三端均交付 48 帧且无迟到或失败。Windows 实际 UIA 节点、文本和 Emoji 选区、Microsoft 拼音预编辑/提交/取消、多行、Tab/Space/Enter、实屏移动缩放停靠与重启布局均实测通过。macOS 独立解包应用在 2× Retina 虚拟显示器通过实际 Apple 拼音同场景、多行、Tab/Space/Enter、移动缩放停靠；VoiceOver 字幕确认真实文本、复选框名称与状态、按钮和焦点边界。Windows UIA 观察工具报告的全局焦点与可见焦点差异、macOS VoiceOver 专用执行手势尚需独立对照。桌面外部素材拖放和跨显示器/独立系统窗口仍待验。
 
 [播放回归](../../crates/mondrian-app/src/app_ui/extensions/web_playback_tests.rs)运行 `web_panel_playback_keeps_the_viewer_live_without_static_reuploads` 和 `web_panel_playback_keeps_dynamic_guest_updates_and_viewer_live`（需浏览器和 GPU）。1280×720 工作台按 0/1/2/2/1/0 面板播放相同 320×180、24 fps 双色剪切，真实播放时钟每轮两秒。三端相同候选均交付 48 帧、无迟到或失败，静态单/双面板首传 483184/954688 字节后零重复上传。动态每段持续变化，局部脏行上传，比整图更省数据。该测量含离屏工作台，未覆盖物理交换链和声卡。
 `web_panel_playback_decodes_media_without_static_reuploads` 与 `web_panel_playback_preserves_drag_until_review` 使用 960×540 H.264 30000/1001 fps 连续素材，0/1/2 静态面板和滑杆交互各播 30 秒，三个区间均有画面变化，静态面板零重传。早期 Windows 有 9–21 次迟交，Ubuntu Xvfb 有目标帧跳过。短标签排版复用后 Ubuntu 同机拖动文字阶段中位 37.04 → 0.10 ms，单轮提交 43.27 → 2.11 ms；不等 GPU 完成。实际硬解、原生交换链、同机持续动态交互仍待验。

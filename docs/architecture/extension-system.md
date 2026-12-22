@@ -151,10 +151,12 @@ the failing installed revision. Exact rational times are decimal strings on the 
 boundary; all resulting writes return through the existing batch transaction.
 
 Docked and [floating tools](../../crates/mondrian-app/src/app_ui/floating_tools.rs)
-share one window, browser budget and command validation path. The floating tab
-group persists logical bounds and window IDs independently of the active preset.
-Moving a tab retires its previous mount, including a slot in an inactive custom
-layout. Reconcile both roots before retiring browser sessions. A widget refresh
+share one editor window, browser budget and command validation path. Each floating
+group has a stable local layout identity and independent logical bounds, active tab and
+back-to-front order. The frontmost floating group is served first within the shared
+browser budget. Each contributed panel has one mount across the dock and floating
+groups. Moving a tab retires its previous mount, including a slot in an inactive
+custom layout. Reconcile all mounts before retiring browser sessions. A widget refresh
 must bind controls to the current frame before accepting input.
 
 The [Web dock](../../crates/mondrian-app/src/app_ui/extensions/web) currently supports
