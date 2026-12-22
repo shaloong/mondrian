@@ -2876,20 +2876,23 @@ impl AppUiAppRoot {
     fn new_floating_layout(&self, id: uuid::Uuid, size: [f32; 2]) -> FloatingToolLayout {
         let viewport = self.tool_viewport();
         let offset =
-            self.floating.last().map(FloatingTools::snapshot).map_or([40_f32, 36.], |front| {
-                let space = [
-                    (viewport.width - size[0]).max(0.),
-                    (viewport.height - size[1]).max(0.),
-                ];
-                let mut offset = front.offset;
-                for axis in 0..2 {
-                    offset[axis] += 32.;
-                    if offset[axis] > space[axis] {
-                        offset[axis] = [40_f32, 36.][axis].min(space[axis]);
+            self.floating
+                .last()
+                .map(FloatingTools::snapshot)
+                .map_or([40_f32, 36.], |front| {
+                    let space = [
+                        (viewport.width - size[0]).max(0.),
+                        (viewport.height - size[1]).max(0.),
+                    ];
+                    let mut offset = front.offset;
+                    for axis in 0..2 {
+                        offset[axis] += 32.;
+                        if offset[axis] > space[axis] {
+                            offset[axis] = [40_f32, 36.][axis].min(space[axis]);
+                        }
                     }
-                }
-                offset
-            });
+                    offset
+                });
         FloatingToolLayout {
             group_id: uuid::Uuid::new_v4(),
             tabs: vec![id],
