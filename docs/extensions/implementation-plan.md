@@ -6,6 +6,9 @@ E0–E6 与 R1–R8 的 API 1 交付范围已通过三端现有验收。Windows 
 
 交付标准为商业软件级正确性、稳定性、安全性、性能及可维护性。产品仍处于 Alpha 阶段，已支持能力的验收质量要求保持一致。
 
+本次集成审查修复 DNS 取消与清单监视器退出等待、Linux 原生 Wayland 剪贴板所有权、macOS WebKit 安全模式确认及撤回版本依赖。三端 Workspace 常规回归 Windows 10672、Ubuntu 10575、macOS 10573 项通过；Ubuntu 先前十项标题失败由独立 CJK 字体环境缺失引起，原测试二进制在配置准确字体后重跑全部 42 个标题相关常规用例通过。独立 Wayland compositor 和 Xvfb 下验证空剪贴板、线程间连续替换、Unicode 值与跨进程读取。最终字体库锁文件调整只影响 Linux，Windows/macOS 目标依赖图逐项一致。
+三端严格 Clippy、实际 Native Provider CLI 各 1 项及工作台各 4 项、真实 Web 面板 Windows 22 项和 Ubuntu/macOS 各 21 项、内置脚本、资源压力及 0/1/2 动态面板回归通过。Ubuntu 真实 Web 测试使用短路径私有 XDG_RUNTIME_DIR 和隔离 Xvfb。公开分发资格与硬件矩阵按实际目标继续验收。
+
 范围与约束以 [Extension 架构](../architecture/extension-system.md) 和
 [ADR 0011](../adr/0011-use-managed-extension-platform.md) 为准。内部签名不构成对外协议。
 
@@ -259,10 +262,10 @@ Authoring Session 与作者版本；批量编辑形成一个事务，不让外�
 [原生停靠面板](../../crates/mondrian-app/src/app_ui/extensions/dock.rs)按挂载身份解析命令。宿主验证当前控件、选择、权限和草稿，再走原生动作与一次事务。Web 面板共用该入口，支持停靠、独立窗口内浮动组、多标签、布局恢复、原位刷新、关闭与重试。三端通过独立组拆分、移动缩放、置前、重启恢复、单一挂载、双浏览器独立输入和旧命令退役回归。三端实测鼠标、Tab/Shift+Tab、Enter/Space、缩放、连续滚动、过期消息、选择重排、在途撤权、崩溃与重载。隐藏、禁用及裁剪的控件退出焦点导航。
 [传输](../../crates/mondrian-app/src/app_ui/extensions/web/transport.rs)校验物理像素、几何和命令索引；同尺寸帧比较脏行，静止位图不重传。真实 601×271 末行末列与 1×/1.5× GPU 像素回读通过。旧布局与迟到回复不能执行操作。三端真实浏览器经独立执行世界、防导航和网络测试，动态来宾需独立计算授权。系统套件资源及授权详见 R1/R2。
 
-[多字段变换](examples/web-transform.json)、[批量标题](examples/web-titles.json)和[混合表单](examples/web-title-style.json)三端通过预览、确认、撤权、一次撤销、原生 IME 组字/提交/取消、本地撤销、拖动刷新保留草稿；宿主输入不进入浏览器。动态[仪表板](examples/web-dashboard.json)验证独立来宾按钮、复选框、单行及多行文本、原生语义、键盘和中文输入。DOM 拒绝或截断输入后即使位图未变化也恢复权威值。宿主帧事件驱动活跃面板，避免 macOS 离屏 timer 节流；无变化时复用纹理。三端统一 AccessKit 平台适配和 Unicode 字素文本范围、选区、动态只读结果。同一生产源码的 Workspace 常规 lib/bin/integration 回归 Windows 10670、Ubuntu 10585、macOS 10583 项全部通过（未含 ignored/examples/doctests）。另三端实际浏览器 Windows 22 项、Ubuntu/macOS 各 21 项及严格 Clippy 通过。Ubuntu 26.04.1 在隔离 Xvfb/X11 会话以真实 AT-SPI 创建项目、打开仪表板、编辑中英文及 Emoji、操作选区与读回结果；使用实际 IBus libpinyin 完成预编辑、提交、Tab、空格与 Enter。单选控件三端真实浏览器验证重复值、禁用项、DOM 重排、原生键鼠及结果更新，公共菜单 73 项、CLI 16 项、实际 Native Provider CLI 1 项/工作台 4 项、严格 Clippy 通过。动态双面板播放三端均交付 48 帧且无迟到或失败。Windows 实际 UIA 节点、文本和 Emoji 选区、Microsoft 拼音预编辑/提交/取消、多行、Tab/Space/Enter、实屏移动缩放停靠与重启布局均实测通过。macOS 独立解包应用在 2× Retina 虚拟显示器通过实际 Apple 拼音同场景、多行、Tab/Space/Enter、移动缩放停靠；VoiceOver 字幕确认真实文本、复选框名称与状态、按钮和焦点边界。macOS 正式优化归档用实际 VoiceOver 的 Caps Lock+Space 分别执行来宾复选框和按钮，语义从 unchecked 变为 checked 并读回独立脚本结果，已恢复系统设置；Windows 正式优化归档通过实际 Narrator 独立对照，焦点框从来宾复选框经 Tab 移至 Show note；两次 Insert+Enter 主操作分别改变复选状态及脚本结果，系统设置已恢复。此前 UIA 观察工具仍报告旧焦点，实际系统辅助操作成功。外部素材拖放及跨显示器/独立系统窗口留作后续扩展。
+[多字段变换](examples/web-transform.json)、[批量标题](examples/web-titles.json)和[混合表单](examples/web-title-style.json)三端通过预览、确认、撤权、一次撤销、原生 IME 组字/提交/取消、本地撤销、拖动刷新保留草稿；宿主输入不进入浏览器。动态[仪表板](examples/web-dashboard.json)验证独立来宾按钮、复选框、单行及多行文本、原生语义、键盘和中文输入。DOM 拒绝或截断输入后即使位图未变化也恢复权威值。宿主帧事件驱动活跃面板，避免 macOS 离屏 timer 节流；无变化时复用纹理。三端统一 AccessKit 平台适配和 Unicode 字素文本范围、选区、动态只读结果。三端最新常规 lib/bin/integration 回归（未含 ignored/examples/doctests）与实际运行时验收结果见本文开头。Ubuntu 26.04.1 在隔离 Xvfb/X11 会话以真实 AT-SPI 创建项目、打开仪表板、编辑中英文及 Emoji、操作选区与读回结果；使用实际 IBus libpinyin 完成预编辑、提交、Tab、空格与 Enter。单选控件三端真实浏览器验证重复值、禁用项、DOM 重排、原生键鼠及结果更新，公共菜单 73 项、CLI 16 项、实际 Native Provider CLI 1 项/工作台 4 项、严格 Clippy 通过。动态双面板播放三端均交付 48 帧且无迟到或失败。Windows 实际 UIA 节点、文本和 Emoji 选区、Microsoft 拼音预编辑/提交/取消、多行、Tab/Space/Enter、实屏移动缩放停靠与重启布局均实测通过。macOS 独立解包应用在 2× Retina 虚拟显示器通过实际 Apple 拼音同场景、多行、Tab/Space/Enter、移动缩放停靠；VoiceOver 字幕确认真实文本、复选框名称与状态、按钮和焦点边界。macOS 正式优化归档用实际 VoiceOver 的 Caps Lock+Space 分别执行来宾复选框和按钮，语义从 unchecked 变为 checked 并读回独立脚本结果，已恢复系统设置；Windows 正式优化归档通过实际 Narrator 独立对照，焦点框从来宾复选框经 Tab 移至 Show note；两次 Insert+Enter 主操作分别改变复选状态及脚本结果，系统设置已恢复。此前 UIA 观察工具仍报告旧焦点，实际系统辅助操作成功。外部素材拖放及跨显示器/独立系统窗口留作后续扩展。
 
 [播放回归](../../crates/mondrian-app/src/app_ui/extensions/web_playback_tests.rs)运行 `web_panel_playback_keeps_the_viewer_live_without_static_reuploads` 和 `web_panel_playback_keeps_dynamic_guest_updates_and_viewer_live`（需浏览器和 GPU）。1280×720 工作台按 0/1/2/2/1/0 面板播放相同 320×180、24 fps 双色剪切，真实播放时钟每轮两秒。三端相同候选均交付 48 帧、无迟到或失败，静态单/双面板首传 483184/954688 字节后零重复上传。动态每段持续变化，局部脏行上传，比整图更省数据。该测量含离屏工作台，未覆盖物理交换链和声卡。
-`web_panel_playback_decodes_media_without_static_reuploads` 与 `web_panel_playback_preserves_drag_until_review` 使用 960×540 H.264 30000/1001 fps 连续素材，0/1/2 静态面板和滑杆交互各播 30 秒，三个区间均有画面变化，静态面板零重传。早期 Windows 有 9–21 次迟交，Ubuntu Xvfb 有目标帧跳过。短标签排版复用后 Ubuntu 同机拖动文字阶段中位 37.04 → 0.10 ms，单轮提交 43.27 → 2.11 ms；不等 GPU 完成。新增 `web_panel_playback_decodes_media_with_dynamic_guests` 以同一素材交替 0/1/2/2/1/0 各播 30 秒，真实动态浏览器持续刷新，CPU Preview 与 GPU UI 合成。三端所有轮次无失败；画面变化数（无面板 / 双面板各两轮）Windows 669、688 / 687、669，Ubuntu 760、763 / 754、752，macOS 均为 899。Windows 无面板迟交 4、9 次、双面板 7、14 次，Ubuntu/macOS 各轮零迟交。工作台单轮提交墙钟 P95（ms，不等 GPU 完成）分别为 Windows 无面板 14.72–15.02 / 两面板 15.47–16.05，Ubuntu 6.14–6.43 / 5.84–6.32，macOS 1.77–1.78 / 2.02–2.03。Windows 与 Ubuntu 的 CPU Preview 有目标帧跳过；双面板未观察到明显的持续画面交付下降。此对照未含硬解、原生交换链与设备音频。另用三端正式优化应用的实际桌面交换链，无代理/预览缓存、720p/29.97 fps 项目、Viewer 1/1，播放 960×540 H.264 素材 F2 至 F960。先无面板，再开两个独立动态面板且维持预览区域，播放期间分别输入并执行表单，结果正确。原生 Viewer 帧注册（第一轮含初始准备，第二轮含 seek）为：
+`web_panel_playback_decodes_media_without_static_reuploads` 与 `web_panel_playback_preserves_drag_until_review` 使用 960×540 H.264 30000/1001 fps 连续素材，0/1/2 静态面板和滑杆交互各播 30 秒，三个区间均有画面变化，静态面板零重传。早期 Windows 有 9–21 次迟交，Ubuntu Xvfb 有目标帧跳过。短标签排版复用后 Ubuntu 同机拖动文字阶段中位 37.04 → 0.10 ms，单轮提交 43.27 → 2.11 ms；不等 GPU 完成。`web_panel_playback_decodes_media_with_dynamic_guests` 使用同一 960×540 H.264、30000/1001 fps 合成素材交替 0/1/2/2/1/0 各播 30 秒，三端真实动态浏览器持续刷新，CPU Preview 与 GPU UI 合成，六轮均无处理失败。无面板与双面板画面变化数（各两轮）Windows 671、671 / 668、667，Ubuntu 672、676 / 677、678，macOS 764、766 / 790、776。工作台单轮提交墙钟 P95（ms，不等 GPU 完成）分别为 Windows 14.19–14.91 / 14.57–15.03、Ubuntu 11.52–12.15 / 11.44–11.71、macOS 3.93–3.95 / 4.12–4.14。三端各轮画面变化数均少于 899 个目标帧，Windows 无面板迟交 8、1 次、双面板 6、9 次，Ubuntu 无面板 3、0 次、双面板 0、3 次，macOS 无迟交。该同机对照未观察到明显的持续画面交付下降，未含硬解、原生交换链及设备音频。另用三端正式优化应用的实际桌面交换链，无代理/预览缓存、720p/29.97 fps 项目、Viewer 1/1，播放 960×540 H.264 素材 F2 至 F960。先无面板，再开两个独立动态面板且维持预览区域，播放期间分别输入并执行表单，结果正确。原生 Viewer 帧注册（第一轮含初始准备，第二轮含 seek）为：
 
 | 平台 / GPU | 实际导入路径 | 无面板 / 双面板新增注册 |
 | --- | --- | --- |
@@ -324,7 +327,7 @@ WebKit 页面进程被终止后，GTK 包装进程会退出，即使输入管道
 设计。新增 Clip Content 前必须明确修改 ADR 0007 及其领域契约，不能先塞入任意对象包。
 
 **退出条件：** 每次增加的能力都有实际使用者和领域验收；公共接口的能力足以服务内置
-实现，不靠私有 AppState 通道实现演示。按成熟度逐个稳定 API，Alpha 不提前承诺全面兼容。
+实现，不靠私有 AppState 通道实现演示。公共版本的兼容承诺及验收边界随接口稳定性明确公布。
 
 ## 3. 需要带测量结果回来选择的事项
 

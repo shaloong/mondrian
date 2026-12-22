@@ -20,7 +20,7 @@
 **证据范围**　已有完整样例工程回归、三端工作区回归和具名第三方插件实测。样例工程验证过的功能可以继续迭代。每次准备发布，仍需在同一候选上核验目标设备、安装包和实际用户路径。普通测试通过不能代替忽略的硬件测试、人工体验验收或持续负载测量。
 
 **Extensions API 1 验收**　[实施计划 E0–E6 与 R1–R8](extensions/implementation-plan.md#runtime-providers)覆盖签名运行时登记与实例权限、公共计算/Web 服务、受控脚本与 SDK、工作台贡献、创作事务及更新恢复。支持 Windows x64、Ubuntu x64、macOS arm64。官方和第三方使用同一 Provider 契约；浏览器可选，计算与创作权限各自复核。三端实际隔离成本、死循环/异常恢复、语言包和执行样例及常规 Workspace 回归均通过。原生进程固定启动成本在 Windows 较高，macOS 原生 Worker 采用软内存限额，WebContent 使用系统资源策略。
-三端正式优化本地归档、实际中文输入与辅助技术（Windows Narrator、Ubuntu AT-SPI、macOS VoiceOver）、原生硬解与双独立动态面板播放通过。同机无面板/双面板的实际注册分别为 Windows 961/960、Ubuntu 961/959、macOS 961/960，均无失败。CPU Preview 高负载及更细平台边界按实施计划继续维护。Linux 标准发行包的 NVDEC 配方仍归媒体分发工作，Windows ARM64 与公开分发流程等待对应平台和发布环境。已支持能力统一采用商业软件的工程验收要求，产品阶段不改变质量标准。
+三端正式优化本地归档、实际中文输入与辅助技术（Windows Narrator、Ubuntu AT-SPI、macOS VoiceOver）、原生硬解与双独立动态面板播放通过。同机无面板/双面板的实际注册分别为 Windows 961/960、Ubuntu 961/959、macOS 961/960，均无失败。CPU Preview 高负载及更细平台边界按实施计划继续维护。Linux 标准发行包的 NVDEC 配方仍归媒体分发工作，Windows ARM64 与公开分发流程等待对应平台和发布环境。已支持能力统一采用商业软件的工程验收要求，产品阶段不改变质量标准。集成审查已修复取消和退出阻塞、Wayland 剪贴板所有权、Web 隔离核验及依赖兼容，三端复验结果见[实施计划](extensions/implementation-plan.md)。
 
 ## 现在 · M1 Alpha 体验与正确性
 
@@ -48,7 +48,7 @@
 
 ## 后续 · M3 专业制作与 M4 长期发布
 
-- **M3** 按实际项目需求扩展高级合成、音频制作、[时间线交换](architecture/timeline-interchange.md)、[专业交付](architecture/professional-delivery.md)、广播质检和参考输出。每种格式声明可保留、可转换和必须拒绝的内容。通用 [Extension 平台](architecture/extension-system.md)在本地包与受限 Wasm 基础上继续验收发布者身份、执行隔离、权限代理和分发。
+- **M3** 按实际项目需求扩展高级合成、音频制作、[时间线交换](architecture/timeline-interchange.md)、[专业交付](architecture/professional-delivery.md)、广播质检和参考输出。每种格式声明可保留、可转换和必须拒绝的内容。通用 [Extension 平台](architecture/extension-system.md)以现有签名包、受控执行及权限代理为基础扩大公开创作接口，并完善平台分发资格。
 - **M4** 建立可重复的三端发布、更新与长期工程兼容机制。按系统、芯片、驱动、显示和设备组合公布支持范围。三端开发和回归贯穿所有阶段。
 
 ## 维护方式

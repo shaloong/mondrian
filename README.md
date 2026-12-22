@@ -9,7 +9,7 @@ English · [简体中文](README.zh-CN.md)
 Mondrian is a native non-linear video editor built in Rust, with a multitrack timeline, GPU preview, color processing, and media export.
 
 > [!NOTE]
-> Mondrian is in active development. The core editing, preview, and export pipeline is functional. Expect continued iteration on effect and audio APIs. Local declarative Extensions support commands, tool dialogs and language packs.
+> Mondrian is in active development. The core editing, preview, and export pipeline is functional. Expect continued iteration on effect and audio APIs. [Extension API 1](docs/extensions/README.md) supports commands, localization, supervised scripts and signed runtime providers, native and optional Web panels, and authorized editing transactions.
 
 ## 🏗️ Architecture overview
 
@@ -44,6 +44,7 @@ Shared: mondrian-core (types / errors / events)
 | `mondrian-ai` | Experimental provider contracts and workflow schema | serde_yaml, tokio |
 | `mondrian-effects` | Effect graphs, GPU compute, LUT grading, filters and transitions | mondrian-core |
 | `mondrian-export` | Export encoding, render queues and hardware acceleration | ffmpeg-next |
+| `mondrian-extension-runtime` | Supervised script execution, native isolation and runtime protocol | wasmi, rquickjs |
 | `mondrian-app` | Application entry point, self-hosted UI, state machines and panel layout | winit, wgpu |
 
 ## 🚀 Quick start
@@ -55,7 +56,7 @@ Shared: mondrian-core (types / errors / events)
 - Vulkan / Metal / DirectX 12 drivers
 - Windows 11 / macOS 13+ / Ubuntu 22.04+
 
-Distribution qualification currently targets Windows x86_64. Linux and macOS remain source-build and CI targets until their distribution qualification is established. The AI crate provides experimental contracts and workflow models, without a production provider or editor-mutation adapter.
+Windows x86_64, Linux x86_64 and macOS arm64 have passed local optimized package and Extension validation. Automated public release qualification currently targets Windows x86_64. The other targets still require their release workflow and hardware coverage. The AI crate provides experimental contracts and workflow models, without a production provider or editor-mutation adapter.
 
 ### Build (Windows PowerShell)
 
@@ -150,7 +151,7 @@ See [the roadmap](docs/ROADMAP.md).
 | [Execution resources](docs/architecture/execution-resource-coordination.md) | Media and CPU scheduling |
 | [Asset library](docs/architecture/project-model.md) | Reuse across projects |
 | [Effects](docs/architecture/effect-system.md) | LUTs / filters / transitions |
-| [Extension platform](docs/extensions/README.md) | Declarative packages, examples and runtime plans |
+| [Extension platform](docs/extensions/README.md) | Extension API, runtime providers, examples and acceptance scope |
 | [Effect SDK handbook](docs/extensions/effects/README.md) | Current source-integrated Rust Effect SDK |
 | [Delivery](docs/architecture/professional-delivery.md) | Render queues |
 | [Design system](docs/ui/design-system.md) | UI/UX rules |
