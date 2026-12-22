@@ -706,22 +706,36 @@ fn sample_creative_lut(effect: EffectUniform, rgb: vec3<f32>) -> vec3<f32> {
     let c101 = creative_lut_texel(base_layer, vec3<u32>(upper.x, lower.y, upper.z));
     let c011 = creative_lut_texel(base_layer, vec3<u32>(lower.x, upper.y, upper.z));
     let c111 = creative_lut_texel(base_layer, vec3<u32>(upper.x, upper.y, upper.z));
-    if (r >= g) {
+    var sampled: vec3<f32>;
+    if effect.extra0.x != 0.0 {
+        let along_red_bottom = mix(c000, c100, r);
+        let along_red_top = mix(c010, c110, r);
+        let along_red_back = mix(c001, c101, r);
+        let along_red_back_top = mix(c011, c111, r);
+        sampled = mix(
+            mix(along_red_bottom, along_red_top, g),
+            mix(along_red_back, along_red_back_top, g),
+            b,
+        );
+    } else if (r >= g) {
         if (g >= b) {
-            return c000 + (c100 - c000) * r + (c110 - c100) * g + (c111 - c110) * b;
+            sampled = c000 + (c100 - c000) * r + (c110 - c100) * g + (c111 - c110) * b;
+        } else if (r >= b) {
+            sampled = c000 + (c100 - c000) * r + (c101 - c100) * b + (c111 - c101) * g;
+        } else {
+            sampled = c000 + (c001 - c000) * b + (c101 - c001) * r + (c111 - c101) * g;
         }
-        if (r >= b) {
-            return c000 + (c100 - c000) * r + (c101 - c100) * b + (c111 - c101) * g;
-        }
-        return c000 + (c001 - c000) * b + (c101 - c001) * r + (c111 - c101) * g;
+    } else if (b >= g) {
+        sampled = c000 + (c001 - c000) * b + (c011 - c001) * g + (c111 - c011) * r;
+    } else if (b >= r) {
+        sampled = c000 + (c010 - c000) * g + (c011 - c010) * b + (c111 - c011) * r;
+    } else {
+        sampled = c000 + (c010 - c000) * g + (c110 - c010) * r + (c111 - c110) * b;
     }
-    if (b >= g) {
-        return c000 + (c001 - c000) * b + (c011 - c001) * g + (c111 - c011) * r;
+    if effect.extra0.y != 0.0 {
+        sampled = vec3<f32>(1.0) - sampled;
     }
-    if (b >= r) {
-        return c000 + (c010 - c000) * g + (c011 - c010) * b + (c111 - c011) * r;
-    }
-    return c000 + (c010 - c000) * g + (c110 - c010) * r + (c111 - c110) * b;
+    return sampled;
 }
 
 fn color_curve_texel(effect: EffectUniform, row: u32, sample: u32) -> vec4<f32> {
@@ -3820,7 +3834,7 @@ fn apply_effects(input: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
             pixel = vec4<f32>(vec3<f32>(luma) + (rgb - vec3<f32>(luma)) * saturation, pixel.a);
         } else if (effect.header.x == 2u) {
             let intensity = clamp(effect.params.x, 0.0, 1.0);
-            if (intensity > 0.0001) {
+            if (intensity > 0.0001 && pixel.a > 0.0) {
                 let graded = sample_creative_lut(effect, pixel.rgb);
                 pixel = vec4<f32>(pixel.rgb + (graded - pixel.rgb) * intensity, pixel.a);
             }
@@ -10409,8 +10423,9 @@ fn effect_uniforms_for_ops(
                     extra3,
                 }
             }
-            EffectGpuPointOp::Lut3D { lut, intensity, sqrt_input } => {
+            EffectGpuPointOp::Lut3D { lut, intensity, sqrt_input, options } => {
                 let effective_intensity = intensity.clamp(0.0, 1.0);
+                let (domain_min, domain_max) = lut.effective_input_domain(options.input_range);
                 let location = if effective_intensity <= 1.0e-4 {
                     crate::creative_lut_gpu::GpuCreativeLutLocation { base_layer: 0, edge_size: 2 }
                 } else {
@@ -10429,14 +10444,18 @@ fn effect_uniforms_for_ops(
                         location.edge_size,
                         u32::from(*sqrt_input),
                     ],
-                    params: [
-                        *intensity,
-                        lut.domain_min[0],
-                        lut.domain_min[1],
-                        lut.domain_min[2],
+                    params: [*intensity, domain_min[0], domain_min[1], domain_min[2]],
+                    color: [domain_max[0], domain_max[1], domain_max[2], 0.0],
+                    extra0: [
+                        if options.interpolation == mondrian_effects::LutInterpolation::Trilinear {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                        if options.invert { 1.0 } else { 0.0 },
+                        0.0,
+                        0.0,
                     ],
-                    color: [lut.domain_max[0], lut.domain_max[1], lut.domain_max[2], 0.0],
-                    extra0: [0.0; 4],
                     extra1: [0.0; 4],
                     extra2: [0.0; 4],
                     extra3: [0.0; 4],
@@ -13163,6 +13182,7 @@ mod tests {
                 data: lut_data,
             })),
             intensity: 0.63,
+            options: Default::default(),
         });
         builder.append_unary(EffectRenderOp::Vignette { intensity: 0.45, feather: 0.7 });
         let mut second_lut_data = Vec::new();
@@ -13186,6 +13206,7 @@ mod tests {
                 data: second_lut_data,
             })),
             intensity: 0.27,
+            options: Default::default(),
         });
         builder.append_unary(EffectRenderOp::Grain { amount: 0.1 });
         builder.append_unary(EffectRenderOp::Crop {
@@ -20070,6 +20091,7 @@ mod tests {
                 Lut3D::identity(3).expect("identity LUT"),
             )),
             intensity: 0.8,
+            options: Default::default(),
         });
         let graph = compile_reference_render_graph(builder.finish()).expect("valid graph");
         let plan = lower_effect_graph_to_gpu_plan(&graph).expect("GPU LUT grade plan");
@@ -20154,6 +20176,210 @@ mod tests {
                 assert_eq!(diagnostics.cache_hits, 0);
             } else {
                 assert_eq!(diagnostics.cache_hits, 1);
+            }
+        }
+    }
+
+    /// CMT-01: the authored LUT controls must cross the GPU uniform boundary
+    /// without changing the table upload. The cube is deliberately non-affine
+    /// and declared on a sub-range, so tetrahedral/trilinear, auto/full/video,
+    /// inversion and the source-anchored intensity mix all produce distinct
+    /// answers for the same prepared table.
+    #[tokio::test]
+    async fn gpu_authored_lut_options_match_the_cpu_reference() {
+        use mondrian_effects::{
+            apply_compiled_effect_graph_rgba_f32, compile_reference_render_graph,
+            lower_effect_graph_to_gpu_plan, EffectGraphBuilderState, EffectRenderOp, Lut3D,
+            Lut3DOptions, LutInputRange, LutInterpolation, PreparedLut3D,
+        };
+        use std::sync::Arc;
+
+        let Ok(context) = crate::GpuContext::new().await else {
+            eprintln!("skipping authored LUT GPU parity test: no GPU adapter available");
+            return;
+        };
+        let lut = Arc::new(PreparedLut3D::new(Lut3D {
+            name: "cmt01-gpu-parity".to_owned(),
+            size: 2,
+            domain_min: [0.25; 3],
+            domain_max: [0.75; 3],
+            data: vec![
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 1.0],
+            ],
+        }));
+        let width = 29_u32;
+        let height = 11_u32;
+        let mut data = Vec::with_capacity((width * height) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                // Every seventh column is fully transparent, as in the other
+                // point-effect parity fixtures. The other alphas vary so a
+                // kernel cannot pass by replacing straight coverage with an
+                // opaque or premultiplied answer.
+                let alpha = if x % 7 == 0 {
+                    0.0
+                } else {
+                    0.2 + 0.8 * y as f32 / (height - 1) as f32
+                };
+                let red = (x * 17 + y * 5 + 3) % 23;
+                let green = (x * 7 + y * 11 + 1) % 29;
+                let blue = (x * 13 + y * 19 + 7) % 19;
+                data.push([
+                    0.03 + 0.94 * red as f32 / 22.0,
+                    0.04 + 0.92 * green as f32 / 28.0,
+                    0.02 + 0.94 * blue as f32 / 18.0,
+                    alpha,
+                ]);
+            }
+        }
+        let frame = CpuColorFrame::working(WorkingRgbaF32Frame {
+            sampling: mondrian_core::ImageSampling::UNIT_SQUARE,
+            alpha: mondrian_core::ColorFrameAlpha::StraightCoverage,
+            width,
+            height,
+            color_space: WorkingColorSpace::LinearRec709,
+            data,
+        });
+        let cases: [(&str, Lut3DOptions, f32); 8] = [
+            ("legacy tetrahedral/auto", Lut3DOptions::default(), 0.7),
+            (
+                "trilinear/auto",
+                Lut3DOptions {
+                    interpolation: LutInterpolation::Trilinear,
+                    invert: false,
+                    input_range: LutInputRange::Auto,
+                },
+                0.7,
+            ),
+            (
+                "tetrahedral/full",
+                Lut3DOptions {
+                    interpolation: LutInterpolation::Tetrahedral,
+                    invert: false,
+                    input_range: LutInputRange::Full,
+                },
+                0.7,
+            ),
+            (
+                "trilinear/full/invert/mix",
+                Lut3DOptions {
+                    interpolation: LutInterpolation::Trilinear,
+                    invert: true,
+                    input_range: LutInputRange::Full,
+                },
+                0.35,
+            ),
+            (
+                "tetrahedral/video/invert",
+                Lut3DOptions {
+                    interpolation: LutInterpolation::Tetrahedral,
+                    invert: true,
+                    input_range: LutInputRange::Video,
+                },
+                0.8,
+            ),
+            (
+                "trilinear/video/full-intensity",
+                Lut3DOptions {
+                    interpolation: LutInterpolation::Trilinear,
+                    invert: false,
+                    input_range: LutInputRange::Video,
+                },
+                1.0,
+            ),
+            (
+                "trilinear/auto/invert/quarter",
+                Lut3DOptions {
+                    interpolation: LutInterpolation::Trilinear,
+                    invert: true,
+                    input_range: LutInputRange::Auto,
+                },
+                0.25,
+            ),
+            (
+                "intensity deadband",
+                Lut3DOptions {
+                    interpolation: LutInterpolation::Trilinear,
+                    invert: true,
+                    input_range: LutInputRange::Full,
+                },
+                0.000_05,
+            ),
+        ];
+        for (label, options, intensity) in cases {
+            let mut builder = EffectGraphBuilderState::new();
+            builder.append_unary(EffectRenderOp::Lut3D {
+                lut: Arc::clone(&lut),
+                intensity,
+                options,
+            });
+            let graph = compile_reference_render_graph(builder.finish()).expect("valid graph");
+            let plan = lower_effect_graph_to_gpu_plan(&graph).expect("supported LUT plan");
+            assert_eq!(plan.operations().len(), 1, "{label}: one fused operation");
+            let expected = apply_compiled_effect_graph_rgba_f32(
+                mondrian_effects::EffectFloatFrameView::new(
+                    mondrian_effects::EffectFrameExtent::new(width, height),
+                    mondrian_effects::EffectValueFormat::new(
+                        mondrian_effects::EffectWorkingPrecision::Float32,
+                        mondrian_effects::EffectColorDomain::SceneLinearRgb,
+                        mondrian_core::ColorFrameAlpha::StraightCoverage,
+                    ),
+                    mondrian_core::ImageSampling::UNIT_SQUARE,
+                    &frame.rgba_f32().data,
+                ),
+                &graph,
+                0,
+            )
+            .unwrap_or_else(|error| panic!("{label}: CPU float reference: {error:?}"));
+            // Source-over compositing onto a transparent target discards the
+            // hidden rgb of zero-coverage pixels. That skip itself is checked
+            // directly by the effects unit tests; here only alpha survives.
+            let expected_pixels: Vec<[f32; 4]> = expected
+                .pixels()
+                .iter()
+                .map(|pixel| if pixel[3] <= 0.0 { [0.0; 4] } else { *pixel })
+                .collect();
+            let layer = GpuCompositeLayer {
+                source: GpuCompositeLayerSource::CpuFrame(&frame),
+                opacity: 1.0,
+                blend_policy: mondrian_effects::EffectPassBlendPolicy::Blend(BlendMode::Normal),
+                transform: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                effect_plan: Some(&plan),
+                frame_seed: 0,
+            };
+            let (actual, diagnostics) = readback_test_composite_with_diagnostics(
+                &context,
+                &[layer],
+                width,
+                height,
+                WorkingColorSpace::LinearRec709,
+            );
+            assert_eq!(
+                diagnostics.execution.fused_point_operations, 1,
+                "{label}: LUT must fuse as one point operation"
+            );
+            assert_eq!(
+                expected_pixels.len(),
+                actual.len(),
+                "{label}: readback length"
+            );
+            for (pixel_index, (expected, actual)) in expected_pixels.iter().zip(&actual).enumerate()
+            {
+                for channel in 0..4 {
+                    let difference = (expected[channel] - actual[channel]).abs();
+                    assert!(
+                        difference <= 2.0e-4,
+                        "{label}: pixel {pixel_index} channel {channel}: \
+                         CPU {expected:?}, GPU {actual:?}, difference {difference:e}"
+                    );
+                }
             }
         }
     }

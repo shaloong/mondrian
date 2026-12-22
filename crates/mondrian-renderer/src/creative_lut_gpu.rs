@@ -690,7 +690,8 @@ mod tests {
     use super::*;
     use mondrian_effects::{
         compile_reference_render_graph, lower_effect_graph_to_gpu_plan, EffectGraphBuilderState,
-        EffectRenderOp, HdrGradingAuthoring, HdrGradingZone, Lut3D, PreparedHdrGrading,
+        EffectRenderOp, HdrGradingAuthoring, HdrGradingZone, Lut3D, Lut3DOptions, LutInputRange,
+        LutInterpolation, PreparedHdrGrading,
     };
 
     #[test]
@@ -735,7 +736,11 @@ mod tests {
                 saturation: 1.0,
                 working_color_space: mondrian_core::WorkingColorSpace::LinearRec709,
             });
-            builder.append_unary(EffectRenderOp::Lut3D { lut: Arc::clone(&lut), intensity });
+            builder.append_unary(EffectRenderOp::Lut3D {
+                lut: Arc::clone(&lut),
+                intensity,
+                options: Default::default(),
+            });
             let graph = compile_reference_render_graph(builder.finish()).expect("valid graph");
             lower_effect_graph_to_gpu_plan(&graph).expect("GPU LUT plan")
         };
@@ -766,6 +771,63 @@ mod tests {
         let diagnostics = runtime.diagnostics();
         assert_eq!(diagnostics.cache_misses, 1);
         assert_eq!(diagnostics.cache_hits, 1);
+        assert_eq!(diagnostics.texture_uploads, 1);
+        assert_eq!(diagnostics.resident_entries, 1);
+        assert!(diagnostics.resident_texture_bytes > 0);
+    }
+
+    #[tokio::test]
+    async fn device_residency_shares_one_texture_across_authored_lut_options() {
+        let Ok(context) = crate::GpuContext::new().await else {
+            eprintln!("skipping authored LUT residency test: no GPU adapter available");
+            return;
+        };
+        let lut = Arc::new(PreparedLut3D::new(
+            Lut3D::identity(3).expect("identity LUT"),
+        ));
+        let plan = |options| {
+            let mut builder = EffectGraphBuilderState::new();
+            builder.append_unary(EffectRenderOp::Lut3D {
+                lut: Arc::clone(&lut),
+                intensity: 0.7,
+                options,
+            });
+            let graph = compile_reference_render_graph(builder.finish()).expect("valid graph");
+            lower_effect_graph_to_gpu_plan(&graph).expect("GPU LUT plan")
+        };
+        let tetrahedral_plan = plan(Lut3DOptions::default());
+        let trilinear_plan = plan(Lut3DOptions {
+            interpolation: LutInterpolation::Trilinear,
+            invert: true,
+            input_range: LutInputRange::Full,
+        });
+        let video_plan = plan(Lut3DOptions {
+            interpolation: LutInterpolation::Tetrahedral,
+            invert: false,
+            input_range: LutInputRange::Video,
+        });
+        // Options are part of the compiled operation, so changing them cannot
+        // reuse the uniform encoding. The table is unchanged, so it must still
+        // be uploaded and retained only once.
+        assert_ne!(tetrahedral_plan.operations(), trilinear_plan.operations());
+        assert_ne!(tetrahedral_plan.operations(), video_plan.operations());
+        let runtime = GpuCreativeLutRuntime::new(
+            &context.device,
+            GpuCreativeLutCacheConfig { max_entries: 2, max_texture_bytes: 1024 * 1024 },
+        );
+        let plans = [&tetrahedral_plan, &trilinear_plan, &video_plan];
+        for plan in plans {
+            let binding = runtime
+                .prepare_plan(&context.device, &context.queue, Some(plan))
+                .expect("authored LUT binding");
+            assert_eq!(
+                binding.location(&lut),
+                Some(GpuCreativeLutLocation { base_layer: 0, edge_size: 3 })
+            );
+        }
+        let diagnostics = runtime.diagnostics();
+        assert_eq!(diagnostics.cache_misses, 1);
+        assert_eq!(diagnostics.cache_hits, 2);
         assert_eq!(diagnostics.texture_uploads, 1);
         assert_eq!(diagnostics.resident_entries, 1);
         assert!(diagnostics.resident_texture_bytes > 0);
@@ -836,6 +898,7 @@ mod tests {
             builder.append_unary(EffectRenderOp::Lut3D {
                 lut: Arc::new(PreparedLut3D::new(lut)),
                 intensity: 1.0,
+                options: Default::default(),
             });
             let graph = compile_reference_render_graph(builder.finish()).expect("valid graph");
             lower_effect_graph_to_gpu_plan(&graph).expect("GPU LUT plan")
