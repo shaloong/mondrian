@@ -510,12 +510,21 @@ fn web_panel_playback_keeps_dynamic_guest_updates_and_viewer_live() {
     compare(None, true);
 }
 
+fn footage_path() -> std::path::PathBuf {
+    let source = std::env::var_os("MONDRIAN_PANEL_FOOTAGE").expect("set MONDRIAN_PANEL_FOOTAGE");
+    Path::new(&source).canonicalize().unwrap()
+}
+
 #[test]
 #[ignore = "set MONDRIAN_PANEL_FOOTAGE to moving video over 30 s, requires browser workers and GPU UI"]
 fn web_panel_playback_decodes_media_without_static_reuploads() {
-    let source = std::env::var_os("MONDRIAN_PANEL_FOOTAGE").expect("set MONDRIAN_PANEL_FOOTAGE");
-    let source = Path::new(&source).canonicalize().unwrap();
-    compare(Some(&source), false);
+    compare(Some(&footage_path()), false);
+}
+
+#[test]
+#[ignore = "set MONDRIAN_PANEL_FOOTAGE to moving video over 30 s, requires browser workers and GPU UI"]
+fn web_panel_playback_decodes_media_with_dynamic_guests() {
+    compare(Some(&footage_path()), true);
 }
 
 fn compare(source: Option<&Path>, dynamic: bool) {
@@ -573,8 +582,7 @@ fn compare(source: Option<&Path>, dynamic: bool) {
 #[ignore = "set MONDRIAN_PANEL_FOOTAGE to moving video over 30 s, requires browser workers and GPU UI"]
 fn web_panel_playback_preserves_drag_until_review() {
     let _guard = theme_test_guard();
-    let source = std::env::var_os("MONDRIAN_PANEL_FOOTAGE").expect("set MONDRIAN_PANEL_FOOTAGE");
-    let source = Path::new(&source).canonicalize().unwrap();
+    let source = footage_path();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("inventory");
     let opacity = include_str!("../../../../../docs/extensions/examples/web-opacity.json");
