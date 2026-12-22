@@ -13,14 +13,14 @@
 | 预览与定位 | CPU 与硬件解码路径、按需调度、过期请求取消、音频时钟、帧复用、持久时间线缓存 | 长 GOP、VFR、跨剪点快速拖动和重负载下的到帧时延、实际设备切换及恢复、Linux 标准分发补齐 NV codec headers 后的硬件解码验收 |
 | 画面与调色 | 效果栈、基础标题、蒙版形状与跟踪、调整层、LUT、工作空间与显示变换、示波器 | 操纵柄和检查器的一致性、内置效果预设、跨显示器和 HDR 实屏资格 |
 | 音频 | 音频路由图、自动化、侧链、延迟补偿、混音与响度及真峰值分析 | 多声道实际接线、设备重建、长工程监听和交付结果对照 |
-| [工作台扩展](extensions/README.md) | Alpha API 1：签名包与 Provider、安装升级回退、权限撤销、语言包、菜单/快捷键、原生和可选 Web 面板、Wasm/JS/TS/Python/C/C++/Rust、脚本编辑器、宏录制、受控 I/O 与公共创作事务。三端真实扩展、中文 IME、原生辅助技术、正式优化包、常规 Workspace 及原生硬解双动态面板播放已验 | 扩展更多创作接口、外部拖放、独立系统窗口与多屏、Windows ARM64 实机、公开发布、macOS 系统 WebContent 内存策略。详见[实施计划](extensions/implementation-plan.md) |
+| [工作台扩展](extensions/README.md) | Extension API 1：签名包与 Provider、安装升级回退、权限撤销、语言包、菜单/快捷键、原生和可选 Web 面板、Wasm/JS/TS/Python/C/C++/Rust、脚本编辑器、宏录制、受控 I/O 与公共创作事务。三端真实扩展、中文 IME、原生辅助技术、正式优化包、常规 Workspace 及原生硬解双动态面板播放已验 | 扩展更多创作接口、外部拖放、独立系统窗口与多屏、Windows ARM64 实机、公开发布、macOS 系统 WebContent 内存策略。详见[实施计划](extensions/implementation-plan.md) |
 | 原生插件 | VST3/CLAP 效果器及乐器、事件与状态、原生编辑器。OpenFX 已覆盖选定上下文、时域访问、图像和部分原生 GPU 路径 | 兼容结论限定到插件版本、上下文、端口、像素格式、后端与设备。见[宿主验收范围](dev/plugin-host-sprint.md) |
 | 交付与交换 | 导出队列、离线渲染、原子发布、文件回读及部分专业交付与时间线交换配置 | 预设可发现性、失败定位与重试、跨系统交接、超出支持子集时的损失提示 |
 
 **证据范围**　已有完整样例工程回归、三端工作区回归和具名第三方插件实测。样例工程验证过的功能可以继续迭代。每次准备发布，仍需在同一候选上核验目标设备、安装包和实际用户路径。普通测试通过不能代替忽略的硬件测试、人工体验验收或持续负载测量。
 
-**Extensions Alpha 1 验收已完成**　[实施计划 E0–E6 与 R1–R8](extensions/implementation-plan.md#runtime-providers)覆盖签名运行时登记与实例权限、公共计算/Web 服务、受控脚本与 SDK、工作台贡献、创作事务及更新恢复。支持 Windows x64、Ubuntu x64、macOS arm64。官方和第三方使用同一 Provider 契约；浏览器可选，计算与创作权限各自复核。三端实际隔离成本、死循环/异常恢复、语言包和执行样例及常规 Workspace 回归均通过。原生进程固定启动成本在 Windows 较高，macOS 原生 Worker 采用软内存限额，WebContent 使用系统资源策略。
-三端正式优化本地归档、实际中文输入与辅助技术（Windows Narrator、Ubuntu AT-SPI、macOS VoiceOver）、原生硬解与双独立动态面板播放通过。同机无面板/双面板的实际注册分别为 Windows 961/960、Ubuntu 961/959、macOS 961/960，均无失败。CPU Preview 高负载及更细平台边界按实施计划继续维护。Linux 标准发行包的 NVDEC 配方仍归媒体分发工作，Windows ARM64 与公开分发流程等待对应平台和发布环境。
+**Extensions API 1 验收**　[实施计划 E0–E6 与 R1–R8](extensions/implementation-plan.md#runtime-providers)覆盖签名运行时登记与实例权限、公共计算/Web 服务、受控脚本与 SDK、工作台贡献、创作事务及更新恢复。支持 Windows x64、Ubuntu x64、macOS arm64。官方和第三方使用同一 Provider 契约；浏览器可选，计算与创作权限各自复核。三端实际隔离成本、死循环/异常恢复、语言包和执行样例及常规 Workspace 回归均通过。原生进程固定启动成本在 Windows 较高，macOS 原生 Worker 采用软内存限额，WebContent 使用系统资源策略。
+三端正式优化本地归档、实际中文输入与辅助技术（Windows Narrator、Ubuntu AT-SPI、macOS VoiceOver）、原生硬解与双独立动态面板播放通过。同机无面板/双面板的实际注册分别为 Windows 961/960、Ubuntu 961/959、macOS 961/960，均无失败。CPU Preview 高负载及更细平台边界按实施计划继续维护。Linux 标准发行包的 NVDEC 配方仍归媒体分发工作，Windows ARM64 与公开分发流程等待对应平台和发布环境。已支持能力统一采用商业软件的工程验收要求，产品阶段不改变质量标准。
 
 ## 现在 · M1 Alpha 体验与正确性
 

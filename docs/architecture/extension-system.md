@@ -3,7 +3,7 @@
 ## Status and scope
 
 [ADR 0011](../adr/0011-use-managed-extension-platform.md) describes the target.
-The [Alpha API 1 guide](../extensions/README.md) covers the shipped subset of
+The [Extension API 1 guide](../extensions/README.md) covers the shipped subset of
 that design. Local data packages contribute named commands, menus, modal tools, docked tools,
 language packs and scoped translations. The workbench validates the complete
 inventory before replacing the UI-thread snapshot. Calls reuse host actions.
@@ -50,9 +50,11 @@ Reload, saved changes, adoption of an external update and exit clear all of it.
 The [inventory reader](../../crates/mondrian-app/src/app_ui/extensions/monitor.rs) compares the
 published bytes, validates changes off-thread and queues one replacement. The UI
 activates it only against its original token. Local activation invalidates the
-queue. External revocation takes effect on UI delivery, with no synchronous
-barrier across processes. Unreadable or invalid inventory retires external
-commands. Automatic recovery retains session faults for the same enabled revision.
+queue. External revocation retires the UI projection on delivery. Protected dispatch
+and provider IPC recheck the exact publication independently. A blocked filesystem
+read keeps its isolated monitoring thread until it returns; editor shutdown does
+not await that read. The notification path checks retirement before waking the editor.
+Unreadable or invalid inventory retires external commands. Automatic recovery retains session faults for the same enabled revision.
 Before review, the [admission path](../../crates/mondrian-app/src/app_ui/extensions/admission.rs)
 checks each distinct pair of ABI and Wasm bytes in the candidate package, including
 disabled updates. The CLI uses the same check for preflight, installation, rollback
@@ -101,7 +103,10 @@ as exact, input-only integer pairs in a separate block after the transform rows.
 The broker samples only declared inputs and checks output
 shape, unused lanes and field validity before preparing a review. Commands require
 compute and edit grants plus access to the input source. Selected values and
-user-picked shot metadata are separate grants. A fixed network metadata endpoint has its own grant and declared public or local address scope; the host pins the resolved addresses, applies system TLS trust and bounds data and time. Only declared decoded fields enter the guest. File import can also run without
+user-picked shot metadata are separate grants. A fixed network metadata endpoint has its own grant and declared public or local address scope; the host pins the resolved addresses, applies system TLS trust and bounds data and time. A separate bounded
+resolver pool owns blocking OS name resolution until return, even if HTTP admission
+is cancelled or expires. No blocking DNS task remains for the HTTP runtime to join.
+Only declared decoded fields enter the guest. File import can also run without
 a module. The host reads a bounded JSON file off-thread, rechecks the invocation
 and validates all rows before exposing values to a guest. The window owns a cancellable job
 and reaps the process on teardown. A cancelled file read can outlive its window,
@@ -513,7 +518,10 @@ The `copy` grant authorizes only host-serialized shot settings. It also requires
 selection access and a current ordered clip binding. Clipboard export cannot
 run as part of an edit or accept guest strings. The desktop [adapter](../../crates/mondrian-platform/src/clipboard.rs)
 reserves access before worker dispatch. Concurrent desktop operations fail fast.
-On Linux the desktop thread retains a selection handle after the writer exits.
+On Linux the desktop thread retains the latest selection handle after the writer exits.
+The platform adapter supports Wayland data-control where the compositor provides it,
+with X11/XWayland as the library fallback. Empty text availability is distinct from
+an OS read failure.
 An issued copy publishes an immutable snapshot even after reload or Undo.
 Normal quit waits for the result. A stalled OS call can delay quit.
 
@@ -538,9 +546,9 @@ normal app exit until it returns. OS transfer has no independent time or allocat
 budget. The 16 KiB parser accepts only API 1 data matching the declared fields
 and selection. Clipboard data cannot feed Wasm or appear in diagnostics.
 
-Alpha exposes only the file and clipboard operations above. Additional services
-require separate grants and enforcement for their specific targets, including
-network origins, credentials, devices, screen capture and companion applications.
+Existing host services cover user-selected files, clipboard operations and a fixed
+reviewed network data endpoint. New capabilities require their own target-scoped grants
+and enforcement, including credentials, devices, screen capture and companion applications.
 Private storage would need per-package quotas and isolation from user files.
 
 | Current outcome | Required behavior |
@@ -614,7 +622,7 @@ back into Mondrian still require authenticated, scoped authorization.
   unavailability. Opening a project cannot automatically authorize installation,
   external access, or executable activation beyond current policy.
 - Updates, schema migration, explicit replacement, disable/removal, recovery and
-  rollback require reviewable outcomes. Alpha API changes do not justify silently
+  rollback require reviewable outcomes. API changes must avoid silently
   reinterpreting saved identities or dropping unknown dependency state.
 
 Initial Extensions reuse existing authored types. New third-party generators or
@@ -649,11 +657,11 @@ verified combinations and the remaining release requirements.
 5. **Long-term surfaces:** complete editor/workbench replacement, new authored
    types, inter-Extension contribution protocols and distribution ecosystem.
 
-Alpha APIs may change with explicit host-version compatibility and diagnostics.
-Stability is granted per validated surface later. Marketplace/signing and final
-package names are not prerequisites for local development, but unsafe extraction,
-path traversal, partial installs and ambiguous package ownership must be addressed
-before loading independently distributed packages.
+API compatibility diagnostics are explicit and stability is granted per validated
+surface. Supported capabilities require production-quality isolation, authoring,
+performance, resource handling and failure recovery. Public marketplace distribution
+and release signing have separate qualification gates; package signature verification,
+bounded extraction and reviewed installation are implemented locally.
 
 Qualification must exercise both granted and denied/undecided/revoked/out-of-scope
 paths, identity spoofing, direct I/O bypass, network resource routes/redirects,
@@ -664,8 +672,10 @@ Preview/Export parity. Current native-plugin tests are not proof of this sandbox
 
 ## Remaining implementation decisions
 
-QuickJS is the selected built-in JavaScript engine. Remaining decisions include
-system-managed WebContent resource boundaries, remaining Windows/macOS desktop input and accessibility qualification, multi-window surface ownership, authenticated large-data handles and distribution tooling. Qualify each target with measured costs and
+QuickJS is the selected built-in JavaScript engine. Windows, Linux and macOS desktop
+input and native accessibility have been qualified for the tested panel controls.
+Remaining work includes system-managed WebContent resource guarantees, independent
+system-window ownership, authenticated large-data handles and public distribution tooling. Qualify each target with measured costs and
 failure cases before expanding the public API.
 
 Mechanism references, not framework adoption decisions:

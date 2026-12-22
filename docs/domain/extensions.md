@@ -1,6 +1,6 @@
 # Extensions and Permissions
 
-For current package capabilities see the [Alpha API 1 guide](../extensions/README.md). Target vocabulary follows the
+For current package capabilities see the [Extension API 1 guide](../extensions/README.md). Target vocabulary follows the
 [Extension architecture](../architecture/extension-system.md) and
 [ADR 0011](../adr/0011-use-managed-extension-platform.md).
 

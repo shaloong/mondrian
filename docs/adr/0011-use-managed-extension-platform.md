@@ -82,18 +82,23 @@ Clip Content is admitted. This decision does not open the current closed enum.
 
 - Preserve the audio/video plugin-host prerequisite and its qualification
   evidence. The [implementation plan](../extensions/implementation-plan.md)
-  tracks current Alpha work and remaining release gates.
-- The platform remains Alpha for a substantial initial period. APIs may change
-  with explicit compatibility diagnostics; stable APIs are introduced by surface
-  after validation. Existing native identities and saved projects are not
-  silently renamed or reinterpreted.
+  tracks implemented capabilities, production qualification and remaining release gates.
+- Product maturity and API stability are distinct from delivery quality.
+  Every supported extension surface must meet production requirements for
+  correctness, security, responsiveness, resource ownership, failure recovery,
+  platform compatibility, and maintainability. Experimental API revisions
+  require explicit compatibility diagnostics. Stable public contracts are
+  established by surface after qualification. Existing native identities and
+  saved projects retain their domain semantics.
 - Source API, module, directory, example and developer-tool names use Extension
   or the domain-specific External term. Existing source names alone do not
   justify aliases or retained paths. Actual project wire values and authored
   identities are preserved and tested separately from source compatibility.
 - Real isolation, permission mediation, developer SDKs, and their failure paths
-  belong in the first executable Extension release. Marketplace, signing,
-  browser choice, and exact package/schema details are separate follow-up work.
+  belong in the first executable Extension release. Public marketplace
+  distribution, release signing and future schema versions have separate
+  delivery gates. Package signatures and qualified browser choices
+  are already part of the local platform.
 - User-installed external companion applications retain their own OS authority.
   Connecting or launching one is explicit; a host-managed child must retain its
   sandbox restrictions. Their trust boundaries must be visible to the user.

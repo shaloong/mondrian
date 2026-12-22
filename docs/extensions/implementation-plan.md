@@ -1,8 +1,10 @@
 # Extension 实施与验收计划
 
-当前 [Alpha API 1](README.md) 支持声明式包、受限 Wasm 和 JavaScript、签名原生计算、原生脚本编辑器及静态、受控动态 Web 面板。
+当前 [Extension API 1](README.md) 支持声明式包、受限 Wasm 和 JavaScript、签名原生计算、原生脚本编辑器及静态、受控动态 Web 面板。
 [Runtime Providers](#runtime-providers) 支持签名登记、多文件制品、受控原生实例、外部 Web UI 和批量计算。
-E0–E6 与 R1–R8 的 Alpha 1 交付范围已验收。Windows x64、Ubuntu x64、macOS arm64 已通过实际扩展、常规 Workspace、正式优化本地归档与桌面双动态面板硬解播放。支持范围、资源策略及尚需扩展的能力保留在各条目，后续发布按目标平台重新验收。
+E0–E6 与 R1–R8 的 API 1 交付范围已通过三端现有验收。Windows x64、Ubuntu x64、macOS arm64 已通过实际扩展、常规 Workspace、正式优化本地归档与桌面双动态面板硬解播放。支持范围、资源策略及尚需扩展的能力保留在各条目，后续发布按目标平台重新验收。
+
+交付标准为商业软件级正确性、稳定性、安全性、性能及可维护性。产品仍处于 Alpha 阶段，已支持能力的验收质量要求保持一致。
 
 范围与约束以 [Extension 架构](../architecture/extension-system.md) 和
 [ADR 0011](../adr/0011-use-managed-extension-platform.md) 为准。内部签名不构成对外协议。
